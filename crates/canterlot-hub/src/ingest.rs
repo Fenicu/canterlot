@@ -866,7 +866,9 @@ impl Ingest {
         let mut touched = BTreeSet::new();
         let mut diagnostics: Vec<(&'static str, serde_json::Value)> = Vec::new();
         let mut poll_demand = false;
-        let mut prelocked_turns: BTreeMap<Uuid, crate::quota_turns::TurnBinding> =
+        let mut prelocked_turns: BTreeMap<Uuid, crate::quota_turns::TurnAuthority> =
+            BTreeMap::new();
+        let mut named_refusals: BTreeMap<Uuid, crate::quota_turns::TurnAuthority> =
             BTreeMap::new();
         // Одна запись сразу за курсором не требует точки сохранения: её отказ откатывает
         // всю транзакцию, а подтверждать до неё нечего. Запись не по порядку оставляет
@@ -916,27 +918,111 @@ impl Ingest {
                     return Ok((changed_limits, committed, 0, None, None, false));
                 }
                 // Строки пар (провайдер, учётная запись) берутся в отсортированном порядке.
-                // Факт без метки получает учётную запись так же, как при применении ниже.
+                // Именованные факты идут по устойчивому назначению хода, а прежний
+                // канал сохраняет свою сортировку пар и меток.
                 let mut providers: BTreeSet<(String, String)> = BTreeSet::new();
                 let mut assigned_limits = Vec::new();
                 let mut turn_pairs: BTreeSet<(String, String)> = BTreeSet::new();
                 let mut paid_turn_pairs: BTreeSet<(String, String)> = BTreeSet::new();
+                let mut named_refusal_pairs: BTreeSet<(String, String)> = BTreeSet::new();
+                let opened_execution = pending.iter().find_map(|(record, _)| {
+                    match record.body.as_ref().and_then(|b| b.body.as_ref()) {
+                        Some(Body::JournalOpened(fact)) if record.seq == 1 => {
+                            Uuid::parse_str(&fact.execution_id).ok()
+                        }
+                        _ => None,
+                    }
+                });
+                let prepass_execution = execution_id.or(opened_execution);
+                let mut observed_named: BTreeMap<Uuid, bool> = BTreeMap::new();
                 for (record, _) in &pending {
                     let body = record.body.as_ref().and_then(|b| b.body.as_ref());
+                    if let Some(Body::LimitObserved(_)) = body
+                        && let Some(exec) = prepass_execution
+                    {
+                        let named = crate::quota_turns::execution_is_named_turn_in_tx(
+                            &mut *conn,
+                            owner_id,
+                            machine_id,
+                            exec,
+                        )
+                        .await?;
+                        observed_named.insert(exec, named);
+                        if named {
+                            continue;
+                        }
+                    }
+                    if let Some(Body::LimitReached(f)) = body
+                        && !f.input_command_id.is_empty()
+                        && let Ok(turn_id) = Uuid::parse_str(&f.input_command_id)
+                    {
+                        match crate::quota_turns::authoritative_turn_in_tx(
+                            &mut *conn,
+                            owner_id,
+                            machine_id,
+                            turn_id,
+                        )
+                        .await?
+                        {
+                            crate::quota_turns::TurnAuthorityLookup::Valid(authority) => {
+                                if Uuid::parse_str(&f.execution_id).ok()
+                                    != Some(authority.execution_id)
+                                {
+                                    continue;
+                                }
+                                let key = (
+                                    authority.binding.pair.subscription.clone(),
+                                    authority.binding.pair.account.clone(),
+                                );
+                                providers.insert(key.clone());
+                                named_refusal_pairs.insert(key);
+                                if let Ok(window) = crate::limits::Window::from_proto(f.window) {
+                                    assigned_limits.push((authority.binding.pair.clone(), window));
+                                }
+                                named_refusals.insert(turn_id, *authority);
+                                continue;
+                            }
+                            crate::quota_turns::TurnAuthorityLookup::Invalid => continue,
+                            crate::quota_turns::TurnAuthorityLookup::Absent => {
+                                if command_kind_in_tx(&mut *conn, turn_id).await?.as_deref()
+                                    == Some("go_input")
+                                {
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                     if let Some(Body::RunFinished(f)) = body
                         && let Ok(turn_id) = Uuid::parse_str(&f.input_command_id)
-                        && let Some(binding) =
-                            crate::quota_turns::turn_binding_in_tx(&mut *conn, turn_id).await?
-                        && binding.owner_id == owner_id
                     {
-                        let key = (
-                            binding.pair.subscription.clone(),
-                            binding.pair.account.clone(),
-                        );
-                        providers.insert(key.clone());
-                        turn_pairs.insert(key.clone());
-                        if binding.billing == crate::quota_turns::TurnBilling::Paid {
-                            paid_turn_pairs.insert(key);
+                        match crate::quota_turns::authoritative_turn_in_tx(
+                            &mut *conn,
+                            owner_id,
+                            machine_id,
+                            turn_id,
+                        )
+                        .await?
+                        {
+                            crate::quota_turns::TurnAuthorityLookup::Valid(authority) => {
+                                if Uuid::parse_str(&f.execution_id).ok()
+                                    == Some(authority.execution_id)
+                                {
+                                    let key = (
+                                        authority.binding.pair.subscription.clone(),
+                                        authority.binding.pair.account.clone(),
+                                    );
+                                    providers.insert(key.clone());
+                                    turn_pairs.insert(key.clone());
+                                    if authority.binding.billing
+                                        == crate::quota_turns::TurnBilling::Paid
+                                    {
+                                        paid_turn_pairs.insert(key);
+                                    }
+                                    prelocked_turns.insert(turn_id, *authority);
+                                }
+                            }
+                            crate::quota_turns::TurnAuthorityLookup::Invalid
+                            | crate::quota_turns::TurnAuthorityLookup::Absent => {}
                         }
                     }
                     let (provider, stamped) = match body {
@@ -976,6 +1062,16 @@ impl Ingest {
                         && fact_account.as_deref() == Some(assignment.physical_account.as_str())
                         && let Some(pair) = assignment.target.pair()
                     {
+                        if crate::quota_lifecycle::is_named_pair_in_tx(
+                            &mut *conn,
+                            owner_id,
+                            &pair.subscription,
+                            &pair.account,
+                        )
+                        .await?
+                        {
+                            continue;
+                        }
                         // Строку пары обработчик возьмёт под очередью в любом случае:
                         // её нужно взять заранее. Существующий эпизод только блокируется
                         // заранее; перекат делает обработчик после проверки записи.
@@ -1037,6 +1133,7 @@ impl Ingest {
                 }
                 let mut advisory_pairs = weekly_pairs.clone();
                 advisory_pairs.extend(turn_pairs.iter().cloned());
+                advisory_pairs.extend(named_refusal_pairs.iter().cloned());
                 crate::limits::lock_limit_pair_advisories_in_tx(
                     &mut *conn,
                     owner_id,
@@ -1045,12 +1142,14 @@ impl Ingest {
                 .await?;
                 // Состояния прямых опросов 0202 берутся после строк пар и advisory,
                 // но до эпизодов, очередей и изменяемых строк исполнения.
-                for (subscription, account) in &paid_turn_pairs {
-                    crate::quota_turns::lock_poll_state_existing_in_tx(
+                let mut poll_state_pairs = paid_turn_pairs.clone();
+                poll_state_pairs.extend(named_refusal_pairs.iter().cloned());
+                for (_subscription, account) in &poll_state_pairs {
+                    crate::go_usage::lock_or_create_poll_state_in_tx(
                         &mut *conn,
                         owner_id,
-                        subscription,
                         account,
+                        chrono::Utc::now(),
                     )
                     .await?;
                 }
@@ -1061,17 +1160,99 @@ impl Ingest {
                     if let Some(Body::RunFinished(f)) =
                         record.body.as_ref().and_then(|b| b.body.as_ref())
                         && let Ok(turn_id) = Uuid::parse_str(&f.input_command_id)
-                        && let Some(binding) =
-                            crate::quota_turns::turn_binding_in_tx(&mut *conn, turn_id).await?
                     {
-                        let key = (
-                            binding.pair.subscription.clone(),
-                            binding.pair.account.clone(),
-                        );
-                        if binding.owner_id != owner_id || !turn_pairs.contains(&key) {
+                        match crate::quota_turns::authoritative_turn_in_tx(
+                            &mut *conn,
+                            owner_id,
+                            machine_id,
+                            turn_id,
+                        )
+                        .await?
+                        {
+                            crate::quota_turns::TurnAuthorityLookup::Valid(authority) => {
+                                if Uuid::parse_str(&f.execution_id).ok()
+                                    != Some(authority.execution_id)
+                                {
+                                    continue;
+                                }
+                                let key = (
+                                    authority.binding.pair.subscription.clone(),
+                                    authority.binding.pair.account.clone(),
+                                );
+                                if !turn_pairs.contains(&key) {
+                                    return Err(IngestError::Busy);
+                                }
+                                if authority.binding.billing
+                                    == crate::quota_turns::TurnBilling::Paid
+                                    && !paid_turn_pairs.contains(&key)
+                                {
+                                    return Err(IngestError::Busy);
+                                }
+                                prelocked_turns.insert(turn_id, *authority);
+                            }
+                            crate::quota_turns::TurnAuthorityLookup::Invalid
+                            | crate::quota_turns::TurnAuthorityLookup::Absent => {}
+                        }
+                    }
+                }
+                let mut seen_named_refusals = BTreeSet::new();
+                for (record, _) in &pending {
+                    if let Some(Body::LimitReached(f)) =
+                        record.body.as_ref().and_then(|b| b.body.as_ref())
+                        && !f.input_command_id.is_empty()
+                        && let Ok(turn_id) = Uuid::parse_str(&f.input_command_id)
+                    {
+                        match crate::quota_turns::authoritative_turn_in_tx(
+                            &mut *conn,
+                            owner_id,
+                            machine_id,
+                            turn_id,
+                        )
+                        .await?
+                        {
+                            crate::quota_turns::TurnAuthorityLookup::Valid(authority) => {
+                                if Uuid::parse_str(&f.execution_id).ok()
+                                    != Some(authority.execution_id)
+                                {
+                                    continue;
+                                }
+                                let Some(prelocked) = named_refusals.get(&turn_id) else {
+                                    return Err(IngestError::Busy);
+                                };
+                                if prelocked.binding != authority.binding
+                                    || prelocked.execution_id != authority.execution_id
+                                {
+                                    return Err(IngestError::Busy);
+                                }
+                                seen_named_refusals.insert(turn_id);
+                            }
+                            crate::quota_turns::TurnAuthorityLookup::Invalid
+                            | crate::quota_turns::TurnAuthorityLookup::Absent => {
+                                if named_refusals.contains_key(&turn_id) {
+                                    return Err(IngestError::Busy);
+                                }
+                            }
+                        }
+                    }
+                }
+                if named_refusals
+                    .keys()
+                    .any(|turn_id| !seen_named_refusals.contains(turn_id))
+                {
+                    return Err(IngestError::Busy);
+                }
+                for (exec, was_named) in &observed_named {
+                    if *was_named {
+                        let now_named = crate::quota_turns::execution_is_named_turn_in_tx(
+                            &mut *conn,
+                            owner_id,
+                            machine_id,
+                            *exec,
+                        )
+                        .await?;
+                        if !now_named {
                             return Err(IngestError::Busy);
                         }
-                        prelocked_turns.insert(turn_id, binding);
                     }
                 }
                 // Только блокировка существующих активных эпизодов после строк пар и
@@ -1179,6 +1360,7 @@ impl Ingest {
                 gap = Some(record.seq);
                 break;
             }
+            let mut record_poll_demand = false;
             let result = async {
                 i64::try_from(record.seq).map_err(|_| IngestError::InvalidRecord)?;
                 let body = record
@@ -1216,7 +1398,8 @@ impl Ingest {
                     execution_id,
                     &weekly_pairs,
                     &prelocked_turns,
-                    &mut poll_demand,
+                    &named_refusals,
+                    &mut record_poll_demand,
                 )
                 .await
                     }
@@ -1225,6 +1408,7 @@ impl Ingest {
             .await;
             match result {
                 Ok((ignored, change, unmapped)) => {
+                    poll_demand |= record_poll_demand;
                     if let Some(change) = change {
                         changed_limits.insert(change);
                     }
@@ -1430,7 +1614,8 @@ impl Ingest {
         correlation: Uuid,
         execution: Option<Uuid>,
         weekly_pairs: &BTreeSet<(String, String)>,
-        prelocked_turns: &BTreeMap<Uuid, crate::quota_turns::TurnBinding>,
+        prelocked_turns: &BTreeMap<Uuid, crate::quota_turns::TurnAuthority>,
+        named_refusals: &BTreeMap<Uuid, crate::quota_turns::TurnAuthority>,
         poll_demand: &mut bool,
     ) -> Result<(bool, Option<(String, String, crate::limits::Window)>, bool), IngestError> {
         use crate::limits::{self, DataConfidence, Observation, ObservationSource, Window};
@@ -1503,6 +1688,16 @@ impl Ingest {
             }
             match body {
                 Body::LimitObserved(f) => {
+                    if crate::quota_turns::conversation_is_named_turn_in_tx(
+                        &mut *conn,
+                        owner,
+                        run.conversation_id,
+                        &harness,
+                    )
+                    .await?
+                    {
+                        return Ok((true, None, false));
+                    }
                     let at = registry
                         .as_ref()
                         .and_then(|r| r.to_hub_time(machine, f.observed_machine_ms));
@@ -1575,12 +1770,68 @@ impl Ingest {
                     if parse_id(&f.execution_id)? != run.execution_id {
                         return Err(IngestError::ForeignExecution);
                     }
-                    if !f.input_command_id.is_empty() {
-                        let target = command(conn, machine, parse_id(&f.input_command_id)?).await?;
+                    let input_command = if f.input_command_id.is_empty() {
+                        None
+                    } else {
+                        let command_id = parse_id(&f.input_command_id)?;
+                        let target = command(conn, machine, command_id).await?;
                         if !target.is_some_and(|c| {
-                            c.kind == "deliver_input" && c.execution_id == Some(run.execution_id)
+                            matches!(c.kind.as_str(), "deliver_input" | "go_input")
+                                && c.execution_id == Some(run.execution_id)
                         }) {
                             return Err(IngestError::ForeignExecution);
+                        }
+                        Some((
+                            command_id,
+                            command_kind_in_tx(&mut *conn, command_id).await?,
+                        ))
+                    };
+                    if let Some((command_id, kind)) = input_command.as_ref() {
+                        let command_id = *command_id;
+                        match crate::quota_turns::authoritative_turn_in_tx(
+                            &mut *conn, owner, machine, command_id,
+                        )
+                        .await?
+                        {
+                            crate::quota_turns::TurnAuthorityLookup::Absent => {
+                                if kind.as_deref() == Some("go_input") {
+                                    return Ok((true, None, false));
+                                }
+                            }
+                            crate::quota_turns::TurnAuthorityLookup::Invalid => {
+                                return Ok((true, None, false));
+                            }
+                            crate::quota_turns::TurnAuthorityLookup::Valid(authority) => {
+                                if authority.execution_id != run.execution_id
+                                    || authority.conversation_id != run.conversation_id
+                                {
+                                    return Ok((true, None, false));
+                                }
+                                let Some(prelocked) = named_refusals.get(&command_id) else {
+                                    return Err(IngestError::Busy);
+                                };
+                                if prelocked.binding != authority.binding
+                                    || prelocked.execution_id != authority.execution_id
+                                {
+                                    return Err(IngestError::Busy);
+                                }
+                                let effect = limits::on_named_limit_reached_in_tx(
+                                    conn,
+                                    owner,
+                                    &run,
+                                    &authority,
+                                    f,
+                                    limits,
+                                    now,
+                                    correlation,
+                                )
+                                .await
+                                .map_err(pilot_error)?;
+                                if effect.poll_requested {
+                                    *poll_demand = true;
+                                }
+                                return Ok((false, None, false));
+                            }
                         }
                     }
                     // Факт без метки от машины с чужой учётной записью провайдера отбрасывается.
@@ -1591,6 +1842,33 @@ impl Ingest {
                     else {
                         return Ok((true, None, false));
                     };
+                    if crate::quota_lifecycle::is_named_pair_in_tx(
+                        &mut *conn,
+                        owner,
+                        &f.provider,
+                        &account,
+                    )
+                    .await?
+                    {
+                        return Ok((true, None, false));
+                    }
+                    if let Some(command_id) = input_command.as_ref().map(|(id, _)| *id)
+                        && let crate::quota_store::CommandAssignment::Unique(assignment) =
+                            crate::quota_store::dispatch_assignment_for_command_in_tx(
+                                &mut *conn, command_id,
+                            )
+                            .await?
+                        && let Some(pair) = assignment.target.pair()
+                        && crate::quota_lifecycle::is_named_pair_in_tx(
+                            &mut *conn,
+                            owner,
+                            &pair.subscription,
+                            &pair.account,
+                        )
+                        .await?
+                    {
+                        return Ok((true, None, false));
+                    }
                     let mut fact = f.clone();
                     fact.account = account;
                     limits::on_limit_reached_in_tx(
@@ -1613,7 +1891,7 @@ impl Ingest {
             match body {
                 Body::InputAccepted(f) => {
                     let cmd = parse_id(&f.command_id)?;
-                    let target:Option<(Uuid,Uuid)>=sqlx::query_as("select c.execution_id,c.conversation_id from commands c join inputs i on i.command_id=c.id where c.id=$1 and c.machine_id=$2 and c.kind='deliver_input' and c.dispatch_attempt=$3 and i.state='accepted'").bind(cmd).bind(machine).bind(attempt(f.dispatch_attempt)?).fetch_optional(&mut *conn).await?;
+                    let target:Option<(Uuid,Uuid)>=sqlx::query_as("select c.execution_id,c.conversation_id from commands c join inputs i on i.command_id=c.id where c.id=$1 and c.machine_id=$2 and c.kind in ('deliver_input','go_input') and c.dispatch_attempt=$3 and i.state='accepted'").bind(cmd).bind(machine).bind(attempt(f.dispatch_attempt)?).fetch_optional(&mut *conn).await?;
                     if let Some((execution_id, conversation_id)) = target {
                         crate::runs::start_in_tx(
                             conn,
@@ -1676,32 +1954,60 @@ impl Ingest {
                         // Продолжение после временной ошибки API: только новый конец хода.
                         // Очередь разговора пачка уже держит, других замков решение не берёт.
                         if finished_newly {
-                            if let Ok(turn_id) = Uuid::parse_str(&f.input_command_id)
-                                && crate::quota_turns::turn_binding_in_tx(&mut *conn, turn_id)
-                                    .await?
-                                    .is_some()
-                            {
-                                if !prelocked_turns.contains_key(&turn_id) {
-                                    return Err(IngestError::Busy);
-                                }
-                                let owner_id: Uuid = sqlx::query_scalar(
+                            if let Ok(turn_id) = Uuid::parse_str(&f.input_command_id) {
+                                let owner_id: Option<Uuid> = sqlx::query_scalar(
                                     "select owner_id from conversations where id=$1",
                                 )
                                 .bind(run.conversation_id)
-                                .fetch_one(&mut *conn)
+                                .fetch_optional(&mut *conn)
                                 .await?;
-                                let completion = crate::quota_turns::complete_turn_in_tx(
-                                    &mut *conn, owner_id, turn_id, now,
-                                )
-                                .await
-                                .map_err(|error| match error {
-                                    crate::quota_turns::TurnAssignmentError::Db(error) => {
-                                        IngestError::from(error)
+                                if let Some(owner_id) = owner_id {
+                                    match crate::quota_turns::authoritative_turn_in_tx(
+                                        &mut *conn, owner_id, machine, turn_id,
+                                    )
+                                    .await?
+                                    {
+                                        crate::quota_turns::TurnAuthorityLookup::Valid(
+                                            authority,
+                                        ) => {
+                                            let fact_execution =
+                                                Uuid::parse_str(&f.execution_id).ok();
+                                            if fact_execution == Some(authority.execution_id)
+                                                && authority.conversation_id == run.conversation_id
+                                            {
+                                                let Some(prelocked) = prelocked_turns.get(&turn_id)
+                                                else {
+                                                    return Err(IngestError::Busy);
+                                                };
+                                                if prelocked.binding != authority.binding
+                                                    || prelocked.execution_id
+                                                        != authority.execution_id
+                                                    || prelocked.conversation_harness
+                                                        != authority.conversation_harness
+                                                {
+                                                    return Err(IngestError::Busy);
+                                                }
+                                                let completion =
+                                                    crate::quota_turns::complete_turn_in_tx(
+                                                        &mut *conn, owner_id, turn_id, now,
+                                                    )
+                                                    .await
+                                                    .map_err(|error| {
+                                                        match error {
+                                                        crate::quota_turns::TurnAssignmentError::Db(
+                                                            error,
+                                                        ) => IngestError::from(error),
+                                                        _ => IngestError::InvalidRecord,
+                                                    }
+                                                    })?;
+                                                if completion.advanced_completion() {
+                                                    *poll_demand = true;
+                                                }
+                                            }
+                                        }
+                                        crate::quota_turns::TurnAuthorityLookup::Invalid
+                                        | crate::quota_turns::TurnAuthorityLookup::Absent => {}
                                     }
-                                    _ => IngestError::InvalidRecord,
-                                })?;
-                                if completion.advanced_completion() {
-                                    *poll_demand = true;
                                 }
                             }
                             crate::session_tools::continuations::on_turn_end_in_tx(
@@ -1926,6 +2232,16 @@ async fn command(
         .bind(command_id).bind(machine_id).fetch_optional(conn).await?)
 }
 
+async fn command_kind_in_tx(
+    conn: &mut PgConnection,
+    command_id: Uuid,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("select kind from commands where id=$1")
+        .bind(command_id)
+        .fetch_optional(&mut *conn)
+        .await
+}
+
 async fn receipt(
     conn: &mut PgConnection,
     machine_id: Uuid,
@@ -1955,7 +2271,7 @@ async fn apply_body(
             let command_id = parse_id(&fact.command_id)?;
             let dispatch_attempt = attempt(fact.dispatch_attempt)?;
             if let Some(target) = command(conn, machine_id, command_id).await? {
-                if target.kind == "deliver_input" {
+                if matches!(target.kind.as_str(), "deliver_input" | "go_input") {
                     timed_receipt(
                         conn,
                         machine_id,
@@ -2171,7 +2487,7 @@ async fn apply_body(
                                 .await?;
                             }
                         }
-                        sqlx::query("update commands set delivery_state = 'completed', completed_at = coalesce(completed_at, now()), result = '{\"started\":true}' where execution_id = $1 and machine_id = $2 and kind = 'start_execution' and delivery_state <> 'completed'")
+                        sqlx::query("update commands set delivery_state = 'completed', completed_at = coalesce(completed_at, now()), result = '{\"started\":true}' where execution_id = $1 and machine_id = $2 and kind in ('start_execution','go_start') and delivery_state <> 'completed'")
                             .bind(execution_id).bind(machine_id).execute(&mut *conn).await?;
                     } else if matches!(
                         to,
@@ -2558,7 +2874,7 @@ pub async fn record_fork_cut_in_tx(
            from commands c
            join conversations cv on cv.id=c.conversation_id
            join executions e on e.id=c.execution_id
-          where c.id=$1 and c.machine_id=$2 and c.kind='deliver_input'
+          where c.id=$1 and c.machine_id=$2 and c.kind in ('deliver_input','go_input')
             and c.dispatch_attempt=$3 and c.execution_id=$4",
     )
     .bind(command_id)
@@ -2656,7 +2972,7 @@ pub(crate) async fn record_late_fork_cut_in_tx(
            join inputs i on i.command_id=c.id
            join executions e on e.id=c.execution_id
            join conversations cv on cv.id=c.conversation_id
-          where c.id=$1 and c.machine_id=$2 and c.kind='deliver_input'
+          where c.id=$1 and c.machine_id=$2 and c.kind in ('deliver_input','go_input')
             and c.conversation_id=$3 and c.execution_id=$4
             and i.conversation_id=$3 and i.owner_id=cv.owner_id and i.state='accepted'
             and c.dispatch_attempt=$5 and c.delivery_state='completed'
@@ -2739,7 +3055,7 @@ pub async fn apply_command_rejected_in_tx(
     let Some(target) = command(conn, machine_id, command_id).await? else {
         return Ok(());
     };
-    if target.kind == "deliver_input" {
+    if matches!(target.kind.as_str(), "deliver_input" | "go_input") {
         apply_input_receipt_in_tx(
             conn,
             command_id,
@@ -2750,7 +3066,7 @@ pub async fn apply_command_rejected_in_tx(
             correlation_id,
         )
         .await?;
-    } else if target.kind == "start_execution" {
+    } else if matches!(target.kind.as_str(), "start_execution" | "go_start") {
         reject_start(
             conn,
             machine_id,
@@ -2816,7 +3132,7 @@ pub async fn apply_command_rejected_in_tx(
             correlation_id,
         )
         .await?;
-    } else if target.kind == "steer_input" {
+    } else if matches!(target.kind.as_str(), "steer_input" | "go_steer") {
         // Отказ вливания оставляет ввод в очереди; причину видит владелец.
         apply_input_receipt_in_tx(
             conn,
@@ -4253,7 +4569,7 @@ async fn apply_journal_body(
              join conversations conv on conv.id=q.conversation_id
              join commands c on c.conversation_id=q.conversation_id
              where c.id=$1 and c.machine_id=$2 and conv.machine_id=$2
-               and c.kind='deliver_input' for update of q",
+               and c.kind in ('deliver_input','go_input') for update of q",
         )
         .bind(command)
         .bind(machine_id)
@@ -5248,7 +5564,7 @@ async fn complete_unsuccessful_start(
     machine_id: Uuid,
     outcome: &str,
 ) -> Result<(), IngestError> {
-    sqlx::query("update commands set delivery_state = 'completed', completed_at = coalesce(completed_at, now()), result = jsonb_build_object('started', false, 'outcome', $3::text) where execution_id = $1 and machine_id = $2 and kind = 'start_execution' and delivery_state <> 'completed'")
+    sqlx::query("update commands set delivery_state = 'completed', completed_at = coalesce(completed_at, now()), result = jsonb_build_object('started', false, 'outcome', $3::text) where execution_id = $1 and machine_id = $2 and kind in ('start_execution','go_start') and delivery_state <> 'completed'")
         .bind(execution_id).bind(machine_id).bind(outcome).execute(conn).await?;
     Ok(())
 }

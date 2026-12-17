@@ -1315,12 +1315,66 @@ impl Scheduler {
             .as_str()
             .unwrap_or(canterlot_proto::limits::OWNER_ACCOUNT)
             .to_owned();
+        let named = !provider.is_empty()
+            && canterlot_proto::limits::valid_account(&account)
+            && crate::quota_lifecycle::is_named_pair_in_tx(
+                &mut tx,
+                job.owner_id,
+                &provider,
+                &account,
+            )
+            .await?;
+        if named {
+            crate::go_usage::lock_poll_pair_in_tx(&mut tx, job.owner_id, &account).await?;
+            crate::go_usage::lock_or_create_poll_state_in_tx(&mut tx, job.owner_id, &account, now)
+                .await?;
+        }
         let correlation = Uuid::now_v7();
         let mut left = Vec::new();
         let mut reserve_left = false;
         let outcome = match kind {
             JobKind::Wake => {
-                crunch::handle_wake_in_tx(&mut tx, &claimed, &self.limits, now, correlation).await
+                let named_context = if named {
+                    match (
+                        job.conversation_id,
+                        crate::go_declarations::load_installation_restore_generation_in_tx(&mut tx)
+                            .await?,
+                    ) {
+                        (Some(conversation_id), Some(restore_generation)) => {
+                            let machine: Option<Uuid> = sqlx::query_scalar(
+                                "select machine_id from conversations where id=$1",
+                            )
+                            .bind(conversation_id)
+                            .fetch_optional(&mut *tx)
+                            .await?;
+                            machine
+                                .and_then(|machine| {
+                                    self.registry
+                                        .as_ref()
+                                        .and_then(|registry| registry.connection_id(machine))
+                                })
+                                .map(|connection_id| {
+                                    crate::go_named::NamedValidationContext::closed(
+                                        connection_id,
+                                        restore_generation,
+                                        self.limits.stale_after,
+                                    )
+                                })
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                crunch::handle_wake_in_tx_with_named_context(
+                    &mut tx,
+                    &claimed,
+                    &self.limits,
+                    now,
+                    correlation,
+                    named_context.as_ref(),
+                )
+                .await
             }
             JobKind::LimitCheck => {
                 crunch::handle_limit_check_in_tx(&mut tx, &claimed, &self.limits, now, correlation)
@@ -1470,7 +1524,9 @@ impl Scheduler {
                 }
                 tx.commit().await?;
                 report.retried += 1;
-                if poll && let Some(registry) = &self.registry {
+                if named {
+                    crate::go_usage::notify_poll_demand();
+                } else if poll && let Some(registry) = &self.registry {
                     let (poll_provider, poll_account) = match (kind, job.conversation_id) {
                         (JobKind::Wake, Some(id)) => {
                             match crunch::poll_target(&self.pool, id, &provider, &account).await {

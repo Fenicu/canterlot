@@ -2,7 +2,8 @@ use super::*;
 
 use canterlot_proto::worker::v1::{
     GoUsagePollResult, GoUsagePollSuccess, GoUsagePollWindow, GoUsageWindowStatus, JournalOpened,
-    JournalRecord, JournalRecords, RecordBody, RunEnd, RunFinished, record_body::Body,
+    JournalRecord, JournalRecords, LimitReached, LimitWindow, RecordBody, RunEnd, RunFinished,
+    record_body::Body,
 };
 use chrono::{DateTime, Duration, Utc};
 use sqlx::PgPool;
@@ -488,13 +489,28 @@ async fn ordinary_run_finished_advances_paid_turn_without_quota_facts() -> TestR
     sqlx::query(
         "insert into commands(id,machine_id,conversation_id,execution_id,execution_generation,
                               kind,payload,delivery_state)
-         values($1,$2,$3,$4,1,'deliver_input','{}'::jsonb,'pending')",
+         values($1,$2,$3,$4,1,'go_input','{}'::jsonb,'pending')",
     )
     .bind(command)
     .bind(machine)
     .bind(conversation)
     .bind(execution)
     .execute(&pool)
+    .await?;
+    insert_go_bindings(
+        &pool,
+        owner,
+        machine,
+        conversation,
+        execution,
+        1,
+        "opencode",
+        "a",
+        "opencode-go/deepseek-v4.1-flash",
+        "paid",
+        command,
+        1,
+    )
     .await?;
     sqlx::query(
         "insert into inputs(id,conversation_id,owner_id,input_seq,idempotency_key,content,
@@ -613,5 +629,929 @@ async fn ordinary_run_finished_advances_paid_turn_without_quota_facts() -> TestR
         "a",
     )
     .await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_go_bindings(
+    pool: &PgPool,
+    owner: Uuid,
+    machine: Uuid,
+    conversation: Uuid,
+    execution: Uuid,
+    execution_generation: i64,
+    harness: &str,
+    account: &str,
+    model: &str,
+    pricing: &str,
+    command: Uuid,
+    command_generation: i64,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let profile_id = Uuid::now_v7();
+    let revision = Uuid::now_v7();
+    sqlx::query(
+        "insert into go_chat_bindings
+           (conversation_id,owner_id,machine_id,harness,account,profile_id,
+            current_binding_revision,last_account_revision,last_catalog_generation,created_at,updated_at)
+         values($1,$2,$3,$4,$5,$6,$7,1,1,$8,$8)",
+    )
+    .bind(conversation)
+    .bind(owner)
+    .bind(machine)
+    .bind(harness)
+    .bind(account)
+    .bind(profile_id)
+    .bind(revision)
+    .bind(Utc::now())
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "insert into go_execution_bindings
+           (execution_id,conversation_id,execution_generation,machine_id,harness,account,profile_id,
+            binding_revision,account_revision,catalog_generation,model,pricing,created_at)
+         values($1,$2,$3,$4,$5,$6,$7,$8,1,1,$9,$10,$11)",
+    )
+    .bind(execution)
+    .bind(conversation)
+    .bind(execution_generation)
+    .bind(machine)
+    .bind(harness)
+    .bind(account)
+    .bind(profile_id)
+    .bind(revision)
+    .bind(model)
+    .bind(pricing)
+    .bind(Utc::now())
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "insert into go_command_bindings
+           (command_id,conversation_id,execution_id,execution_generation,machine_id,harness,
+            account,profile_id,binding_revision,account_revision,catalog_generation,model,pricing,
+            kind,created_at)
+         values($1,$2,$3,$4,$5,$6,$7,$8,$9,1,1,$10,$11,'go_input',$12)",
+    )
+    .bind(command)
+    .bind(conversation)
+    .bind(execution)
+    .bind(command_generation)
+    .bind(machine)
+    .bind(harness)
+    .bind(account)
+    .bind(profile_id)
+    .bind(revision)
+    .bind(model)
+    .bind(pricing)
+    .bind(Utc::now())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+struct SeededTurn {
+    conversation: Uuid,
+    execution: Uuid,
+    command: Uuid,
+    generation: i64,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn seed_turn_for_run(
+    pool: &PgPool,
+    owner: Uuid,
+    machine: Uuid,
+    harness: &str,
+    account: &str,
+    binding_harness: &str,
+    command_generation: i64,
+    execution_generation: i64,
+) -> Result<SeededTurn, Box<dyn std::error::Error + Send + Sync>> {
+    let conversation = Uuid::now_v7();
+    let execution = Uuid::now_v7();
+    let command = Uuid::now_v7();
+    sqlx::query(
+        "insert into conversations(id,owner_id,machine_id,harness,model,workdir,title)
+         values($1,$2,$3,$4,'opencode-go/deepseek-v4.1-flash','/tmp/w','turn')",
+    )
+    .bind(conversation)
+    .bind(owner)
+    .bind(machine)
+    .bind(harness)
+    .execute(pool)
+    .await?;
+    sqlx::query("insert into queue_state(conversation_id) values($1)")
+        .bind(conversation)
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        "insert into executions(id,conversation_id,generation,state) values($1,$2,$3,'running')",
+    )
+    .bind(execution)
+    .bind(conversation)
+    .bind(execution_generation)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "insert into commands(id,machine_id,conversation_id,execution_id,execution_generation,
+                              kind,payload,delivery_state)
+         values($1,$2,$3,$4,$5,'go_input','{}'::jsonb,'pending')",
+    )
+    .bind(command)
+    .bind(machine)
+    .bind(conversation)
+    .bind(execution)
+    .bind(command_generation)
+    .execute(pool)
+    .await?;
+    let bindings = insert_go_bindings(
+        pool,
+        owner,
+        machine,
+        conversation,
+        execution,
+        execution_generation,
+        harness,
+        account,
+        "opencode-go/deepseek-v4.1-flash",
+        "paid",
+        command,
+        command_generation,
+    )
+    .await;
+    if command_generation == execution_generation {
+        bindings?;
+    }
+    let mut tx = crate::db::begin(pool).await?;
+    register_turn_assignment_in_tx(
+        &mut tx,
+        &TurnRegistration {
+            turn_id: command,
+            owner_id: owner,
+            conversation_id: conversation,
+            harness: binding_harness.to_owned(),
+            pair: QuotaPair::new(GO_SUBSCRIPTION, account).unwrap(),
+            billing: TurnBilling::Paid,
+        },
+        at(0),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(SeededTurn {
+        conversation,
+        execution,
+        command,
+        generation: execution_generation,
+    })
+}
+
+#[tokio::test]
+async fn stale_or_foreign_run_finished_does_not_complete_named_turn() -> TestResult {
+    let pool = crate::testkit::db().await;
+    let seed = crate::testkit::seed(&pool).await;
+    let owner = seed.owner_id;
+    let machine = seed.machine_id;
+    mark_named(&pool, owner, "a").await?;
+    set_source_request(&pool, owner, machine, "a").await?;
+    sqlx::query(
+        "update go_usage_poll_state
+            set pending_refresh=false, next_due_at=null
+          where owner_id=$1 and provider='opencode' and account='a'",
+    )
+    .bind(owner)
+    .execute(&pool)
+    .await?;
+
+    // Чужая физическая гарнесса в назначении хода не даёт завершить ход этим
+    // RunFinished, хотя команда принадлежит тому же разговору и исполнению.
+    let bad_harness = seed_turn_for_run(&pool, owner, machine, "opencode", "a", "pi", 1, 1).await?;
+    let ingest = Ingest::new(pool.clone());
+    let digest = seed.credential_digest();
+    let finished = |turn: &SeededTurn| RunFinished {
+        execution_id: turn.execution.to_string(),
+        input_command_id: turn.command.to_string(),
+        duration_ms: 1000,
+        end: RunEnd::Completed as i32,
+        ..Default::default()
+    };
+    let batch = JournalRecords {
+        journal_id: Uuid::now_v7().to_string(),
+        records: vec![
+            JournalRecord {
+                seq: 1,
+                body: Some(RecordBody {
+                    body: Some(Body::JournalOpened(JournalOpened {
+                        execution_id: bad_harness.execution.to_string(),
+                        generation: u64::try_from(bad_harness.generation).unwrap(),
+                        supervisor_protocol_version: 1,
+                    })),
+                }),
+            },
+            JournalRecord {
+                seq: 2,
+                body: Some(RecordBody {
+                    body: Some(Body::RunFinished(finished(&bad_harness))),
+                }),
+            },
+        ],
+    };
+    assert_eq!(
+        ingest
+            .apply_batch(machine, &digest, JournalKind::Sj, &batch)
+            .await?,
+        IngestOutcome::Committed { up_to_seq: 2 }
+    );
+    let state: (String, Option<i64>) =
+        sqlx::query_as("select state, completion_seq from quota_turn_assignments where turn_id=$1")
+            .bind(bad_harness.command)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(state, ("assigned".into(), None));
+
+    // Поколение исполнения в команде не совпадает с фактическим исполнением.
+    let bad_generation =
+        seed_turn_for_run(&pool, owner, machine, "opencode", "a", "opencode", 2, 1).await?;
+    let batch = JournalRecords {
+        journal_id: Uuid::now_v7().to_string(),
+        records: vec![
+            JournalRecord {
+                seq: 1,
+                body: Some(RecordBody {
+                    body: Some(Body::JournalOpened(JournalOpened {
+                        execution_id: bad_generation.execution.to_string(),
+                        generation: u64::try_from(bad_generation.generation).unwrap(),
+                        supervisor_protocol_version: 1,
+                    })),
+                }),
+            },
+            JournalRecord {
+                seq: 2,
+                body: Some(RecordBody {
+                    body: Some(Body::RunFinished(finished(&bad_generation))),
+                }),
+            },
+        ],
+    };
+    assert_eq!(
+        ingest
+            .apply_batch(machine, &digest, JournalKind::Sj, &batch)
+            .await?,
+        IngestOutcome::Committed { up_to_seq: 2 }
+    );
+    let state: (String, Option<i64>) =
+        sqlx::query_as("select state, completion_seq from quota_turn_assignments where turn_id=$1")
+            .bind(bad_generation.command)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(state, ("assigned".into(), None));
+
+    let valid = seed_turn_for_run(&pool, owner, machine, "opencode", "a", "opencode", 1, 1).await?;
+    let batch = JournalRecords {
+        journal_id: Uuid::now_v7().to_string(),
+        records: vec![
+            JournalRecord {
+                seq: 1,
+                body: Some(RecordBody {
+                    body: Some(Body::JournalOpened(JournalOpened {
+                        execution_id: valid.execution.to_string(),
+                        generation: u64::try_from(valid.generation).unwrap(),
+                        supervisor_protocol_version: 1,
+                    })),
+                }),
+            },
+            JournalRecord {
+                seq: 2,
+                body: Some(RecordBody {
+                    body: Some(Body::RunFinished(finished(&valid))),
+                }),
+            },
+        ],
+    };
+    assert_eq!(
+        ingest
+            .apply_batch(machine, &digest, JournalKind::Sj, &batch)
+            .await?,
+        IngestOutcome::Committed { up_to_seq: 2 }
+    );
+    let state: (String, Option<i64>) =
+        sqlx::query_as("select state, completion_seq from quota_turn_assignments where turn_id=$1")
+            .bind(valid.command)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(state, ("completed".into(), Some(1)));
+    let poll: (i64, bool) = sqlx::query_as(
+        "select completion_seq, pending_refresh from go_usage_poll_state
+          where owner_id=$1 and provider='opencode' and account='a'",
+    )
+    .bind(owner)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(poll, (1, true));
+    let mut tx = crate::db::begin(&pool).await?;
+    let started = match go_usage::start_poll_in_tx(
+        &mut tx,
+        &PollStartRequest {
+            owner_id: owner,
+            account: "a".into(),
+            connection: connection(machine),
+            restore_generation: RESTORE,
+            reply_deadline: at(60),
+        },
+        at(10),
+    )
+    .await?
+    {
+        PollStart::Started(started) => started,
+        other => panic!("expected completion demand to start a poll, got {other:?}"),
+    };
+    tx.commit().await?;
+    assert_eq!(started.completion_boundary, 1);
+    let _ = (
+        bad_harness.conversation,
+        bad_generation.conversation,
+        valid.conversation,
+    );
+    Ok(())
+}
+
+async fn apply_turn_journal(
+    pool: &PgPool,
+    machine: Uuid,
+    records: Vec<(u64, Body)>,
+) -> Result<IngestOutcome, Box<dyn std::error::Error + Send + Sync>> {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(machine.as_bytes()).to_vec();
+    let batch = JournalRecords {
+        journal_id: Uuid::now_v7().to_string(),
+        records: records
+            .into_iter()
+            .map(|(seq, body)| JournalRecord {
+                seq,
+                body: Some(RecordBody { body: Some(body) }),
+            })
+            .collect(),
+    };
+    Ok(Ingest::new(pool.clone())
+        .apply_batch(machine, &digest, JournalKind::Sj, &batch)
+        .await?)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_followup_turn_command(
+    pool: &PgPool,
+    owner: Uuid,
+    machine: Uuid,
+    conversation: Uuid,
+    execution: Uuid,
+    generation: i64,
+    model: &str,
+    pricing: &str,
+    billing: TurnBilling,
+    created_at: DateTime<Utc>,
+) -> Result<Uuid, Box<dyn std::error::Error + Send + Sync>> {
+    let (harness, account, profile_id, revision): (String, String, Uuid, Uuid) = sqlx::query_as(
+        "select harness,account,profile_id,current_binding_revision
+           from go_chat_bindings where conversation_id=$1",
+    )
+    .bind(conversation)
+    .fetch_one(pool)
+    .await?;
+    let command = Uuid::now_v7();
+    let input_id = Uuid::now_v7();
+    sqlx::query(
+        "insert into commands(id,machine_id,conversation_id,execution_id,execution_generation,
+                              kind,payload,delivery_state)
+         values($1,$2,$3,$4,$5,'go_input','{}'::jsonb,'pending')",
+    )
+    .bind(command)
+    .bind(machine)
+    .bind(conversation)
+    .bind(execution)
+    .bind(generation)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "insert into go_command_bindings
+           (command_id,conversation_id,execution_id,execution_generation,machine_id,harness,
+            account,profile_id,binding_revision,account_revision,catalog_generation,model,
+            pricing,kind,created_at)
+         values($1,$2,$3,$4,$5,$6,$7,$8,$9,1,1,$10,$11,'go_input',$12)",
+    )
+    .bind(command)
+    .bind(conversation)
+    .bind(execution)
+    .bind(generation)
+    .bind(machine)
+    .bind(&harness)
+    .bind(&account)
+    .bind(profile_id)
+    .bind(revision)
+    .bind(model)
+    .bind(pricing)
+    .bind(created_at)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "insert into inputs(id,conversation_id,owner_id,input_seq,idempotency_key,content,
+                            state,command_id,received_at,committed_at)
+         select $1,$2,$3,coalesce(max(input_seq),0)+1,$4,'[]'::jsonb,'accepted',$5,
+                clock_timestamp(),clock_timestamp()
+           from inputs where conversation_id=$2",
+    )
+    .bind(input_id)
+    .bind(conversation)
+    .bind(owner)
+    .bind(Uuid::now_v7().to_string())
+    .bind(command)
+    .execute(pool)
+    .await?;
+    let mut tx = crate::db::begin(pool).await?;
+    register_turn_assignment_in_tx(
+        &mut tx,
+        &TurnRegistration {
+            turn_id: command,
+            owner_id: owner,
+            conversation_id: conversation,
+            harness,
+            pair: QuotaPair::new(GO_SUBSCRIPTION, &account)?,
+            billing,
+        },
+        created_at,
+    )
+    .await?;
+    mark_turn_transmission_started_in_tx(&mut tx, owner, command, created_at).await?;
+    tx.commit().await?;
+    Ok(command)
+}
+
+async fn poll_completion_seq(pool: &PgPool, owner: Uuid, account: &str) -> Option<i64> {
+    sqlx::query_scalar(
+        "select completion_seq from go_usage_poll_state
+          where owner_id=$1 and provider='opencode' and account=$2",
+    )
+    .bind(owner)
+    .bind(account)
+    .fetch_one(pool)
+    .await
+    .unwrap_or(None)
+}
+
+#[tokio::test]
+async fn command_model_and_price_switches_within_execution_track_refusals_and_completion()
+-> TestResult {
+    const PAID: &str = "opencode-go/deepseek-v4.1-flash";
+    const FREE: &str = "opencode-go/subq-savant-1.4-free";
+    let pool = crate::testkit::db().await;
+    let seed = crate::testkit::seed(&pool).await;
+    let owner = seed.owner_id;
+    let machine = seed.machine_id;
+    let conversation = seed.conversation_id;
+    sqlx::query(
+        "update conversations
+            set harness='opencode', model=$2, crunch_enabled=true, workdir='/tmp/w'
+          where id=$1",
+    )
+    .bind(conversation)
+    .bind(FREE)
+    .execute(&pool)
+    .await?;
+    sqlx::query("update queue_state set hold_reasons='[]'::jsonb where conversation_id=$1")
+        .bind(conversation)
+        .execute(&pool)
+        .await?;
+    mark_named(&pool, owner, "a").await?;
+    set_source_request(&pool, owner, machine, "a").await?;
+    sqlx::query(
+        "update go_usage_poll_state set pending_refresh=false,next_due_at=null
+          where owner_id=$1 and provider='opencode' and account='a'",
+    )
+    .bind(owner)
+    .execute(&pool)
+    .await?;
+
+    let execution = Uuid::now_v7();
+    let first = Uuid::now_v7();
+    sqlx::query(
+        "insert into executions(id, conversation_id, generation, state)
+         values($1,$2,1,'running')",
+    )
+    .bind(execution)
+    .bind(conversation)
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "insert into commands(id,machine_id,conversation_id,execution_id,execution_generation,
+                              kind,payload,delivery_state)
+         values($1,$2,$3,$4,1,'go_input','{}'::jsonb,'pending')",
+    )
+    .bind(first)
+    .bind(machine)
+    .bind(conversation)
+    .bind(execution)
+    .execute(&pool)
+    .await?;
+    insert_go_bindings(
+        &pool,
+        owner,
+        machine,
+        conversation,
+        execution,
+        1,
+        "opencode",
+        "a",
+        FREE,
+        "free",
+        first,
+        1,
+    )
+    .await?;
+    sqlx::query(
+        "insert into inputs(id,conversation_id,owner_id,input_seq,idempotency_key,content,
+                            state,command_id,received_at,committed_at)
+         values($1,$2,$3,1,'first-free','[]'::jsonb,'accepted',$4,clock_timestamp(),clock_timestamp())",
+    )
+    .bind(Uuid::now_v7())
+    .bind(conversation)
+    .bind(owner)
+    .bind(first)
+    .execute(&pool)
+    .await?;
+    {
+        let mut tx = crate::db::begin(&pool).await?;
+        register_turn_assignment_in_tx(
+            &mut tx,
+            &TurnRegistration {
+                turn_id: first,
+                owner_id: owner,
+                conversation_id: conversation,
+                harness: "opencode".into(),
+                pair: QuotaPair::new(GO_SUBSCRIPTION, "a")?,
+                billing: TurnBilling::Free,
+            },
+            at(0),
+        )
+        .await?;
+        mark_turn_transmission_started_in_tx(&mut tx, owner, first, at(1)).await?;
+        tx.commit().await?;
+    }
+
+    // Бесплатная команда в бесплатном исполнении: отказ ограничен бесплатным
+    // запретом, завершение не двигает платный счётчик.
+    let reset_free = at(500);
+    assert_eq!(
+        apply_turn_journal(
+            &pool,
+            machine,
+            vec![
+                (
+                    1,
+                    Body::JournalOpened(JournalOpened {
+                        execution_id: execution.to_string(),
+                        generation: 1,
+                        supervisor_protocol_version: 1,
+                    }),
+                ),
+                (
+                    2,
+                    Body::LimitReached(LimitReached {
+                        execution_id: execution.to_string(),
+                        provider: "opencode".into(),
+                        window: LimitWindow::Weekly as i32,
+                        resets_at_ms: u64::try_from(reset_free.timestamp_millis()).unwrap(),
+                        input_command_id: first.to_string(),
+                        account: "foreign-raw".into(),
+                        model: FREE.into(),
+                    }),
+                ),
+            ],
+        )
+        .await?,
+        IngestOutcome::Committed { up_to_seq: 2 }
+    );
+    let free_scope: String = sqlx::query_scalar(
+        "select account from free_tier_exhaustions
+          where machine_id=$1 and harness='opencode' and provider='opencode-go'
+            and model=$2",
+    )
+    .bind(machine)
+    .bind(FREE)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(free_scope, "a");
+    let episodes: i64 = sqlx::query_scalar(
+        "select count(*) from quota_episodes
+          where owner_id=$1 and subscription='opencode' and account='a'",
+    )
+    .bind(owner)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(episodes, 0);
+    assert_eq!(
+        apply_turn_journal(
+            &pool,
+            machine,
+            vec![(
+                1,
+                Body::RunFinished(RunFinished {
+                    execution_id: execution.to_string(),
+                    input_command_id: first.to_string(),
+                    duration_ms: 1000,
+                    end: RunEnd::Completed as i32,
+                    ..Default::default()
+                }),
+            )],
+        )
+        .await?,
+        IngestOutcome::Committed { up_to_seq: 1 }
+    );
+    let first_state: (String, Option<i64>) =
+        sqlx::query_as("select state, completion_seq from quota_turn_assignments where turn_id=$1")
+            .bind(first)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(first_state, ("completed".into(), None));
+    assert_eq!(poll_completion_seq(&pool, owner, "a").await, Some(0));
+
+    // Бесплатная → платная в том же исполнении: точные модель и цена команды
+    // разрешают платный отказ и завершение, хотя исполнение началось бесплатным.
+    let paid = insert_followup_turn_command(
+        &pool,
+        owner,
+        machine,
+        conversation,
+        execution,
+        1,
+        PAID,
+        "paid",
+        TurnBilling::Paid,
+        at(10),
+    )
+    .await?;
+    let reset_paid = at(5000);
+    assert_eq!(
+        apply_turn_journal(
+            &pool,
+            machine,
+            vec![
+                (
+                    1,
+                    Body::JournalOpened(JournalOpened {
+                        execution_id: execution.to_string(),
+                        generation: 1,
+                        supervisor_protocol_version: 1,
+                    }),
+                ),
+                (
+                    2,
+                    Body::LimitReached(LimitReached {
+                        execution_id: execution.to_string(),
+                        provider: "opencode".into(),
+                        window: LimitWindow::Weekly as i32,
+                        resets_at_ms: u64::try_from(reset_paid.timestamp_millis()).unwrap(),
+                        input_command_id: paid.to_string(),
+                        account: "another-raw".into(),
+                        model: PAID.into(),
+                    }),
+                ),
+            ],
+        )
+        .await?,
+        IngestOutcome::Committed { up_to_seq: 2 }
+    );
+    let paid_episode: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "select resets_at from quota_episodes
+          where owner_id=$1 and subscription='opencode' and account='a'
+            and kind='quota' and window_kind='weekly' and state='active'",
+    )
+    .bind(owner)
+    .fetch_optional(&pool)
+    .await?
+    .flatten();
+    assert_eq!(paid_episode, Some(reset_paid));
+    let holds: serde_json::Value =
+        sqlx::query_scalar("select hold_reasons from queue_state where conversation_id=$1")
+            .bind(conversation)
+            .fetch_one(&pool)
+            .await?;
+    assert!(
+        holds.to_string().contains("\"account\":\"a\""),
+        "paid refusal holds the bound pair: {holds}"
+    );
+    let pending: bool = sqlx::query_scalar(
+        "select pending_refresh from go_usage_poll_state
+          where owner_id=$1 and provider='opencode' and account='a'",
+    )
+    .bind(owner)
+    .fetch_one(&pool)
+    .await?;
+    assert!(pending);
+    assert_eq!(
+        apply_turn_journal(
+            &pool,
+            machine,
+            vec![(
+                1,
+                Body::RunFinished(RunFinished {
+                    execution_id: execution.to_string(),
+                    input_command_id: paid.to_string(),
+                    duration_ms: 1000,
+                    end: RunEnd::Completed as i32,
+                    ..Default::default()
+                }),
+            )],
+        )
+        .await?,
+        IngestOutcome::Committed { up_to_seq: 1 }
+    );
+    let paid_state: (String, Option<i64>) =
+        sqlx::query_as("select state, completion_seq from quota_turn_assignments where turn_id=$1")
+            .bind(paid)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(paid_state, ("completed".into(), Some(1)));
+    assert_eq!(poll_completion_seq(&pool, owner, "a").await, Some(1));
+
+    // Платная → бесплатная в том же исполнении: бесплатный отказ независим, а его
+    // завершение не теряет и не двигает платный счётчик.
+    let free_again = insert_followup_turn_command(
+        &pool,
+        owner,
+        machine,
+        conversation,
+        execution,
+        1,
+        FREE,
+        "free",
+        TurnBilling::Free,
+        at(20),
+    )
+    .await?;
+    let reset_free_again = at(7000);
+    assert_eq!(
+        apply_turn_journal(
+            &pool,
+            machine,
+            vec![
+                (
+                    1,
+                    Body::JournalOpened(JournalOpened {
+                        execution_id: execution.to_string(),
+                        generation: 1,
+                        supervisor_protocol_version: 1,
+                    }),
+                ),
+                (
+                    2,
+                    Body::LimitReached(LimitReached {
+                        execution_id: execution.to_string(),
+                        provider: "opencode".into(),
+                        window: LimitWindow::Weekly as i32,
+                        resets_at_ms: u64::try_from(reset_free_again.timestamp_millis()).unwrap(),
+                        input_command_id: free_again.to_string(),
+                        account: "another-raw".into(),
+                        model: FREE.into(),
+                    }),
+                ),
+            ],
+        )
+        .await?,
+        IngestOutcome::Committed { up_to_seq: 2 }
+    );
+    let episodes_after_free: i64 = sqlx::query_scalar(
+        "select count(*) from quota_episodes
+          where owner_id=$1 and subscription='opencode' and account='a'",
+    )
+    .bind(owner)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        episodes_after_free, 1,
+        "free refusal must not open paid episode"
+    );
+    let unchanged_reset: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "select resets_at from quota_episodes
+          where owner_id=$1 and subscription='opencode' and account='a'
+            and kind='quota' and window_kind='weekly' and state='active'",
+    )
+    .bind(owner)
+    .fetch_optional(&pool)
+    .await?
+    .flatten();
+    assert_eq!(unchanged_reset, Some(reset_paid));
+    let free_again_scope: String = sqlx::query_scalar(
+        "select account from free_tier_exhaustions
+          where machine_id=$1 and harness='opencode' and provider='opencode-go'
+            and model=$2",
+    )
+    .bind(machine)
+    .bind(FREE)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(free_again_scope, "a");
+    assert_eq!(
+        apply_turn_journal(
+            &pool,
+            machine,
+            vec![(
+                1,
+                Body::RunFinished(RunFinished {
+                    execution_id: execution.to_string(),
+                    input_command_id: free_again.to_string(),
+                    duration_ms: 1000,
+                    end: RunEnd::Completed as i32,
+                    ..Default::default()
+                }),
+            )],
+        )
+        .await?,
+        IngestOutcome::Committed { up_to_seq: 1 }
+    );
+    let free_again_state: (String, Option<i64>) =
+        sqlx::query_as("select state, completion_seq from quota_turn_assignments where turn_id=$1")
+            .bind(free_again)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(free_again_state, ("completed".into(), None));
+    assert_eq!(poll_completion_seq(&pool, owner, "a").await, Some(1));
+
+    // Противоречивая цена отклоняется без изменения платного эпизода и счётчика.
+    let conflicting = insert_followup_turn_command(
+        &pool,
+        owner,
+        machine,
+        conversation,
+        execution,
+        1,
+        PAID,
+        "free",
+        TurnBilling::Paid,
+        at(30),
+    )
+    .await?;
+    let reset_conflict = at(9000);
+    assert_eq!(
+        apply_turn_journal(
+            &pool,
+            machine,
+            vec![
+                (
+                    1,
+                    Body::JournalOpened(JournalOpened {
+                        execution_id: execution.to_string(),
+                        generation: 1,
+                        supervisor_protocol_version: 1,
+                    }),
+                ),
+                (
+                    2,
+                    Body::LimitReached(LimitReached {
+                        execution_id: execution.to_string(),
+                        provider: "opencode".into(),
+                        window: LimitWindow::Weekly as i32,
+                        resets_at_ms: u64::try_from(reset_conflict.timestamp_millis()).unwrap(),
+                        input_command_id: conflicting.to_string(),
+                        account: "a".into(),
+                        model: PAID.into(),
+                    }),
+                ),
+            ],
+        )
+        .await?,
+        IngestOutcome::Committed { up_to_seq: 2 }
+    );
+    let still_reset: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "select resets_at from quota_episodes
+          where owner_id=$1 and subscription='opencode' and account='a'
+            and kind='quota' and window_kind='weekly' and state='active'",
+    )
+    .bind(owner)
+    .fetch_optional(&pool)
+    .await?
+    .flatten();
+    assert_eq!(still_reset, Some(reset_paid));
+    assert_eq!(
+        apply_turn_journal(
+            &pool,
+            machine,
+            vec![(
+                1,
+                Body::RunFinished(RunFinished {
+                    execution_id: execution.to_string(),
+                    input_command_id: conflicting.to_string(),
+                    duration_ms: 1000,
+                    end: RunEnd::Completed as i32,
+                    ..Default::default()
+                }),
+            )],
+        )
+        .await?,
+        IngestOutcome::Committed { up_to_seq: 1 }
+    );
+    let conflict_state: (String, Option<i64>) =
+        sqlx::query_as("select state, completion_seq from quota_turn_assignments where turn_id=$1")
+            .bind(conflicting)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(conflict_state, ("active".into(), None));
+    assert_eq!(poll_completion_seq(&pool, owner, "a").await, Some(1));
     Ok(())
 }

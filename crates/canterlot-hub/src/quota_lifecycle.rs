@@ -794,6 +794,7 @@ pub(crate) async fn paid_hard_hold_active_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
     pair: &QuotaPair,
+    now: DateTime<Utc>,
 ) -> Result<bool, sqlx::Error> {
     if owner_id.is_nil() || pair.validate().is_err() {
         return Err(sqlx::Error::InvalidArgument(
@@ -818,9 +819,17 @@ pub(crate) async fn paid_hard_hold_active_in_tx(
     .fetch_all(&mut *conn)
     .await?;
     if !episodes.is_empty() {
-        let state = go_usage::load_poll_state_in_tx(&mut *conn, owner_id, &pair.account).await?;
-        let snapshot =
-            go_usage::load_latest_snapshot_in_tx(&mut *conn, owner_id, &pair.account).await?;
+        let current = current_go_snapshot_in_tx(
+            &mut *conn,
+            owner_id,
+            &pair.account,
+            now,
+            StdDuration::from_secs(5 * 60),
+        )
+        .await?;
+        let Ok(current) = current else {
+            return Ok(true);
+        };
         for (window_kind, resets_at, opened_at, last_refusal_at) in episodes {
             let Some(window) = window_from_db(&window_kind) else {
                 return Ok(true);
@@ -828,11 +837,14 @@ pub(crate) async fn paid_hard_hold_active_in_tx(
             let Some(old_reset) = resets_at else {
                 return Ok(true);
             };
-            let (Some(state), Some(snapshot)) = (state.as_ref(), snapshot.as_ref()) else {
-                return Ok(true);
-            };
             let refusal_at = last_refusal_at.unwrap_or(opened_at);
-            if !snapshot_proves_episode_reset(snapshot, state, window, old_reset, refusal_at) {
+            if !snapshot_proves_episode_reset(
+                &current.snapshot,
+                &current.state,
+                window,
+                old_reset,
+                refusal_at,
+            ) {
                 return Ok(true);
             }
         }
@@ -1154,6 +1166,9 @@ pub async fn load_selector_account_facts_in_tx(
             "invalid selector facts request",
         ));
     }
+    // Один связный снимок пары: ответ публикации и чтение допуска
+    // сериализуются замком пары, иначе state и snapshot могут разойтись.
+    go_usage::lock_poll_pair_in_tx(&mut *conn, request.owner_id, &request.pair.account).await?;
     let mode = pair_source_mode_in_tx(
         &mut *conn,
         request.owner_id,
@@ -1201,7 +1216,8 @@ pub async fn load_selector_account_facts_in_tx(
     let snapshot_current = strict.is_ok();
     let auto_fresh = strict.is_ok();
     let paid_hard_hold =
-        paid_hard_hold_active_in_tx(&mut *conn, request.owner_id, request.pair).await?;
+        paid_hard_hold_active_in_tx(&mut *conn, request.owner_id, request.pair, request.now)
+            .await?;
     let source_missing = state.as_ref().and_then(|state| state.source).is_none();
     let (eligibility, eligibility_reason) = if mode != PairSourceMode::Named {
         (

@@ -155,6 +155,54 @@ async fn seed_everything(f: &Fixture, conversation: Uuid, machine: Uuid, group: 
         &[input, command, execution],
     )
     .await;
+    // Именованная привязка Go и назначение хода: обе цепочки внешних ключей
+    // уходят в разговор и должны исчезнуть вместе с ним.
+    let go_profile = Uuid::from_u128(0x4571_0000_0000_7000_8000_0000_0000_0001);
+    let go_revision = Uuid::from_u128(0x4571_0000_0000_7000_8000_0000_0000_0002);
+    exec(
+        pool,
+        "update conversations set harness='opencode' where id=$1",
+        &[conversation],
+    )
+    .await;
+    exec(
+        pool,
+        "insert into go_chat_bindings
+           (conversation_id,owner_id,machine_id,harness,account,profile_id,
+            current_binding_revision,last_account_revision,last_catalog_generation)
+         values($1,$2,$3,'opencode','seed-account',$4,$5,1,1)",
+        &[conversation, owner, machine, go_profile, go_revision],
+    )
+    .await;
+    exec(
+        pool,
+        "insert into go_execution_bindings
+           (execution_id,conversation_id,execution_generation,machine_id,harness,account,
+            profile_id,binding_revision,account_revision,catalog_generation,model,pricing)
+         values($1,$2,1,$3,'opencode','seed-account',$4,$5,1,1,'seed-model','free')",
+        &[execution, conversation, machine, go_profile, go_revision],
+    )
+    .await;
+    for bound_command in [command, stored_command] {
+        exec(
+            pool,
+            "insert into go_command_bindings
+               (command_id,conversation_id,execution_id,execution_generation,machine_id,
+                harness,account,profile_id,binding_revision,account_revision,
+                catalog_generation,model,pricing,kind)
+             values($1,$2,$3,1,$4,'opencode','seed-account',$5,$6,1,1,'seed-model','free','go_input')",
+            &[bound_command, conversation, execution, machine, go_profile, go_revision],
+        )
+        .await;
+    }
+    exec(
+        pool,
+        "insert into quota_turn_assignments
+           (turn_id,owner_id,conversation_id,harness,subscription,account,billing,state)
+         values($1,$2,$3,'opencode','opencode','seed-account','free','assigned')",
+        &[command, owner, conversation],
+    )
+    .await;
     let linked = f
         .ready_in(conversation, "a.txt", "text/plain", &content(64, 1))
         .await;

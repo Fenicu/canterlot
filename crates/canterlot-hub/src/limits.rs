@@ -8,6 +8,7 @@ use crate::{
     delivery::LockedQueue,
     events::{self, NewEvent, Scope},
     model::PauseReason,
+    quota_identity::QuotaPair,
     session::{CAPABILITY_PILOT_V1, Registry},
     subscription_registry::{self, subscription_of},
 };
@@ -772,6 +773,183 @@ pub(crate) async fn emit_changed(
     }
     Ok(())
 }
+/// Записать успешный прямой снимок в проекцию и историю и провести его через
+/// действующую политику: недельный резерв/правило, будильники сброса и событие
+/// лимитов. Вызывающий держит замок пары и строку состояния опроса.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn project_published_poll_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    account: &str,
+    snapshot: &crate::go_usage::PublishedSnapshot,
+    config: &LimitsConfig,
+    now: DateTime<Utc>,
+    correlation_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    let provider = "opencode";
+    type PreviousRow = (
+        Option<i32>,
+        Option<DateTime<Utc>>,
+        Option<DateTime<Utc>>,
+        Option<i32>,
+        Option<DateTime<Utc>>,
+        Option<DateTime<Utc>>,
+        Option<i32>,
+        Option<DateTime<Utc>>,
+        Option<DateTime<Utc>>,
+    );
+    let previous: Option<PreviousRow> = sqlx::query_as(
+        "select five_hour_used_permille, five_hour_resets_at, five_hour_observed_at,
+                weekly_used_permille, weekly_resets_at, weekly_observed_at,
+                monthly_used_permille, monthly_resets_at, monthly_observed_at
+           from provider_limits where provider=$1 and account=$2",
+    )
+    .bind(provider)
+    .bind(account)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((
+        old_five_used,
+        old_five_reset,
+        old_five_observed,
+        old_weekly_used,
+        old_weekly_reset,
+        old_weekly_observed,
+        old_monthly_used,
+        old_monthly_reset,
+        old_monthly_observed,
+    )) = previous
+    else {
+        return Err(sqlx::Error::Protocol("poll pair projection missing".into()));
+    };
+    let updated = sqlx::query(
+        "update provider_limits
+            set five_hour_used_permille=$3, five_hour_resets_at=$4, five_hour_observed_at=$5,
+                weekly_used_permille=$6, weekly_resets_at=$7, weekly_observed_at=$8,
+                monthly_used_permille=$9, monthly_resets_at=$10, monthly_observed_at=$11,
+                five_hour_absent_at=null, data_confidence='exact', updated_at=$12
+          where provider=$1 and account=$2",
+    )
+    .bind(provider)
+    .bind(account)
+    .bind(i32::from(snapshot.rolling.percent) * 10)
+    .bind(snapshot.rolling.resets_at)
+    .bind(snapshot.worker_fetched_at)
+    .bind(i32::from(snapshot.weekly.percent) * 10)
+    .bind(snapshot.weekly.resets_at)
+    .bind(snapshot.worker_fetched_at)
+    .bind(i32::from(snapshot.monthly.percent) * 10)
+    .bind(snapshot.monthly.resets_at)
+    .bind(snapshot.worker_fetched_at)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
+    if updated.rows_affected() != 1 {
+        return Err(sqlx::Error::Protocol("poll pair projection missing".into()));
+    }
+    for (window_kind, window) in [
+        ("five_hour", &snapshot.rolling),
+        ("weekly", &snapshot.weekly),
+        ("monthly", &snapshot.monthly),
+    ] {
+        sqlx::query(
+            "insert into limit_snapshots(
+               provider, window_kind, used_permille, resets_at, observed_at, received_at,
+               source, machine_id, execution_id, account
+             ) values($1, $2, $3, $4, $5, $6, 'poll', $7, null, $8)",
+        )
+        .bind(provider)
+        .bind(window_kind)
+        .bind(i32::from(window.percent) * 10)
+        .bind(window.resets_at)
+        .bind(snapshot.worker_fetched_at)
+        .bind(now)
+        .bind(snapshot.machine_id)
+        .bind(account)
+        .execute(&mut *conn)
+        .await?;
+    }
+    let weekly_observation = Observation {
+        provider: provider.to_owned(),
+        account: account.to_owned(),
+        window: Window::Weekly,
+        used_permille: u16::from(snapshot.weekly.percent) * 10,
+        resets_at: Some(snapshot.weekly.resets_at),
+        observed_at: snapshot.worker_fetched_at,
+        source: ObservationSource::Poll,
+        data_confidence: DataConfidence::Exact,
+        machine_id: snapshot.machine_id,
+        execution_id: None,
+    };
+    weekly_stage(
+        conn,
+        owner_id,
+        &weekly_observation,
+        snapshot.worker_fetched_at,
+        now,
+        config,
+    )
+    .await?;
+    for window in [Window::FiveHour, Window::Weekly, Window::Monthly] {
+        crate::session_tools::alarms::evaluate_limit_in_tx(
+            conn,
+            provider,
+            account,
+            window,
+            now,
+            correlation_id,
+        )
+        .await?;
+    }
+    let changed = |old_used: Option<i32>,
+                   old_reset: Option<DateTime<Utc>>,
+                   old_observed: Option<DateTime<Utc>>,
+                   new_percent: u8,
+                   new_reset: DateTime<Utc>| {
+        old_used != Some(i32::from(new_percent) * 10)
+            || old_reset != Some(new_reset)
+            || old_observed.is_none_or(|at| snapshot.worker_fetched_at - at >= REFRESH_EVENT_GAP)
+    };
+    let windows = [
+        (
+            Window::FiveHour,
+            changed(
+                old_five_used,
+                old_five_reset,
+                old_five_observed,
+                snapshot.rolling.percent,
+                snapshot.rolling.resets_at,
+            ),
+        ),
+        (
+            Window::Weekly,
+            changed(
+                old_weekly_used,
+                old_weekly_reset,
+                old_weekly_observed,
+                snapshot.weekly.percent,
+                snapshot.weekly.resets_at,
+            ),
+        ),
+        (
+            Window::Monthly,
+            changed(
+                old_monthly_used,
+                old_monthly_reset,
+                old_monthly_observed,
+                snapshot.monthly.percent,
+                snapshot.monthly.resets_at,
+            ),
+        ),
+    ];
+    for (window, changed) in windows {
+        if changed {
+            emit_changed(conn, owner_id, provider, account, window, correlation_id).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Записывает, что у провайдера нет пятичасового окна. Возвращает `true`, если клиентам нужно событие.
 /// История снимков не трогается; показание окна, наблюдённое позже, снимает отметку.
 pub async fn record_absence_in_tx(
@@ -917,6 +1095,17 @@ async fn on_assigned_limit_reached_in_tx(
         );
         return Ok(LimitReachedEffect::Stale);
     }
+    if let Some(pair) = assignment.target.pair()
+        && crate::quota_lifecycle::is_named_pair_in_tx(
+            &mut *conn,
+            owner_id,
+            &pair.subscription,
+            &pair.account,
+        )
+        .await?
+    {
+        return Ok(LimitReachedEffect::Stale);
+    }
     let mut providers = std::collections::BTreeSet::new();
     providers.insert((fact.provider.clone(), fact_account.to_owned()));
     if let Some(pair) = assignment.target.pair() {
@@ -1052,130 +1241,303 @@ async fn on_assigned_limit_reached_in_tx(
             Ok(LimitReachedEffect::Paused)
         }
         crate::quota_identity::BindingTarget::Pair(pair) => {
-            let resets_at =
-                crate::crunch::pair_reset_in_tx(&mut *conn, pair, window, fact_resets, now).await?;
-            // Текстовый останов без известного срока не должен затирать уже известный
-            // срок общего активного эпизода пары: иначе чужой таймер и окно теряют
-            // привязку к конкретному сбросу. Новый срок из показаний выше главнее.
-            let resets_at = match resets_at {
-                Some(at) => Some(at),
-                None => {
-                    let active: Option<Option<DateTime<Utc>>> =
-                        sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
-                            "select resets_at from quota_episodes
-                          where owner_id=$1 and subscription=$2 and account=$3
-                            and kind='quota' and window_kind=$4 and state='active'",
-                        )
-                        .bind(owner_id)
-                        .bind(&pair.subscription)
-                        .bind(&pair.account)
-                        .bind(window.as_str())
-                        .fetch_optional(&mut *conn)
-                        .await?;
-                    active.flatten()
-                }
-            };
-            let episode = crate::quota_store::ensure_active_episode_in_tx(
-                &mut *conn,
-                owner_id,
-                pair,
-                crate::quota_store::EpisodeKind::Quota,
-                window,
-                resets_at,
-                now,
-            )
-            .await
-            .map_err(quota_store_error)?;
-            crate::quota_lifecycle::record_episode_refusal_in_tx(
-                &mut *conn, owner_id, pair, window, now,
-            )
-            .await?;
-            if crunch {
-                let context = crate::crunch::QuotaEpisodeBinding {
-                    pair: (*pair).clone(),
-                    binding: assignment.binding.clone(),
-                    episode_id: episode.id,
-                    episode_kind: crate::quota_store::EpisodeKind::Quota,
-                    window,
-                };
-                let effect = crate::crunch::hold_quota_assigned_in_tx(
-                    conn,
-                    owner_id,
-                    run,
-                    &pair.subscription,
-                    &pair.account,
-                    window,
-                    resets_at,
-                    owner_stopped,
-                    false,
-                    config,
-                    now,
-                    correlation_id,
-                    context,
-                )
-                .await?;
-                limit_reached_event(
-                    conn,
-                    run,
-                    &pair.subscription,
-                    window,
-                    resets_at,
-                    model,
-                    correlation_id,
-                )
-                .await?;
-                return Ok(effect);
-            }
-            let mut queue: LockedQueue = sqlx::query_as("select q.* from queue_state q join conversations c on c.id=q.conversation_id join executions e on e.conversation_id=c.id where e.id=$1 and c.id=$2 and c.machine_id=$3 for update of q")
-                .bind(run.execution_id).bind(run.conversation_id).bind(run.machine_id).fetch_one(&mut *conn).await?;
-            let _ = owner_stopped;
-            let one_shot_pending: bool = sqlx::query_scalar(
-                "select exists(select 1 from scheduled_jobs where conversation_id=$1 and kind='wake'
-                   and state='pending' and payload->>'one_shot'='true'
-                   and payload->>'provider'=$2 and payload->>'window'=$3
-                   and coalesce(payload->>'account','owner')=$4)",
-            )
-            .bind(run.conversation_id)
-            .bind(&pair.subscription)
-            .bind(window.as_str())
-            .bind(&pair.account)
-            .fetch_one(&mut *conn)
-            .await?;
-            if one_shot_pending {
-                return Ok(LimitReachedEffect::Paused);
-            }
-            if queue.pause_reasons.0.iter().any(|reason| {
-                matches!(reason, PauseReason::LimitReached { provider, account: stored_account, window: stored, model: stored_model, .. }
-                    if provider.as_deref() == Some(pair.subscription.as_str()) && stored_account == &pair.account && stored.as_deref() == Some(window.as_str())
-                        && stored_model.as_deref() == model)
-            }) {
-                return Ok(LimitReachedEffect::Paused);
-            }
-            queue.pause_reasons.0.push(PauseReason::LimitReached {
-                provider: Some(pair.subscription.clone()),
-                account: pair.account.clone(),
-                window: Some(window.as_str().into()),
-                resets_at,
-                unmetered: false,
-                model: model.map(str::to_owned),
-            });
-            let slot = queue.slot()?;
-            queue
-                .save(conn, &slot, Some(run.execution_id), correlation_id)
-                .await?;
-            limit_reached_event(
+            return apply_pair_limit_reached_in_tx(
                 conn,
+                owner_id,
                 run,
-                &pair.subscription,
+                pair,
                 window,
-                resets_at,
+                fact_resets,
                 model,
+                &fact.input_command_id,
+                Some(assignment.binding.clone()),
+                config,
+                now,
                 correlation_id,
             )
-            .await?;
-            Ok(LimitReachedEffect::Paused)
+            .await;
         }
     }
+}
+
+async fn model_confirmed_free_in_tx(
+    conn: &mut PgConnection,
+    machine_id: Uuid,
+    harness: &str,
+    model: &str,
+) -> Result<bool, sqlx::Error> {
+    if model.ends_with("-free") {
+        return Ok(true);
+    }
+    let listed: bool = sqlx::query_scalar(
+        "select exists(
+           select 1 from machine_harnesses h, jsonb_array_elements(h.models) m
+            where h.machine_id=$1 and h.harness=$2
+              and m->>'id'=$3 and m->>'free'='true')",
+    )
+    .bind(machine_id)
+    .bind(harness)
+    .bind(model)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(listed)
+}
+
+/// Общий платный путь пары для замороженного назначения и доверенной привязки
+/// хода: эпизод отказа, удержание/пауза, событие и пробуждение.
+#[allow(clippy::too_many_arguments)]
+async fn apply_pair_limit_reached_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    run: &ExecutionRef,
+    pair: &QuotaPair,
+    window: Window,
+    fact_resets: Option<DateTime<Utc>>,
+    model: Option<&str>,
+    input_command_id: &str,
+    legacy_binding: Option<crate::quota_identity::BindingIdentity>,
+    config: &LimitsConfig,
+    now: DateTime<Utc>,
+    correlation_id: Uuid,
+) -> Result<LimitReachedEffect, sqlx::Error> {
+    let resets_at =
+        crate::crunch::pair_reset_in_tx(&mut *conn, pair, window, fact_resets, now).await?;
+    // Текстовый останов без известного срока не должен затирать уже известный
+    // срок общего активного эпизода пары: иначе чужой таймер и окно теряют
+    // привязку к конкретному сбросу. Новый срок из показаний выше главнее.
+    let resets_at = match resets_at {
+        Some(at) => Some(at),
+        None => {
+            let active: Option<Option<DateTime<Utc>>> =
+                sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
+                    "select resets_at from quota_episodes
+                      where owner_id=$1 and subscription=$2 and account=$3
+                        and kind='quota' and window_kind=$4 and state='active'",
+                )
+                .bind(owner_id)
+                .bind(&pair.subscription)
+                .bind(&pair.account)
+                .bind(window.as_str())
+                .fetch_optional(&mut *conn)
+                .await?;
+            active.flatten()
+        }
+    };
+    let episode = crate::quota_store::ensure_active_episode_in_tx(
+        &mut *conn,
+        owner_id,
+        pair,
+        crate::quota_store::EpisodeKind::Quota,
+        window,
+        resets_at,
+        now,
+    )
+    .await
+    .map_err(quota_store_error)?;
+    crate::quota_lifecycle::record_episode_refusal_in_tx(&mut *conn, owner_id, pair, window, now)
+        .await?;
+    let (crunch, _harness): (bool, String) =
+        sqlx::query_as("select crunch_enabled,harness from conversations where id=$1")
+            .bind(run.conversation_id)
+            .fetch_one(&mut *conn)
+            .await?;
+    let input_command = Uuid::parse_str(input_command_id).ok();
+    let owner_stopped: bool = sqlx::query_scalar("select owner_stop_requested or (owner_stop_input_seq is not null and ($2::uuid is null or coalesce((select input_seq from inputs where command_id=$2 and conversation_id=$3),0)<=owner_stop_input_seq)) from executions where id=$1")
+        .bind(run.execution_id).bind(input_command).bind(run.conversation_id).fetch_one(&mut *conn).await?;
+    if crunch {
+        let context = legacy_binding.map(|binding| crate::crunch::QuotaEpisodeBinding {
+            pair: pair.clone(),
+            binding,
+            episode_id: episode.id,
+            episode_kind: crate::quota_store::EpisodeKind::Quota,
+            window,
+        });
+        let effect = crate::crunch::hold_quota_assigned_in_tx(
+            conn,
+            owner_id,
+            run,
+            &pair.subscription,
+            &pair.account,
+            window,
+            resets_at,
+            owner_stopped,
+            false,
+            config,
+            now,
+            correlation_id,
+            context,
+        )
+        .await?;
+        limit_reached_event(
+            conn,
+            run,
+            &pair.subscription,
+            window,
+            resets_at,
+            model,
+            correlation_id,
+        )
+        .await?;
+        return Ok(effect);
+    }
+    let mut queue: LockedQueue = sqlx::query_as("select q.* from queue_state q join conversations c on c.id=q.conversation_id join executions e on e.conversation_id=c.id where e.id=$1 and c.id=$2 and c.machine_id=$3 for update of q")
+        .bind(run.execution_id).bind(run.conversation_id).bind(run.machine_id).fetch_one(&mut *conn).await?;
+    let _ = owner_stopped;
+    let one_shot_pending: bool = sqlx::query_scalar(
+        "select exists(select 1 from scheduled_jobs where conversation_id=$1 and kind='wake'
+           and state='pending' and payload->>'one_shot'='true'
+           and payload->>'provider'=$2 and payload->>'window'=$3
+           and coalesce(payload->>'account','owner')=$4)",
+    )
+    .bind(run.conversation_id)
+    .bind(&pair.subscription)
+    .bind(window.as_str())
+    .bind(&pair.account)
+    .fetch_one(&mut *conn)
+    .await?;
+    if one_shot_pending {
+        return Ok(LimitReachedEffect::Paused);
+    }
+    if queue.pause_reasons.0.iter().any(|reason| {
+        matches!(reason, PauseReason::LimitReached { provider, account: stored_account, window: stored, model: stored_model, .. }
+            if provider.as_deref() == Some(pair.subscription.as_str()) && stored_account == &pair.account && stored.as_deref() == Some(window.as_str())
+                && stored_model.as_deref() == model)
+    }) {
+        return Ok(LimitReachedEffect::Paused);
+    }
+    queue.pause_reasons.0.push(PauseReason::LimitReached {
+        provider: Some(pair.subscription.clone()),
+        account: pair.account.clone(),
+        window: Some(window.as_str().into()),
+        resets_at,
+        unmetered: false,
+        model: model.map(str::to_owned),
+    });
+    let slot = queue.slot()?;
+    queue
+        .save(conn, &slot, Some(run.execution_id), correlation_id)
+        .await?;
+    limit_reached_event(
+        conn,
+        run,
+        &pair.subscription,
+        window,
+        resets_at,
+        model,
+        correlation_id,
+    )
+    .await?;
+    Ok(LimitReachedEffect::Paused)
+}
+
+pub(crate) struct NamedRefusalEffect {
+    pub poll_requested: bool,
+}
+
+/// Отказ именованной пары по доверенной привязке хода. Бесплатность
+/// классифицируется первой и не открывает платный эпизод; неоднозначный отказ Pi
+/// не выводит платную квоту; подтверждённый платный отказ сохраняет спрос на
+/// прямой опрос в той же транзакции.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn on_named_limit_reached_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    run: &ExecutionRef,
+    authority: &crate::quota_turns::TurnAuthority,
+    fact: &LimitReached,
+    config: &LimitsConfig,
+    now: DateTime<Utc>,
+    correlation_id: Uuid,
+) -> Result<NamedRefusalEffect, sqlx::Error> {
+    let window = Window::from_proto(fact.window)?;
+    let pair = authority.binding.pair.clone();
+    let harness = authority.binding.harness.clone();
+    if canterlot_proto::harness::provider_of(&harness) != Some(fact.provider.as_str())
+        || authority.binding.owner_id != owner_id
+        || authority.binding.conversation_id != run.conversation_id
+        || authority.execution_id != run.execution_id
+    {
+        return Ok(NamedRefusalEffect {
+            poll_requested: false,
+        });
+    }
+    let fact_resets = timestamp(fact.resets_at_ms)?;
+    let fact_model = Some(fact.model.as_str()).filter(|model| !model.is_empty());
+    if let (Some(authoritative), Some(stated)) = (authority.model.as_deref(), fact_model)
+        && authoritative != stated
+    {
+        return Ok(NamedRefusalEffect {
+            poll_requested: false,
+        });
+    }
+    let catalog_free = match fact_model {
+        Some(model) => {
+            model_confirmed_free_in_tx(&mut *conn, run.machine_id, &harness, model).await?
+        }
+        None => false,
+    };
+    let confirmed_free_model = if authority.binding.billing == crate::quota_turns::TurnBilling::Free
+    {
+        fact_model.or(authority.model.as_deref())
+    } else if catalog_free {
+        fact_model
+    } else {
+        None
+    };
+    if let Some(model) = confirmed_free_model {
+        crate::free_tier::record_scoped_in_tx(
+            &mut *conn,
+            run.machine_id,
+            &harness,
+            model,
+            &pair.account,
+            fact_resets,
+            now,
+        )
+        .await?;
+        return Ok(NamedRefusalEffect {
+            poll_requested: false,
+        });
+    }
+    let paid_allowed = match (fact_model, authority.model.as_deref()) {
+        (Some(_), Some(_)) => true,
+        (Some(_), None) => false,
+        (None, _) => {
+            authority.binding.billing != crate::quota_turns::TurnBilling::Free
+                && fact.provider == pair.subscription
+        }
+    };
+    if !paid_allowed {
+        return Ok(NamedRefusalEffect {
+            poll_requested: false,
+        });
+    }
+    apply_pair_limit_reached_in_tx(
+        conn,
+        owner_id,
+        run,
+        &pair,
+        window,
+        fact_resets,
+        fact_model,
+        &fact.input_command_id,
+        authority.legacy_binding.clone(),
+        config,
+        now,
+        correlation_id,
+    )
+    .await?;
+    crate::go_usage::request_poll_with_interval_in_tx(
+        &mut *conn,
+        owner_id,
+        &pair.account,
+        crate::go_usage::configured_floor(config),
+        now,
+    )
+    .await?;
+    Ok(NamedRefusalEffect {
+        poll_requested: true,
+    })
 }
 
 pub async fn on_limit_reached_in_tx(
@@ -1198,6 +1560,11 @@ pub async fn on_limit_reached_in_tx(
     let account = canterlot_proto::limits::account_or_owner(&fact.account);
     if !canterlot_proto::limits::valid_account(account) {
         return Err(sqlx::Error::InvalidArgument("invalid limit account".into()));
+    }
+    if crate::quota_lifecycle::is_named_pair_in_tx(&mut *conn, owner_id, &fact.provider, account)
+        .await?
+    {
+        return Ok(LimitReachedEffect::Stale);
     }
     if !fact.input_command_id.is_empty() {
         let command_id = Uuid::parse_str(&fact.input_command_id)
@@ -1590,7 +1957,7 @@ pub async fn offerings(
     )
     .bind(owner_id)
     .bind(machine_id)
-    .fetch_all(conn)
+    .fetch_all(&mut *conn)
     .await?;
     let mut out = std::collections::BTreeSet::new();
     for (machine_id, harness, provider, account, models) in rows {
@@ -1609,6 +1976,31 @@ pub async fn offerings(
                 machine_id,
             });
         }
+    }
+    // Именованные пары видны по объявленному источнику на машине владельца, в том
+    // числе Pi-only без строки OpenCode. Это только видимость и события лимитов:
+    // объявление не назначает опросчик и не запускает прямой опрос само по себе.
+    let named: Vec<(Uuid, String)> = sqlx::query_as(
+        "select s.machine_id, s.account
+           from go_profile_sources s
+           join machines m on m.id=s.machine_id
+           join quota_pair_lifecycle l
+             on l.owner_id=m.owner_id and l.provider='opencode'
+            and l.account=s.account and l.mode='named'
+          where ($1::uuid is null or m.owner_id=$1)
+            and ($2::uuid is null or s.machine_id=$2)
+          order by s.machine_id, s.account collate \"C\"",
+    )
+    .bind(owner_id)
+    .bind(machine_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (machine_id, account) in named {
+        out.insert(Offering {
+            provider: "opencode".into(),
+            account,
+            machine_id,
+        });
     }
     Ok(out)
 }

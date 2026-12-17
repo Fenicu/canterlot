@@ -201,11 +201,32 @@ async fn provider_of_input(
     input_command_id: Uuid,
     run: &ExecutionRef,
 ) -> Result<Option<(Option<&'static str>, String)>, sqlx::Error> {
-    let harness: Option<String> = sqlx::query_scalar("select c.harness from conversations c join commands cmd on cmd.conversation_id=c.id where cmd.id=$1 and cmd.kind='deliver_input' and cmd.execution_id=$2 and c.id=$3 and c.machine_id=$4")
-        .bind(input_command_id).bind(run.execution_id).bind(run.conversation_id).bind(run.machine_id).fetch_optional(&mut *conn).await?;
-    let Some(harness) = harness else {
+    let row: Option<(String, String, Option<String>)> = sqlx::query_as(
+        "select c.harness, cmd.kind, b.account
+           from conversations c
+           join commands cmd on cmd.conversation_id=c.id
+           left join go_command_bindings b on b.command_id=cmd.id
+          where cmd.id=$1 and cmd.kind in ('deliver_input','go_input')
+            and cmd.execution_id=$2 and c.id=$3 and c.machine_id=$4",
+    )
+    .bind(input_command_id)
+    .bind(run.execution_id)
+    .bind(run.conversation_id)
+    .bind(run.machine_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((harness, kind, named_account)) = row else {
         return Ok(None);
     };
+    if kind == "go_input" {
+        let Some(account) = named_account else {
+            return Ok(None);
+        };
+        return Ok(Some((
+            Some(crate::quota_lifecycle::GO_SUBSCRIPTION),
+            account,
+        )));
+    }
     // Учётная запись хода — метка харнесса на машине разговора: недельные снимки и
     // пересечения считаются внутри неё.
     let account = crate::limits::harness_account(conn, run.machine_id, &harness).await?;

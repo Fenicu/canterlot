@@ -119,6 +119,7 @@ pub async fn cancel_input(
     let idempotency_key = idempotency_key.to_owned();
     crate::db::in_tx(pool, move |conn| {
         Box::pin(async move {
+    crate::go_named::prelock_named_pair_for_input_in_tx(&mut *conn, owner_id, input_id).await?;
     let queue: LockedQueue = sqlx::query_as(
         "select q.* from queue_state q
          join inputs i on i.conversation_id = q.conversation_id
@@ -149,7 +150,7 @@ pub async fn cancel_input(
             // отказом: вслепую помечать его завершённым нельзя.
             let steers: Vec<(Uuid, String, bool)> = sqlx::query_as(
                 "select id, delivery_state, dispatch_claimed_at is not null from commands
-                 where kind = 'steer_input' and target_command_id = $1
+                 where kind in ('steer_input','go_steer') and target_command_id = $1
                    and delivery_state <> 'completed'
                  order by created_at, id",
             )
@@ -182,6 +183,7 @@ pub async fn cancel_input(
             .bind(input_id)
             .execute(&mut *conn)
             .await?;
+            crate::go_named::cancel_named_turn_for_command_in_tx(&mut *conn, command_id).await?;
             // Отменённый ввод не оставляет удержанную выдачу висеть: она
             // завершается в той же транзакции вместе с вводом.
             complete_held_deliver_in_tx(&mut *conn, command_id, InputState::Cancelled).await?;
@@ -1214,7 +1216,7 @@ async fn target_command(
                                execution_generation, kind, payload, target_command_id, delivery_state)
          select $1, machine_id, conversation_id, execution_id, execution_generation, $3,
                 jsonb_build_object('target_command_id', id, 'target_dispatch_attempt', dispatch_attempt), id, 'pending'
-         from commands where id = $2 and kind = 'deliver_input' returning machine_id",
+         from commands where id = $2 and kind in ('deliver_input','go_input') returning machine_id",
     )
     .bind(command_id)
     .bind(target_command_id)
@@ -1320,6 +1322,11 @@ pub(crate) async fn request_send_now_in_tx(
             return Ok(outcome);
         }
         refuse_guarded(&mut *conn, conversation_id).await?;
+        if crate::go_named::is_named_conversation_in_tx(&mut *conn, conversation_id).await? {
+            return Err(ControlError::InvalidRequest {
+                reason: "named_conversation",
+            });
+        }
         if queue.closed {
             return Err(ControlError::InvalidRequest {
                 reason: "conversation_closed",
@@ -1446,7 +1453,7 @@ pub(crate) async fn request_send_now_in_tx(
         }
         // Повтор другим ключом: та же команда, нового хода нет.
         let existing: Option<Uuid> = sqlx::query_scalar(
-            "select id from commands where kind = 'steer_input' and target_command_id = $1
+            "select id from commands where kind in ('steer_input','go_steer') and target_command_id = $1
                  and delivery_state <> 'completed' order by created_at, id limit 1",
         )
         .bind(deliver_command_id)
@@ -1624,7 +1631,7 @@ pub async fn request_edit_input(
             let steer: Option<(bool, bool)> = sqlx::query_as(
                 "select dispatch_claimed_at is not null,
                         delivery_state = 'stored_on_machine'
-                 from commands where kind = 'steer_input'
+                 from commands where kind in ('steer_input','go_steer')
                    and target_command_id = $1 and delivery_state <> 'completed'
                  order by created_at, id limit 1",
             )
@@ -1754,7 +1761,7 @@ pub async fn request_edit_input(
             .await?;
             sqlx::query(
                 "update commands set payload = payload || jsonb_build_object('content', $2::jsonb, 'attachment_ids', $3::jsonb)
-                 where kind = 'steer_input' and target_command_id = $1 and delivery_state = 'pending'",
+                 where kind in ('steer_input','go_steer') and target_command_id = $1 and delivery_state = 'pending'",
             )
             .bind(deliver_command_id)
             .bind(&content)

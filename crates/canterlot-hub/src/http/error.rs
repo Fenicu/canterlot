@@ -794,6 +794,7 @@ impl From<ExecutionError> for ApiError {
             ExecutionError::ProviderBusy => ApiError::new(ErrorCode::DbUnavailable),
             ExecutionError::BranchUnconfirmed => refusal("unconfirmed_delivery"),
             ExecutionError::GuardedCopy => ApiError::new(ErrorCode::InvalidState),
+            ExecutionError::NamedBindingRequired => refusal("named_binding_required"),
             ExecutionError::InvalidTransition { .. } => ApiError::new(ErrorCode::InvalidState),
             ExecutionError::Db(error) => error.into(),
         }

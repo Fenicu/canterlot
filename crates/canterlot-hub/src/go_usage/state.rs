@@ -401,6 +401,20 @@ async fn ensure_state_row_in_tx(
     .await
 }
 
+/// Взять строку состояния пары после того, как вызывающий уже взял замок пары
+/// (`lock_poll_pair_in_tx`), создавая её при отсутствии. Нужен предварительному
+/// проходу SJ до очередей и исполнений.
+pub(crate) async fn lock_or_create_poll_state_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    account: &str,
+    now: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    validate_key(owner_id, account)?;
+    ensure_state_row_in_tx(&mut *conn, owner_id, account, now).await?;
+    Ok(())
+}
+
 async fn fetch_state_for_update_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
@@ -1339,6 +1353,29 @@ pub async fn record_reply_checked_in_tx<F>(
 where
     F: FnOnce() -> bool,
 {
+    let limits = crate::config::LimitsConfig::default();
+    record_reply_checked_with_limits_in_tx(
+        conn,
+        trust,
+        reply,
+        &limits,
+        Uuid::now_v7(),
+        still_current,
+    )
+    .await
+}
+
+pub(crate) async fn record_reply_checked_with_limits_in_tx<F>(
+    conn: &mut PgConnection,
+    trust: PollReplyTrust,
+    reply: &GoUsagePollResult,
+    limits: &crate::config::LimitsConfig,
+    correlation_id: Uuid,
+    still_current: F,
+) -> Result<RecordedPollReply, sqlx::Error>
+where
+    F: FnOnce() -> bool,
+{
     if trust.owner_id.is_nil() {
         return Err(sqlx::Error::InvalidArgument("invalid poll owner".into()));
     }
@@ -1366,7 +1403,7 @@ where
     if !still_current() {
         return Ok(RecordedPollReply::Ignored(IgnoreReason::WrongContext));
     }
-    record_reply_locked_in_tx(&mut *conn, trust, reply, row).await
+    record_reply_locked_in_tx(&mut *conn, trust, reply, row, limits, correlation_id).await
 }
 
 pub async fn record_reply_in_tx(
@@ -1382,6 +1419,8 @@ async fn record_reply_locked_in_tx(
     trust: PollReplyTrust,
     reply: &GoUsagePollResult,
     row: StateRow,
+    limits: &crate::config::LimitsConfig,
+    correlation_id: Uuid,
 ) -> Result<RecordedPollReply, sqlx::Error> {
     let Some(source) = row_source(&row)? else {
         return Ok(RecordedPollReply::Ignored(IgnoreReason::Absent));
@@ -1444,6 +1483,8 @@ async fn record_reply_locked_in_tx(
                 &snapshot,
                 trust.hub_received_at,
                 next_due_at,
+                limits,
+                correlation_id,
             )
             .await?;
             Ok(RecordedPollReply::Published {
@@ -1454,6 +1495,7 @@ async fn record_reply_locked_in_tx(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn publish_snapshot_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
@@ -1461,6 +1503,8 @@ async fn publish_snapshot_in_tx(
     snapshot: &PublishedSnapshot,
     received_at: DateTime<Utc>,
     next_due_at: DateTime<Utc>,
+    limits: &crate::config::LimitsConfig,
+    correlation_id: Uuid,
 ) -> Result<(), sqlx::Error> {
     let attempt =
         i64::try_from(snapshot.attempt).map_err(|_| invalid("poll attempt out of range"))?;
@@ -1505,54 +1549,16 @@ async fn publish_snapshot_in_tx(
     .execute(&mut *conn)
     .await?;
 
-    let updated = sqlx::query(
-        "update provider_limits
-            set five_hour_used_permille=$3, five_hour_resets_at=$4, five_hour_observed_at=$5,
-                weekly_used_permille=$6, weekly_resets_at=$7, weekly_observed_at=$8,
-                monthly_used_permille=$9, monthly_resets_at=$10, monthly_observed_at=$11,
-                five_hour_absent_at=null, data_confidence='exact', updated_at=$12
-          where provider=$1 and account=$2",
+    crate::limits::project_published_poll_in_tx(
+        &mut *conn,
+        owner_id,
+        account,
+        snapshot,
+        limits,
+        received_at,
+        correlation_id,
     )
-    .bind(PROVIDER)
-    .bind(account)
-    .bind(i32::from(snapshot.rolling.percent) * 10)
-    .bind(snapshot.rolling.resets_at)
-    .bind(snapshot.worker_fetched_at)
-    .bind(i32::from(snapshot.weekly.percent) * 10)
-    .bind(snapshot.weekly.resets_at)
-    .bind(snapshot.worker_fetched_at)
-    .bind(i32::from(snapshot.monthly.percent) * 10)
-    .bind(snapshot.monthly.resets_at)
-    .bind(snapshot.worker_fetched_at)
-    .bind(received_at)
-    .execute(&mut *conn)
     .await?;
-    if updated.rows_affected() != 1 {
-        return Err(invalid("poll pair projection missing"));
-    }
-
-    for (window_kind, window) in [
-        ("five_hour", &snapshot.rolling),
-        ("weekly", &snapshot.weekly),
-        ("monthly", &snapshot.monthly),
-    ] {
-        sqlx::query(
-            "insert into limit_snapshots(
-               provider, window_kind, used_permille, resets_at, observed_at, received_at,
-               source, machine_id, execution_id, account
-             ) values($1, $2, $3, $4, $5, $6, 'poll', $7, null, $8)",
-        )
-        .bind(PROVIDER)
-        .bind(window_kind)
-        .bind(i32::from(window.percent) * 10)
-        .bind(window.resets_at)
-        .bind(snapshot.worker_fetched_at)
-        .bind(received_at)
-        .bind(snapshot.machine_id)
-        .bind(account)
-        .execute(&mut *conn)
-        .await?;
-    }
 
     let result = sqlx::query(
         "update go_usage_poll_state

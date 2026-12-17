@@ -6,7 +6,7 @@ use uuid::Uuid;
 use crate::{
     config::HubTimers,
     delivery::{
-        dispatch::{GateInputs, dispatch_next},
+        dispatch::GateInputs,
         submit::{self, SubmitError, SubmitInput, SubmittedInput},
     },
     session::{Availability, Registry},
@@ -135,6 +135,25 @@ pub async fn run(
     timers: HubTimers,
     shutdown: watch::Receiver<bool>,
 ) {
+    run_with_limits(
+        pool,
+        registry,
+        rx,
+        timers,
+        crate::config::LimitsConfig::default(),
+        shutdown,
+    )
+    .await;
+}
+
+pub async fn run_with_limits(
+    pool: PgPool,
+    registry: Registry,
+    rx: mpsc::Receiver<Uuid>,
+    timers: HubTimers,
+    limits: crate::config::LimitsConfig,
+    shutdown: watch::Receiver<bool>,
+) {
     if *shutdown.borrow() {
         return;
     }
@@ -144,7 +163,15 @@ pub async fn run(
     let period = timers.dispatch_sweep;
     tokio::join!(
         restarts(&pool, period, shutdown.clone(), &due),
-        deliveries(&pool, registry, rx, timers, shutdown, &due),
+        deliveries(
+            &pool,
+            registry,
+            rx,
+            timers,
+            limits.stale_after,
+            shutdown,
+            &due,
+        ),
     );
 }
 
@@ -184,6 +211,7 @@ async fn deliveries(
     registry: Registry,
     mut rx: mpsc::Receiver<Uuid>,
     timers: HubTimers,
+    stale_after: Duration,
     mut shutdown: watch::Receiver<bool>,
     due: &Notify,
 ) {
@@ -201,7 +229,7 @@ async fn deliveries(
                     tokio::select! {
                         biased;
                         _ = wait_for_shutdown(&mut shutdown) => break,
-                        _ = dispatch(pool, &registry, conversation) => {},
+                        _ = dispatch(pool, &registry, conversation, stale_after) => {},
                     }
                 }
                 continue;
@@ -225,7 +253,7 @@ async fn deliveries(
                 }
                 if let Ok(conversations) = queued_conversations(pool, machine).await {
                     for conversation in conversations {
-                        dispatch(pool, &registry, conversation).await;
+                        dispatch(pool, &registry, conversation, stale_after).await;
                     }
                 }
             } => {},
@@ -251,14 +279,29 @@ pub(crate) async fn queued_conversations(
     .await
 }
 
-async fn dispatch(pool: &PgPool, registry: &Registry, conversation: Uuid) {
+async fn dispatch(pool: &PgPool, registry: &Registry, conversation: Uuid, stale_after: Duration) {
     let machine: Result<Uuid, _> =
         sqlx::query_scalar("select machine_id from conversations where id = $1")
             .bind(conversation)
             .fetch_one(pool)
             .await;
-    if let Ok(machine) = machine
-        && let Err(error) = dispatch_next(
+    if let Ok(machine) = machine {
+        let restore_generation: Option<Uuid> =
+            sqlx::query_scalar("select restore_generation from installation")
+                .fetch_optional(pool)
+                .await
+                .ok()
+                .flatten();
+        let named_context = registry.connection_id(machine).zip(restore_generation).map(
+            |(connection_id, restore_generation)| {
+                crate::go_named::NamedValidationContext::closed(
+                    connection_id,
+                    restore_generation,
+                    stale_after,
+                )
+            },
+        );
+        if let Err(error) = crate::delivery::dispatch::dispatch_next_with_named_context(
             pool,
             conversation,
             GateInputs {
@@ -266,10 +309,12 @@ async fn dispatch(pool: &PgPool, registry: &Registry, conversation: Uuid) {
                 machine_reconciled: registry.is_reconciled(machine),
                 session_capabilities: registry.capabilities(machine),
             },
+            named_context,
             Uuid::now_v7(),
         )
         .await
-    {
-        report_dispatch_error(conversation, &error);
+        {
+            report_dispatch_error(conversation, &error);
+        }
     }
 }

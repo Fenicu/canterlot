@@ -24,7 +24,7 @@ use super::state::{
     ExpiredPollCandidate, InvalidatedPoll, PollReplyTrust, PollScanCandidate, PollStartRequest,
     RecordedPollReply, expire_poll_attempt_in_tx, invalidate_all_outstanding_in_tx,
     invalidate_connection_attempts_in_tx, load_poll_state_in_tx, poll_scan_page_in_tx,
-    record_reply_checked_in_tx, start_poll_with_floor_in_tx,
+    record_reply_checked_with_limits_in_tx, start_poll_with_floor_in_tx,
 };
 use super::{AuthenticatedConnection, PollStart, StartedPoll};
 
@@ -560,14 +560,32 @@ pub(crate) async fn record_transport_reply(
         hub_received_at: received_at,
         next_due_at: add_delay(received_at, delay),
     };
-    let outcome = record_reply_checked_in_tx(&mut tx, trust, result, || {
-        registry.go_usage_poll_current(machine_id, connection_id, CAPABILITY_GO_USAGE_POLL_V1)
-    })
+    let outcome = record_reply_checked_with_limits_in_tx(
+        &mut tx,
+        trust,
+        result,
+        limits,
+        Uuid::now_v7(),
+        || registry.go_usage_poll_current(machine_id, connection_id, CAPABILITY_GO_USAGE_POLL_V1),
+    )
     .await?;
+    let published = matches!(outcome, RecordedPollReply::Published { .. });
     match outcome {
         RecordedPollReply::Ignored(_) => tx.rollback().await?,
         RecordedPollReply::Failed { .. } | RecordedPollReply::Published { .. } => {
             tx.commit().await?;
+        }
+    }
+    if published {
+        crate::scheduler::notify_pool(pool);
+        if let Err(error) =
+            crate::limits::push_limits_snapshot(pool, registry, "opencode", &result.account).await
+        {
+            tracing::warn!(
+                kind = "limits_snapshot_push_failed",
+                reason = %crate::dberr::describe(&error),
+                "poll limits snapshot push failed"
+            );
         }
     }
     Ok(())

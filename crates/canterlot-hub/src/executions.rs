@@ -58,6 +58,9 @@ pub enum ExecutionError {
     /// источника и возможностей машины, пока не появится отдельная выдача.
     #[error("guarded copy is protected")]
     GuardedCopy,
+    /// Именованный чат Go запускается только через явную привязанную команду старта.
+    #[error("named go binding required")]
+    NamedBindingRequired,
     #[error("invalid execution transition from {from:?} to {to:?}")]
     InvalidTransition {
         from: ExecutionState,
@@ -448,6 +451,7 @@ pub async fn start_in_tx_with_native(
         native_override,
         fork,
         false,
+        false,
     )
     .await
 }
@@ -468,6 +472,28 @@ pub(crate) async fn start_held_for_login_in_tx(
         None,
         None,
         true,
+        false,
+    )
+    .await
+}
+
+/// Явный запуск именованного чата Go: вызывающий уже проверил точную привязку
+/// и записывает её в той же транзакции. Обычный путь этот вход не получает.
+pub(crate) async fn start_named_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    conversation_id: Uuid,
+    correlation_id: Uuid,
+) -> Result<StartedExecution, ExecutionError> {
+    start_in_tx_with_native_impl(
+        conn,
+        owner_id,
+        conversation_id,
+        correlation_id,
+        None,
+        None,
+        false,
+        true,
     )
     .await
 }
@@ -481,6 +507,7 @@ async fn start_in_tx_with_native_impl(
     native_override: Option<&str>,
     fork: Option<&ForkRecipe>,
     allow_lost_login: bool,
+    named_internal: bool,
 ) -> Result<StartedExecution, ExecutionError> {
     let found: Option<(String, Uuid, String)> = sqlx::query_as(
         "select c.harness, c.machine_id, m.role from conversations c join machines m on m.id = c.machine_id
@@ -501,9 +528,15 @@ async fn start_in_tx_with_native_impl(
     {
         return Err(ExecutionError::MachineIsRunner);
     }
+    if !named_internal
+        && found.is_some()
+        && crate::go_named::is_named_conversation_in_tx(&mut *conn, conversation_id).await?
+    {
+        return Err(ExecutionError::NamedBindingRequired);
+    }
     // Строки старых и новых эффективных пар берутся до очереди и без ожидания:
     // возобновление и вход в резерв сериализуются с правилом резерва.
-    if found.is_some() {
+    if found.is_some() && !named_internal {
         let mut candidates = std::collections::BTreeSet::new();
         let deliveries = [
             crate::limits_exemption::confirmed_resolved_in_tx(&mut *conn, conversation_id)
@@ -672,33 +705,41 @@ async fn start_in_tx_with_native_impl(
     // Запуск несёт действующие настройки, включая только что подтверждённую смену модели.
     // Подтверждённый id доказан каталогом при выборе: его пропажа из карточки машины
     // запуск не отменяет, а решение об удержаниях читает один снимок владельца.
-    let harness: String = row.try_get("harness")?;
-    let Some(snapshot) = stable_execution_snapshot(&mut *conn, owner_id)
-        .await
-        .map_err(ExecutionError::Db)?
-    else {
-        return Err(ExecutionError::ProviderBusy);
+    // Именованный запуск не связан со старым владельцем и его строкой пары.
+    let legacy_delivery = if named_internal {
+        None
+    } else {
+        let harness: String = row.try_get("harness")?;
+        let Some(snapshot) = stable_execution_snapshot(&mut *conn, owner_id)
+            .await
+            .map_err(ExecutionError::Db)?
+        else {
+            return Err(ExecutionError::ProviderBusy);
+        };
+        let delivery = crate::limits_exemption::resolve_command_from_snapshot(
+            &snapshot, owner_id, machine_id, &harness, &model, false,
+        );
+        match &delivery.identity {
+            crate::quota_identity::QuotaIdentity::Subscription { pair, .. } => {
+                if !try_share_provider(conn, &pair.subscription, &pair.account).await? {
+                    return Err(ExecutionError::ProviderBusy);
+                }
+            }
+            crate::quota_identity::QuotaIdentity::LegacyUnknown { .. } => {
+                if let Some(provider) = canterlot_proto::harness::provider_of(&harness)
+                    && !try_share_provider(conn, provider, &delivery.account).await?
+                {
+                    return Err(ExecutionError::ProviderBusy);
+                }
+            }
+            _ => {}
+        }
+        Some((snapshot, delivery))
     };
-    let delivery = crate::limits_exemption::resolve_command_from_snapshot(
-        &snapshot, owner_id, machine_id, &harness, &model, false,
-    );
-    match &delivery.identity {
-        crate::quota_identity::QuotaIdentity::Subscription { pair, .. } => {
-            if !try_share_provider(conn, &pair.subscription, &pair.account).await? {
-                return Err(ExecutionError::ProviderBusy);
-            }
-        }
-        crate::quota_identity::QuotaIdentity::LegacyUnknown { .. } => {
-            if let Some(provider) = canterlot_proto::harness::provider_of(&harness)
-                && !try_share_provider(conn, provider, &delivery.account).await?
-            {
-                return Err(ExecutionError::ProviderBusy);
-            }
-        }
-        _ => {}
+    if !named_internal {
+        crate::crunch::reconcile_exemption_in_tx(conn, conversation_id, &mut queue, correlation_id)
+            .await?;
     }
-    crate::crunch::reconcile_exemption_in_tx(conn, conversation_id, &mut queue, correlation_id)
-        .await?;
     // Сессии до выбора режима в форме хранят пустоту: воркер принимает только явный режим.
     let permission_mode = if permission_mode.is_empty() {
         "owner".to_owned()
@@ -895,26 +936,28 @@ async fn start_in_tx_with_native_impl(
         .0
         .retain(|r| *r != HoldReason::NoLiveExecution);
     add_once(&mut queue.hold_reasons.0, HoldReason::ExecutionStarting);
-    let now: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("select clock_timestamp()")
-        .fetch_one(&mut *conn)
-        .await?;
-    if !crate::quota_snapshot::snapshot_still_current_in_tx(&mut *conn, &snapshot)
-        .await
-        .map_err(ExecutionError::Db)?
-    {
-        return Err(ExecutionError::ProviderBusy);
-    }
-    for hold in crate::crunch::initial_holds_for_delivery_in_tx(
-        conn,
-        owner_id,
-        conversation_id,
-        &delivery,
-        now,
-    )
-    .await?
-    {
-        if !queue.hold_reasons.0.iter().any(|h| h.same_reserve(&hold)) {
-            queue.hold_reasons.0.push(hold);
+    if let Some((snapshot, delivery)) = &legacy_delivery {
+        let now: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("select clock_timestamp()")
+            .fetch_one(&mut *conn)
+            .await?;
+        if !crate::quota_snapshot::snapshot_still_current_in_tx(&mut *conn, snapshot)
+            .await
+            .map_err(ExecutionError::Db)?
+        {
+            return Err(ExecutionError::ProviderBusy);
+        }
+        for hold in crate::crunch::initial_holds_for_delivery_in_tx(
+            conn,
+            owner_id,
+            conversation_id,
+            delivery,
+            now,
+        )
+        .await?
+        {
+            if !queue.hold_reasons.0.iter().any(|h| h.same_reserve(&hold)) {
+                queue.hold_reasons.0.push(hold);
+            }
         }
     }
     queue

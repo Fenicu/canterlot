@@ -84,6 +84,7 @@ impl Background {
             secrets_ready,
             go_usage_poll,
         } = deps;
+        let limits = scheduler.limits_config().clone();
         let bus = crate::bus::EventBus::spawn(pool.clone(), stopped.clone());
         let mut tasks = vec![
             (
@@ -117,10 +118,11 @@ impl Background {
             ),
             (
                 "outbox_task_error",
-                tokio::spawn(outbox::run(
+                tokio::spawn(outbox::run_with_limits(
                     pool.clone(),
                     registry.clone(),
                     timers.clone(),
+                    limits.clone(),
                     stopped.clone(),
                 )),
             ),
@@ -166,11 +168,12 @@ impl Background {
             ),
             (
                 "dispatcher_task_error",
-                tokio::spawn(dispatcher::run(
+                tokio::spawn(dispatcher::run_with_limits(
                     pool.clone(),
                     registry.clone(),
                     dispatch_rx,
                     timers,
+                    limits,
                     stopped.clone(),
                 )),
             ),

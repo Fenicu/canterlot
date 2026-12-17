@@ -1716,9 +1716,19 @@ pub(crate) async fn probe_job_in_tx(
             json!({"alarm_id": row.id, "fired": reason}),
         ));
     }
+    let named = crate::quota_lifecycle::is_named_pair_in_tx(
+        conn,
+        job.owner_id,
+        &condition.provider,
+        &condition.account,
+    )
+    .await?;
+    if named {
+        crate::go_usage::request_poll_in_tx(conn, job.owner_id, &condition.account, now).await?;
+    }
     Ok(crate::crunch::JobOutcome::Retry {
         at: now + PROBE_RETRY,
-        poll: true,
+        poll: !named,
     })
 }
 

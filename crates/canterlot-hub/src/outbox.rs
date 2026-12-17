@@ -7,9 +7,9 @@ use canterlot_proto::{
     limits::{MAX_MESSAGE_BYTES, check_deliver_input},
     worker::v1::{
         CancelInput, Command, CompactSession, ContentBlock, ControlDown, DeliverDecision,
-        DeliverInput, ForkRecipe, Instructions, Interrupt, RemoveWorktree, ResolveOwnerLost,
-        SettingsOverride, StartExecution, SteerInput, StopExecution, WithdrawInput, WorktreeSpec,
-        command, control_down,
+        DeliverInput, ForkRecipe, GoInput, GoStart, GoSteer, Instructions, Interrupt,
+        RemoveWorktree, ResolveOwnerLost, SettingsOverride, StartExecution, SteerInput,
+        StopExecution, WithdrawInput, WorktreeSpec, command, control_down,
     },
 };
 use prost::Message;
@@ -90,6 +90,10 @@ struct InputPayload {
     #[serde(default)]
     #[allow(dead_code)]
     direct_owner_input: bool,
+    /// Неизменяемая привязка именованной команды Go; для обычных команд отсутствует.
+    #[serde(default)]
+    #[allow(dead_code)]
+    go_binding: Option<Value>,
 }
 #[derive(Deserialize)]
 struct SettingsPayload {
@@ -141,6 +145,10 @@ struct SteerPayload {
     #[serde(default)]
     #[allow(dead_code)]
     note_ids: Vec<Uuid>,
+    /// Неизменяемая привязка именованного вливания Go.
+    #[serde(default)]
+    #[allow(dead_code)]
+    go_binding: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -213,6 +221,12 @@ fn to_proto_with_capability(
 ) -> Result<Command, OutboxError> {
     let has = |wanted: &str| capabilities.iter().any(|capability| capability == wanted);
     let pilot = has(crate::session::CAPABILITY_PILOT_V1);
+    // Именованные команды Go не превращаются в обычные и не идут старому воркеру.
+    if crate::go_named::is_named_command_kind(&row.kind)
+        && !has(crate::session::CAPABILITY_GO_EXECUTION_V1)
+    {
+        return Err(OutboxError::CapabilityMissing);
+    }
     // Старый воркер проигнорировал бы снимок и запустил конфигурацию владельца.
     if row.kind == "start_execution"
         && row
@@ -340,7 +354,12 @@ fn to_proto_with_capability(
         return Err(OutboxError::CapabilityMissing);
     }
     let mut command = to_proto(row)?;
-    if let Some(command::Kind::StartExecution(start)) = &mut command.kind {
+    let start = match &mut command.kind {
+        Some(command::Kind::StartExecution(start)) => Some(start),
+        Some(command::Kind::GoStart(go)) => go.start.as_mut(),
+        _ => None,
+    };
+    if let Some(start) = start {
         start.capabilities = [
             crate::session::CAPABILITY_PILOT_V1,
             crate::session::CAPABILITY_TODO_V1,
@@ -432,7 +451,57 @@ pub(crate) fn envelope_bytes(command: &Command) -> usize {
 
 /// Команда без проверки пределов: диспетчер подгоняет под них приставку отката.
 pub(crate) fn to_proto_unbounded(row: &CommandRow) -> Result<Command, OutboxError> {
+    let named_binding =
+        || -> Result<canterlot_proto::worker::v1::GoExecutionBinding, OutboxError> {
+            row.payload
+                .get("go_binding")
+                .and_then(crate::go_named::proto_binding_from_value)
+                .ok_or(OutboxError::InvalidCommand)
+        };
+    let clone_row_with_kind = |kind: &str| CommandRow {
+        id: row.id,
+        machine_id: row.machine_id,
+        conversation_id: row.conversation_id,
+        execution_id: row.execution_id,
+        execution_generation: row.execution_generation,
+        kind: kind.to_owned(),
+        payload: row.payload.clone(),
+        dispatch_attempt: row.dispatch_attempt,
+    };
     let kind = match row.kind.as_str() {
+        "go_start" => {
+            let binding = named_binding()?;
+            let inner = to_proto_unbounded(&clone_row_with_kind("start_execution"))?;
+            let Some(command::Kind::StartExecution(start)) = inner.kind else {
+                return Err(OutboxError::InvalidCommand);
+            };
+            command::Kind::GoStart(GoStart {
+                binding: Some(binding),
+                start: Some(start),
+            })
+        }
+        "go_input" => {
+            let binding = named_binding()?;
+            let inner = to_proto_unbounded(&clone_row_with_kind("deliver_input"))?;
+            let Some(command::Kind::DeliverInput(input)) = inner.kind else {
+                return Err(OutboxError::InvalidCommand);
+            };
+            command::Kind::GoInput(GoInput {
+                binding: Some(binding),
+                input: Some(input),
+            })
+        }
+        "go_steer" => {
+            let binding = named_binding()?;
+            let inner = to_proto_unbounded(&clone_row_with_kind("steer_input"))?;
+            let Some(command::Kind::SteerInput(steer)) = inner.kind else {
+                return Err(OutboxError::InvalidCommand);
+            };
+            command::Kind::GoSteer(GoSteer {
+                binding: Some(binding),
+                steer: Some(steer),
+            })
+        }
         "deliver_input" => {
             let payload: InputPayload = serde_json::from_value(row.payload.clone())
                 .map_err(|_| OutboxError::InvalidCommand)?;
@@ -967,7 +1036,7 @@ fn model_work(kind: &str) -> bool {
 /// замком, что и откат разговора: либо откат видит захват и отказывает, либо захват
 /// видит откат и гасит команду.
 pub async fn claim_for_send(pool: &PgPool, row: &CommandRow) -> Result<Option<Claim>, sqlx::Error> {
-    claim_for_send_inner(pool, row, None).await
+    claim_for_send_inner(pool, row, None, None).await
 }
 
 /// Захват с перепроверкой нативного форка на соединении, которое будет исполнять команду.
@@ -977,7 +1046,19 @@ pub async fn claim_for_send_with_capabilities(
     row: &CommandRow,
     capabilities: &[String],
 ) -> Result<Option<Claim>, sqlx::Error> {
-    claim_for_send_inner(pool, row, Some(capabilities)).await
+    claim_for_send_inner(pool, row, Some(capabilities), None).await
+}
+
+/// Захват с доверенным контекстом именованной пары: на фактической выдаче и
+/// после переподключения назначение заново сверяется с текущим объявлением,
+/// источником, ценой, политикой и целью, а не только с полезной нагрузкой.
+pub async fn claim_for_send_for_named_context(
+    pool: &PgPool,
+    row: &CommandRow,
+    capabilities: &[String],
+    context: crate::go_named::NamedValidationContext,
+) -> Result<Option<Claim>, sqlx::Error> {
+    claim_for_send_inner(pool, row, Some(capabilities), Some(context)).await
 }
 
 async fn stable_claim_snapshot(
@@ -998,6 +1079,7 @@ async fn claim_for_send_inner(
     pool: &PgPool,
     row: &CommandRow,
     capabilities: Option<&[String]>,
+    named_context: Option<crate::go_named::NamedValidationContext>,
 ) -> Result<Option<Claim>, sqlx::Error> {
     let id = row.id;
     let attempt = row.dispatch_attempt;
@@ -1110,6 +1192,19 @@ async fn claim_for_send_inner(
             };
             // Пары выдачи берутся до очереди: резерв и порог успевают проснуться,
             // пока команда ждёт, а под очередью чужие строки провайдера не ждутся.
+            // Именованные запуск, ввод и вливание тоже читают факты пары в
+            // проверке назначения, поэтому их пара берётся здесь для всех трёх
+            // видов команд до очереди и строки команды.
+            let mut prelocked_named_pair: Option<(Uuid, String)> = None;
+            if crate::go_named::is_named_command_kind(&current.kind) {
+                let Some(pair) =
+                    crate::go_named::named_pair_for_command_in_tx(&mut *conn, id).await?
+                else {
+                    return Ok(None);
+                };
+                crate::go_usage::lock_poll_pair_in_tx(&mut *conn, pair.0, &pair.1).await?;
+                prelocked_named_pair = Some(pair);
+            }
             if current.kind == "deliver_input" {
                 let prep: Option<(Uuid, Uuid, String, String, Option<String>)> = sqlx::query_as(
                     "select conv.owner_id, c.machine_id, conv.harness, conv.model,
@@ -1160,7 +1255,8 @@ async fn claim_for_send_inner(
             }
             let lock_queue = current.kind == "deliver_input"
                 || model_work(&current.kind)
-                || current.kind == "start_execution";
+                || current.kind == "start_execution"
+                || crate::go_named::is_named_command_kind(&current.kind);
             let mut admission_queue: Option<crate::delivery::LockedQueue> = None;
             if lock_queue && let Some(cid) = current.conversation_id {
                 admission_queue = sqlx::query_as(
@@ -1191,6 +1287,31 @@ async fn claim_for_send_inner(
             let execution_id = locked.execution_id;
             let execution_generation = locked.execution_generation;
             let payload = locked.payload;
+            if crate::go_named::is_named_command_kind(&kind) {
+                let Some(named_context) = named_context.as_ref() else {
+                    return Ok(None);
+                };
+                let Some(current_pair) =
+                    crate::go_named::named_pair_for_command_in_tx(&mut *conn, id).await?
+                else {
+                    return Ok(None);
+                };
+                if Some(&current_pair) != prelocked_named_pair.as_ref() {
+                    return Ok(None);
+                }
+                let payload_ref = payload.as_ref().unwrap_or(&Value::Null);
+                if !crate::go_named::verify_command_binding_in_tx(
+                    &mut *conn,
+                    id,
+                    &kind,
+                    payload_ref,
+                    named_context,
+                )
+                .await?
+                {
+                    return Ok(None);
+                }
+            }
             // Защищённая копия: ни одна старая команда не уходит воркеру и не
             // переписывается в текстовый путь. Проверка стоит раньше перепроверки
             // старта, которая иначе переписала бы рецепт. Команды остановки, отзыва
@@ -1229,8 +1350,10 @@ async fn claim_for_send_inner(
                 // должен маскировать исполнение защищённого ребёнка. Машина в строке
                 // обязана быть той, чьё соединение захватывает команду, иначе она
                 // уйдёт не тому воркеру.
-                let execution_targeted =
-                    kind == "start_execution" || kind == "deliver_input" || model_work(&kind);
+                let execution_targeted = kind == "start_execution"
+                    || kind == "deliver_input"
+                    || model_work(&kind)
+                    || crate::go_named::is_named_command_kind(&kind);
                 if execution_targeted && machine_id != caller_machine {
                     return Ok(None);
                 }
@@ -1656,7 +1779,9 @@ async fn release_claim(pool: &PgPool, row: &CommandRow) {
     let id = row.id;
     let attempt = row.dispatch_attempt;
     let conversation_id = row.conversation_id;
-    let lock_queue = row.kind == "deliver_input" || model_work(&row.kind);
+    let lock_queue = row.kind == "deliver_input"
+        || model_work(&row.kind)
+        || crate::go_named::is_named_command_kind(&row.kind);
     let result: Result<(), sqlx::Error> = crate::db::in_tx(pool, move |conn| {
         Box::pin(async move {
             if lock_queue && let Some(conversation_id) = conversation_id {
@@ -1733,6 +1858,23 @@ pub async fn run(
     pool: PgPool,
     registry: Registry,
     timers: HubTimers,
+    shutdown: watch::Receiver<bool>,
+) {
+    run_with_limits(
+        pool,
+        registry,
+        timers,
+        crate::config::LimitsConfig::default(),
+        shutdown,
+    )
+    .await;
+}
+
+pub async fn run_with_limits(
+    pool: PgPool,
+    registry: Registry,
+    timers: HubTimers,
+    limits: crate::config::LimitsConfig,
     mut shutdown: watch::Receiver<bool>,
 ) {
     if *shutdown.borrow() {
@@ -1746,6 +1888,7 @@ pub async fn run(
         timers: timers.clone(),
         shutdown: shutdown.clone(),
         restarts,
+        stale_after: limits.stale_after,
     };
     let mut sweep = tokio::time::interval(timers.dispatch_sweep);
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1816,6 +1959,7 @@ struct SenderContext {
     /// попытки команды. Живёт дольше задачи машины: иначе повтор после
     /// переподключения выглядел бы первым, а новая попытка — повтором.
     restarts: Arc<Mutex<HashMap<RestartKey, u32>>>,
+    stale_after: std::time::Duration,
 }
 
 fn wake_machine(
@@ -1911,6 +2055,7 @@ async fn run_machine(context: SenderContext, machine: Uuid, mut wake: mpsc::Rece
         timers,
         mut shutdown,
         restarts,
+        stale_after,
     } = context;
     if *shutdown.borrow() {
         return;
@@ -1999,6 +2144,19 @@ async fn run_machine(context: SenderContext, machine: Uuid, mut wake: mpsc::Rece
         let Some(sender) = current else {
             continue;
         };
+        let restore_generation: Option<Uuid> =
+            sqlx::query_scalar("select restore_generation from installation")
+                .fetch_optional(&pool)
+                .await
+                .ok()
+                .flatten();
+        let named_context = restore_generation.map(|restore_generation| {
+            crate::go_named::NamedValidationContext::closed(
+                connection,
+                restore_generation,
+                stale_after,
+            )
+        });
         for row in rows {
             if let Some(item) = sent.get(&row.id) {
                 if item.deadline > Instant::now() {
@@ -2070,7 +2228,9 @@ async fn run_machine(context: SenderContext, machine: Uuid, mut wake: mpsc::Rece
             // Запуск ждёт применения отчёта сверки этого сеанса: отчёт снят воркером до
             // запуска, и сверка, увидев исполнение в `starting` без наблюдения, сочла бы
             // живой процесс потерянным (`owner_lost`). Применённая сверка будит outbox.
-            if row.kind == "start_execution" && !registry.is_reconciled(machine) {
+            if matches!(row.kind.as_str(), "start_execution" | "go_start")
+                && !registry.is_reconciled(machine)
+            {
                 continue;
             }
             // Возможности нужны перепроверке старта с рецептом форка. Соединение могло
@@ -2081,7 +2241,9 @@ async fn run_machine(context: SenderContext, machine: Uuid, mut wake: mpsc::Rece
                 continue;
             };
             let (row, fresh) =
-                match claim_for_send_with_capabilities(&pool, &row, &capabilities).await {
+                match claim_for_send_inner(&pool, &row, Some(&capabilities), named_context.clone())
+                    .await
+                {
                     Ok(Some(claim)) => (claim.row, claim.newly_claimed),
                     Ok(None) => continue,
                     Err(_) => {
@@ -2174,7 +2336,7 @@ async fn refuse_missing_capability(
     crate::db::in_tx(pool, move |conn| {
         Box::pin(async move {
             match (kind.as_str(), fresh) {
-                ("deliver_input", true) => {
+                ("deliver_input" | "go_input", true) => {
                     apply_input_receipt_in_tx(
                         &mut *conn,
                         id,
@@ -2187,7 +2349,7 @@ async fn refuse_missing_capability(
                     .await?;
                     Ok(())
                 }
-                ("deliver_input" | "steer_input", false) => {
+                ("deliver_input" | "go_input" | "steer_input" | "go_steer", false) => {
                     apply_input_receipt_in_tx(
                         &mut *conn,
                         id,
@@ -2230,7 +2392,7 @@ async fn reject(pool: &PgPool, row: &CommandRow, reason: &str) -> Result<(), sql
                 )
                 .await;
             }
-            if kind == "deliver_input" {
+            if matches!(kind.as_str(), "deliver_input" | "go_input") {
                 let outcome = apply_input_receipt_in_tx(
                     &mut *conn,
                     id,
@@ -2244,8 +2406,22 @@ async fn reject(pool: &PgPool, row: &CommandRow, reason: &str) -> Result<(), sql
                 if matches!(outcome, ApplyOutcome::Ignored(_)) {
                     return Ok(());
                 }
+            } else if matches!(kind.as_str(), "steer_input" | "go_steer") {
+                let outcome = apply_input_receipt_in_tx(
+                    &mut *conn,
+                    id,
+                    attempt,
+                    InputReceipt::ExplicitRejection {
+                        reason: reason.clone(),
+                    },
+                    Uuid::now_v7(),
+                )
+                .await?;
+                if matches!(outcome, ApplyOutcome::Ignored(_)) {
+                    return Ok(());
+                }
             }
-            sqlx::query("update commands set delivery_state = 'completed', completed_at = coalesce(completed_at, now()), result = $2 where id = $1 and dispatch_attempt = $3 and (delivery_state = 'pending' or (kind = 'deliver_input' and last_status = 'rejected_before_transmission'))")
+            sqlx::query("update commands set delivery_state = 'completed', completed_at = coalesce(completed_at, now()), result = $2 where id = $1 and dispatch_attempt = $3 and (delivery_state = 'pending' or (kind in ('deliver_input','go_input') and last_status = 'rejected_before_transmission'))")
                 .bind(id).bind(json!({"rejected": reason})).bind(attempt).execute(&mut *conn).await?;
             Ok(())
         })

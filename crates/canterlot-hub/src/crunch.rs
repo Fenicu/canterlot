@@ -1231,7 +1231,7 @@ pub(crate) async fn hold_quota_assigned_in_tx(
     config: &LimitsConfig,
     now: DateTime<Utc>,
     correlation_id: Uuid,
-    context: QuotaEpisodeBinding,
+    context: Option<QuotaEpisodeBinding>,
 ) -> Result<LimitReachedEffect, sqlx::Error> {
     let mut queue: LockedQueue = sqlx::query_as("select q.* from queue_state q join conversations c on c.id=q.conversation_id join executions e on e.conversation_id=c.id where e.id=$1 and c.id=$2 and c.machine_id=$3 for update of q")
         .bind(run.execution_id).bind(run.conversation_id).bind(run.machine_id).fetch_one(&mut *conn).await?;
@@ -1252,7 +1252,7 @@ pub(crate) async fn hold_quota_assigned_in_tx(
         config,
         now,
         correlation_id,
-        Some(&context),
+        context.as_ref(),
     )
     .await
 }
@@ -3463,6 +3463,30 @@ async fn owner_deliveries_with_snapshot(
     Ok((snapshot, deliveries))
 }
 
+async fn conversation_on_named_pair_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    conversation_id: Uuid,
+    pair: &QuotaPair,
+) -> Result<bool, sqlx::Error> {
+    if pair.subscription != crate::quota_lifecycle::GO_SUBSCRIPTION {
+        return Ok(false);
+    }
+    let named: bool = sqlx::query_scalar(
+        "select exists(
+           select 1 from go_chat_bindings g
+             join conversations c on c.id=g.conversation_id
+            where g.conversation_id=$1 and g.owner_id=$2 and g.account=$3
+              and c.id=$1 and c.owner_id=$2 and c.harness=g.harness)",
+    )
+    .bind(conversation_id)
+    .bind(owner_id)
+    .bind(&pair.account)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(named)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn leave_pair_in_tx(
     conn: &mut PgConnection,
@@ -3534,7 +3558,8 @@ async fn leave_pair_in_tx(
     .fetch_all(&mut *conn)
     .await?;
     for id in overrides {
-        if deliveries.get(&id).and_then(|delivery| delivery.pair()) == Some(pair) {
+        let named = conversation_on_named_pair_in_tx(&mut *conn, owner_id, id, pair).await?;
+        if named || deliveries.get(&id).and_then(|delivery| delivery.pair()) == Some(pair) {
             ids.insert(id);
         }
     }
@@ -3604,9 +3629,11 @@ async fn leave_pair_in_tx(
         .execute(&mut *conn)
         .await?
         .rows_affected();
-        let on_pair = deliveries.get(&id).is_some_and(|delivery| {
-            delivery.pair() == Some(pair) || legacy_pair_matches_delivery(delivery, pair)
-        });
+        let named = conversation_on_named_pair_in_tx(&mut *conn, owner_id, id, pair).await?;
+        let on_pair = named
+            || deliveries.get(&id).is_some_and(|delivery| {
+                delivery.pair() == Some(pair) || legacy_pair_matches_delivery(delivery, pair)
+            });
         if had || revoked > 0 || on_pair {
             bump_hold_epoch_in_tx(conn, owner_id, id, &hold_key, now).await?;
         }
@@ -3636,8 +3663,9 @@ async fn leave_pair_in_tx(
         }
         if row.crunch_enabled && row.resume_pending && !queue.closed {
             let delivery = deliveries.get(&id);
-            if let (Some(delivery), Some(binding)) =
-                (delivery, delivery.and_then(|delivery| delivery.binding()))
+            if !named
+                && let (Some(delivery), Some(binding)) =
+                    (delivery, delivery.and_then(|delivery| delivery.binding()))
                 && delivery.pair() == Some(pair)
             {
                 let context = QuotaEpisodeBinding {
@@ -3761,6 +3789,20 @@ async fn apply_weekly_rule_pair_in_tx(
             ids.insert(*id);
         }
     }
+    if pair.subscription == crate::quota_lifecycle::GO_SUBSCRIPTION {
+        let named_ids: Vec<Uuid> = sqlx::query_scalar(
+            "select g.conversation_id
+               from go_chat_bindings g
+               join conversations c on c.id=g.conversation_id
+              where g.owner_id=$1 and c.owner_id=$1 and g.account=$2
+              order by g.conversation_id",
+        )
+        .bind(owner_id)
+        .bind(&pair.account)
+        .fetch_all(&mut *conn)
+        .await?;
+        ids.extend(named_ids);
+    }
     let ids: Vec<Uuid> = ids.into_iter().collect();
     let mut queues = lock_queues(&mut *conn, &ids).await?;
     if !crate::quota_snapshot::snapshot_still_current_in_tx(&mut *conn, &snapshot).await? {
@@ -3779,11 +3821,15 @@ async fn apply_weekly_rule_pair_in_tx(
     };
     for queue in &mut queues {
         let id = queue.conversation_id;
-        let Some(delivery) = deliveries.get(&id) else {
+        let named = conversation_on_named_pair_in_tx(&mut *conn, owner_id, id, pair).await?;
+        let delivery = deliveries.get(&id);
+        if delivery.is_none() && !named {
             continue;
-        };
-        let effective =
-            delivery.pair() == Some(pair) || legacy_pair_matches_delivery(delivery, pair);
+        }
+        let effective = named
+            || delivery.is_some_and(|delivery| {
+                delivery.pair() == Some(pair) || legacy_pair_matches_delivery(delivery, pair)
+            });
         if !effective {
             let before = queue.hold_reasons.0.len();
             queue.hold_reasons.0.retain(|hold| match hold {
@@ -3835,15 +3881,21 @@ async fn apply_weekly_rule_pair_in_tx(
                 effect.left.push(id);
             }
         } else {
-            let overridden = if let Some(binding) = delivery.binding() {
-                reserve_override_active_in_tx(conn, owner_id, id, pair, binding, now).await?
-            } else if let Some((owner, legacy_pair, binding)) =
-                legacy_native_target_in_tx(conn, id, delivery).await?
-            {
-                owner == owner_id
-                    && legacy_pair == *pair
-                    && reserve_override_active_in_tx(conn, owner_id, id, pair, &binding, now)
-                        .await?
+            let overridden = if named {
+                false
+            } else if let Some(delivery) = delivery {
+                if let Some(binding) = delivery.binding() {
+                    reserve_override_active_in_tx(conn, owner_id, id, pair, binding, now).await?
+                } else if let Some((owner, legacy_pair, binding)) =
+                    legacy_native_target_in_tx(conn, id, delivery).await?
+                {
+                    owner == owner_id
+                        && legacy_pair == *pair
+                        && reserve_override_active_in_tx(conn, owner_id, id, pair, &binding, now)
+                            .await?
+                } else {
+                    false
+                }
             } else {
                 false
             };
@@ -4776,6 +4828,19 @@ pub async fn handle_wake_in_tx(
     now: DateTime<Utc>,
     correlation_id: Uuid,
 ) -> Result<JobOutcome, sqlx::Error> {
+    handle_wake_in_tx_with_named_context(conn, job, config, now, correlation_id, None).await
+}
+
+/// То же пробуждение с доверенным контекстом именованной пары: без него
+/// именованное продолжение не подменяется обычным вводом.
+pub async fn handle_wake_in_tx_with_named_context(
+    conn: &mut PgConnection,
+    job: &ClaimedJob,
+    config: &LimitsConfig,
+    now: DateTime<Utc>,
+    correlation_id: Uuid,
+    named_context: Option<&crate::go_named::NamedValidationContext>,
+) -> Result<JobOutcome, sqlx::Error> {
     let (Ok(payload), Some(id)) = (
         serde_json::from_value::<WakePayload>(job.payload.clone()),
         job.conversation_id,
@@ -4793,8 +4858,17 @@ pub async fn handle_wake_in_tx(
     {
         return Ok(JobOutcome::Cancelled("invalid_payload"));
     }
-    // Порядок блокировок: задание, строка пары, очередь, разговор.
-    limits::share_provider(conn, provider, account).await?;
+    // Порядок блокировок: задание, строка пары, состояние опроса, очередь, разговор.
+    let named =
+        crate::quota_lifecycle::is_named_pair_in_tx(&mut *conn, job.owner_id, provider, account)
+            .await?;
+    if named {
+        crate::go_usage::lock_poll_pair_in_tx(&mut *conn, job.owner_id, account).await?;
+        crate::go_usage::lock_or_create_poll_state_in_tx(&mut *conn, job.owner_id, account, now)
+            .await?;
+    } else {
+        limits::share_provider(conn, provider, account).await?;
+    }
     let mut queue: LockedQueue =
         match sqlx::query_as("select * from queue_state where conversation_id=$1 for update")
             .bind(id)
@@ -4829,7 +4903,7 @@ pub async fn handle_wake_in_tx(
         return Ok(JobOutcome::Cancelled("stale_epoch"));
     }
     let recheck = wake_recheck_in_tx(&mut *conn, job.id).await?;
-    let current_delivery = if recheck.is_some() || payload.verified {
+    let current_delivery = if !named && (recheck.is_some() || payload.verified) {
         let (_, deliveries) = match owner_deliveries_with_snapshot(&mut *conn, job.owner_id).await {
             Ok(value) => value,
             Err(sqlx::Error::Protocol(_)) => {
@@ -4959,20 +5033,11 @@ pub async fn handle_wake_in_tx(
         if unmetered && still_exempt {
             by_clock = true;
         } else {
-            let readings_provider = readings_provider_in_tx(conn, id, provider, account).await?;
-            let resolved_provider = readings_provider.unwrap_or(provider);
-            let named = crate::quota_lifecycle::is_named_pair_in_tx(
-                &mut *conn,
-                job.owner_id,
-                resolved_provider,
-                account,
-            )
-            .await?;
             let check = if named {
                 match crate::quota_lifecycle::check_named_go_reset_in_tx(
                     &mut *conn,
                     job.owner_id,
-                    resolved_provider,
+                    provider,
                     account,
                     window,
                     wake_at,
@@ -4986,6 +5051,9 @@ pub async fn handle_wake_in_tx(
                     | crate::quota_lifecycle::NamedResetCheck::Manual => ResetCheck::NoReading,
                 }
             } else {
+                let readings_provider =
+                    readings_provider_in_tx(conn, id, provider, account).await?;
+                let resolved_provider = readings_provider.unwrap_or(provider);
                 check_reset_confirmed(conn, resolved_provider, account, window, wake_at).await?
             };
             match check {
@@ -5002,9 +5070,16 @@ pub async fn handle_wake_in_tx(
                     );
                 }
                 ResetCheck::NotReset | ResetCheck::NoReading => {
-                    // Шов #448: именованная пара не просит старый PollLimits
-                    // (poll: false); потребность прямого опроса после COMMIT
-                    // передаёт crate::go_usage::notify_poll_demand().
+                    if named {
+                        crate::go_usage::request_poll_with_interval_in_tx(
+                            &mut *conn,
+                            job.owner_id,
+                            account,
+                            crate::go_usage::configured_floor(config),
+                            now,
+                        )
+                        .await?;
+                    }
                     return Ok(JobOutcome::Retry {
                         at: now + delta(verify_delay(config, job.attempts))?,
                         poll: !named,
@@ -5028,6 +5103,9 @@ pub async fn handle_wake_in_tx(
     .await?;
     // Одноразовое продолжение по паузе лимита идёт тем же путём, что и «кранч».
     let resume_allowed = crunch || payload.one_shot;
+    let named_conversation =
+        named && crate::go_named::is_named_conversation_in_tx(&mut *conn, id).await?;
+    let mut deferred_hold = false;
     if payload.verified {
         // Пробуждение после сброса недели создано правилом, уже снявшим удержание `weekly_reserve`.
         if !resume_allowed || !resume_pending {
@@ -5042,8 +5120,14 @@ pub async fn handle_wake_in_tx(
         else {
             return Ok(JobOutcome::Cancelled("hold_gone"));
         };
-        queue.hold_reasons.0.remove(i);
-        bump_hold_epoch_in_tx(&mut *conn, job.owner_id, id, &reason_key, now).await?;
+        if named_conversation {
+            // Снятие удержания именованной пары откладывается до успешной проверки
+            // продолжения: отказ контекста или прав не должен оставлять чат без удержания.
+            deferred_hold = true;
+        } else {
+            queue.hold_reasons.0.remove(i);
+            bump_hold_epoch_in_tx(&mut *conn, job.owner_id, id, &reason_key, now).await?;
+        }
     }
     let live = matches!(
         executions::live(conn, id).await?,
@@ -5089,21 +5173,129 @@ pub async fn handle_wake_in_tx(
     if matches!(skipped, Some("closed" | "crunch_disabled" | "paused")) {
         resume_pending = false;
     }
+    let text = resume_text
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| config.default_resume_text.clone());
+    let resets_at = payload.resets_at.or(episode_wake_at);
     let slot = queue.slot()?;
-    queue.save(conn, &slot, None, correlation_id).await?;
-    // Удержание снято здесь; доставка сама перепроверит оставшиеся удержания.
-    release_held_notifications_in_tx(conn, id, now).await?;
     let mut input_id = None;
-    if skipped.is_none() {
+    let mut named_submitted = false;
+    let mut queue_saved = false;
+    if skipped.is_none() && named_conversation {
+        let Some(context) = named_context else {
+            return Ok(JobOutcome::Retry {
+                at: now + delta(verify_delay(config, job.attempts))?,
+                poll: false,
+            });
+        };
+        let choice =
+            match crate::go_named::continuation_choice_in_tx(&mut *conn, job.owner_id, id, context)
+                .await
+            {
+                Ok(choice) => choice,
+                Err(crate::go_named::NamedError::Db(error)) => return Err(error),
+                Err(_) => {
+                    return Ok(JobOutcome::Retry {
+                        at: now + delta(verify_delay(config, job.attempts))?,
+                        poll: false,
+                    });
+                }
+            };
+        // Снятие удержания и выдача ввода идут под точкой сохранения: проверка
+        // квоты обязана видеть уже снятое подтверждённое удержание, а отказ прав
+        // или цены возвращает его и оставляет намерение ждать следующей попытки.
+        sqlx::query("savepoint named_wake_continue")
+            .execute(&mut *conn)
+            .await?;
+        if deferred_hold
+            && let Some(i) = queue
+                .hold_reasons
+                .0
+                .iter()
+                .position(|h| is_quota(h, provider, account, window.as_str()))
+        {
+            queue.hold_reasons.0.remove(i);
+            bump_hold_epoch_in_tx(&mut *conn, job.owner_id, id, &reason_key, now).await?;
+        }
+        queue.save(conn, &slot, None, correlation_id).await?;
+        queue_saved = true;
+        let request = SubmitInput {
+            owner_id: job.owner_id,
+            conversation_id: id,
+            idempotency_key: format!("wake:{}", job.id),
+            content: vec![ContentBlock::Text { text: text.clone() }],
+            received_at: now,
+            correlation_id,
+            origin: Some(json!({
+                "kind": "event",
+                "chain_depth": 0,
+                "event": crate::session_tools::origin::HubEvent {
+                    kind: "limit_resumed".into(),
+                    provider: Some(provider.into()),
+                    window: Some(window.as_str().into()),
+                    resets_at,
+                    ..Default::default()
+                },
+            })),
+        };
+        let submitted =
+            match crate::go_named::submit_input_in_tx(&mut *conn, &request, &choice, now, context)
+                .await
+            {
+                Ok(submitted) => submitted,
+                Err(crate::go_named::NamedError::Db(error)) => return Err(error),
+                Err(crate::go_named::NamedError::Submit(SubmitError::Db(error))) => {
+                    return Err(error);
+                }
+                Err(crate::go_named::NamedError::Submit(SubmitError::KeyRaceLost)) => {
+                    return Err(sqlx::Error::Protocol(
+                        "named wake submit lost key race".into(),
+                    ));
+                }
+                Err(_) => {
+                    sqlx::query("rollback to savepoint named_wake_continue")
+                        .execute(&mut *conn)
+                        .await?;
+                    sqlx::query("release savepoint named_wake_continue")
+                        .execute(&mut *conn)
+                        .await?;
+                    return Ok(JobOutcome::Retry {
+                        at: now + delta(verify_delay(config, job.attempts))?,
+                        poll: false,
+                    });
+                }
+            };
+        sqlx::query("release savepoint named_wake_continue")
+            .execute(&mut *conn)
+            .await?;
         resume_pending = false;
         sqlx::query("update conversations set resume_pending=false,resume_intent_generation=resume_intent_generation+case when resume_pending then 1 else 0 end where id=$1")
             .bind(id)
             .execute(&mut *conn)
             .await?;
-        let text = resume_text
-            .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| config.default_resume_text.clone());
-        let resets_at = payload.resets_at.or(episode_wake_at);
+        input_id = Some(submitted.input_id);
+        named_submitted = true;
+    } else if deferred_hold
+        && let Some(i) = queue
+            .hold_reasons
+            .0
+            .iter()
+            .position(|h| is_quota(h, provider, account, window.as_str()))
+    {
+        queue.hold_reasons.0.remove(i);
+        bump_hold_epoch_in_tx(&mut *conn, job.owner_id, id, &reason_key, now).await?;
+    }
+    if !queue_saved {
+        queue.save(conn, &slot, None, correlation_id).await?;
+    }
+    // Удержание снято здесь; доставка сама перепроверит оставшиеся удержания.
+    release_held_notifications_in_tx(conn, id, now).await?;
+    if skipped.is_none() && !named_submitted {
+        resume_pending = false;
+        sqlx::query("update conversations set resume_pending=false,resume_intent_generation=resume_intent_generation+case when resume_pending then 1 else 0 end where id=$1")
+            .bind(id)
+            .execute(&mut *conn)
+            .await?;
         let request = SubmitInput {
             owner_id: job.owner_id,
             conversation_id: id,
@@ -5128,7 +5320,7 @@ pub async fn handle_wake_in_tx(
             Err(SubmitError::Db(e)) => return Err(e),
             Err(_) => return Err(sqlx::Error::Protocol("wake submit rejected".into())),
         }
-    } else {
+    } else if skipped.is_some() {
         sqlx::query(
             "update conversations set resume_pending=$2,resume_intent_generation=resume_intent_generation+case when resume_pending and not $2 then 1 else 0 end where id=$1 and resume_pending<>$2",
         )
@@ -5296,7 +5488,16 @@ pub async fn handle_limit_check_in_tx(
     if !canterlot_proto::limits::valid_account(account) {
         return Ok(JobOutcome::Cancelled("invalid_payload"));
     }
-    limits::lock_provider(conn, provider, account).await?;
+    let named =
+        crate::quota_lifecycle::is_named_pair_in_tx(&mut *conn, job.owner_id, provider, account)
+            .await?;
+    if named {
+        crate::go_usage::lock_poll_pair_in_tx(&mut *conn, job.owner_id, account).await?;
+        crate::go_usage::lock_or_create_poll_state_in_tx(&mut *conn, job.owner_id, account, now)
+            .await?;
+    } else {
+        limits::lock_provider(conn, provider, account).await?;
+    }
     let (active, entered, observed): (bool, Time, Time) = sqlx::query_as(
         "select weekly_reserve_active,weekly_reserve_resets_at,weekly_observed_at from provider_limits where provider=$1 and account=$2",
     )
@@ -5346,9 +5547,19 @@ pub async fn handle_limit_check_in_tx(
         .get(attempt)
         .copied()
         .unwrap_or_else(|| floor(config, provider));
+    if named {
+        crate::go_usage::request_poll_with_interval_in_tx(
+            &mut *conn,
+            job.owner_id,
+            account,
+            crate::go_usage::configured_floor(config),
+            now,
+        )
+        .await?;
+    }
     Ok(JobOutcome::Retry {
         at: now + delta(wait)?,
-        poll: true,
+        poll: !named,
     })
 }
 
@@ -7219,10 +7430,19 @@ pub async fn request_poll(
     min_interval: Duration,
     now: DateTime<Utc>,
 ) -> Result<bool, sqlx::Error> {
-    Ok(
-        request_poll_outcome(pool, registry, provider, account, min_interval, false, now).await?
-            == PollRequest::Sent,
+    let limits = LimitsConfig::default();
+    Ok(request_poll_outcome_with_limits(
+        pool,
+        registry,
+        &limits,
+        provider,
+        account,
+        min_interval,
+        false,
+        now,
     )
+    .await?
+        == PollRequest::Sent)
 }
 
 /// Опрос идёт только на подключённую машину, чей харнесс провайдера держит эту
@@ -7236,6 +7456,56 @@ pub async fn request_poll_outcome(
     owner_refresh: bool,
     now: DateTime<Utc>,
 ) -> Result<PollRequest, sqlx::Error> {
+    let limits = LimitsConfig::default();
+    request_poll_outcome_with_limits(
+        pool,
+        registry,
+        &limits,
+        provider,
+        account,
+        min_interval,
+        owner_refresh,
+        now,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn request_poll_outcome_with_limits(
+    pool: &PgPool,
+    registry: &Registry,
+    limits: &LimitsConfig,
+    provider: &str,
+    account: &str,
+    min_interval: Duration,
+    owner_refresh: bool,
+    now: DateTime<Utc>,
+) -> Result<PollRequest, sqlx::Error> {
+    let owners: Vec<Uuid> = sqlx::query_scalar(
+        "select owner_id from quota_pair_lifecycle
+          where provider=$1 and account=$2 and mode='named'
+          order by owner_id",
+    )
+    .bind(provider)
+    .bind(account)
+    .fetch_all(&mut *pool.acquire().await?)
+    .await?;
+    if !owners.is_empty() {
+        let mut tx = crate::db::begin(pool).await?;
+        for owner_id in owners {
+            crate::go_usage::request_poll_with_interval_in_tx(
+                &mut tx,
+                owner_id,
+                account,
+                crate::go_usage::configured_floor(limits),
+                now,
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        crate::go_usage::notify_poll_demand();
+        return Ok(PollRequest::Sent);
+    }
     let machines =
         limits::offering_machines(&mut *pool.acquire().await?, provider, account).await?;
     let Some(sender) = machines

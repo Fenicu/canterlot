@@ -775,6 +775,11 @@ async fn submit_attempt(
     author: Author,
     direct_owner_input: bool,
 ) -> Result<Attempt, SubmitError> {
+    if crate::go_named::is_named_conversation_in_tx(&mut *conn, req.conversation_id).await? {
+        return Err(SubmitError::InvalidRequest {
+            reason: "named_conversation",
+        });
+    }
     match idempotency::lookup(conn, req.owner_id, &req.idempotency_key, OPERATION, hash).await? {
         Begin::Replay(response) => return replay(response).map(Attempt::Submitted),
         Begin::Conflict => return Err(SubmitError::IdempotencyConflict),

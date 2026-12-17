@@ -102,6 +102,9 @@ pub const CAPABILITY_SESSION_CATALOG_OPENCODE_V1: &str = "session_catalog_openco
 /// заменяемого слота `LimitsReport`. В производстве объявляется отдельно после
 /// совместной приёмки; тестовый стенд включает её явно.
 pub const CAPABILITY_GO_USAGE_POLL_V1: &str = "go_usage_poll_v1";
+/// Именованные команды Go (`GoStart`/`GoInput`/`GoSteer`) на соединении.
+/// Старый воркер без неё никогда не получает именованный вид или его обычную подмену.
+pub const CAPABILITY_GO_EXECUTION_V1: &str = "go_execution_v1";
 
 /// Возможность каталога сессии ровно для этого харнесса; прочие не поддержаны.
 pub fn session_catalog_capability(harness: &str) -> Option<&'static str> {

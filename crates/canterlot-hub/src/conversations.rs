@@ -2443,6 +2443,9 @@ pub async fn change_settings(
     let request = json!({"id": id, "settings": patch});
     let requested_model = request["settings"]["model"].as_str().map(str::to_owned);
     Ok(idempotency::run_in_tx(pool, owner_id, key, "change_settings", &request, Some(id), move |conn| Box::pin(async move {
+        if crate::go_named::is_named_conversation_in_tx(&mut *conn, id).await? {
+            return Err(SettingsError::MidsessionUnsupported);
+        }
          prelock_settings_model_pairs_in_tx(&mut *conn, owner_id, id, requested_model.as_deref()).await?;
         sqlx::query("select q.conversation_id from queue_state q join conversations c on c.id=q.conversation_id where c.id=$1 and c.owner_id=$2 for update of q").bind(id).bind(owner_id).fetch_optional(&mut *conn).await?.ok_or(SettingsError::NotFound)?;
                 let row = sqlx::query("select c.*, m.capabilities, h.models, h.permission_modes, h.sandbox_unavailable, h.settings_midsession, h.settings_midsession_effort from conversations c join machines m on m.id=c.machine_id left join machine_harnesses h on h.machine_id=c.machine_id and h.harness=c.harness where c.id=$1 and c.owner_id=$2 for no key update of c").bind(id).bind(owner_id).fetch_optional(&mut *conn).await?.ok_or(SettingsError::NotFound)?;

@@ -316,6 +316,251 @@ pub async fn turn_binding_in_tx(
     }))
 }
 
+/// Итог поиска доверенной привязки хода по устойчивому идентификатору команды.
+/// Отсутствие строки — прежний путь; несовпадение формы или содержимого —
+/// устаревший/чужой факт, который не должен ни маршрутизироваться, ни падать
+/// в старый владельческий канал.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TurnAuthorityLookup {
+    Absent,
+    Invalid,
+    Valid(Box<TurnAuthority>),
+}
+
+/// Доверенная привязка хода, проверенная по команде, разговору, машине и
+/// исполнению. Модель берётся из неизменяемого назначения выдачи, если оно
+/// однозначно; `None` значит, что модель этим путём не доказана.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TurnAuthority {
+    pub binding: TurnBinding,
+    pub conversation_id: Uuid,
+    pub execution_id: Uuid,
+    pub execution_generation: i64,
+    pub conversation_harness: String,
+    pub model: Option<String>,
+    pub legacy_binding: Option<crate::quota_identity::BindingIdentity>,
+}
+
+/// Найти и проверить устойчивую привязку хода по команде и фактическому
+/// исполнению машины. Никакие старые эвристики меток и разрешения снимка здесь
+/// не участвуют: только назначение хода, команда, разговор и исполнение.
+pub(crate) async fn authoritative_turn_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    machine_id: Uuid,
+    turn_id: Uuid,
+) -> Result<TurnAuthorityLookup, sqlx::Error> {
+    if owner_id.is_nil() || machine_id.is_nil() || turn_id.is_nil() {
+        return Ok(TurnAuthorityLookup::Invalid);
+    }
+    let binding = match turn_binding_in_tx(&mut *conn, turn_id).await? {
+        Some(binding) => binding,
+        None => return Ok(TurnAuthorityLookup::Absent),
+    };
+    type TurnCommandRow = (
+        String,
+        Uuid,
+        Uuid,
+        Option<Uuid>,
+        Option<i64>,
+        Uuid,
+        Uuid,
+        String,
+        Option<i64>,
+        Option<Uuid>,
+    );
+    let row: Option<TurnCommandRow> = sqlx::query_as(
+        "select c.kind, c.machine_id, c.conversation_id, c.execution_id,
+                c.execution_generation, conv.owner_id, conv.machine_id, conv.harness,
+                e.generation, e.conversation_id
+           from commands c
+           join conversations conv on conv.id=c.conversation_id
+           left join executions e on e.id=c.execution_id
+          where c.id=$1",
+    )
+    .bind(turn_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((
+        kind,
+        command_machine,
+        command_conversation,
+        command_execution,
+        command_generation,
+        conv_owner,
+        conv_machine,
+        conv_harness,
+        execution_generation,
+        execution_conversation,
+    )) = row
+    else {
+        return Ok(TurnAuthorityLookup::Invalid);
+    };
+    if binding.owner_id != owner_id
+        || binding.conversation_id != command_conversation
+        || kind != "go_input"
+        || command_machine != machine_id
+        || conv_owner != owner_id
+        || conv_machine != machine_id
+        || conv_harness != binding.harness
+        || binding.pair.subscription != GO_SUBSCRIPTION
+    {
+        return Ok(TurnAuthorityLookup::Invalid);
+    }
+    let Some(execution_id) = command_execution else {
+        return Ok(TurnAuthorityLookup::Invalid);
+    };
+    let Some(generation) = execution_generation else {
+        return Ok(TurnAuthorityLookup::Invalid);
+    };
+    if generation <= 0
+        || command_generation != Some(generation)
+        || execution_conversation != Some(command_conversation)
+    {
+        return Ok(TurnAuthorityLookup::Invalid);
+    }
+    if !quota_lifecycle::is_named_pair_in_tx(
+        &mut *conn,
+        owner_id,
+        &binding.pair.subscription,
+        &binding.pair.account,
+    )
+    .await?
+    {
+        return Ok(TurnAuthorityLookup::Invalid);
+    }
+    let Some(command_binding) = crate::go_named::command_binding_in_tx(&mut *conn, turn_id).await?
+    else {
+        return Ok(TurnAuthorityLookup::Invalid);
+    };
+    if command_binding.command_id != turn_id
+        || command_binding.kind != "go_input"
+        || command_binding.conversation_id != binding.conversation_id
+        || command_binding.machine_id != machine_id
+        || command_binding.harness != binding.harness
+        || command_binding.account != binding.pair.account
+        || command_binding.execution_id != Some(execution_id)
+        || command_binding.execution_generation != Some(generation)
+        || command_binding.model.is_empty()
+    {
+        return Ok(TurnAuthorityLookup::Invalid);
+    }
+    let pricing_matches = matches!(
+        (command_binding.pricing.as_str(), binding.billing),
+        ("paid", TurnBilling::Paid) | ("free", TurnBilling::Free)
+    );
+    if !pricing_matches {
+        return Ok(TurnAuthorityLookup::Invalid);
+    }
+    let Some(execution_binding) =
+        crate::go_named::execution_binding_in_tx(&mut *conn, execution_id).await?
+    else {
+        return Ok(TurnAuthorityLookup::Invalid);
+    };
+    // Модель, цена и поколение каталога в строке исполнения описывают его старт.
+    // Более поздняя команда того же профиля может законно сменить модель или
+    // тариф, не заменяя исполнение: сверяем её собственные точные факты с
+    // назначением хода выше, а здесь требуем лишь неизменяемую идентичность.
+    if execution_binding.execution_id != execution_id
+        || execution_binding.conversation_id != command_binding.conversation_id
+        || execution_binding.execution_generation != generation
+        || execution_binding.machine_id != command_binding.machine_id
+        || execution_binding.harness != command_binding.harness
+        || execution_binding.account != command_binding.account
+        || execution_binding.profile_id != command_binding.profile_id
+        || execution_binding.binding_revision != command_binding.binding_revision
+    {
+        return Ok(TurnAuthorityLookup::Invalid);
+    }
+    let Some(chat_binding) =
+        crate::go_named::chat_binding_in_tx(&mut *conn, command_binding.conversation_id).await?
+    else {
+        return Ok(TurnAuthorityLookup::Invalid);
+    };
+    if chat_binding.owner_id != owner_id
+        || chat_binding.machine_id != command_binding.machine_id
+        || chat_binding.harness != command_binding.harness
+        || chat_binding.account != command_binding.account
+        || chat_binding.profile_id != command_binding.profile_id
+    {
+        return Ok(TurnAuthorityLookup::Invalid);
+    }
+    Ok(TurnAuthorityLookup::Valid(Box::new(TurnAuthority {
+        binding,
+        conversation_id: command_conversation,
+        execution_id,
+        execution_generation: generation,
+        conversation_harness: conv_harness,
+        model: Some(command_binding.model),
+        legacy_binding: None,
+    })))
+}
+
+/// Разговор с именованной привязкой хода: старые журнальные показания такого
+/// харнесса больше не считаются авторитетным каналом пары.
+pub(crate) async fn conversation_is_named_turn_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    conversation_id: Uuid,
+    harness: &str,
+) -> Result<bool, sqlx::Error> {
+    if owner_id.is_nil()
+        || conversation_id.is_nil()
+        || !crate::quota_identity::valid_harness(harness)
+    {
+        return Ok(false);
+    }
+    let named: bool = sqlx::query_scalar(
+        "select exists(
+           select 1 from quota_turn_assignments a
+             join quota_pair_lifecycle l
+               on l.owner_id=a.owner_id and l.provider=a.subscription and l.account=a.account
+            where a.owner_id=$1 and a.conversation_id=$2 and a.harness=$3
+              and l.mode='named')
+           or exists(
+           select 1 from go_chat_bindings g
+            where g.owner_id=$1 and g.conversation_id=$2 and g.harness=$3)
+           or exists(
+           select 1 from go_command_bindings b
+             join quota_pair_lifecycle l
+               on l.owner_id=$1 and l.provider='opencode' and l.account=b.account
+            where b.conversation_id=$2 and b.harness=$3 and l.mode='named')",
+    )
+    .bind(owner_id)
+    .bind(conversation_id)
+    .bind(harness)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(named)
+}
+
+/// Проверить, что исполнение относится к разговору с именованной привязкой.
+pub(crate) async fn execution_is_named_turn_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    machine_id: Uuid,
+    execution_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    if owner_id.is_nil() || machine_id.is_nil() || execution_id.is_nil() {
+        return Ok(false);
+    }
+    let row: Option<(Uuid, String)> = sqlx::query_as(
+        "select e.conversation_id, c.harness
+           from executions e
+           join conversations c on c.id=e.conversation_id
+          where e.id=$1 and c.owner_id=$2 and c.machine_id=$3",
+    )
+    .bind(execution_id)
+    .bind(owner_id)
+    .bind(machine_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((conversation_id, harness)) = row else {
+        return Ok(false);
+    };
+    conversation_is_named_turn_in_tx(&mut *conn, owner_id, conversation_id, &harness).await
+}
+
 /// Явная регистрация хода именованной паре. Повтор с тем же содержимым —
 /// идемпотентный replay, другое содержимое того же хода отклоняется: пара и
 /// тарификация неизменяемы с момента назначения.
@@ -660,12 +905,13 @@ pub async fn lock_poll_state_existing_in_tx(
     Ok(())
 }
 
-/// Шов будущей интеграции #448: вызывается только после COMMIT транзакции,
-/// сохранившей потребность в опросе. Родитель заменит тело на
-/// `crate::go_usage::notify_poll_demand()`; сохранённый `pending_refresh`
-/// остаётся запасным сканом, поэтому без вызова ничего не теряется.
+/// Разбудить прямой опрос после COMMIT транзакции, сохранившей потребность.
+/// Сохранённый `pending_refresh` остаётся запасным сканом, поэтому потерянный
+/// сигнал не теряет запрос.
 #[inline]
-pub(crate) fn notify_poll_demand_after_commit() {}
+pub(crate) fn notify_poll_demand_after_commit() {
+    crate::go_usage::notify_poll_demand();
+}
 
 #[cfg(test)]
 mod tests;

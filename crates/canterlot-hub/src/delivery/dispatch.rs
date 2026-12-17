@@ -41,6 +41,9 @@ pub enum BlockReason {
     /// Конфликт или потерянная цель ручной привязки: автоматический запуск ждёт,
     /// пока владелец исправит привязку; неизвестность не считается разрешением.
     BindingConflict,
+    /// Именованная команда Go не может быть выдана по указанной причине; исход
+    /// виден вызывающему явно, без подмены обычной командой и без повтора вслепую.
+    NamedBinding(&'static str),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -195,8 +198,32 @@ pub async fn dispatch_next(
     gate: GateInputs,
     correlation_id: Uuid,
 ) -> Result<DispatchOutcome, sqlx::Error> {
+    dispatch_next_with_named_context(pool, conversation_id, gate, None, correlation_id).await
+}
+
+/// Выдача с доверенным контекстом именованной пары: текущее соединение,
+/// поколение восстановления, свежесть и шов политики. Без него именованный чат
+/// закрыт явной блокировкой, а обычный путь работает как прежде.
+pub async fn dispatch_next_with_named_context(
+    pool: &PgPool,
+    conversation_id: Uuid,
+    gate: GateInputs,
+    named_context: Option<crate::go_named::NamedValidationContext>,
+    correlation_id: Uuid,
+) -> Result<DispatchOutcome, sqlx::Error> {
     crate::db::in_tx(pool, move |conn| {
         Box::pin(async move {
+    if let Some(outcome) = crate::go_named::dispatch_named_next_in_tx(
+        &mut *conn,
+        conversation_id,
+        gate.clone(),
+        named_context.as_ref(),
+        correlation_id,
+    )
+    .await?
+    {
+        return Ok(outcome);
+    }
     let mut queue: LockedQueue =
         sqlx::query_as("select * from queue_state where conversation_id = $1 for update")
             .bind(conversation_id)

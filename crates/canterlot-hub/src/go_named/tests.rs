@@ -1,0 +1,2540 @@
+use super::*;
+
+use std::time::Duration;
+
+use canterlot_proto::go_declarations::SCHEMA_VERSION;
+use canterlot_proto::worker::v1::{
+    GoCatalogState, GoDeclarations, GoLaunchDeclaration, GoSourceDeclaration, GoSourceState,
+    GoUsagePollResult, GoUsagePollSuccess, GoUsagePollWindow, GoUsageWindowStatus,
+    command as proto_command,
+};
+use chrono::Duration as ChronoDuration;
+use sqlx::PgPool;
+
+use crate::config::HubTimers;
+use crate::delivery::ContentBlock;
+use crate::delivery::dispatch::BlockReason;
+use crate::delivery::receipts::{
+    ApplyOutcome, InputReceipt, apply_input_receipt, apply_run_finished,
+};
+use crate::go_declarations::{self, DeclarationOutcome};
+use crate::go_usage::{
+    self, AuthenticatedConnection, PollReplyTrust, PollSource, PollStart, PollStartRequest,
+    RecordedPollReply,
+};
+use crate::model::{ExecutionState, InputState, RunSlot};
+use crate::outbox::{self, CommandRow, OutboxError};
+use crate::quota_identity::QuotaPair;
+use crate::quota_lifecycle::GO_SUBSCRIPTION;
+use crate::quota_turns::{self, TurnCompletion};
+use crate::testkit::{self, Seed};
+
+type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+const PROFILE: Uuid = Uuid::from_u128(0x4520_0000_0000_7000_8000_0000_0000_0001);
+const REV_A: Uuid = Uuid::from_u128(0x4520_0000_0000_7000_8000_0000_0000_0002);
+const REV_B: Uuid = Uuid::from_u128(0x4520_0000_0000_7000_8000_0000_0000_0003);
+const CONNECTION: Uuid = Uuid::from_u128(0x4520_0000_0000_7000_8000_0000_0000_0004);
+const RESTORE: Uuid = Uuid::from_u128(0x4520_0000_0000_7000_8000_0000_0000_0005);
+const ACCOUNT: &str = "go-primary";
+const MODEL_PAID: &str = "opencode-go/deepseek-v4.1-flash";
+const MODEL_FREE: &str = "opencode-go/subq-savant-1.4-free";
+const CANARY: &str = "PRIVATE_NAMED_GO_BODY_CANARY";
+
+fn at(seconds: i64) -> DateTime<Utc> {
+    Utc::now() - ChronoDuration::seconds(60) + ChronoDuration::seconds(seconds)
+}
+
+fn text(value: &str) -> Vec<ContentBlock> {
+    vec![ContentBlock::Text { text: value.into() }]
+}
+
+fn gate() -> GateInputs {
+    GateInputs {
+        machine_available: true,
+        machine_reconciled: true,
+        session_capabilities: vec!["pilot_v1".into(), "go_execution_v1".into()],
+    }
+}
+
+fn old_gate() -> GateInputs {
+    GateInputs {
+        machine_available: true,
+        machine_reconciled: true,
+        session_capabilities: vec!["pilot_v1".into()],
+    }
+}
+
+struct TestAuthority;
+
+impl NamedAuthority for TestAuthority {
+    fn authorize<'a>(
+        &'a self,
+        _conn: &'a mut sqlx::PgConnection,
+        _conversation_id: Uuid,
+        _choice: &'a AuthorizedGoChoice,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), NamedError>> + Send + 'a>>
+    {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn resolve_price<'a>(
+        &'a self,
+        _conn: &'a mut sqlx::PgConnection,
+        _owner_id: Uuid,
+        model: &'a str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<GoPricing, NamedError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            Ok(if model.ends_with("-free") {
+                GoPricing::Free
+            } else {
+                GoPricing::Paid
+            })
+        })
+    }
+}
+
+fn validation_context_with_stale(stale_after: Duration) -> NamedValidationContext {
+    NamedValidationContext::with_authority(
+        CONNECTION,
+        RESTORE,
+        stale_after,
+        std::sync::Arc::new(TestAuthority),
+    )
+}
+
+fn validation_context() -> NamedValidationContext {
+    validation_context_with_stale(Duration::from_secs(300))
+}
+
+async fn declarations(
+    pool: &PgPool,
+    owner: Uuid,
+    machine: Uuid,
+    profile: Uuid,
+    revision: Uuid,
+    models: &[&str],
+) -> TestResult {
+    declarations_on(pool, owner, machine, CONNECTION, profile, revision, models).await
+}
+
+async fn declarations_on(
+    pool: &PgPool,
+    owner: Uuid,
+    machine: Uuid,
+    connection_id: Uuid,
+    profile: Uuid,
+    revision: Uuid,
+    models: &[&str],
+) -> TestResult {
+    let mut tx = crate::db::begin(pool).await?;
+    let outcome = go_declarations::apply_report_declarations_in_tx(
+        &mut tx,
+        owner,
+        machine,
+        connection_id,
+        RESTORE,
+        true,
+        Some(&GoDeclarations {
+            schema_version: SCHEMA_VERSION,
+            sources: vec![GoSourceDeclaration {
+                account: ACCOUNT.into(),
+                profile_id: profile.to_string(),
+                binding_revision: revision.to_string(),
+                source_state: GoSourceState::Ready as i32,
+            }],
+            launches: vec![GoLaunchDeclaration {
+                harness: "opencode".into(),
+                account: ACCOUNT.into(),
+                profile_id: profile.to_string(),
+                binding_revision: revision.to_string(),
+                catalog_state: GoCatalogState::Ready as i32,
+                models: models.iter().map(|model| (*model).to_owned()).collect(),
+            }],
+        }),
+        at(0),
+    )
+    .await?;
+    assert!(matches!(outcome, DeclarationOutcome::Applied { .. }));
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn mark_named(pool: &PgPool, owner: Uuid, machine: Uuid) -> TestResult {
+    sqlx::query(
+        "insert into quota_pair_lifecycle
+           (owner_id, provider, account, mode, converted_at, confirmation_id,
+            polling_machine_id, updated_at)
+         values($1,'opencode',$2,'named',$3,$4,$5,$3)
+         on conflict (owner_id, provider, account) do update set
+           mode='named', converted_at=excluded.converted_at,
+           confirmation_id=excluded.confirmation_id,
+           polling_machine_id=excluded.polling_machine_id,
+           updated_at=excluded.updated_at",
+    )
+    .bind(owner)
+    .bind(ACCOUNT)
+    .bind(at(0))
+    .bind(Uuid::now_v7())
+    .bind(machine)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn publish_snapshot(
+    pool: &PgPool,
+    owner: Uuid,
+    machine: Uuid,
+    profile: Uuid,
+    revision: Uuid,
+) -> TestResult {
+    publish_snapshot_on(pool, owner, machine, profile, revision, CONNECTION).await
+}
+
+async fn publish_snapshot_on(
+    pool: &PgPool,
+    owner: Uuid,
+    machine: Uuid,
+    profile: Uuid,
+    revision: Uuid,
+    connection_id: Uuid,
+) -> TestResult {
+    let connection = AuthenticatedConnection {
+        machine_id: machine,
+        connection_id,
+    };
+    let mut tx = crate::db::begin(pool).await?;
+    go_usage::set_poll_source_in_tx(
+        &mut tx,
+        owner,
+        ACCOUNT,
+        PollSource {
+            machine_id: machine,
+            profile_id: profile,
+            binding_revision: revision,
+        },
+        at(0),
+    )
+    .await?;
+    sqlx::query("update go_usage_poll_state set next_due_at=null where owner_id=$1 and account=$2")
+        .bind(owner)
+        .bind(ACCOUNT)
+        .execute(&mut *tx)
+        .await?;
+    go_usage::request_poll_in_tx(&mut tx, owner, ACCOUNT, at(0)).await?;
+    tx.commit().await?;
+    let mut tx = crate::db::begin(pool).await?;
+    let started = match go_usage::start_poll_in_tx(
+        &mut tx,
+        &PollStartRequest {
+            owner_id: owner,
+            account: ACCOUNT.into(),
+            connection,
+            restore_generation: RESTORE,
+            reply_deadline: at(60),
+        },
+        at(0),
+    )
+    .await?
+    {
+        PollStart::Started(started) => started,
+        other => panic!("expected started poll, got {other:?}"),
+    };
+    tx.commit().await?;
+    let window = |percent: u32, reset: DateTime<Utc>| GoUsagePollWindow {
+        status: GoUsageWindowStatus::Ok as i32,
+        percent: Some(percent),
+        resets_at_seconds: u64::try_from(reset.timestamp()).expect("positive reset"),
+        resets_at_nanos: reset.timestamp_subsec_nanos(),
+    };
+    let fetched = at(2);
+    let reply = GoUsagePollResult {
+        account: started.request.account.clone(),
+        profile_id: started.request.profile_id.to_string(),
+        binding_revision: started.request.binding_revision.to_string(),
+        attempt: started.request.attempt,
+        restore_generation: started.request.restore_generation.to_string(),
+        connection_id: started.request.connection_id.to_string(),
+        success: Some(GoUsagePollSuccess {
+            fetched_at_ms: u64::try_from(fetched.timestamp_millis()).expect("positive ms"),
+            rolling: Some(window(30, fetched + ChronoDuration::hours(4))),
+            weekly: Some(window(40, fetched + ChronoDuration::days(6))),
+            monthly: Some(window(20, fetched + ChronoDuration::days(20))),
+        }),
+        failure: None,
+    };
+    let mut tx = crate::db::begin(pool).await?;
+    let recorded = go_usage::record_reply_in_tx(
+        &mut tx,
+        PollReplyTrust {
+            owner_id: owner,
+            connection,
+            restore_generation: RESTORE,
+            hub_received_at: at(6),
+            next_due_at: at(300),
+        },
+        &reply,
+    )
+    .await?;
+    assert!(matches!(recorded, RecordedPollReply::Published { .. }));
+    tx.commit().await?;
+    Ok(())
+}
+
+struct Env {
+    pool: PgPool,
+    seed: Seed,
+    choice: AuthorizedGoChoice,
+}
+
+async fn choice_for(
+    pool: &PgPool,
+    seed: &Seed,
+    profile: Uuid,
+    revision: Uuid,
+    model: &str,
+    pricing: GoPricing,
+) -> Result<AuthorizedGoChoice, NamedError> {
+    let mut conn = pool.acquire().await.map_err(NamedError::Db)?;
+    let launch = go_declarations::load_launch_set_in_tx(
+        &mut conn,
+        seed.owner_id,
+        seed.machine_id,
+        CONNECTION,
+        RESTORE,
+        "opencode",
+        ACCOUNT,
+    )
+    .await?
+    .ok_or(NamedError::DeclarationMissing)?;
+    Ok(AuthorizedGoChoice::new(
+        seed.owner_id,
+        seed.machine_id,
+        "opencode",
+        ACCOUNT,
+        profile,
+        revision,
+        launch.account_revision,
+        launch.catalog_generation,
+        model,
+        pricing,
+    ))
+}
+
+async fn setup(
+    model: &str,
+    pricing: GoPricing,
+) -> Result<Env, Box<dyn std::error::Error + Send + Sync>> {
+    let pool = testkit::db().await;
+    let seed = testkit::seed(&pool).await;
+    sqlx::query(
+        "insert into installation(installation_id,restore_generation,owner_id)
+         values($1,$2,$3)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(RESTORE)
+    .bind(seed.owner_id)
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "update conversations set harness='opencode', model=$2, workdir='/tmp/w' where id=$1",
+    )
+    .bind(seed.conversation_id)
+    .bind(model)
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "insert into provider_limits(provider,account) values('opencode','owner')
+         on conflict do nothing",
+    )
+    .execute(&pool)
+    .await?;
+    declarations(
+        &pool,
+        seed.owner_id,
+        seed.machine_id,
+        PROFILE,
+        REV_A,
+        &[MODEL_PAID, MODEL_FREE],
+    )
+    .await?;
+    mark_named(&pool, seed.owner_id, seed.machine_id).await?;
+    publish_snapshot(&pool, seed.owner_id, seed.machine_id, PROFILE, REV_A).await?;
+    let choice = choice_for(&pool, &seed, PROFILE, REV_A, model, pricing).await?;
+    Ok(Env { pool, seed, choice })
+}
+
+async fn bind(env: &Env, choice: &AuthorizedGoChoice) -> Result<NamedChatBinding, NamedError> {
+    let mut tx = crate::db::begin(&env.pool).await.map_err(NamedError::Db)?;
+    let binding = match bind_chat_in_tx(
+        &mut tx,
+        choice.owner_id,
+        env.seed.conversation_id,
+        choice,
+        at(10),
+        &validation_context(),
+    )
+    .await
+    {
+        Ok(binding) => binding,
+        Err(error) => {
+            let _ = tx.rollback().await;
+            return Err(error);
+        }
+    };
+    tx.commit().await.map_err(NamedError::Db)?;
+    Ok(binding)
+}
+
+async fn start(
+    env: &Env,
+    choice: &AuthorizedGoChoice,
+) -> Result<StartedNamedExecution, NamedError> {
+    let mut tx = crate::db::begin(&env.pool).await.map_err(NamedError::Db)?;
+    let started = match start_execution_in_tx(
+        &mut tx,
+        choice.owner_id,
+        env.seed.conversation_id,
+        choice,
+        Uuid::now_v7(),
+        at(10),
+        &validation_context(),
+    )
+    .await
+    {
+        Ok(started) => started,
+        Err(error) => {
+            let _ = tx.rollback().await;
+            return Err(error);
+        }
+    };
+    tx.commit().await.map_err(NamedError::Db)?;
+    for state in [ExecutionState::Starting, ExecutionState::Running] {
+        crate::executions::set_state(&env.pool, started.execution_id, state, None, Uuid::now_v7())
+            .await
+            .map_err(|error| NamedError::Db(sqlx::Error::InvalidArgument(error.to_string())))?;
+    }
+    // В настоящем потоке это делает факт кадра Running; в модульном стенде старт
+    // команды закрывается тем же переходом, чтобы не висеть pending.
+    sqlx::query(
+        "update commands set delivery_state='completed', completed_at=coalesce(completed_at, now()),
+                result='{\"started\":true}'
+          where id=$1 and kind='go_start' and delivery_state<>'completed'",
+    )
+    .bind(started.command_id)
+    .execute(&env.pool)
+    .await
+    .map_err(NamedError::Db)?;
+    Ok(started)
+}
+
+async fn stop_execution(env: &Env, execution_id: Uuid) -> Result<(), NamedError> {
+    crate::executions::set_state(
+        &env.pool,
+        execution_id,
+        ExecutionState::Stopping,
+        None,
+        Uuid::now_v7(),
+    )
+    .await
+    .map_err(|error| NamedError::Db(sqlx::Error::InvalidArgument(error.to_string())))?;
+    crate::executions::set_state(
+        &env.pool,
+        execution_id,
+        ExecutionState::Stopped,
+        Some("user_stop"),
+        Uuid::now_v7(),
+    )
+    .await
+    .map_err(|error| NamedError::Db(sqlx::Error::InvalidArgument(error.to_string())))?;
+    Ok(())
+}
+
+async fn submit(
+    env: &Env,
+    choice: &AuthorizedGoChoice,
+    key: &str,
+    value: &str,
+) -> Result<SubmittedInput, NamedError> {
+    let req = SubmitInput {
+        owner_id: env.seed.owner_id,
+        conversation_id: env.seed.conversation_id,
+        idempotency_key: key.to_owned(),
+        content: text(value),
+        received_at: at(10),
+        correlation_id: Uuid::now_v7(),
+        origin: None,
+    };
+    let mut tx = crate::db::begin(&env.pool).await.map_err(NamedError::Db)?;
+    let submitted =
+        match submit_input_in_tx(&mut tx, &req, choice, at(10), &validation_context()).await {
+            Ok(submitted) => submitted,
+            Err(error) => {
+                let _ = tx.rollback().await;
+                return Err(error);
+            }
+        };
+    tx.commit().await.map_err(NamedError::Db)?;
+    Ok(submitted)
+}
+
+async fn dispatch_named(env: &Env) -> Result<DispatchOutcome, sqlx::Error> {
+    dispatch_named_next(&env.pool, env.seed.conversation_id, gate()).await
+}
+
+async fn dispatch_named_next(
+    pool: &PgPool,
+    conversation_id: Uuid,
+    gate: GateInputs,
+) -> Result<DispatchOutcome, sqlx::Error> {
+    crate::delivery::dispatch::dispatch_next_with_named_context(
+        pool,
+        conversation_id,
+        gate,
+        Some(validation_context()),
+        Uuid::now_v7(),
+    )
+    .await
+}
+
+async fn read_chat(pool: &PgPool, id: Uuid) -> Result<Option<NamedChatBinding>, sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    chat_binding_in_tx(&mut conn, id).await
+}
+
+async fn read_execution(
+    pool: &PgPool,
+    id: Uuid,
+) -> Result<Option<NamedExecutionBinding>, sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    execution_binding_in_tx(&mut conn, id).await
+}
+
+async fn read_command(pool: &PgPool, id: Uuid) -> Result<Option<NamedCommandBinding>, sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    command_binding_in_tx(&mut conn, id).await
+}
+
+async fn command_row(pool: &PgPool, id: Uuid) -> Result<CommandRow, sqlx::Error> {
+    sqlx::query_as(
+        "select id, machine_id, conversation_id, execution_id, execution_generation,
+                kind, payload, dispatch_attempt
+           from commands where id=$1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+}
+
+fn registry_with(machine: Uuid, capabilities: &[&str]) -> (Registry, testkit::FakeSession) {
+    let registry = Registry::new(HubTimers::default());
+    let session = testkit::fake_session(&registry, machine, capabilities, false);
+    (registry, session)
+}
+
+async fn command_count(pool: &PgPool, conversation: Uuid) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("select count(*) from commands where conversation_id=$1")
+        .bind(conversation)
+        .fetch_one(pool)
+        .await
+}
+
+async fn assignment_state(
+    pool: &PgPool,
+    command: Uuid,
+) -> Result<Option<(String, Option<i64>)>, sqlx::Error> {
+    sqlx::query_as("select state, completion_seq from quota_turn_assignments where turn_id=$1")
+        .bind(command)
+        .fetch_optional(pool)
+        .await
+}
+
+#[tokio::test]
+async fn named_binding_start_first_input_and_protocol_are_exact() -> TestResult {
+    let env = setup(MODEL_PAID, GoPricing::Paid).await?;
+    // Одних объявлений и каталога мало: без подтверждённой именованной пары привязки нет.
+    let mut tx = crate::db::begin(&env.pool).await?;
+    sqlx::query("delete from quota_pair_lifecycle where owner_id=$1")
+        .bind(env.seed.owner_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    assert!(matches!(
+        bind(&env, &env.choice).await,
+        Err(NamedError::PairNotNamed)
+    ));
+    mark_named(&env.pool, env.seed.owner_id, env.seed.machine_id).await?;
+
+    let chat = bind(&env, &env.choice).await?;
+    assert_eq!(chat.machine_id, env.seed.machine_id);
+    assert_eq!(chat.harness, "opencode");
+    assert_eq!(chat.account, ACCOUNT);
+    assert_eq!(chat.profile_id, PROFILE);
+    assert_eq!(chat.current_binding_revision, REV_A);
+
+    // Другое назначение того же чата — явный неизменяемый конфликт, исходная строка цела.
+    let mut wrong = env.choice.clone();
+    wrong.profile_id = Uuid::now_v7();
+    assert!(matches!(
+        bind(&env, &wrong).await,
+        Err(NamedError::ImmutableConflict("chat_binding"))
+    ));
+    let mut conn = env.pool.acquire().await?;
+    assert_eq!(
+        chat_binding_in_tx(&mut conn, env.seed.conversation_id)
+            .await?
+            .expect("chat"),
+        chat
+    );
+    drop(conn);
+
+    let started = start(&env, &env.choice).await?;
+    assert_eq!(started.generation, 1);
+    let execution = read_execution(&env.pool, started.execution_id)
+        .await?
+        .expect("execution binding");
+    assert_eq!(execution.binding_revision, REV_A);
+    assert_eq!(execution.model, MODEL_PAID);
+    assert_eq!(execution.pricing, "paid");
+    let start_command = read_command(&env.pool, started.command_id)
+        .await?
+        .expect("start command binding");
+    assert_eq!(start_command.kind, "go_start");
+    assert_eq!(start_command.execution_id, Some(started.execution_id));
+    assert_eq!(start_command.execution_generation, Some(started.generation));
+
+    let first = submit(&env, &env.choice, "first", "hello").await?;
+    let pending = read_command(&env.pool, first.command_id)
+        .await?
+        .expect("input command binding");
+    assert_eq!(pending.kind, "go_input");
+    assert_eq!(pending.execution_id, None);
+    assert_eq!(pending.model, MODEL_PAID);
+
+    // Выдача без согласованной возможности — явная блокировка, не старый запуск.
+    assert!(matches!(
+        dispatch_named_next(&env.pool, env.seed.conversation_id, old_gate()).await?,
+        DispatchOutcome::Blocked(reasons) if reasons.contains(&BlockReason::CapabilityMissing { input_id: first.input_id })
+    ));
+    let unchanged = read_command(&env.pool, first.command_id)
+        .await?
+        .expect("input command binding");
+    assert_eq!(unchanged.execution_id, None);
+
+    assert!(matches!(
+        dispatch_named(&env).await?,
+        DispatchOutcome::Dispatched { command_id, attempt: 1, execution_id, .. }
+            if command_id == first.command_id && execution_id == started.execution_id
+    ));
+
+    // Старый воркер не получает ни именованный вид, ни его обычную подмену.
+    let old_row = command_row(&env.pool, first.command_id).await?;
+    let (old_registry, _old) = registry_with(env.seed.machine_id, &["pilot_v1"]);
+    assert!(matches!(
+        outbox::to_proto_for_session(&old_row, &old_registry),
+        Err(OutboxError::CapabilityMissing)
+    ));
+    let (good_registry, _good) =
+        registry_with(env.seed.machine_id, &["pilot_v1", "go_execution_v1"]);
+    let proto = outbox::to_proto_for_session(&old_row, &good_registry)?;
+    let Some(proto_command::Kind::GoInput(go)) = &proto.kind else {
+        panic!("expected dedicated GoInput kind");
+    };
+    assert_eq!(
+        go.binding.as_ref().expect("binding").profile_id,
+        PROFILE.to_string()
+    );
+    assert_eq!(go.binding.as_ref().expect("binding").model, MODEL_PAID);
+    let dispatched = read_command(&env.pool, first.command_id)
+        .await?
+        .expect("dispatched binding");
+    assert_eq!(dispatched.execution_id, Some(started.execution_id));
+    assert_eq!(dispatched.execution_generation, Some(started.generation));
+    assert_eq!(dispatched.model, MODEL_PAID);
+    assert_eq!(
+        assignment_state(&env.pool, first.command_id).await?,
+        Some(("assigned".into(), None))
+    );
+
+    // Старт и первый ввод одного хода не удваивают нагрузку.
+    let workload = {
+        let mut conn = env.pool.acquire().await?;
+        quota_turns::turn_workload_in_tx(
+            &mut conn,
+            env.seed.owner_id,
+            &QuotaPair::new(GO_SUBSCRIPTION, ACCOUNT)?,
+        )
+        .await?
+    };
+    assert_eq!(workload.active_paid, 1);
+
+    // Старый обычный ввод в именованный чат не создаёт обходную команду.
+    let legacy = crate::delivery::submit_input(
+        &env.pool,
+        SubmitInput {
+            owner_id: env.seed.owner_id,
+            conversation_id: env.seed.conversation_id,
+            idempotency_key: "legacy".into(),
+            content: text("legacy"),
+            received_at: at(10),
+            correlation_id: Uuid::now_v7(),
+            origin: None,
+        },
+    )
+    .await;
+    assert!(matches!(
+        legacy,
+        Err(crate::delivery::SubmitError::InvalidRequest {
+            reason: "named_conversation"
+        })
+    ));
+    // Старое управление моделью тоже не проскакивает мимо именованной привязки.
+    assert!(matches!(
+        crate::conversations::change_settings(
+            &env.pool,
+            env.seed.owner_id,
+            env.seed.conversation_id,
+            "legacy-settings",
+            crate::conversations::SettingsPatch {
+                model: Some(MODEL_FREE.into()),
+                ..Default::default()
+            },
+            Uuid::now_v7(),
+        )
+        .await,
+        Err(crate::conversations::SettingsError::MidsessionUnsupported)
+    ));
+    let _ = command_count(&env.pool, env.seed.conversation_id).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_declaration_is_rejected_before_dispatch_without_overwrite() -> TestResult {
+    let env = setup(MODEL_PAID, GoPricing::Paid).await?;
+    bind(&env, &env.choice).await?;
+    let started = start(&env, &env.choice).await?;
+    let first = submit(&env, &env.choice, "stale", "hello").await?;
+    // Источник объявил новую ревизию до выдачи уже сохранённой команды.
+    declarations(
+        &env.pool,
+        env.seed.owner_id,
+        env.seed.machine_id,
+        PROFILE,
+        REV_B,
+        &[MODEL_PAID, MODEL_FREE],
+    )
+    .await?;
+    assert!(matches!(
+        dispatch_named(&env).await?,
+        DispatchOutcome::Blocked(reasons) if reasons.contains(&BlockReason::NamedBinding("declaration_changed"))
+    ));
+    let input: (String, Option<String>) =
+        sqlx::query_as("select state, reject_reason from inputs where id=$1")
+            .bind(first.input_id)
+            .fetch_one(&env.pool)
+            .await?;
+    assert_eq!(
+        input,
+        ("rejected".into(), Some("source_revision_changed".into()))
+    );
+    let binding = read_command(&env.pool, first.command_id)
+        .await?
+        .expect("binding intact");
+    assert_eq!(binding.binding_revision, REV_A);
+    assert_eq!(binding.execution_id, None);
+    let execution = read_execution(&env.pool, started.execution_id)
+        .await?
+        .expect("execution binding intact");
+    assert_eq!(execution.binding_revision, REV_A);
+    assert_eq!(assignment_state(&env.pool, first.command_id).await?, None);
+    let command: (String, i32) =
+        sqlx::query_as("select delivery_state, dispatch_attempt from commands where id=$1")
+            .bind(first.command_id)
+            .fetch_one(&env.pool)
+            .await?;
+    assert_eq!(command, ("completed".into(), 0));
+    Ok(())
+}
+
+#[tokio::test]
+async fn free_to_paid_model_switch_rechecks_price_and_quota_before_dispatch() -> TestResult {
+    let env = setup(MODEL_FREE, GoPricing::Free).await?;
+    bind(&env, &env.choice).await?;
+    let started = start(&env, &env.choice).await?;
+    let first = submit(&env, &env.choice, "first-free", "free").await?;
+    assert!(matches!(
+        dispatch_named(&env).await?,
+        DispatchOutcome::Dispatched { command_id, .. } if command_id == first.command_id
+    ));
+    for receipt in [
+        InputReceipt::Stored,
+        InputReceipt::TransmissionStarted,
+        InputReceipt::Accepted,
+    ] {
+        apply_input_receipt(&env.pool, first.command_id, 1, receipt, Uuid::now_v7()).await?;
+    }
+    apply_run_finished(
+        &env.pool,
+        started.execution_id,
+        first.command_id,
+        Uuid::now_v7(),
+    )
+    .await?;
+    {
+        let mut tx = crate::db::begin(&env.pool).await?;
+        let completion =
+            quota_turns::complete_turn_in_tx(&mut tx, env.seed.owner_id, first.command_id, at(11))
+                .await?;
+        assert!(matches!(
+            completion,
+            TurnCompletion::Completed {
+                advanced_completion: false,
+                ..
+            }
+        ));
+        tx.commit().await?;
+    }
+
+    // Явная смена модели в том же профиле: теперь платная цена и свежие окна обязательны.
+    let mut paid_choice = env.choice.clone();
+    paid_choice.model = MODEL_PAID.into();
+    paid_choice.pricing = GoPricing::Paid;
+    let second = submit(&env, &paid_choice, "second-paid", CANARY).await?;
+    let binding = read_command(&env.pool, second.command_id)
+        .await?
+        .expect("paid binding");
+    assert_eq!(binding.model, MODEL_PAID);
+    assert_eq!(binding.pricing, "paid");
+    assert_eq!(binding.execution_id, None);
+    // Пока платный снимок устарел, выдача не отправляет команду и не создаёт ход.
+    sqlx::query(
+        "update go_usage_snapshots set hub_started_at=$3, hub_received_at=$3
+          where owner_id=$1 and account=$2",
+    )
+    .bind(env.seed.owner_id)
+    .bind(ACCOUNT)
+    .bind(at(-1000))
+    .execute(&env.pool)
+    .await?;
+    assert!(matches!(
+        dispatch_named(&env).await?,
+        DispatchOutcome::Blocked(reasons) if reasons.contains(&BlockReason::NamedBinding("quota_unavailable"))
+    ));
+    assert_eq!(assignment_state(&env.pool, second.command_id).await?, None);
+    let waiting: (String, i32) =
+        sqlx::query_as("select i.state, c.dispatch_attempt from inputs i join commands c on c.id=i.command_id where i.id=$1")
+            .bind(second.input_id)
+            .fetch_one(&env.pool)
+            .await?;
+    assert_eq!(waiting, ("queued".into(), 0));
+    // Свежий снимок разрешает отправку той же неизменяемой команды.
+    sqlx::query(
+        "update go_usage_snapshots set hub_started_at=$3, hub_received_at=$4
+          where owner_id=$1 and account=$2",
+    )
+    .bind(env.seed.owner_id)
+    .bind(ACCOUNT)
+    .bind(at(0))
+    .bind(at(6))
+    .execute(&env.pool)
+    .await?;
+    assert!(matches!(
+        dispatch_named(&env).await?,
+        DispatchOutcome::Dispatched { command_id, attempt: 1, .. } if command_id == second.command_id
+    ));
+    assert_eq!(
+        assignment_state(&env.pool, second.command_id).await?,
+        Some(("assigned".into(), None))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn durable_retry_keeps_original_binding_and_refuses_retarget() -> TestResult {
+    let env = setup(MODEL_PAID, GoPricing::Paid).await?;
+    bind(&env, &env.choice).await?;
+    let a = start(&env, &env.choice).await?;
+    let first = submit(&env, &env.choice, "retry", "hello").await?;
+    assert!(matches!(
+        dispatch_named(&env).await?,
+        DispatchOutcome::Dispatched { command_id, attempt: 1, .. } if command_id == first.command_id
+    ));
+    let original = read_command(&env.pool, first.command_id)
+        .await?
+        .expect("original binding");
+    // Явный отзыв до передачи возвращает ввод в очередь; тот же command_id и привязка
+    // переживают повтор с большим номером попытки без изменения цели.
+    assert_eq!(
+        apply_input_receipt(
+            &env.pool,
+            first.command_id,
+            1,
+            InputReceipt::Withdrawn,
+            Uuid::now_v7()
+        )
+        .await?,
+        ApplyOutcome::Applied {
+            input_state: InputState::Queued
+        }
+    );
+    assert_eq!(
+        assignment_state(&env.pool, first.command_id).await?,
+        Some(("assigned".into(), None))
+    );
+    assert!(matches!(
+        dispatch_named(&env).await?,
+        DispatchOutcome::Dispatched { command_id, attempt: 2, execution_id, .. }
+            if command_id == first.command_id && execution_id == a.execution_id
+    ));
+    assert_eq!(
+        read_command(&env.pool, first.command_id).await?,
+        Some(original.clone())
+    );
+    // Тот же command_id нельзя перенацелить на новое исполнение даже с большей попыткой.
+    apply_input_receipt(
+        &env.pool,
+        first.command_id,
+        2,
+        InputReceipt::Withdrawn,
+        Uuid::now_v7(),
+    )
+    .await?;
+    stop_execution(&env, a.execution_id).await?;
+    let b = start(&env, &env.choice).await?;
+    assert_ne!(a.execution_id, b.execution_id);
+    assert!(matches!(
+        dispatch_named(&env).await?,
+        DispatchOutcome::Blocked(reasons) if reasons.contains(&BlockReason::NamedBinding("immutable_conflict"))
+    ));
+    let input: (String, Option<String>) =
+        sqlx::query_as("select state, reject_reason from inputs where id=$1")
+            .bind(first.input_id)
+            .fetch_one(&env.pool)
+            .await?;
+    assert_eq!(
+        input,
+        (
+            "rejected".into(),
+            Some("immutable_assignment_conflict".into())
+        )
+    );
+    let intact = read_command(&env.pool, first.command_id)
+        .await?
+        .expect("intact binding");
+    assert_eq!(intact, original);
+    assert_eq!(
+        assignment_state(&env.pool, first.command_id).await?,
+        Some(("cancelled".into(), None))
+    );
+    // Новый ручной ввод после смены исполнения получает новую команду и новую цель.
+    let second = submit(&env, &env.choice, "after-retarget", "fresh").await?;
+    assert!(matches!(
+        dispatch_named(&env).await?,
+        DispatchOutcome::Dispatched { command_id, attempt: 1, execution_id, .. }
+            if command_id == second.command_id && execution_id == b.execution_id
+    ));
+    Ok(())
+}
+
+async fn complete_paid_turn(env: &Env, command: Uuid) -> TestResult {
+    for receipt in [
+        InputReceipt::Stored,
+        InputReceipt::TransmissionStarted,
+        InputReceipt::Accepted,
+    ] {
+        apply_input_receipt(&env.pool, command, 1, receipt, Uuid::now_v7()).await?;
+    }
+    let execution_id: Uuid = sqlx::query_scalar("select execution_id from commands where id=$1")
+        .bind(command)
+        .fetch_one(&env.pool)
+        .await?;
+    apply_run_finished(&env.pool, execution_id, command, Uuid::now_v7()).await?;
+    let mut tx = crate::db::begin(&env.pool).await?;
+    quota_turns::complete_turn_in_tx(&mut tx, env.seed.owner_id, command, at(11)).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn rotation_requires_safe_state_and_keeps_stable_chat_identity() -> TestResult {
+    let env = setup(MODEL_PAID, GoPricing::Paid).await?;
+    bind(&env, &env.choice).await?;
+    let a = start(&env, &env.choice).await?;
+    let first = submit(&env, &env.choice, "turn", "hello").await?;
+    dispatch_named(&env).await?;
+    complete_paid_turn(&env, first.command_id).await?;
+
+    declarations(
+        &env.pool,
+        env.seed.owner_id,
+        env.seed.machine_id,
+        PROFILE,
+        REV_B,
+        &[MODEL_PAID, MODEL_FREE],
+    )
+    .await?;
+    publish_snapshot(
+        &env.pool,
+        env.seed.owner_id,
+        env.seed.machine_id,
+        PROFILE,
+        REV_B,
+    )
+    .await?;
+    let rotated = choice_for(
+        &env.pool,
+        &env.seed,
+        PROFILE,
+        REV_B,
+        MODEL_PAID,
+        GoPricing::Paid,
+    )
+    .await?;
+    assert!(rotated.account_revision > env.choice.account_revision);
+    // Живое старое исполнение закрывает ротацию этого чата.
+    assert!(matches!(
+        start(&env, &rotated).await,
+        Err(NamedError::RotationBlocked("old_execution_live"))
+    ));
+    stop_execution(&env, a.execution_id).await?;
+    let b = start(&env, &rotated).await?;
+    let chat = read_chat(&env.pool, env.seed.conversation_id)
+        .await?
+        .expect("chat");
+    assert_eq!(chat.machine_id, env.seed.machine_id);
+    assert_eq!(chat.harness, "opencode");
+    assert_eq!(chat.account, ACCOUNT);
+    assert_eq!(chat.profile_id, PROFILE);
+    assert_eq!(chat.current_binding_revision, REV_B);
+    let ex = read_execution(&env.pool, b.execution_id)
+        .await?
+        .expect("execution b");
+    assert_eq!(ex.binding_revision, REV_B);
+    let old = read_execution(&env.pool, a.execution_id)
+        .await?
+        .expect("execution a");
+    assert_eq!(old.binding_revision, REV_A);
+    // Отозванная ревизия не оживает даже при попытке старого выбора.
+    assert!(matches!(
+        start(&env, &env.choice).await,
+        Err(NamedError::DeclarationChanged(_))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn rotation_with_pending_old_command_is_refused() -> TestResult {
+    let env = setup(MODEL_PAID, GoPricing::Paid).await?;
+    bind(&env, &env.choice).await?;
+    let a = start(&env, &env.choice).await?;
+    let first = submit(&env, &env.choice, "pending-old", "hello").await?;
+    declarations(
+        &env.pool,
+        env.seed.owner_id,
+        env.seed.machine_id,
+        PROFILE,
+        REV_B,
+        &[MODEL_PAID, MODEL_FREE],
+    )
+    .await?;
+    publish_snapshot(
+        &env.pool,
+        env.seed.owner_id,
+        env.seed.machine_id,
+        PROFILE,
+        REV_B,
+    )
+    .await?;
+    let rotated = choice_for(
+        &env.pool,
+        &env.seed,
+        PROFILE,
+        REV_B,
+        MODEL_PAID,
+        GoPricing::Paid,
+    )
+    .await?;
+    stop_execution(&env, a.execution_id).await?;
+    assert!(matches!(
+        start(&env, &rotated).await,
+        Err(NamedError::RotationBlocked("old_revision_pending"))
+    ));
+    let still = read_command(&env.pool, first.command_id)
+        .await?
+        .expect("old binding");
+    assert_eq!(still.binding_revision, REV_A);
+    Ok(())
+}
+
+#[tokio::test]
+async fn receipts_track_transmission_rejection_cancellation_and_uncertain_replay() -> TestResult {
+    let env = setup(MODEL_PAID, GoPricing::Paid).await?;
+    bind(&env, &env.choice).await?;
+    let a = start(&env, &env.choice).await?;
+    let first = submit(&env, &env.choice, "first", "hello").await?;
+    dispatch_named(&env).await?;
+    apply_input_receipt(
+        &env.pool,
+        first.command_id,
+        1,
+        InputReceipt::Stored,
+        Uuid::now_v7(),
+    )
+    .await?;
+    assert_eq!(
+        assignment_state(&env.pool, first.command_id).await?,
+        Some(("assigned".into(), None))
+    );
+    apply_input_receipt(
+        &env.pool,
+        first.command_id,
+        1,
+        InputReceipt::TransmissionStarted,
+        Uuid::now_v7(),
+    )
+    .await?;
+    assert_eq!(
+        assignment_state(&env.pool, first.command_id).await?,
+        Some(("active".into(), None))
+    );
+    apply_input_receipt(
+        &env.pool,
+        first.command_id,
+        1,
+        InputReceipt::Accepted,
+        Uuid::now_v7(),
+    )
+    .await?;
+    assert_eq!(
+        slot(&env.pool, env.seed.conversation_id).await?,
+        RunSlot::Running {
+            input_id: first.input_id
+        }
+    );
+    // Повтор и старая попытка не двигают состояние и не создают новую команду.
+    let before = command_count(&env.pool, env.seed.conversation_id).await?;
+    assert_eq!(
+        apply_input_receipt(
+            &env.pool,
+            first.command_id,
+            1,
+            InputReceipt::TransmissionStarted,
+            Uuid::now_v7()
+        )
+        .await?,
+        ApplyOutcome::Ignored(crate::delivery::receipts::Ignored::NotMonotonic)
+    );
+    assert_eq!(
+        apply_input_receipt(
+            &env.pool,
+            first.command_id,
+            0,
+            InputReceipt::Accepted,
+            Uuid::now_v7()
+        )
+        .await?,
+        ApplyOutcome::Ignored(crate::delivery::receipts::Ignored::StaleAttempt)
+    );
+    assert_eq!(
+        command_count(&env.pool, env.seed.conversation_id).await?,
+        before
+    );
+
+    // #421 завершает ход по устойчивому ID команды; повтор факта не двигает счётчик.
+    apply_run_finished(&env.pool, a.execution_id, first.command_id, Uuid::now_v7()).await?;
+    let mut tx = crate::db::begin(&env.pool).await?;
+    let first_completion =
+        quota_turns::complete_turn_in_tx(&mut tx, env.seed.owner_id, first.command_id, at(11))
+            .await?;
+    assert!(matches!(
+        first_completion,
+        TurnCompletion::Completed {
+            advanced_completion: true,
+            completion_seq: Some(1),
+            ..
+        }
+    ));
+    tx.commit().await?;
+    let mut tx = crate::db::begin(&env.pool).await?;
+    let replay =
+        quota_turns::complete_turn_in_tx(&mut tx, env.seed.owner_id, first.command_id, at(12))
+            .await?;
+    assert!(matches!(replay, TurnCompletion::Replayed { .. }));
+    tx.commit().await?;
+    assert_eq!(
+        assignment_state(&env.pool, first.command_id).await?,
+        Some(("completed".into(), Some(1)))
+    );
+
+    // Неясная передача не повторяется: слот свободен, но пауза и отсутствие новой попытки.
+    let second = submit(&env, &env.choice, "second", "maybe").await?;
+    assert!(matches!(
+        dispatch_named(&env).await?,
+        DispatchOutcome::Dispatched { command_id, attempt: 1, .. } if command_id == second.command_id
+    ));
+    apply_input_receipt(
+        &env.pool,
+        second.command_id,
+        1,
+        InputReceipt::TransmissionStarted,
+        Uuid::now_v7(),
+    )
+    .await?;
+    assert_eq!(
+        assignment_state(&env.pool, second.command_id).await?,
+        Some(("active".into(), None))
+    );
+    apply_input_receipt(
+        &env.pool,
+        second.command_id,
+        1,
+        InputReceipt::AcceptanceUndetermined,
+        Uuid::now_v7(),
+    )
+    .await?;
+    let uncertain: (String, String) = sqlx::query_as(
+        "select i.state, q.pause_reasons->0->>'reason' from inputs i join queue_state q on q.conversation_id=i.conversation_id where i.id=$1",
+    )
+    .bind(second.input_id)
+    .fetch_one(&env.pool)
+    .await?;
+    assert_eq!(
+        uncertain,
+        (
+            "acceptance_unconfirmed".into(),
+            "unconfirmed_delivery".into()
+        )
+    );
+    assert_eq!(
+        assignment_state(&env.pool, second.command_id).await?,
+        Some(("uncertain".into(), None))
+    );
+    assert!(matches!(
+        dispatch_named(&env).await?,
+        DispatchOutcome::Blocked(_)
+    ));
+    let attempt: i32 = sqlx::query_scalar("select dispatch_attempt from commands where id=$1")
+        .bind(second.command_id)
+        .fetch_one(&env.pool)
+        .await?;
+    assert_eq!(attempt, 1);
+    // Позднее доказательство приёма снимает паузу без второго ввода; ход завершится один раз.
+    assert_eq!(
+        apply_input_receipt(
+            &env.pool,
+            second.command_id,
+            1,
+            InputReceipt::Accepted,
+            Uuid::now_v7()
+        )
+        .await?,
+        ApplyOutcome::Applied {
+            input_state: InputState::Accepted
+        }
+    );
+    let (input_state, pause): (String, Option<String>) = sqlx::query_as(
+        "select i.state, q.pause_reasons->0->>'reason' from inputs i join queue_state q on q.conversation_id=i.conversation_id where i.id=$1",
+    )
+    .bind(second.input_id)
+    .fetch_one(&env.pool)
+    .await?;
+    assert_eq!(input_state, "accepted");
+    assert_eq!(pause, None);
+    assert_eq!(
+        attachment_and_command_count(&env.pool, env.seed.conversation_id).await?,
+        3
+    );
+    Ok(())
+}
+
+async fn slot(pool: &PgPool, conversation: Uuid) -> Result<RunSlot, sqlx::Error> {
+    let (name, id, attempt): (String, Option<Uuid>, Option<i32>) = sqlx::query_as(
+        "select run_slot, run_slot_input_id, run_slot_attempt from queue_state where conversation_id=$1",
+    )
+    .bind(conversation)
+    .fetch_one(pool)
+    .await?;
+    RunSlot::from_columns(&name, id, attempt).map_err(|error| sqlx::Error::Decode(Box::new(error)))
+}
+
+async fn attachment_and_command_count(
+    pool: &PgPool,
+    conversation: Uuid,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("select count(*) from commands where conversation_id=$1")
+        .bind(conversation)
+        .fetch_one(pool)
+        .await
+}
+
+#[tokio::test]
+async fn rejection_and_cancel_before_transmission_remove_assignment_without_completion()
+-> TestResult {
+    let env = setup(MODEL_PAID, GoPricing::Paid).await?;
+    bind(&env, &env.choice).await?;
+    let _a = start(&env, &env.choice).await?;
+    let first = submit(&env, &env.choice, "reject", "hello").await?;
+    dispatch_named(&env).await?;
+    apply_input_receipt(
+        &env.pool,
+        first.command_id,
+        1,
+        InputReceipt::RejectedBeforeTransmission {
+            reason: "resource_limit".into(),
+        },
+        Uuid::now_v7(),
+    )
+    .await?;
+    assert_eq!(
+        assignment_state(&env.pool, first.command_id).await?,
+        Some(("cancelled".into(), None))
+    );
+    let completion_seq: i64 = sqlx::query_scalar(
+        "select completion_seq from go_usage_poll_state where owner_id=$1 and account=$2",
+    )
+    .bind(env.seed.owner_id)
+    .bind(ACCOUNT)
+    .fetch_one(&env.pool)
+    .await?;
+    assert_eq!(completion_seq, 0);
+
+    // Отзыв возвращает в очередь; отмена до передачи снимает назначение без completed.
+    let second = submit(&env, &env.choice, "withdraw", "again").await?;
+    dispatch_named(&env).await?;
+    apply_input_receipt(
+        &env.pool,
+        second.command_id,
+        1,
+        InputReceipt::Withdrawn,
+        Uuid::now_v7(),
+    )
+    .await?;
+    assert_eq!(
+        assignment_state(&env.pool, second.command_id).await?,
+        Some(("assigned".into(), None))
+    );
+    crate::delivery::control::cancel_input(
+        &env.pool,
+        env.seed.owner_id,
+        second.input_id,
+        "cancel-named",
+        Uuid::now_v7(),
+    )
+    .await?;
+    assert_eq!(
+        assignment_state(&env.pool, second.command_id).await?,
+        Some(("cancelled".into(), None))
+    );
+    let command: (String, String) =
+        sqlx::query_as("select delivery_state, last_status from commands where id=$1")
+            .bind(second.command_id)
+            .fetch_one(&env.pool)
+            .await?;
+    assert_eq!(command.0, "completed");
+    Ok(())
+}
+
+#[tokio::test]
+async fn steer_live_continuation_uses_go_steer_and_never_second_turn() -> TestResult {
+    let env = setup(MODEL_PAID, GoPricing::Paid).await?;
+    bind(&env, &env.choice).await?;
+    let a = start(&env, &env.choice).await?;
+    let first = submit(&env, &env.choice, "running", "hello").await?;
+    dispatch_named(&env).await?;
+    for receipt in [
+        InputReceipt::Stored,
+        InputReceipt::TransmissionStarted,
+        InputReceipt::Accepted,
+    ] {
+        apply_input_receipt(&env.pool, first.command_id, 1, receipt, Uuid::now_v7()).await?;
+    }
+    let second = submit(&env, &env.choice, "queued", CANARY).await?;
+    let mut tx = crate::db::begin(&env.pool).await?;
+    let steer_id = steer_input_in_tx(
+        &mut tx,
+        env.seed.owner_id,
+        env.seed.conversation_id,
+        second.input_id,
+        &env.choice,
+        Uuid::now_v7(),
+        at(10),
+        &validation_context(),
+    )
+    .await?;
+    tx.commit().await?;
+    let row = command_row(&env.pool, steer_id).await?;
+    assert_eq!(row.kind, "go_steer");
+    assert_eq!(row.dispatch_attempt, 1);
+    let binding = read_command(&env.pool, steer_id)
+        .await?
+        .expect("steer binding");
+    assert_eq!(binding.kind, "go_steer");
+    assert_eq!(binding.execution_id, Some(a.execution_id));
+    let (old_registry, _old) = registry_with(env.seed.machine_id, &["pilot_v1"]);
+    assert!(matches!(
+        outbox::to_proto_for_session(&row, &old_registry),
+        Err(OutboxError::CapabilityMissing)
+    ));
+    let (good_registry, _good) =
+        registry_with(env.seed.machine_id, &["pilot_v1", "go_execution_v1"]);
+    let proto = outbox::to_proto_for_session(&row, &good_registry)?;
+    let Some(proto_command::Kind::GoSteer(go)) = &proto.kind else {
+        panic!("expected GoSteer");
+    };
+    assert_eq!(go.binding.as_ref().expect("binding").model, MODEL_PAID);
+    assert_eq!(
+        go.steer
+            .as_ref()
+            .expect("steer")
+            .expected_running_command_id,
+        first.command_id.to_string()
+    );
+    // Вливание идёт в чужой живой ход: второй ход и второе назначение не появляются.
+    apply_input_receipt(
+        &env.pool,
+        steer_id,
+        1,
+        InputReceipt::Accepted,
+        Uuid::now_v7(),
+    )
+    .await?;
+    let second_state: String = sqlx::query_scalar("select state from inputs where id=$1")
+        .bind(second.input_id)
+        .fetch_one(&env.pool)
+        .await?;
+    assert_eq!(second_state, "accepted");
+    assert_eq!(
+        slot(&env.pool, env.seed.conversation_id).await?,
+        RunSlot::Running {
+            input_id: first.input_id
+        }
+    );
+    assert_eq!(assignment_state(&env.pool, second.command_id).await?, None);
+    let workload = {
+        let mut conn = env.pool.acquire().await?;
+        quota_turns::turn_workload_in_tx(
+            &mut conn,
+            env.seed.owner_id,
+            &QuotaPair::new(GO_SUBSCRIPTION, ACCOUNT)?,
+        )
+        .await?
+    };
+    assert_eq!(workload.active_paid, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn immutable_conflict_response_does_not_overwrite_original_and_idempotency_replays()
+-> TestResult {
+    let env = setup(MODEL_PAID, GoPricing::Paid).await?;
+    bind(&env, &env.choice).await?;
+    let a = start(&env, &env.choice).await?;
+    let first = submit(&env, &env.choice, "same-key", "first body").await?;
+    let replay = submit(&env, &env.choice, "same-key", "first body").await?;
+    assert_eq!(replay, first);
+    assert!(matches!(
+        submit(&env, &env.choice, "same-key", "different body").await,
+        Err(NamedError::ImmutableConflict("idempotency"))
+    ));
+    dispatch_named(&env).await?;
+    let original = read_command(&env.pool, first.command_id)
+        .await?
+        .expect("binding");
+    // Неизменяемые строки защищены схемой: попытка переписать назначение отклоняется.
+    let update = sqlx::query("update go_command_bindings set model=$2 where command_id=$1")
+        .bind(first.command_id)
+        .bind(MODEL_FREE)
+        .execute(&env.pool)
+        .await;
+    assert!(update.is_err());
+    let retarget = sqlx::query(
+        "update go_command_bindings set execution_id=gen_random_uuid() where command_id=$1",
+    )
+    .bind(first.command_id)
+    .execute(&env.pool)
+    .await;
+    assert!(retarget.is_err());
+    assert_eq!(
+        read_command(&env.pool, first.command_id).await?,
+        Some(original)
+    );
+    // Попытка создать второе исполнение поверх живого не переписывает исходный старт.
+    assert!(matches!(
+        start(&env, &env.choice).await,
+        Err(NamedError::Execution(crate::executions::ExecutionError::AlreadyLive { execution_id }))
+            if execution_id == a.execution_id
+    ));
+    Ok(())
+}
+
+async fn wait_backends_blocked(pool: &PgPool, holder: i32) -> Result<(), String> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "select count(*) from pg_stat_activity
+                  where datname=current_database() and $1=any(pg_blocking_pids(pid))",
+            )
+            .bind(holder)
+            .fetch_one(pool)
+            .await
+            .map_err(|error| error.to_string())?;
+            if waiting >= 1 {
+                return Ok(());
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map_err(|_| "dispatch never blocked on queue".to_owned())?
+}
+
+async fn queue_locked_nowait(pool: &PgPool, conversation: Uuid) -> Result<bool, String> {
+    let mut conn = pool.acquire().await.map_err(|error| error.to_string())?;
+    match sqlx::query(
+        "select conversation_id from queue_state where conversation_id=$1 for update nowait",
+    )
+    .bind(conversation)
+    .fetch_optional(&mut *conn)
+    .await
+    {
+        Ok(_) => Ok(false),
+        Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("55P03") => Ok(true),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+#[tokio::test]
+async fn concurrent_named_dispatch_serializes_on_queue_with_pg_barriers() -> TestResult {
+    let env = setup(MODEL_PAID, GoPricing::Paid).await?;
+    bind(&env, &env.choice).await?;
+    let _a = start(&env, &env.choice).await?;
+    let first = submit(&env, &env.choice, "race", "hello").await?;
+
+    let mut holder = crate::db::begin(&env.pool).await?;
+    sqlx::query("select conversation_id from queue_state where conversation_id=$1 for update")
+        .bind(env.seed.conversation_id)
+        .execute(&mut *holder)
+        .await?;
+    let holder_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *holder)
+        .await?;
+    let pool = env.pool.clone();
+    let conversation = env.seed.conversation_id;
+    let task = tokio::spawn(async move {
+        crate::delivery::dispatch::dispatch_next_with_named_context(
+            &pool,
+            conversation,
+            gate(),
+            Some(validation_context()),
+            Uuid::now_v7(),
+        )
+        .await
+    });
+    if let Err(error) = wait_backends_blocked(&env.pool, holder_pid).await {
+        let _ = holder.rollback().await;
+        let _ = task.await;
+        return Err(error.into());
+    }
+    if !queue_locked_nowait(&env.pool, env.seed.conversation_id).await? {
+        let _ = holder.rollback().await;
+        let _ = task.await;
+        return Err("queue was not held against NOWAIT".into());
+    }
+    holder.commit().await?;
+    let outcome = task.await.map_err(|error| error.to_string())??;
+    assert!(matches!(
+        outcome,
+        DispatchOutcome::Dispatched { command_id, attempt: 1, .. } if command_id == first.command_id
+    ));
+
+    // Второй одновременный диспетчер видит уже занятый слот и не дублирует попытку.
+    let second = submit(&env, &env.choice, "next", "second").await?;
+    let pool1 = env.pool.clone();
+    let pool2 = env.pool.clone();
+    let conversation = env.seed.conversation_id;
+    let (one, two) = tokio::join!(
+        tokio::spawn(async move {
+            crate::delivery::dispatch::dispatch_next_with_named_context(
+                &pool1,
+                conversation,
+                gate(),
+                Some(validation_context()),
+                Uuid::now_v7(),
+            )
+            .await
+        }),
+        tokio::spawn(async move {
+            crate::delivery::dispatch::dispatch_next_with_named_context(
+                &pool2,
+                conversation,
+                gate(),
+                Some(validation_context()),
+                Uuid::now_v7(),
+            )
+            .await
+        })
+    );
+    let one = one.map_err(|error| error.to_string())??;
+    let two = two.map_err(|error| error.to_string())??;
+    assert!(
+        matches!(one, DispatchOutcome::Blocked(_)) || matches!(two, DispatchOutcome::Blocked(_)),
+        "both concurrent dispatchers must not dispatch past the occupied slot: {one:?} {two:?}"
+    );
+    let attempt: i32 = sqlx::query_scalar("select dispatch_attempt from commands where id=$1")
+        .bind(second.command_id)
+        .fetch_one(&env.pool)
+        .await?;
+    assert_eq!(attempt, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn named_start_does_not_require_legacy_owner_provider_row() -> TestResult {
+    let env = setup(MODEL_PAID, GoPricing::Paid).await?;
+    sqlx::query("delete from provider_limits where provider='opencode' and account='owner'")
+        .execute(&env.pool)
+        .await?;
+    bind(&env, &env.choice).await?;
+    let started = start(&env, &env.choice).await?;
+    let binding = read_execution(&env.pool, started.execution_id)
+        .await?
+        .expect("named execution binding");
+    assert_eq!(binding.account, ACCOUNT);
+    assert_eq!(binding.model, MODEL_PAID);
+    Ok(())
+}
+
+#[tokio::test]
+async fn conflicting_second_source_and_legacy_assignment_block_this_pair() -> TestResult {
+    let env = setup(MODEL_PAID, GoPricing::Paid).await?;
+    let other_machine = Uuid::now_v7();
+    sqlx::query("insert into machines(id,owner_id,name) values($1,$2,'other-machine')")
+        .bind(other_machine)
+        .bind(env.seed.owner_id)
+        .execute(&env.pool)
+        .await?;
+    sqlx::query(
+        "insert into go_profile_sources
+           (machine_id,account,profile_id,binding_revision,source_state,account_revision,
+            connection_id,restore_generation)
+         values($1,$2,$3,$4,'ready',$5,$6,$7)",
+    )
+    .bind(other_machine)
+    .bind(ACCOUNT)
+    .bind(PROFILE)
+    .bind(REV_A)
+    .bind(env.choice.account_revision)
+    .bind(CONNECTION)
+    .bind(RESTORE)
+    .execute(&env.pool)
+    .await?;
+    assert!(
+        bind(&env, &env.choice).await.is_err(),
+        "second source of the same pair must block the pair"
+    );
+    sqlx::query("delete from go_profile_sources where machine_id=$1")
+        .bind(other_machine)
+        .execute(&env.pool)
+        .await?;
+    sqlx::query(
+        "insert into machine_harnesses(machine_id,harness,provider,title,account)
+         values($1,'opencode','opencode','opencode',$2)",
+    )
+    .bind(other_machine)
+    .bind(ACCOUNT)
+    .execute(&env.pool)
+    .await?;
+    assert!(
+        bind(&env, &env.choice).await.is_err(),
+        "conflicting legacy assignment on another machine must block the pair"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn late_receipt_never_repairs_missing_turn_assignment() -> TestResult {
+    let env = setup(MODEL_PAID, GoPricing::Paid).await?;
+    bind(&env, &env.choice).await?;
+    let _a = start(&env, &env.choice).await?;
+    let first = submit(&env, &env.choice, "missing-assignment", "hello").await?;
+    dispatch_named(&env).await?;
+    sqlx::query("delete from quota_turn_assignments where turn_id=$1")
+        .bind(first.command_id)
+        .execute(&env.pool)
+        .await?;
+    let result = apply_input_receipt(
+        &env.pool,
+        first.command_id,
+        1,
+        InputReceipt::TransmissionStarted,
+        Uuid::now_v7(),
+    )
+    .await;
+    assert!(
+        result.is_err(),
+        "late receipt must not synthesize an assignment"
+    );
+    assert_eq!(assignment_state(&env.pool, first.command_id).await?, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn receipt_locks_pair_before_queue_with_pg_barrier() -> TestResult {
+    let env = setup(MODEL_PAID, GoPricing::Paid).await?;
+    bind(&env, &env.choice).await?;
+    let _a = start(&env, &env.choice).await?;
+    let first = submit(&env, &env.choice, "pair-floor", "hello").await?;
+    dispatch_named(&env).await?;
+
+    let mut holder = crate::db::begin(&env.pool).await?;
+    go_usage::lock_poll_pair_in_tx(&mut holder, env.seed.owner_id, ACCOUNT).await?;
+    let holder_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *holder)
+        .await?;
+    let pool = env.pool.clone();
+    let command = first.command_id;
+    let task = tokio::spawn(async move {
+        apply_input_receipt(
+            &pool,
+            command,
+            1,
+            InputReceipt::TransmissionStarted,
+            Uuid::now_v7(),
+        )
+        .await
+    });
+    let blocked = tokio::time::timeout(
+        Duration::from_secs(2),
+        wait_backends_blocked(&env.pool, holder_pid),
+    )
+    .await;
+    if !matches!(blocked, Ok(Ok(()))) {
+        let _ = holder.rollback().await;
+        let _ = task.await;
+        return Err("receipt did not wait for the pair lock before the queue".into());
+    }
+    if queue_locked_nowait(&env.pool, env.seed.conversation_id).await? {
+        let _ = holder.rollback().await;
+        let _ = task.await;
+        return Err("receipt took the queue while still waiting for the pair".into());
+    }
+    holder.commit().await?;
+    task.await.map_err(|error| error.to_string())??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn outbox_claim_blocks_named_command_after_declaration_change() -> TestResult {
+    let env = setup(MODEL_PAID, GoPricing::Paid).await?;
+    bind(&env, &env.choice).await?;
+    let _a = start(&env, &env.choice).await?;
+    let first = submit(&env, &env.choice, "stale-send", "hello").await?;
+    dispatch_named(&env).await?;
+    let row = command_row(&env.pool, first.command_id).await?;
+    declarations(
+        &env.pool,
+        env.seed.owner_id,
+        env.seed.machine_id,
+        PROFILE,
+        REV_B,
+        &[MODEL_PAID, MODEL_FREE],
+    )
+    .await?;
+    let capabilities = vec!["pilot_v1".to_owned(), "go_execution_v1".to_owned()];
+    assert!(
+        outbox::claim_for_send_with_capabilities(&env.pool, &row, &capabilities)
+            .await?
+            .is_none(),
+        "outbox must re-check named eligibility before send"
+    );
+    let claimed: Option<DateTime<Utc>> =
+        sqlx::query_scalar("select dispatch_claimed_at from commands where id=$1")
+            .bind(first.command_id)
+            .fetch_one(&env.pool)
+            .await?;
+    assert_eq!(claimed, None);
+    Ok(())
+}
+
+const CONNECTION_B: Uuid = Uuid::from_u128(0x4570_0000_0000_7000_8000_0000_0000_0006);
+
+struct DenyAuthority;
+
+impl NamedAuthority for DenyAuthority {
+    fn authorize<'a>(
+        &'a self,
+        _conn: &'a mut sqlx::PgConnection,
+        _conversation_id: Uuid,
+        _choice: &'a AuthorizedGoChoice,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), NamedError>> + Send + 'a>>
+    {
+        Box::pin(async { Err(NamedError::PolicyDenied("revoked")) })
+    }
+
+    fn resolve_price<'a>(
+        &'a self,
+        _conn: &'a mut sqlx::PgConnection,
+        _owner_id: Uuid,
+        model: &'a str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<GoPricing, NamedError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            Ok(if model.ends_with("-free") {
+                GoPricing::Free
+            } else {
+                GoPricing::Paid
+            })
+        })
+    }
+}
+
+async fn bind_with_context(
+    env: &Env,
+    choice: &AuthorizedGoChoice,
+    context: &NamedValidationContext,
+) -> Result<NamedChatBinding, NamedError> {
+    let mut tx = crate::db::begin(&env.pool).await.map_err(NamedError::Db)?;
+    let binding = match bind_chat_in_tx(
+        &mut tx,
+        choice.owner_id,
+        env.seed.conversation_id,
+        choice,
+        at(10),
+        context,
+    )
+    .await
+    {
+        Ok(binding) => binding,
+        Err(error) => {
+            let _ = tx.rollback().await;
+            return Err(error);
+        }
+    };
+    tx.commit().await.map_err(NamedError::Db)?;
+    Ok(binding)
+}
+
+#[tokio::test]
+async fn current_connection_restore_strict_freshness_and_closed_authority_fail_closed() -> TestResult
+{
+    let env = setup(MODEL_PAID, GoPricing::Paid).await?;
+    let strict = validation_context_with_stale(Duration::from_secs(5));
+    assert!(matches!(
+        bind_with_context(&env, &env.choice, &strict).await,
+        Err(NamedError::QuotaUnavailable(_))
+    ));
+    let wrong_connection = NamedValidationContext::with_authority(
+        Uuid::now_v7(),
+        RESTORE,
+        Duration::from_secs(300),
+        std::sync::Arc::new(TestAuthority),
+    );
+    assert!(matches!(
+        bind_with_context(&env, &env.choice, &wrong_connection).await,
+        Err(NamedError::DeclarationMissing)
+    ));
+    let wrong_restore = NamedValidationContext::with_authority(
+        CONNECTION,
+        Uuid::now_v7(),
+        Duration::from_secs(300),
+        std::sync::Arc::new(TestAuthority),
+    );
+    assert!(matches!(
+        bind_with_context(&env, &env.choice, &wrong_restore).await,
+        Err(NamedError::DeclarationMissing)
+    ));
+    let closed = NamedValidationContext::closed(CONNECTION, RESTORE, Duration::from_secs(300));
+    assert!(matches!(
+        bind_with_context(&env, &env.choice, &closed).await,
+        Err(NamedError::PricingUnavailable)
+    ));
+    let denied = NamedValidationContext::with_authority(
+        CONNECTION,
+        RESTORE,
+        Duration::from_secs(300),
+        std::sync::Arc::new(DenyAuthority),
+    );
+    assert!(matches!(
+        bind_with_context(&env, &env.choice, &denied).await,
+        Err(NamedError::PolicyDenied("revoked"))
+    ));
+    sqlx::query(
+        "update quota_pair_lifecycle set polling_machine_id=gen_random_uuid()
+          where owner_id=$1 and account=$2",
+    )
+    .bind(env.seed.owner_id)
+    .bind(ACCOUNT)
+    .execute(&env.pool)
+    .await?;
+    assert!(matches!(
+        bind(&env, &env.choice).await,
+        Err(NamedError::PairConflict("polling_machine"))
+    ));
+    Ok(())
+}
+
+async fn release_claim(pool: &PgPool, command_id: Uuid) -> TestResult {
+    sqlx::query("update commands set dispatch_claimed_at=null where id=$1")
+        .bind(command_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn outbox_revalidation_rechecks_freshness_revocation_reconnect_and_physical_model()
+-> TestResult {
+    let env = setup(MODEL_PAID, GoPricing::Paid).await?;
+    bind(&env, &env.choice).await?;
+    let _a = start(&env, &env.choice).await?;
+    let first = submit(&env, &env.choice, "recheck-send", "hello").await?;
+    dispatch_named(&env).await?;
+    let row = command_row(&env.pool, first.command_id).await?;
+    let capabilities = vec!["pilot_v1".to_owned(), "go_execution_v1".to_owned()];
+
+    // Свежий снимок и действующая пара пропускают выдачу; более строгая свежесть — нет.
+    assert!(
+        outbox::claim_for_send_for_named_context(
+            &env.pool,
+            &row,
+            &capabilities,
+            validation_context(),
+        )
+        .await?
+        .is_some()
+    );
+    release_claim(&env.pool, first.command_id).await?;
+    assert!(
+        outbox::claim_for_send_for_named_context(
+            &env.pool,
+            &row,
+            &capabilities,
+            validation_context_with_stale(Duration::from_secs(30)),
+        )
+        .await?
+        .is_none()
+    );
+
+    // Физическая модель разговора должна совпадать с неизменяемой привязкой команды.
+    sqlx::query("update conversations set model=$2 where id=$1")
+        .bind(env.seed.conversation_id)
+        .bind(MODEL_FREE)
+        .execute(&env.pool)
+        .await?;
+    assert!(
+        outbox::claim_for_send_for_named_context(
+            &env.pool,
+            &row,
+            &capabilities,
+            validation_context(),
+        )
+        .await?
+        .is_none()
+    );
+    sqlx::query("update conversations set model=$2 where id=$1")
+        .bind(env.seed.conversation_id)
+        .bind(MODEL_PAID)
+        .execute(&env.pool)
+        .await?;
+
+    // Отзыв пары между постановкой и отправкой не пропускает команду.
+    sqlx::query("delete from quota_pair_lifecycle where owner_id=$1 and account=$2")
+        .bind(env.seed.owner_id)
+        .bind(ACCOUNT)
+        .execute(&env.pool)
+        .await?;
+    assert!(
+        outbox::claim_for_send_for_named_context(
+            &env.pool,
+            &row,
+            &capabilities,
+            validation_context(),
+        )
+        .await?
+        .is_none()
+    );
+    let claimed: Option<DateTime<Utc>> =
+        sqlx::query_scalar("select dispatch_claimed_at from commands where id=$1")
+            .bind(first.command_id)
+            .fetch_one(&env.pool)
+            .await?;
+    assert_eq!(claimed, None);
+    mark_named(&env.pool, env.seed.owner_id, env.seed.machine_id).await?;
+    assert!(
+        outbox::claim_for_send_for_named_context(
+            &env.pool,
+            &row,
+            &capabilities,
+            validation_context(),
+        )
+        .await?
+        .is_some()
+    );
+    release_claim(&env.pool, first.command_id).await?;
+
+    // Переподключение: объявление старого соединения больше не действительно, а
+    // снимок нового соединения проходит только с новым доверенным контекстом.
+    declarations_on(
+        &env.pool,
+        env.seed.owner_id,
+        env.seed.machine_id,
+        CONNECTION_B,
+        PROFILE,
+        REV_A,
+        &[MODEL_PAID, MODEL_FREE],
+    )
+    .await?;
+    assert!(
+        outbox::claim_for_send_for_named_context(
+            &env.pool,
+            &row,
+            &capabilities,
+            validation_context(),
+        )
+        .await?
+        .is_none()
+    );
+    publish_snapshot_on(
+        &env.pool,
+        env.seed.owner_id,
+        env.seed.machine_id,
+        PROFILE,
+        REV_A,
+        CONNECTION_B,
+    )
+    .await?;
+    let new_connection = NamedValidationContext::with_authority(
+        CONNECTION_B,
+        RESTORE,
+        Duration::from_secs(300),
+        std::sync::Arc::new(TestAuthority),
+    );
+    assert!(
+        outbox::claim_for_send_for_named_context(&env.pool, &row, &capabilities, new_connection)
+            .await?
+            .is_some()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancel_input_locks_pair_before_queue_with_pg_barrier() -> TestResult {
+    let env = setup(MODEL_PAID, GoPricing::Paid).await?;
+    bind(&env, &env.choice).await?;
+    let _a = start(&env, &env.choice).await?;
+    let first = submit(&env, &env.choice, "cancel-prelock", "hello").await?;
+
+    let mut holder = crate::db::begin(&env.pool).await?;
+    go_usage::lock_poll_pair_in_tx(&mut holder, env.seed.owner_id, ACCOUNT).await?;
+    let holder_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *holder)
+        .await?;
+    let pool = env.pool.clone();
+    let owner = env.seed.owner_id;
+    let input = first.input_id;
+    let task = tokio::spawn(async move {
+        crate::delivery::control::cancel_input(
+            &pool,
+            owner,
+            input,
+            "cancel-prelock-key",
+            Uuid::now_v7(),
+        )
+        .await
+    });
+    let blocked = tokio::time::timeout(
+        Duration::from_secs(2),
+        wait_backends_blocked(&env.pool, holder_pid),
+    )
+    .await;
+    if !matches!(blocked, Ok(Ok(()))) {
+        let _ = holder.rollback().await;
+        let _ = task.await;
+        return Err("cancel did not wait for the pair lock before the queue".into());
+    }
+    if queue_locked_nowait(&env.pool, env.seed.conversation_id).await? {
+        let _ = holder.rollback().await;
+        let _ = task.await;
+        return Err("cancel took the queue while still waiting for the pair".into());
+    }
+    holder.commit().await?;
+    let outcome = task.await.map_err(|error| error.to_string())??;
+    assert_eq!(outcome, crate::delivery::control::CancelOutcome::Cancelled);
+    let state: String = sqlx::query_scalar("select state from inputs where id=$1")
+        .bind(first.input_id)
+        .fetch_one(&env.pool)
+        .await?;
+    assert_eq!(state, "cancelled");
+    Ok(())
+}
+
+#[tokio::test]
+async fn outbox_claim_receipts_and_uncertain_recovery_preserve_turn_accounting() -> TestResult {
+    let env = setup(MODEL_PAID, GoPricing::Paid).await?;
+    bind(&env, &env.choice).await?;
+    let _a = start(&env, &env.choice).await?;
+    let first = submit(&env, &env.choice, "outbox-receipt", "hello").await?;
+    dispatch_named(&env).await?;
+    let row = command_row(&env.pool, first.command_id).await?;
+    let capabilities = vec!["pilot_v1".to_owned(), "go_execution_v1".to_owned()];
+    assert!(
+        outbox::claim_for_send_for_named_context(
+            &env.pool,
+            &row,
+            &capabilities,
+            validation_context(),
+        )
+        .await?
+        .is_some()
+    );
+    apply_input_receipt(
+        &env.pool,
+        first.command_id,
+        1,
+        InputReceipt::Stored,
+        Uuid::now_v7(),
+    )
+    .await?;
+    assert_eq!(
+        assignment_state(&env.pool, first.command_id).await?,
+        Some(("assigned".into(), None))
+    );
+    apply_input_receipt(
+        &env.pool,
+        first.command_id,
+        1,
+        InputReceipt::TransmissionStarted,
+        Uuid::now_v7(),
+    )
+    .await?;
+    assert_eq!(
+        assignment_state(&env.pool, first.command_id).await?,
+        Some(("active".into(), None))
+    );
+    apply_input_receipt(
+        &env.pool,
+        first.command_id,
+        1,
+        InputReceipt::AcceptanceUndetermined,
+        Uuid::now_v7(),
+    )
+    .await?;
+    assert_eq!(
+        assignment_state(&env.pool, first.command_id).await?,
+        Some(("uncertain".into(), None))
+    );
+    apply_input_receipt(
+        &env.pool,
+        first.command_id,
+        1,
+        InputReceipt::Accepted,
+        Uuid::now_v7(),
+    )
+    .await?;
+    apply_run_finished(&env.pool, _a.execution_id, first.command_id, Uuid::now_v7()).await?;
+    let mut tx = crate::db::begin(&env.pool).await?;
+    let completion =
+        quota_turns::complete_turn_in_tx(&mut tx, env.seed.owner_id, first.command_id, at(11))
+            .await?;
+    assert!(matches!(
+        completion,
+        TurnCompletion::Completed {
+            advanced_completion: true,
+            completion_seq: Some(1),
+            ..
+        }
+    ));
+    tx.commit().await?;
+    assert_eq!(
+        assignment_state(&env.pool, first.command_id).await?,
+        Some(("completed".into(), Some(1)))
+    );
+    let workload = {
+        let mut conn = env.pool.acquire().await?;
+        quota_turns::turn_workload_in_tx(
+            &mut conn,
+            env.seed.owner_id,
+            &QuotaPair::new(GO_SUBSCRIPTION, ACCOUNT)?,
+        )
+        .await?
+    };
+    assert_eq!(workload.active_paid, 0);
+    assert_eq!(workload.awaiting_reflection_paid, 1);
+
+    // Доказанный отказ до передачи снимает второе назначение без нового completion_seq.
+    let second = submit(&env, &env.choice, "outbox-no-send", "again").await?;
+    dispatch_named(&env).await?;
+    apply_input_receipt(
+        &env.pool,
+        second.command_id,
+        1,
+        InputReceipt::RejectedBeforeTransmission {
+            reason: "resource_limit".into(),
+        },
+        Uuid::now_v7(),
+    )
+    .await?;
+    assert_eq!(
+        assignment_state(&env.pool, second.command_id).await?,
+        Some(("cancelled".into(), None))
+    );
+    let completion_seq: i64 = sqlx::query_scalar(
+        "select completion_seq from go_usage_poll_state where owner_id=$1 and account=$2",
+    )
+    .bind(env.seed.owner_id)
+    .bind(ACCOUNT)
+    .fetch_one(&env.pool)
+    .await?;
+    assert_eq!(completion_seq, 1);
+    let workload = {
+        let mut conn = env.pool.acquire().await?;
+        quota_turns::turn_workload_in_tx(
+            &mut conn,
+            env.seed.owner_id,
+            &QuotaPair::new(GO_SUBSCRIPTION, ACCOUNT)?,
+        )
+        .await?
+    };
+    assert_eq!(workload.active_paid, 0);
+    assert_eq!(workload.awaiting_reflection_paid, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn conflicting_receipt_transition_is_rejected_not_ignored() -> TestResult {
+    let env = setup(MODEL_PAID, GoPricing::Paid).await?;
+    bind(&env, &env.choice).await?;
+    let _a = start(&env, &env.choice).await?;
+    let first = submit(&env, &env.choice, "conflict-transition", "hello").await?;
+    dispatch_named(&env).await?;
+    apply_input_receipt(
+        &env.pool,
+        first.command_id,
+        1,
+        InputReceipt::RejectedBeforeTransmission {
+            reason: "resource_limit".into(),
+        },
+        Uuid::now_v7(),
+    )
+    .await?;
+    assert_eq!(
+        assignment_state(&env.pool, first.command_id).await?,
+        Some(("cancelled".into(), None))
+    );
+    let mut tx = crate::db::begin(&env.pool).await?;
+    let result = on_input_receipt_in_tx(
+        &mut tx,
+        first.command_id,
+        "go_input",
+        &InputReceipt::TransmissionStarted,
+        InputState::Transmitting,
+        Uuid::now_v7(),
+    )
+    .await;
+    assert!(result.is_err());
+    tx.rollback().await?;
+    assert_eq!(
+        assignment_state(&env.pool, first.command_id).await?,
+        Some(("cancelled".into(), None))
+    );
+    Ok(())
+}
+
+async fn start_pending(
+    env: &Env,
+    choice: &AuthorizedGoChoice,
+) -> Result<StartedNamedExecution, NamedError> {
+    let mut tx = crate::db::begin(&env.pool).await.map_err(NamedError::Db)?;
+    let started = match start_execution_in_tx(
+        &mut tx,
+        choice.owner_id,
+        env.seed.conversation_id,
+        choice,
+        Uuid::now_v7(),
+        at(10),
+        &validation_context(),
+    )
+    .await
+    {
+        Ok(started) => started,
+        Err(error) => {
+            let _ = tx.rollback().await;
+            return Err(error);
+        }
+    };
+    tx.commit().await.map_err(NamedError::Db)?;
+    Ok(started)
+}
+
+async fn claim_named(
+    env: &Env,
+    row: &CommandRow,
+    context: NamedValidationContext,
+) -> Result<bool, sqlx::Error> {
+    let capabilities = vec!["pilot_v1".to_owned(), "go_execution_v1".to_owned()];
+    outbox::claim_for_send_for_named_context(&env.pool, row, &capabilities, context)
+        .await
+        .map(|claim| claim.is_some())
+}
+
+async fn assert_claim_waits_pair_before_queue(env: &Env, row: CommandRow) -> TestResult {
+    let mut holder = crate::db::begin(&env.pool).await?;
+    go_usage::lock_poll_pair_in_tx(&mut holder, env.seed.owner_id, ACCOUNT).await?;
+    let holder_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *holder)
+        .await?;
+    let pool = env.pool.clone();
+    let task = tokio::spawn(async move {
+        let capabilities = vec!["pilot_v1".to_owned(), "go_execution_v1".to_owned()];
+        outbox::claim_for_send_for_named_context(&pool, &row, &capabilities, validation_context())
+            .await
+            .map(|claim| claim.is_some())
+    });
+    let blocked = tokio::time::timeout(
+        Duration::from_secs(2),
+        wait_backends_blocked(&env.pool, holder_pid),
+    )
+    .await;
+    if !matches!(blocked, Ok(Ok(()))) {
+        let _ = holder.rollback().await;
+        let _ = task.await;
+        return Err("outbox claim did not wait for the held pair".into());
+    }
+    if queue_locked_nowait(&env.pool, env.seed.conversation_id).await? {
+        let _ = holder.rollback().await;
+        let _ = task.await;
+        return Err("outbox claim held the queue while waiting for the pair".into());
+    }
+    holder.commit().await?;
+    assert!(
+        task.await.map_err(|error| error.to_string())??,
+        "claim must succeed after the pair is released"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn outbox_go_input_claim_locks_pair_before_queue() -> TestResult {
+    let env = setup(MODEL_PAID, GoPricing::Paid).await?;
+    bind(&env, &env.choice).await?;
+    let _a = start(&env, &env.choice).await?;
+    let first = submit(&env, &env.choice, "claim-pair-input", "hello").await?;
+    dispatch_named(&env).await?;
+    let row = command_row(&env.pool, first.command_id).await?;
+    assert_claim_waits_pair_before_queue(&env, row).await
+}
+
+#[tokio::test]
+async fn outbox_go_start_claim_locks_pair_before_queue() -> TestResult {
+    let env = setup(MODEL_PAID, GoPricing::Paid).await?;
+    bind(&env, &env.choice).await?;
+    let started = start_pending(&env, &env.choice).await?;
+    let row = command_row(&env.pool, started.command_id).await?;
+    assert_claim_waits_pair_before_queue(&env, row).await
+}
+
+#[tokio::test]
+async fn outbox_go_steer_claim_locks_pair_before_queue() -> TestResult {
+    let env = setup(MODEL_PAID, GoPricing::Paid).await?;
+    bind(&env, &env.choice).await?;
+    let _a = start(&env, &env.choice).await?;
+    let first = submit(&env, &env.choice, "steer-pair-running", "hello").await?;
+    dispatch_named(&env).await?;
+    for receipt in [
+        InputReceipt::Stored,
+        InputReceipt::TransmissionStarted,
+        InputReceipt::Accepted,
+    ] {
+        apply_input_receipt(&env.pool, first.command_id, 1, receipt, Uuid::now_v7()).await?;
+    }
+    let second = submit(&env, &env.choice, "steer-pair-queued", "merge").await?;
+    let mut tx = crate::db::begin(&env.pool).await?;
+    let steer_id = steer_input_in_tx(
+        &mut tx,
+        env.seed.owner_id,
+        env.seed.conversation_id,
+        second.input_id,
+        &env.choice,
+        Uuid::now_v7(),
+        at(10),
+        &validation_context(),
+    )
+    .await?;
+    tx.commit().await?;
+    let row = command_row(&env.pool, steer_id).await?;
+    assert_claim_waits_pair_before_queue(&env, row).await
+}
+
+#[tokio::test]
+async fn outbox_claim_queue_control_waits_on_held_queue() -> TestResult {
+    let env = setup(MODEL_PAID, GoPricing::Paid).await?;
+    bind(&env, &env.choice).await?;
+    let _a = start(&env, &env.choice).await?;
+    let first = submit(&env, &env.choice, "claim-queue-control", "hello").await?;
+    dispatch_named(&env).await?;
+    let row = command_row(&env.pool, first.command_id).await?;
+
+    let mut holder = crate::db::begin(&env.pool).await?;
+    sqlx::query("select conversation_id from queue_state where conversation_id=$1 for update")
+        .bind(env.seed.conversation_id)
+        .execute(&mut *holder)
+        .await?;
+    let holder_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *holder)
+        .await?;
+    let pool = env.pool.clone();
+    let task = tokio::spawn(async move {
+        let capabilities = vec!["pilot_v1".to_owned(), "go_execution_v1".to_owned()];
+        outbox::claim_for_send_for_named_context(&pool, &row, &capabilities, validation_context())
+            .await
+            .map(|claim| claim.is_some())
+    });
+    let blocked = tokio::time::timeout(
+        Duration::from_secs(2),
+        wait_backends_blocked(&env.pool, holder_pid),
+    )
+    .await;
+    if !matches!(blocked, Ok(Ok(()))) {
+        let _ = holder.rollback().await;
+        let _ = task.await;
+        return Err("claim control did not wait for the held queue".into());
+    }
+    holder.commit().await?;
+    assert!(
+        task.await.map_err(|error| error.to_string())??,
+        "claim must succeed after the queue is released"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn go_input_claim_requires_assigned_turn_and_owned_dispatch_slot() -> TestResult {
+    let env = setup(MODEL_PAID, GoPricing::Paid).await?;
+    bind(&env, &env.choice).await?;
+    let _a = start(&env, &env.choice).await?;
+    let first = submit(&env, &env.choice, "claim-safety", "hello").await?;
+    dispatch_named(&env).await?;
+    let row = command_row(&env.pool, first.command_id).await?;
+
+    assert!(
+        claim_named(&env, &row, validation_context()).await?,
+        "positive control: assigned turn and owned slot can claim"
+    );
+    release_claim(&env.pool, first.command_id).await?;
+
+    sqlx::query("delete from quota_turn_assignments where turn_id=$1")
+        .bind(first.command_id)
+        .execute(&env.pool)
+        .await?;
+    assert!(
+        !claim_named(&env, &row, validation_context()).await?,
+        "missing turn assignment must block send"
+    );
+    sqlx::query(
+        "insert into quota_turn_assignments
+           (turn_id,owner_id,conversation_id,harness,subscription,account,billing,
+            state,cancelled_at,updated_at)
+         values($1,$2,$3,'opencode','opencode',$4,'paid','cancelled',now(),now())",
+    )
+    .bind(first.command_id)
+    .bind(env.seed.owner_id)
+    .bind(env.seed.conversation_id)
+    .bind(ACCOUNT)
+    .execute(&env.pool)
+    .await?;
+    assert!(
+        !claim_named(&env, &row, validation_context()).await?,
+        "cancelled turn assignment must block send"
+    );
+    sqlx::query(
+        "update quota_turn_assignments
+            set state='uncertain', cancelled_at=null,
+                transmission_started_at=now(), updated_at=now()
+          where turn_id=$1",
+    )
+    .bind(first.command_id)
+    .execute(&env.pool)
+    .await?;
+    assert!(
+        !claim_named(&env, &row, validation_context()).await?,
+        "uncertain turn assignment must block send"
+    );
+    sqlx::query(
+        "update quota_turn_assignments
+            set state='assigned', transmission_started_at=null, updated_at=now()
+          where turn_id=$1",
+    )
+    .bind(first.command_id)
+    .execute(&env.pool)
+    .await?;
+    sqlx::query(
+        "update queue_state
+            set run_slot='free', run_slot_input_id=null, run_slot_attempt=null
+          where conversation_id=$1",
+    )
+    .bind(env.seed.conversation_id)
+    .execute(&env.pool)
+    .await?;
+    assert!(
+        !claim_named(&env, &row, validation_context()).await?,
+        "lost dispatch slot must block send"
+    );
+    sqlx::query(
+        "update queue_state
+            set run_slot='dispatching', run_slot_input_id=$2, run_slot_attempt=2
+          where conversation_id=$1",
+    )
+    .bind(env.seed.conversation_id)
+    .bind(first.input_id)
+    .execute(&env.pool)
+    .await?;
+    assert!(
+        !claim_named(&env, &row, validation_context()).await?,
+        "slot owned by another attempt must block send"
+    );
+    sqlx::query("update queue_state set run_slot_attempt=1 where conversation_id=$1")
+        .bind(env.seed.conversation_id)
+        .execute(&env.pool)
+        .await?;
+    assert!(
+        claim_named(&env, &row, validation_context()).await?,
+        "restored assignment and owned slot may claim"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn named_dispatch_control_requires_trusted_context_without_fallback() -> TestResult {
+    let env = setup(MODEL_PAID, GoPricing::Paid).await?;
+    bind(&env, &env.choice).await?;
+    let _a = start(&env, &env.choice).await?;
+    let first = submit(&env, &env.choice, "dispatch-control", "hello").await?;
+    assert!(matches!(
+        crate::delivery::dispatch::dispatch_next_with_named_context(
+            &env.pool,
+            env.seed.conversation_id,
+            gate(),
+            None,
+            Uuid::now_v7(),
+        )
+        .await?,
+        DispatchOutcome::Blocked(reasons)
+            if reasons.contains(&BlockReason::NamedBinding("source_unavailable"))
+    ));
+    let unchanged: (String, i32) =
+        sqlx::query_as("select delivery_state, dispatch_attempt from commands where id=$1")
+            .bind(first.command_id)
+            .fetch_one(&env.pool)
+            .await?;
+    assert_eq!(unchanged, ("held".into(), 0));
+    assert!(matches!(
+        dispatch_named(&env).await?,
+        DispatchOutcome::Dispatched { command_id, attempt: 1, .. }
+            if command_id == first.command_id
+    ));
+    Ok(())
+}

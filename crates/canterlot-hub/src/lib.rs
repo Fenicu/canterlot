@@ -36,6 +36,7 @@ pub mod fault_injection;
 pub mod forget;
 pub mod free_tier;
 pub mod go_declarations;
+pub mod go_named;
 pub mod go_usage;
 pub mod goals;
 pub mod groups;

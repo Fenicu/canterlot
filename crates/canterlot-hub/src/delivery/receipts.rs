@@ -160,6 +160,9 @@ pub async fn apply_input_receipt_in_tx(
     receipt: InputReceipt,
     correlation_id: Uuid,
 ) -> Result<ApplyOutcome, sqlx::Error> {
+    // Пара именованного хода берётся до очереди: завершение и выдача идут тем же
+    // порядком, а поздняя квитанция не должна давать встречный цикл замков.
+    crate::go_named::prelock_named_input_pair_for_command_in_tx(&mut *conn, command_id).await?;
     let queue: Option<LockedQueue> = sqlx::query_as(
         "select q.* from queue_state q join commands c on c.conversation_id = q.conversation_id
          where c.id = $1 for update of q",
@@ -170,18 +173,18 @@ pub async fn apply_input_receipt_in_tx(
     let target: Option<ReceiptTarget> = sqlx::query_as(
         "select i.id as input_id, i.state, i.cancel_requested, c.dispatch_attempt, c.last_status_rank,
                 c.delivery_state, c.execution_id, e.state as execution_state, c.kind as command_kind,
-                case when c.kind = 'steer_input' then c.target_command_id else c.id end as deliver_command_id
-         from commands c join inputs i on i.command_id = case when c.kind = 'steer_input'
+                case when c.kind in ('steer_input','go_steer') then c.target_command_id else c.id end as deliver_command_id
+         from commands c join inputs i on i.command_id = case when c.kind in ('steer_input','go_steer')
                 then c.target_command_id else c.id end
          left join executions e on e.id = c.execution_id
-         where c.id = $1 and c.kind in ('deliver_input', 'steer_input')",
+         where c.id = $1 and c.kind in ('deliver_input', 'steer_input', 'go_input', 'go_steer')",
     ).bind(command_id).fetch_optional(&mut *conn).await?;
     let (Some(mut queue), Some(target)) = (queue, target) else {
         return Ok(ApplyOutcome::Ignored(Ignored::UnknownCommand));
     };
     // Итог steer-команды: ввод влился в идущий ход (или остался в очереди),
     // слот хода при этом не трогается — второй ход не открывается.
-    let steer = target.command_kind == "steer_input";
+    let steer = matches!(target.command_kind.as_str(), "steer_input" | "go_steer");
     let state: InputState = target
         .state
         .parse()
@@ -548,6 +551,15 @@ pub async fn apply_input_receipt_in_tx(
         queue
             .save(conn, &slot, target.execution_id, correlation_id)
             .await?;
+        crate::go_named::on_input_receipt_in_tx(
+            conn,
+            command_id,
+            &target.command_kind,
+            &receipt,
+            input_state,
+            correlation_id,
+        )
+        .await?;
     }
     let event = events::append(
         conn,
@@ -661,7 +673,7 @@ pub(crate) async fn complete_held_deliver_in_tx(
         "update commands set delivery_state = 'completed',
                 completed_at = coalesce(completed_at, now()),
                 last_status = $2, last_status_rank = 3, result = $3
-         where id = $1 and kind = 'deliver_input' and delivery_state = 'held'",
+         where id = $1 and kind in ('deliver_input','go_input') and delivery_state = 'held'",
     )
     .bind(deliver_command_id)
     .bind(last_status)
@@ -690,7 +702,7 @@ pub(crate) async fn settle_steer_in_tx(
     .await?;
     let open: Option<(String, bool, i32)> = sqlx::query_as(
         "select delivery_state, dispatch_claimed_at is not null, dispatch_attempt from commands
-         where id = $1 and kind = 'steer_input' and delivery_state <> 'completed'",
+         where id = $1 and kind in ('steer_input','go_steer') and delivery_state <> 'completed'",
     )
     .bind(steer_command_id)
     .fetch_optional(&mut *conn)
@@ -725,7 +737,7 @@ pub(crate) async fn settle_steers_of_execution_in_tx(
     correlation_id: Uuid,
 ) -> Result<(), sqlx::Error> {
     let steers: Vec<Uuid> = sqlx::query_scalar(
-        "select id from commands where kind = 'steer_input' and execution_id = $1
+        "select id from commands where kind in ('steer_input','go_steer') and execution_id = $1
            and delivery_state <> 'completed' order by created_at, id",
     )
     .bind(execution_id)
@@ -741,7 +753,7 @@ pub(crate) async fn settle_steers_of_execution_in_tx(
 /// `commands_steer_open`. Уже передающееся вливание сюда не попадает: его
 /// доказательство ждёт границы шага идущего хода, а не срока команды. Потерю
 /// такого вливания закрывает конец исполнения и срок воркера.
-pub const OPEN_STEERS_SQL: &str = "select id from commands where kind = 'steer_input'
+pub const OPEN_STEERS_SQL: &str = "select id from commands where kind in ('steer_input','go_steer')
    and delivery_state <> 'completed'
    and coalesce(last_status, '') <> 'transmission_started'
    and created_at < now() - make_interval(secs => $1) order by created_at, id";
@@ -801,7 +813,7 @@ pub async fn apply_run_finished_in_tx(
     .await?;
     let input_id: Option<Uuid> = sqlx::query_scalar(
         "select i.id from inputs i join commands c on c.id = i.command_id
-         where c.id = $1 and c.execution_id = $2 and c.kind = 'deliver_input'",
+         where c.id = $1 and c.execution_id = $2 and c.kind in ('deliver_input','go_input')",
     )
     .bind(input_command_id)
     .bind(execution_id)
@@ -857,7 +869,7 @@ pub(crate) async fn store_machine_time_in_tx(
                 .bind(command_id).bind(attempt).bind(machine_time_ms).execute(conn).await?;
         }
         InputReceipt::TransmissionStarted | InputReceipt::Accepted => {
-            sqlx::query("update inputs i set transmitted_machine_ms = case when $4 then coalesce(transmitted_machine_ms, $3) else transmitted_machine_ms end, agent_confirmed_machine_ms = case when not $4 then coalesce(agent_confirmed_machine_ms, $3) else agent_confirmed_machine_ms end from commands c where c.id = $1 and c.dispatch_attempt = $2 and i.command_id = case when c.kind = 'steer_input' then c.target_command_id else c.id end")
+            sqlx::query("update inputs i set transmitted_machine_ms = case when $4 then coalesce(transmitted_machine_ms, $3) else transmitted_machine_ms end, agent_confirmed_machine_ms = case when not $4 then coalesce(agent_confirmed_machine_ms, $3) else agent_confirmed_machine_ms end from commands c where c.id = $1 and c.dispatch_attempt = $2 and i.command_id = case when c.kind in ('steer_input','go_steer') then c.target_command_id else c.id end")
                 .bind(command_id).bind(attempt).bind(machine_time_ms).bind(*receipt == InputReceipt::TransmissionStarted).execute(conn).await?;
         }
         _ => {}
