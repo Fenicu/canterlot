@@ -122,7 +122,7 @@ impl PiProcess {
         args: Vec<OsString>,
         exec: &ExecLayout,
     ) -> Result<Self, PiStartError> {
-        Self::spawn_with(install, assets, args, exec, None, &[]).await
+        Self::spawn_with(install, assets, args, exec, None, &[], None).await
     }
 
     /// Запуск внутри сдерживания сопровождения: приоритет задаёт `Containment`,
@@ -136,7 +136,20 @@ impl PiProcess {
         group: &dyn Containment,
         overrides: &[(OsString, OsString)],
     ) -> Result<Self, PiStartError> {
-        Self::spawn_with(install, assets, args, exec, Some(group), overrides).await
+        Self::spawn_with(install, assets, args, exec, Some(group), overrides, None).await
+    }
+
+    /// Запуск с заранее собранным безопасным окружением: наследственное
+    /// окружение воркера и тестовые подмены не попадают в процесс.
+    pub async fn spawn_contained_clean(
+        install: &PiInstall,
+        assets: &PiAssets,
+        args: Vec<OsString>,
+        exec: &ExecLayout,
+        group: &dyn Containment,
+        env: Vec<(OsString, OsString)>,
+    ) -> Result<Self, PiStartError> {
+        Self::spawn_with(install, assets, args, exec, Some(group), &[], Some(env)).await
     }
 
     async fn spawn_with(
@@ -146,13 +159,20 @@ impl PiProcess {
         exec: &ExecLayout,
         group: Option<&dyn Containment>,
         overrides: &[(OsString, OsString)],
+        clean_env: Option<Vec<(OsString, OsString)>>,
     ) -> Result<Self, PiStartError> {
         std::fs::create_dir_all(&exec.tmp)?;
-        let mut envs = build_env(std::env::vars_os(), &exec.tmp);
-        for (name, value) in overrides {
-            envs.retain(|(key, _)| key != name);
-            envs.push((name.clone(), value.clone()));
-        }
+        let envs = match clean_env {
+            Some(env) => env,
+            None => {
+                let mut envs = build_env(std::env::vars_os(), &exec.tmp);
+                for (name, value) in overrides {
+                    envs.retain(|(key, _)| key != name);
+                    envs.push((name.clone(), value.clone()));
+                }
+                envs
+            }
+        };
         let child = spawn_with_retry_io(|| {
             let mut command: Command = match group {
                 Some(group) => {

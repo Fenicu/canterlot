@@ -12,6 +12,7 @@ pub mod context;
 pub mod events;
 pub mod failure;
 pub mod gate;
+pub mod go_profile;
 pub mod input;
 pub mod install;
 pub mod mcp;
@@ -220,10 +221,14 @@ pub struct PiAdapter {
     env_overrides: Vec<(OsString, OsString)>,
     start_attempted: bool,
     proc: Option<PiProcess>,
+    /// Проекция именованной версии на tmpfs: живёт с процессом и убирается при закрытии.
+    go_projection: Option<go_profile::GoProfileProjection>,
     assets: Option<PiAssets>,
     translator: Option<Translator>,
     events: VecDeque<AdapterEvent>,
     spec: Option<StartSpec>,
+    /// Явная привязка именованного профиля Go; без неё путь адаптера прежний.
+    go_profile: Option<go_profile::GoProfileBinding>,
     /// Ревизия согласия, с которой текущий процесс действительно получил инструкцию.
     inline_installed: u64,
     mode: RunMode,
@@ -328,10 +333,12 @@ impl PiAdapter {
             env_overrides: Vec::new(),
             start_attempted: false,
             proc: None,
+            go_projection: None,
             assets: None,
             translator: None,
             events: VecDeque::new(),
             spec: None,
+            go_profile: None,
             inline_installed: 0,
             mode: RunMode::Owner,
             model: String::new(),
@@ -492,6 +499,12 @@ impl PiAdapter {
 
     pub fn with_delegate_mcp_servers(mut self, names: &[String]) -> Self {
         self.delegate_mcp = crate::adapter::delegate_mcp_names(names);
+        self
+    }
+
+    /// Явное включение именованного профиля Go; `StartSpec.profile` его не выбирает.
+    pub fn with_go_profile(mut self, binding: go_profile::GoProfileBinding) -> Self {
+        self.go_profile = Some(binding);
         self
     }
 
@@ -1165,6 +1178,22 @@ impl PiAdapter {
         spec: &StartSpec,
         group: &dyn Containment,
     ) -> Result<Started, AdapterError> {
+        let named_binding = self.go_profile.clone();
+        if let Some(binding) = &named_binding
+            && !binding.allows_model(&spec.model)
+        {
+            return Err(AdapterError::StartFailed(go_profile::MODEL_DISALLOWED));
+        }
+        if let Some(binding) = &named_binding
+            && let Some(native) = &spec.native_conversation_id
+            && !go_profile::resume_allowed(
+                Path::new(native),
+                &self.data_root(),
+                binding.profile_id(),
+            )
+        {
+            return Err(AdapterError::StartFailed(go_profile::SESSION_MISMATCH));
+        }
         // Новый процесс: удержание прошлого канала уже не доказательство.
         self.clear_late_prompt();
         self.clear_manual_compact();
@@ -1195,7 +1224,40 @@ impl PiAdapter {
         if self.settled_opt_in && !self.extra_args.is_empty() {
             return Err(AdapterError::StartFailed("pi_settled_extensions"));
         }
-        let layout = ExecLayout::new(self.exec_dir.clone(), spec.workdir.clone());
+        if self.settled_opt_in && named_binding.is_some() {
+            return Err(AdapterError::StartFailed("pi_settled_named_unsupported"));
+        }
+        let mut named_projection = if let Some(binding) = &named_binding {
+            let lease = binding
+                .acquire_verified()
+                .map_err(AdapterError::StartFailed)?;
+            let key = lease
+                .read_key_bounded()
+                .map_err(|error| AdapterError::StartFailed(error.code()))?;
+            let runtime_root = go_profile::runtime_root_from_env(&|name| self.env(name))
+                .map_err(AdapterError::StartFailed)?;
+            let session_env_dir =
+                go_profile::named_session_base(&self.data_root(), binding.profile_id())
+                    .join(spec.execution_id.to_string());
+            Some(
+                go_profile::GoProfileProjection::create(
+                    &runtime_root,
+                    binding,
+                    lease,
+                    &key,
+                    spec.execution_id,
+                    spec.generation,
+                    session_env_dir,
+                )
+                .map_err(AdapterError::StartFailed)?,
+            )
+        } else {
+            None
+        };
+        let mut layout = ExecLayout::new(self.exec_dir.clone(), spec.workdir.clone());
+        if let Some(projection) = &named_projection {
+            layout.agent_dir = projection.agent_dir().to_path_buf();
+        }
         let assets = write_assets(&self.exec_dir)
             .map_err(|_| AdapterError::StartFailed("exec_dir_failed"))?;
         self.assets = Some(assets);
@@ -1224,17 +1286,23 @@ impl PiAdapter {
             delegate: self.delegate_mcp.clone(),
         };
         self.broker = Some(broker);
-        let report = agentdir::assemble(
-            &owner,
-            &layout,
-            &agentdir::AgentDirPlan {
-                owner_trust,
-                instructions: spec.instructions.clone(),
-                settings_allowlist: agentdir::SETTINGS_ALLOWLIST,
-                mcp: Some(mcp_plan),
-            },
-        )
-        .map_err(|_| AdapterError::StartFailed("agent_dir_failed"))?;
+        let report = if let Some(projection) = &named_projection {
+            projection
+                .write_agent_files(&owner, owner_trust, &spec.instructions, mcp_plan)
+                .map_err(AdapterError::StartFailed)?
+        } else {
+            agentdir::assemble(
+                &owner,
+                &layout,
+                &agentdir::AgentDirPlan {
+                    owner_trust,
+                    instructions: spec.instructions.clone(),
+                    settings_allowlist: agentdir::SETTINGS_ALLOWLIST,
+                    mcp: Some(mcp_plan),
+                },
+            )
+            .map_err(|_| AdapterError::StartFailed("agent_dir_failed"))?
+        };
         if report.invalid_owner {
             self.diagnostic("mcp_config_invalid", false);
         }
@@ -1323,8 +1391,19 @@ impl PiAdapter {
         self.control_generation = generation;
         let nonce = self.control_nonce();
         self.gate = self.gate.next_process(nonce.clone(), self.mode, generation);
-        let root = sessions::session_root(&self.data_root(), &spec.execution_id.to_string());
-        fs::create_dir_all(&root).map_err(|_| AdapterError::StartFailed("session_root_failed"))?;
+        let root = if let Some(binding) = &named_binding {
+            go_profile::named_execution_session_root(
+                &self.data_root(),
+                binding.profile_id(),
+                spec.execution_id,
+            )
+            .map_err(AdapterError::StartFailed)?
+        } else {
+            let root = sessions::session_root(&self.data_root(), &spec.execution_id.to_string());
+            fs::create_dir_all(&root)
+                .map_err(|_| AdapterError::StartFailed("session_root_failed"))?;
+            root
+        };
         // Доверенный корень берётся только из данных запуска адаптера и
         // только у свежего создания: путь из ответа Pi селектором не
         // становится, а заголовок произвольного валидного файла корнем
@@ -1389,17 +1468,38 @@ impl PiAdapter {
         let fresh_fork = match (&spec.native_conversation_id, &spec.fork) {
             // Свой файл бокового чата уже есть: продолжение, а не новый форк.
             (Some(native), Some(_)) if check_resume(Path::new(native)).is_ok() => {
+                if let Some(binding) = &named_binding
+                    && !go_profile::resume_allowed(
+                        Path::new(native),
+                        &self.data_root(),
+                        binding.profile_id(),
+                    )
+                {
+                    return Err(AdapterError::StartFailed(go_profile::SESSION_MISMATCH));
+                }
                 args.push(OsString::from("--session"));
                 args.push(native.clone().into());
                 false
             }
             // Файл потерян: форкаем заново от родителя.
+            (Some(_), Some(_)) if named_binding.is_some() => {
+                return Err(AdapterError::StartFailed(go_profile::SESSION_MISMATCH));
+            }
             (Some(_), Some(fork)) => {
                 args.push(OsString::from("--fork"));
                 args.push(fork.parent_native_id.clone().into());
                 true
             }
             (Some(native), None) => {
+                if let Some(binding) = &named_binding
+                    && !go_profile::resume_allowed(
+                        Path::new(native),
+                        &self.data_root(),
+                        binding.profile_id(),
+                    )
+                {
+                    return Err(AdapterError::StartFailed(go_profile::SESSION_MISMATCH));
+                }
                 check_resume(Path::new(native)).map_err(|error| match error {
                     ResumeError::Missing | ResumeError::Empty | ResumeError::HeaderMismatch => {
                         AdapterError::StartFailed("native_session_missing")
@@ -1408,6 +1508,9 @@ impl PiAdapter {
                 args.push(OsString::from("--session"));
                 args.push(native.clone().into());
                 false
+            }
+            (None, Some(_)) if named_binding.is_some() => {
+                return Err(AdapterError::StartFailed(go_profile::SESSION_MISMATCH));
             }
             (None, Some(fork)) => {
                 args.push(OsString::from("--fork"));
@@ -1460,12 +1563,30 @@ impl PiAdapter {
                 socket.clone().into_os_string(),
             ));
         }
-        let proc = PiProcess::spawn_contained(&install, &assets, args, &layout, group, &spawn_env)
+        let proc = if let Some(projection) = named_projection.take() {
+            let parent: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+            let clean_env = projection.clean_env(&parent);
+            let proc = PiProcess::spawn_contained_clean(
+                &install, &assets, args, &layout, group, clean_env,
+            )
             .await
             .map_err(|error| AdapterError::StartFailed(failure::process_start_code(&error)))?;
+            named_projection = Some(projection);
+            proc
+        } else {
+            PiProcess::spawn_contained(&install, &assets, args, &layout, group, &spawn_env)
+                .await
+                .map_err(|error| AdapterError::StartFailed(failure::process_start_code(&error)))?
+        };
         let pid = proc.pid;
         let start_ticks = proc.start_ticks;
+        if let Some(projection) = named_projection.as_mut() {
+            projection
+                .mark_cli(pid, start_ticks)
+                .map_err(AdapterError::StartFailed)?;
+        }
         self.proc = Some(proc);
+        self.go_projection = named_projection;
         if let Some((nonce, socket_dir, socket)) = &settled_spawn {
             self.settled_runtime = Some(SettledRuntime {
                 nonce: nonce.clone(),
@@ -1542,6 +1663,15 @@ impl PiAdapter {
         }
         let session =
             Self::session_of(&state).ok_or(AdapterError::StartFailed("pi_no_session_file"))?;
+        if let Some(binding) = &named_binding
+            && !go_profile::resume_allowed(
+                Path::new(&session),
+                &self.data_root(),
+                binding.profile_id(),
+            )
+        {
+            return Err(AdapterError::StartFailed(go_profile::SESSION_MISMATCH));
+        }
         if spec.native_conversation_id.is_some() {
             check_resume(Path::new(&session))
                 .map_err(|_| AdapterError::StartFailed("native_session_missing"))?;
@@ -1597,6 +1727,7 @@ impl PiAdapter {
         if let Some(mut broker) = self.broker.take() {
             broker.shutdown().await;
         }
+        self.go_projection = None;
         self.translator = None;
         self.pending_frames.clear();
         self.runtime_seq = 0;
@@ -1749,6 +1880,12 @@ impl PiAdapter {
         let Some(change) = change else {
             return Ok(());
         };
+        if let Some(binding) = &self.go_profile
+            && let Some(model) = change.model.as_deref()
+            && !binding.allows_model(model)
+        {
+            return Err(go_profile::MODEL_DISALLOWED);
+        }
         if let Some(mode) = change.permission_mode.as_deref() {
             let parsed = RunMode::parse(mode).ok_or("settings_not_applied")?;
             if self.mode.tightens_to(parsed) {
@@ -3671,6 +3808,15 @@ impl Adapter for PiAdapter {
     }
 
     fn validate_transmission(&self, input: &Transmission) -> Result<(), &'static str> {
+        if let Some(binding) = &self.go_profile
+            && let Some(model) = input
+                .settings
+                .as_ref()
+                .and_then(|change| change.model.as_deref())
+            && !binding.allows_model(model)
+        {
+            return Err(go_profile::MODEL_DISALLOWED);
+        }
         input::prompt_frame(input, self.attach_images()).map(|_| ())
     }
 
@@ -4295,13 +4441,13 @@ impl Adapter for PiAdapter {
         self.live_catalog.reset_process();
         self.open_compaction = None;
         self.compacting = false;
-        let Some(proc) = self.proc.take() else {
-            return Ok(());
-        };
-        proc.close(mode, self.stop_grace).await;
+        if let Some(proc) = self.proc.take() {
+            proc.close(mode, self.stop_grace).await;
+        }
         if let Some(mut broker) = self.broker.take() {
             broker.shutdown().await;
         }
+        self.go_projection = None;
         self.exited = true;
         Ok(())
     }
