@@ -24,6 +24,7 @@ pub mod cgroup_isolation;
 pub mod claude_history;
 pub mod cli_versions;
 pub mod codexbar;
+pub mod go_poll;
 pub mod go_usage;
 pub mod hotspots;
 pub mod leaks;

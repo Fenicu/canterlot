@@ -389,6 +389,16 @@ impl VerifiedGoProfile {
     /// под удержанной разделяемой арендой. Содержимое, путь и текущая запись
     /// манифеста сверяются заново; замена источника даёт ошибку без данных.
     pub fn read_key_bounded(&self) -> Result<Vec<u8>, GoProfileError> {
+        self.read_key_bounded_mode(FlockMode::Blocking)
+    }
+
+    /// Неблокирующее повторное чтение для опроса: явная занятость замка
+    /// манифеста сообщается как [`GoProfileError::RotationBusy`].
+    pub(crate) fn read_key_bounded_nonblocking(&self) -> Result<Vec<u8>, GoProfileError> {
+        self.read_key_bounded_mode(FlockMode::NonBlocking)
+    }
+
+    fn read_key_bounded_mode(&self, mode: FlockMode) -> Result<Vec<u8>, GoProfileError> {
         let before = fstat(&self._key).map_err(|_| GoProfileError::StateInvalid)?;
         if validate_read_key_stat(&before).map_err(SourceState::error)? {
             return Err(self.classify_detached_source(&before));
@@ -424,7 +434,7 @@ impl VerifiedGoProfile {
         }
         .open_registry(false)?
         .ok_or(GoProfileError::SourceChanged)?;
-        let manifest = registry.load_snapshot()?;
+        let manifest = registry.load_snapshot_mode(mode)?;
         let record = manifest
             .profiles
             .get(&self.account)
@@ -523,6 +533,27 @@ impl fmt::Debug for VerifiedGoProfile {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlockMode {
+    Blocking,
+    NonBlocking,
+}
+
+/// Неблокирующий разделяемый захват сообщает только явную занятость
+/// существующим [`GoProfileError::RotationBusy`], не смешивая её с ошибками состояния.
+fn lock_shared_flock(lock: &File, mode: FlockMode) -> Result<(), GoProfileError> {
+    match mode {
+        FlockMode::Blocking => {
+            flock(lock, FlockOperation::LockShared).map_err(|_| GoProfileError::StateInvalid)
+        }
+        FlockMode::NonBlocking => match flock(lock, FlockOperation::NonBlockingLockShared) {
+            Ok(()) => Ok(()),
+            Err(Errno::WOULDBLOCK) => Err(GoProfileError::RotationBusy),
+            Err(_) => Err(GoProfileError::StateInvalid),
+        },
+    }
+}
+
 struct Registry {
     data_dir: PathBuf,
     root: OwnedFd,
@@ -574,8 +605,12 @@ impl Registry {
     }
 
     fn lock_shared(&self) -> Result<File, GoProfileError> {
+        self.lock_shared_mode(FlockMode::Blocking)
+    }
+
+    fn lock_shared_mode(&self, mode: FlockMode) -> Result<File, GoProfileError> {
         let lock = open_lock_file(&self.root, REGISTRY_LOCK, false)?;
-        flock(&lock, FlockOperation::LockShared).map_err(|_| GoProfileError::StateInvalid)?;
+        lock_shared_flock(&lock, mode)?;
         Ok(lock)
     }
 
@@ -647,7 +682,11 @@ impl Registry {
     }
 
     fn load_snapshot(&self) -> Result<StoredManifest, GoProfileError> {
-        let _shared = self.lock_shared()?;
+        self.load_snapshot_mode(FlockMode::Blocking)
+    }
+
+    fn load_snapshot_mode(&self, mode: FlockMode) -> Result<StoredManifest, GoProfileError> {
+        let _shared = self.lock_shared_mode(mode)?;
         self.load_manifest_locked()
     }
 
@@ -945,14 +984,38 @@ impl GoProfiles {
         self.acquire_inner(account, Some((profile_id, binding_revision)))
     }
 
+    /// Неблокирующая проверенная версия для опроса: явная занятость замка
+    /// реестра или профиля сообщается как [`GoProfileError::RotationBusy`].
+    pub(crate) fn acquire_pinned_nonblocking(
+        &self,
+        account: &str,
+        profile_id: &str,
+        binding_revision: &str,
+    ) -> Result<VerifiedGoProfile, GoProfileError> {
+        self.acquire_inner_mode(
+            account,
+            Some((profile_id, binding_revision)),
+            FlockMode::NonBlocking,
+        )
+    }
+
     fn acquire_inner(
         &self,
         account: &str,
         pinned: Option<(&str, &str)>,
     ) -> Result<VerifiedGoProfile, GoProfileError> {
+        self.acquire_inner_mode(account, pinned, FlockMode::Blocking)
+    }
+
+    fn acquire_inner_mode(
+        &self,
+        account: &str,
+        pinned: Option<(&str, &str)>,
+        mode: FlockMode,
+    ) -> Result<VerifiedGoProfile, GoProfileError> {
         validate_account(account)?;
         let registry = self.open_registry(false)?.ok_or(GoProfileError::NotFound)?;
-        let initial_manifest = registry.load_snapshot()?;
+        let initial_manifest = registry.load_snapshot_mode(mode)?;
         let initial = initial_manifest
             .profiles
             .get(account)
@@ -965,9 +1028,8 @@ impl GoProfiles {
         let profile_fd =
             open_source_dir(&profiles_fd, &initial.profile_id).map_err(SourceState::error)?;
         let profile_lock = open_lock_file(&profile_fd, PROFILE_LOCK, false)?;
-        flock(&profile_lock, FlockOperation::LockShared)
-            .map_err(|_| GoProfileError::StateInvalid)?;
-        let manifest = registry.load_snapshot()?;
+        lock_shared_flock(&profile_lock, mode)?;
+        let manifest = registry.load_snapshot_mode(mode)?;
         let record = manifest
             .profiles
             .get(account)
