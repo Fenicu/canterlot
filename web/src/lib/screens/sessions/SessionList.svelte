@@ -36,7 +36,7 @@
   import { dismissable } from '#lib/ui/dismiss.js';
   import { collapsedSet, readCollapsed, readKidsChoice, writeCollapsed, writeKidsChoice } from './collapsed';
   import EmptyState from './EmptyState.svelte';
-  import GroupManager from './GroupManager.svelte';
+  import type GroupManager from './GroupManager.svelte';
   import GroupRail from './GroupRail.svelte';
   import GroupTabs from './GroupTabs.svelte';
   import { SNOOZE_SECTION, buildSections, tabCounts, type Tab, type TreeNode } from './grouping';
@@ -98,6 +98,13 @@
   });
   let listNode = $state<HTMLElement | null>(null);
   let groupsOpen = $state(false);
+  let Groups = $state<typeof GroupManager | null>(null);
+
+  function openGroups() {
+    groupsOpen = true;
+    if (!Groups) void loadLazy(() => import('./GroupManager.svelte'), (value) => { Groups = value; });
+  }
+
   let menu = $state(false);
   let canInstall = $state(false);
   let scroller = $state<HTMLElement | null>(null);
@@ -446,6 +453,7 @@
 
   beforeNavigate(({ shallow, type }) => {
     if (shallow && type === 'goto') return;
+    if (!Groups) groupsOpen = false;
     if (scroller) rememberScroll(scroller.scrollTop);
   });
 </script>
@@ -501,7 +509,7 @@
           {#if !rail}<MenuItem icon="settings" href={resolve('/settings')} onclick={() => { menu = false; }}>Настройки</MenuItem>{/if}
           <MenuItem icon="brain" href={resolve('/model-usage')} onclick={() => { menu = false; }}>Использование моделей</MenuItem>
           <MenuItem icon={theme.effective === 'dark' ? 'sun' : 'moon'} onclick={() => { theme.toggle(); menu = false; }}>{theme.effective === 'dark' ? 'Светлая тема' : 'Тёмная тема'}</MenuItem>
-          <MenuItem icon="folder" onclick={() => { groupsOpen = true; menu = false; }}>Группы</MenuItem>
+          <MenuItem icon="folder" onclick={() => { openGroups(); menu = false; }}>Группы</MenuItem>
           <MenuItem icon="archive" onclick={() => { selectTab({ kind: 'archive' }); menu = false; }}>Архив</MenuItem>
           {#if runtime && runtime.list.plan.tasks.size > 0}<MenuItem icon="list" href={resolve('/plan')} onclick={() => { menu = false; }}>Планы</MenuItem>{/if}
           <MenuItem icon="retry" onclick={() => { menu = false; void reloadApp(); }}>Обновить страницу</MenuItem>
@@ -616,13 +624,13 @@
       anchorTop={sheetRow.top}
       anchorNode={sheetOrigin}
       opener={sheetOpener}
-      ongroups={() => { closeSheet(); groupsOpen = true; }}
+      ongroups={() => { closeSheet(); openGroups(); }}
       onclose={() => closeSheet()}
       ontrashed={ontrashed}
     />{/key}
   {/if}
-  {#if groupsOpen}
-    <GroupManager groups={groups} counts={groupCounts} onclose={() => groupsOpen = false} />
+  {#if groupsOpen && Groups}
+    <Groups groups={groups} counts={groupCounts} onclose={() => groupsOpen = false} />
   {/if}
   {#if trashToast}
     <TrashToast onundo={() => void undoTrash()} onclose={() => (trashToast = null)} />
