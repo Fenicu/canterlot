@@ -527,7 +527,7 @@ mod tests {
                         outcome: GoPollOutcome::Failure(PollFailure::Unavailable),
                     };
                 }
-                let reply = wait.await.unwrap_or_else(|_| GoPollReply {
+                let reply = wait.await.unwrap_or(GoPollReply {
                     correlation: fallback,
                     outcome: GoPollOutcome::Failure(PollFailure::Unavailable),
                 });

@@ -1219,7 +1219,7 @@ mod go_poll_lane_tests {
                         outcome: GoPollOutcome::Failure(PollFailure::Unavailable),
                     };
                 }
-                let reply = wait.await.unwrap_or_else(|_| GoPollReply {
+                let reply = wait.await.unwrap_or(GoPollReply {
                     correlation: fallback,
                     outcome: GoPollOutcome::Failure(PollFailure::Unavailable),
                 });
@@ -1296,7 +1296,7 @@ mod go_poll_lane_tests {
         join: tokio::task::JoinHandle<Result<(), WorkerError>>,
     }
 
-    async fn spawn_live_worker(hub: support::ProtocolHub, mut worker: Worker) -> RunningWorker {
+    async fn spawn_live_worker(hub: support::ProtocolHub, worker: Worker) -> RunningWorker {
         let mut state = worker.state();
         let (stop, shutdown) = watch::channel(false);
         let join = tokio::spawn(worker.run(shutdown));
