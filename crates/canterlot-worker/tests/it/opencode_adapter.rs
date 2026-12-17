@@ -8120,6 +8120,47 @@ async fn failed_turns_name_their_cause() {
     bench.close(CloseMode::Graceful).await;
 }
 
+// 1.77.0 приняла именованный недельный отказ Go за пятичасовое окно со сроком из подсказки
+// повтора: окно называет само сообщение, а `retryAfterMs` сроком сброса не является.
+#[tokio::test]
+async fn go_named_weekly_and_monthly_refusals_keep_their_window_without_a_reset() {
+    let mut bench = bench_with_turns(vec![
+        (
+            None,
+            TurnEnd::Failed(json!({
+                "type": "provider.go-limit",
+                "message": "OpenCode Go weekly usage limit reached. Switch to a free model, or turn on Extra Usage on the Go page in OpenCode Console to keep going.",
+                "status": 429,
+                "retryAfterMs": 3_600_000,
+            })),
+        ),
+        (
+            None,
+            TurnEnd::Failed(json!({
+                "type": "provider.go-limit",
+                "message": "OpenCode Go monthly usage limit reached. Switch to a free model, or turn on Extra Usage on the Go page in OpenCode Console to keep going.",
+                "status": 429,
+                "retryAfterMs": 80_814_000,
+            })),
+        ),
+    ]);
+    bench.start_ok().await;
+    for window in [LimitWindow::Weekly, LimitWindow::Monthly] {
+        let input = bench.input("x");
+        bench.accepted(&input).await;
+        let events = bench.until_finished(input.command_id).await;
+        let fact = limit_of(&events).expect("limit fact");
+        assert_eq!(
+            fact,
+            LimitFact::Reached {
+                window,
+                resets_at_ms: None,
+            }
+        );
+    }
+    bench.close(CloseMode::Graceful).await;
+}
+
 // Тот же отказ Go в 2.2.5 и 2.2.6: свой тип вместо `provider.quota` (живой кадр 09.11.2026).
 
 // 2.4.6 отличает неактивную подписку OpenCode Go от протухшего входа: вход заново не поможет,

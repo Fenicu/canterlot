@@ -1,5 +1,5 @@
-//! Что значит отказ хода: упор в лимит, переполнение контекста, застрявшая сессия. API квот
-//! у OpenCode нет, поэтому источник лимита только отказ провайдера.
+//! Что значит отказ хода: упор в лимит, переполнение контекста, застрявшая сессия. Здесь
+//! источник лимита — только отказ провайдера; окна вне хода приходят прямым опросом Go.
 
 use super::events::RunFailure;
 use crate::adapter::{LimitFact, LimitWindow};
@@ -133,19 +133,54 @@ fn structured_credit_balance_code(body: &str) -> bool {
     object.get("code").and_then(Value::as_str) == Some(CREDIT_BALANCE_CODE)
 }
 
-/// Упор в лимит. Окна в отказе нет: дальше пяти часов сброс может быть только у длинного окна.
-/// Месячного окна у хаба нет.
+const WEEKLY_GO_LIMIT_PREFIX: &str = "OpenCode Go weekly usage limit reached.";
+const MONTHLY_GO_LIMIT_PREFIX: &str = "OpenCode Go monthly usage limit reached.";
+
+/// Канонический отказ Go с названным окном. После точки допустимы только конец сообщения или
+/// пробельный символ: цитаты, чужие префиксы и похожий текст окно не выбирают.
+fn canonical_go_window(failure: &RunFailure) -> Option<LimitWindow> {
+    if failure.kind != "provider.go-limit" {
+        return None;
+    }
+    let message = failure.message.trim_start();
+    for (prefix, window) in [
+        (WEEKLY_GO_LIMIT_PREFIX, LimitWindow::Weekly),
+        (MONTHLY_GO_LIMIT_PREFIX, LimitWindow::Monthly),
+    ] {
+        let Some(after) = message.strip_prefix(prefix) else {
+            continue;
+        };
+        if after.chars().next().is_none_or(char::is_whitespace) {
+            return Some(window);
+        }
+    }
+    None
+}
+
+/// Упор в лимит. Канонический отказ Go может назвать недельное или месячное окно: оно
+/// сильнее подсказки повтора, а срок сброса из неё не берётся. У безымянного отказа окна
+/// нет: по-прежнему ожидание дольше пяти часов считается недельным окном.
 pub fn limit_fact(failure: &RunFailure, model: &str, now_ms: u64) -> Option<LimitFact> {
     if failure.credit_balance_exhausted || !LIMIT_KINDS.contains(&failure.kind.as_str()) {
         return None;
     }
-    let window = match failure.retry_after_ms {
-        Some(wait) if wait > FIVE_HOURS_MS => LimitWindow::Weekly,
-        _ => LimitWindow::FiveHour,
+    let (window, named) = match canonical_go_window(failure) {
+        Some(window) => (window, true),
+        None => {
+            let window = match failure.retry_after_ms {
+                Some(wait) if wait > FIVE_HOURS_MS => LimitWindow::Weekly,
+                _ => LimitWindow::FiveHour,
+            };
+            (window, false)
+        }
     };
-    let resets_at_ms = failure
-        .retry_after_ms
-        .and_then(|wait| now_ms.checked_add(wait));
+    let resets_at_ms = if named {
+        None
+    } else {
+        failure
+            .retry_after_ms
+            .and_then(|wait| now_ms.checked_add(wait))
+    };
     // Бесплатный лимит не относится к подписке: подписка Go при этом жива, и платные модели
     // харнесса работают. Окно и сброс остаются заполненными для старого хаба.
     if failure.kind == FREE_LIMIT && !model.is_empty() {
@@ -327,6 +362,185 @@ mod tests {
                     resets_at_ms: Some(3_600_005),
                 }),
                 "{kind}"
+            );
+        }
+    }
+
+    const WEEKLY_GO_LIMIT: &str = "OpenCode Go weekly usage limit reached. Switch to a free model, or turn on Extra Usage on the Go page in OpenCode Console to keep going.";
+    const MONTHLY_GO_LIMIT: &str = "OpenCode Go monthly usage limit reached. Switch to a free model, or turn on Extra Usage on the Go page in OpenCode Console to keep going.";
+
+    // Названное окно Go сильнее ожидания: короткая и длинная подсказка повтора сроком сброса не являются.
+    #[test]
+    fn canonical_named_go_limit_keeps_its_window_without_inventing_a_reset() {
+        const PAID_GO_MODEL: &str = "opencode-go/deepseek-v4.1-flash";
+        let cases = [
+            (
+                "OpenCode Go weekly usage limit reached.",
+                LimitWindow::Weekly,
+            ),
+            (WEEKLY_GO_LIMIT, LimitWindow::Weekly),
+            (
+                "OpenCode Go monthly usage limit reached.",
+                LimitWindow::Monthly,
+            ),
+            (MONTHLY_GO_LIMIT, LimitWindow::Monthly),
+        ];
+        for (message, window) in cases {
+            for wait in [None, Some(3_600_000), Some(80_814_000)] {
+                let fact = limit_fact(
+                    &failure("provider.go-limit", message, wait),
+                    PAID_GO_MODEL,
+                    1_000,
+                );
+                assert_eq!(
+                    fact,
+                    Some(LimitFact::Reached {
+                        window,
+                        resets_at_ms: None,
+                    }),
+                    "{message}: {wait:?}"
+                );
+            }
+        }
+    }
+
+    // Цитата, неякорное упоминание, синтетические 5ч/rolling и Extra Usage окно не выбирают.
+    #[test]
+    fn named_go_window_is_not_guessed_from_prose_or_synthetic_forms() {
+        for message in [
+            "Advice: \"OpenCode Go weekly usage limit reached.\"",
+            "Notice: OpenCode Go weekly usage limit reached.",
+            "OpenCode Go weekly usage limit reached.evil",
+            "OpenCode Go 5-hour usage limit reached.",
+            "OpenCode Go rolling usage limit reached.",
+            "Turn on Extra Usage on the Go page in OpenCode Console to keep going.",
+        ] {
+            for (wait, window, reset) in [
+                (3_600_000, LimitWindow::FiveHour, 3_601_000),
+                (80_814_000, LimitWindow::Weekly, 80_815_000),
+            ] {
+                let fact = limit_fact(
+                    &failure("provider.go-limit", message, Some(wait)),
+                    MODEL,
+                    1_000,
+                );
+                assert_eq!(
+                    fact,
+                    Some(LimitFact::Reached {
+                        window,
+                        resets_at_ms: Some(reset),
+                    }),
+                    "{message}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn named_go_words_do_not_override_other_failure_kinds() {
+        for kind in [
+            "provider.go-access",
+            "provider.auth",
+            "provider.rate-limit",
+            "provider.invalid-request",
+            "provider.model-budget-limit",
+        ] {
+            assert_eq!(
+                limit_fact(
+                    &failure(kind, WEEKLY_GO_LIMIT, Some(3_600_000)),
+                    MODEL,
+                    1_000
+                ),
+                None,
+                "{kind}"
+            );
+        }
+        for message in [
+            "prompt is too long",
+            "OpenCode Go monthly usage limit reached.",
+        ] {
+            assert_eq!(
+                limit_fact(
+                    &failure("provider.invalid-request", message, Some(3_600_000)),
+                    MODEL,
+                    1_000,
+                ),
+                None,
+                "{message}"
+            );
+        }
+        for kind in ["provider.go-access", "provider.rate-limit"] {
+            assert_eq!(
+                limit_fact(
+                    &failure(
+                        kind,
+                        "Turn on Extra Usage on the Go page in OpenCode Console to keep going.",
+                        Some(3_600_000),
+                    ),
+                    MODEL,
+                    1_000,
+                ),
+                None,
+                "{kind}"
+            );
+        }
+        let billing = failure("provider.quota", CREDIT_BALANCE, Some(3_600_000));
+        assert_eq!(limit_fact(&billing, MODEL, 1_000), None);
+    }
+
+    #[test]
+    fn legacy_generic_and_free_limits_keep_their_existing_behavior() {
+        for kind in ["provider.chatgpt-limit", "provider.budget-limit"] {
+            for (wait, window, reset) in [
+                (3_600_000, LimitWindow::FiveHour, 3_601_000),
+                (80_814_000, LimitWindow::Weekly, 80_815_000),
+            ] {
+                let fact = limit_fact(&failure(kind, WEEKLY_GO_LIMIT, Some(wait)), MODEL, 1_000);
+                assert_eq!(
+                    fact,
+                    Some(LimitFact::Reached {
+                        window,
+                        resets_at_ms: Some(reset),
+                    }),
+                    "{kind}"
+                );
+            }
+        }
+        for kind in ["provider.quota", "provider.go-limit"] {
+            for (wait, window, reset) in [
+                (3_600_000, LimitWindow::FiveHour, 3_601_000),
+                (80_814_000, LimitWindow::Weekly, 80_815_000),
+            ] {
+                let fact = limit_fact(
+                    &failure(kind, "Go usage limit reached", Some(wait)),
+                    MODEL,
+                    1_000,
+                );
+                assert_eq!(
+                    fact,
+                    Some(LimitFact::Reached {
+                        window,
+                        resets_at_ms: Some(reset),
+                    }),
+                    "{kind}"
+                );
+            }
+        }
+        let free = "Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.";
+        let cases: [(Option<u64>, LimitWindow, Option<u64>); 3] = [
+            (None, LimitWindow::FiveHour, None),
+            (Some(3_600_000), LimitWindow::FiveHour, Some(3_601_000)),
+            (Some(80_814_000), LimitWindow::Weekly, Some(80_815_000)),
+        ];
+        for (wait, window, reset) in cases {
+            let fact = limit_fact(&failure("provider.free-limit", free, wait), MODEL, 1_000);
+            assert_eq!(
+                fact,
+                Some(LimitFact::ModelReached {
+                    model: MODEL.into(),
+                    window,
+                    resets_at_ms: reset,
+                })
             );
         }
     }
