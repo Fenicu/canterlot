@@ -70,6 +70,120 @@ enum Next {
     Fault(tonic::Code),
 }
 
+/// Ограниченные задачи приёма ответов одного управляющего соединения: поток не ждёт
+/// базы, а одновременных записей не больше числа резервирований воркера.
+struct GoUsageReplyTasks {
+    slots: std::sync::Arc<tokio::sync::Semaphore>,
+    cancel: tokio_util::sync::CancellationToken,
+}
+
+impl GoUsageReplyTasks {
+    fn new(cancel: tokio_util::sync::CancellationToken) -> Self {
+        Self {
+            slots: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                crate::go_usage::MAX_GO_USAGE_POLL_RESERVATIONS,
+            )),
+            cancel,
+        }
+    }
+
+    fn submit(
+        &self,
+        state: &HubGrpc,
+        config: crate::go_usage::GoUsageSchedulerConfig,
+        machine_id: Uuid,
+        connection_id: Uuid,
+        received_at: chrono::DateTime<chrono::Utc>,
+        result: GoUsagePollResult,
+    ) {
+        let Ok(permit) = self.slots.clone().try_acquire_owned() else {
+            tracing::warn!(
+                kind = "go_usage_reply_backpressure",
+                machine_id = %machine_id,
+                connection_id = %connection_id,
+                "go usage reply dropped because the bounded connection lane is full"
+            );
+            return;
+        };
+        let pool = state.pool.clone();
+        let registry = state.registry.clone();
+        let limits = state.limits.clone();
+        let restore_generation = state.installation.restore_generation;
+        let cancel = self.cancel.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let result = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                result = crate::go_usage::record_transport_reply(
+                    &pool,
+                    &registry,
+                    &limits,
+                    restore_generation,
+                    &config,
+                    machine_id,
+                    connection_id,
+                    received_at,
+                    &result,
+                ) => Some(result),
+            };
+            if let Some(Err(error)) = result {
+                tracing::warn!(
+                    kind = "go_usage_reply_database",
+                    error = %crate::dberr::describe(&error),
+                    machine_id = %machine_id,
+                    connection_id = %connection_id,
+                    "go usage reply store failed"
+                );
+            }
+            crate::go_usage::notify_poll_demand();
+        });
+    }
+}
+
+/// При окончании управляющего потока инвалидирует его незавершённые попытки опроса,
+/// не задерживая закрытие потока ожиданием базы.
+struct GoUsageDisconnectGuard {
+    state: HubGrpc,
+    config: crate::go_usage::GoUsageSchedulerConfig,
+    machine_id: Uuid,
+    connection_id: Uuid,
+    handle: tokio::runtime::Handle,
+    cancel: tokio_util::sync::CancellationToken,
+}
+
+impl Drop for GoUsageDisconnectGuard {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        let state = self.state.clone();
+        let config = self.config.clone();
+        let machine_id = self.machine_id;
+        let connection_id = self.connection_id;
+        self.handle.spawn(async move {
+            let scheduler = crate::go_usage::GoUsageScheduler::new(
+                state.pool.clone(),
+                state.registry.clone(),
+                state.limits.clone(),
+                state.installation.restore_generation,
+                config,
+            );
+            if let Err(error) = scheduler
+                .disconnect_connection(machine_id, connection_id, chrono::Utc::now())
+                .await
+            {
+                tracing::warn!(
+                    kind = "go_usage_disconnect_database",
+                    error = %crate::dberr::describe(&error),
+                    machine_id = %machine_id,
+                    connection_id = %connection_id,
+                    "go usage disconnect invalidation failed"
+                );
+            }
+            crate::go_usage::notify_poll_demand();
+        });
+    }
+}
+
 #[tonic::async_trait]
 impl WorkerControl for HubGrpc {
     type ControlStream = ReplyStream<ControlDown>;
@@ -134,6 +248,32 @@ impl WorkerControl for HubGrpc {
             let reply = state.accepted(machine_id, &hello).await?;
             if let Some(hello_reply::Result::Accepted(accepted)) = &reply.result {
                 state.registry.mark_accepted(machine_id, connection_id, &accepted.capabilities);
+            }
+            let go_usage_enabled = negotiated(
+                &state,
+                machine_id,
+                connection_id,
+                crate::session::CAPABILITY_GO_USAGE_POLL_V1,
+            );
+            let go_usage_config = state.go_usage_poll.clone();
+            let go_usage_cancel = tokio_util::sync::CancellationToken::new();
+            let reply_tasks = GoUsageReplyTasks::new(go_usage_cancel.clone());
+            let _go_usage_disconnect = if go_usage_enabled {
+                go_usage_config
+                    .clone()
+                    .map(|config| GoUsageDisconnectGuard {
+                        state: state.clone(),
+                        config,
+                        machine_id,
+                        connection_id,
+                        handle: tokio::runtime::Handle::current(),
+                        cancel: go_usage_cancel.clone(),
+                    })
+            } else {
+                None
+            };
+            if go_usage_enabled {
+                crate::go_usage::notify_poll_demand();
             }
             state.registry.set_secrets_epoch(machine_id, connection_id, hello.secrets_epoch.clone());
             if accepted_secret_v2(&state, machine_id, connection_id) && !hello.secrets_epoch.is_empty() {
@@ -330,6 +470,38 @@ impl WorkerControl for HubGrpc {
                             }
                             Some(control_up::Msg::ReconcileReport(report)) => {
                                 lane.submit_reconcile(report).map_err(|error| session_log.error(error))?;
+                            }
+                            Some(control_up::Msg::GoUsagePollResult(result)) => {
+                                if !negotiated(
+                                    &state,
+                                    machine_id,
+                                    connection_id,
+                                    crate::session::CAPABILITY_GO_USAGE_POLL_V1,
+                                ) {
+                                    Err(session_log.error(Status::invalid_argument("capability_missing")))?;
+                                }
+                                let received_at = chrono::Utc::now();
+                                if !state.registry.go_usage_poll_current(
+                                    machine_id,
+                                    connection_id,
+                                    crate::session::CAPABILITY_GO_USAGE_POLL_V1,
+                                ) {
+                                    tracing::warn!(
+                                        kind = "go_usage_reply_stale_connection",
+                                        machine_id = %machine_id,
+                                        connection_id = %connection_id,
+                                        "go usage reply ignored on a replaced control connection"
+                                    );
+                                } else if let Some(config) = go_usage_config.clone() {
+                                    reply_tasks.submit(
+                                        &state,
+                                        config,
+                                        machine_id,
+                                        connection_id,
+                                        received_at,
+                                        result,
+                                    );
+                                }
                             }
                             _ => Err(session_log.error(Status::invalid_argument("unexpected control message")))?,
                         }

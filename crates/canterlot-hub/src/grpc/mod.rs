@@ -188,6 +188,8 @@ pub struct HubGrpc {
     agent_slots: agent::AgentSlots,
     #[cfg(feature = "fault-injection")]
     pub faults: crate::fault_injection::Faults,
+    /// Явное включение возможности именованного опроса Go; в производстве `None`.
+    pub(crate) go_usage_poll: Option<crate::go_usage::GoUsageSchedulerConfig>,
     shutdown: CancellationToken,
 }
 
@@ -446,8 +448,19 @@ impl HubGrpc {
             agent_slots: Default::default(),
             #[cfg(feature = "fault-injection")]
             faults: Default::default(),
+            go_usage_poll: None,
             shutdown: CancellationToken::new(),
         }
+    }
+
+    /// Включить согласование `go_usage_poll_v1` и обработку адресных ответов.
+    /// Выкл. по умолчанию до совместной приёмки.
+    pub fn with_go_usage_poll(
+        mut self,
+        config: Option<crate::go_usage::GoUsageSchedulerConfig>,
+    ) -> Self {
+        self.go_usage_poll = config;
+        self
     }
 
     pub fn with_enroll(mut self, settings: crate::enroll::EnrollSettings) -> Self {
@@ -668,6 +681,28 @@ impl HubGrpc {
         Ok(connection_id)
     }
 
+    fn accepted_capabilities(&self, hello: &Hello) -> Vec<String> {
+        let mut capabilities: Vec<String> = KNOWN_OPTIONAL_CAPABILITIES
+            .iter()
+            .filter(|known| {
+                hello
+                    .optional_capabilities
+                    .iter()
+                    .any(|capability| capability == **known)
+            })
+            .map(|capability| (*capability).to_owned())
+            .collect();
+        if self.go_usage_poll.is_some()
+            && hello
+                .optional_capabilities
+                .iter()
+                .any(|capability| capability == crate::session::CAPABILITY_GO_USAGE_POLL_V1)
+        {
+            capabilities.push(crate::session::CAPABILITY_GO_USAGE_POLL_V1.to_owned());
+        }
+        capabilities
+    }
+
     async fn accepted(&self, machine_id: Uuid, hello: &Hello) -> Result<HelloReply, Status> {
         let mut named = vec![Uuid::parse_str(&hello.cj_journal_id).expect("validated journal")];
         named.extend(
@@ -703,16 +738,7 @@ impl HubGrpc {
         }
         Ok(HelloReply {
             result: Some(hello_reply::Result::Accepted(Accepted {
-                capabilities: KNOWN_OPTIONAL_CAPABILITIES
-                    .iter()
-                    .filter(|known| {
-                        hello
-                            .optional_capabilities
-                            .iter()
-                            .any(|capability| capability == **known)
-                    })
-                    .map(|capability| (*capability).to_owned())
-                    .collect(),
+                capabilities: self.accepted_capabilities(hello),
                 restore_generation: self.installation.restore_generation.to_string(),
                 committed,
                 hub_version: env!("CARGO_PKG_VERSION").to_owned(),

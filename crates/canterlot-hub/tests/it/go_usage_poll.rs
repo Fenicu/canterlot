@@ -1,0 +1,638 @@
+//! Сквозной транспорт прямого опроса Go через настоящий управляющий поток:
+//! объявление возможности, выдача из сохранённой потребности, ответы мимо
+//! заменяемого `LimitsReport`, параллельные пары, отключение и переподключение.
+
+use std::time::Duration;
+
+use canterlot_hub::{
+    config::{HubTimers, LimitsConfig},
+    go_usage::{
+        GoUsageSchedulerConfig, MAX_GO_USAGE_POLL_RESERVATIONS, PollSource, request_poll_in_tx,
+        set_poll_source_in_tx,
+    },
+    grpc::PROTOCOL_VERSION,
+    machines::{self, NewMachine},
+    session::CAPABILITY_GO_USAGE_POLL_V1,
+    testkit::{self, TestHub, TestHubOptions},
+};
+use canterlot_proto::{
+    limits::MAX_MESSAGE_BYTES,
+    worker::v1::{
+        ControlDown, ControlUp, GoUsagePoll, GoUsagePollResult, GoUsagePollSuccess,
+        GoUsagePollWindow, GoUsageWindowStatus, Heartbeat, Hello, HelloReply, LimitDataConfidence,
+        LimitObservation, LimitWindow, LimitsReport, StreamKind, control_down, control_up,
+        hello_reply, worker_control_client::WorkerControlClient,
+    },
+};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use sqlx::PgPool;
+use tokio::{sync::mpsc, time::timeout};
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::{
+    Request, Streaming,
+    transport::{Certificate, ClientTlsConfig, Endpoint},
+};
+use uuid::Uuid;
+
+const WAIT: Duration = Duration::from_secs(15);
+const PROFILE: Uuid = Uuid::from_u128(0x4481_0000_0000_7000_8000_0000_0000_0201);
+const REVISION: Uuid = Uuid::from_u128(0x4481_0000_0000_7000_8000_0000_0000_0202);
+
+type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+fn config() -> GoUsageSchedulerConfig {
+    GoUsageSchedulerConfig {
+        tick: Duration::from_millis(20),
+        periodic_target: Duration::from_secs(240),
+        reply_timeout: Duration::from_secs(5),
+        candidate_limit: 16,
+        startup_invalidate: true,
+        failure_jitter: Duration::ZERO,
+    }
+}
+
+fn short_limits() -> LimitsConfig {
+    let floor = Duration::from_millis(50);
+    let mut limits = LimitsConfig {
+        poll_min_interval: floor,
+        ..LimitsConfig::default()
+    };
+    limits.poll_floor.insert("opencode".into(), floor);
+    limits
+}
+
+async fn wait_until<F, Fut>(label: &str, mut condition: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    timeout(WAIT, async {
+        loop {
+            if condition().await {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("condition not reached: {label}"));
+}
+
+async fn wait_backend_blocked(pool: &PgPool, holder_pid: i32) {
+    wait_until("blocked backend appears", || {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "select count(*) from pg_stat_activity
+                  where datname=current_database() and $1=any(pg_blocking_pids(pid))",
+            )
+            .bind(holder_pid)
+            .fetch_one(&pool)
+            .await
+            .unwrap_or(0)
+                >= 1
+        }
+    })
+    .await;
+}
+
+async fn designate(
+    pool: &PgPool,
+    owner: Uuid,
+    account: &str,
+    machine: Uuid,
+    now: DateTime<Utc>,
+) -> TestResult {
+    let mut tx = canterlot_hub::db::begin(pool).await?;
+    set_poll_source_in_tx(
+        &mut tx,
+        owner,
+        account,
+        PollSource {
+            machine_id: machine,
+            profile_id: PROFILE,
+            binding_revision: REVISION,
+        },
+        now,
+    )
+    .await?;
+    tx.commit().await?;
+    let mut tx = canterlot_hub::db::begin(pool).await?;
+    request_poll_in_tx(&mut tx, owner, account, now).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+struct Worker {
+    tx: mpsc::Sender<ControlUp>,
+    stream: Streaming<ControlDown>,
+}
+
+impl Worker {
+    async fn next(&mut self) -> control_down::Msg {
+        timeout(WAIT, self.stream.message())
+            .await
+            .expect("hub message in time")
+            .expect("stream transport")
+            .expect("stream open")
+            .msg
+            .expect("control message")
+    }
+
+    async fn poll(&mut self) -> GoUsagePoll {
+        loop {
+            if let control_down::Msg::GoUsagePoll(poll) = self.next().await {
+                return poll;
+            }
+        }
+    }
+
+    async fn send(&self, msg: control_up::Msg) {
+        self.tx
+            .send(ControlUp { msg: Some(msg) })
+            .await
+            .expect("control stream send");
+    }
+}
+
+async fn connect(
+    hub: &TestHub,
+    machine: &NewMachine,
+    connection: Uuid,
+    journal_id: Uuid,
+    capabilities: &[&str],
+) -> (Worker, Vec<String>) {
+    let (tx, rx) = mpsc::channel(16);
+    let hello = Hello {
+        installation_id: hub.installation.installation_id.to_string(),
+        machine_id: machine.machine_id.to_string(),
+        restore_generation: hub.installation.restore_generation.to_string(),
+        protocol_version: PROTOCOL_VERSION,
+        connection_id: connection.to_string(),
+        cj_journal_id: journal_id.to_string(),
+        boot_id: Uuid::now_v7().to_string(),
+        stream_kind: StreamKind::Control as i32,
+        optional_capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
+        ..Hello::default()
+    };
+    tx.send(ControlUp {
+        msg: Some(control_up::Msg::Hello(hello)),
+    })
+    .await
+    .expect("hello send");
+    let endpoint = Endpoint::from_shared(format!("https://{}", hub.addr))
+        .unwrap()
+        .tls_config(
+            ClientTlsConfig::new()
+                .ca_certificate(Certificate::from_pem(&hub.pki.ca_pem))
+                .domain_name("localhost"),
+        )
+        .unwrap()
+        .connect_timeout(WAIT)
+        .connect()
+        .await
+        .unwrap();
+    let mut client = WorkerControlClient::new(endpoint)
+        .max_decoding_message_size(MAX_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_MESSAGE_BYTES);
+    let mut request = Request::new(ReceiverStream::new(rx));
+    let mut credential = format!("Bearer {}", machine.token)
+        .parse::<tonic::metadata::MetadataValue<_>>()
+        .unwrap();
+    credential.set_sensitive(true);
+    request.metadata_mut().insert("authorization", credential);
+    let mut stream = client.control(request).await.unwrap().into_inner();
+    let accepted = match timeout(WAIT, stream.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .msg
+    {
+        Some(control_down::Msg::HelloReply(HelloReply {
+            result: Some(hello_reply::Result::Accepted(accepted)),
+        })) => accepted,
+        other => panic!("expected accepted hello, got {other:?}"),
+    };
+    (Worker { tx, stream }, accepted.capabilities)
+}
+
+fn window(status: GoUsageWindowStatus, percent: u32, reset: DateTime<Utc>) -> GoUsagePollWindow {
+    GoUsagePollWindow {
+        status: status as i32,
+        percent: Some(percent),
+        resets_at_seconds: u64::try_from(reset.timestamp()).unwrap(),
+        resets_at_nanos: reset.timestamp_subsec_nanos(),
+    }
+}
+
+fn success(poll: &GoUsagePoll, fetched_at: DateTime<Utc>) -> GoUsagePollResult {
+    GoUsagePollResult {
+        account: poll.account.clone(),
+        profile_id: poll.profile_id.clone(),
+        binding_revision: poll.binding_revision.clone(),
+        attempt: poll.attempt,
+        restore_generation: poll.restore_generation.clone(),
+        connection_id: poll.connection_id.clone(),
+        success: Some(GoUsagePollSuccess {
+            fetched_at_ms: u64::try_from(fetched_at.timestamp_millis()).unwrap(),
+            rolling: Some(window(
+                GoUsageWindowStatus::Ok,
+                20,
+                fetched_at + ChronoDuration::hours(4),
+            )),
+            weekly: Some(window(
+                GoUsageWindowStatus::Ok,
+                30,
+                fetched_at + ChronoDuration::days(6),
+            )),
+            monthly: Some(window(
+                GoUsageWindowStatus::Ok,
+                40,
+                fetched_at + ChronoDuration::days(30),
+            )),
+        }),
+        failure: None,
+    }
+}
+
+async fn snapshot_count(pool: &PgPool, account: &str) -> i64 {
+    sqlx::query_scalar("select count(*) from go_usage_snapshots where account=$1")
+        .bind(account)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn outstanding(pool: &PgPool, account: &str) -> Option<i64> {
+    sqlx::query_scalar("select outstanding_attempt from go_usage_poll_state where account=$1")
+        .bind(account)
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+        .flatten()
+}
+
+#[tokio::test]
+async fn real_control_stream_publishes_parallel_pairs_and_keeps_legacy_limits_report() -> TestResult
+{
+    let pool = testkit::db().await;
+    let cfg = config();
+    let hub = testkit::spawn_test_hub_with(
+        pool.clone(),
+        TestHubOptions {
+            timers: HubTimers {
+                handshake: Duration::from_secs(5),
+                dispatch_sweep: Duration::from_secs(60),
+                ..HubTimers::default()
+            },
+            limits: short_limits(),
+            go_usage_poll: Some(cfg),
+            ..Default::default()
+        },
+    )
+    .await;
+    let owner = hub.installation.owner_id;
+    let machine = machines::add(&pool, owner, "synthetic-go-worker").await?;
+    testkit::offer_provider(&pool, machine.machine_id, "claude").await;
+
+    // Старый воркер без возможности не согласовывает её и не получает адресный опрос.
+    let journal = Uuid::now_v7();
+    let connection_old = Uuid::now_v7();
+    let (mut old, old_caps) = connect(&hub, &machine, connection_old, journal, &["pilot_v1"]).await;
+    assert!(
+        !old_caps
+            .iter()
+            .any(|cap| cap == CAPABILITY_GO_USAGE_POLL_V1)
+    );
+    designate(&pool, owner, "account-a", machine.machine_id, Utc::now()).await?;
+    designate(&pool, owner, "account-b", machine.machine_id, Utc::now()).await?;
+    assert!(
+        timeout(Duration::from_millis(250), old.stream.message())
+            .await
+            .is_err(),
+        "old worker without capability must not receive go poll"
+    );
+    drop(old);
+    let registry = hub.registry.clone();
+    let machine_id = machine.machine_id;
+    wait_until("old control connection removed", || {
+        let registry = registry.clone();
+        async move { registry.connection_id(machine_id).is_none() }
+    })
+    .await;
+
+    let connection = Uuid::now_v7();
+    let (mut worker, caps) = connect(
+        &hub,
+        &machine,
+        connection,
+        journal,
+        &["pilot_v1", CAPABILITY_GO_USAGE_POLL_V1],
+    )
+    .await;
+    assert!(caps.iter().any(|cap| cap == CAPABILITY_GO_USAGE_POLL_V1));
+    let mut pair_a = None;
+    let mut pair_b = None;
+    while pair_a.is_none() || pair_b.is_none() {
+        let poll = worker.poll().await;
+        match poll.account.as_str() {
+            "account-a" => pair_a = Some(poll),
+            "account-b" => pair_b = Some(poll),
+            other => panic!("unexpected account {other}"),
+        }
+    }
+    let pair_a = pair_a.unwrap();
+    let pair_b = pair_b.unwrap();
+    assert_eq!(pair_a.attempt, 1);
+    assert_eq!(pair_b.attempt, 1);
+
+    // Медленная блокировка пары A не мешает отчёту обычных лимитов, heartbeat и паре B.
+    let mut blocker = canterlot_hub::db::begin(&pool).await?;
+    sqlx::query(
+        "select provider from provider_limits where provider='opencode' and account=$1 for update",
+    )
+    .bind("account-a")
+    .fetch_one(&mut *blocker)
+    .await?;
+    let now = Utc::now();
+    worker
+        .send(control_up::Msg::GoUsagePollResult(success(&pair_a, now)))
+        .await;
+    worker
+        .send(control_up::Msg::Heartbeat(Heartbeat {
+            seq: 7,
+            machine_time_ms: now.timestamp_millis() as u64,
+        }))
+        .await;
+    let ack = timeout(Duration::from_secs(5), async {
+        loop {
+            if let control_down::Msg::HeartbeatAck(ack) = worker.next().await {
+                break ack;
+            }
+        }
+    })
+    .await
+    .expect("heartbeat remains responsive");
+    assert_eq!(ack.seq, 7);
+    let observed = now.timestamp_millis() as u64;
+    worker
+        .send(control_up::Msg::LimitsReport(LimitsReport {
+            observations: vec![LimitObservation {
+                provider: "claude".into(),
+                window: LimitWindow::Weekly as i32,
+                used_permille: 250,
+                resets_at_ms: (now + ChronoDuration::hours(2)).timestamp_millis() as u64,
+                observed_machine_ms: observed,
+                data_confidence: LimitDataConfidence::Exact as i32,
+                account: "owner".into(),
+            }],
+            ..Default::default()
+        }))
+        .await;
+    let pool_report = pool.clone();
+    wait_until("ordinary limits report applied", || {
+        let pool = pool_report.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "select count(*) from limit_snapshots where provider='claude' and machine_id=$1",
+            )
+            .bind(machine.machine_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap_or(0)
+                > 0
+        }
+    })
+    .await;
+    // Пока A заперта, ответ B всё равно публикуется отдельной транзакцией.
+    worker
+        .send(control_up::Msg::GoUsagePollResult(success(&pair_b, now)))
+        .await;
+    let pool_b = pool.clone();
+    wait_until("pair B snapshot", || {
+        let pool = pool_b.clone();
+        async move { snapshot_count(&pool, "account-b").await > 0 }
+    })
+    .await;
+    assert_eq!(snapshot_count(&pool, "account-a").await, 0);
+    blocker.commit().await?;
+    let pool_a = pool.clone();
+    wait_until("pair A snapshot", || {
+        let pool = pool_a.clone();
+        async move { snapshot_count(&pool, "account-a").await > 0 }
+    })
+    .await;
+    drop(worker);
+    assert_eq!(MAX_GO_USAGE_POLL_RESERVATIONS, 4);
+    hub.shutdown.send(()).unwrap();
+    hub.join.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn real_control_stream_disconnects_reconnect_late_reply_and_expiry() -> TestResult {
+    let pool = testkit::db().await;
+    let mut cfg = config();
+    cfg.reply_timeout = Duration::from_secs(1);
+    let hub = testkit::spawn_test_hub_with(
+        pool.clone(),
+        TestHubOptions {
+            timers: HubTimers {
+                handshake: Duration::from_secs(5),
+                dispatch_sweep: Duration::from_secs(60),
+                ..HubTimers::default()
+            },
+            limits: short_limits(),
+            go_usage_poll: Some(cfg),
+            ..Default::default()
+        },
+    )
+    .await;
+    let owner = hub.installation.owner_id;
+    let machine = machines::add(&pool, owner, "synthetic-reconnect").await?;
+    designate(&pool, owner, "account-a", machine.machine_id, Utc::now()).await?;
+
+    let journal = Uuid::now_v7();
+    let first_connection = Uuid::now_v7();
+    let (worker_one, caps) = connect(
+        &hub,
+        &machine,
+        first_connection,
+        journal,
+        &[CAPABILITY_GO_USAGE_POLL_V1],
+    )
+    .await;
+    assert!(caps.iter().any(|cap| cap == CAPABILITY_GO_USAGE_POLL_V1));
+    let mut worker_one = worker_one;
+    let first = worker_one.poll().await;
+    assert_eq!(first.attempt, 1);
+    assert_eq!(first.connection_id, first_connection.to_string());
+    drop(worker_one);
+    let pool_disconnect = pool.clone();
+    wait_until("disconnect invalidates attempt", || {
+        let pool = pool_disconnect.clone();
+        async move { outstanding(&pool, "account-a").await.is_none() }
+    })
+    .await;
+
+    let second_connection = Uuid::now_v7();
+    let (mut worker_two, _) = connect(
+        &hub,
+        &machine,
+        second_connection,
+        journal,
+        &[CAPABILITY_GO_USAGE_POLL_V1],
+    )
+    .await;
+    let second = worker_two.poll().await;
+    assert_eq!(second.attempt, 2);
+    assert_eq!(second.connection_id, second_connection.to_string());
+
+    // Запоздалый ответ старой попытки на новом соединении отбрасывается без публикации.
+    let now = Utc::now();
+    worker_two
+        .send(control_up::Msg::GoUsagePollResult(success(&first, now)))
+        .await;
+    let pool_stale = pool.clone();
+    wait_until("late old reply ignored", || {
+        let pool = pool_stale.clone();
+        async move {
+            let stored = outstanding(&pool, "account-a").await;
+            stored == Some(2)
+        }
+    })
+    .await;
+    assert_eq!(snapshot_count(&pool, "account-a").await, 0);
+    worker_two
+        .send(control_up::Msg::GoUsagePollResult(success(&second, now)))
+        .await;
+    let pool_pub = pool.clone();
+    wait_until("second attempt published", || {
+        let pool = pool_pub.clone();
+        async move { snapshot_count(&pool, "account-a").await == 1 }
+    })
+    .await;
+
+    // Явное истечение срока активной попытки сохраняет последний успех.
+    designate(&pool, owner, "account-b", machine.machine_id, Utc::now()).await?;
+    let poll_b = loop {
+        let poll = worker_two.poll().await;
+        if poll.account == "account-b" {
+            break poll;
+        }
+    };
+    assert_eq!(poll_b.attempt, 1);
+    let pool_expiry = pool.clone();
+    wait_until("expiry records reply_timeout", || {
+        let pool = pool_expiry.clone();
+        async move {
+            let code: Option<String> = sqlx::query_scalar(
+                "select last_failure_code from go_usage_poll_state where account='account-b'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap_or(None);
+            code.is_some_and(|code| code == "reply_timeout")
+        }
+    })
+    .await;
+    assert!(outstanding(&pool, "account-b").await.is_none());
+
+    hub.shutdown.send(()).unwrap();
+    hub.join.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn real_stream_disconnect_cancels_blocked_reply_without_publishing() -> TestResult {
+    let pool = testkit::db().await;
+    let hub = testkit::spawn_test_hub_with(
+        pool.clone(),
+        TestHubOptions {
+            timers: HubTimers {
+                handshake: Duration::from_secs(5),
+                dispatch_sweep: Duration::from_secs(60),
+                ..HubTimers::default()
+            },
+            limits: short_limits(),
+            go_usage_poll: Some(config()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let owner = hub.installation.owner_id;
+    let machine = machines::add(&pool, owner, "synthetic-cancel").await?;
+    designate(&pool, owner, "account-a", machine.machine_id, Utc::now()).await?;
+    let journal = Uuid::now_v7();
+    let first_connection = Uuid::now_v7();
+    let (mut worker, _) = connect(
+        &hub,
+        &machine,
+        first_connection,
+        journal,
+        &[CAPABILITY_GO_USAGE_POLL_V1],
+    )
+    .await;
+    let first = worker.poll().await;
+    let mut blocker = canterlot_hub::db::begin(&pool).await?;
+    sqlx::query(
+        "select provider from provider_limits where provider='opencode' and account=$1 for update",
+    )
+    .bind("account-a")
+    .fetch_one(&mut *blocker)
+    .await?;
+    let holder_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await?;
+    worker
+        .send(control_up::Msg::GoUsagePollResult(success(
+            &first,
+            Utc::now(),
+        )))
+        .await;
+    wait_backend_blocked(&pool, holder_pid).await;
+    drop(worker);
+    let registry = hub.registry.clone();
+    let machine_id = machine.machine_id;
+    wait_until("disconnected control removed", || {
+        let registry = registry.clone();
+        async move { registry.connection_id(machine_id).is_none() }
+    })
+    .await;
+    blocker.rollback().await?;
+    let pool_state = pool.clone();
+    wait_until("disconnect invalidates attempt after pair unlocks", || {
+        let pool = pool_state.clone();
+        async move { outstanding(&pool, "account-a").await.is_none() }
+    })
+    .await;
+    assert_eq!(snapshot_count(&pool, "account-a").await, 0);
+    let second_connection = Uuid::now_v7();
+    let (mut worker_two, _) = connect(
+        &hub,
+        &machine,
+        second_connection,
+        journal,
+        &[CAPABILITY_GO_USAGE_POLL_V1],
+    )
+    .await;
+    let second = worker_two.poll().await;
+    assert_eq!(second.attempt, 2);
+    worker_two
+        .send(control_up::Msg::GoUsagePollResult(success(
+            &second,
+            Utc::now(),
+        )))
+        .await;
+    let pool_pub = pool.clone();
+    wait_until("fresh attempt after cancellation publishes", || {
+        let pool = pool_pub.clone();
+        async move { snapshot_count(&pool, "account-a").await == 1 }
+    })
+    .await;
+    drop(worker_two);
+    hub.shutdown.send(()).unwrap();
+    hub.join.await??;
+    Ok(())
+}

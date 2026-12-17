@@ -38,6 +38,8 @@ mod event_schema;
 mod events;
 #[path = "it/forwarded_attachment_delete.rs"]
 mod forwarded_attachment_delete;
+#[path = "it/go_usage_poll.rs"]
+mod go_usage_poll;
 #[path = "it/grpc_attachments.rs"]
 mod grpc_attachments;
 #[path = "it/grpc_session.rs"]

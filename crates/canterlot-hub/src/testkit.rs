@@ -228,6 +228,8 @@ pub struct TestHubOptions {
     )>,
     pub addr: Option<std::net::SocketAddr>,
     pub pki: Option<tls::TestPki>,
+    /// Явное включение прямого опроса Go на тестовом хабе.
+    pub go_usage_poll: Option<crate::go_usage::GoUsageSchedulerConfig>,
     #[cfg(feature = "fault-injection")]
     pub faults: crate::fault_injection::Faults,
 }
@@ -328,6 +330,7 @@ pub async fn spawn_test_hub_with(pool: PgPool, options: TestHubOptions) -> TestH
         attachments: attachment_store,
         addr,
         pki,
+        go_usage_poll,
         #[cfg(feature = "fault-injection")]
         faults,
     } = options;
@@ -348,6 +351,8 @@ pub async fn spawn_test_hub_with(pool: PgPool, options: TestHubOptions) -> TestH
     let mut state =
         grpc::HubGrpc::new(pool.clone(), registry.clone(), installation, timers.clone())
             .with_blob_store(blobs.clone())
+            .with_limits(limits.clone())
+            .with_go_usage_poll(go_usage_poll.clone())
             .with_orchestrator(&orchestrator)
             .with_session_tools(session_tools.clone())
             .with_activity(&activity)
@@ -402,6 +407,11 @@ pub async fn spawn_test_hub_with(pool: PgPool, options: TestHubOptions) -> TestH
         release_check: None,
         cloud: None,
         secrets_ready: Some(secrets_ready),
+        go_usage_poll: go_usage_poll.map(|config| crate::go_usage::GoUsageBackground {
+            config,
+            limits: std::sync::Arc::new(limits.clone()),
+            restore_generation: installation.restore_generation,
+        }),
     });
     // Стартовая работа службы секретов идёт в фоне: дождёмся её, иначе тест
     // и служба будут наперегонки менять одни и те же строки.

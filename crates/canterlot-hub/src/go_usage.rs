@@ -16,7 +16,13 @@ use uuid::Uuid;
 
 use crate::quota_identity::QuotaPair;
 
+mod scheduler;
 mod state;
+pub use scheduler::{
+    GO_USAGE_AUTO_TARGET, GoUsageBackground, GoUsageScheduler, GoUsageSchedulerConfig,
+    MAX_GO_USAGE_POLL_RESERVATIONS, RunReport,
+};
+pub(crate) use scheduler::{notify_poll_demand, record_transport_reply};
 pub use state::*;
 
 /// Допуск расхождения часов воркера и хаба.

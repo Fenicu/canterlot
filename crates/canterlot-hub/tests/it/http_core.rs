@@ -550,6 +550,7 @@ async fn background_services_stop_on_shutdown_and_release_their_locks() {
         release_check: None,
         cloud: None,
         secrets_ready: None,
+        go_usage_poll: None,
     });
     tokio::time::sleep(Duration::from_millis(300)).await;
     tokio::time::timeout(Duration::from_secs(10), background.stop())

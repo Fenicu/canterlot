@@ -44,6 +44,8 @@ pub struct BackgroundDeps {
     /// сверки. В бою `None`; тестовый стенд ждёт сигнал, чтобы не гоняться
     /// со стартовой работой за одни и те же строки.
     pub secrets_ready: Option<watch::Sender<bool>>,
+    /// Фоновый прямой опрос Go; `None` в производстве до совместной приёмки.
+    pub go_usage_poll: Option<crate::go_usage::GoUsageBackground>,
 }
 
 /// Фоновая служба, завершившаяся паникой.
@@ -80,6 +82,7 @@ impl Background {
             release_check,
             cloud,
             secrets_ready,
+            go_usage_poll,
         } = deps;
         let bus = crate::bus::EventBus::spawn(pool.clone(), stopped.clone());
         let mut tasks = vec![
@@ -227,6 +230,19 @@ impl Background {
             tasks.push((
                 "release_check_task_error",
                 tokio::spawn(checker.run(stopped.clone())),
+            ));
+        }
+        if let Some(go_usage) = go_usage_poll {
+            let scheduler = crate::go_usage::GoUsageScheduler::new(
+                pool.clone(),
+                registry.clone(),
+                go_usage.limits,
+                go_usage.restore_generation,
+                go_usage.config,
+            );
+            tasks.push((
+                "go_usage_poll_task_error",
+                tokio::spawn(scheduler.run(stopped.clone())),
             ));
         }
         if let Some((store, config)) = attachments {

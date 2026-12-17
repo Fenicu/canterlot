@@ -95,6 +95,10 @@ pub const CAPABILITY_SESSION_CATALOG_PI_V1: &str = "session_catalog_pi_v1";
 /// Воркер отвечает на `RequestSessionCatalog` проектной проекцией живого
 /// сервера OpenCode 2.4.6, согласованной отдельно на том же соединении.
 pub const CAPABILITY_SESSION_CATALOG_OPENCODE_V1: &str = "session_catalog_opencode_v1";
+/// Воркер принимает адресный `GoUsagePoll` и отвечает `GoUsagePollResult` мимо
+/// заменяемого слота `LimitsReport`. В производстве объявляется отдельно после
+/// совместной приёмки; тестовый стенд включает её явно.
+pub const CAPABILITY_GO_USAGE_POLL_V1: &str = "go_usage_poll_v1";
 
 /// Возможность каталога сессии ровно для этого харнесса; прочие не поддержаны.
 pub fn session_catalog_capability(harness: &str) -> Option<&'static str> {
@@ -692,6 +696,49 @@ impl Registry {
                 entry.credential.clone(),
             )
         })
+    }
+
+    /// Управляющий канал именованного опроса Go вместе с соединением: отправитель
+    /// и текущий идентификатор берутся под одним замком реестра.
+    pub(crate) fn go_usage_poll_channel(
+        &self,
+        machine_id: Uuid,
+        capability: &str,
+    ) -> Option<(mpsc::Sender<ControlDown>, Uuid)> {
+        let mut entries = self.entries.lock().expect("session registry lock");
+        let entry = entries.get_mut(&machine_id)?;
+        if entry.revoked.load(Ordering::SeqCst)
+            || entry.cancel.is_cancelled()
+            || self.refresh(entry) == Availability::Unavailable
+            || !entry.capabilities.iter().any(|known| known == capability)
+        {
+            return None;
+        }
+        Some((entry.commands.clone(), entry.info.connection_id))
+    }
+
+    /// Положительная проверка текущей согласованной и неотозванной личности
+    /// соединения: ответ принимается только после ожидания замков, пока она жива.
+    pub(crate) fn go_usage_poll_current(
+        &self,
+        machine_id: Uuid,
+        connection_id: Uuid,
+        capability: &str,
+    ) -> bool {
+        let mut entries = self.entries.lock().expect("session registry lock");
+        let Some(entry) = entries.get_mut(&machine_id) else {
+            return false;
+        };
+        if entry.info.connection_id != connection_id
+            || entry.revoked.load(Ordering::SeqCst)
+            || entry.cancel.is_cancelled()
+        {
+            return false;
+        }
+        if self.refresh(entry) == Availability::Unavailable {
+            return false;
+        }
+        entry.capabilities.iter().any(|known| known == capability)
     }
 
     /// Управляющий канал и аренда предпроверки одним снимком: отправитель,

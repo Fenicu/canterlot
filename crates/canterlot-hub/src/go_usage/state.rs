@@ -7,6 +7,8 @@
 //! здесь нет: вызывающий коммитит начало попытки до отправки и будит цикл после
 //! COMMIT; сохранённая потребность служит запасным сканом.
 
+use std::time::Duration as StdDuration;
+
 use canterlot_proto::limits::valid_account;
 use canterlot_proto::worker::v1::{GoUsagePoll, GoUsagePollFailureCode, GoUsagePollResult};
 use chrono::{DateTime, Utc};
@@ -71,6 +73,7 @@ impl StartedPoll {
 pub enum PollStart {
     Started(StartedPoll),
     Active { attempt: u64 },
+    Busy,
     NotDue,
     SourceMissing,
 }
@@ -143,6 +146,22 @@ pub enum RecordedPollReply {
 /// Кандидат на плановый опрос из чтения без блокировок.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PollCandidate {
+    pub owner_id: Uuid,
+    pub account: String,
+}
+
+/// Кандидат страницы планировщика с машиной выбранного источника; `None` значит,
+/// что источник ещё не назначен и строку нужно пропустить без отмены потребности.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PollScanCandidate {
+    pub owner_id: Uuid,
+    pub account: String,
+    pub source_machine_id: Option<Uuid>,
+}
+
+/// Кандидат на явное истечение срока активной попытки.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExpiredPollCandidate {
     pub owner_id: Uuid,
     pub account: String,
 }
@@ -414,6 +433,46 @@ fn row_source(row: &StateRow) -> Result<Option<PollSource>, sqlx::Error> {
     }
 }
 
+fn chrono_delay(delay: StdDuration) -> chrono::Duration {
+    chrono::Duration::from_std(delay).unwrap_or_else(|_| chrono::Duration::seconds(300))
+}
+
+fn last_polled_at(row: &StateRow) -> Option<DateTime<Utc>> {
+    match (row.last_success_received_at, row.last_failure_at) {
+        (Some(success), Some(failure)) => Some(success.max(failure)),
+        (Some(success), None) => Some(success),
+        (None, Some(failure)) => Some(failure),
+        (None, None) => None,
+    }
+}
+
+fn mandatory_not_before(row: &StateRow, min_interval: StdDuration) -> Option<DateTime<Utc>> {
+    let floor =
+        last_polled_at(row).and_then(|at| at.checked_add_signed(chrono_delay(min_interval)));
+    if row.last_failure_at.is_some() {
+        match (row.next_due_at, floor) {
+            (Some(due), Some(floor)) => Some(due.max(floor)),
+            (Some(due), None) => Some(due),
+            (None, Some(floor)) => Some(floor),
+            (None, None) => None,
+        }
+    } else {
+        floor
+    }
+}
+
+fn effective_due_for_row(
+    row: &StateRow,
+    min_interval: StdDuration,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    if row.outstanding_attempt.is_some() {
+        return None;
+    }
+    let mandatory = mandatory_not_before(row, min_interval);
+    Some(mandatory.map_or(now, |at| at.max(now)))
+}
+
 fn row_attempt(row: &StateRow) -> Result<Option<StoredAttempt>, sqlx::Error> {
     let Some(attempt) = row.outstanding_attempt else {
         return Ok(None);
@@ -554,7 +613,7 @@ pub async fn set_poll_source_in_tx(
                     attempt_reply_deadline=null, attempt_cutoff=null,
                     last_failure_at=$6, last_failure_attempt=$7,
                     last_failure_code='source_changed', last_failure_retry_after_seconds=null,
-                    pending_refresh=true, updated_at=$6
+                    pending_refresh=true, next_due_at=null, updated_at=$6
               where owner_id=$1 and provider=$2 and account=$8",
         )
         .bind(owner_id)
@@ -575,7 +634,7 @@ pub async fn set_poll_source_in_tx(
     sqlx::query(
         "update go_usage_poll_state
             set source_machine_id=$3, source_profile_id=$4, source_binding_revision=$5,
-                updated_at=$6
+                pending_refresh=true, next_due_at=null, updated_at=$6
           where owner_id=$1 and provider=$2 and account=$7",
     )
     .bind(owner_id)
@@ -593,12 +652,15 @@ pub async fn set_poll_source_in_tx(
     })
 }
 
-/// Сохранить объединённую потребность в обновлении. Повтор схлопывается; запрос
-/// во время активного HTTP-обмена не меняет привязку и не начинает второй обмен.
-pub async fn request_poll_in_tx(
+/// Сохранить объединённую потребность в обновлении и вернуть эффективный срок,
+/// рассчитанный для данного минимального интервала. Срок периодического опроса
+/// не переписывается: ручная и послетуровая потребность может обогнать периодическую
+/// цель только после обязательного пола, backoff и Retry-After.
+pub async fn request_poll_with_interval_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
     account: &str,
+    min_interval: StdDuration,
     now: DateTime<Utc>,
 ) -> Result<PollDemand, sqlx::Error> {
     validate_key(owner_id, account)?;
@@ -622,24 +684,31 @@ pub async fn request_poll_in_tx(
             .outstanding_attempt
             .map(|attempt| u64::try_from(attempt).map_err(|_| invalid("invalid poll attempt")))
             .transpose()?,
-        next_due_at: row.next_due_at,
+        next_due_at: effective_due_for_row(&row, min_interval, now),
     })
 }
 
-/// Помощник #421: за одну транзакцию с фактом настоящего различного завершения
-/// продвинуть живой `completion_seq` пары ровно на единицу и сохранить
-/// объединённую потребность в опросе. Строка пары и строка опроса берутся в
-/// утверждённом порядке; активная попытка и её cutoff не меняются. Вызывающий
-/// будит цикл только после COMMIT, а сохранённая потребность служит запасным сканом.
-pub async fn advance_completion_and_request_poll_in_tx(
+/// Сохранить объединённую потребность без доступа к конфигурации интервала:
+/// вызывающий планировщик всё равно проверит обязательный срок под замком пары.
+pub async fn request_poll_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
     account: &str,
     now: DateTime<Utc>,
-) -> Result<CompletionAdvance, sqlx::Error> {
+) -> Result<PollDemand, sqlx::Error> {
+    request_poll_with_interval_in_tx(conn, owner_id, account, StdDuration::ZERO, now).await
+}
+
+async fn advance_completion_with_due_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    account: &str,
+    min_interval: StdDuration,
+    now: DateTime<Utc>,
+) -> Result<(CompletionAdvance, Option<DateTime<Utc>>), sqlx::Error> {
     validate_key(owner_id, account)?;
     lock_poll_pair_in_tx(&mut *conn, owner_id, account).await?;
-    ensure_state_row_in_tx(&mut *conn, owner_id, account, now).await?;
+    let row = ensure_state_row_in_tx(&mut *conn, owner_id, account, now).await?;
     let (completion_seq, pending_refresh, active_attempt): (i64, bool, Option<i64>) =
         sqlx::query_as(
             "update go_usage_poll_state
@@ -653,13 +722,45 @@ pub async fn advance_completion_and_request_poll_in_tx(
         .bind(account)
         .fetch_one(&mut *conn)
         .await?;
-    Ok(CompletionAdvance {
-        completion_seq,
-        pending_refresh,
-        active_attempt: active_attempt
-            .map(|attempt| u64::try_from(attempt).map_err(|_| invalid("invalid poll attempt")))
-            .transpose()?,
-    })
+    let due = effective_due_for_row(&row, min_interval, now);
+    Ok((
+        CompletionAdvance {
+            completion_seq,
+            pending_refresh,
+            active_attempt: active_attempt
+                .map(|attempt| u64::try_from(attempt).map_err(|_| invalid("invalid poll attempt")))
+                .transpose()?,
+        },
+        due,
+    ))
+}
+
+/// Помощник #421: за одну транзакцию с фактом настоящего различного завершения
+/// продвинуть живой `completion_seq` пары ровно на единицу и сохранить
+/// объединённую потребность в опросе. Строка пары и строка опроса берутся в
+/// утверждённом порядке; активная попытка и её cutoff не меняются. Вызывающий
+/// будит цикл только после COMMIT, а сохранённая потребность служит запасным сканом.
+pub async fn advance_completion_and_request_poll_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    account: &str,
+    now: DateTime<Utc>,
+) -> Result<CompletionAdvance, sqlx::Error> {
+    let (advance, _) =
+        advance_completion_with_due_in_tx(conn, owner_id, account, StdDuration::ZERO, now).await?;
+    Ok(advance)
+}
+
+/// Вариант завершения для планировщика: вместе с продвижением возвращает
+/// эффективный срок следующей потребности с учётом обязательного интервала.
+pub async fn advance_completion_and_request_poll_with_interval_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    account: &str,
+    min_interval: StdDuration,
+    now: DateTime<Utc>,
+) -> Result<(CompletionAdvance, Option<DateTime<Utc>>), sqlx::Error> {
+    advance_completion_with_due_in_tx(conn, owner_id, account, min_interval, now).await
 }
 
 /// Прочитать кандидатов на опрос без блокировки строк опроса. Срок следующего
@@ -678,7 +779,7 @@ pub async fn poll_candidates_in_tx(
           where provider=$1 and outstanding_attempt is null
             and (pending_refresh or next_due_at is not null)
             and (next_due_at is null or next_due_at <= $2)
-          order by owner_id, account
+          order by owner_id, account collate \"C\"
           limit $3",
     )
     .bind(PROVIDER)
@@ -692,6 +793,87 @@ pub async fn poll_candidates_in_tx(
         .collect())
 }
 
+/// Страница кандидатов по двоичному порядку `(owner_id, account)` без блокировки строк.
+/// Курсор позволяет обойти весь срок даже при малом `limit`, когда первые строки
+/// пропущены из-за отсутствующего источника или офлайн-машины.
+pub async fn poll_scan_page_in_tx(
+    conn: &mut PgConnection,
+    now: DateTime<Utc>,
+    after: Option<(Uuid, String)>,
+    limit: i64,
+) -> Result<Vec<PollScanCandidate>, sqlx::Error> {
+    if limit <= 0 {
+        return Ok(Vec::new());
+    }
+    let (after_owner, after_account) = match after {
+        Some((owner, account)) => (Some(owner), Some(account)),
+        None => (None, None),
+    };
+    let rows: Vec<(Uuid, String, Option<Uuid>)> = sqlx::query_as(
+        "select owner_id, account, source_machine_id from go_usage_poll_state
+          where provider=$1 and outstanding_attempt is null
+            and (pending_refresh or (next_due_at is not null and next_due_at <= $2))
+            and ($4::uuid is null
+                 or owner_id > $4
+                 or (owner_id = $4 and account collate \"C\" > $5))
+          order by owner_id, account collate \"C\"
+          limit $3",
+    )
+    .bind(PROVIDER)
+    .bind(now)
+    .bind(limit)
+    .bind(after_owner)
+    .bind(after_account)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(owner_id, account, source_machine_id)| PollScanCandidate {
+            owner_id,
+            account,
+            source_machine_id,
+        })
+        .collect())
+}
+
+/// Страница активных попыток, у которых истёк срок ответа. Обычный скан кандидатов
+/// такие строки не видит; срок снимает отдельный явный проход.
+pub async fn expired_poll_page_in_tx(
+    conn: &mut PgConnection,
+    now: DateTime<Utc>,
+    after: Option<(Uuid, String)>,
+    limit: i64,
+) -> Result<Vec<ExpiredPollCandidate>, sqlx::Error> {
+    if limit <= 0 {
+        return Ok(Vec::new());
+    }
+    let (after_owner, after_account) = match after {
+        Some((owner, account)) => (Some(owner), Some(account)),
+        None => (None, None),
+    };
+    let rows: Vec<(Uuid, String)> = sqlx::query_as(
+        "select owner_id, account from go_usage_poll_state
+          where provider=$1 and outstanding_attempt is not null
+            and attempt_reply_deadline < $2
+            and ($4::uuid is null
+                 or owner_id > $4
+                 or (owner_id = $4 and account collate \"C\" > $5))
+          order by owner_id, account collate \"C\"
+          limit $3",
+    )
+    .bind(PROVIDER)
+    .bind(now)
+    .bind(limit)
+    .bind(after_owner)
+    .bind(after_account)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(owner_id, account)| ExpiredPollCandidate { owner_id, account })
+        .collect())
+}
+
 /// Начать попытку под замком пары и строки состояния, повторно проверив срок и
 /// отсутствие активной попытки. Живой `completion_seq` атомарно копируется в
 /// неизменяемый cutoff попытки, а потребность, которую поглощает эта попытка,
@@ -700,6 +882,26 @@ pub async fn start_poll_in_tx(
     conn: &mut PgConnection,
     request: &PollStartRequest,
     now: DateTime<Utc>,
+) -> Result<PollStart, sqlx::Error> {
+    start_poll_with_policy_in_tx(conn, request, now, None).await
+}
+
+/// Начать попытку с обязательным минимальным интервалом: ручная и послетуровая
+/// потребность обгоняет только периодическую цель, но не пол, backoff и Retry-After.
+pub async fn start_poll_with_floor_in_tx(
+    conn: &mut PgConnection,
+    request: &PollStartRequest,
+    now: DateTime<Utc>,
+    min_interval: StdDuration,
+) -> Result<PollStart, sqlx::Error> {
+    start_poll_with_policy_in_tx(conn, request, now, Some(min_interval)).await
+}
+
+async fn start_poll_with_policy_in_tx(
+    conn: &mut PgConnection,
+    request: &PollStartRequest,
+    now: DateTime<Utc>,
+    min_interval: Option<StdDuration>,
 ) -> Result<PollStart, sqlx::Error> {
     validate_key(request.owner_id, &request.account)?;
     if request.connection.machine_id.is_nil()
@@ -734,10 +936,39 @@ pub async fn start_poll_in_tx(
         let attempt = u64::try_from(attempt).map_err(|_| invalid("invalid poll attempt"))?;
         return Ok(PollStart::Active { attempt });
     }
-    let due = row.next_due_at.is_none_or(|at| at <= now);
-    let demanded = row.pending_refresh || row.next_due_at.is_some();
-    if !demanded || !due {
-        return Ok(PollStart::NotDue);
+    if let Some(min_interval) = min_interval {
+        let demanded = row.pending_refresh || row.next_due_at.is_some();
+        if !demanded {
+            return Ok(PollStart::NotDue);
+        }
+        if !row.pending_refresh && row.next_due_at.is_some_and(|at| at > now) {
+            return Ok(PollStart::NotDue);
+        }
+        if row.last_failure_at.is_some() && row.next_due_at.is_some_and(|at| at > now) {
+            return Ok(PollStart::NotDue);
+        }
+        if mandatory_not_before(&row, min_interval).is_some_and(|at| at > now) {
+            return Ok(PollStart::NotDue);
+        }
+    } else {
+        let due = row.next_due_at.is_none_or(|at| at <= now);
+        let demanded = row.pending_refresh || row.next_due_at.is_some();
+        if !demanded || !due {
+            return Ok(PollStart::NotDue);
+        }
+    }
+    let active: i64 = sqlx::query_scalar(
+        "select count(*) from go_usage_poll_state
+          where provider=$1 and outstanding_attempt is not null
+            and attempt_machine_id=$2 and attempt_connection_id=$3",
+    )
+    .bind(PROVIDER)
+    .bind(request.connection.machine_id)
+    .bind(request.connection.connection_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if active >= i64::try_from(super::MAX_GO_USAGE_POLL_RESERVATIONS).unwrap_or(i64::MAX) {
+        return Ok(PollStart::Busy);
     }
     let latest =
         u64::try_from(row.latest_attempt).map_err(|_| invalid("invalid latest attempt"))?;
@@ -799,17 +1030,24 @@ pub async fn replace_connection_invalidate_in_tx(
             "invalid connection identity".into(),
         ));
     }
-    let candidates: Vec<(Uuid, String)> = sqlx::query_as(
+    let mut candidates: Vec<(Uuid, String)> = sqlx::query_as(
         "select owner_id, account from go_usage_poll_state
           where provider=$1 and outstanding_attempt is not null
-            and attempt_machine_id=$2 and attempt_connection_id <> $3
-          order by owner_id, account",
+            and attempt_machine_id=$2 and attempt_connection_id <> $3",
     )
     .bind(PROVIDER)
     .bind(machine_id)
     .bind(new_connection_id)
     .fetch_all(&mut *conn)
     .await?;
+    // Порядок пар — двоичный порядок Rust, а не зависящая от локали сортировка БД:
+    // встречные операции запирают те же пары в том же порядке.
+    candidates.sort_by(|left, right| {
+        left.0
+            .as_bytes()
+            .cmp(right.0.as_bytes())
+            .then_with(|| left.1.as_bytes().cmp(right.1.as_bytes()))
+    });
     let mut invalidated = Vec::new();
     for (owner_id, account) in candidates {
         lock_poll_pair_in_tx(&mut *conn, owner_id, &account).await?;
@@ -823,6 +1061,159 @@ pub async fn replace_connection_invalidate_in_tx(
             || row.attempt_connection_id == Some(new_connection_id)
         {
             continue;
+        }
+        let attempt = u64::try_from(outstanding).map_err(|_| invalid("invalid poll attempt"))?;
+        settle_failure_in_tx(
+            &mut *conn,
+            owner_id,
+            &account,
+            attempt,
+            PollFailure::ConnectionReplaced,
+            now,
+            now,
+        )
+        .await?;
+        sqlx::query(
+            "update go_usage_poll_state set pending_refresh=true, updated_at=$3
+              where owner_id=$1 and provider=$2 and account=$4",
+        )
+        .bind(owner_id)
+        .bind(PROVIDER)
+        .bind(now)
+        .bind(&account)
+        .execute(&mut *conn)
+        .await?;
+        invalidated.push(InvalidatedPoll {
+            owner_id,
+            account,
+            attempt,
+        });
+    }
+    Ok(invalidated)
+}
+
+/// Инвалидировать незавершённые попытки ровно указанного отсоединённого
+/// соединения машины. Вызывается после захвата строки машины; пары берутся в
+/// двоичном порядке Rust.
+pub async fn invalidate_connection_attempts_in_tx(
+    conn: &mut PgConnection,
+    machine_id: Uuid,
+    connection_id: Uuid,
+    now: DateTime<Utc>,
+) -> Result<Vec<InvalidatedPoll>, sqlx::Error> {
+    if machine_id.is_nil() || connection_id.is_nil() {
+        return Err(sqlx::Error::InvalidArgument(
+            "invalid connection identity".into(),
+        ));
+    }
+    let mut candidates: Vec<(Uuid, String)> = sqlx::query_as(
+        "select owner_id, account from go_usage_poll_state
+          where provider=$1 and outstanding_attempt is not null
+            and attempt_machine_id=$2 and attempt_connection_id=$3",
+    )
+    .bind(PROVIDER)
+    .bind(machine_id)
+    .bind(connection_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    candidates.sort_by(|left, right| {
+        left.0
+            .as_bytes()
+            .cmp(right.0.as_bytes())
+            .then_with(|| left.1.as_bytes().cmp(right.1.as_bytes()))
+    });
+    let mut invalidated = Vec::new();
+    for (owner_id, account) in candidates {
+        lock_poll_pair_in_tx(&mut *conn, owner_id, &account).await?;
+        let Some(row) = fetch_state_for_update_in_tx(&mut *conn, owner_id, &account).await? else {
+            continue;
+        };
+        let Some(outstanding) = row.outstanding_attempt else {
+            continue;
+        };
+        if row.attempt_machine_id != Some(machine_id)
+            || row.attempt_connection_id != Some(connection_id)
+        {
+            continue;
+        }
+        let attempt = u64::try_from(outstanding).map_err(|_| invalid("invalid poll attempt"))?;
+        settle_failure_in_tx(
+            &mut *conn,
+            owner_id,
+            &account,
+            attempt,
+            PollFailure::ConnectionReplaced,
+            now,
+            now,
+        )
+        .await?;
+        sqlx::query(
+            "update go_usage_poll_state set pending_refresh=true, updated_at=$3
+              where owner_id=$1 and provider=$2 and account=$4",
+        )
+        .bind(owner_id)
+        .bind(PROVIDER)
+        .bind(now)
+        .bind(&account)
+        .execute(&mut *conn)
+        .await?;
+        invalidated.push(InvalidatedPoll {
+            owner_id,
+            account,
+            attempt,
+        });
+    }
+    Ok(invalidated)
+}
+
+/// Инвалидировать все незавершённые попытки при старте нового процесса хаба.
+/// Порядок замков: строки машин, затем их пары в двоичном порядке Rust, затем
+/// строки состояния опроса.
+pub async fn invalidate_all_outstanding_in_tx(
+    conn: &mut PgConnection,
+    now: DateTime<Utc>,
+) -> Result<Vec<InvalidatedPoll>, sqlx::Error> {
+    let mut machines: Vec<Uuid> = sqlx::query_scalar(
+        "select distinct attempt_machine_id from go_usage_poll_state
+          where provider=$1 and outstanding_attempt is not null
+            and attempt_machine_id is not null",
+    )
+    .bind(PROVIDER)
+    .fetch_all(&mut *conn)
+    .await?;
+    machines.sort_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
+    for machine_id in &machines {
+        sqlx::query("select id from machines where id=$1 for no key update")
+            .bind(machine_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    }
+    let mut candidates: Vec<(Uuid, String)> = sqlx::query_as(
+        "select owner_id, account from go_usage_poll_state
+          where provider=$1 and outstanding_attempt is not null
+            and attempt_machine_id is not null",
+    )
+    .bind(PROVIDER)
+    .fetch_all(&mut *conn)
+    .await?;
+    // Глобальный порядок пар совпадает с встречными операциями завершения и ответа.
+    candidates.sort_by(|left, right| {
+        left.0
+            .as_bytes()
+            .cmp(right.0.as_bytes())
+            .then_with(|| left.1.as_bytes().cmp(right.1.as_bytes()))
+    });
+    let mut invalidated = Vec::new();
+    for (owner_id, account) in candidates {
+        lock_poll_pair_in_tx(&mut *conn, owner_id, &account).await?;
+        let Some(row) = fetch_state_for_update_in_tx(&mut *conn, owner_id, &account).await? else {
+            continue;
+        };
+        let Some(outstanding) = row.outstanding_attempt else {
+            continue;
+        };
+        if row.attempt_machine_id.is_none() {
+            return Err(invalid("missing attempt machine"));
         }
         let attempt = u64::try_from(outstanding).map_err(|_| invalid("invalid poll attempt"))?;
         settle_failure_in_tx(
@@ -933,16 +1324,21 @@ pub async fn expire_poll_attempt_in_tx(
     }))
 }
 
-/// Принять один ответ против доверенного контекста, взятого под замком пары и
-/// строки состояния. Отброшенный ответ ничего не пишет; типизированный отказ
-/// сохраняет прежний успех и покрытие; успех одной транзакцией пишет авторитетный
-/// снимок, обновляет `provider_limits` и историю. `next_due_at` отодвигается
-/// ограниченным Retry-After.
-pub async fn record_reply_in_tx(
+/// Принять один ответ против доверенного контекста после захвата замков пары и
+/// состояния. Дополнительная проверка выполняется уже после ожидания замков:
+/// так старый ответ не может опубликоваться или потребить попытку после ухода или замены
+/// соединения. Отброшенный ответ ничего не пишет; типизированный отказ сохраняет
+/// прежний успех и покрытие; успех одной транзакцией пишет авторитетный снимок,
+/// обновляет `provider_limits` и историю.
+pub async fn record_reply_checked_in_tx<F>(
     conn: &mut PgConnection,
     trust: PollReplyTrust,
     reply: &GoUsagePollResult,
-) -> Result<RecordedPollReply, sqlx::Error> {
+    still_current: F,
+) -> Result<RecordedPollReply, sqlx::Error>
+where
+    F: FnOnce() -> bool,
+{
     if trust.owner_id.is_nil() {
         return Err(sqlx::Error::InvalidArgument("invalid poll owner".into()));
     }
@@ -967,6 +1363,26 @@ pub async fn record_reply_in_tx(
     else {
         return Ok(RecordedPollReply::Ignored(IgnoreReason::Absent));
     };
+    if !still_current() {
+        return Ok(RecordedPollReply::Ignored(IgnoreReason::WrongContext));
+    }
+    record_reply_locked_in_tx(&mut *conn, trust, reply, row).await
+}
+
+pub async fn record_reply_in_tx(
+    conn: &mut PgConnection,
+    trust: PollReplyTrust,
+    reply: &GoUsagePollResult,
+) -> Result<RecordedPollReply, sqlx::Error> {
+    record_reply_checked_in_tx(conn, trust, reply, || true).await
+}
+
+async fn record_reply_locked_in_tx(
+    conn: &mut PgConnection,
+    trust: PollReplyTrust,
+    reply: &GoUsagePollResult,
+    row: StateRow,
+) -> Result<RecordedPollReply, sqlx::Error> {
     let Some(source) = row_source(&row)? else {
         return Ok(RecordedPollReply::Ignored(IgnoreReason::Absent));
     };

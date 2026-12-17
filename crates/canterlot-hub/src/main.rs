@@ -853,6 +853,7 @@ async fn serve(
         release_check: Some(release_check.clone()),
         cloud: cloud.clone(),
         secrets_ready: None,
+        go_usage_poll: None,
     });
     let root = tokio_util::sync::CancellationToken::new();
     let trigger = root.clone();
