@@ -380,6 +380,47 @@ pub struct ServerProcess {
     finished: bool,
 }
 
+#[cfg(any(test, feature = "test-seams"))]
+type AfterSpawnFaultHook = Box<dyn FnOnce(u32, u64)>;
+
+#[cfg(any(test, feature = "test-seams"))]
+thread_local! {
+    static AFTER_SPAWN_FAULT_HOOK: std::cell::RefCell<Option<AfterSpawnFaultHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(any(test, feature = "test-seams"))]
+fn run_after_spawn_fault(pid: u32, ticks: u64) -> bool {
+    AFTER_SPAWN_FAULT_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().take() {
+            hook(pid, ticks);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+#[cfg(not(any(test, feature = "test-seams")))]
+fn run_after_spawn_fault(_pid: u32, _ticks: u64) -> bool {
+    false
+}
+
+/// Тестовый шов: отказ Tokio после создания std-ребёнка, но до возврата
+/// `Child` наружу. Процесс остаётся жить, как при отказе `build_child`.
+#[cfg(any(test, feature = "test-seams"))]
+#[doc(hidden)]
+pub fn set_after_spawn_fault_hook(hook: impl FnOnce(u32, u64) + 'static) {
+    AFTER_SPAWN_FAULT_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+/// Сбросить неиспользованный тестовый шов отказа после создания процесса.
+#[cfg(any(test, feature = "test-seams"))]
+#[doc(hidden)]
+pub fn clear_after_spawn_fault_hook() {
+    AFTER_SPAWN_FAULT_HOOK.with(|slot| *slot.borrow_mut() = None);
+}
+
 pub(crate) const MAX_READY_LINE: u64 = 64 * 1024;
 
 fn command(
@@ -413,7 +454,20 @@ impl ServerProcess {
         let child = spawn_with_retry_io(|| {
             let mut cmd = command(Some(group), executable, workdir, env);
             group.prepare_command(&mut cmd);
-            async move { cmd.spawn() }
+            async move {
+                let spawned = cmd.spawn();
+                if let Ok(child) = &spawned
+                    && let Some(pid) = child.id()
+                {
+                    let ticks = crate::containment::start_ticks(pid).unwrap_or(0);
+                    if run_after_spawn_fault(pid, ticks) {
+                        // Как отказ Tokio в build_child: хендл с kill_on_drop(false)
+                        // отпускает уже созданный процесс.
+                        return Err(std::io::Error::other("synthetic post-creation spawn fault"));
+                    }
+                }
+                spawned
+            }
         })
         .await
         .map_err(LaunchError::Spawn)?;

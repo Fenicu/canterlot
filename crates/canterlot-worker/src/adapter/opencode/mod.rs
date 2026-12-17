@@ -49,6 +49,7 @@ use crate::{
     },
     config::OpenCodeConfig,
     containment::Containment,
+    go_profiles::{GuardHarness, GuardRole, GuardSpec, ProfileProcessGuard},
     jobs::state::{read_json, write_json},
 };
 use canterlot_proto::requests::{DecisionPayload, PermissionBehavior};
@@ -1066,6 +1067,9 @@ pub struct OpenCodeAdapter {
     go_profile: Option<go_profile::GoProfileBinding>,
     /// Точная аренда реестра и удерживаемый допуск прогрева для реестрового пути.
     go_registry: Option<go_warmup::GoRegistryRuntime>,
+    /// Durable guard текущего сервера реестрового пути: снимается только по
+    /// доказанному выходу процесса, publish переживает потерю сопровождения.
+    go_process_guard: Option<ProfileProcessGuard>,
     /// Готовность каталога текущего процесса для выбранной модели, отдельная от маркера.
     go_catalog_ready: bool,
     go_catalog_model: Option<String>,
@@ -1171,6 +1175,7 @@ impl OpenCodeAdapter {
             catalog_timeout: Duration::from_secs(10),
             go_profile: None,
             go_registry: None,
+            go_process_guard: None,
             go_catalog_ready: false,
             go_catalog_model: None,
             go_builder_conflict: false,
@@ -1561,21 +1566,95 @@ impl OpenCodeAdapter {
         self.live_catalog.invalidate(SessionCatalogStatus::Busy);
     }
 
+    fn registry_lease(&self) -> Option<go_warmup::GoOpenCodeLease> {
+        self.go_registry
+            .as_ref()
+            .and_then(go_warmup::GoRegistryRuntime::lease_clone)
+    }
+
+    fn settle_go_process_guard(&mut self, proven_exit: bool) {
+        if !proven_exit {
+            return;
+        }
+        let Some(guard) = self.go_process_guard.take() else {
+            return;
+        };
+        let Some(lease) = self.registry_lease() else {
+            return;
+        };
+        let _ = guard.remove_after_proven_exit(lease.verified());
+    }
+
     async fn spawn_server(
         &mut self,
         spec: &StartSpec,
         env: &[(OsString, OsString)],
         group: &dyn Containment,
     ) -> Result<String, AdapterError> {
-        let mut proc = ServerProcess::spawn(&self.cfg.executable, &spec.workdir, env, group)
-            .await
-            .map_err(|error| {
-                // Мгновенно упавший сервер: запуск удался, умер сам процесс.
-                AdapterError::StartFailed(match error {
-                    process::LaunchError::Spawn(_) => "cli_launch_failed",
-                    _ => "server_not_ready",
-                })
-            })?;
+        let pending_guard = if self.go_registry.is_some() {
+            if self.go_process_guard.is_some() {
+                return Err(AdapterError::StartFailed("server_not_ready"));
+            }
+            let lease = self
+                .registry_lease()
+                .ok_or(AdapterError::StartFailed("server_not_ready"))?;
+            match lease
+                .verified()
+                .inspect_opencode_guards()
+                .map_err(|error| AdapterError::StartFailed(error.code()))?
+            {
+                crate::go_profiles::OpenCodeGuardState::Clear
+                | crate::go_profiles::OpenCodeGuardState::SharedServersLive => {}
+                crate::go_profiles::OpenCodeGuardState::LiveWarmup
+                | crate::go_profiles::OpenCodeGuardState::Ambiguous => {
+                    return Err(AdapterError::StartFailed(
+                        crate::go_profiles::GoProfileError::RotationBusy.code(),
+                    ));
+                }
+            }
+            let guard_spec = GuardSpec::new(
+                GuardHarness::Opencode,
+                spec.execution_id,
+                spec.generation.max(1),
+                format!("server-{}", Uuid::now_v7()),
+            )
+            .map_err(|error| AdapterError::StartFailed(error.code()))?
+            .with_role(GuardRole::Server);
+            let guard = lease
+                .verified()
+                .reserve_process_guard(guard_spec)
+                .map_err(|error| AdapterError::StartFailed(error.code()))?;
+            Some((lease, guard))
+        } else {
+            None
+        };
+        let mut proc =
+            match ServerProcess::spawn(&self.cfg.executable, &spec.workdir, env, group).await {
+                Ok(proc) => proc,
+                Err(error) => {
+                    // Ошибка Tokio после создания ребёнка оставляет prepared guard:
+                    // снимать его без доказанного отсутствия процесса нельзя.
+                    drop(pending_guard);
+                    return Err(AdapterError::StartFailed(match error {
+                        process::LaunchError::Spawn(_) => "cli_launch_failed",
+                        _ => "server_not_ready",
+                    }));
+                }
+            };
+        if let Some((lease, mut guard)) = pending_guard {
+            let member = crate::containment::Member {
+                pid: proc.pid,
+                start_ticks: proc.start_ticks,
+            };
+            if guard.pin_process(lease.verified(), member).is_err() {
+                drop(guard);
+                proc.close_stdin();
+                proc.signal(rustix::process::Signal::KILL);
+                let _ = tokio::time::timeout(KILL_WAIT, proc.wait()).await;
+                return Err(AdapterError::StartFailed("cli_launch_failed"));
+            }
+            self.go_process_guard = Some(guard);
+        }
         let ready = proc.ready_url(self.ready_wait).await;
         self.proc = Some(proc);
         ready.map_err(|error| {
@@ -2636,6 +2715,7 @@ impl OpenCodeAdapter {
         if gone {
             self.proc = None;
         }
+        self.settle_go_process_guard(gone);
         self.exited = gone;
         self.reset_mcp_snapshot();
         gone
@@ -4000,6 +4080,11 @@ impl OpenCodeAdapter {
 
     fn finish_exit(&mut self, status: Option<ExitStatus>) {
         use std::os::unix::process::ExitStatusExt as _;
+        let proven_exit = self.proc.as_ref().is_some_and(|proc| match status {
+            Some(_) => proc.exit_verified(status),
+            None => proc.finished() && proc.exit_verified(None),
+        });
+        self.settle_go_process_guard(proven_exit);
         self.clear_settled();
         self.live_catalog.reset_process();
         self.exited = true;
@@ -4016,39 +4101,45 @@ impl OpenCodeAdapter {
         use rustix::process::Signal;
         self.live_catalog.reset_process();
         self.stream = None;
-        let Some(proc) = self.proc.as_mut() else {
-            return Ok(());
-        };
-        if proc.finished() {
-            return if proc.exit_verified(None) {
-                Ok(())
-            } else {
-                Err(AdapterError::Deadline)
+        let result = {
+            let Some(proc) = self.proc.as_mut() else {
+                return Ok(());
             };
-        }
-        proc.close_stdin();
-        let mut gone = false;
-        if graceful {
-            if let Ok(status) = tokio::time::timeout(self.stop_grace, proc.wait()).await {
-                gone = proc.exit_verified(status);
-            }
-            if !gone {
-                proc.signal(Signal::TERM);
-                if let Ok(status) = tokio::time::timeout(TERM_GRACE, proc.wait()).await {
-                    gone = proc.exit_verified(status);
+            if proc.finished() {
+                if proc.exit_verified(None) {
+                    Ok(())
+                } else {
+                    Err(AdapterError::Deadline)
+                }
+            } else {
+                proc.close_stdin();
+                let mut gone = false;
+                if graceful {
+                    if let Ok(status) = tokio::time::timeout(self.stop_grace, proc.wait()).await {
+                        gone = proc.exit_verified(status);
+                    }
+                    if !gone {
+                        proc.signal(Signal::TERM);
+                        if let Ok(status) = tokio::time::timeout(TERM_GRACE, proc.wait()).await {
+                            gone = proc.exit_verified(status);
+                        }
+                    }
+                }
+                if !gone {
+                    proc.signal(Signal::KILL);
+                    match tokio::time::timeout(KILL_WAIT, proc.wait()).await {
+                        Ok(status) if proc.exit_verified(status) => Ok(()),
+                        _ => Err(AdapterError::Deadline),
+                    }
+                } else {
+                    Ok(())
                 }
             }
+        };
+        if result.is_ok() {
+            self.settle_go_process_guard(true);
         }
-        if !gone {
-            proc.signal(Signal::KILL);
-            let status = tokio::time::timeout(KILL_WAIT, proc.wait())
-                .await
-                .map_err(|_| AdapterError::Deadline)?;
-            if !proc.exit_verified(status) {
-                return Err(AdapterError::Deadline);
-            }
-        }
-        Ok(())
+        result
     }
 
     // Отмена безопасна: обработка синхронна, состояние в `self`.

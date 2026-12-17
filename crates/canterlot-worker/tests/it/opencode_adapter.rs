@@ -18,14 +18,17 @@ use canterlot_worker::{
             catalog::ModelEntry,
             catalog_probe, discover, discover_with_cache, discover_within,
             go_profile::GoProfileBinding,
+            go_warmup::GoOpenCodeLease,
             input::READ_ONLY_EXIT_NOTE,
             permissions::PermissionMode,
+            process::DataLayout,
             remember_go,
             replay::{Gather, Reply, Script, Step, evidence_path},
         },
     },
     config::OpenCodeConfig,
     containment::TreeContainment,
+    go_profiles::GoProfiles,
 };
 use serde_json::{Value, json};
 use std::{os::unix::fs::PermissionsExt as _, path::PathBuf, time::Duration};
@@ -2747,6 +2750,313 @@ fn go_read_only_with_child(child_reply: Reply) -> Bench {
         vec![child_reply],
     );
     use_go_profile(Bench::new(script), "read_only")
+}
+
+fn go_registry_model_script(mode: PermissionMode) -> Script {
+    let mut script = with_go_session_reply(resumable(ready()).0, mode);
+    script.set_route(
+        "GET",
+        "/api/model",
+        vec![Reply {
+            body: Some(json!({"data": [{
+                "id": "deepseek-v4.1-flash",
+                "modelID": "deepseek-v4.1-flash",
+                "providerID": "opencode-go",
+                "name": "DeepSeek V4.1 Flash",
+                "variants": [],
+                "capabilities": {"tools": true, "input": ["text"], "output": ["text"]},
+                "limit": {"context": 200000, "output": 8192}
+            }]})),
+            ..Default::default()
+        }],
+    );
+    script
+}
+
+fn write_registry_fake_wrapper(
+    bench: &Bench,
+    profile_root: &std::path::Path,
+    survive_second_serve: bool,
+) {
+    let fake = env!("CARGO_BIN_EXE_fake-opencode");
+    let script = bench.fake.dir.path().join("script.json");
+    let counter = bench.fake.dir.path().join("served-once");
+    let database = DataLayout::for_profile(profile_root.to_path_buf())
+        .data_home()
+        .join("opencode")
+        .join("opencode.db");
+    let database_dir = database.parent().expect("database parent");
+    let second = if survive_second_serve {
+        "  exec sleep 60\n".to_owned()
+    } else {
+        format!("  exec '{fake}' --script '{}' \"$@\"\n", script.display())
+    };
+    let body = format!(
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then exec '{fake}' --script '{}' \"$@\"; fi\nif [ \"$1\" = \"serve\" ]; then\n  if [ ! -e '{}' ]; then\n    : > '{}'\n    mkdir -p '{}'\n    chmod 700 '{}'\n    : > '{}'\n    chmod 600 '{}'\n    exec '{fake}' --script '{}' \"$@\"\n  fi\n{second}fi\nexit 2\n",
+        script.display(),
+        counter.display(),
+        counter.display(),
+        database_dir.display(),
+        database_dir.display(),
+        database.display(),
+        database.display(),
+        script.display(),
+    );
+    std::fs::write(&bench.fake.exe, body).expect("write registry fake wrapper");
+    std::fs::set_permissions(&bench.fake.exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+fn guard_record_names(profile_root: &std::path::Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(profile_root.join("guards")) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn registry_adapter_publishes_server_guard_and_removes_it_on_clean_close() {
+    let mut bench = Bench::new(go_registry_model_script(PermissionMode::Bypass));
+    bench.spec.model = "opencode-go/deepseek-v4.1-flash".into();
+    bench.spec.effort = String::new();
+    bench.spec.permission_mode = "bypass".into();
+    let root = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = root.path().join("store");
+    std::fs::create_dir(&store).unwrap();
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let profiles = GoProfiles::new(store);
+    let profile = profiles
+        .create(
+            "adapter",
+            &["opencode".to_owned()],
+            true,
+            true,
+            b"SYNTHETIC-GO-KEY-ADAPTER-GUARD",
+        )
+        .unwrap_or_else(|error| panic!("create adapter profile: {}", error.code()));
+    let lease = GoOpenCodeLease::from_registry(
+        &profiles,
+        &profile.account,
+        &profile.profile_id,
+        &profile.binding_revision,
+    )
+    .unwrap_or_else(|error| panic!("bind adapter profile: {}", error.code()));
+    let profile_root = lease.profile_root().to_path_buf();
+    write_registry_fake_wrapper(&bench, &profile_root, false);
+    bench.adapter = bench
+        .adapter
+        .with_go_registry_profile(lease, vec!["opencode-go/deepseek-v4.1-flash".into()])
+        .unwrap_or_else(|code| panic!("registry adapter opt-in failed: {code}"));
+    let started = bench.start_ok().await;
+    let names = guard_record_names(&profile_root);
+    assert_eq!(
+        names.len(),
+        1,
+        "registry server must hold one durable guard"
+    );
+    let record: Value = serde_json::from_slice(
+        &std::fs::read(profile_root.join("guards").join(&names[0]))
+            .expect("read server guard record"),
+    )
+    .expect("parse server guard record");
+    assert_eq!(record["harness"], "opencode");
+    assert_eq!(record["role"], "server");
+    assert_eq!(record["state"], "published");
+    assert_eq!(
+        record["process_pid"].as_u64(),
+        Some(u64::from(started.cli_pid))
+    );
+    assert_eq!(
+        record["process_start_ticks"].as_u64(),
+        Some(started.cli_start_ticks)
+    );
+    match profiles.rotate(
+        &profile.account,
+        &profile.binding_revision,
+        true,
+        true,
+        true,
+        b"SYNTHETIC-ROTATED-GO-KEY-ADAPTER-GUARD",
+    ) {
+        Ok(_) => panic!("rotation succeeded while registry server guard was live"),
+        Err(error) => assert_eq!(error.code(), "go_profile_rotation_busy"),
+    }
+    bench.close(CloseMode::Graceful).await;
+    assert!(
+        guard_record_names(&profile_root).is_empty(),
+        "clean close must remove server guard"
+    );
+    let rotated = profiles
+        .rotate(
+            &profile.account,
+            &profile.binding_revision,
+            true,
+            true,
+            true,
+            b"SYNTHETIC-ROTATED-GO-KEY-ADAPTER-GUARD",
+        )
+        .unwrap_or_else(|error| panic!("rotation after clean close: {}", error.code()));
+    assert_ne!(rotated.binding_revision, profile.binding_revision);
+}
+
+struct ClearSpawnFault;
+
+impl Drop for ClearSpawnFault {
+    fn drop(&mut self) {
+        canterlot_worker::adapter::opencode::process::clear_after_spawn_fault_hook();
+    }
+}
+
+fn process_identity_running(pid: u32, start_ticks: u64) -> bool {
+    let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let Some(end) = text.rfind(')') else {
+        return false;
+    };
+    let fields: Vec<&str> = text[end + 1..].split_whitespace().collect();
+    let Some(state) = fields.first() else {
+        return false;
+    };
+    let Some(actual) = fields.get(19).and_then(|value| value.parse::<u64>().ok()) else {
+        return false;
+    };
+    !matches!(*state, "Z" | "X") && actual == start_ticks
+}
+
+fn wait_until_dead(pid: u32, ticks: u64) -> bool {
+    for _ in 0..1_000_000 {
+        if !process_identity_running(pid, ticks) {
+            return true;
+        }
+        std::thread::yield_now();
+    }
+    false
+}
+
+#[tokio::test]
+async fn registry_post_creation_spawn_error_keeps_prepared_guard_until_reboot() {
+    let mut bench = Bench::new(go_registry_model_script(PermissionMode::Bypass));
+    bench.spec.model = "opencode-go/deepseek-v4.1-flash".into();
+    bench.spec.effort = String::new();
+    bench.spec.permission_mode = "bypass".into();
+    let root = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = root.path().join("store");
+    std::fs::create_dir(&store).unwrap();
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let profiles = GoProfiles::new(store);
+    let profile = profiles
+        .create(
+            "ambiguous-spawn",
+            &["opencode".to_owned()],
+            true,
+            true,
+            b"SYNTHETIC-GO-KEY-AMBIGUOUS-SPAWN",
+        )
+        .unwrap_or_else(|error| panic!("create ambiguous profile: {}", error.code()));
+    let lease = GoOpenCodeLease::from_registry(
+        &profiles,
+        &profile.account,
+        &profile.profile_id,
+        &profile.binding_revision,
+    )
+    .unwrap_or_else(|error| panic!("bind ambiguous profile: {}", error.code()));
+    let profile_root = lease.profile_root().to_path_buf();
+    write_registry_fake_wrapper(&bench, &profile_root, true);
+    bench.adapter = bench
+        .adapter
+        .with_go_registry_profile(lease, vec!["opencode-go/deepseek-v4.1-flash".into()])
+        .unwrap_or_else(|code| panic!("registry adapter opt-in failed: {code}"));
+    let captured = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let hook_capture = captured.clone();
+    let _clear = ClearSpawnFault;
+    canterlot_worker::adapter::opencode::process::set_after_spawn_fault_hook(move |pid, ticks| {
+        *hook_capture.lock().expect("capture mutex") = Some((pid, ticks));
+    });
+    let result = tokio::time::timeout(WAIT, bench.adapter.start(&bench.spec, &bench.group))
+        .await
+        .expect("start timeout");
+    match result {
+        Err(AdapterError::StartFailed("cli_launch_failed")) => {}
+        other => panic!("post-creation spawn fault must fail start: {other:?}"),
+    }
+    let (child_pid, child_ticks) = captured
+        .lock()
+        .expect("capture mutex")
+        .take()
+        .expect("spawn fault hook must observe created child");
+    let child = canterlot_worker::containment::Member {
+        pid: child_pid,
+        start_ticks: child_ticks,
+    };
+    let child_alive = process_identity_running(child_pid, child_ticks);
+    let signalled = child_alive
+        && canterlot_worker::containment::signal_member(&child, rustix::process::Signal::KILL);
+    let child_dead = !child_alive || wait_until_dead(child_pid, child_ticks);
+    assert!(
+        child_alive,
+        "synthetic child must survive post-creation spawn failure"
+    );
+    assert!(
+        signalled,
+        "verified synthetic child signal must be delivered"
+    );
+    assert!(
+        child_dead,
+        "synthetic child must exit after verified signal"
+    );
+    let names = guard_record_names(&profile_root);
+    assert_eq!(
+        names.len(),
+        1,
+        "ambiguous post-creation spawn must keep one prepared guard"
+    );
+    let guard_path = profile_root.join("guards").join(&names[0]);
+    let mut record: Value =
+        serde_json::from_slice(&std::fs::read(&guard_path).expect("read ambiguous guard"))
+            .expect("parse ambiguous guard");
+    assert_eq!(record["harness"], "opencode");
+    assert_eq!(record["role"], "server");
+    assert_eq!(record["state"], "prepared");
+    assert_eq!(record["process_pid"].as_u64(), Some(0));
+    match profiles.rotate(
+        &profile.account,
+        &profile.binding_revision,
+        true,
+        true,
+        true,
+        b"SYNTHETIC-GO-KEY-AMBIGUOUS-ROTATE",
+    ) {
+        Ok(_) => panic!("rotation succeeded with prepared ambiguous guard"),
+        Err(error) => assert_eq!(error.code(), "go_profile_rotation_busy"),
+    }
+    record["boot_id"] = json!("019a0000-0000-4000-8000-000000000001");
+    std::fs::write(
+        &guard_path,
+        serde_json::to_vec(&record).expect("encode rebooted guard"),
+    )
+    .expect("rewrite guard boot id");
+    let rotated = profiles
+        .rotate(
+            &profile.account,
+            &profile.binding_revision,
+            true,
+            true,
+            true,
+            b"SYNTHETIC-GO-KEY-AMBIGUOUS-REBOOT",
+        )
+        .unwrap_or_else(|error| panic!("reboot recovery rotation: {}", error.code()));
+    assert_ne!(rotated.binding_revision, profile.binding_revision);
+    assert!(
+        !guard_path.exists(),
+        "rebooted prepared guard must be removed"
+    );
 }
 
 #[tokio::test]

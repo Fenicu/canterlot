@@ -17,7 +17,10 @@ use canterlot_worker::{
         opencode::{
             OpenCodeAdapter,
             go_profile::{self, GoProfileBinding, TrustedMcpServer},
-            go_warmup::{GoOpenCodeLease, GoOpenCodeLifecycle, OpenCodeIdentity},
+            go_warmup::{
+                GoOpenCodeLease, GoOpenCodeLifecycle, OpenCodeIdentity, reset_warmup_launches,
+                warmup_launch_count,
+            },
             process::DataLayout,
         },
     },
@@ -264,6 +267,38 @@ async fn start_registry_wave(
         sessions.push(result.expect("concurrent start task"));
     }
     sessions
+}
+
+async fn close_registry_wave(
+    sessions: Vec<(Live, OpenCodeAdapter, TreeContainment, u32, u64)>,
+    context: &str,
+) {
+    for (live, mut adapter, group, pid, ticks) in sessions {
+        tokio::time::timeout(WAIT, adapter.close(CloseMode::Graceful, &group))
+            .await
+            .unwrap_or_else(|_| panic!("{context}: close deadline expired"))
+            .unwrap_or_else(|error| panic!("{context}: close failed: {error:?}"));
+        live.wait_gone().await;
+        assert!(
+            process_identity_gone(pid, ticks),
+            "{context}: server process must exit on close"
+        );
+    }
+}
+
+fn wave_identity_counts(
+    sessions: &[(Live, OpenCodeAdapter, TreeContainment, u32, u64)],
+) -> (
+    std::collections::BTreeSet<u32>,
+    std::collections::BTreeSet<(u32, u64)>,
+) {
+    let pids: std::collections::BTreeSet<u32> =
+        sessions.iter().map(|(_, _, _, pid, _)| *pid).collect();
+    let identities: std::collections::BTreeSet<(u32, u64)> = sessions
+        .iter()
+        .map(|(_, _, _, pid, ticks)| (*pid, *ticks))
+        .collect();
+    (pids, identities)
 }
 
 fn directory_names(path: &Path) -> Vec<std::ffi::OsString> {
@@ -3097,6 +3132,12 @@ async fn real_go_registry_fifteen_starts_cold_and_after_rotation() {
     );
     let lifecycle = GoOpenCodeLifecycle::new(profile_root.clone()).expect("registry lifecycle");
     let loopback = format!("http://127.0.0.1:{}/go/v1", mock.port);
+    reset_warmup_launches(&profile.profile_id, &profile.binding_revision);
+    assert_eq!(
+        warmup_launch_count(&profile.profile_id, &profile.binding_revision),
+        0,
+        "observation must start empty for this fixture profile"
+    );
 
     let first = start_registry_wave(
         &profiles,
@@ -3109,9 +3150,18 @@ async fn real_go_registry_fifteen_starts_cold_and_after_rotation() {
     )
     .await;
     assert_eq!(first.len(), COUNT);
-    let first_pids: std::collections::BTreeSet<u32> =
-        first.iter().map(|(_, _, _, pid, _)| *pid).collect();
+    assert_eq!(
+        warmup_launch_count(&profile.profile_id, &profile.binding_revision),
+        1,
+        "cold fifteen-start wave must launch exactly one warmup process"
+    );
+    let (first_pids, first_identities) = wave_identity_counts(&first);
     assert_eq!(first_pids.len(), COUNT, "each start must have its own PID");
+    assert_eq!(
+        first_identities.len(),
+        COUNT,
+        "each start must have its own PID and start ticks"
+    );
     for (_, _, _, _, ticks) in &first {
         assert!(*ticks > 0, "validated start ticks must be positive");
     }
@@ -3129,18 +3179,58 @@ async fn real_go_registry_fifteen_starts_cold_and_after_rotation() {
         .expect("single cold marker");
     assert_eq!(marker.profile_id(), profile.profile_id.as_str());
     assert_eq!(marker.binding_revision(), profile.binding_revision.as_str());
+    assert_eq!(marker.version(), identity.version());
+    assert!(
+        marker
+            .database_file_identity()
+            .is_some_and(|value| !value.is_empty())
+    );
     drop(marker_lease);
-    for (live, mut adapter, group, pid, ticks) in first {
-        adapter
-            .close(CloseMode::Graceful, &group)
-            .await
-            .expect("cold concurrent close");
-        live.wait_gone().await;
-        assert!(
-            process_identity_gone(pid, ticks),
-            "cold concurrent server must exit on close"
-        );
-    }
+    close_registry_wave(first, "cold wave").await;
+    assert!(
+        mock.requests().is_empty(),
+        "closing cold wave must not infer"
+    );
+
+    let reuse_live = Live::new("{}");
+    fs::set_permissions(reuse_live.root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::remove_file(&reuse_live.wrapper).expect("remove unused legacy wrapper");
+    let reuse_lease = GoOpenCodeLease::from_registry(
+        &profiles,
+        &profile.account,
+        &profile.profile_id,
+        &profile.binding_revision,
+    )
+    .expect("bind healthy reuse lease");
+    let (adapter, group, pid, ticks) =
+        start_registry_adapter(&reuse_live, &executable, reuse_lease, &loopback).await;
+    assert_eq!(
+        warmup_launch_count(&profile.profile_id, &profile.binding_revision),
+        1,
+        "healthy ready reuse must not launch another warmup"
+    );
+    close_registry_wave(
+        vec![(reuse_live, adapter, group, pid, ticks)],
+        "healthy reuse",
+    )
+    .await;
+    assert!(mock.requests().is_empty(), "healthy reuse must not infer");
+    let marker_lease = GoOpenCodeLease::from_registry(
+        &profiles,
+        &profile.account,
+        &profile.profile_id,
+        &profile.binding_revision,
+    )
+    .expect("bind reused marker lease");
+    assert_eq!(
+        lifecycle
+            .ready_marker(&marker_lease, &identity)
+            .expect("reused marker probe"),
+        Some(marker.clone()),
+        "healthy reuse must preserve the exact ready marker"
+    );
+    drop(marker_lease);
+
     let rotated = profiles
         .rotate(
             &profile.account,
@@ -3152,6 +3242,7 @@ async fn real_go_registry_fifteen_starts_cold_and_after_rotation() {
         )
         .unwrap_or_else(|error| panic!("rotate fifteen profile: {}", error.code()));
     assert_ne!(rotated.binding_revision, profile.binding_revision);
+    reset_warmup_launches(&rotated.profile_id, &rotated.binding_revision);
 
     let second = start_registry_wave(
         &profiles,
@@ -3164,12 +3255,21 @@ async fn real_go_registry_fifteen_starts_cold_and_after_rotation() {
     )
     .await;
     assert_eq!(second.len(), COUNT);
-    let second_pids: std::collections::BTreeSet<u32> =
-        second.iter().map(|(_, _, _, pid, _)| *pid).collect();
+    assert_eq!(
+        warmup_launch_count(&rotated.profile_id, &rotated.binding_revision),
+        1,
+        "rotated fifteen-start wave must launch exactly one warmup process"
+    );
+    let (second_pids, second_identities) = wave_identity_counts(&second);
     assert_eq!(
         second_pids.len(),
         COUNT,
         "each restart must have its own PID"
+    );
+    assert_eq!(
+        second_identities.len(),
+        COUNT,
+        "each restart must have its own PID and start ticks"
     );
     for (_, _, _, _, ticks) in &second {
         assert!(*ticks > 0, "validated restart ticks must be positive");
@@ -3186,24 +3286,143 @@ async fn real_go_registry_fifteen_starts_cold_and_after_rotation() {
         .ready_marker(&marker_lease, &identity)
         .expect("rotated marker probe")
         .expect("single rotated marker");
+    assert_eq!(rotated_marker.profile_id(), rotated.profile_id.as_str());
     assert_eq!(
         rotated_marker.binding_revision(),
         rotated.binding_revision.as_str()
     );
+    assert_eq!(rotated_marker.version(), identity.version());
+    assert_eq!(
+        rotated_marker.database_instance(),
+        marker.database_instance(),
+        "rotation must keep the profile database instance"
+    );
     drop(marker_lease);
-    for (live, mut adapter, group, pid, ticks) in second {
-        adapter
-            .close(CloseMode::Graceful, &group)
-            .await
-            .expect("restart concurrent close");
-        live.wait_gone().await;
+    close_registry_wave(second, "rotation wave").await;
+
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = PathBuf::from(format!("{}{suffix}", identity.database().display()));
+        let _ = fs::remove_file(sidecar);
+    }
+    fs::remove_file(identity.database()).expect("remove database for recovery wave");
+    fs::write(identity.database(), b"").expect("replace database with empty file");
+    fs::set_permissions(identity.database(), fs::Permissions::from_mode(0o600)).unwrap();
+    let marker_lease = GoOpenCodeLease::from_registry(
+        &profiles,
+        &rotated.account,
+        &rotated.profile_id,
+        &rotated.binding_revision,
+    )
+    .expect("bind replaced marker lease");
+    assert_eq!(
+        lifecycle
+            .ready_marker(&marker_lease, &identity)
+            .expect("replaced database marker probe"),
+        None,
+        "replaced database must invalidate the previous marker"
+    );
+    drop(marker_lease);
+    assert_eq!(
+        warmup_launch_count(&rotated.profile_id, &rotated.binding_revision),
+        1,
+        "closing before database replacement must not launch extra warmup"
+    );
+
+    let third = start_registry_wave(
+        &profiles,
+        &rotated.account,
+        &rotated.profile_id,
+        &rotated.binding_revision,
+        &executable,
+        &loopback,
+        COUNT,
+    )
+    .await;
+    assert_eq!(third.len(), COUNT);
+    assert_eq!(
+        warmup_launch_count(&rotated.profile_id, &rotated.binding_revision),
+        2,
+        "database recovery wave must launch exactly one additional warmup process"
+    );
+    let (third_pids, third_identities) = wave_identity_counts(&third);
+    assert_eq!(
+        third_pids.len(),
+        COUNT,
+        "each recovered start must have its own PID"
+    );
+    assert_eq!(
+        third_identities.len(),
+        COUNT,
+        "each recovered start must have its own PID and start ticks"
+    );
+    for (_, _, _, _, ticks) in &third {
         assert!(
-            process_identity_gone(pid, ticks),
-            "restart concurrent server must exit on close"
+            *ticks > 0,
+            "validated recovered start ticks must be positive"
         );
     }
+    assert!(mock.requests().is_empty(), "recovery wave must not infer");
+    let marker_lease = GoOpenCodeLease::from_registry(
+        &profiles,
+        &rotated.account,
+        &rotated.profile_id,
+        &rotated.binding_revision,
+    )
+    .expect("bind recovered marker lease");
+    let recovery_marker = lifecycle
+        .ready_marker(&marker_lease, &identity)
+        .expect("recovered marker probe")
+        .expect("exact post-recovery marker");
+    let database_meta = fs::metadata(identity.database()).expect("recovered database metadata");
+    assert!(
+        database_meta.is_file() && database_meta.len() > 0,
+        "recovered database must be a nonempty warmed file"
+    );
+    {
+        use std::io::Read as _;
+        let mut header = [0u8; 16];
+        fs::File::open(identity.database())
+            .expect("open recovered database")
+            .read_exact(&mut header)
+            .expect("read recovered database header");
+        assert!(
+            header == *b"SQLite format 3\0",
+            "recovered database must contain SQLite"
+        );
+    }
+    assert_eq!(recovery_marker.profile_id(), rotated.profile_id.as_str());
+    assert_eq!(
+        recovery_marker.binding_revision(),
+        rotated.binding_revision.as_str()
+    );
+    assert_eq!(recovery_marker.version(), identity.version());
+    assert_eq!(
+        recovery_marker.executable_sha256(),
+        rotated_marker.executable_sha256()
+    );
+    assert_eq!(
+        recovery_marker.database_instance(),
+        format!("{}:{}", database_meta.dev(), database_meta.ino())
+    );
+    assert!(
+        recovery_marker
+            .database_file_identity()
+            .is_some_and(|value| !value.is_empty())
+    );
+    assert_ne!(
+        recovery_marker.database_file_identity(),
+        rotated_marker.database_file_identity(),
+        "recovery marker must bind the replaced database file identity"
+    );
+    drop(marker_lease);
+    close_registry_wave(third, "recovery wave").await;
     assert!(
         mock.requests().is_empty(),
-        "fifteen-start cold/rotation recovery must not infer"
+        "fifteen-start cold/rotation/recovery waves must not infer"
+    );
+    assert_eq!(
+        warmup_launch_count(&rotated.profile_id, &rotated.binding_revision),
+        2,
+        "no extra warmup may run during clean recovery close"
     );
 }

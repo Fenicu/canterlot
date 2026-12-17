@@ -4,11 +4,12 @@ use canterlot_worker::{
     adapter::opencode::{
         go_warmup::{
             GoOpenCodeError, GoOpenCodeLease, GoOpenCodeLifecycle, OpenCodeIdentity,
-            ReadyAdmission, ReadyMarker, WarmupExecutor, WarmupOutcome, WarmupRequest,
+            ReadyAdmission, ReadyMarker, WarmupExecutor, WarmupGuard, WarmupOutcome, WarmupRequest,
         },
         process::DataLayout,
     },
-    go_profiles::{GoProfileError, GoProfiles, PublicProfile},
+    containment::{Member, signal_member, start_ticks},
+    go_profiles::{GoProfileError, GoProfiles, GuardHarness, GuardRole, GuardSpec, PublicProfile},
 };
 use rustix::fs::{FlockOperation, flock};
 use sha2::{Digest, Sha256};
@@ -26,6 +27,7 @@ use std::{
     time::Duration,
 };
 use tempfile::TempDir;
+use uuid::Uuid;
 
 struct RegistryFixture {
     root: TempDir,
@@ -1655,6 +1657,598 @@ fn replaced_lifetime_lock_cannot_admit_changed_binary_while_holder_alive() {
     assert!(directory_has_shared_lease(&profile_root));
     drop(admission);
     assert!(!directory_has_shared_lease(&profile_root));
+}
+
+fn process_identity_running(pid: u32, start_ticks: u64) -> bool {
+    let Ok(text) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let Some(end) = text.rfind(')') else {
+        return false;
+    };
+    let fields: Vec<&str> = text[end + 1..].split_whitespace().collect();
+    let Some(state) = fields.first() else {
+        return false;
+    };
+    let Some(actual) = fields.get(19).and_then(|value| value.parse::<u64>().ok()) else {
+        return false;
+    };
+    !matches!(*state, "Z" | "X") && actual == start_ticks
+}
+
+fn spawn_live_guard_child() -> Child {
+    Command::new("/bin/sh")
+        .args(["-c", "exec sleep 60"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn synthetic live child")
+}
+
+fn reserve_live_opencode_guard(fixture: &RegistryFixture, child: &Child) -> String {
+    let verified = expect_profile_ok(
+        fixture.profiles.acquire(&fixture.profile.account),
+        "acquire fixture profile for guard",
+    );
+    let mut guard = expect_profile_ok(
+        verified.reserve_process_guard(
+            GuardSpec::new(
+                GuardHarness::Opencode,
+                Uuid::now_v7(),
+                1,
+                "gen-red-live-guard",
+            )
+            .expect("guard spec")
+            .with_role(GuardRole::Server),
+        ),
+        "reserve live guard",
+    );
+    let pid = child.id();
+    let ticks = start_ticks(pid).expect("child start ticks");
+    expect_profile_ok(
+        guard.pin_process(
+            &verified,
+            Member {
+                pid,
+                start_ticks: ticks,
+            },
+        ),
+        "pin live guard",
+    );
+    let id = guard.guard_id().to_owned();
+    drop(guard);
+    drop(verified);
+    id
+}
+
+fn guard_path_for(profile_root: &Path, guard_id: &str) -> PathBuf {
+    profile_root.join("guards").join(format!("{guard_id}.json"))
+}
+
+fn guard_records(profile_root: &Path) -> Vec<String> {
+    let dir = profile_root.join("guards");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+struct ObservingExecutor {
+    guards_dir: PathBuf,
+    saw_guard: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl WarmupExecutor for ObservingExecutor {
+    fn warmup(&self, request: &WarmupRequest) -> WarmupOutcome {
+        let saw = fs::read_dir(&self.guards_dir).is_ok_and(|mut entries| {
+            entries.any(|entry| {
+                entry
+                    .ok()
+                    .is_some_and(|entry| entry.file_name().to_string_lossy().ends_with(".json"))
+            })
+        });
+        self.saw_guard.store(saw, Ordering::SeqCst);
+        FakeWarmup::clean().warmup(request)
+    }
+}
+
+#[test]
+fn live_opencode_guard_blocks_marker_drain_and_rewarm_until_proven_exit() {
+    let (fixture, lease, identity, lifecycle) = lifecycle_fixture();
+    let first = expect_lifecycle_ok(
+        lifecycle.admit(&lease, &identity, &FakeWarmup::clean()),
+        "initial warmup",
+    );
+    let first_marker = marker_of(&first);
+    drop(first);
+    drop(lease);
+    drop(lifecycle);
+
+    let mut child = spawn_live_guard_child();
+    let guard_id = reserve_live_opencode_guard(&fixture, &child);
+    let lease = bind_fixture(&fixture);
+    let profile_root = lease.profile_root().to_path_buf();
+    let lifecycle = expect_lifecycle_ok(
+        GoOpenCodeLifecycle::new(profile_root.clone()),
+        "live guard lifecycle",
+    );
+    let guard_path = guard_path_for(&profile_root, &guard_id);
+    assert!(guard_path.is_file(), "live guard record must be durable");
+
+    let shared_executor = FakeWarmup::clean();
+    let shared = expect_lifecycle_ok(
+        lifecycle.admit(&lease, &identity, &shared_executor),
+        "shared live server marker acceptance",
+    );
+    assert_eq!(
+        shared_executor.calls(),
+        0,
+        "healthy live server guard must preserve shared marker concurrency"
+    );
+    assert_eq!(shared.marker(), &first_marker);
+    drop(shared);
+    let mut drain = expect_lifecycle_ok(
+        lifecycle.begin_drain(&lease),
+        "begin drain with durable live guard",
+    );
+    match drain.try_wait() {
+        Ok(false) => {}
+        Ok(true) => panic!("drain reported done while durable live guard existed"),
+        Err(error) => panic!("unexpected drain error: {}", error.code()),
+    }
+    drop(drain);
+
+    replace_file(&fixture.executable, b"#!/bin/sh\nexit 8\n", 0o700);
+    let changed = OpenCodeIdentity::new(
+        fixture.executable.clone(),
+        identity.version(),
+        identity.database().to_path_buf(),
+    );
+    let blocked = FakeWarmup::clean();
+    expect_lifecycle_error(
+        lifecycle.admit(&lease, &changed, &blocked),
+        "go_profile_rotation_busy",
+    );
+    assert_eq!(
+        blocked.calls(),
+        0,
+        "rewarm must not spawn while conflicting live guard survives"
+    );
+
+    let _ = child.kill();
+    let status = child.wait().expect("reap synthetic live child");
+    assert!(!status.success(), "synthetic live child must be terminated");
+    let retry = FakeWarmup::clean();
+    let admission = expect_lifecycle_ok(
+        lifecycle.admit(&lease, &changed, &retry),
+        "rewarm after proven live guard exit",
+    );
+    assert_eq!(retry.calls(), 1);
+    assert_eq!(admission.marker().version(), identity.version());
+    drop(admission);
+    assert!(
+        !guard_path.exists(),
+        "proven dead guard must be recovered before rewarm"
+    );
+}
+
+#[test]
+fn prepared_guard_blocks_admission_and_recovers_after_reboot() {
+    let (fixture, lease, identity, lifecycle) = lifecycle_fixture();
+    drop(lease);
+    drop(lifecycle);
+    let verified = expect_profile_ok(
+        fixture.profiles.acquire(&fixture.profile.account),
+        "acquire fixture profile",
+    );
+    let guard = expect_profile_ok(
+        verified.reserve_process_guard(
+            GuardSpec::new(
+                GuardHarness::Opencode,
+                Uuid::now_v7(),
+                1,
+                "gen-red-prepared-guard",
+            )
+            .expect("guard spec"),
+        ),
+        "reserve prepared guard",
+    );
+    let guard_id = guard.guard_id().to_owned();
+    drop(guard);
+    drop(verified);
+
+    let lease = bind_fixture(&fixture);
+    let profile_root = lease.profile_root().to_path_buf();
+    let lifecycle = expect_lifecycle_ok(
+        GoOpenCodeLifecycle::new(profile_root.clone()),
+        "prepared guard lifecycle",
+    );
+    let guard_path = guard_path_for(&profile_root, &guard_id);
+    assert!(guard_path.is_file(), "prepared guard must survive drop");
+    let executor = FakeWarmup::clean();
+    expect_lifecycle_error(
+        lifecycle.admit(&lease, &identity, &executor),
+        "go_profile_rotation_busy",
+    );
+    assert_eq!(executor.calls(), 0);
+    let mut drain = expect_lifecycle_ok(
+        lifecycle.begin_drain(&lease),
+        "begin drain with prepared guard",
+    );
+    match drain.try_wait() {
+        Err(error) => assert_eq!(error.code(), "go_profile_rotation_busy"),
+        Ok(value) => panic!("prepared guard must not allow drain result: {value}"),
+    }
+    drop(drain);
+
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&fs::read(&guard_path).expect("read guard record"))
+            .expect("parse guard record");
+    record["boot_id"] = serde_json::json!("019a0000-0000-4000-8000-000000000001");
+    fs::write(
+        &guard_path,
+        serde_json::to_vec(&record).expect("encode guard record"),
+    )
+    .expect("rewrite guard boot id");
+
+    let retry = FakeWarmup::clean();
+    let admission = expect_lifecycle_ok(
+        lifecycle.admit(&lease, &identity, &retry),
+        "admission after reboot recovery",
+    );
+    assert_eq!(retry.calls(), 1);
+    assert_eq!(
+        admission.marker().binding_revision(),
+        lease.binding_revision()
+    );
+    drop(admission);
+    assert!(
+        !guard_path.exists(),
+        "rebooted prepared guard must be removed"
+    );
+}
+
+#[test]
+fn warmup_reserves_durable_guard_before_executor_and_releases_it() {
+    let (fixture, lease, identity, lifecycle) = lifecycle_fixture();
+    let profile_root = lease.profile_root().to_path_buf();
+    let saw_guard = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let executor = ObservingExecutor {
+        guards_dir: profile_root.join("guards"),
+        saw_guard: saw_guard.clone(),
+    };
+    let admission = expect_lifecycle_ok(
+        lifecycle.admit(&lease, &identity, &executor),
+        "guarded warmup",
+    );
+    assert!(
+        saw_guard.load(Ordering::SeqCst),
+        "lifecycle must publish a durable guard before running warmup"
+    );
+    drop(admission);
+    drop(lease);
+    assert!(
+        guard_records(&profile_root).is_empty(),
+        "successful legacy warmup guard must be aborted/cleaned before return: {:?}",
+        guard_records(&profile_root)
+    );
+    let rotated = expect_profile_ok(
+        fixture.profiles.rotate(
+            &fixture.profile.account,
+            &fixture.profile.binding_revision,
+            true,
+            true,
+            true,
+            b"synthetic-go-key-after-warmup-guard",
+        ),
+        "rotation after guarded warmup",
+    );
+    assert_ne!(rotated.binding_revision, fixture.profile.binding_revision);
+}
+
+struct CancelledWarmup;
+
+impl WarmupExecutor for CancelledWarmup {
+    fn warmup(&self, _request: &WarmupRequest) -> WarmupOutcome {
+        panic!("cancelled warmup must not run the legacy path")
+    }
+
+    fn warmup_with_guard(
+        &self,
+        _request: &WarmupRequest,
+        guard: &mut WarmupGuard<'_>,
+    ) -> WarmupOutcome {
+        guard.confirm_not_launched();
+        WarmupOutcome::Aborted
+    }
+}
+
+struct AmbiguousWarmup;
+
+impl WarmupExecutor for AmbiguousWarmup {
+    fn warmup(&self, _request: &WarmupRequest) -> WarmupOutcome {
+        WarmupOutcome::Failed
+    }
+
+    fn warmup_with_guard(
+        &self,
+        _request: &WarmupRequest,
+        _guard: &mut WarmupGuard<'_>,
+    ) -> WarmupOutcome {
+        WarmupOutcome::Failed
+    }
+}
+
+#[test]
+fn cancelled_warmup_before_spawn_releases_prepared_guard_and_marker() {
+    let (fixture, lease, identity, lifecycle) = lifecycle_fixture();
+    let profile_root = lease.profile_root().to_path_buf();
+    expect_lifecycle_error(
+        lifecycle.admit(&lease, &identity, &CancelledWarmup),
+        "go_opencode_warmup_aborted",
+    );
+    assert!(
+        guard_records(&profile_root).is_empty(),
+        "cancelled warmup before spawn must abort its prepared guard"
+    );
+    assert!(
+        !profile_root.join(LIFECYCLE_DIR).join(MARKER_FILE).exists(),
+        "cancelled warmup must not publish a marker"
+    );
+    drop(lease);
+    let rotated = expect_profile_ok(
+        fixture.profiles.rotate(
+            &fixture.profile.account,
+            &fixture.profile.binding_revision,
+            true,
+            true,
+            true,
+            b"synthetic-go-key-after-cancelled-warmup",
+        ),
+        "rotation after cancelled warmup",
+    );
+    assert_ne!(rotated.binding_revision, fixture.profile.binding_revision);
+}
+
+#[test]
+fn ambiguous_warmup_guard_blocks_admission_and_rotation_until_reboot_recovery() {
+    let (fixture, lease, identity, lifecycle) = lifecycle_fixture();
+    let profile_root = lease.profile_root().to_path_buf();
+    expect_lifecycle_error(
+        lifecycle.admit(&lease, &identity, &AmbiguousWarmup),
+        "go_opencode_warmup_failed",
+    );
+    let records = guard_records(&profile_root);
+    assert_eq!(
+        records.len(),
+        1,
+        "unreported warmup launch must leave a prepared durable guard"
+    );
+    let guard_path = profile_root.join("guards").join(&records[0]);
+    let record: serde_json::Value =
+        serde_json::from_slice(&fs::read(&guard_path).expect("read ambiguous guard"))
+            .expect("parse ambiguous guard");
+    assert_eq!(record["state"], "prepared");
+    assert_eq!(record["role"], "warmup");
+    let retry = FakeWarmup::clean();
+    expect_lifecycle_error(
+        lifecycle.admit(&lease, &identity, &retry),
+        "go_profile_rotation_busy",
+    );
+    assert_eq!(retry.calls(), 0);
+    drop(lease);
+    drop(lifecycle);
+    match fixture.profiles.rotate(
+        &fixture.profile.account,
+        &fixture.profile.binding_revision,
+        true,
+        true,
+        true,
+        b"synthetic-go-key-with-ambiguous-guard",
+    ) {
+        Ok(_) => panic!("rotation succeeded with ambiguous prepared guard"),
+        Err(error) => assert_eq!(error.code(), "go_profile_rotation_busy"),
+    }
+    let lease = bind_fixture(&fixture);
+    let lifecycle = expect_lifecycle_ok(
+        GoOpenCodeLifecycle::new(profile_root.clone()),
+        "reboot recovery lifecycle",
+    );
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&fs::read(&guard_path).expect("reread ambiguous guard"))
+            .expect("parse ambiguous guard");
+    record["boot_id"] = serde_json::json!("019a0000-0000-4000-8000-000000000001");
+    fs::write(
+        &guard_path,
+        serde_json::to_vec(&record).expect("encode rebooted guard"),
+    )
+    .expect("rewrite guard boot id");
+    let recovered = FakeWarmup::clean();
+    let admission = expect_lifecycle_ok(
+        lifecycle.admit(&lease, &identity, &recovered),
+        "admission after reboot recovery",
+    );
+    assert_eq!(recovered.calls(), 1);
+    drop(admission);
+    assert!(
+        !guard_path.exists(),
+        "rebooted ambiguous guard must be removed during recovery"
+    );
+}
+
+#[test]
+fn supervisor_death_keeps_durable_warmup_guard_until_verified_child_exit() {
+    let fixture = registry_fixture("supervised", &["opencode", "pi"]);
+    let mut supervisor = Command::new(std::env::current_exe().expect("current test executable"))
+        .args([
+            "--exact",
+            "opencode_go_warmup::supervisor_guard_helper",
+            "--nocapture",
+        ])
+        .env("CANTERLOT_GO_GUARD_SUPERVISOR", "1")
+        .env("CANTERLOT_GO_GUARD_DATA_DIR", fixture.data_dir.as_os_str())
+        .env(
+            "CANTERLOT_GO_GUARD_ACCOUNT",
+            fixture.profile.account.as_str(),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn guard supervisor");
+    let stdout = supervisor.stdout.take().expect("supervisor stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let read = reader.read_line(&mut line).expect("read supervisor line");
+        assert!(read > 0, "supervisor exited before reporting child");
+        if let Some(rest) = line.trim().strip_prefix("CHILD ") {
+            let mut parts = rest.split_whitespace();
+            let pid: u32 = parts.next().expect("pid").parse().expect("numeric pid");
+            let ticks: u64 = parts.next().expect("ticks").parse().expect("numeric ticks");
+            line = format!("{pid} {ticks}");
+            break;
+        }
+    }
+    let mut parts = line.split_whitespace();
+    let child_pid: u32 = parts.next().expect("pid").parse().expect("numeric pid");
+    let child_ticks: u64 = parts.next().expect("ticks").parse().expect("numeric ticks");
+
+    let _ = supervisor.kill();
+    let _ = supervisor.wait();
+    let child = Member {
+        pid: child_pid,
+        start_ticks: child_ticks,
+    };
+    let child_alive = || process_identity_running(child_pid, child_ticks);
+    assert!(
+        child_alive(),
+        "synthetic child must survive supervisor death"
+    );
+
+    let lease = bind_fixture(&fixture);
+    let profile_root = lease.profile_root().to_path_buf();
+    let lifecycle = expect_lifecycle_ok(
+        GoOpenCodeLifecycle::new(profile_root.clone()),
+        "supervised lifecycle",
+    );
+    let identity = OpenCodeIdentity::new(
+        fixture.executable.clone(),
+        "2.4.6",
+        production_database(&profile_root),
+    );
+    expect_lifecycle_error(
+        lifecycle.admit(&lease, &identity, &FakeWarmup::clean()),
+        "go_profile_rotation_busy",
+    );
+    let mut drain = expect_lifecycle_ok(
+        lifecycle.begin_drain(&lease),
+        "drain with surviving supervisor guard",
+    );
+    match drain.try_wait() {
+        Ok(false) => {}
+        Ok(true) => panic!("drain completed while surviving synthetic child was alive"),
+        Err(error) => panic!("unexpected drain error: {}", error.code()),
+    }
+    drop(drain);
+    drop(lease);
+    drop(lifecycle);
+    match fixture.profiles.rotate(
+        &fixture.profile.account,
+        &fixture.profile.binding_revision,
+        true,
+        true,
+        true,
+        b"synthetic-go-key-while-child-alive",
+    ) {
+        Ok(_) => panic!("rotation succeeded while surviving child was alive"),
+        Err(error) => assert_eq!(error.code(), "go_profile_rotation_busy"),
+    }
+
+    assert!(
+        signal_member(&child, rustix::process::Signal::KILL),
+        "verified child signal must be delivered"
+    );
+    if !wait_until(|| !child_alive()) {
+        panic!("synthetic child did not exit after verified signal");
+    }
+    let rotated = expect_profile_ok(
+        fixture.profiles.rotate(
+            &fixture.profile.account,
+            &fixture.profile.binding_revision,
+            true,
+            true,
+            true,
+            b"synthetic-go-key-after-child-exit",
+        ),
+        "rotation after proven child exit",
+    );
+    assert_ne!(rotated.binding_revision, fixture.profile.binding_revision);
+}
+
+fn wait_until(mut condition: impl FnMut() -> bool) -> bool {
+    for _ in 0..1_000_000 {
+        if condition() {
+            return true;
+        }
+        std::thread::yield_now();
+    }
+    false
+}
+
+#[test]
+fn supervisor_guard_helper() {
+    if std::env::var("CANTERLOT_GO_GUARD_SUPERVISOR")
+        .ok()
+        .as_deref()
+        != Some("1")
+    {
+        return;
+    }
+    let data_dir =
+        PathBuf::from(std::env::var_os("CANTERLOT_GO_GUARD_DATA_DIR").expect("guard data dir"));
+    let account = std::env::var("CANTERLOT_GO_GUARD_ACCOUNT").expect("guard account");
+    let profiles = GoProfiles::new(data_dir);
+    let verified = expect_profile_ok(profiles.acquire(&account), "helper acquire profile");
+    let mut guard = expect_profile_ok(
+        verified.reserve_process_guard(
+            GuardSpec::new(
+                GuardHarness::Opencode,
+                Uuid::now_v7(),
+                1,
+                "gen-supervisor-warmup",
+            )
+            .expect("guard spec")
+            .with_role(GuardRole::Warmup),
+        ),
+        "helper reserve guard",
+    );
+    let child = spawn_live_guard_child();
+    let pid = child.id();
+    let ticks = start_ticks(pid).expect("child start ticks");
+    expect_profile_ok(
+        guard.pin_process(
+            &verified,
+            Member {
+                pid,
+                start_ticks: ticks,
+            },
+        ),
+        "helper pin guard",
+    );
+    println!("CHILD {pid} {ticks}");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    let _ = std::io::stdin().read_line(&mut line);
+    std::mem::forget(child);
+    std::mem::forget(guard);
 }
 
 #[test]

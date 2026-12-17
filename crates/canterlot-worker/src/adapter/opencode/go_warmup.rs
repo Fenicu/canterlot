@@ -8,7 +8,11 @@
 //! замка реестра.
 
 use crate::{
-    go_profiles::{GoProfileError, GoProfiles, VerifiedGoProfile},
+    containment::Member,
+    go_profiles::{
+        GoProfileError, GoProfiles, GuardHarness, GuardRole, GuardSpec, OpenCodeGuardState,
+        ProfileProcessGuard, VerifiedGoProfile,
+    },
     machine::nofollow,
 };
 use rustix::{
@@ -156,6 +160,10 @@ impl GoOpenCodeLease {
             Err(error) => Err(error),
         }
     }
+
+    pub(crate) fn verified(&self) -> &VerifiedGoProfile {
+        &self.verified
+    }
 }
 
 fn map_profile_error(error: GoProfileError) -> GoOpenCodeError {
@@ -289,8 +297,120 @@ pub enum WarmupOutcome {
 pub trait WarmupExecutor: Send + Sync {
     fn warmup(&self, request: &WarmupRequest) -> WarmupOutcome;
 
+    /// Прогрев с durable guard: процесс прогрева обязан опубликовать свою
+    /// проверенную идентичность перед работой, а до доказанного отсутствия
+    /// запуска — явно подтвердить, что процесс не создавался. Старый шов без
+    /// реального процесса считается не запускавшим CLI.
+    fn warmup_with_guard(
+        &self,
+        request: &WarmupRequest,
+        guard: &mut WarmupGuard<'_>,
+    ) -> WarmupOutcome {
+        guard.confirm_not_launched();
+        self.warmup(request)
+    }
+
     fn cancelled(&self) -> bool {
         false
+    }
+}
+
+/// Контроллер guard-записи процесса прогрева, передаваемый исполнителю.
+pub struct WarmupGuard<'a> {
+    lease: &'a GoOpenCodeLease,
+    guard: Option<ProfileProcessGuard>,
+    pinned: bool,
+    not_launched: bool,
+}
+
+impl<'a> WarmupGuard<'a> {
+    fn new(lease: &'a GoOpenCodeLease, guard: ProfileProcessGuard) -> Self {
+        Self {
+            lease,
+            guard: Some(guard),
+            pinned: false,
+            not_launched: false,
+        }
+    }
+
+    /// Подтвердить дочерний процесс: без этого запись остаётся `prepared` и
+    /// продолжает удерживать ротацию и пересоздание как неоднозначная.
+    pub fn pin_process(&mut self, pid: u32, start_ticks: u64) -> Result<(), GoProfileError> {
+        let guard = self.guard.as_mut().ok_or(GoProfileError::StateInvalid)?;
+        guard.pin_process(self.lease.verified(), Member { pid, start_ticks })?;
+        self.pinned = true;
+        self.not_launched = false;
+        Ok(())
+    }
+
+    /// Положительно доказано, что дочерний процесс ещё не создавался.
+    pub fn confirm_not_launched(&mut self) {
+        if !self.pinned {
+            self.not_launched = true;
+        }
+    }
+
+    fn finish(mut self, outcome: WarmupOutcome) -> Result<(), GoOpenCodeError> {
+        if self.pinned {
+            if let Some(guard) = self.guard.take() {
+                match guard.remove_after_proven_exit(self.lease.verified()) {
+                    Ok(()) => {}
+                    Err(GoProfileError::RotationBusy) => {
+                        if outcome == WarmupOutcome::Clean {
+                            return Err(GoOpenCodeError::WarmupCrashed);
+                        }
+                    }
+                    Err(error) => {
+                        if outcome == WarmupOutcome::Clean {
+                            return Err(GoOpenCodeError::Source(error));
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+        if self.not_launched {
+            if let Some(guard) = self.guard.take()
+                && let Err(error) = guard.abort_before_spawn(self.lease.verified())
+            {
+                return Err(GoOpenCodeError::Source(error));
+            }
+            return Ok(());
+        }
+        // Запуск не подтверждён и не опровергнут: запись остаётся durable.
+        drop(self.guard.take());
+        if outcome == WarmupOutcome::Clean {
+            return Err(GoOpenCodeError::WarmupCrashed);
+        }
+        Ok(())
+    }
+}
+
+fn ensure_marker_accept_guards(lease: &GoOpenCodeLease) -> Result<(), GoOpenCodeError> {
+    match lease
+        .verified()
+        .inspect_opencode_guards()
+        .map_err(GoOpenCodeError::Source)?
+    {
+        OpenCodeGuardState::Clear | OpenCodeGuardState::SharedServersLive => Ok(()),
+        OpenCodeGuardState::LiveWarmup | OpenCodeGuardState::Ambiguous => {
+            Err(GoOpenCodeError::Source(GoProfileError::RotationBusy))
+        }
+    }
+}
+
+fn ensure_rewarm_guards_clear(lease: &GoOpenCodeLease) -> Result<(), GoOpenCodeError> {
+    match lease
+        .verified()
+        .inspect_opencode_guards()
+        .map_err(GoOpenCodeError::Source)?
+    {
+        OpenCodeGuardState::Clear => Ok(()),
+        OpenCodeGuardState::SharedServersLive
+        | OpenCodeGuardState::LiveWarmup
+        | OpenCodeGuardState::Ambiguous => {
+            Err(GoOpenCodeError::Source(GoProfileError::RotationBusy))
+        }
     }
 }
 
@@ -332,6 +452,20 @@ impl Drain {
         if !try_flock(lifetime, false)? {
             return Ok(false);
         }
+        match self
+            ._lease
+            .verified()
+            .inspect_opencode_guards()
+            .map_err(GoOpenCodeError::Source)?
+        {
+            OpenCodeGuardState::Ambiguous => {
+                return Err(GoOpenCodeError::Source(GoProfileError::RotationBusy));
+            }
+            OpenCodeGuardState::SharedServersLive | OpenCodeGuardState::LiveWarmup => {
+                return Ok(false);
+            }
+            OpenCodeGuardState::Clear => {}
+        }
         self.lifetime = None;
         self.drain_lock = None;
         Ok(true)
@@ -341,12 +475,19 @@ impl Drain {
         if self.drain_lock.is_none() {
             return Ok(());
         }
-        if let Some(lifetime) = self.lifetime.as_ref() {
-            flock_wait(lifetime, false)?;
+        for attempt in 0..LOCK_WAIT_ATTEMPTS {
+            if self.try_wait()? {
+                return Ok(());
+            }
+            if attempt + 1 == LOCK_WAIT_ATTEMPTS {
+                return Err(GoOpenCodeError::LockTimeout);
+            }
+            let _ = rustix::thread::nanosleep(&rustix::thread::Timespec {
+                tv_sec: 0,
+                tv_nsec: LOCK_RETRY_NANOS,
+            });
         }
-        self.lifetime = None;
-        self.drain_lock = None;
-        Ok(())
+        Err(GoOpenCodeError::LockTimeout)
     }
 }
 
@@ -476,6 +617,7 @@ impl GoOpenCodeLifecycle {
         }
         let validated_under_shared = self.validate_identity(lease, identity)?;
         if let Some(marker) = read_marker(&dir, lease, identity, &validated_under_shared)? {
+            ensure_marker_accept_guards(lease)?;
             let lifetime = open_lifetime_guard(&self.profile_root)?;
             flock_wait_cancelled(&lifetime, true, || executor.cancelled())?;
             if executor.cancelled() {
@@ -501,6 +643,7 @@ impl GoOpenCodeLifecycle {
         }
         let validated_under_exclusive = self.validate_identity(lease, identity)?;
         if let Some(marker) = read_marker(&dir, lease, identity, &validated_under_exclusive)? {
+            ensure_marker_accept_guards(lease)?;
             let lifetime = open_lifetime_guard(&self.profile_root)?;
             flock_wait_cancelled(&lifetime, true, || executor.cancelled())?;
             if executor.cancelled() {
@@ -529,6 +672,10 @@ impl GoOpenCodeLifecycle {
         {
             return Err(GoOpenCodeError::WarmupChangedDuringRun);
         }
+        ensure_rewarm_guards_clear(lease)?;
+        if executor.cancelled() {
+            return Err(GoOpenCodeError::WarmupAborted);
+        }
         let request = WarmupRequest {
             profile_id: lease.profile_id().to_owned(),
             binding_revision: lease.binding_revision().to_owned(),
@@ -537,7 +684,22 @@ impl GoOpenCodeLifecycle {
             version: identity.version().to_owned(),
             database: identity.database().to_path_buf(),
         };
-        match executor.warmup(&request) {
+        let spec = GuardSpec::new(
+            GuardHarness::Opencode,
+            Uuid::now_v7(),
+            1,
+            format!("warmup-{}", Uuid::now_v7()),
+        )
+        .map_err(GoOpenCodeError::Source)?
+        .with_role(GuardRole::Warmup);
+        let guard = lease
+            .verified()
+            .reserve_process_guard(spec)
+            .map_err(GoOpenCodeError::Source)?;
+        let mut warmup_guard = WarmupGuard::new(lease, guard);
+        let outcome = executor.warmup_with_guard(&request, &mut warmup_guard);
+        warmup_guard.finish(outcome)?;
+        match outcome {
             WarmupOutcome::Clean => {}
             WarmupOutcome::Failed => return Err(GoOpenCodeError::WarmupFailed),
             WarmupOutcome::Aborted => return Err(GoOpenCodeError::WarmupAborted),
@@ -1328,13 +1490,58 @@ impl RegistryWarmup {
     }
 }
 
-impl WarmupExecutor for RegistryWarmup {
-    fn cancelled(&self) -> bool {
-        self.cancel.load(Ordering::SeqCst)
-    }
+#[cfg(any(test, feature = "test-seams"))]
+static WARMUP_LAUNCHES: OnceLock<Mutex<HashMap<(String, String), usize>>> = OnceLock::new();
 
-    fn warmup(&self, request: &WarmupRequest) -> WarmupOutcome {
+#[cfg(any(test, feature = "test-seams"))]
+#[doc(hidden)]
+pub fn reset_warmup_launches(profile_id: &str, binding_revision: &str) {
+    if let Some(launches) = WARMUP_LAUNCHES.get() {
+        launches
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&(profile_id.to_owned(), binding_revision.to_owned()));
+    }
+}
+
+#[cfg(any(test, feature = "test-seams"))]
+#[doc(hidden)]
+pub fn warmup_launch_count(profile_id: &str, binding_revision: &str) -> usize {
+    WARMUP_LAUNCHES
+        .get()
+        .and_then(|launches| {
+            launches
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&(profile_id.to_owned(), binding_revision.to_owned()))
+                .copied()
+        })
+        .unwrap_or(0)
+}
+
+#[cfg(any(test, feature = "test-seams"))]
+fn record_warmup_launch(profile_id: &str, binding_revision: &str) {
+    let launches = WARMUP_LAUNCHES.get_or_init(|| Mutex::new(HashMap::new()));
+    *launches
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .entry((profile_id.to_owned(), binding_revision.to_owned()))
+        .or_insert(0) += 1;
+}
+
+#[cfg(not(any(test, feature = "test-seams")))]
+fn record_warmup_launch(_profile_id: &str, _binding_revision: &str) {}
+
+impl RegistryWarmup {
+    fn execute(
+        &self,
+        request: &WarmupRequest,
+        mut guard: Option<&mut WarmupGuard<'_>>,
+    ) -> WarmupOutcome {
         if self.cancelled() {
+            if let Some(guard) = guard.as_mut() {
+                guard.confirm_not_launched();
+            }
             return WarmupOutcome::Aborted;
         }
         let mut command = Command::new(request.executable());
@@ -1348,9 +1555,25 @@ impl WarmupExecutor for RegistryWarmup {
             .stderr(Stdio::null())
             .process_group(0);
         let mut child = match command.spawn() {
-            Ok(child) => child,
+            Ok(child) => {
+                record_warmup_launch(request.profile_id(), request.binding_revision());
+                child
+            }
+            // Ошибка spawn после возможного создания процесса оставляет prepared guard.
             Err(_) => return WarmupOutcome::Failed,
         };
+        if let Some(guard) = guard.take() {
+            let pid = child.id();
+            let pinned = crate::containment::start_ticks(pid)
+                .ok()
+                .is_some_and(|ticks| guard.pin_process(pid, ticks).is_ok());
+            if !pinned {
+                let stdin = child.stdin.take();
+                let stdout = child.stdout.take();
+                let _ = Self::finish(child, stdin, stdout);
+                return WarmupOutcome::Failed;
+            }
+        }
         let stdin = child.stdin.take();
         let mut stdout = child.stdout.take();
         let Some(data) = stdout.as_mut() else {
@@ -1466,6 +1689,24 @@ impl WarmupExecutor for RegistryWarmup {
         } else {
             WarmupOutcome::Failed
         }
+    }
+}
+
+impl WarmupExecutor for RegistryWarmup {
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+
+    fn warmup(&self, request: &WarmupRequest) -> WarmupOutcome {
+        self.execute(request, None)
+    }
+
+    fn warmup_with_guard(
+        &self,
+        request: &WarmupRequest,
+        guard: &mut WarmupGuard<'_>,
+    ) -> WarmupOutcome {
+        self.execute(request, Some(guard))
     }
 }
 

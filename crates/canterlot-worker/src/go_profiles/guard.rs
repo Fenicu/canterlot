@@ -59,6 +59,18 @@ impl GuardHarness {
     }
 }
 
+/// Роль процесса под guard. `Process` — прежний/неизвестный процесс, который
+/// нельзя считать безопасным соседом OpenCode; `Warmup` — одиночная
+/// инициализация профиля; `Server` — рабочий сервер профиля.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuardRole {
+    #[default]
+    Process,
+    Warmup,
+    Server,
+}
+
 /// Параметры нового guard. `generation_id` — непрозрачный стабильный
 /// идентификатор поколения/проекции без путей и секретов.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,6 +79,7 @@ pub struct GuardSpec {
     pub execution_id: Uuid,
     pub generation: u64,
     pub generation_id: String,
+    pub role: GuardRole,
 }
 
 impl GuardSpec {
@@ -85,8 +98,25 @@ impl GuardSpec {
             execution_id,
             generation,
             generation_id,
+            role: GuardRole::Process,
         })
     }
+
+    pub fn with_role(mut self, role: GuardRole) -> Self {
+        self.role = role;
+        self
+    }
+}
+
+/// Наблюдаемое состояние guard-записей OpenCode под удерживаемой проверенной
+/// арендой профиля. Живые серверы можно разделять с готовым поколением;
+/// живой прогрев и неоднозначная запись запрещают его принимать и пересоздавать.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OpenCodeGuardState {
+    Clear,
+    SharedServersLive,
+    LiveWarmup,
+    Ambiguous,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -102,6 +132,8 @@ struct GuardRecord {
     execution_id: String,
     generation: u64,
     generation_id: String,
+    #[serde(default)]
+    role: GuardRole,
     state: String,
     process_pid: u32,
     process_start_ticks: u64,
@@ -124,6 +156,7 @@ pub struct ProfileProcessGuard {
     execution_id: Uuid,
     generation: u64,
     generation_id: String,
+    role: GuardRole,
     published: Option<Member>,
 }
 
@@ -177,6 +210,7 @@ impl VerifiedGoProfile {
             execution_id: spec.execution_id.to_string(),
             generation: spec.generation,
             generation_id: spec.generation_id.clone(),
+            role: spec.role,
             state: "prepared".to_owned(),
             process_pid: 0,
             process_start_ticks: 0,
@@ -197,6 +231,7 @@ impl VerifiedGoProfile {
             execution_id: spec.execution_id,
             generation: spec.generation,
             generation_id: spec.generation_id,
+            role: spec.role,
             published: None,
         })
     }
@@ -241,6 +276,7 @@ impl ProfileProcessGuard {
             execution_id: self.execution_id.to_string(),
             generation: self.generation,
             generation_id: self.generation_id.clone(),
+            role: self.role,
             state: "published".to_owned(),
             process_pid: process.pid,
             process_start_ticks: process.start_ticks,
@@ -331,10 +367,100 @@ impl ProfileProcessGuard {
             || record.execution_id != self.execution_id.to_string()
             || record.generation != self.generation
             || record.generation_id != self.generation_id
+            || record.role != self.role
         {
             return Err(GoProfileError::StateInvalid);
         }
         Ok(())
+    }
+}
+
+impl VerifiedGoProfile {
+    /// Проверить guard-записи OpenCode под удерживаемой проверенной арендой.
+    /// Доказанно мёртвые и пережившие перезагрузку записи убираются; серверы
+    /// с явной ролью `Server` (включая ещё не опубликованный старт) можно
+    /// разделять с готовым поколением, а живой прогрев и неоднозначная/чужая
+    /// запись остаются и блокируют операцию.
+    pub(crate) fn inspect_opencode_guards(&self) -> Result<OpenCodeGuardState, GoProfileError> {
+        let profile_fd = verified_profile_fd(self)?;
+        let Some(guards_fd) =
+            open_guards_dir(&profile_fd, false).map_err(|_| GoProfileError::RotationBusy)?
+        else {
+            return Ok(OpenCodeGuardState::Clear);
+        };
+        let boot_id = current_boot_id().map_err(|_| GoProfileError::RotationBusy)?;
+        let names = list_guard_names(&guards_fd).map_err(|_| GoProfileError::RotationBusy)?;
+        let mut removed = false;
+        let mut servers_live = false;
+        let mut warmup_live = false;
+        let mut ambiguous = false;
+        for name in names {
+            if managed_guard_temp_name(&name) {
+                // Другой процесс может писать временный файл под общей арендой:
+                // процесс ещё не запущен до rename, поэтому запись не трогаем.
+                continue;
+            }
+            let Some(guard_id) = valid_guard_file_name(&name) else {
+                return Err(GoProfileError::RotationBusy);
+            };
+            let Some(record) =
+                read_guard_record(&guards_fd, &name).map_err(|_| GoProfileError::RotationBusy)?
+            else {
+                continue;
+            };
+            validate_record_basic(&record, &guard_id).map_err(|_| GoProfileError::RotationBusy)?;
+            if record.account != self.account
+                || record.profile_id != self.profile_id
+                || record.binding_revision != self.binding_revision
+            {
+                return Err(GoProfileError::RotationBusy);
+            }
+            let Some(harness) = GuardHarness::parse(&record.harness) else {
+                return Err(GoProfileError::RotationBusy);
+            };
+            if harness == GuardHarness::Pi {
+                continue;
+            }
+            if record.boot_id != boot_id {
+                remove_guard_record(&guards_fd, &name).map_err(|_| GoProfileError::RotationBusy)?;
+                removed = true;
+                continue;
+            }
+            match record.state.as_str() {
+                "prepared" => match record.role {
+                    GuardRole::Server => servers_live = true,
+                    GuardRole::Warmup | GuardRole::Process => ambiguous = true,
+                },
+                "published"
+                    if guard_process_proven_dead(
+                        record.process_pid,
+                        record.process_start_ticks,
+                    ) =>
+                {
+                    remove_guard_record(&guards_fd, &name)
+                        .map_err(|_| GoProfileError::RotationBusy)?;
+                    removed = true;
+                }
+                "published" => match record.role {
+                    GuardRole::Server => servers_live = true,
+                    GuardRole::Warmup => warmup_live = true,
+                    GuardRole::Process => ambiguous = true,
+                },
+                _ => return Err(GoProfileError::RotationBusy),
+            }
+        }
+        if removed && nofollow::sync_dir(&guards_fd).is_err() {
+            return Err(GoProfileError::RotationBusy);
+        }
+        Ok(if ambiguous {
+            OpenCodeGuardState::Ambiguous
+        } else if warmup_live {
+            OpenCodeGuardState::LiveWarmup
+        } else if servers_live {
+            OpenCodeGuardState::SharedServersLive
+        } else {
+            OpenCodeGuardState::Clear
+        })
     }
 }
 

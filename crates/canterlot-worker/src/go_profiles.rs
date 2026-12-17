@@ -33,7 +33,8 @@ use uuid::Uuid;
 use crate::{config, machine::nofollow};
 
 mod guard;
-pub use guard::{GUARD_VERSION, GuardHarness, GuardSpec, ProfileProcessGuard};
+pub(crate) use guard::OpenCodeGuardState;
+pub use guard::{GUARD_VERSION, GuardHarness, GuardRole, GuardSpec, ProfileProcessGuard};
 
 /// Наибольшая длина самого ключа без завершающего перевода строки.
 pub const MAX_KEY_BYTES: usize = 4096;
