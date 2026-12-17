@@ -124,6 +124,7 @@ mod opencode_config;
 mod opencode_e2e;
 #[cfg(feature = "synthetic-adapter")]
 mod opencode_events;
+mod opencode_go_warmup;
 #[cfg(feature = "opencode-live")]
 mod opencode_live;
 #[cfg(feature = "synthetic-adapter")]

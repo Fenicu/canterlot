@@ -7,6 +7,7 @@ pub mod catalog;
 pub mod events;
 pub mod failure;
 pub mod go_profile;
+pub mod go_warmup;
 pub mod http;
 pub mod input;
 pub mod instructions;
