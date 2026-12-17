@@ -32,6 +32,10 @@ message ControlToSupervisor {
     // Только при согласованной возможности каталога сессии соответствующего
     // харнесса: тот же запрос, что пришёл хабу по управляющему каналу, в том же виде.
     canterlot.worker.v1.RequestSessionCatalog request_session_catalog = 18;
+    // Именованный запуск и доставка Go. Сейчас не поддерживаются: сопровождение
+    // игнорирует конверты без запуска, передачи и положительного подтверждения.
+    GoStart go_start = 22;
+    GoDeliver go_deliver = 23;
   }
 }
 
@@ -48,6 +52,21 @@ message GuardedStart {
 message GuardedInput {
   canterlot.worker.v1.Command command = 1;
   bytes grant_nonce = 2;
+}
+
+// Именованный запуск Go: привязка, параметры CLI и исходная связанная команда
+// для сверки command_id, попытки и поколения до побочных действий.
+message GoStart {
+  canterlot.worker.v1.GoExecutionBinding binding = 1;
+  StartCli start = 2;
+  canterlot.worker.v1.Command command = 3;
+}
+
+// Именованная доставка Go: вложенная команда обязана быть GoInput или GoSteer
+// с той же привязкой.
+message GoDeliver {
+  canterlot.worker.v1.GoExecutionBinding binding = 1;
+  Deliver deliver = 2;
 }
 
 message SupervisorToControl {
@@ -253,6 +272,9 @@ message Ownership {
   uint64 reclaimed_cj_seq = 16;
   // Беседа исполнения: по ней воркер после перезапуска не предлагает её же историю.
   string native_conversation_id = 17;
+  // Именованная привязка Go для будущего восстановления; отсутствие у старых
+  // записей означает прежний неименованный путь.
+  canterlot.worker.v1.GoExecutionBinding go_binding = 20;
 }
 
 message LocalFile {

@@ -596,6 +596,11 @@ message Command {
     // Защищённый ввод дочернего разговора. Сейчас не поддерживается: воркер
     // отклоняет такую команду как неподдержанную и не передаёт её.
     GuardedInput guarded_input = 32;
+    // Именованные команды Go. Сейчас не поддерживаются: воркер отклоняет их
+    // как неподдержанные до inbox и не запускает/не передаёт.
+    GoStart go_start = 36;
+    GoInput go_input = 37;
+    GoSteer go_steer = 38;
   }
 }
 
@@ -619,6 +624,45 @@ message GuardedStart {
 message GuardedInput {
   NativeChildBinding binding = 1;
   DeliverInput input = 2;
+}
+
+// Вид тарификации именованной модели Go на момент операции.
+enum GoPricing {
+  GO_PRICING_UNSPECIFIED = 0;
+  GO_PRICING_FREE = 1;
+  GO_PRICING_PAID = 2;
+}
+
+// Неизменяемая привязка именованной операции Go. Стабильные поля чата:
+// account, profile_id, harness; поля точной операции: binding_revision,
+// model, pricing. Ключи, пути и локальные отпечатки сюда не входят.
+message GoExecutionBinding {
+  string account = 1;
+  string profile_id = 2;
+  string binding_revision = 3;
+  string harness = 4;
+  string model = 5;
+  GoPricing pricing = 6;
+}
+
+// Именованный запуск Go. Сейчас не поддерживается целиком.
+message GoStart {
+  GoExecutionBinding binding = 1;
+  StartExecution start = 2;
+}
+
+// Именованный ввод Go, в том числе с совмещённой сменой модели в settings.
+// Сейчас не поддерживается целиком.
+message GoInput {
+  GoExecutionBinding binding = 1;
+  DeliverInput input = 2;
+}
+
+// Именованное вливание Go с сохранением expected_running_command_id.
+// Сейчас не поддерживается целиком.
+message GoSteer {
+  GoExecutionBinding binding = 1;
+  SteerInput steer = 2;
 }
 
 // Что убрать на машине у окончательно удалённого разговора. Записи тредов Codex

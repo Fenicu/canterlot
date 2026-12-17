@@ -87,6 +87,9 @@ impl fmt::Debug for command::Kind {
             }
             Self::GuardedStart(input) => f.debug_tuple("GuardedStart").field(input).finish(),
             Self::GuardedInput(input) => f.debug_tuple("GuardedInput").field(input).finish(),
+            Self::GoStart(input) => f.debug_tuple("GoStart").field(input).finish(),
+            Self::GoInput(input) => f.debug_tuple("GoInput").field(input).finish(),
+            Self::GoSteer(input) => f.debug_tuple("GoSteer").field(input).finish(),
         }
     }
 }
@@ -140,6 +143,125 @@ impl fmt::Debug for crate::worker::v1::GuardedInput {
     }
 }
 
+impl fmt::Debug for crate::worker::v1::GoExecutionBinding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GoExecutionBinding")
+            .field("account_bytes", &self.account.len())
+            .field("profile_id_bytes", &self.profile_id.len())
+            .field("binding_revision_bytes", &self.binding_revision.len())
+            .field("harness_bytes", &self.harness.len())
+            .field("model_bytes", &self.model.len())
+            .finish()
+    }
+}
+
+impl fmt::Debug for crate::worker::v1::GoStart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use prost::Message;
+        f.debug_struct("GoStart")
+            .field("binding", &self.binding)
+            .field("start_present", &self.start.is_some())
+            .field(
+                "start_bytes",
+                &self.start.as_ref().map(Message::encoded_len).unwrap_or(0),
+            )
+            .field(
+                "workdir_bytes",
+                &self.start.as_ref().map_or(0, |start| start.workdir.len()),
+            )
+            .field(
+                "instructions_text_bytes",
+                &self
+                    .start
+                    .as_ref()
+                    .and_then(|start| start.instructions.as_ref())
+                    .map_or(0, |instructions| instructions.text.len()),
+            )
+            .finish()
+    }
+}
+
+impl fmt::Debug for crate::worker::v1::GoInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use crate::worker::v1::content_block;
+        use prost::Message;
+        let text_bytes: usize = self
+            .input
+            .as_ref()
+            .map(|input| {
+                input
+                    .content
+                    .iter()
+                    .map(|block| match &block.block {
+                        Some(content_block::Block::Text(text)) => text.text.len(),
+                        Some(content_block::Block::Attachment(_)) | None => 0,
+                    })
+                    .sum()
+            })
+            .unwrap_or(0);
+        f.debug_struct("GoInput")
+            .field("binding", &self.binding)
+            .field("input_present", &self.input.is_some())
+            .field(
+                "input_bytes",
+                &self.input.as_ref().map(Message::encoded_len).unwrap_or(0),
+            )
+            .field("text_bytes", &text_bytes)
+            .field(
+                "settings_present",
+                &self
+                    .input
+                    .as_ref()
+                    .is_some_and(|input| input.settings.is_some()),
+            )
+            .finish()
+    }
+}
+
+impl fmt::Debug for crate::worker::v1::GoSteer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use crate::worker::v1::content_block;
+        use prost::Message;
+        let text_bytes: usize = self
+            .steer
+            .as_ref()
+            .map(|steer| {
+                steer
+                    .content
+                    .iter()
+                    .map(|block| match &block.block {
+                        Some(content_block::Block::Text(text)) => text.text.len(),
+                        Some(content_block::Block::Attachment(_)) | None => 0,
+                    })
+                    .sum()
+            })
+            .unwrap_or(0);
+        f.debug_struct("GoSteer")
+            .field("binding", &self.binding)
+            .field("steer_present", &self.steer.is_some())
+            .field(
+                "steer_bytes",
+                &self.steer.as_ref().map(Message::encoded_len).unwrap_or(0),
+            )
+            .field("text_bytes", &text_bytes)
+            .field(
+                "settings_present",
+                &self
+                    .steer
+                    .as_ref()
+                    .is_some_and(|steer| steer.settings.is_some()),
+            )
+            .field(
+                "expected_running_command_id_bytes",
+                &self
+                    .steer
+                    .as_ref()
+                    .map_or(0, |steer| steer.expected_running_command_id.len()),
+            )
+            .finish()
+    }
+}
+
 // Конверт защищённого запуска: ни nonce, ни дайджестов внутри команды, ни
 // путей локальных параметров в вывод не идёт, только размеры.
 impl fmt::Debug for crate::worker::ipc::GuardedStart {
@@ -174,6 +296,38 @@ impl fmt::Debug for crate::worker::ipc::GuardedInput {
                 &self.command.as_ref().map(Message::encoded_len).unwrap_or(0),
             )
             .field("grant_nonce_bytes", &self.grant_nonce.len())
+            .finish()
+    }
+}
+
+impl fmt::Debug for crate::worker::ipc::GoStart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use prost::Message;
+        f.debug_struct("GoStart")
+            .field("binding", &self.binding)
+            .field("start_present", &self.start.is_some())
+            .field(
+                "start_bytes",
+                &self.start.as_ref().map(Message::encoded_len).unwrap_or(0),
+            )
+            .field(
+                "start_workdir_bytes",
+                &self.start.as_ref().map_or(0, |start| start.workdir.len()),
+            )
+            .field("command_present", &self.command.is_some())
+            .field(
+                "command_bytes",
+                &self.command.as_ref().map(Message::encoded_len).unwrap_or(0),
+            )
+            .finish()
+    }
+}
+
+impl fmt::Debug for crate::worker::ipc::GoDeliver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GoDeliver")
+            .field("binding", &self.binding)
+            .field("deliver", &self.deliver)
             .finish()
     }
 }
@@ -491,6 +645,34 @@ impl fmt::Debug for crate::worker::ipc::Deliver {
                     Some(content_block::Block::Attachment(_)) | None => 0,
                 })
                 .sum(),
+            Some(command::Kind::GoInput(go)) => go
+                .input
+                .as_ref()
+                .map(|input| {
+                    input
+                        .content
+                        .iter()
+                        .map(|block| match &block.block {
+                            Some(content_block::Block::Text(text)) => text.text.len(),
+                            Some(content_block::Block::Attachment(_)) | None => 0,
+                        })
+                        .sum()
+                })
+                .unwrap_or(0),
+            Some(command::Kind::GoSteer(go)) => go
+                .steer
+                .as_ref()
+                .map(|steer| {
+                    steer
+                        .content
+                        .iter()
+                        .map(|block| match &block.block {
+                            Some(content_block::Block::Text(text)) => text.text.len(),
+                            Some(content_block::Block::Attachment(_)) | None => 0,
+                        })
+                        .sum()
+                })
+                .unwrap_or(0),
             _ => 0,
         };
         f.debug_struct("Deliver")

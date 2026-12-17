@@ -31,6 +31,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ".canterlot.worker.ipc.v1.GoalRequest",
             ".canterlot.worker.ipc.v1.GuardedStart",
             ".canterlot.worker.ipc.v1.GuardedInput",
+            ".canterlot.worker.ipc.v1.GoStart",
+            ".canterlot.worker.ipc.v1.GoDeliver",
         ])
         .compile_protos(&["proto/canterlot/worker/v1/ipc.proto"], &["proto"])?;
     tonic_prost_build::configure()
@@ -119,6 +121,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ".canterlot.worker.v1.NativeChildBinding",
             ".canterlot.worker.v1.GuardedStart",
             ".canterlot.worker.v1.GuardedInput",
+            ".canterlot.worker.v1.GoExecutionBinding",
+            ".canterlot.worker.v1.GoStart",
+            ".canterlot.worker.v1.GoInput",
+            ".canterlot.worker.v1.GoSteer",
             ".canterlot.worker.v1.RequestSessionCatalog",
             ".canterlot.worker.v1.SessionCatalogReply",
             ".canterlot.worker.v1.SessionCatalogEntry",

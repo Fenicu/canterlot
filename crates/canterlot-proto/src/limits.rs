@@ -1,6 +1,9 @@
 use prost::Message;
 
-use crate::worker::v1::{Command, JournalRecords, command, content_block};
+use crate::worker::v1::{
+    Command, ContentBlock, GoExecutionBinding, GoInput, GoPricing, GoStart, GoSteer,
+    JournalRecords, SettingsOverride, command, content_block,
+};
 
 /// Учётная запись лимитов по умолчанию: её несёт всё, что не назвало другую.
 pub const OWNER_ACCOUNT: &str = "owner";
@@ -43,6 +46,62 @@ pub const MAX_AGENT_CALL_BYTES: usize = 262_144;
 
 /// Подсказка следующего сообщения: длиннее обрезается по границе символа.
 pub const MAX_PROMPT_SUGGESTION_BYTES: usize = 2048;
+
+const MAX_GO_OPAQUE_ID_BYTES: usize = 128;
+const MAX_GO_MODEL_BYTES: usize = 256;
+
+fn valid_go_opaque_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_GO_OPAQUE_ID_BYTES
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+fn valid_go_model(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_GO_MODEL_BYTES
+        && value.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// Структурная проверка привязки независимо от локального реестра: границы,
+/// закрытый набор харнессов и только известный вид тарификации.
+pub fn valid_go_binding(binding: &GoExecutionBinding) -> bool {
+    valid_account(&binding.account)
+        && valid_go_opaque_id(&binding.profile_id)
+        && valid_go_opaque_id(&binding.binding_revision)
+        && matches!(binding.harness.as_str(), "pi" | "opencode")
+        && valid_go_model(&binding.model)
+        && matches!(
+            GoPricing::try_from(binding.pricing),
+            Ok(GoPricing::Free | GoPricing::Paid)
+        )
+}
+
+pub fn valid_go_start(value: &GoStart) -> bool {
+    let (Some(binding), Some(start)) = (&value.binding, &value.start) else {
+        return false;
+    };
+    valid_go_binding(binding) && start.harness == binding.harness && start.model == binding.model
+}
+
+fn valid_go_settings(binding: &GoExecutionBinding, settings: Option<&SettingsOverride>) -> bool {
+    settings.is_none_or(|settings| settings.model.is_empty() || settings.model == binding.model)
+}
+
+pub fn valid_go_input(value: &GoInput) -> bool {
+    let (Some(binding), Some(input)) = (&value.binding, &value.input) else {
+        return false;
+    };
+    valid_go_binding(binding) && valid_go_settings(binding, input.settings.as_ref())
+}
+
+pub fn valid_go_steer(value: &GoSteer) -> bool {
+    let (Some(binding), Some(steer)) = (&value.binding, &value.steer) else {
+        return false;
+    };
+    valid_go_binding(binding) && valid_go_settings(binding, steer.settings.as_ref())
+}
 
 /// Пробелы по краям убраны, текст не длиннее `MAX_PROMPT_SUGGESTION_BYTES`; пустой — `None`.
 pub fn bound_prompt_suggestion(text: &str) -> Option<String> {
@@ -199,6 +258,10 @@ pub fn check_deliver_input(cmd: &Command) -> Result<(), LimitError> {
             .start
             .as_ref()
             .and_then(|start| start.instructions.as_ref()),
+        Some(command::Kind::GoStart(go)) => go
+            .start
+            .as_ref()
+            .and_then(|start| start.instructions.as_ref()),
         _ => None,
     };
     if let Some(instructions) = start_instructions
@@ -208,28 +271,44 @@ pub fn check_deliver_input(cmd: &Command) -> Result<(), LimitError> {
             actual: instructions.text.len(),
         });
     }
-    let input = match &cmd.kind {
-        Some(command::Kind::DeliverInput(input)) => Some(input),
-        Some(command::Kind::GuardedInput(guarded)) => guarded.input.as_ref(),
-        _ => None,
-    };
-    let Some(input) = input else {
+    // У защищённого ввода без вложенного сообщения прежний путь сразу успешен.
+    if matches!(
+        &cmd.kind,
+        Some(command::Kind::GuardedInput(guarded)) if guarded.input.is_none()
+    ) {
         return Ok(());
+    }
+    let (content, settings): (Option<&[ContentBlock]>, Option<&SettingsOverride>) = match &cmd.kind
+    {
+        Some(command::Kind::DeliverInput(input)) => {
+            (Some(input.content.as_slice()), input.settings.as_ref())
+        }
+        Some(command::Kind::GuardedInput(guarded)) => match guarded.input.as_ref() {
+            Some(input) => (Some(input.content.as_slice()), input.settings.as_ref()),
+            None => (None, None),
+        },
+        Some(command::Kind::GoInput(go)) => match go.input.as_ref() {
+            Some(input) => (Some(input.content.as_slice()), input.settings.as_ref()),
+            None => (None, None),
+        },
+        Some(command::Kind::GoSteer(go)) => match go.steer.as_ref() {
+            Some(steer) => (Some(steer.content.as_slice()), steer.settings.as_ref()),
+            None => (None, None),
+        },
+        _ => return Ok(()),
     };
-    let text_bytes = input
-        .content
+    let text_bytes = content
+        .unwrap_or_default()
         .iter()
         .map(|block| match &block.block {
             Some(content_block::Block::Text(text)) => text.text.len(),
             Some(content_block::Block::Attachment(_)) | None => 0,
         })
-        .sum();
+        .sum::<usize>();
     if text_bytes > MAX_INPUT_TEXT_BYTES {
         return Err(LimitError::InputText { actual: text_bytes });
     }
-    let instructions_bytes = input
-        .settings
-        .as_ref()
+    let instructions_bytes = settings
         .and_then(|settings| settings.instructions.as_ref())
         .map(|instructions| instructions.text.len())
         .unwrap_or(0);

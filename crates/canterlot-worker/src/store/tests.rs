@@ -1150,3 +1150,113 @@ fn guarded_commands_are_rejected_as_unsupported_before_the_inbox() {
         assert!(store.stored_commands().unwrap().is_empty());
     }
 }
+
+#[test]
+fn go_named_commands_are_rejected_as_unsupported_before_the_inbox() {
+    use canterlot_proto::worker::v1::{GoInput, GoStart, GoSteer};
+    for kind in [
+        command::Kind::GoStart(GoStart::default()),
+        command::Kind::GoInput(GoInput::default()),
+        command::Kind::GoSteer(GoSteer::default()),
+    ] {
+        let dir = private_dir();
+        let mut store = WorkerStore::open(dir.path()).unwrap();
+        let cmd = Command {
+            command_id: Uuid::now_v7().to_string(),
+            dispatch_attempt: 1,
+            execution_id: Uuid::now_v7().to_string(),
+            execution_generation: 1,
+            kind: Some(kind),
+        };
+        let accepted = store.accept_command(&cmd).unwrap();
+        assert!(
+            matches!(
+                accepted,
+                Accept::Rejected {
+                    reason: "unsupported_command",
+                    ..
+                }
+            ),
+            "{accepted:?}"
+        );
+        assert_eq!(store.inbox.last_seq(), 0);
+        assert!(store.stored_commands().unwrap().is_empty());
+        assert!(store.inbox_command(&cmd.command_id, 1).unwrap().is_none());
+        let state = store.command_state(&cmd.command_id).unwrap().unwrap();
+        assert!(state.terminal);
+        assert_eq!(state.class, ReceiptClass::Rejected);
+        let cj_before = store.cj.last_seq();
+        let inbox_before = store.inbox.last_seq();
+        let receipts_before = store.receipts.last_seq();
+        assert_eq!(store.accept_command(&cmd).unwrap(), Accept::Collision);
+        let mut next = cmd.clone();
+        next.dispatch_attempt = 2;
+        assert_eq!(store.accept_command(&next).unwrap(), Accept::Collision);
+        assert_eq!(store.cj.last_seq(), cj_before);
+        assert_eq!(store.inbox.last_seq(), inbox_before);
+        assert_eq!(store.receipts.last_seq(), receipts_before);
+        let state = store.command_state(&cmd.command_id).unwrap().unwrap();
+        assert_eq!(state.attempt, 1);
+        assert!(state.terminal);
+    }
+}
+
+#[test]
+fn go_named_collision_never_returns_duplicate_or_stale_or_mutates_legacy_receipt() {
+    use canterlot_proto::worker::v1::{GoInput, GoStart, GoSteer};
+    let dir = private_dir();
+    let mut store = WorkerStore::open(dir.path()).unwrap();
+    let command_id = Uuid::now_v7().to_string();
+    let legacy = Command {
+        command_id: command_id.clone(),
+        dispatch_attempt: 5,
+        execution_id: Uuid::now_v7().to_string(),
+        execution_generation: 1,
+        kind: Some(command::Kind::CancelInput(CancelInput {
+            target_command_id: Uuid::now_v7().to_string(),
+            target_dispatch_attempt: 2,
+        })),
+    };
+    assert!(matches!(
+        store.accept_command(&legacy).unwrap(),
+        Accept::Stored { .. }
+    ));
+    let cj_before = store.cj.last_seq();
+    let inbox_before = store.inbox.last_seq();
+    let receipts_before = store.receipts.last_seq();
+    let state_before = store.command_state(&command_id).unwrap().unwrap();
+    let stored_before = store.stored_commands().unwrap();
+
+    let named = |attempt: u32, kind: command::Kind| Command {
+        command_id: command_id.clone(),
+        dispatch_attempt: attempt,
+        execution_id: legacy.execution_id.clone(),
+        execution_generation: 1,
+        kind: Some(kind),
+    };
+    for command in [
+        named(4, command::Kind::GoInput(GoInput::default())),
+        named(5, command::Kind::GoStart(GoStart::default())),
+        named(6, command::Kind::GoSteer(GoSteer::default())),
+    ] {
+        assert_eq!(store.accept_command(&command).unwrap(), Accept::Collision);
+        assert_eq!(store.cj.last_seq(), cj_before);
+        assert_eq!(store.inbox.last_seq(), inbox_before);
+        assert_eq!(store.receipts.last_seq(), receipts_before);
+        assert_eq!(
+            store.command_state(&command_id).unwrap().unwrap(),
+            state_before
+        );
+        assert_eq!(store.stored_commands().unwrap(), stored_before);
+    }
+    drop(store);
+
+    let mut reopened = WorkerStore::open(dir.path()).unwrap();
+    let higher = named(7, command::Kind::GoInput(GoInput::default()));
+    assert_eq!(reopened.accept_command(&higher).unwrap(), Accept::Collision);
+    assert_eq!(
+        reopened.command_state(&command_id).unwrap().unwrap(),
+        state_before
+    );
+    assert_eq!(reopened.stored_commands().unwrap(), stored_before);
+}

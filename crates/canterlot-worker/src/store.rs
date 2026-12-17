@@ -22,12 +22,22 @@ use crate::ownership::OwnershipStore;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Accept {
-    Stored { cj_seq: u64 },
-    Redelivered { cj_seq: u64 },
+    Stored {
+        cj_seq: u64,
+    },
+    Redelivered {
+        cj_seq: u64,
+    },
     Duplicate,
     Stale,
     DroppedInvalidId,
-    Rejected { cj_seq: u64, reason: &'static str },
+    Rejected {
+        cj_seq: u64,
+        reason: &'static str,
+    },
+    /// Входящая именованная команда Go столкнулась с уже известным ID:
+    /// отказ без квитанции и без изменения прежней записи.
+    Collision,
 }
 
 #[derive(Debug, Error)]
@@ -597,6 +607,17 @@ impl WorkerStore {
             return Ok(Accept::DroppedInvalidId);
         };
         let command_id = id.to_string();
+        let named_go = matches!(
+            cmd.kind,
+            Some(command::Kind::GoStart(_) | command::Kind::GoInput(_) | command::Kind::GoSteer(_))
+        );
+        // Именованная команда с уже известным ID не становится ни дубликатом,
+        // ни устаревшей попыткой и не переписывает прежнюю квитанцию.
+        if named_go
+            && (self.index.contains_key(&command_id) || self.forgotten.contains_key(&command_id))
+        {
+            return Ok(Accept::Collision);
+        }
         let previous = self.index.get(&command_id);
         if let Some(entry) = previous
             && cmd.dispatch_attempt <= entry.attempt
@@ -617,12 +638,14 @@ impl WorkerStore {
         let redelivered = previous.is_some();
         let reason = if previous.is_some_and(|entry| entry.transmitted) {
             Some("already_transmitted")
-        } else if matches!(
-            cmd.kind,
-            Some(command::Kind::GuardedStart(_) | command::Kind::GuardedInput(_))
-        ) {
-            // Защищённые команды пока не поддерживаются: отклоняются ровно как
-            // неподдержанные, до inbox и независимо от привязки внутри.
+        } else if named_go
+            || matches!(
+                cmd.kind,
+                Some(command::Kind::GuardedStart(_) | command::Kind::GuardedInput(_))
+            )
+        {
+            // Защищённые и именованные команды пока не поддерживаются: отклоняются
+            // ровно как неподдержанные, до inbox и независимо от привязки внутри.
             Some("unsupported_command")
         } else if limits::check_deliver_input(cmd).is_err() {
             Some("resource_limit")

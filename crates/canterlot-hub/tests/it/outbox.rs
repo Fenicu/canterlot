@@ -655,6 +655,9 @@ fn to_proto_maps_all_command_variants_and_rejects_unknown_kinds() {
             command::Kind::GuardedStart(_) | command::Kind::GuardedInput(_) => {
                 panic!("unexpected guarded command")
             }
+            command::Kind::GoStart(_) | command::Kind::GoInput(_) | command::Kind::GoSteer(_) => {
+                panic!("unexpected named go command")
+            }
         }
     }
     assert!(matches!(

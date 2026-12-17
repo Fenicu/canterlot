@@ -1877,7 +1877,14 @@ impl ExecutionManager {
             }
             if matches!(
                 command.kind,
-                Some(Kind::RemoveWorktree(_) | Kind::RevokeSecret(_) | Kind::ForgetConversation(_))
+                Some(
+                    Kind::RemoveWorktree(_)
+                        | Kind::RevokeSecret(_)
+                        | Kind::ForgetConversation(_)
+                        | Kind::GoStart(_)
+                        | Kind::GoInput(_)
+                        | Kind::GoSteer(_)
+                )
             ) {
                 self.route(command).await?;
                 continue;
@@ -1895,7 +1902,13 @@ impl ExecutionManager {
             if known
                 || matches!(
                     command.kind,
-                    Some(Kind::StartExecution(_) | Kind::StopExecution(_))
+                    Some(
+                        Kind::StartExecution(_)
+                            | Kind::StopExecution(_)
+                            | Kind::GoStart(_)
+                            | Kind::GoInput(_)
+                            | Kind::GoSteer(_)
+                    )
                 )
             {
                 self.route(command).await?;
@@ -1920,7 +1933,10 @@ impl ExecutionManager {
                     return Ok(());
                 }
             }
-            Accept::Stale | Accept::DroppedInvalidId | Accept::Rejected { .. } => return Ok(()),
+            Accept::Stale
+            | Accept::DroppedInvalidId
+            | Accept::Rejected { .. }
+            | Accept::Collision => return Ok(()),
         }
         self.route(command).await
     }
@@ -1929,9 +1945,16 @@ impl ExecutionManager {
         let Some(kind) = &command.kind else {
             return Ok(());
         };
-        // Защищённые команды сейчас не поддерживаются: сохранённую или
-        // повторную копию нельзя пустить прежним путём запуска или ввода.
-        if matches!(kind, Kind::GuardedStart(_) | Kind::GuardedInput(_)) {
+        // Защищённые и именованные команды сейчас не поддерживаются: сохранённую
+        // или повторную копию нельзя пустить прежним путём запуска или ввода.
+        if matches!(
+            kind,
+            Kind::GuardedStart(_)
+                | Kind::GuardedInput(_)
+                | Kind::GoStart(_)
+                | Kind::GoInput(_)
+                | Kind::GoSteer(_)
+        ) {
             return manager::reject_invalid(&self.shared, &command).await;
         }
         if let Kind::StartExecution(start) = kind {

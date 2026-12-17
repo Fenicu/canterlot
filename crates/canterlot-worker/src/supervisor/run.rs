@@ -1549,9 +1549,12 @@ impl Supervisor {
             down::Msg::ShareResult(result) => self.on_share_result(result).await?,
             down::Msg::DeliverDecision(decision) => self.on_decision(decision).await?,
             down::Msg::AgentCallResult(result) => self.on_agent_call_result(result).await,
-            // Защищённые конверты пока не поддерживаются: без запуска,
+            // Защищённые и именованные конверты пока не поддерживаются: без запуска,
             // передачи, подтверждения и распаковки в прежние сообщения.
-            down::Msg::GuardedStart(_) | down::Msg::GuardedInput(_) => {}
+            down::Msg::GuardedStart(_)
+            | down::Msg::GuardedInput(_)
+            | down::Msg::GoStart(_)
+            | down::Msg::GoDeliver(_) => {}
             down::Msg::RequestSessionCatalog(request) => self.on_session_catalog(id, request),
         }
         Ok(())
@@ -2862,6 +2865,18 @@ impl Supervisor {
             })
         };
         let Some(command) = command else { return };
+        // Связанная именованная команда, подсунутая в прежний Deliver, не становится
+        // обычным вводом даже с испорченным содержимым: только явный отказ без запуска.
+        if matches!(
+            &command.kind,
+            Some(
+                canterlot_proto::worker::v1::command::Kind::GoStart(_)
+                    | canterlot_proto::worker::v1::command::Kind::GoInput(_)
+                    | canterlot_proto::worker::v1::command::Kind::GoSteer(_)
+            )
+        ) {
+            return self.send(ack(command.command_id, command.dispatch_attempt, "invalid"));
+        }
         let parsed = Uuid::parse_str(&command.command_id).ok();
         let (Some(id), Some(text)) = (parsed, input_text(&command)) else {
             return self.send(ack(command.command_id, command.dispatch_attempt, "invalid"));
@@ -10716,6 +10731,121 @@ mod tests {
         assert!(
             matches!(&reply, Some(up::Msg::DeliverAck(ack)) if ack.result == "invalid"),
             "{reply:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn go_named_ipc_arms_are_ignored_and_smuggled_bound_commands_are_refused() {
+        use canterlot_proto::worker::ipc::{self, control_to_supervisor::Msg as Down};
+        use canterlot_proto::worker::v1::{
+            Command, GoExecutionBinding, GoInput, GoPricing, GoStart, GoSteer, command,
+        };
+        let (_dir, mut supervisor, state) = test_supervisor();
+        let (tx, mut rx) = mpsc::channel(16);
+        supervisor.conns.insert(0, Conn { tx, attached: true });
+        supervisor.attached = Some(0);
+        let next = supervisor.sj.next_seq();
+        let binding = GoExecutionBinding {
+            account: "go-primary".into(),
+            profile_id: "00000000-0000-0000-0000-000000000005".into(),
+            binding_revision: "00000000-0000-0000-0000-000000000006".into(),
+            harness: "opencode".into(),
+            model: "opencode-go/deepseek-v4.1-flash".into(),
+            pricing: GoPricing::Paid as i32,
+        };
+        let bound_start = Command {
+            command_id: Uuid::now_v7().to_string(),
+            dispatch_attempt: 1,
+            execution_id: supervisor.spec.execution_id.to_string(),
+            execution_generation: supervisor.spec.generation,
+            kind: Some(command::Kind::GoStart(GoStart {
+                binding: Some(binding.clone()),
+                start: Some(canterlot_proto::worker::v1::StartExecution::default()),
+            })),
+        };
+        let bound_input = Command {
+            command_id: Uuid::now_v7().to_string(),
+            dispatch_attempt: 1,
+            execution_id: supervisor.spec.execution_id.to_string(),
+            execution_generation: supervisor.spec.generation,
+            kind: Some(command::Kind::GoInput(GoInput {
+                binding: Some(binding.clone()),
+                input: Some(canterlot_proto::worker::v1::DeliverInput::default()),
+            })),
+        };
+        let bound_steer = Command {
+            command_id: Uuid::now_v7().to_string(),
+            dispatch_attempt: 1,
+            execution_id: supervisor.spec.execution_id.to_string(),
+            execution_generation: supervisor.spec.generation,
+            kind: Some(command::Kind::GoSteer(GoSteer {
+                binding: Some(binding.clone()),
+                steer: Some(canterlot_proto::worker::v1::SteerInput::default()),
+            })),
+        };
+        for message in [
+            Down::GoStart(ipc::GoStart {
+                binding: Some(binding.clone()),
+                start: Some(ipc::StartCli::default()),
+                command: Some(bound_start.clone()),
+            }),
+            Down::GoDeliver(ipc::GoDeliver {
+                binding: Some(binding.clone()),
+                deliver: Some(ipc::Deliver {
+                    command: Some(bound_input.clone()),
+                    files: vec![],
+                }),
+            }),
+            Down::GoDeliver(ipc::GoDeliver {
+                binding: Some(binding.clone()),
+                deliver: Some(ipc::Deliver {
+                    command: Some(bound_steer.clone()),
+                    files: vec![],
+                }),
+            }),
+        ] {
+            supervisor
+                .on_control(Control::Message(
+                    0,
+                    ControlToSupervisor { msg: Some(message) },
+                ))
+                .await
+                .unwrap();
+        }
+        assert_eq!(supervisor.sj.next_seq(), next, "no journal records");
+        assert!(supervisor.inputs.is_empty(), "no queued input");
+        assert!(!supervisor.start_attempted, "no CLI start");
+        assert!(rx.try_recv().is_err(), "no ack of any kind");
+        assert!(
+            state.lock().unwrap().transmit_calls.is_empty(),
+            "adapter never received input"
+        );
+
+        for command in [bound_start, bound_input, bound_steer] {
+            supervisor
+                .on_control(Control::Message(
+                    0,
+                    ControlToSupervisor {
+                        msg: Some(Down::Deliver(ipc::Deliver {
+                            command: Some(command),
+                            files: vec![],
+                        })),
+                    },
+                ))
+                .await
+                .unwrap();
+            assert!(supervisor.inputs.is_empty());
+            assert!(!supervisor.start_attempted, "smuggled start never launches");
+            assert_eq!(supervisor.sj.next_seq(), next);
+            let reply = rx.try_recv().unwrap().msg;
+            assert!(
+                matches!(&reply, Some(up::Msg::DeliverAck(ack)) if ack.result == "invalid"),
+                "{reply:?}"
+            );
+        }
+        assert!(
+            state.lock().unwrap().transmit_calls.is_empty(),
+            "smuggled bound commands never reach the adapter"
         );
     }
 }
