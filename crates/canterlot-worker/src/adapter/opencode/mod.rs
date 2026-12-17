@@ -6,6 +6,7 @@ pub mod auth_cli;
 pub mod catalog;
 pub mod events;
 pub mod failure;
+pub mod go_profile;
 pub mod http;
 pub mod input;
 pub mod instructions;
@@ -27,7 +28,7 @@ pub mod version;
 use self::{
     events::{PendingRequest, RunFailure, RunOutcome, Translated, Translator},
     http::{Http, HttpError},
-    mcp::McpState,
+    mcp::{McpState, RequiredState},
     permissions::PermissionMode,
     process::{DataLayout, LayoutError, ReadyError, ServerProcess},
     reconcile::Snapshot,
@@ -610,6 +611,15 @@ fn model_ref(model: &str, effort: &str) -> Option<Value> {
     Some(reference)
 }
 
+fn permission_mode_label(mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::Owner => "owner",
+        PermissionMode::Ask => "ask",
+        PermissionMode::Bypass => "bypass",
+        PermissionMode::ReadOnly => "read_only",
+    }
+}
+
 fn owner_instructions() -> InstructionSpec {
     InstructionSpec {
         mode: InstructionMode::Owner,
@@ -1011,6 +1021,16 @@ pub struct OpenCodeAdapter {
     live_catalog: live_catalog::LiveCatalog,
     /// Срок одного запроса каталога: тесты ужимают, в бою десять секунд.
     catalog_timeout: Duration,
+    /// Явная привязка именованного профиля Go; `None` — прежний путь адаптера.
+    go_profile: Option<go_profile::GoProfileBinding>,
+    /// Активный приватный каталог конфигурации текущего процесса профиля Go.
+    go_profile_config_dir: Option<PathBuf>,
+    /// Предупреждение о выключенном проектном конфиге уже отдано этому исполнению.
+    go_project_warned: bool,
+    /// Только тестовый шов L2: заменяет лишь endpoint уже собранной конфигурации
+    /// именованного профиля на проверенный loopback. В продуктовой сборке отсутствует.
+    #[cfg(feature = "opencode-live")]
+    go_profile_loopback: Option<String>,
 }
 
 impl OpenCodeAdapter {
@@ -1101,12 +1121,151 @@ impl OpenCodeAdapter {
             settled_proc_double: None,
             live_catalog: live_catalog::LiveCatalog::new(),
             catalog_timeout: Duration::from_secs(10),
+            go_profile: None,
+            go_profile_config_dir: None,
+            go_project_warned: false,
+            #[cfg(feature = "opencode-live")]
+            go_profile_loopback: None,
         }
     }
 
     pub fn with_catalog_timeout(mut self, timeout: Duration) -> Self {
         self.catalog_timeout = timeout;
         self
+    }
+
+    /// Явно включает именованный профиль OpenCode Go. Привязка не хранится в
+    /// `StartSpec.profile` и не меняет поведение адаптера без вызова.
+    pub fn with_go_profile(mut self, binding: go_profile::GoProfileBinding) -> Self {
+        self.go_profile = Some(binding);
+        self.go_profile_config_dir = None;
+        self.login_stamp = None;
+        self.login_reprobe = None;
+        self.login_identity = None;
+        self.login_relaunch = false;
+        self.needs_auth_check = false;
+        self
+    }
+
+    /// Тестовый L2-шов: только проверенный loopback-адрес `/go/v1` для уже
+    /// собранной синтетической конфигурации именованного профиля.
+    #[cfg(feature = "opencode-live")]
+    pub fn with_go_profile_loopback(mut self, url: &str) -> Result<Self, &'static str> {
+        go_profile::validate_loopback_url(url)?;
+        self.go_profile_loopback = Some(url.to_owned());
+        Ok(self)
+    }
+
+    pub(crate) fn layout(&self) -> DataLayout {
+        if let Some(binding) = &self.go_profile {
+            binding.layout()
+        } else {
+            DataLayout::for_execution(&self.cfg, &self.exec_dir)
+        }
+    }
+
+    fn go_switch_idle(&self) -> bool {
+        !self.exited
+            && self.exit.is_none()
+            && self.stream.is_some()
+            && !self.turn_running()
+            && self.delivery.unconfirmed.is_none()
+            && self.lookup.is_none()
+            && !self.requests.has_open()
+            && self.compaction.is_none()
+            && self.resync.is_none()
+            && !self.side
+    }
+
+    fn go_settings_target(
+        &self,
+        change: Option<&SettingsChange>,
+    ) -> Result<(String, String, PermissionMode), &'static str> {
+        let binding = self
+            .go_profile
+            .as_ref()
+            .ok_or(go_profile::MODEL_SWITCH_UNSUPPORTED)?;
+        let model = change
+            .and_then(|change| change.model.clone())
+            .unwrap_or_else(|| self.model.clone());
+        let requested_effort = change
+            .and_then(|change| change.effort.clone())
+            .unwrap_or_else(|| self.effort.clone());
+        let effort = binding.validated_effort(&model, &requested_effort)?;
+        let mode = match change.and_then(|change| change.permission_mode.as_deref()) {
+            Some(raw) => PermissionMode::parse(raw).ok_or("settings_unavailable")?,
+            None => self.mode,
+        };
+        Ok((model, effort, mode))
+    }
+
+    fn validate_go_start(&self, spec: &StartSpec) -> Result<(), AdapterError> {
+        #[cfg(feature = "opencode-live")]
+        if self.go_profile.is_none() && self.go_profile_loopback.is_some() {
+            return Err(AdapterError::StartFailed(go_profile::LOOPBACK_INVALID));
+        }
+        let Some(binding) = &self.go_profile else {
+            return Ok(());
+        };
+        if spec.fork.is_some() {
+            return Err(AdapterError::StartFailed(go_profile::FORK_UNSUPPORTED));
+        }
+        binding
+            .validate_target(&spec.model, &spec.effort)
+            .map_err(AdapterError::StartFailed)
+    }
+
+    fn build_go_config(
+        &self,
+        binding: &go_profile::GoProfileBinding,
+        model: &str,
+    ) -> Result<(Value, Vec<String>), &'static str> {
+        #[cfg(feature = "opencode-live")]
+        let loopback = self.go_profile_loopback.as_deref();
+        #[cfg(not(feature = "opencode-live"))]
+        let loopback: Option<&str> = None;
+        binding.build_config(model, self.isolate_mcp, &self.delegate_mcp, loopback)
+    }
+
+    fn report_delegate_mcp_missing(&mut self, missing: Vec<String>) {
+        for name in missing {
+            // Одно сообщение на имя за исполнение: перезапуск снова готовит каталог.
+            if self.delegate_mcp_reported.contains(&name) {
+                continue;
+            }
+            tracing::info!(
+                kind = "delegate_mcp_missing",
+                server = %name,
+                "allowed MCP server is absent from the owner's OpenCode config"
+            );
+            self.delegate_mcp_reported.push(name.clone());
+            self.events.push_back(AdapterEvent::Diagnostic {
+                kind: "delegate_mcp_missing",
+                event_type: "delegate_mcp_missing".into(),
+                required: false,
+                field_names: vec![name],
+            });
+        }
+    }
+
+    fn report_go_project_config(&mut self, workdir: &Path) {
+        let permitted = self
+            .go_profile
+            .as_ref()
+            .and_then(go_profile::GoProfileBinding::permitted_workdir_root);
+        if self.go_profile.is_none()
+            || self.go_project_warned
+            || !go_profile::project_config_present(workdir, permitted)
+        {
+            return;
+        }
+        self.go_project_warned = true;
+        self.events.push_back(AdapterEvent::Diagnostic {
+            kind: go_profile::PROJECT_CONFIG_DISABLED_DIAGNOSTIC,
+            event_type: go_profile::PROJECT_CONFIG_DISABLED_DIAGNOSTIC.into(),
+            required: false,
+            field_names: Vec::new(),
+        });
     }
 
     pub fn with_delegate_mcp_servers(mut self, names: &[String]) -> Self {
@@ -1504,24 +1663,35 @@ impl OpenCodeAdapter {
             } else {
                 self.warmup_wait
             };
+        let required: Vec<String> = self
+            .go_profile
+            .as_ref()
+            .map(|binding| binding.required_mcp().to_vec())
+            .unwrap_or_default();
+        let mut required_ready = required.is_empty();
         let (state, proven, list) = loop {
             let (state, proven, foreign_pending, list) =
                 match self.http()?.get("/api/mcp", REQUEST_WAIT).await {
                     Ok(list)
-                        if self.isolate_mcp
+                        if (self.isolate_mcp || self.go_profile.is_some())
                             && mcp::has_foreign_server(&list, &self.delegate_mcp_kept) =>
                     {
                         return Err(AdapterError::StartFailed("mcp_isolation_failed"));
                     }
                     Ok(list) => {
+                        let required_state = mcp::required_state(&list, &required);
+                        if required_state == RequiredState::Failed {
+                            return Err(AdapterError::StartFailed(go_profile::MCP_REQUIRED));
+                        }
+                        required_ready = required_state == RequiredState::Connected;
                         let foreign = !self.isolate_mcp
                             && mcp::has_pending_foreign(&list, &self.delegate_mcp_kept);
-                        (
-                            mcp::state_of(&list),
-                            mcp::lists_own_server(&list),
-                            foreign,
-                            Some(list),
-                        )
+                        let state = if !required.is_empty() && !required_ready {
+                            McpState::Pending
+                        } else {
+                            mcp::state_of(&list)
+                        };
+                        (state, mcp::lists_own_server(&list), foreign, Some(list))
                     }
                     Err(HttpError::Lost) => {
                         return Err(AdapterError::StartFailed("server_unreachable"));
@@ -1539,6 +1709,9 @@ impl OpenCodeAdapter {
             }
             tokio::time::sleep(POLL_EVERY).await;
         };
+        if !required.is_empty() && !required_ready {
+            return Err(AdapterError::StartFailed(go_profile::MCP_REQUIRED));
+        }
         // Как у Codex: для делегированной сессии отсутствие проверки значит отказ, а не успех.
         // Причина отделена от нарушения изоляции: список не успел собраться, а не чужой.
         if self.isolate_mcp && !proven {
@@ -1599,46 +1772,72 @@ impl OpenCodeAdapter {
         &mut self,
         instructions: &InstructionSpec,
         inject_inline: bool,
+        model: &str,
     ) -> Result<(Vec<(OsString, OsString)>, String), AdapterError> {
-        let layout = DataLayout::for_execution(&self.cfg, &self.exec_dir);
-        let mut env = prepared_env(&self.cfg, &layout, self.exec_dir.join("tmp"))
+        let mut env = if let Some(binding) = self.go_profile.clone() {
+            let prepared = go_profile::prepare_profile_env(&self.cfg, &binding, &self.exec_dir)
+                .await
+                .map_err(AdapterError::StartFailed)?;
+            let parent: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+            let owner = instructions::owner_dir(self.cfg.owner_config.as_deref(), &parent);
+            let (config, kept) = self
+                .build_go_config(&binding, model)
+                .map_err(AdapterError::StartFailed)?;
+            go_profile::write_config(&prepared.config_dir, &config)
+                .await
+                .map_err(AdapterError::StartFailed)?;
+            instructions::prepare_go_profile_agents(
+                &prepared.config_dir,
+                owner.as_deref(),
+                instructions,
+            )
             .await
-            .map_err(|error| {
-                AdapterError::StartFailed(match error {
-                    LayoutError::Refused => "data_root_refused",
-                    LayoutError::Io(_) => "data_root_failed",
-                })
-            })?;
-        let owner = instructions::owner_dir(self.cfg.owner_config.as_deref(), &env);
-        let prepared = instructions::prepare_with(
-            &self.exec_dir,
-            owner,
-            instructions,
-            self.isolate_mcp,
-            &self.delegate_mcp,
-        )
-        .await
-        .map_err(|_| AdapterError::StartFailed("instructions_failed"))?;
-        env.extend(prepared.env);
-        self.delegate_mcp_kept = prepared.mcp_kept;
-        for name in prepared.mcp_missing {
-            // Одно сообщение на имя за исполнение: перезапуск снова готовит каталог.
-            if self.delegate_mcp_reported.contains(&name) {
-                continue;
+            .map_err(|_| AdapterError::StartFailed("instructions_failed"))?;
+            let mut env = prepared.env;
+            env.push((
+                "OPENCODE_CONFIG_DIR".into(),
+                prepared.config_dir.into_os_string(),
+            ));
+            if instructions.mode != InstructionMode::Owner {
+                env.push(("OPENCODE_DISABLE_CLAUDE_CODE".into(), "1".into()));
             }
-            tracing::info!(
-                kind = "delegate_mcp_missing",
-                server = %name,
-                "allowed MCP server is absent from the owner's OpenCode config"
-            );
-            self.delegate_mcp_reported.push(name.clone());
-            self.events.push_back(AdapterEvent::Diagnostic {
-                kind: "delegate_mcp_missing",
-                event_type: "delegate_mcp_missing".into(),
-                required: false,
-                field_names: vec![name],
-            });
-        }
+            self.delegate_mcp_kept = kept;
+            let missing = if self.isolate_mcp {
+                self.delegate_mcp
+                    .iter()
+                    .filter(|name| !self.delegate_mcp_kept.contains(*name))
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            self.report_delegate_mcp_missing(missing);
+            env
+        } else {
+            let layout = self.layout();
+            let mut env = prepared_env(&self.cfg, &layout, self.exec_dir.join("tmp"))
+                .await
+                .map_err(|error| {
+                    AdapterError::StartFailed(match error {
+                        LayoutError::Refused => "data_root_refused",
+                        LayoutError::Io(_) => "data_root_failed",
+                    })
+                })?;
+            let owner = instructions::owner_dir(self.cfg.owner_config.as_deref(), &env);
+            let prepared = instructions::prepare_with(
+                &self.exec_dir,
+                owner,
+                instructions,
+                self.isolate_mcp,
+                &self.delegate_mcp,
+            )
+            .await
+            .map_err(|_| AdapterError::StartFailed("instructions_failed"))?;
+            env.extend(prepared.env);
+            self.delegate_mcp_kept = prepared.mcp_kept;
+            self.report_delegate_mcp_missing(prepared.mcp_missing);
+            env
+        };
         let relay = match &self.relay_executable {
             Some(relay) => relay.clone(),
             None => std::env::current_exe()?,
@@ -1689,6 +1888,7 @@ impl OpenCodeAdapter {
         self.clear_settled();
         self.live_catalog.reset_process();
         validate_start_ids(spec)?;
+        self.report_go_project_config(&spec.workdir);
         let base = self.spawn_server(spec, env, group).await?;
         let http = Http::new(base, password)
             .await
@@ -1714,6 +1914,11 @@ impl OpenCodeAdapter {
             (None, None) => (self.create_session(spec).await?, false),
         };
         self.session = session;
+        if self.go_profile.is_some() {
+            self.pin_go_session(&spec.model, &spec.effort)
+                .await
+                .map_err(AdapterError::StartFailed)?;
+        }
         self.wait_mcp().await?;
         self.wait_agents().await?;
         self.record_login_identity();
@@ -1742,7 +1947,60 @@ impl OpenCodeAdapter {
             version: catalog_version,
             primary,
         });
+        if self.go_profile.is_some() {
+            self.go_profile_config_dir = env
+                .iter()
+                .find(|(name, _)| name.as_os_str().to_str() == Some("OPENCODE_CONFIG_DIR"))
+                .map(|(_, value)| PathBuf::from(value.as_os_str()));
+        }
         Ok(fresh_fork)
+    }
+
+    async fn pin_go_session(&mut self, model: &str, effort: &str) -> Result<(), &'static str> {
+        let variant = {
+            let binding = self.go_profile.as_ref().ok_or(go_profile::CONFIG_FAILED)?;
+            binding.validated_effort(model, effort)?
+        };
+        let reference = model_ref(model, &variant).ok_or(go_profile::MODEL_DISALLOWED)?;
+        let path = format!("/api/session/{}/model", self.session);
+        let http = self.http().map_err(|_| go_profile::CONFIG_FAILED)?;
+        http.post(&path, &json!({"model": reference}), REQUEST_WAIT)
+            .await
+            .map_err(|_| go_profile::CONFIG_FAILED)?;
+        let stored = http
+            .get(&format!("/api/session/{}", self.session), REQUEST_WAIT)
+            .await
+            .map_err(|_| go_profile::CONFIG_FAILED)?;
+        if stored.pointer("/data/id").and_then(Value::as_str) != Some(self.session.as_str()) {
+            return Err(go_profile::CONFIG_FAILED);
+        }
+        if let Some(stored_model) = stored.pointer("/data/model") {
+            let (provider, id) = model.split_once('/').ok_or(go_profile::MODEL_DISALLOWED)?;
+            if stored_model.get("providerID").and_then(Value::as_str) != Some(provider)
+                || stored_model.get("id").and_then(Value::as_str) != Some(id)
+            {
+                return Err(go_profile::CONFIG_FAILED);
+            }
+            let raw_variant = stored_model
+                .get("variant")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let stored_variant = if raw_variant.is_empty() || raw_variant == catalog::NO_VARIANT {
+                ""
+            } else {
+                raw_variant
+            };
+            if stored_variant != variant {
+                return Err(go_profile::EFFORT_UNSUPPORTED);
+            }
+        }
+        if self.mode != PermissionMode::Owner {
+            let rules = self.session_rules();
+            if stored.pointer("/data/permissions") != Some(&rules) {
+                return Err(go_profile::CONFIG_FAILED);
+            }
+        }
+        Ok(())
     }
 
     async fn start_inner(
@@ -1751,24 +2009,41 @@ impl OpenCodeAdapter {
         group: &dyn Containment,
     ) -> Result<Started, AdapterError> {
         validate_start_ids(spec)?;
+        self.validate_go_start(spec)?;
         self.mode = PermissionMode::parse(&spec.permission_mode)
             .ok_or(AdapterError::StartFailed("unknown_permission_mode"))?;
         self.isolate_mcp = spec.isolate_mcp;
         self.side = spec.fork.as_ref().is_some_and(|fork| fork.side_mcp);
-        let layout = DataLayout::for_execution(&self.cfg, &self.exec_dir);
-        let env = prepared_env(&self.cfg, &layout, self.exec_dir.join("tmp"))
-            .await
-            .map_err(|error| {
-                AdapterError::StartFailed(match error {
-                    LayoutError::Refused => "data_root_refused",
-                    LayoutError::Io(_) => "data_root_failed",
-                })
-            })?;
+        if let Some(binding) = &self.go_profile {
+            self.build_go_config(binding, &spec.model)
+                .map_err(AdapterError::StartFailed)?;
+        }
+        let env = if let Some(binding) = &self.go_profile {
+            go_profile::prepare_profile_env(&self.cfg, binding, &self.exec_dir)
+                .await
+                .map_err(AdapterError::StartFailed)?
+                .env
+        } else {
+            let layout = self.layout();
+            prepared_env(&self.cfg, &layout, self.exec_dir.join("tmp"))
+                .await
+                .map_err(|error| {
+                    AdapterError::StartFailed(match error {
+                        LayoutError::Refused => "data_root_refused",
+                        LayoutError::Io(_) => "data_root_failed",
+                    })
+                })?
+        };
+        let version_cache = if self.go_profile.is_some() {
+            None
+        } else {
+            self.cli_version_cache.as_deref()
+        };
         let version = version::check_with_cache(
             &self.cfg.executable,
             &env,
             self.cli_version_probe,
-            self.cli_version_cache.as_deref(),
+            version_cache,
         )
         .await
         .map_err(version_failure)?;
@@ -1789,11 +2064,19 @@ impl OpenCodeAdapter {
         }
         self.inline_revision = crate::adapter::inline_next_guidance::revision(spec);
         let fresh_session = spec.native_conversation_id.is_none() && spec.fork.is_none();
-        let (env, password) = self.launch_env(&spec.instructions, fresh_session).await?;
+        let (env, password) = self
+            .launch_env(&spec.instructions, fresh_session, &spec.model)
+            .await?;
         let fresh_fork = self.launch(spec, &env, password, group).await?;
         self.inline_installed = inline_installed_on_launch(fresh_session, self.inline_revision);
         self.model = spec.model.clone();
-        self.effort = spec.effort.clone();
+        self.effort = if let Some(binding) = &self.go_profile {
+            binding
+                .validated_effort(&spec.model, &spec.effort)
+                .map_err(AdapterError::StartFailed)?
+        } else {
+            spec.effort.clone()
+        };
         self.instructions = spec.instructions.clone();
         self.applied = spec.instructions.clone();
         self.spec = Some(spec.clone());
@@ -1835,6 +2118,9 @@ impl OpenCodeAdapter {
     /// Содержимое метки входа на запуске процесса. Время изменения не годится: проба
     /// каталога и вход пишут метку, а сравнивать надо сам вход.
     fn record_login_identity(&mut self) {
+        if self.go_profile.is_some() {
+            return;
+        }
         self.login_identity = self
             .login_stamp
             .as_ref()
@@ -1845,6 +2131,9 @@ impl OpenCodeAdapter {
     /// сменившейся перезапустит процесс один раз. Проба каталога пойдёт сразу же, не
     /// дожидаясь периода, — по ней хаб ставит пометку.
     fn request_login_recheck(&mut self) {
+        if self.go_profile.is_some() {
+            return;
+        }
         self.login_relaunch = true;
         self.needs_auth_check = true;
         if let Some(path) = self.login_reprobe.as_ref()
@@ -1864,7 +2153,7 @@ impl OpenCodeAdapter {
         instructions: &InstructionSpec,
         group: &dyn Containment,
     ) -> Result<(), AdapterError> {
-        let (env, password) = self.launch_env(instructions, false).await?;
+        let (env, password) = self.launch_env(instructions, false, &spec.model).await?;
         self.launch(spec, &env, password, group).await.map(|_| ())
     }
 
@@ -1886,7 +2175,7 @@ impl OpenCodeAdapter {
         }
         // Каталог готовится раньше остановки: отказ здесь не трогает работающий сервер.
         let (env, password) = self
-            .launch_env(next, false)
+            .launch_env(next, false, &spec.model)
             .await
             .map_err(|_| INSTRUCTIONS_FAILED)?;
         // Сверка старого сервера новому не поможет: у него свой поток и своё чтение на старте.
@@ -1908,6 +2197,216 @@ impl OpenCodeAdapter {
         Err(INSTRUCTIONS_FAILED)
     }
 
+    /// Неопределённые или частично применённые права именованного Go: остановить
+    /// собственный управляемый CLI, сбросить каналы и один раз выдать терминальный выход.
+    async fn fail_closed_go_rules(&mut self) {
+        self.resync = None;
+        self.kill_at = None;
+        self.exit = None;
+        self.lookup = None;
+        self.live_catalog.reset_process();
+        self.invalidate_live_catalog();
+        let _ = self.stop_server(false).await;
+        self.http = None;
+        self.stream = None;
+        self.rules_dirty = true;
+        if !self.exited {
+            self.finish_exit(None);
+        }
+    }
+
+    async fn launch_go_process(
+        &mut self,
+        target_model: &str,
+        target_effort: &str,
+        target_instructions: &InstructionSpec,
+        target_mode: PermissionMode,
+        group: &dyn Containment,
+    ) -> Result<(), &'static str> {
+        let Some(mut next_spec) = self.spec.clone() else {
+            return Err(go_profile::CONFIG_FAILED);
+        };
+        next_spec.native_conversation_id = Some(self.session.clone());
+        next_spec.model = target_model.to_owned();
+        next_spec.effort = target_effort.to_owned();
+        next_spec.permission_mode = permission_mode_label(target_mode).to_owned();
+        if validate_start_ids(&next_spec).is_err() {
+            return Err(go_profile::CONFIG_FAILED);
+        }
+        // Новый каталог и конфигурация готовятся до остановки старого процесса.
+        let (env, password) = self
+            .launch_env(target_instructions, false, target_model)
+            .await
+            .map_err(|_| go_profile::CONFIG_FAILED)?;
+        let old_mode = self.mode;
+        self.resync = None;
+        self.reset_mcp_snapshot();
+        if self.stop_server(true).await.is_err() {
+            self.mode = old_mode;
+            self.fail_closed_go_rules().await;
+            return Err(go_profile::CONFIG_FAILED);
+        }
+        self.http = None;
+        self.mode = target_mode;
+        if self
+            .launch(&next_spec, &env, password, group)
+            .await
+            .is_err()
+        {
+            let _ = self.stop_server(false).await;
+            self.http = None;
+            self.stream = None;
+            self.mode = old_mode;
+            return Err(go_profile::CONFIG_FAILED);
+        }
+        if target_mode != old_mode {
+            self.rules_dirty = true;
+            let http = match self.http.clone() {
+                Some(http) => http,
+                None => {
+                    let _ = self.stop_server(false).await;
+                    self.http = None;
+                    self.stream = None;
+                    self.mode = old_mode;
+                    return Err(go_profile::CONFIG_FAILED);
+                }
+            };
+            if self.apply_mode(&http, target_mode).await.is_err() {
+                self.fail_closed_go_rules().await;
+                self.mode = old_mode;
+                return Err(go_profile::CONFIG_FAILED);
+            }
+        }
+        self.model = target_model.to_owned();
+        self.effort = target_effort.to_owned();
+        self.mode = target_mode;
+        self.applied = target_instructions.clone();
+        self.instructions = target_instructions.clone();
+        self.spec = Some(next_spec);
+        self.rules_dirty = false;
+        self.model_dirty = false;
+        self.exited = false;
+        self.exit = None;
+        self.kill_at = None;
+        self.report_restart();
+        Ok(())
+    }
+
+    async fn apply_go_changes(
+        &mut self,
+        wanted: &InstructionSpec,
+        change: Option<&SettingsChange>,
+        group: &dyn Containment,
+    ) -> Result<(), &'static str> {
+        let (target_model, target_effort, target_mode) = self.go_settings_target(change)?;
+        let model_changed = target_model != self.model || target_effort != self.effort;
+        let instructions_changed = !wanted.same_effect(&self.applied);
+        let owner_boundary_changed = instructions_changed
+            && ((wanted.mode == InstructionMode::Owner)
+                != (self.applied.mode == InstructionMode::Owner));
+        let mode_changed = target_mode != self.mode || self.rules_dirty;
+        let previous_model = self.model.clone();
+        let previous_effort = self.effort.clone();
+        let previous_mode = self.mode;
+        let previous_instructions = self.instructions.clone();
+        let previous_applied = self.applied.clone();
+        let previous_rules_dirty = self.rules_dirty;
+        let previous_model_dirty = self.model_dirty;
+        if model_changed || owner_boundary_changed {
+            if !self.go_switch_idle() {
+                return Err(go_profile::MODEL_SWITCH_UNSUPPORTED);
+            }
+            let reason = if model_changed {
+                go_profile::MODEL_SWITCH_UNSUPPORTED
+            } else {
+                INSTRUCTIONS_FAILED
+            };
+            if self
+                .launch_go_process(&target_model, &target_effort, wanted, target_mode, group)
+                .await
+                .is_err()
+            {
+                if self.exited {
+                    self.model = previous_model;
+                    self.effort = previous_effort;
+                    self.mode = previous_mode;
+                    self.applied = previous_applied;
+                    self.instructions = previous_instructions;
+                    return Err(reason);
+                }
+                if self.http.is_some() {
+                    // Подготовка не тронула работающий процесс.
+                    self.model = previous_model;
+                    self.effort = previous_effort;
+                    self.mode = previous_mode;
+                    self.applied = previous_applied;
+                    self.instructions = previous_instructions;
+                    self.rules_dirty = previous_rules_dirty;
+                    self.model_dirty = previous_model_dirty;
+                    return Err(reason);
+                }
+                if self
+                    .launch_go_process(
+                        &previous_model,
+                        &previous_effort,
+                        &previous_applied,
+                        previous_mode,
+                        group,
+                    )
+                    .await
+                    .is_ok()
+                {
+                    self.model = previous_model;
+                    self.effort = previous_effort;
+                    self.mode = previous_mode;
+                    self.applied = previous_applied;
+                    self.instructions = previous_instructions;
+                    self.rules_dirty = previous_rules_dirty;
+                    self.model_dirty = previous_model_dirty;
+                } else {
+                    self.fail_closed_go_rules().await;
+                    self.model = previous_model;
+                    self.effort = previous_effort;
+                    self.mode = previous_mode;
+                    self.applied = previous_applied;
+                    self.instructions = previous_instructions;
+                }
+                return Err(reason);
+            }
+            return Ok(());
+        }
+        if instructions_changed {
+            let dir = self
+                .go_profile_config_dir
+                .clone()
+                .ok_or(INSTRUCTIONS_FAILED)?;
+            instructions::rewrite_go_profile(&dir, wanted)
+                .await
+                .map_err(|_| INSTRUCTIONS_FAILED)?;
+            tokio::time::sleep(INSTRUCTIONS_SETTLE).await;
+            self.applied = wanted.clone();
+        }
+        self.instructions = wanted.clone();
+        if mode_changed {
+            let Some(http) = self.http.clone() else {
+                self.applied = previous_applied;
+                self.instructions = previous_instructions;
+                return Err("settings_unavailable");
+            };
+            if self.apply_mode(&http, target_mode).await.is_err() {
+                self.fail_closed_go_rules().await;
+                self.model = previous_model;
+                self.effort = previous_effort;
+                self.mode = previous_mode;
+                self.applied = previous_applied;
+                self.instructions = previous_instructions;
+                self.model_dirty = previous_model_dirty;
+                return Err("settings_unavailable");
+            }
+        }
+        Ok(())
+    }
+
     async fn apply_instructions(
         &mut self,
         wanted: &InstructionSpec,
@@ -1919,9 +2418,19 @@ impl OpenCodeAdapter {
             if (wanted.mode == owner) != (self.applied.mode == owner) {
                 self.relaunch(wanted, group).await?;
             } else {
-                instructions::rewrite(&self.exec_dir, wanted)
-                    .await
-                    .map_err(|_| INSTRUCTIONS_FAILED)?;
+                if self.go_profile.is_some() {
+                    let dir = self
+                        .go_profile_config_dir
+                        .as_deref()
+                        .ok_or(INSTRUCTIONS_FAILED)?;
+                    instructions::rewrite_go_profile(dir, wanted)
+                        .await
+                        .map_err(|_| INSTRUCTIONS_FAILED)?;
+                } else {
+                    instructions::rewrite(&self.exec_dir, wanted)
+                        .await
+                        .map_err(|_| INSTRUCTIONS_FAILED)?;
+                }
                 tokio::time::sleep(INSTRUCTIONS_SETTLE).await;
             }
             self.applied = wanted.clone();
@@ -2566,7 +3075,7 @@ impl OpenCodeAdapter {
     }
 
     fn orphan_journal(&self, session: &str) -> PathBuf {
-        let layout = DataLayout::for_execution(&self.cfg, &self.exec_dir);
+        let layout = self.layout();
         orphans::journal_path(layout.root(), session)
     }
 
@@ -2884,6 +3393,15 @@ impl OpenCodeAdapter {
     }
 
     fn settings_error(&self, change: &SettingsChange) -> Option<&'static str> {
+        if self.go_profile.is_some() {
+            let (model, effort, _mode) = match self.go_settings_target(Some(change)) {
+                Ok(target) => target,
+                Err(reason) => return Some(reason),
+            };
+            let moved = model != self.model || effort != self.effort;
+            return (moved && !self.go_switch_idle())
+                .then_some(go_profile::MODEL_SWITCH_UNSUPPORTED);
+        }
         let model = change.model.as_deref().unwrap_or(&self.model);
         let effort = change.effort.as_deref().unwrap_or(&self.effort);
         let moved = model != self.model || effort != self.effort;
@@ -2931,6 +3449,18 @@ impl OpenCodeAdapter {
         model: String,
         effort: String,
     ) -> Result<(), &'static str> {
+        if self.go_profile.is_some() {
+            let target_effort = go_profile::normalized_effort(&effort)
+                .ok_or(go_profile::MODEL_SWITCH_UNSUPPORTED)?;
+            let current_effort = go_profile::normalized_effort(&self.effort)
+                .ok_or(go_profile::MODEL_SWITCH_UNSUPPORTED)?;
+            if model != self.model || target_effort != current_effort {
+                return Err(go_profile::MODEL_SWITCH_UNSUPPORTED);
+            }
+            self.model = model;
+            self.effort = target_effort.to_owned();
+            return Ok(());
+        }
         if model == self.model && effort == self.effort && !self.model_dirty {
             return Ok(());
         }
@@ -3032,6 +3562,7 @@ impl OpenCodeAdapter {
             }
         }
         let previous_mode = self.mode;
+        let previous_applied = self.applied.clone();
         let previous = Settings {
             mode: self.mode,
             model: self.model.clone(),
@@ -3061,18 +3592,33 @@ impl OpenCodeAdapter {
                 self.prepare_settled(input, &body).await;
             }
         }
-        if let Err(reason) = self.apply_instructions(&wanted, group).await {
-            return TransmitOutcome::Rejected(reason.into());
+        let note_owed;
+        if self.go_profile.is_some() {
+            note_owed = self.exit_note;
+            if let Err(reason) = self
+                .apply_go_changes(&wanted, input.settings.as_ref(), group)
+                .await
+            {
+                return TransmitOutcome::Rejected(reason.into());
+            }
+        } else {
+            if let Err(reason) = self.apply_instructions(&wanted, group).await {
+                return TransmitOutcome::Rejected(reason.into());
+            }
+            note_owed = self.exit_note;
+            // Перезапуск сменил адрес и пароль.
+            let Some(http) = self.http.clone() else {
+                return TransmitOutcome::Undetermined;
+            };
+            if let Err(reason) = self.apply_settings(&http, input.settings.as_ref()).await {
+                self.restore_settings(previous);
+                return TransmitOutcome::Rejected(reason.into());
+            }
         }
-        // Перезапуск сменил адрес и пароль.
+        // Перезапуск мог сменить адрес и пароль.
         let Some(http) = self.http.clone() else {
             return TransmitOutcome::Undetermined;
         };
-        let note_owed = self.exit_note;
-        if let Err(reason) = self.apply_settings(&http, input.settings.as_ref()).await {
-            self.restore_settings(previous);
-            return TransmitOutcome::Rejected(reason.into());
-        }
         // Сервер сам вернёт Code Mode как `<system-update>`; напоминание уходит только модели.
         match (previous_mode, self.mode) {
             (_, PermissionMode::ReadOnly) => self.exit_note = false,
@@ -3141,11 +3687,55 @@ impl OpenCodeAdapter {
                 for item in opened {
                     self.on_translated(item);
                 }
-                self.restore_settings(previous);
-                self.exit_note = note_owed;
-                // Период без ввода не должен застать режим, который хаб не принял. Не вышло:
-                // правила остаются помеченными и ставятся перед следующим вводом.
-                let _ = self.apply_mode(&http, self.mode).await;
+                if self.go_profile.is_some() {
+                    let changed = self.model != previous.model
+                        || self.effort != previous.effort
+                        || self.mode != previous.mode
+                        || !self.applied.same_effect(&previous_applied);
+                    if changed {
+                        if self
+                            .launch_go_process(
+                                &previous.model,
+                                &previous.effort,
+                                &previous_applied,
+                                previous.mode,
+                                group,
+                            )
+                            .await
+                            .is_ok()
+                        {
+                            self.model = previous.model;
+                            self.effort = previous.effort;
+                            self.mode = previous.mode;
+                            self.applied = previous_applied;
+                            self.instructions = previous.instructions;
+                            self.rules_dirty = false;
+                            self.model_dirty = false;
+                        } else {
+                            self.fail_closed_go_rules().await;
+                            self.model = previous.model;
+                            self.effort = previous.effort;
+                            self.mode = previous.mode;
+                            self.applied = previous_applied;
+                            self.instructions = previous.instructions;
+                        }
+                    } else {
+                        self.restore_settings(previous);
+                        self.applied = previous_applied;
+                        if let Some(current) = self.http.clone()
+                            && self.apply_mode(&current, self.mode).await.is_err()
+                        {
+                            self.fail_closed_go_rules().await;
+                        }
+                    }
+                    self.exit_note = note_owed;
+                } else {
+                    self.restore_settings(previous);
+                    self.exit_note = note_owed;
+                    // Период без ввода не должен застать режим, который хаб не принял. Не вышло:
+                    // правила остаются помеченными и ставятся перед следующим вводом.
+                    let _ = self.apply_mode(&http, self.mode).await;
+                }
                 TransmitOutcome::Rejected(tag)
             }
             _ => {
@@ -3827,7 +4417,10 @@ mod tests {
                 .expect("config layer");
             serde_json::from_str(&text).unwrap()
         };
-        let (fresh, _) = adapter.launch_env(&spec, true).await.unwrap();
+        let (fresh, _) = adapter
+            .launch_env(&spec, true, "fake/fake-1")
+            .await
+            .unwrap();
         let fresh_config = config(&fresh);
         assert!(
             has_instruction(&fresh_config, "dil-guidance.md"),
@@ -3837,7 +4430,10 @@ mod tests {
             has_instruction(&fresh_config, "inline-next-guidance.md"),
             "{fresh_config}"
         );
-        let (resumed, _) = adapter.launch_env(&spec, false).await.unwrap();
+        let (resumed, _) = adapter
+            .launch_env(&spec, false, "fake/fake-1")
+            .await
+            .unwrap();
         let resumed_config = config(&resumed);
         assert!(
             has_instruction(&resumed_config, "dil-guidance.md"),

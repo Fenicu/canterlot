@@ -8,6 +8,8 @@
 //! cargo test -p canterlot-worker --features opencode-live --test opencode_live -- --ignored --test-threads=1
 //! ```
 
+mod go_profiles;
+
 use canterlot_proto::requests::{AnswerValue, DecisionPayload, PermissionBehavior};
 use canterlot_worker::{
     adapter::{

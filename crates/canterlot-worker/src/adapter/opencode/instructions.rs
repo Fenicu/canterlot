@@ -342,6 +342,49 @@ pub async fn rewrite(exec_dir: &Path, spec: &InstructionSpec) -> io::Result<()> 
     blocking(move || write_text(&dir, &spec)).await
 }
 
+// Именованный профиль получает синтетический каталог без ссылок на конфигурацию и
+// плагины владельца. Сюда переносится только AGENTS.md: владельца в его режиме или
+// текст пресета; «Без инструкций» файл убирает.
+pub(crate) async fn prepare_go_profile_agents(
+    dir: &Path,
+    owner: Option<&Path>,
+    spec: &InstructionSpec,
+) -> io::Result<()> {
+    let dir = dir.to_path_buf();
+    let owner = owner.map(Path::to_path_buf);
+    let spec = spec.clone();
+    blocking(move || {
+        let agents = dir.join(AGENTS);
+        match fs::remove_file(&agents) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        if spec.mode == InstructionMode::Owner {
+            let Some(owner) = owner else {
+                return Ok(());
+            };
+            let source = owner.join(AGENTS);
+            return match fs::symlink_metadata(&source) {
+                Ok(_) => symlink(&source, &agents),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error),
+            };
+        }
+        write_text(&dir, &spec)
+    })
+    .await
+}
+
+/// Смена текста инструкций в активном каталоге именованного профиля без перезапуска.
+pub(crate) async fn rewrite_go_profile(dir: &Path, spec: &InstructionSpec) -> io::Result<()> {
+    if spec.mode == InstructionMode::Owner {
+        return Ok(());
+    }
+    let dir = dir.to_path_buf();
+    let spec = spec.clone();
+    blocking(move || write_text(&dir, &spec)).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

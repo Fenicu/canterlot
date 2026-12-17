@@ -25,7 +25,6 @@
 
 use super::http::Http;
 use super::permissions::PermissionMode;
-use super::process::DataLayout;
 use super::reconcile::capture::{
     CAPTURE_VERSION, LiveServer, OwnerIdleProof, PreTurnPrefix, SettledCaptureRequest,
     SettledEvidence, TransmissionOutcome, capture_settled_evidence,
@@ -413,7 +412,7 @@ impl super::OpenCodeAdapter {
         let evidence = self.settled_ready.take()?;
         let bindings = self.settled_ready_bindings.take()?;
         let spec = self.spec.as_ref()?;
-        let layout = DataLayout::for_execution(&self.cfg, &self.exec_dir);
+        let layout = self.layout();
         let ok = spec.execution_id == bindings.execution_id
             && spec.generation == bindings.generation
             && self.session == bindings.session_id
@@ -489,7 +488,7 @@ impl super::OpenCodeAdapter {
                 count: records.len(),
             }
         };
-        let layout = DataLayout::for_execution(&self.cfg, &self.exec_dir);
+        let layout = self.layout();
         self.settled_pending = Some(SettledPending {
             transmission: Transmission {
                 command_id: input.command_id,
@@ -585,7 +584,7 @@ impl super::OpenCodeAdapter {
             // срок фазы не истёк, а текущие спека, сессия, настройки, каталог,
             // хранилище и живой процесс — теми же, что у задачи.
             let epoch_digest: [u8; 32] = Sha256::digest(done.epoch.as_bytes()).into();
-            let layout = DataLayout::for_execution(&self.cfg, &self.exec_dir);
+            let layout = self.layout();
             let spec = self.spec.as_ref();
             let spec_ok = spec.is_some_and(|spec| {
                 task.as_ref().is_some_and(|task| {
@@ -651,6 +650,7 @@ mod tests {
     use super::*;
     use crate::adapter::opencode::events::{RunFailure, RunOutcome, Translated, Translator};
     use crate::adapter::opencode::input::{READ_ONLY_EXIT_NOTE, message_id};
+    use crate::adapter::opencode::process::DataLayout;
     use crate::adapter::{
         Adapter, AdapterEvent, LocalFile, RunEnd, SettingsChange, StartSpec, SteerOutcome,
         TransmitOutcome,

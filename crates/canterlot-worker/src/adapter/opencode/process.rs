@@ -91,6 +91,12 @@ impl DataLayout {
         Self::for_worker(cfg, data_dir)
     }
 
+    /// Корень данных именованного профиля: база, журналы и кеши общие для процессов
+    /// одного профиля и отдельные от данных владельца и обычного пути воркера.
+    pub fn for_profile(root: PathBuf) -> Self {
+        Self { root }
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }

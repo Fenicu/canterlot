@@ -11,12 +11,14 @@ use canterlot_worker::{
     adapter::{
         Adapter, AdapterError, AdapterEvent, AgentCallResult, BlockKind, CloseMode, CompactOutcome,
         DecisionOutcome, ForkSpec, InstructionMode, InstructionSpec, InterruptOutcome, LimitFact,
-        LimitWindow, Phase, SessionCatalogHandle, SettingsChange, StartSpec, Started, SteerOutcome,
-        Transmission, TransmitOutcome,
+        LimitWindow, Phase, RunEnd, SessionCatalogHandle, SettingsChange, StartSpec, Started,
+        SteerOutcome, Transmission, TransmitOutcome,
         opencode::{
             DiscoverError, OpenCodeAdapter,
             catalog::ModelEntry,
             catalog_probe, discover, discover_with_cache, discover_within,
+            go_profile::GoProfileBinding,
+            input::READ_ONLY_EXIT_NOTE,
             permissions::PermissionMode,
             remember_go,
             replay::{Gather, Reply, Script, Step, evidence_path},
@@ -2582,6 +2584,424 @@ async fn cyrillic_text_survives_the_stream_and_the_input() {
     assert_eq!(
         find(&requests, "POST", "/prompt").unwrap()["body"]["text"],
         "Скажи привет"
+    );
+    bench.close(CloseMode::Graceful).await;
+}
+
+fn go_profile_binding(bench: &Bench) -> GoProfileBinding {
+    let profile = bench.fake.dir.path().join("go-profile");
+    std::fs::create_dir(&profile).unwrap();
+    std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let key = profile.join("key-v1");
+    std::fs::write(&key, "SYNTHETIC-GO-KEY-417").unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o400)).unwrap();
+    GoProfileBinding::new(
+        profile,
+        key,
+        1,
+        vec![
+            "opencode-go/deepseek-v4.1-flash".into(),
+            "opencode-go/subq-savant-1.4-free".into(),
+        ],
+        Vec::new(),
+        Vec::new(),
+    )
+    .unwrap()
+    .with_permitted_workdir_root(bench.spec.workdir.clone())
+    .unwrap()
+}
+
+fn go_session_reply(session: &str, mode: PermissionMode) -> Reply {
+    Reply {
+        body: Some(json!({"data": {
+            "id": session,
+            "model": {"id": "deepseek-v4.1-flash", "providerID": "opencode-go", "variant": "default"},
+            "permissions": mode.session_rules(),
+        }})),
+        ..Default::default()
+    }
+}
+
+fn with_go_session_reply(mut script: Script, mode: PermissionMode) -> Script {
+    let session = session_of(&script);
+    script.set_route(
+        "GET",
+        &format!("/api/session/{session}"),
+        vec![go_session_reply(&session, mode)],
+    );
+    script
+}
+
+fn use_go_profile(mut bench: Bench, permission_mode: &str) -> Bench {
+    bench.spec.model = "opencode-go/deepseek-v4.1-flash".into();
+    bench.spec.effort = String::new();
+    bench.spec.permission_mode = permission_mode.into();
+    let binding = go_profile_binding(&bench);
+    bench.adapter = bench.adapter.with_go_profile(binding);
+    bench
+}
+
+const GO_CHILD_SESSION: &str = "ses_child00000000000000000000000";
+
+fn go_read_only_with_child(child_reply: Reply) -> Bench {
+    let capture = two_turns();
+    let session = session_of(&capture);
+    let mut script = with_go_session_reply(resumable(capture).0, PermissionMode::ReadOnly);
+    let created = script
+        .steps
+        .iter()
+        .position(|step| matches!(step, Step::Emit { .. }))
+        .expect("captured emit step");
+    script.steps.insert(
+        created,
+        Step::Emit {
+            events: vec![json!({"type": "session.created",
+                "data": {"sessionID": GO_CHILD_SESSION, "parentID": session}})],
+        },
+    );
+    script.set_route(
+        "PATCH",
+        &format!("/api/session/{GO_CHILD_SESSION}"),
+        vec![child_reply],
+    );
+    use_go_profile(Bench::new(script), "read_only")
+}
+
+#[tokio::test]
+async fn go_model_switch_failure_rolls_back_pins_and_sends_no_input() {
+    let script = with_go_session_reply(resumable(two_turns()).0, PermissionMode::Bypass);
+    let mut bench = use_go_profile(Bench::new(script), "bypass");
+    let started = bench.start_ok().await;
+    let first = bench.input("FIRST-ROLLBACK-417");
+    bench.accepted(&first).await;
+    let _ = bench.until_finished(first.command_id).await;
+    assert_eq!(bench.fake.pids(), vec![started.cli_pid]);
+    let actual = bench.fake.session();
+    let actual_path = format!("/api/session/{actual}");
+    let initial_config_dir = bench
+        .fake
+        .entries()
+        .into_iter()
+        .rfind(|entry| entry["boot"] == true)
+        .unwrap()["env"]["OPENCODE_CONFIG_DIR"]
+        .clone();
+    // Новый процесс после отказа читает сценарий с настоящим ID сессии, а не с записанным
+    // идентификатором исходной записи: иначе resume-запросы не находят маршрут, а шаг
+    // создания сессии останавливает курсор перед следующим вводом.
+    let mut resume = two_turns();
+    resume.steps.clear();
+    resume.set_route(
+        "GET",
+        &actual_path,
+        vec![go_session_reply(&actual, PermissionMode::Bypass)],
+    );
+    resume.set_route("PATCH", &actual_path, vec![reply_204()]);
+    resume.set_route("POST", &format!("{actual_path}/model"), vec![reply_204()]);
+    let recorded_next = "msg_go_next_417";
+    let bind = [(recorded_next.to_owned(), "/id".to_owned())]
+        .into_iter()
+        .collect();
+    resume.steps.push(Step::Expect {
+        method: "POST".into(),
+        path: format!("{actual_path}/prompt"),
+        reply: live_reply(recorded_next),
+        bind,
+    });
+    resume.steps.push(Step::Emit {
+        events: vec![
+            json!({"type": "session.inbox.enqueued",
+                "data": {"inboxID": recorded_next, "sessionID": actual}}),
+            json!({"type": "session.inbox.delivered",
+                "data": {"inboxID": recorded_next, "sessionID": actual}}),
+            json!({"type": "session.execution.started",
+                "data": {"sessionID": actual}}),
+            finish(&actual),
+        ],
+    });
+    bench.fake.rewrite(resume);
+    let flag = bench.fake.dir.path().join("fail-next-serve");
+    let wrapper = std::fs::read_to_string(&bench.fake.exe).unwrap();
+    std::fs::write(
+        &bench.fake.exe,
+        wrapper.replacen(
+            "exec ",
+            &format!(
+                "if [ -f '{0}' ]; then rm '{0}'; exit 3; fi\nexec ",
+                flag.display()
+            ),
+            1,
+        ),
+    )
+    .unwrap();
+    std::fs::write(&flag, "").unwrap();
+    let prompts_before = prompts(&bench);
+    let mark = bench.fake.requests().len();
+    let failed_text = "FAILED-SWITCH-INPUT-417";
+    let mut switch = bench.input(failed_text);
+    switch.settings = Some(model_change(
+        Some("opencode-go/subq-savant-1.4-free"),
+        Some("default"),
+    ));
+    match bench.transmit(&switch).await {
+        TransmitOutcome::Rejected(reason) => assert_eq!(
+            reason, "go_profile_model_switch_unsupported",
+            "failed switch must reject before input"
+        ),
+        other => panic!("failed switch must reject: {other:?}"),
+    }
+    assert_eq!(
+        prompts(&bench),
+        prompts_before,
+        "failed switch must not transmit the input"
+    );
+    let pids = bench.fake.pids();
+    assert_eq!(
+        pids.len(),
+        1,
+        "rollback must leave one controlled process: {pids:?}"
+    );
+    assert_ne!(
+        pids[0], started.cli_pid,
+        "rollback must replace the stopped process"
+    );
+    let rollback_requests = bench.since(mark);
+    assert!(
+        find_exact(&rollback_requests, "GET", &actual_path).is_some(),
+        "rollback must resume the actual native session"
+    );
+    let patch = find_exact(&rollback_requests, "PATCH", &actual_path)
+        .expect("rollback must restore rules on the actual session");
+    assert_eq!(
+        patch["body"]["permissions"],
+        PermissionMode::Bypass.session_rules()
+    );
+    let model_post = find_exact(&rollback_requests, "POST", &format!("{actual_path}/model"))
+        .expect("rollback must pin the previous model on the actual session");
+    assert_eq!(
+        model_post["body"]["model"],
+        json!({"id": "deepseek-v4.1-flash", "providerID": "opencode-go"})
+    );
+    assert!(
+        rollback_requests
+            .iter()
+            .all(|request| !request.to_string().contains(failed_text)),
+        "failed switch input must not reach any server"
+    );
+    let last_boot = bench
+        .fake
+        .entries()
+        .into_iter()
+        .rfind(|entry| entry["boot"] == true)
+        .unwrap();
+    assert_ne!(
+        last_boot["env"]["OPENCODE_CONFIG_DIR"], initial_config_dir,
+        "new process generation must get a fresh private config dir"
+    );
+    let config_dir = PathBuf::from(last_boot["env"]["OPENCODE_CONFIG_DIR"].as_str().unwrap());
+    let config: Value =
+        serde_json::from_str(&std::fs::read_to_string(config_dir.join("opencode.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        config["model"],
+        json!("opencode-go/deepseek-v4.1-flash"),
+        "rollback must pin the ordinary model to the previous target"
+    );
+    for agent in ["title", "compaction", "summary"] {
+        assert_eq!(
+            config["agents"][agent]["model"],
+            json!("opencode-go/deepseek-v4.1-flash"),
+            "rollback assistant pin {agent}"
+        );
+    }
+    let next_text = "NEXT-AFTER-FAILED-417";
+    let next = bench.input(next_text);
+    bench.accepted(&next).await;
+    let events = bench.until_finished(next.command_id).await;
+    assert!(
+        matches!(
+            events.last(),
+            Some(AdapterEvent::RunFinished {
+                input_command_id,
+                end: RunEnd::Completed,
+                ..
+            }) if *input_command_id == next.command_id
+        ),
+        "next input must complete after rollback"
+    );
+    let requests = bench.since(mark);
+    let prompt_path = format!("{actual_path}/prompt");
+    let prompt = find_exact(&requests, "POST", &prompt_path)
+        .expect("next input must use the original actual session id");
+    assert_eq!(prompt["body"]["text"], json!(next_text));
+    let model_posts: Vec<_> = requests
+        .iter()
+        .filter(|request| request["method"] == "POST" && path_of(request).ends_with("/model"))
+        .collect();
+    assert!(
+        !model_posts.is_empty(),
+        "rollback and continuation must pin the model"
+    );
+    for post in &model_posts {
+        assert_eq!(
+            post["path"],
+            json!(format!("{actual_path}/model")),
+            "model pin must use the actual session"
+        );
+        assert_eq!(
+            post["body"]["model"],
+            json!({"id": "deepseek-v4.1-flash", "providerID": "opencode-go"}),
+            "every model pin must use the original target, not Savant"
+        );
+    }
+    assert!(
+        requests.iter().all(|request| !(request["method"] == "POST"
+            && path_of(request).ends_with("/prompt")
+            && request["body"]["text"] == json!(failed_text))),
+        "failed switch input must never be sent"
+    );
+    let creates = bench
+        .fake
+        .requests()
+        .iter()
+        .filter(|request| request["method"] == "POST" && path_of(request) == "/api/session")
+        .count();
+    assert_eq!(creates, 1, "native chat must survive rollback");
+    bench.close(CloseMode::Graceful).await;
+}
+
+#[tokio::test]
+async fn go_mode_change_failure_does_not_leave_hidden_wider_rules() {
+    let mut bench = go_read_only_with_child(Reply {
+        status: 500,
+        ..Default::default()
+    });
+    bench.start_ok().await;
+    let first = bench.input("FIRST-PERMISSION-417");
+    bench.accepted(&first).await;
+    let _ = bench.until_finished(first.command_id).await;
+    let actual = bench.fake.session();
+    let actual_path = format!("/api/session/{actual}");
+    let mark = bench.fake.requests().len();
+    let failed_text = "MODE-CHANGE-INPUT-417";
+    let mut mode = bench.input(failed_text);
+    mode.settings = Some(mode_change("bypass"));
+    match bench.transmit(&mode).await {
+        TransmitOutcome::Rejected(reason) => assert_eq!(
+            reason, "settings_unavailable",
+            "failed rule change must reject before input"
+        ),
+        other => panic!("failed rule change must reject: {other:?}"),
+    }
+    let failed_requests = bench.since(mark);
+    let root_patch = find_exact(&failed_requests, "PATCH", &actual_path)
+        .expect("root rules patch must reach the server");
+    assert_eq!(
+        root_patch["body"]["permissions"],
+        PermissionMode::Bypass.session_rules(),
+        "root patch widening permissions must be observed"
+    );
+    assert!(
+        find_exact(
+            &failed_requests,
+            "PATCH",
+            &format!("/api/session/{GO_CHILD_SESSION}"),
+        )
+        .is_some(),
+        "failure must be on the child rules patch"
+    );
+    assert!(
+        failed_requests
+            .iter()
+            .all(|request| !(request["method"] == "POST" && path_of(request).ends_with("/prompt"))),
+        "rejected rule change input must not be sent"
+    );
+    let mut exited = false;
+    while !exited {
+        if let AdapterEvent::ProcessExited { .. } = bench.raw_event().await {
+            exited = true;
+        }
+    }
+    bench.fake.wait_gone().await;
+    // Сервер уже расширил правила корня до bypass, и проверка правил должна это видеть.
+    bench.fake.set_override(
+        "GET",
+        &actual_path,
+        &json!({"data": {
+            "id": actual,
+            "model": {"id": "deepseek-v4.1-flash", "providerID": "opencode-go", "variant": "default"},
+            "permissions": PermissionMode::Bypass.session_rules(),
+        }}),
+    );
+    let next_text = "NEXT-PERMISSION-417";
+    let next = bench.input(next_text);
+    let outcome = bench.transmit(&next).await;
+    let requests = bench.since(mark);
+    let prompt_path = format!("{actual_path}/prompt");
+    let sent_while_wider = requests
+        .iter()
+        .any(|request| request["method"] == "POST" && path_of(request) == prompt_path);
+    assert!(
+        !sent_while_wider,
+        "subsequent input must not be sent while the root session still has wider bypass rules"
+    );
+    assert!(
+        !matches!(outcome, TransmitOutcome::Accepted(_)),
+        "input must not be accepted before the previous read-only rules are restored and verified"
+    );
+    bench.fake.wait_gone().await;
+    bench.close(CloseMode::Graceful).await;
+}
+
+#[tokio::test]
+async fn go_mode_change_success_keeps_process_and_sends_next_input() {
+    let mut bench = go_read_only_with_child(reply_204());
+    let started = bench.start_ok().await;
+    let first = bench.input("FIRST-PERMISSION-SUCCESS-417");
+    bench.accepted(&first).await;
+    let _ = bench.until_finished(first.command_id).await;
+    let actual = bench.fake.session();
+    let actual_path = format!("/api/session/{actual}");
+    let mark = bench.fake.requests().len();
+    let next_text = "NEXT-PERMISSION-SUCCESS-417";
+    let mut second = bench.input(next_text);
+    second.settings = Some(mode_change("bypass"));
+    bench.accepted(&second).await;
+    let events = bench.until_finished(second.command_id).await;
+    assert!(
+        matches!(
+            events.last(),
+            Some(AdapterEvent::RunFinished {
+                input_command_id,
+                end: RunEnd::Completed,
+                ..
+            }) if *input_command_id == second.command_id
+        ),
+        "next input must complete after successful rules change"
+    );
+    let requests = bench.since(mark);
+    assert!(
+        find_exact(&requests, "PATCH", &actual_path).is_some(),
+        "root rules patch must succeed on the actual session"
+    );
+    assert!(
+        find_exact(
+            &requests,
+            "PATCH",
+            &format!("/api/session/{GO_CHILD_SESSION}"),
+        )
+        .is_some(),
+        "child rules patch must succeed"
+    );
+    let prompt = find_exact(&requests, "POST", &format!("{actual_path}/prompt"))
+        .expect("next input must use the actual session");
+    assert_eq!(
+        prompt["body"]["text"],
+        json!(format!("{READ_ONLY_EXIT_NOTE}\n\n{next_text}"))
+    );
+    assert_eq!(
+        bench.fake.pids(),
+        vec![started.cli_pid],
+        "successful mode change must keep the controlled process"
     );
     bench.close(CloseMode::Graceful).await;
 }

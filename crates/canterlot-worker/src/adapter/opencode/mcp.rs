@@ -98,6 +98,57 @@ pub enum McpState {
     Failed,
 }
 
+/// Готовность обязательных серверов `GET /api/mcp`: только доказанный `connected`
+/// каждого имени; `pending` и отсутствие записи ждём в пределах срока, а негодную
+/// форму и отказ называем сразу.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequiredState {
+    Connected,
+    Pending,
+    Failed,
+}
+
+pub fn required_state(list: &Value, required: &[String]) -> RequiredState {
+    if required.is_empty() {
+        return RequiredState::Connected;
+    }
+    let Some(data) = list.get("data").and_then(Value::as_array) else {
+        return RequiredState::Failed;
+    };
+    let mut pending = false;
+    for name in required {
+        let mut found = None;
+        for server in data {
+            match server.get("name").and_then(Value::as_str) {
+                Some(found_name) if found_name == name => {
+                    if found.is_some() {
+                        return RequiredState::Failed;
+                    }
+                    found = Some(server);
+                }
+                _ => {}
+            }
+        }
+        let Some(server) = found else {
+            pending = true;
+            continue;
+        };
+        let Some(status) = server.pointer("/status/status").and_then(Value::as_str) else {
+            return RequiredState::Failed;
+        };
+        match status {
+            "connected" => {}
+            "pending" | "starting" => pending = true,
+            _ => return RequiredState::Failed,
+        }
+    }
+    if pending {
+        RequiredState::Pending
+    } else {
+        RequiredState::Connected
+    }
+}
+
 /// Статус canterlot в ответе `GET /api/mcp`; сразу после старта списка может не быть.
 pub fn state_of(list: &Value) -> McpState {
     let status = list
@@ -369,6 +420,93 @@ mod tests {
         assert_eq!(state_of(&list("canterlot", "needs_auth")), McpState::Failed);
         assert_eq!(state_of(&list("other", "connected")), McpState::Pending);
         assert_eq!(state_of(&json!({"data": []})), McpState::Pending);
+    }
+
+    #[test]
+    fn required_state_accepts_only_documented_connected() {
+        let required = vec!["docs".to_owned()];
+        let status = |value: &str| json!({"data": [{"name": "docs", "status": {"status": value}}]});
+        assert_eq!(
+            required_state(&status("connected"), &required),
+            RequiredState::Connected
+        );
+        assert_eq!(
+            required_state(&status("pending"), &required),
+            RequiredState::Pending
+        );
+        // ready/ok — только отображаемые синонимы снимка, не доказательство для допуска.
+        for not_proof in [
+            "failed",
+            "error",
+            "disconnected",
+            "needs_auth",
+            "ready",
+            "ok",
+            "unknown",
+        ] {
+            assert_eq!(
+                required_state(&status(not_proof), &required),
+                RequiredState::Failed,
+                "{not_proof} must not authorize a required server"
+            );
+        }
+        assert_eq!(
+            required_state(
+                &json!({"data": [
+                    {"name": "docs", "status": {"status": "connected"}},
+                    {"name": "docs", "status": {"status": "connected"}},
+                ]}),
+                &required,
+            ),
+            RequiredState::Failed,
+            "duplicate rows are ambiguous"
+        );
+        assert_eq!(
+            required_state(
+                &json!({"data": [{"name": "other", "status": {"status": "connected"}}]}),
+                &required,
+            ),
+            RequiredState::Pending,
+            "missing server is waited for"
+        );
+        for malformed in [
+            json!({"servers": []}),
+            json!({"data": {}}),
+            json!({"data": [{"name": "docs"}]}),
+            json!({"data": [{"name": "docs", "status": {}}]}),
+            json!({"data": [{"name": "docs", "status": {"status": 1}}]}),
+        ] {
+            assert_eq!(
+                required_state(&malformed, &required),
+                RequiredState::Failed,
+                "{malformed:?}"
+            );
+        }
+        let both = vec!["one".to_owned(), "two".to_owned()];
+        assert_eq!(
+            required_state(
+                &json!({"data": [
+                    {"name": "one", "status": {"status": "connected"}},
+                    {"name": "two", "status": {"status": "pending"}},
+                ]}),
+                &both,
+            ),
+            RequiredState::Pending
+        );
+        assert_eq!(
+            required_state(
+                &json!({"data": [
+                    {"name": "one", "status": {"status": "connected"}},
+                    {"name": "two", "status": {"status": "failed"}},
+                ]}),
+                &both,
+            ),
+            RequiredState::Failed
+        );
+        assert_eq!(
+            required_state(&json!({"data": []}), &[]),
+            RequiredState::Connected
+        );
     }
 
     #[test]
