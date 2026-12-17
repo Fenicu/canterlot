@@ -1309,9 +1309,8 @@ mod tests {
         fs::write(&stale_config, "{\"model\":\"stale/sentinel\"}").unwrap();
         let result = prepare_profile_env_sync(&OpenCodeConfig::default(), &binding, &exec);
         if let Ok(prepared) = result {
-            let active = PathBuf::from(
-                env_text(&prepared.env, "XDG_CONFIG_HOME").expect("XDG_CONFIG_HOME"),
-            );
+            let active =
+                PathBuf::from(env_text(&prepared.env, "XDG_CONFIG_HOME").expect("XDG_CONFIG_HOME"));
             assert_ne!(
                 active, stale_xdg,
                 "stale XDG directory must not become active"
