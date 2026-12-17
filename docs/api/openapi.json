@@ -12857,6 +12857,107 @@
         }
       }
     },
+    "/api/v1/machines/{id}/archive": {
+      "put": {
+        "tags": [
+          "machines"
+        ],
+        "operationId": "put__api_v1_machines__id__archive",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MachineArchiveBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Видимость машины в основном списке",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MachineManagement"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Машины нет у владельца",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            }
+          },
+          "409": {
+            "description": "Машина ожидает подключения, карточка изменилась или ключ занят",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/machines/{id}/claude-histories": {
       "get": {
         "tags": [
@@ -14632,6 +14733,132 @@
           },
           "404": {
             "description": "Машины нет у владельца",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/machines/{id}/revoke": {
+      "post": {
+        "tags": [
+          "machines"
+        ],
+        "summary": "Сеанс браузера не привязан к машине. Не даём из него оборвать собственное исполнение,\nработу несущей или управляемый раннер, которому облачное окно может выдать новый токен.",
+        "operationId": "post__api_v1_machines__id__revoke",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MachineRevokeBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Доступ отозван, видимость не меняется",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MachineManagement"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Нет подтверждения отключения этой машины",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            }
+          },
+          "403": {
+            "description": "Нужен недавний вход владельца",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            }
+          },
+          "404": {
+            "description": "Машины нет у владельца",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            }
+          },
+          "409": {
+            "description": "Машина защищена или занята, карточка изменилась или ключ занят",
             "headers": {
               "X-Server-Time-Ms": {
                 "schema": {
@@ -21691,6 +21918,32 @@
           }
         }
       },
+      "ConsoleStatus": {
+        "type": "object",
+        "description": "Отдельный статус Console API в ленте OpenCode: не влияет на уровень поколения Go.",
+        "required": [
+          "level",
+          "description",
+          "incidents"
+        ],
+        "properties": {
+          "description": {
+            "type": "string",
+            "description": "Причины сбоя Console API словами страницы."
+          },
+          "incidents": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProviderIncident"
+            },
+            "description": "До трёх незакрытых инцидентов Console API."
+          },
+          "level": {
+            "$ref": "#/components/schemas/ProviderStatusLevel",
+            "description": "Уровень службы `console`; `unknown` — данных о ней нет или они устарели."
+          }
+        }
+      },
       "ContentBlock": {
         "oneOf": [
           {
@@ -27728,6 +27981,31 @@
           }
         }
       },
+      "MachineAccess": {
+        "type": "string",
+        "enum": [
+          "pending",
+          "active",
+          "revoked"
+        ]
+      },
+      "MachineArchiveBody": {
+        "type": "object",
+        "required": [
+          "archived",
+          "revision"
+        ],
+        "properties": {
+          "archived": {
+            "type": "boolean"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          }
+        },
+        "additionalProperties": false
+      },
       "MachineCredentialView": {
         "type": "object",
         "description": "Вход провайдера на одной машине учётной записи.",
@@ -27816,6 +28094,31 @@
           }
         }
       },
+      "MachineManagement": {
+        "type": "object",
+        "required": [
+          "archived",
+          "access",
+          "revision",
+          "revoke_supported"
+        ],
+        "properties": {
+          "access": {
+            "$ref": "#/components/schemas/MachineAccess"
+          },
+          "archived": {
+            "type": "boolean"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "revoke_supported": {
+            "type": "boolean",
+            "description": "Возможность отзыва из веба по типу машины. Занятость проверяется при подтверждении."
+          }
+        }
+      },
       "MachineMcpServersView": {
         "type": "object",
         "required": [
@@ -27864,10 +28167,33 @@
           }
         }
       },
+      "MachineRevokeBody": {
+        "type": "object",
+        "required": [
+          "confirm_machine_id",
+          "confirm_disconnect",
+          "revision"
+        ],
+        "properties": {
+          "confirm_disconnect": {
+            "type": "boolean"
+          },
+          "confirm_machine_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          }
+        },
+        "additionalProperties": false
+      },
       "MachineView": {
         "type": "object",
         "required": [
           "id",
+          "management",
           "name",
           "availability",
           "role",
@@ -27973,6 +28299,9 @@
           "limits_ok": {
             "type": "boolean"
           },
+          "management": {
+            "$ref": "#/components/schemas/MachineManagement"
+          },
           "metrics": {
             "oneOf": [
               {
@@ -28072,7 +28401,8 @@
           "cj_journal_sealed",
           "sj_journal_sealed",
           "memory_low",
-          "processes_leaked"
+          "processes_leaked",
+          "opencode_go_missing"
         ]
       },
       "MachinesSnapshot": {
@@ -31632,6 +31962,17 @@
               "type": "string"
             },
             "description": "Важные для харнесса компоненты не в рабочем состоянии."
+          },
+          "console": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ConsoleStatus",
+                "description": "Отдельный статус Console API у OpenCode; отсутствует у остальных провайдеров."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "description": {
             "type": "string",
