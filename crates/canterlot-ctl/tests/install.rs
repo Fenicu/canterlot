@@ -1977,3 +1977,628 @@ async fn install_retry_after_mutating_partial_and_promoted_floor_uses_late_recov
     assert_eq!(still.result, None);
     server.abort();
 }
+
+const INSTALL_PRE_V3_TARGET: &str = "1.77.1";
+
+fn install_v3_release() -> &'static str {
+    ["1.78.0", "1.78.1", "1.78.2", "1.78.3"]
+        .into_iter()
+        .find(|candidate| *candidate != env!("CARGO_PKG_VERSION"))
+        .expect("distinct v3 release")
+}
+
+fn install_v3_hub_bytes() -> Vec<u8> {
+    format!(
+        "restore_generation = {{ version = 3, uuid = \"{}\" }}\n",
+        IDS[2]
+    )
+    .into_bytes()
+}
+
+type InstallV3FloorVariant = (&'static str, Vec<u8>, Option<Vec<u8>>);
+type InstallFloorCase = (&'static str, Option<Vec<u8>>, Option<Vec<u8>>);
+
+fn install_v3_floor_variants() -> Vec<InstallV3FloorVariant> {
+    vec![
+        ("primary alone", install_v3_hub_bytes(), None),
+        (
+            "with v3 witness",
+            install_v3_hub_bytes(),
+            Some(b"version = 3\n".to_vec()),
+        ),
+        (
+            "interrupted v2 witness",
+            install_v3_hub_bytes(),
+            Some(b"version = 2\n".to_vec()),
+        ),
+    ]
+}
+
+fn write_install_floor_files(data_dir: &Path, hub: Option<&[u8]>, witness: Option<&[u8]>) {
+    if let Some(bytes) = hub {
+        write_private_file(&data_dir.join("hub.toml"), bytes);
+    }
+    if let Some(bytes) = witness {
+        write_private_file(&data_dir.join(INSTALL_WITNESS), bytes);
+    }
+}
+
+fn read_install_worker_config(fx: &Fixture, what: &str) -> String {
+    match std::fs::read_to_string(fx.home.join(".config/canterlot/worker.toml")) {
+        Ok(text) => text,
+        Err(_) => panic!("{what}: worker configuration unavailable"),
+    }
+}
+
+fn read_install_worker_token(fx: &Fixture, what: &str) -> String {
+    match std::fs::read_to_string(fx.home.join(".config/canterlot/token")) {
+        Ok(text) => text,
+        Err(_) => panic!("{what}: worker token unavailable"),
+    }
+}
+
+fn expect_install_ok(outcome: Result<canterlot_ctl::install::InstallReport, CtlError>, what: &str) {
+    match outcome {
+        Ok(_) => {}
+        Err(_) => panic!("{what}: install unexpectedly failed"),
+    }
+}
+
+fn expect_install_err(
+    outcome: Result<canterlot_ctl::install::InstallReport, CtlError>,
+    what: &str,
+) -> CtlError {
+    match outcome {
+        Ok(_) => panic!("{what}: install unexpectedly succeeded"),
+        Err(err) => err,
+    }
+}
+
+fn assert_install_current_link(fx: &Fixture, expected: &str, what: &str) {
+    let expected = Path::new("releases").join(expected);
+    assert!(
+        std::fs::read_link(fx.layout.worker_current()).is_ok_and(|got| got == expected),
+        "{what}: worker current link changed"
+    );
+}
+
+fn assert_install_floor_unchanged(
+    data_dir: &Path,
+    hub: &Option<Vec<u8>>,
+    witness: &Option<Vec<u8>>,
+    what: &str,
+) {
+    assert!(
+        std::fs::read(data_dir.join("hub.toml")).ok() == *hub,
+        "{what}: hub metadata changed"
+    );
+    assert!(
+        std::fs::read(data_dir.join(INSTALL_WITNESS)).ok() == *witness,
+        "{what}: floor witness changed"
+    );
+}
+
+fn assert_install_worker_files_unchanged(
+    fx: &Fixture,
+    config_before: &str,
+    token_before: &str,
+    what: &str,
+) {
+    let config = std::fs::read_to_string(fx.home.join(".config/canterlot/worker.toml")).ok();
+    assert!(
+        config.as_deref() == Some(config_before),
+        "{what}: worker configuration changed"
+    );
+    let token = std::fs::read_to_string(fx.home.join(".config/canterlot/token")).ok();
+    assert!(
+        token.as_deref() == Some(token_before),
+        "{what}: worker token changed"
+    );
+}
+
+fn assert_no_worker_service_changes(fx: &Fixture, what: &str) {
+    let calls = fx.runner.calls();
+    assert!(
+        !calls.iter().any(|c| {
+            c.as_user.as_deref() == Some("worker")
+                && c.program == "systemctl"
+                && c.args.iter().any(|a| a == "enable" || a == "restart")
+        }),
+        "{what}: unexpected worker service change"
+    );
+}
+
+#[tokio::test]
+async fn install_v2_floor_allows_pre_v3_target() {
+    let target = INSTALL_PRE_V3_TARGET;
+    let fx = fixture_at(target);
+    kept_identity(&fx, MACHINE);
+    answer_machine_credentials(&fx, Arc::new(AtomicBool::new(true)));
+    let data_dir = private_worker_data_dir(&fx.home);
+    write_private_file(
+        &data_dir.join("hub.toml"),
+        format!(
+            "restore_generation = {{ version = 2, uuid = \"{}\" }}\n",
+            IDS[2]
+        )
+        .as_bytes(),
+    );
+    write_private_file(&data_dir.join(INSTALL_WITNESS), b"version = 2\n");
+    let hub_before = std::fs::read(data_dir.join("hub.toml")).ok();
+    let witness_before = std::fs::read(data_dir.join(INSTALL_WITNESS)).ok();
+    let release = tempfile::tempdir().unwrap();
+    release_dir(release.path(), target);
+    let mut a = args();
+    a.from_dir = Some(release.path().to_path_buf());
+    expect_install_ok(
+        install(a, &fx.layout, &fx.runner, &offline_source(), &host()).await,
+        "v2 pre-v3 install",
+    );
+    assert_install_current_link(&fx, target, "v2 pre-v3 install");
+    assert!(
+        fx.layout.worker_unit().is_file(),
+        "v2 pre-v3 install: unit missing"
+    );
+    assert_install_floor_unchanged(&data_dir, &hub_before, &witness_before, "v2 pre-v3 install");
+    assert!(
+        !data_dir.join(INSTALL_ROLLBACK).exists(),
+        "v2 pre-v3 install: rollback marker left"
+    );
+}
+
+#[tokio::test]
+async fn install_v3_floor_allows_v3_target_and_preserves_primary_and_witness() {
+    let target = install_v3_release();
+    for (name, hub, witness) in install_v3_floor_variants() {
+        let fx = fixture_at(target);
+        kept_identity(&fx, MACHINE);
+        answer_machine_credentials(&fx, Arc::new(AtomicBool::new(true)));
+        let data_dir = private_worker_data_dir(&fx.home);
+        write_install_floor_files(&data_dir, Some(&hub), witness.as_deref());
+        let hub_before = std::fs::read(data_dir.join("hub.toml")).ok();
+        let witness_before = std::fs::read(data_dir.join(INSTALL_WITNESS)).ok();
+        let config_before = read_install_worker_config(&fx, name);
+        let token_before = read_install_worker_token(&fx, name);
+        let release = tempfile::tempdir().unwrap();
+        release_dir(release.path(), target);
+        let mut a = args();
+        a.from_dir = Some(release.path().to_path_buf());
+        expect_install_ok(
+            install(a, &fx.layout, &fx.runner, &offline_source(), &host()).await,
+            name,
+        );
+        assert_install_current_link(&fx, target, name);
+        assert!(fx.layout.worker_unit().is_file(), "{name}: unit missing");
+        assert_install_floor_unchanged(&data_dir, &hub_before, &witness_before, name);
+        assert!(
+            !data_dir.join(INSTALL_ROLLBACK).exists(),
+            "{name}: rollback marker left"
+        );
+        assert_install_worker_files_unchanged(&fx, &config_before, &token_before, name);
+    }
+}
+
+#[tokio::test]
+async fn install_refuses_pre_v3_target_on_v3_floor_variants() {
+    let target = INSTALL_PRE_V3_TARGET;
+    for (name, hub, witness) in install_v3_floor_variants() {
+        let fx = fixture_at(target);
+        kept_identity(&fx, MACHINE);
+        answer_machine_credentials(&fx, Arc::new(AtomicBool::new(true)));
+        let data_dir = private_worker_data_dir(&fx.home);
+        write_install_floor_files(&data_dir, Some(&hub), witness.as_deref());
+        let hub_before = std::fs::read(data_dir.join("hub.toml")).ok();
+        let witness_before = std::fs::read(data_dir.join(INSTALL_WITNESS)).ok();
+        let config_before = read_install_worker_config(&fx, name);
+        let token_before = read_install_worker_token(&fx, name);
+        let release = tempfile::tempdir().unwrap();
+        release_dir(release.path(), target);
+        let mut a = args();
+        a.from_dir = Some(release.path().to_path_buf());
+        let err = expect_install_err(
+            install(a, &fx.layout, &fx.runner, &offline_source(), &host()).await,
+            name,
+        );
+        let text = err.to_string();
+        assert!(
+            text.to_lowercase().contains("floor") && text.contains("1.78"),
+            "{name}: expected floor reason requiring 1.78"
+        );
+        assert!(
+            !fx.layout.worker_current().exists(),
+            "{name}: current link created"
+        );
+        assert!(
+            !fx.layout.worker_unit().exists(),
+            "{name}: worker unit created"
+        );
+        assert_install_floor_unchanged(&data_dir, &hub_before, &witness_before, name);
+        assert!(
+            !data_dir.join(INSTALL_ROLLBACK).exists(),
+            "{name}: rollback marker written"
+        );
+        assert_install_worker_files_unchanged(&fx, &config_before, &token_before, name);
+        assert_no_worker_service_changes(&fx, name);
+        let rec = match ops::latest(&fx.layout.ops_dir()) {
+            Ok(Some(rec)) => rec,
+            _ => panic!("{name}: operation record missing"),
+        };
+        assert!(
+            matches!(rec.result, Some(OpResult::FailedBeforeChange { .. })),
+            "{name}: expected failed before change"
+        );
+    }
+}
+
+#[tokio::test]
+async fn install_refuses_ambiguous_floor_metadata_for_v3_target() {
+    let target = install_v3_release();
+    let v2_hub = format!(
+        "restore_generation = {{ version = 2, uuid = \"{}\" }}\n",
+        IDS[2]
+    )
+    .into_bytes();
+    let plain_hub = format!("restore_generation = \"{}\"\n", IDS[2]).into_bytes();
+    let v3_hub = install_v3_hub_bytes();
+    let cases: Vec<InstallFloorCase> = vec![
+        (
+            "v2 primary with v3 witness",
+            Some(v2_hub),
+            Some(b"version = 3\n".to_vec()),
+        ),
+        (
+            "plain primary with v3 witness",
+            Some(plain_hub),
+            Some(b"version = 3\n".to_vec()),
+        ),
+        (
+            "missing primary with v3 witness",
+            None,
+            Some(b"version = 3\n".to_vec()),
+        ),
+        (
+            "unknown primary version",
+            Some(
+                format!(
+                    "restore_generation = {{ version = 4, uuid = \"{}\" }}\n",
+                    IDS[2]
+                )
+                .into_bytes(),
+            ),
+            Some(b"version = 3\n".to_vec()),
+        ),
+        (
+            "unknown witness version",
+            Some(v3_hub),
+            Some(b"version = 4\n".to_vec()),
+        ),
+        (
+            "malformed hub",
+            Some(b"not valid metadata\n".to_vec()),
+            None,
+        ),
+    ];
+    for (name, hub, witness) in cases {
+        let fx = fixture_at(target);
+        kept_identity(&fx, MACHINE);
+        answer_machine_credentials(&fx, Arc::new(AtomicBool::new(true)));
+        let data_dir = private_worker_data_dir(&fx.home);
+        write_install_floor_files(&data_dir, hub.as_deref(), witness.as_deref());
+        let hub_before = std::fs::read(data_dir.join("hub.toml")).ok();
+        let witness_before = std::fs::read(data_dir.join(INSTALL_WITNESS)).ok();
+        let config_before = read_install_worker_config(&fx, name);
+        let token_before = read_install_worker_token(&fx, name);
+        let release = tempfile::tempdir().unwrap();
+        release_dir(release.path(), target);
+        let mut a = args();
+        a.from_dir = Some(release.path().to_path_buf());
+        let err = expect_install_err(
+            install(a, &fx.layout, &fx.runner, &offline_source(), &host()).await,
+            name,
+        );
+        let text = err.to_string();
+        assert!(
+            text.to_lowercase().contains("floor"),
+            "{name}: expected floor-specific refusal reason"
+        );
+        assert!(
+            !fx.layout.worker_current().exists(),
+            "{name}: current link created"
+        );
+        assert!(
+            !fx.layout.worker_unit().exists(),
+            "{name}: worker unit created"
+        );
+        assert_install_floor_unchanged(&data_dir, &hub_before, &witness_before, name);
+        assert!(
+            !data_dir.join(INSTALL_ROLLBACK).exists(),
+            "{name}: rollback marker written"
+        );
+        assert_install_worker_files_unchanged(&fx, &config_before, &token_before, name);
+        assert_no_worker_service_changes(&fx, name);
+    }
+}
+
+#[tokio::test]
+async fn install_refuses_pre_v3_target_when_v3_appears_before_worker_switch() {
+    let target = INSTALL_PRE_V3_TARGET;
+    let fx = fixture_at(target);
+    kept_identity(&fx, MACHINE);
+    answer_machine_credentials(&fx, Arc::new(AtomicBool::new(true)));
+    let data_dir = private_worker_data_dir(&fx.home);
+    write_private_file(
+        &data_dir.join("hub.toml"),
+        format!(
+            "restore_generation = {{ version = 2, uuid = \"{}\" }}\n",
+            IDS[2]
+        )
+        .as_bytes(),
+    );
+    write_private_file(&data_dir.join(INSTALL_WITNESS), b"version = 2\n");
+    let promote_dir = data_dir.clone();
+    fx.runner.respond(move |cmd| {
+        if cmd.program == "docker"
+            && has(cmd, &["compose"])
+            && cmd.args.last().map(String::as_str) == Some("postgres")
+        {
+            write_private_file(&promote_dir.join("hub.toml"), &install_v3_hub_bytes());
+            write_private_file(&promote_dir.join(INSTALL_WITNESS), b"version = 3\n");
+            return Some(Output::ok(""));
+        }
+        None
+    });
+    let config_before = read_install_worker_config(&fx, "install v3 race");
+    let token_before = read_install_worker_token(&fx, "install v3 race");
+    let release = tempfile::tempdir().unwrap();
+    release_dir(release.path(), target);
+    let mut a = args();
+    a.from_dir = Some(release.path().to_path_buf());
+    let err = expect_install_err(
+        install(a, &fx.layout, &fx.runner, &offline_source(), &host()).await,
+        "install v3 race",
+    );
+    let text = err.to_string();
+    assert!(
+        text.to_lowercase().contains("floor") || text.contains("1.78"),
+        "install v3 race: expected floor refusal reason"
+    );
+    assert!(
+        !fx.layout.worker_current().exists(),
+        "install v3 race: current link created"
+    );
+    assert!(
+        !fx.layout.worker_unit().exists(),
+        "install v3 race: worker unit created"
+    );
+    assert!(
+        std::fs::read(data_dir.join("hub.toml")).ok() == Some(install_v3_hub_bytes()),
+        "install v3 race: hub metadata changed"
+    );
+    assert!(
+        std::fs::read(data_dir.join(INSTALL_WITNESS)).ok() == Some(b"version = 3\n".to_vec()),
+        "install v3 race: floor witness changed"
+    );
+    assert!(
+        !data_dir.join(INSTALL_ROLLBACK).exists(),
+        "install v3 race: rollback marker written"
+    );
+    assert_install_worker_files_unchanged(&fx, &config_before, &token_before, "install v3 race");
+    assert_no_worker_service_changes(&fx, "install v3 race");
+    let rec = match ops::latest(&fx.layout.ops_dir()) {
+        Ok(Some(rec)) => rec,
+        _ => panic!("install v3 race: operation record missing"),
+    };
+    assert!(
+        matches!(rec.result, Some(OpResult::NeedsOwner { .. })),
+        "install v3 race: expected needs owner"
+    );
+}
+
+fn private_install_dir(path: &Path) {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .unwrap();
+}
+
+fn kept_identity_at(fx: &Fixture, id: &str, data_dir: &Path) {
+    let config = fx.home.join(".config/canterlot");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("worker.toml"),
+        format!(
+            "machine_id = \"{id}\"\nhub_url = \"https://localhost:7443\"\ninstallation_id = \"{}\"\nrestore_generation = \"{}\"\ndata_dir = \"{}\"\n",
+            IDS[1],
+            IDS[2],
+            data_dir.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(config.join("token"), "kept-token").unwrap();
+}
+
+fn ambiguous_v3_witness_bytes() -> (Vec<u8>, Vec<u8>) {
+    (
+        format!(
+            "restore_generation = {{ version = 2, uuid = \"{}\" }}\n",
+            IDS[2]
+        )
+        .into_bytes(),
+        b"version = 3\n".to_vec(),
+    )
+}
+
+#[tokio::test]
+async fn install_v3_target_checks_default_dir_with_inactive_retained_identity() {
+    let target = install_v3_release();
+    let fx = fixture_at(target);
+    let custom = fx.home.join("custom-retained");
+    private_install_dir(&custom);
+    let default = private_worker_data_dir(&fx.home);
+    kept_identity_at(&fx, MACHINE, &custom);
+    answer_machine_credentials(&fx, Arc::new(AtomicBool::new(false)));
+    let (bad_hub, bad_witness) = ambiguous_v3_witness_bytes();
+    write_install_floor_files(&default, Some(&bad_hub), Some(&bad_witness));
+    let safe_hub = format!("restore_generation = \"{}\"\n", IDS[2]).into_bytes();
+    write_private_file(&custom.join("hub.toml"), &safe_hub);
+    let custom_hub_before = std::fs::read(custom.join("hub.toml")).ok();
+    let custom_witness_before = std::fs::read(custom.join(INSTALL_WITNESS)).ok();
+    let default_hub_before = std::fs::read(default.join("hub.toml")).ok();
+    let default_witness_before = std::fs::read(default.join(INSTALL_WITNESS)).ok();
+    let config_before =
+        std::fs::read_to_string(fx.home.join(".config/canterlot/worker.toml")).unwrap();
+    let token_before = std::fs::read_to_string(fx.home.join(".config/canterlot/token")).unwrap();
+    let release = tempfile::tempdir().unwrap();
+    release_dir(release.path(), target);
+    let mut a = args();
+    a.from_dir = Some(release.path().to_path_buf());
+    let err = expect_install_err(
+        install(a, &fx.layout, &fx.runner, &offline_source(), &host()).await,
+        "inactive identity default floor",
+    );
+    let text = err.to_string();
+    assert!(
+        text.to_lowercase().contains("floor"),
+        "inactive identity default floor: expected floor-specific failure"
+    );
+    assert!(
+        !fx.layout.worker_current().exists(),
+        "inactive identity default floor: worker current created"
+    );
+    assert!(
+        !fx.layout.worker_unit().exists(),
+        "inactive identity default floor: worker unit created"
+    );
+    assert_install_floor_unchanged(
+        &custom,
+        &custom_hub_before,
+        &custom_witness_before,
+        "inactive identity default floor custom",
+    );
+    assert_install_floor_unchanged(
+        &default,
+        &default_hub_before,
+        &default_witness_before,
+        "inactive identity default floor default",
+    );
+    assert_install_worker_files_unchanged(
+        &fx,
+        &config_before,
+        &token_before,
+        "inactive identity default floor",
+    );
+    assert_no_worker_service_changes(&fx, "inactive identity default floor");
+}
+
+#[tokio::test]
+async fn install_v3_target_checks_retained_custom_dir_when_inactive() {
+    let target = install_v3_release();
+    let fx = fixture_at(target);
+    let custom = fx.home.join("custom-retained-bad");
+    private_install_dir(&custom);
+    let default = private_worker_data_dir(&fx.home);
+    kept_identity_at(&fx, MACHINE, &custom);
+    answer_machine_credentials(&fx, Arc::new(AtomicBool::new(false)));
+    let (bad_hub, bad_witness) = ambiguous_v3_witness_bytes();
+    write_install_floor_files(&custom, Some(&bad_hub), Some(&bad_witness));
+    let safe_hub = format!("restore_generation = \"{}\"\n", IDS[2]).into_bytes();
+    write_private_file(&default.join("hub.toml"), &safe_hub);
+    let custom_hub_before = std::fs::read(custom.join("hub.toml")).ok();
+    let custom_witness_before = std::fs::read(custom.join(INSTALL_WITNESS)).ok();
+    let default_hub_before = std::fs::read(default.join("hub.toml")).ok();
+    let config_before =
+        std::fs::read_to_string(fx.home.join(".config/canterlot/worker.toml")).unwrap();
+    let token_before = std::fs::read_to_string(fx.home.join(".config/canterlot/token")).unwrap();
+    let release = tempfile::tempdir().unwrap();
+    release_dir(release.path(), target);
+    let mut a = args();
+    a.from_dir = Some(release.path().to_path_buf());
+    let err = expect_install_err(
+        install(a, &fx.layout, &fx.runner, &offline_source(), &host()).await,
+        "inactive identity custom floor",
+    );
+    let text = err.to_string();
+    assert!(
+        text.to_lowercase().contains("floor"),
+        "inactive identity custom floor: expected floor-specific failure"
+    );
+    assert!(
+        !fx.layout.worker_current().exists(),
+        "inactive identity custom floor: worker current created"
+    );
+    assert!(
+        !fx.layout.worker_unit().exists(),
+        "inactive identity custom floor: worker unit created"
+    );
+    assert_install_floor_unchanged(
+        &custom,
+        &custom_hub_before,
+        &custom_witness_before,
+        "inactive identity custom floor custom",
+    );
+    assert!(
+        std::fs::read(default.join("hub.toml")).ok() == default_hub_before,
+        "inactive identity custom floor: default hub metadata changed"
+    );
+    assert_install_worker_files_unchanged(
+        &fx,
+        &config_before,
+        &token_before,
+        "inactive identity custom floor",
+    );
+    assert_no_worker_service_changes(&fx, "inactive identity custom floor");
+}
+
+#[tokio::test]
+async fn install_v3_target_with_active_retained_identity_checks_only_effective_custom_dir() {
+    let target = install_v3_release();
+    let fx = fixture_at(target);
+    let custom = fx.home.join("custom-active");
+    private_install_dir(&custom);
+    let default = private_worker_data_dir(&fx.home);
+    kept_identity_at(&fx, MACHINE, &custom);
+    answer_machine_credentials(&fx, Arc::new(AtomicBool::new(true)));
+    let (bad_hub, bad_witness) = ambiguous_v3_witness_bytes();
+    write_install_floor_files(&default, Some(&bad_hub), Some(&bad_witness));
+    let safe_hub = format!("restore_generation = \"{}\"\n", IDS[2]).into_bytes();
+    write_private_file(&custom.join("hub.toml"), &safe_hub);
+    let custom_hub_before = std::fs::read(custom.join("hub.toml")).ok();
+    let default_hub_before = std::fs::read(default.join("hub.toml")).ok();
+    let default_witness_before = std::fs::read(default.join(INSTALL_WITNESS)).ok();
+    let config_before =
+        std::fs::read_to_string(fx.home.join(".config/canterlot/worker.toml")).unwrap();
+    let token_before = std::fs::read_to_string(fx.home.join(".config/canterlot/token")).unwrap();
+    let release = tempfile::tempdir().unwrap();
+    release_dir(release.path(), target);
+    let mut a = args();
+    a.from_dir = Some(release.path().to_path_buf());
+    expect_install_ok(
+        install(a, &fx.layout, &fx.runner, &offline_source(), &host()).await,
+        "active identity effective custom floor",
+    );
+    assert_install_current_link(&fx, target, "active identity effective custom floor");
+    assert!(
+        fx.layout.worker_unit().is_file(),
+        "active identity effective custom floor: unit missing"
+    );
+    assert!(
+        std::fs::read(custom.join("hub.toml")).ok() == custom_hub_before,
+        "active identity effective custom floor: effective hub metadata changed"
+    );
+    assert!(
+        std::fs::read(default.join("hub.toml")).ok() == default_hub_before,
+        "active identity effective custom floor: unused default hub metadata changed"
+    );
+    assert!(
+        std::fs::read(default.join(INSTALL_WITNESS)).ok() == default_witness_before,
+        "active identity effective custom floor: unused default witness changed"
+    );
+    assert_install_worker_files_unchanged(
+        &fx,
+        &config_before,
+        &token_before,
+        "active identity effective custom floor",
+    );
+}

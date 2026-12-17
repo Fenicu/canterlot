@@ -855,18 +855,14 @@ pub async fn join(
 
 fn join_floor_data_dirs(
     layout: &Layout,
-    version: &Version,
     resume: bool,
     prior: &[PathBuf],
 ) -> Result<Vec<PathBuf>, CtlError> {
-    if worker_floor::floor_aware(version.as_str()) {
-        return Ok(Vec::new());
-    }
     let mut data_dirs = prior.to_vec();
     if resume || layout.worker_config_dir().join("worker.toml").is_file() {
         let existing = worker_floor::configured_data_dir(layout).map_err(|detail| {
             CtlError::Other(format!(
-                "worker_reader_floor_data_dir: {detail}; refusing pre-floor join on retained or replace state"
+                "worker_reader_floor_data_dir: {detail}; refusing join on retained or replace state"
             ))
         })?;
         if !data_dirs.contains(&existing) {
@@ -894,6 +890,9 @@ fn workdir_owned_marker_preexisting(data_dir: &Path, operation: &str) -> bool {
 fn cleanup_owned_join_gates(gates: &[PreFloorSwitch], operation: &str) -> Result<(), String> {
     let mut errors = Vec::new();
     for gate in gates {
+        if !gate.owned {
+            continue;
+        }
         if let Err(detail) = worker_floor::remove_owned_intent(&gate.data_dir, operation) {
             errors.push(detail);
         }
@@ -915,7 +914,7 @@ fn cleanup_join_gates_on_failure(
     let mut errors = Vec::new();
     let mut preserved = preserve_all || extra_preserved;
     for gate in gates {
-        if gate.preexisting || preserve_all {
+        if gate.preexisting || preserve_all || !gate.owned {
             preserved = true;
             continue;
         }
@@ -938,15 +937,24 @@ fn open_join_floor_gates(
     data_dirs: &[PathBuf],
     operation: &str,
     preserve_all: bool,
+    target: &str,
 ) -> Result<Vec<PreFloorSwitch>, CtlError> {
     let mut gates = Vec::new();
     for data_dir in data_dirs {
         let preexisting = workdir_owned_marker_preexisting(data_dir, operation);
-        match worker_floor::open_pre_floor_switch(data_dir, operation) {
-            Ok(mut gate) => {
+        let opened = if worker_floor::v3_capable(target) {
+            worker_floor::check_target_floor_under_lock(data_dir, target).map(|()| None)
+        } else if worker_floor::floor_aware(target) {
+            worker_floor::open_pre_v3_switch(data_dir, operation, target).map(Some)
+        } else {
+            worker_floor::open_pre_floor_switch(data_dir, operation).map(Some)
+        };
+        match opened {
+            Ok(Some(mut gate)) => {
                 gate.preexisting = preexisting;
                 gates.push(gate);
             }
+            Ok(None) => {}
             Err(detail) => {
                 return Err(cleanup_join_gates_on_failure(
                     &gates,
@@ -975,7 +983,7 @@ fn fail_prechange(
     let mut errors = Vec::new();
     let mut preserved = preserve_all;
     for gate in gates {
-        if gate.preexisting || preserve_all {
+        if gate.preexisting || preserve_all || !gate.owned {
             preserved = true;
             continue;
         }
@@ -1035,15 +1043,14 @@ async fn run(
         Some(prepare_hub(args, addr).await?)
     };
 
-    let gate_dirs =
-        join_floor_data_dirs(layout, version, identity_owned, &rec.details.join_gate_dirs)?;
+    let gate_dirs = join_floor_data_dirs(layout, identity_owned, &rec.details.join_gate_dirs)?;
     rec.details.join_gate_dirs = gate_dirs.clone();
     if rec.history.iter().any(|(_, phase)| phase == "release") {
         ops::checkpoint(ops_dir, rec)?;
     } else {
         ops::advance(ops_dir, rec, "release")?;
     }
-    let gates = open_join_floor_gates(&gate_dirs, &rec.id.0, prior_switch)?;
+    let gates = open_join_floor_gates(&gate_dirs, &rec.id.0, prior_switch, version.as_str())?;
 
     let assets = release::asset_names(version);
     let release_bin = layout.worker_release(version).join("bin/canterlot-worker");

@@ -6,6 +6,9 @@
 //! новая сборка подключилась к хабу и подхватила каждое исполнение, жившее до перезапуска.
 //! Иначе ссылка возвращается назад.
 
+#[cfg(debug_assertions)]
+use std::cell::RefCell;
+
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
@@ -23,6 +26,55 @@ use crate::{
     worker::{self, IN_UNIT_ENV, WorkerHost, WorkerStatus, version_key},
     worker_floor::{self, PreFloorSwitch, ReaderFloorState, RollbackIntent},
 };
+
+#[cfg(debug_assertions)]
+type SwitchHook = Box<dyn Fn()>;
+#[cfg(debug_assertions)]
+type SwitchHookSlot = RefCell<Option<SwitchHook>>;
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static BEFORE_FORWARD_SWITCH: SwitchHookSlot = const { RefCell::new(None) };
+    static BEFORE_ROLLBACK_SWITCH: SwitchHookSlot = const { RefCell::new(None) };
+}
+
+/// Тестовый шов непосредственно перед разрушительной сменой ссылки вперёд.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn set_before_forward_switch_hook(hook: impl Fn() + 'static) {
+    BEFORE_FORWARD_SWITCH.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+/// Тестовый шов непосредственно перед разрушительной сменой ссылки назад.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn set_before_rollback_switch_hook(hook: impl Fn() + 'static) {
+    BEFORE_ROLLBACK_SWITCH.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(debug_assertions)]
+fn run_before_forward_switch_hook() {
+    BEFORE_FORWARD_SWITCH.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().take() {
+            hook();
+        }
+    });
+}
+
+#[cfg(debug_assertions)]
+fn run_before_rollback_switch_hook() {
+    BEFORE_ROLLBACK_SWITCH.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().take() {
+            hook();
+        }
+    });
+}
+
+#[cfg(not(debug_assertions))]
+fn run_before_forward_switch_hook() {}
+
+#[cfg(not(debug_assertions))]
+fn run_before_rollback_switch_hook() {}
 
 /// Имя каталога релиза, на который указывает ссылка (любое: старые выкладки называли по sha).
 fn link_name(link: &Path) -> Option<String> {
@@ -95,15 +147,15 @@ async fn launch_in_unit(
     target: &Version,
 ) -> Result<OpResult, CtlError> {
     let own = Version::parse(env!("CARGO_PKG_VERSION"))?;
-    let target_pre_floor = !worker_floor::floor_aware(target.as_str());
+    let target_pre_v3 = !worker_floor::v3_capable(target.as_str());
     let ctl = if *target == own {
         match &host.self_exe {
             Some(exe) => worker::install_ctl(layout, exe, target)?,
             None => layout.worker_ctl(target),
         }
-    } else if target_pre_floor {
-        // Решение о до-барьерном релизе остаётся у этой осведомлённой утилиты под её
-        // собственным номером: старый ctl целевого выпуска не умеет проверять барьер.
+    } else if target_pre_v3 {
+        // Целевой ctl до 1.78 не знает о третьем барьере и не может сериализовать
+        // смену ссылки с одновременным переходом хранилища; решение остаётся у этой утилиты.
         match &host.self_exe {
             Some(exe) => worker::install_ctl(layout, exe, &own)?,
             None => {
@@ -113,7 +165,7 @@ async fn launch_in_unit(
                     installed
                 } else {
                     return Err(CtlError::Other(format!(
-                        "aware_controller_unavailable: an aware controller ({own}) is required to switch to pre-floor target {target}"
+                        "aware_controller_unavailable: an aware controller ({own}) is required to switch to pre-v3 target {target}"
                     )));
                 }
             }
@@ -460,6 +512,23 @@ fn configured_data_dir_gate(layout: &Layout) -> Result<PathBuf, CtlError> {
         .map_err(|detail| CtlError::Other(format!("worker_reader_floor_data_dir: {detail}")))
 }
 
+fn check_forward_floor_under_lock(data_dir: &Path, target: &Version) -> Result<(), String> {
+    let _lock = worker_floor::lock_data_dir(data_dir)
+        .map_err(|detail| format!("worker_reader_floor_data_dir: {detail}"))?;
+    match worker_floor::inspect_reader_floor(data_dir) {
+        ReaderFloorState::Absent => Ok(()),
+        ReaderFloorState::Present(floor)
+            if worker_floor::satisfies_floor(target.as_str(), floor) =>
+        {
+            Ok(())
+        }
+        ReaderFloorState::Present(floor) => Err(worker_floor::required_floor_error(floor)),
+        ReaderFloorState::Ambiguous(detail) => {
+            Err(format!("worker_reader_floor_ambiguous: {detail}"))
+        }
+    }
+}
+
 fn prepare_pre_floor_switch(layout: &Layout, operation: &str) -> Result<PreFloorSwitch, CtlError> {
     let data_dir = configured_data_dir_gate(layout)?;
     worker_floor::open_pre_floor_switch(&data_dir, operation).map_err(CtlError::Other)
@@ -484,7 +553,7 @@ fn rollback_refused(
                 link_observation(layout)
             ),
             format!(
-                "recover forward: fix the new worker and install a compatible floor-aware release (1.76.0 or newer) instead of starting {}; do not delete or rewrite the worker data marker or witness and do not restore an older database or data directory",
+                "recover forward: fix the new worker and install a compatible floor-aware release (1.78.0 or newer for reader floor version 3; 1.76.0 or newer for version 2) instead of starting {}; do not delete or rewrite the worker data marker or witness and do not restore an older database or data directory",
                 previous.display()
             ),
         ],
@@ -560,20 +629,34 @@ async fn rollback_failed_update(
     let existing_intent = worker_floor::inspect_rollback_intent(&data_dir);
     match &floor {
         ReaderFloorState::Ambiguous(detail) => {
-            return rollback_refused(layout, target, previous, reason, detail.clone());
-        }
-        ReaderFloorState::Present if !previous_floor_aware => {
             return rollback_refused(
                 layout,
                 target,
                 previous,
                 reason,
-                "the worker data store has a reader floor that the previous release cannot read"
-                    .into(),
+                format!("worker reader floor metadata is ambiguous: {detail}"),
             );
         }
-        ReaderFloorState::Present | ReaderFloorState::Absent => {}
+        ReaderFloorState::Present(floor)
+            if !worker_floor::path_satisfies_floor(previous, *floor) =>
+        {
+            return rollback_refused(
+                layout,
+                target,
+                previous,
+                reason,
+                format!(
+                    "the worker data store has reader floor version {} that the previous release cannot read; version {} or newer is required",
+                    floor.generation_version(),
+                    floor.min_version_text()
+                ),
+            );
+        }
+        ReaderFloorState::Present(_) | ReaderFloorState::Absent => {}
     }
+    let needs_v3_guard =
+        !worker_floor::path_v3_capable(previous) && worker_floor::v3_capable(target.as_str());
+    let needs_intent = pre_floor_intent.is_some() || !previous_floor_aware || needs_v3_guard;
     let mut owned_marker = false;
     if pre_floor_intent.is_some() {
         match existing_intent {
@@ -599,7 +682,7 @@ async fn rollback_failed_update(
                 return rollback_refused(layout, target, previous, reason, detail);
             }
         }
-    } else if !previous_floor_aware {
+    } else if needs_intent {
         match existing_intent {
             RollbackIntent::Absent => {
                 if let Err(detail) = worker_floor::write_rollback_intent(&data_dir, operation) {
@@ -640,6 +723,7 @@ async fn rollback_failed_update(
     // Намерение уже сохранено на диске; блокировку отпускаем до переключения и
     // перезапуска, чтобы шумный воркер не ждал её дольше короткой проверки.
     drop(lock);
+    run_before_rollback_switch_hook();
 
     match fsx::replace_symlink_synced(previous, &layout.worker_current()) {
         Ok(()) => {}
@@ -671,7 +755,7 @@ async fn rollback_failed_update(
                 );
             }
             steps.push(
-                "fix filesystem durability, then recover forward by installing a compatible floor-aware release (1.76.0 or newer); reboot may revert current to the target release, so do not rely on the link until it is durably confirmed"
+                "fix filesystem durability, then recover forward by installing a compatible floor-aware release (1.78.0 or newer for reader floor version 3; 1.76.0 or newer for version 2); reboot may revert current to the target release, so do not rely on the link until it is durably confirmed"
                     .into(),
             );
             steps.push(
@@ -705,7 +789,7 @@ async fn rollback_failed_update(
                 .into(),
         );
         steps.push(
-            "if the previous worker cannot be safely verified, recover forward by installing a compatible floor-aware release (1.76.0 or newer); do not manually start an older release or delete the marker blindly"
+            "if the previous worker cannot be safely verified, recover forward by installing a compatible floor-aware release (1.78.0 or newer for reader floor version 3; 1.76.0 or newer for version 2); do not manually start an older release or delete the marker blindly"
                 .into(),
         );
         return OpResult::NeedsOwner { steps };
@@ -739,7 +823,7 @@ async fn rollback_failed_update(
             );
         }
         steps.push(
-            "check `canterlot-worker status --json --config ~/.config/canterlot/worker.toml` and journalctl; recover forward with a compatible floor-aware release (1.76.0 or newer)"
+            "check `canterlot-worker status --json --config ~/.config/canterlot/worker.toml` and journalctl; recover forward with a compatible floor-aware release (1.78.0 or newer for reader floor version 3; 1.76.0 or newer for version 2)"
                 .into(),
         );
         return OpResult::NeedsOwner { steps };
@@ -783,6 +867,56 @@ fn finish_success_marker(
     pre_floor_intent: Option<&PreFloorSwitch>,
 ) -> Option<OpResult> {
     if let Some(guard) = pre_floor_intent {
+        let lock = match worker_floor::lock_data_dir(&guard.data_dir) {
+            Ok(lock) => lock,
+            Err(detail) => {
+                return Some(OpResult::NeedsOwner {
+                    steps: vec![
+                        format!(
+                            "updated to {target} and verified the worker, but the worker data directory cannot be locked for marker verification: {detail}"
+                        ),
+                        format!(
+                            "{}; the owned rollback marker was preserved; do not report success while it remains",
+                            link_observation(layout)
+                        ),
+                        "inspect the marker and recover forward with a compatible release after locking the worker data directory".into(),
+                    ],
+                });
+            }
+        };
+        match worker_floor::inspect_reader_floor(&guard.data_dir) {
+            ReaderFloorState::Ambiguous(detail) => {
+                return Some(OpResult::NeedsOwner {
+                    steps: vec![
+                        format!(
+                            "updated to {target} and verified the worker, but the worker reader floor metadata is ambiguous: {detail}"
+                        ),
+                        format!(
+                            "{}; the owned rollback marker was preserved; inspect the metadata and recover forward without rewriting it",
+                            link_observation(layout)
+                        ),
+                    ],
+                });
+            }
+            ReaderFloorState::Present(floor)
+                if !worker_floor::satisfies_floor(target.as_str(), floor) =>
+            {
+                return Some(OpResult::NeedsOwner {
+                    steps: vec![
+                        format!(
+                            "updated to {target} and verified the worker, but the worker data store has reader floor version {}; install version {} or newer forward instead of using this release",
+                            floor.generation_version(),
+                            floor.min_version_text()
+                        ),
+                        format!(
+                            "{}; the owned rollback marker was preserved; do not delete or rewrite the reader floor metadata",
+                            link_observation(layout)
+                        ),
+                    ],
+                });
+            }
+            ReaderFloorState::Present(_) | ReaderFloorState::Absent => {}
+        }
         if let Err(detail) = worker_floor::remove_owned_intent(&guard.data_dir, operation) {
             return Some(OpResult::NeedsOwner {
                 steps: vec![
@@ -793,11 +927,12 @@ fn finish_success_marker(
                         "{}; do not report success while the first-use API may be blocked",
                         link_observation(layout)
                     ),
-                    "inspect the marker and remove only the marker owned by this operation, or recover forward with a compatible floor-aware release"
+                    "inspect the marker and remove only the marker owned by this operation, or recover forward with a compatible floor-aware release (1.78.0 or newer for reader floor version 3; 1.76.0 or newer for version 2)"
                         .into(),
                 ],
             });
         }
+        drop(lock);
         return None;
     }
     let data_dir = match configured_data_dir_gate(layout) {
@@ -832,6 +967,39 @@ fn finish_success_marker(
             });
         }
     };
+    match worker_floor::inspect_reader_floor(&data_dir) {
+        ReaderFloorState::Ambiguous(detail) => {
+            return Some(OpResult::NeedsOwner {
+                steps: vec![
+                    format!(
+                        "updated to {target} and verified the worker, but the worker reader floor metadata is ambiguous: {detail}"
+                    ),
+                    format!(
+                        "{}; do not report success; inspect the metadata and recover forward with a compatible release (1.78.0 or newer for reader floor version 3; 1.76.0 or newer for version 2) without rewriting it",
+                        link_observation(layout)
+                    ),
+                ],
+            });
+        }
+        ReaderFloorState::Present(floor)
+            if !worker_floor::satisfies_floor(target.as_str(), floor) =>
+        {
+            return Some(OpResult::NeedsOwner {
+                steps: vec![
+                    format!(
+                        "updated to {target} and verified the worker, but the worker data store has reader floor version {}; install version {} or newer forward instead of using this release",
+                        floor.generation_version(),
+                        floor.min_version_text()
+                    ),
+                    format!(
+                        "{}; do not report success and do not delete or rewrite the reader floor metadata",
+                        link_observation(layout)
+                    ),
+                ],
+            });
+        }
+        ReaderFloorState::Present(_) | ReaderFloorState::Absent => {}
+    }
     if let Err(detail) =
         worker_floor::settle_marker_under_lock(&data_dir, &layout.worker_ops_dir(), None)
     {
@@ -893,7 +1061,7 @@ async fn recover_same_version(
             return Ok(OpResult::NeedsOwner {
                 steps: vec![
                     format!(
-                        "current already points to {target}, but the worker data store metadata is ambiguous: {detail}"
+                        "current already points to {target}, but the worker data store reader floor metadata is ambiguous: {detail}"
                     ),
                     format!(
                         "{}; do not treat link equality as recovery",
@@ -902,15 +1070,27 @@ async fn recover_same_version(
                 ],
             });
         }
-        ReaderFloorState::Present if !worker_floor::floor_aware(target.as_str()) => {
+        ReaderFloorState::Present(floor)
+            if !worker_floor::satisfies_floor(target.as_str(), *floor) =>
+        {
             return Ok(OpResult::NeedsOwner {
                 steps: vec![
-                    format!("current already points to {target}, but the worker data store has a reader floor that this pre-floor release cannot read"),
-                    "install a compatible floor-aware release (1.76.0 or newer) forward instead of starting the pre-floor worker".into(),
+                    format!(
+                        "current already points to {target}, but the worker data store has reader floor version {}; this release cannot read it",
+                        floor.generation_version()
+                    ),
+                    format!(
+                        "install a compatible release ({} or newer) forward instead of starting {target}",
+                        floor.min_version_text()
+                    ),
+                    format!(
+                        "{}; do not treat link equality as recovery",
+                        link_observation(layout)
+                    ),
                 ],
             });
         }
-        ReaderFloorState::Present | ReaderFloorState::Absent => {}
+        ReaderFloorState::Present(_) | ReaderFloorState::Absent => {}
     }
     let intent = worker_floor::inspect_rollback_intent(&data_dir);
     match &intent {
@@ -1025,9 +1205,11 @@ async fn transaction(
     let in_use = releases_in_use(layout, &before)?;
     let alive: Vec<String> = before.executions.iter().map(|e| e.id.clone()).collect();
     let pre_floor_target = !worker_floor::floor_aware(target.as_str());
+    let data_dir = configured_data_dir_gate(layout)?;
     if pre_floor_target {
-        let data_dir = configured_data_dir_gate(layout)?;
         worker_floor::check_absent_under_lock(&data_dir).map_err(CtlError::Other)?;
+    } else {
+        check_forward_floor_under_lock(&data_dir, target).map_err(CtlError::Other)?;
     }
 
     ops::advance(ops_dir, rec, "stage")?;
@@ -1040,11 +1222,30 @@ async fn transaction(
     installed?;
 
     let previous_rel = std::fs::read_link(&current_link).ok();
-    let pre_floor_intent = if pre_floor_target {
-        Some(prepare_pre_floor_switch(layout, &rec.id.0)?)
+    let data_dir = configured_data_dir_gate(layout)?;
+    let running_provably_pre_v3 =
+        before.connected && worker_floor::provably_pre_v3(&before.version);
+    let link_provably_pre_v3 = previous_name
+        .as_deref()
+        .is_some_and(worker_floor::provably_pre_v3);
+    let previous_may_promote_v3 = !(running_provably_pre_v3 && link_provably_pre_v3);
+    let mut pre_floor_intent = None;
+    if pre_floor_target {
+        pre_floor_intent = Some(prepare_pre_floor_switch(layout, &rec.id.0)?);
+    } else if !worker_floor::v3_capable(target.as_str()) {
+        if previous_may_promote_v3 {
+            let gate = worker_floor::open_pre_v3_switch(&data_dir, &rec.id.0, target.as_str())
+                .map_err(CtlError::Other)?;
+            if gate.owned {
+                pre_floor_intent = Some(gate);
+            }
+        } else {
+            check_forward_floor_under_lock(&data_dir, target).map_err(CtlError::Other)?;
+        }
     } else {
-        None
-    };
+        check_forward_floor_under_lock(&data_dir, target).map_err(CtlError::Other)?;
+    }
+    run_before_forward_switch_hook();
     if let Err(error) = ops::advance(ops_dir, rec, "switch") {
         return cleanup_prechange_intent(
             pre_floor_intent.as_ref(),
@@ -1093,7 +1294,7 @@ async fn transaction(
                 );
             }
             steps.push(
-                "fix filesystem durability and recover forward by installing a compatible floor-aware release (1.76.0 or newer); do not rely on link equality or start a worker on an unconfirmed link"
+                "fix filesystem durability and recover forward by installing a compatible floor-aware release (1.78.0 or newer for reader floor version 3; 1.76.0 or newer for version 2); do not rely on link equality or start a worker on an unconfirmed link"
                     .into(),
             );
             return Ok(OpResult::NeedsOwner { steps });

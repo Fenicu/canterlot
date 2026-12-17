@@ -14,15 +14,58 @@ use rustix::fs::{FlockOperation, flock};
 use crate::{fsx, layout::Layout};
 
 pub(crate) const READER_FLOOR_MIN_VERSION: (u64, u64, u64) = (1, 76, 0);
-pub(crate) const READER_FLOOR_VERSION: i64 = 2;
+pub(crate) const V3_READER_FLOOR_MIN_VERSION: (u64, u64, u64) = (1, 78, 0);
+pub(crate) const READER_FLOOR_WITNESS_V2: i64 = 2;
+pub(crate) const READER_FLOOR_WITNESS_V3: i64 = 3;
 pub(crate) const FLOOR_WITNESS_FILE: &str = ".bound-reader-floor.toml";
 pub(crate) const FLOOR_ROLLBACK_FILE: &str = ".bound-reader-rollback.toml";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReaderFloor {
+    V2,
+    V3,
+}
+
+impl ReaderFloor {
+    pub(crate) fn min_version(self) -> (u64, u64, u64) {
+        match self {
+            Self::V2 => READER_FLOOR_MIN_VERSION,
+            Self::V3 => V3_READER_FLOOR_MIN_VERSION,
+        }
+    }
+
+    pub(crate) fn min_version_text(self) -> &'static str {
+        match self {
+            Self::V2 => "1.76.0",
+            Self::V3 => "1.78.0",
+        }
+    }
+
+    pub(crate) fn generation_version(self) -> i64 {
+        match self {
+            Self::V2 => READER_FLOOR_WITNESS_V2,
+            Self::V3 => READER_FLOOR_WITNESS_V3,
+        }
+    }
+}
 
 #[derive(Debug)]
 pub(crate) enum ReaderFloorState {
     Absent,
-    Present,
+    Present(ReaderFloor),
     Ambiguous(String),
+}
+
+pub(crate) fn required_floor_error(floor: ReaderFloor) -> String {
+    format!(
+        "worker_reader_floor_requires_floor_aware_target: the worker data store has reader floor version {}; install version {} or newer",
+        floor.generation_version(),
+        floor.min_version_text()
+    )
+}
+
+fn ambiguous_floor_error(detail: &str) -> String {
+    format!("worker_reader_floor_ambiguous: {detail}")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,6 +90,8 @@ pub(crate) struct PreFloorSwitch {
     pub(crate) created_dirs: Vec<PathBuf>,
     /// Намерение для этого каталога уже существовало до текущего открытия ворот.
     pub(crate) preexisting: bool,
+    /// Намерение принадлежит текущей операции и может быть снято ею.
+    pub(crate) owned: bool,
 }
 
 #[cfg(debug_assertions)]
@@ -75,6 +120,30 @@ fn run_before_data_dir_lock_hook() {}
 
 pub(crate) fn floor_aware(version: &str) -> bool {
     crate::worker::version_key(version).is_some_and(|key| key >= READER_FLOOR_MIN_VERSION)
+}
+
+pub(crate) fn v3_capable(version: &str) -> bool {
+    crate::worker::version_key(version).is_some_and(|key| key >= V3_READER_FLOOR_MIN_VERSION)
+}
+
+pub(crate) fn provably_pre_v3(version: &str) -> bool {
+    crate::worker::version_key(version).is_some_and(|key| key < V3_READER_FLOOR_MIN_VERSION)
+}
+
+pub(crate) fn satisfies_floor(version: &str, floor: ReaderFloor) -> bool {
+    crate::worker::version_key(version).is_some_and(|key| key >= floor.min_version())
+}
+
+pub(crate) fn path_satisfies_floor(path: &Path, floor: ReaderFloor) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|version| satisfies_floor(version, floor))
+}
+
+pub(crate) fn path_v3_capable(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(v3_capable)
 }
 
 pub(crate) fn floor_aware_path(path: &Path) -> bool {
@@ -117,17 +186,17 @@ fn read_floor_metadata(path: &Path) -> Result<Option<Vec<u8>>, String> {
     }
 }
 
-fn parse_floor_hub(bytes: &[u8]) -> Result<bool, String> {
+fn parse_floor_hub(bytes: &[u8]) -> Result<Option<ReaderFloor>, String> {
     let text = std::str::from_utf8(bytes).map_err(|_| "hub metadata is not UTF-8".to_owned())?;
     let table: toml::Table =
         toml::from_str(text).map_err(|_| "hub metadata is invalid".to_owned())?;
     match table.get("restore_generation") {
-        None => Ok(false),
+        None => Ok(None),
         Some(toml::Value::String(generation)) => {
             generation
                 .parse::<uuid::Uuid>()
                 .map_err(|_| "plain restore generation is invalid".to_owned())?;
-            Ok(false)
+            Ok(None)
         }
         Some(toml::Value::Table(generation)) => {
             if generation.len() != 2 {
@@ -137,58 +206,87 @@ fn parse_floor_hub(bytes: &[u8]) -> Result<bool, String> {
                 .get("version")
                 .and_then(toml::Value::as_integer)
                 .ok_or_else(|| "versioned restore generation has no version".to_owned())?;
-            if version != READER_FLOOR_VERSION {
-                return Err(format!("unsupported restore generation version {version}"));
-            }
+            let floor = match version {
+                READER_FLOOR_WITNESS_V2 => ReaderFloor::V2,
+                READER_FLOOR_WITNESS_V3 => ReaderFloor::V3,
+                _ => return Err(format!("unsupported restore generation version {version}")),
+            };
             let uuid = generation
                 .get("uuid")
                 .and_then(toml::Value::as_str)
                 .ok_or_else(|| "versioned restore generation has no uuid".to_owned())?;
             uuid.parse::<uuid::Uuid>()
                 .map_err(|_| "versioned restore generation UUID is invalid".to_owned())?;
-            Ok(true)
+            Ok(Some(floor))
         }
         Some(_) => Err("restore generation has an unsupported type".to_owned()),
     }
 }
 
-fn parse_floor_witness(bytes: &[u8]) -> Result<(), String> {
+fn parse_floor_witness(bytes: &[u8]) -> Result<ReaderFloor, String> {
     let text =
         std::str::from_utf8(bytes).map_err(|_| "reader floor witness is not UTF-8".to_owned())?;
     let table: toml::Table =
         toml::from_str(text).map_err(|_| "reader floor witness is invalid".to_owned())?;
-    if table.len() != 1
-        || table.get("version").and_then(toml::Value::as_integer) != Some(READER_FLOOR_VERSION)
-    {
+    if table.len() != 1 {
         return Err("reader floor witness is invalid".to_owned());
     }
-    Ok(())
+    match table.get("version").and_then(toml::Value::as_integer) {
+        Some(READER_FLOOR_WITNESS_V2) => Ok(ReaderFloor::V2),
+        Some(READER_FLOOR_WITNESS_V3) => Ok(ReaderFloor::V3),
+        Some(version) => Err(format!(
+            "unsupported reader floor witness version {version}"
+        )),
+        None => Err("reader floor witness has no version".to_owned()),
+    }
+}
+
+enum HubFloor {
+    Missing,
+    Plain,
+    Versioned(ReaderFloor),
 }
 
 pub(crate) fn inspect_reader_floor(data_dir: &Path) -> ReaderFloorState {
     let hub = match read_floor_metadata(&data_dir.join("hub.toml")) {
         Ok(Some(bytes)) => match parse_floor_hub(&bytes) {
+            Ok(Some(floor)) => HubFloor::Versioned(floor),
+            Ok(None) => HubFloor::Plain,
+            Err(detail) => return ReaderFloorState::Ambiguous(detail),
+        },
+        Ok(None) => HubFloor::Missing,
+        Err(detail) => return ReaderFloorState::Ambiguous(detail),
+    };
+    let witness = match read_floor_metadata(&data_dir.join(FLOOR_WITNESS_FILE)) {
+        Ok(Some(bytes)) => match parse_floor_witness(&bytes) {
             Ok(floor) => Some(floor),
             Err(detail) => return ReaderFloorState::Ambiguous(detail),
         },
         Ok(None) => None,
         Err(detail) => return ReaderFloorState::Ambiguous(detail),
     };
-    let witness = match read_floor_metadata(&data_dir.join(FLOOR_WITNESS_FILE)) {
-        Ok(Some(bytes)) => match parse_floor_witness(&bytes) {
-            Ok(()) => Some(()),
-            Err(detail) => return ReaderFloorState::Ambiguous(detail),
-        },
-        Ok(None) => None,
-        Err(detail) => return ReaderFloorState::Ambiguous(detail),
-    };
     match (hub, witness) {
-        (Some(true), _) => ReaderFloorState::Present,
-        (Some(false), None) | (None, None) => ReaderFloorState::Absent,
-        (Some(false), Some(())) => ReaderFloorState::Ambiguous(
+        (HubFloor::Missing, None) | (HubFloor::Plain, None) => ReaderFloorState::Absent,
+        (HubFloor::Versioned(floor), None) => ReaderFloorState::Present(floor),
+        (HubFloor::Versioned(floor), Some(witness)) => {
+            if witness == floor {
+                ReaderFloorState::Present(floor)
+            } else if floor == ReaderFloor::V3 && witness == ReaderFloor::V2 {
+                // Основной барьер уже требует v3; свидетельство v2 осталось от
+                // прерванного обновления и обновляется только воркером.
+                ReaderFloorState::Present(ReaderFloor::V3)
+            } else {
+                ReaderFloorState::Ambiguous(format!(
+                    "reader floor witness version {} contradicts restore generation version {}",
+                    witness.generation_version(),
+                    floor.generation_version()
+                ))
+            }
+        }
+        (HubFloor::Plain, Some(_)) => ReaderFloorState::Ambiguous(
             "reader floor witness contradicts plain generation".to_owned(),
         ),
-        (None, Some(())) => ReaderFloorState::Ambiguous(
+        (HubFloor::Missing, Some(_)) => ReaderFloorState::Ambiguous(
             "reader floor witness exists without hub metadata".to_owned(),
         ),
     }
@@ -477,13 +575,88 @@ pub(crate) fn check_absent_under_lock(data_dir: &Path) -> Result<(), String> {
     let _lock = lock_data_dir(data_dir)?;
     match inspect_reader_floor(data_dir) {
         ReaderFloorState::Absent => Ok(()),
-        ReaderFloorState::Present => Err(
-            "worker_reader_floor_requires_floor_aware_target: the worker data store already has a reader floor; install version 1.76.0 or newer".into(),
-        ),
+        ReaderFloorState::Present(floor) => Err(required_floor_error(floor)),
         ReaderFloorState::Ambiguous(detail) => Err(format!(
             "worker_reader_floor_ambiguous: {detail}; refusing a pre-floor target"
         )),
     }
+}
+
+fn inspect_target_floor(data_dir: &Path, target: &str) -> Result<ReaderFloorState, String> {
+    match inspect_reader_floor(data_dir) {
+        ReaderFloorState::Ambiguous(detail) => Err(ambiguous_floor_error(&detail)),
+        ReaderFloorState::Present(floor) if !satisfies_floor(target, floor) => {
+            Err(required_floor_error(floor))
+        }
+        state => Ok(state),
+    }
+}
+
+pub(crate) fn check_target_floor_under_lock(data_dir: &Path, target: &str) -> Result<(), String> {
+    let _lock = lock_data_dir(data_dir)?;
+    inspect_target_floor(data_dir, target).map(|_| ())
+}
+
+pub(crate) fn check_target_floor_root_existing_under_lock(
+    home: &Path,
+    data_dir: &Path,
+    target: &str,
+) -> Result<(), String> {
+    let Some(_lock) = lock_root_existing_private_data_dir(home, data_dir)? else {
+        return Ok(());
+    };
+    inspect_target_floor(data_dir, target).map(|_| ())
+}
+
+fn open_pre_v3_locked(
+    data_dir: &Path,
+    operation: &str,
+    target: &str,
+) -> Result<(bool, bool), String> {
+    inspect_target_floor(data_dir, target)?;
+    match inspect_rollback_intent(data_dir) {
+        RollbackIntent::Absent => {
+            write_rollback_intent(data_dir, operation)?;
+            Ok((false, true))
+        }
+        RollbackIntent::Known {
+            operation: Some(existing),
+        } if existing.as_str() == operation => Ok((true, true)),
+        RollbackIntent::Known { .. } | RollbackIntent::Foreign(_) => Ok((true, false)),
+    }
+}
+
+pub(crate) fn open_pre_v3_switch(
+    data_dir: &Path,
+    operation: &str,
+    target: &str,
+) -> Result<PreFloorSwitch, String> {
+    let lock = lock_data_dir(data_dir)?;
+    let (preexisting, owned) = open_pre_v3_locked(data_dir, operation, target)?;
+    drop(lock);
+    Ok(PreFloorSwitch {
+        data_dir: data_dir.to_path_buf(),
+        created_dirs: Vec::new(),
+        preexisting,
+        owned,
+    })
+}
+
+pub(crate) fn open_root_pre_v3_switch(
+    home: &Path,
+    data_dir: &Path,
+    operation: &str,
+    target: &str,
+) -> Result<PreFloorSwitch, String> {
+    let (lock, created_dirs) = lock_root_private_data_dir(home, data_dir)?;
+    let (preexisting, owned) = open_pre_v3_locked(data_dir, operation, target)?;
+    drop(lock);
+    Ok(PreFloorSwitch {
+        data_dir: data_dir.to_path_buf(),
+        created_dirs,
+        preexisting,
+        owned,
+    })
 }
 
 pub(crate) fn open_pre_floor_switch(
@@ -493,11 +666,7 @@ pub(crate) fn open_pre_floor_switch(
     let lock = lock_data_dir(data_dir)?;
     match inspect_reader_floor(data_dir) {
         ReaderFloorState::Absent => {}
-        ReaderFloorState::Present => {
-            return Err(
-                "worker_reader_floor_requires_floor_aware_target: the worker data store already has a reader floor; install version 1.76.0 or newer".into(),
-            );
-        }
+        ReaderFloorState::Present(floor) => return Err(required_floor_error(floor)),
         ReaderFloorState::Ambiguous(detail) => {
             return Err(format!(
                 "worker_reader_floor_ambiguous: {detail}; refusing a pre-floor target"
@@ -510,6 +679,7 @@ pub(crate) fn open_pre_floor_switch(
         data_dir: data_dir.to_path_buf(),
         created_dirs: Vec::new(),
         preexisting: false,
+        owned: true,
     })
 }
 
@@ -521,11 +691,7 @@ pub(crate) fn open_root_pre_floor_switch(
     let (lock, created_dirs) = lock_root_private_data_dir(home, data_dir)?;
     match inspect_reader_floor(data_dir) {
         ReaderFloorState::Absent => {}
-        ReaderFloorState::Present => {
-            return Err(
-                "worker_reader_floor_requires_floor_aware_target: the worker data store already has a reader floor; install version 1.76.0 or newer".into(),
-            );
-        }
+        ReaderFloorState::Present(floor) => return Err(required_floor_error(floor)),
         ReaderFloorState::Ambiguous(detail) => {
             return Err(format!(
                 "worker_reader_floor_ambiguous: {detail}; refusing a pre-floor target"
@@ -538,5 +704,6 @@ pub(crate) fn open_root_pre_floor_switch(
         data_dir: data_dir.to_path_buf(),
         created_dirs,
         preexisting: false,
+        owned: true,
     })
 }

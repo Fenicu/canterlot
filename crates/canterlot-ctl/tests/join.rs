@@ -2004,3 +2004,603 @@ async fn join_explicit_replace_replaces_retained_identity_without_unit() {
     assert!(layout.worker_unit().is_file());
     assert!(!data_dir.join(FLOOR_ROLLBACK).exists());
 }
+
+const JOIN_PRE_V3_TARGET: &str = "1.77.1";
+
+fn join_v3_release() -> &'static str {
+    ["1.78.0", "1.78.1", "1.78.2", "1.78.3"]
+        .into_iter()
+        .find(|candidate| *candidate != env!("CARGO_PKG_VERSION"))
+        .expect("distinct v3 release")
+}
+
+fn join_v3_hub_bytes() -> Vec<u8> {
+    format!("restore_generation = {{ version = 3, uuid = \"{FLOOR_GEN}\" }}\n").into_bytes()
+}
+
+type JoinV3FloorVariant = (&'static str, Vec<u8>, Option<Vec<u8>>);
+type JoinFloorCase = (&'static str, Option<Vec<u8>>, Option<Vec<u8>>);
+
+fn join_v3_floor_variants() -> Vec<JoinV3FloorVariant> {
+    vec![
+        ("primary alone", join_v3_hub_bytes(), None),
+        (
+            "with v3 witness",
+            join_v3_hub_bytes(),
+            Some(b"version = 3\n".to_vec()),
+        ),
+        (
+            "interrupted v2 witness",
+            join_v3_hub_bytes(),
+            Some(b"version = 2\n".to_vec()),
+        ),
+    ]
+}
+
+fn join_write_floor(dir: &std::path::Path, hub: Option<&[u8]>, witness: Option<&[u8]>) {
+    if let Some(bytes) = hub {
+        write_private(&dir.join("hub.toml"), bytes);
+    }
+    if let Some(bytes) = witness {
+        write_private(&dir.join(FLOOR_WITNESS), bytes);
+    }
+}
+
+fn read_join_worker_config(layout: &Layout, what: &str) -> String {
+    match std::fs::read_to_string(layout.worker_config_dir().join("worker.toml")) {
+        Ok(text) => text,
+        Err(_) => panic!("{what}: worker configuration unavailable"),
+    }
+}
+
+fn read_join_worker_token(layout: &Layout, what: &str) -> String {
+    match std::fs::read_to_string(layout.worker_config_dir().join("token")) {
+        Ok(text) => text,
+        Err(_) => panic!("{what}: worker token unavailable"),
+    }
+}
+
+fn join_dir_args(hub: String, pin: String, dir: &std::path::Path) -> JoinArgs {
+    let mut a = args(hub, pin);
+    a.version = None;
+    a.from_dir = Some(dir.to_path_buf());
+    a
+}
+
+fn expect_join_ok(
+    outcome: Result<canterlot_ctl::join::JoinReport, CtlError>,
+    what: &str,
+) -> canterlot_ctl::join::JoinReport {
+    match outcome {
+        Ok(report) => report,
+        Err(_) => panic!("{what}: join unexpectedly failed"),
+    }
+}
+
+fn expect_join_err(
+    outcome: Result<canterlot_ctl::join::JoinReport, CtlError>,
+    what: &str,
+) -> CtlError {
+    match outcome {
+        Ok(_) => panic!("{what}: join unexpectedly succeeded"),
+        Err(err) => err,
+    }
+}
+
+fn assert_join_current_link(layout: &Layout, expected: &str, what: &str) {
+    let expected = std::path::Path::new("releases").join(expected);
+    assert!(
+        std::fs::read_link(layout.worker_current()).is_ok_and(|got| got == expected),
+        "{what}: worker current link changed"
+    );
+}
+
+fn assert_join_floor_unchanged(
+    data_dir: &std::path::Path,
+    hub: &Option<Vec<u8>>,
+    witness: &Option<Vec<u8>>,
+    what: &str,
+) {
+    assert!(
+        std::fs::read(data_dir.join("hub.toml")).ok() == *hub,
+        "{what}: hub metadata changed"
+    );
+    assert!(
+        std::fs::read(data_dir.join(FLOOR_WITNESS)).ok() == *witness,
+        "{what}: floor witness changed"
+    );
+}
+
+fn assert_join_worker_files_unchanged(
+    layout: &Layout,
+    config_before: &str,
+    token_before: &str,
+    what: &str,
+) {
+    let config = std::fs::read_to_string(layout.worker_config_dir().join("worker.toml")).ok();
+    assert!(
+        config.as_deref() == Some(config_before),
+        "{what}: worker configuration changed"
+    );
+    let token = std::fs::read_to_string(layout.worker_config_dir().join("token")).ok();
+    assert!(
+        token.as_deref() == Some(token_before),
+        "{what}: worker token changed"
+    );
+}
+
+fn assert_no_join_service_changes(runner: &FakeRunner, what: &str) {
+    assert!(
+        !runner.calls().iter().any(|c| {
+            c.program == "systemctl" && c.args.iter().any(|a| a == "enable" || a == "restart")
+        }),
+        "{what}: unexpected worker service change"
+    );
+}
+
+#[tokio::test]
+async fn join_v2_floor_allows_pre_v3_target() {
+    let target = JOIN_PRE_V3_TARGET;
+    let dir = tempfile::tempdir().unwrap();
+    let home = home_of(dir.path());
+    let layout = Layout::new(dir.path().into(), Some(home));
+    let data_dir = layout.worker_data_dir();
+    private_data_dir(&data_dir);
+    write_private(
+        &data_dir.join("hub.toml"),
+        format!("restore_generation = {{ version = 2, uuid = \"{FLOOR_GEN}\" }}\n").as_bytes(),
+    );
+    write_private(&data_dir.join(FLOOR_WITNESS), b"version = 2\n");
+    retained_worker(&layout, &data_dir);
+    let hub_before = std::fs::read(data_dir.join("hub.toml")).ok();
+    let witness_before = std::fs::read(data_dir.join(FLOOR_WITNESS)).ok();
+    let ca = new_ca().unwrap();
+    let stub = enroll_stub(&ca, &ca, &["127.0.0.1"], "").await;
+    let release = tempfile::tempdir().unwrap();
+    release_dir(release.path(), target);
+    let report = expect_join_ok(
+        join(
+            &join_dir_args(stub.addr.to_string(), pin_of(&ca.cert_der), release.path()),
+            &layout,
+            &connected_version_runner(target),
+            &offline_source(),
+            &host(),
+        )
+        .await,
+        "v2 pre-v3 join",
+    );
+    assert!(
+        report.version.as_str() == target,
+        "v2 pre-v3 join: unexpected version"
+    );
+    assert!(!stub.joined(), "v2 pre-v3 join: unexpected code exchange");
+    assert_join_current_link(&layout, target, "v2 pre-v3 join");
+    assert!(
+        layout.worker_unit().is_file(),
+        "v2 pre-v3 join: unit missing"
+    );
+    assert_join_floor_unchanged(&data_dir, &hub_before, &witness_before, "v2 pre-v3 join");
+    assert!(
+        !data_dir.join(FLOOR_ROLLBACK).exists(),
+        "v2 pre-v3 join: rollback marker left"
+    );
+}
+
+#[tokio::test]
+async fn join_v3_floor_allows_v3_target_and_preserves_primary_and_witness() {
+    let target = join_v3_release();
+    let ca = new_ca().unwrap();
+    let stub = enroll_stub(&ca, &ca, &["127.0.0.1"], "").await;
+    let release = tempfile::tempdir().unwrap();
+    release_dir(release.path(), target);
+    for (name, hub, witness) in join_v3_floor_variants() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = home_of(dir.path());
+        let layout = Layout::new(dir.path().into(), Some(home));
+        let data_dir = layout.worker_data_dir();
+        private_data_dir(&data_dir);
+        join_write_floor(&data_dir, Some(&hub), witness.as_deref());
+        let hub_before = std::fs::read(data_dir.join("hub.toml")).ok();
+        let witness_before = std::fs::read(data_dir.join(FLOOR_WITNESS)).ok();
+        retained_worker(&layout, &data_dir);
+        let report = expect_join_ok(
+            join(
+                &join_dir_args(stub.addr.to_string(), pin_of(&ca.cert_der), release.path()),
+                &layout,
+                &connected_version_runner(target),
+                &offline_source(),
+                &host(),
+            )
+            .await,
+            name,
+        );
+        assert!(
+            report.version.as_str() == target,
+            "{name}: unexpected version"
+        );
+        assert!(!stub.joined(), "{name}: unexpected code exchange");
+        assert_join_current_link(&layout, target, name);
+        assert!(layout.worker_unit().is_file(), "{name}: unit missing");
+        assert_join_floor_unchanged(&data_dir, &hub_before, &witness_before, name);
+        assert!(
+            !data_dir.join(FLOOR_ROLLBACK).exists(),
+            "{name}: rollback marker left"
+        );
+    }
+}
+
+#[tokio::test]
+async fn join_refuses_pre_v3_target_on_v3_floor_variants() {
+    let target = JOIN_PRE_V3_TARGET;
+    let ca = new_ca().unwrap();
+    let stub = enroll_stub(&ca, &ca, &["127.0.0.1"], "").await;
+    let release = tempfile::tempdir().unwrap();
+    release_dir(release.path(), target);
+    for (name, hub, witness) in join_v3_floor_variants() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = home_of(dir.path());
+        let layout = Layout::new(dir.path().into(), Some(home));
+        let data_dir = layout.worker_data_dir();
+        private_data_dir(&data_dir);
+        join_write_floor(&data_dir, Some(&hub), witness.as_deref());
+        let hub_before = std::fs::read(data_dir.join("hub.toml")).ok();
+        let witness_before = std::fs::read(data_dir.join(FLOOR_WITNESS)).ok();
+        retained_worker(&layout, &data_dir);
+        let config_before = read_join_worker_config(&layout, name);
+        let token_before = read_join_worker_token(&layout, name);
+        let runner = connected_version_runner(target);
+        let err = expect_join_err(
+            join(
+                &join_dir_args(stub.addr.to_string(), pin_of(&ca.cert_der), release.path()),
+                &layout,
+                &runner,
+                &offline_source(),
+                &host(),
+            )
+            .await,
+            name,
+        );
+        let text = err.to_string();
+        assert!(
+            text.to_lowercase().contains("floor") && text.contains("1.78"),
+            "{name}: expected floor reason requiring 1.78"
+        );
+        assert!(!stub.joined(), "{name}: unexpected code exchange");
+        assert!(
+            !layout.worker_current().exists(),
+            "{name}: current link created"
+        );
+        assert!(
+            !layout.worker_unit().exists(),
+            "{name}: worker unit created"
+        );
+        assert_join_floor_unchanged(&data_dir, &hub_before, &witness_before, name);
+        assert!(
+            !data_dir.join(FLOOR_ROLLBACK).exists(),
+            "{name}: rollback marker written"
+        );
+        assert_join_worker_files_unchanged(&layout, &config_before, &token_before, name);
+        assert_no_join_service_changes(&runner, name);
+        let rec = match ops::latest(&layout.worker_ops_dir()) {
+            Ok(Some(rec)) => rec,
+            _ => panic!("{name}: operation record missing"),
+        };
+        assert!(
+            matches!(
+                rec.result,
+                Some(canterlot_ctl::ops::OpResult::FailedBeforeChange { .. })
+            ),
+            "{name}: expected failed before change"
+        );
+    }
+}
+
+#[tokio::test]
+async fn join_refuses_ambiguous_floor_metadata_for_v3_target() {
+    let target = join_v3_release();
+    let v2_hub =
+        format!("restore_generation = {{ version = 2, uuid = \"{FLOOR_GEN}\" }}\n").into_bytes();
+    let plain_hub = format!("restore_generation = \"{FLOOR_GEN}\"\n").into_bytes();
+    let v3_hub = join_v3_hub_bytes();
+    let cases: Vec<JoinFloorCase> = vec![
+        (
+            "v2 primary with v3 witness",
+            Some(v2_hub),
+            Some(b"version = 3\n".to_vec()),
+        ),
+        (
+            "plain primary with v3 witness",
+            Some(plain_hub),
+            Some(b"version = 3\n".to_vec()),
+        ),
+        (
+            "missing primary with v3 witness",
+            None,
+            Some(b"version = 3\n".to_vec()),
+        ),
+        (
+            "unknown primary version",
+            Some(
+                format!("restore_generation = {{ version = 4, uuid = \"{FLOOR_GEN}\" }}\n")
+                    .into_bytes(),
+            ),
+            Some(b"version = 3\n".to_vec()),
+        ),
+        (
+            "unknown witness version",
+            Some(v3_hub),
+            Some(b"version = 4\n".to_vec()),
+        ),
+        (
+            "malformed hub",
+            Some(b"not valid metadata\n".to_vec()),
+            None,
+        ),
+    ];
+    let ca = new_ca().unwrap();
+    let stub = enroll_stub(&ca, &ca, &["127.0.0.1"], "").await;
+    let release = tempfile::tempdir().unwrap();
+    release_dir(release.path(), target);
+    for (name, hub, witness) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let home = home_of(dir.path());
+        let layout = Layout::new(dir.path().into(), Some(home));
+        let data_dir = layout.worker_data_dir();
+        private_data_dir(&data_dir);
+        join_write_floor(&data_dir, hub.as_deref(), witness.as_deref());
+        let hub_before = std::fs::read(data_dir.join("hub.toml")).ok();
+        let witness_before = std::fs::read(data_dir.join(FLOOR_WITNESS)).ok();
+        retained_worker(&layout, &data_dir);
+        let config_before = read_join_worker_config(&layout, name);
+        let token_before = read_join_worker_token(&layout, name);
+        let runner = connected_version_runner(target);
+        let err = expect_join_err(
+            join(
+                &join_dir_args(stub.addr.to_string(), pin_of(&ca.cert_der), release.path()),
+                &layout,
+                &runner,
+                &offline_source(),
+                &host(),
+            )
+            .await,
+            name,
+        );
+        let text = err.to_string();
+        assert!(
+            text.to_lowercase().contains("floor"),
+            "{name}: expected floor-specific refusal reason"
+        );
+        assert!(!stub.joined(), "{name}: unexpected code exchange");
+        assert!(
+            !layout.worker_current().exists(),
+            "{name}: current link created"
+        );
+        assert!(
+            !layout.worker_unit().exists(),
+            "{name}: worker unit created"
+        );
+        assert_join_floor_unchanged(&data_dir, &hub_before, &witness_before, name);
+        assert!(
+            !data_dir.join(FLOOR_ROLLBACK).exists(),
+            "{name}: rollback marker written"
+        );
+        assert_join_worker_files_unchanged(&layout, &config_before, &token_before, name);
+        assert_no_join_service_changes(&runner, name);
+    }
+}
+
+#[tokio::test]
+async fn join_refuses_pre_v3_target_when_v3_appears_before_switch() {
+    let target = JOIN_PRE_V3_TARGET;
+    let dir = tempfile::tempdir().unwrap();
+    let home = home_of(dir.path());
+    let layout = Layout::new(dir.path().into(), Some(home));
+    let data_dir = layout.worker_data_dir();
+    private_data_dir(&data_dir);
+    write_private(
+        &data_dir.join("hub.toml"),
+        format!("restore_generation = {{ version = 2, uuid = \"{FLOOR_GEN}\" }}\n").as_bytes(),
+    );
+    write_private(&data_dir.join(FLOOR_WITNESS), b"version = 2\n");
+    retained_worker(&layout, &data_dir);
+    let config_before = read_join_worker_config(&layout, "join v3 race");
+    let token_before = read_join_worker_token(&layout, "join v3 race");
+    let ca = new_ca().unwrap();
+    let stub = enroll_stub(&ca, &ca, &["127.0.0.1"], "").await;
+    let release = tempfile::tempdir().unwrap();
+    release_dir(release.path(), target);
+    let promote_dir = data_dir.clone();
+    canterlot_ctl::worker_floor::set_before_data_dir_lock_hook(move || {
+        write_private(&promote_dir.join("hub.toml"), &join_v3_hub_bytes());
+        write_private(&promote_dir.join(FLOOR_WITNESS), b"version = 3\n");
+    });
+    let runner = connected_version_runner(target);
+    let err = expect_join_err(
+        join(
+            &join_dir_args(stub.addr.to_string(), pin_of(&ca.cert_der), release.path()),
+            &layout,
+            &runner,
+            &offline_source(),
+            &host(),
+        )
+        .await,
+        "join v3 race",
+    );
+    let text = err.to_string();
+    assert!(
+        text.to_lowercase().contains("floor") || text.contains("1.78"),
+        "join v3 race: expected floor refusal reason"
+    );
+    assert!(!stub.joined(), "join v3 race: unexpected code exchange");
+    assert!(
+        !layout.worker_current().exists(),
+        "join v3 race: current link created"
+    );
+    assert!(
+        !layout.worker_unit().exists(),
+        "join v3 race: worker unit created"
+    );
+    assert!(
+        std::fs::read(data_dir.join("hub.toml")).ok() == Some(join_v3_hub_bytes()),
+        "join v3 race: hub metadata changed"
+    );
+    assert!(
+        std::fs::read(data_dir.join(FLOOR_WITNESS)).ok() == Some(b"version = 3\n".to_vec()),
+        "join v3 race: floor witness changed"
+    );
+    assert!(
+        !data_dir.join(FLOOR_ROLLBACK).exists(),
+        "join v3 race: rollback marker written"
+    );
+    assert_join_worker_files_unchanged(&layout, &config_before, &token_before, "join v3 race");
+    assert_no_join_service_changes(&runner, "join v3 race");
+}
+
+#[tokio::test]
+async fn join_v3_target_resumed_identity_checks_only_effective_custom_dir() {
+    let target = join_v3_release();
+    let dir = tempfile::tempdir().unwrap();
+    let home = home_of(dir.path());
+    let layout = Layout::new(dir.path().into(), Some(home));
+    let custom = layout.home.as_ref().unwrap().join("custom-join");
+    private_data_dir(&custom);
+    let default = layout.worker_data_dir();
+    private_data_dir(&default);
+    let (bad_hub, bad_witness) = (
+        format!("restore_generation = {{ version = 2, uuid = \"{FLOOR_GEN}\" }}\n").into_bytes(),
+        b"version = 3\n".to_vec(),
+    );
+    write_private(&default.join("hub.toml"), &bad_hub);
+    write_private(&default.join(FLOOR_WITNESS), &bad_witness);
+    let safe_hub = format!("restore_generation = \"{FLOOR_GEN}\"\n").into_bytes();
+    write_private(&custom.join("hub.toml"), &safe_hub);
+    retained_worker(&layout, &custom);
+    let custom_hub_before = std::fs::read(custom.join("hub.toml")).ok();
+    let default_hub_before = std::fs::read(default.join("hub.toml")).ok();
+    let default_witness_before = std::fs::read(default.join(FLOOR_WITNESS)).ok();
+    let config_before =
+        std::fs::read_to_string(layout.worker_config_dir().join("worker.toml")).unwrap();
+    let token_before = std::fs::read_to_string(layout.worker_config_dir().join("token")).unwrap();
+    let ca = new_ca().unwrap();
+    let stub = enroll_stub(&ca, &ca, &["127.0.0.1"], "").await;
+    let release = tempfile::tempdir().unwrap();
+    release_dir(release.path(), target);
+    let report = expect_join_ok(
+        join(
+            &join_dir_args(stub.addr.to_string(), pin_of(&ca.cert_der), release.path()),
+            &layout,
+            &connected_version_runner(target),
+            &offline_source(),
+            &host(),
+        )
+        .await,
+        "join resumed effective custom floor",
+    );
+    assert!(
+        report.version.as_str() == target,
+        "join resumed effective custom floor: unexpected version"
+    );
+    assert!(
+        !stub.joined(),
+        "join resumed effective custom floor: unexpected exchange"
+    );
+    assert_join_current_link(&layout, target, "join resumed effective custom floor");
+    assert!(
+        layout.worker_unit().is_file(),
+        "join resumed effective custom floor: unit missing"
+    );
+    assert!(
+        std::fs::read(custom.join("hub.toml")).ok() == custom_hub_before,
+        "join resumed effective custom floor: effective metadata changed"
+    );
+    assert!(
+        std::fs::read(default.join("hub.toml")).ok() == default_hub_before,
+        "join resumed effective custom floor: unused default hub changed"
+    );
+    assert!(
+        std::fs::read(default.join(FLOOR_WITNESS)).ok() == default_witness_before,
+        "join resumed effective custom floor: unused default witness changed"
+    );
+    assert_join_worker_files_unchanged(
+        &layout,
+        &config_before,
+        &token_before,
+        "join resumed effective custom floor",
+    );
+}
+
+#[tokio::test]
+async fn join_v3_target_replace_checks_default_dir_despite_safe_custom() {
+    let target = join_v3_release();
+    let dir = tempfile::tempdir().unwrap();
+    let home = home_of(dir.path());
+    let layout = Layout::new(dir.path().into(), Some(home));
+    let custom = layout.home.as_ref().unwrap().join("custom-join-replace");
+    private_data_dir(&custom);
+    let default = layout.worker_data_dir();
+    private_data_dir(&default);
+    let (bad_hub, bad_witness) = (
+        format!("restore_generation = {{ version = 2, uuid = \"{FLOOR_GEN}\" }}\n").into_bytes(),
+        b"version = 3\n".to_vec(),
+    );
+    write_private(&default.join("hub.toml"), &bad_hub);
+    write_private(&default.join(FLOOR_WITNESS), &bad_witness);
+    let safe_hub = format!("restore_generation = \"{FLOOR_GEN}\"\n").into_bytes();
+    write_private(&custom.join("hub.toml"), &safe_hub);
+    retained_worker(&layout, &custom);
+    std::fs::create_dir_all(layout.worker_unit().parent().unwrap()).unwrap();
+    std::fs::write(layout.worker_unit(), "existing-unit").unwrap();
+    let custom_hub_before = std::fs::read(custom.join("hub.toml")).ok();
+    let default_hub_before = std::fs::read(default.join("hub.toml")).ok();
+    let default_witness_before = std::fs::read(default.join(FLOOR_WITNESS)).ok();
+    let config_before =
+        std::fs::read_to_string(layout.worker_config_dir().join("worker.toml")).unwrap();
+    let token_before = std::fs::read_to_string(layout.worker_config_dir().join("token")).unwrap();
+    let ca = new_ca().unwrap();
+    let stub = enroll_stub(&ca, &ca, &["127.0.0.1"], "").await;
+    let release = tempfile::tempdir().unwrap();
+    release_dir(release.path(), target);
+    let mut join_args = join_dir_args(stub.addr.to_string(), pin_of(&ca.cert_der), release.path());
+    join_args.replace = true;
+    let runner = connected_version_runner(target);
+    let err = expect_join_err(
+        join(&join_args, &layout, &runner, &offline_source(), &host()).await,
+        "join replace default floor",
+    );
+    let text = err.to_string();
+    assert!(
+        text.to_lowercase().contains("floor"),
+        "join replace default floor: expected floor-specific failure"
+    );
+    assert!(
+        !stub.joined(),
+        "join replace default floor: unexpected exchange"
+    );
+    assert!(
+        !layout.worker_current().exists(),
+        "join replace default floor: current link created"
+    );
+    assert!(
+        std::fs::read_to_string(layout.worker_unit()).unwrap() == "existing-unit",
+        "join replace default floor: unit changed"
+    );
+    assert!(
+        std::fs::read(custom.join("hub.toml")).ok() == custom_hub_before,
+        "join replace default floor: custom metadata changed"
+    );
+    assert!(
+        std::fs::read(default.join("hub.toml")).ok() == default_hub_before,
+        "join replace default floor: default hub changed"
+    );
+    assert!(
+        std::fs::read(default.join(FLOOR_WITNESS)).ok() == default_witness_before,
+        "join replace default floor: default witness changed"
+    );
+    assert_join_worker_files_unchanged(
+        &layout,
+        &config_before,
+        &token_before,
+        "join replace default floor",
+    );
+    assert_no_join_service_changes(&runner, "join replace default floor");
+}

@@ -931,9 +931,6 @@ async fn machine_active(runner: &dyn Runner, layout: &Layout, id: Uuid) -> Resul
 }
 
 fn preflight_worker_floor(layout: &Layout, home: &Path, version: &Version) -> Result<(), CtlError> {
-    if worker_floor::floor_aware(version.as_str()) {
-        return Ok(());
-    }
     let wl = Layout::new(layout.root.clone(), Some(home.to_path_buf()));
     let mut data_dirs = Vec::new();
     if wl.worker_config_dir().join("worker.toml").is_file() {
@@ -958,32 +955,32 @@ fn preflight_worker_floor(layout: &Layout, home: &Path, version: &Version) -> Re
         match std::fs::symlink_metadata(&data_dir) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 return Err(CtlError::Other(
-                    "worker_reader_floor_ambiguous: worker data directory is a symbolic link; refusing a pre-floor target".into(),
+                    "worker_reader_floor_ambiguous: worker data directory is a symbolic link; refusing this target".into(),
                 ));
             }
             Ok(meta) if !meta.is_dir() => {
                 return Err(CtlError::Other(
-                    "worker_reader_floor_ambiguous: worker data directory is not a directory; refusing a pre-floor target".into(),
+                    "worker_reader_floor_ambiguous: worker data directory is not a directory; refusing this target".into(),
                 ));
             }
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => {
                 return Err(CtlError::Other(
-                    "worker_reader_floor_ambiguous: worker data directory cannot be inspected; refusing a pre-floor target".into(),
+                    "worker_reader_floor_ambiguous: worker data directory cannot be inspected; refusing this target".into(),
                 ));
             }
         }
         match worker_floor::inspect_reader_floor(&data_dir) {
             worker_floor::ReaderFloorState::Absent => {}
-            worker_floor::ReaderFloorState::Present => {
-                return Err(CtlError::Other(
-                    "worker_reader_floor_requires_floor_aware_target: the worker data store already has a reader floor; install version 1.76.0 or newer".into(),
-                ));
+            worker_floor::ReaderFloorState::Present(floor) => {
+                if !worker_floor::satisfies_floor(version.as_str(), floor) {
+                    return Err(CtlError::Other(worker_floor::required_floor_error(floor)));
+                }
             }
             worker_floor::ReaderFloorState::Ambiguous(detail) => {
                 return Err(CtlError::Other(format!(
-                    "worker_reader_floor_ambiguous: {detail}; refusing a pre-floor target"
+                    "worker_reader_floor_ambiguous: {detail}; refusing this target"
                 )));
             }
         }
@@ -1158,8 +1155,34 @@ async fn install_worker(
     } else {
         None
     };
+    let pre_floor_target = !worker_floor::floor_aware(version.as_str());
+    if worker_floor::v3_capable(version.as_str()) {
+        let mut late_dirs = Vec::new();
+        if let Some(existing) = &existing_data_dir {
+            late_dirs.push(existing.clone());
+        }
+        if kept_active.is_none() {
+            let effective = wl.worker_data_dir();
+            if !late_dirs.contains(&effective) {
+                late_dirs.push(effective);
+            }
+        }
+        for data_dir in late_dirs {
+            worker_floor::data_dir_under_home_is_safe(home, &data_dir).map_err(|detail| {
+                CtlError::Other(format!(
+                    "worker_reader_floor_data_dir: {detail}; refusing host worker switch with unsafe worker data_dir"
+                ))
+            })?;
+            worker_floor::check_target_floor_root_existing_under_lock(
+                home,
+                &data_dir,
+                version.as_str(),
+            )
+            .map_err(CtlError::Other)?;
+        }
+    }
     let mut floor_gates: Vec<PreFloorSwitch> = Vec::new();
-    if !worker_floor::floor_aware(version.as_str()) {
+    if !worker_floor::v3_capable(version.as_str()) {
         let mut data_dirs = Vec::new();
         if let Some(existing) = &existing_data_dir {
             data_dirs.push(existing.clone());
@@ -1179,12 +1202,19 @@ async fn install_worker(
             // Записать и создать приватный каталог данных до записи намерения, чтобы
             // сбой до смены владельца можно было восстановить повтором.
             let _ = ensure_worker_dir(home, &data_dir, 0o700, layout, rec)?;
-            match worker_floor::open_root_pre_floor_switch(home, &data_dir, operation) {
+            let opened = if pre_floor_target {
+                worker_floor::open_root_pre_floor_switch(home, &data_dir, operation)
+            } else {
+                worker_floor::open_root_pre_v3_switch(home, &data_dir, operation, version.as_str())
+            };
+            match opened {
                 Ok(gate) => {
                     remember_worker_owned(layout, rec, gate.created_dirs.clone())?;
-                    let marker = data_dir.join(worker_floor::FLOOR_ROLLBACK_FILE);
-                    if std::fs::symlink_metadata(&marker).is_ok() {
-                        remember_worker_owned(layout, rec, vec![marker])?;
+                    if gate.owned {
+                        let marker = data_dir.join(worker_floor::FLOOR_ROLLBACK_FILE);
+                        if std::fs::symlink_metadata(&marker).is_ok() {
+                            remember_worker_owned(layout, rec, vec![marker])?;
+                        }
                     }
                     floor_gates.push(gate);
                 }
@@ -1226,7 +1256,7 @@ async fn install_worker(
                 message.push_str("; the rollback marker remains in the worker data directory");
             }
             message.push_str(
-                "; the worker unit was NOT enabled or restarted and reboot may revert current; recover forward with a compatible floor-aware release and do not start an older release manually",
+                "; the worker unit was NOT enabled or restarted and reboot may revert current; recover forward with a compatible floor-aware release (1.78.0 or newer for reader floor version 3; 1.76.0 or newer for version 2) and do not start an older release manually",
             );
             return Err(CtlError::Other(message));
         }
@@ -1390,6 +1420,9 @@ async fn install_worker(
 fn cleanup_install_floor_gates(gates: &[PreFloorSwitch], operation: &str) -> Result<(), String> {
     let mut errors = Vec::new();
     for gate in gates {
+        if !gate.owned {
+            continue;
+        }
         if let Err(detail) = worker_floor::remove_owned_intent(&gate.data_dir, operation) {
             errors.push(detail);
         }
@@ -1404,6 +1437,62 @@ fn cleanup_install_floor_gates(gates: &[PreFloorSwitch], operation: &str) -> Res
     }
 }
 
+fn later_floor_example_version(
+    layout: &Layout,
+    worker_home: Option<&Path>,
+    target: &Version,
+    minimum: &str,
+) -> String {
+    let mut best = minimum.to_owned();
+    let mut best_key = worker::version_key(&best).unwrap_or((0, 0, 0));
+    let mut consider = |candidate: &str| {
+        if let Some(key) = worker::version_key(candidate)
+            && key > best_key
+        {
+            best = candidate.to_owned();
+            best_key = key;
+        }
+    };
+    consider(target.as_str());
+    if let Some(home) = worker_home {
+        let wl = Layout::new(layout.root.clone(), Some(home.to_path_buf()));
+        if let Ok(target) = std::fs::read_link(wl.worker_current())
+            && let Some(name) = target.file_name().and_then(|name| name.to_str())
+        {
+            consider(name);
+        }
+    }
+    best
+}
+
+fn floor_late_guidance(layout: &Layout, worker_home: Option<&Path>, target: &Version) -> String {
+    let floor = worker_home.and_then(|home| {
+        let wl = Layout::new(layout.root.clone(), Some(home.to_path_buf()));
+        let data_dir = if wl.worker_config_dir().join("worker.toml").is_file() {
+            worker_floor::configured_data_dir(&wl).ok()?
+        } else {
+            wl.worker_data_dir()
+        };
+        worker_floor::data_dir_under_home_is_safe(home, &data_dir).ok()?;
+        match worker_floor::inspect_reader_floor(&data_dir) {
+            worker_floor::ReaderFloorState::Present(floor) => Some(floor),
+            _ => None,
+        }
+    });
+    match floor {
+        Some(floor) => {
+            let minimum = floor.min_version_text();
+            let example = later_floor_example_version(layout, worker_home, target, minimum);
+            format!(
+                "reader floor version {} requires worker {} or newer; continue forward with a compatible floor-aware release, for example `canterlot install --version {example}` or a newer --from-dir bundle; do not delete or rewrite the worker data floor or witness",
+                floor.generation_version(),
+                minimum
+            )
+        }
+        None => "the worker data reader floor is unknown or ambiguous: do not start any release until the floor metadata is inspected and resolved; reader floor version 2 requires worker 1.76.0 or newer and version 3 requires worker 1.78.0 or newer; do not delete or rewrite the worker data floor or witness".into(),
+    }
+}
+
 fn settle_worker_floor_late_refusal(
     layout: &Layout,
     ops_dir: &Path,
@@ -1412,6 +1501,7 @@ fn settle_worker_floor_late_refusal(
     worker_home: Option<&Path>,
     error_text: String,
 ) -> Result<(), CtlError> {
+    let guidance = floor_late_guidance(layout, worker_home, version);
     let phases: Vec<&str> = rec
         .history
         .iter()
@@ -1431,9 +1521,7 @@ fn settle_worker_floor_late_refusal(
                 phases.join(", ")
             )
         },
-        format!(
-            "a pre-floor target {version} cannot be used with the worker's reader floor; continue forward with a compatible floor-aware release (1.76.0 or newer), for example `canterlot install --version 1.76.0` or a newer --from-dir bundle; do not delete or rewrite the worker data floor or witness"
-        ),
+        guidance,
     ];
     if let Some(home) = worker_home {
         let wl = Layout::new(layout.root.clone(), Some(home.to_path_buf()));
@@ -1443,7 +1531,7 @@ fn settle_worker_floor_late_refusal(
         ));
     }
     steps.push(format!(
-        "this system install record is {}; do not blindly retry the pre-floor target or move the record",
+        "this system install record is {}; do not blindly retry the refused target or move the record",
         ops_dir.join(format!("{}.json", rec.id)).display()
     ));
     rec.details.worker_floor_late_refusal = true;
