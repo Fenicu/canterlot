@@ -14,6 +14,7 @@ pub mod completion;
 pub mod continuations;
 pub mod control;
 pub mod disk;
+pub mod go_selection;
 pub mod guard;
 pub mod inplace_jobs;
 pub mod jobs;
