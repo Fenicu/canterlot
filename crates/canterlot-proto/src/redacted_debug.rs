@@ -143,6 +143,34 @@ impl fmt::Debug for crate::worker::v1::GuardedInput {
     }
 }
 
+impl fmt::Debug for crate::worker::v1::GoUsagePoll {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GoUsagePoll")
+            .field("account_bytes", &self.account.len())
+            .field("profile_id_bytes", &self.profile_id.len())
+            .field("binding_revision_bytes", &self.binding_revision.len())
+            .field("attempt", &self.attempt)
+            .field("restore_generation_bytes", &self.restore_generation.len())
+            .field("connection_id_bytes", &self.connection_id.len())
+            .finish()
+    }
+}
+
+impl fmt::Debug for crate::worker::v1::GoUsagePollResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GoUsagePollResult")
+            .field("account_bytes", &self.account.len())
+            .field("profile_id_bytes", &self.profile_id.len())
+            .field("binding_revision_bytes", &self.binding_revision.len())
+            .field("attempt", &self.attempt)
+            .field("restore_generation_bytes", &self.restore_generation.len())
+            .field("connection_id_bytes", &self.connection_id.len())
+            .field("success_present", &self.success.is_some())
+            .field("failure_present", &self.failure.is_some())
+            .finish()
+    }
+}
+
 impl fmt::Debug for crate::worker::v1::GoExecutionBinding {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GoExecutionBinding")

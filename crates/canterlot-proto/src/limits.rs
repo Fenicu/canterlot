@@ -1,8 +1,10 @@
 use prost::Message;
 
 use crate::worker::v1::{
-    Command, ContentBlock, GoExecutionBinding, GoInput, GoPricing, GoStart, GoSteer,
-    JournalRecords, SettingsOverride, command, content_block,
+    Command, ContentBlock, GoExecutionBinding, GoInput, GoPricing, GoStart, GoSteer, GoUsagePoll,
+    GoUsagePollFailure, GoUsagePollFailureCode, GoUsagePollResult, GoUsagePollSuccess,
+    GoUsagePollWindow, GoUsageWindowStatus, JournalRecords, SettingsOverride, command,
+    content_block,
 };
 
 /// Учётная запись лимитов по умолчанию: её несёт всё, что не назвало другую.
@@ -101,6 +103,107 @@ pub fn valid_go_steer(value: &GoSteer) -> bool {
         return false;
     };
     valid_go_binding(binding) && valid_go_settings(binding, steer.settings.as_ref())
+}
+
+/// Верхняя безопасная граница представимого времени провода: 9999-12-31T23:59:59.999Z.
+pub const MAX_GO_EPOCH_MS: u64 = 253_402_300_799_999;
+/// Верхняя безопасная граница секунд сброса, та же дата без миллисекунд.
+pub const MAX_GO_EPOCH_SECONDS: u64 = 253_402_300_799;
+/// Общий предел `Retry-After` для типизированного отказа опроса.
+pub const MAX_GO_POLL_RETRY_AFTER_SECONDS: u32 = 3600;
+
+fn valid_go_pin_uuid(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 36 || bytes.iter().all(|byte| *byte == b'0' || *byte == b'-') {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(index, byte)| match index {
+        8 | 13 | 18 | 23 => *byte == b'-',
+        _ => byte.is_ascii_digit() || (b'a'..=b'f').contains(byte),
+    })
+}
+
+fn valid_go_poll_pins(
+    account: &str,
+    profile_id: &str,
+    binding_revision: &str,
+    attempt: u64,
+    restore_generation: &str,
+    connection_id: &str,
+) -> bool {
+    valid_account(account)
+        && valid_go_pin_uuid(profile_id)
+        && valid_go_pin_uuid(binding_revision)
+        && attempt != 0
+        && valid_go_pin_uuid(restore_generation)
+        && valid_go_pin_uuid(connection_id)
+}
+
+pub fn valid_go_usage_poll(request: &GoUsagePoll) -> bool {
+    valid_go_poll_pins(
+        &request.account,
+        &request.profile_id,
+        &request.binding_revision,
+        request.attempt,
+        &request.restore_generation,
+        &request.connection_id,
+    )
+}
+
+fn valid_go_poll_window(window: &GoUsagePollWindow) -> bool {
+    let Ok(status) = GoUsageWindowStatus::try_from(window.status) else {
+        return false;
+    };
+    let known_status = matches!(
+        status,
+        GoUsageWindowStatus::Ok | GoUsageWindowStatus::RateLimited
+    );
+    known_status
+        && window.percent.is_some_and(|percent| percent <= 100)
+        && window.resets_at_seconds > 0
+        && window.resets_at_seconds <= MAX_GO_EPOCH_SECONDS
+        && window.resets_at_nanos < 1_000_000_000
+}
+
+fn valid_go_poll_success(success: &GoUsagePollSuccess) -> bool {
+    success.fetched_at_ms > 0
+        && success.fetched_at_ms <= MAX_GO_EPOCH_MS
+        && success.rolling.as_ref().is_some_and(valid_go_poll_window)
+        && success.weekly.as_ref().is_some_and(valid_go_poll_window)
+        && success.monthly.as_ref().is_some_and(valid_go_poll_window)
+}
+
+fn valid_go_poll_failure(failure: &GoUsagePollFailure) -> bool {
+    let Ok(code) = GoUsagePollFailureCode::try_from(failure.code) else {
+        return false;
+    };
+    if matches!(code, GoUsagePollFailureCode::Unspecified) {
+        return false;
+    }
+    let retry_allowed = matches!(
+        code,
+        GoUsagePollFailureCode::RateLimited | GoUsagePollFailureCode::ServerError
+    );
+    failure
+        .retry_after_seconds
+        .is_none_or(|seconds| retry_allowed && seconds <= MAX_GO_POLL_RETRY_AFTER_SECONDS)
+}
+
+/// Структурная проверка именованного результата без правил свежести: точная
+/// корреляция, XOR исхода, полные окна, проценты с присутствием и безопасные сроки.
+pub fn valid_go_usage_poll_result(result: &GoUsagePollResult) -> bool {
+    valid_go_poll_pins(
+        &result.account,
+        &result.profile_id,
+        &result.binding_revision,
+        result.attempt,
+        &result.restore_generation,
+        &result.connection_id,
+    ) && match (&result.success, &result.failure) {
+        (Some(success), None) => valid_go_poll_success(success),
+        (None, Some(failure)) => valid_go_poll_failure(failure),
+        _ => false,
+    }
 }
 
 /// Пробелы по краям убраны, текст не длиннее `MAX_PROMPT_SUGGESTION_BYTES`; пустой — `None`.

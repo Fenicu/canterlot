@@ -155,6 +155,10 @@ message ControlUp {
     // Непостоянное сообщение: в журнал не пишется, повтор после
     // переподключения не делается.
     SessionCatalogReply session_catalog = 27;
+    // Только при согласованной возможности именованного Go: отдельный
+    // коррелированный результат опроса мимо заменяемого слота `LimitsReport`.
+    // Поле 28 оставлено свободным.
+    GoUsagePollResult go_usage_poll_result = 29;
   }
 }
 
@@ -447,6 +451,9 @@ message ControlDown {
     // харнесса: запрос каталога активного исполнения. Не `Command`: в outbox
     // и журнал не попадает и после переподключения не повторяется.
     RequestSessionCatalog request_session_catalog = 26;
+    // Только при согласованной возможности именованного Go: отдельный
+    // именованный опрос без заменяемого `PollLimits`. Поле 27 оставлено свободным.
+    GoUsagePoll go_usage_poll = 28;
   }
 }
 
@@ -1808,6 +1815,86 @@ message PollLimits {
   bool owner_refresh = 2;
   // Какую учётную запись опросить; пусто — «owner».
   string account = 3;
+}
+
+// Отдельный именованный опрос Go. Личность машины и владельца берётся из
+// авторизованного соединения; здесь только точная привязка профиля и корреляция.
+// Ключи, пути, адреса и транспортные ошибки сюда не входят (см. redacted_debug.rs).
+message GoUsagePoll {
+  string account = 1;
+  string profile_id = 2;
+  string binding_revision = 3;
+  uint64 attempt = 4;
+  string restore_generation = 5;
+  string connection_id = 6;
+}
+
+// Коррелированный результат именованного опроса. Два независимых
+// необязательных исхода требуют структурной XOR-проверки: конфликт отклоняется
+// детерминированно, без порядка полей `oneof`.
+message GoUsagePollResult {
+  string account = 1;
+  string profile_id = 2;
+  string binding_revision = 3;
+  uint64 attempt = 4;
+  string restore_generation = 5;
+  string connection_id = 6;
+  GoUsagePollSuccess success = 7;
+  GoUsagePollFailure failure = 8;
+}
+
+message GoUsagePollSuccess {
+  // Мс эпохи часов воркера в момент получения ответа; не время провайдера.
+  uint64 fetched_at_ms = 1;
+  GoUsagePollWindow rolling = 2;
+  GoUsagePollWindow weekly = 3;
+  GoUsagePollWindow monthly = 4;
+}
+
+message GoUsagePollWindow {
+  GoUsageWindowStatus status = 1;
+  // Присутствие обязательно; ноль — настоящий ноль и отличается от пропуска.
+  optional uint32 percent = 2;
+  uint64 resets_at_seconds = 3;
+  uint32 resets_at_nanos = 4;
+}
+
+enum GoUsageWindowStatus {
+  GO_USAGE_WINDOW_STATUS_UNSPECIFIED = 0;
+  GO_USAGE_WINDOW_STATUS_OK = 1;
+  GO_USAGE_WINDOW_STATUS_RATE_LIMITED = 2;
+}
+
+message GoUsagePollFailure {
+  GoUsagePollFailureCode code = 1;
+  // Допустим только для RateLimited и ServerError, в пределах 0..=3600.
+  optional uint32 retry_after_seconds = 2;
+}
+
+enum GoUsagePollFailureCode {
+  GO_USAGE_POLL_FAILURE_CODE_UNSPECIFIED = 0;
+  GO_USAGE_POLL_FAILURE_CODE_UNAVAILABLE = 1;
+  GO_USAGE_POLL_FAILURE_CODE_BUSY = 2;
+  GO_USAGE_POLL_FAILURE_CODE_DUPLICATE = 3;
+  GO_USAGE_POLL_FAILURE_CODE_ACCOUNT_INVALID = 4;
+  GO_USAGE_POLL_FAILURE_CODE_PROFILE_NOT_FOUND = 5;
+  GO_USAGE_POLL_FAILURE_CODE_REVISION_STALE = 6;
+  GO_USAGE_POLL_FAILURE_CODE_SOURCE_MISSING = 7;
+  GO_USAGE_POLL_FAILURE_CODE_SOURCE_CHANGED = 8;
+  GO_USAGE_POLL_FAILURE_CODE_SOURCE_LINKED = 9;
+  GO_USAGE_POLL_FAILURE_CODE_SOURCE_OVERPERMISSIVE = 10;
+  GO_USAGE_POLL_FAILURE_CODE_STATE_INVALID = 11;
+  GO_USAGE_POLL_FAILURE_CODE_INVALID_KEY = 12;
+  GO_USAGE_POLL_FAILURE_CODE_UNAUTHORIZED = 13;
+  GO_USAGE_POLL_FAILURE_CODE_ACCESS_NOT_CONFIRMED = 14;
+  GO_USAGE_POLL_FAILURE_CODE_RATE_LIMITED = 15;
+  GO_USAGE_POLL_FAILURE_CODE_REDIRECT = 16;
+  GO_USAGE_POLL_FAILURE_CODE_SERVER_ERROR = 17;
+  GO_USAGE_POLL_FAILURE_CODE_NETWORK = 18;
+  GO_USAGE_POLL_FAILURE_CODE_TIMEOUT = 19;
+  GO_USAGE_POLL_FAILURE_CODE_RESPONSE_TOO_LARGE = 20;
+  GO_USAGE_POLL_FAILURE_CODE_INVALID_RESPONSE = 21;
+  GO_USAGE_POLL_FAILURE_CODE_UNEXPECTED_STATUS = 22;
 }
 
 message LimitsSnapshot {

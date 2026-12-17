@@ -125,6 +125,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ".canterlot.worker.v1.GoStart",
             ".canterlot.worker.v1.GoInput",
             ".canterlot.worker.v1.GoSteer",
+            ".canterlot.worker.v1.GoUsagePoll",
+            ".canterlot.worker.v1.GoUsagePollResult",
             ".canterlot.worker.v1.RequestSessionCatalog",
             ".canterlot.worker.v1.SessionCatalogReply",
             ".canterlot.worker.v1.SessionCatalogEntry",
