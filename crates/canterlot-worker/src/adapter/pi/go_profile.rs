@@ -212,7 +212,9 @@ fn validate_resume_path(
     let relative = session.strip_prefix(&base).map_err(|_| SESSION_MISMATCH)?;
     let mut parts = relative.components();
     if parts.next().is_none()
-        || parts.clone().any(|part| !matches!(part, Component::Normal(_)))
+        || parts
+            .clone()
+            .any(|part| !matches!(part, Component::Normal(_)))
     {
         return Err(SESSION_MISMATCH);
     }
@@ -679,8 +681,7 @@ fn open_checked_dir(
     )
     .map_err(|_| error)?;
     let stat = fstat(&fd).map_err(|_| error)?;
-    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory
-        || stat.st_uid != current_uid()
+    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory || stat.st_uid != current_uid()
     {
         return Err(error);
     }
