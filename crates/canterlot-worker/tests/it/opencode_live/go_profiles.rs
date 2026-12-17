@@ -17,16 +17,22 @@ use canterlot_worker::{
         opencode::{
             OpenCodeAdapter,
             go_profile::{self, GoProfileBinding, TrustedMcpServer},
+            go_warmup::{GoOpenCodeLease, GoOpenCodeLifecycle, OpenCodeIdentity},
+            process::DataLayout,
         },
     },
+    config::OpenCodeConfig,
     containment::TreeContainment,
+    go_profiles::GoProfiles,
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     fs,
-    os::unix::fs::PermissionsExt as _,
+    os::unix::fs::{MetadataExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -86,6 +92,223 @@ fn require_isolated_runner() {
             .is_ok_and(|meta| { meta.is_file() && meta.permissions().mode() & 0o111 != 0 }),
         "CANTERLOT_OPENCODE_BIN must point to an executable file"
     );
+    assert_ne!(
+        rustix::process::geteuid().as_raw(),
+        0,
+        "Go L2 tests must run in a non-root sandbox"
+    );
+}
+
+const MAX_BINARY_HASH_BYTES: u64 = 512 * 1024 * 1024;
+
+fn sha256_file_bounded(path: &Path, limit: u64) -> Result<String, &'static str> {
+    use std::io::Read as _;
+    let mut file = fs::File::open(path).map_err(|_| "binary_open_failed")?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let count = file.read(&mut buffer).map_err(|_| "binary_read_failed")?;
+        if count == 0 {
+            break;
+        }
+        total = total.checked_add(count as u64).ok_or("binary_too_large")?;
+        if total > limit {
+            return Err("binary_too_large");
+        }
+        hasher.update(&buffer[..count]);
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = hasher.finalize();
+    let mut text = String::with_capacity(digest.len() * 2);
+    for &byte in digest.iter() {
+        text.push(HEX[(byte >> 4) as usize] as char);
+        text.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    Ok(text)
+}
+
+fn pinned_opencode_binary() -> PathBuf {
+    PathBuf::from(
+        std::env::var_os("CANTERLOT_OPENCODE_BIN")
+            .expect("CANTERLOT_OPENCODE_BIN is required for Go L2 tests"),
+    )
+}
+
+fn direct_adapter(live: &Live, executable: &Path) -> OpenCodeAdapter {
+    OpenCodeAdapter::new(
+        OpenCodeConfig {
+            executable: executable.to_path_buf(),
+            owner_config: Some(live.root.path().join("config/opencode")),
+            ..Default::default()
+        },
+        live.exec_dir.clone(),
+        Duration::from_secs(20),
+    )
+    .with_relay_executable(PathBuf::from(env!("CARGO_BIN_EXE_canterlot-worker")))
+}
+
+fn direct_cli_version(root: &Path, executable: &Path) -> (u32, u32, u32) {
+    use std::process::Command;
+    let base = root.join("registry-version-isolated");
+    for dir in ["home", "config", "data", "state", "cache", "tmp", "work"] {
+        fs::create_dir_all(base.join(dir)).expect("create version probe directory");
+    }
+    let output = Command::new(executable)
+        .arg("--version")
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", base.join("home"))
+        .env("XDG_CONFIG_HOME", base.join("config"))
+        .env("XDG_DATA_HOME", base.join("data"))
+        .env("XDG_STATE_HOME", base.join("state"))
+        .env("XDG_CACHE_HOME", base.join("cache"))
+        .env("TMPDIR", base.join("tmp"))
+        .env("LANG", "C.UTF-8")
+        .env("OPENCODE_DISABLE_AUTOUPDATE", "1")
+        .env("OPENCODE_DISABLE_MODELS_FETCH", "1")
+        .env("OPENCODE_DISABLE_PROJECT_CONFIG", "1")
+        .current_dir(base.join("work"))
+        .output()
+        .expect("version probe");
+    assert!(
+        output.status.success(),
+        "pinned opencode version probe failed"
+    );
+    canterlot_worker::adapter::opencode::version::parse_version(&String::from_utf8_lossy(
+        &output.stdout,
+    ))
+    .expect("pinned opencode version")
+}
+
+async fn start_registry_adapter(
+    live: &Live,
+    executable: &Path,
+    lease: GoOpenCodeLease,
+    loopback: &str,
+) -> (OpenCodeAdapter, TreeContainment, u32, u64) {
+    let mut adapter = match direct_adapter(live, executable)
+        .with_go_profile_loopback(loopback)
+        .expect("validated loopback seam")
+        .with_go_registry_profile(lease, vec![format!("{GO_PROVIDER}/{DEEPSEEK}")])
+    {
+        Ok(adapter) => adapter,
+        Err(code) => panic!("registry-backed OpenCode adapter opt-in failed: {code}"),
+    };
+    let group = TreeContainment::new().unwrap();
+    let spec = live.spec(&format!("{GO_PROVIDER}/{DEEPSEEK}"), "bypass");
+    let started = tokio::time::timeout(WAIT, adapter.start(&spec, &group))
+        .await
+        .expect("start timeout")
+        .expect("cold registry-backed start");
+    assert!(started.native_conversation_id.starts_with("ses_"));
+    (adapter, group, started.cli_pid, started.cli_start_ticks)
+}
+
+async fn start_registry_wave(
+    profiles: &GoProfiles,
+    account: &str,
+    profile_id: &str,
+    revision: &str,
+    executable: &Path,
+    loopback: &str,
+    count: usize,
+) -> Vec<(Live, OpenCodeAdapter, TreeContainment, u32, u64)> {
+    let barrier = Arc::new(tokio::sync::Barrier::new(count));
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..count {
+        let profiles = profiles.clone();
+        let account = account.to_owned();
+        let profile_id = profile_id.to_owned();
+        let revision = revision.to_owned();
+        let executable = executable.to_path_buf();
+        let loopback = loopback.to_owned();
+        let barrier = Arc::clone(&barrier);
+        tasks.spawn(async move {
+            let live = Live::new("{}");
+            fs::set_permissions(live.root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            fs::remove_file(&live.wrapper).expect("remove unused legacy wrapper");
+            let lease = GoOpenCodeLease::from_registry(&profiles, &account, &profile_id, &revision)
+                .unwrap_or_else(|error| panic!("bind concurrent lease: {}", error.code()));
+            let mut adapter = match direct_adapter(&live, &executable)
+                .with_go_profile_loopback(&loopback)
+                .expect("validated loopback seam")
+                .with_go_registry_profile(lease, vec![format!("{GO_PROVIDER}/{DEEPSEEK}")])
+            {
+                Ok(adapter) => adapter,
+                Err(code) => panic!("registry adapter opt-in failed: {code}"),
+            };
+            let group = TreeContainment::new().unwrap();
+            let spec = live.spec(&format!("{GO_PROVIDER}/{DEEPSEEK}"), "bypass");
+            barrier.wait().await;
+            let started = tokio::time::timeout(WAIT, adapter.start(&spec, &group))
+                .await
+                .expect("start timeout")
+                .expect("concurrent registry-backed start");
+            assert!(started.native_conversation_id.starts_with("ses_"));
+            assert!(
+                process_exe_is(started.cli_pid, &executable),
+                "concurrent server must run the exact pinned binary"
+            );
+            (
+                live,
+                adapter,
+                group,
+                started.cli_pid,
+                started.cli_start_ticks,
+            )
+        });
+    }
+    let mut sessions = Vec::new();
+    while let Some(result) = tasks.join_next().await {
+        sessions.push(result.expect("concurrent start task"));
+    }
+    sessions
+}
+
+fn directory_names(path: &Path) -> Vec<std::ffi::OsString> {
+    let mut names: Vec<_> = fs::read_dir(path)
+        .expect("read fixture directory")
+        .map(|entry| entry.expect("read fixture entry").file_name())
+        .collect();
+    names.sort();
+    names
+}
+
+fn process_exe_is(pid: u32, expected: &Path) -> bool {
+    let Ok(exe) = fs::read_link(format!("/proc/{pid}/exe")) else {
+        return false;
+    };
+    let Ok(expected) = fs::canonicalize(expected) else {
+        return false;
+    };
+    fs::canonicalize(exe).is_ok_and(|actual| actual == expected)
+}
+
+fn process_env_has(pid: u32, key: &str, value: &str) -> bool {
+    let Ok(raw) = fs::read(format!("/proc/{pid}/environ")) else {
+        return false;
+    };
+    let needle = format!("{key}={value}");
+    raw.split(|byte| *byte == 0)
+        .any(|entry| entry == needle.as_bytes())
+}
+
+fn process_identity_gone(pid: u32, start_ticks: u64) -> bool {
+    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return true;
+    };
+    let Some((_, rest)) = stat.rsplit_once(')') else {
+        return false;
+    };
+    match rest
+        .split_whitespace()
+        .nth(19)
+        .and_then(|field| field.parse::<u64>().ok())
+    {
+        Some(current) => current != start_ticks,
+        None => false,
+    }
 }
 
 /// Точка включения именованного профиля: тест передаёт доверенные синтетические
@@ -2118,4 +2341,869 @@ async fn real_go_required_mcp_connect_failure_fails_start_without_inference() {
             );
         }
     }
+}
+
+#[tokio::test]
+#[ignore = "L2: настоящий opencode, см. заголовок файла"]
+async fn real_go_registry_cold_launch_warms_and_holds_lease_until_clean_close() {
+    require_isolated_runner();
+    let mock = Mock::start(Vec::new(), Step::text("SHOULD-NOT-RUN-418", Usage::small())).await;
+    let live = Live::new("{}");
+    fs::set_permissions(live.root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    // Обёртка из общего стенда здесь не участвует: и прогрев, и сервер запускают
+    // закреплённый настоящий бинарник напрямую, без подменяемого файла-личности.
+    fs::remove_file(&live.wrapper).expect("remove unused legacy wrapper");
+    let executable = pinned_opencode_binary();
+    let registry_parent = live.root.path().join("registry-parent");
+    fs::create_dir(&registry_parent).unwrap();
+    fs::set_permissions(&registry_parent, fs::Permissions::from_mode(0o700)).unwrap();
+    let data_dir = registry_parent.join("store");
+    fs::create_dir(&data_dir).unwrap();
+    fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let profiles = GoProfiles::new(data_dir);
+    let profile = profiles
+        .create(
+            "registry",
+            &["opencode".to_owned()],
+            true,
+            true,
+            GO_KEY.as_bytes(),
+        )
+        .unwrap_or_else(|error| panic!("create synthetic registry profile: {}", error.code()));
+    let lease = GoOpenCodeLease::from_registry(
+        &profiles,
+        &profile.account,
+        &profile.profile_id,
+        &profile.binding_revision,
+    )
+    .unwrap_or_else(|error| panic!("bind synthetic registry profile: {}", error.code()));
+    match GoOpenCodeLease::from_registry(&profiles, &profile.account, &profile.profile_id, "1") {
+        Ok(_) => panic!("numeric legacy revision must not bind registry profile"),
+        Err(error) => assert_eq!(error.code(), "go_profile_revision_stale"),
+    }
+    let marker_lease = lease.clone();
+    let profile_root = lease.profile_root().to_path_buf();
+    let database = DataLayout::for_profile(profile_root.clone())
+        .data_home()
+        .join("opencode")
+        .join("opencode.db");
+    let (major, minor, patch) = direct_cli_version(live.root.path(), &executable);
+    let version = format!("{major}.{minor}.{patch}");
+    let identity = OpenCodeIdentity::new(executable.clone(), version.clone(), database.clone());
+    let lifecycle = GoOpenCodeLifecycle::new(profile_root.clone()).expect("registry lifecycle");
+    let owner_config_dir = live.root.path().join("config/opencode");
+    let owner_config_path = owner_config_dir.join("opencode.json");
+    let owner_config_before = fs::read(&owner_config_path).expect("read synthetic owner config");
+    let owner_config_names_before = directory_names(&owner_config_dir);
+    let owner_home = live.root.path().join("home");
+    let owner_home_before = directory_names(&owner_home);
+    assert!(
+        owner_home_before.is_empty(),
+        "synthetic owner home must start empty"
+    );
+    assert!(
+        !database.exists(),
+        "cold profile must not have a precreated database"
+    );
+    assert_eq!(
+        lifecycle
+            .ready_marker(&marker_lease, &identity)
+            .expect("pre-start marker probe"),
+        None
+    );
+    assert!(
+        !database.exists(),
+        "marker probe must not create a database"
+    );
+    let loopback = format!("http://127.0.0.1:{}/go/v1", mock.port);
+    let mut adapter = match direct_adapter(&live, &executable)
+        .with_go_profile_loopback(loopback.as_str())
+        .expect("validated loopback seam")
+        .with_go_registry_profile(lease, vec![format!("{GO_PROVIDER}/{DEEPSEEK}")])
+    {
+        Ok(adapter) => adapter,
+        Err(code) => panic!("registry-backed OpenCode adapter opt-in failed: {code}"),
+    };
+    let group = TreeContainment::new().unwrap();
+    let spec = live.spec(&format!("{GO_PROVIDER}/{DEEPSEEK}"), "bypass");
+    let started = tokio::time::timeout(WAIT, adapter.start(&spec, &group))
+        .await
+        .expect("start timeout")
+        .expect("cold registry-backed start");
+    assert!(started.native_conversation_id.starts_with("ses_"));
+    assert!(
+        process_exe_is(started.cli_pid, &executable),
+        "cold server must run the exact pinned binary directly"
+    );
+    assert!(
+        process_env_has(started.cli_pid, "OPENCODE_DISABLE_MODELS_FETCH", "1"),
+        "isolated mock launch must disable model fetching through the test seam"
+    );
+    assert!(
+        database.exists(),
+        "cold start must warm the profile database"
+    );
+    let database_meta = fs::metadata(&database).expect("warmed database metadata");
+    assert!(
+        database_meta.is_file() && database_meta.len() > 0,
+        "cold start must create a nonempty database file"
+    );
+    {
+        use std::io::Read as _;
+        let mut header = [0u8; 16];
+        fs::File::open(&database)
+            .expect("open warmed database")
+            .read_exact(&mut header)
+            .expect("read warmed database header");
+        assert!(
+            header == *b"SQLite format 3\0",
+            "warmed database must contain a SQLite database"
+        );
+    }
+    assert!(
+        profile_root.join("home").is_dir(),
+        "named profile must create its own isolated home directory"
+    );
+    let isolated_config_dirs = fs::read_dir(&live.exec_dir)
+        .expect("read execution directory")
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && entry.file_name().to_str().is_some_and(|name| {
+                    name.starts_with("opencode-go-config-")
+                        && entry.path().join("opencode.json").is_file()
+                })
+        })
+        .count();
+    assert!(
+        isolated_config_dirs >= 1,
+        "named registry start must create an isolated profile config layout"
+    );
+    assert!(
+        mock.requests().is_empty(),
+        "warmup and cold start must not call the model"
+    );
+    let marker = lifecycle
+        .ready_marker(&marker_lease, &identity)
+        .expect("post-start marker probe")
+        .expect("cold start must publish a ready marker");
+    assert_eq!(marker.profile_id(), profile.profile_id.as_str());
+    assert_eq!(marker.binding_revision(), profile.binding_revision.as_str());
+    assert_eq!(marker.binding_revision(), marker_lease.binding_revision());
+    assert!(
+        Uuid::parse_str(marker.binding_revision()).is_ok(),
+        "marker must keep the exact opaque registry revision"
+    );
+    assert_eq!(marker.version(), version.as_str());
+    let expected_sha = sha256_file_bounded(&executable, MAX_BINARY_HASH_BYTES)
+        .unwrap_or_else(|error| panic!("hash pinned opencode binary: {error}"));
+    assert_eq!(
+        marker.executable_sha256(),
+        expected_sha.as_str(),
+        "marker must bind the actual pinned CLI binary digest"
+    );
+    let expected_instance = format!("{}:{}", database_meta.dev(), database_meta.ino());
+    assert_eq!(
+        marker.database_instance(),
+        expected_instance.as_str(),
+        "marker must bind the actual warmed database instance"
+    );
+    let owner_config_after = fs::read(&owner_config_path).expect("reread synthetic owner config");
+    assert!(
+        owner_config_after == owner_config_before,
+        "named registry start must not change global owner config"
+    );
+    assert!(
+        directory_names(&owner_config_dir) == owner_config_names_before,
+        "named registry start must not add global owner config files"
+    );
+    assert!(
+        directory_names(&owner_home) == owner_home_before,
+        "named registry start must not write global login files"
+    );
+    drop(marker_lease);
+    match profiles.rotate(
+        &profile.account,
+        &profile.binding_revision,
+        true,
+        true,
+        true,
+        b"SYNTHETIC-ROTATED-GO-KEY-418",
+    ) {
+        Ok(_) => panic!("rotation succeeded while registry-backed CLI was alive"),
+        Err(error) => assert_eq!(error.code(), "go_profile_rotation_busy"),
+    }
+    adapter
+        .close(CloseMode::Graceful, &group)
+        .await
+        .expect("clean close");
+    live.wait_gone().await;
+    assert!(
+        process_identity_gone(started.cli_pid, started.cli_start_ticks),
+        "registry-backed server process must exit before lease release"
+    );
+    let rotated = profiles
+        .rotate(
+            &profile.account,
+            &profile.binding_revision,
+            true,
+            true,
+            true,
+            b"SYNTHETIC-ROTATED-GO-KEY-418",
+        )
+        .unwrap_or_else(|error| panic!("rotation after clean close: {}", error.code()));
+    assert_eq!(rotated.profile_id, profile.profile_id);
+    assert_ne!(rotated.binding_revision, profile.binding_revision);
+    match GoOpenCodeLease::from_registry(
+        &profiles,
+        &rotated.account,
+        &rotated.profile_id,
+        &profile.binding_revision,
+    ) {
+        Ok(_) => panic!("stale registry revision must be rejected after rotation"),
+        Err(error) => assert_eq!(error.code(), "go_profile_revision_stale"),
+    }
+    let rotated_lease = GoOpenCodeLease::from_registry(
+        &profiles,
+        &rotated.account,
+        &rotated.profile_id,
+        &rotated.binding_revision,
+    )
+    .unwrap_or_else(|error| panic!("bind rotated synthetic profile: {}", error.code()));
+    assert_eq!(
+        rotated_lease.binding_revision(),
+        rotated.binding_revision.as_str()
+    );
+    assert!(
+        lifecycle
+            .ready_marker(&rotated_lease, &identity)
+            .expect("rotated marker probe")
+            .is_none(),
+        "old marker must not match the rotated exact registry revision"
+    );
+    assert!(
+        mock.requests().is_empty(),
+        "cold warmup and shutdown must not call the model"
+    );
+}
+
+#[tokio::test]
+#[ignore = "L2: настоящий opencode, см. заголовок файла"]
+async fn real_go_registry_concurrent_starts_share_warmup_and_rotate_after_close() {
+    require_isolated_runner();
+    const COUNT: usize = 4;
+    let mock = Mock::start(Vec::new(), Step::text("SHOULD-NOT-RUN-442", Usage::small())).await;
+    let registry_root = tempfile::tempdir().unwrap();
+    fs::set_permissions(registry_root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let store = registry_root.path().join("store");
+    fs::create_dir(&store).unwrap();
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).unwrap();
+    let profiles = GoProfiles::new(store);
+    let profile = profiles
+        .create(
+            "concurrent",
+            &["opencode".to_owned()],
+            true,
+            true,
+            b"SYNTHETIC-GO-KEY-442-CONCURRENT",
+        )
+        .unwrap_or_else(|error| panic!("create concurrent profile: {}", error.code()));
+    let profile_root = {
+        let lease = GoOpenCodeLease::from_registry(
+            &profiles,
+            &profile.account,
+            &profile.profile_id,
+            &profile.binding_revision,
+        )
+        .unwrap_or_else(|error| panic!("bind concurrent profile: {}", error.code()));
+        lease.profile_root().to_path_buf()
+    };
+    let executable = pinned_opencode_binary();
+    let loopback = format!("http://127.0.0.1:{}/go/v1", mock.port);
+    let barrier = Arc::new(tokio::sync::Barrier::new(COUNT));
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..COUNT {
+        let profiles = profiles.clone();
+        let account = profile.account.clone();
+        let profile_id = profile.profile_id.clone();
+        let revision = profile.binding_revision.clone();
+        let executable = executable.clone();
+        let loopback = loopback.clone();
+        let barrier = Arc::clone(&barrier);
+        tasks.spawn(async move {
+            let live = Live::new("{}");
+            fs::set_permissions(live.root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            fs::remove_file(&live.wrapper).expect("remove unused legacy wrapper");
+            let lease = GoOpenCodeLease::from_registry(&profiles, &account, &profile_id, &revision)
+                .unwrap_or_else(|error| panic!("bind concurrent lease: {}", error.code()));
+            let mut adapter = match direct_adapter(&live, &executable)
+                .with_go_profile_loopback(&loopback)
+                .expect("validated loopback seam")
+                .with_go_registry_profile(lease, vec![format!("{GO_PROVIDER}/{DEEPSEEK}")])
+            {
+                Ok(adapter) => adapter,
+                Err(code) => panic!("registry adapter opt-in failed: {code}"),
+            };
+            let group = TreeContainment::new().unwrap();
+            let spec = live.spec(&format!("{GO_PROVIDER}/{DEEPSEEK}"), "bypass");
+            barrier.wait().await;
+            let started = tokio::time::timeout(WAIT, adapter.start(&spec, &group))
+                .await
+                .expect("start timeout")
+                .expect("concurrent registry-backed start");
+            assert!(started.native_conversation_id.starts_with("ses_"));
+            assert!(
+                process_exe_is(started.cli_pid, &executable),
+                "concurrent server must run the exact pinned binary"
+            );
+            (live, adapter, group, started)
+        });
+    }
+    let mut sessions = Vec::new();
+    while let Some(result) = tasks.join_next().await {
+        sessions.push(result.expect("concurrent start task"));
+    }
+    assert_eq!(sessions.len(), COUNT);
+    assert!(
+        mock.requests().is_empty(),
+        "concurrent cold starts must not infer"
+    );
+    let identity = OpenCodeIdentity::new(
+        executable.clone(),
+        {
+            let (major, minor, patch) = direct_cli_version(registry_root.path(), &executable);
+            format!("{major}.{minor}.{patch}")
+        },
+        DataLayout::for_profile(profile_root.clone())
+            .data_home()
+            .join("opencode")
+            .join("opencode.db"),
+    );
+    let lifecycle = GoOpenCodeLifecycle::new(profile_root.clone()).expect("registry lifecycle");
+    let marker_lease = GoOpenCodeLease::from_registry(
+        &profiles,
+        &profile.account,
+        &profile.profile_id,
+        &profile.binding_revision,
+    )
+    .expect("bind marker lease");
+    let marker = lifecycle
+        .ready_marker(&marker_lease, &identity)
+        .expect("marker probe")
+        .expect("shared warmup marker");
+    assert_eq!(marker.profile_id(), profile.profile_id.as_str());
+    assert_eq!(marker.binding_revision(), profile.binding_revision.as_str());
+    assert!(
+        !marker.database_instance().is_empty()
+            && marker
+                .database_file_identity()
+                .is_some_and(|value| !value.is_empty()),
+        "marker must bind the shared database instance"
+    );
+    drop(marker_lease);
+    match profiles.rotate(
+        &profile.account,
+        &profile.binding_revision,
+        true,
+        true,
+        true,
+        b"SYNTHETIC-ROTATED-GO-KEY-442-CONCURRENT",
+    ) {
+        Ok(_) => panic!("rotation succeeded while concurrent registry CLIs were alive"),
+        Err(error) => assert_eq!(error.code(), "go_profile_rotation_busy"),
+    }
+    for (live, mut adapter, group, started) in sessions {
+        adapter
+            .close(CloseMode::Graceful, &group)
+            .await
+            .expect("clean concurrent close");
+        live.wait_gone().await;
+        assert!(
+            process_identity_gone(started.cli_pid, started.cli_start_ticks),
+            "concurrent registry server must exit before lease release"
+        );
+    }
+    let rotated = profiles
+        .rotate(
+            &profile.account,
+            &profile.binding_revision,
+            true,
+            true,
+            true,
+            b"SYNTHETIC-ROTATED-GO-KEY-442-CONCURRENT",
+        )
+        .unwrap_or_else(|error| panic!("rotation after concurrent close: {}", error.code()));
+    assert_eq!(rotated.profile_id, profile.profile_id);
+    assert_ne!(rotated.binding_revision, profile.binding_revision);
+    assert!(
+        mock.requests().is_empty(),
+        "concurrent warmup and shutdown must not infer"
+    );
+}
+
+#[tokio::test]
+#[ignore = "L2: настоящий opencode, см. заголовок файла"]
+async fn real_go_registry_restart_db_replacement_and_rotation_recover() {
+    require_isolated_runner();
+    let mock = Mock::start(Vec::new(), Step::text("SHOULD-NOT-RUN-442", Usage::small())).await;
+    let live = Live::new("{}");
+    fs::set_permissions(live.root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::remove_file(&live.wrapper).expect("remove unused legacy wrapper");
+    let executable = pinned_opencode_binary();
+    let registry_parent = live.root.path().join("registry-parent");
+    fs::create_dir(&registry_parent).unwrap();
+    fs::set_permissions(&registry_parent, fs::Permissions::from_mode(0o700)).unwrap();
+    let data_dir = registry_parent.join("store");
+    fs::create_dir(&data_dir).unwrap();
+    fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let profiles = GoProfiles::new(data_dir);
+    let profile = profiles
+        .create(
+            "recovery",
+            &["opencode".to_owned()],
+            true,
+            true,
+            b"SYNTHETIC-GO-KEY-442-RECOVERY",
+        )
+        .unwrap_or_else(|error| panic!("create recovery profile: {}", error.code()));
+    let profile_root = {
+        let lease = GoOpenCodeLease::from_registry(
+            &profiles,
+            &profile.account,
+            &profile.profile_id,
+            &profile.binding_revision,
+        )
+        .expect("bind recovery profile");
+        lease.profile_root().to_path_buf()
+    };
+    let database = DataLayout::for_profile(profile_root.clone())
+        .data_home()
+        .join("opencode")
+        .join("opencode.db");
+    let (major, minor, patch) = direct_cli_version(live.root.path(), &executable);
+    let version = format!("{major}.{minor}.{patch}");
+    let identity = OpenCodeIdentity::new(executable.clone(), version, database.clone());
+    let lifecycle = GoOpenCodeLifecycle::new(profile_root.clone()).expect("registry lifecycle");
+    let loopback = format!("http://127.0.0.1:{}/go/v1", mock.port);
+
+    let lease = GoOpenCodeLease::from_registry(
+        &profiles,
+        &profile.account,
+        &profile.profile_id,
+        &profile.binding_revision,
+    )
+    .expect("bind first lease");
+    let (mut adapter, group, first_pid, first_ticks) =
+        start_registry_adapter(&live, &executable, lease, &loopback).await;
+    assert!(
+        database.exists(),
+        "first cold start must create the database"
+    );
+    let marker_lease = GoOpenCodeLease::from_registry(
+        &profiles,
+        &profile.account,
+        &profile.profile_id,
+        &profile.binding_revision,
+    )
+    .expect("bind marker lease");
+    let first_marker = lifecycle
+        .ready_marker(&marker_lease, &identity)
+        .expect("first marker probe")
+        .expect("first marker");
+    drop(marker_lease);
+    adapter
+        .close(CloseMode::Graceful, &group)
+        .await
+        .expect("first close");
+    live.wait_gone().await;
+    assert!(
+        process_identity_gone(first_pid, first_ticks),
+        "first server must exit on clean close"
+    );
+
+    let lease = GoOpenCodeLease::from_registry(
+        &profiles,
+        &profile.account,
+        &profile.profile_id,
+        &profile.binding_revision,
+    )
+    .expect("bind restart lease");
+    let (mut adapter, group, restart_pid, restart_ticks) =
+        start_registry_adapter(&live, &executable, lease, &loopback).await;
+    assert!(mock.requests().is_empty(), "warm restart must not infer");
+    adapter
+        .close(CloseMode::Graceful, &group)
+        .await
+        .expect("restart close");
+    live.wait_gone().await;
+    assert!(
+        process_identity_gone(restart_pid, restart_ticks),
+        "restarted server must exit on clean close"
+    );
+
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = PathBuf::from(format!("{}{suffix}", database.display()));
+        let _ = fs::remove_file(sidecar);
+    }
+    fs::remove_file(&database).expect("remove database for replacement");
+    fs::write(&database, b"").expect("recreate empty database file");
+    fs::set_permissions(&database, fs::Permissions::from_mode(0o600)).unwrap();
+    let marker_lease = GoOpenCodeLease::from_registry(
+        &profiles,
+        &profile.account,
+        &profile.profile_id,
+        &profile.binding_revision,
+    )
+    .expect("bind replaced marker lease");
+    assert!(
+        lifecycle
+            .ready_marker(&marker_lease, &identity)
+            .expect("replacement marker probe")
+            .is_none(),
+        "replaced database file must invalidate the old marker"
+    );
+    drop(marker_lease);
+    let lease = GoOpenCodeLease::from_registry(
+        &profiles,
+        &profile.account,
+        &profile.profile_id,
+        &profile.binding_revision,
+    )
+    .expect("bind rewarm lease");
+    let (mut adapter, group, rewarm_pid, rewarm_ticks) =
+        start_registry_adapter(&live, &executable, lease, &loopback).await;
+    let meta = fs::metadata(&database).expect("rewarmed database metadata");
+    assert!(
+        meta.is_file() && meta.len() > 0,
+        "replacement database must be warmed"
+    );
+    let marker_lease = GoOpenCodeLease::from_registry(
+        &profiles,
+        &profile.account,
+        &profile.profile_id,
+        &profile.binding_revision,
+    )
+    .expect("bind rewarm marker lease");
+    let replacement_marker = lifecycle
+        .ready_marker(&marker_lease, &identity)
+        .expect("rewarm marker probe")
+        .expect("rewarm marker");
+    drop(marker_lease);
+    assert_ne!(
+        replacement_marker.database_file_identity(),
+        first_marker.database_file_identity(),
+        "rewarmed marker must bind the new database file instance"
+    );
+    adapter
+        .close(CloseMode::Graceful, &group)
+        .await
+        .expect("rewarm close");
+    live.wait_gone().await;
+    assert!(
+        process_identity_gone(rewarm_pid, rewarm_ticks),
+        "rewarmed server must exit on clean close"
+    );
+
+    let rotated = profiles
+        .rotate(
+            &profile.account,
+            &profile.binding_revision,
+            true,
+            true,
+            true,
+            b"SYNTHETIC-ROTATED-GO-KEY-442-RECOVERY",
+        )
+        .unwrap_or_else(|error| panic!("rotation recovery: {}", error.code()));
+    assert_ne!(rotated.binding_revision, profile.binding_revision);
+    let lease = GoOpenCodeLease::from_registry(
+        &profiles,
+        &rotated.account,
+        &rotated.profile_id,
+        &rotated.binding_revision,
+    )
+    .expect("bind rotated lease");
+    let (mut adapter, group, rotated_pid, rotated_ticks) =
+        start_registry_adapter(&live, &executable, lease, &loopback).await;
+    let marker_lease = GoOpenCodeLease::from_registry(
+        &profiles,
+        &rotated.account,
+        &rotated.profile_id,
+        &rotated.binding_revision,
+    )
+    .expect("bind rotated marker lease");
+    let rotated_marker = lifecycle
+        .ready_marker(&marker_lease, &identity)
+        .expect("rotated marker probe")
+        .expect("rotated marker");
+    assert_eq!(rotated_marker.binding_revision(), rotated.binding_revision);
+    drop(marker_lease);
+    adapter
+        .close(CloseMode::Graceful, &group)
+        .await
+        .expect("rotated close");
+    live.wait_gone().await;
+    assert!(
+        process_identity_gone(rotated_pid, rotated_ticks),
+        "rotated server must exit on clean close"
+    );
+    assert!(
+        mock.requests().is_empty(),
+        "restart, replacement and rotation recovery must not infer"
+    );
+}
+
+#[tokio::test]
+#[ignore = "L2: настоящий opencode, см. заголовок файла"]
+async fn real_go_registry_known_target_ignores_unrelated_missing_and_relaunch_rejects_missing() {
+    require_isolated_runner();
+    const MISSING: &str = "missing-target-442";
+    let mock = Mock::start(Vec::new(), Step::text("KNOWN-TARGET-442", Usage::small())).await;
+    let live = Live::new("{}");
+    fs::set_permissions(live.root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::remove_file(&live.wrapper).expect("remove unused legacy wrapper");
+    let executable = pinned_opencode_binary();
+    let registry_parent = live.root.path().join("registry-parent");
+    fs::create_dir(&registry_parent).unwrap();
+    fs::set_permissions(&registry_parent, fs::Permissions::from_mode(0o700)).unwrap();
+    let data_dir = registry_parent.join("store");
+    fs::create_dir(&data_dir).unwrap();
+    fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let profiles = GoProfiles::new(data_dir);
+    let profile = profiles
+        .create(
+            "catalog",
+            &["opencode".to_owned()],
+            true,
+            true,
+            b"SYNTHETIC-GO-KEY-442-CATALOG",
+        )
+        .unwrap_or_else(|error| panic!("create catalog profile: {}", error.code()));
+    let lease = GoOpenCodeLease::from_registry(
+        &profiles,
+        &profile.account,
+        &profile.profile_id,
+        &profile.binding_revision,
+    )
+    .expect("bind catalog lease");
+    let loopback = format!("http://127.0.0.1:{}/go/v1", mock.port);
+    let allowed = vec![
+        format!("{GO_PROVIDER}/{DEEPSEEK}"),
+        format!("{GO_PROVIDER}/{MISSING}"),
+    ];
+    let mut adapter = direct_adapter(&live, &executable)
+        .with_go_profile_loopback(&loopback)
+        .expect("validated loopback seam")
+        .with_go_registry_profile(lease, allowed)
+        .unwrap_or_else(|code| panic!("registry adapter opt-in failed: {code}"));
+    let group = TreeContainment::new().unwrap();
+    let spec = live.spec(&format!("{GO_PROVIDER}/{DEEPSEEK}"), "bypass");
+    let started = tokio::time::timeout(WAIT, adapter.start(&spec, &group))
+        .await
+        .expect("start timeout")
+        .expect("known target start");
+    assert!(started.native_conversation_id.starts_with("ses_"));
+    let turn = input("KNOWN-TARGET-INPUT-442");
+    match tokio::time::timeout(WAIT, adapter.transmit(&turn, &group))
+        .await
+        .expect("transmit timeout")
+    {
+        TransmitOutcome::Accepted(_) => {}
+        other => panic!("known valid target must dispatch: {other:?}"),
+    }
+    loop {
+        let event = tokio::time::timeout(WAIT, adapter.next_event())
+            .await
+            .expect("event timeout");
+        if matches!(
+            &event,
+            AdapterEvent::RunFinished { input_command_id, .. }
+                if *input_command_id == turn.command_id
+        ) {
+            break;
+        }
+    }
+    let before = mock.requests();
+    assert_eq!(before.len(), 1, "known target must make one model request");
+    assert_eq!(before[0].body["model"].as_str(), Some(DEEPSEEK));
+    let mut missing_turn = input("MISSING-TARGET-INPUT-442");
+    missing_turn.settings = Some(SettingsChange {
+        model: Some(format!("{GO_PROVIDER}/{MISSING}")),
+        effort: None,
+        permission_mode: None,
+        instructions: None,
+    });
+    match tokio::time::timeout(WAIT, adapter.transmit(&missing_turn, &group))
+        .await
+        .expect("missing transmit timeout")
+    {
+        TransmitOutcome::Rejected(reason) => {
+            assert_eq!(reason, go_profile::MODEL_NOT_IN_CATALOG)
+        }
+        other => panic!("missing requested model must be rejected before inference: {other:?}"),
+    }
+    assert_eq!(
+        mock.requests().len(),
+        1,
+        "missing requested model must not reach inference"
+    );
+    adapter
+        .close(CloseMode::Graceful, &group)
+        .await
+        .expect("catalog close");
+    live.wait_gone().await;
+    assert_eq!(mock.requests().len(), 1);
+}
+
+#[tokio::test]
+#[ignore = "L2: настоящий opencode, см. заголовок файла"]
+async fn real_go_registry_fifteen_starts_cold_and_after_rotation() {
+    require_isolated_runner();
+    const COUNT: usize = 15;
+    let mock = Mock::start(Vec::new(), Step::text("SHOULD-NOT-RUN-442", Usage::small())).await;
+    let registry_root = tempfile::tempdir().unwrap();
+    fs::set_permissions(registry_root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let store = registry_root.path().join("store");
+    fs::create_dir(&store).unwrap();
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).unwrap();
+    let profiles = GoProfiles::new(store);
+    let profile = profiles
+        .create(
+            "fifteen",
+            &["opencode".to_owned()],
+            true,
+            true,
+            b"SYNTHETIC-GO-KEY-442-FIFTEEN",
+        )
+        .unwrap_or_else(|error| panic!("create fifteen profile: {}", error.code()));
+    let profile_root = {
+        let lease = GoOpenCodeLease::from_registry(
+            &profiles,
+            &profile.account,
+            &profile.profile_id,
+            &profile.binding_revision,
+        )
+        .expect("bind fifteen profile");
+        lease.profile_root().to_path_buf()
+    };
+    let executable = pinned_opencode_binary();
+    let (major, minor, patch) = direct_cli_version(registry_root.path(), &executable);
+    let identity = OpenCodeIdentity::new(
+        executable.clone(),
+        format!("{major}.{minor}.{patch}"),
+        DataLayout::for_profile(profile_root.clone())
+            .data_home()
+            .join("opencode")
+            .join("opencode.db"),
+    );
+    let lifecycle = GoOpenCodeLifecycle::new(profile_root.clone()).expect("registry lifecycle");
+    let loopback = format!("http://127.0.0.1:{}/go/v1", mock.port);
+
+    let first = start_registry_wave(
+        &profiles,
+        &profile.account,
+        &profile.profile_id,
+        &profile.binding_revision,
+        &executable,
+        &loopback,
+        COUNT,
+    )
+    .await;
+    assert_eq!(first.len(), COUNT);
+    let first_pids: std::collections::BTreeSet<u32> =
+        first.iter().map(|(_, _, _, pid, _)| *pid).collect();
+    assert_eq!(first_pids.len(), COUNT, "each start must have its own PID");
+    for (_, _, _, _, ticks) in &first {
+        assert!(*ticks > 0, "validated start ticks must be positive");
+    }
+    assert!(mock.requests().is_empty(), "cold wave must not infer");
+    let marker_lease = GoOpenCodeLease::from_registry(
+        &profiles,
+        &profile.account,
+        &profile.profile_id,
+        &profile.binding_revision,
+    )
+    .expect("bind cold marker lease");
+    let marker = lifecycle
+        .ready_marker(&marker_lease, &identity)
+        .expect("cold marker probe")
+        .expect("single cold marker");
+    assert_eq!(marker.profile_id(), profile.profile_id.as_str());
+    assert_eq!(marker.binding_revision(), profile.binding_revision.as_str());
+    drop(marker_lease);
+    for (live, mut adapter, group, pid, ticks) in first {
+        adapter
+            .close(CloseMode::Graceful, &group)
+            .await
+            .expect("cold concurrent close");
+        live.wait_gone().await;
+        assert!(
+            process_identity_gone(pid, ticks),
+            "cold concurrent server must exit on close"
+        );
+    }
+    let rotated = profiles
+        .rotate(
+            &profile.account,
+            &profile.binding_revision,
+            true,
+            true,
+            true,
+            b"SYNTHETIC-ROTATED-GO-KEY-442-FIFTEEN",
+        )
+        .unwrap_or_else(|error| panic!("rotate fifteen profile: {}", error.code()));
+    assert_ne!(rotated.binding_revision, profile.binding_revision);
+
+    let second = start_registry_wave(
+        &profiles,
+        &rotated.account,
+        &rotated.profile_id,
+        &rotated.binding_revision,
+        &executable,
+        &loopback,
+        COUNT,
+    )
+    .await;
+    assert_eq!(second.len(), COUNT);
+    let second_pids: std::collections::BTreeSet<u32> =
+        second.iter().map(|(_, _, _, pid, _)| *pid).collect();
+    assert_eq!(
+        second_pids.len(),
+        COUNT,
+        "each restart must have its own PID"
+    );
+    for (_, _, _, _, ticks) in &second {
+        assert!(*ticks > 0, "validated restart ticks must be positive");
+    }
+    assert!(mock.requests().is_empty(), "restart wave must not infer");
+    let marker_lease = GoOpenCodeLease::from_registry(
+        &profiles,
+        &rotated.account,
+        &rotated.profile_id,
+        &rotated.binding_revision,
+    )
+    .expect("bind rotated marker lease");
+    let rotated_marker = lifecycle
+        .ready_marker(&marker_lease, &identity)
+        .expect("rotated marker probe")
+        .expect("single rotated marker");
+    assert_eq!(
+        rotated_marker.binding_revision(),
+        rotated.binding_revision.as_str()
+    );
+    drop(marker_lease);
+    for (live, mut adapter, group, pid, ticks) in second {
+        adapter
+            .close(CloseMode::Graceful, &group)
+            .await
+            .expect("restart concurrent close");
+        live.wait_gone().await;
+        assert!(
+            process_identity_gone(pid, ticks),
+            "restart concurrent server must exit on close"
+        );
+    }
+    assert!(
+        mock.requests().is_empty(),
+        "fifteen-start cold/rotation recovery must not infer"
+    );
 }

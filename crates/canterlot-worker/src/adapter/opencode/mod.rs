@@ -342,6 +342,51 @@ async fn models_reply(http: &Http, path: &str, limit: Duration) -> Result<Value,
     }
 }
 
+fn go_models_ready(models: &Value, requested: &str) -> bool {
+    models["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|model| {
+            let Some(provider) = model["providerID"].as_str() else {
+                return false;
+            };
+            let Some(id) = model["id"].as_str() else {
+                return false;
+            };
+            format!("{provider}/{id}") == requested
+        })
+}
+
+fn named_dispatch_ready(
+    registry: bool,
+    ready: bool,
+    ready_model: Option<&str>,
+    requested: &str,
+) -> bool {
+    !registry || (ready && ready_model == Some(requested))
+}
+
+async fn go_model_list(http: &Http, requested: &str, limit: Duration) -> Value {
+    let deadline = Instant::now() + limit;
+    let mut last = Value::Null;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return last;
+        }
+        let reply = match models_reply(http, "/api/model", deadline - now).await {
+            Ok(reply) => reply,
+            Err(_) => return last,
+        };
+        last = reply;
+        if go_models_ready(&last, requested) || Instant::now() >= deadline {
+            return last;
+        }
+        tokio::time::sleep(POLL_EVERY).await;
+    }
+}
+
 /// Модели провайдеров, которые попадут в каталог: Go и перечисленные в `providers`.
 /// Прочие провайдеры владельца появляются и пропадают сами и затишью не мешают.
 fn kept_models(models: &Value, providers: &[String]) -> BTreeSet<(String, String)> {
@@ -1015,6 +1060,13 @@ pub struct OpenCodeAdapter {
     catalog_timeout: Duration,
     /// Явная привязка именованного профиля Go; `None` — прежний путь адаптера.
     go_profile: Option<go_profile::GoProfileBinding>,
+    /// Точная аренда реестра и удерживаемый допуск прогрева для реестрового пути.
+    go_registry: Option<go_warmup::GoRegistryRuntime>,
+    /// Готовность каталога текущего процесса для выбранной модели, отдельная от маркера.
+    go_catalog_ready: bool,
+    go_catalog_model: Option<String>,
+    /// Оба конструктора профиля вызваны в одном адаптере: запуск отвергается.
+    go_builder_conflict: bool,
     /// Активный приватный каталог конфигурации текущего процесса профиля Go.
     go_profile_config_dir: Option<PathBuf>,
     /// Предупреждение о выключенном проектном конфиге уже отдано этому исполнению.
@@ -1114,6 +1166,10 @@ impl OpenCodeAdapter {
             live_catalog: live_catalog::LiveCatalog::new(),
             catalog_timeout: Duration::from_secs(10),
             go_profile: None,
+            go_registry: None,
+            go_catalog_ready: false,
+            go_catalog_model: None,
+            go_builder_conflict: false,
             go_profile_config_dir: None,
             go_project_warned: false,
             #[cfg(feature = "opencode-live")]
@@ -1129,6 +1185,10 @@ impl OpenCodeAdapter {
     /// Явно включает именованный профиль OpenCode Go. Привязка не хранится в
     /// `StartSpec.profile` и не меняет поведение адаптера без вызова.
     pub fn with_go_profile(mut self, binding: go_profile::GoProfileBinding) -> Self {
+        if self.go_registry.is_some() {
+            self.go_builder_conflict = true;
+            return self;
+        }
         self.go_profile = Some(binding);
         self.go_profile_config_dir = None;
         self.login_stamp = None;
@@ -1192,6 +1252,11 @@ impl OpenCodeAdapter {
     }
 
     fn validate_go_start(&self, spec: &StartSpec) -> Result<(), AdapterError> {
+        if self.go_builder_conflict {
+            return Err(AdapterError::StartFailed(
+                go_warmup::REGISTRY_ADAPTER_CONFLICT,
+            ));
+        }
         #[cfg(feature = "opencode-live")]
         if self.go_profile.is_none() && self.go_profile_loopback.is_some() {
             return Err(AdapterError::StartFailed(go_profile::LOOPBACK_INVALID));
@@ -1217,6 +1282,81 @@ impl OpenCodeAdapter {
         #[cfg(not(feature = "opencode-live"))]
         let loopback: Option<&str> = None;
         binding.build_config(model, self.isolate_mcp, &self.delegate_mcp, loopback)
+    }
+
+    /// Только L2-шов: при проверенном loopback запрещает загрузку моделей наружу
+    /// для прямого запуска. В продуктовой сборке ветки нет.
+    fn apply_go_test_env(&self, env: &mut Vec<(OsString, OsString)>) {
+        #[cfg(feature = "opencode-live")]
+        if self.go_profile_loopback.is_some() {
+            env.push(("OPENCODE_DISABLE_MODELS_FETCH".into(), "1".into()));
+        }
+        #[cfg(not(feature = "opencode-live"))]
+        let _ = env;
+    }
+
+    async fn ensure_registry_admission(
+        &mut self,
+        model: &str,
+        version: &CliVersion,
+    ) -> Result<(), AdapterError> {
+        let Some(runtime) = self.go_registry.as_ref() else {
+            return Ok(());
+        };
+        if runtime.is_admitted() {
+            return Ok(());
+        }
+        let lease = runtime.lease_clone().ok_or(AdapterError::StartFailed(
+            go_warmup::GoOpenCodeError::StateInvalid.code(),
+        ))?;
+        go_warmup::revalidate_go_source(&lease)
+            .await
+            .map_err(|error| AdapterError::StartFailed(error.code()))?;
+        let binding = self
+            .go_profile
+            .clone()
+            .ok_or(AdapterError::StartFailed(go_profile::CONFIG_FAILED))?;
+        let identity = go_warmup::OpenCodeIdentity::new(
+            self.cfg.executable.clone(),
+            version.label().to_owned(),
+            binding
+                .layout()
+                .data_home()
+                .join("opencode")
+                .join("opencode.db"),
+        );
+        let prepared = go_profile::prepare_profile_env(&self.cfg, &binding, &self.exec_dir)
+            .await
+            .map_err(AdapterError::StartFailed)?;
+        let (config, _) = self
+            .build_go_config(&binding, model)
+            .map_err(AdapterError::StartFailed)?;
+        go_profile::write_config(&prepared.config_dir, &config)
+            .await
+            .map_err(AdapterError::StartFailed)?;
+        let mut env = prepared.env;
+        env.push((
+            "OPENCODE_CONFIG_DIR".into(),
+            prepared.config_dir.into_os_string(),
+        ));
+        env.push((
+            "OPENCODE_PASSWORD".into(),
+            Uuid::now_v7().to_string().into(),
+        ));
+        let policy = version::LayerPolicy::for_version(version);
+        if let Some(content) = mcp::probe_config_content(policy) {
+            env.push(("OPENCODE_CONFIG_CONTENT".into(), content.into()));
+        }
+        self.apply_go_test_env(&mut env);
+        let workdir = binding.layout().tmp();
+        let runtime = self
+            .go_registry
+            .as_mut()
+            .ok_or(AdapterError::StartFailed(go_profile::CONFIG_FAILED))?;
+        runtime
+            .admit(identity, env, workdir)
+            .await
+            .map_err(AdapterError::StartFailed)
     }
 
     fn report_delegate_mcp_missing(&mut self, missing: Vec<String>) {
@@ -1748,13 +1888,37 @@ impl OpenCodeAdapter {
     }
 
     // Окно контекста не приходит в событиях. Без каталога ход всё равно работает.
-    async fn model_list(&mut self) -> Value {
-        match self.http {
-            Some(ref http) => models_reply(http, "/api/model", self.warmup_wait)
-                .await
-                .unwrap_or(Value::Null),
-            None => Value::Null,
+    async fn model_list(&mut self, requested: &str) -> Value {
+        let Some(http) = self.http.clone() else {
+            return Value::Null;
+        };
+        if self.go_registry.is_some() {
+            return go_model_list(&http, requested, self.warmup_wait).await;
         }
+        models_reply(&http, "/api/model", self.warmup_wait)
+            .await
+            .unwrap_or(Value::Null)
+    }
+
+    async fn refresh_model_catalog(&mut self, requested: &str) -> Value {
+        let models = self.model_list(requested).await;
+        self.variants = catalog::variants(&models);
+        self.image_models = catalog::image_support(&models);
+        if self.go_registry.is_some() {
+            let ready = go_models_ready(&models, requested);
+            self.go_catalog_ready = ready;
+            self.go_catalog_model = ready.then(|| requested.to_owned());
+        }
+        models
+    }
+
+    fn go_dispatch_ready(&self, model: &str) -> bool {
+        named_dispatch_ready(
+            self.go_registry.is_some(),
+            self.go_catalog_ready,
+            self.go_catalog_model.as_deref(),
+            model,
+        )
     }
 
     // Окружение зависит от инструкций: своё у каждого запуска, пароль тоже.
@@ -1830,6 +1994,7 @@ impl OpenCodeAdapter {
             self.report_delegate_mcp_missing(prepared.mcp_missing);
             env
         };
+        self.apply_go_test_env(&mut env);
         let relay = match &self.relay_executable {
             Some(relay) => relay.clone(),
             None => std::env::current_exe()?,
@@ -1880,7 +2045,17 @@ impl OpenCodeAdapter {
         // Новый процесс — новая эпоха: прежний захват и его доказательство мертвы.
         self.clear_settled();
         self.live_catalog.reset_process();
+        self.go_catalog_ready = false;
+        self.go_catalog_model = None;
         validate_start_ids(spec)?;
+        if let Some(runtime) = &self.go_registry {
+            let lease = runtime.lease_clone().ok_or(AdapterError::StartFailed(
+                go_warmup::GoOpenCodeError::StateInvalid.code(),
+            ))?;
+            go_warmup::revalidate_go_source(&lease)
+                .await
+                .map_err(|error| AdapterError::StartFailed(error.code()))?;
+        }
         self.report_go_project_config(&spec.workdir);
         let base = self.spawn_server(spec, env, group).await?;
         let http = Http::new(base, password)
@@ -2011,7 +2186,7 @@ impl OpenCodeAdapter {
             self.build_go_config(binding, &spec.model)
                 .map_err(AdapterError::StartFailed)?;
         }
-        let env = if let Some(binding) = &self.go_profile {
+        let mut env = if let Some(binding) = &self.go_profile {
             go_profile::prepare_profile_env(&self.cfg, binding, &self.exec_dir)
                 .await
                 .map_err(AdapterError::StartFailed)?
@@ -2027,6 +2202,7 @@ impl OpenCodeAdapter {
                     })
                 })?
         };
+        self.apply_go_test_env(&mut env);
         let version_cache = if self.go_profile.is_some() {
             None
         } else {
@@ -2043,6 +2219,8 @@ impl OpenCodeAdapter {
         if matches!(version, CliVersion::UntestedNewer(_)) {
             self.diagnostic("untested_cli_version", false);
         }
+        self.ensure_registry_admission(&spec.model, &version)
+            .await?;
         self.version = Some(version);
         self.broker = Some(
             Broker::bind_with(
@@ -2073,9 +2251,7 @@ impl OpenCodeAdapter {
         self.instructions = spec.instructions.clone();
         self.applied = spec.instructions.clone();
         self.spec = Some(spec.clone());
-        let models = self.model_list().await;
-        self.variants = catalog::variants(&models);
-        self.image_models = catalog::image_support(&models);
+        let models = self.refresh_model_catalog(&spec.model).await;
         self.translator = Some(Translator::new(
             &self.session,
             catalog::context_windows(&models),
@@ -2176,12 +2352,14 @@ impl OpenCodeAdapter {
         self.reset_mcp_snapshot();
         let _ = self.stop_server(true).await;
         if self.launch(&spec, &env, password, group).await.is_ok() {
+            self.refresh_model_catalog(&spec.model).await;
             self.report_restart();
             return Ok(());
         }
         let _ = self.stop_server(false).await;
         let previous = self.applied.clone();
         if self.relaunch_with(&spec, &previous, group).await.is_ok() {
+            self.refresh_model_catalog(&spec.model).await;
             self.report_restart();
         } else {
             let _ = self.stop_server(false).await;
@@ -2252,6 +2430,7 @@ impl OpenCodeAdapter {
             self.mode = old_mode;
             return Err(go_profile::CONFIG_FAILED);
         }
+        self.refresh_model_catalog(target_model).await;
         if target_mode != old_mode {
             self.rules_dirty = true;
             let http = match self.http.clone() {
@@ -2433,7 +2612,7 @@ impl OpenCodeAdapter {
     }
 
     // Упавший запуск не оставляет сервера: супервизор адаптера ещё не получил.
-    async fn abandon_server(&mut self) {
+    async fn abandon_server(&mut self) -> bool {
         self.clear_settled();
         self.live_catalog.reset_process();
         self.stream = None;
@@ -2441,14 +2620,21 @@ impl OpenCodeAdapter {
             broker.shutdown().await;
         }
         self.broker = None;
+        let mut gone = true;
         if let Some(proc) = self.proc.as_mut() {
             proc.close_stdin();
             proc.signal(rustix::process::Signal::KILL);
-            let _ = tokio::time::timeout(KILL_WAIT, proc.wait()).await;
+            gone = match tokio::time::timeout(KILL_WAIT, proc.wait()).await {
+                Ok(status) => proc.exit_verified(status),
+                Err(_) => false,
+            };
         }
-        self.proc = None;
-        self.exited = true;
+        if gone {
+            self.proc = None;
+        }
+        self.exited = gone;
         self.reset_mcp_snapshot();
+        gone
     }
 
     fn on_broker(&mut self, event: BrokerEvent) {
@@ -3524,9 +3710,9 @@ impl OpenCodeAdapter {
         let model = input
             .settings
             .as_ref()
-            .and_then(|change| change.model.as_deref())
-            .unwrap_or(&self.model);
-        let images = self.image_models.get(model).copied().unwrap_or(false);
+            .and_then(|change| change.model.clone())
+            .unwrap_or_else(|| self.model.clone());
+        let images = self.image_models.get(&model).copied().unwrap_or(false);
         let body = match input::prompt_body(input, images) {
             Ok(body) => body,
             Err(reason) => return TransmitOutcome::Rejected(reason.into()),
@@ -3607,6 +3793,12 @@ impl OpenCodeAdapter {
                 self.restore_settings(previous);
                 return TransmitOutcome::Rejected(reason.into());
             }
+        }
+        // Именованный профиль не отправляет ход, пока запрошенная модель не
+        // подтверждена в каталоге этого процесса; успешный старт процесса не
+        // равен готовности каталога.
+        if !self.go_dispatch_ready(&model) {
+            return TransmitOutcome::Rejected(go_profile::MODEL_NOT_IN_CATALOG.into());
         }
         // Перезапуск мог сменить адрес и пароль.
         let Some(http) = self.http.clone() else {
@@ -3824,22 +4016,33 @@ impl OpenCodeAdapter {
             return Ok(());
         };
         if proc.finished() {
-            return Ok(());
+            return if proc.exit_verified(None) {
+                Ok(())
+            } else {
+                Err(AdapterError::Deadline)
+            };
         }
         proc.close_stdin();
-        let gone = graceful
-            && (tokio::time::timeout(self.stop_grace, proc.wait())
-                .await
-                .is_ok()
-                || {
-                    proc.signal(Signal::TERM);
-                    tokio::time::timeout(TERM_GRACE, proc.wait()).await.is_ok()
-                });
+        let mut gone = false;
+        if graceful {
+            if let Ok(status) = tokio::time::timeout(self.stop_grace, proc.wait()).await {
+                gone = proc.exit_verified(status);
+            }
+            if !gone {
+                proc.signal(Signal::TERM);
+                if let Ok(status) = tokio::time::timeout(TERM_GRACE, proc.wait()).await {
+                    gone = proc.exit_verified(status);
+                }
+            }
+        }
         if !gone {
             proc.signal(Signal::KILL);
-            tokio::time::timeout(KILL_WAIT, proc.wait())
+            let status = tokio::time::timeout(KILL_WAIT, proc.wait())
                 .await
                 .map_err(|_| AdapterError::Deadline)?;
+            if !proc.exit_verified(status) {
+                return Err(AdapterError::Deadline);
+            }
         }
         Ok(())
     }
@@ -4079,8 +4282,11 @@ impl Adapter for OpenCodeAdapter {
         }
         self.start_attempted = true;
         let result = self.start_inner(spec, group).await;
-        if result.is_err() {
-            self.abandon_server().await;
+        if result.is_err()
+            && self.abandon_server().await
+            && let Some(runtime) = self.go_registry.as_mut()
+        {
+            runtime.release();
         }
         result
     }
@@ -4355,6 +4561,9 @@ impl Adapter for OpenCodeAdapter {
         }
         self.stop_server(matches!(mode, CloseMode::Graceful))
             .await?;
+        if let Some(runtime) = self.go_registry.as_mut() {
+            runtime.release();
+        }
         self.exited = self.proc.is_some() || self.exited;
         Ok(())
     }
@@ -4494,5 +4703,129 @@ mod tests {
             short,
             true
         ));
+    }
+    #[test]
+    fn go_catalog_readiness_waits_for_requested_model_not_marker() {
+        let empty = json!({"data": []});
+        let other = json!({"data": [{"providerID": "opencode", "id": "zen-1"}]});
+        let later = json!({"data": [
+            {"providerID": "opencode", "id": "zen-1"},
+            {"providerID": "opencode-go", "id": "deepseek-v4.1-flash"}
+        ]});
+        assert!(!go_models_ready(&empty, "opencode-go/deepseek-v4.1-flash"));
+        assert!(!go_models_ready(&other, "opencode-go/deepseek-v4.1-flash"));
+        assert!(go_models_ready(&later, "opencode-go/deepseek-v4.1-flash"));
+        assert!(!go_models_ready(&later, "opencode-go/subq-savant-1.4-free"));
+    }
+    #[test]
+    fn named_dispatch_requires_requested_model_in_catalog() {
+        assert!(named_dispatch_ready(false, false, None, "a/b"));
+        assert!(!named_dispatch_ready(true, false, None, "a/b"));
+        assert!(named_dispatch_ready(
+            true,
+            true,
+            Some("opencode-go/deepseek-v4.1-flash"),
+            "opencode-go/deepseek-v4.1-flash"
+        ));
+        assert!(!named_dispatch_ready(
+            true,
+            true,
+            Some("opencode-go/deepseek-v4.1-flash"),
+            "opencode-go/subq-savant-1.4-free"
+        ));
+    }
+
+    async fn serve_model_waves(
+        responses: Vec<(u16, Value)>,
+        requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> String {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buffer = [0u8; 2048];
+                let _ = socket.read(&mut buffer).await;
+                let index = requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let (status, body) = responses
+                    .get(index)
+                    .or_else(|| responses.last())
+                    .cloned()
+                    .unwrap_or((503, json!({"_tag": "Busy"})));
+                let text = body.to_string();
+                let reason = if status == 503 {
+                    "Service Unavailable"
+                } else {
+                    "OK"
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
+                    text.len()
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        format!("http://{address}")
+    }
+
+    #[tokio::test]
+    async fn named_model_list_waits_for_requested_model_across_waves() {
+        let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let base = serve_model_waves(
+            vec![
+                (503, json!({"_tag": "Busy"})),
+                (
+                    200,
+                    json!({"data": [{"providerID": "opencode", "id": "zen-1"}]}),
+                ),
+                (
+                    200,
+                    json!({"data": [
+                        {"providerID": "opencode", "id": "zen-1"},
+                        {"providerID": "opencode-go", "id": "deepseek-v4.1-flash"}
+                    ]}),
+                ),
+            ],
+            std::sync::Arc::clone(&requests),
+        )
+        .await;
+        let http = Http::new(base, "synthetic-password".into()).await.unwrap();
+        let models = go_model_list(
+            &http,
+            "opencode-go/deepseek-v4.1-flash",
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(go_models_ready(&models, "opencode-go/deepseek-v4.1-flash"));
+        assert!(
+            requests.load(std::sync::atomic::Ordering::SeqCst) >= 3,
+            "must observe all model waves"
+        );
+    }
+
+    #[tokio::test]
+    async fn named_model_list_timeout_returns_partial_without_requested_readiness() {
+        let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let base = serve_model_waves(
+            vec![(
+                200,
+                json!({"data": [{"providerID": "opencode", "id": "zen-1"}]}),
+            )],
+            std::sync::Arc::clone(&requests),
+        )
+        .await;
+        let http = Http::new(base, "synthetic-password".into()).await.unwrap();
+        let models = go_model_list(
+            &http,
+            "opencode-go/deepseek-v4.1-flash",
+            Duration::from_millis(150),
+        )
+        .await;
+        assert!(!models["data"].as_array().is_none_or(Vec::is_empty));
+        assert!(!go_models_ready(&models, "opencode-go/deepseek-v4.1-flash"));
     }
 }

@@ -23,6 +23,7 @@ pub const GO_PROVIDER: &str = "opencode-go";
 pub const PROJECT_CONFIG_DISABLED_DIAGNOSTIC: &str = "go_profile_project_config_disabled";
 pub const MODEL_SWITCH_UNSUPPORTED: &str = "go_profile_model_switch_unsupported";
 pub const MODEL_DISALLOWED: &str = "go_profile_model_disallowed";
+pub const MODEL_NOT_IN_CATALOG: &str = "go_profile_model_not_in_catalog";
 pub const EFFORT_UNSUPPORTED: &str = "go_profile_effort_unsupported";
 pub const FORK_UNSUPPORTED: &str = "go_profile_fork_unsupported";
 pub const LOOPBACK_INVALID: &str = "go_profile_test_loopback_invalid";
@@ -94,6 +95,12 @@ impl TrustedMcpServer {
     }
 }
 
+#[derive(Clone)]
+enum GoBindingRevision {
+    Standalone(u64),
+    Registry,
+}
+
 /// Явная работнически-локальная доверенная привязка адаптера к именованному профилю Go.
 /// Контракт не содержит секрета: только путь к приватному версионному файлу ключа и
 /// ревизия. Пути, модель и разрешенные MCP приходят уже проверенными будущим владельцем
@@ -102,7 +109,7 @@ impl TrustedMcpServer {
 pub struct GoProfileBinding {
     profile_root: PathBuf,
     key_file: PathBuf,
-    key_revision: u64,
+    revision: GoBindingRevision,
     allowed_models: Vec<String>,
     model_variants: BTreeMap<String, Vec<String>>,
     permitted_workdir_root: Option<PathBuf>,
@@ -129,7 +136,31 @@ impl GoProfileBinding {
         Ok(Self {
             profile_root,
             key_file,
-            key_revision,
+            revision: GoBindingRevision::Standalone(key_revision),
+            allowed_models,
+            model_variants: BTreeMap::new(),
+            permitted_workdir_root: None,
+            trusted_mcp,
+            required_mcp,
+        })
+    }
+
+    pub(crate) fn from_registry(
+        lease: &super::go_warmup::GoOpenCodeLease,
+        allowed_models: Vec<String>,
+        trusted_mcp: Vec<TrustedMcpServer>,
+        required_mcp: Vec<String>,
+    ) -> Result<Self, &'static str> {
+        let profile_root = lease.profile_root().to_path_buf();
+        let key_file = lease.key_file().to_path_buf();
+        validate_private_root(&profile_root)?;
+        validate_key_file(&key_file, &profile_root)?;
+        validate_allowed_models(&allowed_models)?;
+        validate_mcp(&trusted_mcp, &required_mcp)?;
+        Ok(Self {
+            profile_root,
+            key_file,
+            revision: GoBindingRevision::Registry,
             allowed_models,
             model_variants: BTreeMap::new(),
             permitted_workdir_root: None,
@@ -188,8 +219,11 @@ impl GoProfileBinding {
         &self.key_file
     }
 
-    pub fn key_revision(&self) -> u64 {
-        self.key_revision
+    pub fn key_revision(&self) -> Option<u64> {
+        match &self.revision {
+            GoBindingRevision::Standalone(revision) => Some(*revision),
+            GoBindingRevision::Registry => None,
+        }
     }
 
     pub fn allowed_models(&self) -> &[String] {
@@ -567,6 +601,7 @@ fn prepare_profile_env_sync(
     ] {
         ensure_private_dir(&dir)?;
     }
+    ensure_private_dir(&layout.data_home().join("opencode"))?;
     let home = layout.root().join("home");
     ensure_private_dir(&home)?;
     let config_dir = fresh_private_dir(exec_dir, "opencode-go-config")?;

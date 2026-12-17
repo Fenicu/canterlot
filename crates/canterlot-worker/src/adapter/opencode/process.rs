@@ -312,6 +312,61 @@ where
     }))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExitProbe {
+    Gone,
+    Zombie,
+    Running { start_ticks: u64 },
+    PermissionDenied,
+    Malformed,
+    Unknown,
+}
+
+fn classify_exit_probe(
+    result: Result<crate::containment::Stat, crate::containment::ContainmentError>,
+) -> ExitProbe {
+    match result {
+        Ok(stat) if stat.zombie => ExitProbe::Zombie,
+        Ok(stat) => ExitProbe::Running {
+            start_ticks: stat.member.start_ticks,
+        },
+        Err(crate::containment::ContainmentError::Io(error))
+            if error.kind() == std::io::ErrorKind::NotFound
+                || error.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error()) =>
+        {
+            ExitProbe::Gone
+        }
+        Err(crate::containment::ContainmentError::Io(error))
+            if error.kind() == std::io::ErrorKind::PermissionDenied =>
+        {
+            ExitProbe::PermissionDenied
+        }
+        Err(crate::containment::ContainmentError::InvalidStat) => ExitProbe::Malformed,
+        Err(_) => ExitProbe::Unknown,
+    }
+}
+
+pub(crate) fn exit_verified_with(
+    status_present: bool,
+    finished: bool,
+    expected_start_ticks: u64,
+    probe: ExitProbe,
+) -> bool {
+    if status_present {
+        return true;
+    }
+    if !finished {
+        return false;
+    }
+    match probe {
+        ExitProbe::Gone | ExitProbe::Zombie => true,
+        ExitProbe::Running { start_ticks } => {
+            expected_start_ticks != 0 && start_ticks != expected_start_ticks
+        }
+        ExitProbe::PermissionDenied | ExitProbe::Malformed | ExitProbe::Unknown => false,
+    }
+}
+
 /// Процесс сервера. stdin держится открытым всё время жизни: его закрытие, в том числе
 /// при смерти супервизора, завершает сервер вместе с его shell.
 pub struct ServerProcess {
@@ -325,7 +380,7 @@ pub struct ServerProcess {
     finished: bool,
 }
 
-const MAX_READY_LINE: u64 = 64 * 1024;
+pub(crate) const MAX_READY_LINE: u64 = 64 * 1024;
 
 fn command(
     group: Option<&dyn Containment>,
@@ -451,13 +506,28 @@ impl ServerProcess {
 
     /// Выход процесса; `None` — статус уже забрала проверка сдерживания.
     pub async fn wait(&mut self) -> Option<std::process::ExitStatus> {
-        let status = match self.child.wait().await {
-            Ok(status) => Some(status),
-            Err(error) if reaped(&error) => None,
+        match self.child.wait().await {
+            Ok(status) => {
+                self.finished = true;
+                Some(status)
+            }
+            Err(error) if reaped(&error) => {
+                self.finished = true;
+                None
+            }
             Err(_) => None,
-        };
-        self.finished = true;
-        status
+        }
+    }
+
+    /// Подтверждённый выход: статус от `wait` или проверенный по времени старта
+    /// `pid` уже не тот процесс (в том числе забранный сдерживанием).
+    pub fn exit_verified(&self, status: Option<std::process::ExitStatus>) -> bool {
+        exit_verified_with(
+            status.is_some(),
+            self.finished,
+            self.start_ticks,
+            classify_exit_probe(crate::containment::stat(self.pid)),
+        )
     }
 
     pub fn finished(&self) -> bool {
@@ -470,5 +540,50 @@ impl Drop for ServerProcess {
     fn drop(&mut self) {
         self.close_stdin();
         self.signal(rustix::process::Signal::TERM);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ExitProbe, exit_verified_with};
+
+    #[test]
+    fn exit_verification_requires_genuine_missing_or_positive_different_identity() {
+        assert!(exit_verified_with(true, false, 42, ExitProbe::Unknown));
+        assert!(!exit_verified_with(false, false, 42, ExitProbe::Gone));
+        assert!(exit_verified_with(false, true, 42, ExitProbe::Gone));
+        assert!(exit_verified_with(false, true, 42, ExitProbe::Zombie));
+        assert!(exit_verified_with(
+            false,
+            true,
+            42,
+            ExitProbe::Running { start_ticks: 43 }
+        ));
+        assert!(!exit_verified_with(
+            false,
+            true,
+            42,
+            ExitProbe::Running { start_ticks: 42 }
+        ));
+        assert!(!exit_verified_with(
+            false,
+            true,
+            0,
+            ExitProbe::Running { start_ticks: 43 }
+        ));
+    }
+
+    #[test]
+    fn exit_verification_refuses_unreadable_malformed_and_unknown_stat() {
+        for probe in [
+            ExitProbe::PermissionDenied,
+            ExitProbe::Malformed,
+            ExitProbe::Unknown,
+        ] {
+            assert!(
+                !exit_verified_with(false, true, 42, probe),
+                "unverified stat probe must not permit release: {probe:?}"
+            );
+        }
     }
 }
