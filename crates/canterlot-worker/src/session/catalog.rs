@@ -478,6 +478,8 @@ pub(super) struct Catalogs {
     opencode_auth: Mutex<opencode::auth::Retained>,
     /// Хаб согласовал `opencode_login_v1`: удержание списка и пометки включены.
     opencode_login: Mutex<bool>,
+    /// Последний полный снимок объявлений именованных профилей Go.
+    go_declarations: Mutex<Option<canterlot_proto::worker::v1::GoDeclarations>>,
 }
 
 impl Catalogs {
@@ -493,6 +495,28 @@ impl Catalogs {
             filter_changes: watch::channel(0).0,
             opencode_auth: Mutex::new(opencode::auth::Retained::default()),
             opencode_login: Mutex::new(false),
+            go_declarations: Mutex::new(None),
+        }
+    }
+
+    /// Запомнить полный снимок объявлений Go (или его отсутствие при отказе
+    /// discovery) и переслать отчёт машины.
+    pub(super) fn set_go_declarations(
+        &self,
+        config: &WorkerConfig,
+        declarations: Option<canterlot_proto::worker::v1::GoDeclarations>,
+    ) {
+        let changed = {
+            let mut slot = self.go_declarations.lock().expect("go declarations lock");
+            if *slot == declarations {
+                false
+            } else {
+                *slot = declarations;
+                true
+            }
+        };
+        if changed {
+            self.emit(config);
         }
     }
 
@@ -929,6 +953,12 @@ impl Catalogs {
                 &state.catalogs,
             )
         };
+        let mut report = report;
+        report.go_declarations = self
+            .go_declarations
+            .lock()
+            .expect("go declarations lock")
+            .clone();
         self.report.send_replace(Arc::new(report));
     }
 }

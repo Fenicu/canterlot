@@ -304,7 +304,7 @@ impl WorkerControl for HubGrpc {
             session_log.cancelled = lease.cancel.clone();
             yield reply;
             let cj_journal = Uuid::parse_str(&hello.cj_journal_id).ok();
-            let mut lane = IngestLane::start(state.ingest.clone(), machine_id, authenticated.credential.clone(), LaneKind::Cj);
+            let mut lane = IngestLane::start(state.ingest.clone(), machine_id, connection_id, authenticated.credential.clone(), LaneKind::Cj);
             // Раннеры несущей: список идёт, только если воркер согласовал `runners_v1`; первый
             // тик таймера приходит сразу, так что список уходит при подключении.
             let runners_enabled = negotiated_runners(&state, machine_id, connection_id);

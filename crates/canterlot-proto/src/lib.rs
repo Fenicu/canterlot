@@ -45,6 +45,7 @@ pub fn retry_category(raw: &str) -> &'static str {
         .unwrap_or("unknown")
 }
 
+pub mod go_declarations;
 pub mod goals;
 pub mod harness;
 pub mod limits;

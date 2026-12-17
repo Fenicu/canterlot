@@ -95,6 +95,7 @@ pub const KNOWN_OPTIONAL_CAPABILITIES: &[&str] = &[
     crate::session::CAPABILITY_FORGET_CONVERSATION_V1,
     crate::session::CAPABILITY_JOURNAL_SEAL_V1,
     crate::session::CAPABILITY_GOALS_V1,
+    crate::session::CAPABILITY_GO_DECLARATIONS_V1,
     crate::memory::CAPABILITY_MEMORY_SCOPE_V1,
     crate::session::CAPABILITY_MCP_SERVERS_V1,
     crate::session::CAPABILITY_MCP_CONFIG_V1,
@@ -114,6 +115,7 @@ pub trait Ingest: Send + Sync {
     async fn machine_report(
         &self,
         _machine_id: Uuid,
+        _connection_id: Uuid,
         _report: MachineReport,
     ) -> Result<(), Status> {
         Ok(())
@@ -234,6 +236,7 @@ impl IngestLane {
     fn start(
         ingest: Arc<dyn Ingest>,
         machine_id: Uuid,
+        connection_id: Uuid,
         credential: Vec<u8>,
         kind: LaneKind,
     ) -> Self {
@@ -270,7 +273,7 @@ impl IngestLane {
                         }
                         // Отчёт машины применяется по порядку; сбой закрывает поток, воркер пришлёт отчёт заново.
                         IngestJob::MachineReport(report) => ingest
-                            .machine_report(machine_id, report)
+                            .machine_report(machine_id, connection_id, report)
                             .await
                             .err()
                             .map(Err),

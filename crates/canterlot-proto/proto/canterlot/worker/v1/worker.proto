@@ -1596,6 +1596,59 @@ message MachineReport {
   // Только при согласованной возможности cli_missing_v1: CLI, обещанные манифестом образа
   // контейнера, рабочей версии которых в томе нет. В harnesses их нет: сессию на них не начать.
   repeated MissingCli missing_clis = 13;
+  // Только при согласованной возможности go_declarations_v1: полный снимок
+  // объявлений именованных профилей Go. Отсутствие поля — старый воркер или
+  // возможность не согласована; пустое сообщение — снимок без профилей.
+  // Ключи, пути и отпечатки секретов в объявления не входят.
+  GoDeclarations go_declarations = 14;
+}
+
+// Полный снимок объявлений машины. Версия схемы обязательна; неизвестная
+// версия не принимается.
+message GoDeclarations {
+  uint32 schema_version = 1;
+  repeated GoSourceDeclaration sources = 2;
+  repeated GoLaunchDeclaration launches = 3;
+}
+
+// Кто может опрашивать именованный профиль на этой машине. Объявление
+// источника отделено от объявления доступных запусков.
+message GoSourceDeclaration {
+  string account = 1;
+  string profile_id = 2;
+  string binding_revision = 3;
+  GoSourceState source_state = 4;
+}
+
+enum GoSourceState {
+  GO_SOURCE_STATE_UNSPECIFIED = 0;
+  GO_SOURCE_STATE_READY = 1;
+  GO_SOURCE_STATE_MISSING = 2;
+  GO_SOURCE_STATE_CHANGED = 3;
+  GO_SOURCE_STATE_LINKED = 4;
+  GO_SOURCE_STATE_OVERPERMISSIVE = 5;
+  GO_SOURCE_STATE_INVALID = 6;
+}
+
+// Точный доступный запуск: машина задаётся отчётом, здесь харнесс, аккаунт,
+// профиль, ревизия привязки, состояние доказанного каталога и полные ID моделей
+// только этого профиля и харнесса. Пустой/неизвестный каталог не разрешает запуск.
+message GoLaunchDeclaration {
+  string harness = 1;
+  string account = 2;
+  string profile_id = 3;
+  string binding_revision = 4;
+  GoCatalogState catalog_state = 5;
+  repeated string models = 6;
+}
+
+enum GoCatalogState {
+  GO_CATALOG_STATE_UNSPECIFIED = 0;
+  GO_CATALOG_STATE_READY = 1;
+  GO_CATALOG_STATE_MISSING = 2;
+  GO_CATALOG_STATE_STALE = 3;
+  GO_CATALOG_STATE_UNCERTAIN = 4;
+  GO_CATALOG_STATE_UNSUPPORTED = 5;
 }
 
 message MissingCli {

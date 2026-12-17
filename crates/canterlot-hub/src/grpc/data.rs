@@ -105,7 +105,7 @@ impl WorkerData for HubGrpc {
             let mut failures = state.faults.data_failures();
             #[cfg(not(feature = "fault-injection"))]
             let mut failures = ();
-            let mut lane = IngestLane::start(state.ingest.clone(), machine_id, authenticated.credential.clone(), LaneKind::Sj);
+            let mut lane = IngestLane::start(state.ingest.clone(), machine_id, connection_id, authenticated.credential.clone(), LaneKind::Sj);
             loop {
                 let next = tokio::select! {
                     biased;

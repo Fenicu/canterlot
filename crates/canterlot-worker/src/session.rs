@@ -98,6 +98,10 @@ pub const CAPABILITY_SCHEDULE_PRECHECK_V1: &str = "schedule_precheck_v1";
 /// Воркер ведёт состояние цели и принимает команды управления ею.
 pub const CAPABILITY_GOALS_V1: &str = canterlot_proto::goals::CAPABILITY_GOALS_V1;
 
+/// Воркер объявляет и присылает полный снимок именованных профилей Go.
+pub const CAPABILITY_GO_DECLARATIONS_V1: &str =
+    canterlot_proto::go_declarations::CAPABILITY_GO_DECLARATIONS_V1;
+
 /// Воркер сообщает канонические корни работы и канонический рабочий каталог запуска.
 pub const CAPABILITY_MEMORY_SCOPE_V1: &str = "memory_scope_v1";
 
@@ -472,6 +476,9 @@ fn advertised_capabilities_with(
     }
     if release.project_skills_catalog() && config.opencode.is_some() {
         capabilities.push(CAPABILITY_SESSION_CATALOG_OPENCODE_V1.to_owned());
+    }
+    if release.go_declarations() {
+        capabilities.push(CAPABILITY_GO_DECLARATIONS_V1.to_owned());
     }
     capabilities
 }
@@ -1047,6 +1054,8 @@ pub struct Worker {
     go_poll_test_enabled: bool,
     #[cfg(test)]
     go_poll_test_start: Option<go_poll::NamedGoPollStart>,
+    #[cfg(feature = "test-seams")]
+    go_catalog_source: Option<std::sync::Arc<dyn crate::machine::go_discovery::GoCatalogDiscovery>>,
 }
 
 type MetricsFuture = Pin<
@@ -1363,11 +1372,26 @@ impl Worker {
             go_poll_test_enabled: false,
             #[cfg(test)]
             go_poll_test_start: None,
+            #[cfg(feature = "test-seams")]
+            go_catalog_source: None,
         }
     }
 
     pub fn limits_cache(&self) -> LimitsCache {
         self.limits_cache.clone()
+    }
+
+    /// Источник доказательств каталогов профилей Go для штатного пути сборки
+    /// объявлений: в выпуске по умолчанию честно неподдерживаемый, тестовый шов
+    /// подменяет его только при включённом рубильнике.
+    fn active_go_catalog_source(
+        &self,
+    ) -> std::sync::Arc<dyn crate::machine::go_discovery::GoCatalogDiscovery> {
+        #[cfg(feature = "test-seams")]
+        if let Some(source) = &self.go_catalog_source {
+            return std::sync::Arc::clone(source);
+        }
+        std::sync::Arc::new(crate::machine::go_discovery::UnsupportedCatalogDiscovery)
     }
     pub fn with_limits_source(
         mut self,
@@ -1389,6 +1413,16 @@ impl Worker {
     #[cfg(feature = "test-seams")]
     pub fn with_release_gates(mut self, gates: ReleaseGates) -> Self {
         self.release = gates;
+        self
+    }
+
+    /// Тестовый шов: доверенный синтетический источник каталогов профилей.
+    #[cfg(feature = "test-seams")]
+    pub fn with_go_catalog_source(
+        mut self,
+        source: std::sync::Arc<dyn crate::machine::go_discovery::GoCatalogDiscovery>,
+    ) -> Self {
+        self.go_catalog_source = Some(source);
         self
     }
 
@@ -1485,6 +1519,38 @@ impl Worker {
         let (sender, relay) = mpsc::channel(8);
         self.catalogs.restore_opencode_filter(&self.config);
         self.catalogs.restore_opencode_auth(&self.config);
+        if self.release.go_declarations() {
+            use crate::machine::go_discovery::{GoDiscoveryError, declarations_from_status};
+            let profiles = crate::go_profiles::GoProfiles::new(self.config.data_dir.clone());
+            let source = self.active_go_catalog_source();
+            let declarations = tokio::task::spawn_blocking(move || {
+                profiles
+                    .status()
+                    .ok()
+                    .map(|status| declarations_from_status(&status, source.as_ref()))
+            })
+            .await;
+            match declarations {
+                Ok(Some(Ok(declarations))) => {
+                    self.catalogs
+                        .set_go_declarations(&self.config, Some(declarations));
+                }
+                Ok(Some(Err(GoDiscoveryError::OverCapacity))) => {
+                    tracing::warn!(
+                        kind = "go_declarations_over_capacity",
+                        "Go profile declarations exceed hub bounds; withholding snapshot"
+                    );
+                    self.catalogs.set_go_declarations(&self.config, None);
+                }
+                Ok(None) | Err(_) => {
+                    tracing::warn!(
+                        kind = "go_declarations_discovery_failed",
+                        "Go profile registry unavailable; withholding snapshot"
+                    );
+                    self.catalogs.set_go_declarations(&self.config, None);
+                }
+            }
+        }
         let mut catalogs = catalog::CatalogState::default();
         let mut retry = Vec::new();
         for probe in catalog::Probe::configured(&self.config) {

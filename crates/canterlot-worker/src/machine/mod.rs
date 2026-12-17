@@ -24,6 +24,7 @@ pub mod cgroup_isolation;
 pub mod claude_history;
 pub mod cli_versions;
 pub mod codexbar;
+pub mod go_discovery;
 pub mod go_poll;
 pub mod go_usage;
 pub mod hotspots;
@@ -51,6 +52,11 @@ pub fn now_ms() -> u64 {
 /// Новые поля версий уходят только хабу, объявившему `cli_versions_v1`.
 /// Старый хаб получает прежнюю форму отчёта: пустые строки в добавленных полях.
 pub fn gated_report(mut report: MachineReport, capabilities: &[String]) -> MachineReport {
+    if !capabilities.iter().any(|capability| {
+        capability == canterlot_proto::go_declarations::CAPABILITY_GO_DECLARATIONS_V1
+    }) {
+        report.go_declarations = None;
+    }
     // Ёмкость задач на месте видна только хабу, который их принимает.
     if !capabilities
         .iter()
@@ -224,6 +230,7 @@ pub fn build_report_with_extras(
             .collect(),
         jobs_max_running: config.jobs.max_running(),
         missing_clis: missing_clis(config, catalog),
+        go_declarations: None,
     }
 }
 

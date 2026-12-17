@@ -3477,6 +3477,7 @@ impl crate::grpc::Ingest for Ingest {
     async fn machine_report(
         &self,
         machine_id: Uuid,
+        connection_id: Uuid,
         report: canterlot_proto::worker::v1::MachineReport,
     ) -> Result<(), tonic::Status> {
         let owner: Uuid = sqlx::query_scalar("select owner_id from machines where id=$1")
@@ -3487,15 +3488,20 @@ impl crate::grpc::Ingest for Ingest {
         let negotiated = self
             .registry
             .as_ref()
-            .map(|registry| registry.capabilities(machine_id))
+            .and_then(|registry| registry.capabilities_for_connection(machine_id, connection_id))
             .unwrap_or_default();
-        let released = crate::machine_info::apply_report_with_capabilities(
+        let origin = crate::machine_info::ReportOrigin {
+            connection_id: Some(connection_id),
+            registry: self.registry.clone(),
+        };
+        let released = crate::machine_info::apply_report_with_origin(
             &self.pool,
             owner,
             machine_id,
             &report,
             &negotiated,
             Uuid::now_v7(),
+            origin,
         )
         .await
         .map_err(|_| tonic::Status::internal("machine_report_database"))?;

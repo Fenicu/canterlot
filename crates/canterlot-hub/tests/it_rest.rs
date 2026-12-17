@@ -49,6 +49,8 @@ mod event_log;
 mod file_probe;
 #[path = "it/git_facts.rs"]
 mod git_facts;
+#[path = "it/go_declarations.rs"]
+mod go_declarations;
 #[path = "it/held_delivery.rs"]
 mod held_delivery;
 #[path = "it/held_queue_resume.rs"]

@@ -246,6 +246,13 @@ async fn extant_binding_keys_in_tx(
 
 /// `negotiated` — необязательные возможности живого соединения: PWA читает их из строки машины.
 /// Возвращает разговоры, у которых смена метки харнесса сняла удержания: их очередь надо разбудить.
+/// Доверенный контекст управляющего соединения для отчёта машины.
+#[derive(Clone, Default)]
+pub struct ReportOrigin {
+    pub connection_id: Option<Uuid>,
+    pub registry: Option<Registry>,
+}
+
 pub async fn apply_report_with_capabilities(
     pool: &PgPool,
     owner_id: Uuid,
@@ -253,6 +260,27 @@ pub async fn apply_report_with_capabilities(
     report: &MachineReport,
     negotiated: &[String],
     correlation_id: Uuid,
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    apply_report_with_origin(
+        pool,
+        owner_id,
+        machine_id,
+        report,
+        negotiated,
+        correlation_id,
+        ReportOrigin::default(),
+    )
+    .await
+}
+
+pub async fn apply_report_with_origin(
+    pool: &PgPool,
+    owner_id: Uuid,
+    machine_id: Uuid,
+    report: &MachineReport,
+    negotiated: &[String],
+    correlation_id: Uuid,
+    origin: ReportOrigin,
 ) -> Result<Vec<Uuid>, sqlx::Error> {
     let mut capabilities = vec!["pilot_v1".to_owned()];
     let mut extra: Vec<String> = negotiated
@@ -263,12 +291,40 @@ pub async fn apply_report_with_capabilities(
     extra.sort();
     extra.dedup();
     capabilities.extend(extra);
+    let go_declarations_supported = capabilities
+        .iter()
+        .any(|capability| capability == crate::session::CAPABILITY_GO_DECLARATIONS_V1);
+    let origin_connection_id = origin.connection_id;
+    let origin_registry = origin.registry;
     let mut report = report.clone();
     replace_nul(&mut report);
     crate::db::in_tx(pool, move |conn| {
         Box::pin(async move {
     crate::conversations::lock_owner(&mut *conn, owner_id).await?;
     machine(&mut *conn, owner_id, machine_id).await?;
+    if let Some(registry) = &origin_registry
+        && origin_connection_id
+            .is_some_and(|connection_id| registry.connection_id(machine_id) != Some(connection_id))
+    {
+        // Старый поток управления не переписывает состояние после принятия нового.
+        return Ok(Vec::new());
+    }
+    let now = Utc::now();
+    if let Some(restore_generation) =
+        crate::go_declarations::load_installation_restore_generation_in_tx(&mut *conn).await?
+    {
+        crate::go_declarations::apply_report_declarations_in_tx(
+            &mut *conn,
+            owner_id,
+            machine_id,
+            origin_connection_id.unwrap_or_else(Uuid::nil),
+            restore_generation,
+            go_declarations_supported,
+            report.go_declarations.as_ref(),
+            now,
+        )
+        .await?;
+    }
     let previous: Vec<(Uuid, String, String, String)> = sqlx::query_as(
         "select c.id,c.harness,coalesce(h.title,'Неизвестный харнесс'),coalesce(h.provider,'')
          from conversations c left join machine_harnesses h on h.machine_id=c.machine_id and h.harness=c.harness
@@ -312,7 +368,6 @@ pub async fn apply_report_with_capabilities(
         .execute(&mut *conn)
         .await?;
 
-    let now = Utc::now();
     // Принятый каталог OpenCode: пустой список и отчёт без OpenCode состояние не меняют.
     let opencode_models: Option<Vec<String>> = report
         .harnesses

@@ -211,6 +211,8 @@ pub fn report() -> MachineReport {
         memory_work_roots: vec![],
         jobs_max_running: 0,
         missing_clis: vec![],
+
+        go_declarations: None,
     }
 }
 pub fn metrics(ms: u64) -> MachineMetrics {

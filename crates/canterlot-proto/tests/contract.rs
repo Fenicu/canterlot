@@ -997,6 +997,8 @@ fn pilot_records_roundtrip() {
             title: "Codex".into(),
             error: "npm install: exit status: 1".into(),
         }],
+
+        go_declarations: None,
     };
     let metrics = MachineMetrics {
         machine_time_ms: 123456,
