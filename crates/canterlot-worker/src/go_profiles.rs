@@ -32,6 +32,9 @@ use uuid::Uuid;
 
 use crate::{config, machine::nofollow};
 
+mod guard;
+pub use guard::{GUARD_VERSION, GuardHarness, GuardSpec, ProfileProcessGuard};
+
 /// Наибольшая длина самого ключа без завершающего перевода строки.
 pub const MAX_KEY_BYTES: usize = 4096;
 const MAX_KEY_INPUT_BYTES: usize = MAX_KEY_BYTES + 2;
@@ -915,6 +918,12 @@ impl GoProfiles {
         {
             return Err(GoProfileError::SourceDuplicate);
         }
+        guard::recover_rotation_guards(
+            &profile_fd,
+            &current.account,
+            &current.profile_id,
+            &current.binding_revision,
+        )?;
         let keys_fd = open_source_dir(&profile_fd, KEYS_DIR).map_err(SourceState::error)?;
         cleanup_keys(&keys_fd, &current.binding_revision);
         let revision = Uuid::now_v7().to_string();

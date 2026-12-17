@@ -17,6 +17,46 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::process::{Child, Command};
 
+#[cfg(any(test, feature = "test-seams"))]
+type AfterSpawnFaultHook = Box<dyn FnOnce(u32, u64)>;
+
+#[cfg(any(test, feature = "test-seams"))]
+thread_local! {
+    static AFTER_SPAWN_FAULT_HOOK: std::cell::RefCell<Option<AfterSpawnFaultHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(any(test, feature = "test-seams"))]
+fn run_after_spawn_fault(pid: u32, ticks: u64) -> bool {
+    AFTER_SPAWN_FAULT_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().take() {
+            hook(pid, ticks);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+#[cfg(not(any(test, feature = "test-seams")))]
+fn run_after_spawn_fault(_pid: u32, _ticks: u64) -> bool {
+    false
+}
+
+/// Тестовый шов: ошибка Tokio после создания std-ребёнка, но до возврата
+/// `Child` наружу. Процесс остаётся жить, как при отказе `build_child`.
+#[cfg(any(test, feature = "test-seams"))]
+#[doc(hidden)]
+pub fn set_after_spawn_fault_hook(hook: impl FnOnce(u32, u64) + 'static) {
+    AFTER_SPAWN_FAULT_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(any(test, feature = "test-seams"))]
+#[doc(hidden)]
+pub fn clear_after_spawn_fault_hook() {
+    AFTER_SPAWN_FAULT_HOOK.with(|slot| *slot.borrow_mut() = None);
+}
+
 /// Каталоги одного исполнения Pi. `workdir` — рабочий каталог сессии: Pi записывает
 /// его в заголовок файла сессии и разрешает от него инструменты.
 #[derive(Clone, Debug)]
@@ -43,12 +83,16 @@ impl ExecLayout {
 pub enum PiStartError {
     Io(io::Error),
     NoPid,
+    /// Ошибка до `command.spawn`: дочерний процесс точно не создавался.
+    NotSpawned(io::Error),
 }
 
 impl fmt::Display for PiStartError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(error) => write!(f, "cannot start pi: {error}"),
+            Self::Io(error) | Self::NotSpawned(error) => {
+                write!(f, "cannot start pi: {error}")
+            }
             Self::NoPid => f.write_str("cannot start pi: the child has no pid"),
         }
     }
@@ -57,7 +101,7 @@ impl fmt::Display for PiStartError {
 impl std::error::Error for PiStartError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Io(error) => Some(error),
+            Self::Io(error) | Self::NotSpawned(error) => Some(error),
             Self::NoPid => None,
         }
     }
@@ -161,7 +205,7 @@ impl PiProcess {
         overrides: &[(OsString, OsString)],
         clean_env: Option<Vec<(OsString, OsString)>>,
     ) -> Result<Self, PiStartError> {
-        std::fs::create_dir_all(&exec.tmp)?;
+        std::fs::create_dir_all(&exec.tmp).map_err(PiStartError::NotSpawned)?;
         let envs = match clean_env {
             Some(env) => env,
             None => {
@@ -208,9 +252,23 @@ impl PiProcess {
             if group.is_none() {
                 command.process_group(0);
             }
-            async move { command.spawn() }
+            async move {
+                let spawned = command.spawn();
+                if let Ok(child) = &spawned
+                    && let Some(pid) = child.id()
+                {
+                    let start_ticks = crate::containment::start_ticks(pid).unwrap_or(0);
+                    if run_after_spawn_fault(pid, start_ticks) {
+                        // Как отказ Tokio после std.spawn(): хендл с
+                        // kill_on_drop(false) отпускает уже созданный процесс.
+                        return Err(io::Error::other("synthetic post-creation spawn fault"));
+                    }
+                }
+                spawned
+            }
         })
-        .await?;
+        .await
+        .map_err(PiStartError::Io)?;
         let pid = child.id().ok_or(PiStartError::NoPid)?;
         let mut start_ticks = 0;
         if let Some(group) = group {

@@ -17,7 +17,9 @@ pub fn start_code(error: &PiInstallError) -> &'static str {
 
 pub fn process_start_code(error: &PiStartError) -> &'static str {
     match error {
-        PiStartError::Io(_) | PiStartError::NoPid => "cli_launch_failed",
+        PiStartError::Io(_) | PiStartError::NoPid | PiStartError::NotSpawned(_) => {
+            "cli_launch_failed"
+        }
     }
 }
 

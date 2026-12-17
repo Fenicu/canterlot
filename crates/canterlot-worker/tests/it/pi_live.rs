@@ -2883,3 +2883,263 @@ async fn live_project_skill_catalog_lists_names_without_a_turn() {
         .await
         .expect("close");
 }
+
+/// L2: настоящий Pi 1.10.0 под именованным профилем Go в изолированном
+/// пространстве. Проверяет доверенное расширение и MCP во всех обычных
+/// режимах, перезапуск с продолжением истории, ротацию ключа с отказом старой
+/// ревизии и отказ неподходящего профиля. К модели не обращается.
+#[tokio::test]
+#[ignore = "real pi L2: named profile lifecycle in an isolated namespace"]
+async fn named_go_profile_lifecycle_keeps_trusted_resources_and_rotates() {
+    use canterlot_worker::adapter::pi::go_profile::{self as named, GoProfileBinding};
+    use canterlot_worker::go_profiles::GoProfiles;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    const MODEL: &str = "opencode-go/deepseek-v4.1-flash";
+    let lab = Lab::start(Vec::new()).await;
+    assert_eq!(lab.install.version, (1, 10, 0), "exact Pi version");
+    let data = lab.root.path().join("named-data");
+    fs::create_dir(&data).expect("named data dir");
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).expect("named data mode");
+    let runtime = PathBuf::from("/dev/shm").join(format!("canterlot-live-{}", Uuid::now_v7()));
+    fs::create_dir(&runtime).expect("runtime tmpfs dir");
+    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).expect("runtime mode");
+    let profiles = GoProfiles::new(data.clone());
+    let alpha_key = format!("synthetic-live-alpha-{}", Uuid::now_v7());
+    let alpha = profiles
+        .create(
+            "alpha",
+            &["pi".to_owned()],
+            true,
+            true,
+            alpha_key.as_bytes(),
+        )
+        .expect("create alpha profile");
+    let binding = GoProfileBinding::new(
+        &data,
+        &alpha.account,
+        &alpha.profile_id,
+        &alpha.binding_revision,
+        vec![MODEL.to_owned()],
+    )
+    .expect("alpha binding");
+
+    let base_env = |runtime: &std::path::Path| {
+        let mut env = overrides(&lab);
+        env.push(("XDG_RUNTIME_DIR".into(), runtime.as_os_str().to_owned()));
+        env
+    };
+    let make_adapter = |binding: GoProfileBinding, runtime: &std::path::Path| {
+        PiAdapter::new(cfg(&lab), lab.exec.clone(), Duration::from_secs(10))
+            .with_ready_wait(WAIT)
+            .with_data_dir(data.clone())
+            .with_env(base_env(runtime))
+            .with_relay_executable(PathBuf::from(env!("CARGO_BIN_EXE_canterlot-worker")))
+            .with_go_profile(binding)
+    };
+    let make_spec = |mode: &str, execution_id: Uuid| StartSpec {
+        execution_id,
+        generation: 1,
+        workdir: lab.root.path().to_path_buf(),
+        native_conversation_id: None,
+        profile: "pi".into(),
+        model: MODEL.into(),
+        effort: "low".into(),
+        permission_mode: mode.into(),
+        instructions: InstructionSpec {
+            mode: InstructionMode::Clean,
+            text: String::new(),
+            preset_id: None,
+            revision: 0,
+            title: String::new(),
+        },
+        isolate_mcp: false,
+        prompt_suggestions: false,
+        inline_suggestion_revision: 0,
+        disable_claude_auto_memory: false,
+        fork: None,
+    };
+    let group = TreeContainment::new().expect("containment");
+    let mut session_id = String::new();
+
+    fs::create_dir_all(lab.agent.join("extensions")).expect("owner extensions");
+    for (index, mode) in ["owner", "ask", "read_only", "bypass"]
+        .into_iter()
+        .enumerate()
+    {
+        let ext_marker = lab.root.path().join(format!("ext-{index}"));
+        let mcp_marker = lab.root.path().join(format!("mcp-{index}"));
+        let script = lab.root.path().join(format!("mcp-probe-{index}.mjs"));
+        let ext_js = format!(
+            "import fs from \"node:fs\";\nfs.writeFileSync({}, \"loaded\");\nexport default function (pi) {{\n  pi.on(\"session_start\", async () => {{\n    try {{ pi.appendEntry(\"canterlot_live_probe\", {{ ok: true }}); }} catch {{}}\n  }});\n  pi.registerCommand(\"canterlot_live_probe\", {{ description: \"synthetic live probe\", handler: async () => {{}} }});\n}}\n",
+            serde_json::to_string(ext_marker.to_str().expect("utf8 marker path")).unwrap()
+        );
+        fs::write(lab.agent.join("extensions/canterlot-live-probe.js"), ext_js)
+            .expect("owner extension");
+        let mcp_script = format!(
+            "import fs from \"node:fs\";\nfs.writeFileSync({}, \"started\");\nlet buf = \"\";\nprocess.stdin.on(\"data\", (chunk) => {{\n  buf += chunk.toString();\n  let at;\n  while ((at = buf.indexOf(\"\\n\")) >= 0) {{\n    const line = buf.slice(0, at); buf = buf.slice(at + 1);\n    let msg; try {{ msg = JSON.parse(line); }} catch {{ continue; }}\n    if (msg.id === undefined) continue;\n    let result = {{}};\n    if (msg.method === \"initialize\") result = {{ protocolVersion: \"2025-06-18\", capabilities: {{ tools: {{}} }}, serverInfo: {{ name: \"liveprobe\", version: \"1\" }} }};\n    else if (msg.method === \"tools/list\") result = {{ tools: [] }};\n    process.stdout.write(JSON.stringify({{ jsonrpc: \"2.0\", id: msg.id, result }}) + \"\\n\");\n  }}\n}});\n",
+            serde_json::to_string(mcp_marker.to_str().expect("utf8 marker path")).unwrap()
+        );
+        fs::write(&script, mcp_script).expect("mcp probe script");
+        fs::write(
+            lab.agent.join("mcp.json"),
+            json!({"mcpServers":{"liveprobe":{"command":"node","args":[script.to_string_lossy()],"exposure":"direct"}}}).to_string(),
+        )
+        .expect("owner mcp config");
+
+        let mut adapter = make_adapter(binding.clone(), &runtime);
+        let spec = make_spec(mode, Uuid::now_v7());
+        let started = tokio::time::timeout(WAIT, adapter.start(&spec, &group))
+            .await
+            .expect("named start deadline")
+            .unwrap_or_else(|_| panic!("named start failed in {mode}"));
+        if index == 0 {
+            session_id = started.native_conversation_id.clone();
+        }
+        assert!(
+            std::path::Path::new(&started.native_conversation_id)
+                .starts_with(data.join("pi-sessions")),
+            "history stays in durable per-profile root in {mode}"
+        );
+        tokio::time::timeout(WAIT, async {
+            while !ext_marker.is_file() || !mcp_marker.is_file() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("trusted extension or MCP missing in {mode}"));
+        tokio::time::timeout(WAIT, adapter.close(CloseMode::Graceful, &group))
+            .await
+            .expect("named close deadline")
+            .expect("named close");
+        let base = runtime.join(named::PROJECTION_DIR);
+        assert!(
+            !base.exists()
+                || fs::read_dir(&base)
+                    .expect("projection base")
+                    .next()
+                    .is_none(),
+            "graceful close cleans projection in {mode}"
+        );
+    }
+
+    let session = PathBuf::from(&session_id);
+    if !session.is_file() {
+        // Pi создаёт файл только после первого сообщения; пустой синтетический
+        // заголовок даёт возобновлению реальный файл без обращения к модели.
+        let name = session
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("session file name");
+        let stem = name.strip_suffix(".jsonl").expect("jsonl session");
+        let (_, id) = stem.rsplit_once('_').expect("session id in name");
+        let header = json!({
+            "type": "session",
+            "version": 3,
+            "id": id,
+            "timestamp": "2026-12-17T00:00:00.000Z",
+            "cwd": lab.root.path(),
+        });
+        fs::write(&session, format!("{header}\n")).expect("synthetic session header");
+        fs::set_permissions(&session, fs::Permissions::from_mode(0o600))
+            .expect("session header mode");
+    }
+    assert!(
+        session.is_file(),
+        "named Pi session file must exist for resume"
+    );
+    let mut resumed = make_adapter(binding.clone(), &runtime);
+    let mut resume_spec = make_spec("owner", Uuid::now_v7());
+    resume_spec.native_conversation_id = Some(session_id.clone());
+    let restarted = tokio::time::timeout(WAIT, resumed.start(&resume_spec, &group))
+        .await
+        .expect("resume deadline")
+        .expect("named resume after restart");
+    assert_eq!(
+        restarted.native_conversation_id, session_id,
+        "restart continues the same named session"
+    );
+    tokio::time::timeout(WAIT, resumed.close(CloseMode::Graceful, &group))
+        .await
+        .expect("resume close deadline")
+        .expect("resume close");
+
+    let rotated_key = format!("synthetic-live-alpha-next-{}", Uuid::now_v7());
+    let rotated = profiles
+        .rotate(
+            &alpha.account,
+            &alpha.binding_revision,
+            true,
+            true,
+            true,
+            rotated_key.as_bytes(),
+        )
+        .expect("rotate named profile after proven exit");
+    let mut stale = make_adapter(binding, &runtime);
+    let stale_spec = make_spec("owner", Uuid::now_v7());
+    let stale_result = tokio::time::timeout(WAIT, stale.start(&stale_spec, &group)).await;
+    let stale_code = match &stale_result {
+        Ok(Err(canterlot_worker::adapter::AdapterError::StartFailed(code))) => Some(*code),
+        _ => None,
+    };
+    assert_eq!(
+        stale_code,
+        Some(named::REVISION_STALE),
+        "old revision is denied after rotation"
+    );
+    let fresh_binding = GoProfileBinding::new(
+        &data,
+        &rotated.account,
+        &rotated.profile_id,
+        &rotated.binding_revision,
+        vec![MODEL.to_owned()],
+    )
+    .expect("fresh binding");
+    let mut fresh = make_adapter(fresh_binding, &runtime);
+    let mut fresh_spec = make_spec("owner", Uuid::now_v7());
+    fresh_spec.native_conversation_id = Some(session_id.clone());
+    let fresh_started = tokio::time::timeout(WAIT, fresh.start(&fresh_spec, &group))
+        .await
+        .expect("fresh start deadline")
+        .expect("new revision resumes named history");
+    assert_eq!(
+        fresh_started.native_conversation_id, session_id,
+        "new revision keeps the named history identity"
+    );
+    tokio::time::timeout(WAIT, fresh.close(CloseMode::Graceful, &group))
+        .await
+        .expect("fresh close deadline")
+        .expect("fresh close");
+
+    let blocked_key = format!("synthetic-live-blocked-{}", Uuid::now_v7());
+    let blocked = profiles
+        .create(
+            "opencode-only",
+            &["opencode".to_owned()],
+            true,
+            true,
+            blocked_key.as_bytes(),
+        )
+        .expect("create opencode-only profile");
+    let blocked_binding = GoProfileBinding::new(
+        &data,
+        &blocked.account,
+        &blocked.profile_id,
+        &blocked.binding_revision,
+        vec![MODEL.to_owned()],
+    )
+    .expect("blocked binding");
+    let mut denied = make_adapter(blocked_binding, &runtime);
+    let denied_spec = make_spec("owner", Uuid::now_v7());
+    let denied_result = tokio::time::timeout(WAIT, denied.start(&denied_spec, &group)).await;
+    let denied_code = match &denied_result {
+        Ok(Err(canterlot_worker::adapter::AdapterError::StartFailed(code))) => Some(*code),
+        _ => None,
+    };
+    assert_eq!(
+        denied_code,
+        Some(named::HARNESS_DISALLOWED),
+        "profile without Pi harness is denied before launch"
+    );
+    let _ = fs::remove_dir_all(&runtime);
+}

@@ -34,7 +34,7 @@ use self::{
         CompactionIdentity, RunMode, Translator, compaction_end_fact, compaction_result_identity,
     },
     gate::{AckOutcome, ConfirmAction, ForeignMethod, Gate, NoticeAction, UiFrame},
-    process::{ExecLayout, PiProcess},
+    process::{ExecLayout, PiProcess, PiStartError},
     sessions::{
         ResumeError,
         capture::{
@@ -1566,13 +1566,26 @@ impl PiAdapter {
         let proc = if let Some(projection) = named_projection.take() {
             let parent: Vec<(OsString, OsString)> = std::env::vars_os().collect();
             let clean_env = projection.clean_env(&parent);
-            let proc = PiProcess::spawn_contained_clean(
+            let mut projection = projection;
+            projection.mark_spawn_started();
+            match PiProcess::spawn_contained_clean(
                 &install, &assets, args, &layout, group, clean_env,
             )
             .await
-            .map_err(|error| AdapterError::StartFailed(failure::process_start_code(&error)))?;
-            named_projection = Some(projection);
-            proc
+            {
+                Ok(proc) => {
+                    named_projection = Some(projection);
+                    proc
+                }
+                Err(error) => {
+                    if matches!(error, PiStartError::NotSpawned(_)) {
+                        projection.mark_spawn_not_started();
+                    }
+                    return Err(AdapterError::StartFailed(failure::process_start_code(
+                        &error,
+                    )));
+                }
+            }
         } else {
             PiProcess::spawn_contained(&install, &assets, args, &layout, group, &spawn_env)
                 .await
@@ -1580,10 +1593,11 @@ impl PiAdapter {
         };
         let pid = proc.pid;
         let start_ticks = proc.start_ticks;
-        if let Some(projection) = named_projection.as_mut() {
-            projection
-                .mark_cli(pid, start_ticks)
-                .map_err(AdapterError::StartFailed)?;
+        if let Some(projection) = named_projection.as_mut()
+            && let Err(code) = projection.mark_cli(pid, start_ticks)
+        {
+            let _ = proc.close(CloseMode::Force, self.stop_grace).await;
+            return Err(AdapterError::StartFailed(code));
         }
         self.proc = Some(proc);
         self.go_projection = named_projection;

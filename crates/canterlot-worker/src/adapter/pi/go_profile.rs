@@ -34,8 +34,8 @@ use crate::{
             mcp::{self, McpPlan, McpReport},
         },
     },
-    containment::start_ticks,
-    go_profiles::{GoProfiles, VerifiedGoProfile},
+    containment::{Member, start_ticks},
+    go_profiles::{GoProfiles, GuardHarness, GuardSpec, VerifiedGoProfile},
     machine::nofollow,
 };
 
@@ -72,6 +72,68 @@ const BASE_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
+
+#[cfg(any(test, feature = "test-seams"))]
+type MarkCliPublishHook = Box<dyn FnOnce(u32, u64)>;
+
+#[cfg(any(test, feature = "test-seams"))]
+thread_local! {
+    static BEFORE_MARK_CLI_PUBLISH_HOOK: std::cell::RefCell<Option<MarkCliPublishHook>> =
+        const { std::cell::RefCell::new(None) };
+    static MARK_CLI_PUBLISH_FAILURE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+#[cfg(any(test, feature = "test-seams"))]
+fn run_before_mark_cli_publish_hook(pid: u32, ticks: u64) {
+    BEFORE_MARK_CLI_PUBLISH_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().take() {
+            hook(pid, ticks);
+        }
+    });
+}
+
+#[cfg(not(any(test, feature = "test-seams")))]
+fn run_before_mark_cli_publish_hook(_pid: u32, _ticks: u64) {}
+
+#[cfg(any(test, feature = "test-seams"))]
+fn take_mark_cli_publish_failure() -> bool {
+    MARK_CLI_PUBLISH_FAILURE.with(|slot| {
+        if slot.get() {
+            slot.set(false);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+#[cfg(not(any(test, feature = "test-seams")))]
+fn take_mark_cli_publish_failure() -> bool {
+    false
+}
+
+/// Тестовый шов: действие перед публикацией идентичности CLI с его pid и временем старта.
+#[cfg(any(test, feature = "test-seams"))]
+#[doc(hidden)]
+pub fn set_before_mark_cli_publish_hook(hook: impl FnOnce(u32, u64) + 'static) {
+    BEFORE_MARK_CLI_PUBLISH_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+/// Тестовый шов: следующая публикация идентичности CLI завершается ошибкой.
+#[cfg(any(test, feature = "test-seams"))]
+#[doc(hidden)]
+pub fn fail_next_mark_cli_publish() {
+    MARK_CLI_PUBLISH_FAILURE.with(|slot| slot.set(true));
+}
+
+/// Сбросить неиспользованные тестовые швы публикации идентичности CLI.
+#[cfg(any(test, feature = "test-seams"))]
+#[doc(hidden)]
+pub fn clear_mark_cli_test_hooks() {
+    BEFORE_MARK_CLI_PUBLISH_HOOK.with(|slot| *slot.borrow_mut() = None);
+    MARK_CLI_PUBLISH_FAILURE.with(|slot| slot.set(false));
+}
 
 /// Явная машинно-локальная привязка к именованному профилю реестра Go.
 /// Не содержит секрета: аренда и чтение ключа выполняются реестром при запуске.
@@ -338,7 +400,9 @@ pub struct GoProfileProjection {
     tmp: PathBuf,
     session_env_dir: PathBuf,
     _lock: File,
-    _lease: VerifiedGoProfile,
+    lease: VerifiedGoProfile,
+    guard: Option<crate::go_profiles::ProfileProcessGuard>,
+    spawn_started: bool,
     manifest: ProjectionManifest,
 }
 
@@ -422,7 +486,7 @@ impl GoProfileProjection {
             }
         };
         let dir_path = base.path.join(&name);
-        let projection = Self {
+        let mut projection = Self {
             base_fd: base.fd,
             dir_fd,
             name,
@@ -436,10 +500,12 @@ impl GoProfileProjection {
             tmp: dir_path.join("tmp"),
             session_env_dir,
             _lock: lock,
-            _lease: lease,
+            lease,
+            guard: None,
+            spawn_started: false,
             manifest: ProjectionManifest {
                 format: PROJECTION_FORMAT,
-                projection_id,
+                projection_id: projection_id.clone(),
                 account: binding.account().to_owned(),
                 profile_id: binding.profile_id().to_owned(),
                 binding_revision: binding.binding_revision().to_owned(),
@@ -453,6 +519,18 @@ impl GoProfileProjection {
         };
         projection.prepare_layout()?;
         projection.write_identity_files(key)?;
+        let spec = GuardSpec::new(
+            GuardHarness::Pi,
+            execution_id,
+            generation,
+            format!("gen-{projection_id}"),
+        )
+        .map_err(|_| PROJECTION_FAILED)?;
+        let guard = projection
+            .lease
+            .reserve_process_guard(spec)
+            .map_err(|_| PROJECTION_FAILED)?;
+        projection.guard = Some(guard);
         Ok(projection)
     }
 
@@ -493,12 +571,38 @@ impl GoProfileProjection {
         mcp::write(owner, &self.agent_dir, &plan).map_err(|_| PROJECTION_FAILED)
     }
 
+    /// Отметить попытку запуска до вызова spawn: после неё очистка проекции
+    /// допустима только по доказанному выходу опубликованного процесса.
+    pub fn mark_spawn_started(&mut self) {
+        self.spawn_started = true;
+    }
+
+    /// Снять признак попытки запуска только по положительному доказательству,
+    /// что дочерний процесс ещё не создавался (ошибка до `spawn`).
+    pub fn mark_spawn_not_started(&mut self) {
+        self.spawn_started = false;
+    }
+
     pub fn mark_cli(&mut self, pid: u32, ticks: u64) -> Result<(), &'static str> {
         if pid == 0 || ticks == 0 {
             return Err(PROJECTION_FAILED);
         }
         self.manifest.cli_pid = pid;
         self.manifest.cli_start_ticks = ticks;
+        let guard = self.guard.as_mut().ok_or(PROJECTION_FAILED)?;
+        guard
+            .pin_process(
+                &self.lease,
+                Member {
+                    pid,
+                    start_ticks: ticks,
+                },
+            )
+            .map_err(|_| PROJECTION_FAILED)?;
+        run_before_mark_cli_publish_hook(pid, ticks);
+        if take_mark_cli_publish_failure() {
+            return Err(PROJECTION_FAILED);
+        }
         self.write_manifest()
     }
 
@@ -608,8 +712,21 @@ fn write_manifest_file(
 
 impl Drop for GoProfileProjection {
     fn drop(&mut self) {
-        let _ = remove_tree_fd(&self.dir_fd);
-        let _ = unlinkat(&self.base_fd, self.name.as_str(), AtFlags::REMOVEDIR);
+        let cleanup = if self.spawn_started {
+            match self.guard.take() {
+                Some(guard) => guard.remove_after_proven_exit(&self.lease).is_ok(),
+                None => false,
+            }
+        } else {
+            match self.guard.take() {
+                Some(guard) => guard.abort_before_spawn(&self.lease).is_ok(),
+                None => true,
+            }
+        };
+        if cleanup {
+            let _ = remove_tree_fd(&self.dir_fd);
+            let _ = unlinkat(&self.base_fd, self.name.as_str(), AtFlags::REMOVEDIR);
+        }
     }
 }
 

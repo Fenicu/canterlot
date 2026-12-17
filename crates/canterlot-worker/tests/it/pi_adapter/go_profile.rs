@@ -27,7 +27,10 @@ use std::{
     os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink},
     path::{Path, PathBuf},
     process::Stdio,
-    sync::Barrier,
+    sync::{
+        Arc, Barrier,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tempfile::TempDir;
@@ -235,6 +238,38 @@ impl NamedFixture {
             disable_claude_auto_memory: false,
             fork: None,
         }
+    }
+
+    fn write_wrapper(&self, extra: &str) {
+        let script = self.root.join("script.jsonl");
+        let fake = env!("CARGO_BIN_EXE_fake-pi");
+        let body = if extra.is_empty() {
+            format!(
+                "#!/bin/sh\nexec '{fake}' --script '{}' --log '{}' \"$@\"\n",
+                script.display(),
+                self.log.display()
+            )
+        } else {
+            format!(
+                "#!/bin/sh\nexec '{fake}' --script '{}' --log '{}' {extra} \"$@\"\n",
+                script.display(),
+                self.log.display()
+            )
+        };
+        fs::write(&self.wrapper, body).unwrap();
+        fs::set_permissions(&self.wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn restore_default_cli(&self) {
+        self.write_wrapper("");
+    }
+
+    fn use_stay_alive_cli(&self, ready_socket: Option<&Path>) {
+        let extra = match ready_socket {
+            Some(path) => format!("--stay-alive --lifecycle-ready-sock '{}'", path.display()),
+            None => "--stay-alive".to_owned(),
+        };
+        self.write_wrapper(&extra);
     }
 
     fn base_env(&self, runtime: &Path) -> Vec<(OsString, OsString)> {
@@ -606,18 +641,53 @@ async fn close_timeout(adapter: &mut PiAdapter, group: &TreeContainment, mode: C
         .expect("close");
 }
 
-fn member_running(member: &Member) -> bool {
-    if start_ticks(member.pid).ok() != Some(member.start_ticks) {
-        return false;
+enum MemberState {
+    Running,
+    Exited,
+}
+
+fn member_state(member: &Member) -> Result<MemberState, ()> {
+    if member.pid == 0 || member.start_ticks == 0 {
+        return Err(());
     }
-    let Ok(text) = fs::read_to_string(format!("/proc/{}/stat", member.pid)) else {
-        return false;
+    let text = match fs::read_to_string(format!("/proc/{}/stat", member.pid)) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(MemberState::Exited);
+        }
+        Err(_) => return Err(()),
     };
-    let Some((_, rest)) = text.rsplit_once(')') else {
-        return false;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(());
+    }
+    let Some((_, rest)) = trimmed.rsplit_once(')') else {
+        return Err(());
     };
-    let state = rest.split_whitespace().next();
-    !matches!(state, Some("Z") | Some("X"))
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    let Some(ticks) = fields
+        .get(19)
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|ticks| *ticks != 0)
+    else {
+        return Err(());
+    };
+    if matches!(fields.first(), Some(&"Z") | Some(&"X")) {
+        return Ok(MemberState::Exited);
+    }
+    if ticks == member.start_ticks {
+        Ok(MemberState::Running)
+    } else {
+        Ok(MemberState::Exited)
+    }
+}
+
+fn member_running(member: &Member) -> bool {
+    match member_state(member) {
+        Ok(MemberState::Running) => true,
+        Ok(MemberState::Exited) => false,
+        Err(()) => panic!("process state is ambiguous"),
+    }
 }
 
 struct CliMember {
@@ -641,12 +711,24 @@ impl CliMember {
         .await
         .is_ok()
     }
+
+    async fn release(&self) -> bool {
+        if member_running(&self.member) {
+            let _ = signal_member(&self.member, rustix::process::Signal::KILL);
+        }
+        self.wait_stopped().await
+    }
 }
 
 impl Drop for CliMember {
     fn drop(&mut self) {
-        if member_running(&self.member) {
-            let _ = signal_member(&self.member, rustix::process::Signal::KILL);
+        // При неоднозначном чтении /proc не считаем процесс умершим: пробуем
+        // освободить его по проверенной идентичности, не поднимая панику в Drop.
+        match member_state(&self.member) {
+            Ok(MemberState::Exited) => {}
+            Ok(MemberState::Running) | Err(()) => {
+                let _ = signal_member(&self.member, rustix::process::Signal::KILL);
+            }
         }
     }
 }
@@ -681,20 +763,28 @@ impl HelperChild {
             .to_owned()
     }
 
-    async fn kill(mut self) {
+    async fn kill_supervisor(mut self) -> CliMember {
+        // Держим stdin помощника открытым до подтверждённого выхода по SIGKILL:
+        // иначе он мог бы завершиться штатно по EOF и выдать себя за убитый.
         let stdin = self.child.stdin.take();
         self.child.start_kill().expect("send SIGKILL to helper");
-        let status = self.child.wait().await.expect("wait for helper");
+        let wait = tokio::time::timeout(Duration::from_secs(10), self.child.wait()).await;
+        let status = match wait {
+            Ok(Ok(status)) => Some(status),
+            _ => None,
+        };
         use std::os::unix::process::ExitStatusExt as _;
+        let by_sigkill = status.and_then(|status| status.signal()) == Some(9);
+        drop(stdin);
+        if !by_sigkill {
+            let released = self.cli.release().await;
+            assert!(released, "live CLI did not stop after helper cleanup");
+        }
         assert!(
-            status.signal() == Some(9),
+            by_sigkill,
             "helper must terminate by SIGKILL, not stdin EOF"
         );
-        drop(stdin);
-        // После смерти сопровождения stdin двойника закрывается; ждём его
-        // штатного выхода отдельно, а не считаем SIGKILL доказательством смерти CLI.
-        let stopped = self.cli.wait_stopped().await;
-        assert!(stopped, "fake pi did not stop after helper death");
+        self.cli
     }
 }
 
@@ -746,8 +836,8 @@ async fn spawn_helper(fx: &NamedFixture, profile: &PublicProfile) -> HelperChild
         Ok(Some(ready)) => HelperChild::new(child, ready),
         _ => {
             let _ = child.stdin.take();
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
             panic!("named Pi helper did not become ready");
         }
     }
@@ -765,23 +855,60 @@ async fn helper_named_pi_process() {
     let revision = std::env::var("CANTERLOT_TEST_PI_GO_REVISION").unwrap();
     let model = std::env::var("CANTERLOT_TEST_PI_GO_MODEL").unwrap();
     let fx = NamedFixture::prepare(&root, &tmpfs);
+    fx.use_stay_alive_cli(None);
     let binding =
         GoProfileBinding::new(&fx.data, account, profile_id, revision, vec![model.clone()])
             .expect("helper binding");
+    let captured = Arc::new(std::sync::Mutex::new(None::<(u32, u64)>));
+    let captured_hook = captured.clone();
+    go_profile::clear_mark_cli_test_hooks();
+    go_profile::set_before_mark_cli_publish_hook(move |pid, ticks| {
+        *captured_hook.lock().expect("identity mutex") = Some((pid, ticks));
+    });
     let mut adapter = fx.adapter(binding, &fx.tmpfs);
     let spec = fx.spec(&model);
     let group = TreeContainment::new().unwrap();
-    let started = tokio::time::timeout(WAIT, adapter.start(&spec, &group))
-        .await
-        .expect("helper start deadline")
-        .expect("helper named start");
+    let start_outcome =
+        tokio::time::timeout(Duration::from_secs(10), adapter.start(&spec, &group)).await;
+    go_profile::clear_mark_cli_test_hooks();
+    let started_ok = matches!(&start_outcome, Ok(Ok(_)));
+    let started = match &start_outcome {
+        Ok(Ok(started)) => Some((
+            started.native_conversation_id.clone(),
+            started.cli_pid,
+            started.cli_start_ticks,
+        )),
+        _ => None,
+    };
+    drop(start_outcome);
+    let identity = started.or_else(|| {
+        captured
+            .lock()
+            .expect("identity mutex")
+            .map(|(pid, ticks)| (String::new(), pid, ticks))
+    });
+    if !started_ok {
+        let released = match identity.as_ref() {
+            Some((_, pid, ticks)) => CliMember::new(*pid, *ticks).release().await,
+            None => true,
+        };
+        drop(adapter);
+        drop(group);
+        assert!(
+            released,
+            "helper lifecycle CLI must be released after start failure"
+        );
+        panic!("named Pi helper must start");
+    }
+    let (session, cli_pid, cli_start_ticks) =
+        identity.expect("helper CLI identity must be captured");
     let agent = fx.last_agent_dir().expect("helper agent directory");
     let ready = json!({
         "ready": true,
         "agent_dir": agent,
-        "session": started.native_conversation_id,
-        "cli_pid": started.cli_pid,
-        "cli_start_ticks": started.cli_start_ticks,
+        "session": session,
+        "cli_pid": cli_pid,
+        "cli_start_ticks": cli_start_ticks,
     });
     println!("\n{ready}");
     std::io::stdout().flush().unwrap();
@@ -1486,7 +1613,7 @@ async fn named_profiles_a_and_b_share_model_with_independent_projections() {
 }
 
 #[tokio::test]
-async fn named_projection_is_removed_on_close_and_on_adapter_drop() {
+async fn named_projection_is_removed_on_close_after_cli_exit() {
     let root = TempDir::new().unwrap();
     let tmpfs = TmpfsRoot::new();
     let fx = NamedFixture::prepare(root.path(), &tmpfs.path);
@@ -1494,32 +1621,412 @@ async fn named_projection_is_removed_on_close_and_on_adapter_drop() {
     let profile = create_profile(&fx.data, "alpha", &key);
     let binding = binding(&fx.data, &profile, &[MODEL]);
 
-    let mut adapter = fx.adapter(binding.clone(), &fx.tmpfs);
+    let mut adapter = fx.adapter(binding, &fx.tmpfs);
     let spec = fx.spec(MODEL);
     let group = TreeContainment::new().unwrap();
-    let started = start_timeout(&mut adapter, &spec, &group).await.unwrap();
-    let agent = fx.last_agent_dir().unwrap();
-    assert!(agent.exists());
-    close_timeout(&mut adapter, &group, CloseMode::Force).await;
-    assert!(!agent.exists(), "forced close removes the projection");
-    assert!(Path::new(&started.native_conversation_id).is_file());
-
-    let mut dropped = fx.adapter(binding, &fx.tmpfs);
-    let dropped_spec = fx.spec(MODEL);
-    let dropped_group = TreeContainment::new().unwrap();
-    let dropped_started = start_timeout(&mut dropped, &dropped_spec, &dropped_group)
+    let started = start_timeout(&mut adapter, &spec, &group)
         .await
-        .unwrap();
-    let dropped_agent = fx.last_agent_dir().unwrap();
-    let cli = CliMember::new(dropped_started.cli_pid, dropped_started.cli_start_ticks);
-    assert!(dropped_agent.exists());
-    drop(dropped);
-    assert!(
-        !dropped_agent.exists(),
-        "normal adapter drop removes the temporary projection"
-    );
+        .expect("named Pi must start for forced close cleanup");
+    let agent = fx.last_agent_dir().expect("projected agent directory");
+    let cli = CliMember::new(started.cli_pid, started.cli_start_ticks);
+    close_timeout(&mut adapter, &group, CloseMode::Force).await;
     let stopped = cli.wait_stopped().await;
-    assert!(stopped, "fake pi did not stop after adapter drop");
+    assert!(stopped, "forced close must prove the CLI exited");
+    assert!(
+        !agent.exists(),
+        "forced close removes the projection after CLI exit"
+    );
+    assert!(Path::new(&started.native_conversation_id).is_file());
+}
+
+#[tokio::test]
+async fn named_projection_drop_keeps_live_cli_generation_and_rotation_blocked() {
+    let root = TempDir::new().unwrap();
+    let tmpfs = TmpfsRoot::new();
+    let fx = NamedFixture::prepare(root.path(), &tmpfs.path);
+    let key = synthetic_key("drop-live");
+    let profile = create_profile(&fx.data, "alpha", &key);
+    let binding = binding(&fx.data, &profile, &[MODEL]);
+
+    let captured = Arc::new(std::sync::Mutex::new(None::<(u32, u64)>));
+    let captured_hook = captured.clone();
+    go_profile::clear_mark_cli_test_hooks();
+    go_profile::set_before_mark_cli_publish_hook(move |pid, ticks| {
+        *captured_hook.lock().expect("identity mutex") = Some((pid, ticks));
+    });
+    fx.use_stay_alive_cli(None);
+    let mut adapter = fx.adapter(binding, &fx.tmpfs);
+    let spec = fx.spec(MODEL);
+    let group = TreeContainment::new().unwrap();
+    let start_outcome = tokio::time::timeout(WAIT, adapter.start(&spec, &group)).await;
+    go_profile::clear_mark_cli_test_hooks();
+    let started_ok = matches!(&start_outcome, Ok(Ok(_)));
+    let identity = match &start_outcome {
+        Ok(Ok(started)) => Some((started.cli_pid, started.cli_start_ticks)),
+        _ => *captured.lock().expect("identity mutex"),
+    };
+    drop(start_outcome);
+    let cli = identity.map(|(pid, ticks)| CliMember::new(pid, ticks));
+    if !started_ok {
+        let released = match cli.as_ref() {
+            Some(cli) => cli.release().await,
+            None => true,
+        };
+        drop(adapter);
+        drop(group);
+        assert!(
+            released,
+            "lifecycle CLI must be released after failed lifecycle start"
+        );
+        panic!("named Pi must start with lifecycle CLI");
+    }
+    let cli = cli.expect("lifecycle CLI identity must be captured");
+    let agent = fx.last_agent_dir().expect("projected agent directory");
+    let generation = agent
+        .parent()
+        .expect("projection generation directory")
+        .to_path_buf();
+    let alive_before_drop = member_running(&cli.member);
+    drop(adapter);
+    let alive_after_drop = member_running(&cli.member);
+    let mut generation_present = false;
+    let mut rotation_busy = false;
+    let mut generation_removed_after_exit = false;
+    let mut rotation_allowed_after_exit = false;
+    if alive_after_drop {
+        generation_present = generation.exists();
+        let rotated = GoProfiles::new(&fx.data).rotate(
+            &profile.account,
+            &profile.binding_revision,
+            true,
+            true,
+            true,
+            synthetic_key("drop-live-next").as_bytes(),
+        );
+        rotation_busy = matches!(rotated, Err(GoProfileError::RotationBusy));
+    } else {
+        generation_removed_after_exit = !generation.exists();
+        let rotated = GoProfiles::new(&fx.data).rotate(
+            &profile.account,
+            &profile.binding_revision,
+            true,
+            true,
+            true,
+            synthetic_key("drop-live-next").as_bytes(),
+        );
+        rotation_allowed_after_exit = rotated.is_ok();
+    }
+    let released = cli.release().await;
+    drop(group);
+    assert!(
+        alive_before_drop,
+        "lifecycle CLI must be live before adapter drop"
+    );
+    assert!(
+        released,
+        "lifecycle CLI must be released after adapter drop"
+    );
+    if alive_after_drop {
+        assert!(
+            generation_present,
+            "dropping adapter while CLI is live must keep the tmpfs generation"
+        );
+        assert!(
+            rotation_busy,
+            "dropping adapter while CLI is live must keep rotation blocked"
+        );
+    } else {
+        assert!(
+            generation_removed_after_exit,
+            "proven exit on drop must remove the temporary generation"
+        );
+        assert!(
+            rotation_allowed_after_exit,
+            "proven exit on drop must allow rotation"
+        );
+    }
+}
+
+#[tokio::test]
+async fn named_pi_failed_spawn_before_child_cleans_projection_and_allows_rotation() {
+    let root = TempDir::new().unwrap();
+    let tmpfs = TmpfsRoot::new();
+    let fx = NamedFixture::prepare(root.path(), &tmpfs.path);
+    let key = synthetic_key("pre-spawn-failed");
+    let profile = create_profile(&fx.data, "alpha", &key);
+    let binding = binding(&fx.data, &profile, &[MODEL]);
+    fs::write(fx.exec.join("tmp"), b"not a directory").expect("block exec tmp directory");
+
+    let mut adapter = fx.adapter(binding, &fx.tmpfs);
+    let spec = fx.spec(MODEL);
+    let group = TreeContainment::new().unwrap();
+    let outcome = start_timeout(&mut adapter, &spec, &group).await;
+    let error_code = match &outcome {
+        Err(AdapterError::StartFailed(code)) => Some(*code),
+        _ => None,
+    };
+    let started_ok = outcome.is_ok();
+    drop(outcome);
+    if started_ok {
+        close_timeout(&mut adapter, &group, CloseMode::Force).await;
+    }
+    drop(adapter);
+    drop(group);
+    let base = tmpfs.path.join(go_profile::PROJECTION_DIR);
+    let base_empty = !base.exists()
+        || fs::read_dir(&base)
+            .expect("projection base")
+            .next()
+            .is_none();
+    let rotated = GoProfiles::new(&fx.data).rotate(
+        &profile.account,
+        &profile.binding_revision,
+        true,
+        true,
+        true,
+        synthetic_key("pre-spawn-failed-next").as_bytes(),
+    );
+    assert_eq!(
+        error_code,
+        Some("cli_launch_failed"),
+        "known pre-spawn failure must return stable launch code"
+    );
+    assert!(
+        base_empty,
+        "known pre-spawn failure must remove the tmpfs projection"
+    );
+    assert!(
+        rotated.is_ok(),
+        "known pre-spawn failure must remove the prepared guard and allow rotation"
+    );
+}
+
+#[tokio::test]
+async fn named_pi_ambiguous_post_creation_spawn_error_keeps_guard_and_blocks_rotation() {
+    let root = TempDir::new().unwrap();
+    let tmpfs = TmpfsRoot::new();
+    let fx = NamedFixture::prepare(root.path(), &tmpfs.path);
+    let key = synthetic_key("post-creation-failed");
+    let profile = create_profile(&fx.data, "alpha", &key);
+    let binding = binding(&fx.data, &profile, &[MODEL]);
+    fx.use_stay_alive_cli(None);
+    let captured = Arc::new(std::sync::Mutex::new(None::<(u32, u64)>));
+    let captured_hook = captured.clone();
+    canterlot_worker::adapter::pi::process::clear_after_spawn_fault_hook();
+    canterlot_worker::adapter::pi::process::set_after_spawn_fault_hook(move |pid, ticks| {
+        *captured_hook.lock().expect("identity mutex") = Some((pid, ticks));
+    });
+
+    let mut adapter = fx.adapter(binding, &fx.tmpfs);
+    let spec = fx.spec(MODEL);
+    let group = TreeContainment::new().unwrap();
+    let outcome = start_timeout(&mut adapter, &spec, &group).await;
+    canterlot_worker::adapter::pi::process::clear_after_spawn_fault_hook();
+    let error_code = match &outcome {
+        Err(AdapterError::StartFailed(code)) => Some(*code),
+        _ => None,
+    };
+    let started_ok = outcome.is_ok();
+    drop(outcome);
+    if started_ok {
+        close_timeout(&mut adapter, &group, CloseMode::Force).await;
+    }
+    let cli = captured
+        .lock()
+        .expect("identity mutex")
+        .map(|(pid, ticks)| CliMember::new(pid, ticks));
+    let captured_child = cli.is_some();
+    let alive_before_release = cli.as_ref().is_some_and(|cli| member_running(&cli.member));
+    let base = tmpfs.path.join(go_profile::PROJECTION_DIR);
+    let generation_present = base.exists()
+        && fs::read_dir(&base)
+            .expect("projection base")
+            .next()
+            .is_some();
+    let rotation_busy = matches!(
+        GoProfiles::new(&fx.data).rotate(
+            &profile.account,
+            &profile.binding_revision,
+            true,
+            true,
+            true,
+            synthetic_key("post-creation-failed-next").as_bytes(),
+        ),
+        Err(GoProfileError::RotationBusy)
+    );
+    let released = match cli.as_ref() {
+        Some(cli) => cli.release().await,
+        None => true,
+    };
+    drop(cli);
+    let rotation_still_busy = matches!(
+        GoProfiles::new(&fx.data).rotate(
+            &profile.account,
+            &profile.binding_revision,
+            true,
+            true,
+            true,
+            synthetic_key("post-creation-failed-next-2").as_bytes(),
+        ),
+        Err(GoProfileError::RotationBusy)
+    );
+    drop(adapter);
+    drop(group);
+    assert_eq!(
+        error_code,
+        Some("cli_launch_failed"),
+        "post-creation spawn error must return stable launch code"
+    );
+    assert!(captured_child, "test must own the created child identity");
+    assert!(
+        alive_before_release,
+        "post-creation error must leave the owned child observable"
+    );
+    assert!(
+        generation_present,
+        "ambiguous post-creation error must keep the tmpfs projection"
+    );
+    assert!(
+        rotation_busy,
+        "ambiguous post-creation error must keep rotation blocked"
+    );
+    assert!(
+        released,
+        "owned post-creation test child must be released safely"
+    );
+    assert!(
+        rotation_still_busy,
+        "unpublished guard must stay fail-closed after child exit"
+    );
+}
+
+#[tokio::test]
+async fn named_projection_keeps_generation_and_lease_when_mark_cli_publish_fails() {
+    let root = TempDir::new().unwrap();
+    let tmpfs = TmpfsRoot::new();
+    let fx = NamedFixture::prepare(root.path(), &tmpfs.path);
+    let key = synthetic_key("mark-cli-failed");
+    let profile = create_profile(&fx.data, "alpha", &key);
+    let binding = binding(&fx.data, &profile, &[MODEL]);
+    let ready_socket = fx.root.join("lifecycle-ready.datagram");
+    let ready = std::os::unix::net::UnixDatagram::bind(&ready_socket)
+        .expect("bind lifecycle ready datagram");
+    ready
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("bound lifecycle ready datagram read");
+    let handshake_ok = Arc::new(AtomicBool::new(false));
+    let handshake_in_hook = handshake_ok.clone();
+    let captured = Arc::new(std::sync::Mutex::new(None::<(u32, u64)>));
+    let captured_hook = captured.clone();
+    go_profile::clear_mark_cli_test_hooks();
+    go_profile::set_before_mark_cli_publish_hook(move |pid, ticks| {
+        *captured_hook.lock().expect("identity mutex") = Some((pid, ticks));
+        let mut buf = [0u8; 5];
+        if let Ok(read) = ready.recv(&mut buf)
+            && read == 5
+            && &buf == b"ready"
+        {
+            handshake_in_hook.store(true, Ordering::SeqCst);
+        }
+    });
+    go_profile::fail_next_mark_cli_publish();
+    fx.use_stay_alive_cli(Some(&ready_socket));
+    let mut adapter = fx.adapter(binding, &fx.tmpfs);
+    let spec = fx.spec(MODEL);
+    let group = TreeContainment::new().unwrap();
+    let start_outcome = tokio::time::timeout(WAIT, adapter.start(&spec, &group)).await;
+    go_profile::clear_mark_cli_test_hooks();
+    let started_ok = matches!(&start_outcome, Ok(Ok(_)));
+    let start_failed = matches!(
+        &start_outcome,
+        Ok(Err(AdapterError::StartFailed(code))) if *code == go_profile::PROJECTION_FAILED
+    );
+    if started_ok {
+        close_timeout(&mut adapter, &group, CloseMode::Force).await;
+    }
+    drop(start_outcome);
+    let handshake_ok = handshake_ok.load(Ordering::SeqCst);
+    let captured_identity = *captured.lock().expect("identity mutex");
+    let cli = captured_identity.map(|(pid, ticks)| CliMember::new(pid, ticks));
+    let mut alive_after_failure = false;
+    let mut generation_present = false;
+    let mut rotation_busy = false;
+    let mut generation_removed_after_exit = false;
+    let mut rotation_allowed_after_exit = false;
+    if let Some(cli) = cli.as_ref() {
+        alive_after_failure = member_running(&cli.member);
+        if alive_after_failure {
+            if let Some(agent) = fx.last_agent_dir() {
+                generation_present = agent.parent().is_some_and(|generation| generation.exists());
+            }
+            let rotated = GoProfiles::new(&fx.data).rotate(
+                &profile.account,
+                &profile.binding_revision,
+                true,
+                true,
+                true,
+                synthetic_key("mark-cli-failed-next").as_bytes(),
+            );
+            rotation_busy = matches!(rotated, Err(GoProfileError::RotationBusy));
+        } else {
+            generation_removed_after_exit = fx.last_agent_dir().is_some_and(|agent| {
+                agent
+                    .parent()
+                    .is_some_and(|generation| !generation.exists())
+            });
+            let rotated = GoProfiles::new(&fx.data).rotate(
+                &profile.account,
+                &profile.binding_revision,
+                true,
+                true,
+                true,
+                synthetic_key("mark-cli-failed-next").as_bytes(),
+            );
+            rotation_allowed_after_exit = rotated.is_ok();
+        }
+    }
+    let released = match cli.as_ref() {
+        Some(cli) => cli.release().await,
+        None => true,
+    };
+    drop(cli);
+    drop(adapter);
+    drop(group);
+    assert!(
+        captured_identity.is_some(),
+        "actual CLI identity must be captured at mark_cli publication"
+    );
+    assert!(
+        handshake_ok,
+        "lifecycle CLI must complete its positive handshake before publication fails"
+    );
+    assert!(
+        start_failed,
+        "failed mark_cli publication must fail the named start"
+    );
+    assert!(
+        released,
+        "lifecycle CLI must be released after failed start"
+    );
+    if alive_after_failure {
+        assert!(
+            generation_present,
+            "failed mark_cli publication must keep the tmpfs generation while CLI may live"
+        );
+        assert!(
+            rotation_busy,
+            "failed mark_cli publication must keep rotation blocked while CLI may live"
+        );
+    } else if captured_identity.is_some() {
+        assert!(
+            generation_removed_after_exit,
+            "proven exit after failed publication must remove the temporary generation"
+        );
+        assert!(
+            rotation_allowed_after_exit,
+            "proven exit after failed publication must allow rotation"
+        );
+    }
 }
 
 #[tokio::test]
@@ -2112,21 +2619,40 @@ async fn named_orphan_survives_sigkill_until_startup_sweep_removes_only_it() {
     let profile = create_profile(&fx.data, "alpha", &key);
     let helper = spawn_helper(&fx, &profile).await;
     let agent = helper.agent_dir();
-    assert!(agent.exists());
+    let live_report = go_profile::sweep_orphans(&tmpfs.path).expect("sweep while live");
+    let live_preserved = live_report.removed == 0 && live_report.live >= 1 && agent.exists();
 
-    let report = go_profile::sweep_orphans(&tmpfs.path).expect("sweep while live");
-    assert_eq!(report.removed, 0);
-    assert!(report.live >= 1, "live generation must be counted");
-    assert!(agent.exists(), "sweep must not touch a live generation");
+    let cli = helper.kill_supervisor().await;
+    let cli_survives = member_running(&cli.member);
+    let survivor_report =
+        go_profile::sweep_orphans(&tmpfs.path).expect("sweep after supervisor death");
+    let survivor_preserved =
+        survivor_report.removed == 0 && survivor_report.live >= 1 && agent.exists();
+    let released = cli.release().await;
+    let dead_report = go_profile::sweep_orphans(&tmpfs.path).expect("sweep after proven CLI exit");
+    let dead_removed = dead_report.removed == 1 && !agent.exists();
+    fx.restore_default_cli();
 
-    helper.kill().await;
     assert!(
-        agent.exists(),
-        "SIGKILL leaves the temporary projection for startup sweep"
+        live_preserved,
+        "sweep must preserve a live generation and count it"
     );
-    let report = go_profile::sweep_orphans(&tmpfs.path).expect("sweep dead orphan");
-    assert_eq!(report.removed, 1);
-    assert!(!agent.exists(), "proven orphan must be removed");
+    assert!(
+        cli_survives,
+        "CLI must survive supervisor SIGKILL and closed stdin"
+    );
+    assert!(
+        survivor_preserved,
+        "sweep must preserve the generation while the CLI is still live"
+    );
+    assert!(
+        released,
+        "live CLI must be released before cleanup assertions"
+    );
+    assert!(
+        dead_removed,
+        "proven dead orphan must be removed after CLI exit"
+    );
 
     let mut adapter = fx.adapter(binding(&fx.data, &profile, &[MODEL]), &fx.tmpfs);
     let spec = fx.spec(MODEL);
@@ -2146,28 +2672,79 @@ async fn live_generation_blocks_rotation_and_stale_revision_is_refused_after_rec
     let fx = NamedFixture::prepare(root.path(), &tmpfs.path);
     let key_old = synthetic_key("rotation-old");
     let key_new = synthetic_key("rotation-new");
+    let beta_old = create_profile(&fx.data, "beta", &synthetic_key("rotation-beta-old"));
+    let beta_new = synthetic_key("rotation-beta-new");
     let profile_old = create_profile(&fx.data, "alpha", &key_old);
     let binding_old = binding(&fx.data, &profile_old, &[MODEL]);
     let helper = spawn_helper(&fx, &profile_old).await;
     let old_agent = helper.agent_dir();
     let old_session = helper.session();
-    assert!(old_agent.exists());
 
-    let blocked = GoProfiles::new(&fx.data).rotate(
-        &profile_old.account,
-        &profile_old.binding_revision,
-        true,
-        true,
-        true,
-        key_new.as_bytes(),
+    let while_live_busy = matches!(
+        GoProfiles::new(&fx.data).rotate(
+            &profile_old.account,
+            &profile_old.binding_revision,
+            true,
+            true,
+            true,
+            key_new.as_bytes(),
+        ),
+        Err(GoProfileError::RotationBusy)
+    );
+    let unrelated_rotated = GoProfiles::new(&fx.data)
+        .rotate(
+            &beta_old.account,
+            &beta_old.binding_revision,
+            true,
+            true,
+            true,
+            beta_new.as_bytes(),
+        )
+        .is_ok();
+
+    let cli = helper.kill_supervisor().await;
+    let cli_survives = member_running(&cli.member);
+    let after_supervisor_busy = matches!(
+        GoProfiles::new(&fx.data).rotate(
+            &profile_old.account,
+            &profile_old.binding_revision,
+            true,
+            true,
+            true,
+            key_new.as_bytes(),
+        ),
+        Err(GoProfileError::RotationBusy)
+    );
+    let released = cli.release().await;
+    let report = go_profile::sweep_orphans(&tmpfs.path).expect("rotation sweep");
+    let orphan_removed = report.removed == 1 && !old_agent.exists();
+    fx.restore_default_cli();
+
+    assert!(
+        while_live_busy,
+        "live generation with supervisor must block rotation"
     );
     assert!(
-        matches!(blocked, Err(GoProfileError::RotationBusy)),
-        "live generation must block rotation"
+        unrelated_rotated,
+        "another profile must remain rotatable while this one is live"
+    );
+    assert!(
+        cli_survives,
+        "CLI must survive supervisor SIGKILL and closed stdin"
+    );
+    assert!(
+        after_supervisor_busy,
+        "rotation must refuse while the live CLI outlives its supervisor"
+    );
+    assert!(
+        released,
+        "live CLI must be released before cleanup assertions"
+    );
+    assert!(
+        orphan_removed,
+        "proven dead generation must be removed after CLI exit"
     );
 
-    helper.kill().await;
-    assert!(old_agent.exists());
     let rotated = GoProfiles::new(&fx.data)
         .rotate(
             &profile_old.account,
@@ -2177,24 +2754,28 @@ async fn live_generation_blocks_rotation_and_stale_revision_is_refused_after_rec
             true,
             key_new.as_bytes(),
         )
-        .expect("rotation succeeds after the live supervisor died");
+        .expect("rotation succeeds after the live CLI is proven dead");
     assert_ne!(rotated.binding_revision, profile_old.binding_revision);
 
     let starts = fx.starts();
     let mut stale = fx.adapter(binding_old, &fx.tmpfs);
     let stale_spec = fx.spec(MODEL);
     let stale_group = TreeContainment::new().unwrap();
-    match start_timeout(&mut stale, &stale_spec, &stale_group).await {
-        Err(AdapterError::StartFailed(code)) => {
-            assert_eq!(code, go_profile::REVISION_STALE, "stale revision code")
-        }
-        other => panic!("stale revision must not reuse old projection: {other:?}"),
+    let stale_result = start_timeout(&mut stale, &stale_spec, &stale_group).await;
+    let stale_code = match &stale_result {
+        Err(AdapterError::StartFailed(code)) => Some(*code),
+        _ => None,
+    };
+    let stale_started = stale_result.is_ok();
+    if stale_started {
+        close_timeout(&mut stale, &stale_group, CloseMode::Force).await;
     }
+    assert_eq!(
+        stale_code,
+        Some(go_profile::REVISION_STALE),
+        "stale revision must be refused without reusing the old projection"
+    );
     assert_eq!(fx.starts(), starts, "stale revision must not launch Pi");
-
-    let report = go_profile::sweep_orphans(&tmpfs.path).expect("rotation sweep");
-    assert_eq!(report.removed, 1);
-    assert!(!old_agent.exists());
 
     let binding_new = binding(&fx.data, &rotated, &[MODEL]);
     let mut adapter = fx.adapter(binding_new, &fx.tmpfs);
@@ -2208,26 +2789,29 @@ async fn live_generation_blocks_rotation_and_stale_revision_is_refused_after_rec
     let fresh_agent = fx.last_agent_dir().unwrap();
     assert_ne!(fresh_agent, old_agent);
     let auth = read_json(&fresh_agent.join("auth.json"));
-    assert!(
-        auth["opencode-go"]["key"] == json!(key_new),
-        "new revision auth must contain its exact key"
-    );
-    assert!(
-        auth["opencode-go"]["key"] != json!(key_old),
-        "new revision auth must not reuse the old key"
-    );
+    let auth_has_new = auth["opencode-go"]["key"] == json!(key_new);
+    let auth_lacks_old = auth["opencode-go"]["key"] != json!(key_old);
     let mut files = Vec::new();
     walk_regular_files(&fresh_agent, &mut files);
+    let mut old_key_leaked = false;
     for file in &files {
         if file != &fresh_agent.join("auth.json") {
-            assert_no_bytes(
-                &fs::read(file).unwrap(),
-                key_old.as_bytes(),
-                "new projection",
-            );
+            let bytes = fs::read(file).unwrap();
+            if bytes
+                .windows(key_old.len())
+                .any(|window| window == key_old.as_bytes())
+            {
+                old_key_leaked = true;
+            }
         }
     }
     close_timeout(&mut adapter, &group, CloseMode::Graceful).await;
+    assert!(auth_has_new, "new revision auth must contain its exact key");
+    assert!(
+        auth_lacks_old,
+        "new revision auth must not reuse the old key"
+    );
+    assert!(!old_key_leaked, "new projection exposed the old key");
     assert!(!fresh_agent.exists());
     assert!(Path::new(&old_session).is_file());
 }

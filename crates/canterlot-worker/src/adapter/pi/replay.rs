@@ -136,6 +136,14 @@ struct Options {
     /// Чужой диалог приходит до ответа на первый `get_state`: старт обязан
     /// погасить его отменой, иначе Pi не ответит.
     foreign_during_start: bool,
+    /// Двойник игнорирует SIGTERM и не выходит по EOF stdin: нужен для проверки
+    /// жизненного цикла, где смерть процесса доказывается только управляемым
+    /// освобождением, а не отправкой сигнала или закрытием канала.
+    stay_alive: bool,
+    /// Датаграмма положительного рукопожатия: после установки обработчика
+    /// SIGTERM и записи старта двойник отправляет `ready` до любой асинхронной
+    /// подготовки, чтобы тест не угадывал готовность по времени.
+    lifecycle_ready_sock: Option<PathBuf>,
 }
 
 fn parse_options(args: &[String]) -> Options {
@@ -177,6 +185,11 @@ fn parse_options(args: &[String]) -> Options {
             }
             "--prompt-response-late" => options.prompt_response_late = Some(value(index).into()),
             "--foreign-during-start" => options.foreign_during_start = true,
+            "--stay-alive" => options.stay_alive = true,
+            "--lifecycle-ready-sock" => {
+                options.lifecycle_ready_sock = Some(value(index).into());
+                index += 1;
+            }
             // Значения аргументов загрузчика пропускаем вместе с флагом.
             "--agent-dir" | "--fork" | "--append-system-prompt" => index += 1,
             // Флаг выключения поиска контекстных файлов: двойнику он не нужен,
@@ -834,6 +847,16 @@ pub async fn main(args: Vec<String>) -> ExitCode {
         Ok(scenario) => scenario,
         Err(_) => return ExitCode::from(2),
     };
+    // Регистрация обработчика до рукопожатия готовности: после него SIGTERM
+    // больше не завершает процесс, и тест может проверять живое поколение.
+    let _lifecycle_term = if options.stay_alive {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(stream) => Some(stream),
+            Err(_) => return ExitCode::from(2),
+        }
+    } else {
+        None
+    };
     let (session, session_id) = match &options.session {
         Some(path) => (
             path.clone(),
@@ -868,6 +891,16 @@ pub async fn main(args: Vec<String>) -> ExitCode {
             .open(path)
     {
         let _ = writeln!(file, "{}", json!({"fake_pi_start": {"args": args}}));
+    }
+    // Рукопожатие до любой асинхронной подготовки: к этому моменту SIGTERM уже
+    // перехвачен, старт записан, и тест может безопасно проверить жизнеспособность.
+    if let Some(path) = &options.lifecycle_ready_sock {
+        let Ok(socket) = std::os::unix::net::UnixDatagram::unbound() else {
+            return ExitCode::from(2);
+        };
+        if socket.send_to(b"ready", path).is_err() {
+            return ExitCode::from(2);
+        }
     }
     if let Some(path) = &options.fail_once
         && path.exists()
@@ -971,6 +1004,11 @@ pub async fn main(args: Vec<String>) -> ExitCode {
         if fake.stop {
             return ExitCode::SUCCESS;
         }
+    }
+    if fake.options.stay_alive {
+        // EOF stdin не доказательство смерти: процесс живёт до управляемого
+        // освобождения тестом через проверенную идентичность участника.
+        std::future::pending::<()>().await;
     }
     ExitCode::SUCCESS
 }
