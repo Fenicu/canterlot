@@ -13,6 +13,7 @@ pub mod exec;
 pub mod fatal;
 #[cfg(feature = "fault-injection")]
 pub mod fault_injection;
+pub mod go_profiles;
 pub mod jobs;
 pub mod lease;
 pub mod machine;

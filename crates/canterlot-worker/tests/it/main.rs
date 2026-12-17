@@ -107,6 +107,7 @@ mod exec_e2e;
 mod exec_media;
 mod fatal_exit;
 mod git_facts;
+mod go_profiles;
 mod hub_dial;
 mod instructions;
 mod jobs;

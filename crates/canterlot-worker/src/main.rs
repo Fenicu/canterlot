@@ -45,6 +45,11 @@ enum Command {
         #[command(subcommand)]
         command: OpencodeCommand,
     },
+    /// Локальные именованные профили OpenCode Go в данных воркера.
+    Go {
+        #[command(subcommand)]
+        command: GoCommand,
+    },
     #[cfg(feature = "synthetic-adapter")]
     #[command(hide = true)]
     CodexReplay {
@@ -129,6 +134,45 @@ enum OpencodeCommand {
         config: Option<PathBuf>,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum GoCommand {
+    /// Создать именованный профиль; ключ читается только из ограниченного stdin.
+    Create {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        account: String,
+        #[arg(long = "harness")]
+        harness: Vec<String>,
+        #[arg(long)]
+        confirm_extra_usage_off: bool,
+        #[arg(long)]
+        confirm_distinct_quota: bool,
+    },
+    /// Ротировать ключ того же профиля с новой ревизией и подтверждениями.
+    Rotate {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        account: String,
+        #[arg(long)]
+        expected_revision: String,
+        #[arg(long)]
+        confirm_same_subscription: bool,
+        #[arg(long)]
+        confirm_extra_usage_off: bool,
+        #[arg(long)]
+        confirm_distinct_quota: bool,
+    },
+    /// Показать публичные метаданные профилей без ключей и путей.
+    Status {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -252,6 +296,9 @@ async fn main() -> ExitCode {
         return code;
     }
     if let Some(code) = memory() {
+        return code;
+    }
+    if let Some(code) = go_profiles() {
         return code;
     }
     if let Some(code) = worker_status().await {
@@ -397,6 +444,46 @@ fn memory() -> Option<ExitCode> {
             ExitCode::FAILURE
         }
     })
+}
+
+fn go_profiles() -> Option<ExitCode> {
+    let Command::Go { command } = Cli::try_parse().ok()?.command else {
+        return None;
+    };
+    let command = match command {
+        GoCommand::Create {
+            config,
+            account,
+            harness,
+            confirm_extra_usage_off,
+            confirm_distinct_quota,
+        } => canterlot_worker::go_profiles::CliCommand::Create {
+            config,
+            account,
+            harnesses: harness,
+            confirm_extra_usage_off,
+            confirm_distinct_quota,
+        },
+        GoCommand::Rotate {
+            config,
+            account,
+            expected_revision,
+            confirm_same_subscription,
+            confirm_extra_usage_off,
+            confirm_distinct_quota,
+        } => canterlot_worker::go_profiles::CliCommand::Rotate {
+            config,
+            account,
+            expected_revision,
+            confirm_same_subscription,
+            confirm_extra_usage_off,
+            confirm_distinct_quota,
+        },
+        GoCommand::Status { config, json } => {
+            canterlot_worker::go_profiles::CliCommand::Status { config, json }
+        }
+    };
+    Some(canterlot_worker::go_profiles::run_cli(command))
 }
 
 async fn owner_job() -> Option<ExitCode> {
@@ -566,6 +653,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         | Command::Capabilities
         | Command::Cli { .. }
         | Command::Opencode { .. }
+        | Command::Go { .. }
         | Command::Memory { .. }
         | Command::Job { .. }
         | Command::Status { .. }
