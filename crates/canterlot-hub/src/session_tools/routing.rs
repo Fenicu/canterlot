@@ -3846,6 +3846,7 @@ mod tests {
             harness: "opencode".to_owned(),
             provider: crate::free_tier::provider_of(model).to_owned(),
             model: model.to_owned(),
+            account: String::new(),
             resets_at: now() + resets_in,
         }
     }

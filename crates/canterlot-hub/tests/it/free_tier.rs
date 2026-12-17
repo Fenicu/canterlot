@@ -107,6 +107,7 @@ async fn model_fact_pauses_with_the_model_and_stores_the_exhaustion(f: &Fixture)
             harness: harness(&f.pool, f.seed.conversation_id).await,
             provider: "opencode".into(),
             model: MODEL.into(),
+            account: String::new(),
             resets_at: reset,
         }]
     );

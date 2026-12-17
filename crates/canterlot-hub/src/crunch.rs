@@ -4960,17 +4960,39 @@ pub async fn handle_wake_in_tx(
             by_clock = true;
         } else {
             let readings_provider = readings_provider_in_tx(conn, id, provider, account).await?;
-            match check_reset_confirmed(
-                conn,
-                readings_provider.unwrap_or(provider),
+            let resolved_provider = readings_provider.unwrap_or(provider);
+            let named = crate::quota_lifecycle::is_named_pair_in_tx(
+                &mut *conn,
+                job.owner_id,
+                resolved_provider,
                 account,
-                window,
-                wake_at,
             )
-            .await?
-            {
+            .await?;
+            let check = if named {
+                match crate::quota_lifecycle::check_named_go_reset_in_tx(
+                    &mut *conn,
+                    job.owner_id,
+                    resolved_provider,
+                    account,
+                    window,
+                    wake_at,
+                    now,
+                )
+                .await?
+                {
+                    crate::quota_lifecycle::NamedResetCheck::Verified => ResetCheck::Verified,
+                    crate::quota_lifecycle::NamedResetCheck::NotReset => ResetCheck::NotReset,
+                    crate::quota_lifecycle::NamedResetCheck::NoReading
+                    | crate::quota_lifecycle::NamedResetCheck::Manual => ResetCheck::NoReading,
+                }
+            } else {
+                check_reset_confirmed(conn, resolved_provider, account, window, wake_at).await?
+            };
+            match check {
                 ResetCheck::Verified => {}
-                ResetCheck::NoReading if now >= wake_at + delta(config.unverified_wake_after)? => {
+                ResetCheck::NoReading
+                    if !named && now >= wake_at + delta(config.unverified_wake_after)? =>
+                {
                     by_clock = true;
                     tracing::warn!(
                         kind = "crunch_wake_unverified",
@@ -4980,9 +5002,12 @@ pub async fn handle_wake_in_tx(
                     );
                 }
                 ResetCheck::NotReset | ResetCheck::NoReading => {
+                    // Шов #448: именованная пара не просит старый PollLimits
+                    // (poll: false); потребность прямого опроса после COMMIT
+                    // передаёт crate::go_usage::notify_poll_demand().
                     return Ok(JobOutcome::Retry {
                         at: now + delta(verify_delay(config, job.attempts))?,
-                        poll: true,
+                        poll: !named,
                     });
                 }
             }

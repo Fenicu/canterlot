@@ -516,6 +516,18 @@ async fn record_in_tx_mode(
         ));
     }
     lock_provider(conn, &o.provider, &o.account).await?;
+    // После подтверждённого перевода пары старый канал не пишет ни проекцию,
+    // ни историю: снимок и проекции ведёт только прямой опрос под замком пары.
+    if crate::quota_lifecycle::is_named_pair_in_tx(&mut *conn, owner_id, &o.provider, &o.account)
+        .await?
+    {
+        return Ok(Recorded {
+            snapshot_stored: false,
+            provider_changed: false,
+            refreshed: false,
+            stale: true,
+        });
+    }
     // PostgreSQL хранит микросекунды: сравнение идёт с тем же округлением.
     let observed_at = DateTime::from_timestamp_micros(o.observed_at.timestamp_micros())
         .ok_or_else(|| sqlx::Error::InvalidArgument("invalid observation time".into()))?;
@@ -781,6 +793,9 @@ pub async fn record_absence_in_tx(
         .ok_or_else(|| sqlx::Error::InvalidArgument("invalid observation time".into()))?;
     let observed_at = clamp_to_now(observed_at, Utc::now());
     lock_provider(conn, provider, account).await?;
+    if crate::quota_lifecycle::is_named_pair_in_tx(&mut *conn, owner_id, provider, account).await? {
+        return Ok(false);
+    }
     let (seen, absent): (Option<DateTime<Utc>>, Option<DateTime<Utc>>) = sqlx::query_as(
         "select five_hour_observed_at,five_hour_absent_at from provider_limits where provider=$1 and account=$2",
     )
@@ -960,8 +975,28 @@ async fn on_assigned_limit_reached_in_tx(
             .fetch_one(&mut *conn)
             .await?;
     if let Some(model) = model {
-        crate::free_tier::record_in_tx(conn, run.machine_id, &harness, model, fact_resets, now)
-            .await?;
+        let scope = match assignment.target.pair() {
+            Some(pair) => {
+                crate::quota_lifecycle::free_tier_scope_in_tx(
+                    conn,
+                    owner_id,
+                    &pair.subscription,
+                    &pair.account,
+                )
+                .await?
+            }
+            None => crate::free_tier::LEGACY_ACCOUNT.to_owned(),
+        };
+        crate::free_tier::record_scoped_in_tx(
+            conn,
+            run.machine_id,
+            &harness,
+            model,
+            &scope,
+            fact_resets,
+            now,
+        )
+        .await?;
     }
     let input_command = Uuid::parse_str(&fact.input_command_id).ok();
     let owner_stopped: bool = sqlx::query_scalar("select owner_stop_requested or (owner_stop_input_seq is not null and ($2::uuid is null or coalesce((select input_seq from inputs where command_id=$2 and conversation_id=$3),0)<=owner_stop_input_seq)) from executions where id=$1")
@@ -1051,6 +1086,10 @@ async fn on_assigned_limit_reached_in_tx(
             )
             .await
             .map_err(quota_store_error)?;
+            crate::quota_lifecycle::record_episode_refusal_in_tx(
+                &mut *conn, owner_id, pair, window, now,
+            )
+            .await?;
             if crunch {
                 let context = crate::crunch::QuotaEpisodeBinding {
                     pair: (*pair).clone(),
@@ -1213,11 +1252,15 @@ pub async fn on_limit_reached_in_tx(
     // бесплатные модели снова, даже если эту беседу ведёт «кранч» или пауза уже стоит.
     let model = Some(fact.model.as_str()).filter(|model| !model.is_empty());
     if let Some(model) = model {
-        crate::free_tier::record_in_tx(
+        let scope =
+            crate::quota_lifecycle::free_tier_scope_in_tx(conn, owner_id, &fact.provider, account)
+                .await?;
+        crate::free_tier::record_scoped_in_tx(
             conn,
             run.machine_id,
             &harness,
             model,
+            &scope,
             timestamp(fact.resets_at_ms)?,
             now,
         )

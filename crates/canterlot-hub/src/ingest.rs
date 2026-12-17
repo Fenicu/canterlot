@@ -2,7 +2,10 @@ use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
-use std::{borrow::Cow, collections::BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use canterlot_proto::{
     limits::{
@@ -157,6 +160,7 @@ type SjBatchOutcome = (
     u64,
     Option<(IngestError, u64)>,
     Option<u64>,
+    bool,
 );
 
 impl Ingest {
@@ -861,6 +865,9 @@ impl Ingest {
         let mut weekly_pairs: BTreeSet<(String, String)> = BTreeSet::new();
         let mut touched = BTreeSet::new();
         let mut diagnostics: Vec<(&'static str, serde_json::Value)> = Vec::new();
+        let mut poll_demand = false;
+        let mut prelocked_turns: BTreeMap<Uuid, crate::quota_turns::TurnBinding> =
+            BTreeMap::new();
         // Одна запись сразу за курсором не требует точки сохранения: её отказ откатывает
         // всю транзакцию, а подтверждать до неё нечего. Запись не по порядку оставляет
         // пустую строку курсора, поэтому ей точка сохранения всё же нужна.
@@ -906,14 +913,32 @@ impl Ingest {
                 if let Some(committed) = discarded {
                     let committed =
                         u64::try_from(committed).map_err(|_| IngestError::Database)?;
-                    return Ok((changed_limits, committed, 0, None, None));
+                    return Ok((changed_limits, committed, 0, None, None, false));
                 }
                 // Строки пар (провайдер, учётная запись) берутся в отсортированном порядке.
                 // Факт без метки получает учётную запись так же, как при применении ниже.
                 let mut providers: BTreeSet<(String, String)> = BTreeSet::new();
                 let mut assigned_limits = Vec::new();
+                let mut turn_pairs: BTreeSet<(String, String)> = BTreeSet::new();
+                let mut paid_turn_pairs: BTreeSet<(String, String)> = BTreeSet::new();
                 for (record, _) in &pending {
                     let body = record.body.as_ref().and_then(|b| b.body.as_ref());
+                    if let Some(Body::RunFinished(f)) = body
+                        && let Ok(turn_id) = Uuid::parse_str(&f.input_command_id)
+                        && let Some(binding) =
+                            crate::quota_turns::turn_binding_in_tx(&mut *conn, turn_id).await?
+                        && binding.owner_id == owner_id
+                    {
+                        let key = (
+                            binding.pair.subscription.clone(),
+                            binding.pair.account.clone(),
+                        );
+                        providers.insert(key.clone());
+                        turn_pairs.insert(key.clone());
+                        if binding.billing == crate::quota_turns::TurnBilling::Paid {
+                            paid_turn_pairs.insert(key);
+                        }
+                    }
                     let (provider, stamped) = match body {
                         Some(Body::LimitObserved(f)) => (&f.provider, &f.account),
                         Some(Body::LimitReached(f)) => (&f.provider, &f.account),
@@ -1010,12 +1035,45 @@ impl Ingest {
                 for (provider, account) in &providers {
                     crate::limits::lock_provider(&mut *conn, provider, account).await?;
                 }
+                let mut advisory_pairs = weekly_pairs.clone();
+                advisory_pairs.extend(turn_pairs.iter().cloned());
                 crate::limits::lock_limit_pair_advisories_in_tx(
                     &mut *conn,
                     owner_id,
-                    &weekly_pairs,
+                    &advisory_pairs,
                 )
                 .await?;
+                // Состояния прямых опросов 0202 берутся после строк пар и advisory,
+                // но до эпизодов, очередей и изменяемых строк исполнения.
+                for (subscription, account) in &paid_turn_pairs {
+                    crate::quota_turns::lock_poll_state_existing_in_tx(
+                        &mut *conn,
+                        owner_id,
+                        subscription,
+                        account,
+                    )
+                    .await?;
+                }
+                // Назначение хода могло появиться между предварительным чтением и
+                // замками: сверяем после замков и повторяем транзакцию целиком.
+                prelocked_turns.clear();
+                for (record, _) in &pending {
+                    if let Some(Body::RunFinished(f)) =
+                        record.body.as_ref().and_then(|b| b.body.as_ref())
+                        && let Ok(turn_id) = Uuid::parse_str(&f.input_command_id)
+                        && let Some(binding) =
+                            crate::quota_turns::turn_binding_in_tx(&mut *conn, turn_id).await?
+                    {
+                        let key = (
+                            binding.pair.subscription.clone(),
+                            binding.pair.account.clone(),
+                        );
+                        if binding.owner_id != owner_id || !turn_pairs.contains(&key) {
+                            return Err(IngestError::Busy);
+                        }
+                        prelocked_turns.insert(turn_id, binding);
+                    }
+                }
                 // Только блокировка существующих активных эпизодов после строк пар и
                 // до очередей: невалидная запись пачки не должна заранее перекатить
                 // эпизод или создать новый. Сам обработчик меняет эпизод после проверки.
@@ -1084,7 +1142,7 @@ impl Ingest {
                     .await?;
                     let committed =
                         u64::try_from(committed).map_err(|_| IngestError::Database)?;
-                    return Ok((changed_limits, committed, 0, None, None));
+                    return Ok((changed_limits, committed, 0, None, None, false));
                 }
                 // Конец отгороженного исполнения меняет строку разговора, а события пачка пишет
                 // раньше: строка берётся здесь, до первого из них.
@@ -1145,8 +1203,22 @@ impl Ingest {
                 {
                     Some(ignored) => Ok((ignored, None, false)),
                     None => {
-                        Self::apply_pilot_body(&mut *conn, &registry, PilotConfig { limits: &limits_cfg, prices: &prices }, machine_id, body, correlation_id, execution_id, &weekly_pairs)
-                            .await
+                        Self::apply_pilot_body(
+                    &mut *conn,
+                    &registry,
+                    PilotConfig {
+                        limits: &limits_cfg,
+                        prices: &prices,
+                    },
+                    machine_id,
+                    body,
+                    correlation_id,
+                    execution_id,
+                    &weekly_pairs,
+                    &prelocked_turns,
+                    &mut poll_demand,
+                )
+                .await
                     }
                 }
             }
@@ -1229,11 +1301,18 @@ impl Ingest {
             )
             .await?;
         }
-            Ok((changed_limits, up_to_seq, ignored_count, failure, gap))
+            Ok((
+                changed_limits,
+                up_to_seq,
+                ignored_count,
+                failure,
+                gap,
+                poll_demand,
+            ))
             })
         })
         .await;
-        let (changed_limits, up_to_seq, ignored_count, failure, gap) = match outcome {
+        let (changed_limits, up_to_seq, ignored_count, failure, gap, poll_demand) = match outcome {
             Ok(outcome) => outcome,
             Err(error) => {
                 let seq = refused.load(Ordering::Relaxed);
@@ -1243,6 +1322,10 @@ impl Ingest {
                 return Err(error);
             }
         };
+        if poll_demand {
+            // Шов #448: вызов crate::go_usage::notify_poll_demand() только после COMMIT.
+            crate::quota_turns::notify_poll_demand_after_commit();
+        }
         if !reused.is_empty() {
             self.note_reused_numbers(machine_id, &notes_credential, journal_id, &reused)
                 .await?;
@@ -1347,6 +1430,8 @@ impl Ingest {
         correlation: Uuid,
         execution: Option<Uuid>,
         weekly_pairs: &BTreeSet<(String, String)>,
+        prelocked_turns: &BTreeMap<Uuid, crate::quota_turns::TurnBinding>,
+        poll_demand: &mut bool,
     ) -> Result<(bool, Option<(String, String, crate::limits::Window)>, bool), IngestError> {
         use crate::limits::{self, DataConfidence, Observation, ObservationSource, Window};
         let PilotConfig { limits, prices } = config;
@@ -1429,6 +1514,16 @@ impl Ingest {
                     else {
                         return Ok((true, None, false));
                     };
+                    if crate::quota_lifecycle::is_named_pair_in_tx(
+                        &mut *conn,
+                        owner,
+                        &f.provider,
+                        &account,
+                    )
+                    .await?
+                    {
+                        return Ok((true, None, false));
+                    }
                     let observation = Observation {
                         provider: f.provider.clone(),
                         account,
@@ -1581,6 +1676,34 @@ impl Ingest {
                         // Продолжение после временной ошибки API: только новый конец хода.
                         // Очередь разговора пачка уже держит, других замков решение не берёт.
                         if finished_newly {
+                            if let Ok(turn_id) = Uuid::parse_str(&f.input_command_id)
+                                && crate::quota_turns::turn_binding_in_tx(&mut *conn, turn_id)
+                                    .await?
+                                    .is_some()
+                            {
+                                if !prelocked_turns.contains_key(&turn_id) {
+                                    return Err(IngestError::Busy);
+                                }
+                                let owner_id: Uuid = sqlx::query_scalar(
+                                    "select owner_id from conversations where id=$1",
+                                )
+                                .bind(run.conversation_id)
+                                .fetch_one(&mut *conn)
+                                .await?;
+                                let completion = crate::quota_turns::complete_turn_in_tx(
+                                    &mut *conn, owner_id, turn_id, now,
+                                )
+                                .await
+                                .map_err(|error| match error {
+                                    crate::quota_turns::TurnAssignmentError::Db(error) => {
+                                        IngestError::from(error)
+                                    }
+                                    _ => IngestError::InvalidRecord,
+                                })?;
+                                if completion.advanced_completion() {
+                                    *poll_demand = true;
+                                }
+                            }
                             crate::session_tools::continuations::on_turn_end_in_tx(
                                 conn,
                                 run.conversation_id,
@@ -3844,6 +3967,16 @@ impl crate::grpc::Ingest for Ingest {
                 let mut changed = BTreeSet::new();
                 let mut unmapped = 0_u64;
                 for (o, mapped) in observations {
+                    if crate::quota_lifecycle::is_named_pair_in_tx(
+                        &mut *conn,
+                        owner,
+                        &o.provider,
+                        &o.account,
+                    )
+                    .await?
+                    {
+                        continue;
+                    }
                     let recorded = limits::record_in_tx_prelocked(
                         &mut *conn,
                         owner,
@@ -3888,6 +4021,13 @@ impl crate::grpc::Ingest for Ingest {
                 // Тариф пишется до событий, чтобы они несли новое название. Своего окна у него
                 // нет: о смене сообщают все окна пары, по которым есть данные.
                 for (provider, account, name, observed_at) in &plans {
+                    if crate::quota_lifecycle::is_named_pair_in_tx(
+                        &mut *conn, owner, provider, account,
+                    )
+                    .await?
+                    {
+                        continue;
+                    }
                     if limits::record_plan_in_tx(
                         &mut *conn,
                         provider,
@@ -3920,6 +4060,13 @@ impl crate::grpc::Ingest for Ingest {
                     .await?;
                 }
                 for (provider, account, at) in absences {
+                    if crate::quota_lifecycle::is_named_pair_in_tx(
+                        &mut *conn, owner, &provider, &account,
+                    )
+                    .await?
+                    {
+                        continue;
+                    }
                     limits::record_absence_in_tx(
                         &mut *conn,
                         owner,

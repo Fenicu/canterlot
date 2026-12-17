@@ -1,0 +1,671 @@
+//! Учёт реально назначенных ходов именованной пары Go. Пока нет привязки
+//! исполнения 0201/#446, единственный источник фактов нагрузки — явная
+//! регистрация стабильного идентификатора хода с неизменяемой парой и
+//! тарификацией. Строки legacy-трафика сюда не синтезируются.
+//!
+//! Все функции работают в транзакции вызывающего. Порядок замков: строка пары
+//! (`provider_limits`) и advisory, затем строка назначения; завершение хода
+//! дополнительно берёт состояние опроса 0202 через
+//! [`go_usage::advance_completion_and_request_poll_in_tx`] ровно один раз.
+
+use chrono::{DateTime, Utc};
+use sqlx::PgConnection;
+use uuid::Uuid;
+
+use crate::go_usage;
+use crate::quota_identity::QuotaPair;
+use crate::quota_lifecycle::{self, GO_SUBSCRIPTION};
+
+#[derive(Debug, thiserror::Error)]
+pub enum TurnAssignmentError {
+    #[error("turn assignment conflict")]
+    Conflict,
+    #[error("invalid turn assignment: {0}")]
+    Invalid(&'static str),
+    #[error("turn pair is not a named OpenCode Go pair")]
+    NotNamed,
+    #[error(transparent)]
+    Db(#[from] sqlx::Error),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnBilling {
+    Paid,
+    Free,
+}
+
+impl TurnBilling {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Paid => "paid",
+            Self::Free => "free",
+        }
+    }
+
+    fn parse(value: &str) -> Result<Self, TurnAssignmentError> {
+        match value {
+            "paid" => Ok(Self::Paid),
+            "free" => Ok(Self::Free),
+            _ => Err(TurnAssignmentError::Invalid("unknown turn billing")),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnState {
+    Assigned,
+    Active,
+    Uncertain,
+    Completed,
+    Cancelled,
+}
+
+impl TurnState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Assigned => "assigned",
+            Self::Active => "active",
+            Self::Uncertain => "uncertain",
+            Self::Completed => "completed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    fn parse(value: &str) -> Result<Self, TurnAssignmentError> {
+        match value {
+            "assigned" => Ok(Self::Assigned),
+            "active" => Ok(Self::Active),
+            "uncertain" => Ok(Self::Uncertain),
+            "completed" => Ok(Self::Completed),
+            "cancelled" => Ok(Self::Cancelled),
+            _ => Err(TurnAssignmentError::Invalid("unknown turn state")),
+        }
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct TurnRow {
+    turn_id: Uuid,
+    owner_id: Uuid,
+    conversation_id: Uuid,
+    harness: String,
+    subscription: String,
+    account: String,
+    billing: String,
+    state: String,
+    completion_seq: Option<i64>,
+    registered_at: DateTime<Utc>,
+    transmission_started_at: Option<DateTime<Utc>>,
+    completed_at: Option<DateTime<Utc>>,
+    cancelled_at: Option<DateTime<Utc>>,
+    updated_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TurnAssignment {
+    pub turn_id: Uuid,
+    pub owner_id: Uuid,
+    pub conversation_id: Uuid,
+    pub harness: String,
+    pub pair: QuotaPair,
+    pub billing: TurnBilling,
+    pub state: TurnState,
+    pub completion_seq: Option<u64>,
+    pub registered_at: DateTime<Utc>,
+    pub transmission_started_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<DateTime<Utc>>,
+    pub cancelled_at: Option<DateTime<Utc>>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl TurnRow {
+    fn into_assignment(self) -> Result<TurnAssignment, TurnAssignmentError> {
+        let pair = QuotaPair::new(self.subscription, self.account)
+            .map_err(|_| TurnAssignmentError::Invalid("invalid turn pair"))?;
+        Ok(TurnAssignment {
+            turn_id: self.turn_id,
+            owner_id: self.owner_id,
+            conversation_id: self.conversation_id,
+            harness: self.harness,
+            pair,
+            billing: TurnBilling::parse(&self.billing)?,
+            state: TurnState::parse(&self.state)?,
+            completion_seq: self
+                .completion_seq
+                .map(|value| {
+                    u64::try_from(value)
+                        .map_err(|_| TurnAssignmentError::Invalid("invalid completion sequence"))
+                })
+                .transpose()?,
+            registered_at: self.registered_at,
+            transmission_started_at: self.transmission_started_at,
+            completed_at: self.completed_at,
+            cancelled_at: self.cancelled_at,
+            updated_at: self.updated_at,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TurnRegistration {
+    pub turn_id: Uuid,
+    pub owner_id: Uuid,
+    pub conversation_id: Uuid,
+    pub harness: String,
+    pub pair: QuotaPair,
+    pub billing: TurnBilling,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TurnRegistrationOutcome {
+    Created(TurnAssignment),
+    Replayed(TurnAssignment),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TurnTransition {
+    Changed(TurnAssignment),
+    Unchanged(TurnAssignment),
+}
+
+impl TurnTransition {
+    pub fn assignment(&self) -> &TurnAssignment {
+        match self {
+            Self::Changed(assignment) | Self::Unchanged(assignment) => assignment,
+        }
+    }
+
+    pub fn changed(&self) -> bool {
+        matches!(self, Self::Changed(_))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TurnCompletion {
+    NoAssignment,
+    Completed {
+        assignment: TurnAssignment,
+        completion_seq: Option<u64>,
+        advanced_completion: bool,
+        pending_refresh: bool,
+    },
+    Replayed {
+        assignment: TurnAssignment,
+    },
+    Cancelled {
+        assignment: TurnAssignment,
+    },
+}
+
+impl TurnCompletion {
+    pub fn advanced_completion(&self) -> bool {
+        matches!(
+            self,
+            Self::Completed {
+                advanced_completion: true,
+                ..
+            }
+        )
+    }
+
+    pub fn pending_refresh(&self) -> bool {
+        matches!(
+            self,
+            Self::Completed {
+                pending_refresh: true,
+                ..
+            }
+        )
+    }
+}
+
+/// Минимальная неизменяемая привязка хода для предварительного захвата пар.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TurnBinding {
+    pub owner_id: Uuid,
+    pub conversation_id: Uuid,
+    pub harness: String,
+    pub pair: QuotaPair,
+    pub billing: TurnBilling,
+}
+
+/// Счётчики ходов пары: различные устойчивые идентификаторы ходов суммируются
+/// по всем харнессам, повтор регистрации не даёт второго хода.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TurnWorkload {
+    pub active_paid: u64,
+    pub awaiting_reflection_paid: u64,
+    pub free: u64,
+    pub uncertain_paid: u64,
+}
+
+impl TurnWorkload {
+    pub fn unobserved_paid(self) -> u64 {
+        self.active_paid
+            .saturating_add(self.awaiting_reflection_paid)
+    }
+}
+
+async fn row_for_update_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    turn_id: Uuid,
+) -> Result<Option<TurnRow>, TurnAssignmentError> {
+    Ok(sqlx::query_as::<_, TurnRow>(
+        "select * from quota_turn_assignments
+          where turn_id=$1 and owner_id=$2 for update",
+    )
+    .bind(turn_id)
+    .bind(owner_id)
+    .fetch_optional(&mut *conn)
+    .await?)
+}
+
+async fn require_row_for_update_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    turn_id: Uuid,
+) -> Result<TurnRow, TurnAssignmentError> {
+    row_for_update_in_tx(&mut *conn, owner_id, turn_id)
+        .await?
+        .ok_or(TurnAssignmentError::Invalid("turn assignment not found"))
+}
+
+/// Прочитать назначение без замка (для предварительного прохода и показа).
+pub async fn turn_assignment_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    turn_id: Uuid,
+) -> Result<Option<TurnAssignment>, TurnAssignmentError> {
+    let row = sqlx::query_as::<_, TurnRow>(
+        "select * from quota_turn_assignments where turn_id=$1 and owner_id=$2",
+    )
+    .bind(turn_id)
+    .bind(owner_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    row.map(TurnRow::into_assignment).transpose()
+}
+
+/// Неизменяемая привязка хода по устойчивому идентификатору; владелец
+/// проверяется вызывающим по найденной строке.
+pub async fn turn_binding_in_tx(
+    conn: &mut PgConnection,
+    turn_id: Uuid,
+) -> Result<Option<TurnBinding>, sqlx::Error> {
+    let row: Option<(Uuid, Uuid, String, String, String, String)> = sqlx::query_as(
+        "select owner_id, conversation_id, harness, subscription, account, billing
+           from quota_turn_assignments where turn_id=$1",
+    )
+    .bind(turn_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((owner_id, conversation_id, harness, subscription, account, billing)) = row else {
+        return Ok(None);
+    };
+    let pair = QuotaPair::new(subscription, account)
+        .map_err(|_| sqlx::Error::Protocol("invalid turn pair".into()))?;
+    let billing = TurnBilling::parse(&billing)
+        .map_err(|_| sqlx::Error::Protocol("invalid turn billing".into()))?;
+    Ok(Some(TurnBinding {
+        owner_id,
+        conversation_id,
+        harness,
+        pair,
+        billing,
+    }))
+}
+
+/// Явная регистрация хода именованной паре. Повтор с тем же содержимым —
+/// идемпотентный replay, другое содержимое того же хода отклоняется: пара и
+/// тарификация неизменяемы с момента назначения.
+pub async fn register_turn_assignment_in_tx(
+    conn: &mut PgConnection,
+    request: &TurnRegistration,
+    now: DateTime<Utc>,
+) -> Result<TurnRegistrationOutcome, TurnAssignmentError> {
+    if request.turn_id.is_nil()
+        || request.owner_id.is_nil()
+        || request.conversation_id.is_nil()
+        || !crate::quota_identity::valid_harness(&request.harness)
+        || request.pair.subscription != GO_SUBSCRIPTION
+        || request.pair.validate().is_err()
+    {
+        return Err(TurnAssignmentError::Invalid("invalid turn registration"));
+    }
+    go_usage::lock_poll_pair_in_tx(&mut *conn, request.owner_id, &request.pair.account).await?;
+    if !quota_lifecycle::is_named_pair_in_tx(
+        &mut *conn,
+        request.owner_id,
+        GO_SUBSCRIPTION,
+        &request.pair.account,
+    )
+    .await?
+    {
+        return Err(TurnAssignmentError::NotNamed);
+    }
+    // Устойчивый ID хода — существующая команда разговора; доверенную привязку
+    // передаёт будущий диспетчер, здесь проверяется только её форма и владелец.
+    let command: Option<(Uuid, Uuid)> = sqlx::query_as(
+        "select c.conversation_id, conv.owner_id
+           from commands c join conversations conv on conv.id=c.conversation_id
+          where c.id=$1",
+    )
+    .bind(request.turn_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if command != Some((request.conversation_id, request.owner_id)) {
+        return Err(TurnAssignmentError::Invalid(
+            "turn command does not belong to the assignment conversation",
+        ));
+    }
+    if let Some(row) = row_for_update_in_tx(&mut *conn, request.owner_id, request.turn_id).await? {
+        let existing = row.into_assignment()?;
+        return if existing.owner_id == request.owner_id
+            && existing.conversation_id == request.conversation_id
+            && existing.harness == request.harness
+            && existing.pair == request.pair
+            && existing.billing == request.billing
+        {
+            Ok(TurnRegistrationOutcome::Replayed(existing))
+        } else {
+            Err(TurnAssignmentError::Conflict)
+        };
+    }
+    let row = sqlx::query_as::<_, TurnRow>(
+        "insert into quota_turn_assignments
+           (turn_id, owner_id, conversation_id, harness, subscription, account,
+            billing, state, registered_at, updated_at)
+         values($1,$2,$3,$4,$5,$6,$7,'assigned',$8,$8)
+         returning *",
+    )
+    .bind(request.turn_id)
+    .bind(request.owner_id)
+    .bind(request.conversation_id)
+    .bind(&request.harness)
+    .bind(&request.pair.subscription)
+    .bind(&request.pair.account)
+    .bind(request.billing.as_str())
+    .bind(now)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(TurnRegistrationOutcome::Created(row.into_assignment()?))
+}
+
+/// Возможная передача воркеру началась. Повтор не создаёт вторую попытку, а
+/// отменённое до передачи назначение не оживляется.
+pub async fn mark_turn_transmission_started_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    turn_id: Uuid,
+    now: DateTime<Utc>,
+) -> Result<TurnTransition, TurnAssignmentError> {
+    let row = require_row_for_update_in_tx(&mut *conn, owner_id, turn_id).await?;
+    let assignment = row.into_assignment()?;
+    match assignment.state {
+        TurnState::Assigned => {
+            let row = sqlx::query_as::<_, TurnRow>(
+                "update quota_turn_assignments
+                    set state='active', transmission_started_at=$3, updated_at=$3
+                  where turn_id=$1 and owner_id=$2 and state='assigned'
+                  returning *",
+            )
+            .bind(turn_id)
+            .bind(owner_id)
+            .bind(now)
+            .fetch_one(&mut *conn)
+            .await?;
+            Ok(TurnTransition::Changed(row.into_assignment()?))
+        }
+        TurnState::Active | TurnState::Uncertain | TurnState::Completed | TurnState::Cancelled => {
+            Ok(TurnTransition::Unchanged(assignment))
+        }
+    }
+}
+
+/// Отсутствие квитанции само по себе не завершает ход: неясная передача
+/// остаётся в нагрузке до доказанного конца или явного урегулирования.
+pub async fn mark_turn_uncertain_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    turn_id: Uuid,
+    now: DateTime<Utc>,
+) -> Result<TurnTransition, TurnAssignmentError> {
+    let row = require_row_for_update_in_tx(&mut *conn, owner_id, turn_id).await?;
+    let assignment = row.into_assignment()?;
+    match assignment.state {
+        TurnState::Assigned | TurnState::Active => {
+            let row = sqlx::query_as::<_, TurnRow>(
+                "update quota_turn_assignments
+                    set state='uncertain',
+                        transmission_started_at=coalesce(transmission_started_at, $3),
+                        updated_at=$3
+                  where turn_id=$1 and owner_id=$2 and state in ('assigned','active')
+                  returning *",
+            )
+            .bind(turn_id)
+            .bind(owner_id)
+            .bind(now)
+            .fetch_one(&mut *conn)
+            .await?;
+            Ok(TurnTransition::Changed(row.into_assignment()?))
+        }
+        TurnState::Uncertain | TurnState::Completed | TurnState::Cancelled => {
+            Ok(TurnTransition::Unchanged(assignment))
+        }
+    }
+}
+
+/// Доказанный отказ или отмена до `transmission_started` снимают назначение
+/// без ожидающего отражения и без увеличения `completion_seq`. После возможной
+/// передачи отмена назначение не удаляет.
+pub async fn cancel_turn_before_transmission_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    turn_id: Uuid,
+    now: DateTime<Utc>,
+) -> Result<TurnTransition, TurnAssignmentError> {
+    let row = require_row_for_update_in_tx(&mut *conn, owner_id, turn_id).await?;
+    let assignment = row.into_assignment()?;
+    if assignment.state == TurnState::Assigned && assignment.transmission_started_at.is_none() {
+        let row = sqlx::query_as::<_, TurnRow>(
+            "update quota_turn_assignments
+                set state='cancelled', cancelled_at=$3, updated_at=$3
+              where turn_id=$1 and owner_id=$2 and state='assigned'
+                and transmission_started_at is null
+              returning *",
+        )
+        .bind(turn_id)
+        .bind(owner_id)
+        .bind(now)
+        .fetch_one(&mut *conn)
+        .await?;
+        Ok(TurnTransition::Changed(row.into_assignment()?))
+    } else {
+        Ok(TurnTransition::Unchanged(assignment))
+    }
+}
+
+/// Первый подтверждённый конец переданного хода. Для платного хода в той же
+/// транзакции ровно один раз продвигает `completion_seq` пары и сохраняет
+/// потребность в опросе; повтор и отменённый ход счётчик не трогают.
+pub async fn complete_turn_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    turn_id: Uuid,
+    now: DateTime<Utc>,
+) -> Result<TurnCompletion, TurnAssignmentError> {
+    if owner_id.is_nil() || turn_id.is_nil() {
+        return Err(TurnAssignmentError::Invalid("invalid turn completion"));
+    }
+    let Some(binding) =
+        turn_binding_in_tx(&mut *conn, turn_id)
+            .await
+            .map_err(|error| match error {
+                sqlx::Error::Protocol(_) | sqlx::Error::InvalidArgument(_) => {
+                    TurnAssignmentError::Invalid("invalid turn binding")
+                }
+                other => TurnAssignmentError::Db(other),
+            })?
+    else {
+        return Ok(TurnCompletion::NoAssignment);
+    };
+    if binding.owner_id != owner_id {
+        return Err(TurnAssignmentError::Invalid("turn owner mismatch"));
+    }
+    go_usage::lock_poll_pair_in_tx(&mut *conn, owner_id, &binding.pair.account).await?;
+    let Some(row) = row_for_update_in_tx(&mut *conn, owner_id, turn_id).await? else {
+        return Ok(TurnCompletion::NoAssignment);
+    };
+    let assignment = row.into_assignment()?;
+    match assignment.state {
+        TurnState::Completed => {
+            return Ok(TurnCompletion::Replayed { assignment });
+        }
+        TurnState::Cancelled => {
+            return Ok(TurnCompletion::Cancelled { assignment });
+        }
+        TurnState::Assigned | TurnState::Active | TurnState::Uncertain => {}
+    }
+    match assignment.billing {
+        TurnBilling::Paid => {
+            let advance = go_usage::advance_completion_and_request_poll_in_tx(
+                &mut *conn,
+                owner_id,
+                &assignment.pair.account,
+                now,
+            )
+            .await?;
+            let completion_seq = u64::try_from(advance.completion_seq)
+                .map_err(|_| TurnAssignmentError::Invalid("invalid completion sequence"))?;
+            let row =
+                sqlx::query_as::<_, TurnRow>(
+                    "update quota_turn_assignments
+                    set state='completed',
+                        transmission_started_at=coalesce(transmission_started_at, $3),
+                        completed_at=$3, completion_seq=$4, updated_at=$3
+                  where turn_id=$1 and owner_id=$2
+                  returning *",
+                )
+                .bind(turn_id)
+                .bind(owner_id)
+                .bind(now)
+                .bind(i64::try_from(completion_seq).map_err(|_| {
+                    TurnAssignmentError::Invalid("completion sequence out of range")
+                })?)
+                .fetch_one(&mut *conn)
+                .await?;
+            Ok(TurnCompletion::Completed {
+                assignment: row.into_assignment()?,
+                completion_seq: Some(completion_seq),
+                advanced_completion: true,
+                pending_refresh: advance.pending_refresh,
+            })
+        }
+        TurnBilling::Free => {
+            let row = sqlx::query_as::<_, TurnRow>(
+                "update quota_turn_assignments
+                    set state='completed',
+                        transmission_started_at=coalesce(transmission_started_at, $3),
+                        completed_at=$3, completion_seq=null, updated_at=$3
+                  where turn_id=$1 and owner_id=$2
+                  returning *",
+            )
+            .bind(turn_id)
+            .bind(owner_id)
+            .bind(now)
+            .fetch_one(&mut *conn)
+            .await?;
+            Ok(TurnCompletion::Completed {
+                assignment: row.into_assignment()?,
+                completion_seq: None,
+                advanced_completion: false,
+                pending_refresh: false,
+            })
+        }
+    }
+}
+
+/// Счётчики нагрузки пары по различимым ходам. Завершённые платные ходы ждут
+/// отражения, пока их `completion_seq` больше покрытой границы успешного снимка;
+/// отменённые до передачи и завершённые бесплатные не занимают слот.
+pub async fn turn_workload_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    pair: &QuotaPair,
+) -> Result<TurnWorkload, sqlx::Error> {
+    if owner_id.is_nil() || pair.validate().is_err() {
+        return Err(sqlx::Error::InvalidArgument(
+            "invalid turn workload pair".into(),
+        ));
+    }
+    let covered: i64 = sqlx::query_scalar(
+        "select coalesce((select covered_completion_seq from go_usage_poll_state
+                           where owner_id=$1 and provider=$2 and account=$3), 0)",
+    )
+    .bind(owner_id)
+    .bind(&pair.subscription)
+    .bind(&pair.account)
+    .fetch_one(&mut *conn)
+    .await?;
+    let row: (i64, i64, i64, i64) = sqlx::query_as(
+        "select
+           count(*) filter (
+             where billing='paid' and state in ('assigned','active','uncertain')
+           )::bigint,
+           count(*) filter (
+             where billing='paid' and state='completed'
+               and completion_seq is not null and completion_seq > $4
+           )::bigint,
+           count(*) filter (
+             where billing='free' and state in ('assigned','active','uncertain')
+           )::bigint,
+           count(*) filter (
+             where billing='paid' and state='uncertain'
+           )::bigint
+         from quota_turn_assignments
+         where owner_id=$1 and subscription=$2 and account=$3",
+    )
+    .bind(owner_id)
+    .bind(&pair.subscription)
+    .bind(&pair.account)
+    .bind(covered)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(TurnWorkload {
+        active_paid: u64::try_from(row.0).unwrap_or(u64::MAX),
+        awaiting_reflection_paid: u64::try_from(row.1).unwrap_or(u64::MAX),
+        free: u64::try_from(row.2).unwrap_or(u64::MAX),
+        uncertain_paid: u64::try_from(row.3).unwrap_or(u64::MAX),
+    })
+}
+
+/// Заранее взять строку состояния 0202 в утверждённом порядке после строки пары
+/// и её advisory, но до эпизодов, очередей и изменяемых строк исполнения.
+pub async fn lock_poll_state_existing_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    subscription: &str,
+    account: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "select owner_id from go_usage_poll_state
+          where owner_id=$1 and provider=$2 and account=$3 for update",
+    )
+    .bind(owner_id)
+    .bind(subscription)
+    .bind(account)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Шов будущей интеграции #448: вызывается только после COMMIT транзакции,
+/// сохранившей потребность в опросе. Родитель заменит тело на
+/// `crate::go_usage::notify_poll_demand()`; сохранённый `pending_refresh`
+/// остаётся запасным сканом, поэтому без вызова ничего не теряется.
+#[inline]
+pub(crate) fn notify_poll_demand_after_commit() {}
+
+#[cfg(test)]
+mod tests;
