@@ -35,6 +35,7 @@ pub mod executions;
 pub mod fault_injection;
 pub mod forget;
 pub mod free_tier;
+pub mod go_usage;
 pub mod goals;
 pub mod groups;
 pub mod grpc;

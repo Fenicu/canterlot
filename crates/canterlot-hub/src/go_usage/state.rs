@@ -1,0 +1,1235 @@
+//! Долговечное состояние прямого опроса OpenCode Go и его атомарная публикация.
+//!
+//! Все функции работают в транзакции вызывающего. Порядок замков: строка пары
+//! (`provider_limits`) и per-pair advisory, затем строка состояния опроса. Чтение
+//! кандидатов не запирает строку опроса; планировщик после чтения берёт замок пары
+//! и только затем перечитывает состояние. Сетевых вызовов и пробуждения в памяти
+//! здесь нет: вызывающий коммитит начало попытки до отправки и будит цикл после
+//! COMMIT; сохранённая потребность служит запасным сканом.
+
+use canterlot_proto::limits::valid_account;
+use canterlot_proto::worker::v1::{GoUsagePoll, GoUsagePollFailureCode, GoUsagePollResult};
+use chrono::{DateTime, Utc};
+use sqlx::PgConnection;
+use uuid::Uuid;
+
+use super::{
+    Admission, AuthenticatedConnection, FailedPoll, IgnoreReason, OutstandingAttempt,
+    PinnedPollRequest, PollFailure, PublishedSnapshot, TrustedPollContext, TrustedSource,
+    WindowStatus, admit_reply,
+};
+use crate::quota_identity::QuotaPair;
+
+const PROVIDER: &str = "opencode";
+
+/// Текущий выбранный источник пары: машина, профиль и ревизия привязки.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PollSource {
+    pub machine_id: Uuid,
+    pub profile_id: Uuid,
+    pub binding_revision: Uuid,
+}
+
+/// Запрос начала одной попытки. Cutoff завершений не передаётся: он берётся из
+/// живого `completion_seq` пары под замком в момент начала попытки.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PollStartRequest {
+    pub owner_id: Uuid,
+    pub account: String,
+    pub connection: AuthenticatedConnection,
+    pub restore_generation: Uuid,
+    pub reply_deadline: DateTime<Utc>,
+}
+
+/// Начатая попытка с точной неизменяемой привязкой для отправки после COMMIT.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartedPoll {
+    pub request: PinnedPollRequest,
+    pub source_machine_id: Uuid,
+    pub hub_started_at: DateTime<Utc>,
+    pub reply_deadline: DateTime<Utc>,
+    pub completion_boundary: i64,
+}
+
+impl StartedPoll {
+    /// Точное сообщение провода для этой попытки; парсер ввода не дублируется.
+    pub fn to_wire(&self) -> GoUsagePoll {
+        GoUsagePoll {
+            account: self.request.account.clone(),
+            profile_id: self.request.profile_id.to_string(),
+            binding_revision: self.request.binding_revision.to_string(),
+            attempt: self.request.attempt,
+            restore_generation: self.request.restore_generation.to_string(),
+            connection_id: self.request.connection_id.to_string(),
+        }
+    }
+}
+
+/// Исход попытки начать опрос. Активная попытка и не наступивший срок не двигают
+/// номер попытки и не меняют её привязку.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PollStart {
+    Started(StartedPoll),
+    Active { attempt: u64 },
+    NotDue,
+    SourceMissing,
+}
+
+/// Итог записи сохранённой потребности в опросе.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PollDemand {
+    pub pending_refresh: bool,
+    pub active_attempt: Option<u64>,
+    pub next_due_at: Option<DateTime<Utc>>,
+}
+
+/// Итог продвижения последовательности завершений и сохранения потребности.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompletionAdvance {
+    pub completion_seq: i64,
+    pub pending_refresh: bool,
+    pub active_attempt: Option<u64>,
+}
+
+/// Изменение выбранного источника пары.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceUpdate {
+    pub changed: bool,
+    pub invalidated_attempt: Option<u64>,
+}
+
+/// Инвалидированная попытка при замене соединения машины.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InvalidatedPoll {
+    pub owner_id: Uuid,
+    pub account: String,
+    pub attempt: u64,
+}
+
+/// Истёкшая по сроку попытка с отдельным сроком следующего опроса.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExpiredPoll {
+    pub attempt: u64,
+    pub next_due_at: DateTime<Utc>,
+}
+
+/// Доверенные данные принятого ответа: владелец, авторизованное соединение,
+/// поколение восстановления, момент получения по часам хаба и срок следующего
+/// планового опроса (его может отодвинуть Retry-After).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PollReplyTrust {
+    pub owner_id: Uuid,
+    pub connection: AuthenticatedConnection,
+    pub restore_generation: Uuid,
+    pub hub_received_at: DateTime<Utc>,
+    pub next_due_at: DateTime<Utc>,
+}
+
+/// Итог приёма одного ответа с состоянием попытки после классификации.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecordedPollReply {
+    Ignored(IgnoreReason),
+    Failed {
+        attempt: u64,
+        failure: PollFailure,
+        next_due_at: DateTime<Utc>,
+    },
+    Published {
+        snapshot: Box<PublishedSnapshot>,
+        next_due_at: DateTime<Utc>,
+    },
+}
+
+/// Кандидат на плановый опрос из чтения без блокировок.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PollCandidate {
+    pub owner_id: Uuid,
+    pub account: String,
+}
+
+/// Сохранённая активная попытка с машиной, временем старта и cutoff.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredAttempt {
+    pub request: PinnedPollRequest,
+    pub machine_id: Uuid,
+    pub hub_started_at: DateTime<Utc>,
+    pub reply_deadline: DateTime<Utc>,
+    pub completion_boundary: i64,
+}
+
+/// Сохранённый типизированный отказ текущей пары; не стирает последний успех.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredFailure {
+    pub attempt: u64,
+    pub code: String,
+    pub retry_after_seconds: Option<u32>,
+    pub at: DateTime<Utc>,
+}
+
+/// Наблюдаемое состояние пары опроса для последующих решений и тестов.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PollState {
+    pub owner_id: Uuid,
+    pub provider: String,
+    pub account: String,
+    pub source: Option<PollSource>,
+    pub completion_seq: i64,
+    pub latest_attempt: u64,
+    pub outstanding: Option<StoredAttempt>,
+    pub pending_refresh: bool,
+    pub next_due_at: Option<DateTime<Utc>>,
+    pub covered_completion_seq: i64,
+    pub last_success_attempt: Option<u64>,
+    pub last_success_fetched_at: Option<DateTime<Utc>>,
+    pub last_success_received_at: Option<DateTime<Utc>>,
+    pub last_failure: Option<StoredFailure>,
+}
+
+#[derive(sqlx::FromRow)]
+struct StateRow {
+    owner_id: Uuid,
+    provider: String,
+    account: String,
+    source_machine_id: Option<Uuid>,
+    source_profile_id: Option<Uuid>,
+    source_binding_revision: Option<Uuid>,
+    completion_seq: i64,
+    latest_attempt: i64,
+    outstanding_attempt: Option<i64>,
+    attempt_machine_id: Option<Uuid>,
+    attempt_profile_id: Option<Uuid>,
+    attempt_binding_revision: Option<Uuid>,
+    attempt_connection_id: Option<Uuid>,
+    attempt_restore_generation: Option<Uuid>,
+    attempt_started_at: Option<DateTime<Utc>>,
+    attempt_reply_deadline: Option<DateTime<Utc>>,
+    attempt_cutoff: Option<i64>,
+    pending_refresh: bool,
+    next_due_at: Option<DateTime<Utc>>,
+    covered_completion_seq: i64,
+    last_success_attempt: Option<i64>,
+    last_success_fetched_at: Option<DateTime<Utc>>,
+    last_success_received_at: Option<DateTime<Utc>>,
+    last_failure_at: Option<DateTime<Utc>>,
+    last_failure_attempt: Option<i64>,
+    last_failure_code: Option<String>,
+    last_failure_retry_after_seconds: Option<i32>,
+}
+
+#[derive(sqlx::FromRow)]
+struct SnapshotRow {
+    owner_id: Uuid,
+    account: String,
+    source_machine_id: Uuid,
+    connection_id: Uuid,
+    restore_generation: Uuid,
+    profile_id: Uuid,
+    binding_revision: Uuid,
+    attempt: i64,
+    hub_started_at: DateTime<Utc>,
+    worker_fetched_at: DateTime<Utc>,
+    hub_received_at: DateTime<Utc>,
+    completion_boundary: i64,
+    provider_as_of: Option<DateTime<Utc>>,
+    rolling_status: String,
+    rolling_percent: i32,
+    rolling_resets_at: DateTime<Utc>,
+    weekly_status: String,
+    weekly_percent: i32,
+    weekly_resets_at: DateTime<Utc>,
+    monthly_status: String,
+    monthly_percent: i32,
+    monthly_resets_at: DateTime<Utc>,
+}
+
+fn invalid(message: &'static str) -> sqlx::Error {
+    sqlx::Error::Protocol(message.to_owned())
+}
+
+fn validate_key(owner_id: Uuid, account: &str) -> Result<(), sqlx::Error> {
+    if owner_id.is_nil() || !valid_account(account) {
+        return Err(sqlx::Error::InvalidArgument("invalid poll pair".into()));
+    }
+    Ok(())
+}
+
+fn validate_source(source: PollSource) -> Result<(), sqlx::Error> {
+    if source.machine_id.is_nil() || source.profile_id.is_nil() || source.binding_revision.is_nil()
+    {
+        return Err(sqlx::Error::InvalidArgument("invalid poll source".into()));
+    }
+    Ok(())
+}
+
+fn status_text(status: WindowStatus) -> &'static str {
+    match status {
+        WindowStatus::Ok => "ok",
+        WindowStatus::RateLimited => "rate_limited",
+    }
+}
+
+fn parse_status(value: &str) -> Result<WindowStatus, sqlx::Error> {
+    match value {
+        "ok" => Ok(WindowStatus::Ok),
+        "rate_limited" => Ok(WindowStatus::RateLimited),
+        _ => Err(invalid("invalid stored window status")),
+    }
+}
+
+fn failure_code(failure: PollFailure) -> (&'static str, Option<u32>) {
+    match failure {
+        PollFailure::Wire {
+            code,
+            retry_after_seconds,
+        } => {
+            let name = match code {
+                GoUsagePollFailureCode::Unavailable => "wire_unavailable",
+                GoUsagePollFailureCode::Busy => "wire_busy",
+                GoUsagePollFailureCode::Duplicate => "wire_duplicate",
+                GoUsagePollFailureCode::AccountInvalid => "wire_account_invalid",
+                GoUsagePollFailureCode::ProfileNotFound => "wire_profile_not_found",
+                GoUsagePollFailureCode::RevisionStale => "wire_revision_stale",
+                GoUsagePollFailureCode::SourceMissing => "wire_source_missing",
+                GoUsagePollFailureCode::SourceChanged => "wire_source_changed",
+                GoUsagePollFailureCode::SourceLinked => "wire_source_linked",
+                GoUsagePollFailureCode::SourceOverpermissive => "wire_source_overpermissive",
+                GoUsagePollFailureCode::StateInvalid => "wire_state_invalid",
+                GoUsagePollFailureCode::InvalidKey => "wire_invalid_key",
+                GoUsagePollFailureCode::Unauthorized => "wire_unauthorized",
+                GoUsagePollFailureCode::AccessNotConfirmed => "wire_access_not_confirmed",
+                GoUsagePollFailureCode::RateLimited => "wire_rate_limited",
+                GoUsagePollFailureCode::Redirect => "wire_redirect",
+                GoUsagePollFailureCode::ServerError => "wire_server_error",
+                GoUsagePollFailureCode::Network => "wire_network",
+                GoUsagePollFailureCode::Timeout => "wire_timeout",
+                GoUsagePollFailureCode::ResponseTooLarge => "wire_response_too_large",
+                GoUsagePollFailureCode::InvalidResponse => "wire_invalid_response",
+                GoUsagePollFailureCode::UnexpectedStatus => "wire_unexpected_status",
+                GoUsagePollFailureCode::Unspecified => "wire_unspecified",
+            };
+            (name, retry_after_seconds)
+        }
+        PollFailure::ReplyTimeout => ("reply_timeout", None),
+        PollFailure::InvalidTiming => ("invalid_timing", None),
+        PollFailure::InvalidResult => ("invalid_result", None),
+        PollFailure::FetchedBeforePollStart => ("fetched_before_poll_start", None),
+        PollFailure::FetchedAfterHubReceipt => ("fetched_after_hub_receipt", None),
+        PollFailure::ResetNotFuture => ("reset_not_future", None),
+        PollFailure::ResetExpiredAtReceipt => ("reset_expired_at_receipt", None),
+        PollFailure::ResetHorizonTooFar => ("reset_horizon_too_far", None),
+        PollFailure::ConnectionReplaced => ("connection_replaced", None),
+        PollFailure::SourceChanged => ("source_changed", None),
+    }
+}
+
+fn next_due_after_failure(
+    wanted: DateTime<Utc>,
+    received_at: DateTime<Utc>,
+    failure: PollFailure,
+) -> Result<DateTime<Utc>, sqlx::Error> {
+    let base = wanted.max(received_at);
+    match failure {
+        PollFailure::Wire {
+            retry_after_seconds: Some(seconds),
+            ..
+        } => {
+            let retry = received_at
+                .checked_add_signed(chrono::Duration::seconds(i64::from(seconds)))
+                .ok_or_else(|| invalid("poll retry deadline overflow"))?;
+            Ok(base.max(retry))
+        }
+        _ => Ok(base),
+    }
+}
+
+/// Взять пару в утверждённом порядке: строка `provider_limits`, затем per-pair advisory.
+pub async fn lock_poll_pair_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    account: &str,
+) -> Result<(), sqlx::Error> {
+    validate_key(owner_id, account)?;
+    crate::limits::lock_provider(conn, PROVIDER, account).await?;
+    crate::limits::lock_limit_pair_advisory_in_tx(&mut *conn, owner_id, PROVIDER, account).await?;
+    Ok(())
+}
+
+async fn ensure_state_row_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    account: &str,
+    now: DateTime<Utc>,
+) -> Result<StateRow, sqlx::Error> {
+    sqlx::query(
+        "insert into go_usage_poll_state(owner_id, provider, account, updated_at)
+         values($1,$2,$3,$4)
+         on conflict (owner_id, provider, account) do nothing",
+    )
+    .bind(owner_id)
+    .bind(PROVIDER)
+    .bind(account)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query_as::<_, StateRow>(
+        "select * from go_usage_poll_state
+          where owner_id=$1 and provider=$2 and account=$3 for update",
+    )
+    .bind(owner_id)
+    .bind(PROVIDER)
+    .bind(account)
+    .fetch_one(&mut *conn)
+    .await
+}
+
+async fn fetch_state_for_update_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    account: &str,
+) -> Result<Option<StateRow>, sqlx::Error> {
+    sqlx::query_as::<_, StateRow>(
+        "select * from go_usage_poll_state
+          where owner_id=$1 and provider=$2 and account=$3 for update",
+    )
+    .bind(owner_id)
+    .bind(PROVIDER)
+    .bind(account)
+    .fetch_optional(&mut *conn)
+    .await
+}
+
+fn row_source(row: &StateRow) -> Result<Option<PollSource>, sqlx::Error> {
+    match (
+        row.source_machine_id,
+        row.source_profile_id,
+        row.source_binding_revision,
+    ) {
+        (None, None, None) => Ok(None),
+        (Some(machine_id), Some(profile_id), Some(binding_revision)) => Ok(Some(PollSource {
+            machine_id,
+            profile_id,
+            binding_revision,
+        })),
+        _ => Err(invalid("partial poll source row")),
+    }
+}
+
+fn row_attempt(row: &StateRow) -> Result<Option<StoredAttempt>, sqlx::Error> {
+    let Some(attempt) = row.outstanding_attempt else {
+        return Ok(None);
+    };
+    let attempt = u64::try_from(attempt).map_err(|_| invalid("invalid poll attempt"))?;
+    let Some(machine_id) = row.attempt_machine_id else {
+        return Err(invalid("missing attempt machine"));
+    };
+    let Some(profile_id) = row.attempt_profile_id else {
+        return Err(invalid("missing attempt profile"));
+    };
+    let Some(binding_revision) = row.attempt_binding_revision else {
+        return Err(invalid("missing attempt revision"));
+    };
+    let Some(connection_id) = row.attempt_connection_id else {
+        return Err(invalid("missing attempt connection"));
+    };
+    let Some(restore_generation) = row.attempt_restore_generation else {
+        return Err(invalid("missing attempt restore generation"));
+    };
+    let Some(hub_started_at) = row.attempt_started_at else {
+        return Err(invalid("missing attempt start"));
+    };
+    let Some(reply_deadline) = row.attempt_reply_deadline else {
+        return Err(invalid("missing attempt deadline"));
+    };
+    let Some(completion_boundary) = row.attempt_cutoff else {
+        return Err(invalid("missing attempt cutoff"));
+    };
+    Ok(Some(StoredAttempt {
+        request: PinnedPollRequest {
+            account: row.account.clone(),
+            profile_id,
+            binding_revision,
+            attempt,
+            restore_generation,
+            connection_id,
+        },
+        machine_id,
+        hub_started_at,
+        reply_deadline,
+        completion_boundary,
+    }))
+}
+
+fn row_state(row: StateRow) -> Result<PollState, sqlx::Error> {
+    let source = row_source(&row)?;
+    let outstanding = row_attempt(&row)?;
+    let last_success_attempt = row
+        .last_success_attempt
+        .map(|value| u64::try_from(value).map_err(|_| invalid("invalid success attempt")))
+        .transpose()?;
+    let last_failure = match (
+        row.last_failure_at,
+        row.last_failure_attempt,
+        row.last_failure_code,
+    ) {
+        (None, None, None) => None,
+        (Some(at), Some(attempt), Some(code)) => Some(StoredFailure {
+            attempt: u64::try_from(attempt).map_err(|_| invalid("invalid failure attempt"))?,
+            code,
+            retry_after_seconds: row
+                .last_failure_retry_after_seconds
+                .and_then(|value| u32::try_from(value).ok()),
+            at,
+        }),
+        _ => return Err(invalid("partial poll failure row")),
+    };
+    Ok(PollState {
+        owner_id: row.owner_id,
+        provider: row.provider,
+        account: row.account,
+        source,
+        completion_seq: row.completion_seq,
+        latest_attempt: u64::try_from(row.latest_attempt)
+            .map_err(|_| invalid("invalid latest attempt"))?,
+        outstanding,
+        pending_refresh: row.pending_refresh,
+        next_due_at: row.next_due_at,
+        covered_completion_seq: row.covered_completion_seq,
+        last_success_attempt,
+        last_success_fetched_at: row.last_success_fetched_at,
+        last_success_received_at: row.last_success_received_at,
+        last_failure,
+    })
+}
+
+/// Прочитать состояние пары без записи и блокировки строки.
+pub async fn load_poll_state_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    account: &str,
+) -> Result<Option<PollState>, sqlx::Error> {
+    validate_key(owner_id, account)?;
+    let row = sqlx::query_as::<_, StateRow>(
+        "select * from go_usage_poll_state
+          where owner_id=$1 and provider=$2 and account=$3",
+    )
+    .bind(owner_id)
+    .bind(PROVIDER)
+    .bind(account)
+    .fetch_optional(&mut *conn)
+    .await?;
+    row.map(row_state).transpose()
+}
+
+/// Записать выбранный источник пары. Смена машины, профиля или ревизии
+/// инвалидирует активную попытку старого источника, сохраняя последний успех и
+/// уже покрытую последовательность, и оставляет потребность в новом опросе.
+pub async fn set_poll_source_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    account: &str,
+    source: PollSource,
+    now: DateTime<Utc>,
+) -> Result<SourceUpdate, sqlx::Error> {
+    validate_key(owner_id, account)?;
+    validate_source(source)?;
+    lock_poll_pair_in_tx(&mut *conn, owner_id, account).await?;
+    let row = ensure_state_row_in_tx(&mut *conn, owner_id, account, now).await?;
+    let same = row.source_machine_id == Some(source.machine_id)
+        && row.source_profile_id == Some(source.profile_id)
+        && row.source_binding_revision == Some(source.binding_revision);
+    if same {
+        return Ok(SourceUpdate {
+            changed: false,
+            invalidated_attempt: None,
+        });
+    }
+    if let Some(outstanding) = row.outstanding_attempt {
+        let attempt = u64::try_from(outstanding).map_err(|_| invalid("invalid poll attempt"))?;
+        sqlx::query(
+            "update go_usage_poll_state
+                set source_machine_id=$3, source_profile_id=$4, source_binding_revision=$5,
+                    outstanding_attempt=null, attempt_machine_id=null, attempt_profile_id=null,
+                    attempt_binding_revision=null, attempt_connection_id=null,
+                    attempt_restore_generation=null, attempt_started_at=null,
+                    attempt_reply_deadline=null, attempt_cutoff=null,
+                    last_failure_at=$6, last_failure_attempt=$7,
+                    last_failure_code='source_changed', last_failure_retry_after_seconds=null,
+                    pending_refresh=true, updated_at=$6
+              where owner_id=$1 and provider=$2 and account=$8",
+        )
+        .bind(owner_id)
+        .bind(PROVIDER)
+        .bind(source.machine_id)
+        .bind(source.profile_id)
+        .bind(source.binding_revision)
+        .bind(now)
+        .bind(outstanding)
+        .bind(account)
+        .execute(&mut *conn)
+        .await?;
+        return Ok(SourceUpdate {
+            changed: true,
+            invalidated_attempt: Some(attempt),
+        });
+    }
+    sqlx::query(
+        "update go_usage_poll_state
+            set source_machine_id=$3, source_profile_id=$4, source_binding_revision=$5,
+                updated_at=$6
+          where owner_id=$1 and provider=$2 and account=$7",
+    )
+    .bind(owner_id)
+    .bind(PROVIDER)
+    .bind(source.machine_id)
+    .bind(source.profile_id)
+    .bind(source.binding_revision)
+    .bind(now)
+    .bind(account)
+    .execute(&mut *conn)
+    .await?;
+    Ok(SourceUpdate {
+        changed: true,
+        invalidated_attempt: None,
+    })
+}
+
+/// Сохранить объединённую потребность в обновлении. Повтор схлопывается; запрос
+/// во время активного HTTP-обмена не меняет привязку и не начинает второй обмен.
+pub async fn request_poll_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    account: &str,
+    now: DateTime<Utc>,
+) -> Result<PollDemand, sqlx::Error> {
+    validate_key(owner_id, account)?;
+    lock_poll_pair_in_tx(&mut *conn, owner_id, account).await?;
+    let row = ensure_state_row_in_tx(&mut *conn, owner_id, account, now).await?;
+    if !row.pending_refresh {
+        sqlx::query(
+            "update go_usage_poll_state set pending_refresh=true, updated_at=$3
+              where owner_id=$1 and provider=$2 and account=$4",
+        )
+        .bind(owner_id)
+        .bind(PROVIDER)
+        .bind(now)
+        .bind(account)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(PollDemand {
+        pending_refresh: true,
+        active_attempt: row
+            .outstanding_attempt
+            .map(|attempt| u64::try_from(attempt).map_err(|_| invalid("invalid poll attempt")))
+            .transpose()?,
+        next_due_at: row.next_due_at,
+    })
+}
+
+/// Помощник #421: за одну транзакцию с фактом настоящего различного завершения
+/// продвинуть живой `completion_seq` пары ровно на единицу и сохранить
+/// объединённую потребность в опросе. Строка пары и строка опроса берутся в
+/// утверждённом порядке; активная попытка и её cutoff не меняются. Вызывающий
+/// будит цикл только после COMMIT, а сохранённая потребность служит запасным сканом.
+pub async fn advance_completion_and_request_poll_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    account: &str,
+    now: DateTime<Utc>,
+) -> Result<CompletionAdvance, sqlx::Error> {
+    validate_key(owner_id, account)?;
+    lock_poll_pair_in_tx(&mut *conn, owner_id, account).await?;
+    ensure_state_row_in_tx(&mut *conn, owner_id, account, now).await?;
+    let (completion_seq, pending_refresh, active_attempt): (i64, bool, Option<i64>) =
+        sqlx::query_as(
+            "update go_usage_poll_state
+                set completion_seq=completion_seq+1, pending_refresh=true, updated_at=$3
+              where owner_id=$1 and provider=$2 and account=$4
+              returning completion_seq, pending_refresh, outstanding_attempt",
+        )
+        .bind(owner_id)
+        .bind(PROVIDER)
+        .bind(now)
+        .bind(account)
+        .fetch_one(&mut *conn)
+        .await?;
+    Ok(CompletionAdvance {
+        completion_seq,
+        pending_refresh,
+        active_attempt: active_attempt
+            .map(|attempt| u64::try_from(attempt).map_err(|_| invalid("invalid poll attempt")))
+            .transpose()?,
+    })
+}
+
+/// Прочитать кандидатов на опрос без блокировки строк опроса. Срок следующего
+/// опроса уважается: активная попытка, будущий backoff и отсутствие потребности
+/// кандидата не дают.
+pub async fn poll_candidates_in_tx(
+    conn: &mut PgConnection,
+    now: DateTime<Utc>,
+    limit: i64,
+) -> Result<Vec<PollCandidate>, sqlx::Error> {
+    if limit <= 0 {
+        return Ok(Vec::new());
+    }
+    let rows: Vec<(Uuid, String)> = sqlx::query_as(
+        "select owner_id, account from go_usage_poll_state
+          where provider=$1 and outstanding_attempt is null
+            and (pending_refresh or next_due_at is not null)
+            and (next_due_at is null or next_due_at <= $2)
+          order by owner_id, account
+          limit $3",
+    )
+    .bind(PROVIDER)
+    .bind(now)
+    .bind(limit)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(owner_id, account)| PollCandidate { owner_id, account })
+        .collect())
+}
+
+/// Начать попытку под замком пары и строки состояния, повторно проверив срок и
+/// отсутствие активной попытки. Живой `completion_seq` атомарно копируется в
+/// неизменяемый cutoff попытки, а потребность, которую поглощает эта попытка,
+/// очищается; пришедшая позже потребность снова поднимет флаг.
+pub async fn start_poll_in_tx(
+    conn: &mut PgConnection,
+    request: &PollStartRequest,
+    now: DateTime<Utc>,
+) -> Result<PollStart, sqlx::Error> {
+    validate_key(request.owner_id, &request.account)?;
+    if request.connection.machine_id.is_nil()
+        || request.connection.connection_id.is_nil()
+        || request.restore_generation.is_nil()
+    {
+        return Err(sqlx::Error::InvalidArgument(
+            "invalid poll connection".into(),
+        ));
+    }
+    if request.reply_deadline <= now {
+        return Err(sqlx::Error::InvalidArgument(
+            "poll reply deadline must be in the future".into(),
+        ));
+    }
+    lock_poll_pair_in_tx(&mut *conn, request.owner_id, &request.account).await?;
+    let Some(row) =
+        fetch_state_for_update_in_tx(&mut *conn, request.owner_id, &request.account).await?
+    else {
+        return Ok(PollStart::SourceMissing);
+    };
+    let Some(source) = row_source(&row)? else {
+        return Ok(PollStart::SourceMissing);
+    };
+    validate_source(source)?;
+    if request.connection.machine_id != source.machine_id {
+        return Err(sqlx::Error::InvalidArgument(
+            "poll connection machine does not match source".into(),
+        ));
+    }
+    if let Some(attempt) = row.outstanding_attempt {
+        let attempt = u64::try_from(attempt).map_err(|_| invalid("invalid poll attempt"))?;
+        return Ok(PollStart::Active { attempt });
+    }
+    let due = row.next_due_at.is_none_or(|at| at <= now);
+    let demanded = row.pending_refresh || row.next_due_at.is_some();
+    if !demanded || !due {
+        return Ok(PollStart::NotDue);
+    }
+    let latest =
+        u64::try_from(row.latest_attempt).map_err(|_| invalid("invalid latest attempt"))?;
+    let attempt = latest
+        .checked_add(1)
+        .ok_or_else(|| invalid("poll attempt overflow"))?;
+    let cutoff = row.completion_seq;
+    let attempt_i64 = i64::try_from(attempt).map_err(|_| invalid("poll attempt overflow"))?;
+    sqlx::query(
+        "update go_usage_poll_state
+            set latest_attempt=$3, outstanding_attempt=$3,
+                attempt_machine_id=$4, attempt_profile_id=$5, attempt_binding_revision=$6,
+                attempt_connection_id=$7, attempt_restore_generation=$8,
+                attempt_started_at=$9, attempt_reply_deadline=$10, attempt_cutoff=$11,
+                pending_refresh=false, next_due_at=null, updated_at=$9
+          where owner_id=$1 and provider=$2 and account=$12",
+    )
+    .bind(request.owner_id)
+    .bind(PROVIDER)
+    .bind(attempt_i64)
+    .bind(source.machine_id)
+    .bind(source.profile_id)
+    .bind(source.binding_revision)
+    .bind(request.connection.connection_id)
+    .bind(request.restore_generation)
+    .bind(now)
+    .bind(request.reply_deadline)
+    .bind(cutoff)
+    .bind(&request.account)
+    .execute(&mut *conn)
+    .await?;
+    Ok(PollStart::Started(StartedPoll {
+        request: PinnedPollRequest {
+            account: request.account.clone(),
+            profile_id: source.profile_id,
+            binding_revision: source.binding_revision,
+            attempt,
+            restore_generation: request.restore_generation,
+            connection_id: request.connection.connection_id,
+        },
+        source_machine_id: source.machine_id,
+        hub_started_at: now,
+        reply_deadline: request.reply_deadline,
+        completion_boundary: cutoff,
+    }))
+}
+
+/// Инвалидировать активные попытки машины, привязанные к прежнему соединению, до
+/// допуска нового управляющего потока. Номера попыток сохраняются; следующая
+/// попытка получит следующий номер, последний успех и покрытие не стираются.
+pub async fn replace_connection_invalidate_in_tx(
+    conn: &mut PgConnection,
+    machine_id: Uuid,
+    new_connection_id: Uuid,
+    now: DateTime<Utc>,
+) -> Result<Vec<InvalidatedPoll>, sqlx::Error> {
+    if machine_id.is_nil() || new_connection_id.is_nil() {
+        return Err(sqlx::Error::InvalidArgument(
+            "invalid connection identity".into(),
+        ));
+    }
+    let candidates: Vec<(Uuid, String)> = sqlx::query_as(
+        "select owner_id, account from go_usage_poll_state
+          where provider=$1 and outstanding_attempt is not null
+            and attempt_machine_id=$2 and attempt_connection_id <> $3
+          order by owner_id, account",
+    )
+    .bind(PROVIDER)
+    .bind(machine_id)
+    .bind(new_connection_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut invalidated = Vec::new();
+    for (owner_id, account) in candidates {
+        lock_poll_pair_in_tx(&mut *conn, owner_id, &account).await?;
+        let Some(row) = fetch_state_for_update_in_tx(&mut *conn, owner_id, &account).await? else {
+            continue;
+        };
+        let Some(outstanding) = row.outstanding_attempt else {
+            continue;
+        };
+        if row.attempt_machine_id != Some(machine_id)
+            || row.attempt_connection_id == Some(new_connection_id)
+        {
+            continue;
+        }
+        let attempt = u64::try_from(outstanding).map_err(|_| invalid("invalid poll attempt"))?;
+        settle_failure_in_tx(
+            &mut *conn,
+            owner_id,
+            &account,
+            attempt,
+            PollFailure::ConnectionReplaced,
+            now,
+            now,
+        )
+        .await?;
+        sqlx::query(
+            "update go_usage_poll_state set pending_refresh=true, updated_at=$3
+              where owner_id=$1 and provider=$2 and account=$4",
+        )
+        .bind(owner_id)
+        .bind(PROVIDER)
+        .bind(now)
+        .bind(&account)
+        .execute(&mut *conn)
+        .await?;
+        invalidated.push(InvalidatedPoll {
+            owner_id,
+            account,
+            attempt,
+        });
+    }
+    Ok(invalidated)
+}
+
+async fn settle_failure_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    account: &str,
+    attempt: u64,
+    failure: PollFailure,
+    at: DateTime<Utc>,
+    next_due_at: DateTime<Utc>,
+) -> Result<DateTime<Utc>, sqlx::Error> {
+    let (code, retry_after) = failure_code(failure);
+    let next_due_at = next_due_after_failure(next_due_at, at, failure)?;
+    let attempt_i64 = i64::try_from(attempt).map_err(|_| invalid("invalid poll attempt"))?;
+    let retry_after = retry_after.and_then(|seconds| i32::try_from(seconds).ok());
+    let result = sqlx::query(
+        "update go_usage_poll_state
+            set outstanding_attempt=null, attempt_machine_id=null, attempt_profile_id=null,
+                attempt_binding_revision=null, attempt_connection_id=null,
+                attempt_restore_generation=null, attempt_started_at=null,
+                attempt_reply_deadline=null, attempt_cutoff=null,
+                last_failure_at=$3, last_failure_attempt=$4, last_failure_code=$5,
+                last_failure_retry_after_seconds=$6, next_due_at=$7, updated_at=$3
+          where owner_id=$1 and provider=$2 and account=$8 and outstanding_attempt=$4",
+    )
+    .bind(owner_id)
+    .bind(PROVIDER)
+    .bind(at)
+    .bind(attempt_i64)
+    .bind(code)
+    .bind(retry_after)
+    .bind(next_due_at)
+    .bind(account)
+    .execute(&mut *conn)
+    .await?;
+    if result.rows_affected() != 1 {
+        return Err(invalid("poll attempt changed under lock"));
+    }
+    Ok(next_due_at)
+}
+
+/// Истечь активную попытку по сроку: типизированный таймаут сохраняет последний
+/// успех, не двигает покрытие и не считается исчерпанием квоты.
+pub async fn expire_poll_attempt_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    account: &str,
+    now: DateTime<Utc>,
+    next_due_at: DateTime<Utc>,
+) -> Result<Option<ExpiredPoll>, sqlx::Error> {
+    validate_key(owner_id, account)?;
+    lock_poll_pair_in_tx(&mut *conn, owner_id, account).await?;
+    let Some(row) = fetch_state_for_update_in_tx(&mut *conn, owner_id, account).await? else {
+        return Ok(None);
+    };
+    let Some(outstanding) = row.outstanding_attempt else {
+        return Ok(None);
+    };
+    let Some(deadline) = row.attempt_reply_deadline else {
+        return Err(invalid("missing attempt deadline"));
+    };
+    if now <= deadline {
+        return Ok(None);
+    }
+    let attempt = u64::try_from(outstanding).map_err(|_| invalid("invalid poll attempt"))?;
+    let next_due_at = settle_failure_in_tx(
+        &mut *conn,
+        owner_id,
+        account,
+        attempt,
+        PollFailure::ReplyTimeout,
+        now,
+        next_due_at,
+    )
+    .await?;
+    Ok(Some(ExpiredPoll {
+        attempt,
+        next_due_at,
+    }))
+}
+
+/// Принять один ответ против доверенного контекста, взятого под замком пары и
+/// строки состояния. Отброшенный ответ ничего не пишет; типизированный отказ
+/// сохраняет прежний успех и покрытие; успех одной транзакцией пишет авторитетный
+/// снимок, обновляет `provider_limits` и историю. `next_due_at` отодвигается
+/// ограниченным Retry-After.
+pub async fn record_reply_in_tx(
+    conn: &mut PgConnection,
+    trust: PollReplyTrust,
+    reply: &GoUsagePollResult,
+) -> Result<RecordedPollReply, sqlx::Error> {
+    if trust.owner_id.is_nil() {
+        return Err(sqlx::Error::InvalidArgument("invalid poll owner".into()));
+    }
+    if !valid_account(&reply.account) {
+        return Ok(RecordedPollReply::Ignored(IgnoreReason::Mismatched));
+    }
+    let exists: bool = sqlx::query_scalar(
+        "select exists(select 1 from go_usage_poll_state
+          where owner_id=$1 and provider=$2 and account=$3)",
+    )
+    .bind(trust.owner_id)
+    .bind(PROVIDER)
+    .bind(&reply.account)
+    .fetch_one(&mut *conn)
+    .await?;
+    if !exists {
+        return Ok(RecordedPollReply::Ignored(IgnoreReason::Absent));
+    }
+    lock_poll_pair_in_tx(&mut *conn, trust.owner_id, &reply.account).await?;
+    let Some(row) =
+        fetch_state_for_update_in_tx(&mut *conn, trust.owner_id, &reply.account).await?
+    else {
+        return Ok(RecordedPollReply::Ignored(IgnoreReason::Absent));
+    };
+    let Some(source) = row_source(&row)? else {
+        return Ok(RecordedPollReply::Ignored(IgnoreReason::Absent));
+    };
+    let pair =
+        QuotaPair::new(PROVIDER, row.account.clone()).map_err(|_| invalid("invalid poll pair"))?;
+    let latest_attempt =
+        u64::try_from(row.latest_attempt).map_err(|_| invalid("invalid latest attempt"))?;
+    let stored_attempt = row_attempt(&row)?;
+    if stored_attempt
+        .as_ref()
+        .is_some_and(|attempt| attempt.machine_id != source.machine_id)
+    {
+        return Ok(RecordedPollReply::Ignored(IgnoreReason::WrongContext));
+    }
+    let context = TrustedPollContext {
+        source: TrustedSource {
+            owner_id: trust.owner_id,
+            pair,
+            machine_id: source.machine_id,
+            profile_id: source.profile_id,
+            binding_revision: source.binding_revision,
+        },
+        connection: trust.connection,
+        restore_generation: trust.restore_generation,
+        latest_attempt,
+        outstanding: stored_attempt.map(|attempt| OutstandingAttempt {
+            request: attempt.request,
+            hub_started_at: attempt.hub_started_at,
+            reply_deadline: attempt.reply_deadline,
+            completion_boundary: attempt.completion_boundary,
+        }),
+        hub_received_at: trust.hub_received_at,
+    };
+    match admit_reply(&context, reply) {
+        Admission::Ignored(reason) => Ok(RecordedPollReply::Ignored(reason)),
+        Admission::Failed(FailedPoll { attempt, failure }) => {
+            let next_due_at = settle_failure_in_tx(
+                &mut *conn,
+                trust.owner_id,
+                &reply.account,
+                attempt,
+                failure,
+                trust.hub_received_at,
+                trust.next_due_at,
+            )
+            .await?;
+            Ok(RecordedPollReply::Failed {
+                attempt,
+                failure,
+                next_due_at,
+            })
+        }
+        Admission::Published(snapshot) => {
+            let next_due_at = trust.next_due_at.max(trust.hub_received_at);
+            publish_snapshot_in_tx(
+                &mut *conn,
+                trust.owner_id,
+                &reply.account,
+                &snapshot,
+                trust.hub_received_at,
+                next_due_at,
+            )
+            .await?;
+            Ok(RecordedPollReply::Published {
+                snapshot,
+                next_due_at,
+            })
+        }
+    }
+}
+
+async fn publish_snapshot_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    account: &str,
+    snapshot: &PublishedSnapshot,
+    received_at: DateTime<Utc>,
+    next_due_at: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    let attempt =
+        i64::try_from(snapshot.attempt).map_err(|_| invalid("poll attempt out of range"))?;
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "insert into go_usage_snapshots(
+           id, owner_id, provider, account, source_machine_id, connection_id,
+           restore_generation, profile_id, binding_revision, attempt,
+           hub_started_at, worker_fetched_at, hub_received_at, completion_boundary,
+           provider_as_of,
+           rolling_status, rolling_percent, rolling_resets_at,
+           weekly_status, weekly_percent, weekly_resets_at,
+           monthly_status, monthly_percent, monthly_resets_at
+         ) values(
+           $1, $2, 'opencode', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
+           $15, $16, $17, $18, $19, $20, $21, $22, $23
+         )",
+    )
+    .bind(id)
+    .bind(owner_id)
+    .bind(account)
+    .bind(snapshot.machine_id)
+    .bind(snapshot.connection_id)
+    .bind(snapshot.restore_generation)
+    .bind(snapshot.profile_id)
+    .bind(snapshot.binding_revision)
+    .bind(attempt)
+    .bind(snapshot.hub_started_at)
+    .bind(snapshot.worker_fetched_at)
+    .bind(snapshot.hub_received_at)
+    .bind(snapshot.completion_boundary)
+    .bind(snapshot.provider_as_of)
+    .bind(status_text(snapshot.rolling.status))
+    .bind(i32::from(snapshot.rolling.percent))
+    .bind(snapshot.rolling.resets_at)
+    .bind(status_text(snapshot.weekly.status))
+    .bind(i32::from(snapshot.weekly.percent))
+    .bind(snapshot.weekly.resets_at)
+    .bind(status_text(snapshot.monthly.status))
+    .bind(i32::from(snapshot.monthly.percent))
+    .bind(snapshot.monthly.resets_at)
+    .execute(&mut *conn)
+    .await?;
+
+    let updated = sqlx::query(
+        "update provider_limits
+            set five_hour_used_permille=$3, five_hour_resets_at=$4, five_hour_observed_at=$5,
+                weekly_used_permille=$6, weekly_resets_at=$7, weekly_observed_at=$8,
+                monthly_used_permille=$9, monthly_resets_at=$10, monthly_observed_at=$11,
+                five_hour_absent_at=null, data_confidence='exact', updated_at=$12
+          where provider=$1 and account=$2",
+    )
+    .bind(PROVIDER)
+    .bind(account)
+    .bind(i32::from(snapshot.rolling.percent) * 10)
+    .bind(snapshot.rolling.resets_at)
+    .bind(snapshot.worker_fetched_at)
+    .bind(i32::from(snapshot.weekly.percent) * 10)
+    .bind(snapshot.weekly.resets_at)
+    .bind(snapshot.worker_fetched_at)
+    .bind(i32::from(snapshot.monthly.percent) * 10)
+    .bind(snapshot.monthly.resets_at)
+    .bind(snapshot.worker_fetched_at)
+    .bind(received_at)
+    .execute(&mut *conn)
+    .await?;
+    if updated.rows_affected() != 1 {
+        return Err(invalid("poll pair projection missing"));
+    }
+
+    for (window_kind, window) in [
+        ("five_hour", &snapshot.rolling),
+        ("weekly", &snapshot.weekly),
+        ("monthly", &snapshot.monthly),
+    ] {
+        sqlx::query(
+            "insert into limit_snapshots(
+               provider, window_kind, used_permille, resets_at, observed_at, received_at,
+               source, machine_id, execution_id, account
+             ) values($1, $2, $3, $4, $5, $6, 'poll', $7, null, $8)",
+        )
+        .bind(PROVIDER)
+        .bind(window_kind)
+        .bind(i32::from(window.percent) * 10)
+        .bind(window.resets_at)
+        .bind(snapshot.worker_fetched_at)
+        .bind(received_at)
+        .bind(snapshot.machine_id)
+        .bind(account)
+        .execute(&mut *conn)
+        .await?;
+    }
+
+    let result = sqlx::query(
+        "update go_usage_poll_state
+            set outstanding_attempt=null, attempt_machine_id=null, attempt_profile_id=null,
+                attempt_binding_revision=null, attempt_connection_id=null,
+                attempt_restore_generation=null, attempt_started_at=null,
+                attempt_reply_deadline=null, attempt_cutoff=null,
+                covered_completion_seq=greatest(covered_completion_seq, $3),
+                last_success_attempt=$4, last_success_fetched_at=$5,
+                last_success_received_at=$6, last_failure_at=null,
+                last_failure_attempt=null, last_failure_code=null,
+                last_failure_retry_after_seconds=null, next_due_at=$7, updated_at=$6
+          where owner_id=$1 and provider=$2 and account=$8 and outstanding_attempt=$4",
+    )
+    .bind(owner_id)
+    .bind(PROVIDER)
+    .bind(snapshot.completion_boundary)
+    .bind(attempt)
+    .bind(snapshot.worker_fetched_at)
+    .bind(received_at)
+    .bind(next_due_at)
+    .bind(account)
+    .execute(&mut *conn)
+    .await?;
+    if result.rows_affected() != 1 {
+        return Err(invalid("poll attempt changed during publication"));
+    }
+    Ok(())
+}
+
+/// Прочитать последний авторитетный снимок пары для допуска и показа.
+pub async fn load_latest_snapshot_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    account: &str,
+) -> Result<Option<PublishedSnapshot>, sqlx::Error> {
+    validate_key(owner_id, account)?;
+    let row = sqlx::query_as::<_, SnapshotRow>(
+        "select owner_id, account, source_machine_id, connection_id, restore_generation,
+                profile_id, binding_revision, attempt, hub_started_at, worker_fetched_at,
+                hub_received_at, completion_boundary, provider_as_of,
+                rolling_status, rolling_percent, rolling_resets_at,
+                weekly_status, weekly_percent, weekly_resets_at,
+                monthly_status, monthly_percent, monthly_resets_at
+           from go_usage_snapshots
+          where owner_id=$1 and provider=$2 and account=$3
+          order by attempt desc
+          limit 1",
+    )
+    .bind(owner_id)
+    .bind(PROVIDER)
+    .bind(account)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let pair =
+        QuotaPair::new(PROVIDER, row.account).map_err(|_| invalid("invalid snapshot pair"))?;
+    Ok(Some(PublishedSnapshot {
+        owner_id: row.owner_id,
+        pair,
+        machine_id: row.source_machine_id,
+        connection_id: row.connection_id,
+        restore_generation: row.restore_generation,
+        profile_id: row.profile_id,
+        binding_revision: row.binding_revision,
+        attempt: u64::try_from(row.attempt).map_err(|_| invalid("invalid snapshot attempt"))?,
+        hub_started_at: row.hub_started_at,
+        worker_fetched_at: row.worker_fetched_at,
+        hub_received_at: row.hub_received_at,
+        completion_boundary: row.completion_boundary,
+        provider_as_of: row.provider_as_of,
+        rolling: super::WindowSnapshot {
+            status: parse_status(&row.rolling_status)?,
+            percent: u8::try_from(row.rolling_percent)
+                .map_err(|_| invalid("invalid rolling percent"))?,
+            resets_at: row.rolling_resets_at,
+        },
+        weekly: super::WindowSnapshot {
+            status: parse_status(&row.weekly_status)?,
+            percent: u8::try_from(row.weekly_percent)
+                .map_err(|_| invalid("invalid weekly percent"))?,
+            resets_at: row.weekly_resets_at,
+        },
+        monthly: super::WindowSnapshot {
+            status: parse_status(&row.monthly_status)?,
+            percent: u8::try_from(row.monthly_percent)
+                .map_err(|_| invalid("invalid monthly percent"))?,
+            resets_at: row.monthly_resets_at,
+        },
+    }))
+}
+
+#[cfg(test)]
+mod tests;

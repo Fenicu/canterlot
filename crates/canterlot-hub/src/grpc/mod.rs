@@ -578,6 +578,20 @@ impl HubGrpc {
                 .map_err(|_| Status::internal("database"))?;
             return Ok(Err(rejection(RejectReason::LocalStateReset)));
         }
+        // Замена управляющего соединения инвалидирует старые попытки опроса
+        // этой машины до допуска нового потока; следующий опрос получит новый номер.
+        if crate::go_usage::replace_connection_invalidate_in_tx(
+            &mut tx,
+            machine_id,
+            connection_id,
+            chrono::Utc::now(),
+        )
+        .await
+        .is_err()
+        {
+            let _ = tx.rollback().await;
+            return Err(Status::internal("database"));
+        }
         let Some(session) = self
             .registry
             .register(machine_id, connection_id, credential)
