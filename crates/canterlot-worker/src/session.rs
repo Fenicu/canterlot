@@ -44,6 +44,7 @@ use crate::{
 
 mod catalog;
 mod data;
+mod go_poll;
 
 /// Код выхода, когда хранилище снова доступно для записи: служба должна
 /// перезапустить воркер штатно, чтобы восстановление после сбоя прошло целиком.
@@ -117,6 +118,10 @@ pub const CAPABILITY_FORGET_CONVERSATION_V1: &str = "forget_conversation_v1";
 pub const CAPABILITY_MCP_SERVERS_V1: &str = "mcp_servers_v1";
 /// Воркер правит пользовательские MCP-конфигурации по команде владельца.
 pub const CAPABILITY_MCP_CONFIG_V1: &str = "mcp_config_v1";
+
+/// Согласование именованного опроса Go ещё не включено: возможность не объявляется.
+#[cfg(not(test))]
+const GO_USAGE_POLL_NEGOTIATION_READY: bool = false;
 
 /// Воркер передаёт хабу разовый запрос каталога навыков активного исполнения
 /// Codex. Объявляется только при настроенном `[codex]`; само чтение возможно
@@ -1036,6 +1041,12 @@ pub struct Worker {
     /// Сокет `canterlot-worker job run`; только у несущей.
     owner_jobs: Option<crate::owner_jobs::server::OwnerJobServer>,
     runners: Option<RunnersLink>,
+    /// Общий ленивый опросчик именованных профилей Go: живёт дольше одного соединения.
+    go_poll_starter: std::sync::Arc<go_poll::SharedNamedGoPollStarter>,
+    #[cfg(test)]
+    go_poll_test_enabled: bool,
+    #[cfg(test)]
+    go_poll_test_start: Option<go_poll::NamedGoPollStart>,
 }
 
 type MetricsFuture = Pin<
@@ -1157,6 +1168,35 @@ fn scan_dead_journal(dir: &Path) -> Result<Option<DeadJournal>, canterlot_journa
 
 impl Worker {
     pub fn new(config: WorkerConfig, store: WorkerStore) -> Worker {
+        let profiles = crate::go_profiles::GoProfiles::new(config.data_dir.clone());
+        let factory: go_poll::NamedGoPollPollerFactory = std::sync::Arc::new(move || {
+            crate::machine::go_poll::GoUsagePoller::new(profiles.clone()).map(std::sync::Arc::new)
+        });
+        Self::build(
+            config,
+            store,
+            std::sync::Arc::new(go_poll::SharedNamedGoPollStarter::new(factory)),
+        )
+    }
+
+    #[cfg(test)]
+    fn new_with_go_poll_factory(
+        config: WorkerConfig,
+        store: WorkerStore,
+        factory: go_poll::NamedGoPollPollerFactory,
+    ) -> Worker {
+        Self::build(
+            config,
+            store,
+            std::sync::Arc::new(go_poll::SharedNamedGoPollStarter::new(factory)),
+        )
+    }
+
+    fn build(
+        config: WorkerConfig,
+        store: WorkerStore,
+        go_poll_starter: std::sync::Arc<go_poll::SharedNamedGoPollStarter>,
+    ) -> Worker {
         use std::collections::HashMap;
         use std::sync::Arc;
 
@@ -1318,6 +1358,11 @@ impl Worker {
             job_shim_exe: None,
             manager: None,
             relay: None,
+            go_poll_starter,
+            #[cfg(test)]
+            go_poll_test_enabled: false,
+            #[cfg(test)]
+            go_poll_test_start: None,
         }
     }
 
@@ -3037,6 +3082,37 @@ impl Worker {
             data_active,
         );
         tokio::pin!(data_loop);
+        #[cfg(test)]
+        let go_poll_enabled = self.go_poll_test_enabled;
+        #[cfg(not(test))]
+        let go_poll_enabled = GO_USAGE_POLL_NEGOTIATION_READY
+            && accepted
+                .capabilities
+                .iter()
+                .any(|cap| cap == "go_usage_poll_v1");
+        #[cfg(test)]
+        let mut go_poll_lane = match self.go_poll_test_start.clone() {
+            Some(start) => go_poll::NamedGoPollLane::from_start(
+                connection_id,
+                generation,
+                go_poll_enabled,
+                start,
+            ),
+            None => go_poll::NamedGoPollLane::new(
+                connection_id,
+                generation,
+                go_poll_enabled,
+                std::sync::Arc::clone(&self.go_poll_starter),
+            ),
+        };
+        #[cfg(not(test))]
+        let mut go_poll_lane = go_poll::NamedGoPollLane::new(
+            connection_id,
+            generation,
+            go_poll_enabled,
+            std::sync::Arc::clone(&self.go_poll_starter),
+        );
+        let mut go_poll_take_limits = false;
         let idle_ticker = &mut self.idle_ticker;
         let live_limits = self.live_limits.clone();
         let limits_source = self.limits_source.clone();
@@ -3510,6 +3586,7 @@ impl Worker {
             let can_send = heartbeat_outbound.is_some()
                 || machine_outbound.is_some()
                 || limits_outbound.is_some()
+                || go_poll_lane.has_ready()
                 || suggest_outbound.is_some()
                 || histories_outbound.is_some()
                 || owner_outbound.is_some()
@@ -3552,6 +3629,9 @@ impl Worker {
                         Some(control_down::Msg::PollLimits(request)) if pilot && account_is_mine(&self.config, &request.provider, &request.account) => {
                             let kind = if request.owner_refresh { PollKind::OwnerRefresh } else { PollKind::Hub };
                             polls.push_back((request.provider, kind));
+                        }
+                        Some(control_down::Msg::GoUsagePoll(request)) => {
+                            let _ = go_poll_lane.submit(request);
                         }
                         Some(control_down::Msg::LimitsSnapshot(snapshot)) if pilot && account_is_mine(&self.config, &snapshot.provider, &snapshot.account) => {self.limits_cache.update(snapshot);}
                         Some(control_down::Msg::SuggestWorkdirs(request)) if suggest_enabled => {suggest_next = Some(request);}
@@ -3863,11 +3943,14 @@ impl Worker {
                     result?;
                     dirty = true;
                 }
+                progress = go_poll_lane.wait_progress(), if go_poll_lane.needs_poll() => {
+                    let _ = progress;
+                }
                 permit = tx.reserve(), if can_send => {
                     let permit = permit.map_err(|_| WorkerError::Transport)?;
                     let mut message = if let Some(message) = heartbeat_outbound.take() { message }
                     else if let Some(message)=machine_outbound.take() {message}
-                    else if let Some(message)=limits_outbound.take() {message}
+                    else if let Some(message)=go_poll::take_named_or_legacy(&mut go_poll_lane, &mut limits_outbound, &mut go_poll_take_limits) {message}
                     else if let Some(message)=suggest_outbound.take() {message}
                     else if let Some(message)=histories_outbound.take() {message}
                     else if let Some(message)=owner_outbound.take() {message}

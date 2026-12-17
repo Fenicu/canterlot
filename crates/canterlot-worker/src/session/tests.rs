@@ -1126,3 +1126,745 @@ fn versioned_reader_floor_preserves_generation_mismatch_and_rewrites() {
     assert_eq!(std::fs::read(root.path().join("hub.toml")).unwrap(), before);
     assert_eq!(store.restore_generation().unwrap(), Some(first));
 }
+
+mod go_poll_lane_tests {
+    use super::support;
+    use crate::go_profiles::GoProfiles;
+    use crate::machine::go_poll::{
+        GoPollOutcome, GoPollReply, GoPollRequest, GoUsagePoller, PollFailure,
+    };
+    use crate::machine::go_usage::{GoUsage, UsageError, WindowStatus, WindowUsage};
+    use crate::session::go_poll::{NamedGoPollPollerFactory, NamedGoPollStart};
+    use crate::session::{SessionState, Worker, WorkerError};
+    use canterlot_proto::limits::{valid_go_usage_poll, valid_go_usage_poll_result};
+    use canterlot_proto::worker::v1::{
+        ControlDown, ControlUp, GoUsagePoll, GoUsagePollFailureCode, GoUsagePollResult, Hello,
+        LimitObservation, LimitWindow, PollLimits, StreamKind, control_down, control_up,
+    };
+    use chrono::{DateTime, Utc};
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+    use tokio::sync::{mpsc, oneshot, watch};
+    use tonic::Status;
+    use uuid::Uuid;
+
+    const ACCOUNT: &str = "go-primary";
+    const PROFILE_ID: &str = "00000000-0000-4a00-8000-000000000005";
+    const BINDING_REVISION: &str = "00000000-0000-4000-8000-000000000006";
+    const ATTEMPT: u64 = 7;
+    const RESERVATIONS: usize = 4;
+
+    fn utc(text: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(text)
+            .expect("fixed UTC timestamp")
+            .with_timezone(&Utc)
+    }
+
+    fn simple_usage() -> GoUsage {
+        let window = |percent: u8, resets_at: &str| WindowUsage {
+            status: WindowStatus::Ok,
+            percent,
+            resets_at: utc(resets_at),
+        };
+        GoUsage {
+            rolling: window(0, "2026-12-17T17:00:00Z"),
+            weekly: window(30, "2026-12-21T00:00:00Z"),
+            monthly: window(50, "2027-01-01T00:00:00Z"),
+        }
+    }
+
+    struct GatedCall {
+        request: GoPollRequest,
+        release: oneshot::Sender<GoPollReply>,
+    }
+
+    struct ArmedDrop {
+        counter: Arc<AtomicUsize>,
+        armed: bool,
+    }
+
+    impl Drop for ArmedDrop {
+        fn drop(&mut self) {
+            if self.armed {
+                self.counter.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn gated_start(
+        calls: mpsc::UnboundedSender<GatedCall>,
+        started: Arc<AtomicUsize>,
+        cancelled: Arc<AtomicUsize>,
+    ) -> NamedGoPollStart {
+        Arc::new(move |request| {
+            started.fetch_add(1, Ordering::SeqCst);
+            let fallback = request.clone();
+            let calls = calls.clone();
+            let cancelled = Arc::clone(&cancelled);
+            Box::pin(async move {
+                let mut guard = ArmedDrop {
+                    counter: cancelled,
+                    armed: true,
+                };
+                let (release, wait) = oneshot::channel();
+                if calls.send(GatedCall { request, release }).is_err() {
+                    guard.armed = false;
+                    return GoPollReply {
+                        correlation: fallback.clone(),
+                        outcome: GoPollOutcome::Failure(PollFailure::Unavailable),
+                    };
+                }
+                let reply = wait.await.unwrap_or_else(|_| GoPollReply {
+                    correlation: fallback,
+                    outcome: GoPollOutcome::Failure(PollFailure::Unavailable),
+                });
+                guard.armed = false;
+                reply
+            })
+        })
+    }
+
+    fn worker_request_for(request: &GoUsagePoll) -> GoPollRequest {
+        GoPollRequest {
+            account: request.account.clone(),
+            profile_id: request.profile_id.clone(),
+            binding_revision: request.binding_revision.clone(),
+            attempt: request.attempt,
+            restore_generation: Uuid::parse_str(&request.restore_generation)
+                .expect("canonical restore UUID"),
+            connection_id: Uuid::parse_str(&request.connection_id)
+                .expect("canonical connection UUID"),
+        }
+    }
+
+    fn assert_result_correlation(result: &GoUsagePollResult, request: &GoUsagePoll) {
+        assert!(
+            result.account == request.account
+                && result.profile_id == request.profile_id
+                && result.binding_revision == request.binding_revision
+                && result.attempt == request.attempt
+                && result.restore_generation == request.restore_generation
+                && result.connection_id == request.connection_id,
+            "named result must retain exact request correlation"
+        );
+    }
+
+    fn request_for_hello(account: &str, attempt: u64, hello: &Hello) -> GoUsagePoll {
+        GoUsagePoll {
+            account: account.into(),
+            profile_id: PROFILE_ID.into(),
+            binding_revision: BINDING_REVISION.into(),
+            attempt,
+            restore_generation: hello.restore_generation.clone(),
+            connection_id: hello.connection_id.clone(),
+        }
+    }
+
+    fn send_success(call: GatedCall, fetched_at: DateTime<Utc>, usage: GoUsage) {
+        let reply = GoPollReply {
+            correlation: call.request,
+            outcome: GoPollOutcome::Success { fetched_at, usage },
+        };
+        assert!(call.release.send(reply).is_ok(), "release successful poll");
+    }
+
+    struct FixedLimitsSource;
+
+    #[async_trait::async_trait]
+    impl crate::machine::limits::LimitsSource for FixedLimitsSource {
+        async fn poll(&self, provider: &str) -> Vec<LimitObservation> {
+            vec![LimitObservation {
+                provider: provider.into(),
+                window: LimitWindow::FiveHour as i32,
+                used_permille: 420,
+                resets_at_ms: 1_797_450_000_000,
+                observed_machine_ms: 1,
+                ..Default::default()
+            }]
+        }
+    }
+
+    struct RunningWorker {
+        hub: support::ProtocolHub,
+        state: watch::Receiver<SessionState>,
+        stop: watch::Sender<bool>,
+        join: tokio::task::JoinHandle<Result<(), WorkerError>>,
+    }
+
+    async fn spawn_live_worker(hub: support::ProtocolHub, mut worker: Worker) -> RunningWorker {
+        let mut state = worker.state();
+        let (stop, shutdown) = watch::channel(false);
+        let join = tokio::spawn(worker.run(shutdown));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while *state.borrow_and_update() != SessionState::Live {
+                state.changed().await.expect("session state channel");
+            }
+        })
+        .await
+        .expect("worker must become live");
+        RunningWorker {
+            hub,
+            state,
+            stop,
+            join,
+        }
+    }
+
+    async fn start_worker_with_lane(start: NamedGoPollStart) -> RunningWorker {
+        let (hub, store) = support::ProtocolHub::start(support::Behavior {
+            capabilities: vec!["pilot_v1".into()],
+            ..Default::default()
+        })
+        .await;
+        let mut worker =
+            Worker::new(hub.config.clone(), store).with_limits_source(Arc::new(FixedLimitsSource));
+        worker.go_poll_test_enabled = true;
+        worker.go_poll_test_start = Some(start);
+        spawn_live_worker(hub, worker).await
+    }
+
+    async fn wait_live_again(worker: &mut RunningWorker) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while *worker.state.borrow_and_update() != SessionState::Live {
+                worker.state.changed().await.expect("session state channel");
+            }
+        })
+        .await
+        .expect("worker must become live again");
+    }
+
+    async fn next_control_hello(hub: &mut support::ProtocolHub) -> Hello {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let support::Observed::Hello(hello, _) = hub.event().await
+                    && hello.stream_kind == StreamKind::Control as i32
+                {
+                    return hello;
+                }
+            }
+        })
+        .await
+        .expect("control hello event")
+    }
+
+    async fn next_control_up<F>(hub: &mut support::ProtocolHub, mut wanted: F) -> ControlUp
+    where
+        F: FnMut(&ControlUp) -> bool,
+    {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let support::Observed::Control(message) = hub.event().await
+                    && wanted(&message)
+                {
+                    return message;
+                }
+            }
+        })
+        .await
+        .expect("expected control message")
+    }
+
+    async fn stop_worker(worker: RunningWorker) {
+        worker.stop.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(10), worker.join)
+            .await
+            .expect("worker stop must finish")
+            .expect("worker task")
+            .expect("worker run result");
+    }
+
+    async fn start_gated_worker() -> (
+        RunningWorker,
+        mpsc::UnboundedReceiver<GatedCall>,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+    ) {
+        let (calls_tx, calls_rx) = mpsc::unbounded_channel();
+        let started = Arc::new(AtomicUsize::new(0));
+        let cancelled = Arc::new(AtomicUsize::new(0));
+        let start = gated_start(calls_tx, Arc::clone(&started), Arc::clone(&cancelled));
+        let worker = start_worker_with_lane(start).await;
+        (worker, calls_rx, started, cancelled)
+    }
+
+    #[tokio::test]
+    async fn go_poll_lane_worker_sends_ordinary_limits_and_named_results_simultaneously() {
+        let (mut worker, mut calls, _started, _cancelled) = start_gated_worker().await;
+        let hello = next_control_hello(&mut worker.hub).await;
+        let request = request_for_hello(ACCOUNT, ATTEMPT, &hello);
+        assert!(
+            valid_go_usage_poll(&request),
+            "request fixture must be valid"
+        );
+        worker
+            .hub
+            .send(ControlDown {
+                msg: Some(control_down::Msg::GoUsagePoll(request.clone())),
+            })
+            .await;
+        let call = tokio::time::timeout(Duration::from_secs(5), calls.recv())
+            .await
+            .expect("named poll reaches lane exchange")
+            .expect("exchange channel");
+        assert!(
+            call.request == worker_request_for(&request),
+            "worker lane must pin exact request"
+        );
+        worker
+            .hub
+            .send(ControlDown {
+                msg: Some(control_down::Msg::PollLimits(PollLimits {
+                    provider: "opencode".into(),
+                    owner_refresh: false,
+                    account: String::new(),
+                })),
+            })
+            .await;
+        let report = next_control_up(&mut worker.hub, |message| {
+            matches!(message.msg, Some(control_up::Msg::LimitsReport(_)))
+        })
+        .await;
+        let Some(control_up::Msg::LimitsReport(report)) = report.msg else {
+            panic!("legacy LimitsReport required");
+        };
+        assert!(
+            report.observations.len() == 1 && report.observations[0].used_permille == 420,
+            "ordinary LimitsReport must arrive while named poll is blocked"
+        );
+        send_success(call, utc("2026-12-17T12:00:00Z"), simple_usage());
+        let reply = next_control_up(&mut worker.hub, |message| {
+            matches!(message.msg, Some(control_up::Msg::GoUsagePollResult(_)))
+        })
+        .await;
+        let Some(control_up::Msg::GoUsagePollResult(result)) = reply.msg else {
+            panic!("named GoUsagePollResult required");
+        };
+        assert!(
+            valid_go_usage_poll_result(&result),
+            "named result over control stream must validate"
+        );
+        assert!(
+            result.account == request.account
+                && result.profile_id == request.profile_id
+                && result.binding_revision == request.binding_revision
+                && result.attempt == request.attempt
+                && result.restore_generation == request.restore_generation
+                && result.connection_id == request.connection_id,
+            "named result must retain exact correlation"
+        );
+        stop_worker(worker).await;
+    }
+
+    #[tokio::test]
+    async fn go_poll_lane_worker_named_backpressure_keeps_heartbeats_and_limits_responsive() {
+        let (mut worker, mut calls, started, _cancelled) = start_gated_worker().await;
+        let hello = next_control_hello(&mut worker.hub).await;
+        let requests: Vec<_> = (0..=RESERVATIONS)
+            .map(|index| request_for_hello(&format!("slot-{index}"), index as u64 + 1, &hello))
+            .collect();
+        for request in &requests {
+            worker
+                .hub
+                .send(ControlDown {
+                    msg: Some(control_down::Msg::GoUsagePoll(request.clone())),
+                })
+                .await;
+        }
+        let mut active_calls = Vec::new();
+        for _ in 0..RESERVATIONS {
+            active_calls.push(
+                tokio::time::timeout(Duration::from_secs(5), calls.recv())
+                    .await
+                    .expect("active named poll call")
+                    .expect("exchange channel"),
+            );
+        }
+        let heartbeat = next_control_up(&mut worker.hub, |message| {
+            matches!(message.msg, Some(control_up::Msg::Heartbeat(_)))
+        })
+        .await;
+        assert!(
+            matches!(heartbeat.msg, Some(control_up::Msg::Heartbeat(_))),
+            "heartbeats must continue under named load"
+        );
+        assert!(
+            started.load(Ordering::SeqCst) == RESERVATIONS,
+            "only bounded active named polls may start"
+        );
+        assert!(
+            calls.try_recv().is_err(),
+            "over-capacity named request must not start exchange"
+        );
+        for call in active_calls {
+            send_success(call, utc("2026-12-17T12:00:00Z"), simple_usage());
+        }
+        let mut attempts = Vec::new();
+        for _ in 0..RESERVATIONS {
+            let reply = next_control_up(&mut worker.hub, |message| {
+                matches!(message.msg, Some(control_up::Msg::GoUsagePollResult(_)))
+            })
+            .await;
+            let Some(control_up::Msg::GoUsagePollResult(result)) = reply.msg else {
+                panic!("named result required");
+            };
+            assert!(
+                valid_go_usage_poll_result(&result),
+                "backpressure named result must validate"
+            );
+            attempts.push(result.attempt);
+        }
+        attempts.sort_unstable();
+        let expected: Vec<u64> = (1..=RESERVATIONS as u64).collect();
+        assert!(attempts == expected, "over-capacity attempt must not reply");
+        let sixth = request_for_hello("slot-late", 99, &hello);
+        worker
+            .hub
+            .send(ControlDown {
+                msg: Some(control_down::Msg::GoUsagePoll(sixth.clone())),
+            })
+            .await;
+        worker
+            .hub
+            .send(ControlDown {
+                msg: Some(control_down::Msg::PollLimits(PollLimits {
+                    provider: "opencode".into(),
+                    owner_refresh: false,
+                    account: String::new(),
+                })),
+            })
+            .await;
+        let sixth_call = tokio::time::timeout(Duration::from_secs(5), calls.recv())
+            .await
+            .expect("capacity frees for later named request")
+            .expect("exchange channel");
+        assert!(
+            sixth_call.request == worker_request_for(&sixth),
+            "released capacity must accept the next attempt"
+        );
+        let report = next_control_up(&mut worker.hub, |message| {
+            matches!(message.msg, Some(control_up::Msg::LimitsReport(_)))
+        })
+        .await;
+        assert!(
+            matches!(report.msg, Some(control_up::Msg::LimitsReport(_))),
+            "ordinary limits remain responsive under backpressure"
+        );
+        send_success(sixth_call, utc("2026-12-17T12:00:00Z"), simple_usage());
+        let reply = next_control_up(&mut worker.hub, |message| {
+            matches!(message.msg, Some(control_up::Msg::GoUsagePollResult(_)))
+        })
+        .await;
+        let Some(control_up::Msg::GoUsagePollResult(result)) = reply.msg else {
+            panic!("later named result required");
+        };
+        assert!(
+            valid_go_usage_poll_result(&result) && result.attempt == 99,
+            "later named result must be the correlated attempt"
+        );
+        stop_worker(worker).await;
+    }
+
+    #[tokio::test]
+    async fn go_poll_lane_worker_shutdown_cancels_blocked_named_poll_without_stale_result() {
+        let (mut worker, mut calls, _started, cancelled) = start_gated_worker().await;
+        let hello = next_control_hello(&mut worker.hub).await;
+        let request = request_for_hello(ACCOUNT, ATTEMPT, &hello);
+        worker
+            .hub
+            .send(ControlDown {
+                msg: Some(control_down::Msg::GoUsagePoll(request)),
+            })
+            .await;
+        let call = tokio::time::timeout(Duration::from_secs(5), calls.recv())
+            .await
+            .expect("blocked named poll call")
+            .expect("exchange channel");
+        assert!(
+            cancelled.load(Ordering::SeqCst) == 0,
+            "active named poll must not be cancelled while connected"
+        );
+        worker.stop.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(10), worker.join)
+            .await
+            .expect("worker stop must finish")
+            .expect("worker task")
+            .expect("worker run result");
+        assert!(
+            cancelled.load(Ordering::SeqCst) == 1,
+            "shutdown must drop the owned lane future"
+        );
+        assert!(
+            call.release
+                .send(GoPollReply {
+                    correlation: call.request,
+                    outcome: GoPollOutcome::Success {
+                        fetched_at: utc("2026-12-17T12:00:00Z"),
+                        usage: simple_usage(),
+                    },
+                })
+                .is_err(),
+            "stale result after shutdown must be rejected"
+        );
+        let mut saw_named = false;
+        while let Ok(support::Observed::Control(message)) = worker.hub.events.try_recv() {
+            if matches!(message.msg, Some(control_up::Msg::GoUsagePollResult(_))) {
+                saw_named = true;
+            }
+        }
+        assert!(!saw_named, "shutdown must not forward stale named result");
+    }
+
+    #[tokio::test]
+    async fn go_poll_factory_is_not_invoked_by_worker_new_or_legacy_connection() {
+        let (hub, store) = support::ProtocolHub::start(support::Behavior {
+            capabilities: vec!["pilot_v1".into()],
+            ..Default::default()
+        })
+        .await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let data_dir = hub.config.data_dir.clone();
+        let factory_calls = Arc::clone(&calls);
+        let factory: NamedGoPollPollerFactory = Arc::new(move || {
+            factory_calls.fetch_add(1, Ordering::SeqCst);
+            GoUsagePoller::new(GoProfiles::new(data_dir.clone())).map(Arc::new)
+        });
+        let mut worker = Worker::new_with_go_poll_factory(hub.config.clone(), store, factory)
+            .with_limits_source(Arc::new(FixedLimitsSource));
+        worker.go_poll_test_enabled = false;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "Worker::new must not eagerly create optional named Go poller"
+        );
+        let mut worker = spawn_live_worker(hub, worker).await;
+        let hello = next_control_hello(&mut worker.hub).await;
+        let request = request_for_hello(ACCOUNT, ATTEMPT, &hello);
+        worker
+            .hub
+            .send(ControlDown {
+                msg: Some(control_down::Msg::GoUsagePoll(request)),
+            })
+            .await;
+        worker
+            .hub
+            .send(ControlDown {
+                msg: Some(control_down::Msg::PollLimits(PollLimits {
+                    provider: "opencode".into(),
+                    owner_refresh: false,
+                    account: String::new(),
+                })),
+            })
+            .await;
+        let mut saw_named = false;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let support::Observed::Control(message) = worker.hub.event().await {
+                    match message.msg {
+                        Some(control_up::Msg::GoUsagePollResult(_)) => saw_named = true,
+                        Some(control_up::Msg::LimitsReport(_)) => break,
+                        _ => {}
+                    }
+                }
+            }
+        })
+        .await
+        .expect("legacy limits report barrier");
+        assert!(!saw_named, "disabled lane must not emit a named result");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "legacy connection must not create the named Go poller"
+        );
+        stop_worker(worker).await;
+    }
+
+    #[tokio::test]
+    async fn go_poll_factory_initializes_lazily_recovers_typed_unavailable_and_reuses_on_reconnect()
+    {
+        let (hub, store) = support::ProtocolHub::start(support::Behavior {
+            capabilities: vec!["pilot_v1".into()],
+            ..Default::default()
+        })
+        .await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let data_dir = hub.config.data_dir.clone();
+        let factory_calls = Arc::clone(&calls);
+        let factory: NamedGoPollPollerFactory = Arc::new(move || {
+            let attempt = factory_calls.fetch_add(1, Ordering::SeqCst);
+            if attempt == 0 {
+                return Err(UsageError::Unavailable);
+            }
+            GoUsagePoller::new(GoProfiles::new(data_dir.clone())).map(Arc::new)
+        });
+        let mut worker = Worker::new_with_go_poll_factory(hub.config.clone(), store, factory)
+            .with_limits_source(Arc::new(FixedLimitsSource));
+        worker.go_poll_test_enabled = true;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "Worker::new must not eagerly create optional named Go poller"
+        );
+        let mut worker = spawn_live_worker(hub, worker).await;
+        let hello = next_control_hello(&mut worker.hub).await;
+
+        let first = request_for_hello(ACCOUNT, ATTEMPT, &hello);
+        worker
+            .hub
+            .send(ControlDown {
+                msg: Some(control_down::Msg::GoUsagePoll(first.clone())),
+            })
+            .await;
+        let reply = next_control_up(&mut worker.hub, |message| {
+            matches!(message.msg, Some(control_up::Msg::GoUsagePollResult(_)))
+        })
+        .await;
+        let Some(control_up::Msg::GoUsagePollResult(result)) = reply.msg else {
+            panic!("typed unavailable result required");
+        };
+        assert!(valid_go_usage_poll_result(&result));
+        assert_result_correlation(&result, &first);
+        let Some(failure) = result.failure.as_ref() else {
+            panic!("client creation failure must be a typed failure");
+        };
+        assert!(
+            failure.code == GoUsagePollFailureCode::Unavailable as i32,
+            "client creation failure must map to Unavailable"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "first negotiated poll must create the poller once"
+        );
+
+        let second = request_for_hello(ACCOUNT, ATTEMPT + 1, &hello);
+        worker
+            .hub
+            .send(ControlDown {
+                msg: Some(control_down::Msg::GoUsagePoll(second.clone())),
+            })
+            .await;
+        let reply = next_control_up(&mut worker.hub, |message| {
+            matches!(message.msg, Some(control_up::Msg::GoUsagePollResult(_)))
+        })
+        .await;
+        let Some(control_up::Msg::GoUsagePollResult(result)) = reply.msg else {
+            panic!("retry result required");
+        };
+        assert!(valid_go_usage_poll_result(&result));
+        assert_result_correlation(&result, &second);
+        let Some(failure) = result.failure.as_ref() else {
+            panic!("missing private profile must be a typed failure");
+        };
+        assert!(
+            failure.code == GoUsagePollFailureCode::ProfileNotFound as i32,
+            "failed creation must not poison later polls"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "failed init must not be cached; next negotiated poll retries"
+        );
+
+        worker.hub.fail(Status::unavailable("drop")).await;
+        let hello = next_control_hello(&mut worker.hub).await;
+        wait_live_again(&mut worker).await;
+        assert!(
+            hello.connection_id != first.connection_id,
+            "reconnect must replace the authenticated connection context"
+        );
+        let third = request_for_hello(ACCOUNT, ATTEMPT + 2, &hello);
+        worker
+            .hub
+            .send(ControlDown {
+                msg: Some(control_down::Msg::GoUsagePoll(third.clone())),
+            })
+            .await;
+        let reply = next_control_up(&mut worker.hub, |message| {
+            matches!(message.msg, Some(control_up::Msg::GoUsagePollResult(_)))
+        })
+        .await;
+        let Some(control_up::Msg::GoUsagePollResult(result)) = reply.msg else {
+            panic!("reconnected result required");
+        };
+        assert!(valid_go_usage_poll_result(&result));
+        assert_result_correlation(&result, &third);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "reconnect must reuse the shared poller without creating another"
+        );
+        stop_worker(worker).await;
+    }
+
+    #[tokio::test]
+    async fn go_poll_lane_worker_reconnect_drops_old_future_and_never_forwards_stale_result() {
+        let (mut worker, mut calls, _started, cancelled) = start_gated_worker().await;
+        let hello = next_control_hello(&mut worker.hub).await;
+        let first = request_for_hello(ACCOUNT, ATTEMPT, &hello);
+        worker
+            .hub
+            .send(ControlDown {
+                msg: Some(control_down::Msg::GoUsagePoll(first)),
+            })
+            .await;
+        let stale_call = tokio::time::timeout(Duration::from_secs(5), calls.recv())
+            .await
+            .expect("blocked named poll call")
+            .expect("exchange channel");
+        worker.hub.fail(Status::unavailable("drop")).await;
+        let fresh_hello = next_control_hello(&mut worker.hub).await;
+        wait_live_again(&mut worker).await;
+        assert!(
+            cancelled.load(Ordering::SeqCst) == 1,
+            "reconnect must drop the old lane future"
+        );
+        assert!(
+            stale_call
+                .release
+                .send(GoPollReply {
+                    correlation: stale_call.request,
+                    outcome: GoPollOutcome::Success {
+                        fetched_at: utc("2026-12-17T12:00:00Z"),
+                        usage: simple_usage(),
+                    },
+                })
+                .is_err(),
+            "stale result after reconnect must be rejected"
+        );
+        let next = request_for_hello(ACCOUNT, ATTEMPT + 1, &fresh_hello);
+        worker
+            .hub
+            .send(ControlDown {
+                msg: Some(control_down::Msg::GoUsagePoll(next.clone())),
+            })
+            .await;
+        let call = tokio::time::timeout(Duration::from_secs(5), calls.recv())
+            .await
+            .expect("fresh named poll call")
+            .expect("exchange channel");
+        assert!(
+            call.request == worker_request_for(&next),
+            "fresh connection must pin its own request context"
+        );
+        send_success(call, utc("2026-12-17T12:00:00Z"), simple_usage());
+        let reply = next_control_up(&mut worker.hub, |message| {
+            matches!(message.msg, Some(control_up::Msg::GoUsagePollResult(_)))
+        })
+        .await;
+        let Some(control_up::Msg::GoUsagePollResult(result)) = reply.msg else {
+            panic!("fresh named result required");
+        };
+        assert!(valid_go_usage_poll_result(&result));
+        assert_result_correlation(&result, &next);
+        assert!(
+            fresh_hello.connection_id != hello.connection_id,
+            "new control connection must have a new connection id"
+        );
+        stop_worker(worker).await;
+    }
+}
