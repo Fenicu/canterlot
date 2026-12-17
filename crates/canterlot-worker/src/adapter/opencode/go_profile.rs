@@ -151,12 +151,29 @@ impl GoProfileBinding {
         trusted_mcp: Vec<TrustedMcpServer>,
         required_mcp: Vec<String>,
     ) -> Result<Self, &'static str> {
+        validate_allowed_models(&allowed_models)?;
+        validate_mcp(&trusted_mcp, &required_mcp)?;
+        Self::from_registry_paths(lease, allowed_models, trusted_mcp, required_mcp)
+    }
+
+    /// Привязка только для пробы каталога: выбранной модели ещё нет, но
+    /// проверенный корень профиля и файл ключа те же, что у основного хода.
+    pub(crate) fn from_registry_for_probe(
+        lease: &super::go_warmup::GoOpenCodeLease,
+    ) -> Result<Self, &'static str> {
+        Self::from_registry_paths(lease, Vec::new(), Vec::new(), Vec::new())
+    }
+
+    fn from_registry_paths(
+        lease: &super::go_warmup::GoOpenCodeLease,
+        allowed_models: Vec<String>,
+        trusted_mcp: Vec<TrustedMcpServer>,
+        required_mcp: Vec<String>,
+    ) -> Result<Self, &'static str> {
         let profile_root = lease.profile_root().to_path_buf();
         let key_file = lease.key_file().to_path_buf();
         validate_private_root(&profile_root)?;
         validate_key_file(&key_file, &profile_root)?;
-        validate_allowed_models(&allowed_models)?;
-        validate_mcp(&trusted_mcp, &required_mcp)?;
         Ok(Self {
             profile_root,
             key_file,
@@ -167,6 +184,26 @@ impl GoProfileBinding {
             trusted_mcp,
             required_mcp,
         })
+    }
+
+    /// Конфигурация короткой пробы каталога: только Go через файл ключа и
+    /// запрет остальных провайдеров; выбранной модели и служебных агентов нет.
+    pub(crate) fn build_probe_config(&self) -> Result<Value, &'static str> {
+        validate_private_root(&self.profile_root)?;
+        validate_key_file(&self.key_file, &self.profile_root)?;
+        Ok(json!({
+            "providers": {
+                "opencode-go": {
+                    "settings": {
+                        "apiKey": format!("{{file:{}}}", self.key_file.display()),
+                    }
+                }
+            },
+            "policies": [
+                {"action": "provider.use", "resource": "*", "effect": "deny"},
+                {"action": "provider.use", "resource": "opencode-go", "effect": "allow"},
+            ],
+        }))
     }
 
     pub fn with_model_variants(

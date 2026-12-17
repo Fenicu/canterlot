@@ -422,6 +422,47 @@ impl GoProfileProjection {
         {
             return Err(BINDING_INVALID);
         }
+        Self::create_inner(
+            runtime_root,
+            lease,
+            key,
+            execution_id,
+            generation,
+            session_env_dir,
+        )
+    }
+
+    /// Проекция короткой пробы каталога: та же приватная tmpfs-оболочка и
+    /// durable guard, но без выбранной модели и разрешённого списка запуска.
+    pub fn create_for_probe(
+        runtime_root: &Path,
+        lease: VerifiedGoProfile,
+        key: &[u8],
+        execution_id: Uuid,
+        generation: u64,
+        session_env_dir: PathBuf,
+    ) -> Result<Self, &'static str> {
+        Self::create_inner(
+            runtime_root,
+            lease,
+            key,
+            execution_id,
+            generation,
+            session_env_dir,
+        )
+    }
+
+    fn create_inner(
+        runtime_root: &Path,
+        lease: VerifiedGoProfile,
+        key: &[u8],
+        execution_id: Uuid,
+        generation: u64,
+        session_env_dir: PathBuf,
+    ) -> Result<Self, &'static str> {
+        let binding_account = lease.account().to_owned();
+        let binding_profile_id = lease.profile_id().to_owned();
+        let binding_revision = lease.binding_revision().to_owned();
         let base = open_projection_base(runtime_root)?;
         let mut created = None;
         for _ in 0..1024 {
@@ -506,9 +547,9 @@ impl GoProfileProjection {
             manifest: ProjectionManifest {
                 format: PROJECTION_FORMAT,
                 projection_id: projection_id.clone(),
-                account: binding.account().to_owned(),
-                profile_id: binding.profile_id().to_owned(),
-                binding_revision: binding.binding_revision().to_owned(),
+                account: binding_account,
+                profile_id: binding_profile_id,
+                binding_revision,
                 execution_id: execution_id.to_string(),
                 generation,
                 supervisor_pid,
@@ -569,6 +610,22 @@ impl GoProfileProjection {
         let bytes = serde_json::to_vec(&settings).map_err(|_| PROJECTION_FAILED)?;
         write_new_private(&self.agent_dir.join("settings.json"), &bytes, 0o600)?;
         mcp::write(owner, &self.agent_dir, &plan).map_err(|_| PROJECTION_FAILED)
+    }
+
+    /// Каталог короткой пробы: доверенные расширения и разрешённые настройки
+    /// владельца, но без его входа, моделей, инструкций, доверия и MCP.
+    pub fn write_probe_agent_files(&self, owner: &Path) -> Result<(), &'static str> {
+        for name in RESOURCES {
+            link_owner_item(owner, &self.agent_dir, name)?;
+        }
+        let owner_settings = match fs::read(owner.join("settings.json")) {
+            Ok(bytes) => serde_json::from_slice::<Value>(&bytes).ok(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return Err(PROJECTION_FAILED),
+        };
+        let settings = agentdir::filter_settings(owner_settings.as_ref(), SETTINGS_ALLOWLIST);
+        let bytes = serde_json::to_vec(&settings).map_err(|_| PROJECTION_FAILED)?;
+        write_new_private(&self.agent_dir.join("settings.json"), &bytes, 0o600)
     }
 
     /// Отметить попытку запуска до вызова spawn: после неё очистка проекции

@@ -1,0 +1,597 @@
+//! Проба каталога именованного профиля OpenCode Go без выбранной модели и без хода.
+//!
+//! Использует ту же приватную DataLayout профиля, очищенное окружение,
+//! политику Go-only и durable guard, что основной именованный запуск. Короткий
+//! сервер отдаёт только `/api/model`; временная пустая сессия (если CLI лениво
+//! наполняет каталог) не выбирает модель и не отправляет ввод.
+
+use std::{
+    collections::BTreeSet,
+    ffi::OsString,
+    fs,
+    os::unix::fs::DirBuilderExt as _,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+
+use canterlot_proto::go_declarations::valid_launch_model;
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, BufReader},
+    process::{Child, ChildStdin, ChildStdout, Command},
+    time::{Instant as TokioInstant, timeout},
+};
+use uuid::Uuid;
+
+use crate::{
+    adapter::{
+        cli_version::{CliVersion, DEFAULT_PROBE_DEADLINE},
+        opencode::{
+            go_profile::{self, GoProfileBinding},
+            go_warmup::{GoOpenCodeError, GoOpenCodeLease, OpenCodeIdentity, admit_with_warmup},
+            http::{Http, HttpError},
+            mcp,
+            process::parse_ready,
+            version::{self, LayerPolicy},
+        },
+    },
+    config::OpenCodeConfig,
+    containment::{Member, signal_member, start_ticks},
+    go_profiles::{GoProfileError, GoProfiles},
+};
+
+const GO_PREFIX: &str = "opencode-go/";
+const MAX_READY_LINE: usize = 64 * 1024;
+const READY_WAIT: Duration = Duration::from_secs(20);
+const MODEL_POLL: Duration = Duration::from_millis(100);
+const MODEL_QUIET: Duration = Duration::from_millis(1500);
+const MODEL_DEADLINE: Duration = Duration::from_secs(20);
+const REQUEST_WAIT: Duration = Duration::from_secs(10);
+const STOP_GRACE: Duration = Duration::from_secs(2);
+const KILL_WAIT: Duration = Duration::from_secs(2);
+
+/// Типизированный отказ пробы OpenCode; наружу не выходят пути, ключи и ответы.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenCodeCatalogError {
+    Missing,
+    Stale,
+    Uncertain,
+}
+
+impl OpenCodeCatalogError {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Missing => "go_catalog_opencode_missing",
+            Self::Stale => "go_catalog_opencode_stale",
+            Self::Uncertain => "go_catalog_opencode_uncertain",
+        }
+    }
+}
+
+fn map_profile_error(error: GoProfileError) -> OpenCodeCatalogError {
+    match error {
+        GoProfileError::NotFound
+        | GoProfileError::RevisionStale
+        | GoProfileError::RotationBusy
+        | GoProfileError::SourceMissing
+        | GoProfileError::SourceChanged
+        | GoProfileError::SourceLinked
+        | GoProfileError::SourceOverpermissive => OpenCodeCatalogError::Stale,
+        _ => OpenCodeCatalogError::Uncertain,
+    }
+}
+
+fn map_lifecycle_error(error: GoOpenCodeError) -> OpenCodeCatalogError {
+    match error {
+        GoOpenCodeError::ProfileMissing | GoOpenCodeError::RevisionStale => {
+            OpenCodeCatalogError::Stale
+        }
+        GoOpenCodeError::Source(profile) => map_profile_error(profile),
+        _ => OpenCodeCatalogError::Uncertain,
+    }
+}
+
+struct ProbeWork(PathBuf);
+
+impl Drop for ProbeWork {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn private_work_dir(data_dir: &Path) -> Result<ProbeWork, OpenCodeCatalogError> {
+    let path = data_dir.join(format!("go-catalog-open-{}", Uuid::now_v7().simple()));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&path)
+        .map_err(|_| OpenCodeCatalogError::Uncertain)?;
+    Ok(ProbeWork(path))
+}
+
+async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    stdout: &mut R,
+    limit: usize,
+    deadline: TokioInstant,
+) -> Result<Vec<u8>, OpenCodeCatalogError> {
+    let mut line = Vec::new();
+    loop {
+        let now = TokioInstant::now();
+        if now >= deadline {
+            return Err(OpenCodeCatalogError::Uncertain);
+        }
+        let available = match timeout(deadline - now, stdout.fill_buf()).await {
+            Ok(Ok(bytes)) => bytes,
+            _ => return Err(OpenCodeCatalogError::Uncertain),
+        };
+        if available.is_empty() {
+            return Err(OpenCodeCatalogError::Uncertain);
+        }
+        let (take, newline) = match available.iter().position(|byte| *byte == b'\n') {
+            Some(index) => (index + 1, true),
+            None => (available.len(), false),
+        };
+        // Предел проверяется до копирования: чужой кадр не раздувает память.
+        if line.len() + take > limit {
+            return Err(OpenCodeCatalogError::Uncertain);
+        }
+        line.extend_from_slice(&available[..take]);
+        stdout.consume(take);
+        if newline {
+            return Ok(line);
+        }
+    }
+}
+
+struct ProbeServer {
+    child: Option<Child>,
+    stdin: Option<ChildStdin>,
+    stdout: Option<BufReader<ChildStdout>>,
+    stdout_drain: Option<tokio::task::JoinHandle<()>>,
+    stderr_drain: Option<tokio::task::JoinHandle<()>>,
+    member: Option<Member>,
+}
+
+fn wait_proven<T>(result: Result<std::io::Result<T>, tokio::time::error::Elapsed>) -> bool {
+    matches!(result, Ok(Ok(_)))
+}
+
+async fn wait_reaped(child: &mut Child, limit: Duration) -> bool {
+    wait_proven(timeout(limit, child.wait()).await)
+}
+
+impl ProbeServer {
+    async fn stop(&mut self) -> bool {
+        self.stdin.take();
+        self.stdout.take();
+        if self.child.is_none() {
+            self.drop_drains();
+            return true;
+        }
+        let reaped = if let Some(child) = self.child.as_mut() {
+            wait_reaped(child, STOP_GRACE).await
+        } else {
+            false
+        };
+        if reaped {
+            self.child.take();
+            self.drop_drains();
+            return true;
+        }
+        if let Some(member) = &self.member {
+            let _ = signal_member(member, rustix::process::Signal::TERM);
+        }
+        let reaped = if let Some(child) = self.child.as_mut() {
+            wait_reaped(child, STOP_GRACE).await
+        } else {
+            false
+        };
+        if reaped {
+            self.child.take();
+            self.drop_drains();
+            return true;
+        }
+        if let Some(member) = &self.member {
+            let _ = signal_member(member, rustix::process::Signal::KILL);
+        }
+        let reaped = if let Some(child) = self.child.as_mut() {
+            wait_reaped(child, KILL_WAIT).await
+        } else {
+            false
+        };
+        self.child.take();
+        self.drop_drains();
+        reaped
+    }
+
+    fn drop_drains(&mut self) {
+        if let Some(task) = self.stdout_drain.take() {
+            task.abort();
+        }
+        if let Some(task) = self.stderr_drain.take() {
+            task.abort();
+        }
+    }
+
+    async fn ready_url(&mut self) -> Result<String, OpenCodeCatalogError> {
+        let Some(mut stdout) = self.stdout.take() else {
+            return Err(OpenCodeCatalogError::Uncertain);
+        };
+        let deadline = TokioInstant::now() + READY_WAIT;
+        let line = read_bounded_line(&mut stdout, MAX_READY_LINE, deadline).await?;
+        self.stdout_drain = Some(tokio::spawn(async move {
+            let mut sink = [0u8; 4096];
+            while matches!(stdout.read(&mut sink).await, Ok(count) if count > 0) {}
+        }));
+        parse_ready(String::from_utf8_lossy(&line).trim())
+            .map_err(|_| OpenCodeCatalogError::Uncertain)
+    }
+}
+
+impl Drop for ProbeServer {
+    fn drop(&mut self) {
+        self.stdin.take();
+        if let Some(member) = &self.member
+            && self.child.is_some()
+        {
+            let _ = signal_member(member, rustix::process::Signal::KILL);
+        }
+        self.drop_drains();
+    }
+}
+
+fn models_value_to_go_models(value: &Value) -> Result<Vec<String>, OpenCodeCatalogError> {
+    let Some(rows) = value.get("data").and_then(Value::as_array) else {
+        return Err(OpenCodeCatalogError::Uncertain);
+    };
+    let mut models = BTreeSet::new();
+    for row in rows {
+        let Some(object) = row.as_object() else {
+            return Err(OpenCodeCatalogError::Uncertain);
+        };
+        let Some(provider) = object.get("providerID").and_then(Value::as_str) else {
+            return Err(OpenCodeCatalogError::Uncertain);
+        };
+        let Some(id) = object.get("id").and_then(Value::as_str) else {
+            return Err(OpenCodeCatalogError::Uncertain);
+        };
+        if provider != "opencode-go" {
+            continue;
+        }
+        if object.get("enabled").and_then(Value::as_bool) == Some(false)
+            || object.get("status").and_then(Value::as_str) == Some("deprecated")
+        {
+            continue;
+        }
+        let qualified = format!("{GO_PREFIX}{id}");
+        if !valid_launch_model(&qualified) || !models.insert(qualified) {
+            // Повтор или порча записи Go — противоречивое доказательство.
+            return Err(OpenCodeCatalogError::Uncertain);
+        }
+    }
+    Ok(models.into_iter().collect())
+}
+
+async fn get_models(http: &Http, deadline: TokioInstant) -> Result<Value, OpenCodeCatalogError> {
+    loop {
+        let now = TokioInstant::now();
+        if now >= deadline {
+            return Err(OpenCodeCatalogError::Uncertain);
+        }
+        let limit = (deadline - now).min(REQUEST_WAIT);
+        match http.get("/api/model", limit).await {
+            Ok(reply) => return Ok(reply),
+            Err(HttpError::Status { status: 503, .. }) if TokioInstant::now() < deadline => {
+                tokio::time::sleep(MODEL_POLL).await;
+            }
+            Err(_) => return Err(OpenCodeCatalogError::Uncertain),
+        }
+    }
+}
+
+async fn fetch_until_quiet(
+    http: &Http,
+    deadline: TokioInstant,
+    session: &mut Option<String>,
+) -> Result<Vec<String>, OpenCodeCatalogError> {
+    let mut last: Option<Vec<String>> = None;
+    let mut changed_at = TokioInstant::now();
+    loop {
+        let now = TokioInstant::now();
+        if now >= deadline {
+            return Err(OpenCodeCatalogError::Uncertain);
+        }
+        let reply = get_models(http, deadline).await?;
+        let models = models_value_to_go_models(&reply)?;
+        if !models.is_empty() {
+            if last.as_deref() != Some(models.as_slice()) {
+                last = Some(models.clone());
+                changed_at = TokioInstant::now();
+            } else if changed_at.elapsed() >= MODEL_QUIET {
+                return Ok(models);
+            }
+        } else {
+            last = None;
+            changed_at = TokioInstant::now();
+            if session.is_none() {
+                let remaining = deadline.saturating_duration_since(TokioInstant::now());
+                if remaining.is_zero() {
+                    return Err(OpenCodeCatalogError::Uncertain);
+                }
+                let created = http
+                    .post("/api/session", &json!({}), remaining.min(REQUEST_WAIT))
+                    .await
+                    .map_err(|_| OpenCodeCatalogError::Uncertain)?;
+                *session = created
+                    .pointer("/data/id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                if session.is_none() {
+                    return Err(OpenCodeCatalogError::Uncertain);
+                }
+            }
+        }
+        tokio::time::sleep(MODEL_POLL).await;
+    }
+}
+
+async fn fetch_go_models(
+    http: &Http,
+    deadline: TokioInstant,
+) -> Result<Vec<String>, OpenCodeCatalogError> {
+    let mut session: Option<String> = None;
+    let result = fetch_until_quiet(http, deadline, &mut session).await;
+    if let Some(id) = session.take() {
+        let _ = http
+            .delete(&format!("/api/session/{id}"), &[], REQUEST_WAIT)
+            .await;
+    }
+    result
+}
+
+/// Получить полный список Go-моделей профиля у настоящего OpenCode.
+pub async fn probe_named_models(
+    cfg: &OpenCodeConfig,
+    profiles: &GoProfiles,
+    account: &str,
+    profile_id: &str,
+    binding_revision: &str,
+    data_dir: &Path,
+) -> Result<Vec<String>, OpenCodeCatalogError> {
+    let lease =
+        GoOpenCodeLease::from_registry_nonblocking(profiles, account, profile_id, binding_revision)
+            .map_err(map_lifecycle_error)?;
+    let work = private_work_dir(data_dir)?;
+    let exec_dir = work.0.join("exec");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&exec_dir)
+        .map_err(|_| OpenCodeCatalogError::Uncertain)?;
+    let binding = GoProfileBinding::from_registry_for_probe(&lease)
+        .map_err(|_| OpenCodeCatalogError::Uncertain)?;
+    let prepared = go_profile::prepare_profile_env(cfg, &binding, &exec_dir)
+        .await
+        .map_err(|_| OpenCodeCatalogError::Uncertain)?;
+    let version =
+        version::check_with_deadline(&cfg.executable, &prepared.env, DEFAULT_PROBE_DEADLINE)
+            .await
+            .map_err(|error| match error {
+                crate::adapter::cli_version::VersionError::NotFound => {
+                    OpenCodeCatalogError::Missing
+                }
+                _ => OpenCodeCatalogError::Uncertain,
+            })?;
+    let CliVersion::Verified(label) = &version else {
+        return Err(OpenCodeCatalogError::Uncertain);
+    };
+    let policy = LayerPolicy::for_label(label);
+    let config = binding
+        .build_probe_config()
+        .map_err(|_| OpenCodeCatalogError::Uncertain)?;
+    go_profile::write_config(&prepared.config_dir, &config)
+        .await
+        .map_err(|_| OpenCodeCatalogError::Uncertain)?;
+    let password = format!("go-catalog-{}", Uuid::now_v7());
+    let mut env = prepared.env;
+    env.push((
+        "OPENCODE_CONFIG_DIR".into(),
+        prepared.config_dir.into_os_string(),
+    ));
+    env.push(("OPENCODE_PASSWORD".into(), password.clone().into()));
+    if let Some(content) = mcp::probe_config_content(policy) {
+        env.push(("OPENCODE_CONFIG_CONTENT".into(), content.into()));
+    }
+    let layout = binding.layout();
+    let workdir = layout.tmp();
+    let database = layout.data_home().join("opencode").join("opencode.db");
+    let identity = OpenCodeIdentity::new(cfg.executable.clone(), label.clone(), database);
+    let admission = admit_with_warmup(lease.clone(), identity, env.clone(), workdir.clone())
+        .await
+        .map_err(map_lifecycle_error)?;
+    let spec = crate::go_profiles::GuardSpec::new(
+        crate::go_profiles::GuardHarness::Opencode,
+        Uuid::now_v7(),
+        1,
+        format!("discover-{}", Uuid::now_v7().simple()),
+    )
+    .map_err(map_profile_error)?
+    .with_role(crate::go_profiles::GuardRole::Server);
+    let mut guard = lease
+        .verified()
+        .reserve_process_guard(spec)
+        .map_err(map_profile_error)?;
+    let result = run_server_flow(cfg, &env, &workdir, &password, &lease, &mut guard).await;
+    let removed = guard.remove_after_proven_exit(lease.verified());
+    drop(admission);
+    match result {
+        Ok(models) if removed.is_ok() => Ok(models),
+        Ok(_) => Err(OpenCodeCatalogError::Uncertain),
+        Err(error) => Err(error),
+    }
+}
+
+async fn run_server_flow(
+    cfg: &OpenCodeConfig,
+    env: &[(OsString, OsString)],
+    workdir: &Path,
+    password: &str,
+    lease: &GoOpenCodeLease,
+    guard: &mut crate::go_profiles::ProfileProcessGuard,
+) -> Result<Vec<String>, OpenCodeCatalogError> {
+    let mut command = Command::new(&cfg.executable);
+    command
+        .env_clear()
+        .envs(env.iter().map(|(key, value)| (key, value)))
+        .args(["serve", "--stdio", "--port", "0"])
+        .current_dir(workdir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .process_group(0);
+    let child = command
+        .spawn()
+        .map_err(|_| OpenCodeCatalogError::Uncertain)?;
+    let pid = child.id().ok_or(OpenCodeCatalogError::Uncertain)?;
+    let ticks = start_ticks(pid).map_err(|_| OpenCodeCatalogError::Uncertain)?;
+    if ticks == 0 {
+        let mut proc = ProbeServer {
+            child: Some(child),
+            stdin: None,
+            stdout: None,
+            stdout_drain: None,
+            stderr_drain: None,
+            member: None,
+        };
+        let _ = proc.stop().await;
+        return Err(OpenCodeCatalogError::Uncertain);
+    }
+    let member = Member {
+        pid,
+        start_ticks: ticks,
+    };
+    let mut proc = ProbeServer {
+        child: Some(child),
+        stdin: None,
+        stdout: None,
+        stdout_drain: None,
+        stderr_drain: None,
+        member: Some(member),
+    };
+    if let Err(error) = guard.pin_process(
+        lease.verified(),
+        Member {
+            pid,
+            start_ticks: ticks,
+        },
+    ) {
+        let _ = proc.stop().await;
+        return Err(map_profile_error(error));
+    }
+    let (inp, outp, errp) = {
+        let child = proc.child.as_mut().expect("child present");
+        (child.stdin.take(), child.stdout.take(), child.stderr.take())
+    };
+    proc.stdin = inp;
+    proc.stdout = outp.map(BufReader::new);
+    proc.stderr_drain = errp.map(|mut stderr| {
+        tokio::spawn(async move {
+            let mut sink = [0u8; 4096];
+            while matches!(stderr.read(&mut sink).await, Ok(count) if count > 0) {}
+        })
+    });
+    let result = async {
+        let base = proc.ready_url().await?;
+        let http = Http::new(base, password.to_owned())
+            .await
+            .map_err(|_| OpenCodeCatalogError::Uncertain)?;
+        fetch_go_models(&http, TokioInstant::now() + MODEL_DEADLINE).await
+    }
+    .await;
+    let proven_exit = proc.stop().await;
+    drop(proc);
+    if !proven_exit {
+        return Err(OpenCodeCatalogError::Uncertain);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(id: &str) -> Value {
+        json!({
+            "id": id,
+            "providerID": "opencode-go",
+            "name": id,
+            "enabled": true,
+            "status": "active",
+        })
+    }
+
+    #[tokio::test]
+    async fn bounded_line_rejects_oversize_and_unterminated_without_allocation() {
+        let deadline = TokioInstant::now() + Duration::from_secs(1);
+        let mut unterminated = BufReader::new(&b"no newline"[..]);
+        assert_eq!(
+            read_bounded_line(&mut unterminated, MAX_READY_LINE, deadline).await,
+            Err(OpenCodeCatalogError::Uncertain)
+        );
+        let oversized = vec![b'x'; MAX_READY_LINE + 1];
+        let mut oversize = BufReader::new(&oversized[..]);
+        assert_eq!(
+            read_bounded_line(&mut oversize, MAX_READY_LINE, deadline).await,
+            Err(OpenCodeCatalogError::Uncertain)
+        );
+        let mut good = BufReader::new(&b"{}\n"[..]);
+        assert_eq!(
+            read_bounded_line(&mut good, MAX_READY_LINE, deadline).await,
+            Ok(b"{}\n".to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_proven_does_not_treat_wait_error_as_exit() {
+        assert!(!wait_proven::<()>(Ok(Err(std::io::Error::other(
+            "synthetic wait error"
+        )))));
+        let timed_out = tokio::time::timeout(
+            Duration::ZERO,
+            std::future::pending::<std::io::Result<()>>(),
+        )
+        .await;
+        assert!(!wait_proven(timed_out));
+    }
+
+    #[test]
+    fn parser_rejects_duplicate_or_malformed_go_evidence() {
+        let one = json!({"data": [row("deepseek-v4.1-flash")]});
+        assert_eq!(
+            models_value_to_go_models(&one).unwrap(),
+            vec!["opencode-go/deepseek-v4.1-flash"]
+        );
+        let duplicate = json!({"data": [row("deepseek-v4.1-flash"), row("deepseek-v4.1-flash")]});
+        assert_eq!(
+            models_value_to_go_models(&duplicate),
+            Err(OpenCodeCatalogError::Uncertain)
+        );
+        assert_eq!(
+            models_value_to_go_models(&json!({"data": [{"providerID": "opencode-go"}]})),
+            Err(OpenCodeCatalogError::Uncertain)
+        );
+        assert_eq!(
+            models_value_to_go_models(&json!({"data": ["bad"]})),
+            Err(OpenCodeCatalogError::Uncertain)
+        );
+        let disabled =
+            json!({"data": [{"id": "x", "providerID": "opencode-go", "enabled": false}]});
+        assert_eq!(models_value_to_go_models(&disabled), Ok(Vec::new()));
+        let other = json!({"id": "zen", "providerID": "opencode", "enabled": true});
+        let mixed = json!({"data": [other, row("deepseek-v4.1-flash")]});
+        assert_eq!(
+            models_value_to_go_models(&mixed).unwrap(),
+            vec!["opencode-go/deepseek-v4.1-flash"]
+        );
+    }
+}

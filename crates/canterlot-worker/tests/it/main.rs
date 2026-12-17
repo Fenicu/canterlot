@@ -107,6 +107,9 @@ mod exec_e2e;
 mod exec_media;
 mod fatal_exit;
 mod git_facts;
+mod go_catalog_discovery;
+#[cfg(feature = "opencode-live")]
+mod go_catalog_live;
 mod go_declarations;
 mod go_profiles;
 mod hub_dial;

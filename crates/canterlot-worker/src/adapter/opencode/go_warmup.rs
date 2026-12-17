@@ -8,7 +8,7 @@
 //! замка реестра.
 
 use crate::{
-    containment::Member,
+    containment::{Member, signal_member},
     go_profiles::{
         GoProfileError, GoProfiles, GuardHarness, GuardRole, GuardSpec, OpenCodeGuardState,
         ProfileProcessGuard, VerifiedGoProfile,
@@ -117,6 +117,24 @@ impl GoOpenCodeLease {
         let verified = profiles
             .acquire_pinned(account, profile_id, binding_revision)
             .map_err(map_profile_error)?;
+        Self::from_verified(verified)
+    }
+
+    /// Неблокирующая привязка фоновой пробы каталога: занятый замок профиля
+    /// сообщается как `RotationBusy`, а не удерживает исполнитель.
+    pub fn from_registry_nonblocking(
+        profiles: &GoProfiles,
+        account: &str,
+        profile_id: &str,
+        binding_revision: &str,
+    ) -> Result<Self, GoOpenCodeError> {
+        let verified = profiles
+            .acquire_pinned_nonblocking(account, profile_id, binding_revision)
+            .map_err(map_profile_error)?;
+        Self::from_verified(verified)
+    }
+
+    fn from_verified(verified: VerifiedGoProfile) -> Result<Self, GoOpenCodeError> {
         if !verified.harnesses().iter().any(|name| name == "opencode") {
             return Err(GoOpenCodeError::HarnessDisabled);
         }
@@ -1395,28 +1413,41 @@ impl GoRegistryRuntime {
         revalidate_go_source(&lease)
             .await
             .map_err(|error| error.code())?;
-        let lifecycle = GoOpenCodeLifecycle::new(lease.profile_root().to_path_buf())
+        let admission = admit_with_warmup(lease, identity, env, workdir)
+            .await
             .map_err(|error| error.code())?;
-        let cancel = Arc::new(AtomicBool::new(false));
-        let guard = CancelWarmup(cancel.clone());
-        let executor = RegistryWarmup {
-            env,
-            workdir,
-            cancel,
-        };
-        let result =
-            tokio::task::spawn_blocking(move || lifecycle.admit(&lease, &identity, &executor))
-                .await;
-        let admission = match result {
-            Ok(Ok(admission)) => admission,
-            Ok(Err(error)) => return Err(error.code()),
-            Err(_) => return Err(GoOpenCodeError::WarmupFailed.code()),
-        };
-        drop(guard);
         self.admission = Some(admission);
         self.lease = None;
         Ok(())
     }
+}
+
+/// Общий отменяемый прогрев под замками поколения. При отмене будущего
+/// будильник `CancelWarmup` взводит флаг, и ожидающий замок или процесс
+/// прогрева прекращается, не публикуя отметку готовности.
+pub(crate) async fn admit_with_warmup(
+    lease: GoOpenCodeLease,
+    identity: OpenCodeIdentity,
+    env: Vec<(OsString, OsString)>,
+    workdir: PathBuf,
+) -> Result<ReadyAdmission, GoOpenCodeError> {
+    let lifecycle = GoOpenCodeLifecycle::new(lease.profile_root().to_path_buf())?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let guard = CancelWarmup(cancel.clone());
+    let executor = RegistryWarmup {
+        env,
+        workdir,
+        cancel,
+    };
+    let result =
+        tokio::task::spawn_blocking(move || lifecycle.admit(&lease, &identity, &executor)).await;
+    let admission = match result {
+        Ok(Ok(admission)) => admission,
+        Ok(Err(error)) => return Err(error),
+        Err(_) => return Err(GoOpenCodeError::WarmupFailed),
+    };
+    drop(guard);
+    Ok(admission)
 }
 
 struct CancelWarmup(Arc<AtomicBool>);
@@ -1477,16 +1508,43 @@ fn read_warmup_ready<R: std::io::BufRead>(
     }
 }
 
+fn wait_child_bounded(child: &mut Child, limit: Duration) -> Option<std::process::ExitStatus> {
+    let deadline = Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => {}
+            Err(_) => return None,
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 impl RegistryWarmup {
     fn finish(
         mut child: Child,
         stdin: Option<std::process::ChildStdin>,
         stdout: Option<std::process::ChildStdout>,
+        member: Option<Member>,
     ) -> Option<std::process::ExitStatus> {
         drop(stdin);
         drop(stdout);
-        let _ = child.kill();
-        child.wait().ok()
+        if let Some(status) = child.try_wait().ok().flatten() {
+            return Some(status);
+        }
+        if let Some(member) = &member {
+            let _ = signal_member(member, rustix::process::Signal::TERM);
+        }
+        if let Some(status) = wait_child_bounded(&mut child, Duration::from_secs(2)) {
+            return Some(status);
+        }
+        if let Some(member) = &member {
+            let _ = signal_member(member, rustix::process::Signal::KILL);
+        }
+        wait_child_bounded(&mut child, Duration::from_secs(2))
     }
 }
 
@@ -1562,33 +1620,40 @@ impl RegistryWarmup {
             // Ошибка spawn после возможного создания процесса оставляет prepared guard.
             Err(_) => return WarmupOutcome::Failed,
         };
+        let pid = child.id();
+        let member = crate::containment::start_ticks(pid)
+            .ok()
+            .filter(|ticks| *ticks != 0)
+            .map(|ticks| Member {
+                pid,
+                start_ticks: ticks,
+            });
         if let Some(guard) = guard.take() {
-            let pid = child.id();
-            let pinned = crate::containment::start_ticks(pid)
-                .ok()
-                .is_some_and(|ticks| guard.pin_process(pid, ticks).is_ok());
+            let pinned = member
+                .as_ref()
+                .is_some_and(|member| guard.pin_process(member.pid, member.start_ticks).is_ok());
             if !pinned {
                 let stdin = child.stdin.take();
                 let stdout = child.stdout.take();
-                let _ = Self::finish(child, stdin, stdout);
+                let _ = Self::finish(child, stdin, stdout, member);
                 return WarmupOutcome::Failed;
             }
         }
         let stdin = child.stdin.take();
         let mut stdout = child.stdout.take();
         let Some(data) = stdout.as_mut() else {
-            let _ = Self::finish(child, stdin, stdout);
+            let _ = Self::finish(child, stdin, stdout, member);
             return WarmupOutcome::Failed;
         };
         let flags = match rustix::fs::fcntl_getfl(&*data) {
             Ok(flags) => flags,
             Err(_) => {
-                let _ = Self::finish(child, stdin, stdout);
+                let _ = Self::finish(child, stdin, stdout, member);
                 return WarmupOutcome::Failed;
             }
         };
         if rustix::fs::fcntl_setfl(&*data, flags | OFlags::NONBLOCK).is_err() {
-            let _ = Self::finish(child, stdin, stdout);
+            let _ = Self::finish(child, stdin, stdout, member);
             return WarmupOutcome::Failed;
         }
         let limit = usize::try_from(super::process::MAX_READY_LINE).unwrap_or(usize::MAX);
@@ -1640,7 +1705,7 @@ impl RegistryWarmup {
             }
         }
         if aborted || !ready {
-            let _ = Self::finish(child, stdin, stdout);
+            let _ = Self::finish(child, stdin, stdout, member.clone());
             return if aborted {
                 WarmupOutcome::Aborted
             } else {
@@ -1671,7 +1736,7 @@ impl RegistryWarmup {
             thread::sleep(Duration::from_millis(10));
         }
         if status.is_none() {
-            let status_after = Self::finish(child, None, None);
+            let status_after = Self::finish(child, None, None, member.clone());
             if cancelled {
                 return WarmupOutcome::Aborted;
             }

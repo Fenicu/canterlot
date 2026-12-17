@@ -88,13 +88,13 @@ fn source_state(state: &str) -> GoSourceState {
     }
 }
 
-fn valid_profile_shape(profile: &PublicProfile) -> bool {
+pub(crate) fn valid_profile_shape(profile: &PublicProfile) -> bool {
     valid_account(&profile.account)
         && canonical_uuid(&profile.profile_id)
         && canonical_uuid(&profile.binding_revision)
 }
 
-fn allowed_harnesses(profile: &PublicProfile) -> Vec<String> {
+pub(crate) fn allowed_harnesses(profile: &PublicProfile) -> Vec<String> {
     let mut harnesses: BTreeSet<&str> = BTreeSet::new();
     for harness in &profile.harnesses {
         if matches!(harness.as_str(), "pi" | "opencode") {

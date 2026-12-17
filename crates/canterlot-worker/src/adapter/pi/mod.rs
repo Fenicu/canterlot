@@ -12,6 +12,7 @@ pub mod context;
 pub mod events;
 pub mod failure;
 pub mod gate;
+pub mod go_catalog;
 pub mod go_profile;
 pub mod input;
 pub mod install;

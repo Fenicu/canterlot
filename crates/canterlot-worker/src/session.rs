@@ -47,6 +47,7 @@ use crate::{
 
 mod catalog;
 mod data;
+mod go_catalog;
 mod go_poll;
 
 /// Код выхода, когда хранилище снова доступно для записи: служба должна
@@ -1067,6 +1068,12 @@ pub struct Worker {
     go_poll_test_start: Option<go_poll::NamedGoPollStart>,
     #[cfg(feature = "test-seams")]
     go_catalog_source: Option<std::sync::Arc<dyn crate::machine::go_discovery::GoCatalogDiscovery>>,
+    #[cfg(feature = "test-seams")]
+    go_catalog_prober: Option<std::sync::Arc<dyn crate::machine::go_catalog::GoCatalogProber>>,
+    #[cfg(feature = "test-seams")]
+    go_catalog_schedule: Option<crate::machine::go_catalog::GoCatalogSchedule>,
+    /// Триггер немедленного обновления каталогов Go после переподключения.
+    go_catalog_refresh: Option<std::sync::Arc<tokio::sync::Notify>>,
 }
 
 type MetricsFuture = Pin<
@@ -1386,6 +1393,11 @@ impl Worker {
             go_poll_test_start: None,
             #[cfg(feature = "test-seams")]
             go_catalog_source: None,
+            #[cfg(feature = "test-seams")]
+            go_catalog_prober: None,
+            #[cfg(feature = "test-seams")]
+            go_catalog_schedule: None,
+            go_catalog_refresh: None,
         }
     }
 
@@ -1393,18 +1405,6 @@ impl Worker {
         self.limits_cache.clone()
     }
 
-    /// Источник доказательств каталогов профилей Go для штатного пути сборки
-    /// объявлений: в выпуске по умолчанию честно неподдерживаемый, тестовый шов
-    /// подменяет его только при включённом рубильнике.
-    fn active_go_catalog_source(
-        &self,
-    ) -> std::sync::Arc<dyn crate::machine::go_discovery::GoCatalogDiscovery> {
-        #[cfg(feature = "test-seams")]
-        if let Some(source) = &self.go_catalog_source {
-            return std::sync::Arc::clone(source);
-        }
-        std::sync::Arc::new(crate::machine::go_discovery::UnsupportedCatalogDiscovery)
-    }
     pub fn with_limits_source(
         mut self,
         source: std::sync::Arc<dyn crate::machine::limits::LimitsSource>,
@@ -1435,6 +1435,27 @@ impl Worker {
         source: std::sync::Arc<dyn crate::machine::go_discovery::GoCatalogDiscovery>,
     ) -> Self {
         self.go_catalog_source = Some(source);
+        self
+    }
+
+    /// Тестовый шов: синтетический исполнитель проб на пути настоящего
+    /// конвейера обновления, а не подмена готовых объявлений.
+    #[cfg(feature = "test-seams")]
+    pub fn with_go_catalog_prober(
+        mut self,
+        prober: std::sync::Arc<dyn crate::machine::go_catalog::GoCatalogProber>,
+    ) -> Self {
+        self.go_catalog_prober = Some(prober);
+        self
+    }
+
+    /// Тестовый шов: короткое расписание обновления без долгих пауз.
+    #[cfg(feature = "test-seams")]
+    pub fn with_go_catalog_schedule(
+        mut self,
+        schedule: crate::machine::go_catalog::GoCatalogSchedule,
+    ) -> Self {
+        self.go_catalog_schedule = Some(schedule);
         self
     }
 
@@ -1490,6 +1511,43 @@ impl Worker {
         })
     }
 
+    async fn start_go_declarations(&mut self, shutdown: watch::Receiver<bool>) {
+        #[cfg(feature = "test-seams")]
+        let prober = self.go_catalog_prober.clone();
+        #[cfg(not(feature = "test-seams"))]
+        let prober: Option<
+            std::sync::Arc<dyn crate::machine::go_catalog::GoCatalogProber>,
+        > = None;
+        let prober = prober.unwrap_or_else(|| {
+            std::sync::Arc::new(go_catalog::RealGoCatalogProber::new(self.config.clone()))
+        });
+        #[cfg(feature = "test-seams")]
+        let schedule = self.go_catalog_schedule.clone();
+        #[cfg(not(feature = "test-seams"))]
+        let schedule: Option<crate::machine::go_catalog::GoCatalogSchedule> = None;
+        let schedule = schedule.unwrap_or_else(|| {
+            crate::machine::go_catalog::GoCatalogSchedule::for_config(&self.config)
+        });
+        let pipeline = std::sync::Arc::new(
+            crate::machine::go_catalog::GoCatalogPipeline::new(prober)
+                .with_schedule(schedule.clone()),
+        );
+        let profiles = crate::go_profiles::GoProfiles::new(self.config.data_dir.clone());
+        go_catalog::initial_publish(&profiles, &self.config, &self.catalogs, &pipeline).await;
+        let refresh = std::sync::Arc::new(tokio::sync::Notify::new());
+        self.go_catalog_refresh = Some(std::sync::Arc::clone(&refresh));
+        self.catalog_tasks
+            .push(tokio::spawn(go_catalog::run_refresh_loop(
+                pipeline,
+                profiles,
+                self.config.clone(),
+                self.catalogs.clone(),
+                schedule,
+                shutdown,
+                refresh,
+            )));
+    }
+
     pub async fn run(mut self, shutdown: watch::Receiver<bool>) -> Result<(), WorkerError> {
         let result = self.run_inner(shutdown).await;
         let tasks = std::mem::take(&mut self.catalog_tasks);
@@ -1532,36 +1590,44 @@ impl Worker {
         self.catalogs.restore_opencode_filter(&self.config);
         self.catalogs.restore_opencode_auth(&self.config);
         if self.release.go_declarations() {
-            use crate::machine::go_discovery::{GoDiscoveryError, declarations_from_status};
-            let profiles = crate::go_profiles::GoProfiles::new(self.config.data_dir.clone());
-            let source = self.active_go_catalog_source();
-            let declarations = tokio::task::spawn_blocking(move || {
-                profiles
-                    .status()
-                    .ok()
-                    .map(|status| declarations_from_status(&status, source.as_ref()))
-            })
-            .await;
-            match declarations {
-                Ok(Some(Ok(declarations))) => {
-                    self.catalogs
-                        .set_go_declarations(&self.config, Some(declarations));
+            #[cfg(feature = "test-seams")]
+            let legacy_source = self.go_catalog_source.clone();
+            #[cfg(feature = "test-seams")]
+            if let Some(source) = legacy_source {
+                use crate::machine::go_discovery::{GoDiscoveryError, declarations_from_status};
+                let profiles = crate::go_profiles::GoProfiles::new(self.config.data_dir.clone());
+                let declarations = tokio::task::spawn_blocking(move || {
+                    profiles
+                        .status()
+                        .ok()
+                        .map(|status| declarations_from_status(&status, source.as_ref()))
+                })
+                .await;
+                match declarations {
+                    Ok(Some(Ok(declarations))) => {
+                        self.catalogs
+                            .set_go_declarations(&self.config, Some(declarations));
+                    }
+                    Ok(Some(Err(GoDiscoveryError::OverCapacity))) => {
+                        tracing::warn!(
+                            kind = "go_declarations_over_capacity",
+                            "Go profile declarations exceed hub bounds; withholding snapshot"
+                        );
+                        self.catalogs.set_go_declarations(&self.config, None);
+                    }
+                    Ok(None) | Err(_) => {
+                        tracing::warn!(
+                            kind = "go_declarations_discovery_failed",
+                            "Go profile registry unavailable; withholding snapshot"
+                        );
+                        self.catalogs.set_go_declarations(&self.config, None);
+                    }
                 }
-                Ok(Some(Err(GoDiscoveryError::OverCapacity))) => {
-                    tracing::warn!(
-                        kind = "go_declarations_over_capacity",
-                        "Go profile declarations exceed hub bounds; withholding snapshot"
-                    );
-                    self.catalogs.set_go_declarations(&self.config, None);
-                }
-                Ok(None) | Err(_) => {
-                    tracing::warn!(
-                        kind = "go_declarations_discovery_failed",
-                        "Go profile registry unavailable; withholding snapshot"
-                    );
-                    self.catalogs.set_go_declarations(&self.config, None);
-                }
+            } else {
+                self.start_go_declarations(shutdown.clone()).await;
             }
+            #[cfg(not(feature = "test-seams"))]
+            self.start_go_declarations(shutdown.clone()).await;
         }
         let mut catalogs = catalog::CatalogState::default();
         let mut retry = Vec::new();
@@ -3038,6 +3104,9 @@ impl Worker {
                 }) as std::sync::Arc<dyn crate::exec::AgentCaller>
             }));
         self.manager.as_ref().unwrap().set_enabled(exec_enabled);
+        if let Some(refresh) = &self.go_catalog_refresh {
+            refresh.notify_one();
+        }
         self.transition(SessionState::Reconciling);
         check_generation(generation, &accepted)?;
         let withheld_cj = cj_pilot && !pilot;

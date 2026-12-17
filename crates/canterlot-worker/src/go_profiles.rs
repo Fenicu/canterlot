@@ -956,12 +956,25 @@ impl GoProfiles {
     }
 
     pub fn status(&self) -> Result<PublicStatus, GoProfileError> {
+        self.status_mode(FlockMode::Blocking)
+    }
+
+    /// Неблокирующий снимок для фонового обновления объявлений: занятый замок
+    /// реестра или профиля не должен задерживать пульт и отчёт машины.
+    pub(crate) fn status_nonblocking(&self) -> Result<PublicStatus, GoProfileError> {
+        self.status_mode(FlockMode::NonBlocking)
+    }
+
+    fn status_mode(&self, mode: FlockMode) -> Result<PublicStatus, GoProfileError> {
         let Some(registry) = self.open_registry(false)? else {
             return Ok(PublicStatus {
                 profiles: Vec::new(),
             });
         };
-        let _snapshot = registry.lock_shared()?;
+        let _snapshot = match mode {
+            FlockMode::Blocking => registry.lock_shared()?,
+            FlockMode::NonBlocking => registry.lock_shared_mode(mode)?,
+        };
         let manifest = registry.load_manifest_locked()?;
         let profiles_fd = registry.open_profiles(false)?;
         let mut profiles = Vec::with_capacity(manifest.profiles.len());
