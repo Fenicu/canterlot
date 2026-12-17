@@ -1530,6 +1530,10 @@ fn versioned_hub_text(generation: Uuid) -> String {
     format!("restore_generation = {{ version = 2, uuid = \"{generation}\" }}\n")
 }
 
+fn floor_three_hub_text(generation: Uuid) -> String {
+    format!("restore_generation = {{ version = 3, uuid = \"{generation}\" }}\n")
+}
+
 #[test]
 fn reader_floor_transition_matches_versioned_shape_and_survives_old_reader_reopen() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -1653,7 +1657,7 @@ fn invalid_or_contradictory_reader_floor_metadata_fails_before_reconcile() {
         (
             "unknown version",
             Some(format!(
-                "restore_generation = {{ version = 3, uuid = \"{generation}\" }}\n"
+                "restore_generation = {{ version = 4, uuid = \"{generation}\" }}\n"
             )),
             None,
         ),
@@ -1702,14 +1706,34 @@ fn invalid_or_contradictory_reader_floor_metadata_fails_before_reconcile() {
             Some("version = 2\n".into()),
         ),
         (
+            "plain plus floor three witness",
+            Some(plain.clone()),
+            Some("version = 3\n".into()),
+        ),
+        (
             "missing hub plus witness",
             None,
             Some("version = 2\n".into()),
         ),
         (
-            "unknown witness version",
+            "missing hub plus floor three witness",
+            None,
+            Some("version = 3\n".into()),
+        ),
+        (
+            "v2 primary plus v3 witness",
             Some(versioned.clone()),
             Some("version = 3\n".into()),
+        ),
+        (
+            "unknown witness version",
+            Some(versioned.clone()),
+            Some("version = 4\n".into()),
+        ),
+        (
+            "floor three primary plus unknown witness version",
+            Some(floor_three_hub_text(generation)),
+            Some("version = 4\n".into()),
         ),
         (
             "witness unknown field",
@@ -1868,4 +1892,276 @@ fn reader_floor_transition_runs_after_installer_lock_release() {
         fs::read(dir.path().join(READER_FLOOR_WITNESS)).unwrap(),
         b"version = 2\n"
     );
+}
+
+#[test]
+fn legacy_floor_two_metadata_stays_floor_two_without_named_data() {
+    let dir = private_dir();
+    let generation = Uuid::now_v7();
+    let next = Uuid::now_v7();
+    fs::write(dir.path().join("hub.toml"), versioned_hub_text(generation)).unwrap();
+    fs::write(dir.path().join(READER_FLOOR_WITNESS), b"version = 2\n").unwrap();
+
+    let mut store = WorkerStore::open(dir.path()).unwrap();
+    assert_eq!(store.restore_generation().unwrap(), Some(generation));
+    store.ensure_bound_reader_floor().unwrap();
+    assert_eq!(
+        fs::read_to_string(dir.path().join("hub.toml")).unwrap(),
+        versioned_hub_text(generation)
+    );
+    assert_eq!(
+        fs::read(dir.path().join(READER_FLOOR_WITNESS)).unwrap(),
+        b"version = 2\n"
+    );
+
+    store.set_restore_generation(next).unwrap();
+    assert_eq!(store.restore_generation().unwrap(), Some(next));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("hub.toml")).unwrap(),
+        versioned_hub_text(next)
+    );
+    assert_eq!(
+        fs::read(dir.path().join(READER_FLOOR_WITNESS)).unwrap(),
+        b"version = 2\n"
+    );
+    drop(store);
+    let reopened = WorkerStore::open(dir.path()).unwrap();
+    assert_eq!(reopened.restore_generation().unwrap(), Some(next));
+}
+
+#[test]
+fn floor_three_primary_without_witness_imposes_three_and_finishes_witness_only_on_confirmation() {
+    let dir = private_dir();
+    let generation = Uuid::now_v7();
+    let hub = floor_three_hub_text(generation);
+    let hub_path = dir.path().join("hub.toml");
+    let witness_path = dir.path().join(READER_FLOOR_WITNESS);
+    fs::write(&hub_path, &hub).unwrap();
+
+    let read = WorkerStore::open(dir.path()).expect("sound floor three primary must open");
+    assert_eq!(read.restore_generation().unwrap(), Some(generation));
+    assert_eq!(fs::read_to_string(&hub_path).unwrap(), hub);
+    assert!(
+        !witness_path.exists(),
+        "mere read must not finish the missing witness"
+    );
+    drop(read);
+
+    let mut reopened =
+        WorkerStore::open(dir.path()).expect("floor three primary without witness still opens");
+    assert_eq!(reopened.restore_generation().unwrap(), Some(generation));
+    assert!(!witness_path.exists());
+    reopened.ensure_bound_reader_floor().unwrap();
+    assert_eq!(fs::read_to_string(&hub_path).unwrap(), hub);
+    assert_eq!(fs::read(&witness_path).unwrap(), b"version = 3\n");
+    drop(reopened);
+
+    let mut opened = WorkerStore::open(dir.path()).unwrap();
+    assert_eq!(opened.restore_generation().unwrap(), Some(generation));
+    opened.ensure_bound_reader_floor().unwrap();
+    assert_eq!(fs::read_to_string(&hub_path).unwrap(), hub);
+    assert_eq!(fs::read(&witness_path).unwrap(), b"version = 3\n");
+}
+
+#[test]
+fn floor_three_primary_with_stale_floor_two_witness_imposes_three_until_confirmation() {
+    let dir = private_dir();
+    let generation = Uuid::now_v7();
+    let hub = floor_three_hub_text(generation);
+    let hub_path = dir.path().join("hub.toml");
+    let witness_path = dir.path().join(READER_FLOOR_WITNESS);
+    fs::write(&hub_path, &hub).unwrap();
+    fs::write(&witness_path, b"version = 2\n").unwrap();
+
+    let read =
+        WorkerStore::open(dir.path()).expect("floor three primary wins stale floor two witness");
+    assert_eq!(read.restore_generation().unwrap(), Some(generation));
+    assert_eq!(fs::read_to_string(&hub_path).unwrap(), hub);
+    assert_eq!(fs::read(&witness_path).unwrap(), b"version = 2\n");
+    drop(read);
+
+    let mut reopened = WorkerStore::open(dir.path())
+        .expect("floor three primary with stale witness remains floor three");
+    assert_eq!(reopened.restore_generation().unwrap(), Some(generation));
+    assert_eq!(fs::read(&witness_path).unwrap(), b"version = 2\n");
+    reopened.ensure_bound_reader_floor().unwrap();
+    assert_eq!(fs::read_to_string(&hub_path).unwrap(), hub);
+    assert_eq!(fs::read(&witness_path).unwrap(), b"version = 3\n");
+    drop(reopened);
+
+    let opened = WorkerStore::open(dir.path()).unwrap();
+    assert_eq!(opened.restore_generation().unwrap(), Some(generation));
+}
+
+#[test]
+fn floor_three_survives_set_restore_generation_and_ensure_floor() {
+    let dir = private_dir();
+    let generation = Uuid::now_v7();
+    let next = Uuid::now_v7();
+    let hub_path = dir.path().join("hub.toml");
+    let witness_path = dir.path().join(READER_FLOOR_WITNESS);
+    fs::write(&hub_path, floor_three_hub_text(generation)).unwrap();
+    fs::write(&witness_path, b"version = 3\n").unwrap();
+
+    let mut store = WorkerStore::open(dir.path()).unwrap();
+    assert_eq!(store.restore_generation().unwrap(), Some(generation));
+    store.ensure_bound_reader_floor().unwrap();
+    assert_eq!(
+        fs::read_to_string(&hub_path).unwrap(),
+        floor_three_hub_text(generation)
+    );
+    assert_eq!(fs::read(&witness_path).unwrap(), b"version = 3\n");
+
+    store.set_restore_generation(next).unwrap();
+    assert_eq!(store.restore_generation().unwrap(), Some(next));
+    assert_eq!(
+        fs::read_to_string(&hub_path).unwrap(),
+        floor_three_hub_text(next)
+    );
+    assert_eq!(fs::read(&witness_path).unwrap(), b"version = 3\n");
+    drop(store);
+
+    let mut reopened = WorkerStore::open(dir.path()).unwrap();
+    assert_eq!(reopened.restore_generation().unwrap(), Some(next));
+    reopened.ensure_bound_reader_floor().unwrap();
+    assert_eq!(
+        fs::read_to_string(&hub_path).unwrap(),
+        floor_three_hub_text(next)
+    );
+    assert_eq!(fs::read(&witness_path).unwrap(), b"version = 3\n");
+}
+
+#[test]
+fn stale_plain_or_floor_two_memory_never_downgrades_newer_disk_floor_three() {
+    for stale_floor in [false, true] {
+        let dir = private_dir();
+        let old = Uuid::now_v7();
+        let next = Uuid::now_v7();
+        let hub_path = dir.path().join("hub.toml");
+        let witness_path = dir.path().join(READER_FLOOR_WITNESS);
+        let mut store = WorkerStore::open(dir.path()).unwrap();
+        store.set_restore_generation(old).unwrap();
+        if stale_floor {
+            store.ensure_bound_reader_floor().unwrap();
+        }
+
+        fs::write(&hub_path, floor_three_hub_text(old)).unwrap();
+        fs::write(&witness_path, b"version = 3\n").unwrap();
+        store.set_restore_generation(next).unwrap();
+        assert_eq!(
+            fs::read_to_string(&hub_path).unwrap(),
+            floor_three_hub_text(next),
+            "stale floor={stale_floor} memory overwrote on-disk floor three"
+        );
+        assert_eq!(fs::read(&witness_path).unwrap(), b"version = 3\n");
+        drop(store);
+
+        let reopened = WorkerStore::open(dir.path()).unwrap();
+        assert_eq!(reopened.restore_generation().unwrap(), Some(next));
+    }
+}
+
+#[test]
+fn stale_plain_or_floor_two_memory_ensure_floor_preserves_disk_floor_three() {
+    for stale_floor in [false, true] {
+        let dir = private_dir();
+        let generation = Uuid::now_v7();
+        let hub_path = dir.path().join("hub.toml");
+        let witness_path = dir.path().join(READER_FLOOR_WITNESS);
+        let mut store = WorkerStore::open(dir.path()).unwrap();
+        store.set_restore_generation(generation).unwrap();
+        if stale_floor {
+            store.ensure_bound_reader_floor().unwrap();
+            assert_eq!(fs::read(&witness_path).unwrap(), b"version = 2\n");
+        }
+
+        fs::write(&hub_path, floor_three_hub_text(generation)).unwrap();
+        if stale_floor {
+            assert_eq!(fs::read(&witness_path).unwrap(), b"version = 2\n");
+        } else {
+            assert!(!witness_path.exists());
+        }
+        store
+            .ensure_bound_reader_floor()
+            .expect("explicit confirmation adopts durable floor three primary");
+        assert_eq!(
+            fs::read_to_string(&hub_path).unwrap(),
+            floor_three_hub_text(generation)
+        );
+        assert_eq!(fs::read(&witness_path).unwrap(), b"version = 3\n");
+        drop(store);
+
+        let reopened = WorkerStore::open(dir.path()).unwrap();
+        assert_eq!(reopened.restore_generation().unwrap(), Some(generation));
+    }
+}
+
+#[test]
+fn stale_floor_three_memory_rejects_regressed_disk_floor_without_rewrite() {
+    for (lower_floor, action) in [
+        ("plain", "set"),
+        ("floor_two", "set"),
+        ("plain", "ensure"),
+        ("floor_two", "ensure"),
+    ] {
+        let dir = private_dir();
+        let generation = Uuid::now_v7();
+        let next = Uuid::now_v7();
+        let hub_path = dir.path().join("hub.toml");
+        let witness_path = dir.path().join(READER_FLOOR_WITNESS);
+        fs::write(&hub_path, floor_three_hub_text(generation)).unwrap();
+        fs::write(&witness_path, b"version = 3\n").unwrap();
+        let mut store = WorkerStore::open(dir.path()).unwrap();
+
+        let (hub, witness) = match lower_floor {
+            "plain" => (format!("restore_generation = \"{generation}\"\n"), None),
+            "floor_two" => (versioned_hub_text(generation), Some("version = 2\n")),
+            other => panic!("unexpected lower floor {other}"),
+        };
+        fs::write(&hub_path, &hub).unwrap();
+        match witness {
+            Some(text) => fs::write(&witness_path, text).unwrap(),
+            None => fs::remove_file(&witness_path).unwrap(),
+        }
+        let result = if action == "set" {
+            store.set_restore_generation(next)
+        } else {
+            store.ensure_bound_reader_floor()
+        };
+        assert!(
+            result.is_err(),
+            "{lower_floor}/{action}: regression below known floor three was accepted"
+        );
+        assert_eq!(
+            fs::read_to_string(&hub_path).unwrap(),
+            hub,
+            "{lower_floor}/{action}: lower metadata was rewritten"
+        );
+        match witness {
+            Some(text) => assert_eq!(fs::read_to_string(&witness_path).unwrap(), text),
+            None => assert!(!witness_path.exists()),
+        }
+    }
+}
+
+#[test]
+fn set_restore_generation_rejects_mismatched_disk_generation_under_lock() {
+    let dir = private_dir();
+    let generation = Uuid::now_v7();
+    let external = Uuid::now_v7();
+    let next = Uuid::now_v7();
+    let hub_path = dir.path().join("hub.toml");
+    let witness_path = dir.path().join(READER_FLOOR_WITNESS);
+    let mut store = WorkerStore::open(dir.path()).unwrap();
+    store.set_restore_generation(generation).unwrap();
+
+    fs::write(&hub_path, floor_three_hub_text(external)).unwrap();
+    fs::write(&witness_path, b"version = 3\n").unwrap();
+    let before = fs::read_to_string(&hub_path).unwrap();
+    assert!(
+        store.set_restore_generation(next).is_err(),
+        "differing on-disk restore generation must be rejected"
+    );
+    assert_eq!(fs::read_to_string(&hub_path).unwrap(), before);
+    assert_eq!(fs::read_to_string(&witness_path).unwrap(), "version = 3\n");
 }

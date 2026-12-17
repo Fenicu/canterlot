@@ -1260,3 +1260,64 @@ fn go_named_collision_never_returns_duplicate_or_stale_or_mutates_legacy_receipt
     );
     assert_eq!(reopened.stored_commands().unwrap(), stored_before);
 }
+
+fn floor_three_hub_text(generation: Uuid) -> String {
+    format!("restore_generation = {{ version = 3, uuid = \"{generation}\" }}\n")
+}
+
+#[test]
+fn floor_three_stale_witness_repair_write_failure_preserves_stale_witness() {
+    let dir = private_dir();
+    let generation = Uuid::now_v7();
+    let hub_path = dir.path().join("hub.toml");
+    let witness_path = dir.path().join(".bound-reader-floor.toml");
+    let hub = floor_three_hub_text(generation);
+    std::fs::write(&hub_path, &hub).unwrap();
+    std::fs::write(&witness_path, b"version = 2\n").unwrap();
+
+    let mut store = WorkerStore::open(dir.path()).unwrap();
+    store.fail_floor_witness = true;
+    assert!(store.ensure_bound_reader_floor().is_err());
+    assert!(matches!(store.cj_cursor(), Err(StoreError::NeedsReopen)));
+    assert_eq!(std::fs::read_to_string(&hub_path).unwrap(), hub);
+    assert_eq!(std::fs::read(&witness_path).unwrap(), b"version = 2\n");
+    drop(store);
+
+    let mut reopened = WorkerStore::open(dir.path()).unwrap();
+    reopened.ensure_bound_reader_floor().unwrap();
+    assert_eq!(reopened.restore_generation().unwrap(), Some(generation));
+    assert_eq!(std::fs::read_to_string(&hub_path).unwrap(), hub);
+    assert_eq!(std::fs::read(&witness_path).unwrap(), b"version = 3\n");
+}
+
+#[test]
+fn floor_three_stale_witness_repair_post_rename_failure_requires_confirmation() {
+    let dir = private_dir();
+    let generation = Uuid::now_v7();
+    let hub_path = dir.path().join("hub.toml");
+    let witness_path = dir.path().join(".bound-reader-floor.toml");
+    let hub = floor_three_hub_text(generation);
+    std::fs::write(&hub_path, &hub).unwrap();
+    std::fs::write(&witness_path, b"version = 2\n").unwrap();
+
+    let mut store = WorkerStore::open(dir.path()).unwrap();
+    store.fail_floor_witness_after_rename = true;
+    assert!(store.ensure_bound_reader_floor().is_err());
+    assert!(matches!(store.cj_cursor(), Err(StoreError::NeedsReopen)));
+    assert_eq!(std::fs::read_to_string(&hub_path).unwrap(), hub);
+    assert_eq!(std::fs::read(&witness_path).unwrap(), b"version = 3\n");
+    drop(store);
+
+    let mut reopened = WorkerStore::open(dir.path()).unwrap();
+    assert_eq!(reopened.restore_generation().unwrap(), Some(generation));
+    reopened.fail_floor_confirm_sync = true;
+    assert!(reopened.ensure_bound_reader_floor().is_err());
+    assert!(matches!(reopened.cj_cursor(), Err(StoreError::NeedsReopen)));
+    drop(reopened);
+
+    let mut confirmed = WorkerStore::open(dir.path()).unwrap();
+    confirmed.ensure_bound_reader_floor().unwrap();
+    assert_eq!(confirmed.restore_generation().unwrap(), Some(generation));
+    assert_eq!(std::fs::read_to_string(&hub_path).unwrap(), hub);
+    assert_eq!(std::fs::read(&witness_path).unwrap(), b"version = 3\n");
+}
