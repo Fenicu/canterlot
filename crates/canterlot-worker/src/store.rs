@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -10,11 +10,13 @@ use canterlot_journal::{
 use canterlot_proto::limits::{self, LimitError, MAX_MESSAGE_BYTES};
 use canterlot_proto::worker::ipc::OwnershipPhase;
 use canterlot_proto::worker::v1::{
-    Command, CommandRejected, CommandStored, JournalCursor, JournalRecord, RecordBody, command,
-    record_body,
+    Command, CommandRejected, CommandStored, GoExecutionBinding, JournalCursor, JournalRecord,
+    RecordBody, command, record_body,
 };
 use prost::Message;
-use serde::{Deserialize, Serialize};
+use serde::de::{MapAccess, Visitor};
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -38,6 +40,23 @@ pub enum Accept {
     /// Входящая именованная команда Go столкнулась с уже известным ID:
     /// отказ без квитанции и без изменения прежней записи.
     Collision,
+}
+
+/// Явное разрешение на приватный путь именованных команд. Вне тестов
+/// пока никем не создаётся, поэтому боевые входы остаются закрытыми.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct NamedGoAdmissionAuthorized {
+    _private: (),
+}
+
+impl NamedGoAdmissionAuthorized {
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self { _private: () }
+    }
+
+    fn consume(self) {}
 }
 
 #[derive(Debug, Error)]
@@ -82,6 +101,274 @@ impl StoreError {
     }
 }
 
+const RECEIPT_IDENTITY_VERSION: u32 = 1;
+const NAMED_REJECTION_REASONS: [&str; 2] = ["already_transmitted", "unsupported_command"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NamedCommandKindV1 {
+    Start,
+    Input,
+    Steer,
+}
+
+impl NamedCommandKindV1 {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Start => "go_start",
+            Self::Input => "go_input",
+            Self::Steer => "go_steer",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "go_start" => Some(Self::Start),
+            "go_input" => Some(Self::Input),
+            "go_steer" => Some(Self::Steer),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NamedBindingV1 {
+    account: String,
+    profile_id: String,
+    binding_revision: String,
+    harness: String,
+    model: String,
+    pricing: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NamedAssignmentV1 {
+    kind: NamedCommandKindV1,
+    execution_id: String,
+    execution_generation: u64,
+    input_id: Option<String>,
+    conversation_id: String,
+    expected_running_command_id: Option<String>,
+    binding: NamedBindingV1,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ReceiptIdentityV1 {
+    Named(Box<NamedAssignmentV1>),
+    Rejected(NamedCommandKindV1),
+    Blocked,
+}
+
+impl ReceiptIdentityV1 {
+    fn from_assignment(assignment: &NamedAssignmentV1) -> Self {
+        Self::Named(Box::new(assignment.clone()))
+    }
+
+    fn rejected(kind: NamedCommandKindV1) -> Self {
+        Self::Rejected(kind)
+    }
+
+    fn from_blocked() -> Self {
+        Self::Blocked
+    }
+
+    fn matches_assignment(&self, incoming: &NamedAssignmentV1) -> bool {
+        matches!(self, Self::Named(existing) if existing.as_ref() == incoming)
+    }
+
+    fn validate(&self) -> Result<(), StoreError> {
+        match self {
+            Self::Named(assignment) if valid_named_assignment(assignment.as_ref()) => Ok(()),
+            Self::Rejected(_) | Self::Blocked => Ok(()),
+            Self::Named(_) => Err(StoreError::ReaderFloor("invalid named receipt identity")),
+        }
+    }
+
+    fn is_blocked(&self) -> bool {
+        matches!(self, Self::Blocked)
+    }
+}
+
+impl Serialize for ReceiptIdentityV1 {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("version", &RECEIPT_IDENTITY_VERSION)?;
+        match self {
+            Self::Named(assignment) => {
+                map.serialize_entry("type", "named")?;
+                map.serialize_entry("kind", assignment.kind.name())?;
+                map.serialize_entry("execution_id", &assignment.execution_id)?;
+                map.serialize_entry("execution_generation", &assignment.execution_generation)?;
+                map.serialize_entry("conversation_id", &assignment.conversation_id)?;
+                if let Some(input_id) = &assignment.input_id {
+                    map.serialize_entry("input_id", input_id)?;
+                }
+                if let Some(target) = &assignment.expected_running_command_id {
+                    map.serialize_entry("expected_running_command_id", target)?;
+                }
+                map.serialize_entry("account", &assignment.binding.account)?;
+                map.serialize_entry("profile_id", &assignment.binding.profile_id)?;
+                map.serialize_entry("binding_revision", &assignment.binding.binding_revision)?;
+                map.serialize_entry("harness", &assignment.binding.harness)?;
+                map.serialize_entry("model", &assignment.binding.model)?;
+                map.serialize_entry("pricing", &assignment.binding.pricing)?;
+            }
+            Self::Rejected(kind) => {
+                map.serialize_entry("type", "rejected")?;
+                map.serialize_entry("kind", kind.name())?;
+            }
+            Self::Blocked => {
+                map.serialize_entry("type", "blocked")?;
+            }
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for ReceiptIdentityV1 {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct IdentityVisitor;
+        impl<'de> Visitor<'de> for IdentityVisitor {
+            type Value = ReceiptIdentityV1;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a versioned named receipt identity")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut fields = BTreeMap::<String, toml::Value>::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if fields.contains_key(&key) {
+                        return Err(serde::de::Error::custom("duplicate receipt identity field"));
+                    }
+                    let value = map.next_value::<toml::Value>()?;
+                    fields.insert(key, value);
+                }
+                parse_receipt_identity_fields(fields).map_err(serde::de::Error::custom)
+            }
+        }
+        deserializer.deserialize_map(IdentityVisitor)
+    }
+}
+
+fn take_identity_string(
+    fields: &mut BTreeMap<String, toml::Value>,
+    key: &str,
+) -> Result<String, String> {
+    match fields.remove(key) {
+        Some(toml::Value::String(value)) => Ok(value),
+        Some(_) => Err("invalid named receipt identity field".into()),
+        None => Err("missing named receipt identity field".into()),
+    }
+}
+
+fn take_identity_optional_string(
+    fields: &mut BTreeMap<String, toml::Value>,
+    key: &str,
+) -> Result<Option<String>, String> {
+    match fields.remove(key) {
+        Some(toml::Value::String(value)) => Ok(Some(value)),
+        Some(_) => Err("invalid named receipt identity field".into()),
+        None => Ok(None),
+    }
+}
+
+fn take_identity_integer(
+    fields: &mut BTreeMap<String, toml::Value>,
+    key: &str,
+) -> Result<i64, String> {
+    match fields.remove(key) {
+        Some(toml::Value::Integer(value)) => Ok(value),
+        Some(_) => Err("invalid named receipt identity field".into()),
+        None => Err("missing named receipt identity field".into()),
+    }
+}
+
+fn parse_receipt_identity_fields(
+    mut fields: BTreeMap<String, toml::Value>,
+) -> Result<ReceiptIdentityV1, String> {
+    let version = take_identity_integer(&mut fields, "version")?;
+    if version != i64::from(RECEIPT_IDENTITY_VERSION) {
+        return Err("unsupported named receipt identity version".into());
+    }
+    let form = take_identity_string(&mut fields, "type")?;
+    let identity = match form.as_str() {
+        "named" => {
+            let kind = NamedCommandKindV1::parse(&take_identity_string(&mut fields, "kind")?)
+                .ok_or_else(|| "invalid named receipt kind".to_owned())?;
+            let execution_id = take_identity_string(&mut fields, "execution_id")?;
+            let execution_generation =
+                u64::try_from(take_identity_integer(&mut fields, "execution_generation")?)
+                    .map_err(|_| "invalid named execution generation".to_owned())?;
+            let conversation_id = take_identity_string(&mut fields, "conversation_id")?;
+            let input_id = take_identity_optional_string(&mut fields, "input_id")?;
+            let expected_running_command_id =
+                take_identity_optional_string(&mut fields, "expected_running_command_id")?;
+            let pricing = i32::try_from(take_identity_integer(&mut fields, "pricing")?)
+                .map_err(|_| "invalid named pricing".to_owned())?;
+            let binding = NamedBindingV1 {
+                account: take_identity_string(&mut fields, "account")?,
+                profile_id: take_identity_string(&mut fields, "profile_id")?,
+                binding_revision: take_identity_string(&mut fields, "binding_revision")?,
+                harness: take_identity_string(&mut fields, "harness")?,
+                model: take_identity_string(&mut fields, "model")?,
+                pricing,
+            };
+            ReceiptIdentityV1::Named(Box::new(NamedAssignmentV1 {
+                kind,
+                execution_id,
+                execution_generation,
+                input_id,
+                conversation_id,
+                expected_running_command_id,
+                binding,
+            }))
+        }
+        "rejected" => {
+            let kind = NamedCommandKindV1::parse(&take_identity_string(&mut fields, "kind")?)
+                .ok_or_else(|| "invalid named receipt kind".to_owned())?;
+            ReceiptIdentityV1::Rejected(kind)
+        }
+        "blocked" => ReceiptIdentityV1::Blocked,
+        _ => return Err("unknown named receipt identity type".into()),
+    };
+    if !fields.is_empty() {
+        return Err("unexpected named receipt identity field".into());
+    }
+    Ok(identity)
+}
+
+fn canonical_non_nil_uuid(value: &str) -> bool {
+    Uuid::parse_str(value).is_ok_and(|id| !id.is_nil() && id.to_string() == value)
+}
+
+fn valid_steer_target(value: &str) -> bool {
+    value.is_empty() || canonical_non_nil_uuid(value)
+}
+
+fn valid_go_model_name(model: &str) -> bool {
+    let Some(id) = model.strip_prefix("opencode-go/") else {
+        return false;
+    };
+    !id.is_empty()
+        && !id.contains('/')
+        && !id
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '*')
+}
+
+fn valid_named_rejection_reason(reason: &str) -> bool {
+    NAMED_REJECTION_REASONS.contains(&reason)
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct ReceiptEntry {
     command_id: String,
@@ -105,6 +392,290 @@ struct ReceiptEntry {
     /// дубликатом не считается.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     forgotten: bool,
+    /// Версионированная неизменяемая привязка именованной операции. У прежних
+    /// квитанций поля нет; отсутствие само по себе не делает запись именованной.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity: Option<ReceiptIdentityV1>,
+    /// Именованный отказ записан в журнал квитанций до CJ; при сверке
+    /// недостающий факт CJ дописывается один раз, а затем флаг снимается.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pending_rejection: bool,
+    /// Короткая причина незавершённого именованного отказа для восстановления CJ.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rejection_reason: Option<String>,
+}
+
+fn named_command_kind(kind: &Option<command::Kind>) -> Option<NamedCommandKindV1> {
+    match kind {
+        Some(command::Kind::GoStart(_)) => Some(NamedCommandKindV1::Start),
+        Some(command::Kind::GoInput(_)) => Some(NamedCommandKindV1::Input),
+        Some(command::Kind::GoSteer(_)) => Some(NamedCommandKindV1::Steer),
+        _ => None,
+    }
+}
+
+fn named_assignment_from_command(cmd: &Command) -> Option<NamedAssignmentV1> {
+    if !canonical_non_nil_uuid(&cmd.command_id) || cmd.dispatch_attempt == 0 {
+        return None;
+    }
+    let (kind, binding, input_id, conversation_id, expected_running_command_id) = match &cmd.kind {
+        Some(command::Kind::GoStart(go)) => {
+            if !limits::valid_go_start(go) {
+                return None;
+            }
+            let start = go.start.as_ref()?;
+            let binding = go.binding.as_ref()?;
+            (
+                NamedCommandKindV1::Start,
+                binding,
+                None,
+                start.conversation_id.clone(),
+                None,
+            )
+        }
+        Some(command::Kind::GoInput(go)) => {
+            if !limits::valid_go_input(go) {
+                return None;
+            }
+            let input = go.input.as_ref()?;
+            let binding = go.binding.as_ref()?;
+            (
+                NamedCommandKindV1::Input,
+                binding,
+                Some(input.input_id.clone()),
+                input.conversation_id.clone(),
+                None,
+            )
+        }
+        Some(command::Kind::GoSteer(go)) => {
+            if !limits::valid_go_steer(go) {
+                return None;
+            }
+            let steer = go.steer.as_ref()?;
+            let binding = go.binding.as_ref()?;
+            (
+                NamedCommandKindV1::Steer,
+                binding,
+                Some(steer.input_id.clone()),
+                steer.conversation_id.clone(),
+                Some(steer.expected_running_command_id.clone()),
+            )
+        }
+        _ => return None,
+    };
+    let assignment = NamedAssignmentV1 {
+        kind,
+        execution_id: cmd.execution_id.clone(),
+        execution_generation: cmd.execution_generation,
+        input_id,
+        conversation_id,
+        expected_running_command_id,
+        binding: NamedBindingV1 {
+            account: binding.account.clone(),
+            profile_id: binding.profile_id.clone(),
+            binding_revision: binding.binding_revision.clone(),
+            harness: binding.harness.clone(),
+            model: binding.model.clone(),
+            pricing: binding.pricing,
+        },
+    };
+    valid_named_assignment(&assignment).then_some(assignment)
+}
+
+fn valid_named_assignment(assignment: &NamedAssignmentV1) -> bool {
+    if !canonical_non_nil_uuid(&assignment.execution_id)
+        || !canonical_non_nil_uuid(&assignment.conversation_id)
+        || assignment.execution_generation == 0
+        || assignment.execution_generation > i64::MAX as u64
+    {
+        return false;
+    }
+    let binding = GoExecutionBinding {
+        account: assignment.binding.account.clone(),
+        profile_id: assignment.binding.profile_id.clone(),
+        binding_revision: assignment.binding.binding_revision.clone(),
+        harness: assignment.binding.harness.clone(),
+        model: assignment.binding.model.clone(),
+        pricing: assignment.binding.pricing,
+    };
+    if !limits::valid_go_binding(&binding)
+        || !canonical_non_nil_uuid(&assignment.binding.profile_id)
+        || !canonical_non_nil_uuid(&assignment.binding.binding_revision)
+        || !valid_go_model_name(&assignment.binding.model)
+    {
+        return false;
+    }
+    match assignment.kind {
+        NamedCommandKindV1::Start => {
+            assignment.input_id.is_none() && assignment.expected_running_command_id.is_none()
+        }
+        NamedCommandKindV1::Input => {
+            assignment
+                .input_id
+                .as_deref()
+                .is_some_and(canonical_non_nil_uuid)
+                && assignment.expected_running_command_id.is_none()
+        }
+        NamedCommandKindV1::Steer => {
+            assignment
+                .input_id
+                .as_deref()
+                .is_some_and(canonical_non_nil_uuid)
+                && assignment
+                    .expected_running_command_id
+                    .as_deref()
+                    .is_some_and(valid_steer_target)
+        }
+    }
+}
+
+fn validate_receipt_entry(entry: &ReceiptEntry) -> Result<(), StoreError> {
+    if entry.pending_rejection {
+        if !matches!(entry.class, ReceiptClass::Rejected) || entry.forgotten || !entry.terminal {
+            return Err(StoreError::ReaderFloor("invalid pending named rejection"));
+        }
+        if !entry
+            .rejection_reason
+            .as_deref()
+            .is_some_and(valid_named_rejection_reason)
+        {
+            return Err(StoreError::ReaderFloor("invalid named rejection reason"));
+        }
+    } else if entry.rejection_reason.is_some() {
+        return Err(StoreError::ReaderFloor("unexpected named rejection reason"));
+    }
+    if let Some(identity) = &entry.identity {
+        identity.validate()?;
+        if !canonical_non_nil_uuid(&entry.command_id) {
+            return Err(StoreError::ReaderFloor("invalid named receipt command id"));
+        }
+        match identity {
+            ReceiptIdentityV1::Named(assignment) => {
+                if entry.forgotten
+                    || entry.execution_id.as_deref() != Some(assignment.execution_id.as_str())
+                    || entry.attempt == 0
+                    || entry.pilot_v1
+                {
+                    return Err(StoreError::ReaderFloor("invalid named receipt entry"));
+                }
+                if matches!(entry.class, ReceiptClass::Rejected) && !entry.terminal {
+                    return Err(StoreError::ReaderFloor("named rejection is not terminal"));
+                }
+            }
+            ReceiptIdentityV1::Rejected(_) => {
+                if entry.forgotten
+                    || !matches!(entry.class, ReceiptClass::Rejected)
+                    || !entry.terminal
+                    || entry.execution_id.is_some()
+                    || entry.inbox_seq.is_some()
+                    || entry.transmitted
+                    || entry.pilot_v1
+                {
+                    return Err(StoreError::ReaderFloor("invalid named rejection receipt"));
+                }
+            }
+            ReceiptIdentityV1::Blocked => {
+                if !entry.forgotten
+                    || !matches!(entry.class, ReceiptClass::Stored)
+                    || !entry.terminal
+                    || entry.execution_id.is_some()
+                    || entry.inbox_seq.is_some()
+                    || entry.transmitted
+                    || entry.pilot_v1
+                {
+                    return Err(StoreError::ReaderFloor("invalid named blocked tombstone"));
+                }
+            }
+        }
+    } else if entry.pending_rejection || entry.rejection_reason.is_some() {
+        return Err(StoreError::ReaderFloor("named rejection proof is missing"));
+    }
+    if entry.forgotten {
+        if let Some(identity) = &entry.identity
+            && !identity.is_blocked()
+        {
+            return Err(StoreError::ReaderFloor("named tombstone retained identity"));
+        }
+    } else if entry
+        .identity
+        .as_ref()
+        .is_some_and(ReceiptIdentityV1::is_blocked)
+    {
+        return Err(StoreError::ReaderFloor(
+            "blocked tombstone is not forgotten",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_receipt_transition(
+    previous: &ReceiptEntry,
+    next: &ReceiptEntry,
+) -> Result<(), StoreError> {
+    if previous.identity.is_none() && next.identity.is_none() {
+        return Ok(());
+    }
+    let (Some(previous_identity), Some(next_identity)) = (&previous.identity, &next.identity)
+    else {
+        return Err(StoreError::ReaderFloor(
+            "named and legacy receipt history mixed",
+        ));
+    };
+    if previous_identity != next_identity {
+        return Err(StoreError::ReaderFloor("named receipt identity changed"));
+    }
+    if next.attempt < previous.attempt {
+        return Err(StoreError::ReaderFloor("named receipt attempt regressed"));
+    }
+    if matches!(
+        previous_identity,
+        ReceiptIdentityV1::Rejected(_) | ReceiptIdentityV1::Blocked
+    ) && next.attempt != previous.attempt
+    {
+        return Err(StoreError::ReaderFloor(
+            "rejected named receipt attempt advanced",
+        ));
+    }
+    if next.attempt == previous.attempt {
+        if previous.class != next.class {
+            return Err(StoreError::ReaderFloor("named receipt class changed"));
+        }
+        if previous.forgotten != next.forgotten {
+            return Err(StoreError::ReaderFloor("named receipt forgotten changed"));
+        }
+        if previous.inbox_seq.is_some() && previous.inbox_seq != next.inbox_seq {
+            return Err(StoreError::ReaderFloor("named receipt inbox changed"));
+        }
+        if previous.transmitted && !next.transmitted {
+            return Err(StoreError::ReaderFloor(
+                "named transmission evidence regressed",
+            ));
+        }
+        if previous.terminal && !next.terminal {
+            return Err(StoreError::ReaderFloor("named terminal evidence regressed"));
+        }
+        if next.pending_rejection && !previous.pending_rejection {
+            return Err(StoreError::ReaderFloor("named rejection proof reappeared"));
+        }
+        if previous.pending_rejection
+            && next.pending_rejection
+            && previous.rejection_reason != next.rejection_reason
+        {
+            return Err(StoreError::ReaderFloor("named rejection proof changed"));
+        }
+    } else {
+        if previous.forgotten || next.forgotten {
+            return Err(StoreError::ReaderFloor(
+                "forgotten named receipt attempt advanced",
+            ));
+        }
+        if previous.transmitted && !next.transmitted {
+            return Err(StoreError::ReaderFloor(
+                "named transmission evidence regressed",
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,7 +688,7 @@ pub struct CommandState {
     pub pilot_v1: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReceiptClass {
     Stored,
@@ -376,10 +947,24 @@ impl WorkerStore {
     }
 
     fn reconcile(&mut self) -> Result<(), StoreError> {
+        let disk = load_hub_state(&self.data_dir)?;
+
+        let mut receipt_history: HashMap<String, ReceiptEntry> = HashMap::new();
+        let mut receipt_classes: HashMap<(String, u32), ReceiptClass> = HashMap::new();
+        let mut has_named_evidence = false;
         let mut from_seq = self.receipts.first_seq();
         while from_seq <= self.receipts.last_seq() {
             for record in self.receipts.read_from(from_seq, MAX_MESSAGE_BYTES)? {
                 let entry: ReceiptEntry = toml::from_str(std::str::from_utf8(&record.payload)?)?;
+                validate_receipt_entry(&entry)?;
+                if let Some(previous) = receipt_history.get(&entry.command_id) {
+                    validate_receipt_transition(previous, &entry)?;
+                }
+                if entry.identity.is_some() {
+                    has_named_evidence = true;
+                }
+                receipt_classes.insert((entry.command_id.clone(), entry.attempt), entry.class);
+                receipt_history.insert(entry.command_id.clone(), entry.clone());
                 self.remember_receipt(entry);
                 from_seq = record.seq + 1;
             }
@@ -395,14 +980,30 @@ impl WorkerStore {
             .filter_map(|entry| entry.inbox_seq)
             .max()
             .unwrap_or(0);
-        let mut from_seq = if legacy || !self.forgotten.is_empty() {
+        let mut recovery_from = if legacy || !self.forgotten.is_empty() {
             self.inbox.first_seq()
         } else {
             highest.saturating_add(1).max(self.inbox.first_seq())
         };
-        let mut pending = Vec::new();
+        let validation_from = self
+            .index
+            .values()
+            .filter(|entry| self.hub.floor == ReaderFloorLevel::V3 || entry.identity.is_some())
+            .filter_map(|entry| entry.inbox_seq)
+            .min();
+        if let Some(seq) = validation_from {
+            recovery_from = recovery_from.min(seq).max(self.inbox.first_seq());
+        }
+
+        let mut all_inbox = Vec::new();
         let mut inbox_seqs = HashMap::new();
-        let mut inbox_executions: HashMap<(String, u32), Option<String>> = HashMap::new();
+        let mut inbox_executions = HashMap::new();
+        let mut inbox_identities: HashMap<(String, u32), Option<ReceiptIdentityV1>> =
+            HashMap::new();
+        let mut inbox_commands: HashMap<(String, u32), (u64, Command)> = HashMap::new();
+        let mut inbox_by_command: HashMap<String, Vec<(u32, Option<ReceiptIdentityV1>)>> =
+            HashMap::new();
+        let mut from_seq = recovery_from;
         while from_seq <= self.inbox.last_seq() {
             for record in self.inbox.read_from(from_seq, MAX_MESSAGE_BYTES)? {
                 from_seq = record.seq + 1;
@@ -411,36 +1012,176 @@ impl WorkerStore {
                     probe.scan_inbox();
                 }
                 let cmd = Command::decode(record.payload.as_slice())?;
-                let key = (receipt_id(&cmd.command_id), cmd.dispatch_attempt);
+                let command_id = receipt_id(&cmd.command_id);
+                let key = (command_id.clone(), cmd.dispatch_attempt);
+                let identity = if named_command_kind(&cmd.kind).is_some() {
+                    let Some(assignment) = named_assignment_from_command(&cmd) else {
+                        return Err(StoreError::ReaderFloor("invalid named command evidence"));
+                    };
+                    Some(ReceiptIdentityV1::from_assignment(&assignment))
+                } else {
+                    None
+                };
+                if let Some((_, previous_command)) = inbox_commands.get(&key) {
+                    if previous_command != &cmd {
+                        return Err(StoreError::ReaderFloor("contradictory inbox evidence"));
+                    }
+                    continue;
+                }
+                if let Some(previous_identities) = inbox_by_command.get(&command_id) {
+                    for (_, previous_identity) in previous_identities {
+                        let consistent = match (previous_identity, &identity) {
+                            (None, None) => true,
+                            (
+                                Some(ReceiptIdentityV1::Named(previous)),
+                                Some(ReceiptIdentityV1::Named(next)),
+                            ) => previous == next,
+                            _ => false,
+                        };
+                        if !consistent {
+                            return Err(StoreError::ReaderFloor(
+                                "contradictory inbox command formats",
+                            ));
+                        }
+                    }
+                }
+                if identity.is_some() {
+                    has_named_evidence = true;
+                }
+                inbox_commands.insert(key.clone(), (record.seq, cmd.clone()));
                 inbox_seqs.insert(key.clone(), record.seq);
-                inbox_executions.insert(key, normalized_execution_id(&cmd.execution_id));
-                pending.push((record.seq, cmd));
+                inbox_executions.insert(key.clone(), normalized_execution_id(&cmd.execution_id));
+                inbox_identities.insert(key, identity.clone());
+                inbox_by_command
+                    .entry(command_id)
+                    .or_default()
+                    .push((cmd.dispatch_attempt, identity));
+                all_inbox.push((record.seq, cmd));
+            }
+        }
+
+        for (command_id, entries) in &inbox_by_command {
+            if !self.index.contains_key(command_id) && !self.forgotten.contains_key(command_id) {
+                continue;
+            }
+            let receipt_identity = self
+                .index
+                .get(command_id)
+                .and_then(|entry| entry.identity.as_ref())
+                .or_else(|| {
+                    self.forgotten
+                        .get(command_id)
+                        .and_then(|entry| entry.identity.as_ref())
+                });
+            match receipt_identity {
+                Some(ReceiptIdentityV1::Named(current)) => {
+                    for (_, identity) in entries {
+                        match identity {
+                            Some(ReceiptIdentityV1::Named(incoming)) if incoming == current => {}
+                            _ => {
+                                return Err(StoreError::ReaderFloor(
+                                    "named receipt contradicts inbox evidence",
+                                ));
+                            }
+                        }
+                    }
+                }
+                Some(ReceiptIdentityV1::Rejected(_)) => {
+                    return Err(StoreError::ReaderFloor(
+                        "named receipt contradicts inbox evidence",
+                    ));
+                }
+                Some(ReceiptIdentityV1::Blocked) => {
+                    for (_, identity) in entries {
+                        if !matches!(identity, Some(ReceiptIdentityV1::Named(_))) {
+                            return Err(StoreError::ReaderFloor(
+                                "blocked tombstone contradicts inbox evidence",
+                            ));
+                        }
+                    }
+                }
+                None => {
+                    for (_, identity) in entries {
+                        if identity.is_some() {
+                            return Err(StoreError::ReaderFloor(
+                                "legacy receipt contradicts named inbox evidence",
+                            ));
+                        }
+                    }
+                }
             }
         }
 
         let mut facts = Vec::new();
+        let mut fact_classes: HashMap<(String, u32), ReceiptClass> = HashMap::new();
+        let mut mixed_fact_keys = HashSet::new();
+        let mut rejected_facts: HashMap<(String, u32), String> = HashMap::new();
+        let mut cj_fact_ids = HashSet::new();
         let mut transmitted = HashSet::new();
+        let mut cancelled_starts = Vec::new();
+        let mut owner_lost = Vec::new();
         let mut from_seq = self.cj.first_seq();
         while from_seq <= self.cj.last_seq() {
             for record in self.cj.read_from(from_seq, MAX_MESSAGE_BYTES)? {
                 from_seq = record.seq + 1;
                 match RecordBody::decode(record.payload.as_slice())?.body {
                     Some(record_body::Body::ExecutionState(fact)) => {
-                        self.remember_cancelled_start(&fact)?;
+                        if fact.state == "stopped" && fact.outcome == "start_cancelled" {
+                            cancelled_starts.push(Uuid::parse_str(&fact.execution_id)?);
+                        }
                         if fact.state == "owner_lost" && record.seq <= self.cj.acked_seq() {
-                            self.retire_owner_lost(&fact.execution_id, record.seq)?;
+                            owner_lost.push((fact.execution_id, record.seq));
                         }
                     }
-                    Some(record_body::Body::CommandStored(fact)) => facts.push((
-                        receipt_id(&fact.command_id),
-                        fact.dispatch_attempt,
-                        ReceiptClass::Stored,
-                    )),
-                    Some(record_body::Body::CommandRejected(fact)) => facts.push((
-                        receipt_id(&fact.command_id),
-                        fact.dispatch_attempt,
-                        ReceiptClass::Rejected,
-                    )),
+                    Some(record_body::Body::CommandStored(fact)) => {
+                        let command_id = receipt_id(&fact.command_id);
+                        let key = (command_id.clone(), fact.dispatch_attempt);
+                        cj_fact_ids.insert(command_id.clone());
+                        match fact_classes.get(&key) {
+                            Some(ReceiptClass::Rejected) => {
+                                return Err(StoreError::ReaderFloor(
+                                    "mixed stored and rejected CJ facts",
+                                ));
+                            }
+                            Some(ReceiptClass::Stored) => {}
+                            None => {
+                                fact_classes.insert(key, ReceiptClass::Stored);
+                                facts.push((
+                                    command_id,
+                                    fact.dispatch_attempt,
+                                    ReceiptClass::Stored,
+                                ));
+                            }
+                        }
+                    }
+                    Some(record_body::Body::CommandRejected(fact)) => {
+                        let command_id = receipt_id(&fact.command_id);
+                        let key = (command_id.clone(), fact.dispatch_attempt);
+                        cj_fact_ids.insert(command_id.clone());
+                        if let Some(existing_reason) = rejected_facts.get(&key) {
+                            if existing_reason != &fact.reason {
+                                return Err(StoreError::ReaderFloor(
+                                    "conflicting rejected CJ facts",
+                                ));
+                            }
+                        } else {
+                            rejected_facts.insert(key.clone(), fact.reason.clone());
+                        }
+                        match fact_classes.get(&key) {
+                            Some(ReceiptClass::Stored) => {
+                                mixed_fact_keys.insert(key);
+                            }
+                            Some(ReceiptClass::Rejected) => {}
+                            None => {
+                                fact_classes.insert(key, ReceiptClass::Rejected);
+                                facts.push((
+                                    command_id,
+                                    fact.dispatch_attempt,
+                                    ReceiptClass::Rejected,
+                                ));
+                            }
+                        }
+                    }
                     Some(record_body::Body::TransmissionStarted(fact)) => {
                         transmitted.insert(receipt_id(&fact.command_id));
                     }
@@ -448,10 +1189,167 @@ impl WorkerStore {
                 }
             }
         }
-        let fact_ids: HashSet<String> = facts
-            .iter()
-            .map(|(command_id, _, _)| command_id.clone())
-            .collect();
+
+        let command_has_named_evidence = |command_id: &str,
+                                          index: &HashMap<String, ReceiptEntry>,
+                                          forgotten: &HashMap<String, ReceiptEntry>,
+                                          inbox_by_command: &HashMap<
+            String,
+            Vec<(u32, Option<ReceiptIdentityV1>)>,
+        >| {
+            let receipt_named = index
+                .get(command_id)
+                .and_then(|entry| entry.identity.as_ref())
+                .or_else(|| {
+                    forgotten
+                        .get(command_id)
+                        .and_then(|entry| entry.identity.as_ref())
+                })
+                .is_some();
+            let inbox_named = inbox_by_command
+                .get(command_id)
+                .is_some_and(|entries| entries.iter().any(|(_, identity)| identity.is_some()));
+            receipt_named || inbox_named
+        };
+
+        for key in &mixed_fact_keys {
+            let named =
+                command_has_named_evidence(&key.0, &self.index, &self.forgotten, &inbox_by_command);
+            let legacy_stored_receipt =
+                !named && receipt_classes.get(key) == Some(&ReceiptClass::Stored);
+            if !legacy_stored_receipt {
+                return Err(StoreError::ReaderFloor(
+                    "mixed stored and rejected CJ facts",
+                ));
+            }
+        }
+        for ((command_id, _), reason) in &rejected_facts {
+            if command_has_named_evidence(
+                command_id,
+                &self.index,
+                &self.forgotten,
+                &inbox_by_command,
+            ) && !valid_named_rejection_reason(reason)
+            {
+                return Err(StoreError::ReaderFloor("invalid named rejection reason"));
+            }
+        }
+        for ((command_id, attempt), class) in &fact_classes {
+            if self.forgotten.contains_key(command_id) {
+                continue;
+            }
+            let key = (command_id.clone(), *attempt);
+            let named = command_has_named_evidence(
+                command_id,
+                &self.index,
+                &self.forgotten,
+                &inbox_by_command,
+            );
+            if named
+                && let Some(receipt_class) = receipt_classes.get(&key)
+                && receipt_class != class
+            {
+                return Err(StoreError::ReaderFloor(
+                    "receipt contradicts CJ command fact",
+                ));
+            }
+            let needs_recovery = self
+                .index
+                .get(command_id)
+                .is_none_or(|entry| entry.attempt < *attempt);
+            if !needs_recovery {
+                continue;
+            }
+            match class {
+                ReceiptClass::Stored => {
+                    if let Some(Some(_)) = inbox_identities.get(&key) {
+                        // Запись inbox с назначением даёт доказательство квитанции.
+                    } else if named {
+                        return Err(StoreError::ReaderFloor(
+                            "named stored CJ evidence lacks inbox",
+                        ));
+                    }
+                }
+                ReceiptClass::Rejected => {
+                    if named {
+                        return Err(StoreError::ReaderFloor("named rejection proof missing"));
+                    }
+                }
+            }
+        }
+
+        let mut pending_plans = Vec::new();
+        for entry in self.index.values().filter(|entry| entry.pending_rejection) {
+            let Some(reason) = entry.rejection_reason.clone() else {
+                return Err(StoreError::ReaderFloor("named rejection reason missing"));
+            };
+            if !valid_named_rejection_reason(&reason) {
+                return Err(StoreError::ReaderFloor("invalid named rejection reason"));
+            }
+            let key = (entry.command_id.clone(), entry.attempt);
+            if fact_classes.get(&key) == Some(&ReceiptClass::Stored) {
+                return Err(StoreError::ReaderFloor(
+                    "named rejection contradicts stored CJ",
+                ));
+            }
+            if let Some(existing_reason) = rejected_facts.get(&key)
+                && existing_reason != &reason
+            {
+                return Err(StoreError::ReaderFloor(
+                    "named rejection reason contradicts CJ",
+                ));
+            }
+            pending_plans.push((entry.clone(), reason));
+        }
+
+        if has_named_evidence {
+            if self.hub.floor != ReaderFloorLevel::V3
+                || disk.hub.floor != ReaderFloorLevel::V3
+                || disk.witness != Some(ReaderFloorLevel::V3)
+                || disk.hub.restore_generation != self.hub.restore_generation
+            {
+                return Err(StoreError::ReaderFloor(
+                    "named evidence requires durable floor three",
+                ));
+            }
+            match fs::symlink_metadata(self.data_dir.join(READER_ROLLBACK_INTENT)) {
+                Ok(_) => return Err(StoreError::ReaderFloorBlocked),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+
+        for id in cancelled_starts {
+            self.remember_cancelled_start_uuid(id)?;
+        }
+        for (execution, seq) in owner_lost {
+            self.retire_owner_lost(&execution, seq)?;
+        }
+
+        if self.cj.truncated_from().is_none() {
+            for (mut entry, reason) in pending_plans {
+                let key = (entry.command_id.clone(), entry.attempt);
+                if !rejected_facts.contains_key(&key) {
+                    self.cj.append(
+                        &RecordBody {
+                            body: Some(record_body::Body::CommandRejected(CommandRejected {
+                                command_id: entry.command_id.clone(),
+                                dispatch_attempt: entry.attempt,
+                                reason: reason.clone(),
+                            })),
+                        }
+                        .encode_to_vec(),
+                    )?;
+                    self.append_boundary(AppendBoundary::Cj)?;
+                    rejected_facts.insert(key.clone(), reason);
+                    fact_classes.insert(key, ReceiptClass::Rejected);
+                }
+                entry.pending_rejection = false;
+                entry.rejection_reason = None;
+                self.append_receipt(entry)?;
+            }
+        }
+
         for (command_id, attempt, class) in facts {
             if self.forgotten.contains_key(&command_id) {
                 continue;
@@ -462,6 +1360,10 @@ impl WorkerStore {
                 .is_none_or(|entry| entry.attempt < attempt)
             {
                 let key = (command_id.clone(), attempt);
+                let identity = match class {
+                    ReceiptClass::Stored => inbox_identities.get(&key).cloned().flatten(),
+                    ReceiptClass::Rejected => None,
+                };
                 let inbox_seq = if class == ReceiptClass::Stored {
                     inbox_seqs.get(&key).copied()
                 } else {
@@ -476,11 +1378,16 @@ impl WorkerStore {
                         .is_some_and(|entry| entry.transmitted);
                 let terminal = class == ReceiptClass::Rejected;
                 let pilot_v1 = self.pilot_marker(&command_id, attempt).exists();
-                let execution_id = self
-                    .index
-                    .get(&command_id)
-                    .and_then(|entry| entry.execution_id.clone())
-                    .or_else(|| inbox_executions.get(&key).cloned().flatten());
+                let execution_id = match &identity {
+                    Some(ReceiptIdentityV1::Named(assignment)) => {
+                        Some(assignment.execution_id.clone())
+                    }
+                    _ => self
+                        .index
+                        .get(&command_id)
+                        .and_then(|entry| entry.execution_id.clone())
+                        .or_else(|| inbox_executions.get(&key).cloned().flatten()),
+                };
                 self.append_receipt(ReceiptEntry {
                     command_id,
                     attempt,
@@ -491,9 +1398,17 @@ impl WorkerStore {
                     pilot_v1,
                     execution_id,
                     forgotten: false,
+                    identity,
+                    pending_rejection: false,
+                    rejection_reason: None,
                 })?;
             }
         }
+
+        let pending: Vec<(u64, Command)> = all_inbox
+            .into_iter()
+            .filter(|(seq, _)| *seq >= recovery_from)
+            .collect();
         for (inbox_seq, cmd) in pending {
             // Точка обрезки `CJ` ещё не сверена с хабом: запись стала бы новым номером
             // в потерянном диапазоне. Восстановление повторится после сверки.
@@ -504,6 +1419,8 @@ impl WorkerStore {
             if self.forgotten.contains_key(&command_id) {
                 continue;
             }
+            let key = (command_id.clone(), cmd.dispatch_attempt);
+            let inbox_identity = inbox_identities.get(&key).cloned().flatten();
             if self
                 .index
                 .get(&command_id)
@@ -523,6 +1440,9 @@ impl WorkerStore {
                     terminal: false,
                     execution_id: normalized_execution_id(&cmd.execution_id),
                     forgotten: false,
+                    identity: inbox_identity,
+                    pending_rejection: false,
+                    rejection_reason: None,
                 })?;
             } else if let Some(entry) = self.index.get(&command_id)
                 && entry.attempt == cmd.dispatch_attempt
@@ -537,7 +1457,9 @@ impl WorkerStore {
         let legacy_rejected: Vec<_> = self
             .index
             .values()
-            .filter(|entry| entry.class == ReceiptClass::Rejected && !entry.terminal)
+            .filter(|entry| {
+                entry.class == ReceiptClass::Rejected && !entry.terminal && entry.identity.is_none()
+            })
             .cloned()
             .collect();
         for mut entry in legacy_rejected {
@@ -551,12 +1473,19 @@ impl WorkerStore {
             .keys()
             .map(|(command_id, _)| command_id.clone())
             .collect();
+        let fact_ids = cj_fact_ids;
         let before = self.forgotten.len();
-        self.forgotten.retain(|command_id, _| {
-            fact_ids.contains(command_id) || inbox_ids.contains(command_id)
+        self.forgotten.retain(|command_id, entry| {
+            entry
+                .identity
+                .as_ref()
+                .is_some_and(ReceiptIdentityV1::is_blocked)
+                || fact_ids.contains(command_id)
+                || inbox_ids.contains(command_id)
         });
         if self.forgotten.len() != before {
-            // `CJ` и inbox больше не помнят эти команды: надгробия не нужны и уходят с диска.
+            // `CJ` и inbox больше не помнят эти команды: старые надгробия уходят с диска,
+            // а именованные blocked-надгробия остаются навсегда.
             let survivors: Vec<ReceiptEntry> = self
                 .index
                 .values()
@@ -598,7 +1527,7 @@ impl WorkerStore {
 
     /// Надгробие удалённой квитанции: команда больше не дубликат, но сверка не создаст
     /// квитанцию заново, пока `CJ` или inbox помнят её.
-    fn forgotten_receipt(command_id: &str, attempt: u32) -> ReceiptEntry {
+    fn forgotten_receipt(command_id: &str, attempt: u32, blocked: bool) -> ReceiptEntry {
         ReceiptEntry {
             command_id: command_id.to_owned(),
             attempt,
@@ -609,6 +1538,9 @@ impl WorkerStore {
             pilot_v1: false,
             execution_id: None,
             forgotten: true,
+            identity: blocked.then(ReceiptIdentityV1::from_blocked),
+            pending_rejection: false,
+            rejection_reason: None,
         }
     }
 
@@ -627,6 +1559,17 @@ impl WorkerStore {
 
     pub fn accept_command(&mut self, cmd: &Command) -> Result<Accept, StoreError> {
         self.accept_command_with_pilot(cmd, false)
+    }
+
+    fn known_identity(&self, command_id: &str) -> Option<&ReceiptIdentityV1> {
+        self.index
+            .get(command_id)
+            .and_then(|entry| entry.identity.as_ref())
+            .or_else(|| {
+                self.forgotten
+                    .get(command_id)
+                    .and_then(|entry| entry.identity.as_ref())
+            })
     }
 
     pub fn accept_command_with_pilot(
@@ -649,6 +1592,10 @@ impl WorkerStore {
         if named_go
             && (self.index.contains_key(&command_id) || self.forgotten.contains_key(&command_id))
         {
+            return Ok(Accept::Collision);
+        }
+        // Прежний путь тоже не переписывает именованную квитанцию другим назначением.
+        if !named_go && self.known_identity(&command_id).is_some() {
             return Ok(Accept::Collision);
         }
         let previous = self.index.get(&command_id);
@@ -690,7 +1637,7 @@ impl WorkerStore {
         let result = if let Some(reason) = reason {
             self.reject_command(cmd, command_id, reason)
         } else {
-            self.append_command(cmd, command_id, redelivered, pilot_v1)
+            self.append_command(cmd, command_id, redelivered, pilot_v1, None)
         };
         if let Err(error) = &result
             && !matches!(error, StoreError::Journal(JournalError::Truncated { .. }))
@@ -702,6 +1649,183 @@ impl WorkerStore {
             self.record_snapshot()?;
         }
         result
+    }
+
+    fn check_named_admission_ready(&self) -> Result<(), StoreError> {
+        if self.hub.floor != ReaderFloorLevel::V3
+            || self.hub.floor_witness_synced != Some(ReaderFloorLevel::V3)
+        {
+            return Err(StoreError::ReaderFloor(
+                "named admission requires confirmed floor three",
+            ));
+        }
+        match fs::symlink_metadata(self.data_dir.join(READER_ROLLBACK_INTENT)) {
+            Ok(_) => return Err(StoreError::ReaderFloorBlocked),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let disk = load_hub_state(&self.data_dir)?;
+        self.check_disk_transition(&disk.hub)?;
+        if disk.hub.floor != ReaderFloorLevel::V3 || disk.witness != Some(ReaderFloorLevel::V3) {
+            return Err(StoreError::ReaderFloor(
+                "named admission requires durable floor three",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Приватный путь именованного допуска: требует явного разрешения и
+    /// подтверждённого барьера третьей версии. Боевые входы пока его не вызывают.
+    #[doc(hidden)]
+    pub fn accept_named_command_authorized(
+        &mut self,
+        cmd: &Command,
+        authorization: NamedGoAdmissionAuthorized,
+    ) -> Result<Accept, StoreError> {
+        authorization.consume();
+        self.ensure_open()?;
+        let _lock = self.lock_data_dir()?;
+        self.check_named_admission_ready()?;
+        let result = self.accept_named_command_authorized_inner(cmd);
+        if let Err(error) = &result
+            && !matches!(error, StoreError::Journal(JournalError::Truncated { .. }))
+        {
+            self.poisoned = true;
+        }
+        #[cfg(feature = "fault-injection")]
+        if result.is_ok() {
+            self.record_snapshot()?;
+        }
+        result
+    }
+
+    fn accept_named_command_authorized_inner(
+        &mut self,
+        cmd: &Command,
+    ) -> Result<Accept, StoreError> {
+        let Ok(id) = Uuid::parse_str(&cmd.command_id) else {
+            tracing::warn!(error_kind = "invalid_command_id", "command dropped");
+            return Ok(Accept::DroppedInvalidId);
+        };
+        if id.is_nil() {
+            tracing::warn!(error_kind = "invalid_command_id", "command dropped");
+            return Ok(Accept::DroppedInvalidId);
+        }
+        let command_id = id.to_string();
+        let Some(kind) = named_command_kind(&cmd.kind) else {
+            return Err(StoreError::ReaderFloor(
+                "named admission requires a named command",
+            ));
+        };
+        let assignment = named_assignment_from_command(cmd);
+        let known =
+            self.index.contains_key(&command_id) || self.forgotten.contains_key(&command_id);
+        if known {
+            let existing_identity = self
+                .index
+                .get(&command_id)
+                .and_then(|entry| entry.identity.as_ref())
+                .or_else(|| {
+                    self.forgotten
+                        .get(&command_id)
+                        .and_then(|entry| entry.identity.as_ref())
+                });
+            let matches = match (existing_identity, assignment.as_ref()) {
+                (Some(existing), Some(incoming)) => existing.matches_assignment(incoming),
+                _ => false,
+            };
+            if !matches {
+                return Ok(Accept::Collision);
+            }
+        }
+        let previous = self.index.get(&command_id);
+        if let Some(entry) = previous
+            && cmd.dispatch_attempt <= entry.attempt
+        {
+            #[cfg(feature = "fault-injection")]
+            {
+                if let Some(probe) = &self.probe {
+                    probe.duplicate();
+                }
+                self.record_snapshot()?;
+            }
+            return Ok(if cmd.dispatch_attempt == entry.attempt {
+                Accept::Duplicate
+            } else {
+                Accept::Stale
+            });
+        }
+        let redelivered = previous.is_some();
+        let proof = match &assignment {
+            Some(assignment) => ReceiptIdentityV1::from_assignment(assignment),
+            None => ReceiptIdentityV1::rejected(kind),
+        };
+        let size_ok = limits::check_deliver_input(cmd).is_ok();
+        let reason = if previous.is_some_and(|entry| entry.transmitted) {
+            Some("already_transmitted")
+        } else if assignment.is_none() || !size_ok {
+            Some("unsupported_command")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            self.reject_named_command(cmd, command_id, reason, proof)
+        } else {
+            self.append_command(cmd, command_id, redelivered, false, Some(proof))
+        }
+    }
+
+    fn reject_named_command(
+        &mut self,
+        cmd: &Command,
+        command_id: String,
+        reason: &'static str,
+        identity: ReceiptIdentityV1,
+    ) -> Result<Accept, StoreError> {
+        let inbox_seq = self
+            .index
+            .get(&command_id)
+            .and_then(|entry| entry.inbox_seq);
+        let transmitted = self
+            .index
+            .get(&command_id)
+            .is_some_and(|entry| entry.transmitted);
+        let execution_id = match &identity {
+            ReceiptIdentityV1::Named(assignment) => Some(assignment.execution_id.clone()),
+            _ => None,
+        };
+        self.append_receipt(ReceiptEntry {
+            command_id: command_id.clone(),
+            attempt: cmd.dispatch_attempt,
+            class: ReceiptClass::Rejected,
+            inbox_seq,
+            terminal: true,
+            transmitted,
+            pilot_v1: false,
+            execution_id,
+            forgotten: false,
+            identity: Some(identity),
+            pending_rejection: true,
+            rejection_reason: Some(reason.to_owned()),
+        })?;
+        let cj_seq = self.cj.append(
+            &RecordBody {
+                body: Some(record_body::Body::CommandRejected(CommandRejected {
+                    command_id: command_id.clone(),
+                    dispatch_attempt: cmd.dispatch_attempt,
+                    reason: reason.into(),
+                })),
+            }
+            .encode_to_vec(),
+        )?;
+        self.append_boundary(AppendBoundary::Cj)?;
+        let Some(mut entry) = self.index.get(&command_id).cloned() else {
+            return Err(StoreError::ReaderFloor("named rejection proof disappeared"));
+        };
+        entry.pending_rejection = false;
+        entry.rejection_reason = None;
+        self.append_receipt(entry)?;
+        Ok(Accept::Rejected { cj_seq, reason })
     }
 
     fn reject_command(
@@ -729,6 +1853,16 @@ impl WorkerStore {
             .index
             .get(&command_id)
             .and_then(|entry| entry.inbox_seq);
+        let execution_id = match &cmd.kind {
+            Some(
+                command::Kind::GoStart(_)
+                | command::Kind::GoInput(_)
+                | command::Kind::GoSteer(_)
+                | command::Kind::GuardedStart(_)
+                | command::Kind::GuardedInput(_),
+            ) => canonical_non_nil_uuid(&cmd.execution_id).then(|| cmd.execution_id.clone()),
+            _ => normalized_execution_id(&cmd.execution_id),
+        };
         self.append_receipt(ReceiptEntry {
             command_id,
             attempt: cmd.dispatch_attempt,
@@ -737,8 +1871,11 @@ impl WorkerStore {
             terminal: true,
             transmitted,
             pilot_v1: false,
-            execution_id: normalized_execution_id(&cmd.execution_id),
+            execution_id,
             forgotten: false,
+            identity: None,
+            pending_rejection: false,
+            rejection_reason: None,
         })?;
         Ok(Accept::Rejected { cj_seq, reason })
     }
@@ -764,6 +1901,7 @@ impl WorkerStore {
         command_id: String,
         redelivered: bool,
         pilot_v1: bool,
+        identity: Option<ReceiptIdentityV1>,
     ) -> Result<Accept, StoreError> {
         let marker = self.pilot_marker(&command_id, cmd.dispatch_attempt);
         if pilot_v1 {
@@ -782,6 +1920,9 @@ impl WorkerStore {
             pilot_v1,
             execution_id: normalized_execution_id(&cmd.execution_id),
             forgotten: false,
+            identity,
+            pending_rejection: false,
+            rejection_reason: None,
         })?;
         if pilot_v1 {
             fs::remove_file(marker)?;
@@ -805,7 +1946,7 @@ impl WorkerStore {
             .get(&receipt_id(command_id))
             .map(|entry| CommandState {
                 attempt: entry.attempt,
-                class: entry.class.clone(),
+                class: entry.class,
                 inbox_seq: entry.inbox_seq,
                 terminal: entry.terminal,
                 transmitted: entry.transmitted,
@@ -965,6 +2106,9 @@ impl WorkerStore {
                     pilot_v1: false,
                     execution_id: None,
                     forgotten: false,
+                    identity: None,
+                    pending_rejection: false,
+                    rejection_reason: None,
                 })?;
             }
             self.release_inbox()
@@ -1010,10 +2154,10 @@ impl WorkerStore {
         let tombstones: HashMap<String, ReceiptEntry> = victims
             .iter()
             .map(|command_id| {
-                let attempt = self.index[command_id].attempt;
+                let entry = &self.index[command_id];
                 (
                     command_id.clone(),
-                    Self::forgotten_receipt(command_id, attempt),
+                    Self::forgotten_receipt(command_id, entry.attempt, entry.identity.is_some()),
                 )
             })
             .collect();
@@ -1124,15 +2268,20 @@ impl WorkerStore {
     ) -> Result<(), StoreError> {
         if fact.state == "stopped" && fact.outcome == "start_cancelled" {
             let id = Uuid::parse_str(&fact.execution_id)?;
-            if self.cancelled_starts.insert(id) {
-                write_private_atomic(
-                    &self.data_dir.join("cancelled_starts.toml"),
-                    toml::to_string(&CancelledStarts {
-                        executions: self.cancelled_starts.clone(),
-                    })?
-                    .as_bytes(),
-                )?;
-            }
+            self.remember_cancelled_start_uuid(id)?;
+        }
+        Ok(())
+    }
+
+    fn remember_cancelled_start_uuid(&mut self, id: Uuid) -> Result<(), StoreError> {
+        if self.cancelled_starts.insert(id) {
+            write_private_atomic(
+                &self.data_dir.join("cancelled_starts.toml"),
+                toml::to_string(&CancelledStarts {
+                    executions: self.cancelled_starts.clone(),
+                })?
+                .as_bytes(),
+            )?;
         }
         Ok(())
     }
