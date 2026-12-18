@@ -1,7 +1,7 @@
 //! Задание `session_task`: в его транзакции живёт только очередь адресата, поэтому
 //! две очереди вместе никогда не блокируются.
 
-use std::{sync::Arc, time::Duration};
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -150,6 +150,18 @@ impl Action {
             _ => None,
         }
     }
+}
+
+/// Убирает крупное будущее действия с общего кадра раздачи: создание остаётся в
+/// отдельном кадре только на его ветке, а `inline(never)` не даёт вернуть
+/// временное будущее обратно в кадр раздачи.
+#[inline(never)]
+fn boxed_action<'a, F, Fut>(make: F) -> Pin<Box<dyn Future<Output = Fut::Output> + Send + 'a>>
+where
+    F: FnOnce() -> Fut + Send + 'a,
+    Fut: Future + Send + 'a,
+{
+    Box::pin(async move { make().await })
 }
 
 /// Обычный вызов без облачной службы: карточки облака в таком задании не создаются.
@@ -445,18 +457,20 @@ pub async fn run_in_tx_with_cloud(
             let routing_stale = spawn_runtime
                 .map(|runtime| runtime.routing_stale)
                 .unwrap_or_else(|| crate::config::RoutingConfig::default().stale_limits);
-            spawn::run_job(
-                conn,
-                job,
-                subscriber,
-                spawn::RunJobParams {
-                    registry,
-                    now,
-                    routing_stale,
-                    limits,
-                    correlation_id,
-                },
-            )
+            boxed_action(|| {
+                spawn::run_job(
+                    conn,
+                    job,
+                    subscriber,
+                    spawn::RunJobParams {
+                        registry,
+                        now,
+                        routing_stale,
+                        limits,
+                        correlation_id,
+                    },
+                )
+            })
             .await
         }
         Action::SpawnClose => spawn::close_job(conn, job, subscriber, correlation_id).await,
@@ -498,10 +512,19 @@ pub async fn run_in_tx_with_cloud(
                 || crate::config::SessionToolsConfig::default().cleanup_recheck,
                 |runtime| runtime.session_tools.cleanup_recheck,
             );
-            Ok(accept::cleanup_job(conn, job, subscriber, now, correlation_id, recheck).await?)
+            boxed_action(|| async move {
+                Ok(
+                    accept::cleanup_job(conn, job, subscriber, now, correlation_id, recheck)
+                        .await?,
+                )
+            })
+            .await
         }
         Action::AlarmDeliver => {
-            crate::session_tools::alarms::deliver_job_in_tx(conn, job, now, correlation_id).await
+            boxed_action(|| {
+                crate::session_tools::alarms::deliver_job_in_tx(conn, job, now, correlation_id)
+            })
+            .await
         }
         Action::AlarmProbe => Ok(crate::session_tools::alarms::probe_job_in_tx(
             conn,
@@ -512,15 +535,17 @@ pub async fn run_in_tx_with_cloud(
         )
         .await?),
         Action::Nudge => {
-            crate::session_tools::nudge::run_job_in_tx(
-                conn,
-                job,
-                now,
-                correlation_id,
-                settle,
-                thresholds,
-                probe,
-            )
+            boxed_action(|| {
+                crate::session_tools::nudge::run_job_in_tx(
+                    conn,
+                    job,
+                    now,
+                    correlation_id,
+                    settle,
+                    thresholds,
+                    probe,
+                )
+            })
             .await
         }
         Action::Continuation => {
@@ -568,14 +593,16 @@ pub async fn run_in_tx_with_cloud(
         }
         Action::SpawnDequeue => match spawn_runtime {
             Some(runtime) => {
-                crate::session_tools::spawn_queue::run_job_in_tx(
-                    conn,
-                    job,
-                    subscriber,
-                    runtime,
-                    now,
-                    correlation_id,
-                )
+                boxed_action(|| {
+                    crate::session_tools::spawn_queue::run_job_in_tx(
+                        conn,
+                        job,
+                        subscriber,
+                        runtime,
+                        now,
+                        correlation_id,
+                    )
+                })
                 .await
             }
             None => Ok(JobOutcome::Cancelled("runtime_missing")),
