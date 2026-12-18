@@ -33,6 +33,8 @@ mod dispatch;
 mod execution_control;
 #[path = "it/executions.rs"]
 mod executions;
+#[path = "it/go_policy_revocation.rs"]
+mod go_policy_revocation;
 #[path = "it/inplace_jobs.rs"]
 mod inplace_jobs;
 #[path = "it/machine_disk.rs"]

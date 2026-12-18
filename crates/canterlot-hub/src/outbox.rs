@@ -1325,6 +1325,9 @@ async fn claim_for_send_inner(
                 if Some(&current_pair) != prelocked_named_pair.as_ref() {
                     return Ok(None);
                 }
+                if crate::go_policy::settle_released_retired_command_in_tx(&mut *conn, id).await? {
+                    return Ok(None);
+                }
                 let payload_ref = payload.as_ref().unwrap_or(&Value::Null);
                 if !crate::go_named::verify_command_binding_in_tx(
                     &mut *conn,

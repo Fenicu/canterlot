@@ -286,6 +286,15 @@ async fn open_proposal(
         },
     )
     .await?;
+    if let SettingsProposal::Schedule(change) = &proposal {
+        crate::go_policy::pin_schedule_request_permissions_in_tx(
+            &mut tx,
+            caller.owner_id,
+            id,
+            &change.after,
+        )
+        .await?;
+    }
     let event = events::append(
         &mut tx,
         NewEvent {
@@ -1072,6 +1081,9 @@ async fn apply(
         reason: "invalid_value",
         text: outcome_text(request, "not applied", &message),
     };
+    if !crate::go_policy::request_permission_pin_valid_in_tx(conn, owner, request).await? {
+        return Ok(invalid("go_permission_revoked".to_owned()));
+    }
     let applied = match proposal {
         SettingsProposal::Routing { after, .. } => {
             let revision = match routing::save_policy(conn, owner, after.as_ref(), Some(base)).await
