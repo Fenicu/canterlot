@@ -543,8 +543,12 @@ impl Catalogs {
         let Some(CliVersion::Verified(label)) = version else {
             return false;
         };
-        opencode::version::parse_version(&label)
-            .is_ok_and(|version| matches!(version, (2, 4, 1) | (2, 4, 6) | (2, 6, 0) | (2, 6, 1)))
+        opencode::version::parse_version(&label).is_ok_and(|version| {
+            matches!(
+                version,
+                (2, 4, 1) | (2, 4, 6) | (2, 6, 0) | (2, 6, 1) | (2, 6, 3)
+            )
+        })
     }
 
     /// Хаб согласовал возможность входа. Включение сразу применяет удержание к нынешнему
@@ -1472,9 +1476,11 @@ mod tests {
             (CliVersion::Verified("2.2.6".into()), false),
             (CliVersion::Verified("2.4.2".into()), false),
             (CliVersion::Verified("2.6.1".into()), true),
+            (CliVersion::Verified("2.6.3".into()), true),
             (CliVersion::UntestedNewer("2.4.6".into()), false),
             (CliVersion::UntestedNewer("2.6.0".into()), false),
             (CliVersion::UntestedNewer("2.6.1".into()), false),
+            (CliVersion::UntestedNewer("2.6.3".into()), false),
             (CliVersion::UntestedNewer("2.7.0".into()), false),
         ] {
             let catalogs = Catalogs::new();
@@ -1495,6 +1501,7 @@ mod tests {
             ("2.2.6", false),
             ("2.6.0", true),
             ("2.6.1", true),
+            ("2.6.3", true),
             ("2.7.0", false),
         ] {
             let root = tempfile::TempDir::new().unwrap();

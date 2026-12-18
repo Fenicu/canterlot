@@ -32,7 +32,7 @@ fn parses_the_cli_prefix_and_bare_numbers() {
 async fn verified_version_passes() {
     let dir = tempfile::tempdir().unwrap();
     for label in [
-        "2.1.4", "2.2.5", "2.2.6", "2.4.1", "2.4.6", "2.6.0", "2.6.1",
+        "2.1.4", "2.2.5", "2.2.6", "2.4.1", "2.4.6", "2.6.0", "2.6.1", "2.6.3",
     ] {
         let exe = cli(dir.path(), &format!("opencode v{label}"));
         assert_eq!(

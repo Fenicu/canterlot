@@ -4032,6 +4032,7 @@ async fn lazy_discover_waits_for_go_on_supported_and_untested_newer_versions() {
         "opencode v2.4.6",
         "opencode v2.6.0",
         "opencode v2.6.1",
+        "opencode v2.6.3",
         "opencode v2.7.0",
     ] {
         let (models, polls, creates) = discovered_lazily_with_version(
@@ -5063,6 +5064,27 @@ async fn discover_reports_2_6_1_as_verified() {
     assert_eq!(
         catalog.version,
         canterlot_worker::adapter::cli_version::CliVersion::Verified("2.6.1".into())
+    );
+}
+
+#[tokio::test]
+async fn discover_reports_2_6_3_as_verified() {
+    let mut script = Script {
+        version: "opencode v2.6.3".into(),
+        ..Default::default()
+    };
+    script.set_route("GET", "/api/model", vec![catalog_reply(json!([]))]);
+    let fake = Fake::new(script);
+    let data = fake.dir.path().join("data");
+    let cfg = OpenCodeConfig {
+        executable: fake.exe.clone(),
+        ..Default::default()
+    };
+    let catalog = discover(&cfg, &data).await.unwrap();
+    fake.wait_gone().await;
+    assert_eq!(
+        catalog.version,
+        canterlot_worker::adapter::cli_version::CliVersion::Verified("2.6.3".into())
     );
 }
 

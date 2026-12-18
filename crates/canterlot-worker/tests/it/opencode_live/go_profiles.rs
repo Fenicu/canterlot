@@ -12,8 +12,8 @@ use super::{
 };
 use canterlot_worker::{
     adapter::{
-        Adapter, AdapterError, AdapterEvent, BlockKind, CloseMode, RunEnd, SettingsChange,
-        TransmitOutcome,
+        Adapter, AdapterError, AdapterEvent, BlockKind, CloseMode, InterruptOutcome, RunEnd,
+        SettingsChange, TransmitOutcome,
         opencode::{
             OpenCodeAdapter,
             go_profile::{self, GoProfileBinding, TrustedMcpServer},
@@ -1064,12 +1064,22 @@ record({"kind": "start", **checks()})
 def send(message):
     sys.stdout.write(json.dumps(message) + "\n")
     sys.stdout.flush()
+pending = {}
 for line in sys.stdin:
     if not line.strip():
         continue
     message = json.loads(line)
     method = message.get("method")
     if message.get("id") is None:
+        if method == "notifications/cancelled":
+            rid = message.get("params", {}).get("requestId")
+            if rid in pending:
+                pending.pop(rid, None)
+                record({"kind": "late_cancelled", "id": rid})
+                send({"jsonrpc": "2.0", "id": rid, "result": {
+                    "isError": True,
+                    "content": [{"type": "text", "text": "LATE-RAW-PAYLOAD-461"}]}})
+                record({"kind": "late_sent", "id": rid})
         continue
     if method == "initialize":
         record({"kind": "initialize"})
@@ -1086,6 +1096,10 @@ for line in sys.stdin:
     elif method == "tools/call":
         params = message.get("params", {})
         arguments = params.get("arguments", {})
+        if params.get("name") == "marker" and arguments == {"probe": "LATE-461"}:
+            pending[message["id"]] = True
+            record({"kind": "late_call", "id": message["id"], "args_equal": True})
+            continue
         marker = "MCP-MARKER-417-" + uuid.uuid4().hex
         entry = {
             "kind": "call",
@@ -1991,6 +2005,206 @@ async fn real_go_savant_responses_trusted_mcp_tool_cycle_without_leaks() {
         correlated,
         "fresh MCP marker with matching call_id missing from next Responses request"
     );
+}
+
+#[tokio::test]
+#[ignore = "L2: настоящий opencode, см. заголовок файла"]
+async fn real_go_late_mcp_response_does_not_break_the_next_call() {
+    require_isolated_runner();
+    let mock = Mock::start(
+        vec![
+            Step::ToolCall {
+                call_id: "call_go_late_461".into(),
+                name: MCP_TOOL.into(),
+                arguments: json!({"probe": "LATE-461"}),
+            },
+            Step::ToolCall {
+                call_id: MCP_CALL_ID.into(),
+                name: MCP_TOOL.into(),
+                arguments: json!({"probe": "ARG-417"}),
+            },
+            Step::text("LATE-MCP-FINAL-461", Usage::small()),
+        ],
+        Step::text("EXTRA-461", Usage::small()),
+    )
+    .await;
+    let Prepared {
+        live,
+        binding,
+        loopback,
+        mcp_log,
+    } = prepare_live(&mock, true);
+    let log_path = mcp_log.expect("mcp log path");
+    let mut session =
+        GoSession::start(live, binding, loopback, &format!("{GO_PROVIDER}/{SAVANT}")).await;
+    let first = input("CALL-LATE-MCP-461");
+    match tokio::time::timeout(WAIT, session.adapter.transmit(&first, &session.group))
+        .await
+        .expect("transmit timeout")
+    {
+        TransmitOutcome::Accepted(proof) => {
+            assert_eq!(proof.kind, "opencode_inbox_admitted");
+        }
+        other => panic!("transmit was rejected: {other:?}"),
+    }
+    let log_has =
+        |needle: &str| fs::read_to_string(&log_path).is_ok_and(|text| text.contains(needle));
+    session
+        .live
+        .wait_for(|| log_has("\"kind\": \"late_call\""))
+        .await;
+    let outcome = tokio::time::timeout(WAIT, session.adapter.interrupt())
+        .await
+        .expect("interrupt timeout");
+    assert!(
+        matches!(outcome, InterruptOutcome::Acknowledged),
+        "{outcome:?}"
+    );
+    let mut first_events = Vec::new();
+    loop {
+        let event = tokio::time::timeout(WAIT, session.adapter.next_event())
+            .await
+            .expect("adapter event timeout");
+        trace_adapter_event(&event);
+        assert!(
+            !matches!(&event, AdapterEvent::ProcessExited { .. }),
+            "adapter process exited before interrupted turn finished"
+        );
+        let done = matches!(
+            &event,
+            AdapterEvent::RunFinished { input_command_id, .. }
+                if *input_command_id == first.command_id
+        );
+        first_events.push(event);
+        if done {
+            break;
+        }
+    }
+    assert!(
+        matches!(
+            first_events.last(),
+            Some(AdapterEvent::RunFinished {
+                input_command_id,
+                end: RunEnd::Interrupted,
+                ..
+            }) if *input_command_id == first.command_id
+        ),
+        "interrupted turn must end interrupted"
+    );
+    session
+        .live
+        .wait_for(|| log_has("\"kind\": \"late_sent\""))
+        .await;
+    let (command, events) = session.turn("CALL-NEXT-MCP-461").await;
+    let requests = mock.requests();
+    session.close().await;
+    assert_eq!(requests.len(), 3, "exact provider request sequence length");
+    assert_identity(&requests, SAVANT, "/go/v1/responses");
+    assert!(
+        requests[0].body_text.contains("CALL-LATE-MCP-461"),
+        "first input missing from first request"
+    );
+    assert!(
+        requests[1].body_text.contains("CALL-NEXT-MCP-461"),
+        "second input missing from next request"
+    );
+    assert_completed(&events, command);
+    assert!(
+        finals(&events)
+            .iter()
+            .any(|text| text == "LATE-MCP-FINAL-461"),
+        "final answer after the late response missing"
+    );
+    assert!(
+        events.iter().any(
+            |event| matches!(event, AdapterEvent::BlockFinal { text, .. }
+                if text.contains(MCP_MARKER_PREFIX))
+        ),
+        "subsequent MCP call result missing"
+    );
+    let all_events: Vec<&AdapterEvent> = first_events.iter().chain(events.iter()).collect();
+    assert!(
+        !all_events.iter().any(|event| matches!(
+            event,
+            AdapterEvent::Diagnostic {
+                kind: "mcp_unavailable",
+                ..
+            }
+        )),
+        "late MCP response must not produce mcp_unavailable"
+    );
+    let last_mcp = all_events
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            AdapterEvent::McpServers { servers } => Some(
+                servers
+                    .iter()
+                    .map(|server| (server.name.clone(), server.status.clone()))
+                    .collect::<Vec<_>>(),
+            ),
+            _ => None,
+        })
+        .expect("MCP snapshot event");
+    assert!(
+        last_mcp
+            .iter()
+            .any(|(name, status)| name == MCP_SERVER && status == "connected"),
+        "trusted MCP must stay connected: {last_mcp:?}"
+    );
+    assert!(
+        last_mcp.iter().all(|(_, status)| !matches!(
+            status.as_str(),
+            "failed" | "disconnected" | "needs_auth"
+        )),
+        "no MCP server may look disconnected after a late response: {last_mcp:?}"
+    );
+    assert!(
+        !format!("{all_events:?}").contains("LATE-RAW-PAYLOAD-461"),
+        "raw late MCP payload must not reach adapter events"
+    );
+    let log_text = fs::read_to_string(&log_path).expect("mcp log");
+    let log_rows: Vec<Value> = log_text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("log row"))
+        .collect();
+    assert_eq!(
+        log_rows
+            .iter()
+            .filter(|row| row["kind"] == "late_call")
+            .count(),
+        1,
+        "one cancelled late MCP call"
+    );
+    assert_eq!(
+        log_rows
+            .iter()
+            .filter(|row| row["kind"] == "late_cancelled")
+            .count(),
+        1,
+        "cancellation must reach the MCP server"
+    );
+    assert_eq!(
+        log_rows
+            .iter()
+            .filter(|row| row["kind"] == "late_sent")
+            .count(),
+        1,
+        "one late MCP response"
+    );
+    let normal: Vec<&Value> = log_rows
+        .iter()
+        .filter(|row| row["kind"] == "call")
+        .collect();
+    assert_eq!(normal.len(), 1, "subsequent MCP call must run once");
+    assert_eq!(
+        normal[0]["args_equal"].as_bool(),
+        Some(true),
+        "subsequent MCP call arguments"
+    );
+    assert_mcp_env_checks_clean(normal[0]);
+    assert_mcp_arg_checks_clean(normal[0]);
 }
 
 #[tokio::test]
