@@ -402,6 +402,14 @@ const ERROR_TABLE: Record<ErrorCode, ErrorDescriptor> = {
     action: "reload",
     message: "Источники лимитов изменились, обновите данные",
   },
+  go_accounts_invalid: {
+    action: "none",
+    message: "Проверьте настройки подписки OpenCode Go",
+  },
+  go_accounts_conflict: {
+    action: "reload",
+    message: "Не удалось применить изменения. Обновите данные подписки OpenCode Go",
+  },
   provider_billing_invalid: {
     action: "none",
     message: "Некорректный день оплаты",
