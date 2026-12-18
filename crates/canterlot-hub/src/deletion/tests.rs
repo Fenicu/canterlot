@@ -4,7 +4,6 @@ use crate::go_named::{AuthorizedGoChoice, GoPricing};
 use crate::go_policy::{self, ApprovalConsumption, ExplicitApprovalRequest, GoPolicyError};
 use crate::testkit;
 use chrono::{DateTime, Duration, Utc};
-use sqlx::PgPool;
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
