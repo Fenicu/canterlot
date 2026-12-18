@@ -900,6 +900,9 @@ async fn purge_events(
     Ok(())
 }
 
+#[cfg(test)]
+mod tests;
+
 async fn announce(
     conn: &mut PgConnection,
     owner_id: Uuid,

@@ -1555,3 +1555,573 @@ async fn command_model_and_price_switches_within_execution_track_refusals_and_co
     assert_eq!(poll_completion_seq(&pool, owner, "a").await, Some(1));
     Ok(())
 }
+
+async fn seed_paid_conversation_turn(
+    pool: &PgPool,
+    owner: Uuid,
+    machine: Uuid,
+    account: &str,
+    canary: &str,
+) -> Result<(Uuid, Uuid, Uuid), Box<dyn std::error::Error + Send + Sync>> {
+    let conversation = crate::testkit::seed_conversation(pool, owner, machine).await;
+    sqlx::query(
+        "update conversations
+            set harness='opencode', model='opencode-go/deepseek-v4.1-flash'
+          where id=$1",
+    )
+    .bind(conversation)
+    .execute(pool)
+    .await?;
+    let execution = Uuid::now_v7();
+    sqlx::query(
+        "insert into executions(id, conversation_id, generation, state)
+         values($1,$2,1,'stopped')",
+    )
+    .bind(execution)
+    .bind(conversation)
+    .execute(pool)
+    .await?;
+    let command = Uuid::now_v7();
+    let input = Uuid::now_v7();
+    sqlx::query(
+        "insert into commands
+           (id, machine_id, conversation_id, execution_id, execution_generation,
+            kind, payload, delivery_state)
+         values($1,$2,$3,$4,1,'go_input',$5,'pending')",
+    )
+    .bind(command)
+    .bind(machine)
+    .bind(conversation)
+    .bind(execution)
+    .bind(serde_json::json!({"text": canary}))
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "insert into inputs
+           (id, conversation_id, owner_id, input_seq, idempotency_key, content, state,
+            command_id, received_at)
+         values($1,$2,$3,1,$4,$5,'accepted',$6,$7)",
+    )
+    .bind(input)
+    .bind(conversation)
+    .bind(owner)
+    .bind(format!("purge-input-{}", input.simple()))
+    .bind(serde_json::json!([{"type":"text","text":canary}]))
+    .bind(command)
+    .bind(at(0))
+    .execute(pool)
+    .await?;
+    let mut tx = crate::db::begin(pool).await?;
+    register_turn_assignment_in_tx(
+        &mut tx,
+        &TurnRegistration {
+            turn_id: command,
+            owner_id: owner,
+            conversation_id: conversation,
+            harness: "opencode".into(),
+            pair: QuotaPair::new(GO_SUBSCRIPTION, account)?,
+            billing: TurnBilling::Paid,
+        },
+        at(0),
+    )
+    .await?;
+    mark_turn_transmission_started_in_tx(&mut tx, owner, command, at(1)).await?;
+    tx.commit().await?;
+    Ok((conversation, execution, command))
+}
+
+async fn complete_paid_turn(
+    pool: &PgPool,
+    owner: Uuid,
+    command: Uuid,
+    now: DateTime<Utc>,
+) -> Result<TurnCompletion, Box<dyn std::error::Error + Send + Sync>> {
+    let mut tx = crate::db::begin(pool).await?;
+    let outcome = complete_turn_in_tx(&mut tx, owner, command, now).await?;
+    tx.commit().await?;
+    Ok(outcome)
+}
+
+async fn start_test_poll(
+    pool: &PgPool,
+    owner: Uuid,
+    machine: Uuid,
+    account: &str,
+    now: DateTime<Utc>,
+    deadline: DateTime<Utc>,
+) -> Result<go_usage::StartedPoll, Box<dyn std::error::Error + Send + Sync>> {
+    let mut tx = crate::db::begin(pool).await?;
+    let started = go_usage::start_poll_in_tx(
+        &mut tx,
+        &PollStartRequest {
+            owner_id: owner,
+            account: account.into(),
+            connection: connection(machine),
+            restore_generation: RESTORE,
+            reply_deadline: deadline,
+        },
+        now,
+    )
+    .await?;
+    tx.commit().await?;
+    match started {
+        PollStart::Started(started) => Ok(started),
+        other => panic!("expected started poll, got {other:?}"),
+    }
+}
+
+struct PollReplyTimes {
+    percent: u32,
+    fetched_at: DateTime<Utc>,
+    received_at: DateTime<Utc>,
+    next_due_at: DateTime<Utc>,
+}
+
+async fn commit_poll_reply(
+    pool: &PgPool,
+    owner: Uuid,
+    machine: Uuid,
+    started: &go_usage::StartedPoll,
+    timing: PollReplyTimes,
+) -> TestResult {
+    let reply = success_reply(started, timing.fetched_at, timing.percent);
+    let mut tx = crate::db::begin(pool).await?;
+    let recorded = go_usage::record_reply_in_tx(
+        &mut tx,
+        PollReplyTrust {
+            owner_id: owner,
+            connection: connection(machine),
+            restore_generation: RESTORE,
+            hub_received_at: timing.received_at,
+            next_due_at: timing.next_due_at,
+        },
+        &reply,
+    )
+    .await?;
+    assert!(matches!(recorded, RecordedPollReply::Published { .. }));
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn purge_conversation(
+    pool: &PgPool,
+    owner: Uuid,
+    id: Uuid,
+    key: &str,
+) -> TestResult {
+    let directory = crate::testkit::scratch_dir()?;
+    let (_config, store) = crate::testkit::test_blob_store(directory.path());
+    crate::deletion::trash(pool, owner, id, &format!("trash-{key}"), Uuid::now_v7()).await?;
+    crate::deletion::purge(
+        pool,
+        store.as_ref(),
+        owner,
+        id,
+        DateTime::<Utc>::MAX_UTC,
+        key,
+        Uuid::now_v7(),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn pair_workload(
+    pool: &PgPool,
+    owner: Uuid,
+    account: &str,
+) -> Result<TurnWorkload, Box<dyn std::error::Error + Send + Sync>> {
+    let mut conn = pool.acquire().await?;
+    let pair = QuotaPair::new(GO_SUBSCRIPTION, account)?;
+    Ok(turn_workload_in_tx(&mut conn, owner, &pair).await?)
+}
+
+async fn table_mentions(
+    pool: &PgPool,
+    needles: &[String],
+) -> Result<std::collections::BTreeMap<String, Vec<String>>, sqlx::Error> {
+    let tables: Vec<String> = sqlx::query_scalar(
+        "select tablename::text from pg_tables
+          where schemaname='public' and tablename <> '_sqlx_migrations' order by 1",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut found = std::collections::BTreeMap::new();
+    for table in tables {
+        let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            r#"select t::text from "{table}" t
+               where exists(select 1 from unnest($1::text[]) n where t::text like '%'||n||'%')
+               order by 1"#
+        )))
+        .bind(needles)
+        .fetch_all(pool)
+        .await?;
+        if !rows.is_empty() {
+            found.insert(table, rows);
+        }
+    }
+    Ok(found)
+}
+
+async fn assert_purged_clean(
+    pool: &PgPool,
+    conversation: Uuid,
+    execution: Uuid,
+    command: Uuid,
+    canary: &str,
+) -> TestResult {
+    let needles = [
+        conversation.to_string(),
+        execution.to_string(),
+        command.to_string(),
+    ];
+    let mut left = table_mentions(pool, &needles).await?;
+    for allowed in [
+        "conversation_tombstones",
+        "events",
+        "scheduled_jobs",
+        "secret_revocations",
+    ] {
+        left.remove(allowed);
+    }
+    assert!(
+        left.is_empty(),
+        "purged chat identity or command remains: {left:?}"
+    );
+    let private = table_mentions(pool, &[canary.to_owned()]).await?;
+    assert!(
+        private.is_empty(),
+        "private text survived the purge: {private:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn purged_paid_completion_stays_in_workload_until_covering_poll_commits() -> TestResult {
+    let pool = crate::testkit::db().await;
+    let seed = crate::testkit::seed(&pool).await;
+    let owner = seed.owner_id;
+    let machine = seed.machine_id;
+    mark_named(&pool, owner, "a").await?;
+    set_source_request(&pool, owner, machine, "a").await?;
+    let (conversation, execution, command) =
+        seed_paid_conversation_turn(&pool, owner, machine, "a", "private-turn-canary-one").await?;
+    let completion = complete_paid_turn(&pool, owner, command, at(1)).await?;
+    assert!(matches!(
+        completion,
+        TurnCompletion::Completed {
+            advanced_completion: true,
+            completion_seq: Some(1),
+            ..
+        }
+    ));
+    let replay = complete_paid_turn(&pool, owner, command, at(2)).await?;
+    assert!(matches!(replay, TurnCompletion::Replayed { .. }));
+    assert_eq!(poll_completion_seq(&pool, owner, "a").await, Some(1));
+
+    let started = start_test_poll(&pool, owner, machine, "a", at(3), at(300)).await?;
+    assert_eq!(started.completion_boundary, 1);
+    let directory = crate::testkit::scratch_dir()?;
+    let (_config, store) = crate::testkit::test_blob_store(directory.path());
+    crate::deletion::trash(&pool, owner, conversation, "trash-poller", Uuid::now_v7()).await?;
+    crate::deletion::purge(
+        &pool,
+        store.as_ref(),
+        owner,
+        conversation,
+        DateTime::<Utc>::MAX_UTC,
+        "purge-poller",
+        Uuid::now_v7(),
+    )
+    .await?;
+    assert_purged_clean(&pool, conversation, execution, command, "private-turn-canary-one").await?;
+    let workload = pair_workload(&pool, owner, "a").await?;
+    assert_eq!(workload.active_paid, 0);
+    assert_eq!(
+        workload.awaiting_reflection_paid, 1,
+        "purge must not erase the completed turn awaiting reflection"
+    );
+    assert_eq!(poll_completion_seq(&pool, owner, "a").await, Some(1));
+    let before_retry: (i64, i64) = sqlx::query_as(
+        "select completion_seq, covered_completion_seq from go_usage_poll_state
+          where owner_id=$1 and provider='opencode' and account='a'",
+    )
+    .bind(owner)
+    .fetch_one(&pool)
+    .await?;
+    crate::deletion::purge(
+        &pool,
+        store.as_ref(),
+        owner,
+        conversation,
+        DateTime::<Utc>::MAX_UTC,
+        "purge-poller",
+        Uuid::now_v7(),
+    )
+    .await?;
+    let after_retry: (i64, i64) = sqlx::query_as(
+        "select completion_seq, covered_completion_seq from go_usage_poll_state
+          where owner_id=$1 and provider='opencode' and account='a'",
+    )
+    .bind(owner)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(after_retry, before_retry);
+    assert_eq!(pair_workload(&pool, owner, "a").await?.awaiting_reflection_paid, 1);
+
+    commit_poll_reply(
+        &pool,
+        owner,
+        machine,
+        &started,
+        PollReplyTimes {
+            percent: 30,
+            fetched_at: at(4),
+            received_at: at(6),
+            next_due_at: at(7),
+        },
+    )
+    .await?;
+    let after = pair_workload(&pool, owner, "a").await?;
+    assert_eq!(
+        after.awaiting_reflection_paid, 0,
+        "covering committed poll reflects the purged completion exactly once"
+    );
+    let state: (i64, i64) = sqlx::query_as(
+        "select completion_seq, covered_completion_seq from go_usage_poll_state
+          where owner_id=$1 and provider='opencode' and account='a'",
+    )
+    .bind(owner)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(state, (1, 1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn purged_completions_survive_inflight_poll_and_stay_pair_isolated() -> TestResult {
+    let pool = crate::testkit::db().await;
+    let seed = crate::testkit::seed(&pool).await;
+    let owner = seed.owner_id;
+    let machine = seed.machine_id;
+    mark_named(&pool, owner, "a").await?;
+    mark_named(&pool, owner, "b").await?;
+    set_source_request(&pool, owner, machine, "a").await?;
+    set_source_request(&pool, owner, machine, "b").await?;
+
+    let (first_conversation, first_execution, first_command) =
+        seed_paid_conversation_turn(&pool, owner, machine, "a", "private-turn-canary-a1").await?;
+    assert!(matches!(
+        complete_paid_turn(&pool, owner, first_command, at(1)).await?,
+        TurnCompletion::Completed {
+            advanced_completion: true,
+            completion_seq: Some(1),
+            ..
+        }
+    ));
+    let started_a = start_test_poll(&pool, owner, machine, "a", at(2), at(600)).await?;
+    assert_eq!(started_a.completion_boundary, 1);
+
+    let (second_conversation, second_execution, second_command) =
+        seed_paid_conversation_turn(&pool, owner, machine, "a", "private-turn-canary-a2").await?;
+    assert!(matches!(
+        complete_paid_turn(&pool, owner, second_command, at(3)).await?,
+        TurnCompletion::Completed {
+            advanced_completion: true,
+            completion_seq: Some(2),
+            ..
+        }
+    ));
+    let (other_conversation, _other_execution, other_command) =
+        seed_paid_conversation_turn(&pool, owner, machine, "b", "private-turn-canary-b1").await?;
+    assert!(matches!(
+        complete_paid_turn(&pool, owner, other_command, at(4)).await?,
+        TurnCompletion::Completed {
+            advanced_completion: true,
+            completion_seq: Some(1),
+            ..
+        }
+    ));
+
+    purge_conversation(&pool, owner, first_conversation, "purge-a1").await?;
+    purge_conversation(&pool, owner, second_conversation, "purge-a2").await?;
+    assert_purged_clean(
+        &pool,
+        first_conversation,
+        first_execution,
+        first_command,
+        "private-turn-canary-a1",
+    )
+    .await?;
+    assert_purged_clean(
+        &pool,
+        second_conversation,
+        second_execution,
+        second_command,
+        "private-turn-canary-a2",
+    )
+    .await?;
+    assert_eq!(pair_workload(&pool, owner, "a").await?.awaiting_reflection_paid, 2);
+    assert_eq!(pair_workload(&pool, owner, "b").await?.awaiting_reflection_paid, 1);
+
+    // Снимок, начатый до второго завершения, покрывает только первый ход.
+    commit_poll_reply(
+        &pool,
+        owner,
+        machine,
+        &started_a,
+        PollReplyTimes {
+            percent: 31,
+            fetched_at: at(4),
+            received_at: at(6),
+            next_due_at: at(7),
+        },
+    )
+    .await?;
+    assert_eq!(pair_workload(&pool, owner, "a").await?.awaiting_reflection_paid, 1);
+    assert_eq!(pair_workload(&pool, owner, "b").await?.awaiting_reflection_paid, 1);
+
+    // Опрос пары B не покрывает ход пары A.
+    let started_b = start_test_poll(&pool, owner, machine, "b", at(8), at(600)).await?;
+    assert_eq!(started_b.completion_boundary, 1);
+    commit_poll_reply(
+        &pool,
+        owner,
+        machine,
+        &started_b,
+        PollReplyTimes {
+            percent: 32,
+            fetched_at: at(9),
+            received_at: at(10),
+            next_due_at: at(15),
+        },
+    )
+    .await?;
+    assert_eq!(pair_workload(&pool, owner, "b").await?.awaiting_reflection_paid, 0);
+    assert_eq!(pair_workload(&pool, owner, "a").await?.awaiting_reflection_paid, 1);
+
+    let started_again = start_test_poll(&pool, owner, machine, "a", at(11), at(600)).await?;
+    assert_eq!(started_again.completion_boundary, 2);
+    commit_poll_reply(
+        &pool,
+        owner,
+        machine,
+        &started_again,
+        PollReplyTimes {
+            percent: 33,
+            fetched_at: at(12),
+            received_at: at(13),
+            next_due_at: at(15),
+        },
+    )
+    .await?;
+    assert_eq!(pair_workload(&pool, owner, "a").await?.awaiting_reflection_paid, 0);
+    let states: Vec<(String, i64, i64)> = sqlx::query_as(
+        "select account, completion_seq, covered_completion_seq
+           from go_usage_poll_state
+          where owner_id=$1 and provider='opencode' and account in ('a','b')
+          order by account",
+    )
+    .bind(owner)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(
+        states,
+        [
+            ("a".to_owned(), 2, 2),
+            ("b".to_owned(), 1, 1),
+        ]
+    );
+    let other_rows: i64 = sqlx::query_scalar(
+        "select count(*) from quota_turn_assignments where conversation_id=$1",
+    )
+    .bind(other_conversation)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(other_rows, 1, "pair B conversation is untouched");
+    let other_command_exists: bool =
+        sqlx::query_scalar("select exists(select 1 from commands where id=$1)")
+            .bind(other_command)
+            .fetch_one(&pool)
+            .await?;
+    assert!(other_command_exists);
+    let other_tombstones: i64 =
+        sqlx::query_scalar("select count(*) from conversation_tombstones where conversation_id=$1")
+            .bind(other_conversation)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(other_tombstones, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_purge_keeps_named_pair_workload_and_creates_no_quota_rows() -> TestResult {
+    let pool = crate::testkit::db().await;
+    let seed = crate::testkit::seed(&pool).await;
+    let owner = seed.owner_id;
+    let machine = seed.machine_id;
+    mark_named(&pool, owner, "a").await?;
+    set_source_request(&pool, owner, machine, "a").await?;
+    let (_named_conversation, _named_execution, named_command) =
+        seed_paid_conversation_turn(&pool, owner, machine, "a", "private-turn-canary-named").await?;
+    assert!(matches!(
+        complete_paid_turn(&pool, owner, named_command, at(1)).await?,
+        TurnCompletion::Completed {
+            advanced_completion: true,
+            ..
+        }
+    ));
+    assert_eq!(pair_workload(&pool, owner, "a").await?.awaiting_reflection_paid, 1);
+
+    let legacy = crate::testkit::seed_conversation(&pool, owner, machine).await;
+    let legacy_input = Uuid::now_v7();
+    sqlx::query(
+        "insert into inputs
+           (id, conversation_id, owner_id, input_seq, idempotency_key, content, state, received_at)
+         values($1,$2,$3,1,'legacy-purge-input','[{\"type\":\"text\",\"text\":\"private-legacy-canary\"}]','accepted',clock_timestamp())",
+    )
+    .bind(legacy_input)
+    .bind(legacy)
+    .bind(owner)
+    .execute(&pool)
+    .await?;
+    purge_conversation(&pool, owner, legacy, "purge-legacy").await?;
+    let mut legacy_left = table_mentions(&pool, &[legacy.to_string()]).await?;
+    for allowed in [
+        "conversation_tombstones",
+        "events",
+        "scheduled_jobs",
+        "secret_revocations",
+    ] {
+        legacy_left.remove(allowed);
+    }
+    assert!(
+        legacy_left.is_empty(),
+        "legacy purge left chat identity: {legacy_left:?}"
+    );
+    let legacy_private = table_mentions(&pool, &["private-legacy-canary".to_owned()]).await?;
+    assert!(
+        legacy_private.is_empty(),
+        "legacy private text survived purge: {legacy_private:?}"
+    );
+    let legacy_quota: i64 = sqlx::query_scalar(
+        "select count(*) from quota_turn_assignments where conversation_id=$1",
+    )
+    .bind(legacy)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(legacy_quota, 0);
+    assert_eq!(
+        pair_workload(&pool, owner, "a").await?.awaiting_reflection_paid,
+        1,
+        "legacy purge must not change named pair counters"
+    );
+    let accounts: Vec<String> = sqlx::query_scalar(
+        "select account from go_usage_poll_state
+          where owner_id=$1 and provider='opencode' order by account",
+    )
+    .bind(owner)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(accounts, ["a".to_owned()]);
+    Ok(())
+}
