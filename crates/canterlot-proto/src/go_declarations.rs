@@ -14,11 +14,13 @@ use crate::worker::v1::{
 /// Согласованная возможность объявлений именованных профилей Go.
 pub const CAPABILITY_GO_DECLARATIONS_V1: &str = "go_declarations_v1";
 /// Единственная известная версия схемы объявлений.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 /// Верхние границы одного снимка.
 pub const MAX_DECLARED_SOURCES: usize = 16;
 pub const MAX_DECLARED_LAUNCHES: usize = 32;
 pub const MAX_DECLARED_MODELS: usize = 64;
+pub const MAX_DECLARED_EFFORTS: usize = 16;
+pub const MAX_EFFORT_BYTES: usize = 64;
 /// Длина полного ID модели Go (как в адаптере).
 pub const MAX_DECLARED_MODEL_BYTES: usize = 256;
 
@@ -36,6 +38,16 @@ pub fn canonical_uuid(value: &str) -> bool {
 
 /// Полный ID модели Go: только `opencode-go/<id>` без лишних слэшей,
 /// управляющих символов и шаблонных звёзд.
+/// Полный ID уровня усилий объявления: непустой, ограниченной длины, без
+/// управляющих и пробельных символов и без шаблонных знаков.
+pub fn valid_launch_effort(effort: &str) -> bool {
+    !effort.is_empty()
+        && effort.len() <= MAX_EFFORT_BYTES
+        && !effort
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '*' | '/' | '{' | '}'))
+}
+
 pub fn valid_launch_model(model: &str) -> bool {
     let Some(id) = model.strip_prefix("opencode-go/") else {
         return false;
@@ -56,6 +68,53 @@ fn valid_source(declaration: &GoSourceDeclaration) -> bool {
         && canonical_uuid(&declaration.binding_revision)
 }
 
+fn valid_model_details(declaration: &GoLaunchDeclaration) -> bool {
+    let Ok(state) = GoCatalogState::try_from(declaration.catalog_state) else {
+        return false;
+    };
+    if !matches!(state, GoCatalogState::Ready) {
+        // Неподтверждённый каталог не может тайком нести список моделей или усилий.
+        return declaration.models.is_empty() && declaration.model_details.is_empty();
+    }
+    if declaration.models.is_empty() || declaration.model_details.len() != declaration.models.len()
+    {
+        return false;
+    }
+    let mut models = BTreeSet::new();
+    if !declaration
+        .models
+        .iter()
+        .all(|model| valid_launch_model(model) && models.insert(model.as_str()))
+    {
+        return false;
+    }
+    let mut detailed = BTreeSet::new();
+    for detail in &declaration.model_details {
+        if !valid_launch_model(&detail.model)
+            || !models.contains(detail.model.as_str())
+            || !detailed.insert(detail.model.as_str())
+            || detail.efforts.is_empty()
+            || detail.efforts.len() > MAX_DECLARED_EFFORTS
+        {
+            return false;
+        }
+        let mut efforts = BTreeSet::new();
+        if !detail
+            .efforts
+            .iter()
+            .all(|effort| valid_launch_effort(effort) && efforts.insert(effort.as_str()))
+        {
+            return false;
+        }
+        if !valid_launch_effort(&detail.default_effort)
+            || !efforts.contains(detail.default_effort.as_str())
+        {
+            return false;
+        }
+    }
+    detailed.len() == models.len()
+}
+
 fn valid_launch(declaration: &GoLaunchDeclaration) -> bool {
     let Ok(state) = GoCatalogState::try_from(declaration.catalog_state) else {
         return false;
@@ -69,19 +128,7 @@ fn valid_launch(declaration: &GoLaunchDeclaration) -> bool {
     {
         return false;
     }
-    if matches!(state, GoCatalogState::Ready) {
-        if declaration.models.is_empty() {
-            return false;
-        }
-        let mut models = BTreeSet::new();
-        declaration
-            .models
-            .iter()
-            .all(|model| valid_launch_model(model) && models.insert(model.as_str()))
-    } else {
-        // Неподтверждённый каталог не может тайком нести список моделей.
-        declaration.models.is_empty()
-    }
+    valid_model_details(declaration)
 }
 
 /// Полная структурная проверка снимка объявлений: версия, границы, закрытые

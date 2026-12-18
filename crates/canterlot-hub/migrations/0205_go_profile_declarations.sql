@@ -61,6 +61,9 @@ create table go_launch_models (
   harness text not null check (harness in ('pi','opencode')),
   account text not null check (account ~ '^[a-z0-9-]{1,40}$'),
   model text not null check (char_length(model) between 1 and 256),
+  efforts text[] not null check (cardinality(efforts) between 1 and 16),
+  default_effort text not null
+    check (char_length(default_effort) between 1 and 64 and default_effort = any(efforts)),
   primary key (machine_id, harness, account, model),
   foreign key (machine_id, harness, account)
     references go_launch_declarations(machine_id, harness, account) on delete cascade

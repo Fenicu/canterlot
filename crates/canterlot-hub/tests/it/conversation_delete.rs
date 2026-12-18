@@ -203,6 +203,36 @@ async fn seed_everything(f: &Fixture, conversation: Uuid, machine: Uuid, group: 
         &[command, owner, conversation],
     )
     .await;
+    let go_approval = Uuid::now_v7();
+    exec(
+        pool,
+        "insert into go_explicit_approvals
+           (approval_id,owner_id,operation_key,requested_by_conversation_id,
+            target_conversation_id,machine_id,harness,account,profile_id,
+            binding_revision,account_revision,catalog_generation,model,pricing,
+            state,requested_at,decided_at,updated_at)
+         values($1,$2,'seed-approval-'||$3::text,$3,$3,$4,'opencode','seed-account',$5,$6,1,1,'seed-model',
+                'free','granted',now(),now(),now())",
+        &[
+            go_approval,
+            owner,
+            conversation,
+            machine,
+            go_profile,
+            go_revision,
+        ],
+    )
+    .await;
+    for bound_command in [command, stored_command] {
+        exec(
+            pool,
+            "insert into go_command_policies
+               (command_id,owner_id,conversation_id,actor,origin,intent,approval_id)
+             values($1,$2,$3,'owner','continuation','explicit',$4)",
+            &[bound_command, owner, conversation, go_approval],
+        )
+        .await;
+    }
     let linked = f
         .ready_in(conversation, "a.txt", "text/plain", &content(64, 1))
         .await;

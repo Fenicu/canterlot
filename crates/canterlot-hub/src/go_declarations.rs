@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use canterlot_proto::go_declarations::{valid_declarations, valid_launch_model};
+use canterlot_proto::go_declarations::valid_declarations;
 use canterlot_proto::limits::valid_account;
 use canterlot_proto::worker::v1::{GoDeclarations, GoSourceState};
 use chrono::{DateTime, Utc};
@@ -122,6 +122,16 @@ pub struct GoSourceDeclaration {
     pub reported_at: DateTime<Utc>,
 }
 
+/// Точные уровни усилий и собственный уровень по умолчанию одной модели
+/// проверенного объявления конкретного профиля и харнесса.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GoLaunchModel {
+    pub model: String,
+    pub efforts: Vec<String>,
+    pub default_effort: String,
+}
+
 /// Точный доступный запуск: модель не отделена от профиля, харнесса и ревизии.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GoLaunchSet {
@@ -134,9 +144,18 @@ pub struct GoLaunchSet {
     pub catalog_generation: i64,
     pub catalog_state: CatalogState,
     pub models: Vec<String>,
+    pub model_details: Vec<GoLaunchModel>,
     pub connection_id: Uuid,
     pub restore_generation: Uuid,
     pub reported_at: DateTime<Utc>,
+}
+
+impl GoLaunchSet {
+    pub fn model_detail(&self, model: &str) -> Option<&GoLaunchModel> {
+        self.model_details
+            .iter()
+            .find(|detail| detail.model == model)
+    }
 }
 
 /// Укороченный ответ «кто может опрашивать»: без харнессов и моделей.
@@ -175,6 +194,7 @@ struct NewLaunch {
     binding_revision: Uuid,
     state: CatalogState,
     models: Vec<String>,
+    model_details: Vec<GoLaunchModel>,
 }
 
 type SourceMap = BTreeMap<String, NewSource>;
@@ -186,6 +206,7 @@ struct PreviousLaunch {
     state: CatalogState,
     generation: i64,
     models: Vec<String>,
+    model_details: Vec<GoLaunchModel>,
 }
 
 type SourceRow = (
@@ -226,28 +247,56 @@ fn parse_declarations(declarations: &GoDeclarations) -> Option<(SourceMap, Launc
         let binding_revision = Uuid::parse_str(&launch.binding_revision).ok()?;
         let mut models = launch.models.clone();
         if state == CatalogState::Ready {
-            if models.is_empty() || models.iter().any(|model| !valid_launch_model(model)) {
+            if models.is_empty() {
                 return None;
             }
             models.sort();
-            models.dedup();
-            if models.len() != launch.models.len() {
+            let mut model_details: Vec<GoLaunchModel> = launch
+                .model_details
+                .iter()
+                .map(|detail| GoLaunchModel {
+                    model: detail.model.clone(),
+                    efforts: detail.efforts.clone(),
+                    default_effort: detail.default_effort.clone(),
+                })
+                .collect();
+            model_details.sort_by(|a, b| a.model.cmp(&b.model));
+            if model_details.len() != models.len()
+                || model_details
+                    .iter()
+                    .map(|detail| detail.model.as_str())
+                    .ne(models.iter().map(String::as_str))
+            {
                 return None;
             }
-        } else if !models.is_empty() {
+            launches.insert(
+                (launch.harness.clone(), launch.account.clone()),
+                NewLaunch {
+                    harness: launch.harness.clone(),
+                    account: launch.account.clone(),
+                    profile_id,
+                    binding_revision,
+                    state,
+                    models,
+                    model_details,
+                },
+            );
+        } else if !models.is_empty() || !launch.model_details.is_empty() {
             return None;
+        } else {
+            launches.insert(
+                (launch.harness.clone(), launch.account.clone()),
+                NewLaunch {
+                    harness: launch.harness.clone(),
+                    account: launch.account.clone(),
+                    profile_id,
+                    binding_revision,
+                    state,
+                    models,
+                    model_details: Vec::new(),
+                },
+            );
         }
-        launches.insert(
-            (launch.harness.clone(), launch.account.clone()),
-            NewLaunch {
-                harness: launch.harness.clone(),
-                account: launch.account.clone(),
-                profile_id,
-                binding_revision,
-                state,
-                models,
-            },
-        );
     }
     Some((sources, launches))
 }
@@ -403,25 +452,34 @@ async fn replace_declarations_in_tx(
     .bind(machine_id)
     .fetch_all(&mut *conn)
     .await?;
-    let model_rows: Vec<(String, String, String)> = sqlx::query_as(
-        "select harness, account, model from go_launch_models where machine_id=$1
+    let model_rows: Vec<(String, String, String, Vec<String>, String)> = sqlx::query_as(
+        "select harness, account, model, efforts, default_effort from go_launch_models
+          where machine_id=$1
           order by harness, account, model",
     )
     .bind(machine_id)
     .fetch_all(&mut *conn)
     .await?;
-    let mut models_by_key: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
-    for (harness, account, model) in model_rows {
+    let mut models_by_key: BTreeMap<(String, String), Vec<GoLaunchModel>> = BTreeMap::new();
+    for (harness, account, model, efforts, default_effort) in model_rows {
         models_by_key
             .entry((harness, account))
             .or_default()
-            .push(model);
+            .push(GoLaunchModel {
+                model,
+                efforts,
+                default_effort,
+            });
     }
     let prev_launches: BTreeMap<(String, String), PreviousLaunch> = prev_launch_rows
         .into_iter()
         .filter_map(|(harness, account, profile, revision, state, generation)| {
             let key = (harness, account);
-            let models = models_by_key.remove(&key).unwrap_or_default();
+            let model_details = models_by_key.remove(&key).unwrap_or_default();
+            let models = model_details
+                .iter()
+                .map(|detail| detail.model.clone())
+                .collect();
             Some((
                 key,
                 PreviousLaunch {
@@ -430,6 +488,7 @@ async fn replace_declarations_in_tx(
                     state: CatalogState::parse(&state)?,
                     generation,
                     models,
+                    model_details,
                 },
             ))
         })
@@ -529,6 +588,7 @@ async fn replace_declarations_in_tx(
                 && previous.binding_revision == launch.binding_revision
                 && previous.state == launch.state
                 && previous.models == launch.models
+                && previous.model_details == launch.model_details
                 && previous.generation == current
                 && current > 0
         });
@@ -571,15 +631,18 @@ async fn replace_declarations_in_tx(
         .bind(&launch.account)
         .execute(&mut *conn)
         .await?;
-        for model in &launch.models {
+        for detail in &launch.model_details {
             sqlx::query(
-                "insert into go_launch_models(machine_id, harness, account, model)
-                 values($1,$2,$3,$4)",
+                "insert into go_launch_models
+                   (machine_id, harness, account, model, efforts, default_effort)
+                 values($1,$2,$3,$4,$5,$6)",
             )
             .bind(machine_id)
             .bind(&launch.harness)
             .bind(&launch.account)
-            .bind(model)
+            .bind(&detail.model)
+            .bind(&detail.efforts)
+            .bind(&detail.default_effort)
             .execute(&mut *conn)
             .await?;
         }
@@ -840,7 +903,7 @@ struct LaunchRow {
     connection_id: Uuid,
     restore_generation: Uuid,
     reported_at: DateTime<Utc>,
-    models: Vec<String>,
+    model_details: serde_json::Value,
 }
 
 fn launch_set_from_row(row: LaunchRow) -> Option<GoLaunchSet> {
@@ -856,12 +919,17 @@ fn launch_set_from_row(row: LaunchRow) -> Option<GoLaunchSet> {
         connection_id,
         restore_generation,
         reported_at,
-        models,
+        model_details,
     } = row;
     let catalog_state = CatalogState::parse(&catalog_state)?;
-    if catalog_state != CatalogState::Ready || models.is_empty() {
+    let model_details: Vec<GoLaunchModel> = serde_json::from_value(model_details).ok()?;
+    if catalog_state != CatalogState::Ready || model_details.is_empty() {
         return None;
     }
+    let models = model_details
+        .iter()
+        .map(|detail| detail.model.clone())
+        .collect();
     Some(GoLaunchSet {
         machine_id,
         harness,
@@ -872,6 +940,7 @@ fn launch_set_from_row(row: LaunchRow) -> Option<GoLaunchSet> {
         catalog_generation,
         catalog_state,
         models,
+        model_details,
         connection_id,
         restore_generation,
         reported_at,
@@ -884,14 +953,20 @@ const LAUNCH_SELECT: &str = "select l.machine_id, l.harness, l.account, l.profil
         l.binding_revision, s.account_revision, l.catalog_generation, l.catalog_state,
         l.connection_id, l.restore_generation, l.reported_at,
         coalesce(
-          array(
-            select gm.model from go_launch_models gm
+          (
+            select jsonb_agg(
+                     jsonb_build_object(
+                       'model', gm.model,
+                       'efforts', gm.efforts,
+                       'default_effort', gm.default_effort
+                     ) order by gm.model
+                   )
+              from go_launch_models gm
              where gm.machine_id=l.machine_id and gm.harness=l.harness
                and gm.account=l.account
-             order by gm.model
           ),
-          '{}'::text[]
-        ) as models
+          '[]'::jsonb
+        ) as model_details
    from go_launch_declarations l
    join machines m on m.id=l.machine_id and m.owner_id=$1
    join go_profile_sources s

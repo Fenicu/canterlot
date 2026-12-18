@@ -1667,6 +1667,15 @@ message GoLaunchDeclaration {
   string binding_revision = 4;
   GoCatalogState catalog_state = 5;
   repeated string models = 6;
+  // Точные уровни усилий и собственный уровень по умолчанию для каждой
+  // объявленной модели. Записи обязаны взаимно соответствовать models.
+  repeated GoLaunchModel model_details = 7;
+}
+
+message GoLaunchModel {
+  string model = 1;
+  repeated string efforts = 2;
+  string default_effort = 3;
 }
 
 enum GoCatalogState {

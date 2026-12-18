@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! L2: настоящие Pi 1.10.0 и OpenCode 2.6.1 на изолированном стенде раннера.
+//! L2: настоящие Pi 1.10.0 и OpenCode 2.6.3 на изолированном стенде раннера.
 //! Только отсоединённое непривилегированное окружение, loopback/offline и
 //! синтетические ключи; без входа, платных запросов и рабочего состояния.
 
@@ -154,14 +154,45 @@ async fn real_named_pi_catalog_lists_only_profile_go_models_and_releases_guard()
     .expect("pi catalog probe finishes");
     let models = result.expect("real Pi lists Go models");
     assert!(!models.is_empty());
-    assert!(models.iter().all(|model| model.starts_with("opencode-go/")
-        && canterlot_proto::go_declarations::valid_launch_model(model)));
-    assert!(
+    assert!(models.windows(2).all(|pair| pair[0].model < pair[1].model));
+    assert!(models.iter().all(|model| {
+        model.model.starts_with("opencode-go/")
+            && canterlot_proto::go_declarations::valid_launch_model(&model.model)
+            && !model.efforts.is_empty()
+            && model.efforts.windows(2).all(|pair| pair[0] < pair[1])
+            && model
+                .efforts
+                .iter()
+                .any(|effort| effort == &model.default_effort)
+    }));
+    let by_name = |name: &str| {
         models
             .iter()
-            .any(|model| model == "opencode-go/deepseek-v4.1-flash")
+            .find(|model| model.model == name)
+            .unwrap_or_else(|| panic!("known Pi Go model {name}"))
+    };
+    let deepseek = by_name("opencode-go/deepseek-v4.1-flash");
+    assert_eq!(
+        deepseek
+            .efforts
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["high", "low", "max"]
     );
-    assert!(!models.iter().any(|model| model.contains("trap-model")));
+    assert_eq!(deepseek.default_effort, "high");
+    let kimi = by_name("opencode-go/kimi-k3.1-pro");
+    assert_eq!(
+        kimi.efforts.iter().map(String::as_str).collect::<Vec<_>>(),
+        ["high", "low", "max"]
+    );
+    // У этой модели состояние задаёт недефолтный max, а не первый high.
+    assert_eq!(kimi.default_effort, "max");
+    assert!(
+        !models
+            .iter()
+            .any(|model| model.model.contains("trap-model"))
+    );
     assert_no_process_cwd_under(&root.path().join("store"));
     let rotated = profiles
         .rotate(
@@ -178,7 +209,7 @@ async fn real_named_pi_catalog_lists_only_profile_go_models_and_releases_guard()
 }
 
 #[tokio::test]
-#[ignore = "L2: настоящий opencode 2.6.1, см. заголовок файла"]
+#[ignore = "L2: настоящий opencode 2.6.3, см. заголовок файла"]
 async fn real_named_opencode_catalog_lists_only_profile_go_models_without_leaks() {
     require_isolated_runner();
     let opencode = executable("CANTERLOT_OPENCODE_BIN");
@@ -213,13 +244,61 @@ async fn real_named_opencode_catalog_lists_only_profile_go_models_without_leaks(
     .expect("opencode catalog probe finishes")
     .expect("real OpenCode lists Go models");
     assert!(!models.is_empty());
-    assert!(models.iter().all(|model| model.starts_with("opencode-go/")
-        && canterlot_proto::go_declarations::valid_launch_model(model)));
-    assert!(
+    assert!(models.windows(2).all(|pair| pair[0].model < pair[1].model));
+    assert!(models.iter().all(|model| {
+        model.model.starts_with("opencode-go/")
+            && canterlot_proto::go_declarations::valid_launch_model(&model.model)
+            && !model.efforts.is_empty()
+            && model.efforts.windows(2).all(|pair| pair[0] < pair[1])
+            && model.default_effort == "default"
+            && model.efforts.iter().any(|effort| effort == "default")
+    }));
+    let by_name = |name: &str| {
         models
             .iter()
-            .any(|model| model == "opencode-go/deepseek-v4.1-flash")
+            .find(|model| model.model == name)
+            .unwrap_or_else(|| panic!("known OpenCode Go model {name}"))
+    };
+    let deepseek = by_name("opencode-go/deepseek-v4.1-flash");
+    assert_eq!(
+        deepseek
+            .efforts
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["default", "high", "low", "max"]
     );
+    assert_eq!(deepseek.default_effort, "default");
+    let minimax = by_name("opencode-go/minimax-m3");
+    assert_eq!(
+        minimax
+            .efforts
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["default", "none", "thinking"]
+    );
+    assert_eq!(minimax.default_effort, "default");
+    let gemini = by_name("opencode-go/gemini-4-argon");
+    assert_eq!(
+        gemini
+            .efforts
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["default", "high", "low", "medium"]
+    );
+    assert_eq!(gemini.default_effort, "default");
+    let single = by_name("opencode-go/iceman-contributor-free");
+    assert_eq!(
+        single
+            .efforts
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["default"]
+    );
+    assert_eq!(single.default_effort, "default");
     assert_no_process_cwd_under(&data);
     let rotated = profiles
         .rotate(

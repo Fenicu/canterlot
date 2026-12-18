@@ -9,20 +9,23 @@ use canterlot_proto::worker::v1::{
 };
 use chrono::{DateTime, Duration, Utc};
 use sqlx::PgPool;
+use std::collections::BTreeMap;
 use std::time::Duration as StdDuration;
 
-use crate::config::LimitsConfig;
+use crate::config::{LimitsConfig, PriceConfig};
 use crate::delivery::ContentBlock;
 use crate::delivery::dispatch::{DispatchOutcome, GateInputs};
 use crate::free_tier;
 use crate::go_declarations::{self, DeclarationOutcome};
 use crate::go_named::{self, AuthorizedGoChoice, GoPricing};
+use crate::go_policy::PolicyNamedAuthority;
 use crate::go_usage::{
     self, AuthenticatedConnection, PollReplyTrust, PollSource, PollStart, PollStartRequest,
     RecordedPollReply,
 };
 use crate::ingest::{Ingest, IngestOutcome, JournalKind};
 use crate::limits::{DataConfidence, Observation, ObservationSource};
+use crate::pricing::PriceBook;
 use crate::quota_turns::{self, TurnBilling, TurnRegistration, TurnState};
 use crate::session_tools::go_selection;
 
@@ -3444,36 +3447,18 @@ const REAL_RESTORE: Uuid = Uuid::from_u128(0x4540_0000_0000_7000_8000_0000_0000_
 const REAL_PAID_MODEL: &str = "opencode-go/deepseek-v4.1-flash";
 const REAL_FREE_MODEL: &str = "opencode-go/subq-savant-1.4-free";
 
-struct RealTestAuthority;
-
-impl go_named::NamedAuthority for RealTestAuthority {
-    fn authorize<'a>(
-        &'a self,
-        _conn: &'a mut sqlx::PgConnection,
-        _conversation_id: Uuid,
-        _choice: &'a AuthorizedGoChoice,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<(), go_named::NamedError>> + Send + 'a>,
-    > {
-        Box::pin(async { Ok(()) })
-    }
-
-    fn resolve_price<'a>(
-        &'a self,
-        _conn: &'a mut sqlx::PgConnection,
-        _owner_id: Uuid,
-        model: &'a str,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<GoPricing, go_named::NamedError>> + Send + 'a>,
-    > {
-        Box::pin(async move {
-            Ok(if model.ends_with("-free") {
-                GoPricing::Free
-            } else {
-                GoPricing::Paid
-            })
-        })
-    }
+fn real_price_book() -> PriceBook {
+    let mut overrides = BTreeMap::new();
+    overrides.insert(
+        REAL_FREE_MODEL.to_owned(),
+        PriceConfig {
+            input: 0.0,
+            output: 0.0,
+            cache_read: Some(0.0),
+            cache_write: None,
+        },
+    );
+    PriceBook::with_overrides(&overrides)
 }
 
 fn real_named_context() -> go_named::NamedValidationContext {
@@ -3481,8 +3466,20 @@ fn real_named_context() -> go_named::NamedValidationContext {
         REAL_CONNECTION,
         REAL_RESTORE,
         StdDuration::from_secs(300),
-        std::sync::Arc::new(RealTestAuthority),
+        std::sync::Arc::new(PolicyNamedAuthority::new(real_price_book())),
     )
+}
+
+fn real_owner_context(owner: Uuid) -> go_named::NamedValidationContext {
+    let turn = crate::go_policy::NamedTurnContext::placement(
+        owner,
+        go_selection::Actor::Owner,
+        crate::go_policy::NamedPolicyOrigin::Continuation,
+        &go_selection::AccountIntent::Explicit("go-primary".into()),
+        None,
+    )
+    .expect("owner turn context");
+    real_named_context().with_turn(Some(turn))
 }
 
 struct RealNamedDelivery {
@@ -3527,6 +3524,14 @@ async fn real_declarations(
                 binding_revision: REAL_REVISION.to_string(),
                 catalog_state: GoCatalogState::Ready as i32,
                 models: models.iter().map(|model| (*model).to_owned()).collect(),
+                model_details: models
+                    .iter()
+                    .map(|model| canterlot_proto::worker::v1::GoLaunchModel {
+                        model: (*model).to_owned(),
+                        efforts: vec!["medium".into(), "high".into()],
+                        default_effort: "medium".into(),
+                    })
+                    .collect(),
             }],
         }),
         now,
@@ -3549,9 +3554,49 @@ async fn real_publish_snapshot(
     fetched_at: DateTime<Utc>,
     received_at: DateTime<Utc>,
 ) -> TestResult {
+    real_publish_snapshot_on(
+        pool,
+        owner,
+        machine,
+        account,
+        RealSnapshot {
+            percents,
+            resets,
+            started_at,
+            fetched_at,
+            received_at,
+        },
+        REAL_CONNECTION,
+    )
+    .await
+}
+
+struct RealSnapshot {
+    percents: [u32; 3],
+    resets: [DateTime<Utc>; 3],
+    started_at: DateTime<Utc>,
+    fetched_at: DateTime<Utc>,
+    received_at: DateTime<Utc>,
+}
+
+async fn real_publish_snapshot_on(
+    pool: &PgPool,
+    owner: Uuid,
+    machine: Uuid,
+    account: &str,
+    snapshot: RealSnapshot,
+    connection_id: Uuid,
+) -> TestResult {
+    let RealSnapshot {
+        percents,
+        resets,
+        started_at,
+        fetched_at,
+        received_at,
+    } = snapshot;
     let connection = AuthenticatedConnection {
         machine_id: machine,
-        connection_id: REAL_CONNECTION,
+        connection_id,
     };
     let mut tx = crate::db::begin(pool).await?;
     go_usage::set_poll_source_in_tx(
@@ -3641,7 +3686,7 @@ async fn real_named_delivery(
     .bind(owner)
     .execute(pool)
     .await?;
-    sqlx::query("update conversations set harness=$2, model=$3, workdir='/tmp/w' where id=$1")
+    sqlx::query("update conversations set harness=$2, model=$3, effort='medium', workdir='/tmp/w' where id=$1")
         .bind(conversation)
         .bind(harness)
         .bind(model)
@@ -3704,6 +3749,14 @@ async fn real_named_delivery(
         )
     };
     let context = real_named_context();
+    let seed_turn = crate::go_policy::NamedTurnContext::placement(
+        owner,
+        go_selection::Actor::Owner,
+        crate::go_policy::NamedPolicyOrigin::NewChat,
+        &go_selection::AccountIntent::Explicit(account.to_owned()),
+        None,
+    )?;
+    let seed_context = context.clone().with_turn(Some(seed_turn));
     {
         let mut tx = crate::db::begin(pool).await?;
         go_named::bind_chat_in_tx(
@@ -3712,7 +3765,7 @@ async fn real_named_delivery(
             conversation,
             &choice,
             base + Duration::seconds(10),
-            &context,
+            &seed_context,
         )
         .await?;
         tx.commit().await?;
@@ -3726,7 +3779,7 @@ async fn real_named_delivery(
             &choice,
             Uuid::now_v7(),
             base + Duration::seconds(10),
-            &context,
+            &seed_context,
         )
         .await?;
         tx.commit().await?;
@@ -3764,7 +3817,7 @@ async fn real_named_delivery(
             },
             &choice,
             base + Duration::seconds(10),
-            &context,
+            &seed_context,
         )
         .await?;
         tx.commit().await?;
@@ -4187,7 +4240,7 @@ async fn real_go_input_cancel_and_late_replay_do_not_duplicate_paid_counter() ->
             },
             &choice,
             Utc::now(),
-            &real_named_context(),
+            &real_owner_context(turn.owner),
         )
         .await?;
         tx.commit().await?;
@@ -4685,7 +4738,7 @@ async fn named_wake_after_refusal_proven_reset_delivers_one_named_continuation()
         Uuid::now_v7(),
         REAL_RESTORE,
         StdDuration::from_secs(300),
-        std::sync::Arc::new(RealTestAuthority),
+        std::sync::Arc::new(PolicyNamedAuthority::new(real_price_book())),
     );
     let outcome = real_run_wake(&pool, &wake, Some(&wrong_connection), Utc::now(), true).await?;
     assert!(
@@ -4867,6 +4920,122 @@ async fn named_wake_after_refusal_proven_reset_delivers_one_named_continuation()
 }
 
 #[tokio::test]
+async fn named_wake_scheduler_with_policy_authority_issues_exact_once_and_claims() -> TestResult {
+    let pool = crate::testkit::db().await;
+    let wake = real_refused_wake(&pool).await?;
+    let registry = crate::session::Registry::new(crate::config::HubTimers::default());
+    let _lease = registry.connect_for_tests(
+        wake.turn.machine,
+        &["pilot_v1".to_owned(), "go_execution_v1".to_owned()],
+    );
+    let connection = registry
+        .connection_id(wake.turn.machine)
+        .expect("test connection");
+    sqlx::query("update go_profile_sources set connection_id=$2 where machine_id=$1")
+        .bind(wake.turn.machine)
+        .bind(connection)
+        .execute(&pool)
+        .await?;
+    sqlx::query("update go_launch_declarations set connection_id=$2 where machine_id=$1")
+        .bind(wake.turn.machine)
+        .bind(connection)
+        .execute(&pool)
+        .await?;
+    let started = Utc::now();
+    real_publish_snapshot_on(
+        &pool,
+        wake.turn.owner,
+        wake.turn.machine,
+        "go-primary",
+        RealSnapshot {
+            percents: [10, 15, 20],
+            resets: [
+                started + Duration::hours(4),
+                started + Duration::days(6),
+                started + Duration::days(20),
+            ],
+            started_at: started,
+            fetched_at: started,
+            received_at: started,
+        },
+        connection,
+    )
+    .await?;
+    let dispatcher = crate::dispatcher::Dispatcher::channel().0;
+    let scheduler = crate::scheduler::Scheduler::new(pool.clone(), dispatcher, Default::default())
+        .with_limits(registry.clone(), LimitsConfig::default())
+        .with_named_authority(std::sync::Arc::new(PolicyNamedAuthority::new(
+            real_price_book(),
+        )));
+    let now = wake.job.run_at.max(Utc::now() + Duration::seconds(1));
+    let _report = scheduler.tick(now).await?;
+    let wake_input = sqlx::query_as::<_, (Uuid, String, Uuid)>(
+        "select i.id, i.state, i.command_id from inputs i
+          where i.conversation_id=$1 and i.idempotency_key=$2",
+    )
+    .bind(wake.turn.conversation)
+    .bind(format!("wake:{}", wake.job.id))
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(wake_input.1, "queued");
+    assert_eq!(real_wake_input_count(&pool, &wake).await, 1);
+    assert!(!real_wake_hold_present(&pool, &wake).await);
+    let policy: (String, String, String, Option<Uuid>) = sqlx::query_as(
+        "select actor, origin, intent, approval_id from go_command_policies where command_id=$1",
+    )
+    .bind(wake_input.2)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        policy,
+        (
+            "owner".into(),
+            "continuation".into(),
+            "explicit".into(),
+            None
+        )
+    );
+    let context = go_named::NamedValidationContext::with_authority(
+        connection,
+        REAL_RESTORE,
+        StdDuration::from_secs(300),
+        std::sync::Arc::new(PolicyNamedAuthority::new(real_price_book())),
+    );
+    let dispatched = crate::delivery::dispatch::dispatch_next_with_named_context(
+        &pool,
+        wake.turn.conversation,
+        GateInputs {
+            machine_available: true,
+            machine_reconciled: true,
+            session_capabilities: vec!["pilot_v1".into(), "go_execution_v1".into()],
+        },
+        Some(context.clone()),
+        Uuid::now_v7(),
+    )
+    .await?;
+    let DispatchOutcome::Dispatched { command_id, .. } = dispatched else {
+        panic!("expected scheduler wake dispatch, got {dispatched:?}");
+    };
+    assert_eq!(command_id, wake_input.2);
+    let row: crate::outbox::CommandRow = sqlx::query_as(
+        "select id, machine_id, conversation_id, execution_id, execution_generation,
+                kind, payload, dispatch_attempt
+           from commands where id=$1",
+    )
+    .bind(command_id)
+    .fetch_one(&pool)
+    .await?;
+    let capabilities = vec!["pilot_v1".to_owned(), "go_execution_v1".to_owned()];
+    assert!(
+        crate::outbox::claim_for_send_for_named_context(&pool, &row, &capabilities, context)
+            .await?
+            .is_some(),
+        "scheduler wake continuation must be claimable with real policy authority"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn named_wake_owner_queued_input_wins_without_wake_turn() -> TestResult {
     let pool = crate::testkit::db().await;
     let turn = real_named_turn_for_wake(&pool).await?;
@@ -4896,7 +5065,7 @@ async fn named_wake_owner_queued_input_wins_without_wake_turn() -> TestResult {
         REAL_PAID_MODEL,
         GoPricing::Paid,
     );
-    let context = real_named_context();
+    let context = real_owner_context(turn.owner);
     let owner_input = {
         let mut tx = crate::db::begin(&pool).await?;
         let submitted = go_named::submit_input_in_tx(
@@ -5261,7 +5430,7 @@ fn real_input_finished(execution: Uuid, command: Uuid) -> Body {
 async fn named_wake_ignores_cancelled_switch_even_with_tied_timestamps() -> TestResult {
     let pool = crate::testkit::db().await;
     let turn = real_named_turn_for_wake(&pool).await?;
-    let context = real_named_context();
+    let context = real_owner_context(turn.owner);
     assert_eq!(
         apply_sj(
             &pool,
@@ -5436,7 +5605,7 @@ async fn named_wake_ignores_cancelled_switch_even_with_tied_timestamps() -> Test
 async fn named_wake_keeps_conflicting_pending_switch_as_safe_refusal() -> TestResult {
     let pool = crate::testkit::db().await;
     let turn = real_named_turn_for_wake(&pool).await?;
-    let context = real_named_context();
+    let context = real_owner_context(turn.owner);
     assert_eq!(
         apply_sj(
             &pool,
@@ -5567,7 +5736,7 @@ async fn named_wake_uses_latest_accepted_switch_in_same_execution() -> TestResul
         .bind(turn.conversation)
         .execute(&pool)
         .await?;
-    let context = real_named_context();
+    let context = real_owner_context(turn.owner);
     assert_eq!(
         apply_sj(
             &pool,
@@ -5724,7 +5893,7 @@ async fn named_wake_uses_latest_accepted_switch_in_same_execution() -> TestResul
 async fn named_wake_rejects_stale_earlier_execution_command() -> TestResult {
     let pool = crate::testkit::db().await;
     let turn = real_named_turn_for_wake(&pool).await?;
-    let context = real_named_context();
+    let context = real_owner_context(turn.owner);
     assert_eq!(
         apply_sj(
             &pool,

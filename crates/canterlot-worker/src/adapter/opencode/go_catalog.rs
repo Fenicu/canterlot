@@ -15,7 +15,8 @@ use std::{
     time::Duration,
 };
 
-use canterlot_proto::go_declarations::valid_launch_model;
+use canterlot_proto::go_declarations::{valid_launch_effort, valid_launch_model};
+use canterlot_proto::worker::v1::GoLaunchModel;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, BufReader},
@@ -28,6 +29,7 @@ use crate::{
     adapter::{
         cli_version::{CliVersion, DEFAULT_PROBE_DEADLINE},
         opencode::{
+            catalog::NO_VARIANT,
             go_profile::{self, GoProfileBinding},
             go_warmup::{GoOpenCodeError, GoOpenCodeLease, OpenCodeIdentity, admit_with_warmup},
             http::{Http, HttpError},
@@ -250,11 +252,30 @@ impl Drop for ProbeServer {
     }
 }
 
-fn models_value_to_go_models(value: &Value) -> Result<Vec<String>, OpenCodeCatalogError> {
+fn variants_of(row: &Value) -> Result<Vec<String>, OpenCodeCatalogError> {
+    let Some(variants) = row.get("variants") else {
+        return Ok(Vec::new());
+    };
+    let Some(variants) = variants.as_array() else {
+        return Err(OpenCodeCatalogError::Uncertain);
+    };
+    let mut result = BTreeSet::new();
+    for variant in variants {
+        let Some(id) = variant.get("id").and_then(Value::as_str) else {
+            return Err(OpenCodeCatalogError::Uncertain);
+        };
+        if !valid_launch_effort(id) || !result.insert(id.to_owned()) {
+            return Err(OpenCodeCatalogError::Uncertain);
+        }
+    }
+    Ok(result.into_iter().collect())
+}
+
+fn models_value_to_go_models(value: &Value) -> Result<Vec<GoLaunchModel>, OpenCodeCatalogError> {
     let Some(rows) = value.get("data").and_then(Value::as_array) else {
         return Err(OpenCodeCatalogError::Uncertain);
     };
-    let mut models = BTreeSet::new();
+    let mut models = std::collections::BTreeMap::new();
     for row in rows {
         let Some(object) = row.as_object() else {
             return Err(OpenCodeCatalogError::Uncertain);
@@ -274,12 +295,25 @@ fn models_value_to_go_models(value: &Value) -> Result<Vec<String>, OpenCodeCatal
             continue;
         }
         let qualified = format!("{GO_PREFIX}{id}");
-        if !valid_launch_model(&qualified) || !models.insert(qualified) {
+        if !valid_launch_model(&qualified) || models.contains_key(&qualified) {
             // Повтор или порча записи Go — противоречивое доказательство.
             return Err(OpenCodeCatalogError::Uncertain);
         }
+        let mut efforts = variants_of(row)?;
+        if !efforts.iter().any(|effort| effort.as_str() == NO_VARIANT) {
+            efforts.push(NO_VARIANT.to_owned());
+        }
+        efforts.sort();
+        models.insert(
+            qualified.clone(),
+            GoLaunchModel {
+                model: qualified,
+                efforts,
+                default_effort: NO_VARIANT.to_owned(),
+            },
+        );
     }
-    Ok(models.into_iter().collect())
+    Ok(models.into_values().collect())
 }
 
 async fn get_models(http: &Http, deadline: TokioInstant) -> Result<Value, OpenCodeCatalogError> {
@@ -303,8 +337,8 @@ async fn fetch_until_quiet(
     http: &Http,
     deadline: TokioInstant,
     session: &mut Option<String>,
-) -> Result<Vec<String>, OpenCodeCatalogError> {
-    let mut last: Option<Vec<String>> = None;
+) -> Result<Vec<GoLaunchModel>, OpenCodeCatalogError> {
+    let mut last: Option<Vec<GoLaunchModel>> = None;
     let mut changed_at = TokioInstant::now();
     loop {
         let now = TokioInstant::now();
@@ -348,7 +382,7 @@ async fn fetch_until_quiet(
 async fn fetch_go_models(
     http: &Http,
     deadline: TokioInstant,
-) -> Result<Vec<String>, OpenCodeCatalogError> {
+) -> Result<Vec<GoLaunchModel>, OpenCodeCatalogError> {
     let mut session: Option<String> = None;
     let result = fetch_until_quiet(http, deadline, &mut session).await;
     if let Some(id) = session.take() {
@@ -367,7 +401,7 @@ pub async fn probe_named_models(
     profile_id: &str,
     binding_revision: &str,
     data_dir: &Path,
-) -> Result<Vec<String>, OpenCodeCatalogError> {
+) -> Result<Vec<GoLaunchModel>, OpenCodeCatalogError> {
     let lease =
         GoOpenCodeLease::from_registry_nonblocking(profiles, account, profile_id, binding_revision)
             .map_err(map_lifecycle_error)?;
@@ -447,7 +481,7 @@ async fn run_server_flow(
     password: &str,
     lease: &GoOpenCodeLease,
     guard: &mut crate::go_profiles::ProfileProcessGuard,
-) -> Result<Vec<String>, OpenCodeCatalogError> {
+) -> Result<Vec<GoLaunchModel>, OpenCodeCatalogError> {
     let mut command = Command::new(&cfg.executable);
     command
         .env_clear()
@@ -582,10 +616,16 @@ mod tests {
     #[test]
     fn parser_rejects_duplicate_or_malformed_go_evidence() {
         let one = json!({"data": [row("deepseek-v4.1-flash")]});
+        let parsed = models_value_to_go_models(&one).unwrap();
         assert_eq!(
-            models_value_to_go_models(&one).unwrap(),
+            parsed
+                .iter()
+                .map(|model| model.model.as_str())
+                .collect::<Vec<_>>(),
             vec!["opencode-go/deepseek-v4.1-flash"]
         );
+        assert_eq!(parsed[0].efforts, vec!["default"]);
+        assert_eq!(parsed[0].default_effort, "default");
         let duplicate = json!({"data": [row("deepseek-v4.1-flash"), row("deepseek-v4.1-flash")]});
         assert_eq!(
             models_value_to_go_models(&duplicate),
@@ -605,8 +645,41 @@ mod tests {
         let other = json!({"id": "zen", "providerID": "opencode", "enabled": true});
         let mixed = json!({"data": [other, row("deepseek-v4.1-flash")]});
         assert_eq!(
-            models_value_to_go_models(&mixed).unwrap(),
+            models_value_to_go_models(&mixed)
+                .unwrap()
+                .iter()
+                .map(|model| model.model.as_str())
+                .collect::<Vec<_>>(),
             vec!["opencode-go/deepseek-v4.1-flash"]
         );
+    }
+
+    #[test]
+    fn parser_reports_exact_variants_and_native_default_without_inventing_others() {
+        let mut with_variants = row("deepseek-v4.1-flash");
+        with_variants["variants"] = json!([
+            {"id": "high", "settings": {"reasoningEffort": "high"}},
+            {"id": "low", "settings": {"reasoningEffort": "low"}}
+        ]);
+        let parsed = models_value_to_go_models(&json!({"data": [with_variants]})).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].model, "opencode-go/deepseek-v4.1-flash");
+        assert_eq!(parsed[0].efforts, vec!["default", "high", "low"]);
+        assert_eq!(parsed[0].default_effort, "default");
+
+        for bad_variants in [
+            json!("not-an-array"),
+            json!(["not-an-object"]),
+            json!([{"id": ""}]),
+            json!([{"id": "bad*effort"}]),
+            json!([{"id": "low"}, {"id": "low"}]),
+        ] {
+            let mut bad = row("deepseek-v4.1-flash");
+            bad["variants"] = bad_variants;
+            assert_eq!(
+                models_value_to_go_models(&json!({"data": [bad]})),
+                Err(OpenCodeCatalogError::Uncertain)
+            );
+        }
     }
 }

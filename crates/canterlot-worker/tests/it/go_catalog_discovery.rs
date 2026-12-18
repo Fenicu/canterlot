@@ -29,6 +29,19 @@ const MODEL_PAID: &str = "opencode-go/deepseek-v4.1-flash";
 const MODEL_FREE: &str = "opencode-go/subq-savant-1.4-free";
 const MODEL_OTHER: &str = "opencode-go/deepseek-v4-pro";
 
+fn ready(models: Vec<String>) -> CatalogEvidence {
+    CatalogEvidence::Ready(
+        models
+            .into_iter()
+            .map(|model| canterlot_proto::worker::v1::GoLaunchModel {
+                model,
+                efforts: vec!["medium".into(), "high".into()],
+                default_effort: "medium".into(),
+            })
+            .collect(),
+    )
+}
+
 fn profile_rig() -> (tempfile::TempDir, GoProfiles) {
     let root = tempfile::tempdir().expect("fixture root");
     fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).expect("private root");
@@ -146,11 +159,9 @@ async fn pipeline_probes_exact_pins_without_cartesian_synthesis() {
     let status = profiles.status().unwrap();
     let prober = SyntheticProber::new(|request| {
         match (request.account.as_str(), request.harness.as_str()) {
-            ("go-primary", "pi") => {
-                CatalogEvidence::Ready(vec![MODEL_PAID.into(), MODEL_FREE.into()])
-            }
-            ("go-primary", "opencode") => CatalogEvidence::Ready(vec![MODEL_PAID.into()]),
-            ("go-pi", "pi") => CatalogEvidence::Ready(vec![MODEL_FREE.into()]),
+            ("go-primary", "pi") => ready(vec![MODEL_PAID.into(), MODEL_FREE.into()]),
+            ("go-primary", "opencode") => ready(vec![MODEL_PAID.into()]),
+            ("go-pi", "pi") => ready(vec![MODEL_FREE.into()]),
             _ => CatalogEvidence::Unsupported,
         }
     });
@@ -260,7 +271,7 @@ async fn rotated_profile_rejects_late_result_from_old_revision() {
     let prober = Arc::new(DeferredProber {
         started: started_tx,
         release: Arc::clone(&release),
-        result: Mutex::new(CatalogEvidence::Ready(vec![MODEL_PAID.into()])),
+        result: Mutex::new(ready(vec![MODEL_PAID.into()])),
     });
     let pipeline = Arc::new(GoCatalogPipeline::new(prober).with_schedule(fast_schedule()));
     assert!(pipeline.reconcile(&old_status));
@@ -315,7 +326,7 @@ async fn failure_timeout_missing_and_retry_never_keep_ready_models() {
     let status = profiles.status().unwrap();
     let prober = SyntheticProber::new(|request| match request.account.as_str() {
         "go-missing" => CatalogEvidence::Missing,
-        _ => CatalogEvidence::Ready(vec![MODEL_PAID.into()]),
+        _ => ready(vec![MODEL_PAID.into()]),
     });
     let mut schedule = fast_schedule();
     schedule.probe_timeout = Duration::from_millis(20);
@@ -370,7 +381,7 @@ async fn failure_timeout_missing_and_retry_never_keep_ready_models() {
     );
 
     // Пропуск можно повторить после паузы, и успешное восстановление возвращает модели.
-    prober.set(|_| CatalogEvidence::Ready(vec![MODEL_OTHER.into()]));
+    prober.set(|_| ready(vec![MODEL_OTHER.into()]));
     pipeline.force_refresh();
     pipeline.run_due(|| {}).await;
     let declarations = declarations_from_status(&status, discovery.as_ref()).unwrap();
@@ -407,7 +418,7 @@ async fn source_damage_clears_only_affected_profile_and_clear_withholds_all() {
     let a = create(&profiles, "go-healthy", &["pi"], "key-healthy");
     let b = create(&profiles, "go-damaged", &["pi"], "key-damaged");
     let status = profiles.status().unwrap();
-    let prober = SyntheticProber::new(|_| CatalogEvidence::Ready(vec![MODEL_PAID.into()]));
+    let prober = SyntheticProber::new(|_| ready(vec![MODEL_PAID.into()]));
     let pipeline = Arc::new(GoCatalogPipeline::new(prober).with_schedule(fast_schedule()));
     assert!(pipeline.reconcile(&status));
     pipeline.run_due(|| {}).await;
@@ -469,7 +480,7 @@ impl GoCatalogProber for TrackingProber {
             let _ = started.send(());
             release.notified().await;
             active.fetch_sub(1, Ordering::SeqCst);
-            CatalogEvidence::Ready(vec![MODEL_PAID.into()])
+            ready(vec![MODEL_PAID.into()])
         })
     }
 }
@@ -547,7 +558,7 @@ impl GoCatalogProber for FirstHungProber {
             if call == 0 {
                 std::future::pending::<CatalogEvidence>().await
             } else {
-                CatalogEvidence::Ready(vec![MODEL_PAID.to_owned()])
+                ready(vec![MODEL_PAID.to_owned()])
             }
         })
     }
@@ -567,11 +578,11 @@ async fn cache_freshness_is_bounded_and_capacity_recovers_after_timeout() {
         probe_timeout: Duration::ZERO,
         max_concurrency: 1,
     };
-    let ready = SyntheticProber::new(|_| CatalogEvidence::Ready(vec![MODEL_PAID.into()]));
-    let expiring = Arc::new(GoCatalogPipeline::new(ready).with_schedule(zero_schedule));
+    let ready_prober = SyntheticProber::new(|_| ready(vec![MODEL_PAID.into()]));
+    let expiring = Arc::new(GoCatalogPipeline::new(ready_prober).with_schedule(zero_schedule));
     assert!(expiring.reconcile(&status));
     for request in expiring.due_keys() {
-        assert!(expiring.finish(request, CatalogEvidence::Ready(vec![MODEL_PAID.to_owned()])));
+        assert!(expiring.finish(request, ready(vec![MODEL_PAID.to_owned()])));
     }
     let declarations = declarations_from_status(&status, expiring.discovery().as_ref()).unwrap();
     assert!(
@@ -775,7 +786,15 @@ else:
         .await
         .expect("second probe bounded")
         .expect("second probe succeeds");
-        assert_eq!(models, vec!["opencode-go/deepseek-v4.1-flash"]);
+        assert_eq!(
+            models
+                .iter()
+                .map(|model| model.model.as_str())
+                .collect::<Vec<_>>(),
+            vec!["opencode-go/deepseek-v4.1-flash"]
+        );
+        assert_eq!(models[0].efforts, vec!["default"]);
+        assert_eq!(models[0].default_effort, "default");
         let log_lines: Vec<String> = fs::read_to_string(&log)
             .unwrap_or_default()
             .lines()
@@ -820,7 +839,15 @@ else:
         .await
         .expect("stalled probe bounded")
         .expect("SIGTERM-ignoring server is killed and cleaned up");
-        assert_eq!(models, vec!["opencode-go/deepseek-v4.1-flash"]);
+        assert_eq!(
+            models
+                .iter()
+                .map(|model| model.model.as_str())
+                .collect::<Vec<_>>(),
+            vec!["opencode-go/deepseek-v4.1-flash"]
+        );
+        assert_eq!(models[0].efforts, vec!["default"]);
+        assert_eq!(models[0].default_effort, "default");
         let pids_text = fs::read_to_string(&pids).unwrap_or_default();
         for line in pids_text.lines() {
             let pid = line.trim();
@@ -962,7 +989,7 @@ mod worker_flow {
             } else {
                 vec![MODEL_PAID.to_owned(), MODEL_FREE.to_owned()]
             };
-            CatalogEvidence::Ready(models)
+            ready(models)
         });
         let secrets_guard = crate::support::TempSecrets::new();
         let config = WorkerConfig {
@@ -1173,7 +1200,7 @@ mod worker_flow {
                 } else {
                     vec![MODEL_PAID.to_owned(), MODEL_FREE.to_owned()]
                 };
-                CatalogEvidence::Ready(models)
+                ready(models)
             })
         }
     }

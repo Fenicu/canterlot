@@ -1,4 +1,5 @@
 use sqlx::PgPool;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Notify, broadcast, mpsc, watch};
 use uuid::Uuid;
@@ -154,6 +155,28 @@ pub async fn run_with_limits(
     limits: crate::config::LimitsConfig,
     shutdown: watch::Receiver<bool>,
 ) {
+    run_with_limits_and_authority(
+        pool,
+        registry,
+        rx,
+        timers,
+        limits,
+        Arc::new(crate::go_named::ClosedNamedAuthority),
+        shutdown,
+    )
+    .await;
+}
+
+/// Явная инъекция шва политики для фоновой диспетчеризации: по умолчанию закрытый шов.
+pub async fn run_with_limits_and_authority(
+    pool: PgPool,
+    registry: Registry,
+    rx: mpsc::Receiver<Uuid>,
+    timers: HubTimers,
+    limits: crate::config::LimitsConfig,
+    authority: Arc<dyn crate::go_named::NamedAuthority>,
+    shutdown: watch::Receiver<bool>,
+) {
     if *shutdown.borrow() {
         return;
     }
@@ -163,15 +186,16 @@ pub async fn run_with_limits(
     let period = timers.dispatch_sweep;
     tokio::join!(
         restarts(&pool, period, shutdown.clone(), &due),
-        deliveries(
-            &pool,
+        deliveries(Deliveries {
+            pool: &pool,
             registry,
             rx,
             timers,
-            limits.stale_after,
+            stale_after: limits.stale_after,
+            authority,
             shutdown,
-            &due,
-        ),
+            due: &due,
+        }),
     );
 }
 
@@ -206,15 +230,28 @@ async fn restarts(
     }
 }
 
-async fn deliveries(
-    pool: &PgPool,
+struct Deliveries<'a> {
+    pool: &'a PgPool,
     registry: Registry,
-    mut rx: mpsc::Receiver<Uuid>,
+    rx: mpsc::Receiver<Uuid>,
     timers: HubTimers,
     stale_after: Duration,
-    mut shutdown: watch::Receiver<bool>,
-    due: &Notify,
-) {
+    authority: Arc<dyn crate::go_named::NamedAuthority>,
+    shutdown: watch::Receiver<bool>,
+    due: &'a Notify,
+}
+
+async fn deliveries(input: Deliveries<'_>) {
+    let Deliveries {
+        pool,
+        registry,
+        mut rx,
+        timers,
+        stale_after,
+        authority,
+        mut shutdown,
+        due,
+    } = input;
     let mut changes = registry.subscribe_changes();
     let mut sweep = tokio::time::interval(timers.dispatch_sweep);
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -229,7 +266,7 @@ async fn deliveries(
                     tokio::select! {
                         biased;
                         _ = wait_for_shutdown(&mut shutdown) => break,
-                        _ = dispatch(pool, &registry, conversation, stale_after) => {},
+                        _ = dispatch(pool, &registry, conversation, stale_after, &authority) => {},
                     }
                 }
                 continue;
@@ -253,7 +290,7 @@ async fn deliveries(
                 }
                 if let Ok(conversations) = queued_conversations(pool, machine).await {
                     for conversation in conversations {
-                        dispatch(pool, &registry, conversation, stale_after).await;
+                        dispatch(pool, &registry, conversation, stale_after, &authority).await;
                     }
                 }
             } => {},
@@ -279,7 +316,13 @@ pub(crate) async fn queued_conversations(
     .await
 }
 
-async fn dispatch(pool: &PgPool, registry: &Registry, conversation: Uuid, stale_after: Duration) {
+async fn dispatch(
+    pool: &PgPool,
+    registry: &Registry,
+    conversation: Uuid,
+    stale_after: Duration,
+    authority: &Arc<dyn crate::go_named::NamedAuthority>,
+) {
     let machine: Result<Uuid, _> =
         sqlx::query_scalar("select machine_id from conversations where id = $1")
             .bind(conversation)
@@ -294,10 +337,11 @@ async fn dispatch(pool: &PgPool, registry: &Registry, conversation: Uuid, stale_
                 .flatten();
         let named_context = registry.connection_id(machine).zip(restore_generation).map(
             |(connection_id, restore_generation)| {
-                crate::go_named::NamedValidationContext::closed(
+                crate::go_named::NamedValidationContext::with_authority(
                     connection_id,
                     restore_generation,
                     stale_after,
+                    authority.clone(),
                 )
             },
         );

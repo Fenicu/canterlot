@@ -5188,7 +5188,7 @@ pub async fn handle_wake_in_tx_with_named_context(
                 poll: false,
             });
         };
-        let choice =
+        let (choice, continuation_turn) =
             match crate::go_named::continuation_choice_in_tx(&mut *conn, job.owner_id, id, context)
                 .await
             {
@@ -5201,6 +5201,7 @@ pub async fn handle_wake_in_tx_with_named_context(
                     });
                 }
             };
+        let continuation_context = context.clone().with_turn(continuation_turn);
         // Снятие удержания и выдача ввода идут под точкой сохранения: проверка
         // квоты обязана видеть уже снятое подтверждённое удержание, а отказ прав
         // или цены возвращает его и оставляет намерение ждать следующей попытки.
@@ -5238,33 +5239,38 @@ pub async fn handle_wake_in_tx_with_named_context(
                 },
             })),
         };
-        let submitted =
-            match crate::go_named::submit_input_in_tx(&mut *conn, &request, &choice, now, context)
-                .await
-            {
-                Ok(submitted) => submitted,
-                Err(crate::go_named::NamedError::Db(error)) => return Err(error),
-                Err(crate::go_named::NamedError::Submit(SubmitError::Db(error))) => {
-                    return Err(error);
-                }
-                Err(crate::go_named::NamedError::Submit(SubmitError::KeyRaceLost)) => {
-                    return Err(sqlx::Error::Protocol(
-                        "named wake submit lost key race".into(),
-                    ));
-                }
-                Err(_) => {
-                    sqlx::query("rollback to savepoint named_wake_continue")
-                        .execute(&mut *conn)
-                        .await?;
-                    sqlx::query("release savepoint named_wake_continue")
-                        .execute(&mut *conn)
-                        .await?;
-                    return Ok(JobOutcome::Retry {
-                        at: now + delta(verify_delay(config, job.attempts))?,
-                        poll: false,
-                    });
-                }
-            };
+        let submitted = match crate::go_named::submit_input_in_tx(
+            &mut *conn,
+            &request,
+            &choice,
+            now,
+            &continuation_context,
+        )
+        .await
+        {
+            Ok(submitted) => submitted,
+            Err(crate::go_named::NamedError::Db(error)) => return Err(error),
+            Err(crate::go_named::NamedError::Submit(SubmitError::Db(error))) => {
+                return Err(error);
+            }
+            Err(crate::go_named::NamedError::Submit(SubmitError::KeyRaceLost)) => {
+                return Err(sqlx::Error::Protocol(
+                    "named wake submit lost key race".into(),
+                ));
+            }
+            Err(_) => {
+                sqlx::query("rollback to savepoint named_wake_continue")
+                    .execute(&mut *conn)
+                    .await?;
+                sqlx::query("release savepoint named_wake_continue")
+                    .execute(&mut *conn)
+                    .await?;
+                return Ok(JobOutcome::Retry {
+                    at: now + delta(verify_delay(config, job.attempts))?,
+                    poll: false,
+                });
+            }
+        };
         sqlx::query("release savepoint named_wake_continue")
             .execute(&mut *conn)
             .await?;

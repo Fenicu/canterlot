@@ -152,6 +152,68 @@ async fn declarations_on(
                 binding_revision: revision.to_string(),
                 catalog_state: GoCatalogState::Ready as i32,
                 models: models.iter().map(|model| (*model).to_owned()).collect(),
+                model_details: models
+                    .iter()
+                    .map(|model| canterlot_proto::worker::v1::GoLaunchModel {
+                        model: (*model).to_owned(),
+                        efforts: vec!["medium".into(), "high".into()],
+                        default_effort: "medium".into(),
+                    })
+                    .collect(),
+            }],
+        }),
+        at(0),
+    )
+    .await?;
+    assert!(matches!(outcome, DeclarationOutcome::Applied { .. }));
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn declarations_with_efforts(
+    pool: &PgPool,
+    owner: Uuid,
+    machine: Uuid,
+    profile: Uuid,
+    revision: Uuid,
+    models: &[(&str, &[&str], &str)],
+) -> TestResult {
+    let mut tx = crate::db::begin(pool).await?;
+    let outcome = go_declarations::apply_report_declarations_in_tx(
+        &mut tx,
+        owner,
+        machine,
+        CONNECTION,
+        RESTORE,
+        true,
+        Some(&GoDeclarations {
+            schema_version: SCHEMA_VERSION,
+            sources: vec![GoSourceDeclaration {
+                account: ACCOUNT.into(),
+                profile_id: profile.to_string(),
+                binding_revision: revision.to_string(),
+                source_state: GoSourceState::Ready as i32,
+            }],
+            launches: vec![GoLaunchDeclaration {
+                harness: "opencode".into(),
+                account: ACCOUNT.into(),
+                profile_id: profile.to_string(),
+                binding_revision: revision.to_string(),
+                catalog_state: GoCatalogState::Ready as i32,
+                models: models
+                    .iter()
+                    .map(|(model, _, _)| (*model).to_owned())
+                    .collect(),
+                model_details: models
+                    .iter()
+                    .map(
+                        |(model, efforts, default)| canterlot_proto::worker::v1::GoLaunchModel {
+                            model: (*model).to_owned(),
+                            efforts: efforts.iter().map(|effort| (*effort).to_owned()).collect(),
+                            default_effort: (*default).to_owned(),
+                        },
+                    )
+                    .collect(),
             }],
         }),
         at(0),
@@ -340,7 +402,7 @@ async fn setup(
     .execute(&pool)
     .await?;
     sqlx::query(
-        "update conversations set harness='opencode', model=$2, workdir='/tmp/w' where id=$1",
+        "update conversations set harness='opencode', model=$2, effort='medium', workdir='/tmp/w' where id=$1",
     )
     .bind(seed.conversation_id)
     .bind(model)
@@ -459,24 +521,53 @@ async fn submit(
     key: &str,
     value: &str,
 ) -> Result<SubmittedInput, NamedError> {
+    submit_with_effort(env, choice, key, value, None).await
+}
+
+async fn submit_with_effort(
+    env: &Env,
+    choice: &AuthorizedGoChoice,
+    key: &str,
+    value: &str,
+    target_effort: Option<&str>,
+) -> Result<SubmittedInput, NamedError> {
+    submit_with_effort_at(env, choice, key, value, target_effort, at(10)).await
+}
+
+async fn submit_with_effort_at(
+    env: &Env,
+    choice: &AuthorizedGoChoice,
+    key: &str,
+    value: &str,
+    target_effort: Option<&str>,
+    received_at: DateTime<Utc>,
+) -> Result<SubmittedInput, NamedError> {
     let req = SubmitInput {
         owner_id: env.seed.owner_id,
         conversation_id: env.seed.conversation_id,
         idempotency_key: key.to_owned(),
         content: text(value),
-        received_at: at(10),
+        received_at,
         correlation_id: Uuid::now_v7(),
         origin: None,
     };
     let mut tx = crate::db::begin(&env.pool).await.map_err(NamedError::Db)?;
-    let submitted =
-        match submit_input_in_tx(&mut tx, &req, choice, at(10), &validation_context()).await {
-            Ok(submitted) => submitted,
-            Err(error) => {
-                let _ = tx.rollback().await;
-                return Err(error);
-            }
-        };
+    let submitted = match submit_input_with_effort_in_tx(
+        &mut tx,
+        &req,
+        choice,
+        at(10),
+        &validation_context(),
+        target_effort,
+    )
+    .await
+    {
+        Ok(submitted) => submitted,
+        Err(error) => {
+            let _ = tx.rollback().await;
+            return Err(error);
+        }
+    };
     tx.commit().await.map_err(NamedError::Db)?;
     Ok(submitted)
 }
@@ -527,6 +618,11 @@ async fn command_row(pool: &PgPool, id: Uuid) -> Result<CommandRow, sqlx::Error>
     .bind(id)
     .fetch_one(pool)
     .await
+}
+
+async fn command_snapshot(pool: &PgPool, id: Uuid) -> Result<(String, Value), sqlx::Error> {
+    let row = command_row(pool, id).await?;
+    Ok((row.kind, row.payload))
 }
 
 fn registry_with(machine: Uuid, capabilities: &[&str]) -> (Registry, testkit::FakeSession) {
@@ -849,6 +945,1015 @@ async fn free_to_paid_model_switch_rechecks_price_and_quota_before_dispatch() ->
         assignment_state(&env.pool, second.command_id).await?,
         Some(("assigned".into(), None))
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn same_profile_model_switch_requires_and_carries_valid_target_effort() -> TestResult {
+    let mut env = setup(MODEL_PAID, GoPricing::Paid).await?;
+    declarations_with_efforts(
+        &env.pool,
+        env.seed.owner_id,
+        env.seed.machine_id,
+        PROFILE,
+        REV_A,
+        &[
+            (MODEL_PAID, &["medium"], "medium"),
+            (MODEL_FREE, &["low"], "low"),
+        ],
+    )
+    .await?;
+    env.choice = choice_for(
+        &env.pool,
+        &env.seed,
+        PROFILE,
+        REV_A,
+        MODEL_PAID,
+        GoPricing::Paid,
+    )
+    .await?;
+    bind(&env, &env.choice).await?;
+    let started = start(&env, &env.choice).await?;
+    let first = submit(&env, &env.choice, "effort-first", "hello").await?;
+    assert!(matches!(
+        dispatch_named(&env).await?,
+        DispatchOutcome::Dispatched { command_id, .. } if command_id == first.command_id
+    ));
+    for receipt in [
+        InputReceipt::Stored,
+        InputReceipt::TransmissionStarted,
+        InputReceipt::Accepted,
+    ] {
+        apply_input_receipt(&env.pool, first.command_id, 1, receipt, Uuid::now_v7()).await?;
+    }
+    apply_run_finished(
+        &env.pool,
+        started.execution_id,
+        first.command_id,
+        Uuid::now_v7(),
+    )
+    .await?;
+    {
+        let mut tx = crate::db::begin(&env.pool).await?;
+        quota_turns::complete_turn_in_tx(&mut tx, env.seed.owner_id, first.command_id, at(11))
+            .await?;
+        tx.commit().await?;
+    }
+    let free_choice = choice_for(
+        &env.pool,
+        &env.seed,
+        PROFILE,
+        REV_A,
+        MODEL_FREE,
+        GoPricing::Free,
+    )
+    .await?;
+    let commands_before = command_count(&env.pool, env.seed.conversation_id).await?;
+    assert!(matches!(
+        submit_with_effort(&env, &free_choice, "switch-no-effort", CANARY, None).await,
+        Err(NamedError::Invalid("effort_not_declared"))
+    ));
+    assert!(matches!(
+        submit_with_effort(
+            &env,
+            &free_choice,
+            "switch-bad-effort",
+            CANARY,
+            Some("medium")
+        )
+        .await,
+        Err(NamedError::Invalid("effort_not_declared"))
+    ));
+    assert_eq!(
+        command_count(&env.pool, env.seed.conversation_id).await?,
+        commands_before
+    );
+    let switched =
+        submit_with_effort(&env, &free_choice, "switch-low-effort", CANARY, Some("low")).await?;
+    let binding = read_command(&env.pool, switched.command_id)
+        .await?
+        .expect("switch binding");
+    assert_eq!(binding.model, MODEL_FREE);
+    assert_eq!(binding.pricing, "free");
+    let row = command_row(&env.pool, switched.command_id).await?;
+    assert_eq!(
+        row.payload["settings"]["model"],
+        serde_json::json!(MODEL_FREE)
+    );
+    assert_eq!(row.payload["settings"]["effort"], serde_json::json!("low"));
+    let (pending, settings_rev): (serde_json::Value, i64) =
+        sqlx::query_as("select pending_settings, settings_rev from conversations where id=$1")
+            .bind(env.seed.conversation_id)
+            .fetch_one(&env.pool)
+            .await?;
+    assert_eq!(pending["model"], serde_json::json!(MODEL_FREE));
+    assert_eq!(pending["effort"], serde_json::json!("low"));
+    assert_eq!(settings_rev, 1);
+    {
+        let mut tx = crate::db::begin(&env.pool).await?;
+        let pending_switch = continuation_choice_in_tx(
+            &mut tx,
+            env.seed.owner_id,
+            env.seed.conversation_id,
+            &validation_context(),
+        )
+        .await;
+        tx.rollback().await?;
+        assert!(matches!(
+            pending_switch,
+            Err(NamedError::ImmutableConflict("pending_model"))
+        ));
+    }
+    assert!(matches!(
+        dispatch_named(&env).await?,
+        DispatchOutcome::Dispatched { command_id, .. } if command_id == switched.command_id
+    ));
+    let (model, effort, _pending, settings_rev): (String, String, serde_json::Value, i64) =
+        sqlx::query_as(
+            "select model, effort, pending_settings, settings_rev from conversations where id=$1",
+        )
+        .bind(env.seed.conversation_id)
+        .fetch_one(&env.pool)
+        .await?;
+    assert_eq!(model, MODEL_PAID);
+    assert_eq!(effort, "medium");
+    let row = command_row(&env.pool, switched.command_id).await?;
+    assert!(
+        claim_named(&env, &row, validation_context()).await?,
+        "target effort must be rechecked on the bound input, not the old conversation effort"
+    );
+    sqlx::query("update commands set dispatch_claimed_at=null where id=$1")
+        .bind(switched.command_id)
+        .execute(&env.pool)
+        .await?;
+    for receipt in [InputReceipt::Stored, InputReceipt::TransmissionStarted] {
+        apply_input_receipt(&env.pool, switched.command_id, 1, receipt, Uuid::now_v7()).await?;
+    }
+    apply_input_receipt(
+        &env.pool,
+        switched.command_id,
+        1,
+        InputReceipt::Accepted,
+        Uuid::now_v7(),
+    )
+    .await?;
+    let (model, effort, pending): (String, String, serde_json::Value) =
+        sqlx::query_as("select model, effort, pending_settings from conversations where id=$1")
+            .bind(env.seed.conversation_id)
+            .fetch_one(&env.pool)
+            .await?;
+    assert_eq!(model, MODEL_FREE);
+    assert_eq!(effort, "low");
+    assert!(pending.get("model").is_none());
+    assert!(pending.get("effort").is_none());
+    assert!(settings_rev >= 1);
+    let execution = read_execution(&env.pool, started.execution_id)
+        .await?
+        .expect("start binding");
+    assert_eq!(execution.model, MODEL_PAID);
+    assert_eq!(execution.pricing, "paid");
+    let mut tx = crate::db::begin(&env.pool).await?;
+    let (continuation, _) = continuation_choice_in_tx(
+        &mut tx,
+        env.seed.owner_id,
+        env.seed.conversation_id,
+        &validation_context(),
+    )
+    .await?;
+    tx.rollback().await?;
+    assert_eq!(continuation.model, MODEL_FREE);
+    assert_eq!(continuation.pricing, GoPricing::Free);
+    Ok(())
+}
+
+#[tokio::test]
+async fn model_switch_target_effort_is_rechecked_before_dispatch() -> TestResult {
+    let mut env = setup(MODEL_PAID, GoPricing::Paid).await?;
+    declarations_with_efforts(
+        &env.pool,
+        env.seed.owner_id,
+        env.seed.machine_id,
+        PROFILE,
+        REV_A,
+        &[
+            (MODEL_PAID, &["medium"], "medium"),
+            (MODEL_FREE, &["low"], "low"),
+        ],
+    )
+    .await?;
+    env.choice = choice_for(
+        &env.pool,
+        &env.seed,
+        PROFILE,
+        REV_A,
+        MODEL_PAID,
+        GoPricing::Paid,
+    )
+    .await?;
+    bind(&env, &env.choice).await?;
+    let _started = start(&env, &env.choice).await?;
+    let free_choice = choice_for(
+        &env.pool,
+        &env.seed,
+        PROFILE,
+        REV_A,
+        MODEL_FREE,
+        GoPricing::Free,
+    )
+    .await?;
+    let switched = submit_with_effort(
+        &env,
+        &free_choice,
+        "switch-before-change",
+        CANARY,
+        Some("low"),
+    )
+    .await?;
+    declarations_with_efforts(
+        &env.pool,
+        env.seed.owner_id,
+        env.seed.machine_id,
+        PROFILE,
+        REV_A,
+        &[
+            (MODEL_PAID, &["medium"], "medium"),
+            (MODEL_FREE, &["high"], "high"),
+        ],
+    )
+    .await?;
+    assert!(matches!(
+        dispatch_named(&env).await?,
+        DispatchOutcome::Blocked(reasons)
+            if reasons.contains(&BlockReason::NamedBinding("declaration_changed"))
+    ));
+    let (state, attempt): (String, i32) = sqlx::query_as(
+        "select i.state, c.dispatch_attempt from inputs i join commands c on c.id=i.command_id where i.id=$1",
+    )
+    .bind(switched.input_id)
+    .fetch_one(&env.pool)
+    .await?;
+    assert_eq!(state, "rejected");
+    assert_eq!(attempt, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn named_submit_idempotency_rejects_changed_effort_and_model_without_side_effects()
+-> TestResult {
+    const MODEL_ALT: &str = "opencode-go/deepseek-v4-pro";
+    let mut env = setup(MODEL_PAID, GoPricing::Paid).await?;
+    declarations_with_efforts(
+        &env.pool,
+        env.seed.owner_id,
+        env.seed.machine_id,
+        PROFILE,
+        REV_A,
+        &[
+            (MODEL_PAID, &["medium", "high"], "medium"),
+            (MODEL_ALT, &["medium", "high"], "medium"),
+            (MODEL_FREE, &["low"], "low"),
+        ],
+    )
+    .await?;
+    env.choice = choice_for(
+        &env.pool,
+        &env.seed,
+        PROFILE,
+        REV_A,
+        MODEL_PAID,
+        GoPricing::Paid,
+    )
+    .await?;
+    bind(&env, &env.choice).await?;
+    let _started = start(&env, &env.choice).await?;
+    let first = submit_with_effort_at(
+        &env,
+        &env.choice,
+        "same-key",
+        "same body",
+        Some("high"),
+        at(10),
+    )
+    .await?;
+    let original_row = command_snapshot(&env.pool, first.command_id).await?;
+    let original_binding = read_command(&env.pool, first.command_id)
+        .await?
+        .expect("original binding");
+    let (pending_before, rev_before): (Value, i64) =
+        sqlx::query_as("select pending_settings, settings_rev from conversations where id=$1")
+            .bind(env.seed.conversation_id)
+            .fetch_one(&env.pool)
+            .await?;
+    let input_count_before: i64 =
+        sqlx::query_scalar("select count(*) from inputs where conversation_id=$1")
+            .bind(env.seed.conversation_id)
+            .fetch_one(&env.pool)
+            .await?;
+    let command_count_before = command_count(&env.pool, env.seed.conversation_id).await?;
+    let stored_before: (String, Vec<u8>, Value) = sqlx::query_as(
+        "select operation, request_hash, response from idempotency_keys
+          where owner_id=$1 and key=$2",
+    )
+    .bind(env.seed.owner_id)
+    .bind("same-key")
+    .fetch_one(&env.pool)
+    .await?;
+    assert_eq!(pending_before["effort"], serde_json::json!("high"));
+    assert_eq!(rev_before, 1);
+
+    // Повтор того же намерения с другим временем получения возвращает прежнюю квитанцию.
+    let replay = submit_with_effort_at(
+        &env,
+        &env.choice,
+        "same-key",
+        "same body",
+        Some("high"),
+        at(30),
+    )
+    .await?;
+    assert_eq!(replay, first);
+    assert_eq!(
+        command_count(&env.pool, env.seed.conversation_id).await?,
+        command_count_before
+    );
+    let inputs_after_replay: i64 =
+        sqlx::query_scalar("select count(*) from inputs where conversation_id=$1")
+            .bind(env.seed.conversation_id)
+            .fetch_one(&env.pool)
+            .await?;
+    assert_eq!(inputs_after_replay, input_count_before);
+
+    // Другое явное усилие при тех же ключе и тексте — конфликт без записи и без побочных эффектов.
+    assert!(matches!(
+        submit_with_effort_at(
+            &env,
+            &env.choice,
+            "same-key",
+            "same body",
+            Some("medium"),
+            at(30)
+        )
+        .await,
+        Err(NamedError::ImmutableConflict("idempotency"))
+    ));
+    let alt_choice = choice_for(
+        &env.pool,
+        &env.seed,
+        PROFILE,
+        REV_A,
+        MODEL_ALT,
+        GoPricing::Paid,
+    )
+    .await?;
+    // Та же цена и профиль, другая модель — тоже изменённое неизменяемое намерение.
+    assert!(matches!(
+        submit_with_effort_at(
+            &env,
+            &alt_choice,
+            "same-key",
+            "same body",
+            Some("high"),
+            at(30)
+        )
+        .await,
+        Err(NamedError::ImmutableConflict("idempotency"))
+    ));
+
+    assert_eq!(
+        command_count(&env.pool, env.seed.conversation_id).await?,
+        command_count_before
+    );
+    let inputs_after_conflict: i64 =
+        sqlx::query_scalar("select count(*) from inputs where conversation_id=$1")
+            .bind(env.seed.conversation_id)
+            .fetch_one(&env.pool)
+            .await?;
+    assert_eq!(inputs_after_conflict, input_count_before);
+    assert_eq!(
+        command_snapshot(&env.pool, first.command_id).await?,
+        original_row
+    );
+    assert_eq!(
+        read_command(&env.pool, first.command_id).await?,
+        Some(original_binding)
+    );
+    let (pending_after, rev_after): (Value, i64) =
+        sqlx::query_as("select pending_settings, settings_rev from conversations where id=$1")
+            .bind(env.seed.conversation_id)
+            .fetch_one(&env.pool)
+            .await?;
+    assert_eq!(pending_after, pending_before);
+    assert_eq!(rev_after, rev_before);
+    let stored_after: (String, Vec<u8>, Value) = sqlx::query_as(
+        "select operation, request_hash, response from idempotency_keys
+          where owner_id=$1 and key=$2",
+    )
+    .bind(env.seed.owner_id)
+    .bind("same-key")
+    .fetch_one(&env.pool)
+    .await?;
+    assert_eq!(stored_after, stored_before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_named_submit_hash_allows_exact_replay_and_rejects_changed_intent() -> TestResult {
+    let mut env = setup(MODEL_PAID, GoPricing::Paid).await?;
+    declarations_with_efforts(
+        &env.pool,
+        env.seed.owner_id,
+        env.seed.machine_id,
+        PROFILE,
+        REV_A,
+        &[
+            (MODEL_PAID, &["medium", "high", "low"], "medium"),
+            (MODEL_FREE, &["low"], "low"),
+        ],
+    )
+    .await?;
+    env.choice = choice_for(
+        &env.pool,
+        &env.seed,
+        PROFILE,
+        REV_A,
+        MODEL_PAID,
+        GoPricing::Paid,
+    )
+    .await?;
+    bind(&env, &env.choice).await?;
+    let _started = start(&env, &env.choice).await?;
+    let first = submit_with_effort_at(
+        &env,
+        &env.choice,
+        "legacy-key",
+        "legacy body",
+        Some("high"),
+        at(10),
+    )
+    .await?;
+    let legacy_hash = crate::idempotency::request_hash(
+        "submit_input",
+        &json!({
+            "conversation_id": env.seed.conversation_id,
+            "content": text("legacy body"),
+        }),
+    );
+    sqlx::query("update idempotency_keys set request_hash=$3 where owner_id=$1 and key=$2")
+        .bind(env.seed.owner_id)
+        .bind("legacy-key")
+        .bind(&legacy_hash)
+        .execute(&env.pool)
+        .await?;
+    let replay = submit_with_effort_at(
+        &env,
+        &env.choice,
+        "legacy-key",
+        "legacy body",
+        Some("high"),
+        at(30),
+    )
+    .await?;
+    assert_eq!(replay, first);
+    let stored: (Vec<u8>, Value) = sqlx::query_as(
+        "select request_hash, response from idempotency_keys where owner_id=$1 and key=$2",
+    )
+    .bind(env.seed.owner_id)
+    .bind("legacy-key")
+    .fetch_one(&env.pool)
+    .await?;
+    assert_eq!(stored.0, legacy_hash);
+    assert_eq!(
+        serde_json::from_value::<SubmittedInput>(stored.1.clone())?,
+        first
+    );
+    let commands_before = command_count(&env.pool, env.seed.conversation_id).await?;
+    assert!(matches!(
+        submit_with_effort_at(
+            &env,
+            &env.choice,
+            "legacy-key",
+            "legacy body",
+            Some("low"),
+            at(30)
+        )
+        .await,
+        Err(NamedError::ImmutableConflict("idempotency"))
+    ));
+    assert_eq!(
+        command_count(&env.pool, env.seed.conversation_id).await?,
+        commands_before
+    );
+    let stored_after: (Vec<u8>, Value) = sqlx::query_as(
+        "select request_hash, response from idempotency_keys where owner_id=$1 and key=$2",
+    )
+    .bind(env.seed.owner_id)
+    .bind("legacy-key")
+    .fetch_one(&env.pool)
+    .await?;
+    assert_eq!(stored_after, stored);
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejected_named_switch_clears_pending_and_does_not_retarget_next_input() -> TestResult {
+    let mut env = setup(MODEL_PAID, GoPricing::Paid).await?;
+    declarations_with_efforts(
+        &env.pool,
+        env.seed.owner_id,
+        env.seed.machine_id,
+        PROFILE,
+        REV_A,
+        &[
+            (MODEL_PAID, &["medium"], "medium"),
+            (MODEL_FREE, &["low"], "low"),
+        ],
+    )
+    .await?;
+    env.choice = choice_for(
+        &env.pool,
+        &env.seed,
+        PROFILE,
+        REV_A,
+        MODEL_PAID,
+        GoPricing::Paid,
+    )
+    .await?;
+    bind(&env, &env.choice).await?;
+    let _started = start(&env, &env.choice).await?;
+    let free_choice = choice_for(
+        &env.pool,
+        &env.seed,
+        PROFILE,
+        REV_A,
+        MODEL_FREE,
+        GoPricing::Free,
+    )
+    .await?;
+    let switched =
+        submit_with_effort(&env, &free_choice, "rejected-switch", "switch", Some("low")).await?;
+    let rejected_row_before = command_snapshot(&env.pool, switched.command_id).await?;
+    assert_eq!(
+        rejected_row_before.1["settings"]["effort"],
+        serde_json::json!("low")
+    );
+    declarations_with_efforts(
+        &env.pool,
+        env.seed.owner_id,
+        env.seed.machine_id,
+        PROFILE,
+        REV_A,
+        &[
+            (MODEL_PAID, &["medium"], "medium"),
+            (MODEL_FREE, &["high"], "high"),
+        ],
+    )
+    .await?;
+    assert!(matches!(
+        dispatch_named(&env).await?,
+        DispatchOutcome::Blocked(reasons)
+            if reasons.contains(&BlockReason::NamedBinding("declaration_changed"))
+    ));
+    let (state, reject_reason): (String, Option<String>) =
+        sqlx::query_as("select state, reject_reason from inputs where id=$1")
+            .bind(switched.input_id)
+            .fetch_one(&env.pool)
+            .await?;
+    assert_eq!(state, "rejected");
+    assert_eq!(reject_reason.as_deref(), Some("source_revision_changed"));
+    assert_eq!(
+        command_snapshot(&env.pool, switched.command_id).await?,
+        rejected_row_before
+    );
+    let (model, effort, pending): (String, String, Value) =
+        sqlx::query_as("select model, effort, pending_settings from conversations where id=$1")
+            .bind(env.seed.conversation_id)
+            .fetch_one(&env.pool)
+            .await?;
+    assert_eq!(model, MODEL_PAID);
+    assert_eq!(effort, "medium");
+    assert!(pending.get("model").is_none());
+    assert!(pending.get("effort").is_none());
+
+    declarations_with_efforts(
+        &env.pool,
+        env.seed.owner_id,
+        env.seed.machine_id,
+        PROFILE,
+        REV_A,
+        &[
+            (MODEL_PAID, &["medium"], "medium"),
+            (MODEL_FREE, &["low"], "low"),
+        ],
+    )
+    .await?;
+    let paid_choice = choice_for(
+        &env.pool,
+        &env.seed,
+        PROFILE,
+        REV_A,
+        MODEL_PAID,
+        GoPricing::Paid,
+    )
+    .await?;
+    let next = submit(&env, &paid_choice, "after-rejected-switch", "next").await?;
+    assert!(matches!(
+        dispatch_named(&env).await?,
+        DispatchOutcome::Dispatched { command_id, attempt: 1, .. }
+            if command_id == next.command_id
+    ));
+    for receipt in [
+        InputReceipt::Stored,
+        InputReceipt::TransmissionStarted,
+        InputReceipt::Accepted,
+    ] {
+        apply_input_receipt(&env.pool, next.command_id, 1, receipt, Uuid::now_v7()).await?;
+    }
+    let (model, effort, pending): (String, String, Value) =
+        sqlx::query_as("select model, effort, pending_settings from conversations where id=$1")
+            .bind(env.seed.conversation_id)
+            .fetch_one(&env.pool)
+            .await?;
+    assert_eq!(model, MODEL_PAID);
+    assert_eq!(effort, "medium");
+    assert!(pending.get("model").is_none());
+    assert!(pending.get("effort").is_none());
+    assert_eq!(
+        command_row(&env.pool, next.command_id)
+            .await?
+            .payload
+            .get("settings"),
+        None
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from inputs where conversation_id=$1 and state='accepted'",
+        )
+        .bind(env.seed.conversation_id)
+        .fetch_one(&env.pool)
+        .await?,
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn superseded_named_switch_keeps_later_target_without_applying_old_effort() -> TestResult {
+    let mut env = setup(MODEL_PAID, GoPricing::Paid).await?;
+    declarations_with_efforts(
+        &env.pool,
+        env.seed.owner_id,
+        env.seed.machine_id,
+        PROFILE,
+        REV_A,
+        &[
+            (MODEL_PAID, &["medium"], "medium"),
+            (MODEL_FREE, &["low", "high"], "low"),
+        ],
+    )
+    .await?;
+    env.choice = choice_for(
+        &env.pool,
+        &env.seed,
+        PROFILE,
+        REV_A,
+        MODEL_PAID,
+        GoPricing::Paid,
+    )
+    .await?;
+    bind(&env, &env.choice).await?;
+    let _started = start(&env, &env.choice).await?;
+    let free_choice = choice_for(
+        &env.pool,
+        &env.seed,
+        PROFILE,
+        REV_A,
+        MODEL_FREE,
+        GoPricing::Free,
+    )
+    .await?;
+    let superseded =
+        submit_with_effort(&env, &free_choice, "superseded-low", "first", Some("low")).await?;
+    let superseding = submit_with_effort(
+        &env,
+        &free_choice,
+        "superseding-high",
+        "second",
+        Some("high"),
+    )
+    .await?;
+    let superseded_row = command_snapshot(&env.pool, superseded.command_id).await?;
+    let (pending, rev): (Value, i64) =
+        sqlx::query_as("select pending_settings, settings_rev from conversations where id=$1")
+            .bind(env.seed.conversation_id)
+            .fetch_one(&env.pool)
+            .await?;
+    assert_eq!(pending["model"], serde_json::json!(MODEL_FREE));
+    assert_eq!(pending["effort"], serde_json::json!("high"));
+    assert_eq!(rev, 2);
+
+    assert!(matches!(
+        dispatch_named(&env).await?,
+        DispatchOutcome::Blocked(reasons)
+            if reasons.contains(&BlockReason::NamedBinding("declaration_changed"))
+    ));
+    let (state, reject_reason): (String, Option<String>) =
+        sqlx::query_as("select state, reject_reason from inputs where id=$1")
+            .bind(superseded.input_id)
+            .fetch_one(&env.pool)
+            .await?;
+    assert_eq!(state, "rejected");
+    assert_eq!(reject_reason.as_deref(), Some("source_revision_changed"));
+    assert_eq!(
+        command_snapshot(&env.pool, superseded.command_id).await?,
+        superseded_row
+    );
+    let (pending, _): (Value, i64) =
+        sqlx::query_as("select pending_settings, settings_rev from conversations where id=$1")
+            .bind(env.seed.conversation_id)
+            .fetch_one(&env.pool)
+            .await?;
+    assert_eq!(pending["model"], serde_json::json!(MODEL_FREE));
+    assert_eq!(pending["effort"], serde_json::json!("high"));
+
+    let row = command_row(&env.pool, superseding.command_id).await?;
+    assert_eq!(row.payload["settings"]["effort"], serde_json::json!("high"));
+    assert!(matches!(
+        dispatch_named(&env).await?,
+        DispatchOutcome::Dispatched { command_id, attempt: 1, .. }
+            if command_id == superseding.command_id
+    ));
+    let claimed_row = command_row(&env.pool, superseding.command_id).await?;
+    assert!(
+        claim_named(&env, &claimed_row, validation_context()).await?,
+        "the later bound target must stay claimable after the old command is rejected"
+    );
+    release_claim(&env.pool, superseding.command_id).await?;
+    for receipt in [
+        InputReceipt::Stored,
+        InputReceipt::TransmissionStarted,
+        InputReceipt::Accepted,
+    ] {
+        apply_input_receipt(
+            &env.pool,
+            superseding.command_id,
+            1,
+            receipt,
+            Uuid::now_v7(),
+        )
+        .await?;
+    }
+    let (model, effort, pending): (String, String, Value) =
+        sqlx::query_as("select model, effort, pending_settings from conversations where id=$1")
+            .bind(env.seed.conversation_id)
+            .fetch_one(&env.pool)
+            .await?;
+    assert_eq!(model, MODEL_FREE);
+    assert_eq!(effort, "high");
+    assert!(pending.get("model").is_none());
+    assert!(pending.get("effort").is_none());
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from inputs where conversation_id=$1 and state='rejected'",
+        )
+        .bind(env.seed.conversation_id)
+        .fetch_one(&env.pool)
+        .await?,
+        1
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from inputs where conversation_id=$1 and state='accepted'",
+        )
+        .bind(env.seed.conversation_id)
+        .fetch_one(&env.pool)
+        .await?,
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn stopped_executor_pending_model_switch_restarts_current_binding_and_sends_change_once()
+-> TestResult {
+    let mut env = setup(MODEL_PAID, GoPricing::Paid).await?;
+    declarations_with_efforts(
+        &env.pool,
+        env.seed.owner_id,
+        env.seed.machine_id,
+        PROFILE,
+        REV_A,
+        &[
+            (MODEL_PAID, &["medium"], "medium"),
+            (MODEL_FREE, &["low"], "low"),
+        ],
+    )
+    .await?;
+    env.choice = choice_for(
+        &env.pool,
+        &env.seed,
+        PROFILE,
+        REV_A,
+        MODEL_PAID,
+        GoPricing::Paid,
+    )
+    .await?;
+    bind(&env, &env.choice).await?;
+    let first = start(&env, &env.choice).await?;
+    stop_execution(&env, first.execution_id).await?;
+
+    let free_choice = choice_for(
+        &env.pool,
+        &env.seed,
+        PROFILE,
+        REV_A,
+        MODEL_FREE,
+        GoPricing::Free,
+    )
+    .await?;
+    let switched =
+        submit_with_effort(&env, &free_choice, "restart-switch", "switch", Some("low")).await?;
+    let (pending, rev): (Value, i64) =
+        sqlx::query_as("select pending_settings, settings_rev from conversations where id=$1")
+            .bind(env.seed.conversation_id)
+            .fetch_one(&env.pool)
+            .await?;
+    assert_eq!(pending["model"], serde_json::json!(MODEL_FREE));
+    assert_eq!(pending["effort"], serde_json::json!("low"));
+    assert_eq!(rev, 1);
+    let commands_before = command_count(&env.pool, env.seed.conversation_id).await?;
+    let executions_before: i64 =
+        sqlx::query_scalar("select count(*) from executions where conversation_id=$1")
+            .bind(env.seed.conversation_id)
+            .fetch_one(&env.pool)
+            .await?;
+    // Прямой старт под ожидаемую целевую модель не создаёт исполнение-сироту.
+    assert!(matches!(
+        start(&env, &free_choice).await,
+        Err(NamedError::ImmutableConflict("pending_model"))
+    ));
+    assert_eq!(
+        command_count(&env.pool, env.seed.conversation_id).await?,
+        commands_before
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("select count(*) from executions where conversation_id=$1")
+            .bind(env.seed.conversation_id)
+            .fetch_one(&env.pool)
+            .await?,
+        executions_before
+    );
+    let (model, effort, pending): (String, String, Value) =
+        sqlx::query_as("select model, effort, pending_settings from conversations where id=$1")
+            .bind(env.seed.conversation_id)
+            .fetch_one(&env.pool)
+            .await?;
+    assert_eq!(model, MODEL_PAID);
+    assert_eq!(effort, "medium");
+    assert_eq!(pending["model"], serde_json::json!(MODEL_FREE));
+    assert_eq!(pending["effort"], serde_json::json!("low"));
+
+    // Остановленный исполнитель перезапускается в текущей привязке; ожидаемая
+    // смена модели и усилия остаётся в связанной команде ввода и применяется один раз.
+    let restarted = {
+        let mut tx = crate::db::begin(&env.pool).await.map_err(NamedError::Db)?;
+        let started = match start_execution_in_tx(
+            &mut tx,
+            env.choice.owner_id,
+            env.seed.conversation_id,
+            &env.choice,
+            Uuid::now_v7(),
+            at(10),
+            &validation_context(),
+        )
+        .await
+        {
+            Ok(started) => started,
+            Err(error) => {
+                let _ = tx.rollback().await;
+                return Err(error.into());
+            }
+        };
+        tx.commit().await.map_err(NamedError::Db)?;
+        started
+    };
+    assert_eq!(restarted.generation, first.generation + 1);
+    let restart_binding = read_execution(&env.pool, restarted.execution_id)
+        .await?
+        .expect("restart binding");
+    assert_eq!(restart_binding.model, MODEL_PAID);
+    assert_eq!(restart_binding.pricing, "paid");
+    let start_row = command_row(&env.pool, restarted.command_id).await?;
+    assert_eq!(start_row.kind, "go_start");
+    assert_eq!(start_row.payload["model"], serde_json::json!(MODEL_PAID));
+    assert_eq!(start_row.payload["effort"], serde_json::json!("medium"));
+    let start_binding = read_command(&env.pool, restarted.command_id)
+        .await?
+        .expect("start command binding");
+    assert_eq!(start_binding.kind, "go_start");
+    assert_eq!(start_binding.model, MODEL_PAID);
+    let (model, effort, pending): (String, String, Value) =
+        sqlx::query_as("select model, effort, pending_settings from conversations where id=$1")
+            .bind(env.seed.conversation_id)
+            .fetch_one(&env.pool)
+            .await?;
+    assert_eq!(model, MODEL_PAID);
+    assert_eq!(effort, "medium");
+    assert_eq!(pending["model"], serde_json::json!(MODEL_FREE));
+    assert_eq!(pending["effort"], serde_json::json!("low"));
+    assert!(
+        claim_named(&env, &start_row, validation_context()).await?,
+        "go_start must remain claimable in the current binding"
+    );
+    release_claim(&env.pool, restarted.command_id).await?;
+    for state in [ExecutionState::Starting, ExecutionState::Running] {
+        crate::executions::set_state(
+            &env.pool,
+            restarted.execution_id,
+            state,
+            None,
+            Uuid::now_v7(),
+        )
+        .await
+        .map_err(|error| NamedError::Db(sqlx::Error::InvalidArgument(error.to_string())))?;
+    }
+    sqlx::query(
+        "update commands set delivery_state='completed', completed_at=coalesce(completed_at, now()),
+                result='{\"started\":true}'
+          where id=$1 and kind='go_start' and delivery_state<>'completed'",
+    )
+    .bind(restarted.command_id)
+    .execute(&env.pool)
+    .await?;
+    assert!(matches!(
+        dispatch_named(&env).await?,
+        DispatchOutcome::Dispatched { command_id, attempt: 1, execution_id, .. }
+            if command_id == switched.command_id && execution_id == restarted.execution_id
+    ));
+    let switched_row = command_row(&env.pool, switched.command_id).await?;
+    assert_eq!(
+        switched_row.payload["settings"]["model"],
+        serde_json::json!(MODEL_FREE)
+    );
+    assert_eq!(
+        switched_row.payload["settings"]["effort"],
+        serde_json::json!("low")
+    );
+    assert!(
+        claim_named(&env, &switched_row, validation_context()).await?,
+        "the pending bound model/effort change must be claimable exactly once"
+    );
+    release_claim(&env.pool, switched.command_id).await?;
+    for receipt in [
+        InputReceipt::Stored,
+        InputReceipt::TransmissionStarted,
+        InputReceipt::Accepted,
+    ] {
+        apply_input_receipt(&env.pool, switched.command_id, 1, receipt, Uuid::now_v7()).await?;
+    }
+    let (model, effort, pending): (String, String, Value) =
+        sqlx::query_as("select model, effort, pending_settings from conversations where id=$1")
+            .bind(env.seed.conversation_id)
+            .fetch_one(&env.pool)
+            .await?;
+    assert_eq!(model, MODEL_FREE);
+    assert_eq!(effort, "low");
+    assert!(pending.get("model").is_none());
+    assert!(pending.get("effort").is_none());
+    let old_binding = read_execution(&env.pool, first.execution_id)
+        .await?
+        .expect("old execution binding");
+    assert_eq!(old_binding.model, MODEL_PAID);
+    assert_eq!(old_binding.pricing, "paid");
+    let new_binding = read_execution(&env.pool, restarted.execution_id)
+        .await?
+        .expect("restarted execution binding");
+    assert_eq!(new_binding.model, MODEL_PAID);
+    assert_eq!(new_binding.pricing, "paid");
+    let switched_binding = read_command(&env.pool, switched.command_id)
+        .await?
+        .expect("switch binding");
+    assert_eq!(switched_binding.model, MODEL_FREE);
+    assert_eq!(switched_binding.pricing, "free");
+    assert_eq!(switched_binding.execution_id, Some(restarted.execution_id));
+    assert_eq!(command_count(&env.pool, env.seed.conversation_id).await?, 3);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("select count(*) from executions where conversation_id=$1")
+            .bind(env.seed.conversation_id)
+            .fetch_one(&env.pool)
+            .await?,
+        2
+    );
+    let mut tx = crate::db::begin(&env.pool).await?;
+    let (continuation, _) = continuation_choice_in_tx(
+        &mut tx,
+        env.seed.owner_id,
+        env.seed.conversation_id,
+        &validation_context(),
+    )
+    .await?;
+    tx.rollback().await?;
+    assert_eq!(continuation.model, MODEL_FREE);
+    assert_eq!(continuation.pricing, GoPricing::Free);
     Ok(())
 }
 

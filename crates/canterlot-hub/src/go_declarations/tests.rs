@@ -62,6 +62,18 @@ fn launch(
         binding_revision: revision.to_string(),
         catalog_state: state as i32,
         models: models.iter().map(|m| (*m).to_owned()).collect(),
+        model_details: if state == GoCatalogState::Ready {
+            models
+                .iter()
+                .map(|m| canterlot_proto::worker::v1::GoLaunchModel {
+                    model: (*m).to_owned(),
+                    efforts: vec!["medium".into(), "high".into()],
+                    default_effort: "medium".into(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
     }
 }
 
@@ -306,6 +318,9 @@ async fn stores_sources_and_exact_launch_sets_without_legacy_pollution() -> Test
         .await
         .expect("A pi");
     assert_eq!(a_pi.models, vec![MODEL_PAID, MODEL_FREE]);
+    let detail = a_pi.model_detail(MODEL_PAID).expect("detail A paid");
+    assert_eq!(detail.efforts, vec!["medium", "high"]);
+    assert_eq!(detail.default_effort, "medium");
     let a_oc = launch_of(&pool, MACHINE_A, CONN_A, RESTORE, "opencode", "go-primary")
         .await
         .expect("A opencode");
@@ -523,7 +538,7 @@ async fn replacement_empty_invalid_and_unsupported_are_distinct_and_fail_closed(
             )],
         },
         GoDeclarations {
-            schema_version: 2,
+            schema_version: SCHEMA_VERSION + 1,
             sources: vec![],
             launches: vec![],
         },
@@ -571,6 +586,40 @@ async fn rotation_catalog_change_restart_and_restore_preserve_other_pairs() -> T
     let b_pi0 = launch_of(&pool, MACHINE_A, CONN_A, RESTORE, "pi", "go-pi")
         .await
         .expect("B pi");
+
+    // Смена только усилий B поднимает поколение B, не затрагивая A.
+    let mut b_effort = deck.clone();
+    b_effort.launches[2].model_details[0].efforts = vec!["medium".into()];
+    b_effort.launches[2].model_details[0].default_effort = "medium".into();
+    assert_eq!(
+        apply(&pool, MACHINE_A, CONN_A, RESTORE, true, Some(&b_effort)).await?,
+        DeclarationOutcome::Applied {
+            sources: 2,
+            launches: 3
+        }
+    );
+    let b_pi_effort = launch_of(&pool, MACHINE_A, CONN_A, RESTORE, "pi", "go-pi")
+        .await
+        .expect("B pi effort");
+    assert_eq!(
+        b_pi_effort
+            .model_detail(MODEL_PAID)
+            .expect("detail B")
+            .efforts,
+        vec!["medium"]
+    );
+    assert!(b_pi_effort.catalog_generation > b_pi0.catalog_generation);
+    let a_pi_effort = launch_of(&pool, MACHINE_A, CONN_A, RESTORE, "pi", "go-primary")
+        .await
+        .expect("A pi effort");
+    assert_eq!(a_pi_effort.catalog_generation, a_pi0.catalog_generation);
+    assert_eq!(
+        a_pi_effort
+            .model_detail(MODEL_PAID)
+            .expect("detail A effort")
+            .efforts,
+        vec!["medium", "high"]
+    );
 
     // Меняется только каталог B: B получает новое поколение, A не меняется вовсе.
     let mut b_changed = deck.clone();

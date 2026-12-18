@@ -31,6 +31,18 @@ const MODEL_PAID: &str = "opencode-go/deepseek-v4.1-flash";
 const MODEL_FREE: &str = "opencode-go/subq-savant-1.4-free";
 const SECRET_SENTINEL: &str = "go-discovery-secret-sentinel";
 
+fn ready(models: Vec<String>) -> CatalogEvidence {
+    CatalogEvidence::Ready(
+        models
+            .into_iter()
+            .map(|model| canterlot_proto::worker::v1::GoLaunchModel {
+                model,
+                efforts: vec!["medium".into(), "high".into()],
+                default_effort: "medium".into(),
+            })
+            .collect(),
+    )
+}
 struct SyntheticCatalog {
     by_account: BTreeMap<String, Vec<HarnessCatalogEvidence>>,
 }
@@ -87,19 +99,16 @@ fn shared_source() -> SyntheticCatalog {
     by_account.insert(
         "go-primary".into(),
         vec![
-            evidence(
-                "pi",
-                CatalogEvidence::Ready(vec![MODEL_PAID.into(), MODEL_FREE.into()]),
-            ),
-            evidence("opencode", CatalogEvidence::Ready(vec![MODEL_PAID.into()])),
+            evidence("pi", ready(vec![MODEL_PAID.into(), MODEL_FREE.into()])),
+            evidence("opencode", ready(vec![MODEL_PAID.into()])),
         ],
     );
     // B разрешён только Pi; лишнее свидетельство OpenCode не должно создать B/opencode.
     by_account.insert(
         "go-pi".into(),
         vec![
-            evidence("pi", CatalogEvidence::Ready(vec![MODEL_FREE.into()])),
-            evidence("opencode", CatalogEvidence::Ready(vec![MODEL_PAID.into()])),
+            evidence("pi", ready(vec![MODEL_FREE.into()])),
+            evidence("opencode", ready(vec![MODEL_PAID.into()])),
         ],
     );
     SyntheticCatalog { by_account }
@@ -192,7 +201,7 @@ fn missing_stale_uncertain_and_empty_catalogs_never_become_ready() {
         "go-primary".into(),
         vec![
             evidence("pi", CatalogEvidence::Missing),
-            evidence("opencode", CatalogEvidence::Ready(vec![])),
+            evidence("opencode", ready(vec![])),
         ],
     );
     by_account.insert(
@@ -300,18 +309,15 @@ fn contradictory_or_malformed_evidence_fails_closed_only_for_affected_launches()
         vec![
             evidence(
                 "pi",
-                CatalogEvidence::Ready(vec![MODEL_PAID.into(), "not-a-go-model".into()]),
+                ready(vec![MODEL_PAID.into(), "not-a-go-model".into()]),
             ),
-            evidence("opencode", CatalogEvidence::Ready(vec![MODEL_PAID.into()])),
-            evidence("opencode", CatalogEvidence::Ready(vec![MODEL_FREE.into()])),
+            evidence("opencode", ready(vec![MODEL_PAID.into()])),
+            evidence("opencode", ready(vec![MODEL_FREE.into()])),
         ],
     );
     by_account.insert(
         "go-pi".into(),
-        vec![evidence(
-            "pi",
-            CatalogEvidence::Ready(vec![MODEL_FREE.into()]),
-        )],
+        vec![evidence("pi", ready(vec![MODEL_FREE.into()]))],
     );
     let declarations = declarations_from_status(&status, &RawEvidence { by_account })
         .expect("declarations with healthy sibling");
@@ -342,19 +348,13 @@ fn contradictory_or_malformed_evidence_fails_closed_only_for_affected_launches()
     by_account.insert(
         "go-primary".into(),
         vec![
-            evidence(
-                "pi",
-                CatalogEvidence::Ready(vec![MODEL_PAID.into(), MODEL_PAID.into()]),
-            ),
-            evidence("opencode", CatalogEvidence::Ready(vec![MODEL_PAID.into()])),
+            evidence("pi", ready(vec![MODEL_PAID.into(), MODEL_PAID.into()])),
+            evidence("opencode", ready(vec![MODEL_PAID.into()])),
         ],
     );
     by_account.insert(
         "go-pi".into(),
-        vec![evidence(
-            "pi",
-            CatalogEvidence::Ready(vec![MODEL_FREE.into()]),
-        )],
+        vec![evidence("pi", ready(vec![MODEL_FREE.into()]))],
     );
     let declarations = declarations_from_status(&status, &RawEvidence { by_account })
         .expect("declarations with healthy sibling");

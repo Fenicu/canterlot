@@ -89,6 +89,19 @@ pub trait NamedAuthority: Send + Sync {
         choice: &'a AuthorizedGoChoice,
     ) -> Pin<Box<dyn Future<Output = Result<(), NamedError>> + Send + 'a>>;
 
+    /// Расширенный шов: проверка постоянного права, разового одобрения и
+    /// происхождения команды. По умолчанию сохраняет прежний authorize.
+    fn authorize_turn<'a>(
+        &'a self,
+        conn: &'a mut PgConnection,
+        conversation_id: Uuid,
+        choice: &'a AuthorizedGoChoice,
+        turn: Option<&'a crate::go_policy::NamedTurnContext>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), NamedError>> + Send + 'a>> {
+        let _ = turn;
+        self.authorize(conn, conversation_id, choice)
+    }
+
     fn resolve_price<'a>(
         &'a self,
         conn: &'a mut PgConnection,
@@ -130,6 +143,7 @@ pub struct NamedValidationContext {
     pub restore_generation: Uuid,
     pub stale_after: StdDuration,
     pub authority: Arc<dyn NamedAuthority>,
+    pub turn: Option<crate::go_policy::NamedTurnContext>,
 }
 
 impl NamedValidationContext {
@@ -139,6 +153,7 @@ impl NamedValidationContext {
             restore_generation,
             stale_after,
             authority: Arc::new(ClosedNamedAuthority),
+            turn: None,
         }
     }
 
@@ -153,7 +168,13 @@ impl NamedValidationContext {
             restore_generation,
             stale_after,
             authority,
+            turn: None,
         }
+    }
+
+    pub fn with_turn(mut self, turn: Option<crate::go_policy::NamedTurnContext>) -> Self {
+        self.turn = turn;
+        self
     }
 
     fn strict_snapshot_limit(&self) -> StdDuration {
@@ -217,7 +238,7 @@ impl AuthorizedGoChoice {
         })
     }
 
-    fn validate_shape(&self) -> Result<(), NamedError> {
+    pub(crate) fn validate_shape(&self) -> Result<(), NamedError> {
         if self.owner_id.is_nil()
             || self.machine_id.is_nil()
             || !matches!(self.harness.as_str(), "pi" | "opencode")
@@ -383,9 +404,10 @@ type CommandStateRow = (
     Option<Uuid>,
     Option<i64>,
     Option<String>,
+    Value,
 );
 
-async fn load_designated_pair_in_tx(
+pub(crate) async fn load_designated_pair_in_tx(
     conn: &mut PgConnection,
     choice: &AuthorizedGoChoice,
 ) -> Result<QuotaPair, NamedError> {
@@ -578,6 +600,35 @@ async fn validate_choice_in_tx(
     Ok(())
 }
 
+async fn validate_effort_in_tx(
+    conn: &mut PgConnection,
+    choice: &AuthorizedGoChoice,
+    effort: &str,
+    context: &NamedValidationContext,
+) -> Result<(), NamedError> {
+    let Some(launch) = go_declarations::load_launch_set_in_tx(
+        &mut *conn,
+        choice.owner_id,
+        choice.machine_id,
+        context.connection_id,
+        context.restore_generation,
+        &choice.harness,
+        &choice.account,
+    )
+    .await?
+    else {
+        return Err(NamedError::DeclarationMissing);
+    };
+    let Some(detail) = launch.model_detail(&choice.model) else {
+        return Err(NamedError::ModelNotDeclared);
+    };
+    if detail.efforts.iter().any(|known| known.as_str() == effort) {
+        Ok(())
+    } else {
+        Err(NamedError::Invalid("effort_not_declared"))
+    }
+}
+
 /// Шов #422: действующая политика, права делегата и согласие владельца
 /// проверяются через переданный типизированный источник; закрытый по умолчанию
 /// отказ не даёт обойти проверку без явной реализации.
@@ -589,8 +640,54 @@ pub(crate) async fn recheck_policy_in_tx(
 ) -> Result<(), NamedError> {
     context
         .authority
-        .authorize(&mut *conn, conversation_id, choice)
+        .authorize_turn(&mut *conn, conversation_id, choice, context.turn.as_ref())
         .await
+}
+
+async fn recheck_new_operation_policy_in_tx(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+    choice: &AuthorizedGoChoice,
+    context: &NamedValidationContext,
+) -> Result<(), NamedError> {
+    if context
+        .turn
+        .as_ref()
+        .is_some_and(|turn| turn.persisted_command_id.is_some())
+    {
+        return Err(NamedError::PolicyDenied("persisted_command_not_allowed"));
+    }
+    recheck_policy_in_tx(&mut *conn, conversation_id, choice, context).await
+}
+
+pub(crate) async fn persist_command_policy_in_tx(
+    conn: &mut PgConnection,
+    command_id: Uuid,
+    owner_id: Uuid,
+    conversation_id: Uuid,
+    choice: &AuthorizedGoChoice,
+    context: &NamedValidationContext,
+) -> Result<(), NamedError> {
+    let Some(turn) = context.turn.as_ref() else {
+        return Ok(());
+    };
+    if turn.persisted_command_id.is_some() {
+        return Err(NamedError::PolicyDenied("persisted_command_not_allowed"));
+    }
+    crate::go_policy::persist_command_policy_in_tx(
+        &mut *conn,
+        command_id,
+        owner_id,
+        conversation_id,
+        choice,
+        turn,
+    )
+    .await
+    .map_err(|error| match error {
+        crate::go_policy::GoPolicyError::Db(error) => NamedError::Db(error),
+        crate::go_policy::GoPolicyError::Invalid(reason) => NamedError::Invalid(reason),
+        _ => NamedError::PolicyDenied("command_policy"),
+    })
 }
 
 pub async fn chat_binding_in_tx(
@@ -712,11 +809,11 @@ pub async fn bind_chat_in_tx(
             return Err(NamedError::ImmutableConflict("chat_binding"));
         }
         validate_choice_in_tx(&mut *conn, choice, now, context).await?;
-        recheck_policy_in_tx(&mut *conn, conversation_id, choice, context).await?;
+        recheck_new_operation_policy_in_tx(&mut *conn, conversation_id, choice, context).await?;
         return Ok(existing);
     }
     validate_choice_in_tx(&mut *conn, choice, now, context).await?;
-    recheck_policy_in_tx(&mut *conn, conversation_id, choice, context).await?;
+    recheck_new_operation_policy_in_tx(&mut *conn, conversation_id, choice, context).await?;
     if machine_id != choice.machine_id || harness != choice.harness {
         return Err(NamedError::ConversationMismatch);
     }
@@ -768,6 +865,8 @@ pub async fn create_chat_in_tx(
     {
         return Err(NamedError::ConversationMismatch);
     }
+    validate_choice_in_tx(&mut *conn, choice, Utc::now(), context).await?;
+    validate_effort_in_tx(&mut *conn, choice, &req.effort, context).await?;
     let start = req.start;
     req.start = false;
     req.model = choice.model.clone();
@@ -776,7 +875,7 @@ pub async fn create_chat_in_tx(
         && req.worktree_source.is_none()
         && req.branch_from.is_none()
         && !req.canonical_workdir;
-    let mut created = crate::conversations::create_in_tx(
+    let mut created = crate::conversations::create_named_in_tx(
         conn,
         req,
         limits,
@@ -830,21 +929,21 @@ pub async fn start_execution_in_tx(
     context: &NamedValidationContext,
 ) -> Result<StartedNamedExecution, NamedError> {
     validate_choice_in_tx(&mut *conn, choice, now, context).await?;
-    recheck_policy_in_tx(&mut *conn, conversation_id, choice, context).await?;
+    recheck_new_operation_policy_in_tx(&mut *conn, conversation_id, choice, context).await?;
     let chat = chat_binding_in_tx(&mut *conn, conversation_id)
         .await?
         .ok_or(NamedError::ConversationNotFound)?;
     if chat.owner_id != owner_id || !stable_matches_chat(&chat, choice) {
         return Err(NamedError::ImmutableConflict("chat_binding"));
     }
-    let conv: Option<(Uuid, Uuid, String, String, Option<Value>)> = sqlx::query_as(
-        "select owner_id, machine_id, harness, model, pending_settings
+    let conv: Option<(Uuid, Uuid, String, String, Option<Value>, String)> = sqlx::query_as(
+        "select owner_id, machine_id, harness, model, pending_settings, effort
            from conversations where id=$1 and trashed_at is null",
     )
     .bind(conversation_id)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some((conv_owner, machine_id, harness, model, pending)) = conv else {
+    let Some((conv_owner, machine_id, harness, model, pending, effort)) = conv else {
         return Err(NamedError::ConversationNotFound);
     };
     if conv_owner != owner_id
@@ -855,15 +954,20 @@ pub async fn start_execution_in_tx(
     {
         return Err(NamedError::ConversationMismatch);
     }
+    // Именованный запуск всегда стартует в текущей сохранённой привязке.
+    // Ожидаемая смена модели/усилия едет в связанной команде ввода и применяется
+    // один раз после её принятия, а не подменяет старт и не оставляет сирот.
     if model != choice.model {
         let pending_model = pending
             .as_ref()
             .and_then(|value| value.get("model"))
             .and_then(Value::as_str);
-        if pending_model != Some(choice.model.as_str()) {
-            return Err(NamedError::ConversationMismatch);
+        if pending_model == Some(choice.model.as_str()) {
+            return Err(NamedError::ImmutableConflict("pending_model"));
         }
+        return Err(NamedError::ConversationMismatch);
     }
+    validate_effort_in_tx(&mut *conn, choice, &effort, context).await?;
     if choice.binding_revision != chat.current_binding_revision {
         if choice.account_revision <= chat.last_account_revision {
             return Err(NamedError::DeclarationChanged("binding_revision"));
@@ -991,6 +1095,15 @@ pub async fn start_execution_in_tx(
     .bind(now)
     .execute(&mut *conn)
     .await?;
+    persist_command_policy_in_tx(
+        &mut *conn,
+        started.command_id,
+        owner_id,
+        conversation_id,
+        choice,
+        context,
+    )
+    .await?;
     sqlx::query(
         "update go_chat_bindings
             set current_binding_revision=$2,
@@ -1021,8 +1134,142 @@ pub async fn submit_input_in_tx(
     now: DateTime<Utc>,
     context: &NamedValidationContext,
 ) -> Result<SubmittedInput, NamedError> {
+    submit_input_with_effort_in_tx(conn, req, choice, now, context, None).await
+}
+
+async fn legacy_submit_intent_matches_in_tx(
+    conn: &mut PgConnection,
+    submitted: &SubmittedInput,
+    req: &SubmitInput,
+    choice: &AuthorizedGoChoice,
+    target_effort: Option<&str>,
+) -> Result<bool, sqlx::Error> {
+    let Some(binding) = command_binding_in_tx(&mut *conn, submitted.command_id).await? else {
+        return Ok(false);
+    };
+    if binding.kind != "go_input"
+        || binding.conversation_id != req.conversation_id
+        || binding.machine_id != choice.machine_id
+        || binding.harness != choice.harness
+        || binding.account != choice.account
+        || binding.profile_id != choice.profile_id
+        || binding.binding_revision != choice.binding_revision
+        || binding.account_revision != choice.account_revision
+        || binding.catalog_generation != choice.catalog_generation
+        || binding.model != choice.model
+        || binding.pricing != choice.pricing.as_str()
+    {
+        return Ok(false);
+    }
+    let Some(payload): Option<Value> = sqlx::query_scalar(
+        "select payload from commands where id=$1 and conversation_id=$2 and kind='go_input'",
+    )
+    .bind(submitted.command_id)
+    .bind(req.conversation_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    else {
+        return Ok(false);
+    };
+    let sent_effort = payload
+        .pointer("/settings/effort")
+        .and_then(Value::as_str)
+        .filter(|effort| !effort.is_empty());
+    let current_effort: String = sqlx::query_scalar("select effort from conversations where id=$1")
+        .bind(req.conversation_id)
+        .fetch_one(&mut *conn)
+        .await?;
+    let original_effort = sent_effort.unwrap_or(current_effort.as_str());
+    let requested_effort = target_effort.unwrap_or(current_effort.as_str());
+    Ok(requested_effort == original_effort)
+}
+
+async fn reconcile_rejected_named_settings_in_tx(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+    rejected_settings: &Value,
+) -> Result<(), sqlx::Error> {
+    let Some(rejected) = rejected_settings.as_object() else {
+        return Ok(());
+    };
+    if rejected.is_empty() {
+        return Ok(());
+    }
+    let Some(pending_value): Option<Value> =
+        sqlx::query_scalar("select pending_settings from conversations where id=$1")
+            .bind(conversation_id)
+            .fetch_optional(&mut *conn)
+            .await?
+    else {
+        return Ok(());
+    };
+    if pending_value
+        .as_object()
+        .is_none_or(serde_json::Map::is_empty)
+    {
+        return Ok(());
+    }
+    let mut pending = pending_value.clone();
+    let active_rows: Vec<Value> = sqlx::query_scalar(
+        "select c.payload->'settings'
+           from inputs i
+           join commands c on c.id=i.command_id
+          where i.conversation_id=$1
+            and c.kind='go_input'
+            and i.state in ('queued','dispatched','on_machine','transmitting','acceptance_unconfirmed')
+            and c.payload ? 'settings'
+          order by i.input_seq asc, i.id asc",
+    )
+    .bind(conversation_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut active = serde_json::Map::new();
+    for row in active_rows {
+        if let Some(settings) = row.as_object() {
+            for key in ["model", "effort"] {
+                if let Some(value) = settings.get(key).filter(|value| value.is_string()) {
+                    active.insert(key.to_owned(), value.clone());
+                }
+            }
+        }
+    }
+    for key in ["model", "effort"] {
+        let Some(rejected_value) = rejected.get(key).filter(|value| value.is_string()) else {
+            continue;
+        };
+        if let Some(active_value) = active.get(key) {
+            pending[key] = active_value.clone();
+        } else if pending.get(key) == Some(rejected_value) {
+            pending
+                .as_object_mut()
+                .expect("pending settings object")
+                .remove(key);
+        }
+    }
+    if pending != pending_value {
+        sqlx::query("update conversations set pending_settings=$2 where id=$1")
+            .bind(conversation_id)
+            .bind(&pending)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Ввод именованного чата с необязательным явным усилием цели. Усилие
+/// проверяется по точному объявлению целевой модели и едет в настройках той же
+/// связанной команды; без него сохраняется действующее усилие беседы только
+/// тогда, когда целевая модель его объявляет, иначе ввод отклоняется.
+pub async fn submit_input_with_effort_in_tx(
+    conn: &mut PgConnection,
+    req: &SubmitInput,
+    choice: &AuthorizedGoChoice,
+    now: DateTime<Utc>,
+    context: &NamedValidationContext,
+    target_effort: Option<&str>,
+) -> Result<SubmittedInput, NamedError> {
     validate_choice_in_tx(&mut *conn, choice, now, context).await?;
-    recheck_policy_in_tx(&mut *conn, req.conversation_id, choice, context).await?;
+    recheck_new_operation_policy_in_tx(&mut *conn, req.conversation_id, choice, context).await?;
     let chat = chat_binding_in_tx(&mut *conn, req.conversation_id)
         .await?
         .ok_or(NamedError::ConversationNotFound)?;
@@ -1034,9 +1281,19 @@ pub async fn submit_input_in_tx(
     }
     crate::delivery::submit::validate_message_content(&req.content, false)?;
     crate::idempotency::validate_key(&req.idempotency_key).map_err(NamedError::Invalid)?;
-    let hash = crate::idempotency::request_hash(
+    let legacy_hash = crate::idempotency::request_hash(
         "submit_input",
         &json!({"conversation_id": req.conversation_id, "content": req.content}),
+    );
+    let hash = crate::idempotency::request_hash(
+        "submit_input",
+        &json!({
+            "conversation_id": req.conversation_id,
+            "content": req.content,
+            "go_binding": choice.binding_json(),
+            "machine_id": choice.machine_id,
+            "target_effort": target_effort,
+        }),
     );
     match crate::idempotency::lookup(
         &mut *conn,
@@ -1052,7 +1309,36 @@ pub async fn submit_input_in_tx(
                 .map_err(|error| NamedError::Db(sqlx::Error::Decode(Box::new(error))));
         }
         crate::idempotency::Begin::Conflict => {
-            return Err(NamedError::ImmutableConflict("idempotency"));
+            // Старые записи хешировали только беседу и текст. Такой повтор
+            // допустим лишь после сверки неизменяемого намерения с исходной
+            // командой; изменённые усилие или модель остаются конфликтом.
+            match crate::idempotency::lookup(
+                &mut *conn,
+                req.owner_id,
+                &req.idempotency_key,
+                "submit_input",
+                &legacy_hash,
+            )
+            .await?
+            {
+                crate::idempotency::Begin::Replay(response) => {
+                    let submitted: SubmittedInput = serde_json::from_value(response)
+                        .map_err(|error| NamedError::Db(sqlx::Error::Decode(Box::new(error))))?;
+                    if !legacy_submit_intent_matches_in_tx(
+                        &mut *conn,
+                        &submitted,
+                        req,
+                        choice,
+                        target_effort,
+                    )
+                    .await?
+                    {
+                        return Err(NamedError::ImmutableConflict("idempotency"));
+                    }
+                    return Ok(submitted);
+                }
+                _ => return Err(NamedError::ImmutableConflict("idempotency")),
+            }
         }
         crate::idempotency::Begin::New => {}
     }
@@ -1064,13 +1350,15 @@ pub async fn submit_input_in_tx(
         harness: String,
         owner_id: Uuid,
         model: String,
+        effort: String,
         settings_rev: i64,
         pending_settings: Value,
         trashed: bool,
     }
     let row: QueueRow = sqlx::query_as(
         "select q.next_input_seq, q.closed, c.machine_id, c.harness, c.owner_id,
-                c.model, c.settings_rev, c.pending_settings, (c.trashed_at is not null) as trashed
+                c.model, c.effort, c.settings_rev, c.pending_settings,
+                (c.trashed_at is not null) as trashed
            from queue_state q join conversations c on c.id=q.conversation_id
           where q.conversation_id=$1
           for update of q",
@@ -1091,6 +1379,16 @@ pub async fn submit_input_in_tx(
     if row.closed {
         return Err(NamedError::Invalid("conversation_closed"));
     }
+    let model_switch = row.model != choice.model;
+    let target_effort = match target_effort {
+        Some(effort) if effort.trim().is_empty() => {
+            return Err(NamedError::Invalid("effort_not_declared"));
+        }
+        Some(effort) => effort.to_owned(),
+        None => row.effort.clone(),
+    };
+    validate_effort_in_tx(&mut *conn, choice, &target_effort, context).await?;
+    let effort_switch = target_effort != row.effort;
     match crate::guarded_copy::refuse_if_guarded_in_tx(&mut *conn, req.conversation_id).await {
         Ok(()) => {}
         Err(crate::guarded_copy::GuardedCopyError::Protected) => {
@@ -1117,16 +1415,28 @@ pub async fn submit_input_in_tx(
             limit: QUEUE_LIMIT,
         }));
     }
-    let model_switch = row.model != choice.model;
+    let settings_change = model_switch || effort_switch;
     let mut settings_rev = row.settings_rev;
-    if model_switch {
+    if settings_change {
         let mut pending = if row.pending_settings.is_object() {
             row.pending_settings.clone()
         } else {
             json!({})
         };
-        if pending.get("model").and_then(Value::as_str) != Some(choice.model.as_str()) {
+        let mut pending_changed = false;
+        if model_switch
+            && pending.get("model").and_then(Value::as_str) != Some(choice.model.as_str())
+        {
             pending["model"] = json!(choice.model);
+            pending_changed = true;
+        }
+        if effort_switch
+            && pending.get("effort").and_then(Value::as_str) != Some(target_effort.as_str())
+        {
+            pending["effort"] = json!(target_effort);
+            pending_changed = true;
+        }
+        if pending_changed {
             settings_rev += 1;
             sqlx::query(
                 "update conversations set pending_settings=$2, settings_rev=$3 where id=$1",
@@ -1149,8 +1459,15 @@ pub async fn submit_input_in_tx(
         "content": content,
         "go_binding": choice.binding_json(),
     });
-    if model_switch {
-        payload["settings"] = json!({"model": choice.model});
+    if settings_change {
+        let mut settings = serde_json::Map::new();
+        if model_switch {
+            settings.insert("model".to_owned(), json!(choice.model));
+        }
+        if effort_switch {
+            settings.insert("effort".to_owned(), json!(target_effort));
+        }
+        payload["settings"] = Value::Object(settings);
         payload["settings_rev"] = json!(settings_rev);
     }
     sqlx::query("update queue_state set next_input_seq=next_input_seq+1 where conversation_id=$1")
@@ -1188,6 +1505,15 @@ pub async fn submit_input_in_tx(
     .bind(choice.pricing.as_str())
     .bind(now)
     .execute(&mut *conn)
+    .await?;
+    persist_command_policy_in_tx(
+        &mut *conn,
+        command_id,
+        req.owner_id,
+        req.conversation_id,
+        choice,
+        context,
+    )
     .await?;
     sqlx::query(
         "insert into inputs
@@ -1273,7 +1599,7 @@ pub async fn steer_input_in_tx(
     context: &NamedValidationContext,
 ) -> Result<Uuid, NamedError> {
     validate_choice_in_tx(&mut *conn, choice, now, context).await?;
-    recheck_policy_in_tx(&mut *conn, conversation_id, choice, context).await?;
+    recheck_new_operation_policy_in_tx(&mut *conn, conversation_id, choice, context).await?;
     let chat = chat_binding_in_tx(&mut *conn, conversation_id)
         .await?
         .ok_or(NamedError::ConversationNotFound)?;
@@ -1358,6 +1684,9 @@ pub async fn steer_input_in_tx(
     if pending_settings
         .get("model")
         .is_some_and(|value| !value.is_null())
+        || pending_settings
+            .get("effort")
+            .is_some_and(|value| !value.is_null())
         || conversation_model != choice.model
     {
         return Err(NamedError::ImmutableConflict("steer_binding"));
@@ -1440,6 +1769,15 @@ pub async fn steer_input_in_tx(
     .bind(now)
     .execute(&mut *conn)
     .await?;
+    persist_command_policy_in_tx(
+        &mut *conn,
+        steer_id,
+        owner_id,
+        conversation_id,
+        choice,
+        context,
+    )
+    .await?;
     sqlx::query("select pg_notify('canterlot_outbox', $1::text)")
         .bind(chat.machine_id.to_string())
         .execute(&mut *conn)
@@ -1477,7 +1815,13 @@ pub(crate) async fn continuation_choice_in_tx(
     owner_id: Uuid,
     conversation_id: Uuid,
     context: &NamedValidationContext,
-) -> Result<AuthorizedGoChoice, NamedError> {
+) -> Result<
+    (
+        AuthorizedGoChoice,
+        Option<crate::go_policy::NamedTurnContext>,
+    ),
+    NamedError,
+> {
     if owner_id.is_nil() || conversation_id.is_nil() {
         return Err(NamedError::Invalid("invalid continuation identity"));
     }
@@ -1594,7 +1938,7 @@ pub(crate) async fn continuation_choice_in_tx(
     }
     let pricing = GoPricing::parse(&candidate.pricing)
         .ok_or(NamedError::Invalid("invalid continuation pricing"))?;
-    Ok(AuthorizedGoChoice::new(
+    let choice = AuthorizedGoChoice::new(
         owner_id,
         chat.machine_id,
         chat.harness,
@@ -1605,7 +1949,25 @@ pub(crate) async fn continuation_choice_in_tx(
         launch.catalog_generation,
         candidate.model,
         pricing,
-    ))
+    );
+    let policy: Option<(Uuid, Uuid, String, String)> = sqlx::query_as(
+        "select owner_id, conversation_id, actor, intent
+           from go_command_policies where command_id=$1",
+    )
+    .bind(candidate.command_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let turn = policy.and_then(|(policy_owner, policy_conversation, actor, intent)| {
+        (policy_owner == owner_id && policy_conversation == conversation_id).then(|| {
+            Some(crate::go_policy::NamedTurnContext::internal_continuation(
+                owner_id,
+                crate::go_policy::NamedPolicyActor::parse(&actor)?,
+                crate::go_policy::NamedPolicyIntent::parse(&intent)?,
+                candidate.command_id,
+            ))
+        })?
+    });
+    Ok((choice, turn))
 }
 
 fn choice_from_command(
@@ -1637,6 +1999,12 @@ async fn reject_queued_named_in_tx(
     reason: &'static str,
     correlation_id: Uuid,
 ) -> Result<(), sqlx::Error> {
+    let rejected_settings: Option<Value> =
+        sqlx::query_scalar("select payload from commands where id=$1")
+            .bind(command_id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .and_then(|payload: Value| payload.get("settings").cloned());
     sqlx::query(
         "update inputs set state='rejected', reject_reason=$2 where id=$1
            and state='queued'",
@@ -1656,6 +2024,9 @@ async fn reject_queued_named_in_tx(
     .execute(&mut *conn)
     .await?;
     cancel_named_turn_for_command_in_tx(&mut *conn, command_id).await?;
+    if let Some(settings) = rejected_settings {
+        reconcile_rejected_named_settings_in_tx(conn, conversation_id, &settings).await?;
+    }
     crate::events::append(
         conn,
         crate::events::NewEvent {
@@ -1694,9 +2065,28 @@ pub(crate) async fn dispatch_named_next_in_tx(
             BlockReason::NamedBinding("source_unavailable"),
         ])));
     };
-    // Порядок замков: пара провайдера раньше очереди, как у завершения хода и
-    // выдачи. Иначе регистрация назначения под очередью дала бы встречный цикл.
+    // Порядок замков: владелец, машина, пара провайдера, затем очередь. Факты
+    // после ожиданий читаются заново под этими замками.
+    let (conv_owner, conv_machine): (Uuid, Uuid) =
+        sqlx::query_as("select owner_id, machine_id from conversations where id=$1")
+            .bind(conversation_id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .ok_or_else(|| sqlx::Error::Protocol("named conversation missing".into()))?;
+    crate::conversations::lock_owner(&mut *conn, conv_owner).await?;
+    let machine_row: Option<Uuid> =
+        sqlx::query_scalar("select id from machines where id=$1 and owner_id=$2 for no key update")
+            .bind(conv_machine)
+            .bind(conv_owner)
+            .fetch_optional(&mut *conn)
+            .await?;
+    if machine_row.is_none() {
+        return Err(sqlx::Error::Protocol("named machine missing".into()));
+    }
     if let Some(chat) = chat_binding_in_tx(&mut *conn, conversation_id).await? {
+        if chat.owner_id != conv_owner || chat.machine_id != conv_machine {
+            return Err(sqlx::Error::Protocol("named chat binding mismatch".into()));
+        }
         crate::go_usage::lock_poll_pair_in_tx(&mut *conn, chat.owner_id, &chat.account).await?;
     }
     let mut queue: LockedQueue =
@@ -1814,7 +2204,7 @@ pub(crate) async fn dispatch_named_next_in_tx(
         .ok_or_else(|| sqlx::Error::Protocol("named chat binding disappeared".into()))?;
     let command: Option<CommandStateRow> = sqlx::query_as(
         "select kind, dispatch_attempt, delivery_state, execution_id,
-                    execution_generation, last_status
+                    execution_generation, last_status, payload
                from commands where id=$1 and conversation_id=$2",
     )
     .bind(command_id)
@@ -1828,6 +2218,7 @@ pub(crate) async fn dispatch_named_next_in_tx(
         command_execution,
         command_generation,
         last_status,
+        payload,
     )) = command
     else {
         return Ok(Some(DispatchOutcome::Empty));
@@ -1865,15 +2256,99 @@ pub(crate) async fn dispatch_named_next_in_tx(
     let now: DateTime<Utc> = sqlx::query_scalar("select clock_timestamp()")
         .fetch_one(&mut *conn)
         .await?;
-    match validate_choice_in_tx(&mut *conn, &choice, now, context).await {
-        Ok(()) => {
-            if recheck_policy_in_tx(&mut *conn, conversation_id, &choice, context)
-                .await
-                .is_err()
-            {
+    let (conv_effort, pending_settings): (String, Value) =
+        sqlx::query_as("select effort, pending_settings from conversations where id=$1")
+            .bind(conversation_id)
+            .fetch_one(&mut *conn)
+            .await?;
+    let settings_effort = payload
+        .get("settings")
+        .and_then(|settings| settings.get("effort"))
+        .and_then(Value::as_str)
+        .filter(|effort| !effort.is_empty());
+    let pending_effort = pending_settings
+        .get("effort")
+        .and_then(Value::as_str)
+        .filter(|effort| !effort.is_empty());
+    let target_effort = match settings_effort {
+        Some(effort) => {
+            if pending_effort != Some(effort) {
+                reject_queued_named_in_tx(
+                    &mut *conn,
+                    chat.owner_id,
+                    conversation_id,
+                    input_id,
+                    command_id,
+                    "source_revision_changed",
+                    correlation_id,
+                )
+                .await?;
                 return Ok(Some(DispatchOutcome::Blocked(vec![
-                    BlockReason::NamedBinding("policy_refused"),
+                    BlockReason::NamedBinding("declaration_changed"),
                 ])));
+            }
+            effort.to_owned()
+        }
+        None => conv_effort,
+    };
+    match validate_effort_in_tx(&mut *conn, &choice, &target_effort, context).await {
+        Ok(()) => {}
+        Err(NamedError::Db(error)) => return Err(error),
+        Err(NamedError::DeclarationMissing) => {
+            return Ok(Some(DispatchOutcome::Blocked(vec![
+                BlockReason::NamedBinding("declaration_unavailable"),
+            ])));
+        }
+        Err(_) => {
+            reject_queued_named_in_tx(
+                &mut *conn,
+                chat.owner_id,
+                conversation_id,
+                input_id,
+                command_id,
+                "source_revision_changed",
+                correlation_id,
+            )
+            .await?;
+            return Ok(Some(DispatchOutcome::Blocked(vec![
+                BlockReason::NamedBinding("declaration_changed"),
+            ])));
+        }
+    }
+    let persisted_turn =
+        crate::go_policy::load_command_turn_context_in_tx(&mut *conn, command_id).await?;
+    let effective_context = match persisted_turn {
+        Some(turn) => context.clone().with_turn(Some(turn)),
+        None => context.clone(),
+    };
+    match validate_choice_in_tx(&mut *conn, &choice, now, &effective_context).await {
+        Ok(()) => {
+            if let Err(error) =
+                recheck_policy_in_tx(&mut *conn, conversation_id, &choice, &effective_context).await
+            {
+                match error {
+                    NamedError::Db(error) => return Err(error),
+                    NamedError::PolicyDenied(_) => {
+                        reject_queued_named_in_tx(
+                            &mut *conn,
+                            chat.owner_id,
+                            conversation_id,
+                            input_id,
+                            command_id,
+                            "policy_refused",
+                            correlation_id,
+                        )
+                        .await?;
+                        return Ok(Some(DispatchOutcome::Blocked(vec![
+                            BlockReason::NamedBinding("policy_refused"),
+                        ])));
+                    }
+                    _ => {
+                        return Ok(Some(DispatchOutcome::Blocked(vec![
+                            BlockReason::NamedBinding("policy_refused"),
+                        ])));
+                    }
+                }
             }
         }
         Err(NamedError::DeclarationMissing) => {
@@ -2388,7 +2863,20 @@ pub(crate) async fn on_input_receipt_in_tx(
                 "named turn receipt conflicts with cancellation".into(),
             )),
         },
+    }?;
+    if input_state == InputState::Rejected {
+        let rejected_settings: Option<Value> =
+            sqlx::query_scalar("select payload from commands where id=$1")
+                .bind(command_id)
+                .fetch_optional(&mut *conn)
+                .await?
+                .and_then(|payload: Value| payload.get("settings").cloned());
+        if let Some(settings) = rejected_settings {
+            reconcile_rejected_named_settings_in_tx(&mut *conn, binding.conversation_id, &settings)
+                .await?;
+        }
     }
+    Ok(())
 }
 
 pub(crate) async fn verify_command_binding_in_tx(
@@ -2478,14 +2966,20 @@ pub(crate) async fn verify_command_binding_in_tx(
         Err(NamedError::Db(error)) => return Err(error),
         Err(_) => return Ok(false),
     }
-    match recheck_policy_in_tx(&mut *conn, conversation_id, &choice, context).await {
+    let persisted_turn =
+        crate::go_policy::load_command_turn_context_in_tx(&mut *conn, command_id).await?;
+    let effective_context = match persisted_turn {
+        Some(turn) => context.clone().with_turn(Some(turn)),
+        None => context.clone(),
+    };
+    match recheck_policy_in_tx(&mut *conn, conversation_id, &choice, &effective_context).await {
         Ok(()) => {}
         Err(NamedError::Db(error)) => return Err(error),
         Err(_) => return Ok(false),
     }
-    let Some((conv_owner, conv_machine, conv_harness, conv_model, pending_settings)) =
-        sqlx::query_as::<_, (Uuid, Uuid, String, String, Value)>(
-            "select owner_id, machine_id, harness, model, pending_settings
+    let Some((conv_owner, conv_machine, conv_harness, conv_model, pending_settings, conv_effort)) =
+        sqlx::query_as::<_, (Uuid, Uuid, String, String, Value, String)>(
+            "select owner_id, machine_id, harness, model, pending_settings, effort
            from conversations where id=$1 and trashed_at is null",
         )
         .bind(conversation_id)
@@ -2530,6 +3024,27 @@ pub(crate) async fn verify_command_binding_in_tx(
         .get("model")
         .and_then(Value::as_str)
         .filter(|model| !model.is_empty());
+    let settings_effort = payload
+        .get("settings")
+        .and_then(|settings| settings.get("effort"))
+        .and_then(Value::as_str)
+        .filter(|effort| !effort.is_empty());
+    let pending_effort = pending_settings
+        .get("effort")
+        .and_then(Value::as_str)
+        .filter(|effort| !effort.is_empty());
+    if settings_effort.is_some() && pending_effort != settings_effort {
+        return Ok(false);
+    }
+    let target_effort = match (kind, settings_effort) {
+        ("go_input", Some(effort)) => effort,
+        _ => conv_effort.as_str(),
+    };
+    match validate_effort_in_tx(&mut *conn, &choice, target_effort, context).await {
+        Ok(()) => {}
+        Err(NamedError::Db(error)) => return Err(error),
+        Err(_) => return Ok(false),
+    }
     match kind {
         "go_start" => {
             if execution.account_revision != binding.account_revision
@@ -2639,7 +3154,9 @@ pub(crate) async fn verify_command_binding_in_tx(
             if state.as_deref() != Some("running")
                 || conv_model != binding.model
                 || pending_model.is_some()
+                || pending_effort.is_some()
                 || settings_model.is_some()
+                || settings_effort.is_some()
             {
                 return Ok(false);
             }

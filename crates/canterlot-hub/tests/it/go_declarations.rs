@@ -6,8 +6,8 @@ use crate::support::task3::{connect_with, wire_seed};
 use canterlot_hub::{config::HubTimers, go_declarations, testkit};
 use canterlot_proto::go_declarations::{SCHEMA_VERSION, empty_declarations};
 use canterlot_proto::worker::v1::{
-    ControlUp, GoCatalogState, GoDeclarations, GoLaunchDeclaration, GoSourceDeclaration,
-    GoSourceState, control_up,
+    ControlUp, GoCatalogState, GoDeclarations, GoLaunchDeclaration, GoLaunchModel,
+    GoSourceDeclaration, GoSourceState, control_up,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -20,6 +20,17 @@ const REV_A: Uuid = Uuid::from_u128(0x4510_0000_0000_7000_8000_0000_0000_0040);
 const REV_B: Uuid = Uuid::from_u128(0x4510_0000_0000_7000_8000_0000_0000_0041);
 const MODEL_PAID: &str = "opencode-go/deepseek-v4.1-flash";
 const MODEL_FREE: &str = "opencode-go/subq-savant-1.4-free";
+
+fn model_details(models: &[&str]) -> Vec<GoLaunchModel> {
+    models
+        .iter()
+        .map(|model| GoLaunchModel {
+            model: (*model).into(),
+            efforts: vec!["medium".into(), "high".into()],
+            default_effort: "medium".into(),
+        })
+        .collect()
+}
 
 fn declarations() -> GoDeclarations {
     GoDeclarations {
@@ -46,6 +57,7 @@ fn declarations() -> GoDeclarations {
                 binding_revision: REV_A.to_string(),
                 catalog_state: GoCatalogState::Ready as i32,
                 models: vec![MODEL_PAID.into(), MODEL_FREE.into()],
+                model_details: model_details(&[MODEL_PAID, MODEL_FREE]),
             },
             GoLaunchDeclaration {
                 harness: "opencode".into(),
@@ -54,6 +66,7 @@ fn declarations() -> GoDeclarations {
                 binding_revision: REV_A.to_string(),
                 catalog_state: GoCatalogState::Ready as i32,
                 models: vec![MODEL_PAID.into()],
+                model_details: model_details(&[MODEL_PAID]),
             },
             GoLaunchDeclaration {
                 harness: "pi".into(),
@@ -62,6 +75,7 @@ fn declarations() -> GoDeclarations {
                 binding_revision: REV_B.to_string(),
                 catalog_state: GoCatalogState::Ready as i32,
                 models: vec![MODEL_PAID.into()],
+                model_details: model_details(&[MODEL_PAID]),
             },
         ],
     }

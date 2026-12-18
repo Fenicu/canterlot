@@ -1,20 +1,26 @@
 //! Проба каталога именованного профиля Pi без выбранной модели и без хода.
 //!
 //! CLI запускается в той же приватной tmpfs-проекции и под тем же durable
-//! guard, что основной именованный ход, но получает только
-//! `get_available_models`: без `set_model`, без `prompt` и без MCP.
+//! guard, что основной именованный ход, но без `prompt`, без MCP и без сети:
+//! получает `get_available_models`, для каждой Go-модели сверяет личность
+//! `set_model` и `get_state`, затем читает её уровни усилий.
 
 use std::{
     collections::BTreeSet,
     ffi::OsString,
     fs,
+    future::Future,
     os::unix::fs::DirBuilderExt as _,
     path::{Path, PathBuf},
+    pin::Pin,
     process::Stdio,
     time::Duration,
 };
 
-use canterlot_proto::go_declarations::valid_launch_model;
+use canterlot_proto::go_declarations::{
+    MAX_DECLARED_MODELS, valid_launch_effort, valid_launch_model,
+};
+use canterlot_proto::worker::v1::GoLaunchModel;
 use serde_json::Value;
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -33,11 +39,38 @@ use crate::{
 /// Проверенный выпуск Pi для именованного каталога Go.
 pub const PI_CATALOG_VERSION: (u32, u32, u32) = (1, 10, 0);
 const MAX_RPC_LINE: usize = 1024 * 1024;
-const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const PROBE_DEADLINE: Duration = Duration::from_secs(30);
 const STOP_GRACE: Duration = Duration::from_secs(2);
 const KILL_WAIT: Duration = Duration::from_secs(2);
-const RPC_ID: &str = "canterlot_go_catalog_1";
+const RPC_ID: &str = "canterlot_go_catalog";
 const GO_PROVIDER: &str = "opencode-go";
+
+/// Единый срок пробы. В тестах время фиксировано, без чтения стеновых часов.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeDeadline {
+    System(Instant),
+    #[cfg(test)]
+    Fixed(Duration),
+}
+
+impl ProbeDeadline {
+    fn after(duration: Duration) -> Self {
+        Self::System(Instant::now() + duration)
+    }
+
+    fn remaining(self) -> Result<Duration, PiCatalogError> {
+        let remaining = match self {
+            Self::System(at) => at.saturating_duration_since(Instant::now()),
+            #[cfg(test)]
+            Self::Fixed(remaining) => remaining,
+        };
+        if remaining.is_zero() {
+            Err(PiCatalogError::Uncertain)
+        } else {
+            Ok(remaining)
+        }
+    }
+}
 
 /// Типизированный отказ пробы Pi; наружу не выходят пути, ключи и ответы CLI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,14 +216,11 @@ fn append_bounded_chunk(
 
 async fn read_line_bounded<R: AsyncBufRead + Unpin>(
     stdout: &mut R,
-    deadline: Instant,
+    deadline: ProbeDeadline,
 ) -> Result<Vec<u8>, PiCatalogError> {
     let mut line = Vec::new();
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(PiCatalogError::Uncertain);
-        }
+        let remaining = deadline.remaining()?;
         let available = match timeout(remaining, stdout.fill_buf()).await {
             Ok(Ok(bytes)) => bytes,
             _ => return Err(PiCatalogError::Uncertain),
@@ -204,11 +234,14 @@ async fn read_line_bounded<R: AsyncBufRead + Unpin>(
     }
 }
 
-async fn read_response(proc: &mut ProbeProcess) -> Result<Value, PiCatalogError> {
+async fn read_response(
+    proc: &mut ProbeProcess,
+    id: &str,
+    deadline: ProbeDeadline,
+) -> Result<Value, PiCatalogError> {
     let Some(stdout) = proc.stdout.as_mut() else {
         return Err(PiCatalogError::Uncertain);
     };
-    let deadline = Instant::now() + RPC_TIMEOUT;
     loop {
         let line = read_line_bounded(stdout, deadline).await?;
         let frame: Value = match serde_json::from_slice(&line) {
@@ -216,7 +249,7 @@ async fn read_response(proc: &mut ProbeProcess) -> Result<Value, PiCatalogError>
             Err(_) => continue,
         };
         if frame.get("type").and_then(Value::as_str) != Some("response")
-            || frame.get("id").and_then(Value::as_str) != Some(RPC_ID)
+            || frame.get("id").and_then(Value::as_str) != Some(id)
         {
             continue;
         }
@@ -227,26 +260,175 @@ async fn read_response(proc: &mut ProbeProcess) -> Result<Value, PiCatalogError>
     }
 }
 
-async fn probe_rpc(proc: &mut ProbeProcess) -> Result<Vec<String>, PiCatalogError> {
+async fn rpc_call(
+    proc: &mut ProbeProcess,
+    id: &str,
+    kind: &str,
+    body: Value,
+    deadline: ProbeDeadline,
+) -> Result<Value, PiCatalogError> {
+    deadline.remaining()?;
     let Some(stdin) = proc.stdin.as_mut() else {
         return Err(PiCatalogError::Uncertain);
     };
-    let request = serde_json::json!({
-        "id": RPC_ID,
-        "type": "get_available_models",
-    });
-    let mut line = request.to_string();
+    let mut frame = if body.is_object() {
+        body
+    } else {
+        serde_json::json!({})
+    };
+    frame["id"] = serde_json::json!(id);
+    frame["type"] = serde_json::json!(kind);
+    let mut line = frame.to_string();
     line.push('\n');
-    timeout(RPC_TIMEOUT, async {
+    let remaining = deadline.remaining()?;
+    timeout(remaining, async {
         stdin.write_all(line.as_bytes()).await?;
         stdin.flush().await
     })
     .await
     .map_err(|_| PiCatalogError::Uncertain)?
     .map_err(|_| PiCatalogError::Uncertain)?;
+    read_response(proc, id, deadline).await
+}
 
-    let reply = read_response(proc).await?;
-    parse_models_reply(&reply)
+trait PiCatalogRpc {
+    fn call<'a>(
+        &'a mut self,
+        id: &'a str,
+        kind: &'a str,
+        body: Value,
+        deadline: ProbeDeadline,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, PiCatalogError>> + Send + 'a>>;
+}
+
+impl PiCatalogRpc for ProbeProcess {
+    fn call<'a>(
+        &'a mut self,
+        id: &'a str,
+        kind: &'a str,
+        body: Value,
+        deadline: ProbeDeadline,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, PiCatalogError>> + Send + 'a>> {
+        Box::pin(rpc_call(self, id, kind, body, deadline))
+    }
+}
+
+fn parse_levels_reply(reply: &Value) -> Result<Vec<String>, PiCatalogError> {
+    let Some(levels) = reply.pointer("/data/levels").and_then(Value::as_array) else {
+        return Err(PiCatalogError::Uncertain);
+    };
+    let mut result = std::collections::BTreeSet::new();
+    for level in levels {
+        let Some(level) = level.as_str() else {
+            return Err(PiCatalogError::Uncertain);
+        };
+        if !valid_launch_effort(level) || !result.insert(level) {
+            return Err(PiCatalogError::Uncertain);
+        }
+    }
+    if result.is_empty() {
+        return Err(PiCatalogError::Uncertain);
+    }
+    Ok(result.into_iter().map(str::to_owned).collect())
+}
+
+fn model_identity_matches(object: &Value, raw: &str) -> bool {
+    object.get("provider").and_then(Value::as_str) == Some(GO_PROVIDER)
+        && object.get("id").and_then(Value::as_str) == Some(raw)
+}
+
+fn parse_set_model_reply(reply: &Value, raw: &str) -> Result<(), PiCatalogError> {
+    let Some(data) = reply.get("data") else {
+        return Err(PiCatalogError::Uncertain);
+    };
+    if model_identity_matches(data, raw) {
+        Ok(())
+    } else {
+        Err(PiCatalogError::Uncertain)
+    }
+}
+
+fn parse_state_reply(reply: &Value, raw: &str) -> Result<String, PiCatalogError> {
+    let Some(model) = reply.pointer("/data/model") else {
+        return Err(PiCatalogError::Uncertain);
+    };
+    if !model_identity_matches(model, raw) {
+        return Err(PiCatalogError::Uncertain);
+    }
+    let Some(level) = reply.pointer("/data/thinkingLevel").and_then(Value::as_str) else {
+        return Err(PiCatalogError::Uncertain);
+    };
+    if !valid_launch_effort(level) {
+        return Err(PiCatalogError::Uncertain);
+    }
+    Ok(level.to_owned())
+}
+
+async fn probe_rpc_with<R: PiCatalogRpc>(
+    rpc: &mut R,
+    deadline: ProbeDeadline,
+) -> Result<Vec<GoLaunchModel>, PiCatalogError> {
+    deadline.remaining()?;
+    let models_reply = rpc
+        .call(
+            &format!("{RPC_ID}_models_1"),
+            "get_available_models",
+            Value::Null,
+            deadline,
+        )
+        .await?;
+    let models = parse_models_reply(&models_reply)?;
+    if models.len() > MAX_DECLARED_MODELS {
+        return Err(PiCatalogError::Uncertain);
+    }
+    let mut detailed = Vec::with_capacity(models.len());
+    for (index, model) in models.into_iter().enumerate() {
+        deadline.remaining()?;
+        let raw = model
+            .strip_prefix("opencode-go/")
+            .ok_or(PiCatalogError::Uncertain)?;
+        let set_reply = rpc
+            .call(
+                &format!("{RPC_ID}_set_{index}"),
+                "set_model",
+                serde_json::json!({"provider": GO_PROVIDER, "modelId": raw}),
+                deadline,
+            )
+            .await?;
+        parse_set_model_reply(&set_reply, raw)?;
+        let state_reply = rpc
+            .call(
+                &format!("{RPC_ID}_state_{index}"),
+                "get_state",
+                Value::Null,
+                deadline,
+            )
+            .await?;
+        let default_effort = parse_state_reply(&state_reply, raw)?;
+        let levels_reply = rpc
+            .call(
+                &format!("{RPC_ID}_levels_{index}"),
+                "get_available_thinking_levels",
+                Value::Null,
+                deadline,
+            )
+            .await?;
+        let efforts = parse_levels_reply(&levels_reply)?;
+        if !efforts.iter().any(|known| known == &default_effort) {
+            return Err(PiCatalogError::Uncertain);
+        }
+        detailed.push(GoLaunchModel {
+            model,
+            efforts,
+            default_effort,
+        });
+    }
+    detailed.sort_by(|a, b| a.model.cmp(&b.model));
+    Ok(detailed)
+}
+
+async fn probe_rpc(proc: &mut ProbeProcess) -> Result<Vec<GoLaunchModel>, PiCatalogError> {
+    probe_rpc_with(proc, ProbeDeadline::after(PROBE_DEADLINE)).await
 }
 
 fn parse_models_reply(reply: &Value) -> Result<Vec<String>, PiCatalogError> {
@@ -268,10 +450,14 @@ fn parse_models_reply(reply: &Value) -> Result<Vec<String>, PiCatalogError> {
             continue;
         }
         let qualified = format!("{GO_PROVIDER}/{id}");
-        if !valid_launch_model(&qualified) || !result.insert(qualified) {
-            // Повтор или порча записи Go — противоречивое доказательство.
+        if !valid_launch_model(&qualified)
+            || result.contains(&qualified)
+            || result.len() >= MAX_DECLARED_MODELS
+        {
+            // Повтор, переполнение или порча записи Go — противоречивое доказательство.
             return Err(PiCatalogError::Uncertain);
         }
+        result.insert(qualified);
     }
     if result.is_empty() {
         return Err(PiCatalogError::Uncertain);
@@ -289,7 +475,7 @@ pub async fn probe_named_models(
     binding_revision: &str,
     runtime_root: &Path,
     data_dir: &Path,
-) -> Result<Vec<String>, PiCatalogError> {
+) -> Result<Vec<GoLaunchModel>, PiCatalogError> {
     let lease = profiles
         .acquire_pinned_nonblocking(account, profile_id, binding_revision)
         .map_err(map_profile_error)?;
@@ -510,5 +696,261 @@ mod tests {
             parse_models_reply(&reply(json!([other, model]))).unwrap(),
             vec!["opencode-go/deepseek-v4.1-flash"]
         );
+    }
+
+    #[derive(Default)]
+    struct ScriptedRpc {
+        replies: std::collections::VecDeque<Result<Value, PiCatalogError>>,
+        calls: Vec<(String, String, Value, ProbeDeadline)>,
+    }
+
+    impl ScriptedRpc {
+        fn new(replies: Vec<Value>) -> Self {
+            Self {
+                replies: replies.into_iter().map(Ok).collect(),
+                calls: Vec::new(),
+            }
+        }
+    }
+
+    impl PiCatalogRpc for ScriptedRpc {
+        fn call<'a>(
+            &'a mut self,
+            id: &'a str,
+            kind: &'a str,
+            body: Value,
+            deadline: ProbeDeadline,
+        ) -> Pin<Box<dyn Future<Output = Result<Value, PiCatalogError>> + Send + 'a>> {
+            self.calls
+                .push((id.to_owned(), kind.to_owned(), body, deadline));
+            let reply = self
+                .replies
+                .pop_front()
+                .unwrap_or(Err(PiCatalogError::Uncertain));
+            Box::pin(async move { reply })
+        }
+    }
+
+    fn frame(command: &str, data: Value) -> Value {
+        json!({
+            "id": RPC_ID,
+            "type": "response",
+            "command": command,
+            "success": true,
+            "data": data,
+        })
+    }
+
+    fn models_reply(ids: &[&str]) -> Value {
+        frame(
+            "get_available_models",
+            json!({
+                "models": ids
+                    .iter()
+                    .map(|id| json!({"provider": GO_PROVIDER, "id": id}))
+                    .collect::<Vec<_>>()
+            }),
+        )
+    }
+
+    fn set_reply_with(provider: &str, raw: &str) -> Value {
+        frame("set_model", json!({"provider": provider, "id": raw}))
+    }
+
+    fn set_reply(raw: &str) -> Value {
+        set_reply_with(GO_PROVIDER, raw)
+    }
+
+    fn state_reply_with(raw: &str, level: &str) -> Value {
+        frame(
+            "get_state",
+            json!({
+                "model": {"provider": GO_PROVIDER, "id": raw},
+                "thinkingLevel": level,
+            }),
+        )
+    }
+
+    fn state_reply(raw: &str, level: &str) -> Value {
+        state_reply_with(raw, level)
+    }
+
+    fn levels_reply(levels: &[&str]) -> Value {
+        frame("get_available_thinking_levels", json!({"levels": levels}))
+    }
+
+    #[tokio::test]
+    async fn probe_verifies_exact_model_identity_and_per_model_defaults() {
+        let deadline = ProbeDeadline::Fixed(Duration::from_secs(10));
+        let mut rpc = ScriptedRpc::new(vec![
+            models_reply(&["model-b", "model-a"]),
+            set_reply("model-a"),
+            state_reply("model-a", "off"),
+            levels_reply(&["off", "low", "medium"]),
+            set_reply("model-b"),
+            state_reply("model-b", "low"),
+            levels_reply(&["high", "low"]),
+        ]);
+        let models = probe_rpc_with(&mut rpc, deadline).await.unwrap();
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].model, "opencode-go/model-a");
+        assert_eq!(models[0].efforts, vec!["low", "medium", "off"]);
+        assert_eq!(models[0].default_effort, "off");
+        assert_eq!(models[1].model, "opencode-go/model-b");
+        assert_eq!(models[1].efforts, vec!["high", "low"]);
+        assert_eq!(models[1].default_effort, "low");
+        assert_ne!(models[0].default_effort, models[1].default_effort);
+        assert_eq!(
+            rpc.calls
+                .iter()
+                .map(|call| call.1.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "get_available_models",
+                "set_model",
+                "get_state",
+                "get_available_thinking_levels",
+                "set_model",
+                "get_state",
+                "get_available_thinking_levels",
+            ]
+        );
+        assert!(rpc.calls.iter().all(|call| call.3 == deadline));
+        assert_eq!(rpc.calls[1].2["provider"], GO_PROVIDER);
+        assert_eq!(rpc.calls[1].2["modelId"], "model-a");
+        assert_eq!(rpc.calls[4].2["modelId"], "model-b");
+    }
+
+    #[tokio::test]
+    async fn probe_fails_closed_on_false_or_missing_model_evidence() {
+        let deadline = ProbeDeadline::Fixed(Duration::from_secs(10));
+        let cases: Vec<(Vec<Value>, usize)> = vec![
+            (
+                vec![
+                    models_reply(&["model-a"]),
+                    set_reply_with("opencode", "model-a"),
+                ],
+                2,
+            ),
+            (vec![models_reply(&["model-a"]), set_reply("other")], 2),
+            (
+                vec![
+                    models_reply(&["model-a"]),
+                    frame("set_model", json!({"id": "model-a"})),
+                ],
+                2,
+            ),
+            (
+                vec![
+                    models_reply(&["model-a"]),
+                    set_reply("model-a"),
+                    state_reply("other", "off"),
+                ],
+                3,
+            ),
+            (
+                vec![
+                    models_reply(&["model-a"]),
+                    set_reply("model-a"),
+                    frame(
+                        "get_state",
+                        json!({"model": {"provider": GO_PROVIDER, "id": "model-a"}}),
+                    ),
+                ],
+                3,
+            ),
+            (
+                vec![
+                    models_reply(&["model-a"]),
+                    set_reply("model-a"),
+                    state_reply_with("model-a", "bad level"),
+                ],
+                3,
+            ),
+            (
+                vec![
+                    models_reply(&["model-a"]),
+                    set_reply("model-a"),
+                    state_reply("model-a", "medium"),
+                    levels_reply(&["off", "low"]),
+                ],
+                4,
+            ),
+            (
+                vec![
+                    models_reply(&["model-a"]),
+                    set_reply("model-a"),
+                    state_reply("model-a", "off"),
+                    levels_reply(&["off", "off"]),
+                ],
+                4,
+            ),
+            (
+                vec![
+                    models_reply(&["model-a"]),
+                    set_reply("model-a"),
+                    state_reply("model-a", "off"),
+                    levels_reply(&[]),
+                ],
+                4,
+            ),
+        ];
+        for (replies, expected_calls) in cases {
+            let mut rpc = ScriptedRpc::new(replies);
+            assert_eq!(
+                probe_rpc_with(&mut rpc, deadline).await,
+                Err(PiCatalogError::Uncertain)
+            );
+            assert_eq!(rpc.calls.len(), expected_calls);
+        }
+        // Вторая модель без своей модели/умолчания не получает умолчание первой.
+        let mut rpc = ScriptedRpc::new(vec![
+            models_reply(&["model-a", "model-b"]),
+            set_reply("model-a"),
+            state_reply("model-a", "off"),
+            levels_reply(&["off", "low"]),
+            set_reply("model-b"),
+            state_reply("other", "low"),
+        ]);
+        assert_eq!(
+            probe_rpc_with(&mut rpc, deadline).await,
+            Err(PiCatalogError::Uncertain)
+        );
+        let mut rpc = ScriptedRpc::new(vec![
+            models_reply(&["model-a"]),
+            set_reply("model-a"),
+            state_reply("model-a", "off"),
+            levels_reply(&["off", "low"]),
+        ]);
+        let past = ProbeDeadline::Fixed(Duration::ZERO);
+        assert_eq!(
+            probe_rpc_with(&mut rpc, past).await,
+            Err(PiCatalogError::Uncertain)
+        );
+        assert!(rpc.calls.is_empty());
+    }
+
+    #[tokio::test]
+    async fn probe_bounds_model_list_before_per_model_rpc_work() {
+        let deadline = ProbeDeadline::Fixed(Duration::from_secs(10));
+        let ids: Vec<String> = (0..=MAX_DECLARED_MODELS)
+            .map(|index| format!("model-{index}"))
+            .collect();
+        let reply = frame(
+            "get_available_models",
+            json!({
+                "models": ids
+                    .iter()
+                    .map(|id| json!({"provider": GO_PROVIDER, "id": id}))
+                    .collect::<Vec<_>>()
+            }),
+        );
+        let mut rpc = ScriptedRpc::new(vec![reply]);
+        assert_eq!(
+            probe_rpc_with(&mut rpc, deadline).await,
+            Err(PiCatalogError::Uncertain)
+        );
+        assert_eq!(rpc.calls.len(), 1);
+        assert_eq!(rpc.calls[0].1, "get_available_models");
     }
 }

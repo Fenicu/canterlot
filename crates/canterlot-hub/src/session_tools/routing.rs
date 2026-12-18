@@ -1469,6 +1469,50 @@ struct RouteCoreInputs<'a> {
     exhausted: &'a [FreeTierExhaustion],
     schedule_rules: Option<ScheduleRules>,
     force_busy: &'a [(String, String)],
+    named: Option<&'a NamedRouteSelections>,
+}
+
+/// Готовый вариант именованного аккаунта для уже выбранного кандидата.
+#[derive(Clone, Debug)]
+pub struct NamedAccountOption {
+    pub input: super::go_selection::AccountInput,
+    pub choice: Option<crate::go_named::AuthorizedGoChoice>,
+    pub price: crate::go_named::GoPricing,
+    pub profile_id: Option<Uuid>,
+    pub binding_revision: Option<Uuid>,
+    pub efforts: Vec<String>,
+    pub default_effort: String,
+    pub unavailable_reason: Option<String>,
+    pub schedule_five: Option<(f64, DateTime<Utc>, Option<DateTime<Utc>>)>,
+    pub schedule_weekly: Option<(f64, DateTime<Utc>, Option<DateTime<Utc>>)>,
+}
+
+/// Решение выбора аккаунтов для одного кандидата.
+#[derive(Clone, Debug)]
+pub struct NamedCandidateSelection {
+    pub intent: super::go_selection::AccountIntent,
+    pub resolved_model: Option<String>,
+    pub model_price: Option<crate::go_named::GoPricing>,
+    pub actor: super::go_selection::Actor,
+    pub turn_cost: super::go_selection::TurnCost,
+    pub decision: super::go_selection::SelectionDecision,
+    pub options: Vec<NamedAccountOption>,
+}
+
+/// Все кандидаты с явным намерением аккаунта; индекс совпадает с порядком политики.
+#[derive(Clone, Debug, Default)]
+pub struct NamedRouteSelections {
+    pub candidates: Vec<Option<NamedCandidateSelection>>,
+}
+
+/// Выбранный именованный аккаунт вместе с точной неизменяемой привязкой.
+#[derive(Clone, Debug)]
+pub struct NamedSelectedChoice {
+    pub choice: crate::go_named::AuthorizedGoChoice,
+    pub basis: super::go_selection::SelectionBasis,
+    pub price: crate::go_named::GoPricing,
+    pub intent: super::go_selection::AccountIntent,
+    pub account: String,
 }
 
 /// Вход чистой функции выбора по снимку общей квоты.
@@ -1511,9 +1555,11 @@ pub fn route(inputs: RouteInputs<'_>) -> Result<Decision, RouteError> {
             exhausted: inputs.exhausted,
             schedule_rules: inputs.schedule_rules,
             force_busy: &[],
+            named: None,
         },
         &oracle,
     )
+    .map(|(decision, _)| decision)
 }
 
 /// Выбор по владельческому снимку общей квоты: та же логика, что у [`route`],
@@ -1538,6 +1584,38 @@ pub fn route_quota(inputs: QuotaRouteInputs<'_>) -> Result<Decision, RouteError>
             exhausted: inputs.exhausted,
             schedule_rules: inputs.schedule_rules,
             force_busy: inputs.force_busy,
+            named: None,
+        },
+        &oracle,
+    )
+    .map(|(decision, _)| decision)
+}
+
+/// Выбор с явными намерениями аккаунта; возвращает и точную выбранную привязку.
+pub fn route_quota_with_named(
+    inputs: QuotaRouteInputs<'_>,
+    named: &NamedRouteSelections,
+) -> Result<(Decision, Option<NamedSelectedChoice>), RouteError> {
+    let oracle = SnapshotOracle {
+        quota: inputs.quota,
+        live: inputs.live,
+        owner_id: inputs.owner_id,
+        machine_id: inputs.machine_id,
+    };
+    route_core(
+        RouteCoreInputs {
+            policy: inputs.policy,
+            revision: inputs.revision,
+            whitelist: inputs.whitelist,
+            catalogs: inputs.catalogs,
+            stale: inputs.stale,
+            now: inputs.now,
+            request: inputs.request,
+            bypass_limits: inputs.bypass_limits,
+            exhausted: inputs.exhausted,
+            schedule_rules: inputs.schedule_rules,
+            force_busy: inputs.force_busy,
+            named: Some(named),
         },
         &oracle,
     )
@@ -1546,7 +1624,7 @@ pub fn route_quota(inputs: QuotaRouteInputs<'_>) -> Result<Decision, RouteError>
 fn route_core<O: QuotaOracle>(
     inputs: RouteCoreInputs<'_>,
     oracle: &O,
-) -> Result<Decision, RouteError> {
+) -> Result<(Decision, Option<NamedSelectedChoice>), RouteError> {
     let RouteCoreInputs {
         policy,
         revision,
@@ -1559,6 +1637,7 @@ fn route_core<O: QuotaOracle>(
         exhausted,
         schedule_rules,
         force_busy,
+        named,
     } = inputs;
     let task = policy.task_types.get(&request.task_type).ok_or_else(|| {
         let mut available: Vec<String> = policy.task_types.keys().cloned().collect();
@@ -1568,8 +1647,8 @@ fn route_core<O: QuotaOracle>(
     let mut considered = Vec::with_capacity(task.candidates.len());
     let mut nearest_reset: Option<DateTime<Utc>> = None;
     // Первый кандидат, прошедший всё, кроме статуса провайдера: выбор, если других нет.
-    let mut outage_fallback: Option<(usize, Decision)> = None;
-    for candidate in &task.candidates {
+    let mut outage_fallback: Option<(usize, Decision, Option<NamedSelectedChoice>)> = None;
+    for (index, candidate) in task.candidates.iter().enumerate() {
         // 1. Уровень.
         if let Some(level) = request.level.as_deref()
             && let Some(levels) = candidate.levels.as_deref()
@@ -1582,78 +1661,87 @@ fn route_core<O: QuotaOracle>(
             ));
             continue;
         }
-        // 2. Канонизация через каталог машины родителя.
+        // 2. Каталог харнесса нужен для режима и усилий; именованный профиль
+        // сам называет точную модель и подтверждает вход, не завися от
+        // прежнего каталога default-аккаунта и его метки потерянного входа.
         let Some(catalog) = catalogs.get(&candidate.harness) else {
             considered.push(skip(candidate, "skipped", "not available on this machine"));
             continue;
         };
-        // У OpenCode полный идентификатор и есть запись каталога: выключенный провайдер
-        // не должен доходить до запуска. Пустой каталог не судит, а короткое имя
-        // (семейство, `default`) канонизируется ниже.
-        if candidate.harness == "opencode"
-            && candidate.model.contains('/')
-            && !catalog.models.is_empty()
-            && !catalog
-                .models
-                .iter()
-                .any(|model| model.id == candidate.model)
-        {
-            considered.push(skip(
-                candidate,
-                "not_in_catalog",
-                format!("model {} is not in the machine catalog", candidate.model),
-            ));
-            continue;
-        }
-        let resolved = match catalog.resolve_model(&candidate.model) {
-            Some(model) => model,
-            None => {
-                considered.push(skip(candidate, "skipped", "not available on this machine"));
-                continue;
-            }
-        };
-        // Пометка воркера о потерянном входе: модели провайдера ещё в каталоге, но ход
-        // на них не пройдёт. Пропускаем с причиной, по которой владелец знает, что делать.
-        let model_provider = resolved
-            .id
-            .split_once('/')
-            .map(|(provider, _)| provider)
-            .unwrap_or_else(|| {
-                canterlot_proto::harness::provider_of(&candidate.harness).unwrap_or_default()
-            });
-        if catalog.auth_required.contains_key(model_provider) {
-            considered.push(skip(
-                candidate,
-                "skipped",
-                format!("OpenCode на машине {} потерял вход", catalog.machine_name),
-            ));
-            continue;
-        }
-        // Усилие: явное важнее; без него уровень, если модель его знает; иначе default.
-        let effort = match candidate.effort.as_deref() {
-            Some(effort) if resolved.efforts.iter().any(|known| known == effort) => {
-                effort.to_owned()
-            }
-            Some(_) => {
+        let named_selection = named
+            .and_then(|named| named.candidates.get(index))
+            .and_then(|entry| entry.as_ref());
+        let (model_id, model_free, mut effort) = if let Some(selection) = named_selection {
+            let exact_model = selection
+                .resolved_model
+                .clone()
+                .unwrap_or_else(|| candidate.model.clone());
+            (exact_model, false, String::new())
+        } else {
+            // 2. Канонизация через каталог машины родителя.
+            if candidate.harness == "opencode"
+                && candidate.model.contains('/')
+                && !catalog.models.is_empty()
+                && !catalog
+                    .models
+                    .iter()
+                    .any(|model| model.id == candidate.model)
+            {
                 considered.push(skip(
                     candidate,
-                    "skipped",
-                    format!(
-                        "effort {:?} not available for model {}",
-                        candidate.effort, resolved.id
-                    ),
+                    "not_in_catalog",
+                    format!("model {} is not in the machine catalog", candidate.model),
                 ));
                 continue;
             }
-            None => request
-                .level
-                .clone()
-                .filter(|level| resolved.efforts.iter().any(|known| known == level))
-                .unwrap_or_else(|| default_effort(&resolved.efforts)),
+            let resolved = match catalog.resolve_model(&candidate.model) {
+                Some(model) => model,
+                None => {
+                    considered.push(skip(candidate, "skipped", "not available on this machine"));
+                    continue;
+                }
+            };
+            let model_provider = resolved
+                .id
+                .split_once('/')
+                .map(|(provider, _)| provider)
+                .unwrap_or_else(|| {
+                    canterlot_proto::harness::provider_of(&candidate.harness).unwrap_or_default()
+                });
+            if catalog.auth_required.contains_key(model_provider) {
+                considered.push(skip(
+                    candidate,
+                    "skipped",
+                    format!("OpenCode на машине {} потерял вход", catalog.machine_name),
+                ));
+                continue;
+            }
+            let effort = match candidate.effort.as_deref() {
+                Some(effort) if resolved.efforts.iter().any(|known| known == effort) => {
+                    effort.to_owned()
+                }
+                Some(_) => {
+                    considered.push(skip(
+                        candidate,
+                        "skipped",
+                        format!(
+                            "effort {:?} not available for model {}",
+                            candidate.effort, resolved.id
+                        ),
+                    ));
+                    continue;
+                }
+                None => request
+                    .level
+                    .clone()
+                    .filter(|level| resolved.efforts.iter().any(|known| known == level))
+                    .unwrap_or_else(|| default_effort(&resolved.efforts)),
+            };
+            (resolved.id.clone(), resolved.free.unwrap_or(false), effort)
         };
         let first_model = catalog.first_model().unwrap_or_default();
         // 3. Белый список.
-        if !whitelist::allows(whitelist, &candidate.harness, &resolved.id, first_model) {
+        if !whitelist::allows(whitelist, &candidate.harness, &model_id, first_model) {
             considered.push(skip(candidate, "skipped", "not in the owner's list"));
             continue;
         }
@@ -1687,107 +1775,291 @@ fn route_core<O: QuotaOracle>(
             ));
             continue;
         }
-        // 5а. Бесплатный лимит харнесса (OpenCode): общий для всех его бесплатных моделей на
-        // машине. Подписка жива и платные модели работают, поэтому это не окно: пропуск идёт и
-        // для `unlimited_models`.
-        if !bypass_limits
-            && let Some(entry) = exhausted
-                .iter()
-                .filter(|entry| entry.resets_at > now)
-                .filter(|entry| entry.covers(&candidate.harness, &resolved.id, resolved.free))
-                .max_by_key(|entry| entry.resets_at)
-        {
-            let until = entry.resets_at;
-            if nearest_reset.is_none_or(|known| until < known) {
-                nearest_reset = Some(until);
-            }
-            considered.push(skip(
-                candidate,
-                "model_exhausted",
-                format!(
-                    "free limit of {} until {}",
-                    if entry.provider.is_empty() {
-                        candidate.harness.as_str()
-                    } else {
-                        entry.provider.as_str()
-                    },
-                    until.format("%H:%M UTC")
-                ),
-            ));
-            continue;
-        }
-        // 6. Лимиты подписки: квоту определяет разрешённая пара харнесс + модель.
-        // Публичный статус провайдера по-прежнему идёт за физическим харнессом.
         let harness_provider =
             canterlot_proto::harness::provider_of(&candidate.harness).unwrap_or_default();
-        let quota_choice = oracle.resolve_candidate(&candidate.harness, &resolved.id);
-        if let CandidateQuota::Conflict { reason } = &quota_choice
-            && !bypass_limits
-        {
-            considered.push(skip(candidate, "quota_conflict", reason.clone()));
-            continue;
-        }
-        if let CandidateQuota::Metered {
-            subscription, view, ..
-        } = &quota_choice
-        {
-            let fable = subscription.as_str() == "claude" && is_fable_model(&resolved.id);
-            let unlimited = policy.unlimited_models.iter().any(|entry| {
-                entry == &resolved.id || *entry == format!("{}/{}", candidate.harness, resolved.id)
-            });
-            let label = provider_label(subscription, Some(view.as_ref()), request.remote);
-            // Правила расписаний (окна приёма) действуют и на `unlimited_models`:
-            // исключение — про пороги дочерней политики, а не про красное окно.
-            if !bypass_limits
-                && (!unlimited || schedule_rules.is_some())
-                && let Some((verdict, reason)) = limits_verdict(
-                    policy,
-                    subscription,
-                    &label,
-                    Some(view.as_ref()),
-                    stale,
-                    now,
-                    task.expected_minutes,
-                    &mut nearest_reset,
-                    fable,
-                    schedule_rules,
-                )
+        let mut named_prebuilt: Option<(Decision, Option<NamedSelectedChoice>)> = None;
+        if let Some(selected) = named_selection {
+            let pair = format!("{}/{}", candidate.harness, model_id);
+            if policy.max_parallel.contains_key(&pair)
+                && force_busy
+                    .iter()
+                    .any(|(harness, model)| harness == &candidate.harness && model == &model_id)
             {
-                considered.push(skip(candidate, verdict, reason));
-                continue;
-            }
-        }
-        // 7. Параллельность: потолок задан фактической парой харнесс + модель.
-        let pair = format!("{}/{}", candidate.harness, resolved.id);
-        if let Some(limit) = policy.max_parallel.get(&pair) {
-            let mut busy = oracle.busy(&candidate.harness, &resolved.id, &quota_choice);
-            if force_busy
-                .iter()
-                .any(|(harness, model)| harness == &candidate.harness && model == &resolved.id)
-            {
-                busy = i64::MAX / 2;
-            }
-            if busy >= *limit {
                 considered.push(skip(
                     candidate,
                     "parallel_busy",
-                    format!("{busy} of {limit} {} sessions busy", resolved.id),
+                    format!("{model_id} is forced busy"),
                 ));
                 continue;
             }
+            let schedule_blocked: Vec<bool> = selected
+                .options
+                .iter()
+                .map(|option| {
+                    schedule_rules.is_some_and(|rules| {
+                        schedule_window_verdict(
+                            [
+                                ("five_hour", option.schedule_five),
+                                ("weekly", option.schedule_weekly),
+                            ],
+                            rules,
+                            now,
+                        )
+                        .red
+                        .is_some()
+                    })
+                })
+                .collect();
+            let scheduled_decision = if schedule_blocked.iter().any(|blocked| *blocked) {
+                let inputs: Vec<super::go_selection::AccountInput> = selected
+                    .options
+                    .iter()
+                    .zip(schedule_blocked.iter())
+                    .filter(|(_, blocked)| !**blocked)
+                    .map(|(option, _)| option.input.clone())
+                    .collect();
+                let selection_input = super::go_selection::SelectionInput {
+                    candidate: super::go_selection::CandidateIdentity {
+                        harness: candidate.harness.clone(),
+                        model: model_id.clone(),
+                    },
+                    intent: selected.intent.clone(),
+                    actor: selected.actor,
+                    turn_cost: selected.turn_cost,
+                    general_block: None,
+                    accounts: &inputs,
+                };
+                Some(super::go_selection::select(&selection_input))
+            } else {
+                None
+            };
+            let effective_decision = scheduled_decision.as_ref().unwrap_or(&selected.decision);
+            match &effective_decision.outcome {
+                super::go_selection::SelectionOutcome::Selected(chosen) => {
+                    let option = selected.options.iter().find(|option| {
+                        option.choice.is_some()
+                            && option.input.identity.harness == chosen.identity.harness
+                            && option.input.identity.model == chosen.identity.model
+                            && option.input.identity.account == chosen.identity.account
+                    });
+                    let Some(option) = option else {
+                        considered.push(skip(
+                            candidate,
+                            "account_unavailable",
+                            "selected account has no launch",
+                        ));
+                        continue;
+                    };
+                    let Some(choice) = option.choice.clone() else {
+                        considered.push(skip(
+                            candidate,
+                            "account_unavailable",
+                            "selected account has no launch",
+                        ));
+                        continue;
+                    };
+                    if choice.model != model_id {
+                        considered.push(skip(
+                            candidate,
+                            "account_unavailable",
+                            "selected launch model differs",
+                        ));
+                        continue;
+                    }
+                    match resolve_named_effort(
+                        &model_id,
+                        &option.efforts,
+                        &option.default_effort,
+                        candidate.effort.as_deref(),
+                        request.level.as_deref(),
+                    ) {
+                        Ok(value) => effort = value,
+                        Err(reason) => {
+                            considered.push(skip(candidate, "skipped", reason));
+                            continue;
+                        }
+                    }
+                    let decision = Decision {
+                        policy_revision: revision,
+                        task_type: request.task_type.clone(),
+                        level: request.level.clone(),
+                        harness: candidate.harness.clone(),
+                        model: choice.model.clone(),
+                        effort: effort.clone(),
+                        preset: candidate.preset.clone().or_else(|| task.preset.clone()),
+                        nudge: candidate.nudge.clone().unwrap_or(Value::Bool(false)),
+                        watchdog_minutes: candidate.watchdog_minutes,
+                        expected_minutes: task.expected_minutes,
+                        considered: Vec::new(),
+                    };
+                    named_prebuilt = Some((
+                        decision,
+                        Some(NamedSelectedChoice {
+                            choice,
+                            basis: chosen.basis.clone(),
+                            price: option.price,
+                            intent: selected.intent.clone(),
+                            account: chosen.identity.account.clone(),
+                        }),
+                    ));
+                }
+                other => {
+                    let reason = match other {
+                        super::go_selection::SelectionOutcome::NoMatch(reason) => {
+                            format!("account selection refused: {reason:?}")
+                        }
+                        super::go_selection::SelectionOutcome::Legacy => {
+                            "legacy account intent".to_owned()
+                        }
+                        super::go_selection::SelectionOutcome::Selected(_) => unreachable!(),
+                    };
+                    let verdict = if schedule_blocked.iter().any(|blocked| *blocked) {
+                        "limits_over"
+                    } else if effective_decision.accounts.iter().any(|entry| {
+                        matches!(
+                            entry.result,
+                            super::go_selection::AccountResult::Refused(
+                                super::go_selection::Refusal::ParallelBusy { .. }
+                            )
+                        )
+                    }) {
+                        "parallel_busy"
+                    } else if effective_decision.accounts.iter().any(|entry| {
+                        matches!(
+                            entry.result,
+                            super::go_selection::AccountResult::Refused(
+                                super::go_selection::Refusal::ReserveActive
+                            )
+                        )
+                    }) {
+                        "quota_paused"
+                    } else if effective_decision.accounts.iter().any(|entry| {
+                        matches!(
+                            entry.result,
+                            super::go_selection::AccountResult::Refused(
+                                super::go_selection::Refusal::NotAutoEligible
+                                    | super::go_selection::Refusal::DelegatesNotAllowed
+                                    | super::go_selection::Refusal::ApprovalRequired
+                                    | super::go_selection::Refusal::ApprovalDisallowed
+                            )
+                        )
+                    }) {
+                        "policy_refused"
+                    } else {
+                        "account_refused"
+                    };
+                    considered.push(skip(candidate, verdict, reason));
+                    continue;
+                }
+            }
         }
-        let decision = Decision {
-            policy_revision: revision,
-            task_type: request.task_type.clone(),
-            level: request.level.clone(),
-            harness: candidate.harness.clone(),
-            model: resolved.id.clone(),
-            effort,
-            preset: candidate.preset.clone().or_else(|| task.preset.clone()),
-            nudge: candidate.nudge.clone().unwrap_or(Value::Bool(false)),
-            watchdog_minutes: candidate.watchdog_minutes,
-            expected_minutes: task.expected_minutes,
-            considered: Vec::new(),
+        if named_prebuilt.is_none() {
+            // 5а. Бесплатный лимит харнесса (OpenCode): общий для всех его бесплатных моделей на
+            // машине. Подписка жива и платные модели работают, поэтому это не окно: пропуск идёт и
+            // для `unlimited_models`.
+            if !bypass_limits
+                && let Some(entry) = exhausted
+                    .iter()
+                    .filter(|entry| entry.resets_at > now)
+                    .filter(|entry| entry.covers(&candidate.harness, &model_id, Some(model_free)))
+                    .max_by_key(|entry| entry.resets_at)
+            {
+                let until = entry.resets_at;
+                if nearest_reset.is_none_or(|known| until < known) {
+                    nearest_reset = Some(until);
+                }
+                considered.push(skip(
+                    candidate,
+                    "model_exhausted",
+                    format!(
+                        "free limit of {} until {}",
+                        if entry.provider.is_empty() {
+                            candidate.harness.as_str()
+                        } else {
+                            entry.provider.as_str()
+                        },
+                        until.format("%H:%M UTC")
+                    ),
+                ));
+                continue;
+            }
+            // 6. Лимиты подписки: квоту определяет разрешённая пара харнесс + модель.
+            // Публичный статус провайдера по-прежнему идёт за физическим харнессом.
+            let quota_choice = oracle.resolve_candidate(&candidate.harness, &model_id);
+            if let CandidateQuota::Conflict { reason } = &quota_choice
+                && !bypass_limits
+            {
+                considered.push(skip(candidate, "quota_conflict", reason.clone()));
+                continue;
+            }
+            if let CandidateQuota::Metered {
+                subscription, view, ..
+            } = &quota_choice
+            {
+                let fable = subscription.as_str() == "claude" && is_fable_model(&model_id);
+                let unlimited = policy.unlimited_models.iter().any(|entry| {
+                    entry == &model_id || *entry == format!("{}/{}", candidate.harness, model_id)
+                });
+                let label = provider_label(subscription, Some(view.as_ref()), request.remote);
+                // Правила расписаний (окна приёма) действуют и на `unlimited_models`:
+                // исключение — про пороги дочерней политики, а не про красное окно.
+                if !bypass_limits
+                    && (!unlimited || schedule_rules.is_some())
+                    && let Some((verdict, reason)) = limits_verdict(
+                        policy,
+                        subscription,
+                        &label,
+                        Some(view.as_ref()),
+                        stale,
+                        now,
+                        task.expected_minutes,
+                        &mut nearest_reset,
+                        fable,
+                        schedule_rules,
+                    )
+                {
+                    considered.push(skip(candidate, verdict, reason));
+                    continue;
+                }
+            }
+            // 7. Параллельность: потолок задан фактической парой харнесс + модель.
+            let pair = format!("{}/{}", candidate.harness, model_id);
+            if let Some(limit) = policy.max_parallel.get(&pair) {
+                let mut busy = oracle.busy(&candidate.harness, &model_id, &quota_choice);
+                if force_busy
+                    .iter()
+                    .any(|(harness, model)| harness == &candidate.harness && model == &model_id)
+                {
+                    busy = i64::MAX / 2;
+                }
+                if busy >= *limit {
+                    considered.push(skip(
+                        candidate,
+                        "parallel_busy",
+                        format!("{busy} of {limit} {model_id} sessions busy"),
+                    ));
+                    continue;
+                }
+            }
+        }
+        let (decision, named_selected) = match named_prebuilt {
+            Some(prebuilt) => prebuilt,
+            None => (
+                Decision {
+                    policy_revision: revision,
+                    task_type: request.task_type.clone(),
+                    level: request.level.clone(),
+                    harness: candidate.harness.clone(),
+                    model: model_id.clone(),
+                    effort,
+                    preset: candidate.preset.clone().or_else(|| task.preset.clone()),
+                    nudge: candidate.nudge.clone().unwrap_or(Value::Bool(false)),
+                    watchdog_minutes: candidate.watchdog_minutes,
+                    expected_minutes: task.expected_minutes,
+                    considered: Vec::new(),
+                },
+                None,
+            ),
         };
         // 8. Публичный статус провайдера: сбой — к следующему кандидату, остальное — заметка.
         let status = oracle
@@ -1796,40 +2068,46 @@ fn route_core<O: QuotaOracle>(
         if let Some(status) = status.as_ref().filter(|status| status.level.is_outage()) {
             considered.push(Considered {
                 harness: candidate.harness.clone(),
-                model: resolved.id.clone(),
+                model: model_id.clone(),
                 verdict: "provider_outage".to_owned(),
                 reason: format!("provider {}", status.summary()),
             });
             if outage_fallback.is_none() {
-                outage_fallback = Some((considered.len() - 1, decision));
+                outage_fallback = Some((considered.len() - 1, decision, named_selected));
             }
             continue;
         }
         considered.push(Considered {
             harness: candidate.harness.clone(),
-            model: resolved.id.clone(),
+            model: model_id.clone(),
             verdict: "chosen".to_owned(),
             reason: status
                 .map(|status| format!("provider {}", status.summary()))
                 .unwrap_or_default(),
         });
-        return Ok(Decision {
-            considered,
-            ..decision
-        });
+        return Ok((
+            Decision {
+                considered,
+                ..decision
+            },
+            named_selected,
+        ));
     }
     // Статус только советует: если прошёл лишь кандидат со сбой провайдера, он и выбран.
-    if let Some((index, decision)) = outage_fallback {
+    if let Some((index, decision, named_selected)) = outage_fallback {
         let entry = &mut considered[index];
         entry.verdict = "chosen".to_owned();
         entry.reason = format!(
             "{}; chosen anyway: no other candidate available",
             entry.reason
         );
-        return Ok(Decision {
-            considered,
-            ..decision
-        });
+        return Ok((
+            Decision {
+                considered,
+                ..decision
+            },
+            named_selected,
+        ));
     }
     Err(RouteError::NoExecutor {
         considered,
@@ -1843,6 +2121,33 @@ fn skip(candidate: &Candidate, verdict: &str, reason: impl Into<String>) -> Cons
         model: candidate.model.clone(),
         verdict: verdict.to_owned(),
         reason: reason.into(),
+    }
+}
+
+fn resolve_named_effort(
+    model: &str,
+    efforts: &[String],
+    default_effort: &str,
+    requested: Option<&str>,
+    level: Option<&str>,
+) -> Result<String, String> {
+    if efforts.is_empty() || !efforts.iter().any(|known| known.as_str() == default_effort) {
+        return Err(format!(
+            "effort metadata unavailable for named model {model}"
+        ));
+    }
+    match requested {
+        Some(effort) if efforts.iter().any(|known| known.as_str() == effort) => {
+            Ok(effort.to_owned())
+        }
+        Some(effort) => Err(format!(
+            "effort {:?} not available for model {model}",
+            effort
+        )),
+        None => Ok(level
+            .filter(|level| efforts.iter().any(|known| known.as_str() == *level))
+            .unwrap_or(default_effort)
+            .to_owned()),
     }
 }
 

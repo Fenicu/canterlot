@@ -18,6 +18,8 @@ use tokio::{
     task::{AbortHandle, JoinSet},
 };
 
+use canterlot_proto::worker::v1::GoLaunchModel;
+
 use crate::{
     adapter::{
         opencode::go_catalog as opencode_catalog,
@@ -50,7 +52,7 @@ impl RealGoCatalogProber {
     }
 }
 
-fn pi_evidence(result: Result<Vec<String>, pi_catalog::PiCatalogError>) -> CatalogEvidence {
+fn pi_evidence(result: Result<Vec<GoLaunchModel>, pi_catalog::PiCatalogError>) -> CatalogEvidence {
     match result {
         Ok(models) => CatalogEvidence::Ready(models),
         Err(error) => {
@@ -70,7 +72,7 @@ fn pi_evidence(result: Result<Vec<String>, pi_catalog::PiCatalogError>) -> Catal
 }
 
 fn opencode_evidence(
-    result: Result<Vec<String>, opencode_catalog::OpenCodeCatalogError>,
+    result: Result<Vec<GoLaunchModel>, opencode_catalog::OpenCodeCatalogError>,
 ) -> CatalogEvidence {
     match result {
         Ok(models) => CatalogEvidence::Ready(models),
@@ -461,6 +463,19 @@ pub(super) async fn run_refresh_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ready(models: Vec<String>) -> CatalogEvidence {
+        CatalogEvidence::Ready(
+            models
+                .into_iter()
+                .map(|model| GoLaunchModel {
+                    model,
+                    efforts: vec!["medium".into(), "high".into()],
+                    default_effort: "medium".into(),
+                })
+                .collect(),
+        )
+    }
     use crate::{
         go_profiles::{PublicProfile, PublicStatus},
         machine::go_catalog::{
@@ -518,7 +533,7 @@ mod tests {
             let completed = self.completed.clone();
             Box::pin(async move {
                 let _ = completed.send(call);
-                CatalogEvidence::Ready(vec![format!("opencode-go/m{call}")])
+                ready(vec![format!("opencode-go/m{call}")])
             })
         }
     }
@@ -546,10 +561,7 @@ mod tests {
             .await
             .expect("next bounded")
             .expect("new completion arrives");
-        assert_eq!(
-            joined.evidence,
-            CatalogEvidence::Ready(vec!["opencode-go/m2".into()])
-        );
+        assert_eq!(joined.evidence, ready(vec!["opencode-go/m2".into()]));
         assert!(tasks.running.is_empty());
         let drained = tokio::time::timeout(Duration::from_secs(1), tasks.next())
             .await

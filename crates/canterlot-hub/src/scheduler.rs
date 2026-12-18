@@ -622,6 +622,7 @@ pub struct Scheduler {
     /// Пробы пути: задание не ждёт RPC в транзакции, ответ забирается следующим тиком.
     probes: std::sync::Arc<crate::session_tools::probe::Prefetch>,
     blobs: Option<Arc<dyn BlobStore>>,
+    named_authority: Arc<dyn crate::go_named::NamedAuthority>,
     /// Служба облачных окон для заданий карточек предложений.
     cloud: Option<Arc<crate::cloud::service::CloudService>>,
     /// Когда уборке принятых делегаций снова можно работать: не чаще раза в несколько часов.
@@ -659,6 +660,7 @@ impl Scheduler {
             thresholds: crate::activity::Thresholds::from(&crate::config::ActivityConfig::default()),
             probes: std::sync::Arc::default(),
             blobs: None,
+            named_authority: Arc::new(crate::go_named::ClosedNamedAuthority),
             cloud: None,
             retention_next: Arc::new(AtomicI64::new(0)),
             #[cfg(feature = "fault-injection")]
@@ -710,6 +712,14 @@ impl Scheduler {
     /// Хранилище вложений: уборка по сроку освобождает файлы сразу, как ручное удаление.
     pub fn with_blobs(mut self, blobs: Arc<dyn BlobStore>) -> Self {
         self.blobs = Some(blobs);
+        self
+    }
+
+    pub fn with_named_authority(
+        mut self,
+        authority: Arc<dyn crate::go_named::NamedAuthority>,
+    ) -> Self {
+        self.named_authority = authority;
         self
     }
 
@@ -1354,10 +1364,11 @@ impl Scheduler {
                                         .and_then(|registry| registry.connection_id(machine))
                                 })
                                 .map(|connection_id| {
-                                    crate::go_named::NamedValidationContext::closed(
+                                    crate::go_named::NamedValidationContext::with_authority(
                                         connection_id,
                                         restore_generation,
                                         self.limits.stale_after,
+                                        self.named_authority.clone(),
                                     )
                                 })
                         }

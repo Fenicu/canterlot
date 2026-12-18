@@ -1197,11 +1197,37 @@ async fn claim_for_send_inner(
             // видов команд до очереди и строки команды.
             let mut prelocked_named_pair: Option<(Uuid, String)> = None;
             if crate::go_named::is_named_command_kind(&current.kind) {
+                let Some(conversation_id) = current.conversation_id else {
+                    return Ok(None);
+                };
+                let owner_id: Option<Uuid> = sqlx::query_scalar(
+                    "select owner_id from conversations where id=$1",
+                )
+                .bind(conversation_id)
+                .fetch_optional(&mut *conn)
+                .await?;
+                let Some(owner_id) = owner_id else {
+                    return Ok(None);
+                };
+                crate::conversations::lock_owner(&mut *conn, owner_id).await?;
+                let machine: Option<Uuid> = sqlx::query_scalar(
+                    "select id from machines where id=$1 and owner_id=$2 for no key update",
+                )
+                .bind(current.machine_id)
+                .bind(owner_id)
+                .fetch_optional(&mut *conn)
+                .await?;
+                if machine.is_none() {
+                    return Ok(None);
+                }
                 let Some(pair) =
                     crate::go_named::named_pair_for_command_in_tx(&mut *conn, id).await?
                 else {
                     return Ok(None);
                 };
+                if pair.0 != owner_id {
+                    return Ok(None);
+                }
                 crate::go_usage::lock_poll_pair_in_tx(&mut *conn, pair.0, &pair.1).await?;
                 prelocked_named_pair = Some(pair);
             }
@@ -1875,6 +1901,26 @@ pub async fn run_with_limits(
     registry: Registry,
     timers: HubTimers,
     limits: crate::config::LimitsConfig,
+    shutdown: watch::Receiver<bool>,
+) {
+    run_with_limits_and_authority(
+        pool,
+        registry,
+        timers,
+        limits,
+        Arc::new(crate::go_named::ClosedNamedAuthority),
+        shutdown,
+    )
+    .await;
+}
+
+/// Явная инъекция шва политики для фоновой выдачи: по умолчанию закрытый шов.
+pub async fn run_with_limits_and_authority(
+    pool: PgPool,
+    registry: Registry,
+    timers: HubTimers,
+    limits: crate::config::LimitsConfig,
+    authority: Arc<dyn crate::go_named::NamedAuthority>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     if *shutdown.borrow() {
@@ -1889,6 +1935,7 @@ pub async fn run_with_limits(
         shutdown: shutdown.clone(),
         restarts,
         stale_after: limits.stale_after,
+        authority,
     };
     let mut sweep = tokio::time::interval(timers.dispatch_sweep);
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1960,6 +2007,7 @@ struct SenderContext {
     /// переподключения выглядел бы первым, а новая попытка — повтором.
     restarts: Arc<Mutex<HashMap<RestartKey, u32>>>,
     stale_after: std::time::Duration,
+    authority: Arc<dyn crate::go_named::NamedAuthority>,
 }
 
 fn wake_machine(
@@ -2056,6 +2104,7 @@ async fn run_machine(context: SenderContext, machine: Uuid, mut wake: mpsc::Rece
         mut shutdown,
         restarts,
         stale_after,
+        authority,
     } = context;
     if *shutdown.borrow() {
         return;
@@ -2151,10 +2200,11 @@ async fn run_machine(context: SenderContext, machine: Uuid, mut wake: mpsc::Rece
                 .ok()
                 .flatten();
         let named_context = restore_generation.map(|restore_generation| {
-            crate::go_named::NamedValidationContext::closed(
+            crate::go_named::NamedValidationContext::with_authority(
                 connection,
                 restore_generation,
                 stale_after,
+                authority.clone(),
             )
         });
         for row in rows {

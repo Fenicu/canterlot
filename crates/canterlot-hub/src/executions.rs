@@ -599,7 +599,8 @@ async fn start_in_tx_with_native_impl(
     // Пометка потерянного входа проверяется под очередью: HTTP мог прочитать её до
     // ожидания, а сообщение владельца запускает исполнение вообще без HTTP-проверки.
     // Продолжение после завершённого входа — исключение: право даёт сам вход.
-    if !allow_lost_login
+    if !named_internal
+        && !allow_lost_login
         && crate::opencode_login::model_auth_required_in_tx(
             &mut *conn,
             machine_id,
@@ -695,13 +696,21 @@ async fn start_in_tx_with_native_impl(
         )
         .await?;
     }
-    crate::conversations::promote_pending_for_launch_in_tx(conn, conversation_id, correlation_id)
+    if !named_internal {
+        crate::conversations::promote_pending_for_launch_in_tx(
+            conn,
+            conversation_id,
+            correlation_id,
+        )
         .await?;
+    }
     let (model, effort, permission_mode): (String, String, String) =
         sqlx::query_as("select model, effort, permission_mode from conversations where id = $1")
             .bind(conversation_id)
             .fetch_one(&mut *conn)
             .await?;
+    // Именованный старт идёт в сохранённой привязке: ожидаемая смена модели или
+    // усилия остаётся в связанной команде ввода и применяется после её принятия.
     // Запуск несёт действующие настройки, включая только что подтверждённую смену модели.
     // Подтверждённый id доказан каталогом при выборе: его пропажа из карточки машины
     // запуск не отменяет, а решение об удержаниях читает один снимок владельца.

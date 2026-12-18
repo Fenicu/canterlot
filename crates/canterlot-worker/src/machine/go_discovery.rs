@@ -10,12 +10,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use canterlot_proto::go_declarations::{
-    MAX_DECLARED_LAUNCHES, MAX_DECLARED_MODELS, MAX_DECLARED_SOURCES, SCHEMA_VERSION,
-    canonical_uuid, valid_launch_model,
+    MAX_DECLARED_EFFORTS, MAX_DECLARED_LAUNCHES, MAX_DECLARED_MODELS, MAX_DECLARED_SOURCES,
+    SCHEMA_VERSION, canonical_uuid, valid_launch_effort, valid_launch_model,
 };
 use canterlot_proto::limits::valid_account;
 use canterlot_proto::worker::v1::{
-    GoCatalogState, GoDeclarations, GoLaunchDeclaration, GoSourceDeclaration, GoSourceState,
+    GoCatalogState, GoDeclarations, GoLaunchDeclaration, GoLaunchModel, GoSourceDeclaration,
+    GoSourceState,
 };
 
 use crate::go_profiles::{PublicProfile, PublicStatus};
@@ -33,7 +34,7 @@ pub struct GoProfileDescriptor {
 /// Доказательство каталога для одного харнесса одного профиля.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CatalogEvidence {
-    Ready(Vec<String>),
+    Ready(Vec<GoLaunchModel>),
     Missing,
     Stale,
     Uncertain,
@@ -104,21 +105,36 @@ pub(crate) fn allowed_harnesses(profile: &PublicProfile) -> Vec<String> {
     harnesses.into_iter().map(str::to_owned).collect()
 }
 
-fn catalog_claim(evidence: Option<CatalogEvidence>) -> (GoCatalogState, Vec<String>) {
+fn catalog_claim(evidence: Option<CatalogEvidence>) -> (GoCatalogState, Vec<GoLaunchModel>) {
     match evidence {
         Some(CatalogEvidence::Ready(models)) => {
             if models.is_empty() || models.len() > MAX_DECLARED_MODELS {
                 return (GoCatalogState::Uncertain, Vec::new());
             }
-            let mut accepted: BTreeSet<String> = BTreeSet::new();
-            for model in &models {
-                if !valid_launch_model(model) || !accepted.insert(model.clone()) {
+            let mut accepted: BTreeMap<String, GoLaunchModel> = BTreeMap::new();
+            for model in models {
+                if !valid_launch_model(&model.model)
+                    || accepted.contains_key(&model.model)
+                    || model.efforts.is_empty()
+                    || model.efforts.len() > MAX_DECLARED_EFFORTS
+                {
+                    return (GoCatalogState::Uncertain, Vec::new());
+                }
+                let mut efforts = BTreeSet::new();
+                if !model
+                    .efforts
+                    .iter()
+                    .all(|effort| valid_launch_effort(effort) && efforts.insert(effort.as_str()))
+                    || !valid_launch_effort(&model.default_effort)
+                    || !efforts.contains(model.default_effort.as_str())
+                {
                     // Список моделей — единое доказательство: повреждённая или
                     // противоречивая часть не оставляет «похожий» готовый остаток.
                     return (GoCatalogState::Uncertain, Vec::new());
                 }
+                accepted.insert(model.model.clone(), model);
             }
-            (GoCatalogState::Ready, accepted.into_iter().collect())
+            (GoCatalogState::Ready, accepted.into_values().collect())
         }
         Some(CatalogEvidence::Missing) => (GoCatalogState::Missing, Vec::new()),
         Some(CatalogEvidence::Stale) => (GoCatalogState::Stale, Vec::new()),
@@ -195,7 +211,8 @@ pub fn declarations_from_status(
                 profile_id: profile.profile_id.clone(),
                 binding_revision: profile.binding_revision.clone(),
                 catalog_state: state as i32,
-                models,
+                models: models.iter().map(|detail| detail.model.clone()).collect(),
+                model_details: models,
             });
         }
     }

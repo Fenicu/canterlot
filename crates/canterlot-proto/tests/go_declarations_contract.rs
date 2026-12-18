@@ -3,8 +3,8 @@ use canterlot_proto::go_declarations::{
     valid_declarations,
 };
 use canterlot_proto::worker::v1::{
-    GoCatalogState, GoDeclarations, GoLaunchDeclaration, GoSourceDeclaration, GoSourceState,
-    MachineReport,
+    GoCatalogState, GoDeclarations, GoLaunchDeclaration, GoLaunchModel, GoSourceDeclaration,
+    GoSourceState, MachineReport,
 };
 use prost::Message;
 
@@ -29,6 +29,16 @@ struct WireGoSource {
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
+struct WireGoLaunchModel {
+    #[prost(string, tag = "1")]
+    model: String,
+    #[prost(string, repeated, tag = "2")]
+    efforts: Vec<String>,
+    #[prost(string, tag = "3")]
+    default_effort: String,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
 struct WireGoLaunch {
     #[prost(string, tag = "1")]
     harness: String,
@@ -42,6 +52,8 @@ struct WireGoLaunch {
     catalog_state: i32,
     #[prost(string, repeated, tag = "6")]
     models: Vec<String>,
+    #[prost(message, repeated, tag = "7")]
+    model_details: Vec<WireGoLaunchModel>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -71,6 +83,28 @@ struct OldMachineReport {
     os: String,
 }
 
+fn model_details(models: &[&str]) -> Vec<GoLaunchModel> {
+    models
+        .iter()
+        .map(|model| GoLaunchModel {
+            model: (*model).into(),
+            efforts: vec!["medium".into(), "high".into()],
+            default_effort: "medium".into(),
+        })
+        .collect()
+}
+
+fn wire_model_details(models: &[&str]) -> Vec<WireGoLaunchModel> {
+    models
+        .iter()
+        .map(|model| WireGoLaunchModel {
+            model: (*model).into(),
+            efforts: vec!["medium".into(), "high".into()],
+            default_effort: "medium".into(),
+        })
+        .collect()
+}
+
 fn fixture() -> GoDeclarations {
     GoDeclarations {
         schema_version: SCHEMA_VERSION,
@@ -96,6 +130,7 @@ fn fixture() -> GoDeclarations {
                 binding_revision: REV_A.into(),
                 catalog_state: GoCatalogState::Ready as i32,
                 models: vec![MODEL_PAID.into(), MODEL_FREE.into()],
+                model_details: model_details(&[MODEL_PAID, MODEL_FREE]),
             },
             GoLaunchDeclaration {
                 harness: "opencode".into(),
@@ -104,6 +139,7 @@ fn fixture() -> GoDeclarations {
                 binding_revision: REV_A.into(),
                 catalog_state: GoCatalogState::Ready as i32,
                 models: vec![MODEL_PAID.into()],
+                model_details: model_details(&[MODEL_PAID]),
             },
             GoLaunchDeclaration {
                 harness: "pi".into(),
@@ -112,6 +148,7 @@ fn fixture() -> GoDeclarations {
                 binding_revision: REV_B.into(),
                 catalog_state: GoCatalogState::Ready as i32,
                 models: vec![MODEL_PAID.into()],
+                model_details: model_details(&[MODEL_PAID]),
             },
         ],
     }
@@ -142,6 +179,7 @@ fn wire_fixture() -> WireGoDeclarations {
                 binding_revision: REV_A.into(),
                 catalog_state: GoCatalogState::Ready as i32,
                 models: vec![MODEL_PAID.into(), MODEL_FREE.into()],
+                model_details: wire_model_details(&[MODEL_PAID, MODEL_FREE]),
             },
             WireGoLaunch {
                 harness: "opencode".into(),
@@ -150,6 +188,7 @@ fn wire_fixture() -> WireGoDeclarations {
                 binding_revision: REV_A.into(),
                 catalog_state: GoCatalogState::Ready as i32,
                 models: vec![MODEL_PAID.into()],
+                model_details: wire_model_details(&[MODEL_PAID]),
             },
             WireGoLaunch {
                 harness: "pi".into(),
@@ -158,6 +197,7 @@ fn wire_fixture() -> WireGoDeclarations {
                 binding_revision: REV_B.into(),
                 catalog_state: GoCatalogState::Ready as i32,
                 models: vec![MODEL_PAID.into()],
+                model_details: wire_model_details(&[MODEL_PAID]),
             },
         ],
     }
@@ -250,6 +290,37 @@ fn validation_rejects_wrong_shape_duplicates_bounds_and_mismatched_launches() {
 
     let mut bad = base.clone();
     bad.launches[0].models = vec![MODEL_PAID.to_string(), MODEL_PAID.to_string()];
+    assert!(!valid_declarations(&bad));
+
+    let mut bad = base.clone();
+    bad.launches[0].model_details.clear();
+    assert!(!valid_declarations(&bad));
+
+    let mut bad = base.clone();
+    bad.launches[0].model_details[0].model = MODEL_FREE.into();
+    assert!(!valid_declarations(&bad));
+
+    let mut bad = base.clone();
+    bad.launches[0].model_details[0].efforts.clear();
+    assert!(!valid_declarations(&bad));
+
+    let mut bad = base.clone();
+    bad.launches[0].model_details[0].efforts = vec!["medium".into(), "medium".into()];
+    assert!(!valid_declarations(&bad));
+
+    let mut bad = base.clone();
+    bad.launches[0].model_details[0].efforts = vec!["medium".into(), "bad*effort".into()];
+    assert!(!valid_declarations(&bad));
+
+    let mut bad = base.clone();
+    bad.launches[0].model_details[0].default_effort = "high".into();
+    bad.launches[0].model_details[0].efforts = vec!["medium".into()];
+    assert!(!valid_declarations(&bad));
+
+    let mut bad = base.clone();
+    bad.launches[1].catalog_state = GoCatalogState::Uncertain as i32;
+    bad.launches[1].models.clear();
+    assert!(!bad.launches[1].model_details.is_empty());
     assert!(!valid_declarations(&bad));
 
     let mut bad = base.clone();

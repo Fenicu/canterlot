@@ -1702,6 +1702,12 @@ pub(crate) async fn read_only_switch_blocked_in_tx(
 /// ждём и не создаём, иначе SJ с той же парой и очередью даёт взаимоблокировку.
 pub(crate) const LAUNCH_PAIR_BUSY: &str = "launch pair locked or missing";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModelCatalogCheck {
+    Ambient,
+    NamedDeclaration,
+}
+
 pub(crate) async fn create_in_tx(
     conn: &mut PgConnection,
     req: NewConversation,
@@ -1720,6 +1726,32 @@ pub(crate) async fn create_in_tx(
         fork,
         owner_original,
         None,
+        ModelCatalogCheck::Ambient,
+    )
+    .await
+}
+
+/// Именованный запуск Go: точная модель и усилие уже проверены по объявлению
+/// профиля и политике, поэтому старый каталог харнесса здесь не спрашивается.
+pub(crate) async fn create_named_in_tx(
+    conn: &mut PgConnection,
+    req: NewConversation,
+    limits: LimitsConfig,
+    correlation_id: Uuid,
+    registry: &Registry,
+    fork: Option<&executions::ForkRecipe>,
+    owner_original: bool,
+) -> Result<Created, CreateError> {
+    create_in_tx_impl(
+        conn,
+        req,
+        limits,
+        correlation_id,
+        registry,
+        fork,
+        owner_original,
+        None,
+        ModelCatalogCheck::NamedDeclaration,
     )
     .await
 }
@@ -1742,6 +1774,7 @@ pub(crate) async fn create_prelocked_in_tx(
         fork,
         false,
         Some(prelocked),
+        ModelCatalogCheck::Ambient,
     )
     .await
 }
@@ -1756,6 +1789,7 @@ async fn create_in_tx_impl(
     fork: Option<&executions::ForkRecipe>,
     owner_original: bool,
     prelocked: Option<&BTreeSet<(String, String)>>,
+    model_check: ModelCatalogCheck,
 ) -> Result<Created, CreateError> {
     lock_owner(conn, req.owner_id).await?;
     let m = sqlx::query("select * from machines where id=$1 and owner_id=$2 for no key update")
@@ -1792,29 +1826,31 @@ async fn create_in_tx_impl(
             return Err(CreateError::CapabilityMissing);
         }
     }
-    let models: Value = h.try_get("models")?;
-    let listed = models
-        .as_array()
-        .and_then(|ms| ms.iter().find(|m| m["id"] == req.model));
-    match listed {
-        Some(model) => {
-            if !model["efforts"]
-                .as_array()
-                .is_some_and(|es| es.iter().any(|e| e == &req.effort))
-            {
-                return Err(CreateError::EffortNotAllowed);
+    if model_check == ModelCatalogCheck::Ambient {
+        let models: Value = h.try_get("models")?;
+        let listed = models
+            .as_array()
+            .and_then(|ms| ms.iter().find(|m| m["id"] == req.model));
+        match listed {
+            Some(model) => {
+                if !model["efforts"]
+                    .as_array()
+                    .is_some_and(|es| es.iter().any(|e| e == &req.effort))
+                {
+                    return Err(CreateError::EffortNotAllowed);
+                }
             }
+            // Пустой каталог ничего не запрещает: воркер ещё не отчитался о моделях.
+            None if req.harness == "opencode"
+                && crate::opencode_catalog::model_allowed(&models, &req.model) => {}
+            None if req.harness == "opencode" => {
+                return Err(CreateError::ModelNotInCatalog {
+                    model: req.model.clone(),
+                    machine: req.machine_id,
+                });
+            }
+            None => return Err(CreateError::ModelUnknown),
         }
-        // Пустой каталог ничего не запрещает: воркер ещё не отчитался о моделях.
-        None if req.harness == "opencode"
-            && crate::opencode_catalog::model_allowed(&models, &req.model) => {}
-        None if req.harness == "opencode" => {
-            return Err(CreateError::ModelNotInCatalog {
-                model: req.model.clone(),
-                machine: req.machine_id,
-            });
-        }
-        None => return Err(CreateError::ModelUnknown),
     }
     let permission = req
         .permission_mode
@@ -1901,49 +1937,58 @@ async fn create_in_tx_impl(
         None => crate::memory::root_scope(conn, req.machine_id, &req.workdir).await?,
     };
     // Строка провайдера `for share` раньше очереди: правило резерва видит новый разговор или наоборот.
-    let snapshot = crate::quota_snapshot::load_snapshot_in_tx(&mut *conn, req.owner_id).await?;
-    let delivery = crate::limits_exemption::resolve_command_from_snapshot(
-        &snapshot,
-        req.owner_id,
-        req.machine_id,
-        &req.harness,
-        &req.model,
-        true,
-    );
-    let pair = match &delivery.identity {
-        crate::quota_identity::QuotaIdentity::Subscription { pair, .. } => {
-            Some((pair.subscription.clone(), pair.account.clone()))
-        }
-        crate::quota_identity::QuotaIdentity::LegacyUnknown { .. } => {
-            canterlot_proto::harness::provider_of(&req.harness)
-                .map(|provider| (provider.to_owned(), delivery.account.clone()))
-        }
-        _ => None,
-    };
-    if let Some((provider, account)) = pair {
-        if let Some(prelocked) = prelocked {
-            // Под очередью цель обязана остаться ровно той парой, чья строка
-            // захвачена до очереди: новую свободную пару здесь не берём.
-            if !prelocked.contains(&(provider.clone(), account.clone()))
-                || !crate::executions::try_share_provider(conn, &provider, &account).await?
-            {
-                return Err(CreateError::Db(sqlx::Error::Protocol(
-                    LAUNCH_PAIR_BUSY.to_owned(),
-                )));
+    // Именованный запуск Go уже выбрал и проверил собственную пару, поэтому старые
+    // строки владельца и их удержания здесь не читаются.
+    let legacy_delivery = if model_check == ModelCatalogCheck::NamedDeclaration {
+        None
+    } else {
+        let snapshot = crate::quota_snapshot::load_snapshot_in_tx(&mut *conn, req.owner_id).await?;
+        let delivery = crate::limits_exemption::resolve_command_from_snapshot(
+            &snapshot,
+            req.owner_id,
+            req.machine_id,
+            &req.harness,
+            &req.model,
+            true,
+        );
+        let pair = match &delivery.identity {
+            crate::quota_identity::QuotaIdentity::Subscription { pair, .. } => {
+                Some((pair.subscription.clone(), pair.account.clone()))
             }
-        } else {
-            crate::limits::share_provider(conn, &provider, &account).await?;
+            crate::quota_identity::QuotaIdentity::LegacyUnknown { .. } => {
+                canterlot_proto::harness::provider_of(&req.harness)
+                    .map(|provider| (provider.to_owned(), delivery.account.clone()))
+            }
+            _ => None,
+        };
+        if let Some((provider, account)) = pair {
+            if let Some(prelocked) = prelocked {
+                // Под очередью цель обязана остаться ровно той парой, чья строка
+                // захвачена до очереди: новую свободную пару здесь не берём.
+                if !prelocked.contains(&(provider.clone(), account.clone()))
+                    || !crate::executions::try_share_provider(conn, &provider, &account).await?
+                {
+                    return Err(CreateError::Db(sqlx::Error::Protocol(
+                        LAUNCH_PAIR_BUSY.to_owned(),
+                    )));
+                }
+            } else {
+                crate::limits::share_provider(conn, &provider, &account).await?;
+            }
         }
-    }
+        Some(delivery)
+    };
     let id = Uuid::now_v7();
     let mut holds = vec![HoldReason::NoLiveExecution];
-    let now: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("select clock_timestamp()")
-        .fetch_one(&mut *conn)
-        .await?;
-    holds.extend(
-        crate::crunch::initial_holds_for_delivery_in_tx(conn, req.owner_id, id, &delivery, now)
-            .await?,
-    );
+    if let Some(delivery) = legacy_delivery {
+        let now: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("select clock_timestamp()")
+            .fetch_one(&mut *conn)
+            .await?;
+        holds.extend(
+            crate::crunch::initial_holds_for_delivery_in_tx(conn, req.owner_id, id, &delivery, now)
+                .await?,
+        );
+    }
     let isolated = req
         .worktree_source
         .as_ref()
