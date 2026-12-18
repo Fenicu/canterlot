@@ -42,6 +42,8 @@ mod forwarded_attachment_delete;
 mod go_named_outcome;
 #[path = "it/go_owner_chat.rs"]
 mod go_owner_chat;
+#[path = "it/go_owner_review_485.rs"]
+mod go_owner_review_485;
 #[path = "it/go_usage_poll.rs"]
 mod go_usage_poll;
 #[path = "it/grpc_attachments.rs"]
