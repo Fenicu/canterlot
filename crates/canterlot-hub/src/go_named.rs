@@ -1252,6 +1252,7 @@ async fn reconcile_rejected_named_settings_in_tx(
     conn: &mut PgConnection,
     conversation_id: Uuid,
     rejected_settings: &Value,
+    rejected_settings_rev: Option<i64>,
 ) -> Result<(), sqlx::Error> {
     let Some(rejected) = rejected_settings.as_object() else {
         return Ok(());
@@ -1259,14 +1260,18 @@ async fn reconcile_rejected_named_settings_in_tx(
     if rejected.is_empty() {
         return Ok(());
     }
-    let Some(pending_value): Option<Value> =
-        sqlx::query_scalar("select pending_settings from conversations where id=$1")
+    let row: Option<(Value, i64)> =
+        sqlx::query_as("select pending_settings, settings_rev from conversations where id=$1")
             .bind(conversation_id)
             .fetch_optional(&mut *conn)
-            .await?
-    else {
+            .await?;
+    let Some((pending_value, current_rev)) = row else {
         return Ok(());
     };
+    // Более новая ревизия настроек уже перекрыла настройки отклонённой команды.
+    if rejected_settings_rev.is_some_and(|rejected_rev| rejected_rev < current_rev) {
+        return Ok(());
+    }
     if pending_value
         .as_object()
         .is_none_or(serde_json::Map::is_empty)
@@ -2273,8 +2278,8 @@ pub(crate) async fn settle_unissued_stale_named_in_tx(
     let Some((command_id, payload, binding_model, execution_id)) = row else {
         return Ok(());
     };
-    let (conv_model, pending_settings): (String, Value) =
-        sqlx::query_as("select model, pending_settings from conversations where id=$1")
+    let pending_settings: Value =
+        sqlx::query_scalar("select pending_settings from conversations where id=$1")
             .bind(conversation_id)
             .fetch_one(&mut *conn)
             .await?;
@@ -2294,13 +2299,16 @@ pub(crate) async fn settle_unissued_stale_named_in_tx(
         .get("effort")
         .and_then(Value::as_str)
         .filter(|effort| !effort.is_empty());
-    let model_conflict =
-        go_input_model_conflict(settings_model, pending_model, &conv_model, &binding_model);
+    let pending_model_conflict = match settings_model {
+        Some(model) => model == binding_model && pending_model != Some(binding_model.as_str()),
+        None => pending_model.is_some_and(|model| model != binding_model),
+    };
     let effort_conflict = settings_effort.is_some() && pending_effort != settings_effort;
-    if !model_conflict && !effort_conflict {
+    if !pending_model_conflict && !effort_conflict {
         return Ok(());
     }
     let rejected_settings = payload.get("settings").cloned();
+    let rejected_settings_rev = payload.get("settings_rev").and_then(Value::as_i64);
     let updated_input = sqlx::query(
         "update inputs set state='rejected', reject_reason='source_revision_changed'
           where id=$1 and state='dispatched'",
@@ -2336,7 +2344,13 @@ pub(crate) async fn settle_unissued_stale_named_in_tx(
         .save(&mut *conn, &RunSlot::Free, execution_id, correlation_id)
         .await?;
     if let Some(settings) = rejected_settings {
-        reconcile_rejected_named_settings_in_tx(conn, conversation_id, &settings).await?;
+        reconcile_rejected_named_settings_in_tx(
+            conn,
+            conversation_id,
+            &settings,
+            rejected_settings_rev,
+        )
+        .await?;
     }
     crate::events::append(
         conn,
@@ -2389,12 +2403,18 @@ async fn reject_queued_named_in_tx(
     reason: &'static str,
     correlation_id: Uuid,
 ) -> Result<(), sqlx::Error> {
-    let rejected_settings: Option<Value> =
+    let rejected_payload: Option<Value> =
         sqlx::query_scalar("select payload from commands where id=$1")
             .bind(command_id)
             .fetch_optional(&mut *conn)
-            .await?
-            .and_then(|payload: Value| payload.get("settings").cloned());
+            .await?;
+    let rejected_settings = rejected_payload
+        .as_ref()
+        .and_then(|payload| payload.get("settings").cloned());
+    let rejected_settings_rev = rejected_payload
+        .as_ref()
+        .and_then(|payload| payload.get("settings_rev"))
+        .and_then(Value::as_i64);
     sqlx::query(
         "update inputs set state='rejected', reject_reason=$2 where id=$1
            and state='queued'",
@@ -2415,7 +2435,13 @@ async fn reject_queued_named_in_tx(
     .await?;
     cancel_named_turn_for_command_in_tx(&mut *conn, command_id).await?;
     if let Some(settings) = rejected_settings {
-        reconcile_rejected_named_settings_in_tx(conn, conversation_id, &settings).await?;
+        reconcile_rejected_named_settings_in_tx(
+            conn,
+            conversation_id,
+            &settings,
+            rejected_settings_rev,
+        )
+        .await?;
     }
     crate::events::append(
         conn,
@@ -3279,15 +3305,26 @@ pub(crate) async fn on_input_receipt_in_tx(
         },
     }?;
     if input_state == InputState::Rejected {
-        let rejected_settings: Option<Value> =
+        let rejected_payload: Option<Value> =
             sqlx::query_scalar("select payload from commands where id=$1")
                 .bind(command_id)
                 .fetch_optional(&mut *conn)
-                .await?
-                .and_then(|payload: Value| payload.get("settings").cloned());
-        if let Some(settings) = rejected_settings {
-            reconcile_rejected_named_settings_in_tx(&mut *conn, binding.conversation_id, &settings)
                 .await?;
+        let rejected_settings = rejected_payload
+            .as_ref()
+            .and_then(|payload| payload.get("settings").cloned());
+        let rejected_settings_rev = rejected_payload
+            .as_ref()
+            .and_then(|payload| payload.get("settings_rev"))
+            .and_then(Value::as_i64);
+        if let Some(settings) = rejected_settings {
+            reconcile_rejected_named_settings_in_tx(
+                &mut *conn,
+                binding.conversation_id,
+                &settings,
+                rejected_settings_rev,
+            )
+            .await?;
         }
     }
     Ok(())

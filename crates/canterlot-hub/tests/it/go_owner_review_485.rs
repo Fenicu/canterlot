@@ -1237,8 +1237,8 @@ async fn pending_model_change_does_not_erase_already_claimed_delivery() -> TestR
 }
 
 #[tokio::test]
-async fn pending_model_revert_keeps_new_settings_and_rejects_both_queued_stale_inputs()
--> TestResult {
+async fn pending_model_revert_keeps_new_settings_and_rejects_both_queued_stale_inputs() -> TestResult
+{
     let f = fixture().await?;
     let (conversation, _execution) = create_named(&f, "create-revert-queued").await?;
     let changed = patch_settings(
@@ -1340,7 +1340,10 @@ async fn pending_model_revert_keeps_new_settings_and_rejects_both_queued_stale_i
     .bind(first_input)
     .fetch_one(&f.pool)
     .await?;
-    assert_eq!((state.as_str(), binding_model.as_str()), ("rejected", MODEL_ALT));
+    assert_eq!(
+        (state.as_str(), binding_model.as_str()),
+        ("rejected", MODEL_ALT)
+    );
 
     assert!(
         matches!(
@@ -1359,7 +1362,10 @@ async fn pending_model_revert_keeps_new_settings_and_rejects_both_queued_stale_i
     .bind(second_input)
     .fetch_one(&f.pool)
     .await?;
-    assert_eq!((state.as_str(), binding_model.as_str()), ("rejected", MODEL_ALT));
+    assert_eq!(
+        (state.as_str(), binding_model.as_str()),
+        ("rejected", MODEL_ALT)
+    );
     let (pending, revision_after_both, model, effort): (Value, i64, String, String) =
         sqlx::query_as(
             "select pending_settings, settings_rev, model, effort
@@ -1377,12 +1383,11 @@ async fn pending_model_revert_keeps_new_settings_and_rejects_both_queued_stale_i
     assert_eq!((model.as_str(), effort.as_str()), (MODEL_PAID, "medium"));
     assert_eq!(slot_name(&f, conversation).await?, "free");
     assert_eq!(active_workload(&f, conversation).await?, 0);
-    let accepted_stale: i64 = sqlx::query_scalar(
-        "select count(*) from inputs where id = any($1) and state='accepted'",
-    )
-    .bind(vec![first_input, second_input])
-    .fetch_one(&f.pool)
-    .await?;
+    let accepted_stale: i64 =
+        sqlx::query_scalar("select count(*) from inputs where id = any($1) and state='accepted'")
+            .bind(vec![first_input, second_input])
+            .fetch_one(&f.pool)
+            .await?;
     assert_eq!(accepted_stale, 0);
 
     let fresh = post_input(&f, conversation, "fresh-after-queued-revert", "новый").await;
@@ -1476,14 +1481,13 @@ async fn pending_model_revert_settles_dispatched_stale_input_without_retargeting
         "{}",
         String::from_utf8_lossy(&back.body)
     );
-    let (pending, revision_after, model, effort): (Value, i64, String, String) =
-        sqlx::query_as(
-            "select pending_settings, settings_rev, model, effort
+    let (pending, revision_after, model, effort): (Value, i64, String, String) = sqlx::query_as(
+        "select pending_settings, settings_rev, model, effort
                from conversations where id=$1",
-        )
-        .bind(conversation)
-        .fetch_one(&f.pool)
-        .await?;
+    )
+    .bind(conversation)
+    .fetch_one(&f.pool)
+    .await?;
     assert_eq!(
         pending,
         json!({"effort": "high"}),
@@ -1554,12 +1558,11 @@ async fn pending_model_revert_settles_dispatched_stale_input_without_retargeting
     .fetch_one(&f.pool)
     .await?;
     assert_eq!(binding_model, MODEL_ALT);
-    let (pending, revision_both): (Value, i64) = sqlx::query_as(
-        "select pending_settings, settings_rev from conversations where id=$1",
-    )
-    .bind(conversation)
-    .fetch_one(&f.pool)
-    .await?;
+    let (pending, revision_both): (Value, i64) =
+        sqlx::query_as("select pending_settings, settings_rev from conversations where id=$1")
+            .bind(conversation)
+            .fetch_one(&f.pool)
+            .await?;
     assert_eq!(
         pending,
         json!({"effort": "high"}),
@@ -1664,7 +1667,11 @@ async fn released_unclaimed_delivery_settles_after_pending_model_change_and_free
     .fetch_one(&f.pool)
     .await?;
     assert_eq!(
-        (state.as_str(), delivery_state.as_str(), binding_model.as_str()),
+        (
+            state.as_str(),
+            delivery_state.as_str(),
+            binding_model.as_str()
+        ),
         ("dispatched", "pending", MODEL_PAID)
     );
     assert_eq!(still_claimed, claimed_at);
@@ -1698,7 +1705,10 @@ async fn released_unclaimed_delivery_settles_after_pending_model_change_and_free
     .fetch_one(&f.pool)
     .await?;
     assert_eq!(delivery_state, "completed");
-    assert_eq!(binding_model, MODEL_PAID, "released command must not be rebound");
+    assert_eq!(
+        binding_model, MODEL_PAID,
+        "released command must not be rebound"
+    );
     assert_eq!(claimed_after, None);
     assert_eq!(
         result
@@ -1756,8 +1766,8 @@ async fn released_unclaimed_delivery_settles_after_pending_model_change_and_free
 }
 
 #[tokio::test]
-async fn uncertain_delivered_work_is_not_settled_after_model_change_and_release_claim()
--> TestResult {
+async fn uncertain_delivered_work_is_not_settled_after_model_change_and_release_claim() -> TestResult
+{
     let f = fixture().await?;
     let (conversation, _execution) = create_named(&f, "create-uncertain-delivery").await?;
     let input = post_input(&f, conversation, "uncertain-stale", "неясный ход").await;
@@ -1816,7 +1826,10 @@ async fn uncertain_delivered_work_is_not_settled_after_model_change_and_release_
     .await?;
     assert_eq!(input_state, "acceptance_unconfirmed");
     assert_eq!(command_state, "completed");
-    assert_eq!(binding_model, MODEL_PAID, "uncertain work must not be rebound");
+    assert_eq!(
+        binding_model, MODEL_PAID,
+        "uncertain work must not be rebound"
+    );
     assert_eq!(
         result
             .as_ref()
