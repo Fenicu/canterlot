@@ -1,11 +1,13 @@
 // Чистые помощники экрана «Расписание»: cron, человекочитаемый текст, исходы и хвост предпроверки.
 // Никаких обращений к API и Svelte: всё доступно юнит-тестам и редактору.
 import type { components } from "#lib/api/generated/openapi.js";
+import type { GoChoice } from "#lib/go/types.js";
 
 export type Schedule = components["schemas"]["Schedule"];
 export type ScheduleRun = components["schemas"]["ScheduleRun"];
 export type ScheduleTarget = components["schemas"]["ScheduleTarget"];
 export type RunState = components["schemas"]["RunState"];
+export type ScheduleGoIntentValue = components["schemas"]["ScheduleGoIntentValue"];
 
 export const CRON_PRESETS = [
   { id: "daily", label: "Каждый день", cron: "0 9 * * *" },
@@ -203,13 +205,74 @@ const RUN_REASON_CODES: Record<string, string> = {
   quota_binding_changed: "Привязка источников лимитов изменилась во время запуска; проверьте настройку заново",
   quota_conflict: "Конфликт привязки источников лимитов; исправьте настройку источников",
   binding_conflict: "Конфликт привязки источников лимитов; исправьте настройку источников",
-  quota_hold: "Запуск удержан лимитом или резервом подписки"
+  quota_hold: "Запуск удержан лимитом или резервом подписки",
+  go_policy_denied: "Настройки подписки OpenCode Go не разрешают запуск: проверьте права делегатов и пары",
+  go_named_failed: "Профиль OpenCode Go не готов к запуску: проверьте объявления машины и права",
+  pinned_account_mismatch: "Расписание закреплено за другим аккаунтом OpenCode Go: выберите прежний аккаунт",
+  named_chat_required: "Сессия расписания не привязана к именованному профилю OpenCode Go",
+  named_report_unsupported: "Отчёты из сессии недоступны для именованной подписки OpenCode Go",
+  go_intent_requires_route: "Выбор подписки Go работает только для новой сессии по маршруту",
+  declaration_missing: "На машине нет готового объявления профиля OpenCode Go",
+  declaration_changed: "Профиль OpenCode Go изменился: проверьте права и объявления машины",
+  go_intent_missing: "У расписания нет сохранённого права на продолжение этого чата: сохраните расписание заново",
+  conversation_model_missing: "В сессии расписания не указана модель",
+  pending_settings_unresolved: "В сессии расписания есть неприменённые настройки: дождитесь их применения",
+  pricing_unavailable: "Не удалось подтвердить тариф модели OpenCode Go",
+  invalid_go_intent: "Сохранённый выбор подписки Go недопустим"
 };
+
+function scheduleGoDetailError(detail: string): string {
+  const clean = detail.trim();
+  if (/^approval (conflict|not found)\b/.test(clean)) {
+    return "Разовое согласие не подходит этому запуску: запросите новый запуск";
+  }
+  if (/^(policy refused|invalid policy input)\b/.test(clean)) {
+    return "Настройки подписки OpenCode Go не разрешают это действие: проверьте права делегатов и пары";
+  }
+  if (/^pricing (is unavailable|mismatch)\b/.test(clean)) {
+    return "Не удалось подтвердить тариф модели OpenCode Go";
+  }
+  if (/^model is not declared\b/.test(clean)) {
+    return "Эта модель недоступна в закреплённом профиле OpenCode Go";
+  }
+  if (/^declaration (changed|missing)\b/.test(clean)) {
+    return "Профиль OpenCode Go изменился или не объявлен на машине: обновите список подписок и запросите запуск заново";
+  }
+  if (/^pair is not named\b|^named pair conflict\b/.test(clean)) {
+    return "Пара OpenCode Go не готова или конфликтует: проверьте объявления и настройки подписки";
+  }
+  if (/^free tier is blocked\b/.test(clean)) return "Бесплатная модель временно заблокирована лимитом";
+  if (/^(quota unavailable|rotation blocked)\b/.test(clean)) {
+    return "Запуск подписки OpenCode Go сейчас ограничен: проверьте лимиты и настройки";
+  }
+  if (/^(conversation binding mismatch|immutable conflict)\b/.test(clean)) {
+    return "Привязка чата не совпадает с выбранной подпиской OpenCode Go";
+  }
+  if (/^(invalid named go request|named go delivery is not implemented)\b/.test(clean)) {
+    return "Именованный запуск OpenCode Go недоступен на этом хабе или воркере";
+  }
+  if (/^named chat required\b/.test(clean)) {
+    return "Чат ещё не закреплён за именованным профилем OpenCode Go";
+  }
+  return "";
+}
 
 function runReason(value: Record<string, unknown>): string {
   const code = text(value.reason ?? value.error ?? value.failure_reason);
   const detail = text(value.detail);
   if (code === "quota_conflict" && detail) return detail;
+  const account = text(value.account);
+  if (code === "red_window") {
+    const window = text(value.window) || "лимита";
+    return `Окно «${window}» выше порога${account ? ` у подписки ${account}` : ""}`;
+  }
+  if (code === "queue_hold") {
+    return `Запуск удержан резервом подписки${account ? ` ${account}` : ""}`;
+  }
+  if (code === "go_policy_denied" || code === "go_named_failed") {
+    const mapped = detail ? scheduleGoDetailError(detail) : "";
+    if (mapped) return mapped;
+  }
   const known = RUN_REASON_CODES[code];
   if (known) return known;
   return code || detail;
@@ -281,4 +344,80 @@ export function targetLabel(
   const kind = TARGET_KINDS[target.kind];
   if (target.kind === "new_session") return { kind, session: null };
   return { kind, session: sessions.get(target.conversation_id)?.title ?? "Сессия недоступна" };
+}
+
+/** Разбор сохранённого намерения Go у расписания: неизвестное значение не теряется. */
+export function scheduleGoState(schedule: { go_intent?: unknown }): { choice: GoChoice; raw?: unknown } {
+  const raw = schedule.go_intent;
+  if (raw === null || raw === undefined) return { choice: { kind: "absent" } };
+  if (typeof raw === "object" && !Array.isArray(raw)) {
+    const item = raw as Record<string, unknown>;
+    const keys = Object.keys(item);
+    if (
+      item.kind === "explicit" &&
+      typeof item.account === "string" &&
+      item.account.length > 0 &&
+      keys.every((key) => key === "kind" || key === "account")
+    ) {
+      return { choice: { kind: "explicit", account: item.account } };
+    }
+    if (item.kind === "auto" && !("account" in item) && keys.every((key) => key === "kind")) {
+      return { choice: { kind: "auto" } };
+    }
+  }
+  return { choice: { kind: "absent" }, raw };
+}
+
+/** Тело создания: пустое поле не отправляется, явный выбор и Авто — только когда выбраны. */
+export function scheduleGoCreateValue(state: { choice: GoChoice; raw?: unknown }): ScheduleGoIntentValue | null {
+  if (state.raw !== undefined) return null;
+  if (state.choice.kind === "absent") return null;
+  if (state.choice.kind === "auto") return { kind: "auto" };
+  return { kind: "explicit", account: state.choice.account };
+}
+
+/** Правка: null только при осознанной очистке; пропуск важнее выражается отсутствием поля в теле. */
+export function scheduleGoPatchValue(state: { choice: GoChoice; raw?: unknown }): ScheduleGoIntentValue | null {
+  if (state.raw !== undefined) return null;
+  return scheduleGoCreateValue(state);
+}
+
+export function scheduleGoDisplay(schedule: { go_intent?: unknown; go_account?: unknown }): string | null {
+  const raw = schedule.go_intent;
+  if (raw === null || raw === undefined) {
+    return typeof schedule.go_account === "string" && schedule.go_account
+      ? `аккаунт ${schedule.go_account}`
+      : null;
+  }
+  if (typeof raw === "object" && !Array.isArray(raw)) {
+    const item = raw as Record<string, unknown>;
+    if (item.kind === "explicit" && typeof item.account === "string" && item.account) {
+      return `аккаунт ${item.account}`;
+    }
+    if (item.kind === "auto" && !("account" in item)) return "Авто";
+  }
+  return "сохранённый выбор не распознан";
+}
+
+export function runGoSummary(raw: unknown): string {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return "";
+  const detail = raw as Record<string, unknown>;
+  const go = detail.go && typeof detail.go === "object" && !Array.isArray(detail.go)
+    ? (detail.go as Record<string, unknown>)
+    : {};
+  const account = typeof go.account === "string" ? go.account.trim() : "";
+  if (!account) return "";
+  const pricing = go.pricing === "free" ? "бесплатно" : go.pricing === "paid" ? "платно" : "";
+  return [`Подписка Go: ${account}`, pricing].filter(Boolean).join(" · ");
+}
+
+export function scheduleGoText(schedule: { go_intent?: unknown; go_account?: unknown }): string | null {
+  return scheduleGoDisplay(schedule);
+}
+
+/** Публичный аккаунт закреплённой сессии из строки списка; literal auto — имя, не Авто. */
+export function sessionGoAccount(row: { go_account?: unknown } | null | undefined): string {
+  const raw = row?.go_account;
+  if (typeof raw !== "string") return "";
+  return raw.trim();
 }

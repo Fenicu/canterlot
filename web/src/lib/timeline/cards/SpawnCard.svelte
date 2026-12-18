@@ -98,6 +98,7 @@
   {#snippet head()}<CardLine {line} {link} />{/snippet}
   <SessionProfile {call} {env} {profile} identity={data.sessionId} />
   {#if route}<p class="meta" data-role="spawn-route-line">{route}</p>{/if}
+  {#if data.goAccount}<p class="meta" data-role="spawn-go">Подписка Go: <strong>{data.goAccount}</strong>{#if data.goNote} · {data.goNote}{/if}</p>{/if}
   {#if meta}<p class="meta" data-role="spawn-meta">{meta}</p>{/if}
   {#if queued}<p class="meta" data-role="spawn-queued-line">{queued}</p>{/if}
   {#if data.planTask && data.planTask.linked !== null && data.status !== 'error'}

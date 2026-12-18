@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { RequestItem } from '#lib/stores/requests.svelte.js';
   import type { DecisionBody } from '#lib/api/client.js';
+  import { getRuntime } from '#lib/app/runtime.js';
   import { spawnApprovalView } from './spawnApprovalView';
 
   let {
@@ -13,7 +14,15 @@
     disabled?: boolean;
   } = $props();
 
-  const view = $derived(spawnApprovalView(request.payload));
+  function machineName(id: string): string | undefined {
+    try {
+      const row = getRuntime().machines.items.get(id) as { name?: unknown } | undefined;
+      return typeof row?.name === 'string' ? row.name : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  const view = $derived(spawnApprovalView(request.payload, machineName));
   const isDisabled = $derived(disabled || request.state !== 'open');
 
   function disableIf(node: HTMLButtonElement, val: boolean) {
@@ -48,6 +57,10 @@
     {/each}
   </dl>
 
+  {#if view.warning}
+    <p class="warning" role="alert" data-role="spawn-go-warning">{view.warning}</p>
+  {/if}
+
   {#if view.brief}
     <p class="meta">Задача</p>
     <!-- Прокручиваемая область берёт фокус, иначе с клавиатуры её не прочесть -->
@@ -79,6 +92,13 @@
     font-size: var(--fs-title);
     font-weight: var(--weight-semibold);
     line-height: var(--lh-tight);
+  }
+
+  .warning {
+    margin: var(--s0);
+    color: var(--warning);
+    font-size: var(--fs-meta);
+    overflow-wrap: anywhere;
   }
 
   .meta {

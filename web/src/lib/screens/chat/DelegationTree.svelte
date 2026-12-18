@@ -17,9 +17,9 @@
 	import { managedAvailable, pendingLaunches, recoveredNodes } from './delegationNodes';
 	import DelegationAnswer from './DelegationAnswer.svelte';
 	import DelegationJobs from './DelegationJobs.svelte';
-	import { spawnApprovalView } from '#lib/requests/spawnApprovalView.js';
+	import { spawnApprovalSummary, spawnApprovalView } from '#lib/requests/spawnApprovalView.js';
 	import StageTrack from '#lib/ui/StageTrack.svelte';
-	import { QUEUE_STAGES, endedLabel, itemReason, itemTarget, itemTitle, stageIndex, type QueueItem } from '#lib/routing/queue.js';
+	import { QUEUE_STAGES, endedLabel, itemGoLine, itemReason, itemTarget, itemTitle, stageIndex, type QueueItem } from '#lib/routing/queue.js';
 	import { catalogTitles } from '#lib/routing/decision.js';
 	import { routingTitles } from '#lib/routing/titles.svelte.js';
 
@@ -212,7 +212,7 @@
 			{:else if item.state === 'started'}
 				<small class="muted">Создана · сессии нет в списке</small>
 			{:else}
-				<small class="node-task queue-reason">{[QUEUE_STAGES[stageIndex(item)]?.label, itemTarget(item, (key) => routingTitles.title(key), modelTitles), itemReason(item)].filter(Boolean).join(' · ')}</small>
+				<small class="node-task queue-reason">{[QUEUE_STAGES[stageIndex(item)]?.label, itemTarget(item, (key) => routingTitles.title(key), modelTitles), itemGoLine(item), itemReason(item)].filter(Boolean).join(' · ')}</small>
 				<StageTrack stages={QUEUE_STAGES} index={stageIndex(item)} form="compact" label="Запуск из очереди" />
 			{/if}
 		</span>
@@ -254,7 +254,7 @@
 			<div class="tree-node queue-node" data-approval={approval.id}>
 				<span class="grow session-info">
 					<span class="warning">{approval.state === 'sending' ? 'Решение отправляется' : 'Ждёт одобрения запуска'}</span>
-					<small class="muted">{spawnApprovalView(approval.payload).facts.slice(0, 2).map((fact) => fact.value).join(' · ')} · Решение в чате</small>
+					<small class="muted">{spawnApprovalSummary(spawnApprovalView(approval.payload))} · Решение в чате</small>
 				</span>
 			</div>
 		{/each}

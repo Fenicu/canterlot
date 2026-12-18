@@ -7,7 +7,8 @@
   import TextBlock from '#lib/timeline/TextBlock.svelte';
   import Button from '#lib/ui/Button.svelte';
   import {
-    cronHuman, fireTime, outcomeWord, runDetails, targetLabel, type Schedule, type ScheduleRun
+    cronHuman, fireTime, outcomeWord, runDetails, runGoSummary, scheduleGoDisplay,
+    targetLabel, type Schedule, type ScheduleRun
   } from './schedules.js';
 
   let { schedule, store, sessions, back, edit, removed }: {
@@ -80,6 +81,7 @@
 
   const last = $derived(runs[0]);
   const target = $derived(targetLabel(schedule.target, sessions));
+  const goDisplay = $derived(scheduleGoDisplay(schedule));
   // Текст отчёта свёрнут, пока владелец не раскроет: он может быть длинным.
   let openReports = $state<Record<string, boolean>>({});
 </script>
@@ -95,6 +97,7 @@
     <span>Цель</span>
     <span class="target" data-role="schedule-target"><span>{target.kind}</span>
       {#if target.session && schedule.target.kind !== 'new_session'}<span aria-hidden="true">·</span><a href={resolve('/c/[id]', { id: schedule.target.conversation_id })}>{target.session}</a>{/if}</span>
+    {#if goDisplay !== null}<span>Подписка Go</span><span data-role="schedule-go">{goDisplay}</span>{/if}
     <span>Пояс</span><span>{schedule.timezone}</span>
     <span>Следующий запуск</span><span>{fireTime(schedule.next_fire_at, schedule.timezone)} (пояс {schedule.timezone})</span>
     <span>Состояние</span><span data-tone={schedule.enabled ? 'ok' : 'warn'}>{schedule.enabled ? 'Включено' : 'На паузе'}</span>
@@ -120,6 +123,7 @@
     {#each runs as run (run.id)}
       {@const outcome = outcomeWord(run.state)}
       {@const detail = runDetails(run.detail)}
+      {@const runGo = runGoSummary(run.detail)}
       <div class="run" data-run-row={run.id}>
         <div class="run-head">
           <span class="outcome" data-tone={outcome.tone}>{outcome.word}</span>
@@ -129,6 +133,7 @@
           {#if detail.runAnyway}<span class="tag" data-tone="warn">Без проверок</span>{/if}
         </div>
         <div class="run-body">
+          {#if runGo}<span data-role="run-go">{runGo}</span>{/if}
           {#if detail.code !== null}<span>Предпроверка: код {detail.code}</span>{/if}
           {#if detail.tail}<span class="tail">{detail.tail.slice(-512)}</span>{/if}
           {#if detail.window}<span>Окно лимита: {detail.window}</span>{/if}

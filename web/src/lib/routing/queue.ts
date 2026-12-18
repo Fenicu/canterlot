@@ -3,6 +3,7 @@ import { fmt } from '#lib/format/ru.js';
 import type { Stage } from '#lib/ui/stage-track.js';
 import { effortName, pairName, type ModelTitles } from './decision';
 import { detailText, queueReasonLabel } from './reasons';
+import { queueGoLine } from './goText.js';
 
 export interface QueueItem {
   id: string;
@@ -11,6 +12,7 @@ export interface QueueItem {
   level?: string | null;
   harness?: string | null;
   model?: string | null;
+  go_account?: string | null;
   reason: string;
   detail?: unknown;
   state: string;
@@ -55,6 +57,11 @@ export function queueSummary(items: QueueItem[], now: number = Date.now()): stri
   const next = nextStart(items);
   const when = next === null ? '' : next <= now ? ' · следующий сейчас' : ` · следующий ${fmt.whenAt(next, now)}`;
   return `В очереди запуска: ${count}${when}`;
+}
+
+/** Назначенная подписка Go у элемента очереди; у прежнего пути пусто. */
+export function itemGoLine(item: Pick<QueueItem, 'go_account'>): string {
+  return queueGoLine(item);
 }
 
 /** Заголовок будущей сессии; без него хаб назовёт её сам. */

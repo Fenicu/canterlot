@@ -8,7 +8,7 @@
   import { routingTitles } from '#lib/routing/titles.svelte.js';
   import { intents } from '#lib/ops/intent.js';
   import type { ChatStore } from '#lib/stores/chat.svelte.js';
-  import { START_NOW_WARNING, actionNote, itemExpiry, itemReason, itemTarget, itemTitle, pendingItems, queueSummary, type QueueItem } from '#lib/routing/queue.js';
+  import { START_NOW_WARNING, actionNote, itemExpiry, itemGoLine, itemReason, itemTarget, itemTitle, pendingItems, queueSummary, type QueueItem } from '#lib/routing/queue.js';
   import { ticker } from '#lib/ticker.svelte.js';
   import Button from '#lib/ui/Button.svelte';
   import ConfirmDialog from '#lib/ui/ConfirmDialog.svelte';
@@ -92,6 +92,7 @@
             <li data-queue-item={item.id} data-state={item.state} transition:rowFold>
               <p class="title" data-role="queue-title">{itemTitle(item)}{item.state === 'starting' ? ' · запускается' : ''}</p>
               {#if what}<p class="target" data-role="queue-target">{what}</p>{/if}
+              {#if itemGoLine(item)}<p class="target" data-role="queue-go">{itemGoLine(item)}</p>{/if}
               <p class="reason" data-role="queue-reason">{itemReason(item, now)}</p>
               <p class="expiry">{itemExpiry(item, now)}</p>
               {#if item.state === 'queued'}

@@ -10,7 +10,7 @@
   import { SchedulesStore } from '#lib/stores/schedules.svelte.js';
   import ScheduleEditor from './ScheduleEditor.svelte';
   import ScheduleDetail from './ScheduleDetail.svelte';
-  import { cronHuman, fireTime, outcomeWord, targetLabel, type ScheduleRun, type Schedule } from './schedules.js';
+  import { cronHuman, fireTime, outcomeWord, scheduleGoDisplay, targetLabel, type ScheduleRun, type Schedule } from './schedules.js';
 
   const store = new SchedulesStore();
   let runtime = $state<Runtime | null>(null);
@@ -111,12 +111,14 @@
       {#each store.items as item (item.id)}
         {@const run = last[item.id]}
         {@const target = targetLabel(item.target, sessions)}
+        {@const goDisplay = scheduleGoDisplay(item)}
         {@const outcome = run ? outcomeWord(run.state) : null}
         <div class="row" data-schedule-row={item.id}>
           <div class="row-main">
             <strong>{item.name}</strong>
             <span class="meta">{cronHuman(item.cron)}</span>
             <span class="meta" data-role="schedule-target">{target.kind}{target.session ? ` · ${target.session}` : ''}</span>
+            {#if goDisplay !== null}<span class="meta" data-role="schedule-go">Подписка Go: {goDisplay}</span>{/if}
             <span class="meta">Далее: {fireTime(item.next_fire_at, item.timezone)} (пояс {item.timezone})</span>
             {#if outcome}
               <span class="outcome" data-tone={outcome.tone}>{outcome.word}</span>

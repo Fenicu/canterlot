@@ -14,19 +14,27 @@
   import Select from '#lib/ui/Select.svelte';
   import Textarea from '#lib/ui/Textarea.svelte';
   import WorkdirField from '../sessions/WorkdirField.svelte';
+  import GoSubscriptionPicker from '#lib/go/GoSubscriptionPicker.svelte';
+  import { getGoAccounts, goAccountsUnavailable } from '#lib/go/api.js';
+  import { goControlsEnabled } from '#lib/go/release.js';
+  import type { GoAccountsView, GoChoice } from '#lib/go/types.js';
+  import { projectGoViewForSchedule } from '#lib/routing/goView.js';
   import { keptHarness, machineProblem, workdirProblem } from '../sessions/newSessionModel.js';
   import { sortPresets, type PresetSummaryLike } from '../presets/presetsModel.js';
   import { sessionMachines } from '../machines/runner.js';
   import {
-    CRON_PRESETS, OVERLAP_OPTIONS, defaultTimezone, fireTime, parseCron, type Schedule, type ScheduleTarget
+    CRON_PRESETS, OVERLAP_OPTIONS, defaultTimezone, fireTime, parseCron,
+    scheduleGoCreateValue, scheduleGoPatchValue, scheduleGoState, sessionGoAccount,
+    type Schedule, type ScheduleTarget
   } from './schedules.js';
 
-  let { schedule = null, runtime, store, done, cancel }: {
+  let { schedule = null, runtime, store, done, cancel, goEnabled = goControlsEnabled() }: {
     schedule: Schedule | null;
     runtime: Runtime;
     store: SchedulesStore;
     done: (scheduleId: string) => void;
     cancel: () => void;
+    goEnabled?: boolean;
   } = $props();
 
   const browserZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -57,9 +65,21 @@
       permission: isNew && target?.kind === 'new_session' ? (target.permission_mode ?? '') : '',
       groupId: isNew && target?.kind === 'new_session' ? (target.group_id ?? '') : '',
       sessionId: target?.kind === 'existing_session' || target?.kind === 'session_report' ? target.conversation_id : '',
+      wasExistingTarget: target?.kind === 'existing_session',
+      initialExistingSessionId: target?.kind === 'existing_session' ? target.conversation_id : '',
       baseRevision: schedule?.revision ?? 0
     };
   });
+  const initialGo = untrack(() =>
+    schedule ? scheduleGoState(schedule) : { choice: { kind: 'absent' } as GoChoice },
+  );
+  let goChoice = $state<GoChoice>(initialGo.choice);
+  let goRaw = $state<unknown>(initialGo.raw);
+  let goTouched = $state(false);
+  let goView = $state<GoAccountsView | null>(null);
+  let goLoading = $state(false);
+  let goUnavailable = $state(false);
+  let goLoaded = false;
   let name = $state(initial.name);
   let cron = $state(initial.cron);
   let timezone = $state(initial.timezone);
@@ -82,6 +102,65 @@
   let permission = $state(initial.permission);
   let groupId = $state(initial.groupId);
   let sessionId = $state(initial.sessionId);
+  type PolicyTaskView = { title?: unknown; candidates?: unknown[] };
+  let policyTasks = $state<Record<string, PolicyTaskView>>({});
+  const selectedSessionRow = $derived(
+    sessionId ? (runtime.list.items.get(sessionId) as { go_account?: unknown } | undefined) : undefined,
+  );
+  const pinnedAccount = $derived(sessionGoAccount(selectedSessionRow));
+  const existingBinding = $derived.by(() => {
+    if (pinnedAccount) return 'bound' as const;
+    if (!selectedSessionRow) return 'missing' as const;
+    const raw = selectedSessionRow.go_account;
+    if (raw === null) return 'unbound' as const;
+    if (typeof raw === 'string' && raw.trim() === '') return 'unbound' as const;
+    if (raw !== undefined) return 'unbound' as const;
+    return 'incomplete' as const;
+  });
+  const existingTargetChanged = $derived(
+    targetKind === 'existing_session' &&
+      (!initial.wasExistingTarget || sessionId !== initial.initialExistingSessionId),
+  );
+  const goCandidates = $derived.by(() => {
+    const items = policyTasks[taskType]?.candidates ?? [];
+    return items.map((item) => {
+      const candidate = item && typeof item === 'object' ? (item as Record<string, unknown>) : {};
+      return {
+        harness: typeof candidate.harness === 'string' ? candidate.harness : '',
+        model: typeof candidate.model === 'string' ? candidate.model : '',
+        effort: typeof candidate.effort === 'string' ? candidate.effort : '',
+        levels: Array.isArray(candidate.levels)
+          ? candidate.levels.filter((value): value is string => typeof value === 'string')
+          : [],
+      };
+    });
+  });
+  const goProjection = $derived(projectGoViewForSchedule(goView, machineId, goCandidates, level));
+  const goTargetProblem = $derived.by(() => {
+    const hasChoice = goChoice.kind !== 'absent' || goRaw !== undefined;
+    if (!hasChoice) return '';
+    if (
+      targetKind === 'session_report' ||
+      (targetKind === 'new_session' && executorMode !== 'route')
+    ) {
+      return 'Для этой цели нельзя выбрать подписку Go. Очистите выбор или вернитесь к маршруту, чтобы сохранить расписание.';
+    }
+    if (targetKind !== 'existing_session' || !sessionId) return '';
+    if (pinnedAccount) {
+      if (goChoice.kind === 'explicit' && goChoice.account !== pinnedAccount) {
+        return `Чат закреплён за аккаунтом ${pinnedAccount}, а в расписании выбран аккаунт ${goChoice.account}. Сервер отклонит сохранение расписания: очистите выбор или выберите чат с другим закреплённым аккаунтом.`;
+      }
+      return '';
+    }
+    if (existingBinding === 'unbound') {
+      return 'В выбранном чате нет закреплённой подписки Go. Сервер отклонит сохранение расписания с выбором Go: очистите выбор или выберите чат с закреплённой подпиской.';
+    }
+    if (!existingTargetChanged) return '';
+    if (existingBinding === 'missing') {
+      return 'Выбранного чата нет в списке. Пока привязка Go не подтверждена, сохранение недоступно. Дождитесь загрузки чата, очистите выбор или выберите другой чат.';
+    }
+    return 'В списке нет сведений о закреплённом аккаунте Go. Пока привязка не подтверждена, сохранение недоступно. Очистите выбор или выберите чат с подтверждённой привязкой.';
+  });
   // Отказ хаба по цели (`details.field = target`) стоит у поля сессии и гаснет, когда цель меняется.
   let targetError = $state('');
 
@@ -142,10 +221,21 @@
   ]);
 
   onMount(() => {
+    if (goEnabled && !goLoaded) {
+      goLoaded = true;
+      void loadGoAccounts();
+    }
     void getRoutingPolicy().then((response) => {
-      const view = response.data as { builtin?: { task_types?: Record<string, { title?: string }> }; policy?: { task_types?: Record<string, { title?: string }> } | null };
+      const view = response.data as {
+        builtin?: { task_types?: Record<string, PolicyTaskView> };
+        policy?: { task_types?: Record<string, PolicyTaskView> } | null;
+      };
       const types = { ...(view.builtin?.task_types ?? {}), ...(view.policy?.task_types ?? {}) };
-      taskTypes = Object.entries(types).map(([key, value]) => ({ key, title: value.title ?? key }));
+      policyTasks = types;
+      taskTypes = Object.entries(types).map(([key, value]) => ({
+        key,
+        title: typeof value?.title === 'string' ? value.title : key,
+      }));
     }).catch(() => undefined);
     // Новое расписание берёт пояс владельца; сохранённое остаётся при своём поясе.
     if (schedule) { void refreshPreview(); return; }
@@ -157,7 +247,7 @@
       .finally(() => { void refreshPreview(); });
   });
 
-  $effect(() => { void sessionId; void targetKind; targetError = ''; });
+  $effect(() => { void sessionId; void targetKind; void executorMode; void taskType; void level; targetError = ''; });
   $effect(() => { void machineId; harness = keptHarness(harnesses, harness); });
   $effect(() => { void harness; if (modelId && !models.some((item) => item.id === modelId)) modelId = models[0]?.id ?? ''; });
   $effect(() => {
@@ -166,6 +256,20 @@
       permission = modes.includes(DEFAULT_PERMISSION_MODE) ? DEFAULT_PERMISSION_MODE : (modes[0] ?? '');
     }
   });
+
+  async function loadGoAccounts() {
+    if (!goEnabled) return;
+    goLoading = true;
+    try {
+      goView = (await getGoAccounts()).data;
+      goUnavailable = false;
+    } catch (err) {
+      goUnavailable = true;
+      if (goAccountsUnavailable(err)) goView = null;
+    } finally {
+      goLoading = false;
+    }
+  }
 
   async function refreshPreview() {
     if (!parseCron(cron)) { preview = []; previewError = 'Некорректное выражение cron'; return; }
@@ -193,6 +297,7 @@
       if (executorMode === 'route') { if (!taskType) return 'Выберите тип задачи'; }
       else if (!harness || !modelId || !effort) return 'Выберите агента, модель и усилие';
     } else if (!sessionId) return 'Выберите сессию';
+    if (goTargetProblem) return goTargetProblem;
     if (precheckTimeout !== null && (!Number.isInteger(precheckTimeout) || precheckTimeout < 1 || precheckTimeout > 300)) return 'Таймаут предпроверки: от 1 до 300 секунд';
     if (catchUp !== null && (!Number.isInteger(catchUp) || catchUp < 0 || catchUp > 1440)) return 'Окно догона: от 0 до 1440 минут';
     return null;
@@ -233,6 +338,10 @@
         presetId = fresh.target.preset ?? 'clean'; permission = fresh.target.permission_mode ?? '';
         groupId = fresh.target.group_id ?? '';
       } else sessionId = fresh.target.conversation_id;
+      const freshGo = scheduleGoState(fresh);
+      goChoice = freshGo.choice;
+      goRaw = freshGo.raw;
+      goTouched = false;
       conflict = false; error = '';
       void refreshPreview();
     } catch { error = 'Не удалось обновить расписание. Повторите при восстановлении связи'; }
@@ -252,11 +361,20 @@
     };
     try {
       if (schedule) {
-        await patchSchedule(schedule.id, { ...body, base_revision: baseRevision }, opKey);
+        const patch = {
+          ...body,
+          base_revision: baseRevision,
+          ...(goTouched ? { go_intent: scheduleGoPatchValue({ choice: goChoice }) } : {}),
+        };
+        await patchSchedule(schedule.id, patch, opKey);
         await store.load();
         done(schedule.id);
       } else {
-        const created = await createSchedule(body, opKey);
+        const goValue = goRaw === undefined ? scheduleGoCreateValue({ choice: goChoice }) : null;
+        const created = await createSchedule(
+          { ...body, ...(goValue ? { go_intent: goValue } : {}) },
+          opKey,
+        );
         await store.load();
         done(created.data.id);
       }
@@ -264,11 +382,18 @@
       if (err instanceof ApiError && err.code === 'schedule_revision_conflict') {
         conflict = true;
       } else if (err instanceof ApiError && err.code === 'schedule_invalid' && err.details?.field === 'target') {
-        targetError = err.message.trim() || 'Эту сессию нельзя выбрать целью';
+        targetError = err.message.trim() || errorText(err, 'Некорректная цель расписания');
       } else {
         error = errorText(err, 'Не удалось сохранить расписание. Повторите при восстановлении связи');
       }
     } finally { saving = false; }
+  }
+
+  function clearGoChoice(): void {
+    goChoice = { kind: 'absent' };
+    goRaw = undefined;
+    goTouched = true;
+    targetError = '';
   }
 
   function number(value: string): number | null {
@@ -333,6 +458,26 @@
           <Select label="Усилие" options={effortOptions} bind:value={effort} />
         </div>
       {/if}
+      {#if goEnabled && targetKind === 'new_session' && executorMode === 'route' && (goView || goLoading || goUnavailable || goChoice.kind !== 'absent' || goRaw !== undefined)}
+        <div class="go-schedule" data-schedule-go>
+          <GoSubscriptionPicker
+            enabled
+            view={goProjection.view}
+            scope={goProjection.scope}
+            value={goChoice}
+            onchange={(next: GoChoice) => {
+              goChoice = next;
+              goRaw = undefined;
+              goTouched = true;
+            }}
+            loading={goLoading}
+            unavailable={goUnavailable}
+          />
+          {#if goRaw !== undefined}
+            <p class="note" role="status" data-role="schedule-go-unknown">Сохранённый выбор подписки Go не распознан. Он сохранится без изменений, пока вы не выберете другой.</p>
+          {/if}
+        </div>
+      {/if}
       <Select label="Инструкции" options={presetOptions} bind:value={presetId} hint={presets.find((item) => item.id === presetId)?.description} />
       {#if permissionOptions.length > 0}
         <Select label="Режим разрешений" options={permissionOptions} bind:value={permission} hint={permissionPickerHint(permission, selectedHarness?.provider ?? 'claude', selectedHarness?.sandbox_unavailable)} />
@@ -341,6 +486,25 @@
     {:else}
       <Select label="Сессия" options={sessionOptions} bind:value={sessionId} error={targetError || undefined}
         hint={targetKind === 'existing_session' ? 'Подсказка придёт в очередь выбранной сессии как обычный ввод' : undefined} />
+    {/if}
+    {#if goEnabled && goTargetProblem}
+      <div class="go-schedule go-incompatible" data-role="schedule-go-incompatible" role="alert">
+        <p class="warning">{goTargetProblem}</p>
+        <span data-role="schedule-go-clear"><Button onclick={clearGoChoice}>Очистить выбор подписки Go</Button></span>
+      </div>
+    {:else if goEnabled && targetKind === 'existing_session' && sessionId}
+      {#if pinnedAccount}
+        <p class="note" role="status" data-role="schedule-go-pinned">
+          Существующий чат продолжается в закреплённом аккаунте {pinnedAccount}; аккаунт не меняется.{#if goRaw !== undefined} Сохранённый выбор расписания не распознан и не заменён.{:else if goChoice.kind === 'auto'} Выбор расписания — Авто.{:else if goChoice.kind === 'explicit'} В расписании выбран аккаунт {goChoice.account}.{/if}
+        </p>
+      {:else if goChoice.kind !== 'absent' || goRaw !== undefined}
+        <p class="note" role="status" data-role="schedule-go-pinned">
+          Привязка чата в списке не подтверждена; сохранённый выбор расписания {#if goChoice.kind === 'explicit'}(аккаунт {goChoice.account}){:else if goChoice.kind === 'auto'}— Авто{:else}не распознан и не заменён{/if}, аккаунт не меняется.
+        </p>
+      {/if}
+    {/if}
+    {#if targetError && targetKind === 'new_session'}
+      <p class="error" role="alert" data-role="schedule-target-error">{targetError}</p>
     {/if}
 
     <Textarea label="Подсказка" bind:value={prompt} rows={4}
@@ -373,7 +537,12 @@
   h3 { margin: var(--s4) var(--s0) var(--s0); font-size: var(--fs-body); }
   .error { margin: var(--s0); color: var(--danger); }
   .note { margin: var(--s0); color: var(--muted); font-size: var(--fs-sm); }
+  .warning { margin: var(--s0); color: var(--warning); font-size: var(--fs-sm); overflow-wrap: anywhere; }
   .fields { display: grid; gap: var(--s5); }
+  .go-schedule { display: grid; gap: var(--s2); min-width: 0; }
+  .go-incompatible { justify-items: start; }
+  .go-incompatible > * { max-width: 100%; }
+  .go-incompatible :global(button) { max-width: 100%; white-space: normal; }
   .pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--gauge-width)), 1fr)); gap: var(--s4); }
   .mono { font-family: var(--font-mono); font-size: var(--fs-meta); }
   .preview { display: grid; gap: var(--s2); padding: var(--s5); border-radius: var(--radius-card); background: var(--surface); }

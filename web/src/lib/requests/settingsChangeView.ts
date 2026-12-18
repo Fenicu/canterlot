@@ -4,6 +4,7 @@
 import { effortLabel, permissionLabel } from '#lib/format/labels.js';
 import { OVERLAP_OPTIONS, cronHuman, fireTime } from '#lib/screens/settings/schedules.js';
 import { rubles } from '#lib/format/money.js';
+import { goChoiceText } from '#lib/routing/goText.js';
 
 export type DiffMark = 'added' | 'removed' | 'changed' | 'context' | 'warning';
 
@@ -126,6 +127,46 @@ function changed(label: string, before: unknown, after: unknown): DiffLine {
   return { mark: 'changed', text: `${label}: ${shown(before)} → ${shown(after)}` };
 }
 
+function canonical(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonical);
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([key, item]) => [key, canonical(item)])
+    );
+  }
+  return value;
+}
+
+function exactSame(a: unknown, b: unknown): boolean {
+  return JSON.stringify(canonical(a)) === JSON.stringify(canonical(b));
+}
+
+function goSummary(item: unknown): string {
+  const value = record(item).go_intent;
+  if (value === undefined || value === null) return '';
+  return `Подписка Go: ${goChoiceText(value, 'прежний путь')}`;
+}
+
+function candidateSummary(item: unknown): string {
+  const go = goSummary(item);
+  return go ? `${pairKey(item)} · ${go}` : pairKey(item);
+}
+
+function describeCandidate(item: unknown): string {
+  const go = goSummary(item);
+  return go ? `${pairKey(item)} (${go})` : pairKey(item);
+}
+
+function hasGoDetail(items: unknown[]): boolean {
+  return items.some((item) => goSummary(item) !== '');
+}
+
+function prefixCandidate(lines: DiffLine[], prefix: string): DiffLine[] {
+  return lines.map((line) => ({ ...line, text: `${prefix} · ${line.text}` }));
+}
+
 function candidateDiff(before: unknown, after: unknown): { lines: DiffLine[]; unchanged: number } {
   const a = record(before);
   const b = record(after);
@@ -139,12 +180,40 @@ function candidateDiff(before: unknown, after: unknown): { lines: DiffLine[]; un
     }
   };
   compare('Усилие', 'effort', lowerEffort);
+  const goBefore = a.go_intent === undefined || a.go_intent === null ? null : a.go_intent;
+  const goAfter = b.go_intent === undefined || b.go_intent === null ? null : b.go_intent;
+  if (same(goBefore, goAfter)) {
+    if (goBefore !== null || goAfter !== null) unchanged += 1;
+  } else {
+    lines.push({
+      mark: 'changed',
+      text: `Подписка Go: ${goChoiceText(goBefore, 'прежний путь')} → ${goChoiceText(goAfter, 'прежний путь')}`,
+    });
+  }
   compare('Автопинг', 'nudge', nudgeLabel);
   compare('Сторож', 'watchdog_minutes', minutes);
   compare('Уровни', 'levels');
   compare('Исключённые каталоги', 'exclude_workdirs');
   compare('Пресет', 'preset');
   return { lines, unchanged };
+}
+
+function orderLine(oldList: unknown[], newList: unknown[]): DiffLine {
+  const keysAfter = newList.map(pairKey);
+  if (!hasGoDetail([...oldList, ...newList])) {
+    return { mark: 'changed', text: `Порядок кандидатов: ${keysAfter.join(' → ')}` };
+  }
+  return {
+    mark: 'changed',
+    text: `Порядок кандидатов: было ${oldList.map(describeCandidate).join(' → ')}; стало ${newList.map(describeCandidate).join(' → ')}`
+  };
+}
+
+function sameStringMultiset(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false;
+  const left = [...a].sort();
+  const right = [...b].sort();
+  return left.every((item, index) => item === right[index]);
 }
 
 function taskDiff(before: TaskType, after: TaskType): DiffResult {
@@ -160,29 +229,94 @@ function taskDiff(before: TaskType, after: TaskType): DiffResult {
 
   const oldList = list(before.candidates);
   const newList = list(after.candidates);
-  const oldByKey = new Map(oldList.map((item) => [pairKey(item), item]));
-  const newByKey = new Map(newList.map((item) => [pairKey(item), item]));
   const keysBefore = oldList.map(pairKey);
   const keysAfter = newList.map(pairKey);
 
-  for (const keyOfPair of keysBefore) {
-    if (!newByKey.has(keyOfPair)) lines.push({ mark: 'removed', text: `Удалён кандидат ${keyOfPair}` });
-  }
-  for (const keyOfPair of keysAfter) {
-    if (!oldByKey.has(keyOfPair)) lines.push({ mark: 'added', text: `Добавлен кандидат ${keyOfPair}` });
+  const exactBefore = oldList.map((item) => JSON.stringify(canonical(item)));
+  const exactAfter = newList.map((item) => JSON.stringify(canonical(item)));
+  const pureReorder =
+    oldList.length === newList.length &&
+    oldList.length > 0 &&
+    sameStringMultiset(exactBefore, exactAfter) &&
+    !exactBefore.every((item, index) => item === exactAfter[index]);
+  if (pureReorder) {
+    lines.push(orderLine(oldList, newList));
+    unchanged += oldList.length;
+    return { lines, unchanged };
   }
 
-  const sameSet =
-    keysBefore.length === keysAfter.length && keysBefore.every((item) => newByKey.has(item));
-  if (sameSet && !same(keysBefore, keysAfter)) {
-    lines.push({ mark: 'changed', text: `Порядок кандидатов: ${keysAfter.join(' → ')}` });
+  if (oldList.length === newList.length && keysBefore.every((key, index) => key === keysAfter[index])) {
+    for (let index = 0; index < oldList.length; index += 1) {
+      const oldItem = oldList[index];
+      const newItem = newList[index];
+      const diff = candidateDiff(oldItem, newItem);
+      const prefixed =
+        oldList.length > 1
+          ? prefixCandidate(diff.lines, `Кандидат ${index + 1} ${pairKey(newItem)}`)
+          : diff.lines;
+      lines.push(...prefixed);
+      unchanged += diff.unchanged;
+    }
+    return { lines, unchanged };
   }
 
-  for (const [keyOfPair, oldCandidate] of oldByKey) {
-    const newCandidate = newByKey.get(keyOfPair);
-    if (newCandidate === undefined) continue;
-    const diff = candidateDiff(oldCandidate, newCandidate);
-    lines.push(...diff.lines);
+  const pairOrder = [...new Set([...keysBefore, ...keysAfter])];
+  const removed: { item: unknown; index: number }[] = [];
+  const added: { item: unknown; index: number }[] = [];
+  const changedCandidates: { oldItem: unknown; newItem: unknown; newIndex: number }[] = [];
+  for (const key of pairOrder) {
+    const oldEntries = oldList
+      .map((item, index) => ({ item, index }))
+      .filter((entry) => pairKey(entry.item) === key);
+    const newEntries = newList
+      .map((item, index) => ({ item, index }))
+      .filter((entry) => pairKey(entry.item) === key);
+    const oldUsed = new Set<number>();
+    const newUsed = new Set<number>();
+    for (let newPos = 0; newPos < newEntries.length; newPos += 1) {
+      const newEntry = newEntries[newPos]!;
+      const match = oldEntries.findIndex(
+        (entry, oldPos) => !oldUsed.has(oldPos) && exactSame(entry.item, newEntry.item)
+      );
+      if (match >= 0) {
+        oldUsed.add(match);
+        newUsed.add(newPos);
+        unchanged += candidateDiff(oldEntries[match]!.item, newEntry.item).unchanged;
+      }
+    }
+    const oldRemain = oldEntries.filter((_, index) => !oldUsed.has(index));
+    const newRemain = newEntries.filter((_, index) => !newUsed.has(index));
+    const paired = Math.min(oldRemain.length, newRemain.length);
+    for (let index = 0; index < paired; index += 1) {
+      changedCandidates.push({
+        oldItem: oldRemain[index]!.item,
+        newItem: newRemain[index]!.item,
+        newIndex: newRemain[index]!.index
+      });
+    }
+    for (let index = paired; index < oldRemain.length; index += 1) removed.push(oldRemain[index]!);
+    for (let index = paired; index < newRemain.length; index += 1) added.push(newRemain[index]!);
+  }
+
+  removed.sort((a, b) => a.index - b.index);
+  added.sort((a, b) => a.index - b.index);
+  for (const entry of removed) {
+    lines.push({ mark: 'removed', text: `Удалён кандидат ${candidateSummary(entry.item)}` });
+  }
+  for (const entry of added) {
+    lines.push({ mark: 'added', text: `Добавлен кандидат ${candidateSummary(entry.item)}` });
+  }
+  if (sameStringMultiset(keysBefore, keysAfter) && !same(keysBefore, keysAfter)) {
+    lines.push(orderLine(oldList, newList));
+  }
+  const multiple = oldList.length > 1 || newList.length > 1;
+  for (const entry of changedCandidates) {
+    const diff = candidateDiff(entry.oldItem, entry.newItem);
+    lines.push(
+      ...(multiple
+        ? prefixCandidate(diff.lines, `Кандидат ${entry.newIndex + 1} ${pairKey(entry.newItem)}`)
+        : diff.lines)
+    );
     unchanged += diff.unchanged;
   }
   return { lines, unchanged };
@@ -210,12 +344,12 @@ function policyDiff(beforeValue: unknown, afterValue: unknown): DiffResult {
     if (!oldTask) {
       lines.push({ mark: 'added', text: `Тип задачи «${text(newTask?.title) || key}» добавлен` });
       for (const item of list(newTask?.candidates)) {
-        lines.push({ mark: 'added', text: `Добавлен кандидат ${pairKey(item)}` });
+        lines.push({ mark: 'added', text: `Добавлен кандидат ${candidateSummary(item)}` });
       }
     } else if (!newTask) {
       lines.push({ mark: 'removed', text: `Тип задачи «${text(oldTask.title) || key}» удалён` });
       for (const item of list(oldTask.candidates)) {
-        lines.push({ mark: 'removed', text: `Удалён кандидат ${pairKey(item)}` });
+        lines.push({ mark: 'removed', text: `Удалён кандидат ${candidateSummary(item)}` });
       }
     } else {
       const diff = taskDiff(oldTask, newTask);
@@ -802,6 +936,13 @@ function scheduleDiff(beforeValue: unknown, afterValue: unknown): DiffResult {
     true
   );
   push('Пресет', text(scheduleTarget(before).preset), text(scheduleTarget(after).preset), renderPreset);
+  push(
+    'Подписка Go',
+    before.go_intent,
+    after.go_intent,
+    (value) => goChoiceText(value, 'прежний путь'),
+    true
+  );
   pushPair(
     'Группа',
     text(scheduleTarget(before).group_id),

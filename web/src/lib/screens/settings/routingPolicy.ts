@@ -1,6 +1,9 @@
 // Модель редактора политики маршрутизации: черновик, проверка по правилам хаба,
 // перестановка кандидатов и признак изменений. Компонент только рисует её.
 import type { components } from '#lib/api/generated/openapi.js';
+import type { GoChoice } from '#lib/go/types.js';
+import { parseGoChoice } from '#lib/routing/goText.js';
+import { isGoRouteTarget } from '#lib/routing/goView.js';
 import { KIMI_DEFAULT_THRESHOLDS, subscriptions, type Subscription, type WindowId } from '#lib/limits/registry.js';
 import type { WhitelistEntry } from './spawnWhitelist.js';
 
@@ -36,6 +39,10 @@ export interface DraftCandidate {
   watchdog: number | null;
   exclude: string[];
   preset: string | null;
+  /** Выбор подписки Go для кандидата; пустое поле не равно Авто. */
+  goChoice: GoChoice;
+  /** Нераспознанное сохранённое значение: сохраняем как было, не подменяя. */
+  goRaw?: unknown;
 }
 
 export interface DraftTask {
@@ -104,6 +111,7 @@ function nudgeOf(value: unknown): Pick<DraftCandidate, 'nudge' | 'maxNudges' | '
 }
 
 export function candidateDraft(input: Partial<PolicyCandidate> & { harness: string; model: string }): DraftCandidate {
+  const go = parseGoChoice(input.go_intent);
   return {
     uid: uid('c'),
     harness: input.harness,
@@ -113,7 +121,9 @@ export function candidateDraft(input: Partial<PolicyCandidate> & { harness: stri
     ...nudgeOf(input.nudge),
     watchdog: input.watchdog_minutes ?? null,
     exclude: [...(input.exclude_workdirs ?? [])],
-    preset: input.preset ?? null
+    preset: input.preset ?? null,
+    goChoice: go.choice,
+    ...(go.raw !== undefined ? { goRaw: go.raw } : {})
   };
 }
 
@@ -172,6 +182,9 @@ function candidateValue(candidate: DraftCandidate): PolicyCandidate {
   if (candidate.watchdog !== null) out.watchdog_minutes = candidate.watchdog;
   out.exclude_workdirs = [...candidate.exclude];
   if (candidate.preset) out.preset = candidate.preset;
+  if (candidate.goRaw !== undefined) out.go_intent = candidate.goRaw as PolicyCandidate['go_intent'];
+  else if (candidate.goChoice.kind === 'explicit') out.go_intent = { kind: 'explicit', account: candidate.goChoice.account };
+  else if (candidate.goChoice.kind === 'auto') out.go_intent = { kind: 'auto' };
   return out;
 }
 
@@ -266,6 +279,15 @@ export function validate(draft: Draft): Issue[] {
       const cat = `candidate:${candidate.uid}`;
       if (!KNOWN_HARNESSES.includes(candidate.harness)) issues.push({ at: cat, message: `Неизвестный агент ${candidate.harness}` });
       if (!candidate.model.trim()) issues.push({ at: cat, message: 'Нужна модель' });
+      if (
+        (candidate.goRaw !== undefined || candidate.goChoice.kind !== 'absent') &&
+        !isGoRouteTarget(candidate.harness, candidate.model)
+      ) {
+        issues.push({
+          at: cat,
+          message: 'Выбор подписки Go не подходит выбранному агенту и модели: очистите его или выберите модель OpenCode Go'
+        });
+      }
       if (candidate.watchdog !== null && (!Number.isInteger(candidate.watchdog) || candidate.watchdog < 5 || candidate.watchdog > 1440))
         issues.push({ at: cat, message: 'Сторож: от 5 до 1440 минут' });
       if (candidate.nudge === 'max' && (!Number.isInteger(candidate.maxNudges) || candidate.maxNudges < 1 || candidate.maxNudges > 10))

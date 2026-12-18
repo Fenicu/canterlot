@@ -1,6 +1,8 @@
 <script lang="ts">
   import { effortName } from '#lib/routing/decision.js';
-  import { detailText, reasonText, verdictLabel } from '#lib/routing/reasons.js';
+  import GoTraceView from '#lib/routing/GoTraceView.svelte';
+  import { detailText, reasonText } from '#lib/routing/reasons.js';
+  import { goCandidateReasonText, goCandidateVerdictText } from '#lib/routing/goText.js';
   import CardLine from './CardLine.svelte';
   import CardShell from './CardShell.svelte';
   import type { RoutePreviewData } from './defs/sessions';
@@ -29,8 +31,8 @@
     return detail || 'порог нарушен';
   });
   const hasTaskBody = $derived(
-    data.task !== '' &&
-      (chosen !== '' || alternatives.length > 0 || data.level !== '' || data.machineStale || guardText !== '')
+    (data.task !== '' || data.direct || data.go !== null) &&
+      (chosen !== '' || alternatives.length > 0 || data.level !== '' || data.machineStale || guardText !== '' || data.go !== null)
   );
 </script>
 
@@ -61,17 +63,18 @@
   {:else if hasTaskBody}
     <div class="route" data-role="route-preview">
       <p class="meta task" data-role="route-task">
-        Задача «{data.task}»{data.level ? ` · уровень ${effortName(data.level)}` : ''}
+        {#if data.task}Задача «{data.task}»{:else}Прямой выбор модели{/if}{data.level ? ` · уровень ${effortName(data.level)}` : ''}
       </p>
       {#if chosen}<p class="chosen" data-role="route-chosen">Выберет: {chosen}</p>{/if}
+      <GoTraceView trace={data.go} {titles} />
       {#if alternatives.length > 0}
         <ul class="alternatives" data-role="route-alternatives">
           {#each alternatives as entry, index (`${entry.harness}:${entry.model}:${index}`)}
             {@const pair = executorText(entry.harness, entry.model, '', titles)}
             <li data-role="route-candidate" data-verdict={entry.verdict}>
               <span class="pair">{pair}</span>
-              <span class="verdict">{verdictLabel(entry.verdict)}</span>
-              {#if entry.reason}<span class="why">{shortLine(reasonText(entry.reason, env.now), 200)}</span>{/if}
+              <span class="verdict">{goCandidateVerdictText(entry.verdict)}</span>
+              {#if goCandidateReasonText(entry.reason)}<span class="why">{shortLine(goCandidateReasonText(entry.reason), 200)}</span>{/if}
             </li>
           {/each}
         </ul>

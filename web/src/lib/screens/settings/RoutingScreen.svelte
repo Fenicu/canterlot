@@ -1,9 +1,10 @@
 <script lang="ts">
   /** Встроен в раздел экрана настроек: без своей шапки и без `main`. */
-  let { embedded = false, active = true, onpending }: {
+  let { embedded = false, active = true, onpending, goEnabled = goControlsEnabled() }: {
     embedded?: boolean;
     active?: boolean;
     onpending?: (pending: boolean) => void;
+    goEnabled?: boolean;
   } = $props();
   import { onMount, untrack } from 'svelte';
   import { flip } from 'svelte/animate';
@@ -28,6 +29,12 @@
   import ChipToggle from '#lib/ui/ChipToggle.svelte';
   import SecondaryHeader from '../SecondaryHeader.svelte';
   import RoutingPreview from './RoutingPreview.svelte';
+  import GoSubscriptionPicker from '#lib/go/GoSubscriptionPicker.svelte';
+  import { getGoAccounts, goAccountsUnavailable } from '#lib/go/api.js';
+  import { goDeclaredModels } from '#lib/go/inventory.js';
+  import { goControlsEnabled } from '#lib/go/release.js';
+  import type { GoAccountsView, GoChoice } from '#lib/go/types.js';
+  import { isGoRouteTarget, projectGoViewForRule } from '#lib/routing/goView.js';
   import { harnessOptions, mergeCatalog, modelOptions, type CatalogHarness, type WhitelistEntry } from './spawnWhitelist.js';
   import {
     EXPECTED_MINUTES, LEVELS, MAX_CANDIDATES, MAX_TASK_TYPES, NOT_IN_WHITELIST, addCandidate, addTask, allowedByWhitelist, fromPolicy, isDirty,
@@ -54,15 +61,49 @@
   let picks = $state<Record<string, { harness: string; model: string }>>({});
   let excludeInput = $state<Record<string, string>>({});
   let unlimitedInput = $state('');
+  let goView = $state<GoAccountsView | null>(null);
+  let goLoading = $state(false);
+  let goUnavailable = $state(false);
+  let goLoaded = false;
 
   const saved = $derived(view ? (view.policy ?? view.builtin) : null);
   const builtinActive = $derived(view !== null && (view.policy ?? null) === null);
   const issues = $derived(draft ? validate(draft) : []);
   const dirty = $derived(draft !== null && saved !== null && isDirty(draft, saved));
+  // Каталог правил дополняют объявления именованных пар Go: новая модель,
+  // которой ещё нет в общем каталоге машин, выбирается на своём харнессе.
+  const ruleCatalog = $derived.by(() => {
+    const out = catalog.map((item) => ({ ...item, models: item.models.map((model) => ({ ...model })) }));
+    if (!goView) return out;
+    const byHarness: Record<string, CatalogHarness> = {};
+    for (const item of out) byHarness[item.id] = item;
+    const seen: Record<string, boolean> = {};
+    for (const account of goView.accounts) {
+      for (const consumer of account.consumers) {
+        const key = `${consumer.machine_id}|${consumer.harness}`;
+        if (seen[key]) continue;
+        seen[key] = true;
+        const declared = goDeclaredModels(goView, consumer.machine_id, consumer.harness);
+        if (declared.length === 0) continue;
+        let slot = byHarness[consumer.harness];
+        if (!slot) {
+          slot = { id: consumer.harness, title: consumer.harness, models: [] };
+          out.push(slot);
+          byHarness[consumer.harness] = slot;
+        }
+        for (const model of declared) {
+          if (!slot.models.some((item) => item.id === model.model)) {
+            slot.models.push({ id: model.model, title: model.model, free: null, benchmarks: null });
+          }
+        }
+      }
+    }
+    return out;
+  });
   const titles = $derived(catalogTitles(machines));
   const registry = $derived(limitDisplay.registry);
-  const harnesses = $derived(harnessOptions(catalog));
-  const firstPair = $derived({ harness: catalog[0]?.id ?? 'claude_code', model: 'default' });
+  const harnesses = $derived(harnessOptions(ruleCatalog));
+  const firstPair = $derived({ harness: ruleCatalog[0]?.id ?? 'claude_code', model: 'default' });
   const pairOptions = $derived(
     draft
       ? [...new Set(draft.tasks.flatMap((task) => task.candidates.map((candidate) => `${candidate.harness}/${candidate.model}`)))]
@@ -106,6 +147,12 @@
 
   $effect(() => { onpending?.(dirty || busy); });
   $effect(() => {
+    if (active && goEnabled && !goLoaded) {
+      goLoaded = true;
+      void loadGoAccounts();
+    }
+  });
+  $effect(() => {
     if (active) untrack(() => void load());
     else confirmingReset = false;
   });
@@ -121,6 +168,38 @@
     if (dirty) conflict = true;
     else void reloadQuietly();
   });
+
+  async function loadGoAccounts() {
+    if (!goEnabled) return;
+    goLoading = true;
+    try {
+      goView = (await getGoAccounts()).data;
+      goUnavailable = false;
+    } catch (err) {
+      goUnavailable = true;
+      // Старый хаб отвечает 404/405: сохранённый выбор остаётся на месте.
+      if (goAccountsUnavailable(err)) goView = null;
+    } finally {
+      goLoading = false;
+    }
+  }
+
+  function showGoPicker(candidate: DraftCandidate): boolean {
+    return goEnabled && isGoRouteTarget(candidate.harness, candidate.model);
+  }
+
+  function hasGoChoice(candidate: DraftCandidate): boolean {
+    return candidate.goChoice.kind !== 'absent' || candidate.goRaw !== undefined;
+  }
+
+  function incompatibleGo(candidate: DraftCandidate): boolean {
+    return hasGoChoice(candidate) && !isGoRouteTarget(candidate.harness, candidate.model);
+  }
+
+  function clearCandidateGo(candidate: DraftCandidate): void {
+    candidate.goChoice = { kind: 'absent' };
+    candidate.goRaw = undefined;
+  }
 
   async function reloadQuietly() {
     try {
@@ -333,11 +412,37 @@
                   </div>
                   {#if !allowed(candidate)}<p class="warn" data-role="not-whitelisted"><Pill color="amber">{NOT_IN_WHITELIST}</Pill></p>{/if}
                   {#each candidateIssues as message (message)}<p class="error" role="alert">{message}</p>{/each}
+                  {#if goEnabled && incompatibleGo(candidate)}
+                    <div class="warn go-incompatible" data-role="go-choice-incompatible" role="alert">
+                      <p>Сохранённый выбор подписки Go не подходит выбранным агенту и модели. Сохранение заблокировано: выберите модель OpenCode Go на Pi или OpenCode либо очистите выбор.</p>
+                      <Button onclick={() => clearCandidateGo(candidate)}>Очистить выбор подписки Go</Button>
+                    </div>
+                  {/if}
                   <details class="more">
                     <summary>Настройки кандидата</summary>
                     <div class="grid">
                       <Select label="Агент" options={withCurrent(harnesses, candidate.harness)} bind:value={candidate.harness} />
-                      <ModelPicker label="Модель" harness={candidate.harness} options={modelOptions(catalog, candidate.harness)} bind:value={candidate.model} />
+                      <ModelPicker label="Модель" harness={candidate.harness} options={modelOptions(ruleCatalog, candidate.harness)} bind:value={candidate.model} />
+                      {#if showGoPicker(candidate)}
+                        {@const goProjection = projectGoViewForRule(goView, candidate)}
+                        <div class="go-choice" data-route-go={candidate.uid}>
+                          <GoSubscriptionPicker
+                            enabled
+                            view={goProjection.view}
+                            scope={goProjection.scope}
+                            value={candidate.goChoice}
+                            onchange={(next: GoChoice) => {
+                              candidate.goChoice = next;
+                              candidate.goRaw = undefined;
+                            }}
+                            loading={goLoading}
+                            unavailable={goUnavailable}
+                          />
+                          {#if candidate.goRaw !== undefined}
+                            <p class="note" data-role="go-choice-unknown">Сохранённый выбор подписки Go не распознан. Он сохранится без изменений, пока вы не выберете другой.</p>
+                          {/if}
+                        </div>
+                      {/if}
                       <Select label="Усилие" options={effortOptions} bind:value={candidate.effort} />
                       <div class="levels" role="group" aria-label="Уровни задачи">
                         <span class="label">Уровни (пусто — любые)</span>
@@ -375,7 +480,7 @@
             </ol>
             <div class="add">
               <Select label="Агент" options={harnesses} value={pickFor(task).harness} onchange={(event) => (picks = { ...picks, [task.uid]: { harness: event.currentTarget.value, model: 'default' } })} />
-              <ModelPicker label="Модель" harness={pickFor(task).harness} options={modelOptions(catalog, pickFor(task).harness)} value={pickFor(task).model} onchange={(model) => (picks = { ...picks, [task.uid]: { ...pickFor(task), model } })} />
+              <ModelPicker label="Модель" harness={pickFor(task).harness} options={modelOptions(ruleCatalog, pickFor(task).harness)} value={pickFor(task).model} onchange={(model) => (picks = { ...picks, [task.uid]: { ...pickFor(task), model } })} />
               {#if task.candidates.length >= MAX_CANDIDATES}
                 <Button disabled reason="Не больше {MAX_CANDIDATES} кандидатов">Добавить кандидата</Button>
               {:else}
@@ -520,10 +625,15 @@
   .moves { grid-column: 2 / -1; display: flex; align-items: center; justify-self: end; gap: var(--s2); }
   .row :global(button[aria-disabled]) { color: var(--muted); }
   .warn, .error { margin: var(--s0); font-size: var(--fs-sm); }
+  .go-incompatible { display: grid; gap: var(--s2); justify-items: start; }
+  .go-incompatible > * { max-width: 100%; }
+  .go-incompatible p { margin: var(--s0); overflow-wrap: anywhere; }
+  .go-incompatible :global(button) { max-width: 100%; white-space: normal; }
   .more summary { min-height: var(--target); display: flex; align-items: center; color: var(--accent-link); font-size: var(--fs-meta); cursor: pointer; }
   .grid { display: grid; gap: var(--s6); padding-block: var(--s4); }
   .chips { display: flex; flex-wrap: wrap; gap: var(--s2); }
-  .levels, .exclude, .nudge { display: grid; gap: var(--s3); }
+  .levels, .exclude, .nudge, .go-choice { display: grid; gap: var(--s3); min-width: 0; }
+  .go-choice .note { margin: var(--s0); color: var(--muted); font-size: var(--fs-sm); overflow-wrap: anywhere; }
   .path-chips { display: flex; flex-wrap: wrap; gap: var(--s2); margin: var(--s0); padding: var(--s0); list-style: none; }
   .path-chips li { display: inline-flex; align-items: center; gap: var(--s1); padding-left: var(--s6); border-radius: var(--radius-pill); background: var(--chat-bg); font-family: var(--font-mono); font-size: var(--fs-sm); }
   .path-chips :global(button) { padding: var(--s0); background: var(--transparent); }

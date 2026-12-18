@@ -6,7 +6,7 @@
   import PermissionCard from './PermissionCard.svelte';
   import QuestionCard from './QuestionCard.svelte';
   import SpawnApprovalCard from './SpawnApprovalCard.svelte';
-  import { spawnApprovalView } from './spawnApprovalView';
+  import { spawnApprovalSummary, spawnApprovalView } from './spawnApprovalView';
   import SettingsChangeCard from './SettingsChangeCard.svelte';
   import { settingsChangeView, settingsOutcome } from './settingsChangeView';
   import CloudWindowCard from './CloudWindowCard.svelte';
@@ -163,7 +163,7 @@
   const subject = $derived.by(() => {
     const payload = (request.payload ?? {}) as Record<string, unknown>;
     if (request.kind === 'permission') return String(payload.tool_name ?? '');
-    if (request.kind === 'spawn_approval') return spawnApprovalView(payload).facts.slice(0, 2).map((fact) => fact.value).join(' · ');
+    if (request.kind === 'spawn_approval') return spawnApprovalSummary(spawnApprovalView(payload));
     if (request.kind === 'settings_change') return settingsChangeView(payload).title;
     if (request.kind === 'cloud_window') return cloudWindowView(payload).title;
     const nested = payload.payload as Record<string, unknown> | undefined;

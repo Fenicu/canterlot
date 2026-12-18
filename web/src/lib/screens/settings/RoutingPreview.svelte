@@ -13,6 +13,8 @@
   import Button from '#lib/ui/Button.svelte';
   import Select from '#lib/ui/Select.svelte';
   import RouteDecisionView from '../chat/RouteDecisionView.svelte';
+  import GoTraceView from '#lib/routing/GoTraceView.svelte';
+  import { parseGoTrace, type GoTracePreview } from '#lib/routing/goText.js';
   import { LEVELS } from './routingPolicy.js';
 
   let { types, titles, stale = false }: { types: { key: string; title: string }[]; titles?: ModelTitles; stale?: boolean } = $props();
@@ -30,6 +32,7 @@
   let machine = $state<Machine | null>(null);
   let guard = $state<Guard | null>(null);
   let refused = $state<{ candidates: Considered[]; reset: number | null } | null>(null);
+  let goTrace = $state<GoTracePreview | null>(null);
   // Отсчёт до ближайшего сброса идёт по общему маятнику приложения.
   const now = $derived.by(() => { void ticker.second; return connectionStale.now(); });
   onMount(() => ticker.retain());
@@ -73,11 +76,13 @@
     machine = null;
     guard = null;
     refused = null;
+    goTrace = null;
     try {
       const answer = await previewRouting({ task_type: taskType, level: level || null, workdir: workdir.trim() || null });
       decision = asDecision(answer.data.decision);
       machine = answer.data.machine as Machine;
       guard = answer.data.guard as Guard;
+      goTrace = parseGoTrace(answer.data.go);
     } catch (err) {
       if (err instanceof ApiError && err.code === 'no_executor_available') {
         // Разбор по кандидатам и ближайший сброс хаб отдаёт полями `details`.
@@ -104,6 +109,7 @@
   {#if decision}
     <div class="result" data-role="preview-result">
       <RouteDecisionView {decision} {titles} />
+      <GoTraceView trace={goTrace} {titles} />
       {#if machineText}<p class="machine" data-role="preview-machine">Машина: {machineText}</p>{/if}
       {#if guardText}<p class="guard" data-role="preview-guard" data-blocked={guard?.blocked ? '' : undefined}>{guardText}</p>{/if}
     </div>

@@ -2,6 +2,7 @@
 import { fmt } from '#lib/format/ru.js';
 import { effortName, pairName, type ModelTitles } from '#lib/routing/decision.js';
 import { itemReason } from '#lib/routing/queue.js';
+import { goToolErrorText, parseGoTrace, type GoTracePreview } from '#lib/routing/goText.js';
 import type { HubEvent } from '#lib/timeline/hubEvent.js';
 import { bool, isObject, list, num, obj, str, type JsonObject } from '../json';
 import { hubError, quoted, say, sessionWord, stateCountWord, type SessionWord, type Tone } from '../copy';
@@ -51,6 +52,12 @@ export interface SpawnData {
   metricsStale: boolean;
   /** Задача плана, которую делегат взял в работу (`plan_task`). */
   planTask: SpawnPlanTask | null;
+  /** Назначенная подписка Go; пусто у прежнего пути. */
+  goAccount: string;
+  /** Воркер уже подтвердил старт подписки: только явное `go_confirmed === true`. */
+  goConfirmed: boolean;
+  /** Честная строка подтверждения/ожидания подписки Go. */
+  goNote: string;
 }
 
 const HARNESS_IDS: Record<string, string> = { claude: 'claude_code', claude_code: 'claude_code', codex: 'codex', opencode: 'opencode', pi: 'pi' };
@@ -68,7 +75,22 @@ function approvalOf(call: CardCall, requestId: string): HubEvent | null {
 
 /** Ошибка запуска: отказы по задаче плана — по-русски, остальное — текст хаба. */
 function spawnError(output: string): string {
-  return /^\s*plan_/.test(output) ? planError(output).text : hubError(output);
+  if (/^\s*plan_/.test(output)) return planError(output).text;
+  const message = hubError(output);
+  return goToolErrorText(message) ?? message;
+}
+
+function spawnGoNote(status: SpawnStatus, confirmed: boolean, decision: string): string {
+  if (confirmed) return 'Воркер подтвердил запуск';
+  if (status === 'pending_approval') {
+    if (decision === 'denied') return 'Отклонено владельцем; запуск подписки не подтверждён';
+    if (decision === 'lapsed') return 'Запрос истёк; запуск подписки не подтверждён';
+    return 'Ожидает согласия владельца и подтверждения воркера';
+  }
+  if (status === 'queued') return 'Запуск в очереди; воркер не подтвердил старт';
+  if (status === 'started') return 'Воркер не подтвердил старт';
+  if (status === 'error' || status === 'cancelled') return 'Воркер не подтвердил старт';
+  return 'Ожидает подтверждения воркера';
 }
 
 export const spawn: CardLogic<SpawnData> = {
@@ -109,6 +131,8 @@ export const spawn: CardLogic<SpawnData> = {
     const effort = str(routing?.effort) || str(input.effort);
     const worktree = obj(answer.worktree);
     const reason = str(answer.reason);
+    const goAccount = str(answer.go_account).trim();
+    const goConfirmed = known === 'started' && bool(answer.go_confirmed) === true;
     return {
       status: known,
       title: str(input.title),
@@ -132,7 +156,10 @@ export const spawn: CardLogic<SpawnData> = {
       decision: approval?.decision ?? '',
       error: known === 'error' ? (call.output ? spawnError(call.output) : '') || (isObject(answer.reason) ? str(answer.reason.reason) : '') : '',
       metricsStale: str(answer.machine_metrics) === 'stale',
-      planTask: spawnPlanTask(call)
+      planTask: spawnPlanTask(call),
+      goAccount,
+      goConfirmed,
+      goNote: goAccount ? spawnGoNote(known, goConfirmed, approval?.decision ?? '') : ''
     };
   },
   summary(call, data) {
@@ -685,8 +712,18 @@ export interface RouteCandidateData {
 export interface RoutePreviewData {
   task: string;
   level: string;
-  chosen: { harness: string; model: string; effort: string; policyRevision: number | null } | null;
+  direct: boolean;
+  chosen: {
+    harness: string;
+    model: string;
+    effort: string;
+    policyRevision: number | null;
+    goAccount: string;
+    goPricing: string;
+    goBasis: string;
+  } | null;
   candidates: RouteCandidateData[];
+  go: GoTracePreview | null;
   guard: { stale: boolean; blocked: boolean; violations: string[]; detail: string } | null;
   machineStale: boolean;
   types: { key: string; title: string }[];
@@ -711,7 +748,10 @@ export const routePreview: CardLogic<RoutePreviewData> = {
             harness: shortLine(harness, 80),
             model: shortLine(model, 120),
             effort: shortLine(effort, 40),
-            policyRevision: num(decision.policy_revision)
+            policyRevision: num(decision.policy_revision),
+            goAccount: shortLine(str(decision.go_account), 80),
+            goPricing: shortLine(str(decision.go_pricing), 40),
+            goBasis: shortLine(str(decision.go_basis), 40)
           }
         : null;
     const candidates = (taskMismatch ? [] : list(decision.considered))
@@ -757,11 +797,14 @@ export const routePreview: CardLogic<RoutePreviewData> = {
             : 'Маршрут не проверен';
       error = { code, text: `${label}: ${shortLine(hubError(call.output) || 'ошибка', 300)}` };
     }
+    const direct = str(call.input.harness) !== '' || str(call.input.model) !== '';
     return {
       task,
       level: shortLine(str(decision.level) || str(call.input.level), 40),
+      direct,
       chosen,
       candidates,
+      go: taskMismatch ? null : parseGoTrace(answer.go),
       guard,
       machineStale: machine ? bool(machine.stale) === true : false,
       types,
@@ -772,6 +815,10 @@ export const routePreview: CardLogic<RoutePreviewData> = {
   summary(call, data) {
     if (call.state === 'error') return `Маршрут: ${hubError(call.output) || 'ошибка'}`;
     if (call.state === 'interrupted') return 'Маршрут: прервано';
+    if (!data.task && data.direct) {
+      const executor = spawnExecutor(data.chosen?.harness ?? '', data.chosen?.model ?? '', data.chosen?.effort ?? '');
+      return `Прямой выбор модели${executor ? `: ${executor}` : ''}`;
+    }
     if (!data.task) {
       const types = data.typesCount;
       return types ? `Маршруты: ${types} ${fmt.plural(types, ['тип задачи', 'типа задач', 'типов задач'])}` : 'Маршруты';
