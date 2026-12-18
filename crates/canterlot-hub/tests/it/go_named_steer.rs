@@ -330,7 +330,7 @@ async fn successful_manual_steer_releases_reserved_turn_once() -> TestResult {
         (
             "completed".into(),
             Some("accepted".into()),
-            3,
+            0,
             Some(json!({"superseded": "accepted"}))
         )
     );
@@ -611,7 +611,7 @@ async fn ambiguous_and_late_accepted_steer_keeps_reservation_until_proof() -> Te
         (
             "completed".into(),
             Some("accepted".into()),
-            3,
+            0,
             Some(json!({"superseded": "accepted"}))
         )
     );
