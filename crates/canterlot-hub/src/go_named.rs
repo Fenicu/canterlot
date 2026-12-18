@@ -41,6 +41,7 @@ use crate::session_tools::go_selection::{
     AccountIntent, BillingEvidence, EffectiveThresholds, ForecastVerdict, Freshness, PaidWindows,
     WindowStatus,
 };
+use crate::session_tools::routing::DEFAULT_EXPECTED_MINUTES;
 
 /// Закрытый вид тарификации именованной операции.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -149,6 +150,7 @@ pub struct NamedValidationContext {
     pub authority: Arc<dyn NamedAuthority>,
     pub turn: Option<crate::go_policy::NamedTurnContext>,
     pub bypass_soft_threshold: bool,
+    pub expected_minutes: Option<i64>,
 }
 
 impl NamedValidationContext {
@@ -160,6 +162,7 @@ impl NamedValidationContext {
             authority: Arc::new(ClosedNamedAuthority),
             turn: None,
             bypass_soft_threshold: false,
+            expected_minutes: None,
         }
     }
 
@@ -176,6 +179,7 @@ impl NamedValidationContext {
             authority,
             turn: None,
             bypass_soft_threshold: false,
+            expected_minutes: None,
         }
     }
 
@@ -186,6 +190,11 @@ impl NamedValidationContext {
 
     pub fn with_bypass_soft_threshold(mut self, bypass_soft_threshold: bool) -> Self {
         self.bypass_soft_threshold = bypass_soft_threshold;
+        self
+    }
+
+    pub fn with_expected_minutes(mut self, expected_minutes: Option<i64>) -> Self {
+        self.expected_minutes = expected_minutes;
         self
     }
 
@@ -608,7 +617,7 @@ async fn validate_choice_for_admission_in_tx(
         pair: &pair,
         billing,
         thresholds,
-        expected_minutes: crate::session_tools::routing::DEFAULT_EXPECTED_MINUTES,
+        expected_minutes: context.expected_minutes.unwrap_or(DEFAULT_EXPECTED_MINUTES),
         stale_after: context.stale_after,
         turn_cost,
         now,

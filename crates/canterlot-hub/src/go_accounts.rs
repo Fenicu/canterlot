@@ -2174,6 +2174,9 @@ pub async fn place_new_chat_in_tx(
     if template.instruction_profile.is_none() {
         template.instruction_profile = decision.preset.clone();
     }
+    let placement_context = context
+        .clone()
+        .with_expected_minutes(Some(decision.expected_minutes));
     place_resolved_chat_in_tx(
         conn,
         ResolvedPlaceGo {
@@ -2191,7 +2194,7 @@ pub async fn place_new_chat_in_tx(
             limits,
             registry,
             correlation_id,
-            context,
+            context: &placement_context,
             turn_cost: selected.turn_cost,
             candidates,
         },
@@ -2323,7 +2326,8 @@ async fn place_pinned_chat_inner(
         },
     )
     .await?;
-    let _decision = preview.decision.map_err(GoAccountError::Route)?;
+    let decision = preview.decision.map_err(GoAccountError::Route)?;
+    let context = context.with_expected_minutes(Some(decision.expected_minutes));
     let selected = preview
         .selected_choice
         .as_ref()
