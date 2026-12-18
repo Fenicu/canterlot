@@ -3070,6 +3070,70 @@ pub(crate) async fn on_input_receipt_in_tx(
             "named command binding missing".into(),
         ));
     };
+    if command_kind == "go_steer" {
+        if binding.kind != "go_steer" {
+            return Err(sqlx::Error::Protocol(
+                "named steer binding mismatch".into(),
+            ));
+        }
+        // Неудачное или неясное вливание не тратит отдельный ход: ввод остаётся в
+        // очереди или ждёт владельца, а его резерв сохраняется. Только принятое
+        // вливание вливает текст в чужой учтённый ход и снимает этот резерв.
+        if !matches!(input_state, InputState::Accepted) {
+            return Ok(());
+        }
+        let target: Option<Option<Uuid>> = sqlx::query_scalar(
+            "select target_command_id from commands
+              where id=$1 and kind='go_steer' and conversation_id=$2",
+        )
+        .bind(command_id)
+        .bind(binding.conversation_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some(Some(target_command)) = target else {
+            return Err(sqlx::Error::Protocol(
+                "named steer target missing".into(),
+            ));
+        };
+        let Some(target_binding) = command_binding_in_tx(&mut *conn, target_command).await? else {
+            return Err(sqlx::Error::Protocol(
+                "named steer target binding missing".into(),
+            ));
+        };
+        if target_binding.kind != "go_input"
+            || target_binding.conversation_id != binding.conversation_id
+            || target_binding.machine_id != binding.machine_id
+        {
+            return Err(sqlx::Error::Protocol(
+                "named steer target mismatch".into(),
+            ));
+        }
+        let owner_id: Uuid = sqlx::query_scalar("select owner_id from conversations where id=$1")
+            .bind(binding.conversation_id)
+            .fetch_one(&mut *conn)
+            .await?;
+        if quota_turns::turn_assignment_in_tx(&mut *conn, owner_id, target_command)
+            .await
+            .map_err(turn_sqlx)?
+            .is_none()
+        {
+            return Ok(());
+        }
+        let transition = quota_turns::cancel_turn_before_transmission_in_tx(
+            &mut *conn,
+            owner_id,
+            target_command,
+            Utc::now(),
+        )
+        .await
+        .map_err(turn_sqlx)?;
+        return match transition.assignment().state {
+            TurnState::Cancelled => Ok(()),
+            _ => Err(sqlx::Error::Protocol(
+                "named steer reservation conflicts with state".into(),
+            )),
+        };
+    }
     if binding.kind != "go_input" {
         return Ok(());
     }
