@@ -1,9 +1,7 @@
 use super::*;
 
 use crate::go_named::{AuthorizedGoChoice, GoPricing};
-use crate::go_policy::{
-    self, ApprovalConsumption, ExplicitApprovalRequest, GoPolicyError,
-};
+use crate::go_policy::{self, ApprovalConsumption, ExplicitApprovalRequest, GoPolicyError};
 use crate::testkit;
 use chrono::{DateTime, Duration, Utc};
 use sqlx::PgPool;
@@ -36,7 +34,10 @@ fn choice(owner: Uuid, machine: Uuid) -> AuthorizedGoChoice {
 }
 
 fn store_blob() -> Result<
-    (tempfile::TempDir, std::sync::Arc<dyn crate::attachments::BlobStore>),
+    (
+        tempfile::TempDir,
+        std::sync::Arc<dyn crate::attachments::BlobStore>,
+    ),
     std::io::Error,
 > {
     let directory = testkit::scratch_dir()?;
@@ -220,14 +221,9 @@ async fn purge_of_stopped_approved_child_revokes_consumed_approval_and_keeps_par
         matches!(consume_again, Err(GoPolicyError::ApprovalConflict(_))),
         "revoked approval must not be consumable again: {consume_again:?}"
     );
-    let decide_again = go_policy::decide_explicit_approval_in_tx(
-        &mut tx,
-        owner,
-        after.approval_id,
-        true,
-        at(3),
-    )
-    .await;
+    let decide_again =
+        go_policy::decide_explicit_approval_in_tx(&mut tx, owner, after.approval_id, true, at(3))
+            .await;
     assert!(
         matches!(decide_again, Err(GoPolicyError::ApprovalConflict(_))),
         "revoked approval must not be granted again: {decide_again:?}"

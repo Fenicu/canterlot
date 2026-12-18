@@ -1703,12 +1703,7 @@ async fn commit_poll_reply(
     Ok(())
 }
 
-async fn purge_conversation(
-    pool: &PgPool,
-    owner: Uuid,
-    id: Uuid,
-    key: &str,
-) -> TestResult {
+async fn purge_conversation(pool: &PgPool, owner: Uuid, id: Uuid, key: &str) -> TestResult {
     let directory = crate::testkit::scratch_dir()?;
     let (_config, store) = crate::testkit::test_blob_store(directory.path());
     crate::deletion::trash(pool, owner, id, &format!("trash-{key}"), Uuid::now_v7()).await?;
@@ -1833,7 +1828,14 @@ async fn purged_paid_completion_stays_in_workload_until_covering_poll_commits() 
         Uuid::now_v7(),
     )
     .await?;
-    assert_purged_clean(&pool, conversation, execution, command, "private-turn-canary-one").await?;
+    assert_purged_clean(
+        &pool,
+        conversation,
+        execution,
+        command,
+        "private-turn-canary-one",
+    )
+    .await?;
     let workload = pair_workload(&pool, owner, "a").await?;
     assert_eq!(workload.active_paid, 0);
     assert_eq!(
@@ -1866,7 +1868,12 @@ async fn purged_paid_completion_stays_in_workload_until_covering_poll_commits() 
     .fetch_one(&pool)
     .await?;
     assert_eq!(after_retry, before_retry);
-    assert_eq!(pair_workload(&pool, owner, "a").await?.awaiting_reflection_paid, 1);
+    assert_eq!(
+        pair_workload(&pool, owner, "a")
+            .await?
+            .awaiting_reflection_paid,
+        1
+    );
 
     commit_poll_reply(
         &pool,
@@ -1960,8 +1967,18 @@ async fn purged_completions_survive_inflight_poll_and_stay_pair_isolated() -> Te
         "private-turn-canary-a2",
     )
     .await?;
-    assert_eq!(pair_workload(&pool, owner, "a").await?.awaiting_reflection_paid, 2);
-    assert_eq!(pair_workload(&pool, owner, "b").await?.awaiting_reflection_paid, 1);
+    assert_eq!(
+        pair_workload(&pool, owner, "a")
+            .await?
+            .awaiting_reflection_paid,
+        2
+    );
+    assert_eq!(
+        pair_workload(&pool, owner, "b")
+            .await?
+            .awaiting_reflection_paid,
+        1
+    );
 
     // Снимок, начатый до второго завершения, покрывает только первый ход.
     commit_poll_reply(
@@ -1977,8 +1994,18 @@ async fn purged_completions_survive_inflight_poll_and_stay_pair_isolated() -> Te
         },
     )
     .await?;
-    assert_eq!(pair_workload(&pool, owner, "a").await?.awaiting_reflection_paid, 1);
-    assert_eq!(pair_workload(&pool, owner, "b").await?.awaiting_reflection_paid, 1);
+    assert_eq!(
+        pair_workload(&pool, owner, "a")
+            .await?
+            .awaiting_reflection_paid,
+        1
+    );
+    assert_eq!(
+        pair_workload(&pool, owner, "b")
+            .await?
+            .awaiting_reflection_paid,
+        1
+    );
 
     // Опрос пары B не покрывает ход пары A.
     let started_b = start_test_poll(&pool, owner, machine, "b", at(8), at(600)).await?;
@@ -1996,8 +2023,18 @@ async fn purged_completions_survive_inflight_poll_and_stay_pair_isolated() -> Te
         },
     )
     .await?;
-    assert_eq!(pair_workload(&pool, owner, "b").await?.awaiting_reflection_paid, 0);
-    assert_eq!(pair_workload(&pool, owner, "a").await?.awaiting_reflection_paid, 1);
+    assert_eq!(
+        pair_workload(&pool, owner, "b")
+            .await?
+            .awaiting_reflection_paid,
+        0
+    );
+    assert_eq!(
+        pair_workload(&pool, owner, "a")
+            .await?
+            .awaiting_reflection_paid,
+        1
+    );
 
     let started_again = start_test_poll(&pool, owner, machine, "a", at(11), at(600)).await?;
     assert_eq!(started_again.completion_boundary, 2);
@@ -2014,7 +2051,12 @@ async fn purged_completions_survive_inflight_poll_and_stay_pair_isolated() -> Te
         },
     )
     .await?;
-    assert_eq!(pair_workload(&pool, owner, "a").await?.awaiting_reflection_paid, 0);
+    assert_eq!(
+        pair_workload(&pool, owner, "a")
+            .await?
+            .awaiting_reflection_paid,
+        0
+    );
     let states: Vec<(String, i64, i64)> = sqlx::query_as(
         "select account, completion_seq, covered_completion_seq
            from go_usage_poll_state
@@ -2024,19 +2066,12 @@ async fn purged_completions_survive_inflight_poll_and_stay_pair_isolated() -> Te
     .bind(owner)
     .fetch_all(&pool)
     .await?;
-    assert_eq!(
-        states,
-        [
-            ("a".to_owned(), 2, 2),
-            ("b".to_owned(), 1, 1),
-        ]
-    );
-    let other_rows: i64 = sqlx::query_scalar(
-        "select count(*) from quota_turn_assignments where conversation_id=$1",
-    )
-    .bind(other_conversation)
-    .fetch_one(&pool)
-    .await?;
+    assert_eq!(states, [("a".to_owned(), 2, 2), ("b".to_owned(), 1, 1),]);
+    let other_rows: i64 =
+        sqlx::query_scalar("select count(*) from quota_turn_assignments where conversation_id=$1")
+            .bind(other_conversation)
+            .fetch_one(&pool)
+            .await?;
     assert_eq!(other_rows, 1, "pair B conversation is untouched");
     let other_command_exists: bool =
         sqlx::query_scalar("select exists(select 1 from commands where id=$1)")
@@ -2062,7 +2097,8 @@ async fn legacy_purge_keeps_named_pair_workload_and_creates_no_quota_rows() -> T
     mark_named(&pool, owner, "a").await?;
     set_source_request(&pool, owner, machine, "a").await?;
     let (_named_conversation, _named_execution, named_command) =
-        seed_paid_conversation_turn(&pool, owner, machine, "a", "private-turn-canary-named").await?;
+        seed_paid_conversation_turn(&pool, owner, machine, "a", "private-turn-canary-named")
+            .await?;
     assert!(matches!(
         complete_paid_turn(&pool, owner, named_command, at(1)).await?,
         TurnCompletion::Completed {
@@ -2070,7 +2106,12 @@ async fn legacy_purge_keeps_named_pair_workload_and_creates_no_quota_rows() -> T
             ..
         }
     ));
-    assert_eq!(pair_workload(&pool, owner, "a").await?.awaiting_reflection_paid, 1);
+    assert_eq!(
+        pair_workload(&pool, owner, "a")
+            .await?
+            .awaiting_reflection_paid,
+        1
+    );
 
     let legacy = crate::testkit::seed_conversation(&pool, owner, machine).await;
     let legacy_command = Uuid::now_v7();
@@ -2116,15 +2157,16 @@ async fn legacy_purge_keeps_named_pair_workload_and_creates_no_quota_rows() -> T
         legacy_private.is_empty(),
         "legacy private text survived purge: {legacy_private:?}"
     );
-    let legacy_quota: i64 = sqlx::query_scalar(
-        "select count(*) from quota_turn_assignments where conversation_id=$1",
-    )
-    .bind(legacy)
-    .fetch_one(&pool)
-    .await?;
+    let legacy_quota: i64 =
+        sqlx::query_scalar("select count(*) from quota_turn_assignments where conversation_id=$1")
+            .bind(legacy)
+            .fetch_one(&pool)
+            .await?;
     assert_eq!(legacy_quota, 0);
     assert_eq!(
-        pair_workload(&pool, owner, "a").await?.awaiting_reflection_paid,
+        pair_workload(&pool, owner, "a")
+            .await?
+            .awaiting_reflection_paid,
         1,
         "legacy purge must not change named pair counters"
     );
