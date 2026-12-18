@@ -202,6 +202,7 @@ pub struct PollState {
     pub last_success_fetched_at: Option<DateTime<Utc>>,
     pub last_success_received_at: Option<DateTime<Utc>>,
     pub last_failure: Option<StoredFailure>,
+    pub hard_failure_code: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -233,6 +234,7 @@ struct StateRow {
     last_failure_attempt: Option<i64>,
     last_failure_code: Option<String>,
     last_failure_retry_after_seconds: Option<i32>,
+    hard_failure_code: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -583,6 +585,7 @@ fn row_state(row: StateRow) -> Result<PollState, sqlx::Error> {
         last_success_fetched_at: row.last_success_fetched_at,
         last_success_received_at: row.last_success_received_at,
         last_failure,
+        hard_failure_code: row.hard_failure_code,
     })
 }
 
@@ -1311,6 +1314,7 @@ async fn settle_failure_in_tx(
     next_due_at: DateTime<Utc>,
 ) -> Result<DateTime<Utc>, sqlx::Error> {
     let (code, retry_after) = failure_code(failure);
+    let hard_failure_code = crate::go_accounts::hard_access_from_failure(code).map(|_| code);
     let next_due_at = next_due_after_failure(next_due_at, at, failure)?;
     let attempt_i64 = i64::try_from(attempt).map_err(|_| invalid("invalid poll attempt"))?;
     let retry_after = retry_after.and_then(|seconds| i32::try_from(seconds).ok());
@@ -1321,7 +1325,9 @@ async fn settle_failure_in_tx(
                 attempt_restore_generation=null, attempt_started_at=null,
                 attempt_reply_deadline=null, attempt_cutoff=null,
                 last_failure_at=$3, last_failure_attempt=$4, last_failure_code=$5,
-                last_failure_retry_after_seconds=$6, next_due_at=$7, updated_at=$3
+                last_failure_retry_after_seconds=$6,
+                hard_failure_code=coalesce($9, hard_failure_code),
+                next_due_at=$7, updated_at=$3
           where owner_id=$1 and provider=$2 and account=$8 and outstanding_attempt=$4",
     )
     .bind(owner_id)
@@ -1332,6 +1338,7 @@ async fn settle_failure_in_tx(
     .bind(retry_after)
     .bind(next_due_at)
     .bind(account)
+    .bind(hard_failure_code)
     .execute(&mut *conn)
     .await?;
     if result.rows_affected() != 1 {
@@ -1655,7 +1662,8 @@ async fn publish_snapshot_in_tx(
                 last_success_attempt=$4, last_success_fetched_at=$5,
                 last_success_received_at=$6, last_failure_at=null,
                 last_failure_attempt=null, last_failure_code=null,
-                last_failure_retry_after_seconds=null, next_due_at=$7, updated_at=$6
+                last_failure_retry_after_seconds=null, hard_failure_code=null,
+                next_due_at=$7, updated_at=$6
           where owner_id=$1 and provider=$2 and account=$8 and outstanding_attempt=$4",
     )
     .bind(owner_id)

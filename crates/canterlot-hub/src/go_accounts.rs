@@ -602,9 +602,14 @@ pub(crate) fn hard_access_from_failure(code: &str) -> Option<HardAccessBlock> {
 pub(crate) fn hard_access_block_from_state(
     state: Option<&crate::go_usage::PollState>,
 ) -> Option<HardAccessBlock> {
-    state
-        .and_then(|state| state.last_failure.as_ref())
-        .and_then(|failure| hard_access_from_failure(&failure.code))
+    let state = state?;
+    let code = state.hard_failure_code.as_deref().or_else(|| {
+        state
+            .last_failure
+            .as_ref()
+            .map(|failure| failure.code.as_str())
+    })?;
+    hard_access_from_failure(code)
 }
 
 pub(crate) fn hard_access_reason(block: HardAccessBlock) -> &'static str {
