@@ -42,7 +42,7 @@ pub mod summary;
 pub mod wait;
 pub mod whitelist;
 
-use std::sync::Arc;
+use std::{future::Future, pin::Pin, sync::Arc};
 
 use serde_json::Value;
 use sqlx::PgPool;
@@ -585,6 +585,19 @@ pub struct Caller {
     pub call_id: Uuid,
 }
 
+/// Убирает будущее выбранного инструмента с общего стека диспетчера: создание
+/// крупного будущего остаётся в отдельном кадре только на его ветке, а не в
+/// состоянии `call` у каждого вызова. `inline(never)` не даёт вернуть временное
+/// будущее обратно в кадр раздачи.
+#[inline(never)]
+fn boxed_tool<'a, F, Fut>(make: F) -> Pin<Box<dyn Future<Output = Fut::Output> + Send + 'a>>
+where
+    F: FnOnce() -> Fut + Send + 'a,
+    Fut: Future + Send + 'a,
+{
+    Box::pin(async move { make().await })
+}
+
 /// Раздача вызова; пока инструмент не готов, отвечает `unknown_tool`.
 pub async fn call(
     context: &ToolContext,
@@ -595,8 +608,8 @@ pub async fn call(
     match tool {
         "sessions.list" => read::list(context, caller, arguments).await,
         "sessions.inspect" => read::inspect(context, caller, arguments).await,
-        "sessions.send" => send::send(context, caller, arguments).await,
-        "sessions.spawn" => spawn::spawn(context, caller, arguments).await,
+        "sessions.send" => boxed_tool(|| send::send(context, caller, arguments)).await,
+        "sessions.spawn" => boxed_tool(|| spawn::spawn(context, caller, arguments)).await,
         "sessions.subscribe" => send::subscribe(context, caller, arguments).await,
         "sessions.unsubscribe" => send::unsubscribe(context, caller, arguments).await,
         "sessions.wait" => wait::wait(context, caller, arguments).await,
@@ -609,7 +622,7 @@ pub async fn call(
         "alarms.list" => alarms::list(context, caller, arguments).await,
         "nudge.set" => nudge::set(context, caller, arguments).await,
         "nudge.clear" => nudge::clear(context, caller, arguments).await,
-        "routing.preview" => routing::preview(context, caller, arguments).await,
+        "routing.preview" => boxed_tool(|| routing::preview(context, caller, arguments)).await,
         "spawn_queue.cancel" => spawn_queue::cancel(context, caller, arguments).await,
         "plan.list" => plan::list(context, caller, arguments).await,
         "plan.add" => plan::add(context, caller, arguments).await,
