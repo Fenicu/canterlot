@@ -15,6 +15,7 @@ use sqlx::PgPool;
 
 use crate::config::{HubTimers, LimitsConfig, PriceConfig};
 use crate::delivery::ContentBlock;
+use crate::delivery::receipts::{InputReceipt, apply_input_receipt, apply_run_finished};
 use crate::delivery::submit::SubmitInput;
 use crate::go_declarations::{self, DeclarationOutcome};
 use crate::go_named::{GoPricing, NamedValidationContext};
@@ -165,14 +166,22 @@ impl Env {
         candidates: Vec<Candidate>,
         threshold: f64,
     ) -> TestResult {
+        self.set_policy_with_threshold_and_minutes(candidates, threshold, 60)
+            .await
+    }
+
+    async fn set_policy_with_threshold_and_minutes(
+        &self,
+        candidates: Vec<Candidate>,
+        threshold: f64,
+        expected_minutes: i64,
+    ) -> TestResult {
+        let mut policy = policy_with_threshold(candidates, threshold);
+        if let Some(task) = policy.task_types.get_mut(TASK) {
+            task.expected_minutes = expected_minutes;
+        }
         let mut tx = crate::db::begin(&self.pool).await?;
-        routing::save_policy(
-            &mut tx,
-            self.owner(),
-            Some(&policy_with_threshold(candidates, threshold)),
-            None,
-        )
-        .await?;
+        routing::save_policy(&mut tx, self.owner(), Some(&policy), None).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -593,6 +602,18 @@ fn route_query(env: &Env, intents: &[AccountIntent], actor: Actor) -> GoRouteQue
         force_busy: Vec::new(),
         schedule_rules: None,
     }
+}
+
+async fn preview_for(
+    env: &Env,
+    context: &NamedValidationContext,
+    intents: &[AccountIntent],
+) -> Result<GoRoutePreview, GoAccountError> {
+    let mut tx = crate::db::begin(&env.pool).await?;
+    let query = route_query(env, intents, Actor::Owner);
+    let result = preview_go_route_in_tx(&mut tx, &query, context).await;
+    let _ = tx.rollback().await;
+    result
 }
 
 async fn place_on(
@@ -1385,5 +1406,389 @@ async fn auto_placement_outbox_claim_does_not_double_count_own_turn() -> TestRes
         claim(&env, &context, placed.submitted.command_id).await?,
         "outbox claim must not count the already assigned command as a second future turn"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn free_auth_denial_survives_transient_timeout_until_successful_recovery() -> TestResult {
+    let env = setup(&[ACC_A], &["opencode"], &[MODEL_FREE], &[]).await?;
+    env.set_policy(vec![candidate("opencode", MODEL_FREE)])
+        .await?;
+    env.save_permissions(ACC_A, true, true).await?;
+    let context = ctx();
+    let (placed, command_id) = placed_and_dispatched_free(&env, &context).await?;
+    fail_poll(
+        &env.pool,
+        env.owner(),
+        env.machine(),
+        ACC_A,
+        GoUsagePollFailureCode::Unauthorized,
+    )
+    .await?;
+    fail_poll(
+        &env.pool,
+        env.owner(),
+        env.machine(),
+        ACC_A,
+        GoUsagePollFailureCode::Timeout,
+    )
+    .await?;
+    {
+        let mut conn = env.pool.acquire().await?;
+        let state = go_usage::load_poll_state_in_tx(&mut conn, env.owner(), ACC_A)
+            .await?
+            .expect("poll state");
+        assert_eq!(
+            state
+                .last_failure
+                .as_ref()
+                .map(|failure| failure.code.as_str()),
+            Some("wire_timeout"),
+            "latest poll reporting must remain the accurate timeout"
+        );
+    }
+    let preview_choice = preview_for(&env, &context, &[AccountIntent::Auto])
+        .await?
+        .chosen_account()
+        .map(str::to_owned);
+    let claim_allowed = claim(&env, &context, command_id).await?;
+    if claim_allowed {
+        release_claim(&env.pool, command_id).await?;
+    }
+    let continuation = submit_continuation(
+        &env,
+        &context,
+        placed.created.conversation_id,
+        &placed.choice,
+        &AccountIntent::Auto,
+        "free-auth-timeout-continuation",
+        "next",
+    )
+    .await;
+    assert!(
+        preview_choice.is_none(),
+        "free selection must not treat a transient timeout as recovery after auth denial: {preview_choice:?}"
+    );
+    assert!(
+        !claim_allowed,
+        "outbox revalidation must refuse recovery after auth denial masked by transient timeout"
+    );
+    assert!(
+        matches!(
+            continuation,
+            Err(GoAccountError::Named(NamedError::QuotaUnavailable(_)))
+        ),
+        "fresh continuation must refuse after auth denial masked by transient timeout: {continuation:?}"
+    );
+    assert_eq!(assignment_count(&env.pool, env.owner(), ACC_A).await?, 1);
+
+    publish_snapshot(&env.pool, env.owner(), env.machine(), ACC_A, 20, 20, 20).await?;
+    {
+        let mut conn = env.pool.acquire().await?;
+        let state = go_usage::load_poll_state_in_tx(&mut conn, env.owner(), ACC_A)
+            .await?
+            .expect("poll state");
+        assert!(
+            state.last_failure.is_none(),
+            "successful matching poll must clear the failure"
+        );
+    }
+    let recovered_preview = preview_for(&env, &context, &[AccountIntent::Auto]).await?;
+    assert_eq!(recovered_preview.chosen_account(), Some(ACC_A));
+    assert!(
+        claim(&env, &context, command_id).await?,
+        "successful matching recovery must allow re-claim"
+    );
+    release_claim(&env.pool, command_id).await?;
+    let recovered = submit_continuation(
+        &env,
+        &context,
+        placed.created.conversation_id,
+        &placed.choice,
+        &AccountIntent::Auto,
+        "free-auth-recovered-after-timeout",
+        "next",
+    )
+    .await?;
+    assert_eq!(recovered.state, crate::model::InputState::Queued);
+    assert_eq!(assignment_count(&env.pool, env.owner(), ACC_A).await?, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn free_transient_timeout_alone_does_not_block_selection_continuation_or_claim()
+-> TestResult {
+    let env = setup(&[ACC_A], &["opencode"], &[MODEL_FREE], &[]).await?;
+    env.set_policy(vec![candidate("opencode", MODEL_FREE)])
+        .await?;
+    env.save_permissions(ACC_A, true, true).await?;
+    let context = ctx();
+    let (placed, command_id) = placed_and_dispatched_free(&env, &context).await?;
+    fail_poll(
+        &env.pool,
+        env.owner(),
+        env.machine(),
+        ACC_A,
+        GoUsagePollFailureCode::Timeout,
+    )
+    .await?;
+    let preview = preview_for(&env, &context, &[AccountIntent::Auto]).await?;
+    assert_eq!(preview.chosen_account(), Some(ACC_A));
+    assert!(
+        claim(&env, &context, command_id).await?,
+        "a transient timeout alone must not block free outbox revalidation"
+    );
+    release_claim(&env.pool, command_id).await?;
+    let submitted = submit_continuation(
+        &env,
+        &context,
+        placed.created.conversation_id,
+        &placed.choice,
+        &AccountIntent::Auto,
+        "free-transient-timeout-continuation",
+        "next",
+    )
+    .await?;
+    assert_eq!(submitted.state, crate::model::InputState::Queued);
+    assert_eq!(assignment_count(&env.pool, env.owner(), ACC_A).await?, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn short_task_forecast_places_previewed_choice_and_continuation_keeps_default_duration()
+-> TestResult {
+    let env = setup(
+        &[ACC_A],
+        &["opencode"],
+        &[MODEL_PAID],
+        &[(ACC_A, 60, 60, 60)],
+    )
+    .await?;
+    env.save_permissions(ACC_A, true, true).await?;
+    env.set_policy_with_threshold_and_minutes(
+        vec![candidate("opencode", MODEL_PAID)],
+        100.0,
+        10,
+    )
+    .await?;
+    sqlx::query(
+        "update go_usage_snapshots
+            set rolling_resets_at = worker_fetched_at + interval '4 hours'
+          where owner_id=$1 and account=$2",
+    )
+    .bind(env.owner())
+    .bind(ACC_A)
+    .execute(&env.pool)
+    .await?;
+    let context = ctx();
+    let preview = preview_for(&env, &context, &[AccountIntent::Auto]).await?;
+    {
+        let decision = preview
+            .decision
+            .as_ref()
+            .map_err(|_| "preview decision")?;
+        assert_eq!(decision.expected_minutes, 10);
+    }
+    let preview_choice = preview.selected_choice.clone().ok_or("preview choice")?;
+    assert_eq!(preview_choice.account, ACC_A);
+    let placed = place_on(&env, &context, "opencode", &[AccountIntent::Auto]).await?;
+    assert_eq!(placed.choice, preview_choice);
+    assert_eq!(placed.submitted.state, crate::model::InputState::Queued);
+    let binding = {
+        let mut conn = env.pool.acquire().await?;
+        crate::go_named::command_binding_in_tx(&mut conn, placed.submitted.command_id)
+            .await?
+            .expect("command binding")
+    };
+    assert_eq!(binding.model, preview_choice.model);
+    assert_eq!(binding.account, preview_choice.account);
+    assert_eq!(binding.harness, preview_choice.harness);
+    let content: Value = sqlx::query_scalar("select content from inputs where id=$1")
+        .bind(placed.submitted.input_id)
+        .fetch_one(&env.pool)
+        .await?;
+    assert_eq!(content, serde_json::to_value(text("hello"))?);
+    assert_eq!(assignment_count(&env.pool, env.owner(), ACC_A).await?, 1);
+
+    let continuation = submit_continuation(
+        &env,
+        &context,
+        placed.created.conversation_id,
+        &placed.choice,
+        &AccountIntent::Auto,
+        "short-task-continuation",
+        "next",
+    )
+    .await;
+    assert!(
+        matches!(
+            continuation,
+            Err(GoAccountError::Named(NamedError::QuotaUnavailable(
+                "forecast_blocked"
+            )))
+        ),
+        "continuation must keep the default 60-minute forecast admission: {continuation:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn auto_paid_named_wake_reserves_turn_and_blocks_intervening_cross_harness_load()
+-> TestResult {
+    let env = setup(
+        &[ACC_A],
+        &["opencode", "pi"],
+        &[MODEL_PAID],
+        &[(ACC_A, 85, 85, 85)],
+    )
+    .await?;
+    env.save_permissions(ACC_A, true, true).await?;
+    let context = ctx();
+    let placed = place_on(&env, &context, "opencode", &[AccountIntent::Auto]).await?;
+    let exec = placed.created.execution.as_ref().expect("execution");
+    activate_execution(&env, exec.execution_id).await?;
+    sqlx::query(
+        "update commands set delivery_state='completed', completed_at=coalesce(completed_at, now()),
+                result='{\"started\":true}' where id=$1 and kind='go_start'",
+    )
+    .bind(exec.command_id)
+    .execute(&env.pool)
+    .await?;
+    assert!(matches!(
+        dispatch(&env, &context, placed.created.conversation_id).await?,
+        crate::delivery::dispatch::DispatchOutcome::Dispatched { command_id, .. }
+            if command_id == placed.submitted.command_id
+    ));
+    for receipt in [
+        InputReceipt::Stored,
+        InputReceipt::TransmissionStarted,
+        InputReceipt::Accepted,
+    ] {
+        apply_input_receipt(
+            &env.pool,
+            placed.submitted.command_id,
+            1,
+            receipt,
+            Uuid::now_v7(),
+        )
+        .await?;
+    }
+    apply_run_finished(
+        &env.pool,
+        exec.execution_id,
+        placed.submitted.command_id,
+        Uuid::now_v7(),
+    )
+    .await?;
+    {
+        let mut tx = crate::db::begin(&env.pool).await?;
+        let completion = crate::quota_turns::complete_turn_in_tx(
+            &mut tx,
+            env.owner(),
+            placed.submitted.command_id,
+            at(11),
+        )
+        .await?;
+        assert!(matches!(
+            completion,
+            crate::quota_turns::TurnCompletion::Completed { .. }
+        ));
+        tx.commit().await?;
+    }
+    sqlx::query(
+        "update conversations
+            set crunch_enabled=true, resume_pending=true, resume_pending_until=null,
+                resume_intent_generation=0
+          where id=$1",
+    )
+    .bind(placed.created.conversation_id)
+    .execute(&env.pool)
+    .await?;
+    sqlx::query("delete from quota_conversation_state where conversation_id=$1")
+        .bind(placed.created.conversation_id)
+        .execute(&env.pool)
+        .await?;
+    let job_id = Uuid::now_v7();
+    let job = crate::scheduler::ClaimedJob {
+        id: job_id,
+        kind: crate::scheduler::JobKind::Wake,
+        owner_id: env.owner(),
+        conversation_id: Some(placed.created.conversation_id),
+        run_at: Utc::now(),
+        payload: json!({
+            "provider": "opencode",
+            "account": ACC_A,
+            "window": "weekly",
+            "verified": true
+        }),
+        attempts: 0,
+    };
+    let wake_outcome = {
+        let mut tx = crate::db::begin(&env.pool).await?;
+        let outcome = crate::crunch::handle_wake_in_tx_with_named_context(
+            &mut tx,
+            &job,
+            &LimitsConfig::default(),
+            Utc::now(),
+            Uuid::now_v7(),
+            Some(&context),
+        )
+        .await?;
+        tx.commit().await?;
+        outcome
+    };
+    let crate::crunch::JobOutcome::Done(result) = wake_outcome else {
+        panic!("expected named wake done, got {wake_outcome:?}");
+    };
+    let wake_input_id = Uuid::parse_str(result["input_id"].as_str().expect("wake input id"))?;
+    let wake_command_id: Uuid = sqlx::query_scalar("select command_id from inputs where id=$1")
+        .bind(wake_input_id)
+        .fetch_one(&env.pool)
+        .await?;
+
+    env.set_policy(vec![candidate("pi", MODEL_PAID)]).await?;
+    let intervening = place_on(&env, &context, "pi", &[AccountIntent::Auto]).await;
+    assert!(
+        matches!(intervening, Err(GoAccountError::Route(_))),
+        "intervening Pi Auto load must see the wake reservation and be refused: {intervening:?}"
+    );
+    let wake_assignments: i64 =
+        sqlx::query_scalar("select count(*) from quota_turn_assignments where turn_id=$1")
+            .bind(wake_command_id)
+            .fetch_one(&env.pool)
+            .await?;
+    assert_eq!(
+        wake_assignments, 1,
+        "named wake must reserve its first paid turn atomically"
+    );
+    let before_dispatch = workload(&env.pool, env.owner(), ACC_A).await?;
+    assert_eq!(before_dispatch.active_paid, 1);
+    assert_eq!(before_dispatch.awaiting_reflection_paid, 1);
+    let dispatched = dispatch(&env, &context, placed.created.conversation_id).await?;
+    assert!(matches!(
+        dispatched,
+        crate::delivery::dispatch::DispatchOutcome::Dispatched { command_id, .. }
+            if command_id == wake_command_id
+    ));
+    let after_dispatch = workload(&env.pool, env.owner(), ACC_A).await?;
+    assert_eq!(
+        after_dispatch.active_paid, 1,
+        "dispatch must not double count the wake turn"
+    );
+    assert_eq!(after_dispatch.awaiting_reflection_paid, 1);
+    let wake_command_assignments: i64 =
+        sqlx::query_scalar("select count(*) from quota_turn_assignments where turn_id=$1")
+            .bind(wake_command_id)
+            .fetch_one(&env.pool)
+            .await?;
+    assert_eq!(wake_command_assignments, 1);
+    let wake_inputs: i64 = sqlx::query_scalar(
+        "select count(*) from inputs where conversation_id=$1 and idempotency_key=$2",
+    )
+    .bind(placed.created.conversation_id)
+    .bind(format!("wake:{job_id}"))
+    .fetch_one(&env.pool)
+    .await?;
+    assert_eq!(wake_inputs, 1, "no lost or duplicated wake input");
     Ok(())
 }
