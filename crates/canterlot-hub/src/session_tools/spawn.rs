@@ -198,6 +198,9 @@ pub(crate) struct PinnedGo {
     /// Строка разового согласия после открытия карточки.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) explicit_approval: Option<PinnedGoApproval>,
+    /// Эпохи прав, при которых закреплён этот выбор; повторное включение их не оживляет.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) permission_pin: Option<go_policy::PermissionPin>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -229,7 +232,38 @@ impl PinnedGo {
             candidates: Vec::new(),
             needs_explicit_approval,
             explicit_approval: None,
+            permission_pin: None,
         })
+    }
+
+    pub(crate) async fn stamp_permission_in_tx(
+        &mut self,
+        conn: &mut PgConnection,
+        owner_id: Uuid,
+    ) -> Result<(), sqlx::Error> {
+        let auto_required = matches!(self.account_intent(), AccountIntent::Auto);
+        self.permission_pin = Some(
+            go_policy::stamp_pinned_permission_in_tx(
+                conn,
+                owner_id,
+                &self.choice.account,
+                auto_required,
+                true,
+            )
+            .await?,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn permission_epoch_valid_in_tx(
+        &self,
+        conn: &mut PgConnection,
+        owner_id: Uuid,
+    ) -> Result<bool, sqlx::Error> {
+        let Some(pin) = self.permission_pin.as_ref() else {
+            return Ok(true);
+        };
+        go_policy::verify_pinned_permission_in_tx(conn, owner_id, &self.choice.account, pin).await
     }
 
     pub(crate) fn account_intent(&self) -> AccountIntent {
@@ -1148,6 +1182,7 @@ pub(crate) async fn validate_named_direct(
     };
     pin.stale_ms = Some(context.routing_stale.as_millis() as u64);
     pin.candidates = preview_candidates;
+    pin.stamp_permission_in_tx(conn, caller.owner_id).await?;
     Ok((
         SpawnSpec {
             harness: decision.harness,
@@ -1338,6 +1373,16 @@ pub(crate) async fn validate_routed(
     // Кандидаты, каталоги, исключения, лимиты и занятость — по целевой машине и её учётным записям.
     let machine = args.machine_id.unwrap_or(caller.machine_id);
     let remote = machine != caller.machine_id;
+    if !pin
+        .permission_epoch_valid_in_tx(&mut *conn, caller.owner_id)
+        .await
+        .map_err(|error| RouteFailure::Tool(ToolError::from(error)))?
+    {
+        return Err(RouteFailure::Tool(ToolError::with_message(
+            ToolErrorCode::NoExecutorAvailable,
+            "go permission was revoked",
+        )));
+    }
     let catalogs = super::routing::load_catalogs(conn, machine).await?;
     let place = place_for(
         conn,
@@ -1543,6 +1588,9 @@ pub(crate) async fn validate_routed(
         });
         pin.stale_ms = Some(context.routing_stale.as_millis() as u64);
         pin.candidates = preview_candidates;
+    }
+    if let Some(pin) = go_pin.as_mut() {
+        pin.stamp_permission_in_tx(conn, caller.owner_id).await?;
     }
     let first_model = catalogs
         .get(&decision.harness)
@@ -2074,6 +2122,16 @@ pub(crate) async fn start_child(
         if !named_capability_present(registry, machine) {
             return Err(StartChildError::Tool(ToolError::new(
                 ToolErrorCode::CapabilityMissing,
+            )));
+        }
+        if !go
+            .permission_epoch_valid_in_tx(&mut *conn, owner)
+            .await
+            .map_err(|error| StartChildError::Tool(ToolError::from(error)))?
+        {
+            return Err(StartChildError::Tool(ToolError::with_message(
+                ToolErrorCode::NoExecutorAvailable,
+                "go permission was revoked",
             )));
         }
         let named_context = named_context_for_machine(conn, registry, machine, limits.stale_after)
