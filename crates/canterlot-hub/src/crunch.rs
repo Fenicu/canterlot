@@ -5248,7 +5248,50 @@ pub async fn handle_wake_in_tx_with_named_context(
         )
         .await
         {
-            Ok(submitted) => submitted,
+            Ok(submitted) => {
+                let pair = crate::quota_identity::QuotaPair::new(
+                    crate::quota_lifecycle::GO_SUBSCRIPTION,
+                    &choice.account,
+                )
+                .map_err(|_| sqlx::Error::Protocol("invalid named wake pair".into()))?;
+                let registration = crate::quota_turns::TurnRegistration {
+                    turn_id: submitted.command_id,
+                    owner_id: job.owner_id,
+                    conversation_id: id,
+                    harness: choice.harness.clone(),
+                    pair,
+                    billing: match choice.pricing {
+                        crate::go_named::GoPricing::Paid => crate::quota_turns::TurnBilling::Paid,
+                        crate::go_named::GoPricing::Free => crate::quota_turns::TurnBilling::Free,
+                    },
+                };
+                match crate::quota_turns::register_turn_assignment_in_tx(
+                    &mut *conn,
+                    &registration,
+                    now,
+                )
+                .await
+                {
+                    Ok(crate::quota_turns::TurnRegistrationOutcome::Created(_))
+                    | Ok(crate::quota_turns::TurnRegistrationOutcome::Replayed(_)) => {}
+                    Err(crate::quota_turns::TurnAssignmentError::Db(error)) => {
+                        return Err(error);
+                    }
+                    Err(_) => {
+                        sqlx::query("rollback to savepoint named_wake_continue")
+                            .execute(&mut *conn)
+                            .await?;
+                        sqlx::query("release savepoint named_wake_continue")
+                            .execute(&mut *conn)
+                            .await?;
+                        return Ok(JobOutcome::Retry {
+                            at: now + delta(verify_delay(config, job.attempts))?,
+                            poll: false,
+                        });
+                    }
+                }
+                submitted
+            }
             Err(crate::go_named::NamedError::Db(error)) => return Err(error),
             Err(crate::go_named::NamedError::Submit(SubmitError::Db(error))) => {
                 return Err(error);
