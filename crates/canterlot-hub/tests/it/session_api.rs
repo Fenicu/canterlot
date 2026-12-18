@@ -223,8 +223,8 @@ async fn closed_conversation_and_nul_content_answer_with_published_reasons(pool:
     refused(409, "conversation_closed", "conversation_closed", send_now);
 }
 
-/// Прежние запросы к именованному чату Go отвечают одним опубликованным
-/// `409 invalid_state` с причиной `named_conversation` и не создают команд.
+/// Именованный чат без объявлений и живого сеанса не обходит проверки:
+/// владельческие запросы отвечают структурным отказом и не создают работы.
 async fn legacy_named_chat_requests_answer_named_conversation_409(pool: PgPool) {
     let (deps, _dir) =
         testkit::test_app_deps(pool.clone(), testkit::test_http_config(), None).await;
@@ -246,7 +246,10 @@ async fn legacy_named_chat_requests_answer_named_conversation_409(pool: PgPool) 
     .execute(&pool)
     .await
     .unwrap();
-    let client = TestClient::in_process(http::router(AppState::new(deps))).as_owner();
+    let client = TestClient::in_process(http::router(
+        AppState::new(deps).with_go_execution_for_tests(),
+    ))
+    .as_owner();
     let submitted = client
         .send(
             Method::POST,
@@ -277,19 +280,22 @@ async fn legacy_named_chat_requests_answer_named_conversation_409(pool: PgPool) 
     .execute(&pool)
     .await
     .unwrap();
-    let before: (i64, i64) = sqlx::query_as(
+    let before: (i64, i64, i64) = sqlx::query_as(
         "select (select count(*) from commands where conversation_id=$1),
-                (select count(*) from executions where conversation_id=$1)",
+                (select count(*) from executions where conversation_id=$1),
+                (select count(*) from inputs where conversation_id=$1)",
     )
     .bind(conversation)
     .fetch_one(&pool)
     .await
     .unwrap();
-    let refused = |response: testkit::TestResponse| {
+    let refused = |response: testkit::TestResponse, code: &str, reason: Option<&str>| {
         assert_eq!(response.status, 409);
         let body = response.json::<Value>();
-        assert_eq!(body["error"]["code"], "invalid_state");
-        assert_eq!(body["error"]["details"]["reason"], "named_conversation");
+        assert_eq!(body["error"]["code"], code, "{body}");
+        if let Some(reason) = reason {
+            assert_eq!(body["error"]["details"]["reason"], reason, "{body}");
+        }
     };
     refused(
         client
@@ -300,6 +306,8 @@ async fn legacy_named_chat_requests_answer_named_conversation_409(pool: PgPool) 
                 Some(json!({"content":[{"type":"text","text":"второй"}]})),
             )
             .await,
+        "invalid_state",
+        Some("go_policy_refused"),
     );
     refused(
         client
@@ -310,6 +318,8 @@ async fn legacy_named_chat_requests_answer_named_conversation_409(pool: PgPool) 
                 None,
             )
             .await,
+        "invalid_state",
+        Some("no_running_turn"),
     );
     refused(
         client
@@ -320,6 +330,8 @@ async fn legacy_named_chat_requests_answer_named_conversation_409(pool: PgPool) 
                 None,
             )
             .await,
+        "machine_unavailable",
+        None,
     );
     refused(
         client
@@ -330,6 +342,8 @@ async fn legacy_named_chat_requests_answer_named_conversation_409(pool: PgPool) 
                 Some(json!({"continue_queue": false})),
             )
             .await,
+        "machine_unavailable",
+        None,
     );
     refused(
         client
@@ -340,19 +354,19 @@ async fn legacy_named_chat_requests_answer_named_conversation_409(pool: PgPool) 
                 Some(json!({"effort":"low"})),
             )
             .await,
+        "machine_unavailable",
+        None,
     );
-    let after: (i64, i64) = sqlx::query_as(
+    let after: (i64, i64, i64) = sqlx::query_as(
         "select (select count(*) from commands where conversation_id=$1),
-                (select count(*) from executions where conversation_id=$1)",
+                (select count(*) from executions where conversation_id=$1),
+                (select count(*) from inputs where conversation_id=$1)",
     )
     .bind(conversation)
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(
-        after, before,
-        "refused legacy requests must not create work"
-    );
+    assert_eq!(after, before, "refused named requests must not create work");
 }
 
 async fn submit_cancel_interrupt_stop_continue_map_to_domain_outcomes(pool: PgPool) {

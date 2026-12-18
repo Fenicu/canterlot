@@ -71,6 +71,9 @@ pub enum SideError {
     /// Родитель — защищённая копия: обычная боковая копия от него запрещена.
     #[error("guarded copy is protected")]
     GuardedCopy,
+    /// Родитель — именованный чат Go: нативную историю профиля не копируем.
+    #[error("named go conversation cannot be copied")]
+    NamedProfile,
     #[error("database error")]
     Db(#[from] sqlx::Error),
 }
@@ -222,6 +225,9 @@ pub async fn create(
             if crate::guarded_copy::is_guarded_in_tx(&mut *conn, parent_id).await? {
                 return Err(SideError::GuardedCopy);
             }
+            if crate::go_named::is_named_conversation_in_tx(&mut *conn, parent_id).await? {
+                return Err(SideError::NamedProfile);
+            }
             if !capability {
                 return Err(SideError::CapabilityMissing);
             }
@@ -271,6 +277,11 @@ pub(crate) async fn insert_copy_in_tx(
     parent: &sqlx::postgres::PgRow,
     kind: &str,
 ) -> Result<Uuid, sqlx::Error> {
+    if crate::go_named::is_named_conversation_in_tx(&mut *conn, parent_id).await? {
+        return Err(sqlx::Error::Protocol(
+            "named_go_conversation_copy_unsupported".into(),
+        ));
+    }
     let harness: String = parent.try_get("harness")?;
     let machine_id: Uuid = parent.try_get("machine_id")?;
     let id = Uuid::now_v7();

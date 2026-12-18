@@ -546,6 +546,7 @@ fn create_error(error: CreateError) -> ToolError {
         | CreateError::Route(_)
         | CreateError::Branch(_)
         | CreateError::Submit(_)
+        | CreateError::Owner(_)
         | CreateError::IdempotencyConflict => ToolErrorCode::InvalidArguments,
         CreateError::Db(error) => return error.into(),
     };

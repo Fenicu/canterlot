@@ -269,6 +269,8 @@ pub struct NamedChatBinding {
     pub current_binding_revision: Uuid,
     pub last_account_revision: i64,
     pub last_catalog_generation: i64,
+    /// Намерение владельца, с которым закреплён чат; у старых строк пусто.
+    pub intent: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -320,6 +322,7 @@ pub struct StartedNamedExecution {
 #[derive(Debug)]
 pub enum NamedError {
     Unsupported,
+    Create(CreateError),
     Invalid(&'static str),
     ConversationNotFound,
     ConversationMismatch,
@@ -347,6 +350,7 @@ impl std::fmt::Display for NamedError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unsupported => f.write_str("named go delivery is not implemented"),
+            Self::Create(error) => write!(f, "{error}"),
             Self::Invalid(reason) => write!(f, "invalid named go request: {reason}"),
             Self::ConversationNotFound => f.write_str("conversation not found"),
             Self::ConversationMismatch => f.write_str("conversation binding mismatch"),
@@ -711,6 +715,7 @@ pub async fn account_confirmation_in_tx(
                      and cmd.execution_id=e.id
                      and cmd.execution_generation=e.generation
                      and cmd.kind='go_start'
+                     and cmd.machine_id=eb.machine_id
                      and cmd.delivery_state='completed'
                      and cmd.result->>'started'='true'
                    where eb.conversation_id=b.conversation_id
@@ -869,12 +874,16 @@ pub async fn bind_chat_in_tx(
     } else if model != choice.model {
         return Err(NamedError::ConversationMismatch);
     }
+    let stored_intent = context.turn.as_ref().map(|turn| match turn.intent {
+        crate::go_policy::NamedPolicyIntent::Explicit => "explicit",
+        crate::go_policy::NamedPolicyIntent::Auto => "auto",
+    });
     let row: NamedChatBinding = sqlx::query_as(
         "insert into go_chat_bindings
            (conversation_id, owner_id, machine_id, harness, account, profile_id,
             current_binding_revision, last_account_revision, last_catalog_generation,
-            created_at, updated_at)
-         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$10)
+            intent, created_at, updated_at)
+         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$11)
          returning *",
     )
     .bind(conversation_id)
@@ -886,6 +895,7 @@ pub async fn bind_chat_in_tx(
     .bind(choice.binding_revision)
     .bind(choice.account_revision)
     .bind(choice.catalog_generation)
+    .bind(stored_intent)
     .bind(now)
     .fetch_one(&mut *conn)
     .await?;
@@ -930,7 +940,7 @@ pub async fn create_chat_in_tx(
     .await
     .map_err(|error| match error {
         CreateError::Db(error) => NamedError::Db(error),
-        _ => NamedError::Invalid("conversation_create"),
+        other => NamedError::Create(other),
     })?;
     let now = Utc::now();
     bind_chat_in_tx(
@@ -959,6 +969,17 @@ pub async fn create_chat_in_tx(
             command_id: started.command_id,
         });
     }
+    let (go_account, go_confirmed) =
+        account_confirmation_in_tx(&mut *conn, created.conversation_id).await?;
+    created.go_account = go_account;
+    created.go_confirmed = go_confirmed;
+    crate::conversations::emit_created_in_tx(
+        &mut *conn,
+        choice.owner_id,
+        created.conversation_id,
+        correlation_id,
+    )
+    .await?;
     Ok(created)
 }
 
@@ -1299,6 +1320,11 @@ async fn reconcile_rejected_named_settings_in_tx(
     Ok(())
 }
 
+enum SubmitIdempotency<'a> {
+    Legacy,
+    OwnerFresh(&'a [u8]),
+}
+
 /// Ввод именованного чата с необязательным явным усилием цели. Усилие
 /// проверяется по точному объявлению целевой модели и едет в настройках той же
 /// связанной команды; без него сохраняется действующее усилие беседы только
@@ -1310,6 +1336,50 @@ pub async fn submit_input_with_effort_in_tx(
     now: DateTime<Utc>,
     context: &NamedValidationContext,
     target_effort: Option<&str>,
+) -> Result<SubmittedInput, NamedError> {
+    submit_input_with_effort_impl_in_tx(
+        conn,
+        req,
+        choice,
+        now,
+        context,
+        target_effort,
+        SubmitIdempotency::Legacy,
+    )
+    .await
+}
+
+/// Свежий ввод владельца: неизменяемый отпечаток исходного запроса и запись
+/// общего ключа остаются внешней транзакции идемпотентности.
+pub(crate) async fn submit_owner_input_with_effort_in_tx(
+    conn: &mut PgConnection,
+    req: &SubmitInput,
+    choice: &AuthorizedGoChoice,
+    now: DateTime<Utc>,
+    context: &NamedValidationContext,
+    target_effort: Option<&str>,
+    owner_request_hash: &[u8],
+) -> Result<SubmittedInput, NamedError> {
+    submit_input_with_effort_impl_in_tx(
+        conn,
+        req,
+        choice,
+        now,
+        context,
+        target_effort,
+        SubmitIdempotency::OwnerFresh(owner_request_hash),
+    )
+    .await
+}
+
+async fn submit_input_with_effort_impl_in_tx(
+    conn: &mut PgConnection,
+    req: &SubmitInput,
+    choice: &AuthorizedGoChoice,
+    now: DateTime<Utc>,
+    context: &NamedValidationContext,
+    target_effort: Option<&str>,
+    idempotency: SubmitIdempotency<'_>,
 ) -> Result<SubmittedInput, NamedError> {
     validate_choice_in_tx(&mut *conn, choice, now, context).await?;
     recheck_new_operation_policy_in_tx(&mut *conn, req.conversation_id, choice, context).await?;
@@ -1324,67 +1394,75 @@ pub async fn submit_input_with_effort_in_tx(
     }
     crate::delivery::submit::validate_message_content(&req.content, false)?;
     crate::idempotency::validate_key(&req.idempotency_key).map_err(NamedError::Invalid)?;
-    let legacy_hash = crate::idempotency::request_hash(
-        "submit_input",
-        &json!({"conversation_id": req.conversation_id, "content": req.content}),
-    );
-    let hash = crate::idempotency::request_hash(
-        "submit_input",
-        &json!({
-            "conversation_id": req.conversation_id,
-            "content": req.content,
-            "go_binding": choice.binding_json(),
-            "machine_id": choice.machine_id,
-            "target_effort": target_effort,
-        }),
-    );
-    match crate::idempotency::lookup(
-        &mut *conn,
-        req.owner_id,
-        &req.idempotency_key,
-        "submit_input",
-        &hash,
-    )
-    .await?
-    {
-        crate::idempotency::Begin::Replay(response) => {
-            return serde_json::from_value(response)
-                .map_err(|error| NamedError::Db(sqlx::Error::Decode(Box::new(error))));
-        }
-        crate::idempotency::Begin::Conflict => {
-            // Старые записи хешировали только беседу и текст. Такой повтор
-            // допустим лишь после сверки неизменяемого намерения с исходной
-            // командой; изменённые усилие или модель остаются конфликтом.
+    let (hash, record_hash) = match idempotency {
+        SubmitIdempotency::Legacy => {
+            let legacy_hash = crate::idempotency::request_hash(
+                "submit_input",
+                &json!({"conversation_id": req.conversation_id, "content": req.content}),
+            );
+            let hash = crate::idempotency::request_hash(
+                "submit_input",
+                &json!({
+                    "conversation_id": req.conversation_id,
+                    "content": req.content,
+                    "go_binding": choice.binding_json(),
+                    "machine_id": choice.machine_id,
+                    "target_effort": target_effort,
+                }),
+            );
             match crate::idempotency::lookup(
                 &mut *conn,
                 req.owner_id,
                 &req.idempotency_key,
                 "submit_input",
-                &legacy_hash,
+                &hash,
             )
             .await?
             {
                 crate::idempotency::Begin::Replay(response) => {
-                    let submitted: SubmittedInput = serde_json::from_value(response)
-                        .map_err(|error| NamedError::Db(sqlx::Error::Decode(Box::new(error))))?;
-                    if !legacy_submit_intent_matches_in_tx(
+                    return serde_json::from_value(response)
+                        .map_err(|error| NamedError::Db(sqlx::Error::Decode(Box::new(error))));
+                }
+                crate::idempotency::Begin::Conflict => {
+                    // Старые записи хешировали только беседу и текст. Такой повтор
+                    // допустим лишь после сверки неизменяемого намерения с исходной
+                    // командой; изменённые усилие или модель остаются конфликтом.
+                    match crate::idempotency::lookup(
                         &mut *conn,
-                        &submitted,
-                        req,
-                        choice,
-                        target_effort,
+                        req.owner_id,
+                        &req.idempotency_key,
+                        "submit_input",
+                        &legacy_hash,
                     )
                     .await?
                     {
-                        return Err(NamedError::ImmutableConflict("idempotency"));
+                        crate::idempotency::Begin::Replay(response) => {
+                            let submitted: SubmittedInput = serde_json::from_value(response)
+                                .map_err(|error| {
+                                    NamedError::Db(sqlx::Error::Decode(Box::new(error)))
+                                })?;
+                            if !legacy_submit_intent_matches_in_tx(
+                                &mut *conn,
+                                &submitted,
+                                req,
+                                choice,
+                                target_effort,
+                            )
+                            .await?
+                            {
+                                return Err(NamedError::ImmutableConflict("idempotency"));
+                            }
+                            return Ok(submitted);
+                        }
+                        _ => return Err(NamedError::ImmutableConflict("idempotency")),
                     }
-                    return Ok(submitted);
                 }
-                _ => return Err(NamedError::ImmutableConflict("idempotency")),
+                crate::idempotency::Begin::New => {}
             }
+            (hash.clone(), Some(hash))
         }
-        crate::idempotency::Begin::New => {}
-    }
+        SubmitIdempotency::OwnerFresh(owner_hash) => (owner_hash.to_vec(), None),
+    };
     #[derive(sqlx::FromRow)]
     struct QueueRow {
         next_input_seq: i64,
@@ -1584,6 +1662,8 @@ pub async fn submit_input_with_effort_in_tx(
         input_seq,
         command_id,
         state: InputState::Queued,
+        go_account: Some(choice.account.clone()),
+        go_confirmed: false,
     };
     let event = crate::events::append(
         &mut *conn,
@@ -1612,20 +1692,22 @@ pub async fn submit_input_with_effort_in_tx(
         .bind(event.committed_at)
         .execute(&mut *conn)
         .await?;
-    let response =
-        serde_json::to_value(&submitted).map_err(|error| sqlx::Error::Encode(Box::new(error)))?;
-    if !crate::idempotency::record(
-        &mut *conn,
-        req.owner_id,
-        &req.idempotency_key,
-        "submit_input",
-        &hash,
-        &response,
-        Some(req.conversation_id),
-    )
-    .await?
-    {
-        return Err(NamedError::Submit(SubmitError::KeyRaceLost));
+    if let Some(record_hash) = record_hash {
+        let response = serde_json::to_value(&submitted)
+            .map_err(|error| sqlx::Error::Encode(Box::new(error)))?;
+        if !crate::idempotency::record(
+            &mut *conn,
+            req.owner_id,
+            &req.idempotency_key,
+            "submit_input",
+            &record_hash,
+            &response,
+            Some(req.conversation_id),
+        )
+        .await?
+        {
+            return Err(NamedError::Submit(SubmitError::KeyRaceLost));
+        }
     }
     Ok(submitted)
 }
@@ -1928,6 +2010,35 @@ pub async fn continuation_target_in_tx(
         model,
         pricing,
     );
+    let intent = chat_intent_in_tx(&mut *conn, owner_id, conversation_id).await?;
+    Ok((choice, intent))
+}
+
+/// Намерение чата: сохранённое при закреплении, иначе из последней принятой
+/// команды политики. Вызов только под нужными блокировками вызывающего.
+pub(crate) async fn chat_intent_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    conversation_id: Uuid,
+) -> Result<AccountIntent, NamedError> {
+    let stored: Option<(Option<String>, String)> = sqlx::query_as(
+        "select intent, account from go_chat_bindings
+          where conversation_id=$1 and owner_id=$2",
+    )
+    .bind(conversation_id)
+    .bind(owner_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((stored_intent, account)) = stored else {
+        return Err(NamedError::ConversationNotFound);
+    };
+    if let Some(intent) = stored_intent.as_deref() {
+        return match intent {
+            "explicit" => Ok(AccountIntent::Explicit(account.clone())),
+            "auto" => Ok(AccountIntent::Auto),
+            _ => Err(NamedError::PolicyDenied("go_intent_missing")),
+        };
+    }
     let intent: Option<String> = sqlx::query_scalar(
         "select p.intent
            from go_command_policies p
@@ -1943,15 +2054,11 @@ pub async fn continuation_target_in_tx(
     .bind(conversation_id)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some(intent) = intent else {
-        return Err(NamedError::PolicyDenied("go_intent_missing"));
-    };
-    let intent = match intent.as_str() {
-        "explicit" => AccountIntent::Explicit(chat.account),
-        "auto" => AccountIntent::Auto,
-        _ => return Err(NamedError::PolicyDenied("go_intent_missing")),
-    };
-    Ok((choice, intent))
+    match intent.as_deref() {
+        Some("explicit") => Ok(AccountIntent::Explicit(account)),
+        Some("auto") => Ok(AccountIntent::Auto),
+        _ => Err(NamedError::PolicyDenied("go_intent_missing")),
+    }
 }
 
 pub(crate) async fn continuation_choice_in_tx(

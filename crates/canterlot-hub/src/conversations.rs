@@ -87,6 +87,8 @@ pub struct RouteChoice {
 pub struct RouteSettings {
     /// `[orchestrator.routing] enabled`.
     pub enabled: bool,
+    /// Выпускной рубильник именованного исполнения Go.
+    pub go_execution: bool,
     pub stale: std::time::Duration,
     pub guards: GuardsConfig,
 }
@@ -109,6 +111,12 @@ pub struct Created {
     pub conversation_id: Uuid,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execution: Option<StartedExecution>,
+    /// Назначенная публичная подписка Go; пусто у прежнего пути.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_account: Option<String>,
+    /// Воркер уже подтвердил старт назначенной подписки.
+    #[serde(default)]
+    pub go_confirmed: bool,
 }
 #[derive(thiserror::Error)]
 pub enum CreateError {
@@ -158,6 +166,8 @@ pub enum CreateError {
     Submit(Box<SubmitError>),
     #[error("idempotency conflict")]
     IdempotencyConflict,
+    #[error("named owner operation failed: {0}")]
+    Owner(Box<crate::go_owner::OwnerChatError>),
     #[error("database error")]
     Db(#[from] sqlx::Error),
 }
@@ -347,7 +357,7 @@ pub struct ListItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub go_account: Option<String>,
     /// Воркер уже подтвердил старт назначенной подписки.
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default)]
     pub go_confirmed: bool,
 }
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -422,7 +432,7 @@ pub struct ConversationDetail {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub go_account: Option<String>,
     /// Воркер уже подтвердил старт назначенной подписки.
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default)]
     pub go_confirmed: bool,
 }
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -513,6 +523,7 @@ const SELECT:&str="select c.*,m.name machine_name,m.capabilities,m.availability,
        and eb.execution_generation=e.generation
      join commands cmd on cmd.conversation_id=eb.conversation_id
        and cmd.execution_id=e.id and cmd.execution_generation=e.generation
+       and cmd.machine_id=eb.machine_id
        and cmd.kind='go_start' and cmd.delivery_state='completed'
        and cmd.result->>'started'='true'
     where b.conversation_id=c.id
@@ -1313,6 +1324,7 @@ pub async fn create_routed(
     key: &str,
     req: NewConversation,
     choice: RouteChoice,
+    go_intent: Option<crate::go_intent::GoIntentInput>,
     settings: RouteSettings,
     limits: &LimitsConfig,
     correlation_id: Uuid,
@@ -1320,6 +1332,9 @@ pub async fn create_routed(
 ) -> Result<Created, CreateError> {
     let mut request = serde_json::to_value(&req).expect("create request");
     request["route"] = serde_json::to_value(&choice).expect("route choice");
+    if let Some(intent) = &go_intent {
+        request["go_intent"] = serde_json::to_value(intent).expect("go intent");
+    }
     let limits = limits.clone();
     let registry = registry.clone();
     let outcome = idempotency::run_in_tx(
@@ -1331,10 +1346,127 @@ pub async fn create_routed(
         None,
         move |conn| {
             let registry = registry.clone();
+            let limits = limits.clone();
+            let go_intent = go_intent.clone();
             Box::pin(async move {
                 let mut req = req;
                 // До чтения занятости: два создания подряд не проходят один предел параллельности.
                 lock_owner(conn, req.owner_id).await?;
+                let (policy, _) = routing::load_policy(&mut *conn, req.owner_id).await?;
+                let intents =
+                    routing::candidate_intents(&policy, &choice.task_type, go_intent.as_ref())
+                        .map_err(|_| CreateError::Invalid("go_intent"))?;
+                let any_named = intents.iter().any(|intent| {
+                    !matches!(
+                        intent,
+                        crate::session_tools::go_selection::AccountIntent::Absent
+                    )
+                });
+                if any_named {
+                    if !settings.go_execution {
+                        return Err(CreateError::CapabilityMissing);
+                    }
+                    if !settings.enabled {
+                        return Err(CreateError::Route(RouteRefusal::Disabled));
+                    }
+                    session_machine(&mut *conn, req.owner_id, req.machine_id).await?;
+                    let now = Utc::now();
+                    let guard = guard::check_in_tx(
+                        &mut *conn,
+                        req.owner_id,
+                        req.machine_id,
+                        None,
+                        &settings.guards,
+                        now,
+                    )
+                    .await?;
+                    if guard.blocked() {
+                        return Err(CreateError::Route(RouteRefusal::MachineBusy {
+                            violations: guard.violations,
+                        }));
+                    }
+                    let context = crate::go_owner::named_context(
+                        &mut *conn,
+                        &registry,
+                        req.machine_id,
+                        limits.stale_after,
+                    )
+                    .await
+                    .map_err(|error| match error {
+                        crate::go_owner::OwnerChatError::Db(error) => CreateError::Db(error),
+                        other => CreateError::Owner(Box::new(other)),
+                    })?;
+                    let request = routing::root_request(
+                        &choice.task_type,
+                        choice.level.as_deref(),
+                        &req.workdir,
+                        req.permission_mode.as_deref(),
+                    );
+                    let query = crate::go_accounts::GoRouteQuery {
+                        owner_id: req.owner_id,
+                        machine_id: req.machine_id,
+                        request,
+                        intents,
+                        actor: crate::session_tools::go_selection::Actor::Owner,
+                        now,
+                        stale: settings.stale,
+                        force_busy: Vec::new(),
+                        schedule_rules: None,
+                    };
+                    let placed = crate::go_accounts::place_owner_chat_in_tx(
+                        &mut *conn,
+                        crate::go_accounts::PlaceOwnerGoChatRequest {
+                            selection: crate::go_accounts::OwnerGoSelection::Route(&query),
+                            template: req.clone(),
+                            limits: limits.clone(),
+                            registry: &registry,
+                            correlation_id,
+                            context: &context,
+                        },
+                    )
+                    .await
+                    .map_err(|error| match error {
+                        crate::go_accounts::GoAccountError::Db(error) => CreateError::Db(error),
+                        other => CreateError::Owner(Box::new(other.into())),
+                    })?;
+                    let decision = match placed {
+                        crate::go_accounts::PlacedOwnerGoChat::Named {
+                            created, decision, ..
+                        } => {
+                            sqlx::query("update conversations set routing=$2 where id=$1")
+                                .bind(created.conversation_id)
+                                .bind(sqlx::types::Json(&decision))
+                                .execute(&mut *conn)
+                                .await?;
+                            return Ok(created);
+                        }
+                        crate::go_accounts::PlacedOwnerGoChat::Legacy { decision, .. } => decision,
+                    };
+                    req.harness = decision.harness.clone();
+                    req.model = decision.model.clone();
+                    req.effort = decision.effort.clone();
+                    let owner_original = req.resume_native_id.is_none()
+                        && req.parent.is_none()
+                        && req.worktree_source.is_none()
+                        && req.branch_from.is_none()
+                        && !req.canonical_workdir;
+                    let created = create_in_tx(
+                        &mut *conn,
+                        req,
+                        limits,
+                        correlation_id,
+                        &registry,
+                        None,
+                        owner_original,
+                    )
+                    .await?;
+                    sqlx::query("update conversations set routing=$2 where id=$1")
+                        .bind(created.conversation_id)
+                        .bind(sqlx::types::Json(&decision))
+                        .execute(&mut *conn)
+                        .await?;
+                    return Ok(created);
+                }
                 let decision = choose_executor(conn, &req, &choice, &settings).await?;
                 req.harness = decision.harness.clone();
                 req.model = decision.model.clone();
@@ -1396,7 +1528,12 @@ pub(crate) async fn attribute_payload(
     let row = load_row(conn, owner, id)
         .await?
         .ok_or(sqlx::Error::RowNotFound)?;
-    let mut p = serde_json::to_value(item(&row)?.attributes).expect("attributes");
+    let listed = item(&row)?;
+    let mut p = serde_json::to_value(&listed.attributes).expect("attributes");
+    if let Some(account) = listed.go_account {
+        p["go_account"] = json!(account);
+        p["go_confirmed"] = json!(listed.go_confirmed);
+    }
     p["counts"] = serde_json::to_value(counts(conn, owner).await?).expect("counts");
     Ok(p)
 }
@@ -1761,6 +1898,7 @@ pub(crate) async fn create_in_tx(
         owner_original,
         None,
         ModelCatalogCheck::Ambient,
+        true,
     )
     .await
 }
@@ -1786,6 +1924,7 @@ pub(crate) async fn create_named_in_tx(
         owner_original,
         None,
         ModelCatalogCheck::NamedDeclaration,
+        false,
     )
     .await
 }
@@ -1809,6 +1948,7 @@ pub(crate) async fn create_prelocked_in_tx(
         false,
         Some(prelocked),
         ModelCatalogCheck::Ambient,
+        true,
     )
     .await
 }
@@ -1824,6 +1964,7 @@ async fn create_in_tx_impl(
     owner_original: bool,
     prelocked: Option<&BTreeSet<(String, String)>>,
     model_check: ModelCatalogCheck,
+    emit_created: bool,
 ) -> Result<Created, CreateError> {
     lock_owner(conn, req.owner_id).await?;
     let m = sqlx::query("select * from machines where id=$1 and owner_id=$2 for no key update")
@@ -2095,23 +2236,54 @@ async fn create_in_tx_impl(
     let row = load_row(conn, req.owner_id, id)
         .await?
         .ok_or(sqlx::Error::RowNotFound)?;
+    let make = item(&row)?;
+    if emit_created {
+        let mut payload = serde_json::to_value(&make).expect("list item");
+        payload["counts"] =
+            serde_json::to_value(counts(conn, req.owner_id).await?).expect("counts");
+        append(
+            conn,
+            Scope::Conversations {
+                owner_id: req.owner_id,
+            },
+            "conversation_created",
+            Some(id),
+            payload,
+            correlation_id,
+        )
+        .await?;
+    }
+    Ok(Created {
+        conversation_id: id,
+        execution,
+        go_account: make.go_account,
+        go_confirmed: make.go_confirmed,
+    })
+}
+
+/// Опубликовать создание именованного чата после записи привязки и старта,
+/// чтобы список сразу видел назначенную подписку, а не пустое прежнее значение.
+pub(crate) async fn emit_created_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    id: Uuid,
+    correlation_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    let row = load_row(conn, owner_id, id)
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)?;
     let mut payload = serde_json::to_value(item(&row)?).expect("list item");
-    payload["counts"] = serde_json::to_value(counts(conn, req.owner_id).await?).expect("counts");
+    payload["counts"] = serde_json::to_value(counts(conn, owner_id).await?).expect("counts");
     append(
         conn,
-        Scope::Conversations {
-            owner_id: req.owner_id,
-        },
+        Scope::Conversations { owner_id },
         "conversation_created",
         Some(id),
         payload,
         correlation_id,
     )
     .await?;
-    Ok(Created {
-        conversation_id: id,
-        execution,
-    })
+    Ok(())
 }
 
 pub(crate) async fn update_attributes_in_tx(

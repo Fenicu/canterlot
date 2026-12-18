@@ -419,6 +419,11 @@ pub async fn register_in_tx(
     // Пересчёт запроса до замков лишь строит форму; сам выбор делается ниже под замками.
     let source_request = request_from_selection(selection)?;
     crate::conversations::lock_owner(conn, selection.owner_id).await?;
+    if crate::go_named::is_named_conversation_in_tx(&mut *conn, selection.source_conversation_id)
+        .await?
+    {
+        return Err(GuardedCopyError::InvalidRequest);
+    }
     let queued = sqlx::query_scalar::<_, Uuid>(
         "select conversation_id from queue_state where conversation_id=$1 for update",
     )

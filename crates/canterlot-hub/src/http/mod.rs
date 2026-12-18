@@ -301,6 +301,14 @@ impl AppState {
         self.release = ReleaseGates::tests_with_go_declarations_and_usage_poll();
         self
     }
+
+    /// Тестовый шов: только тесты, доказывающие положительный путь
+    /// именованного исполнения Go; выпускной рубильник остаётся выключен.
+    #[cfg(feature = "testkit")]
+    pub fn with_go_execution_for_tests(mut self) -> Self {
+        self.release = ReleaseGates::tests_with_go_execution();
+        self
+    }
 }
 
 /// Читает секрет прокси: пробелы и перевод строки по краям отбрасываются,

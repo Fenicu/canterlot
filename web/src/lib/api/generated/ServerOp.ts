@@ -365,6 +365,8 @@ export interface ExecutionStateChanged {
     state: "created" | "starting" | "running" | "stopping" | "stopped" | "failed" | "owner_lost";
     generation: number;
     outcome: string | null;
+    go_account?: string | null;
+    go_confirmed?: boolean;
   };
 }
 export interface RunFinished {
@@ -740,6 +742,8 @@ export interface ConversationCreated {
       path: string;
     } | null;
     side_of?: Uuid | null;
+    go_account?: string | null;
+    go_confirmed?: boolean;
   };
 }
 export interface GroupPin {
@@ -822,6 +826,8 @@ export interface ConversationUpdated {
       path: string;
     } | null;
     side_of?: Uuid | null;
+    go_account?: string | null;
+    go_confirmed?: boolean;
   };
 }
 export interface ConversationDeleted {

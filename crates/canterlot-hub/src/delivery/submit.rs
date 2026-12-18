@@ -99,6 +99,12 @@ pub struct SubmittedInput {
     pub input_seq: i64,
     pub command_id: Uuid,
     pub state: InputState,
+    /// Назначенная публичная подписка Go; пусто у прежнего пути.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_account: Option<String>,
+    /// Воркер уже подтвердил старт назначенной подписки.
+    #[serde(default)]
+    pub go_confirmed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -447,6 +453,8 @@ async fn lookup_submission(
         input_seq: stored.input_seq,
         command_id: stored.command_id,
         state: InputState::Queued,
+        go_account: None,
+        go_confirmed: false,
     }))
 }
 
@@ -551,6 +559,8 @@ pub async fn submit_service_note_in_tx(
         input_seq,
         command_id: Uuid::now_v7(),
         state: InputState::Accepted,
+        go_account: None,
+        go_confirmed: false,
     };
     sqlx::query("update queue_state set next_input_seq=next_input_seq+1 where conversation_id=$1")
         .bind(req.conversation_id)
@@ -839,6 +849,8 @@ async fn submit_attempt(
         input_seq,
         command_id: Uuid::now_v7(),
         state: InputState::Queued,
+        go_account: None,
+        go_confirmed: false,
     };
     let queued: i64 = sqlx::query_scalar(
         "select count(*) from inputs where conversation_id = $1

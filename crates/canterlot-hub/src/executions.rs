@@ -977,6 +977,10 @@ async fn start_in_tx_with_native_impl(
             correlation_id,
         )
         .await?;
+    let go = crate::go_named::account_confirmation_in_tx(&mut *conn, conversation_id)
+        .await?
+        .0
+        .map(|account| (account, false));
     events::append(
         conn,
         state_event(
@@ -986,6 +990,7 @@ async fn start_in_tx_with_native_impl(
             ExecutionState::Created,
             None,
             correlation_id,
+            go,
         ),
     )
     .await?;
@@ -1091,6 +1096,38 @@ pub async fn set_state_in_tx(
     to: ExecutionState,
     outcome: Option<&str>,
     correlation_id: Uuid,
+) -> Result<(), ExecutionError> {
+    set_state_in_tx_inner(conn, execution_id, to, outcome, correlation_id, None).await
+}
+
+/// Переход к `running` по настоящему факту воркера: квитанция старта
+/// записывается после проверки перехода и блокировки очереди, но до события.
+pub(crate) async fn set_state_in_tx_with_start_receipt(
+    conn: &mut PgConnection,
+    execution_id: Uuid,
+    to: ExecutionState,
+    outcome: Option<&str>,
+    correlation_id: Uuid,
+    machine_id: Uuid,
+) -> Result<(), ExecutionError> {
+    set_state_in_tx_inner(
+        conn,
+        execution_id,
+        to,
+        outcome,
+        correlation_id,
+        Some(machine_id),
+    )
+    .await
+}
+
+async fn set_state_in_tx_inner(
+    conn: &mut PgConnection,
+    execution_id: Uuid,
+    to: ExecutionState,
+    outcome: Option<&str>,
+    correlation_id: Uuid,
+    start_receipt_machine: Option<Uuid>,
 ) -> Result<(), ExecutionError> {
     let mut queue: LockedQueue = sqlx::query_as(
         "select q.* from queue_state q join executions e on e.conversation_id = q.conversation_id
@@ -1261,6 +1298,23 @@ pub async fn set_state_in_tx(
     queue
         .save(conn, &slot, Some(execution_id), correlation_id)
         .await?;
+    if let Some(machine_id) = start_receipt_machine {
+        sqlx::query(
+            "update commands
+                set delivery_state = 'completed',
+                    completed_at = coalesce(completed_at, now()),
+                    result = '{\"started\":true}'
+              where execution_id = $1 and machine_id = $2
+                and kind in ('start_execution', 'go_start')
+                and delivery_state <> 'completed'",
+        )
+        .bind(execution_id)
+        .bind(machine_id)
+        .execute(&mut *conn)
+        .await?;
+    }
+    let (go_account, go_confirmed) =
+        crate::go_named::account_confirmation_in_tx(&mut *conn, queue.conversation_id).await?;
     events::append(
         conn,
         state_event(
@@ -1270,6 +1324,7 @@ pub async fn set_state_in_tx(
             to,
             stored_outcome,
             correlation_id,
+            go_account.map(|account| (account, go_confirmed)),
         ),
     )
     .await?;
@@ -1488,7 +1543,13 @@ fn state_event(
     state: ExecutionState,
     outcome: Option<&str>,
     correlation_id: Uuid,
+    go: Option<(String, bool)>,
 ) -> NewEvent {
+    let mut payload = json!({"state": state, "generation": generation, "outcome": outcome});
+    if let Some((account, confirmed)) = go {
+        payload["go_account"] = json!(account);
+        payload["go_confirmed"] = json!(confirmed);
+    }
     NewEvent {
         scope: Scope::Conversation {
             id: conversation_id,
@@ -1496,7 +1557,7 @@ fn state_event(
         kind: "execution_state_changed",
         conversation_id: Some(conversation_id),
         execution_id: Some(execution_id),
-        payload: json!({"state": state, "generation": generation, "outcome": outcome}),
+        payload,
         correlation_id,
     }
 }

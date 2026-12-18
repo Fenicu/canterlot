@@ -39,6 +39,7 @@ pub mod go_accounts;
 pub mod go_declarations;
 pub mod go_intent;
 pub mod go_named;
+pub mod go_owner;
 pub mod go_policy;
 pub mod go_sources;
 pub mod go_usage;

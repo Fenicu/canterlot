@@ -1224,6 +1224,19 @@
                   "type": "null"
                 }
               ]
+            },
+            "go_account": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "go_confirmed": {
+              "type": "boolean"
             }
           },
           "required": [
@@ -2977,6 +2990,19 @@
                   "type": "null"
                 }
               ]
+            },
+            "go_account": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "go_confirmed": {
+              "type": "boolean"
             }
           },
           "required": [
@@ -3231,6 +3257,19 @@
                   "type": "null"
                 }
               ]
+            },
+            "go_account": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "go_confirmed": {
+              "type": "boolean"
             }
           },
           "required": [

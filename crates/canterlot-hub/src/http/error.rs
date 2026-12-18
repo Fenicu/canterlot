@@ -315,6 +315,17 @@ error_reasons! {
     Server => "server", SessionRevoked;
     Limit => "limit", SessionRevoked;
     Cascade => "cascade", SessionRevoked;
+    GoBindingConflict => "go_binding_conflict", InvalidState;
+    GoDeclarationChanged => "go_declaration_changed", InvalidState;
+    GoPairConflict => "go_pair_conflict", InvalidState;
+    GoPolicyRefused => "go_policy_refused", InvalidState;
+    GoQuotaBlocked => "go_quota_blocked", InvalidState;
+    GoRotationBlocked => "go_rotation_blocked", InvalidState;
+    GoPricingUnavailable => "go_pricing_unavailable", InvalidState;
+    GoModelNotDeclared => "go_model_not_declared", InvalidState;
+    GoIntentMismatch => "go_intent_mismatch", InvalidState;
+    GoBranchUnsupported => "go_branch_unsupported", InvalidState;
+    GoSideUnsupported => "go_side_unsupported", InvalidState;
 }
 
 /// Отказ команды управления: код по причине, сама причина в `details.reason`.
@@ -356,6 +367,7 @@ impl From<crate::side::SideError> for ApiError {
             E::Live => refusal("run_in_progress"),
             E::Busy => ApiError::new(ErrorCode::DbUnavailable),
             E::GuardedCopy => ApiError::new(ErrorCode::InvalidState),
+            E::NamedProfile => refusal("go_side_unsupported"),
             E::Db(error) => error.into(),
         }
     }
@@ -370,6 +382,7 @@ impl From<crate::branches::BranchError> for ApiError {
             E::NotOwnerInput => refusal("branch_not_owner_input"),
             E::NotDelivered => refusal("branch_input_not_delivered"),
             E::InputRewound => refusal("branch_input_rewound"),
+            E::NamedProfile => refusal("go_branch_unsupported"),
             E::Db(error) => error.into(),
         }
     }
@@ -757,6 +770,7 @@ impl From<ControlError> for ApiError {
                 ApiError::new(ErrorCode::CodexSandboxUnavailable)
             }
             ControlError::GuardedCopy => ApiError::new(ErrorCode::InvalidState),
+            ControlError::AttachmentUnsupported => ApiError::new(ErrorCode::AttachmentUnsupported),
             ControlError::Db(error) => error.into(),
         }
     }
@@ -818,6 +832,94 @@ impl From<crate::session_tools::accept::AcceptError> for ApiError {
     }
 }
 
+impl From<crate::go_owner::OwnerChatError> for ApiError {
+    fn from(error: crate::go_owner::OwnerChatError) -> Self {
+        use crate::go_owner::OwnerChatError as E;
+        fn named(error: crate::go_named::NamedError) -> ApiError {
+            use crate::go_named::NamedError as N;
+            match error {
+                N::Create(error) => error.into(),
+                N::Submit(error) => error.into(),
+                N::Execution(error) => error.into(),
+                N::Db(error) => error.into(),
+                N::ModelNotDeclared => refusal("go_model_not_declared"),
+                N::Invalid("effort_not_declared") => ApiError::new(ErrorCode::EffortNotAllowed),
+                N::Invalid("conversation_closed") => ApiError::new(ErrorCode::ConversationClosed),
+                N::Invalid("machine_not_found") => ApiError::new(ErrorCode::MachineNotFound),
+                N::Invalid("legacy_intent" | "explicit_account_mismatch") => {
+                    invalid_field("go_intent")
+                }
+                N::Invalid(_) => ApiError::new(ErrorCode::InvalidRequest),
+                N::DeclarationMissing | N::DeclarationChanged(_) => {
+                    refusal("go_declaration_changed")
+                }
+                N::PairNotNamed | N::PairConflict(_) => refusal("go_pair_conflict"),
+                N::PricingMismatch | N::PricingUnavailable => refusal("go_pricing_unavailable"),
+                N::PolicyDenied(_) => refusal("go_policy_refused"),
+                N::QuotaUnavailable(_) | N::FreeBlocked => refusal("go_quota_blocked"),
+                N::RotationBlocked(_) => refusal("go_rotation_blocked"),
+                N::ImmutableConflict(_) | N::ConversationMismatch => refusal("go_binding_conflict"),
+                N::ConversationNotFound => ApiError::new(ErrorCode::NotFound),
+                N::InputState(_) => refusal("input_not_queued"),
+                N::GuardedCopy => ApiError::new(ErrorCode::InvalidState),
+                N::Unsupported => ApiError::new(ErrorCode::CapabilityMissing),
+                N::NoLiveExecution => refusal("no_live_execution"),
+            }
+        }
+        fn account(error: crate::go_accounts::GoAccountError) -> ApiError {
+            use crate::go_accounts::GoAccountError as G;
+            match error {
+                G::Route(crate::session_tools::routing::RouteError::NoExecutor {
+                    considered,
+                    reset,
+                }) => crate::conversations::RouteRefusal::NoExecutor { considered, reset }.into(),
+                G::Route(crate::session_tools::routing::RouteError::UnknownTask { .. }) => {
+                    ApiError::new(ErrorCode::TaskTypeUnknown)
+                }
+                G::Policy(error) => policy(error),
+                G::Named(error) => named(error),
+                G::Invalid("machine_not_found") => ApiError::new(ErrorCode::MachineNotFound),
+                G::Invalid("legacy_intent" | "explicit_account_mismatch") => {
+                    invalid_field("go_intent")
+                }
+                G::Invalid("turn_assignment" | "turn_pair" | "chat_not_started") => {
+                    refusal("go_binding_conflict")
+                }
+                G::Invalid(_) => ApiError::new(ErrorCode::InvalidRequest),
+                G::LegacySelected => ApiError::new(ErrorCode::NoExecutorAvailable),
+                G::Db(error) => error.into(),
+            }
+        }
+        fn policy(error: crate::go_policy::GoPolicyError) -> ApiError {
+            use crate::go_policy::GoPolicyError as P;
+            match error {
+                P::Db(error) => error.into(),
+                P::Invalid(_) => ApiError::new(ErrorCode::InvalidRequest),
+                P::Conflict(_) => ApiError::new(ErrorCode::StaleRevision),
+                P::ApprovalConflict(_) => refusal("go_policy_refused"),
+                P::ApprovalNotFound | P::ConversationNotFound => ApiError::new(ErrorCode::NotFound),
+            }
+        }
+        match error {
+            E::Create(error) => (*error).into(),
+            E::Settings(error) => error.into(),
+            E::Submit(error) => error.into(),
+            E::Control(error) => error.into(),
+            E::GoAccount(error) => account(error),
+            E::Named(error) => named(error),
+            E::Policy(error) => policy(error),
+            E::InvalidField(field) => invalid_field(field),
+            E::InvalidState(reason) => refusal(reason),
+            E::AttachmentUnsupported => ApiError::new(ErrorCode::AttachmentUnsupported),
+            E::MachineUnavailable => ApiError::new(ErrorCode::MachineUnavailable),
+            E::CapabilityMissing => ApiError::new(ErrorCode::CapabilityMissing),
+            E::NotFound => ApiError::new(ErrorCode::NotFound),
+            E::IdempotencyConflict => ApiError::new(ErrorCode::IdempotencyConflict),
+            E::Db(error) => error.into(),
+        }
+    }
+}
+
 impl From<crate::conversations::CreateError> for ApiError {
     fn from(e: crate::conversations::CreateError) -> Self {
         use crate::conversations::CreateError as E;
@@ -846,6 +948,7 @@ impl From<crate::conversations::CreateError> for ApiError {
             E::Submit(error) => return (*error).into(),
             // Делегата с родителем создаёт только спавн; у владельца родителя нет.
             E::DomainMismatch => return invalid_field("workdir"),
+            E::Owner(error) => return (*error).into(),
             E::GroupNotFound => ErrorCode::GroupNotFound,
             E::Invalid(field) => return invalid_field(field),
             E::IdempotencyConflict => ErrorCode::IdempotencyConflict,

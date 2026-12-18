@@ -2438,7 +2438,15 @@ async fn apply_body(
             ).bind(execution_id).bind(generation).bind(machine_id).fetch_optional(&mut *conn).await?;
             if owned.is_some() {
                 let outcome = (!fact.outcome.is_empty()).then_some(fact.outcome.as_str());
-                apply_execution_fact(conn, execution_id, to, outcome, correlation_id).await?;
+                apply_execution_fact(
+                    conn,
+                    execution_id,
+                    to,
+                    outcome,
+                    correlation_id,
+                    Some(machine_id),
+                )
+                .await?;
                 // Терминальное исполнение больше не пишет `SJ`: его стоп исчерпан.
                 if matches!(
                     to,
@@ -2487,8 +2495,6 @@ async fn apply_body(
                                 .await?;
                             }
                         }
-                        sqlx::query("update commands set delivery_state = 'completed', completed_at = coalesce(completed_at, now()), result = '{\"started\":true}' where execution_id = $1 and machine_id = $2 and kind in ('start_execution','go_start') and delivery_state <> 'completed'")
-                            .bind(execution_id).bind(machine_id).execute(&mut *conn).await?;
                     } else if matches!(
                         to,
                         ExecutionState::Stopped
@@ -2558,6 +2564,18 @@ async fn apply_body(
                             .await?;
                         }
                     }
+                }
+                if state == to.as_str()
+                    && matches!(
+                        to,
+                        ExecutionState::Running
+                            | ExecutionState::Stopped
+                            | ExecutionState::Failed
+                            | ExecutionState::OwnerLost
+                    )
+                {
+                    emit_named_conversation_for_execution(conn, execution_id, correlation_id)
+                        .await?;
                 }
             }
         }
@@ -3194,6 +3212,7 @@ async fn reject_start(
                 ExecutionState::Failed,
                 Some(executions::FORK_FAILED_OUTCOME),
                 correlation_id,
+                None,
             )
             .await?;
             complete_rejected(conn, command_id, dispatch_attempt, reason).await?;
@@ -3215,6 +3234,7 @@ async fn reject_start(
             ExecutionState::Failed,
             Some(executions::start_rejected_outcome(reason)),
             correlation_id,
+            None,
         )
         .await?;
         // Копия не создавалась: принимать её как готовую и слать уборку нечего.
@@ -3222,7 +3242,12 @@ async fn reject_start(
             mark_worktree_never_created(conn, execution_id, correlation_id).await?;
         }
     }
-    complete_rejected(conn, command_id, dispatch_attempt, reason).await
+    let rejected = complete_rejected(conn, command_id, dispatch_attempt, reason).await;
+    rejected?;
+    if let Some(execution_id) = target.execution_id {
+        emit_named_conversation_for_execution(conn, execution_id, correlation_id).await?;
+    }
+    Ok(())
 }
 
 /// Нативная ветка, чей старт ещё не мог ничего передать: ни один ввод исполнения не
@@ -3333,12 +3358,33 @@ async fn complete_rejected(
     Ok(())
 }
 
+async fn emit_named_conversation_for_execution(
+    conn: &mut PgConnection,
+    execution_id: Uuid,
+    correlation_id: Uuid,
+) -> Result<(), IngestError> {
+    if let Some((conversation_id, owner_id)) = sqlx::query_as::<_, (Uuid, Uuid)>(
+        "select c.id, c.owner_id from conversations c
+           join go_chat_bindings b on b.conversation_id=c.id
+          where c.id=(select conversation_id from executions where id=$1)",
+    )
+    .bind(execution_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    {
+        crate::conversations::emit_attributes(conn, owner_id, conversation_id, correlation_id)
+            .await?;
+    }
+    Ok(())
+}
+
 async fn apply_execution_fact(
     conn: &mut PgConnection,
     execution_id: Uuid,
     to: ExecutionState,
     outcome: Option<&str>,
     correlation_id: Uuid,
+    start_receipt_machine: Option<Uuid>,
 ) -> Result<(), IngestError> {
     let current: Option<(Uuid, String, i64)> =
         sqlx::query_as("select conversation_id, state, generation from executions where id = $1")
@@ -3365,7 +3411,23 @@ async fn apply_execution_fact(
             .await?
             .unwrap_or(false),
         };
-    match executions::set_state_in_tx(conn, execution_id, to, outcome, correlation_id).await {
+    let transition = if let Some(machine_id) = start_receipt_machine
+        && to == ExecutionState::Running
+        && outcome != Some(canterlot_proto::OWNER_RECLAIMED)
+    {
+        executions::set_state_in_tx_with_start_receipt(
+            conn,
+            execution_id,
+            to,
+            outcome,
+            correlation_id,
+            machine_id,
+        )
+        .await
+    } else {
+        executions::set_state_in_tx(conn, execution_id, to, outcome, correlation_id).await
+    };
+    match transition {
         Ok(()) => {
             if wakes_input {
                 crate::hibernate::wake_in_tx(conn, conversation_id, correlation_id).await?;
@@ -4919,6 +4981,7 @@ async fn apply_owner_reclaimed(
         target,
         Some(canterlot_proto::OWNER_RECLAIMED),
         correlation_id,
+        None,
     )
     .await?;
     sqlx::query(

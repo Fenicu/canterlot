@@ -147,7 +147,8 @@ fn control_error(error: control::ControlError) -> ToolError {
         E::IdempotencyConflict
         | E::InvalidRequest { .. }
         | E::CodexSandboxUnavailable
-        | E::GuardedCopy => ToolError::new(ToolErrorCode::InvalidArguments),
+        | E::GuardedCopy
+        | E::AttachmentUnsupported => ToolError::new(ToolErrorCode::InvalidArguments),
         E::Db(error) => error.into(),
     }
 }

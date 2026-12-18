@@ -2304,6 +2304,66 @@ async fn execution_running_completes_start_command_and_records_native_id(
     Ok(())
 }
 
+#[tokio::test]
+async fn execution_running_with_invalid_outcome_does_not_complete_start() -> TestResult {
+    let pool = testkit::db().await;
+    let seed = testkit::seed(&pool).await;
+    let execution = start_only(&pool, &seed).await;
+    let mut invalid = execution_fact(execution.execution_id, execution.generation, "running");
+    if let record_body::Body::ExecutionState(fact) = &mut invalid {
+        fact.outcome = "invalid_outcome".into();
+    }
+    Ingest::new(pool.clone())
+        .apply_batch(
+            seed.machine_id,
+            &seed.credential_digest(),
+            JournalKind::Sj,
+            &batch(
+                Uuid::now_v7(),
+                vec![
+                    execution_fact(execution.execution_id, execution.generation, "starting"),
+                    invalid,
+                ],
+            ),
+        )
+        .await?;
+    let state: String = sqlx::query_scalar("select state from executions where id=$1")
+        .bind(execution.execution_id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(state, "starting");
+    let command = command_result(&pool, execution.command_id).await;
+    assert_eq!(command.0, "pending");
+    assert!(command.2.is_none());
+    let running_events: i64 = sqlx::query_scalar(
+        "select count(*) from events where execution_id=$1 and kind='execution_state_changed'
+            and payload->>'state'='running'",
+    )
+    .bind(execution.execution_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(running_events, 0);
+    Ingest::new(pool.clone())
+        .apply_batch(
+            seed.machine_id,
+            &seed.credential_digest(),
+            JournalKind::Sj,
+            &batch(
+                Uuid::now_v7(),
+                vec![execution_fact(
+                    execution.execution_id,
+                    execution.generation,
+                    "running",
+                )],
+            ),
+        )
+        .await?;
+    let command = command_result(&pool, execution.command_id).await;
+    assert_eq!(command.0, "completed");
+    assert_eq!(command.2, Some(json!({"started": true})));
+    Ok(())
+}
+
 async fn terminal_execution_completes_stop_and_interrupt_commands(pool: PgPool) -> TestResult {
     for (state, outcome) in [("stopped", "normal_exit"), ("failed", "crashed")] {
         let (seed, execution, _) = setup(&pool).await;

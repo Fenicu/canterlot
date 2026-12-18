@@ -136,20 +136,42 @@ async fn start_execution(
     IdempotencyKey(key): IdempotencyKey,
     Correlation(c): Correlation,
 ) -> Result<(StatusCode, Json<crate::executions::StartedExecution>), ApiError> {
+    let named = crate::go_owner::is_named(&s.pool, id).await?;
+    if named && !s.release.go_execution() {
+        return Err(ApiError::new(ErrorCode::CapabilityMissing));
+    }
     require_instructions_capability(&s, o.owner_id, id).await?;
-    require_model_auth(&s, o.owner_id, id).await?;
-    let value = crate::executions::start_with_key(
-        &s.pool,
-        o.owner_id,
-        id,
-        &key,
-        (false, false),
-        c,
-        #[cfg(feature = "fault-injection")]
-        &s.scheduler.faults,
-    )
-    .await
-    .map_err(ApiError::from);
+    let value = if named {
+        crate::go_owner::start_or_resume_owner(
+            &s.pool,
+            o.owner_id,
+            id,
+            &key,
+            false,
+            false,
+            &crate::go_owner::OwnerCallContext {
+                correlation_id: c,
+                limits: &s.limits,
+                registry: &s.registry,
+            },
+        )
+        .await
+        .map_err(ApiError::from)
+    } else {
+        require_model_auth(&s, o.owner_id, id).await?;
+        crate::executions::start_with_key(
+            &s.pool,
+            o.owner_id,
+            id,
+            &key,
+            (false, false),
+            c,
+            #[cfg(feature = "fault-injection")]
+            &s.scheduler.faults,
+        )
+        .await
+        .map_err(ApiError::from)
+    };
     let value = deleted_or(&s, o.owner_id, id, value).await?;
     s.dispatcher.trigger(id);
     Ok((StatusCode::CREATED, Json(value)))
@@ -163,20 +185,42 @@ async fn resume(
     Correlation(c): Correlation,
     ApiJson(body): ApiJson<ResumeBody>,
 ) -> Result<(StatusCode, Json<crate::executions::StartedExecution>), ApiError> {
+    let named = crate::go_owner::is_named(&s.pool, id).await?;
+    if named && !s.release.go_execution() {
+        return Err(ApiError::new(ErrorCode::CapabilityMissing));
+    }
     require_instructions_capability(&s, o.owner_id, id).await?;
-    require_model_auth(&s, o.owner_id, id).await?;
-    let value = crate::executions::start_with_key(
-        &s.pool,
-        o.owner_id,
-        id,
-        &key,
-        (true, body.continue_queue),
-        c,
-        #[cfg(feature = "fault-injection")]
-        &s.scheduler.faults,
-    )
-    .await
-    .map_err(ApiError::from);
+    let value = if named {
+        crate::go_owner::start_or_resume_owner(
+            &s.pool,
+            o.owner_id,
+            id,
+            &key,
+            true,
+            body.continue_queue,
+            &crate::go_owner::OwnerCallContext {
+                correlation_id: c,
+                limits: &s.limits,
+                registry: &s.registry,
+            },
+        )
+        .await
+        .map_err(ApiError::from)
+    } else {
+        require_model_auth(&s, o.owner_id, id).await?;
+        crate::executions::start_with_key(
+            &s.pool,
+            o.owner_id,
+            id,
+            &key,
+            (true, body.continue_queue),
+            c,
+            #[cfg(feature = "fault-injection")]
+            &s.scheduler.faults,
+        )
+        .await
+        .map_err(ApiError::from)
+    };
     let value = deleted_or(&s, o.owner_id, id, value).await?;
     s.dispatcher.trigger(id);
     Ok((StatusCode::CREATED, Json(value)))
@@ -191,6 +235,8 @@ pub struct SubmitBody {
     /// Устройство, отправившее текст из композера: свой `draft_changed` оно игнорирует.
     #[serde(default)]
     device_id: Option<String>,
+    /// Необязательное намерение подписки Go: у именованного чата должно совпасть с закреплённым.
+    go_intent: Option<crate::go_intent::GoIntentInput>,
 }
 #[utoipa::path(post,path="/api/v1/conversations/{id}/inputs",tag="conversations",params(("id"=Uuid,Path),("Idempotency-Key"=String,Header)),request_body=SubmitBody,responses((status=201,description="Сообщение в очереди",body=crate::delivery::SubmittedInput)))]
 async fn submit(
@@ -201,22 +247,39 @@ async fn submit(
     Correlation(c): Correlation,
     ApiJson(body): ApiJson<SubmitBody>,
 ) -> Result<(StatusCode, Json<crate::delivery::SubmittedInput>), ApiError> {
-    let result = conversations::submit_message_with_device(
-        &s.pool,
-        conversations::SubmitMessage {
-            owner_id: o.owner_id,
-            conversation_id: id,
-            key,
-            content: body.content,
-            attachment_ids: body.attachment_ids,
-            retry_of: body.retry_of,
-            received_at: chrono::Utc::now(),
-        },
-        c,
-        body.device_id,
-    )
-    .await
-    .map_err(ApiError::from);
+    let request = conversations::SubmitMessage {
+        owner_id: o.owner_id,
+        conversation_id: id,
+        key,
+        content: body.content,
+        attachment_ids: body.attachment_ids,
+        retry_of: body.retry_of,
+        received_at: chrono::Utc::now(),
+    };
+    let named = crate::go_owner::is_named(&s.pool, id).await?;
+    if named && !s.release.go_execution() {
+        return Err(ApiError::new(ErrorCode::CapabilityMissing));
+    }
+    let result = if named {
+        crate::go_owner::submit_owner_message(
+            &s.pool,
+            request,
+            c,
+            body.device_id,
+            body.go_intent,
+            &s.limits,
+            &s.registry,
+        )
+        .await
+        .map_err(ApiError::from)
+    } else {
+        if body.go_intent.is_some() {
+            return Err(invalid_field("go_intent"));
+        }
+        conversations::submit_message_with_device(&s.pool, request, c, body.device_id)
+            .await
+            .map_err(ApiError::from)
+    };
     let result = deleted_or(&s, o.owner_id, id, result).await?;
     s.dispatcher.trigger(id);
     Ok((StatusCode::CREATED, Json(result)))
@@ -230,9 +293,23 @@ async fn settings(
     Correlation(c): Correlation,
     ApiJson(patch): ApiJson<conversations::SettingsPatch>,
 ) -> Result<Json<conversations::SettingsView>, ApiError> {
-    let result = conversations::change_settings(&s.pool, o.owner_id, id, &key, patch, c)
-        .await
-        .map_err(ApiError::from);
+    if crate::go_owner::is_named(&s.pool, id).await? && !s.release.go_execution() {
+        return Err(ApiError::new(ErrorCode::CapabilityMissing));
+    }
+    let result = crate::go_owner::change_owner_settings(
+        &s.pool,
+        o.owner_id,
+        id,
+        &key,
+        patch,
+        &crate::go_owner::OwnerCallContext {
+            correlation_id: c,
+            limits: &s.limits,
+            registry: &s.registry,
+        },
+    )
+    .await
+    .map_err(ApiError::from);
     let view = deleted_or(&s, o.owner_id, id, result).await?;
     // Сверка удержаний при смене модели могла освободить очередь: сигнал выдаче.
     s.dispatcher.trigger(id);
@@ -478,17 +555,39 @@ async fn send_now(
             .fetch_optional(&s.pool)
             .await?;
     let capabilities = machine_id.map(|machine| s.registry.capabilities(machine));
-    let result = crate::delivery::control::request_send_now(
-        &s.pool,
-        o.owner_id,
-        id,
-        input_id,
-        &key,
-        c,
-        &capabilities.unwrap_or_default(),
-    )
-    .await
-    .map_err(ApiError::from);
+    let named = crate::go_owner::is_named(&s.pool, id).await?;
+    if named && !s.release.go_execution() {
+        return Err(ApiError::new(ErrorCode::CapabilityMissing));
+    }
+    let result = if named {
+        crate::go_owner::request_send_now_named(
+            &s.pool,
+            o.owner_id,
+            id,
+            input_id,
+            &key,
+            &capabilities.unwrap_or_default(),
+            &crate::go_owner::OwnerCallContext {
+                correlation_id: c,
+                limits: &s.limits,
+                registry: &s.registry,
+            },
+        )
+        .await
+        .map_err(ApiError::from)
+    } else {
+        crate::delivery::control::request_send_now(
+            &s.pool,
+            o.owner_id,
+            id,
+            input_id,
+            &key,
+            c,
+            &capabilities.unwrap_or_default(),
+        )
+        .await
+        .map_err(ApiError::from)
+    };
     Ok(Json(deleted_or(&s, o.owner_id, id, result).await?))
 }
 
@@ -942,6 +1041,8 @@ pub struct CreateBody {
     /// Исполнителя выбирает политика маршрутизации владельца; без `resume_native_id` и
     /// `branch_from`.
     pub route: Option<RouteChoice>,
+    /// Необязательный выбор именованной подписки Go для прямого или маршрутного запуска.
+    pub go_intent: Option<crate::go_intent::GoIntentInput>,
     pub permission_mode: Option<String>,
     pub instruction_profile: Option<String>,
     pub title: Option<String>,
@@ -996,6 +1097,13 @@ async fn create(
     ApiJson(b): ApiJson<CreateBody>,
 ) -> Result<(StatusCode, Json<Created>), ApiError> {
     let route = b.route;
+    let go_intent = b.go_intent;
+    if route.is_none() && go_intent.is_some() && b.branch_from.is_some() {
+        return Err(invalid_field("go_intent"));
+    }
+    if route.is_none() && go_intent.is_some() && !s.release.go_execution() {
+        return Err(ApiError::new(ErrorCode::CapabilityMissing));
+    }
     let (harness, model, effort) = match (&route, b.harness, b.model, b.effort) {
         (None, Some(harness), Some(model), Some(effort)) => (harness, model, effort),
         (Some(choice), None, None, None)
@@ -1015,9 +1123,19 @@ async fn create(
         (None, _, None, _) => return Err(invalid_field("model")),
         (None, ..) => return Err(invalid_field("effort")),
     };
+    // Ветка от именованного чата отклоняется раньше проверки старого входа:
+    // история именованного профиля не копируется другой сессией.
+    if route.is_none()
+        && go_intent.is_none()
+        && let Some(from) = &b.branch_from
+        && crate::go_owner::is_named(&s.pool, from.conversation_id).await?
+    {
+        return Err(crate::branches::BranchError::NamedProfile.into());
+    }
     // Явный запуск на модели с потерянным входом отказывает так же, как делегат: приложение
     // по этому коду показывает «Войти в OpenCode». Маршрут пропускает такого провайдера сам.
     if route.is_none()
+        && go_intent.is_none()
         && crate::opencode_login::model_auth_required(&s.pool, b.machine_id, &harness, &model)
             .await?
     {
@@ -1045,15 +1163,24 @@ async fn create(
         canonical_workdir: false,
     };
     let result = match route {
-        None => conversations::create(&s.pool, &key, request, &s.limits, c, &registry).await?,
+        None => match go_intent {
+            Some(intent) => {
+                crate::go_owner::create_owner_direct(
+                    &s.pool, &key, request, intent, &s.limits, c, &registry,
+                )
+                .await?
+            }
+            None => conversations::create(&s.pool, &key, request, &s.limits, c, &registry).await?,
+        },
         Some(choice) => {
             let settings = RouteSettings {
                 enabled: s.routing_enabled,
+                go_execution: s.release.go_execution(),
                 stale: s.routing_stale,
                 guards: s.guards.clone(),
             };
             conversations::create_routed(
-                &s.pool, &key, request, choice, settings, &s.limits, c, &registry,
+                &s.pool, &key, request, choice, go_intent, settings, &s.limits, c, &registry,
             )
             .await?
         }

@@ -228,6 +228,33 @@ pub struct PlaceGoChatRequest<'a> {
     pub context: &'a NamedValidationContext,
 }
 
+/// Владельческое создание именованного чата: прямой выбор модели или
+/// маршрут политики. Выбор заново пересчитывается под замками владельца,
+/// машины и пар, чат создаётся без выдуманного первого сообщения.
+pub enum OwnerGoSelection<'a> {
+    Route(&'a GoRouteQuery),
+    Direct(&'a GoDirectQuery),
+}
+
+pub struct PlaceOwnerGoChatRequest<'a> {
+    pub selection: OwnerGoSelection<'a>,
+    pub template: NewConversation,
+    pub limits: LimitsConfig,
+    pub registry: &'a Registry,
+    pub correlation_id: Uuid,
+    pub context: &'a NamedValidationContext,
+}
+
+pub enum PlacedOwnerGoChat {
+    Named {
+        created: Created,
+        decision: Decision,
+    },
+    Legacy {
+        decision: Decision,
+    },
+}
+
 pub struct SubmitGoInputRequest<'a> {
     pub input: SubmitInput,
     pub choice: &'a AuthorizedGoChoice,
@@ -2305,9 +2332,97 @@ async fn place_pinned_chat_inner(
     .await
 }
 
-pub async fn submit_go_input_in_tx(
+/// Разместить именованный чат владельца. Вызывающий уже открыл транзакцию
+/// владельца; выбор и проверка объявлений идут в ней под общими замками, а
+/// создание чата не добавляет первого ввода.
+pub async fn place_owner_chat_in_tx(
+    conn: &mut PgConnection,
+    request: PlaceOwnerGoChatRequest<'_>,
+) -> Result<PlacedOwnerGoChat, GoAccountError> {
+    let PlaceOwnerGoChatRequest {
+        selection,
+        mut template,
+        limits,
+        registry,
+        correlation_id,
+        context,
+    } = request;
+    let selected = match selection {
+        OwnerGoSelection::Route(query) => {
+            select_named_route_locked_inner(conn, query, None, context, RouteShape::Policy, false)
+                .await?
+        }
+        OwnerGoSelection::Direct(direct) => {
+            let mut request = direct.request.clone();
+            request.task_type = "__direct".to_owned();
+            let query = GoRouteQuery {
+                owner_id: direct.owner_id,
+                machine_id: direct.machine_id,
+                request,
+                intents: vec![direct.intent.clone()],
+                actor: direct.actor,
+                now: direct.now,
+                stale: direct.stale,
+                force_busy: Vec::new(),
+                schedule_rules: None,
+            };
+            select_named_route_locked_inner(
+                conn,
+                &query,
+                None,
+                context,
+                RouteShape::Direct {
+                    harness: &direct.harness,
+                    model: &direct.model,
+                    effort: direct.effort.as_deref(),
+                },
+                false,
+            )
+            .await?
+        }
+    };
+    let (decision, selected_choice) = match selected.route {
+        Ok(value) => value,
+        Err(error) => return Err(GoAccountError::Route(error)),
+    };
+    let Some(selected_choice) = selected_choice else {
+        return Ok(PlacedOwnerGoChat::Legacy { decision });
+    };
+    let owner_id = selected_choice.choice.owner_id;
+    let machine_id = selected_choice.choice.machine_id;
+    if template.instruction_profile.is_none() {
+        template.instruction_profile = decision.preset.clone();
+    }
+    template.owner_id = owner_id;
+    template.machine_id = machine_id;
+    template.harness = selected_choice.choice.harness.clone();
+    template.model = selected_choice.choice.model.clone();
+    template.effort = decision.effort.clone();
+    let turn = NamedTurnContext::placement(
+        owner_id,
+        Actor::Owner,
+        NamedPolicyOrigin::NewChat,
+        &selected_choice.intent,
+        None,
+    )?;
+    let named_context = context.clone().with_turn(Some(turn));
+    let created = crate::go_named::create_chat_in_tx(
+        conn,
+        template,
+        &selected_choice.choice,
+        limits,
+        correlation_id,
+        registry,
+        &named_context,
+    )
+    .await?;
+    Ok(PlacedOwnerGoChat::Named { created, decision })
+}
+
+async fn submit_go_input_with_owner_hash_in_tx(
     conn: &mut PgConnection,
     request: SubmitGoInputRequest<'_>,
+    owner_request_hash: Option<&[u8]>,
 ) -> Result<SubmittedInput, GoAccountError> {
     let SubmitGoInputRequest {
         input: req,
@@ -2351,15 +2466,31 @@ pub async fn submit_go_input_in_tx(
     let turn =
         NamedTurnContext::placement(choice.owner_id, actor, origin, &intent, approval.as_ref())?;
     let named_context = context.clone().with_turn(Some(turn));
-    let submitted = crate::go_named::submit_input_with_effort_in_tx(
-        conn,
-        &req,
-        choice,
-        now,
-        &named_context,
-        target_effort.as_deref(),
-    )
-    .await?;
+    let submitted = match owner_request_hash {
+        Some(owner_request_hash) => {
+            crate::go_named::submit_owner_input_with_effort_in_tx(
+                conn,
+                &req,
+                choice,
+                now,
+                &named_context,
+                target_effort.as_deref(),
+                owner_request_hash,
+            )
+            .await?
+        }
+        None => {
+            crate::go_named::submit_input_with_effort_in_tx(
+                conn,
+                &req,
+                choice,
+                now,
+                &named_context,
+                target_effort.as_deref(),
+            )
+            .await?
+        }
+    };
     let pair = QuotaPair::new(GO_SUBSCRIPTION, &choice.account)
         .map_err(|_| GoAccountError::Invalid("turn_pair"))?;
     let registration = TurnRegistration {
@@ -2393,6 +2524,21 @@ pub async fn submit_go_input_in_tx(
         .await?;
     }
     Ok(submitted)
+}
+
+pub async fn submit_go_input_in_tx(
+    conn: &mut PgConnection,
+    request: SubmitGoInputRequest<'_>,
+) -> Result<SubmittedInput, GoAccountError> {
+    submit_go_input_with_owner_hash_in_tx(conn, request, None).await
+}
+
+pub async fn submit_owner_go_input_in_tx(
+    conn: &mut PgConnection,
+    request: SubmitGoInputRequest<'_>,
+    owner_request_hash: &[u8],
+) -> Result<SubmittedInput, GoAccountError> {
+    submit_go_input_with_owner_hash_in_tx(conn, request, Some(owner_request_hash)).await
 }
 
 #[cfg(test)]

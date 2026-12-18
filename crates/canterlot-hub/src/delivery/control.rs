@@ -87,6 +87,9 @@ pub enum ControlError {
     /// Разговор — защищённая родная копия: работа модели обычным путём запрещена.
     #[error("guarded copy is protected")]
     GuardedCopy,
+    /// Вложение в правку именованного ввода не переносится безопасно.
+    #[error("attachment unsupported")]
+    AttachmentUnsupported,
     #[error(transparent)]
     Db(#[from] sqlx::Error),
 }
@@ -1599,6 +1602,11 @@ pub async fn request_edit_input(
                 lookup(&mut *conn, owner_id, &idempotency_key, OPERATION, &hash).await?
             {
                 return Ok(outcome);
+            }
+            if !attachment_ids.is_empty()
+                && crate::go_named::is_named_conversation_in_tx(&mut *conn, conversation_id).await?
+            {
+                return Err(ControlError::AttachmentUnsupported);
             }
             if queue.closed {
                 return Err(ControlError::InvalidRequest {

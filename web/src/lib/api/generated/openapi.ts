@@ -4055,6 +4055,7 @@ export interface components {
             color?: string | null;
             crunch?: components["schemas"]["CrunchSetting"];
             effort?: string | null;
+            go_intent?: components["schemas"]["GoIntentInput"] | null;
             group_ids?: string[];
             /** @description `harness`, `model` и `effort` обязательны без `route` и запрещены с ним. */
             harness?: string | null;
@@ -4102,6 +4103,10 @@ export interface components {
             /** Format: uuid */
             conversation_id: string;
             execution?: components["schemas"]["StartedExecution"] | null;
+            /** @description Назначенная публичная подписка Go; пусто у прежнего пути. */
+            go_account?: string | null;
+            /** @description Воркер уже подтвердил старт назначенной подписки. */
+            go_confirmed?: boolean;
         };
         CreatedAttachment: components["schemas"]["AttachmentRecord"] & {
             upload: components["schemas"]["UploadOffer"];
@@ -4387,7 +4392,7 @@ export interface components {
             error: components["schemas"]["ErrorBody"];
         };
         /** @enum {string} */
-        ErrorReason: "closed_without_decision" | "generation_advanced" | "invalid_idempotency_key" | "input_not_queued" | "no_running_turn" | "hung_episode_resolved" | "request_open" | "compacting" | "unsupported_harness" | "named_conversation" | "capability_missing" | "revision_conflict" | "steer_in_flight" | "empty_content" | "content_too_long" | "objective_required" | "objective_invalid" | "objective_unexpected" | "budget_invalid" | "attachment_unavailable" | "attachment_not_ready" | "attachment_not_found" | "run_in_progress" | "no_live_execution" | "conversation_closed" | "nul_character" | "spawn_refused" | "side_of_side" | "side_not_started" | "side_parent_busy" | "branch_side_chat" | "branch_not_owner_input" | "branch_input_not_delivered" | "branch_input_rewound" | "rewind_retiring" | "rewind_unseeded" | "command_in_flight" | "side_chat" | "not_owner_input" | "not_delivered" | "input_rewound" | "steer_into_foreign_turn" | "turn_running" | "queue_not_empty" | "unconfirmed_delivery" | "compaction_open" | "rewind_unresolved" | "secret_request_open" | "background_work" | "not_startable" | "rewind_stale" | "rewind_dispatched" | "logout" | "owner" | "others" | "password_changed" | "idle" | "server" | "limit" | "cascade";
+        ErrorReason: "closed_without_decision" | "generation_advanced" | "invalid_idempotency_key" | "input_not_queued" | "no_running_turn" | "hung_episode_resolved" | "request_open" | "compacting" | "unsupported_harness" | "named_conversation" | "capability_missing" | "revision_conflict" | "steer_in_flight" | "empty_content" | "content_too_long" | "objective_required" | "objective_invalid" | "objective_unexpected" | "budget_invalid" | "attachment_unavailable" | "attachment_not_ready" | "attachment_not_found" | "run_in_progress" | "no_live_execution" | "conversation_closed" | "nul_character" | "spawn_refused" | "side_of_side" | "side_not_started" | "side_parent_busy" | "branch_side_chat" | "branch_not_owner_input" | "branch_input_not_delivered" | "branch_input_rewound" | "rewind_retiring" | "rewind_unseeded" | "command_in_flight" | "side_chat" | "not_owner_input" | "not_delivered" | "input_rewound" | "steer_into_foreign_turn" | "turn_running" | "queue_not_empty" | "unconfirmed_delivery" | "compaction_open" | "rewind_unresolved" | "secret_request_open" | "background_work" | "not_startable" | "rewind_stale" | "rewind_dispatched" | "logout" | "owner" | "others" | "password_changed" | "idle" | "server" | "limit" | "cascade" | "go_binding_conflict" | "go_declaration_changed" | "go_pair_conflict" | "go_policy_refused" | "go_quota_blocked" | "go_rotation_blocked" | "go_pricing_unavailable" | "go_model_not_declared" | "go_intent_mismatch" | "go_branch_unsupported" | "go_side_unsupported";
         /** @enum {string} */
         ErrorScope: "browser" | "auth" | "hub_db" | "delivery" | "worker_disk" | "cli_start" | "adapter_protocol" | "agent_service";
         Evidence: {
@@ -8383,12 +8388,17 @@ export interface components {
             content: components["schemas"]["ContentBlock"][];
             /** @description Устройство, отправившее текст из композера: свой `draft_changed` оно игнорирует. */
             device_id?: string | null;
+            go_intent?: components["schemas"]["GoIntentInput"] | null;
             /** Format: uuid */
             retry_of?: string | null;
         };
         SubmittedInput: {
             /** Format: uuid */
             command_id: string;
+            /** @description Назначенная публичная подписка Go; пусто у прежнего пути. */
+            go_account?: string | null;
+            /** @description Воркер уже подтвердил старт назначенной подписки. */
+            go_confirmed?: boolean;
             /** Format: uuid */
             input_id: string;
             /** Format: int64 */

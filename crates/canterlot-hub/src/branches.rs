@@ -244,6 +244,8 @@ pub enum BranchError {
     NotDelivered,
     #[error("input is rewound")]
     InputRewound,
+    #[error("named go conversation cannot be copied")]
+    NamedProfile,
     #[error("database error")]
     Db(#[from] sqlx::Error),
 }
@@ -1058,6 +1060,9 @@ pub async fn preview(
     model: Option<&str>,
     capabilities: &[String],
 ) -> Result<BranchPreview, BranchError> {
+    if crate::go_named::is_named_conversation_in_tx(&mut *conn, conversation_id).await? {
+        return Err(BranchError::NamedProfile);
+    }
     let derived = derive(conn, owner_id, conversation_id, input_id).await?;
     let harness = harness.unwrap_or(&derived.harness);
     let model = model.unwrap_or(&derived.model);
@@ -1442,6 +1447,10 @@ pub(crate) async fn create_in_tx(
     let owner_id = req.owner_id;
     // Владелец раньше строк разговоров: тот же порядок у создания, удаления и архивации.
     conversations::lock_owner(conn, owner_id).await?;
+    // Именованный профиль не переносит историю в другую ветку или вход.
+    if crate::go_named::is_named_conversation_in_tx(&mut *conn, from.conversation_id).await? {
+        return Err(CreateError::Branch(BranchError::NamedProfile));
+    }
     // Текстовый путь от защищённой копии не строится: её префикс не уходит
     // ни в новую ветку, ни в боковую копию обычным путём.
     if crate::guarded_copy::is_guarded_in_tx(conn, from.conversation_id).await? {

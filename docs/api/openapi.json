@@ -23003,6 +23003,17 @@
               "null"
             ]
           },
+          "go_intent": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GoIntentInput",
+                "description": "Необязательный выбор именованной подписки Go для прямого или маршрутного запуска."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "group_ids": {
             "type": "array",
             "items": {
@@ -23190,6 +23201,17 @@
                 "type": "null"
               }
             ]
+          },
+          "go_account": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Назначенная публичная подписка Go; пусто у прежнего пути."
+          },
+          "go_confirmed": {
+            "type": "boolean",
+            "description": "Воркер уже подтвердил старт назначенной подписки."
           }
         }
       },
@@ -24247,7 +24269,18 @@
           "idle",
           "server",
           "limit",
-          "cascade"
+          "cascade",
+          "go_binding_conflict",
+          "go_declaration_changed",
+          "go_pair_conflict",
+          "go_policy_refused",
+          "go_quota_blocked",
+          "go_rotation_blocked",
+          "go_pricing_unavailable",
+          "go_model_not_declared",
+          "go_intent_mismatch",
+          "go_branch_unsupported",
+          "go_side_unsupported"
         ]
       },
       "ErrorScope": {
@@ -37405,6 +37438,17 @@
             ],
             "description": "Устройство, отправившее текст из композера: свой `draft_changed` оно игнорирует."
           },
+          "go_intent": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GoIntentInput",
+                "description": "Необязательное намерение подписки Go: у именованного чата должно совпасть с закреплённым."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "retry_of": {
             "type": [
               "string",
@@ -37427,6 +37471,17 @@
           "command_id": {
             "type": "string",
             "format": "uuid"
+          },
+          "go_account": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Назначенная публичная подписка Go; пусто у прежнего пути."
+          },
+          "go_confirmed": {
+            "type": "boolean",
+            "description": "Воркер уже подтвердил старт назначенной подписки."
           },
           "input_id": {
             "type": "string",
