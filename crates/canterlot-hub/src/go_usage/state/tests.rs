@@ -1199,14 +1199,21 @@ async fn hard_auth_failure_persists_timeout_source_invalidation_and_ignored_repl
         )
         .await?,
     );
-    let mut wrong_source = success_reply(&matching_poll);
+    let matching_fetched = matching_poll.hub_started_at + Duration::seconds(2);
+    let matching_success = result_with(
+        &matching_poll,
+        matching_fetched,
+        wire_window(WindowStatus::Ok, 30, matching_fetched + Duration::hours(4)),
+        wire_window(
+            WindowStatus::RateLimited,
+            99,
+            matching_fetched + Duration::days(6),
+        ),
+        wire_window(WindowStatus::Ok, 100, matching_fetched + Duration::days(30)),
+    );
+    let mut wrong_source = matching_success.clone();
     wrong_source.profile_id = PROFILE_A.to_string();
-    let wrong_reply = record(
-        &pool,
-        trust(OWNER, conn_a, at(331), at(600)),
-        &wrong_source,
-    )
-    .await?;
+    let wrong_reply = record(&pool, trust(OWNER, conn_a, at(331), at(600)), &wrong_source).await?;
     assert!(matches!(
         wrong_reply,
         RecordedPollReply::Ignored(IgnoreReason::Mismatched)
@@ -1220,7 +1227,7 @@ async fn hard_auth_failure_persists_timeout_source_invalidation_and_ignored_repl
     let recovered = record(
         &pool,
         trust(OWNER, conn_a, at(332), at(600)),
-        &success_reply(&matching_poll),
+        &matching_success,
     )
     .await?;
     assert!(matches!(recovered, RecordedPollReply::Published { .. }));
@@ -1272,8 +1279,12 @@ async fn hard_failure_is_pair_isolated_and_timeout_alone_is_not_hard() -> TestRe
         &failure_reply(&poll_b, GoUsagePollFailureCode::Timeout, None),
     )
     .await?;
-    let state_a = read_state(&pool, OWNER, "account-a").await?.expect("state a");
-    let state_b = read_state(&pool, OWNER, "account-b").await?.expect("state b");
+    let state_a = read_state(&pool, OWNER, "account-a")
+        .await?
+        .expect("state a");
+    let state_b = read_state(&pool, OWNER, "account-b")
+        .await?
+        .expect("state b");
     assert!(matches!(
         crate::go_accounts::hard_access_block_from_state(Some(&state_a)),
         Some(crate::session_tools::go_selection::HardAccessBlock::AuthUnavailable)
@@ -1283,10 +1294,7 @@ async fn hard_failure_is_pair_isolated_and_timeout_alone_is_not_hard() -> TestRe
         None,
         "timeout alone must not be hard access"
     );
-    assert_eq!(
-        stored_hard_code(&pool, OWNER, "account-b").await?,
-        None
-    );
+    assert_eq!(stored_hard_code(&pool, OWNER, "account-b").await?, None);
 
     request(&pool, OWNER, "account-b", at(300)).await?;
     let recovered_b = started(
@@ -1327,7 +1335,9 @@ async fn hard_failure_is_pair_isolated_and_timeout_alone_is_not_hard() -> TestRe
         binding_revision: REVISION_B,
     };
     set_source(&pool, OWNER, "account-b", clean_rotation, at(605)).await?;
-    let state_b = read_state(&pool, OWNER, "account-b").await?.expect("state b");
+    let state_b = read_state(&pool, OWNER, "account-b")
+        .await?
+        .expect("state b");
     assert_eq!(
         state_b
             .last_failure

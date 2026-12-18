@@ -49,6 +49,10 @@ fn at(seconds: i64) -> DateTime<Utc> {
     Utc::now() - ChronoDuration::seconds(60) + ChronoDuration::seconds(seconds)
 }
 
+fn whole_micros(value: DateTime<Utc>) -> DateTime<Utc> {
+    value - ChronoDuration::nanoseconds(i64::from(value.timestamp_subsec_nanos() % 1000))
+}
+
 fn profile_for(account: &str) -> Uuid {
     match account {
         ACC_A => Uuid::from_u128(0x4820_0000_0000_7000_8000_0000_0000_1011),
@@ -1815,8 +1819,8 @@ async fn migration_0213_backfills_known_hard_failures_and_preserves_reporting(
     };
     old.run(&pool).await?;
     let owner = crate::testkit::seed(&pool).await.owner_id;
-    let failed_at = at(5);
-    let due_at = at(300);
+    let failed_at = whole_micros(at(5));
+    let due_at = whole_micros(at(300));
     for (account, code, attempt, retry) in [
         (
             "go-auth",
@@ -1923,24 +1927,17 @@ async fn migration_0213_backfills_known_hard_failures_and_preserves_reporting(
         ),
         ("go-clean", None, None, None, None, None, None),
     ];
-    for (
-        account,
-        last_code,
-        hard_code,
-        attempt,
-        retry_after,
-        failure_at,
-        next_due,
-    ) in expected
-    {
-        let row: (
-            Option<String>,
-            Option<String>,
-            Option<i64>,
-            Option<i32>,
-            Option<DateTime<Utc>>,
-            Option<DateTime<Utc>>,
-        ) = sqlx::query_as(
+    #[derive(sqlx::FromRow)]
+    struct MigrationRow {
+        last_failure_code: Option<String>,
+        hard_failure_code: Option<String>,
+        last_failure_attempt: Option<i64>,
+        last_failure_retry_after_seconds: Option<i32>,
+        last_failure_at: Option<DateTime<Utc>>,
+        next_due_at: Option<DateTime<Utc>>,
+    }
+    for (account, last_code, hard_code, attempt, retry_after, failure_at, next_due) in expected {
+        let row: MigrationRow = sqlx::query_as(
             "select last_failure_code, hard_failure_code, last_failure_attempt,
                     last_failure_retry_after_seconds, last_failure_at, next_due_at
                from go_usage_poll_state
@@ -1951,17 +1948,22 @@ async fn migration_0213_backfills_known_hard_failures_and_preserves_reporting(
         .fetch_one(&pool)
         .await?;
         assert_eq!(
-            row,
-            (
-                last_code.map(str::to_owned),
-                hard_code.map(str::to_owned),
-                attempt,
-                retry_after,
-                failure_at,
-                next_due,
-            ),
-            "migration row preservation for {account}"
+            row.last_failure_code,
+            last_code.map(str::to_owned),
+            "{account}"
         );
+        assert_eq!(
+            row.hard_failure_code,
+            hard_code.map(str::to_owned),
+            "{account}"
+        );
+        assert_eq!(row.last_failure_attempt, attempt, "{account}");
+        assert_eq!(
+            row.last_failure_retry_after_seconds, retry_after,
+            "{account}"
+        );
+        assert_eq!(row.last_failure_at, failure_at, "{account}");
+        assert_eq!(row.next_due_at, next_due, "{account}");
     }
 
     for invalid in ["wire_timeout", "source_changed"] {
