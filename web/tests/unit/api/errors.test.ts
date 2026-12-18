@@ -269,7 +269,7 @@ describe("api/errors", () => {
 
   it("named_conversation_explains_the_named_chat_restriction", () => {
     expect(REASON_TEXT.named_conversation).toBe(
-      "Сессия привязана к именованному профилю OpenCode Go: обычные отправка и запуск недоступны",
+      "Это действие недоступно в чате с закреплённой подпиской OpenCode Go",
     );
     expect(
       errorText(
