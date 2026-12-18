@@ -33,6 +33,17 @@ impl<E: std::fmt::Debug> Outcome for Result<(), E> {
     }
 }
 
+/// Стирает тип будущего, чтобы кадр опроса таблицы не держал по слоту под каждое
+/// конкретное будущее: в отладочной сборке большая таблица так переполняет стек.
+pub fn boxed<'a, F, Fut, O>(make: F) -> std::pin::Pin<Box<dyn std::future::Future<Output = O> + 'a>>
+where
+    F: FnOnce() -> Fut + 'a,
+    Fut: std::future::Future<Output = O> + 'a,
+    O: 'a,
+{
+    Box::pin(async move { make().await })
+}
+
 /// `run_cases!(pool.clone(); a, b)` вызывает `a(pool.clone()).await`, затем `b`.
 /// `run_cases!(pool.clone(), before = clean; a, b)` перед каждым случаем ждёт
 /// `clean(pool.clone())`. Упавший случай называет себя в выводе. Случай под
@@ -44,8 +55,9 @@ macro_rules! run_cases {
     ($fx:expr; $($(#[$attr:meta])* $case:ident),+ $(,)?) => {
         $($(#[$attr])* {
             let _case = $crate::support::cases::Case(stringify!($case));
+            let fx = $fx;
             $crate::support::cases::Outcome::check(
-                Box::pin($case($fx)).await,
+                $crate::support::cases::boxed(move || $case(fx)).await,
                 stringify!($case),
             );
         })+
@@ -53,9 +65,11 @@ macro_rules! run_cases {
     ($fx:expr, before = $before:path; $($(#[$attr:meta])* $case:ident),+ $(,)?) => {
         $($(#[$attr])* {
             let _case = $crate::support::cases::Case(stringify!($case));
-            $before($fx).await;
+            let fx = $fx;
+            $crate::support::cases::boxed(move || $before(fx)).await;
+            let fx = $fx;
             $crate::support::cases::Outcome::check(
-                Box::pin($case($fx)).await,
+                $crate::support::cases::boxed(move || $case(fx)).await,
                 stringify!($case),
             );
         })+
