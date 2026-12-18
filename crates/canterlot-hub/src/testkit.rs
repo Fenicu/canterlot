@@ -144,10 +144,18 @@ pub async fn test_app_deps(
     let (attachments, blobs) = test_blob_store(directory.path());
     let timers = crate::config::HubTimers::default();
     let (dispatcher, _rx) = crate::dispatcher::Dispatcher::channel();
-    let registry = crate::session::Registry::new(timers);
+    let pricing: std::collections::BTreeMap<String, crate::config::PriceConfig> =
+        Default::default();
+    let named_authority: std::sync::Arc<dyn crate::go_named::NamedAuthority> =
+        std::sync::Arc::new(crate::go_policy::PolicyNamedAuthority::new(
+            crate::pricing::PriceBook::with_overrides(&pricing),
+        ));
+    let registry =
+        crate::session::Registry::new(timers).with_named_authority(named_authority.clone());
     let scheduler =
         crate::scheduler::Scheduler::new(pool.clone(), dispatcher.clone(), Default::default())
-            .with_limits(registry.clone(), Default::default());
+            .with_limits(registry.clone(), Default::default())
+            .with_named_authority(named_authority);
     let deps = crate::http::AppDeps {
         pool: pool.clone(),
         registry,
@@ -230,6 +238,8 @@ pub struct TestHubOptions {
     pub pki: Option<tls::TestPki>,
     /// Явное включение прямого опроса Go на тестовом хабе.
     pub go_usage_poll: Option<crate::go_usage::GoUsageSchedulerConfig>,
+    /// Свои цены моделей, как `[pricing]` в `serve`: шов политики Go строится из них.
+    pub pricing: std::collections::BTreeMap<String, crate::config::PriceConfig>,
     #[cfg(feature = "fault-injection")]
     pub faults: crate::fault_injection::Faults,
 }
@@ -331,6 +341,7 @@ pub async fn spawn_test_hub_with(pool: PgPool, options: TestHubOptions) -> TestH
         addr,
         pki,
         go_usage_poll,
+        pricing,
         #[cfg(feature = "fault-injection")]
         faults,
     } = options;
@@ -345,7 +356,11 @@ pub async fn spawn_test_hub_with(pool: PgPool, options: TestHubOptions) -> TestH
         attachment_store.unwrap_or_else(|| test_blob_store(directory.path()));
     let dictation = dictation_config.unwrap_or_default();
     let dictation_timers = dictation_timers.unwrap_or_default();
-    let registry = Registry::new(timers.clone());
+    let named_authority: std::sync::Arc<dyn crate::go_named::NamedAuthority> =
+        std::sync::Arc::new(crate::go_policy::PolicyNamedAuthority::new(
+            crate::pricing::PriceBook::with_overrides(&pricing),
+        ));
+    let registry = Registry::new(timers.clone()).with_named_authority(named_authority.clone());
     let (dispatcher, dispatch_rx) = dispatcher::Dispatcher::channel();
     let (secrets_ready, mut secrets_started) = tokio::sync::watch::channel(false);
     let mut state =
@@ -360,7 +375,8 @@ pub async fn spawn_test_hub_with(pool: PgPool, options: TestHubOptions) -> TestH
     let ingest = ingest::Ingest::new(pool.clone())
         .with_dispatcher(dispatcher.clone())
         .with_registry(registry.clone())
-        .with_limits(limits.clone());
+        .with_limits(limits.clone())
+        .with_prices(crate::pricing::PriceBook::with_overrides(&pricing));
     #[cfg(feature = "fault-injection")]
     let ingest = {
         state.faults = faults.clone();
@@ -377,6 +393,7 @@ pub async fn spawn_test_hub_with(pool: PgPool, options: TestHubOptions) -> TestH
     let scheduler =
         crate::scheduler::Scheduler::new(pool.clone(), dispatcher.clone(), scheduler_config)
             .with_limits(registry.clone(), limits.clone())
+            .with_named_authority(named_authority)
             .with_session_tools(session_tools.clone())
             .with_orchestrator(&orchestrator)
             .with_blobs(blobs.clone());

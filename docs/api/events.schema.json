@@ -6094,6 +6094,7 @@
                 }
               ]
             },
+            "go_account": { "type": "string" },
             "reason": {
               "enum": [
                 "rate",

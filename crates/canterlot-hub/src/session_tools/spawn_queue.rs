@@ -23,11 +23,12 @@ use super::{
     whitelist,
 };
 use crate::{
-    config::{GuardsConfig, SessionToolsConfig, SpawnQueueConfig},
+    config::{GuardsConfig, LimitsConfig, SessionToolsConfig, SpawnQueueConfig},
     conversations,
     crunch::JobOutcome,
     delivery::SubmitError,
     events::{self, NewEvent, Scope},
+    go_accounts,
     requests::RequestState,
     scheduler::ClaimedJob,
     session::Registry,
@@ -101,6 +102,9 @@ pub(crate) struct QueuedSpawn {
     pub(crate) resolved_harness: Option<String>,
     #[serde(default)]
     pub(crate) resolved_model: Option<String>,
+    /// Закреплённая пара Go, если назначение уже выбрано до ожидания.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) resolved_go: Option<spawn::PinnedGo>,
 }
 
 #[derive(Clone, sqlx::FromRow)]
@@ -135,6 +139,9 @@ pub struct QueueItemView {
     /// Пара прямого запуска; у маршрута появляется только после старта.
     pub harness: Option<String>,
     pub model: Option<String>,
+    /// Назначенная подписка Go, если пара уже закреплена за элементом.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_account: Option<String>,
     pub reason: String,
     pub detail: Value,
     pub state: String,
@@ -151,9 +158,13 @@ pub struct QueueItemView {
 impl QueueItemView {
     fn of(row: &QueueRow, position: i64) -> Self {
         let queued = serde_json::from_value::<QueuedSpawn>(row.spec.clone()).ok();
-        let (title, task_type, level, harness, model) = match queued {
+        let (title, task_type, level, harness, model, go_account) = match queued {
             Some(queued) => {
                 let title = queued.args.title.clone();
+                let go_account = queued
+                    .resolved_go
+                    .as_ref()
+                    .map(|go| go.choice.account.clone());
                 match queued.args.route.as_ref() {
                     Some(route) => (
                         title,
@@ -161,6 +172,7 @@ impl QueueItemView {
                         route.level.clone(),
                         None,
                         None,
+                        go_account,
                     ),
                     None => (
                         title,
@@ -174,10 +186,11 @@ impl QueueItemView {
                             .resolved_model
                             .clone()
                             .or_else(|| queued.args.model.clone()),
+                        go_account,
                     ),
                 }
             }
-            None => (None, None, None, None, None),
+            None => (None, None, None, None, None, None),
         };
         Self {
             id: row.id,
@@ -187,6 +200,7 @@ impl QueueItemView {
             level,
             harness,
             model,
+            go_account,
             reason: row.reason.clone(),
             detail: row.detail.clone(),
             state: row.state.clone(),
@@ -361,6 +375,8 @@ pub struct StartNowOutcome {
     pub title: Option<String>,
     pub harness: Option<String>,
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_account: Option<String>,
     pub refusal: Option<SpawnRefusal>,
 }
 
@@ -383,6 +399,7 @@ fn existing_outcome(row: &QueueRow) -> StartNowOutcome {
         title: None,
         harness: None,
         model: None,
+        go_account: None,
         refusal,
     }
 }
@@ -396,6 +413,8 @@ pub struct Runtime<'a> {
     pub routing_enabled: bool,
     pub routing_stale: std::time::Duration,
     pub routing_queue_horizon: std::time::Duration,
+    /// Действующие пределы хаба для свежести и параметров именованного запуска.
+    pub limits: Option<LimitsConfig>,
 }
 
 impl Runtime<'_> {
@@ -404,6 +423,7 @@ impl Runtime<'_> {
             registry: self.registry.expect("checked before validation"),
             routing_enabled: self.routing_enabled,
             routing_stale: self.routing_stale,
+            limits: self.limits.clone().unwrap_or_default(),
         }
     }
 }
@@ -420,6 +440,8 @@ pub struct Enqueue {
     pub(crate) not_before: DateTime<Utc>,
     /// Разрешённая пара прямого запуска, если она уже известна.
     pub(crate) resolved: Option<(String, String)>,
+    /// Закреплённое назначение Go, если оно уже выбрано при постановке.
+    pub(crate) resolved_go: Option<spawn::PinnedGo>,
 }
 
 fn time(at: DateTime<Utc>) -> String {
@@ -427,7 +449,10 @@ fn time(at: DateTime<Utc>) -> String {
 }
 
 fn answer_queued(row: &QueueRow, position: i64) -> Value {
-    json!({
+    let go_account = serde_json::from_value::<QueuedSpawn>(row.spec.clone())
+        .ok()
+        .and_then(|queued| queued.resolved_go.map(|go| go.choice.account));
+    let mut answer = json!({
         "status": "queued",
         "queue_id": row.id,
         "position": position,
@@ -436,7 +461,12 @@ fn answer_queued(row: &QueueRow, position: i64) -> Value {
         "not_before": row.not_before,
         "expires_at": row.expires_at,
         "hint": HINT_QUEUED,
-    })
+    });
+    if let Some(account) = go_account {
+        answer["go_account"] = json!(account);
+        answer["go_confirmed"] = json!(false);
+    }
+    answer
 }
 
 async fn answer_existing(conn: &mut PgConnection, row: &QueueRow) -> Result<Value, sqlx::Error> {
@@ -451,13 +481,24 @@ async fn answer_existing(conn: &mut PgConnection, row: &QueueRow) -> Result<Valu
                 }
                 None => None,
             };
-            json!({
+            let (go_account, go_confirmed) = match row.child_id {
+                Some(child) => {
+                    crate::go_named::account_confirmation_in_tx(&mut *conn, child).await?
+                }
+                None => (None, false),
+            };
+            let mut answer = json!({
                 "status": "started",
                 "session_id": row.child_id,
                 "model": model.unwrap_or_default(),
                 "queue_id": row.id,
                 "hint": spawn::HINT_STARTED,
-            })
+            });
+            if let Some(account) = go_account {
+                answer["go_account"] = json!(account);
+                answer["go_confirmed"] = json!(go_confirmed);
+            }
+            answer
         }
         STATE_CANCELLED => json!({"status": "cancelled", "queue_id": row.id}),
         STATE_FAILED | STATE_EXPIRED => json!({
@@ -634,6 +675,7 @@ pub async fn enqueue_in_tx(
         chain_depth: request.chain_depth,
         resolved_harness,
         resolved_model,
+        resolved_go: request.resolved_go,
     })
     .map_err(|_| ToolError::new(ToolErrorCode::Internal))?;
     let mut tx = conn.begin().await?; // db::begin: savepoint
@@ -940,7 +982,7 @@ pub async fn start_now_in_tx(
             && !parent_stopped_in_tx(&mut savepoint, parent).await?
         {
             let machine = machine_of(&mut savepoint, parent).await?;
-            if let Some(target) = prelock_row_target(
+            if let Some(PrelockTarget::Legacy(target)) = prelock_row_target(
                 &mut savepoint,
                 runtime,
                 owner_id,
@@ -972,7 +1014,7 @@ pub async fn start_now_in_tx(
         {
             StartNowAttempt::Done(outcome) => {
                 savepoint.commit().await?;
-                return Ok(outcome);
+                return Ok(*outcome);
             }
             StartNowAttempt::Busy => {
                 savepoint.rollback().await?;
@@ -1013,13 +1055,13 @@ async fn start_now_locked(
     .await?
     .ok_or_else(|| ToolError::new(ToolErrorCode::NotParent))?;
     if row.state != STATE_QUEUED {
-        return Ok(StartNowAttempt::Done(existing_outcome(&row)));
+        return Ok(StartNowAttempt::Done(Box::new(existing_outcome(&row))));
     }
     if stopped {
         row.result = Some(json!({"reason": "parent_stopped"}));
         let result = row.result.clone();
         set_state_in_tx(conn, &mut row, STATE_CANCELLED, result, now, correlation_id).await?;
-        return Ok(StartNowAttempt::Done(existing_outcome(&row)));
+        return Ok(StartNowAttempt::Done(Box::new(existing_outcome(&row))));
     }
     if row.expires_at <= now {
         row.result = Some(json!({"reason": "expired"}));
@@ -1039,7 +1081,7 @@ async fn start_now_locked(
         )
         .await?;
         wake_in_tx(conn, owner_id, parent, now, None).await?;
-        return Ok(StartNowAttempt::Done(existing_outcome(&row)));
+        return Ok(StartNowAttempt::Done(Box::new(existing_outcome(&row))));
     }
     let machine = machine_of(conn, parent).await?;
     let caller = Caller {
@@ -1065,15 +1107,16 @@ async fn start_now_locked(
         Attempt::Busy => Ok(StartNowAttempt::Busy),
         Attempt::Started(started) => {
             let AttemptStarted { child, spec } = *started;
-            Ok(StartNowAttempt::Done(StartNowOutcome {
+            Ok(StartNowAttempt::Done(Box::new(StartNowOutcome {
                 status: "started".to_owned(),
                 queue_id: row.id,
                 session_id: Some(child.session_id),
                 title: Some(child.title),
                 harness: Some(spec.harness),
                 model: Some(spec.model),
+                go_account: spec.go.as_ref().map(|go| go.choice.account.clone()),
                 refusal: None,
-            }))
+            })))
         }
         Attempt::Blocked { reason, detail, at } => {
             row.reason = reason.to_owned();
@@ -1089,20 +1132,21 @@ async fn start_now_locked(
                 REASON_RESOURCES | REASON_MACHINE_OFFLINE => SpawnRefusalCode::MachineUnavailable,
                 _ => SpawnRefusalCode::Unknown,
             };
-            Ok(StartNowAttempt::Done(StartNowOutcome {
+            Ok(StartNowAttempt::Done(Box::new(StartNowOutcome {
                 status: "queued".to_owned(),
                 queue_id: row.id,
                 session_id: None,
                 title: None,
                 harness: None,
                 model: None,
+                go_account: None,
                 refusal: Some(SpawnRefusal {
                     code,
                     message: detail,
                     state: STATE_QUEUED.to_owned(),
                     retry_at: Some(at),
                 }),
-            }))
+            })))
         }
         Attempt::Failed { code, message } => {
             row.result = Some(json!({"code": code}));
@@ -1123,15 +1167,16 @@ async fn start_now_locked(
             .await?;
             wake_in_tx(conn, owner_id, parent, now, None).await?;
             let refusal = SpawnRefusalCode::parse(code).unwrap_or(SpawnRefusalCode::Unknown);
-            Ok(StartNowAttempt::Done(StartNowOutcome {
+            Ok(StartNowAttempt::Done(Box::new(StartNowOutcome {
                 status: "failed".to_owned(),
                 queue_id: row.id,
                 session_id: None,
                 title: None,
                 harness: None,
                 model: None,
+                go_account: None,
                 refusal: Some(SpawnRefusal::new(refusal, message, STATE_FAILED)),
-            }))
+            })))
         }
     }
 }
@@ -1163,8 +1208,13 @@ enum Attempt {
 }
 
 enum StartNowAttempt {
-    Done(StartNowOutcome),
+    Done(Box<StartNowOutcome>),
     Busy,
+}
+
+enum PrelockTarget {
+    Named,
+    Legacy((Uuid, String, String)),
 }
 
 /// Целевая пара элемента очереди, если он сейчас прошёл бы проверки запуска.
@@ -1180,7 +1230,7 @@ async fn prelock_row_target(
     row: &QueueRow,
     now: DateTime<Utc>,
     start_now: bool,
-) -> Result<Option<(Uuid, String, String)>, sqlx::Error> {
+) -> Result<Option<PrelockTarget>, sqlx::Error> {
     let Some(registry) = runtime.registry else {
         return Ok(None);
     };
@@ -1190,7 +1240,7 @@ async fn prelock_row_target(
     let Ok(queued) = serde_json::from_value::<QueuedSpawn>(row.spec.clone()) else {
         return Ok(None);
     };
-    let args = queued.args;
+    let args = queued.args.clone();
     let target = args.machine_id.unwrap_or(machine);
     if args.machine_id.is_some() {
         let recorded = Some(args.admission_generation.unwrap_or(0));
@@ -1214,39 +1264,76 @@ async fn prelock_row_target(
         machine_id: machine,
         call_id: row.call_id,
     };
+    let mut named = queued.resolved_go.is_some() || args.go_intent.is_some();
+    if !named
+        && let Some(route) = args.route.as_ref()
+        && let Ok((policy, _)) = routing::load_policy(&mut *conn, owner_id).await
+    {
+        named = routing::task_uses_named_intent(&policy, &route.task_type, args.go_intent.as_ref());
+    }
+    if named {
+        let extras: Vec<String> = queued
+            .resolved_go
+            .as_ref()
+            .map(|go| vec![go.choice.account.clone()])
+            .unwrap_or_default();
+        go_accounts::prelock_machine_accounts_in_tx(&mut *conn, owner_id, target, &extras).await?;
+    }
     let context = runtime.spawn_context();
-    let spec = match args.route.clone() {
-        Some(route) => {
-            match spawn::validate_routed(
-                &mut *conn,
-                &context,
-                &caller,
-                parent_session,
-                args.clone(),
-                route,
-                queued.chain_depth,
+    let spec = if let Some(pin) = queued.resolved_go.as_ref() {
+        match spawn::validate_pinned_go(
+            &mut *conn,
+            spawn::PinnedCheck {
+                context: &context,
+                caller: &caller,
+                parent: parent_session,
+                args: args.clone(),
+                route: args.route.clone(),
+                chain_depth: queued.chain_depth,
                 now,
-                start_now,
-            )
-            .await
-            {
-                Ok((spec, _)) => spec,
-                Err(_) => return Ok(None),
-            }
+                bypass_queue: start_now,
+            },
+            pin,
+        )
+        .await
+        {
+            Ok((spec, _)) => spec,
+            Err(_) => return Ok(None),
         }
-        None => {
-            match spawn::validate(
-                &mut *conn,
-                &context,
-                &caller,
-                parent_session,
-                args.clone(),
-                queued.chain_depth,
-            )
-            .await
-            {
-                Ok((spec, _)) => spec,
-                Err(_) => return Ok(None),
+    } else {
+        match args.route.clone() {
+            Some(route) => {
+                match spawn::validate_routed(
+                    &mut *conn,
+                    &context,
+                    &caller,
+                    parent_session,
+                    args.clone(),
+                    route,
+                    queued.chain_depth,
+                    now,
+                    start_now,
+                )
+                .await
+                {
+                    Ok((spec, _)) => spec,
+                    Err(_) => return Ok(None),
+                }
+            }
+            None => {
+                match spawn::validate(
+                    &mut *conn,
+                    &context,
+                    &caller,
+                    parent_session,
+                    args.clone(),
+                    queued.chain_depth,
+                )
+                .await
+                {
+                    Ok((spec, _)) => spec,
+                    Err(_) => return Ok(None),
+                }
             }
         }
     };
@@ -1291,7 +1378,15 @@ async fn prelock_row_target(
         }
     }
     let launch_machine = spec.launch_machine(caller.machine_id);
-    Ok(Some((launch_machine, spec.harness, spec.model)))
+    if spec.go.is_some() {
+        Ok(Some(PrelockTarget::Named))
+    } else {
+        Ok(Some(PrelockTarget::Legacy((
+            launch_machine,
+            spec.harness,
+            spec.model,
+        ))))
+    }
 }
 
 /// Повторная проверка элемента на текущих данных и запуск.
@@ -1314,13 +1409,13 @@ async fn try_start(
             at: retry_at(runtime.spawn_queue, now),
         });
     };
-    let Ok(queued) = serde_json::from_value::<QueuedSpawn>(row.spec.clone()) else {
+    let Ok(mut queued) = serde_json::from_value::<QueuedSpawn>(row.spec.clone()) else {
         return Ok(Attempt::Failed {
             code: "invalid_arguments",
             message: SpawnRefusalCode::InvalidArguments.message().to_owned(),
         });
     };
-    let args = queued.args;
+    let args = queued.args.clone();
     // Машина запуска записана в элементе при постановке; машина родителя тут ни при чём.
     let target = args.machine_id.unwrap_or(caller.machine_id);
     // Выключатель раньше связи: выключенная машина отказывает, а не ждёт подключения.
@@ -1360,17 +1455,20 @@ async fn try_start(
         });
     }
     let context = runtime.spawn_context();
-    let spec = match args.route.clone() {
-        Some(route) => match spawn::validate_routed(
+    let spec = if let Some(pin) = queued.resolved_go.as_ref() {
+        match spawn::validate_pinned_go(
             &mut *conn,
-            &context,
-            caller,
-            parent,
-            args.clone(),
-            route,
-            queued.chain_depth,
-            now,
-            start_now,
+            spawn::PinnedCheck {
+                context: &context,
+                caller,
+                parent,
+                args: args.clone(),
+                route: args.route.clone(),
+                chain_depth: queued.chain_depth,
+                now,
+                bypass_queue: start_now,
+            },
+            pin,
         )
         .await
         {
@@ -1392,8 +1490,6 @@ async fn try_start(
                             at: retry_at(runtime.spawn_queue, now),
                         });
                     }
-                    // Лимит без срока сброса впереди (прошедший сброс, неизвестное
-                    // показание) — не постоянный отказ: элемент ждёт до `expires_at`.
                     _ if !start_now && routing::blocked_by_limits(&considered) => {
                         return Ok(Attempt::Blocked {
                             reason: "limits",
@@ -1409,26 +1505,104 @@ async fn try_start(
                     }
                 }
             }
-        },
-        None => match spawn::validate(
-            &mut *conn,
-            &context,
-            caller,
-            parent,
-            args.clone(),
-            queued.chain_depth,
-        )
-        .await
-        {
-            Ok((spec, _)) => spec,
-            Err(error) => {
-                return Ok(Attempt::Failed {
-                    code: error.code.as_str(),
-                    message: error.message,
-                });
-            }
-        },
+        }
+    } else {
+        match args.route.clone() {
+            Some(route) => match spawn::validate_routed(
+                &mut *conn,
+                &context,
+                caller,
+                parent,
+                args.clone(),
+                route,
+                queued.chain_depth,
+                now,
+                start_now,
+            )
+            .await
+            {
+                Ok((spec, _)) => spec,
+                Err(spawn::RouteFailure::Tool(error)) => {
+                    return Ok(Attempt::Failed {
+                        code: error.code.as_str(),
+                        message: error.message,
+                    });
+                }
+                Err(spawn::RouteFailure::NoExecutor { considered, reset }) => {
+                    let detail = routing::no_executor_message(&considered, reset);
+                    match routing::queue_reason(
+                        &considered,
+                        reset,
+                        now,
+                        runtime.routing_queue_horizon,
+                    ) {
+                        Some(reason) if !start_now => {
+                            return Ok(Attempt::Blocked {
+                                reason,
+                                detail,
+                                at: retry_at(runtime.spawn_queue, now),
+                            });
+                        }
+                        // Лимит без срока сброса впереди (прошедший сброс, неизвестное
+                        // показание) — не постоянный отказ: элемент ждёт до `expires_at`.
+                        _ if !start_now && routing::blocked_by_limits(&considered) => {
+                            return Ok(Attempt::Blocked {
+                                reason: "limits",
+                                detail,
+                                at: retry_at(runtime.spawn_queue, now),
+                            });
+                        }
+                        _ => {
+                            return Ok(Attempt::Failed {
+                                code: "no_executor_available",
+                                message: detail,
+                            });
+                        }
+                    }
+                }
+            },
+            None => match spawn::validate(
+                &mut *conn,
+                &context,
+                caller,
+                parent,
+                args.clone(),
+                queued.chain_depth,
+            )
+            .await
+            {
+                Ok((spec, _)) => spec,
+                Err(error) => {
+                    return Ok(Attempt::Failed {
+                        code: error.code.as_str(),
+                        message: error.message,
+                    });
+                }
+            },
+        }
     };
+    if spec
+        .go
+        .as_ref()
+        .is_some_and(|go| go.needs_explicit_approval)
+    {
+        return Ok(Attempt::Failed {
+            code: "no_executor_available",
+            message: "one-time Go account approval is required for a new request".to_owned(),
+        });
+    }
+    if queued.resolved_go.is_none()
+        && let Some(go) = spec.go.clone()
+    {
+        queued.resolved_go = Some(go);
+        row.spec = serde_json::to_value(&queued)
+            .map_err(|_| sqlx::Error::Protocol("queue spec encode".into()))?;
+        sqlx::query("update spawn_queue set spec=$2 where id=$1")
+            .bind(row.id)
+            .bind(&row.spec)
+            .execute(&mut *conn)
+            .await?;
+    }
     let list = whitelist::view(&mut *conn, caller.owner_id).await?;
     let first_model: String = sqlx::query_scalar(
         "select coalesce(models->0->>'id','') from machine_harnesses
@@ -1514,6 +1688,7 @@ async fn try_start(
             spec: &spec,
             key: format!("spawnq:{}", row.id),
             correlation_id,
+            limits: runtime.limits.clone().unwrap_or_default(),
         },
         false,
         prelocked,
@@ -1565,12 +1740,17 @@ async fn try_start(
                 caller.owner_id,
                 row.parent_id,
                 format!(
-                    "[canterlot] Queued spawn q-{} started as session \"{}\" ({}, {}, model {}). {follow}{stale}{}",
+                    "[canterlot] Queued spawn q-{} started as session \"{}\" ({}, {}, model {}). {follow}{stale}{}{}",
                     &row.id.to_string()[..8],
                     origin::clean_title(&child.title),
                     child.session_id,
                     spec.harness,
                     spec.model,
+                    child.go_account.as_ref().map_or_else(String::new, |account| {
+                        format!(
+                            " Go account {account} is assigned; the worker has not confirmed the start yet."
+                        )
+                    }),
                     child.plan.as_ref().map(|plan| format!(" {}", plan.note())).unwrap_or_default(),
                 ),
                 spec.chain_depth,
@@ -1690,7 +1870,7 @@ pub(crate) async fn run_job_in_tx(
         .await?;
         let mut targets = Vec::new();
         for row in &rows {
-            if let Some(target) = prelock_row_target(
+            if let Some(PrelockTarget::Legacy(target)) = prelock_row_target(
                 &mut *conn,
                 runtime,
                 job.owner_id,
@@ -2001,6 +2181,8 @@ async fn cancel_spawn_request_in_tx(
             ));
         }
     }
+    super::spawn::revoke_request_go_approval_in_tx(&mut *conn, owner_id, request_id, Utc::now())
+        .await?;
     sqlx::query("update requests set state=$2,updated_at=clock_timestamp() where id=$1")
         .bind(request_id)
         .bind(RequestState::ClosedWithoutDecision.as_str())

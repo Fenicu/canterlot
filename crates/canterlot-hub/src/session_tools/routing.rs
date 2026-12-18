@@ -22,10 +22,12 @@ use uuid::Uuid;
 
 use super::{
     Caller, ToolContext, ToolError, ToolErrorCode,
+    go_selection::Actor,
     whitelist::{self, WhitelistEntry},
 };
 use crate::{
     free_tier::FreeTierExhaustion,
+    go_accounts,
     limits::Window,
     limits_forecast::Forecast,
     provider_status::Status,
@@ -84,6 +86,9 @@ pub struct Candidate {
     #[serde(default)]
     pub exclude_workdirs: Vec<String>,
     pub watchdog_minutes: Option<i64>,
+    /// Выбор подписки Go для этого кандидата; пусто — прежний путь, не Авто.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_intent: Option<crate::go_intent::GoIntentInput>,
 }
 
 pub const MIN_EXPECTED_MINUTES: i64 = 5;
@@ -238,6 +243,11 @@ fn validate_candidate(task_key: &str, candidate: &Candidate) -> Result<(), Strin
     {
         return Err(format!("{what}: watchdog_minutes is out of range 5..=1440"));
     }
+    if let Some(intent) = &candidate.go_intent
+        && let Err(reason) = intent.validate_for(&candidate.harness, &candidate.model)
+    {
+        return Err(format!("{what}: {reason}"));
+    }
     if candidate.exclude_workdirs.len() > MAX_EXCLUDE_WORKDIRS {
         return Err(format!(
             "{what}: too many exclude_workdirs (max {MAX_EXCLUDE_WORKDIRS})"
@@ -250,6 +260,63 @@ fn validate_candidate(task_key: &str, candidate: &Candidate) -> Result<(), Strin
     }
     super::nudge::validate_spawn_arg(&candidate.nudge).map_err(|_| format!("{what}: bad nudge"))?;
     Ok(())
+}
+
+/// Постоянные намерения кандидатов маршрута. Верхнеуровневое намерение
+/// запроса применяется только к кандидатам Go и не расширяет права; у
+/// не-Go кандидата оно должно отсутствовать.
+pub fn candidate_intents(
+    policy: &Policy,
+    task_type: &str,
+    intent_override: Option<&crate::go_intent::GoIntentInput>,
+) -> Result<Vec<super::go_selection::AccountIntent>, &'static str> {
+    let Some(task) = policy.task_types.get(task_type) else {
+        return Ok(Vec::new());
+    };
+    if let Some(over) = intent_override {
+        over.validate_shape()?;
+    }
+    let mut any_go = false;
+    let mut intents = Vec::with_capacity(task.candidates.len());
+    for candidate in &task.candidates {
+        let is_go = matches!(candidate.harness.as_str(), "pi" | "opencode")
+            && candidate.model.starts_with("opencode-go/");
+        if is_go {
+            any_go = true;
+            let intent = if let Some(over) = intent_override {
+                over.validate_for(&candidate.harness, &candidate.model)?;
+                over.to_intent()
+            } else if let Some(stored) = &candidate.go_intent {
+                stored.validate_for(&candidate.harness, &candidate.model)?;
+                stored.to_intent()
+            } else {
+                super::go_selection::AccountIntent::Absent
+            };
+            intents.push(intent);
+        } else {
+            intents.push(super::go_selection::AccountIntent::Absent);
+        }
+    }
+    if intent_override.is_some() && !any_go {
+        return Err("go_intent_non_go");
+    }
+    Ok(intents)
+}
+
+/// Есть ли у типа задачи кандидат с явным намерением Go или переопределением.
+pub fn task_uses_named_intent(
+    policy: &Policy,
+    task_type: &str,
+    intent_override: Option<&crate::go_intent::GoIntentInput>,
+) -> bool {
+    if intent_override.is_some() {
+        return true;
+    }
+    policy.task_types.get(task_type).is_some_and(|task| {
+        task.candidates
+            .iter()
+            .any(|candidate| candidate.go_intent.is_some())
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -265,6 +332,7 @@ fn candidate(
     exclude_work: bool,
 ) -> Candidate {
     Candidate {
+        go_intent: None,
         harness: harness.to_owned(),
         model: model.to_owned(),
         effort: effort.map(str::to_owned),
@@ -347,6 +415,7 @@ pub fn builtin() -> Policy {
         false,
     );
     let beam = Candidate {
+        go_intent: None,
         nudge: Some(Value::Bool(false)),
         watchdog_minutes: None,
         ..candidate(
@@ -1190,6 +1259,18 @@ pub struct Decision {
     /// Ожидаемая длительность задачи, по которой считался прогноз лимита.
     #[serde(default = "default_expected_minutes")]
     pub expected_minutes: i64,
+    /// Назначенная подписка Go (публичное имя); у прежнего пути пусто.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_account: Option<String>,
+    /// Вид тарификации выбранной пары Go: `paid` или `free`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_pricing: Option<String>,
+    /// Основание выбора пары Go: `explicit`, `auto_paid` или `auto_free`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_basis: Option<String>,
+    /// Намерение выбранной пары Go: `explicit` или `auto`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_intent: Option<String>,
     pub considered: Vec<Considered>,
 }
 
@@ -1513,6 +1594,8 @@ pub struct NamedSelectedChoice {
     pub price: crate::go_named::GoPricing,
     pub intent: super::go_selection::AccountIntent,
     pub account: String,
+    /// Индекс фактически выбранного кандидата в политике; не угадывается по паре.
+    pub candidate_index: usize,
 }
 
 /// Вход чистой функции выбора по снимку общей квоты.
@@ -1827,6 +1910,7 @@ fn route_core<O: QuotaOracle>(
                     actor: selected.actor,
                     turn_cost: selected.turn_cost,
                     general_block: None,
+                    bypass_soft_threshold: false,
                     accounts: &inputs,
                 };
                 Some(super::go_selection::select(&selection_input))
@@ -1890,6 +1974,24 @@ fn route_core<O: QuotaOracle>(
                         nudge: candidate.nudge.clone().unwrap_or(Value::Bool(false)),
                         watchdog_minutes: candidate.watchdog_minutes,
                         expected_minutes: task.expected_minutes,
+                        go_account: Some(choice.account.clone()),
+                        go_pricing: Some(choice.pricing.as_str().to_owned()),
+                        go_basis: Some(
+                            match &chosen.basis {
+                                super::go_selection::SelectionBasis::Explicit => "explicit",
+                                super::go_selection::SelectionBasis::AutoPaid(_) => "auto_paid",
+                                super::go_selection::SelectionBasis::AutoFree { .. } => "auto_free",
+                            }
+                            .to_owned(),
+                        ),
+                        go_intent: Some(
+                            match &selected.intent {
+                                super::go_selection::AccountIntent::Explicit(_) => "explicit",
+                                super::go_selection::AccountIntent::Auto => "auto",
+                                super::go_selection::AccountIntent::Absent => "absent",
+                            }
+                            .to_owned(),
+                        ),
                         considered: Vec::new(),
                     };
                     named_prebuilt = Some((
@@ -1900,6 +2002,7 @@ fn route_core<O: QuotaOracle>(
                             price: option.price,
                             intent: selected.intent.clone(),
                             account: chosen.identity.account.clone(),
+                            candidate_index: index,
                         }),
                     ));
                 }
@@ -2056,6 +2159,10 @@ fn route_core<O: QuotaOracle>(
                     nudge: candidate.nudge.clone().unwrap_or(Value::Bool(false)),
                     watchdog_minutes: candidate.watchdog_minutes,
                     expected_minutes: task.expected_minutes,
+                    go_account: None,
+                    go_pricing: None,
+                    go_basis: None,
+                    go_intent: None,
                     considered: Vec::new(),
                 },
                 None,
@@ -2124,7 +2231,7 @@ fn skip(candidate: &Candidate, verdict: &str, reason: impl Into<String>) -> Cons
     }
 }
 
-fn resolve_named_effort(
+pub(crate) fn resolve_named_effort(
     model: &str,
     efforts: &[String],
     default_effort: &str,
@@ -2834,6 +2941,11 @@ struct PreviewArgs {
     machine: Option<String>,
     /// Каталог будущей сессии: на другой машине обязателен, исключения считаются по нему.
     workdir: Option<String>,
+    /// Необязательный выбор подписки Go для кандидата-модели Go.
+    go_intent: Option<crate::go_intent::GoIntentInput>,
+    /// Прямой предпросмотр конкретной модели без сохранённого типа задачи.
+    harness: Option<String>,
+    model: Option<String>,
 }
 
 /// `routing.preview`: список типов без `task_type`, иначе решение и запас машины.
@@ -2855,28 +2967,37 @@ pub async fn preview(
     {
         return Err(ToolError::new(ToolErrorCode::InvalidArguments));
     }
+    let direct = args.harness.is_some() || args.model.is_some();
+    if direct && (args.harness.is_none() || args.model.is_none() || args.task_type.is_some()) {
+        return Err(ToolError::new(ToolErrorCode::InvalidArguments));
+    }
+    if direct && args.go_intent.is_none() {
+        return Err(ToolError::with_message(
+            ToolErrorCode::InvalidArguments,
+            "route_preview: direct model preview needs go_intent",
+        ));
+    }
     let mut tx = crate::db::begin(&context.pool).await?;
     let (policy, revision) = load_policy(&mut tx, caller.owner_id).await?;
-    let Some(task_type) = args.task_type.as_deref() else {
-        let mut types: Vec<Value> = policy
-            .task_types
-            .iter()
-            .map(|(key, task)| serde_json::json!({"key": key, "title": task.title}))
-            .collect();
-        types.sort_by(|left, right| left["key"].as_str().cmp(&right["key"].as_str()));
-        tx.commit().await?;
-        return Ok(serde_json::json!({"task_types": types, "policy_revision": revision}));
-    };
+    if !direct {
+        let Some(task_type) = args.task_type.as_deref() else {
+            let mut types: Vec<Value> = policy
+                .task_types
+                .iter()
+                .map(|(key, task)| serde_json::json!({"key": key, "title": task.title}))
+                .collect();
+            types.sort_by(|left, right| left["key"].as_str().cmp(&right["key"].as_str()));
+            tx.commit().await?;
+            return Ok(serde_json::json!({"task_types": types, "policy_revision": revision}));
+        };
+        let _ = task_type;
+    }
     let parent =
         super::access::caller_in_tx(&mut tx, caller.owner_id, caller.conversation_id).await?;
     // Предпросмотр видит то же, что запуск: каталоги, исключения и запас целевой машины.
     let target = super::spawn::resolve_machine(&mut tx, caller, args.machine.as_deref()).await?;
     super::spawn::refuse_runner(&mut tx, target).await?;
     let machine = target.unwrap_or(caller.machine_id);
-    let catalogs = load_catalogs(&mut tx, machine).await?;
-    let list = whitelist::view(&mut tx, caller.owner_id).await?;
-    let quota = load_quota_read(&mut tx, caller.owner_id, Utc::now()).await?;
-    let live = load_live_sessions(&mut tx, caller.owner_id, true, &quota.snapshot).await?;
     let workdir = match target {
         Some(target) => {
             super::spawn::remote_workdir(&mut tx, target, args.workdir.as_deref()).await?
@@ -2890,19 +3011,6 @@ pub async fn preview(
                     .await?
             }
         },
-    };
-    let request = RouteRequest {
-        task_type: task_type.to_owned(),
-        level: args.level.clone(),
-        parent_harness: parent.harness.clone(),
-        parent_mode: super::spawn::parent_mode(
-            &parent.permission_mode,
-            parent.pending_mode.as_deref(),
-        )
-        .to_owned(),
-        explicit_mode: None,
-        workdir,
-        remote: target.is_some(),
     };
     let now = Utc::now();
     let headroom = machine_headroom(&mut tx, machine, std::time::Duration::from_secs(120)).await?;
@@ -2926,7 +3034,153 @@ pub async fn preview(
         }
         None => None,
     };
-    let existing = policy.task_types.contains_key(task_type);
+    let request = RouteRequest {
+        task_type: if direct {
+            "__direct".to_owned()
+        } else {
+            args.task_type.clone().unwrap_or_default()
+        },
+        level: args.level.clone(),
+        parent_harness: parent.harness.clone(),
+        parent_mode: super::spawn::parent_mode(
+            &parent.permission_mode,
+            parent.pending_mode.as_deref(),
+        )
+        .to_owned(),
+        explicit_mode: None,
+        workdir,
+        remote: target.is_some(),
+    };
+    if direct {
+        let harness = args.harness.clone().unwrap_or_default();
+        let model = args.model.clone().unwrap_or_default();
+        let intent_input = args
+            .go_intent
+            .clone()
+            .unwrap_or_else(|| crate::go_intent::GoIntentInput::explicit(""));
+        intent_input
+            .validate_for(&harness, &model)
+            .map_err(|_| ToolError::new(ToolErrorCode::InvalidArguments))?;
+        let named_context = super::spawn::named_context_for_machine(
+            &mut tx,
+            &context.registry,
+            machine,
+            context.limits.stale_after,
+        )
+        .await?;
+        let direct = go_accounts::GoDirectQuery {
+            owner_id: caller.owner_id,
+            machine_id: machine,
+            harness,
+            model,
+            effort: None,
+            intent: intent_input.to_intent(),
+            actor: Actor::Delegate {
+                can_request_approval: true,
+            },
+            now,
+            stale: context.routing_stale,
+            request,
+        };
+        let preview = go_accounts::preview_direct_go_route_in_tx(&mut tx, &direct, &named_context)
+            .await
+            .map_err(super::spawn::map_go_account_error)?;
+        let decision = match preview.decision.clone() {
+            Ok(decision) => decision,
+            Err(RouteError::NoExecutor { considered, reset }) => {
+                return Err(ToolError::with_message(
+                    ToolErrorCode::NoExecutorAvailable,
+                    no_executor_message(&considered, reset),
+                ));
+            }
+            Err(RouteError::UnknownTask { available }) => {
+                return Err(ToolError::with_message(
+                    ToolErrorCode::TaskTypeUnknown,
+                    format!("Unknown task type. Available: {}", available.join(", ")),
+                ));
+            }
+        };
+        tx.commit().await?;
+        let mut answer = serde_json::json!({
+            "decision": decision,
+            "machine": headroom,
+            "guard": guard.to_value(),
+            "go": go_accounts::preview_json(&preview),
+            "hint": "Read-only preview; to start the session, call session_spawn with route.",
+        });
+        if let Some((name, accepts)) = remote_note {
+            answer["machine_name"] = serde_json::json!(name);
+            answer["accepts_remote_work"] = serde_json::json!(accepts);
+        }
+        return Ok(answer);
+    }
+    let task_type = args.task_type.clone().unwrap_or_default();
+    let intents = candidate_intents(&policy, &task_type, args.go_intent.as_ref())
+        .map_err(|_| ToolError::new(ToolErrorCode::InvalidArguments))?;
+    let any_named = intents
+        .iter()
+        .any(|intent| !matches!(intent, super::go_selection::AccountIntent::Absent));
+    let existing = policy.task_types.contains_key(&task_type);
+    if any_named {
+        let named_context = super::spawn::named_context_for_machine(
+            &mut tx,
+            &context.registry,
+            machine,
+            context.limits.stale_after,
+        )
+        .await?;
+        let query = go_accounts::GoRouteQuery {
+            owner_id: caller.owner_id,
+            machine_id: machine,
+            request,
+            intents,
+            actor: Actor::Delegate {
+                can_request_approval: true,
+            },
+            now,
+            stale: context.routing_stale,
+            force_busy: Vec::new(),
+            schedule_rules: None,
+        };
+        let preview = go_accounts::preview_go_route_in_tx(&mut tx, &query, &named_context)
+            .await
+            .map_err(super::spawn::map_go_account_error)?;
+        let decision = match preview.decision.clone() {
+            Ok(decision) => decision,
+            Err(RouteError::NoExecutor { considered, reset }) => {
+                return Err(ToolError::with_message(
+                    ToolErrorCode::NoExecutorAvailable,
+                    no_executor_message(&considered, reset),
+                ));
+            }
+            Err(RouteError::UnknownTask { available }) => {
+                return Err(ToolError::with_message(
+                    ToolErrorCode::TaskTypeUnknown,
+                    format!(
+                        "Unknown task type {task_type:?}. Available: {}",
+                        available.join(", ")
+                    ),
+                ));
+            }
+        };
+        tx.commit().await?;
+        let mut answer = serde_json::json!({
+            "decision": decision,
+            "machine": headroom,
+            "guard": guard.to_value(),
+            "go": go_accounts::preview_json(&preview),
+            "hint": "Read-only preview; to start the session, call session_spawn with route.",
+        });
+        if let Some((name, accepts)) = remote_note {
+            answer["machine_name"] = serde_json::json!(name);
+            answer["accepts_remote_work"] = serde_json::json!(accepts);
+        }
+        return Ok(answer);
+    }
+    let catalogs = load_catalogs(&mut tx, machine).await?;
+    let list = whitelist::view(&mut tx, caller.owner_id).await?;
+    let quota = load_quota_read(&mut tx, caller.owner_id, Utc::now()).await?;
+    let live = load_live_sessions(&mut tx, caller.owner_id, true, &quota.snapshot).await?;
     let exhausted = crate::free_tier::active_in_tx(&mut tx, machine, now).await?;
     match route_quota(QuotaRouteInputs {
         policy: &policy,
@@ -3282,6 +3536,7 @@ mod tests {
             .insert(
                 0,
                 Candidate {
+                    go_intent: None,
                     harness: "pi".to_owned(),
                     model: "mock/pi-1".to_owned(),
                     effort: Some("high".to_owned()),
@@ -3538,6 +3793,7 @@ mod tests {
             TaskType {
                 title: "Проба".to_owned(),
                 candidates: vec![Candidate {
+                    go_intent: None,
                     harness: "opencode".to_owned(),
                     model: "default".to_owned(),
                     effort: None,
@@ -3578,6 +3834,7 @@ mod tests {
             TaskType {
                 title: "Проба".to_owned(),
                 candidates: vec![Candidate {
+                    go_intent: None,
                     harness: "claude_code".to_owned(),
                     model: "opus".to_owned(),
                     effort: None,
@@ -3618,6 +3875,7 @@ mod tests {
             TaskType {
                 title: "Проба".to_owned(),
                 candidates: vec![Candidate {
+                    go_intent: None,
                     harness: "claude_code".to_owned(),
                     model: "Fable 5.2".to_owned(),
                     effort: None,
@@ -3658,6 +3916,7 @@ mod tests {
             TaskType {
                 title: "Проба".to_owned(),
                 candidates: vec![Candidate {
+                    go_intent: None,
                     harness: "opencode".to_owned(),
                     model: "opencode-go/beam-free".to_owned(),
                     effort: Some("high".to_owned()),
@@ -4006,6 +4265,7 @@ mod tests {
             TaskType {
                 title: "Быстро".to_owned(),
                 candidates: vec![Candidate {
+                    go_intent: None,
                     harness: "opencode".to_owned(),
                     model: "opencode-go/beam-free".to_owned(),
                     effort: None,
@@ -4093,6 +4353,7 @@ mod tests {
     /// Свободные модели первыми, затем платные: так же владелец пишет политику.
     fn free_then_paid_policy() -> Policy {
         let candidate = |model: &str| Candidate {
+            go_intent: None,
             harness: "opencode".to_owned(),
             model: model.to_owned(),
             effort: None,
@@ -4290,6 +4551,7 @@ mod tests {
     #[test]
     fn schedule_rules_apply_before_the_unlimited_exemption() {
         let candidate = |harness: &str, model: &str| Candidate {
+            go_intent: None,
             harness: harness.to_owned(),
             model: model.to_owned(),
             effort: None,
@@ -4643,6 +4905,7 @@ mod tests {
             TaskType {
                 title: "Один".to_owned(),
                 candidates: vec![Candidate {
+                    go_intent: None,
                     harness: "opencode".to_owned(),
                     model: "opencode-go/deepseek-v4.1-flash".to_owned(),
                     effort: Some("high".to_owned()),
@@ -4725,6 +4988,7 @@ mod tests {
                 title: "Проба".to_owned(),
                 candidates: vec![
                     Candidate {
+                        go_intent: None,
                         harness: "claude_code".to_owned(),
                         model: "fable[1m]".to_owned(),
                         effort: Some("high".to_owned()),
@@ -4735,6 +4999,7 @@ mod tests {
                         watchdog_minutes: None,
                     },
                     Candidate {
+                        go_intent: None,
                         harness: "claude_code".to_owned(),
                         model: "opus[1m]".to_owned(),
                         effort: Some("high".to_owned()),
@@ -5065,6 +5330,7 @@ mod tests {
             .unwrap()
             .candidates
             .push(Candidate {
+                go_intent: None,
                 harness: "claude_code".to_owned(),
                 model: "opus[1m]".to_owned(),
                 effort: Some("high".to_owned()),

@@ -37,6 +37,8 @@ pub struct SpawnQueueActionView {
     pub title: Option<String>,
     pub harness: Option<String>,
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_account: Option<String>,
 }
 
 impl From<spawn_queue::StartNowOutcome> for SpawnQueueActionView {
@@ -48,6 +50,7 @@ impl From<spawn_queue::StartNowOutcome> for SpawnQueueActionView {
             title: value.title,
             harness: value.harness,
             model: value.model,
+            go_account: value.go_account,
         }
     }
 }
@@ -60,6 +63,7 @@ fn action_of(value: &serde_json::Value) -> SpawnQueueActionView {
         title: value["title"].as_str().map(str::to_owned),
         harness: value["harness"].as_str().map(str::to_owned),
         model: value["model"].as_str().map(str::to_owned),
+        go_account: value["go_account"].as_str().map(str::to_owned),
     }
 }
 
@@ -170,6 +174,7 @@ async fn start_now(
     let routing_enabled = true;
     let routing_stale = state.routing_stale;
     let routing_queue_horizon = state.routing_queue_horizon;
+    let limits = (*state.limits).clone();
     let request = serde_json::json!({"conversation_id": id, "queue_id": queue_id});
     let outcome = idempotency::run_in_tx(
         &state.pool,
@@ -188,6 +193,7 @@ async fn start_now(
                     routing_enabled,
                     routing_stale,
                     routing_queue_horizon,
+                    limits: Some(limits),
                 };
                 let outcome = spawn_queue::start_now_in_tx(
                     conn,

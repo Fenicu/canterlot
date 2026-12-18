@@ -343,6 +343,12 @@ pub struct ListItem {
     /// основного агента в последнем завершённом ходе; `None` — ответа ещё нет.
     #[serde(default)]
     pub preview: Option<String>,
+    /// Назначенная публичная подписка Go; пусто у прежнего пути.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_account: Option<String>,
+    /// Воркер уже подтвердил старт назначенной подписки.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub go_confirmed: bool,
 }
 #[derive(Serialize, Deserialize, ToSchema)]
 pub struct EffectiveSettings {
@@ -412,6 +418,12 @@ pub struct ConversationDetail {
     /// Последний снимок подключённых MCP-серверов CLI; `null` — CLI не сообщал.
     #[serde(default)]
     pub mcp_servers: Option<serde_json::Value>,
+    /// Назначенная публичная подписка Go; пусто у прежнего пути.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_account: Option<String>,
+    /// Воркер уже подтвердил старт назначенной подписки.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub go_confirmed: bool,
 }
 #[derive(Serialize, Deserialize, ToSchema)]
 pub struct GroupCount {
@@ -492,7 +504,23 @@ const SELECT:&str="select c.*,m.name machine_name,m.capabilities,m.availability,
  coalesce((select jsonb_agg(jsonb_build_object('group_id',gp.group_id,'pinned_at',to_char(gp.pinned_at at time zone 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')) order by gp.group_id) from conversation_group_pins gp where gp.conversation_id=c.id),'[]'::jsonb) group_pins,
  coalesce(jb.jobs_waiting,0) jobs_waiting,coalesce(jb.jobs_preparing,0) jobs_preparing,
  coalesce(jb.jobs_running,0) jobs_running,coalesce(jb.jobs_collecting,0) jobs_collecting,
- jb.jobs_title
+ jb.jobs_title,
+ (select b.account from go_chat_bindings b where b.conversation_id=c.id) go_binding_account,
+ exists(
+   select 1 from go_chat_bindings b
+     join go_execution_bindings eb on eb.conversation_id=b.conversation_id
+     join executions e on e.id=eb.execution_id and e.conversation_id=eb.conversation_id
+       and eb.execution_generation=e.generation
+     join commands cmd on cmd.conversation_id=eb.conversation_id
+       and cmd.execution_id=e.id and cmd.execution_generation=e.generation
+       and cmd.kind='go_start' and cmd.delivery_state='completed'
+       and cmd.result->>'started'='true'
+    where b.conversation_id=c.id
+      and eb.machine_id=b.machine_id and eb.harness=b.harness
+      and eb.account=b.account and eb.profile_id=b.profile_id
+      and eb.binding_revision=b.current_binding_revision
+      and e.state in ('running','stopping')
+ ) go_binding_confirmed
  from conversations c join machines m on m.id=c.machine_id
  left join machine_harnesses h on h.machine_id=c.machine_id and h.harness=c.harness
  left join conversation_derived d on d.conversation_id=c.id
@@ -589,6 +617,10 @@ fn item(row: &PgRow) -> Result<ListItem, sqlx::Error> {
         working_ms: row.try_get("working_ms")?,
         routing: row.try_get("routing").ok().flatten(),
         preview: row.try_get("derived_preview")?,
+        go_account: row
+            .try_get::<Option<String>, _>("go_binding_account")?
+            .filter(|account| !account.is_empty()),
+        go_confirmed: row.try_get("go_binding_confirmed")?,
     })
 }
 pub async fn counts(conn: &mut PgConnection, owner_id: Uuid) -> Result<Counts, sqlx::Error> {
@@ -987,6 +1019,8 @@ pub async fn detail(
             .try_get::<Option<DateTime<Utc>>, _>("memory_domain_conflict_at")?
             .is_some(),
         mcp_servers,
+        go_account: i.go_account,
+        go_confirmed: i.go_confirmed,
     }))
 }
 pub async fn recent_workdirs(

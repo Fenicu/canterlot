@@ -2299,6 +2299,7 @@ export interface SpawnQueueChanged {
     level: ("low" | "medium" | "high" | "xhigh") | null;
     harness: string | null;
     model: string | null;
+    go_account?: string;
     reason: "rate" | "concurrency" | "limits" | "resources" | "children" | "stagger";
     detail: {};
     state: "queued" | "starting" | "started" | "cancelled" | "failed" | "expired";

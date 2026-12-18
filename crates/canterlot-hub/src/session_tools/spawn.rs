@@ -27,10 +27,15 @@ use crate::{
         submit_input_in_tx,
     },
     events::{self, NewEvent, Scope},
+    go_accounts,
+    go_intent::{GoIntentInput, GoIntentKind},
+    go_named::{AuthorizedGoChoice, NamedValidationContext},
+    go_policy,
     presets::PresetRef,
     requests::{self, RequestKind, RequestState},
     scheduler::ClaimedJob,
-    session::{CAPABILITY_SESSION_TOOLS_V1, Registry},
+    session::{CAPABILITY_GO_EXECUTION_V1, CAPABILITY_SESSION_TOOLS_V1, Registry},
+    session_tools::go_selection::{AccountIntent, Actor, SelectionBasis},
 };
 
 const MAX_BRIEF_BYTES: usize = 64 * 1024;
@@ -159,10 +164,91 @@ pub(crate) struct SpawnArgs {
     /// ID той же задачи, найденный хабом при вызове; модель его не передаёт.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) plan_task_id: Option<Uuid>,
+    /// Выбор подписки OpenCode Go для прямой или маршрутной модели Go;
+    /// отсутствие поля — прежний путь, не Авто.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) go_intent: Option<GoIntentInput>,
+}
+
+/// Закреплённая выдача Go в заявке, карточке и очереди.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct PinnedGo {
+    pub(crate) choice: AuthorizedGoChoice,
+    pub(crate) intent: GoIntentInput,
+    pub(crate) basis: SelectionBasis,
+    pub(crate) effort: String,
+    /// Число ходов, посчитанное для выбранного варианта; перепроверяется при выдаче.
+    #[serde(default)]
+    pub(crate) turn_cost: u8,
+    /// Кандидат сохранённой политики маршрута; у прямого запуска пусто.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) route: Option<go_accounts::PinnedRoute>,
+    /// Разрешён ли мягкий порог только явным «Запустить сейчас».
+    #[serde(default)]
+    pub(crate) bypass_soft_threshold: bool,
+    /// Свежесть показаний маршрута на момент закрепления, мс.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) stale_ms: Option<u64>,
+    /// Трасса выбора на момент закрепления; при выдаче пересчитывается заново.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) candidates: Vec<go_accounts::CandidateTrace>,
+    /// Ожидает разового согласия владельца на явную пару делегата.
+    #[serde(default)]
+    pub(crate) needs_explicit_approval: bool,
+    /// Строка разового согласия после открытия карточки.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) explicit_approval: Option<PinnedGoApproval>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct PinnedGoApproval {
+    pub(crate) approval_id: Uuid,
+    pub(crate) requester_conversation_id: Uuid,
+    pub(crate) operation_key: String,
+}
+
+impl PinnedGo {
+    pub(crate) fn from_parts(
+        choice: AuthorizedGoChoice,
+        intent: AccountIntent,
+        basis: SelectionBasis,
+        effort: String,
+        turn_cost: u8,
+        needs_explicit_approval: bool,
+    ) -> Option<Self> {
+        let intent = GoIntentInput::from_intent(&intent)?;
+        Some(Self {
+            choice,
+            intent,
+            basis,
+            effort,
+            turn_cost,
+            route: None,
+            bypass_soft_threshold: false,
+            stale_ms: None,
+            candidates: Vec::new(),
+            needs_explicit_approval,
+            explicit_approval: None,
+        })
+    }
+
+    pub(crate) fn account_intent(&self) -> AccountIntent {
+        self.intent.to_intent()
+    }
+
+    pub(crate) fn approval_use(&self) -> Option<go_policy::ExplicitApprovalUse> {
+        self.explicit_approval
+            .as_ref()
+            .map(|approval| go_policy::ExplicitApprovalUse {
+                approval_id: approval.approval_id,
+                requester_conversation_id: approval.requester_conversation_id,
+                operation_key: approval.operation_key.clone(),
+            })
+    }
 }
 
 /// Проверенный запуск с уже выбранным режимом: `request_payload` карточки.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SpawnSpec {
     pub(crate) harness: String,
     pub(crate) model: String,
@@ -202,6 +288,16 @@ pub struct SpawnSpec {
     /// пусто у карточек до миграции 0126, это поколение 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) admission_generation: Option<i64>,
+    /// Точная закреплённая пара Go для именованного запуска; пусто у прежних заявок.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) go: Option<PinnedGo>,
+    /// Исходное поле `go_intent` вызывающего, отдельно от разрешённой цели заявки.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) caller_go_intent: Option<GoIntentInput>,
+    /// Новые заявки всегда записывают исходное поле, даже если оно отсутствовало;
+    /// у прежних записей поле признака пусто и сравнение идёт по старой цели.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) caller_go_intent_recorded: bool,
 }
 
 impl SpawnSpec {
@@ -209,6 +305,10 @@ impl SpawnSpec {
     pub(crate) fn launch_machine(&self, parent_machine: Uuid) -> Uuid {
         self.machine_id.unwrap_or(parent_machine)
     }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl fmt::Debug for SpawnSpec {
@@ -401,6 +501,15 @@ fn check_arguments(args: &SpawnArgs) -> Result<(), ToolError> {
         .permission_mode
         .as_deref()
         .is_some_and(|mode| !MODES.contains(&mode));
+    if let Some(intent) = &args.go_intent {
+        intent.validate_shape().map_err(|_| invalid())?;
+        if args.route.is_none()
+            && let (Some(harness), Some(model)) = (args.harness.as_deref(), args.model.as_deref())
+            && intent.validate_for(harness, model).is_err()
+        {
+            return Err(invalid());
+        }
+    }
     nudge::validate_spawn_arg(&args.nudge)?;
     if args.brief.trim().is_empty()
         || args.brief.contains('\0')
@@ -820,6 +929,7 @@ pub(crate) struct SpawnContext<'a> {
     pub(crate) registry: &'a Registry,
     pub(crate) routing_enabled: bool,
     pub(crate) routing_stale: std::time::Duration,
+    pub(crate) limits: LimitsConfig,
 }
 
 impl<'a> SpawnContext<'a> {
@@ -828,8 +938,243 @@ impl<'a> SpawnContext<'a> {
             registry: &context.registry,
             routing_enabled: context.routing_enabled,
             routing_stale: context.routing_stale,
+            limits: (*context.limits).clone(),
         }
     }
+}
+
+/// Доверенный контекст проверки именованного запуска: соединение машины,
+/// поколение восстановления, свежесть из настроек и общий шов прав из Registry.
+pub(crate) async fn named_context_for_machine(
+    conn: &mut PgConnection,
+    registry: &Registry,
+    machine: Uuid,
+    stale_after: std::time::Duration,
+) -> Result<NamedValidationContext, ToolError> {
+    let connection_id = registry
+        .connection_id(machine)
+        .ok_or_else(|| ToolError::new(ToolErrorCode::MachineUnavailable))?;
+    let restore_generation: Option<Uuid> =
+        sqlx::query_scalar("select restore_generation from installation")
+            .fetch_optional(&mut *conn)
+            .await?;
+    let restore_generation =
+        restore_generation.ok_or_else(|| ToolError::new(ToolErrorCode::MachineUnavailable))?;
+    Ok(NamedValidationContext::with_authority(
+        connection_id,
+        restore_generation,
+        stale_after,
+        registry.named_authority(),
+    ))
+}
+
+fn named_capability_present(registry: &Registry, machine: Uuid) -> bool {
+    registry.has_capability(machine, CAPABILITY_GO_EXECUTION_V1)
+}
+
+pub(crate) fn go_policy_tool_error(error: go_policy::GoPolicyError) -> ToolError {
+    match error {
+        go_policy::GoPolicyError::Db(error) => error.into(),
+        other => ToolError::with_message(ToolErrorCode::NoExecutorAvailable, other.to_string()),
+    }
+}
+
+pub(crate) fn map_go_account_error(error: go_accounts::GoAccountError) -> ToolError {
+    match error {
+        go_accounts::GoAccountError::Route(super::routing::RouteError::NoExecutor {
+            considered,
+            reset,
+        }) => ToolError::with_message(
+            ToolErrorCode::NoExecutorAvailable,
+            super::routing::no_executor_message(&considered, reset),
+        ),
+        go_accounts::GoAccountError::Route(super::routing::RouteError::UnknownTask { .. }) => {
+            ToolError::new(ToolErrorCode::TaskTypeUnknown)
+        }
+        go_accounts::GoAccountError::Invalid(reason) => {
+            ToolError::with_message(ToolErrorCode::InvalidArguments, reason.to_owned())
+        }
+        go_accounts::GoAccountError::LegacySelected => ToolError::with_message(
+            ToolErrorCode::NoExecutorAvailable,
+            "legacy account intent selected",
+        ),
+        go_accounts::GoAccountError::Policy(error) => {
+            ToolError::with_message(ToolErrorCode::NoExecutorAvailable, error.to_string())
+        }
+        go_accounts::GoAccountError::Named(error) => {
+            ToolError::with_message(ToolErrorCode::NoExecutorAvailable, error.to_string())
+        }
+        go_accounts::GoAccountError::Db(error) => error.into(),
+    }
+}
+
+pub(crate) async fn validate_named_direct(
+    conn: &mut PgConnection,
+    context: &SpawnContext<'_>,
+    caller: &Caller,
+    parent: &access::Session,
+    args: SpawnArgs,
+    chain_depth: i32,
+) -> Result<(SpawnSpec, Catalog), ToolError> {
+    let harness = args.harness.clone().ok_or_else(invalid)?;
+    let model = args.model.clone().ok_or_else(invalid)?;
+    let caller_go_intent = args.go_intent.clone();
+    let intent_input = args.go_intent.clone().ok_or_else(invalid)?;
+    if !args.attachment_ids.is_empty() {
+        return Err(ToolError::new(ToolErrorCode::AttachmentNotAvailable));
+    }
+    intent_input
+        .validate_for(&harness, &model)
+        .map_err(|_| invalid())?;
+    let intent = intent_input.to_intent();
+    let machine = args.machine_id.unwrap_or(caller.machine_id);
+    let remote = machine != caller.machine_id;
+    let catalog = Catalog::load(conn, machine, &harness).await?;
+    if context.registry.session_info(machine).is_some()
+        && !named_capability_present(context.registry, machine)
+    {
+        return Err(ToolError::new(ToolErrorCode::CapabilityMissing));
+    }
+    let ChildMode {
+        mode,
+        wider_than_parent,
+    } = resolve_mode(
+        &parent.harness,
+        parent_mode(&parent.permission_mode, parent.pending_mode.as_deref()),
+        &harness,
+        args.permission_mode.as_deref(),
+        remote,
+    )?;
+    if conversations::needs_missing_sandbox(&harness, &mode, &catalog.sandbox_unavailable) {
+        return Err(ToolError::new(ToolErrorCode::CodexSandboxUnavailable));
+    }
+    if !catalog.has_mode(&mode) {
+        return Err(invalid());
+    }
+    let preset = resolve_preset(conn, caller.owner_id, args.preset.as_deref()).await?;
+    let place = place_for(
+        conn,
+        parent.id,
+        caller.machine_id,
+        machine,
+        args.workdir.as_deref(),
+    )
+    .await?;
+    let isolated = args.isolated.unwrap_or(false);
+    let (workdir, parent_branch) = resolve_workdir(args.workdir.as_deref(), isolated, &place)?;
+    if isolated {
+        check_isolation(context.registry, machine, &place)?;
+    }
+    let base = isolated.then(|| args.base.or(parent_branch)).flatten();
+    let nudge_arg = args.nudge.unwrap_or(Value::Bool(false));
+    let brief = nudge::brief_with_marker(&args.brief, &nudge_arg);
+    let named_context =
+        named_context_for_machine(conn, context.registry, machine, context.limits.stale_after)
+            .await?;
+    let request = super::routing::RouteRequest {
+        task_type: "__direct".to_owned(),
+        level: None,
+        parent_harness: parent.harness.clone(),
+        parent_mode: parent_mode(&parent.permission_mode, parent.pending_mode.as_deref())
+            .to_owned(),
+        explicit_mode: Some(mode.clone()),
+        workdir: workdir.clone(),
+        remote,
+    };
+    let direct = go_accounts::GoDirectQuery {
+        owner_id: caller.owner_id,
+        machine_id: machine,
+        harness: harness.clone(),
+        model,
+        effort: args.effort.clone(),
+        intent,
+        actor: Actor::Delegate {
+            can_request_approval: true,
+        },
+        now: Utc::now(),
+        stale: context.routing_stale,
+        request,
+    };
+    let mut savepoint = conn.begin().await?; // db::begin: savepoint
+    let result =
+        go_accounts::preview_direct_go_route_in_tx(&mut savepoint, &direct, &named_context).await;
+    if let Err(error) = savepoint.rollback().await {
+        return Err(error.into());
+    }
+    let preview = result.map_err(map_go_account_error)?;
+    let preview_candidates = preview.candidates.clone();
+    let (decision, mut pin) = if let Some(approval) = preview.approval_required {
+        let effort = approval.decision.effort.clone();
+        let pin = PinnedGo::from_parts(
+            approval.choice,
+            approval.intent,
+            approval.basis,
+            effort,
+            preview.turn_cost,
+            true,
+        )
+        .ok_or_else(|| ToolError::new(ToolErrorCode::Internal))?;
+        (approval.decision, pin)
+    } else {
+        let decision = match preview.decision {
+            Ok(decision) => decision,
+            Err(super::routing::RouteError::UnknownTask { .. }) => {
+                return Err(ToolError::new(ToolErrorCode::TaskTypeUnknown));
+            }
+            Err(super::routing::RouteError::NoExecutor { considered, reset }) => {
+                return Err(ToolError::with_message(
+                    ToolErrorCode::NoExecutorAvailable,
+                    super::routing::no_executor_message(&considered, reset),
+                ));
+            }
+        };
+        let choice = preview
+            .selected_choice
+            .ok_or_else(|| ToolError::new(ToolErrorCode::NoExecutorAvailable))?;
+        let effort = decision.effort.clone();
+        let pin = PinnedGo::from_parts(
+            choice,
+            preview
+                .selected_intent
+                .unwrap_or_else(|| direct.intent.clone()),
+            preview.selected_basis.unwrap_or(SelectionBasis::Explicit),
+            effort,
+            preview.turn_cost,
+            false,
+        )
+        .ok_or_else(|| ToolError::new(ToolErrorCode::Internal))?;
+        (decision, pin)
+    };
+    pin.stale_ms = Some(context.routing_stale.as_millis() as u64);
+    pin.candidates = preview_candidates;
+    Ok((
+        SpawnSpec {
+            harness: decision.harness,
+            model: decision.model,
+            effort: decision.effort,
+            title: args.title,
+            workdir,
+            isolated,
+            base,
+            preset,
+            permission_mode: mode,
+            brief,
+            subscribe: args.subscribe,
+            attachment_ids: args.attachment_ids,
+            nudge: nudge_arg,
+            routing: None,
+            watchdog_minutes: args.watchdog_minutes,
+            chain_depth,
+            wider_than_parent,
+            plan_task_id: args.plan_task_id,
+            machine_id: remote.then_some(machine),
+            admission_generation: remote.then_some(args.admission_generation).flatten(),
+            go: Some(pin),
+            caller_go_intent,
+            caller_go_intent_recorded: true,
+        },
+        catalog,
+    ))
 }
 
 pub(crate) async fn validate(
@@ -840,7 +1185,11 @@ pub(crate) async fn validate(
     args: SpawnArgs,
     chain_depth: i32,
 ) -> Result<(SpawnSpec, Catalog), ToolError> {
+    if args.go_intent.is_some() {
+        return validate_named_direct(conn, context, caller, parent, args, chain_depth).await;
+    }
     let harness = args.harness.clone().ok_or_else(invalid)?;
+    let caller_go_intent = args.go_intent.clone();
     // Каталог, режимы и каталоги запуска берутся с машины запуска, а не вызывающего.
     let machine = args.machine_id.unwrap_or(caller.machine_id);
     let remote = machine != caller.machine_id;
@@ -916,6 +1265,9 @@ pub(crate) async fn validate(
             plan_task_id: args.plan_task_id,
             machine_id: remote.then_some(machine),
             admission_generation: remote.then_some(args.admission_generation).flatten(),
+            go: None,
+            caller_go_intent,
+            caller_go_intent_recorded: true,
         },
         catalog,
     ))
@@ -964,31 +1316,28 @@ pub(crate) async fn validate_routed(
             "Routing is disabled on this hub",
         )));
     }
+    let caller_go_intent = args.go_intent.clone();
     let (policy, revision) = super::routing::load_policy(conn, caller.owner_id).await?;
-    let task = policy.task_types.get(&route.task_type).ok_or_else(|| {
-        let mut types: Vec<&str> = policy.task_types.keys().map(String::as_str).collect();
-        types.sort_unstable();
-        ToolError::with_message(
-            ToolErrorCode::TaskTypeUnknown,
-            format!(
-                "Unknown task type {:?}. Available: {}",
-                route.task_type,
-                types.join(", ")
-            ),
-        )
-    })?;
+    let task = policy
+        .task_types
+        .get(&route.task_type)
+        .cloned()
+        .ok_or_else(|| {
+            let mut types: Vec<&str> = policy.task_types.keys().map(String::as_str).collect();
+            types.sort_unstable();
+            ToolError::with_message(
+                ToolErrorCode::TaskTypeUnknown,
+                format!(
+                    "Unknown task type {:?}. Available: {}",
+                    route.task_type,
+                    types.join(", ")
+                ),
+            )
+        })?;
     // Кандидаты, каталоги, исключения, лимиты и занятость — по целевой машине и её учётным записям.
     let machine = args.machine_id.unwrap_or(caller.machine_id);
     let remote = machine != caller.machine_id;
     let catalogs = super::routing::load_catalogs(conn, machine).await?;
-    let list = whitelist::view(conn, caller.owner_id).await?;
-    let quota = super::routing::load_quota_read(conn, caller.owner_id, now).await?;
-    let live = if bypass_queue {
-        Vec::new()
-    } else {
-        super::routing::load_live_sessions(conn, caller.owner_id, true, &quota.snapshot).await?
-    };
-    let exhausted = crate::free_tier::active_in_tx(conn, machine, now).await?;
     let place = place_for(
         conn,
         parent.id,
@@ -1012,40 +1361,188 @@ pub(crate) async fn validate_routed(
         workdir,
         remote,
     };
-    // «Запустить сейчас» не смотрит лимиты и занятость, но сбой провайдера по-прежнему
-    // уводит к другому кандидату по статусу физического провайдера.
-    let mut decision = match super::routing::route_quota(super::routing::QuotaRouteInputs {
-        policy: &policy,
-        revision,
-        whitelist: &list.entries,
-        catalogs: &catalogs,
-        quota: &quota,
-        live: &live,
-        force_busy: &[],
-        owner_id: caller.owner_id,
-        machine_id: machine,
-        stale: context.routing_stale,
-        now,
-        request: &request,
-        bypass_limits: bypass_queue,
-        exhausted: &exhausted,
-        schedule_rules: None,
-    }) {
-        Ok(decision) => decision,
-        Err(super::routing::RouteError::UnknownTask { available }) => {
-            return Err(RouteFailure::Tool(ToolError::with_message(
-                ToolErrorCode::TaskTypeUnknown,
-                format!(
-                    "Unknown task type {:?}. Available: {}",
-                    route.task_type,
-                    available.join(", ")
-                ),
+    let intents =
+        super::routing::candidate_intents(&policy, &route.task_type, args.go_intent.as_ref())
+            .map_err(|_| ToolError::new(ToolErrorCode::InvalidArguments))?;
+    let any_named = intents
+        .iter()
+        .any(|intent| !matches!(intent, AccountIntent::Absent));
+    if any_named && !args.attachment_ids.is_empty() {
+        return Err(RouteFailure::Tool(ToolError::new(
+            ToolErrorCode::AttachmentNotAvailable,
+        )));
+    }
+    let mut go_pin = None;
+    let mut preview_candidates = Vec::new();
+    let mut selected_candidate_index: Option<usize> = None;
+    let mut decision = if any_named {
+        if context.registry.session_info(machine).is_some()
+            && !named_capability_present(context.registry, machine)
+        {
+            return Err(RouteFailure::Tool(ToolError::new(
+                ToolErrorCode::CapabilityMissing,
             )));
         }
-        Err(super::routing::RouteError::NoExecutor { considered, reset }) => {
-            return Err(RouteFailure::NoExecutor { considered, reset });
+        let named_context =
+            named_context_for_machine(conn, context.registry, machine, context.limits.stale_after)
+                .await?;
+        let query = go_accounts::GoRouteQuery {
+            owner_id: caller.owner_id,
+            machine_id: machine,
+            request: request.clone(),
+            intents,
+            actor: Actor::Delegate {
+                can_request_approval: true,
+            },
+            now,
+            stale: context.routing_stale,
+            force_busy: Vec::new(),
+            schedule_rules: None,
+        };
+        let mut savepoint = conn.begin().await?; // db::begin: savepoint
+        let result = go_accounts::preview_go_route_with_bypass_in_tx(
+            &mut savepoint,
+            &query,
+            &named_context,
+            bypass_queue,
+        )
+        .await;
+        if let Err(error) = savepoint.rollback().await {
+            return Err(RouteFailure::Tool(error.into()));
+        }
+        let preview = result.map_err(|error| RouteFailure::Tool(map_go_account_error(error)))?;
+        let preview_turn_cost = preview.turn_cost;
+        preview_candidates = preview.candidates.clone();
+        let preview_candidate_index = preview.selected_candidate_index;
+        if let Some(approval) = preview.approval_required {
+            selected_candidate_index = Some(approval.candidate_index);
+            let effort = approval.decision.effort.clone();
+            go_pin = Some(
+                PinnedGo::from_parts(
+                    approval.choice,
+                    approval.intent,
+                    approval.basis,
+                    effort,
+                    preview_turn_cost,
+                    true,
+                )
+                .ok_or_else(|| RouteFailure::Tool(ToolError::new(ToolErrorCode::Internal)))?,
+            );
+            approval.decision
+        } else {
+            match preview.decision {
+                Ok(decision) => {
+                    if let Some(choice) = preview.selected_choice {
+                        selected_candidate_index = preview_candidate_index;
+                        let intent = preview
+                            .selected_intent
+                            .unwrap_or_else(|| AccountIntent::Explicit(choice.account.clone()));
+                        let basis = preview.selected_basis.unwrap_or(SelectionBasis::Explicit);
+                        let effort = decision.effort.clone();
+                        go_pin = Some(
+                            PinnedGo::from_parts(
+                                choice,
+                                intent,
+                                basis,
+                                effort,
+                                preview_turn_cost,
+                                false,
+                            )
+                            .ok_or_else(|| {
+                                RouteFailure::Tool(ToolError::new(ToolErrorCode::Internal))
+                            })?,
+                        );
+                    }
+                    decision
+                }
+                Err(super::routing::RouteError::UnknownTask { available }) => {
+                    return Err(RouteFailure::Tool(ToolError::with_message(
+                        ToolErrorCode::TaskTypeUnknown,
+                        format!(
+                            "Unknown task type {:?}. Available: {}",
+                            route.task_type,
+                            available.join(", ")
+                        ),
+                    )));
+                }
+                Err(super::routing::RouteError::NoExecutor { considered, reset }) => {
+                    return Err(RouteFailure::NoExecutor { considered, reset });
+                }
+            }
+        }
+    } else {
+        let list = whitelist::view(conn, caller.owner_id).await?;
+        let quota = super::routing::load_quota_read(conn, caller.owner_id, now).await?;
+        let live = if bypass_queue {
+            Vec::new()
+        } else {
+            super::routing::load_live_sessions(conn, caller.owner_id, true, &quota.snapshot).await?
+        };
+        let exhausted = crate::free_tier::active_in_tx(conn, machine, now).await?;
+        // «Запустить сейчас» не смотрит лимиты и занятость, но сбой провайдера по-прежнему
+        // уводит к другому кандидату по статусу физического провайдера.
+        match super::routing::route_quota(super::routing::QuotaRouteInputs {
+            policy: &policy,
+            revision,
+            whitelist: &list.entries,
+            catalogs: &catalogs,
+            quota: &quota,
+            live: &live,
+            force_busy: &[],
+            owner_id: caller.owner_id,
+            machine_id: machine,
+            stale: context.routing_stale,
+            now,
+            request: &request,
+            bypass_limits: bypass_queue,
+            exhausted: &exhausted,
+            schedule_rules: None,
+        }) {
+            Ok(decision) => decision,
+            Err(super::routing::RouteError::UnknownTask { available }) => {
+                return Err(RouteFailure::Tool(ToolError::with_message(
+                    ToolErrorCode::TaskTypeUnknown,
+                    format!(
+                        "Unknown task type {:?}. Available: {}",
+                        route.task_type,
+                        available.join(", ")
+                    ),
+                )));
+            }
+            Err(super::routing::RouteError::NoExecutor { considered, reset }) => {
+                return Err(RouteFailure::NoExecutor { considered, reset });
+            }
         }
     };
+    if let Some(pin) = go_pin.as_mut()
+        && any_named
+    {
+        let Some(index) = selected_candidate_index else {
+            return Err(RouteFailure::Tool(ToolError::with_message(
+                ToolErrorCode::NoExecutorAvailable,
+                "pinned go policy candidate identity is missing",
+            )));
+        };
+        let Some(candidate) = task.candidates.get(index).cloned() else {
+            return Err(RouteFailure::Tool(ToolError::with_message(
+                ToolErrorCode::NoExecutorAvailable,
+                "pinned go policy candidate is no longer present",
+            )));
+        };
+        if candidate.harness != decision.harness || candidate.model != decision.model {
+            return Err(RouteFailure::Tool(ToolError::with_message(
+                ToolErrorCode::NoExecutorAvailable,
+                "selected go candidate does not match route decision",
+            )));
+        }
+        pin.route = Some(go_accounts::PinnedRoute {
+            task_type: route.task_type.clone(),
+            level: route.level.clone(),
+            candidate,
+        });
+        pin.stale_ms = Some(context.routing_stale.as_millis() as u64);
+        pin.candidates = preview_candidates;
+    }
     let first_model = catalogs
         .get(&decision.harness)
         .and_then(|catalog| catalog.first_model())
@@ -1115,6 +1612,303 @@ pub(crate) async fn validate_routed(
             plan_task_id: args.plan_task_id,
             machine_id: remote.then_some(machine),
             admission_generation: remote.then_some(args.admission_generation).flatten(),
+            go: go_pin,
+            caller_go_intent,
+            caller_go_intent_recorded: true,
+        },
+        first_model,
+    ))
+}
+
+/// Параметры проверки закреплённой пары из очереди или перед стартом.
+pub(crate) struct PinnedCheck<'a> {
+    pub(crate) context: &'a SpawnContext<'a>,
+    pub(crate) caller: &'a Caller,
+    pub(crate) parent: &'a access::Session,
+    pub(crate) args: SpawnArgs,
+    pub(crate) route: Option<RouteArg>,
+    pub(crate) chain_depth: i32,
+    pub(crate) now: DateTime<Utc>,
+    pub(crate) bypass_queue: bool,
+}
+
+/// Повторная проверка закреплённой пары из очереди без нового выбора аккаунта.
+/// Мягкий порог снимается только для явного «Запустить сейчас»; права, цена,
+/// объявление и известные блокировки проверяются заново.
+pub(crate) async fn validate_pinned_go(
+    conn: &mut PgConnection,
+    check: PinnedCheck<'_>,
+    pin: &PinnedGo,
+) -> Result<(SpawnSpec, String), RouteFailure> {
+    let PinnedCheck {
+        context,
+        caller,
+        parent,
+        args,
+        route,
+        chain_depth,
+        now,
+        bypass_queue,
+    } = check;
+    if !args.attachment_ids.is_empty() {
+        return Err(RouteFailure::Tool(ToolError::new(
+            ToolErrorCode::AttachmentNotAvailable,
+        )));
+    }
+    let caller_go_intent = args.go_intent.clone();
+    let machine = args.machine_id.unwrap_or(caller.machine_id);
+    if pin.choice.machine_id != machine {
+        return Err(RouteFailure::Tool(ToolError::with_message(
+            ToolErrorCode::InvalidArguments,
+            "pinned go machine mismatch",
+        )));
+    }
+    let remote = machine != caller.machine_id;
+    let catalogs = super::routing::load_catalogs(conn, machine).await?;
+    let place = place_for(
+        conn,
+        parent.id,
+        caller.machine_id,
+        machine,
+        args.workdir.as_deref(),
+    )
+    .await?;
+    let workdir = args
+        .workdir
+        .clone()
+        .unwrap_or_else(|| place.workdir.clone());
+    let parent_mode_value =
+        parent_mode(&parent.permission_mode, parent.pending_mode.as_deref()).to_owned();
+    let task = match route.as_ref() {
+        Some(route) => {
+            let (policy, _) = super::routing::load_policy(conn, caller.owner_id).await?;
+            Some((
+                policy
+                    .task_types
+                    .get(&route.task_type)
+                    .cloned()
+                    .ok_or_else(|| {
+                        let mut types: Vec<&str> =
+                            policy.task_types.keys().map(String::as_str).collect();
+                        types.sort_unstable();
+                        RouteFailure::Tool(ToolError::with_message(
+                            ToolErrorCode::TaskTypeUnknown,
+                            format!(
+                                "Unknown task type {:?}. Available: {}",
+                                route.task_type,
+                                types.join(", ")
+                            ),
+                        ))
+                    })?,
+                route.clone(),
+            ))
+        }
+        None => None,
+    };
+    if let Some(route_arg) = route.as_ref() {
+        let Some(saved) = pin.route.as_ref() else {
+            return Err(RouteFailure::Tool(ToolError::with_message(
+                ToolErrorCode::NoExecutorAvailable,
+                "pinned go policy candidate is missing",
+            )));
+        };
+        let Some((saved_task, _)) = task.as_ref() else {
+            return Err(RouteFailure::Tool(ToolError::with_message(
+                ToolErrorCode::NoExecutorAvailable,
+                "pinned go policy task is missing",
+            )));
+        };
+        if saved.task_type != route_arg.task_type
+            || !saved_task
+                .candidates
+                .iter()
+                .any(|candidate| candidate == &saved.candidate)
+        {
+            return Err(RouteFailure::Tool(ToolError::with_message(
+                ToolErrorCode::NoExecutorAvailable,
+                "pinned go policy candidate is no longer present",
+            )));
+        }
+    } else if pin.route.is_some() {
+        return Err(RouteFailure::Tool(ToolError::with_message(
+            ToolErrorCode::InvalidArguments,
+            "direct pinned go carries a policy candidate",
+        )));
+    }
+    let level = route.as_ref().and_then(|route| route.level.clone());
+    let request = super::routing::RouteRequest {
+        task_type: task
+            .as_ref()
+            .zip(route.as_ref())
+            .map(|(_, route)| route.task_type.clone())
+            .unwrap_or_else(|| "__direct".to_owned()),
+        level,
+        parent_harness: parent.harness.clone(),
+        parent_mode: parent_mode_value,
+        explicit_mode: args.permission_mode.clone(),
+        workdir,
+        remote,
+    };
+    if context.registry.session_info(machine).is_some()
+        && !named_capability_present(context.registry, machine)
+    {
+        return Err(RouteFailure::Tool(ToolError::new(
+            ToolErrorCode::CapabilityMissing,
+        )));
+    }
+    let named_context =
+        named_context_for_machine(conn, context.registry, machine, context.limits.stale_after)
+            .await?;
+    let query = go_accounts::GoRouteQuery {
+        owner_id: caller.owner_id,
+        machine_id: machine,
+        request,
+        intents: Vec::new(),
+        actor: Actor::Delegate {
+            can_request_approval: false,
+        },
+        now,
+        stale: context.routing_stale,
+        force_busy: Vec::new(),
+        schedule_rules: None,
+    };
+    let mut validated_pin = pin.clone();
+    let preview = go_accounts::assess_pinned_go_in_tx(
+        conn,
+        go_accounts::PinnedAssessment {
+            query: &query,
+            choice: &pin.choice,
+            intent: &pin.account_intent(),
+            effort: &pin.effort,
+            approval: pin.approval_use().as_ref(),
+            bypass_soft_threshold: bypass_queue,
+            context: &named_context,
+        },
+    )
+    .await
+    .map_err(|error| RouteFailure::Tool(map_go_account_error(error)))?;
+    validated_pin.turn_cost = preview.turn_cost;
+    validated_pin.bypass_soft_threshold = bypass_queue;
+    validated_pin.stale_ms = Some(context.routing_stale.as_millis() as u64);
+    validated_pin.candidates = preview.candidates;
+    let mut decision = match preview.decision {
+        Ok(decision) => decision,
+        Err(super::routing::RouteError::UnknownTask { available }) => {
+            return Err(RouteFailure::Tool(ToolError::with_message(
+                ToolErrorCode::TaskTypeUnknown,
+                format!("Unknown task type for pinned go: {available:?}"),
+            )));
+        }
+        Err(super::routing::RouteError::NoExecutor { considered, reset }) => {
+            return Err(RouteFailure::NoExecutor { considered, reset });
+        }
+    };
+    if let Some((task, route)) = &task {
+        decision.task_type = route.task_type.clone();
+        decision.level = route.level.clone();
+        let Some(saved) = pin.route.as_ref() else {
+            return Err(RouteFailure::Tool(ToolError::with_message(
+                ToolErrorCode::NoExecutorAvailable,
+                "pinned go policy candidate is missing",
+            )));
+        };
+        let candidate = &saved.candidate;
+        if candidate.harness != decision.harness || candidate.model != decision.model {
+            return Err(RouteFailure::Tool(ToolError::with_message(
+                ToolErrorCode::NoExecutorAvailable,
+                "pinned go policy candidate does not match decision",
+            )));
+        }
+        decision.preset = candidate.preset.clone().or_else(|| task.preset.clone());
+        decision.nudge = candidate.nudge.clone().unwrap_or(Value::Bool(false));
+        decision.watchdog_minutes = candidate.watchdog_minutes;
+        decision.expected_minutes = task.expected_minutes;
+    }
+    let first_model = catalogs
+        .get(&decision.harness)
+        .and_then(|catalog| catalog.first_model())
+        .unwrap_or_default()
+        .to_owned();
+    let ChildMode {
+        mode,
+        wider_than_parent,
+    } = resolve_mode(
+        &parent.harness,
+        parent_mode(&parent.permission_mode, parent.pending_mode.as_deref()),
+        &decision.harness,
+        args.permission_mode.as_deref(),
+        remote,
+    )?;
+    if !catalogs
+        .get(&decision.harness)
+        .is_some_and(|catalog| catalog.has_mode(&mode))
+    {
+        return Err(RouteFailure::Tool(invalid()));
+    }
+    let preset = if route.is_some() {
+        match args.preset.as_deref() {
+            Some(_) => resolve_preset(conn, caller.owner_id, args.preset.as_deref()).await?,
+            None => {
+                let resolved = super::routing::resolve_policy_preset(
+                    conn,
+                    caller.owner_id,
+                    decision.preset.as_deref(),
+                )
+                .await?;
+                decision.preset = Some(resolved.clone());
+                resolved
+            }
+        }
+    } else {
+        resolve_preset(conn, caller.owner_id, args.preset.as_deref()).await?
+    };
+    let isolated = args
+        .isolated
+        .or_else(|| task.as_ref().map(|(task, _)| task.isolated).unwrap_or(None))
+        .unwrap_or(false);
+    let (workdir, parent_branch) = resolve_workdir(args.workdir.as_deref(), isolated, &place)?;
+    if isolated {
+        check_isolation(context.registry, machine, &place)?;
+    }
+    let base = isolated.then(|| args.base.or(parent_branch)).flatten();
+    let nudge_arg = args.nudge.unwrap_or_else(|| decision.nudge.clone());
+    let brief = nudge::brief_with_marker(&args.brief, &nudge_arg);
+    let watchdog_minutes = args.watchdog_minutes.or(decision.watchdog_minutes);
+    decision.nudge = nudge_arg.clone();
+    decision.watchdog_minutes = watchdog_minutes;
+    let routing_value = if route.is_some() {
+        Some(
+            serde_json::to_value(&decision)
+                .map_err(|_| RouteFailure::Tool(ToolError::new(ToolErrorCode::Internal)))?,
+        )
+    } else {
+        None
+    };
+    Ok((
+        SpawnSpec {
+            harness: decision.harness.clone(),
+            model: decision.model.clone(),
+            effort: pin.effort.clone(),
+            title: args.title,
+            workdir,
+            isolated,
+            base,
+            preset,
+            permission_mode: mode,
+            brief,
+            subscribe: args.subscribe,
+            attachment_ids: args.attachment_ids,
+            nudge: nudge_arg,
+            routing: routing_value,
+            watchdog_minutes,
+            chain_depth,
+            wider_than_parent,
+            plan_task_id: args.plan_task_id,
+            machine_id: remote.then_some(machine),
+            admission_generation: remote.then_some(args.admission_generation).flatten(),
+            go: Some(validated_pin),
+            caller_go_intent,
+            caller_go_intent_recorded: true,
         },
         first_model,
     ))
@@ -1126,6 +1920,10 @@ pub(crate) struct Started {
     pub(crate) worktree: Option<Value>,
     /// Исход связи с задачей плана, если запуск её называл.
     pub(crate) plan: Option<super::plan::LinkOutcome>,
+    /// Назначенная публичная пара Go; пусто у прежнего пути.
+    pub(crate) go_account: Option<String>,
+    /// Воркер уже подтвердил старт именованной пары.
+    pub(crate) go_confirmed: bool,
 }
 
 /// Всё для создания сессии: и у инструмента, и у задания после решения владельца.
@@ -1137,6 +1935,7 @@ pub(crate) struct Launch<'a> {
     pub(crate) spec: &'a SpawnSpec,
     pub(crate) key: String,
     pub(crate) correlation_id: Uuid,
+    pub(crate) limits: LimitsConfig,
 }
 
 /// Родитель без домена памяти не видит собственных потомков (разговор без домена не равен
@@ -1218,6 +2017,7 @@ pub(crate) async fn start_child(
         spec,
         key,
         correlation_id,
+        limits,
     } = launch;
     // Единственная точка допуска удалённого запуска: после коммита запуска выключатель уже
     // не отзовёт стартовую команду, а до него — отказывает. Владелец заблокирован раньше.
@@ -1240,53 +2040,150 @@ pub(crate) async fn start_child(
             .bind(parent.id)
             .fetch_one(&mut *conn)
             .await?;
-    let created = match conversations::create_prelocked_in_tx(
-        conn,
-        NewConversation {
-            owner_id: owner,
-            machine_id: machine,
-            harness: spec.harness.clone(),
-            workdir: spec.workdir.clone(),
-            model: spec.model.clone(),
-            effort: spec.effort.clone(),
-            permission_mode: Some(spec.permission_mode.clone()),
-            instruction_profile: Some(spec.preset.clone()),
-            title: spec.title.clone(),
-            color: None,
-            group_ids: Vec::new(),
-            crunch: CrunchSetting {
-                enabled: crunch_enabled,
-                resume_text: crunch_resume_text,
-            },
-            start: true,
-            resume_native_id: None,
-            parent: Some(ParentLink {
-                id: parent.id,
-                spawn_depth: parent.spawn_depth + 1,
-            }),
-            worktree_source: spec.isolated.then(|| WorktreeSource {
-                base: spec.base.clone().unwrap_or_else(|| DEFAULT_BASE.to_owned()),
-            }),
-            branch_from: None,
-            canonical_workdir: false,
+    let from = parent.sender();
+    let template = NewConversation {
+        owner_id: owner,
+        machine_id: machine,
+        harness: spec.harness.clone(),
+        workdir: spec.workdir.clone(),
+        model: spec.model.clone(),
+        effort: spec.effort.clone(),
+        permission_mode: Some(spec.permission_mode.clone()),
+        instruction_profile: Some(spec.preset.clone()),
+        title: spec.title.clone(),
+        color: None,
+        group_ids: Vec::new(),
+        crunch: CrunchSetting {
+            enabled: crunch_enabled,
+            resume_text: crunch_resume_text,
         },
-        LimitsConfig::default(),
-        correlation_id,
-        registry,
-        None,
-        prelocked,
-    )
-    .await
-    {
-        Ok(created) => created,
-        Err(CreateError::Db(sqlx::Error::Protocol(message)))
-            if message.as_str() == conversations::LAUNCH_PAIR_BUSY =>
-        {
-            return Err(StartChildError::Busy);
+        start: true,
+        resume_native_id: None,
+        parent: Some(ParentLink {
+            id: parent.id,
+            spawn_depth: parent.spawn_depth + 1,
+        }),
+        worktree_source: spec.isolated.then(|| WorktreeSource {
+            base: spec.base.clone().unwrap_or_else(|| DEFAULT_BASE.to_owned()),
+        }),
+        branch_from: None,
+        canonical_workdir: false,
+    };
+    let (created, go_account, go_confirmed) = if let Some(go) = spec.go.as_ref() {
+        if !named_capability_present(registry, machine) {
+            return Err(StartChildError::Tool(ToolError::new(
+                ToolErrorCode::CapabilityMissing,
+            )));
         }
-        Err(error) => return Err(StartChildError::Tool(create_error(error))),
+        let named_context = named_context_for_machine(conn, registry, machine, limits.stale_after)
+            .await
+            .map_err(StartChildError::Tool)?;
+        let initial = go_accounts::InitialGoInput {
+            idempotency_key: key.clone(),
+            content: vec![ContentBlock::Text {
+                text: origin::spawn_text(&from, None, &spec.brief),
+            }],
+            received_at: Utc::now(),
+            origin: Some(origin::spawn_origin(&from, spec.chain_depth + 1)),
+        };
+        let placed = go_accounts::place_pinned_chat_for_route_in_tx(
+            conn,
+            go_accounts::PlacePinnedGoChatRequest {
+                owner_id: owner,
+                machine_id: machine,
+                choice: go.choice.clone(),
+                intent: go.account_intent(),
+                basis: go.basis.clone(),
+                effort: go.effort.clone(),
+                actor: Actor::Delegate {
+                    can_request_approval: true,
+                },
+                origin: crate::go_policy::NamedPolicyOrigin::NewChat,
+                approval: go.approval_use(),
+                template,
+                initial,
+                limits: limits.clone(),
+                registry,
+                correlation_id,
+                context: &named_context,
+                turn_cost: go.turn_cost,
+                candidates: go.candidates.clone(),
+            },
+            go.route.as_ref(),
+            go.bypass_soft_threshold,
+            go.stale_ms.map(std::time::Duration::from_millis),
+        )
+        .await
+        .map_err(|error| match error {
+            go_accounts::GoAccountError::Db(error) => StartChildError::Tool(error.into()),
+            other => StartChildError::Tool(map_go_account_error(other)),
+        })?;
+        (placed.created, Some(go.choice.account.clone()), false)
+    } else {
+        let created = match conversations::create_prelocked_in_tx(
+            conn,
+            template,
+            limits.clone(),
+            correlation_id,
+            registry,
+            None,
+            prelocked,
+        )
+        .await
+        {
+            Ok(created) => created,
+            Err(CreateError::Db(sqlx::Error::Protocol(message)))
+                if message.as_str() == conversations::LAUNCH_PAIR_BUSY =>
+            {
+                return Err(StartChildError::Busy);
+            }
+            Err(error) => return Err(StartChildError::Tool(create_error(error))),
+        };
+        let child = created.conversation_id;
+        let worktree_value: Option<Value> =
+            sqlx::query_scalar("select worktree from conversations where id=$1")
+                .bind(child)
+                .fetch_one(&mut *conn)
+                .await?;
+        let branch = worktree_value
+            .as_ref()
+            .and_then(|worktree| worktree["branch"].as_str());
+        let request = SubmitInput {
+            owner_id: owner,
+            conversation_id: child,
+            idempotency_key: key,
+            content: vec![ContentBlock::Text {
+                text: origin::spawn_text(&from, branch, &spec.brief),
+            }],
+            received_at: Utc::now(),
+            correlation_id,
+            origin: Some(origin::spawn_origin(&from, spec.chain_depth + 1)),
+        };
+        if spec.attachment_ids.is_empty() {
+            submit_input_in_tx(conn, &request).await
+        } else {
+            submit_forwarded_message_input_in_tx(
+                conn,
+                &request,
+                &spec.attachment_ids,
+                None,
+                parent.id,
+            )
+            .await
+        }
+        .map_err(send::submit_error)?;
+        (created, None, false)
     };
     let child = created.conversation_id;
+    if spec.caller_go_intent_recorded {
+        let caller_intent = serde_json::to_value(&spec.caller_go_intent)
+            .map_err(|_| StartChildError::Tool(ToolError::new(ToolErrorCode::Internal)))?;
+        sqlx::query("update conversations set spawn_caller_go_intent=$2 where id=$1")
+            .bind(child)
+            .bind(caller_intent)
+            .execute(&mut *conn)
+            .await?;
+    }
     if conversations::auto_title_in_tx(conn, owner, child, &brief).await? && publish_attributes {
         conversations::emit_attributes(conn, owner, child, correlation_id).await?;
     }
@@ -1295,28 +2192,6 @@ pub(crate) async fn start_child(
             .bind(child)
             .fetch_one(&mut *conn)
             .await?;
-    let branch = worktree
-        .as_ref()
-        .and_then(|worktree| worktree["branch"].as_str());
-    let from = parent.sender();
-    let request = SubmitInput {
-        owner_id: owner,
-        conversation_id: child,
-        idempotency_key: key,
-        content: vec![ContentBlock::Text {
-            text: origin::spawn_text(&from, branch, &spec.brief),
-        }],
-        received_at: Utc::now(),
-        correlation_id,
-        origin: Some(origin::spawn_origin(&from, spec.chain_depth + 1)),
-    };
-    if spec.attachment_ids.is_empty() {
-        submit_input_in_tx(conn, &request).await
-    } else {
-        submit_forwarded_message_input_in_tx(conn, &request, &spec.attachment_ids, None, parent.id)
-            .await
-    }
-    .map_err(send::submit_error)?;
     if spec.subscribe {
         subs::subscribe_in_tx(conn, owner, parent.id, child, spec.chain_depth).await?;
     }
@@ -1361,6 +2236,8 @@ pub(crate) async fn start_child(
         title,
         worktree,
         plan,
+        go_account,
+        go_confirmed,
     })
 }
 
@@ -1371,6 +2248,7 @@ fn started_answer(
     worktree: Option<&Value>,
     subscribed: bool,
     machine_name: Option<&str>,
+    go: Option<(&str, bool)>,
 ) -> Value {
     let mut answer = json!({
         "status": "started",
@@ -1387,6 +2265,10 @@ fn started_answer(
     if let Some(name) = machine_name {
         answer["machine_name"] = json!(name);
     }
+    if let Some((account, confirmed)) = go {
+        answer["go_account"] = json!(account);
+        answer["go_confirmed"] = json!(confirmed);
+    }
     answer
 }
 
@@ -1397,13 +2279,18 @@ async fn machine_name(conn: &mut PgConnection, machine: Uuid) -> Result<String, 
         .await
 }
 
-fn pending_answer(request_id: Uuid, model: &str) -> Value {
-    json!({
+fn pending_answer(request_id: Uuid, model: &str, go_account: Option<&str>) -> Value {
+    let mut answer = json!({
         "status": "pending_approval",
         "request_id": request_id,
         "model": model,
         "hint": HINT_PENDING,
-    })
+    });
+    if let Some(account) = go_account {
+        answer["go_account"] = json!(account);
+        answer["go_confirmed"] = json!(false);
+    }
+    answer
 }
 
 fn input_key(caller: &Caller) -> String {
@@ -1424,6 +2311,101 @@ struct ReplayedChild {
     subscribed: bool,
     machine_id: Uuid,
     machine_name: String,
+    go_account: Option<String>,
+    go_intent: Option<String>,
+    caller_go_intent: Option<Value>,
+}
+
+#[derive(sqlx::FromRow)]
+struct PendingReplayRow {
+    id: Uuid,
+    model: Option<String>,
+    account: Option<String>,
+    kind: Option<String>,
+    caller_recorded: bool,
+    caller_kind: Option<String>,
+    caller_account: Option<String>,
+}
+
+fn replay_conflict() -> ToolError {
+    ToolError::with_message(
+        ToolErrorCode::InvalidArguments,
+        "spawn retry has a different go_intent; use a new call to change account selection",
+    )
+}
+
+fn recorded_intent_from_columns(
+    recorded: bool,
+    kind: Option<&str>,
+    account: Option<&str>,
+) -> Result<Option<Option<GoIntentInput>>, ToolError> {
+    if !recorded {
+        return Ok(None);
+    }
+    match kind {
+        None => Ok(Some(None)),
+        Some("explicit") => {
+            let account = account.ok_or_else(replay_conflict)?;
+            let intent = GoIntentInput {
+                kind: GoIntentKind::Explicit,
+                account: Some(account.to_owned()),
+            };
+            intent.validate_shape().map_err(|_| replay_conflict())?;
+            Ok(Some(Some(intent)))
+        }
+        Some("auto") => {
+            if account.is_some() {
+                return Err(replay_conflict());
+            }
+            Ok(Some(Some(GoIntentInput::auto())))
+        }
+        Some(_) => Err(replay_conflict()),
+    }
+}
+
+fn recorded_intent_from_value(
+    value: Option<Value>,
+) -> Result<Option<Option<GoIntentInput>>, ToolError> {
+    match value {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(value) => {
+            let intent: GoIntentInput =
+                serde_json::from_value(value).map_err(|_| replay_conflict())?;
+            intent.validate_shape().map_err(|_| replay_conflict())?;
+            Ok(Some(Some(intent)))
+        }
+    }
+}
+
+fn resolved_intent_conflict(
+    requested: &GoIntentInput,
+    resolved_kind: Option<&str>,
+    resolved_account: Option<&str>,
+) -> bool {
+    match requested.kind {
+        GoIntentKind::Explicit => {
+            resolved_kind != Some("explicit") || requested.account.as_deref() != resolved_account
+        }
+        GoIntentKind::Auto => resolved_kind != Some("auto"),
+    }
+}
+
+fn replay_intent_conflict(
+    requested: &Option<GoIntentInput>,
+    recorded_caller: Option<Option<GoIntentInput>>,
+    resolved_kind: Option<&str>,
+    resolved_account: Option<&str>,
+) -> bool {
+    match recorded_caller {
+        Some(stored) => stored != *requested,
+        None => match requested {
+            // У старых записей исходное поле не сохранялось: отсутствие в повторе
+            // не меняет уже выбранную цель, но явное другое намерение отклоняется.
+            None => false,
+            Some(requested) => resolved_intent_conflict(requested, resolved_kind, resolved_account),
+        },
+    }
 }
 
 /// Этот вызов уже прошёл: повтор транспорта получает тот же ответ, вторая сессия не создаётся.
@@ -1431,13 +2413,22 @@ async fn replayed(
     conn: &mut PgConnection,
     caller: &Caller,
     guards: &crate::config::GuardsConfig,
-) -> Result<Option<Value>, sqlx::Error> {
+    requested: &Option<GoIntentInput>,
+    attachments_present: bool,
+) -> Result<Option<Value>, ToolError> {
     // Машина ребёнка читается из него самого: ответ повтора не зависит от аргументов.
     let child: Option<ReplayedChild> = sqlx::query_as(
         "select c.id,c.model,c.permission_mode,c.worktree,exists(
                select 1 from session_subscriptions s
                where s.subscriber_id=$3 and s.target_id=c.id and s.closed_at is null) subscribed,
-               c.machine_id,m.name machine_name
+               c.machine_id,m.name machine_name,
+               (select b.account from go_chat_bindings b where b.conversation_id=c.id) go_account,
+               (select p.intent
+                  from go_command_policies p
+                  join go_command_bindings cb on cb.command_id=p.command_id
+                 where cb.conversation_id=c.id and cb.kind='go_start'
+                 order by p.created_at limit 1) go_intent,
+               c.spawn_caller_go_intent as caller_go_intent
              from inputs i join conversations c on c.id=i.conversation_id
              join machines m on m.id=c.machine_id
              where i.owner_id=$1 and i.idempotency_key=$2 and c.parent_conversation_id=$3",
@@ -1448,8 +2439,38 @@ async fn replayed(
     .fetch_optional(&mut *conn)
     .await?;
     if let Some(child) = child {
+        if attachments_present && child.go_account.is_some() {
+            return Err(ToolError::new(ToolErrorCode::AttachmentNotAvailable));
+        }
+        let recorded = recorded_intent_from_value(child.caller_go_intent.clone())?;
+        if replay_intent_conflict(
+            requested,
+            recorded,
+            child.go_intent.as_deref(),
+            child.go_account.as_deref(),
+        ) {
+            return Err(replay_conflict());
+        }
         let remote_name =
             (child.machine_id != caller.machine_id).then_some(child.machine_name.as_str());
+        let go_confirmed = sqlx::query_scalar(
+            "select exists(
+               select 1 from go_execution_bindings eb
+                 join executions e on e.id=eb.execution_id and e.conversation_id=eb.conversation_id
+                 join commands cmd on cmd.conversation_id=eb.conversation_id
+                   and cmd.execution_id=e.id and cmd.execution_generation=e.generation
+                   and cmd.kind='go_start' and cmd.delivery_state='completed'
+                   and cmd.result->>'started'='true'
+                 join go_chat_bindings b on b.conversation_id=eb.conversation_id
+                where eb.conversation_id=$1 and eb.execution_generation=e.generation
+                  and eb.machine_id=b.machine_id and eb.harness=b.harness
+                  and eb.account=b.account and eb.profile_id=b.profile_id
+                  and eb.binding_revision=b.current_binding_revision
+                  and e.state in ('running','stopping'))",
+        )
+        .bind(child.id)
+        .fetch_one(&mut *conn)
+        .await?;
         let mut answer = started_answer(
             child.id,
             &child.model,
@@ -1457,6 +2478,10 @@ async fn replayed(
             child.worktree.as_ref(),
             child.subscribed,
             remote_name,
+            child
+                .go_account
+                .as_deref()
+                .map(|account| (account, go_confirmed)),
         );
         let verdict = guard::check_in_tx(
             conn,
@@ -1472,22 +2497,52 @@ async fn replayed(
         }
         return Ok(Some(answer));
     }
-    let request: Option<(Uuid, Option<String>)> = sqlx::query_as(
-        "select id,request_payload->>'model' from requests
+    let request: Option<PendingReplayRow> = sqlx::query_as(
+        "select id, request_payload->>'model' model,
+                request_payload #>> '{go,choice,account}' account,
+                request_payload #>> '{go,intent,kind}' kind,
+                coalesce((request_payload->>'caller_go_intent_recorded')::bool, false)
+                  caller_recorded,
+                request_payload #>> '{caller_go_intent,kind}' caller_kind,
+                request_payload #>> '{caller_go_intent,account}' caller_account
+           from requests
          where conversation_id=$1 and native_request_id=$2",
     )
     .bind(caller.conversation_id)
     .bind(native_request_id(caller))
     .fetch_optional(conn)
     .await?;
-    Ok(request.map(|(id, model)| pending_answer(id, model.as_deref().unwrap_or_default())))
+    if let Some(row) = request {
+        if attachments_present && row.account.is_some() {
+            return Err(ToolError::new(ToolErrorCode::AttachmentNotAvailable));
+        }
+        let recorded = recorded_intent_from_columns(
+            row.caller_recorded,
+            row.caller_kind.as_deref(),
+            row.caller_account.as_deref(),
+        )?;
+        if replay_intent_conflict(
+            requested,
+            recorded,
+            row.kind.as_deref(),
+            row.account.as_deref(),
+        ) {
+            return Err(replay_conflict());
+        }
+        return Ok(Some(pending_answer(
+            row.id,
+            row.model.as_deref().unwrap_or_default(),
+            row.account.as_deref(),
+        )));
+    }
+    Ok(None)
 }
 
 /// Как `request_opened` из журнала, но без удержания очереди: ход родителя идёт дальше (D14).
 async fn open_card(
     conn: &mut PgConnection,
     caller: &Caller,
-    spec: &SpawnSpec,
+    mut spec: SpawnSpec,
 ) -> Result<Uuid, ToolError> {
     send::lock_queue(conn, caller.conversation_id).await?;
     // Под очередью: закрытие запросов закончившегося исполнения этот запрос не пропустит.
@@ -1501,8 +2556,33 @@ async fn open_card(
     .await?;
     let generation = generation.ok_or_else(|| ToolError::new(ToolErrorCode::ConversationClosed))?;
     let id = Uuid::now_v7();
+    if let Some(go) = spec.go.as_mut()
+        && go.needs_explicit_approval
+        && go.explicit_approval.is_none()
+    {
+        let operation_key = format!("spawn:{id}");
+        let request = go_policy::ExplicitApprovalRequest {
+            requester_conversation_id: caller.conversation_id,
+            operation_key: operation_key.clone(),
+            target_conversation_id: None,
+        };
+        let approval = go_policy::request_explicit_approval_in_tx(
+            conn,
+            caller.owner_id,
+            &request,
+            &go.choice,
+            Utc::now(),
+        )
+        .await
+        .map_err(go_policy_tool_error)?;
+        go.explicit_approval = Some(PinnedGoApproval {
+            approval_id: approval.approval_id,
+            requester_conversation_id: caller.conversation_id,
+            operation_key,
+        });
+    }
     let payload =
-        serde_json::to_value(spec).map_err(|_| ToolError::new(ToolErrorCode::Internal))?;
+        serde_json::to_value(&spec).map_err(|_| ToolError::new(ToolErrorCode::Internal))?;
     requests::create_request_in_tx(
         conn,
         &requests::NewRequest {
@@ -1574,6 +2654,22 @@ async fn prelock_direct_spawn_if_starting(
         return Ok(BTreeSet::new());
     }
     prepared.machine_id = machine;
+    let target_machine = prepared.machine_id.unwrap_or(caller.machine_id);
+    let mut named_potential = prepared.go_intent.is_some();
+    if !named_potential
+        && let Some(route) = prepared.route.as_ref()
+        && let Ok((policy, _)) = super::routing::load_policy(conn, caller.owner_id).await
+    {
+        named_potential = super::routing::task_uses_named_intent(
+            &policy,
+            &route.task_type,
+            prepared.go_intent.as_ref(),
+        );
+    }
+    if named_potential {
+        go_accounts::prelock_machine_accounts_in_tx(conn, caller.owner_id, target_machine, &[])
+            .await?;
+    }
     let Ok(depth) = access::current_depth(conn, parent.id).await else {
         return Ok(BTreeSet::new());
     };
@@ -1613,8 +2709,15 @@ async fn prelock_direct_spawn_if_starting(
     };
     let list = whitelist::view(conn, caller.owner_id).await?;
     let needs_card = spec.wider_than_parent
-        || !whitelist::allows(&list.entries, &spec.harness, &spec.model, &first_model);
+        || !whitelist::allows(&list.entries, &spec.harness, &spec.model, &first_model)
+        || spec
+            .go
+            .as_ref()
+            .is_some_and(|go| go.needs_explicit_approval);
     if needs_card {
+        return Ok(BTreeSet::new());
+    }
+    if spec.go.is_some() {
         return Ok(BTreeSet::new());
     }
     let rate = access::rate_state(conn, &context.config, parent.id, now).await?;
@@ -1661,11 +2764,20 @@ pub async fn spawn(
 ) -> Result<Value, ToolError> {
     let template: SpawnArgs = parse_arguments("session_spawn", normalise_route(arguments)?)?;
     check_arguments(&template)?;
+    let attachments_present = !template.attachment_ids.is_empty();
     'attempt: loop {
         let mut args = template.clone();
         let mut tx = crate::db::begin(&context.pool).await?;
         send::lock_sender(&mut tx, caller.conversation_id).await?;
-        if let Some(answer) = replayed(&mut tx, caller, &context.guards).await? {
+        if let Some(answer) = replayed(
+            &mut tx,
+            caller,
+            &context.guards,
+            &args.go_intent,
+            attachments_present,
+        )
+        .await?
+        {
             return Ok(answer);
         }
         // Владелец раньше строки разговора: тот же порядок у удаления и создания.
@@ -1679,6 +2791,21 @@ pub async fn spawn(
         if let Some(row) =
             spawn_queue::find_by_call(&mut tx, caller.owner_id, caller.call_id).await?
         {
+            let queued = serde_json::from_value::<spawn_queue::QueuedSpawn>(row.spec.clone()).ok();
+            if attachments_present
+                && queued
+                    .as_ref()
+                    .is_some_and(|queued| queued.resolved_go.is_some())
+            {
+                return Err(ToolError::new(ToolErrorCode::AttachmentNotAvailable));
+            }
+            let stored_intent = queued.and_then(|queued| queued.args.go_intent);
+            if stored_intent != args.go_intent {
+                return Err(ToolError::with_message(
+                    ToolErrorCode::InvalidArguments,
+                    "spawn retry has a different go_intent; use a new call to change account selection",
+                ));
+            }
             let answer = spawn_queue::answer_replay(&mut tx, &row).await?;
             tx.commit().await?;
             return Ok(answer);
@@ -1723,6 +2850,7 @@ pub async fn spawn(
             routing_enabled: context.routing_enabled,
             routing_stale: context.routing_stale,
             routing_queue_horizon: context.routing_queue_horizon,
+            limits: Some((*context.limits).clone()),
         };
         // Маршрут мог упереться только в занятость или лимит: это очередь, а не отказ.
         let mut queued_by_route: Option<(&'static str, String)> = None;
@@ -1811,6 +2939,7 @@ pub async fn spawn(
                         + chrono::TimeDelta::from_std(context.spawn_queue.retry_delay)
                             .unwrap_or_else(|_| chrono::TimeDelta::seconds(60)),
                     resolved: None,
+                    resolved_go: None,
                 },
                 now,
                 caller.call_id,
@@ -1824,17 +2953,22 @@ pub async fn spawn(
         };
         let list = whitelist::view(&mut tx, caller.owner_id).await?;
         let needs_card = spec.wider_than_parent
-            || !whitelist::allows(&list.entries, &spec.harness, &spec.model, &first_model);
+            || !whitelist::allows(&list.entries, &spec.harness, &spec.model, &first_model)
+            || spec
+                .go
+                .as_ref()
+                .is_some_and(|go| go.needs_explicit_approval);
         // Карточки считаются в часовом окне: зацикленный родитель не растит их без предела.
         let rate = access::rate_state(&mut tx, &context.config, parent.id, now).await?;
         if needs_card && rate.blocked {
             return Err(ToolError::new(ToolErrorCode::RateLimited));
         }
         if needs_card {
-            let request = open_card(&mut tx, caller, &spec).await?;
+            let request = open_card(&mut tx, caller, spec.clone()).await?;
+            let go_account = spec.go.as_ref().map(|go| go.choice.account.as_str());
             tx.commit().await?;
             return Ok(with_plan_hint(
-                pending_answer(request, &spec.model),
+                pending_answer(request, &spec.model, go_account),
                 plan_later.as_deref(),
             ));
         }
@@ -1959,6 +3093,7 @@ pub async fn spawn(
                     detail,
                     not_before,
                     resolved: Some((spec.harness.clone(), spec.model.clone())),
+                    resolved_go: spec.go.clone(),
                 },
                 now,
                 caller.call_id,
@@ -1980,6 +3115,7 @@ pub async fn spawn(
                 spec: &spec,
                 key: input_key(caller),
                 correlation_id: caller.call_id,
+                limits: (*context.limits).clone(),
             },
             true,
             &prelocked,
@@ -2009,6 +3145,11 @@ pub async fn spawn(
             started.worktree.as_ref(),
             spec.subscribe,
             remote_name.as_deref(),
+            started
+                .go_account
+                .as_deref()
+                .or_else(|| spec.go.as_ref().map(|go| go.choice.account.as_str()))
+                .map(|account| (account, started.go_confirmed)),
         );
         if guard.stale {
             answer["machine_metrics"] = serde_json::json!("stale");
@@ -2125,6 +3266,7 @@ pub(crate) async fn queue_lapsed_note_in_tx(
         .bind(parent)
         .fetch_one(&mut *conn)
         .await?;
+    revoke_request_go_approval_in_tx(conn, owner, request, Utc::now()).await?;
     let depth = payload["chain_depth"].as_i64().unwrap_or(0) as i32;
     let text = format!(
         "[canterlot] Your session_spawn request {request} lapsed: your execution ended before the owner decided. Nothing was started. Call session_spawn again if you still need it."
@@ -2214,11 +3356,16 @@ fn started(request: Uuid, spec: &SpawnSpec, child: &Started) -> Resolution {
         state: RequestState::DecisionApplied,
         reason: REASON_APPLIED.to_owned(),
         text: format!(
-            "[canterlot] The owner allowed your session_spawn request {request}. Session {} started ({}, model {}, permission mode {}). {follow_up}{}",
+            "[canterlot] The owner allowed your session_spawn request {request}. Session {} started ({}, model {}, permission mode {}). {follow_up}{}{}",
             child.session_id,
             spec.harness,
             spec.model,
             spec.permission_mode,
+            child.go_account.as_ref().map_or_else(String::new, |account| {
+                format!(
+                    " Go account {account} is assigned; the worker has not confirmed the start yet."
+                )
+            }),
             child
                 .plan
                 .as_ref()
@@ -2238,27 +3385,34 @@ async fn allow(
     now: DateTime<Utc>,
     routing_stale: std::time::Duration,
 ) -> Result<Started, StartChildError> {
+    let Launch {
+        registry,
+        owner,
+        machine,
+        parent,
+        spec,
+        key,
+        correlation_id,
+        limits,
+    } = launch;
     let mode = resolve_mode(
-        &launch.parent.harness,
-        parent_mode(
-            &launch.parent.permission_mode,
-            launch.parent.pending_mode.as_deref(),
-        ),
-        &launch.spec.harness,
-        Some(&launch.spec.permission_mode),
-        launch.spec.machine_id.is_some(),
+        &parent.harness,
+        parent_mode(&parent.permission_mode, parent.pending_mode.as_deref()),
+        &spec.harness,
+        Some(&spec.permission_mode),
+        spec.machine_id.is_some(),
     )?;
     // Владелец одобрял карточку без пометки: стать сильнее родителя запуск не может.
-    if mode.wider_than_parent && !launch.spec.wider_than_parent {
+    if mode.wider_than_parent && !spec.wider_than_parent {
         return Err(ToolError::new(ToolErrorCode::PermissionModeTooWide).into());
     }
+    let named = spec.go.is_some();
     // Маршрутизированная карточка одобряет конкретного исполнителя: точную цель
-    // перепроверяем без выбора запасного кандидата. Явный ручной запуск остаётся
-    // ручным и квотой маршрута не режется.
-    let routed_recheck = if launch.spec.routing.is_some() {
-        let (policy, _) = super::routing::load_policy(conn, launch.owner).await?;
-        let expected_minutes = launch
-            .spec
+    // перепроверяем без выбора запасного кандидата. Именованная пара проверяется
+    // точно в place_pinned_chat_in_tx и не подменяется.
+    let routed_recheck = if !named && spec.routing.is_some() {
+        let (policy, _) = super::routing::load_policy(conn, owner).await?;
+        let expected_minutes = spec
             .routing
             .as_ref()
             .and_then(|value| {
@@ -2266,7 +3420,7 @@ async fn allow(
             })
             .map(|decision| decision.expected_minutes)
             .unwrap_or(super::routing::DEFAULT_EXPECTED_MINUTES);
-        let remote = launch.spec.machine_id.is_some();
+        let remote = spec.machine_id.is_some();
         Some((policy, expected_minutes, remote))
     } else {
         None
@@ -2274,10 +3428,10 @@ async fn allow(
     if let Some((policy, expected_minutes, remote)) = &routed_recheck
         && let Err(reason) = super::routing::recheck_exact_target(
             conn,
-            launch.owner,
-            launch.machine,
-            &launch.spec.harness,
-            &launch.spec.model,
+            owner,
+            machine,
+            &spec.harness,
+            &spec.model,
             policy,
             *expected_minutes,
             routing_stale,
@@ -2289,25 +3443,30 @@ async fn allow(
         return Err(ToolError::with_message(ToolErrorCode::NoExecutorAvailable, reason).into());
     }
     // Строка пары одобренного запуска берётся до любых записей и не под очередью.
-    let prelocked = prelock_launch_pairs_in_tx(
-        conn,
-        launch.owner,
-        &[(
-            launch.machine,
-            launch.spec.harness.clone(),
-            launch.spec.model.clone(),
-        )],
-    )
-    .await?;
-    // Чтение квоты для точной цели должно быть после захвата строки пары:
-    // иначе ожидание строки пропустит изменившийся расход.
+    let prelocked = if let Some(go) = spec.go.as_ref() {
+        go_accounts::prelock_machine_accounts_in_tx(
+            conn,
+            owner,
+            machine,
+            std::slice::from_ref(&go.choice.account),
+        )
+        .await?;
+        BTreeSet::new()
+    } else {
+        prelock_launch_pairs_in_tx(
+            conn,
+            owner,
+            &[(machine, spec.harness.clone(), spec.model.clone())],
+        )
+        .await?
+    };
     if let Some((policy, expected_minutes, remote)) = &routed_recheck
         && let Err(reason) = super::routing::recheck_exact_target(
             conn,
-            launch.owner,
-            launch.machine,
-            &launch.spec.harness,
-            &launch.spec.model,
+            owner,
+            machine,
+            &spec.harness,
+            &spec.model,
             policy,
             *expected_minutes,
             routing_stale,
@@ -2320,7 +3479,38 @@ async fn allow(
     }
     // Вложенная точка сохранения на уже открытой транзакции, не новое соединение.
     let mut attempt = conn.begin().await?; // db::begin: savepoint
-    match start_child(&mut attempt, launch, true, &prelocked).await {
+    if let Some(approval) = spec
+        .go
+        .as_ref()
+        .and_then(|go| go.explicit_approval.as_ref())
+    {
+        go_policy::decide_explicit_approval_in_tx(
+            &mut attempt,
+            owner,
+            approval.approval_id,
+            true,
+            now,
+        )
+        .await
+        .map_err(|error| StartChildError::Tool(go_policy_tool_error(error)))?;
+    }
+    match start_child(
+        &mut attempt,
+        Launch {
+            registry,
+            owner,
+            machine,
+            parent,
+            spec,
+            key,
+            correlation_id,
+            limits,
+        },
+        true,
+        &prelocked,
+    )
+    .await
+    {
         Ok(child) => {
             attempt.commit().await?;
             Ok(child)
@@ -2332,16 +3522,63 @@ async fn allow(
     }
 }
 
+/// Отозвать ожидающее/выданное разовое согласие Go, привязанное к карточке запроса.
+pub(crate) async fn revoke_request_go_approval_in_tx(
+    conn: &mut PgConnection,
+    owner: Uuid,
+    request_id: Uuid,
+    now: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    let payload: Option<Value> = sqlx::query_scalar(
+        "select request_payload from requests where id=$1 and conversation_id in
+           (select id from conversations where owner_id=$2)",
+    )
+    .bind(request_id)
+    .bind(owner)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(payload) = payload else {
+        return Ok(());
+    };
+    let Some(spec) = serde_json::from_value::<SpawnSpec>(payload).ok() else {
+        return Ok(());
+    };
+    let Some(approval_id) = spec
+        .go
+        .and_then(|go| go.explicit_approval.map(|approval| approval.approval_id))
+    else {
+        return Ok(());
+    };
+    match go_policy::revoke_explicit_approval_in_tx(&mut *conn, owner, approval_id, now).await {
+        Ok(_) | Err(go_policy::GoPolicyError::ApprovalNotFound) => Ok(()),
+        Err(go_policy::GoPolicyError::Db(error)) => Err(error),
+        Err(_) => Ok(()),
+    }
+}
+
+/// Что нужно заданию запуска, кроме соединения и заявки.
+pub(crate) struct RunJobParams<'a> {
+    pub(crate) registry: Option<&'a Registry>,
+    pub(crate) now: DateTime<Utc>,
+    pub(crate) routing_stale: std::time::Duration,
+    pub(crate) limits: &'a LimitsConfig,
+    pub(crate) correlation_id: Uuid,
+}
+
 /// Создаёт сессию, держа только её очередь. Родитель закрывается следующим заданием.
 pub(crate) async fn run_job(
     conn: &mut PgConnection,
     job: &ClaimedJob,
     parent_id: Uuid,
-    registry: Option<&Registry>,
-    now: DateTime<Utc>,
-    routing_stale: std::time::Duration,
-    correlation_id: Uuid,
+    params: RunJobParams<'_>,
 ) -> Result<JobOutcome, SubmitError> {
+    let RunJobParams {
+        registry,
+        now,
+        routing_stale,
+        limits,
+        correlation_id,
+    } = params;
     let Ok(SpawnJob { request_id }) = serde_json::from_value(job.payload.clone()) else {
         return Ok(JobOutcome::Cancelled("invalid_payload"));
     };
@@ -2388,6 +3625,7 @@ pub(crate) async fn run_job(
                             spec: &spec,
                             key: format!("spawn:{request_id}"),
                             correlation_id,
+                            limits: limits.clone(),
                         },
                         now,
                         routing_stale,
@@ -2405,6 +3643,7 @@ pub(crate) async fn run_job(
                     });
                 }
                 Err(StartChildError::Tool(error)) => {
+                    revoke_request_go_approval_in_tx(conn, job.owner_id, request_id, now).await?;
                     let quota_reason = (error.code == ToolErrorCode::NoExecutorAvailable)
                         .then_some(error.message.as_str());
                     failed(request_id, depth, error.code.as_str(), quota_reason)
@@ -2417,7 +3656,10 @@ pub(crate) async fn run_job(
                 message,
             }),
             _,
-        ) => denied(request_id, depth, message.as_deref()),
+        ) => {
+            revoke_request_go_approval_in_tx(conn, job.owner_id, request_id, now).await?;
+            denied(request_id, depth, message.as_deref())
+        }
         _ => failed(request_id, depth, "invalid_payload", None),
     };
     let close = json!({
@@ -2532,16 +3774,17 @@ pub(crate) async fn abandon_spawn_in_tx(
     if !closed {
         return Ok(());
     }
+    let owner: Uuid = sqlx::query_scalar("select owner_id from conversations where id=$1")
+        .bind(parent_id)
+        .fetch_one(&mut *conn)
+        .await?;
+    revoke_request_go_approval_in_tx(conn, owner, request_id, now).await?;
     let depth: Option<i32> = sqlx::query_scalar(
         "select (request_payload->>'chain_depth')::int from requests where id=$1",
     )
     .bind(request_id)
     .fetch_one(&mut *conn)
     .await?;
-    let owner: Uuid = sqlx::query_scalar("select owner_id from conversations where id=$1")
-        .bind(parent_id)
-        .fetch_one(&mut *conn)
-        .await?;
     let resolution = failed(request_id, depth.unwrap_or(0), REASON_JOB_FAILED, None);
     subs::insert_job(
         conn,

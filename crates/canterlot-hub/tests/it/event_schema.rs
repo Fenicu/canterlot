@@ -77,6 +77,58 @@ fn hub_event_with_tests_fits_the_schema() {
 }
 
 #[test]
+fn spawn_queue_changed_schema_accepts_named_and_legacy_payloads() {
+    let parent = Uuid::now_v7();
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let mut payload = json!({
+        "id": Uuid::now_v7().to_string(),
+        "parent_id": parent.to_string(),
+        "title": "Named queue item",
+        "task_type": "go_delivery",
+        "level": null,
+        "harness": null,
+        "model": null,
+        "reason": "stagger",
+        "detail": {"detail": "the previous child started less than 20s ago"},
+        "state": "queued",
+        "not_before": now,
+        "expires_at": now,
+        "attempts": 0,
+        "child_id": null,
+        "result": null,
+        "created_at": now,
+        "updated_at": now,
+        "position": 1,
+    });
+    let named = json!({
+        "v": 1,
+        "id": Uuid::now_v7().to_string(),
+        "scope": format!("conversation:{}", parent),
+        "scope_seq": "1",
+        "scope_seq_from": "1",
+        "committed_at": now,
+        "committed_at_from": now,
+        "conversation_id": parent.to_string(),
+        "execution_id": null,
+        "correlation_id": Uuid::now_v7().to_string(),
+        "kind": "spawn_queue_changed",
+        "payload": payload.clone(),
+    });
+    let schema = validator("spawn_queue_changed");
+    assert!(
+        schema.is_valid(&named),
+        "legacy payload without go_account stays valid: {named}"
+    );
+    payload["go_account"] = json!("go-b");
+    let mut named = named;
+    named["payload"] = payload;
+    assert!(schema.is_valid(&named), "{named}");
+    let mut bad = named.clone();
+    bad["payload"]["go_account"] = Value::Null;
+    assert!(!schema.is_valid(&bad));
+}
+
+#[test]
 fn hidden_placeholder_has_a_schema_and_never_carries_a_payload() {
     let now = chrono::Utc::now();
     let source = |seq, scope, kind: &str| events::StoredEvent {

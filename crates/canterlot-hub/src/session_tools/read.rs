@@ -55,9 +55,14 @@ fn bounded(value: Option<i64>, default: i64, min: i64, max: i64) -> Result<i64, 
     }
 }
 
-fn session_row(item: &ListItem, caller: Uuid) -> Value {
+fn session_row(
+    item: &ListItem,
+    caller: Uuid,
+    go_account: Option<&str>,
+    go_confirmed: bool,
+) -> Value {
     let a = &item.attributes;
-    json!({
+    let mut row = json!({
         "id": a.id,
         "title": a.title,
         "harness": a.harness.id,
@@ -73,7 +78,12 @@ fn session_row(item: &ListItem, caller: Uuid) -> Value {
         },
         "queued": item.queue.queued,
         "worktree": a.worktree,
-    })
+    });
+    if let Some(account) = go_account {
+        row["go_account"] = json!(account);
+        row["go_confirmed"] = json!(go_confirmed);
+    }
+    row
 }
 
 pub async fn list(
@@ -101,10 +111,18 @@ pub async fn list(
     .await?;
     let queued_spawns =
         crate::session_tools::spawn_queue::waiting_summary(&mut tx, caller.conversation_id).await?;
+    let mut go_rows = Vec::with_capacity(items.len());
+    for item in &items {
+        go_rows
+            .push(crate::go_named::account_confirmation_in_tx(&mut tx, item.attributes.id).await?);
+    }
     tx.commit().await?;
     let sessions: Vec<Value> = items
         .iter()
-        .map(|item| session_row(item, caller.conversation_id))
+        .zip(go_rows)
+        .map(|(item, (account, confirmed))| {
+            session_row(item, caller.conversation_id, account.as_deref(), confirmed)
+        })
         .collect();
     Ok(json!({"sessions": sessions, "queued_spawns": queued_spawns}))
 }
@@ -394,18 +412,25 @@ pub async fn inspect(
     let requests = open_requests(&mut tx, target.id).await?;
     let nudge = super::nudge::snapshot_rule(&mut tx, target.id).await?;
     let nudge_events = super::nudge::snapshot_events(&mut tx, target.id, 5).await?;
+    let (go_account, go_confirmed) =
+        crate::go_named::account_confirmation_in_tx(&mut tx, target.id).await?;
     tx.commit().await?;
     let a = &item.attributes;
+    let mut session = json!({
+        "id": a.id,
+        "title": a.title,
+        "harness": a.harness.id,
+        "model": item.model,
+        "workdir": a.workdir,
+        "is_self": a.id == caller.conversation_id,
+        "parent_id": a.parent_id,
+    });
+    if let Some(account) = go_account {
+        session["go_account"] = json!(account);
+        session["go_confirmed"] = json!(go_confirmed);
+    }
     Ok(json!({
-        "session": {
-            "id": a.id,
-            "title": a.title,
-            "harness": a.harness.id,
-            "model": item.model,
-            "workdir": a.workdir,
-            "is_self": a.id == caller.conversation_id,
-            "parent_id": a.parent_id,
-        },
+        "session": session,
         "activity": {
             "state": item.activity.state,
             "evidence": item.activity.evidence,

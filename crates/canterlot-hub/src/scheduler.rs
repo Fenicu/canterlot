@@ -1427,6 +1427,7 @@ impl Scheduler {
                     routing_enabled: self.routing_enabled,
                     routing_stale: self.routing_stale,
                     routing_queue_horizon: self.routing_queue_horizon,
+                    limits: Some(self.limits.as_ref().clone()),
                 };
                 match crate::session_tools::jobs::run_in_tx_with_cloud(
                     &mut tx,

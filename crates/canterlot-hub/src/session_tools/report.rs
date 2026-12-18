@@ -45,6 +45,13 @@ fn staleness(
     }
 }
 
+fn window_status_name(status: crate::go_usage::WindowStatus) -> &'static str {
+    match status {
+        crate::go_usage::WindowStatus::Ok => "ok",
+        crate::go_usage::WindowStatus::RateLimited => "rate_limited",
+    }
+}
+
 fn window(
     name: &str,
     state: Option<&crate::limits::WindowState>,
@@ -60,6 +67,7 @@ fn window(
             json!({
             "window": name,
             "used_percent": f64::from(state.used_permille) / 10.0,
+            "status": state.status.map(window_status_name),
             "resets_at": state.resets_at.map(rfc3339),
             "observed_at": rfc3339(state.observed_at),
             "age_seconds": (now - state.observed_at).num_seconds().max(0),
@@ -194,8 +202,13 @@ fn line(
             } else {
                 String::new()
             };
+            let status_note = if state.status == Some(crate::go_usage::WindowStatus::RateLimited) {
+                ", rate_limited"
+            } else {
+                ""
+            };
             parts.push(format!(
-                "{name} window {}% used{data_age}{reset}{forecast}",
+                "{name} window {}% used{status_note}{data_age}{reset}{forecast}",
                 f64::from(state.used_permille) / 10.0
             ));
         }

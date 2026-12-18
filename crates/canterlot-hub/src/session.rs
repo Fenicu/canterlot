@@ -361,6 +361,8 @@ pub struct Registry {
     mcp_servers: McpServersWaiters,
     mcp_config: McpConfigWaiters,
     opencode_catalog: OpenCodeWaiters,
+    /// Настроенный шов прав и цены именованных профилей Go; по умолчанию закрыт.
+    named_authority: Arc<dyn crate::go_named::NamedAuthority>,
 }
 
 /// Снимает ожидание и на сроке, и при обрыве HTTP-запроса.
@@ -444,7 +446,21 @@ impl Registry {
             mcp_servers: Arc::default(),
             mcp_config: Arc::default(),
             opencode_catalog: Arc::default(),
+            named_authority: Arc::new(crate::go_named::ClosedNamedAuthority),
         }
+    }
+
+    /// Явная инъекция шва политики в общий реестр для инструментов и очереди.
+    pub fn with_named_authority(
+        mut self,
+        authority: Arc<dyn crate::go_named::NamedAuthority>,
+    ) -> Self {
+        self.named_authority = authority;
+        self
+    }
+
+    pub(crate) fn named_authority(&self) -> Arc<dyn crate::go_named::NamedAuthority> {
+        self.named_authority.clone()
     }
 
     /// Срок ожидания квитанции о файле секрета; в тестах короче.

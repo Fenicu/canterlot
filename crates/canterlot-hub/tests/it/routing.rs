@@ -1963,3 +1963,87 @@ async fn missing_stale_and_projected_windows_keep_their_separate_policies() {
     assert_eq!(error.code, Code::NoExecutorAvailable, "{}", error.message);
     assert!(error.message.contains("projected"), "{}", error.message);
 }
+
+#[tokio::test]
+async fn routing_policy_roundtrips_candidate_go_intent() {
+    let pool = canterlot_hub::testkit::db().await;
+    let (deps, _dir) =
+        testkit::test_app_deps(pool.clone(), testkit::test_http_config(), None).await;
+    let client = TestClient::in_process(http::router(http::AppState::new(deps))).as_owner();
+    let policy = json!({
+        "task_types": {
+            "go": {"title": "Go", "candidates": [
+                {"harness": "opencode", "model": "opencode-go/deepseek-v4.1-flash",
+                 "go_intent": {"kind": "explicit", "account": "go-primary"}},
+                {"harness": "pi", "model": "opencode-go/deepseek-v4.1-flash",
+                 "go_intent": {"kind": "auto"}}
+            ]}
+        }
+    });
+    let saved = client
+        .send(
+            Method::PUT,
+            "/api/v1/routing-policy",
+            Some("go-intent-policy"),
+            Some(json!({"policy": policy, "revision": 0})),
+        )
+        .await;
+    assert_eq!(saved.status, 200, "{:?}", saved.body);
+    let read = client
+        .send(Method::GET, "/api/v1/routing-policy", None, None)
+        .await;
+    assert_eq!(read.status, 200);
+    let body = read.json::<Value>();
+    assert_eq!(
+        body["policy"]["task_types"]["go"]["candidates"][0]["go_intent"],
+        json!({"kind": "explicit", "account": "go-primary"})
+    );
+    assert_eq!(
+        body["policy"]["task_types"]["go"]["candidates"][1]["go_intent"],
+        json!({"kind": "auto"})
+    );
+
+    for bad in [
+        json!({"harness": "opencode", "model": "opencode-go/deepseek-v4.1-flash",
+               "go_intent": {"kind": "auto", "account": "go-primary"}}),
+        json!({"harness": "opencode", "model": "opencode-go/deepseek-v4.1-flash",
+               "go_intent": {"kind": "explicit"}}),
+        json!({"harness": "opencode", "model": "opencode-go/deepseek-v4.1-flash",
+               "go_intent": {"kind": "explicit", "account": "Bad Name"}}),
+        json!({"harness": "claude_code", "model": "opus[1m]",
+               "go_intent": {"kind": "auto"}}),
+        json!({"harness": "opencode", "model": "opencode-go/deepseek-v4.1-flash",
+               "go_intent": {"kind": "auto", "extra": true}}),
+    ] {
+        let refused = client
+            .send(
+                Method::PUT,
+                "/api/v1/routing-policy",
+                Some("go-intent-bad"),
+                Some(json!({
+                    "policy": {"task_types": {"go": {"title": "Go", "candidates": [bad]}}},
+                    "revision": 1
+                })),
+            )
+            .await;
+        assert!(
+            refused.status == 422 || refused.status == 400,
+            "bad candidate {bad}: {:?}",
+            refused.body
+        );
+    }
+}
+
+#[tokio::test]
+async fn route_preview_accepts_go_intent_and_reports_go_trace() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    let answer = f
+        .call(
+            "routing.preview",
+            json!({"task_type": "bugfix", "go_intent": {"kind": "explicit", "account": "go-primary"}}),
+        )
+        .await;
+    let error = answer.expect_err("no named profile on this machine yet");
+    assert_ne!(error.code, Code::InvalidArguments, "{error:?}");
+}

@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use canterlot_proto::limits::valid_account;
 use chrono::{DateTime, Utc};
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 
@@ -53,7 +54,7 @@ pub enum GoAccountError {
     Db(#[from] sqlx::Error),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AccountTrace {
     pub account: String,
     pub harness: String,
@@ -68,7 +69,7 @@ pub struct AccountTrace {
     pub score: Option<ScoreFacts>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CandidateTrace {
     pub harness: String,
     pub model: String,
@@ -83,12 +84,26 @@ pub struct CandidateTrace {
 }
 
 #[derive(Clone, Debug)]
+pub struct ApprovalRequiredChoice {
+    pub choice: AuthorizedGoChoice,
+    pub intent: AccountIntent,
+    pub basis: SelectionBasis,
+    pub decision: Decision,
+    pub candidate_index: usize,
+}
+
+#[derive(Clone, Debug)]
 pub struct GoRoutePreview {
     pub policy_revision: i64,
     pub turn_cost: u8,
     pub decision: Result<Decision, RouteError>,
     pub candidates: Vec<CandidateTrace>,
     pub selected_choice: Option<AuthorizedGoChoice>,
+    pub selected_intent: Option<AccountIntent>,
+    pub selected_basis: Option<SelectionBasis>,
+    pub approval_required: Option<ApprovalRequiredChoice>,
+    /// Индекс выбранного кандидата политики; у прежнего пути пусто.
+    pub(crate) selected_candidate_index: Option<usize>,
 }
 
 impl GoRoutePreview {
@@ -128,6 +143,77 @@ pub struct GoRouteQuery {
     pub stale: Duration,
     pub force_busy: Vec<(String, String)>,
     pub schedule_rules: Option<routing::ScheduleRules>,
+}
+
+/// Запрос прямого выбора модели Go без сохранённого типа задачи маршрута.
+#[derive(Clone, Debug)]
+pub struct GoDirectQuery {
+    pub owner_id: Uuid,
+    pub machine_id: Uuid,
+    pub harness: String,
+    pub model: String,
+    pub effort: Option<String>,
+    pub intent: AccountIntent,
+    pub actor: Actor,
+    pub now: DateTime<Utc>,
+    pub stale: Duration,
+    pub request: RouteRequest,
+}
+
+/// Сохранённый кандидат маршрутной политики, закреплённый вместе с парой Go.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PinnedRoute {
+    pub task_type: String,
+    pub level: Option<String>,
+    pub candidate: routing::Candidate,
+}
+
+impl PinnedRoute {
+    /// Точная закреплённая пара всё ещё должна быть кандидатом типа задачи;
+    /// запасной кандидат с той же моделью не подставляется.
+    pub async fn verify_in_tx(
+        &self,
+        conn: &mut PgConnection,
+        owner_id: Uuid,
+    ) -> Result<(), GoAccountError> {
+        let (policy, _) = routing::load_policy(&mut *conn, owner_id).await?;
+        let task = policy
+            .task_types
+            .get(&self.task_type)
+            .ok_or(GoAccountError::Named(NamedError::DeclarationChanged(
+                "policy_candidate",
+            )))?;
+        if !task
+            .candidates
+            .iter()
+            .any(|candidate| candidate == &self.candidate)
+        {
+            return Err(GoAccountError::Named(NamedError::DeclarationChanged(
+                "policy_candidate",
+            )));
+        }
+        Ok(())
+    }
+}
+
+pub struct PlacePinnedGoChatRequest<'a> {
+    pub owner_id: Uuid,
+    pub machine_id: Uuid,
+    pub choice: AuthorizedGoChoice,
+    pub intent: AccountIntent,
+    pub basis: SelectionBasis,
+    pub effort: String,
+    pub actor: Actor,
+    pub origin: NamedPolicyOrigin,
+    pub approval: Option<ExplicitApprovalUse>,
+    pub template: NewConversation,
+    pub initial: InitialGoInput,
+    pub limits: LimitsConfig,
+    pub registry: &'a Registry,
+    pub correlation_id: Uuid,
+    pub context: &'a NamedValidationContext,
+    pub turn_cost: u8,
+    pub candidates: Vec<CandidateTrace>,
 }
 
 pub struct PlaceGoChatRequest<'a> {
@@ -217,6 +303,7 @@ struct NamedSelectionContext<'a> {
     approval: Option<&'a ExplicitApprovalUse>,
     stale: Duration,
     context: &'a NamedValidationContext,
+    bypass_soft_threshold: bool,
 }
 
 struct NamedRouteResult {
@@ -225,6 +312,7 @@ struct NamedRouteResult {
     turn_cost: u8,
     route: Result<(Decision, Option<NamedSelectedChoice>), RouteError>,
     selections: NamedRouteSelections,
+    approval_required: Option<ApprovalRequiredChoice>,
 }
 
 fn effective_thresholds(policy: &Policy) -> EffectiveThresholds {
@@ -317,6 +405,53 @@ async fn lock_accounts_sorted_in_tx(
         locked.extend(all);
     }
     Ok(locked.into_iter().collect())
+}
+
+/// Взять строки машины и всех учётных записей в стабильном порядке до целевой
+/// очереди. Владелец уже заблокирован вызывающим; дополнительные имена,
+/// например закреплённая пара очереди, входят в тот же отсортированный набор.
+pub(crate) async fn prelock_machine_accounts_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    machine_id: Uuid,
+    extra_accounts: &[String],
+) -> Result<(), sqlx::Error> {
+    if owner_id.is_nil() || machine_id.is_nil() {
+        return Err(sqlx::Error::InvalidArgument(
+            "invalid named prelock subject".into(),
+        ));
+    }
+    let machine: Option<Uuid> =
+        sqlx::query_scalar("select id from machines where id=$1 and owner_id=$2 for no key update")
+            .bind(machine_id)
+            .bind(owner_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    if machine.is_none() {
+        return Err(sqlx::Error::RowNotFound);
+    }
+    let mut locked: BTreeSet<String> = BTreeSet::new();
+    loop {
+        let mut all: BTreeSet<String> = locked.clone();
+        all.extend(list_accounts_in_tx(&mut *conn, owner_id, machine_id).await?);
+        for account in extra_accounts {
+            if valid_account(account) {
+                all.insert(account.clone());
+            }
+        }
+        let pending: Vec<String> = all
+            .into_iter()
+            .filter(|account| !locked.contains(account))
+            .collect();
+        if pending.is_empty() {
+            break;
+        }
+        for account in &pending {
+            crate::go_usage::lock_poll_pair_in_tx(&mut *conn, owner_id, account).await?;
+        }
+        locked.extend(pending);
+    }
+    Ok(())
 }
 
 async fn load_launch_rows_in_tx(
@@ -562,6 +697,7 @@ async fn build_named_selections_in_tx(
         approval: approval_use,
         stale,
         context,
+        bypass_soft_threshold,
     } = ctx;
     let owner_id = *owner_id;
     let machine_id = *machine_id;
@@ -901,6 +1037,7 @@ async fn build_named_selections_in_tx(
             actor,
             turn_cost,
             general_block: None,
+            bypass_soft_threshold: *bypass_soft_threshold,
             accounts: &inputs,
         };
         let decision = go_selection::select(&selection_input);
@@ -976,11 +1113,264 @@ fn unavailable_account_input(spec: UnavailableAccount<'_>) -> AccountInput {
     }
 }
 
-async fn select_named_route_locked_in_tx(
+#[derive(Clone, Copy)]
+enum RouteShape<'a> {
+    Policy,
+    Direct {
+        harness: &'a str,
+        model: &'a str,
+        effort: Option<&'a str>,
+    },
+    Pinned {
+        choice: &'a AuthorizedGoChoice,
+        effort: &'a str,
+    },
+}
+
+fn direct_candidate(harness: &str, model: &str, effort: Option<&str>) -> routing::Candidate {
+    routing::Candidate {
+        harness: harness.to_owned(),
+        model: model.to_owned(),
+        effort: effort.map(str::to_owned),
+        levels: None,
+        preset: None,
+        nudge: None,
+        exclude_workdirs: Vec::new(),
+        watchdog_minutes: None,
+        go_intent: None,
+    }
+}
+
+fn synthetic_policy(base: Policy, task_key: &str, candidate: routing::Candidate) -> Policy {
+    let task = routing::TaskType {
+        title: task_key.to_owned(),
+        candidates: vec![candidate],
+        preset: None,
+        isolated: None,
+        expected_minutes: routing::DEFAULT_EXPECTED_MINUTES,
+    };
+    let mut policy = base;
+    policy.task_types = BTreeMap::from([(task_key.to_owned(), task)]);
+    policy
+}
+
+fn verify_and_filter_pinned(
+    mut build: NamedSelectionBuild,
+    expected: &AuthorizedGoChoice,
+    owner_id: Uuid,
+    machine_id: Uuid,
+    bypass_soft_threshold: bool,
+) -> Result<NamedSelectionBuild, GoAccountError> {
+    let original = build
+        .selections
+        .candidates
+        .first()
+        .cloned()
+        .flatten()
+        .ok_or(GoAccountError::Named(NamedError::DeclarationMissing))?;
+    let option = original
+        .options
+        .iter()
+        .find(|option| {
+            option.input.identity.harness == expected.harness
+                && option.input.identity.model == expected.model
+                && option.input.identity.account == expected.account
+        })
+        .cloned()
+        .ok_or(GoAccountError::Named(NamedError::DeclarationMissing))?;
+    let Some(fresh) = option.choice.as_ref() else {
+        let reason = option.unavailable_reason.as_deref().unwrap_or_default();
+        return Err(GoAccountError::Named(match reason {
+            "launch_declaration_missing" | "pair_unavailable" => NamedError::DeclarationMissing,
+            "model_not_declared" => NamedError::ModelNotDeclared,
+            value if value.starts_with("pair_conflict:") => {
+                NamedError::PairConflict("pair_conflict")
+            }
+            "pair_not_named" => NamedError::PairNotNamed,
+            _ => NamedError::DeclarationChanged("pinned_choice"),
+        }));
+    };
+    if fresh.owner_id != owner_id
+        || fresh.machine_id != machine_id
+        || fresh.harness != expected.harness
+        || fresh.account != expected.account
+        || fresh.model != expected.model
+    {
+        return Err(GoAccountError::Named(NamedError::DeclarationChanged(
+            "pinned_choice",
+        )));
+    }
+    if fresh.pricing != expected.pricing {
+        return Err(GoAccountError::Named(NamedError::PricingMismatch));
+    }
+    if fresh.profile_id != expected.profile_id
+        || fresh.binding_revision != expected.binding_revision
+        || fresh.account_revision != expected.account_revision
+        || fresh.catalog_generation != expected.catalog_generation
+    {
+        return Err(GoAccountError::Named(NamedError::DeclarationChanged(
+            "pinned_choice",
+        )));
+    }
+    if fresh != expected {
+        return Err(GoAccountError::Named(NamedError::DeclarationChanged(
+            "pinned_choice",
+        )));
+    }
+    let inputs = vec![option.input.clone()];
+    let selection_input = SelectionInput {
+        candidate: CandidateIdentity {
+            harness: expected.harness.clone(),
+            model: expected.model.clone(),
+        },
+        intent: original.intent.clone(),
+        actor: original.actor,
+        turn_cost: original.turn_cost,
+        general_block: None,
+        bypass_soft_threshold,
+        accounts: &inputs,
+    };
+    let decision = go_selection::select(&selection_input);
+    build.selections.candidates[0] = Some(NamedCandidateSelection {
+        intent: original.intent,
+        resolved_model: original.resolved_model,
+        model_price: original.model_price,
+        actor: original.actor,
+        turn_cost: original.turn_cost,
+        decision,
+        options: vec![option],
+    });
+    Ok(build)
+}
+
+fn approval_required_choice(
+    policy: &Policy,
+    request: &RouteRequest,
+    selections: &NamedRouteSelections,
+    route: &Result<(Decision, Option<NamedSelectedChoice>), RouteError>,
+    revision: i64,
+    actor: Actor,
+    bypass_soft_threshold: bool,
+) -> Option<ApprovalRequiredChoice> {
+    if !matches!(
+        actor,
+        Actor::Delegate {
+            can_request_approval: true
+        }
+    ) {
+        return None;
+    }
+    let Err(RouteError::NoExecutor { considered, .. }) = route else {
+        return None;
+    };
+    let task = policy.task_types.get(&request.task_type)?;
+    for (index, candidate) in task.candidates.iter().enumerate() {
+        let Some(selection) = selections
+            .candidates
+            .get(index)
+            .and_then(|entry| entry.as_ref())
+        else {
+            continue;
+        };
+        let AccountIntent::Explicit(target) = &selection.intent else {
+            continue;
+        };
+        let Some(option) = selection.options.iter().find(|option| {
+            option.input.identity.account == *target
+                && option.input.identity.harness == candidate.harness
+                && option.input.identity.model == candidate.model
+        }) else {
+            continue;
+        };
+        let refused = selection.decision.accounts.iter().any(|entry| {
+            entry.identity == option.input.identity
+                && matches!(
+                    entry.result,
+                    go_selection::AccountResult::Refused(Refusal::ApprovalRequired)
+                )
+        });
+        if !refused {
+            continue;
+        }
+        let reached = considered.iter().any(|entry| {
+            entry.harness == candidate.harness
+                && entry.model == candidate.model
+                && matches!(
+                    entry.verdict.as_str(),
+                    "policy_refused" | "account_refused" | "limits_over" | "quota_paused"
+                )
+        });
+        if !reached {
+            continue;
+        }
+        let Some(choice) = option.choice.clone() else {
+            continue;
+        };
+        let mut input = option.input.clone();
+        input.permissions.explicit_approval_granted = true;
+        let inputs = vec![input];
+        let decision = go_selection::select(&SelectionInput {
+            candidate: CandidateIdentity {
+                harness: candidate.harness.clone(),
+                model: candidate.model.clone(),
+            },
+            intent: selection.intent.clone(),
+            actor,
+            turn_cost: selection.turn_cost,
+            general_block: None,
+            bypass_soft_threshold,
+            accounts: &inputs,
+        });
+        let SelectionOutcome::Selected(selected) = &decision.outcome else {
+            continue;
+        };
+        if selected.identity.account != *target {
+            continue;
+        }
+        let Ok(effort) = routing::resolve_named_effort(
+            &choice.model,
+            &option.efforts,
+            &option.default_effort,
+            candidate.effort.as_deref(),
+            request.level.as_deref(),
+        ) else {
+            continue;
+        };
+        let base = Decision {
+            policy_revision: revision,
+            task_type: request.task_type.clone(),
+            level: request.level.clone(),
+            harness: candidate.harness.clone(),
+            model: choice.model.clone(),
+            effort,
+            preset: candidate.preset.clone().or_else(|| task.preset.clone()),
+            nudge: candidate.nudge.clone().unwrap_or(Value::Bool(false)),
+            watchdog_minutes: candidate.watchdog_minutes,
+            expected_minutes: task.expected_minutes,
+            go_account: Some(choice.account.clone()),
+            go_pricing: Some(choice.pricing.as_str().to_owned()),
+            go_basis: Some("explicit".to_owned()),
+            go_intent: Some("explicit".to_owned()),
+            considered: considered.clone(),
+        };
+        return Some(ApprovalRequiredChoice {
+            choice,
+            intent: selection.intent.clone(),
+            basis: selected.basis.clone(),
+            decision: base,
+            candidate_index: index,
+        });
+    }
+    None
+}
+
+async fn select_named_route_locked_inner(
     conn: &mut PgConnection,
     query: &GoRouteQuery,
     approval: Option<&ExplicitApprovalUse>,
     context: &NamedValidationContext,
+    shape: RouteShape<'_>,
+    bypass_soft_threshold: bool,
 ) -> Result<NamedRouteResult, GoAccountError> {
     if query.owner_id.is_nil() || query.machine_id.is_nil() {
         return Err(GoAccountError::Invalid("placement_subject"));
@@ -996,7 +1386,24 @@ async fn select_named_route_locked_in_tx(
     if machine.is_none() {
         return Err(GoAccountError::Invalid("machine_not_found"));
     }
-    let (policy, revision) = routing::load_policy(&mut *conn, query.owner_id).await?;
+    let (stored_policy, revision) = routing::load_policy(&mut *conn, query.owner_id).await?;
+    let policy = match shape {
+        RouteShape::Policy => stored_policy,
+        RouteShape::Direct {
+            harness,
+            model,
+            effort,
+        } => synthetic_policy(
+            stored_policy,
+            &query.request.task_type,
+            direct_candidate(harness, model, effort),
+        ),
+        RouteShape::Pinned { choice, effort } => synthetic_policy(
+            stored_policy,
+            &query.request.task_type,
+            direct_candidate(&choice.harness, &choice.model, Some(effort)),
+        ),
+    };
     let selection_context = NamedSelectionContext {
         owner_id: query.owner_id,
         machine_id: query.machine_id,
@@ -1007,13 +1414,42 @@ async fn select_named_route_locked_in_tx(
         approval,
         stale: query.stale,
         context,
+        bypass_soft_threshold,
     };
     let build = build_named_selections_in_tx(&mut *conn, &selection_context).await?;
+    let build = match shape {
+        RouteShape::Pinned { choice, .. } => verify_and_filter_pinned(
+            build,
+            choice,
+            query.owner_id,
+            query.machine_id,
+            bypass_soft_threshold,
+        )?,
+        _ => build,
+    };
     let now = build.observed_at;
     let stale = query.stale.min(context.stale_after);
     let catalogs: std::collections::HashMap<String, HarnessCatalog> =
         routing::load_catalogs(&mut *conn, query.machine_id).await?;
-    let whitelist = crate::session_tools::whitelist::view(&mut *conn, query.owner_id).await?;
+    let mut whitelist = crate::session_tools::whitelist::view(&mut *conn, query.owner_id).await?;
+    if let RouteShape::Direct { harness, model, .. } = shape {
+        whitelist
+            .entries
+            .push(crate::session_tools::whitelist::WhitelistEntry {
+                harness: harness.to_owned(),
+                model: model.to_owned(),
+            });
+    }
+    if let RouteShape::Pinned { choice, .. } = shape
+        && query.request.task_type == "__direct"
+    {
+        whitelist
+            .entries
+            .push(crate::session_tools::whitelist::WhitelistEntry {
+                harness: choice.harness.clone(),
+                model: choice.model.clone(),
+            });
+    }
     let quota = routing::load_quota_read(&mut *conn, query.owner_id, now).await?;
     let live =
         routing::load_live_sessions(&mut *conn, query.owner_id, true, &quota.snapshot).await?;
@@ -1032,19 +1468,43 @@ async fn select_named_route_locked_in_tx(
             stale,
             now,
             request: &query.request,
-            bypass_limits: false,
+            bypass_limits: matches!(shape, RouteShape::Direct { .. } | RouteShape::Pinned { .. })
+                && bypass_soft_threshold,
             exhausted: &exhausted,
             schedule_rules: query.schedule_rules,
         },
         &build.selections,
     );
+    let approval_required = if matches!(shape, RouteShape::Pinned { .. }) {
+        None
+    } else {
+        approval_required_choice(
+            &policy,
+            &query.request,
+            &build.selections,
+            &route,
+            revision,
+            query.actor,
+            bypass_soft_threshold,
+        )
+    };
     Ok(NamedRouteResult {
         policy,
         revision,
         turn_cost: build.turn_cost,
         route,
         selections: build.selections,
+        approval_required,
     })
+}
+
+async fn select_named_route_locked_in_tx(
+    conn: &mut PgConnection,
+    query: &GoRouteQuery,
+    approval: Option<&ExplicitApprovalUse>,
+    context: &NamedValidationContext,
+) -> Result<NamedRouteResult, GoAccountError> {
+    select_named_route_locked_inner(conn, query, approval, context, RouteShape::Policy, false).await
 }
 
 fn basis_label(basis: &SelectionBasis) -> &'static str {
@@ -1069,6 +1529,10 @@ fn build_traces(
         Err(RouteError::NoExecutor { considered, .. }) => considered.clone(),
         Err(RouteError::UnknownTask { .. }) => Vec::new(),
     };
+    let chosen_index = match decision {
+        Ok((_, Some(choice))) => Some(choice.candidate_index),
+        _ => None,
+    };
     let mut traces = Vec::with_capacity(task.candidates.len());
     for (index, candidate) in task.candidates.iter().enumerate() {
         let selected_entry = selections
@@ -1078,9 +1542,10 @@ fn build_traces(
         let Some(selection) = selected_entry else {
             let (verdict, reason) = match decision {
                 Ok((chosen, _))
-                    if chosen.harness == candidate.harness
-                        && chosen.model == candidate.model
-                        && chosen.model == candidate.model =>
+                    if chosen_index == Some(index)
+                        || (chosen_index.is_none()
+                            && chosen.harness == candidate.harness
+                            && chosen.model == candidate.model) =>
                 {
                     ("chosen".to_owned(), String::new())
                 }
@@ -1171,9 +1636,11 @@ fn build_traces(
                 && (entry.model == candidate.model
                     || resolved_model.as_deref() == Some(entry.model.as_str()))
         });
+        let index_chosen = chosen_index.is_none_or(|chosen| chosen == index);
         let (verdict, reason) = match decision {
             Ok((chosen, _))
-                if chosen.harness == candidate.harness
+                if index_chosen
+                    && chosen.harness == candidate.harness
                     && resolved_model.as_deref().unwrap_or(&candidate.model)
                         == chosen.model.as_str()
                     && selected_account.is_some() =>
@@ -1181,7 +1648,8 @@ fn build_traces(
                 ("chosen".to_owned(), "account selected".to_owned())
             }
             Ok((chosen, _))
-                if chosen.harness == candidate.harness
+                if index_chosen
+                    && chosen.harness == candidate.harness
                     && resolved_model.as_deref().unwrap_or(&candidate.model)
                         == chosen.model.as_str() =>
             {
@@ -1211,6 +1679,141 @@ fn build_traces(
     traces
 }
 
+fn refusal_json(refusal: &Refusal) -> Value {
+    json!({"code": refusal.code(), "detail": format!("{refusal:?}")})
+}
+
+/// Публичная трасса предпросмотра: выбранная пара, цена, K, запас каждого
+/// аккаунта, отказы и статусы окон. Старые поля решения сохраняются рядом.
+pub fn preview_json(preview: &GoRoutePreview) -> Value {
+    let selected = preview.selected_choice.as_ref().map(|choice| {
+        json!({
+            "account": choice.account,
+            "harness": choice.harness,
+            "model": choice.model,
+            "pricing": choice.pricing.as_str(),
+            "profile_id": choice.profile_id,
+            "binding_revision": choice.binding_revision,
+            "account_revision": choice.account_revision,
+            "catalog_generation": choice.catalog_generation,
+            "basis": preview.selected_basis.as_ref().map(basis_label),
+            "intent": preview.selected_intent.as_ref().map(|intent| match intent {
+                AccountIntent::Absent => "absent",
+                AccountIntent::Explicit(_) => "explicit",
+                AccountIntent::Auto => "auto",
+            }),
+        })
+    });
+    let decision = match &preview.decision {
+        Ok(decision) => serde_json::to_value(decision).unwrap_or(Value::Null),
+        Err(_) => Value::Null,
+    };
+    let error = match &preview.decision {
+        Ok(_) => Value::Null,
+        Err(RouteError::UnknownTask { available }) => {
+            json!({"kind": "unknown_task", "available": available})
+        }
+        Err(RouteError::NoExecutor { considered, reset }) => json!({
+            "kind": "no_executor",
+            "considered": considered,
+            "reset": reset,
+        }),
+    };
+    let candidates: Vec<Value> = preview
+        .candidates
+        .iter()
+        .map(|trace| {
+            let accounts: Vec<Value> = trace
+                .accounts
+                .iter()
+                .map(|account| {
+                    json!({
+                        "account": account.account,
+                        "harness": account.harness,
+                        "model": account.model,
+                        "profile_id": account.profile_id,
+                        "binding_revision": account.binding_revision,
+                        "effective_price": account.effective_price,
+                        "outcome": account.outcome,
+                        "basis": account.basis,
+                        "refusal": account.refusal.as_ref().map(refusal_json),
+                        "reason": account.reason,
+                        "score": account.score.as_ref().map(|score| json!({
+                            "M": score.margin,
+                            "K": score.k,
+                            "margin": score.margin,
+                            "k": score.k,
+                            "active_paid": score.active_paid,
+                            "awaiting_reflection_paid": score.awaiting_reflection_paid,
+                            "unobserved": score.unobserved,
+                            "score": score.score,
+                        })),
+                    })
+                })
+                .collect();
+            json!({
+                "harness": trace.harness,
+                "model": trace.model,
+                "resolved_model": trace.resolved_model,
+                "account_intent": trace.account_intent,
+                "verdict": trace.verdict,
+                "reason": trace.reason,
+                "selected_account": trace.selected_account,
+                "selected_price": trace.selected_price,
+                "effective_price": trace.effective_price,
+                "accounts": accounts,
+            })
+        })
+        .collect();
+    json!({
+        "policy_revision": preview.policy_revision,
+        "turn_cost": preview.turn_cost,
+        "decision": decision,
+        "error": error,
+        "selected": selected,
+        "approval_required": preview.approval_required.as_ref().map(|approval| json!({
+            "account": approval.choice.account,
+            "harness": approval.choice.harness,
+            "model": approval.choice.model,
+            "pricing": approval.choice.pricing.as_str(),
+            "intent": "explicit",
+            "decision": approval.decision,
+        })),
+        "candidates": candidates,
+    })
+}
+
+fn preview_from_result(selected: NamedRouteResult, request: &RouteRequest) -> GoRoutePreview {
+    let candidates = build_traces(
+        &selected.policy,
+        request,
+        &selected.selections,
+        &selected.route,
+    );
+    let (selected_choice, selected_intent, selected_basis, selected_candidate_index) =
+        match &selected.route {
+            Ok((_, Some(choice))) => (
+                Some(choice.choice.clone()),
+                Some(choice.intent.clone()),
+                Some(choice.basis.clone()),
+                Some(choice.candidate_index),
+            ),
+            Ok((_, None)) => (None, None, None, None),
+            Err(_) => (None, None, None, None),
+        };
+    GoRoutePreview {
+        policy_revision: selected.revision,
+        turn_cost: selected.turn_cost,
+        decision: selected.route.map(|(decision, _)| decision),
+        candidates,
+        selected_choice,
+        selected_intent,
+        selected_basis,
+        approval_required: selected.approval_required,
+        selected_candidate_index,
+    }
+}
+
 pub async fn preview_go_route_in_tx(
     conn: &mut Transaction<'_, Postgres>,
     query: &GoRouteQuery,
@@ -1222,31 +1825,147 @@ pub async fn preview_go_route_in_tx(
         return Err(GoAccountError::Db(error));
     }
     let selected = result?;
-    let candidates = build_traces(
-        &selected.policy,
-        &query.request,
-        &selected.selections,
-        &selected.route,
-    );
-    let selected_choice = match &selected.route {
-        Ok((_, selected)) => selected.as_ref().map(|choice| choice.choice.clone()),
-        Err(_) => None,
-    };
-    Ok(GoRoutePreview {
-        policy_revision: selected.revision,
-        turn_cost: selected.turn_cost,
-        decision: selected.route.map(|(decision, _)| decision),
-        candidates,
-        selected_choice,
-    })
+    Ok(preview_from_result(selected, &query.request))
 }
 
-pub async fn place_new_chat_in_tx(
-    conn: &mut PgConnection,
-    request: PlaceGoChatRequest<'_>,
-) -> Result<PlacedGoChat, GoAccountError> {
-    let PlaceGoChatRequest {
+pub async fn preview_go_route_with_bypass_in_tx(
+    conn: &mut Transaction<'_, Postgres>,
+    query: &GoRouteQuery,
+    context: &NamedValidationContext,
+    bypass_soft_threshold: bool,
+) -> Result<GoRoutePreview, GoAccountError> {
+    let mut savepoint = conn.begin().await?; // db::begin: savepoint
+    let result = select_named_route_locked_inner(
+        &mut savepoint,
         query,
+        None,
+        context,
+        RouteShape::Policy,
+        bypass_soft_threshold,
+    )
+    .await;
+    if let Err(error) = savepoint.rollback().await {
+        return Err(GoAccountError::Db(error));
+    }
+    let selected = result?;
+    Ok(preview_from_result(selected, &query.request))
+}
+
+/// Прямой выбор конкретной модели Go без сохранённого типа задачи маршрута и
+/// без старого каталога харнесса: пороги и параллельность берутся из политики
+/// владельца, а профиль, модель и вход — из объявлений машины.
+pub async fn preview_direct_go_route_in_tx(
+    conn: &mut Transaction<'_, Postgres>,
+    direct: &GoDirectQuery,
+    context: &NamedValidationContext,
+) -> Result<GoRoutePreview, GoAccountError> {
+    let mut request = direct.request.clone();
+    request.task_type = "__direct".to_owned();
+    let query = GoRouteQuery {
+        owner_id: direct.owner_id,
+        machine_id: direct.machine_id,
+        request,
+        intents: vec![direct.intent.clone()],
+        actor: direct.actor,
+        now: direct.now,
+        stale: direct.stale,
+        force_busy: Vec::new(),
+        schedule_rules: None,
+    };
+    let mut savepoint = conn.begin().await?; // db::begin: savepoint
+    let result = select_named_route_locked_inner(
+        &mut savepoint,
+        &query,
+        None,
+        context,
+        RouteShape::Direct {
+            harness: &direct.harness,
+            model: &direct.model,
+            effort: direct.effort.as_deref(),
+        },
+        false,
+    )
+    .await;
+    if let Err(error) = savepoint.rollback().await {
+        return Err(GoAccountError::Db(error));
+    }
+    let selected = result?;
+    Ok(preview_from_result(selected, &query.request))
+}
+
+/// Параметры повторной проверки уже закреплённой пары Go.
+pub struct PinnedAssessment<'a> {
+    pub query: &'a GoRouteQuery,
+    pub choice: &'a AuthorizedGoChoice,
+    pub intent: &'a AccountIntent,
+    pub effort: &'a str,
+    pub approval: Option<&'a ExplicitApprovalUse>,
+    pub bypass_soft_threshold: bool,
+    pub context: &'a NamedValidationContext,
+}
+
+/// Повторная проверка уже закреплённой пары до выхода из очереди или выдачи:
+/// никакой подмены другим аккаунтом; мягкий порог снимается только явным
+/// «Запустить сейчас», права и известные блокировки остаются.
+pub async fn assess_pinned_go_in_tx(
+    conn: &mut PgConnection,
+    assessment: PinnedAssessment<'_>,
+) -> Result<GoRoutePreview, GoAccountError> {
+    let PinnedAssessment {
+        query,
+        choice,
+        intent,
+        effort,
+        approval,
+        bypass_soft_threshold,
+        context,
+    } = assessment;
+    let mut query = query.clone();
+    query.intents = vec![intent.clone()];
+    let selected = select_named_route_locked_inner(
+        &mut *conn,
+        &query,
+        approval,
+        context,
+        RouteShape::Pinned { choice, effort },
+        bypass_soft_threshold,
+    )
+    .await?;
+    Ok(preview_from_result(selected, &query.request))
+}
+
+struct ResolvedPlaceGo<'a> {
+    owner_id: Uuid,
+    machine_id: Uuid,
+    choice: AuthorizedGoChoice,
+    intent: AccountIntent,
+    basis: SelectionBasis,
+    effort: String,
+    actor: Actor,
+    origin: NamedPolicyOrigin,
+    approval: Option<ExplicitApprovalUse>,
+    template: NewConversation,
+    initial: InitialGoInput,
+    limits: LimitsConfig,
+    registry: &'a Registry,
+    correlation_id: Uuid,
+    context: &'a NamedValidationContext,
+    turn_cost: u8,
+    candidates: Vec<CandidateTrace>,
+}
+
+async fn place_resolved_chat_in_tx(
+    conn: &mut PgConnection,
+    resolved: ResolvedPlaceGo<'_>,
+) -> Result<PlacedGoChat, GoAccountError> {
+    let ResolvedPlaceGo {
+        owner_id,
+        machine_id,
+        choice,
+        intent,
+        basis,
+        effort,
+        actor,
         origin,
         approval,
         mut template,
@@ -1255,29 +1974,17 @@ pub async fn place_new_chat_in_tx(
         registry,
         correlation_id,
         context,
-    } = request;
+        turn_cost,
+        candidates,
+    } = resolved;
     let approval_use = approval.as_ref();
-    let selected = select_named_route_locked_in_tx(conn, &query, approval_use, context).await?;
-    let candidates = build_traces(
-        &selected.policy,
-        &query.request,
-        &selected.selections,
-        &selected.route,
-    );
-    let (decision, selected_choice) = match selected.route {
-        Ok(value) => value,
-        Err(error) => return Err(GoAccountError::Route(error)),
-    };
-    let Some(selected_choice) = selected_choice else {
-        return Err(GoAccountError::LegacySelected);
-    };
-    if approval_use.is_some() && selected_choice.intent == AccountIntent::Auto {
+    if approval_use.is_some() && intent == AccountIntent::Auto {
         return Err(GoAccountError::Policy(GoPolicyError::ApprovalConflict(
             "approval cannot authorize auto",
         )));
     }
     if let Some(use_) = approval_use {
-        if !matches!(query.actor, Actor::Delegate { .. }) {
+        if !matches!(actor, Actor::Delegate { .. }) {
             return Err(GoAccountError::Policy(GoPolicyError::ApprovalConflict(
                 "approval_requires_delegate",
             )));
@@ -1293,24 +2000,14 @@ pub async fn place_new_chat_in_tx(
             )));
         }
     }
-    let turn = NamedTurnContext::placement(
-        query.owner_id,
-        query.actor,
-        origin,
-        &selected_choice.intent,
-        approval_use,
-    )?;
+    let turn = NamedTurnContext::placement(owner_id, actor, origin, &intent, approval_use)?;
     let named_context = context.clone().with_turn(Some(turn));
-    let choice = selected_choice.choice;
-    template.owner_id = query.owner_id;
-    template.machine_id = query.machine_id;
+    template.owner_id = owner_id;
+    template.machine_id = machine_id;
     template.harness = choice.harness.clone();
     template.model = choice.model.clone();
-    template.effort = decision.effort.clone();
+    template.effort = effort;
     template.start = true;
-    if template.instruction_profile.is_none() {
-        template.instruction_profile = decision.preset.clone();
-    }
     let created = crate::go_named::create_chat_in_tx(
         conn,
         template,
@@ -1329,7 +2026,7 @@ pub async fn place_new_chat_in_tx(
         .fetch_one(&mut *conn)
         .await?;
     let submit = SubmitInput {
-        owner_id: query.owner_id,
+        owner_id,
         conversation_id: created.conversation_id,
         idempotency_key: initial.idempotency_key.clone(),
         content: initial.content.clone(),
@@ -1343,7 +2040,7 @@ pub async fn place_new_chat_in_tx(
         .map_err(|_| GoAccountError::Invalid("turn_pair"))?;
     let registration = TurnRegistration {
         turn_id: submitted.command_id,
-        owner_id: query.owner_id,
+        owner_id,
         conversation_id: created.conversation_id,
         harness: choice.harness.clone(),
         pair,
@@ -1362,7 +2059,7 @@ pub async fn place_new_chat_in_tx(
     if let Some(use_) = approval_use {
         go_policy::consume_explicit_approval_in_tx(
             conn,
-            query.owner_id,
+            owner_id,
             &ApprovalConsumption {
                 approval_id: use_.approval_id,
                 conversation_id: created.conversation_id,
@@ -1377,13 +2074,235 @@ pub async fn place_new_chat_in_tx(
         created,
         submitted,
         choice,
-        intent: selected_choice.intent,
-        basis: selected_choice.basis,
+        intent,
+        basis,
         assignment,
         approval_id: approval_use.map(|use_| use_.approval_id),
-        turn_cost: selected.turn_cost,
+        turn_cost,
         candidates,
     })
+}
+
+pub async fn place_new_chat_in_tx(
+    conn: &mut PgConnection,
+    request: PlaceGoChatRequest<'_>,
+) -> Result<PlacedGoChat, GoAccountError> {
+    let PlaceGoChatRequest {
+        query,
+        origin,
+        approval,
+        mut template,
+        initial,
+        limits,
+        registry,
+        correlation_id,
+        context,
+    } = request;
+    let selected =
+        select_named_route_locked_in_tx(conn, &query, approval.as_ref(), context).await?;
+    let candidates = build_traces(
+        &selected.policy,
+        &query.request,
+        &selected.selections,
+        &selected.route,
+    );
+    let (decision, selected_choice) = match selected.route {
+        Ok(value) => value,
+        Err(error) => return Err(GoAccountError::Route(error)),
+    };
+    let Some(selected_choice) = selected_choice else {
+        return Err(GoAccountError::LegacySelected);
+    };
+    if template.instruction_profile.is_none() {
+        template.instruction_profile = decision.preset.clone();
+    }
+    place_resolved_chat_in_tx(
+        conn,
+        ResolvedPlaceGo {
+            owner_id: query.owner_id,
+            machine_id: query.machine_id,
+            choice: selected_choice.choice,
+            intent: selected_choice.intent,
+            basis: selected_choice.basis,
+            effort: decision.effort,
+            actor: query.actor,
+            origin,
+            approval,
+            template,
+            initial,
+            limits,
+            registry,
+            correlation_id,
+            context,
+            turn_cost: selected.turn_cost,
+            candidates,
+        },
+    )
+    .await
+}
+
+/// Разместить уже выбранную и закреплённую пару Go без нового выбора:
+/// объявление, цена, профиль, права, лимиты, возможность и квота проверяются
+/// заново под блокировками точно для этой пары.
+pub async fn place_pinned_chat_in_tx(
+    conn: &mut PgConnection,
+    request: PlacePinnedGoChatRequest<'_>,
+) -> Result<PlacedGoChat, GoAccountError> {
+    place_pinned_chat_inner(conn, request, None, false, None).await
+}
+
+/// Вариант для маршрутного запуска: сохраняет кандидата политики и проброс
+/// мягкого порога «Запустить сейчас». Существующий публичный вход не меняется.
+pub async fn place_pinned_chat_for_route_in_tx(
+    conn: &mut PgConnection,
+    request: PlacePinnedGoChatRequest<'_>,
+    route: Option<&PinnedRoute>,
+    bypass_soft_threshold: bool,
+    routing_stale: Option<Duration>,
+) -> Result<PlacedGoChat, GoAccountError> {
+    place_pinned_chat_inner(conn, request, route, bypass_soft_threshold, routing_stale).await
+}
+
+async fn place_pinned_chat_inner(
+    conn: &mut PgConnection,
+    request: PlacePinnedGoChatRequest<'_>,
+    route: Option<&PinnedRoute>,
+    bypass_soft_threshold: bool,
+    routing_stale: Option<Duration>,
+) -> Result<PlacedGoChat, GoAccountError> {
+    let PlacePinnedGoChatRequest {
+        owner_id,
+        machine_id,
+        choice,
+        intent,
+        basis: _,
+        effort,
+        actor,
+        origin,
+        approval,
+        template,
+        initial,
+        limits,
+        registry,
+        correlation_id,
+        context,
+        turn_cost: _,
+        candidates: _,
+    } = request;
+    if owner_id.is_nil()
+        || machine_id.is_nil()
+        || choice.owner_id != owner_id
+        || choice.machine_id != machine_id
+    {
+        return Err(GoAccountError::Invalid("placement_subject"));
+    }
+    if approval.is_some() && matches!(intent, AccountIntent::Auto) {
+        return Err(GoAccountError::Policy(GoPolicyError::ApprovalConflict(
+            "approval cannot authorize auto",
+        )));
+    }
+    crate::conversations::lock_owner(&mut *conn, owner_id).await?;
+    let machine: Option<Uuid> =
+        sqlx::query_scalar("select id from machines where id=$1 and owner_id=$2 for no key update")
+            .bind(machine_id)
+            .bind(owner_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    if machine.is_none() {
+        return Err(GoAccountError::Invalid("machine_not_found"));
+    }
+    crate::go_accounts::prelock_machine_accounts_in_tx(
+        &mut *conn,
+        owner_id,
+        machine_id,
+        std::slice::from_ref(&choice.account),
+    )
+    .await?;
+    if !registry.has_capability(machine_id, crate::session::CAPABILITY_GO_EXECUTION_V1) {
+        return Err(GoAccountError::Named(NamedError::PolicyDenied(
+            "capability_missing",
+        )));
+    }
+    if let Some(route) = route {
+        route.verify_in_tx(&mut *conn, owner_id).await?;
+    }
+    let task_type = route
+        .map(|route| route.task_type.clone())
+        .unwrap_or_else(|| "__direct".to_owned());
+    let level = route.and_then(|route| route.level.clone());
+    let query = GoRouteQuery {
+        owner_id,
+        machine_id,
+        request: RouteRequest {
+            task_type,
+            level,
+            parent_harness: choice.harness.clone(),
+            parent_mode: "default".to_owned(),
+            explicit_mode: template.permission_mode.clone(),
+            workdir: template.workdir.clone(),
+            remote: false,
+        },
+        intents: vec![intent.clone()],
+        actor,
+        now: Utc::now(),
+        stale: routing_stale.unwrap_or(context.stale_after),
+        force_busy: Vec::new(),
+        schedule_rules: None,
+    };
+    let preview = assess_pinned_go_in_tx(
+        &mut *conn,
+        PinnedAssessment {
+            query: &query,
+            choice: &choice,
+            intent: &intent,
+            effort: &effort,
+            approval: approval.as_ref(),
+            bypass_soft_threshold,
+            context,
+        },
+    )
+    .await?;
+    let _decision = preview.decision.map_err(GoAccountError::Route)?;
+    let selected = preview
+        .selected_choice
+        .as_ref()
+        .ok_or(GoAccountError::Named(NamedError::DeclarationChanged(
+            "pinned_choice",
+        )))?;
+    if selected != &choice || preview.selected_intent.as_ref() != Some(&intent) {
+        return Err(GoAccountError::Named(NamedError::DeclarationChanged(
+            "pinned_choice",
+        )));
+    }
+    let basis =
+        preview
+            .selected_basis
+            .ok_or(GoAccountError::Named(NamedError::DeclarationChanged(
+                "pinned_choice",
+            )))?;
+    place_resolved_chat_in_tx(
+        conn,
+        ResolvedPlaceGo {
+            owner_id,
+            machine_id,
+            choice,
+            intent,
+            basis,
+            effort,
+            actor,
+            origin,
+            approval,
+            template,
+            initial,
+            limits,
+            registry,
+            correlation_id,
+            context,
+            turn_cost: preview.turn_cost,
+            candidates: preview.candidates,
+        },
+    )
+    .await
 }
 
 pub async fn submit_go_input_in_tx(

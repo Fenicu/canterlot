@@ -85,6 +85,7 @@ impl Background {
             go_usage_poll,
         } = deps;
         let limits = scheduler.limits_config().clone();
+        let named_authority = scheduler.named_authority();
         let bus = crate::bus::EventBus::spawn(pool.clone(), stopped.clone());
         let mut tasks = vec![
             (
@@ -118,11 +119,12 @@ impl Background {
             ),
             (
                 "outbox_task_error",
-                tokio::spawn(outbox::run_with_limits(
+                tokio::spawn(outbox::run_with_limits_and_authority(
                     pool.clone(),
                     registry.clone(),
                     timers.clone(),
                     limits.clone(),
+                    named_authority.clone(),
                     stopped.clone(),
                 )),
             ),
@@ -168,12 +170,13 @@ impl Background {
             ),
             (
                 "dispatcher_task_error",
-                tokio::spawn(dispatcher::run_with_limits(
+                tokio::spawn(dispatcher::run_with_limits_and_authority(
                     pool.clone(),
                     registry.clone(),
                     dispatch_rx,
                     timers,
                     limits,
+                    named_authority.clone(),
                     stopped.clone(),
                 )),
             ),

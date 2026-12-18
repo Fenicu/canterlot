@@ -449,10 +449,13 @@ pub async fn run_in_tx_with_cloud(
                 conn,
                 job,
                 subscriber,
-                registry,
-                now,
-                routing_stale,
-                correlation_id,
+                spawn::RunJobParams {
+                    registry,
+                    now,
+                    routing_stale,
+                    limits,
+                    correlation_id,
+                },
             )
             .await
         }

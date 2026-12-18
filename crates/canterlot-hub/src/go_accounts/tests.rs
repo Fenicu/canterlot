@@ -19,9 +19,10 @@ use crate::delivery::ContentBlock;
 use crate::delivery::dispatch::BlockReason;
 use crate::delivery::submit::SubmitInput;
 use crate::go_declarations::{self, DeclarationOutcome};
-use crate::go_named::NamedValidationContext;
+use crate::go_named::{GoPricing, NamedValidationContext};
 use crate::go_policy::{
-    self, ExplicitApprovalRequest, ExplicitApprovalUse, NamedPolicyOrigin, PolicyNamedAuthority,
+    self, ExplicitApprovalRequest, ExplicitApprovalUse, GoPolicyError, NamedPolicyOrigin,
+    PolicyNamedAuthority,
 };
 use crate::go_usage::{
     self, AuthenticatedConnection, PollReplyTrust, PollSource, PollStart, PollStartRequest,
@@ -33,7 +34,9 @@ use crate::pricing::PriceBook;
 use crate::quota_identity::QuotaPair;
 use crate::quota_lifecycle::GO_SUBSCRIPTION;
 use crate::session::Registry;
-use crate::session_tools::go_selection::{AccountIntent, Actor, HardAccessBlock, Refusal};
+use crate::session_tools::go_selection::{
+    AccountIntent, Actor, HardAccessBlock, Refusal, SelectionBasis,
+};
 use crate::session_tools::routing::{
     self, Candidate, Policy, ProviderThresholds, RouteError, RouteRequest, TaskType,
 };
@@ -124,6 +127,7 @@ fn gate() -> crate::delivery::dispatch::GateInputs {
 
 fn candidate(harness: &str, model: &str) -> Candidate {
     Candidate {
+        go_intent: None,
         harness: harness.to_owned(),
         model: model.to_owned(),
         effort: Some("medium".into()),
@@ -4511,5 +4515,491 @@ async fn schedule_preview_preserves_outer_transaction_and_leaves_no_changes() ->
             .await?;
     assert_eq!(after_conversations, before_conversations);
     assert_eq!(after_bindings, before_bindings);
+    Ok(())
+}
+
+#[tokio::test]
+async fn direct_named_preview_spawn_read_and_replay_use_registry_authority() -> TestResult {
+    let env = setup(
+        &[ACC_A],
+        &["opencode"],
+        &[MODEL_PAID],
+        &[(ACC_A, 20, 20, 20)],
+    )
+    .await?;
+    env.save_permissions(ACC_A, false, true).await?;
+    let owner = env.owner();
+    let machine = env.machine();
+    let mut overrides = BTreeMap::new();
+    overrides.insert(
+        MODEL_PAID.to_owned(),
+        PriceConfig {
+            input: 0.0,
+            output: 0.0,
+            cache_read: Some(0.0),
+            cache_write: None,
+        },
+    );
+    let authority = Arc::new(PolicyNamedAuthority::new(PriceBook::with_overrides(
+        &overrides,
+    )));
+    let registry = Registry::new(HubTimers::default()).with_named_authority(authority);
+    let _session = testkit::fake_session(
+        &registry,
+        machine,
+        &[
+            "pilot_v1",
+            "instructions_v1",
+            "session_tools_v1",
+            "go_execution_v1",
+        ],
+        true,
+    );
+    let connection = registry
+        .connection_id(machine)
+        .ok_or("missing connection")?;
+    apply_declarations(
+        &env.pool,
+        owner,
+        machine,
+        connection,
+        &[ACC_A],
+        &["opencode"],
+        &[MODEL_PAID],
+    )
+    .await?;
+    sqlx::query("update go_usage_snapshots set connection_id=$2 where owner_id=$1")
+        .bind(owner)
+        .bind(connection)
+        .execute(&env.pool)
+        .await?;
+    sqlx::query(
+        "update machines set availability='available',limits_ok=true,allowed_roots=$2::jsonb where id=$1",
+    )
+    .bind(machine)
+    .bind(json!(["/tmp"]).to_string())
+    .execute(&env.pool)
+    .await?;
+    sqlx::query("update machine_harnesses set models='[]'::jsonb where machine_id=$1 and harness='opencode'")
+        .bind(machine)
+        .execute(&env.pool)
+        .await?;
+    let parent = env.seed.conversation_id;
+    sqlx::query(
+        "update conversations set harness='opencode',model=$2,effort='medium',
+                permission_mode='bypass',workdir='/tmp/w',memory_domain='personal',
+                parent_conversation_id=null,spawn_depth=0 where id=$1",
+    )
+    .bind(parent)
+    .bind(MODEL_PAID)
+    .execute(&env.pool)
+    .await?;
+    let started_execution =
+        crate::executions::start(&env.pool, owner, parent, Uuid::now_v7()).await?;
+    sqlx::query(
+        "update machine_harnesses
+            set auth_required='[{\"provider\":\"opencode-go\",\"reason\":\"logged_out\"}]'::jsonb
+          where machine_id=$1 and harness='opencode'",
+    )
+    .bind(machine)
+    .execute(&env.pool)
+    .await?;
+    let context = crate::session_tools::ToolContext {
+        memory: Default::default(),
+        pool: env.pool.clone(),
+        config: Arc::new(crate::config::SessionToolsConfig::default()),
+        limits: Arc::new(LimitsConfig::default()),
+        settle: crate::session_tools::settle::SettleConfig {
+            idle_quiet: Duration::from_secs(5),
+            idle_background_max: Duration::from_secs(15 * 60),
+            nudge_enabled: true,
+        },
+        alarms_enabled: true,
+        nudge_enabled: true,
+        routing_enabled: true,
+        routing_stale: Duration::from_secs(1800),
+        routing_queue_horizon: Duration::from_secs(6 * 3600),
+        spawn_queue: Default::default(),
+        guards: Default::default(),
+        dispatcher: None,
+        cloud: None,
+        registry: registry.clone(),
+        shutdown: tokio_util::sync::CancellationToken::new(),
+    };
+    let call_id = Uuid::now_v7();
+    let caller = crate::session_tools::Caller {
+        owner_id: owner,
+        conversation_id: parent,
+        execution_id: started_execution.execution_id,
+        machine_id: machine,
+        call_id,
+    };
+    let preview = crate::session_tools::call(
+        &context,
+        &caller,
+        "routing.preview",
+        json!({
+            "harness": "opencode",
+            "model": MODEL_PAID,
+            "go_intent": {"kind": "explicit", "account": ACC_A}
+        }),
+    )
+    .await
+    .map_err(|error| format!("preview: {error:?}"))?;
+    assert_eq!(preview["decision"]["model"], MODEL_PAID, "{preview}");
+    assert_eq!(preview["go"]["selected"]["account"], ACC_A, "{preview}");
+    assert_eq!(preview["go"]["selected"]["pricing"], "free", "{preview}");
+    assert_eq!(
+        preview["go"]["candidates"][0]["accounts"][0]["account"],
+        ACC_A
+    );
+
+    let spawned = crate::session_tools::call(
+        &context,
+        &caller,
+        "sessions.spawn",
+        json!({
+            "harness": "opencode",
+            "model": MODEL_PAID,
+            "go_intent": {"kind": "explicit", "account": ACC_A},
+            "brief": "synthetic direct named task"
+        }),
+    )
+    .await
+    .map_err(|error| format!("spawn: {error:?}"))?;
+    assert_eq!(spawned["status"], "started", "{spawned}");
+    assert_eq!(spawned["go_account"], ACC_A, "{spawned}");
+    assert_eq!(spawned["go_confirmed"], false, "{spawned}");
+    let child: Uuid = serde_json::from_value(spawned["session_id"].clone())?;
+    let (account, harness, pricing): (String, String, String) = sqlx::query_as(
+        "select b.account,b.harness,c.pricing from go_chat_bindings b
+           join go_command_bindings c on c.conversation_id=b.conversation_id
+          where b.conversation_id=$1 limit 1",
+    )
+    .bind(child)
+    .fetch_one(&env.pool)
+    .await?;
+    assert_eq!(
+        (account.as_str(), harness.as_str(), pricing.as_str()),
+        (ACC_A, "opencode", "free")
+    );
+    let inspect = crate::session_tools::call(
+        &context,
+        &caller,
+        "sessions.inspect",
+        json!({"session_id": child, "messages": 0}),
+    )
+    .await
+    .map_err(|error| format!("inspect: {error:?}"))?;
+    assert_eq!(inspect["session"]["go_account"], ACC_A, "{inspect}");
+    assert_eq!(inspect["session"]["go_confirmed"], false, "{inspect}");
+
+    let replay = crate::session_tools::call(
+        &context,
+        &caller,
+        "sessions.spawn",
+        json!({
+            "harness": "opencode",
+            "model": MODEL_PAID,
+            "go_intent": {"kind": "explicit", "account": ACC_A},
+            "brief": "synthetic direct named task"
+        }),
+    )
+    .await
+    .map_err(|error| format!("replay: {error:?}"))?;
+    assert_eq!(replay["status"], "started", "{replay}");
+    assert_eq!(replay["session_id"], json!(child), "{replay}");
+    assert_eq!(replay["go_account"], ACC_A, "{replay}");
+    let children: i64 =
+        sqlx::query_scalar("select count(*) from conversations where parent_conversation_id=$1")
+            .bind(parent)
+            .fetch_one(&env.pool)
+            .await?;
+    assert_eq!(children, 1, "replay must not assign a second session");
+    let conflicting = crate::session_tools::call(
+        &context,
+        &caller,
+        "sessions.spawn",
+        json!({
+            "harness": "opencode",
+            "model": MODEL_PAID,
+            "go_intent": {"kind": "auto"},
+            "brief": "synthetic direct named task"
+        }),
+    )
+    .await;
+    let conflict_error = conflicting.err().ok_or("conflicting replay must fail")?;
+    assert_eq!(
+        conflict_error.code,
+        crate::session_tools::ToolErrorCode::InvalidArguments,
+        "{}",
+        conflict_error.message
+    );
+    let still_one: i64 =
+        sqlx::query_scalar("select count(*) from conversations where parent_conversation_id=$1")
+            .bind(parent)
+            .fetch_one(&env.pool)
+            .await?;
+    assert_eq!(still_one, 1);
+
+    let (execution_id, start_command): (Uuid, Uuid) = sqlx::query_as(
+        "select eb.execution_id, cmd.id
+           from go_execution_bindings eb
+           join commands cmd on cmd.conversation_id=eb.conversation_id
+             and cmd.execution_id=eb.execution_id
+             and cmd.execution_generation=eb.execution_generation
+             and cmd.kind='go_start'
+          where eb.conversation_id=$1
+          order by cmd.created_at desc limit 1",
+    )
+    .bind(child)
+    .fetch_one(&env.pool)
+    .await?;
+    activate_execution(&env, execution_id).await?;
+    sqlx::query(
+        "update commands set delivery_state='completed', result='{\"started\":true}'::jsonb where id=$1",
+    )
+    .bind(start_command)
+    .execute(&env.pool)
+    .await?;
+    let confirmed = crate::session_tools::call(
+        &context,
+        &caller,
+        "sessions.inspect",
+        json!({"session_id": child, "messages": 0}),
+    )
+    .await
+    .map_err(|error| format!("{error:?}"))?;
+    assert_eq!(confirmed["session"]["go_confirmed"], true, "{confirmed}");
+    sqlx::query("update commands set result='{\"started\":false}'::jsonb where id=$1")
+        .bind(start_command)
+        .execute(&env.pool)
+        .await?;
+    let rejected = crate::session_tools::call(
+        &context,
+        &caller,
+        "sessions.inspect",
+        json!({"session_id": child, "messages": 0}),
+    )
+    .await
+    .map_err(|error| format!("{error:?}"))?;
+    assert_eq!(rejected["session"]["go_confirmed"], false, "{rejected}");
+    sqlx::query("update commands set result='{\"started\":true}'::jsonb where id=$1")
+        .bind(start_command)
+        .execute(&env.pool)
+        .await?;
+    sqlx::query("update executions set state='stopped' where id=$1")
+        .bind(execution_id)
+        .execute(&env.pool)
+        .await?;
+    let stopped = crate::session_tools::call(
+        &context,
+        &caller,
+        "sessions.inspect",
+        json!({"session_id": child, "messages": 0}),
+    )
+    .await
+    .map_err(|error| format!("{error:?}"))?;
+    assert_eq!(stopped["session"]["go_confirmed"], false, "{stopped}");
+
+    let no_capability = Registry::new(HubTimers::default());
+    let _no_capability_session = testkit::fake_session(
+        &no_capability,
+        machine,
+        &["pilot_v1", "instructions_v1", "session_tools_v1"],
+        true,
+    );
+    let mut no_capability_context = context.clone();
+    no_capability_context.registry = no_capability;
+    let no_capability_caller = crate::session_tools::Caller {
+        call_id: Uuid::now_v7(),
+        ..caller
+    };
+    let refused = crate::session_tools::call(
+        &no_capability_context,
+        &no_capability_caller,
+        "sessions.spawn",
+        json!({
+            "harness": "opencode",
+            "model": MODEL_PAID,
+            "go_intent": {"kind": "auto"},
+            "brief": "must refuse without go execution capability"
+        }),
+    )
+    .await;
+    let error = refused.err().ok_or("missing capability refusal")?;
+    assert_eq!(
+        error.code,
+        crate::session_tools::ToolErrorCode::CapabilityMissing,
+        "{}",
+        error.message
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn pinned_auto_placement_recomputes_evidence_and_refuses_approval() -> TestResult {
+    let env = setup(&[ACC_A], &["opencode"], &[MODEL_PAID], &[]).await?;
+    env.save_permissions(ACC_A, true, true).await?;
+    let owner = env.owner();
+    let machine = env.machine();
+    let registry = Registry::new(HubTimers::default());
+    let _session = testkit::fake_session(
+        &registry,
+        machine,
+        &[
+            "pilot_v1",
+            "instructions_v1",
+            "session_tools_v1",
+            "go_execution_v1",
+        ],
+        true,
+    );
+    let connection = registry
+        .connection_id(machine)
+        .ok_or("missing connection")?;
+    apply_declarations(
+        &env.pool,
+        owner,
+        machine,
+        connection,
+        &[ACC_A],
+        &["opencode"],
+        &[MODEL_PAID],
+    )
+    .await?;
+    sqlx::query("update go_usage_snapshots set connection_id=$2 where owner_id=$1")
+        .bind(owner)
+        .bind(connection)
+        .execute(&env.pool)
+        .await?;
+    let context = ctx_on(connection, price_book(), STALE);
+    let preview = preview(&env, &context, &[AccountIntent::Auto], Actor::Owner).await?;
+    let choice = preview.selected_choice.clone().ok_or("no auto choice")?;
+    assert_eq!(choice.account, ACC_A);
+
+    let mut tx = crate::db::begin(&env.pool).await?;
+    let placed = place_pinned_chat_in_tx(
+        &mut tx,
+        PlacePinnedGoChatRequest {
+            owner_id: owner,
+            machine_id: machine,
+            choice: choice.clone(),
+            intent: AccountIntent::Auto,
+            basis: SelectionBasis::Explicit,
+            effort: "medium".into(),
+            actor: Actor::Owner,
+            origin: NamedPolicyOrigin::NewChat,
+            approval: None,
+            template: template(),
+            initial: initial_input("pinned-auto"),
+            limits: LimitsConfig::default(),
+            registry: &registry,
+            correlation_id: Uuid::now_v7(),
+            context: &context,
+            turn_cost: 0,
+            candidates: Vec::new(),
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    assert!(
+        matches!(
+            placed.basis,
+            SelectionBasis::AutoPaid(_) | SelectionBasis::AutoFree { .. }
+        ),
+        "fresh auto basis must replace the caller's fake explicit value: {:?}",
+        placed.basis
+    );
+    assert!(
+        !placed.candidates.is_empty(),
+        "fresh traces must not be empty"
+    );
+    assert_eq!(
+        placed.candidates[0].selected_account.as_deref(),
+        Some(ACC_A)
+    );
+    assert!(placed.turn_cost > 0);
+
+    let mut tx = crate::db::begin(&env.pool).await?;
+    let refused = place_pinned_chat_in_tx(
+        &mut tx,
+        PlacePinnedGoChatRequest {
+            owner_id: owner,
+            machine_id: machine,
+            choice,
+            intent: AccountIntent::Auto,
+            basis: SelectionBasis::Explicit,
+            effort: "medium".into(),
+            actor: Actor::Delegate {
+                can_request_approval: true,
+            },
+            origin: NamedPolicyOrigin::NewChat,
+            approval: Some(ExplicitApprovalUse {
+                approval_id: Uuid::now_v7(),
+                requester_conversation_id: env.seed.conversation_id,
+                operation_key: "pinned-auto-approval".into(),
+            }),
+            template: template(),
+            initial: initial_input("pinned-auto-approval"),
+            limits: LimitsConfig::default(),
+            registry: &registry,
+            correlation_id: Uuid::now_v7(),
+            context: &context,
+            turn_cost: 0,
+            candidates: Vec::new(),
+        },
+    )
+    .await;
+    tx.rollback().await?;
+    assert!(matches!(
+        refused,
+        Err(GoAccountError::Policy(GoPolicyError::ApprovalConflict(_)))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn testkit_real_startup_wires_priced_authority_into_registry_and_scheduler() -> TestResult {
+    let pool = testkit::db().await;
+    let pricing = BTreeMap::from([(
+        MODEL_PAID.to_owned(),
+        PriceConfig {
+            input: 0.0,
+            output: 0.0,
+            cache_read: Some(0.0),
+            cache_write: None,
+        },
+    )]);
+    let hub = testkit::spawn_test_hub_with(
+        pool.clone(),
+        testkit::TestHubOptions {
+            http: Some(testkit::test_http_config()),
+            pricing,
+            ..Default::default()
+        },
+    )
+    .await;
+    let owner = hub.installation.owner_id;
+    let mut conn = pool.acquire().await?;
+    assert_eq!(
+        hub.registry
+            .named_authority()
+            .resolve_price(&mut conn, owner, MODEL_PAID)
+            .await?,
+        GoPricing::Free
+    );
+    assert_eq!(
+        hub.app()
+            .scheduler
+            .named_authority()
+            .resolve_price(&mut conn, owner, MODEL_PAID)
+            .await?,
+        GoPricing::Free
+    );
+    drop(conn);
+    hub.shutdown.send(()).expect("stop test hub");
+    hub.join.await??;
     Ok(())
 }

@@ -12,6 +12,8 @@
 
 use std::cmp::Ordering;
 
+use serde::{Deserialize, Serialize};
+
 use crate::limits::Window;
 
 const SELECTION_WINDOWS: [Window; 3] = [Window::FiveHour, Window::Weekly, Window::Monthly];
@@ -99,14 +101,14 @@ pub enum Freshness {
     Stale,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AccountStatus {
     Ready,
     Error,
     Unknown,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WindowStatus {
     Ok,
     RateLimited,
@@ -154,7 +156,7 @@ pub enum AccountEligibility {
     Unavailable,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HardAccessBlock {
     AccessDenied,
     AuthUnavailable,
@@ -162,7 +164,7 @@ pub enum HardAccessBlock {
     ProfileUnavailable,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GeneralBlock {
     PolicyFiltered,
 }
@@ -214,11 +216,14 @@ pub struct SelectionInput<'a> {
     pub actor: Actor,
     pub turn_cost: TurnCost,
     pub general_block: Option<GeneralBlock>,
+    /// «Запустить сейчас» снимает только мягкие пороги политики, но не
+    /// права, цену, бесплатный запрет и известную исчерпанность.
+    pub bypass_soft_threshold: bool,
     pub accounts: &'a [AccountInput],
 }
 
 /// Структурные факты расчёта Авто для предпросмотра и отказа.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ScoreFacts {
     pub margin: f64,
     pub k: u8,
@@ -234,7 +239,7 @@ pub struct SelectedAccount {
     pub basis: SelectionBasis,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum SelectionBasis {
     Explicit,
     AutoPaid(ScoreFacts),
@@ -264,7 +269,7 @@ pub enum AccountResult {
 }
 
 /// Структурная причина отказа аккаунта.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Refusal {
     DuplicateIdentity,
     IdentityMismatch,
@@ -316,6 +321,76 @@ pub struct AccountDecision {
 pub struct SelectionDecision {
     pub outcome: SelectionOutcome,
     pub accounts: Vec<AccountDecision>,
+}
+
+impl Refusal {
+    /// Короткий машинный код причины для трасс предпросмотра и отказов.
+    pub fn code(&self) -> String {
+        fn window_name(window: crate::limits::Window) -> &'static str {
+            window.as_str()
+        }
+        fn status_name(status: AccountStatus) -> &'static str {
+            match status {
+                AccountStatus::Ready => "ready",
+                AccountStatus::Error => "error",
+                AccountStatus::Unknown => "unknown",
+            }
+        }
+        fn window_status_name(status: WindowStatus) -> &'static str {
+            match status {
+                WindowStatus::Ok => "ok",
+                WindowStatus::RateLimited => "rate_limited",
+                WindowStatus::Exhausted => "exhausted",
+                WindowStatus::Unknown => "unknown",
+            }
+        }
+        match self {
+            Refusal::DuplicateIdentity => "duplicate_identity".to_owned(),
+            Refusal::IdentityMismatch => "identity_mismatch".to_owned(),
+            Refusal::NotExplicitAccount => "not_explicit_account".to_owned(),
+            Refusal::NotAutoEligible => "not_auto_eligible".to_owned(),
+            Refusal::DelegatesNotAllowed => "delegates_not_allowed".to_owned(),
+            Refusal::ApprovalRequired => "approval_required".to_owned(),
+            Refusal::ApprovalDisallowed => "approval_disallowed".to_owned(),
+            Refusal::GeneralBlocked(_) => "general_blocked".to_owned(),
+            Refusal::HardAccessBlocked(block) => match block {
+                HardAccessBlock::AccessDenied => "hard_access_denied".to_owned(),
+                HardAccessBlock::AuthUnavailable => "hard_auth_unavailable".to_owned(),
+                HardAccessBlock::BindingConflict => "hard_binding_conflict".to_owned(),
+                HardAccessBlock::ProfileUnavailable => "hard_profile_unavailable".to_owned(),
+            },
+            Refusal::AccountUnavailable => "account_unavailable".to_owned(),
+            Refusal::FreeBlocked => "free_blocked".to_owned(),
+            Refusal::MixedBilling => "mixed_billing".to_owned(),
+            Refusal::ReserveActive => "reserve_active".to_owned(),
+            Refusal::ParallelBusy { active, limit } => {
+                format!("parallel_busy:{active}/{limit}")
+            }
+            Refusal::AccountStatus(status) => format!("account_status:{}", status_name(*status)),
+            Refusal::InvalidThreshold(window) => {
+                format!("invalid_threshold:{}", window_name(*window))
+            }
+            Refusal::InvalidUsage(window) => format!("invalid_usage:{}", window_name(*window)),
+            Refusal::MissingWindow(window) => format!("missing_window:{}", window_name(*window)),
+            Refusal::StaleWindow(window) => format!("stale_window:{}", window_name(*window)),
+            Refusal::WindowStatus { window, status } => format!(
+                "window_status:{}:{}",
+                window_name(*window),
+                window_status_name(*status)
+            ),
+            Refusal::WindowExhausted(window) => {
+                format!("window_exhausted:{}", window_name(*window))
+            }
+            Refusal::OverThreshold { window } => {
+                format!("over_threshold:{}", window_name(*window))
+            }
+            Refusal::ForecastBlocked { window, .. } => {
+                format!("forecast_blocked:{}", window_name(*window))
+            }
+            Refusal::ScoreNotPositive => "score_not_positive".to_owned(),
+            Refusal::Outranked => "outranked".to_owned(),
+        }
+    }
 }
 
 /// Выбирает аккаунт для одного уже упорядоченного кандидата.
@@ -434,6 +509,7 @@ fn base_refusal(input: &SelectionInput<'_>, account: &AccountInput) -> Option<Re
 fn evaluate_paid_auto(
     account: &AccountInput,
     turn_cost: TurnCost,
+    bypass_soft_threshold: bool,
 ) -> Result<ScoreFacts, (Refusal, Option<ScoreFacts>)> {
     if account.status != AccountStatus::Ready {
         return Err((Refusal::AccountStatus(account.status), None));
@@ -459,10 +535,10 @@ fn evaluate_paid_auto(
             return Err((Refusal::WindowExhausted(window), None));
         }
         let threshold = threshold_for(account.thresholds, window);
-        if reading.used_percent > threshold {
+        if !bypass_soft_threshold && reading.used_percent > threshold {
             return Err((Refusal::OverThreshold { window }, None));
         }
-        if let ForecastVerdict::Blocked { reason } = &reading.forecast {
+        if !bypass_soft_threshold && let ForecastVerdict::Blocked { reason } = &reading.forecast {
             return Err((
                 Refusal::ForecastBlocked {
                     window,
@@ -489,13 +565,13 @@ fn evaluate_paid_auto(
         unobserved,
         score,
     };
-    if score <= 0.0 {
+    if !bypass_soft_threshold && score <= 0.0 {
         return Err((Refusal::ScoreNotPositive, Some(facts)));
     }
     Ok(facts)
 }
 
-fn explicit_paid_block(account: &AccountInput) -> Option<Refusal> {
+fn explicit_paid_block(account: &AccountInput, bypass_soft_threshold: bool) -> Option<Refusal> {
     for window in SELECTION_WINDOWS {
         let Some(reading) = window_reading(&account.windows, window) else {
             continue;
@@ -510,10 +586,10 @@ fn explicit_paid_block(account: &AccountInput) -> Option<Refusal> {
             return Some(Refusal::WindowExhausted(window));
         }
         let threshold = threshold_for(account.thresholds, window);
-        if reading.used_percent > threshold {
+        if !bypass_soft_threshold && reading.used_percent > threshold {
             return Some(Refusal::OverThreshold { window });
         }
-        if let ForecastVerdict::Blocked { reason } = &reading.forecast {
+        if !bypass_soft_threshold && let ForecastVerdict::Blocked { reason } = &reading.forecast {
             return Some(Refusal::ForecastBlocked {
                 window,
                 reason: reason.clone(),
@@ -589,7 +665,7 @@ fn select_explicit(input: &SelectionInput<'_>, target: &str) -> SelectionDecisio
             continue;
         }
         if account.billing != BillingEvidence::Free
-            && let Some(refusal) = explicit_paid_block(account)
+            && let Some(refusal) = explicit_paid_block(account, input.bypass_soft_threshold)
         {
             let reason = refusal_reason(&refusal);
             accounts.push(refused_decision(account, refusal, None, reason));
@@ -750,7 +826,7 @@ fn select_auto(input: &SelectionInput<'_>) -> SelectionDecision {
                 states.push(AutoState::EligibleFree(workload));
             }
             BillingEvidence::Paid | BillingEvidence::Unknown => {
-                match evaluate_paid_auto(account, input.turn_cost) {
+                match evaluate_paid_auto(account, input.turn_cost, input.bypass_soft_threshold) {
                     Ok(facts) => {
                         paid_candidates.push((index, facts.clone()));
                         states.push(AutoState::EligiblePaid(facts));
@@ -976,6 +1052,7 @@ mod tests {
             actor,
             turn_cost: TurnCost::default(),
             general_block: None,
+            bypass_soft_threshold: false,
             accounts,
         }
     }

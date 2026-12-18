@@ -1,6 +1,6 @@
 //! Очередь запусков C2: постановка, задание `spawn_dequeue`, отмена, страж, сроки.
 
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use axum::http::Method;
 use canterlot_hub::{
@@ -8,18 +8,37 @@ use canterlot_hub::{
     config::{ActivityConfig, LimitsConfig, SchedulerConfig, SessionToolsConfig},
     crunch::JobOutcome,
     dispatcher::Dispatcher,
+    go_declarations,
+    go_intent::GoIntentInput,
+    go_policy::{self, PolicyNamedAuthority},
+    go_usage::{
+        self, AuthenticatedConnection, PollReplyTrust, PollSource, PollStart, PollStartRequest,
+        RecordedPollReply,
+    },
     http,
+    pricing::PriceBook,
     requests::{self, DecisionResult},
     scheduler::{ClaimedJob, JobKind, Scheduler},
+    schedules::{self, NewSchedule, OverlapPolicy, RouteTarget, ScheduleTarget},
     session::Registry,
     session_tools::{
-        self, Caller, TOOLS, ToolContext, ToolErrorCode as Code, jobs, settle::SettleConfig,
+        self, Caller, TOOLS, ToolContext, ToolErrorCode as Code, jobs, routing,
+        routing::{Candidate, Policy, ProviderThresholds, TaskType, UnknownLimits},
+        settle::SettleConfig,
         spawn_queue,
     },
     testkit::{self, FakeSession, TestClient},
 };
-use canterlot_proto::requests::{DecisionPayload, PermissionBehavior};
-use chrono::{DateTime, Utc};
+use canterlot_proto::{
+    go_declarations::SCHEMA_VERSION,
+    requests::{DecisionPayload, PermissionBehavior},
+    worker::v1::{
+        GoCatalogState, GoDeclarations, GoLaunchDeclaration, GoLaunchModel, GoSourceDeclaration,
+        GoSourceState, GoUsagePollResult, GoUsagePollSuccess, GoUsagePollWindow,
+        GoUsageWindowStatus,
+    },
+};
+use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -257,6 +276,7 @@ impl Fx {
             routing_enabled: self.context.routing_enabled,
             routing_stale: self.context.routing_stale,
             routing_queue_horizon: self.context.routing_queue_horizon,
+            limits: Some((*self.context.limits).clone()),
         };
         let thresholds = Thresholds::from(&ActivityConfig::default());
         let mut tx = self.pool.begin().await.unwrap();
@@ -292,6 +312,7 @@ impl Fx {
             routing_enabled: self.context.routing_enabled,
             routing_stale: self.context.routing_stale,
             routing_queue_horizon: self.context.routing_queue_horizon,
+            limits: Some((*self.context.limits).clone()),
         };
         let mut tx = self.pool.begin().await.unwrap();
         let result = if start_now {
@@ -339,6 +360,7 @@ impl Fx {
             routing_enabled: self.context.routing_enabled,
             routing_stale: self.context.routing_stale,
             routing_queue_horizon: self.context.routing_queue_horizon,
+            limits: Some((*self.context.limits).clone()),
         };
         let thresholds = Thresholds::from(&ActivityConfig::default());
         let mut tx = self.pool.begin().await.unwrap();
@@ -454,6 +476,481 @@ async fn low_disk(pool: &PgPool, machine: Uuid) {
     .execute(pool)
     .await
     .unwrap();
+}
+
+const GO_MODEL: &str = "opencode-go/deepseek-v4.1-flash";
+const GO_ACC_A: &str = "go-a";
+const GO_ACC_B: &str = "go-b";
+
+fn go_profile(account: &str) -> Uuid {
+    match account {
+        GO_ACC_A => Uuid::from_u128(0x4590_0000_0000_7000_8000_0000_0000_0001),
+        GO_ACC_B => Uuid::from_u128(0x4590_0000_0000_7000_8000_0000_0000_0002),
+        other => panic!("unknown go account {other}"),
+    }
+}
+
+fn go_revision(account: &str) -> Uuid {
+    match account {
+        GO_ACC_A => Uuid::from_u128(0x4590_0000_0000_7000_8000_0000_0000_0011),
+        GO_ACC_B => Uuid::from_u128(0x4590_0000_0000_7000_8000_0000_0000_0012),
+        other => panic!("unknown go account {other}"),
+    }
+}
+
+async fn ensure_go_installation(pool: &PgPool, owner: Uuid) -> Uuid {
+    let existing: Option<(Uuid, Uuid)> =
+        sqlx::query_as("select restore_generation,owner_id from installation")
+            .fetch_optional(pool)
+            .await
+            .unwrap();
+    if let Some((restore, existing_owner)) = existing {
+        assert_eq!(
+            existing_owner, owner,
+            "installation owner belongs to fixture"
+        );
+        return restore;
+    }
+    let restore = Uuid::now_v7();
+    sqlx::query(
+        "insert into installation(installation_id,restore_generation,owner_id) values($1,$2,$3)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(restore)
+    .bind(owner)
+    .execute(pool)
+    .await
+    .unwrap();
+    restore
+}
+
+async fn apply_named_go_declarations(
+    pool: &PgPool,
+    owner: Uuid,
+    machine: Uuid,
+    connection: Uuid,
+    restore: Uuid,
+) {
+    let accounts = [GO_ACC_A, GO_ACC_B];
+    let harnesses = ["opencode", "pi"];
+    let sources = accounts
+        .iter()
+        .map(|account| GoSourceDeclaration {
+            account: (*account).to_owned(),
+            profile_id: go_profile(account).to_string(),
+            binding_revision: go_revision(account).to_string(),
+            source_state: GoSourceState::Ready as i32,
+        })
+        .collect();
+    let mut launches = Vec::new();
+    for harness in harnesses {
+        for account in accounts {
+            launches.push(GoLaunchDeclaration {
+                harness: harness.to_owned(),
+                account: account.to_owned(),
+                profile_id: go_profile(account).to_string(),
+                binding_revision: go_revision(account).to_string(),
+                catalog_state: GoCatalogState::Ready as i32,
+                models: vec![GO_MODEL.to_owned()],
+                model_details: vec![GoLaunchModel {
+                    model: GO_MODEL.to_owned(),
+                    efforts: vec!["medium".into(), "high".into()],
+                    default_effort: "medium".into(),
+                }],
+            });
+        }
+    }
+    let mut tx = canterlot_hub::db::begin(pool).await.unwrap();
+    let outcome = go_declarations::apply_report_declarations_in_tx(
+        &mut tx,
+        owner,
+        machine,
+        connection,
+        restore,
+        true,
+        Some(&GoDeclarations {
+            schema_version: SCHEMA_VERSION,
+            sources,
+            launches,
+        }),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        outcome,
+        go_declarations::DeclarationOutcome::Applied { .. }
+    ));
+    tx.commit().await.unwrap();
+}
+
+async fn mark_named_pair(pool: &PgPool, owner: Uuid, machine: Uuid, account: &str) {
+    let now = Utc::now();
+    sqlx::query(
+        "insert into quota_pair_lifecycle
+           (owner_id, provider, account, mode, origin, converted_at, confirmation_id,
+            polling_machine_id, updated_at)
+         values($1,'opencode',$2,'named','fresh',$3,$4,$5,$3)
+         on conflict (owner_id, provider, account) do update set
+           mode='named', origin='fresh', converted_at=excluded.converted_at,
+           confirmation_id=excluded.confirmation_id,
+           polling_machine_id=excluded.polling_machine_id,
+           updated_at=excluded.updated_at",
+    )
+    .bind(owner)
+    .bind(account)
+    .bind(now)
+    .bind(Uuid::now_v7())
+    .bind(machine)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn set_go_permissions(
+    pool: &PgPool,
+    owner: Uuid,
+    account: &str,
+    auto: bool,
+    delegates: bool,
+) {
+    let mut tx = canterlot_hub::db::begin(pool).await.unwrap();
+    let current = go_policy::load_account_permissions_in_tx(&mut tx, owner, account)
+        .await
+        .unwrap();
+    go_policy::save_account_permissions_in_tx(
+        &mut tx,
+        owner,
+        account,
+        auto,
+        delegates,
+        current.revision,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+}
+
+async fn publish_named_go_snapshot(
+    pool: &PgPool,
+    owner: Uuid,
+    machine: Uuid,
+    connection: Uuid,
+    restore: Uuid,
+    account: &str,
+    usage: (u32, u32, u32),
+) {
+    let (five, weekly, monthly) = usage;
+    let now = Utc::now();
+    let auth = AuthenticatedConnection {
+        machine_id: machine,
+        connection_id: connection,
+    };
+    {
+        let mut tx = canterlot_hub::db::begin(pool).await.unwrap();
+        go_usage::set_poll_source_in_tx(
+            &mut tx,
+            owner,
+            account,
+            PollSource {
+                machine_id: machine,
+                profile_id: go_profile(account),
+                binding_revision: go_revision(account),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    {
+        let mut tx = canterlot_hub::db::begin(pool).await.unwrap();
+        sqlx::query(
+            "update go_usage_poll_state set next_due_at=null where owner_id=$1 and account=$2",
+        )
+        .bind(owner)
+        .bind(account)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        go_usage::request_poll_in_tx(&mut tx, owner, account, now)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let started = {
+        let mut tx = canterlot_hub::db::begin(pool).await.unwrap();
+        let started = match go_usage::start_poll_in_tx(
+            &mut tx,
+            &PollStartRequest {
+                owner_id: owner,
+                account: account.to_owned(),
+                connection: auth,
+                restore_generation: restore,
+                reply_deadline: now + TimeDelta::seconds(60),
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        {
+            PollStart::Started(started) => started,
+            other => panic!("expected started poll, got {other:?}"),
+        };
+        tx.commit().await.unwrap();
+        started
+    };
+    let window = |percent: u32, reset: DateTime<Utc>| GoUsagePollWindow {
+        status: GoUsageWindowStatus::Ok as i32,
+        percent: Some(percent),
+        resets_at_seconds: u64::try_from(reset.timestamp()).unwrap(),
+        resets_at_nanos: reset.timestamp_subsec_nanos(),
+    };
+    let fetched = now;
+    let reply = GoUsagePollResult {
+        account: started.request.account.clone(),
+        profile_id: started.request.profile_id.to_string(),
+        binding_revision: started.request.binding_revision.to_string(),
+        attempt: started.request.attempt,
+        restore_generation: started.request.restore_generation.to_string(),
+        connection_id: started.request.connection_id.to_string(),
+        success: Some(GoUsagePollSuccess {
+            fetched_at_ms: u64::try_from(fetched.timestamp_millis()).unwrap(),
+            rolling: Some(window(five, fetched + TimeDelta::minutes(2))),
+            weekly: Some(window(weekly, fetched + TimeDelta::minutes(2))),
+            monthly: Some(window(monthly, fetched + TimeDelta::minutes(2))),
+        }),
+        failure: None,
+    };
+    let mut tx = canterlot_hub::db::begin(pool).await.unwrap();
+    let recorded = go_usage::record_reply_in_tx(
+        &mut tx,
+        PollReplyTrust {
+            owner_id: owner,
+            connection: auth,
+            restore_generation: restore,
+            hub_received_at: now,
+            next_due_at: now + TimeDelta::seconds(300),
+        },
+        &reply,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(recorded, RecordedPollReply::Published { .. }));
+    tx.commit().await.unwrap();
+}
+
+async fn named_go_fx(
+    pool: PgPool,
+    config: SessionToolsConfig,
+    a_usage: (u32, u32, u32),
+    b_usage: (u32, u32, u32),
+) -> (Fx, Uuid, Uuid) {
+    let mut f = Fx::with_config(pool, config).await;
+    catalog(
+        &f.pool,
+        f.machine,
+        "pi",
+        "pi",
+        json!([model(GO_MODEL, &["medium", "high"])]),
+    )
+    .await;
+    sqlx::query(
+        "update conversations set title='Родитель',harness='opencode',model=$2,effort='medium',
+           permission_mode='bypass',workdir='/tmp/w',memory_domain='personal',
+           parent_conversation_id=null,spawn_depth=0 where id=$1",
+    )
+    .bind(f.parent)
+    .bind(GO_MODEL)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "update owners set spawn_whitelist=$2::jsonb,spawn_whitelist_revision=1 where id=$1",
+    )
+    .bind(f.owner)
+    .bind(
+        json!([
+            {"harness":"opencode","model":GO_MODEL},
+            {"harness":"pi","model":GO_MODEL},
+        ])
+        .to_string(),
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let registry = Registry::new(Default::default())
+        .with_named_authority(Arc::new(PolicyNamedAuthority::new(PriceBook::default())));
+    let session = testkit::fake_session(
+        &registry,
+        f.machine,
+        &[
+            "pilot_v1",
+            "instructions_v1",
+            "session_tools_v1",
+            "go_execution_v1",
+        ],
+        true,
+    );
+    f.context.registry = registry.clone();
+    f.session = Some(session);
+    let connection = registry
+        .connection_id(f.machine)
+        .expect("named fixture connection");
+    let restore = ensure_go_installation(&f.pool, f.owner).await;
+    apply_named_go_declarations(&f.pool, f.owner, f.machine, connection, restore).await;
+    for account in [GO_ACC_A, GO_ACC_B] {
+        mark_named_pair(&f.pool, f.owner, f.machine, account).await;
+        set_go_permissions(&f.pool, f.owner, account, true, true).await;
+    }
+    publish_named_go_snapshot(
+        &f.pool, f.owner, f.machine, connection, restore, GO_ACC_A, a_usage,
+    )
+    .await;
+    publish_named_go_snapshot(
+        &f.pool, f.owner, f.machine, connection, restore, GO_ACC_B, b_usage,
+    )
+    .await;
+    (f, connection, restore)
+}
+
+fn go_candidate(
+    harness: &str,
+    intent: Option<GoIntentInput>,
+    preset: Option<&str>,
+    exclude_workdirs: &[&str],
+) -> Candidate {
+    Candidate {
+        harness: harness.to_owned(),
+        model: GO_MODEL.to_owned(),
+        effort: Some("medium".into()),
+        levels: None,
+        preset: preset.map(str::to_owned),
+        nudge: None,
+        exclude_workdirs: exclude_workdirs
+            .iter()
+            .map(|path| (*path).to_owned())
+            .collect(),
+        watchdog_minutes: None,
+        go_intent: intent,
+    }
+}
+
+async fn set_go_policy(f: &Fx, task_key: &str, candidates: Vec<Candidate>) {
+    let policy = Policy {
+        task_types: BTreeMap::from([(
+            task_key.to_owned(),
+            TaskType {
+                title: "Named Go route".into(),
+                candidates,
+                preset: None,
+                isolated: Some(false),
+                expected_minutes: 60,
+            },
+        )]),
+        providers: BTreeMap::from([(
+            "opencode".to_owned(),
+            ProviderThresholds {
+                max_weekly_percent: Some(100.0),
+                max_five_hour_percent: Some(100.0),
+                max_monthly_percent: Some(100.0),
+                max_weekly_fable_percent: None,
+            },
+        )]),
+        unlimited_models: Vec::new(),
+        max_parallel: BTreeMap::new(),
+        unknown_limits: UnknownLimits::Allow,
+    };
+    let mut tx = canterlot_hub::db::begin(&f.pool).await.unwrap();
+    routing::save_policy(&mut tx, f.owner, Some(&policy), None)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
+async fn assert_named_pair(pool: &PgPool, child: Uuid, harness: &str, account: &str) {
+    let chat: (String, String, Uuid, Uuid) = sqlx::query_as(
+        "select harness,account,profile_id,current_binding_revision
+           from go_chat_bindings where conversation_id=$1",
+    )
+    .bind(child)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        chat,
+        (
+            harness.to_owned(),
+            account.to_owned(),
+            go_profile(account),
+            go_revision(account),
+        )
+    );
+    let execution: (String, String, Uuid, Uuid) = sqlx::query_as(
+        "select harness,account,profile_id,binding_revision
+           from go_execution_bindings where conversation_id=$1
+          order by created_at desc limit 1",
+    )
+    .bind(child)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        execution,
+        (
+            harness.to_owned(),
+            account.to_owned(),
+            go_profile(account),
+            go_revision(account),
+        )
+    );
+    let commands: Vec<(String, String, String, Uuid, Uuid)> = sqlx::query_as(
+        "select b.kind,b.harness,b.account,b.profile_id,b.binding_revision
+           from go_command_bindings b
+           join commands c on c.id=b.command_id and c.conversation_id=b.conversation_id
+          where b.conversation_id=$1 and b.kind in ('go_start','go_input')
+          order by b.created_at",
+    )
+    .bind(child)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert!(commands.len() >= 2, "{commands:?}");
+    for (kind, command_harness, command_account, profile, revision) in commands {
+        assert!(
+            matches!(kind.as_str(), "go_start" | "go_input"),
+            "unexpected kind {kind}"
+        );
+        assert_eq!(
+            (
+                command_harness.as_str(),
+                command_account.as_str(),
+                profile,
+                revision,
+            ),
+            (harness, account, go_profile(account), go_revision(account))
+        );
+    }
+    let assignments: Vec<(String, String, String)> = sqlx::query_as(
+        "select harness,subscription,account from quota_turn_assignments
+          where conversation_id=$1 order by updated_at",
+    )
+    .bind(child)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert!(!assignments.is_empty());
+    for (assignment_harness, subscription, assignment_account) in assignments {
+        assert_eq!(
+            (
+                assignment_harness.as_str(),
+                subscription.as_str(),
+                assignment_account.as_str(),
+            ),
+            (harness, "opencode", account)
+        );
+    }
 }
 
 #[tokio::test]
@@ -3091,6 +3588,7 @@ async fn queued_spawn_waits_for_pair_before_parent_queue() {
             routing_enabled: context.routing_enabled,
             routing_stale: context.routing_stale,
             routing_queue_horizon: context.routing_queue_horizon,
+            limits: Some((*context.limits).clone()),
         };
         let thresholds = Thresholds::from(&ActivityConfig::default());
         let mut tx = pool2.begin().await.unwrap();
@@ -3179,6 +3677,7 @@ async fn start_now_waits_for_pair_before_parent_queue() {
             routing_enabled: context.routing_enabled,
             routing_stale: context.routing_stale,
             routing_queue_horizon: context.routing_queue_horizon,
+            limits: Some((*context.limits).clone()),
         };
         let mut tx = pool2.begin().await.unwrap();
         let result = spawn_queue::start_now_in_tx(
@@ -3208,4 +3707,1141 @@ async fn start_now_waits_for_pair_before_parent_queue() {
     let (state, _reason, _detail, child, _not_before) = queue_row(&f.pool, queue_id).await;
     assert_eq!(state, "started");
     assert!(child.is_some());
+}
+
+#[derive(sqlx::FromRow)]
+struct PersistedQueueIntent {
+    caller_intent: Option<Value>,
+    resolved_kind: Option<String>,
+    resolved_account: Option<String>,
+    resolved_harness: Option<String>,
+    route_task: Option<String>,
+}
+
+async fn named_work_counts(
+    pool: &PgPool,
+    parent: Uuid,
+    owner: Uuid,
+) -> (i64, i64, i64, i64, i64, i64) {
+    let children: i64 =
+        sqlx::query_scalar("select count(*) from conversations where parent_conversation_id=$1")
+            .bind(parent)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let requests: i64 =
+        sqlx::query_scalar("select count(*) from requests where conversation_id=$1")
+            .bind(parent)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let queue: i64 = sqlx::query_scalar("select count(*) from spawn_queue where parent_id=$1")
+        .bind(parent)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let inputs: i64 = sqlx::query_scalar("select count(*) from inputs where owner_id=$1")
+        .bind(owner)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let commands: i64 = sqlx::query_scalar(
+        "select count(*) from commands c join conversations v on v.id=c.conversation_id
+          where v.owner_id=$1",
+    )
+    .bind(owner)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let assignments: i64 =
+        sqlx::query_scalar("select count(*) from quota_turn_assignments where owner_id=$1")
+            .bind(owner)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    (children, requests, queue, inputs, commands, assignments)
+}
+
+#[tokio::test]
+async fn named_a_b_route_preview_spawn_stagger_wake_and_send_keep_exact_pair() {
+    let pool = canterlot_hub::testkit::db().await;
+    let (f, _connection, _restore) =
+        named_go_fx(pool, staggered(), (100, 100, 100), (20, 20, 20)).await;
+    set_go_policy(
+        &f,
+        "go_delivery",
+        vec![
+            go_candidate(
+                "opencode",
+                Some(GoIntentInput::explicit(GO_ACC_A)),
+                None,
+                &[],
+            ),
+            go_candidate("pi", Some(GoIntentInput::auto()), None, &[]),
+        ],
+    )
+    .await;
+
+    let preview = f
+        .call("routing.preview", json!({"task_type":"go_delivery"}))
+        .await
+        .unwrap();
+    assert_eq!(preview["decision"]["harness"], "pi", "{preview}");
+    assert_eq!(preview["decision"]["model"], GO_MODEL, "{preview}");
+    assert_eq!(preview["decision"]["go_account"], GO_ACC_B, "{preview}");
+    assert_eq!(preview["decision"]["go_intent"], "auto", "{preview}");
+    assert_eq!(preview["go"]["selected"]["account"], GO_ACC_B, "{preview}");
+    let traces = preview["go"]["candidates"].as_array().expect("traces");
+    let opencode = traces
+        .iter()
+        .find(|trace| trace["harness"] == "opencode")
+        .expect("opencode trace");
+    let account_a = opencode["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["account"] == GO_ACC_A)
+        .expect("A trace");
+    assert_eq!(account_a["outcome"], "refused", "{opencode}");
+    assert!(
+        account_a["refusal"]["code"].is_string(),
+        "exhausted A must carry a refusal reason: {opencode}"
+    );
+    let pi = traces
+        .iter()
+        .find(|trace| trace["harness"] == "pi")
+        .expect("pi trace");
+    assert_eq!(pi["selected_account"], GO_ACC_B, "{pi}");
+    let account_b = pi["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["account"] == GO_ACC_B)
+        .expect("B trace");
+    assert_eq!(account_b["outcome"], "selected", "{pi}");
+    assert!(
+        account_b["basis"]
+            .as_str()
+            .is_some_and(|basis| basis.starts_with("auto")),
+        "{account_b}"
+    );
+
+    let args = json!({"route":{"task_type":"go_delivery"},"brief":"named immediate B"});
+    let immediate_call = Uuid::now_v7();
+    let spawned = session_tools::call(
+        &f.context,
+        &f.caller_with(immediate_call),
+        "sessions.spawn",
+        args.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(spawned["status"], "started", "{spawned}");
+    assert_eq!(spawned["go_account"], GO_ACC_B, "{spawned}");
+    assert_eq!(spawned["go_confirmed"], false, "{spawned}");
+    let child_b: Uuid = serde_json::from_value(spawned["session_id"].clone()).unwrap();
+    assert_named_pair(&f.pool, child_b, "pi", GO_ACC_B).await;
+
+    let queue_call = Uuid::now_v7();
+    let queued = session_tools::call(
+        &f.context,
+        &f.caller_with(queue_call),
+        "sessions.spawn",
+        args.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(queued["status"], "queued", "{queued}");
+    assert_eq!(queued["reason"], "stagger", "{queued}");
+    assert_eq!(queued["go_account"], GO_ACC_B, "{queued}");
+    assert_eq!(queued["go_confirmed"], false, "{queued}");
+    let queue_id: Uuid = serde_json::from_value(queued["queue_id"].clone()).unwrap();
+    let (_state, reason, _detail, _child, not_before) = queue_row(&f.pool, queue_id).await;
+    assert_eq!(reason, "stagger");
+    let persisted: PersistedQueueIntent = sqlx::query_as(
+        "select spec #> '{args,go_intent}' caller_intent,
+                spec #>> '{resolved_go,intent,kind}' resolved_kind,
+                spec #>> '{resolved_go,choice,account}' resolved_account,
+                spec #>> '{resolved_go,choice,harness}' resolved_harness,
+                spec #>> '{args,route,task_type}' route_task
+           from spawn_queue where id=$1",
+    )
+    .bind(queue_id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert!(
+        persisted.caller_intent.is_none(),
+        "caller omitted top-level go_intent"
+    );
+    assert_eq!(persisted.resolved_kind.as_deref(), Some("auto"));
+    assert_eq!(persisted.resolved_account.as_deref(), Some(GO_ACC_B));
+    assert_eq!(persisted.resolved_harness.as_deref(), Some("pi"));
+    assert_eq!(persisted.route_task.as_deref(), Some("go_delivery"));
+    let persisted_job: (DateTime<Utc>, bool) = sqlx::query_as(
+        "select run_at, payload->>'queue_id' = $2
+           from scheduled_jobs
+          where conversation_id=$1 and kind='session_task' and state='pending'
+            and payload->>'action'='spawn_dequeue'",
+    )
+    .bind(f.parent)
+    .bind(queue_id.to_string())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(persisted_job, (not_before, true));
+
+    let mut conn = f.pool.acquire().await.unwrap();
+    let views = spawn_queue::snapshot_views(&mut conn, f.parent)
+        .await
+        .unwrap();
+    let item = views.iter().find(|item| item.id == queue_id).unwrap();
+    assert_eq!(item.go_account.as_deref(), Some(GO_ACC_B));
+    assert_eq!(item.task_type.as_deref(), Some("go_delivery"));
+    assert_eq!(item.reason, "stagger");
+    assert_eq!(item.state, "queued");
+    drop(conn);
+
+    let outcome = f.run_dequeue(queue_id, not_before).await;
+    assert!(matches!(outcome, JobOutcome::Done(_)), "{outcome:?}");
+    let (state, _reason, _detail, child, _not_before) = queue_row(&f.pool, queue_id).await;
+    assert_eq!(state, "started");
+    let second_child = child.expect("second named child");
+    assert_named_pair(&f.pool, second_child, "pi", GO_ACC_B).await;
+    let children: i64 =
+        sqlx::query_scalar("select count(*) from conversations where parent_conversation_id=$1")
+            .bind(f.parent)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(children, 2, "immediate + dequeued child only");
+
+    let send_call = Uuid::now_v7();
+    let sent = session_tools::call(
+        &f.context,
+        &f.caller_with(send_call),
+        "sessions.send",
+        json!({"session_id": second_child, "text": "continue named B"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sent["go_account"], GO_ACC_B, "{sent}");
+    assert_eq!(sent["go_confirmed"], false, "{sent}");
+    let continuation: (String, String, String, Option<Uuid>, String, String) = sqlx::query_as(
+        "select p.origin, p.actor, p.intent, p.approval_id, b.harness, b.account
+           from go_command_policies p
+           join go_command_bindings b on b.command_id=p.command_id
+          where p.conversation_id=$1 and b.kind='go_input'
+            and p.origin='tool'
+          order by p.created_at desc limit 1",
+    )
+    .bind(second_child)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (
+            continuation.0.as_str(),
+            continuation.1.as_str(),
+            continuation.2.as_str(),
+            continuation.3,
+            continuation.4.as_str(),
+            continuation.5.as_str(),
+        ),
+        ("tool", "delegate", "auto", None, "pi", GO_ACC_B)
+    );
+}
+
+#[tokio::test]
+async fn named_replay_keeps_absent_caller_intent_and_rejects_changed_request() {
+    let pool = canterlot_hub::testkit::db().await;
+    let (f, _connection, _restore) =
+        named_go_fx(pool, staggered(), (100, 100, 100), (20, 20, 20)).await;
+    set_go_policy(
+        &f,
+        "go_replay",
+        vec![
+            go_candidate(
+                "opencode",
+                Some(GoIntentInput::explicit(GO_ACC_A)),
+                None,
+                &[],
+            ),
+            go_candidate("pi", Some(GoIntentInput::auto()), None, &[]),
+        ],
+    )
+    .await;
+    let router_args = json!({"route":{"task_type":"go_replay"},"brief":"replay immediate"});
+    let immediate_call = Uuid::now_v7();
+    let spawned = session_tools::call(
+        &f.context,
+        &f.caller_with(immediate_call),
+        "sessions.spawn",
+        router_args.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(spawned["status"], "started", "{spawned}");
+    assert_eq!(spawned["go_account"], GO_ACC_B, "{spawned}");
+    let child: Uuid = serde_json::from_value(spawned["session_id"].clone()).unwrap();
+
+    // Смена политики не должна заставлять повтор того же вызова выбирать заново.
+    set_go_policy(
+        &f,
+        "go_replay",
+        vec![go_candidate(
+            "pi",
+            Some(GoIntentInput::explicit(GO_ACC_A)),
+            None,
+            &[],
+        )],
+    )
+    .await;
+    let retry = session_tools::call(
+        &f.context,
+        &f.caller_with(immediate_call),
+        "sessions.spawn",
+        router_args.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(retry["status"], "started", "{retry}");
+    assert_eq!(retry["session_id"], json!(child), "{retry}");
+    assert_eq!(retry["go_account"], GO_ACC_B, "{retry}");
+    let children: i64 =
+        sqlx::query_scalar("select count(*) from conversations where parent_conversation_id=$1")
+            .bind(f.parent)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(children, 1);
+    let changed = session_tools::call(
+        &f.context,
+        &f.caller_with(immediate_call),
+        "sessions.spawn",
+        json!({"route":{"task_type":"go_replay"},"brief":"replay immediate",
+               "go_intent":{"kind":"auto"}}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(changed.code, Code::InvalidArguments, "{}", changed.message);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from conversations where parent_conversation_id=$1"
+        )
+        .bind(f.parent)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap(),
+        1
+    );
+    // Прежняя строка без сохранённого исходного поля всё ещё повторяется без
+    // ложного конфликта; явно другое намерение против цели остаётся отказом.
+    sqlx::query("update conversations set spawn_caller_go_intent=null where id=$1")
+        .bind(child)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let old_retry = session_tools::call(
+        &f.context,
+        &f.caller_with(immediate_call),
+        "sessions.spawn",
+        router_args.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(old_retry["session_id"], json!(child), "{old_retry}");
+    let old_changed = session_tools::call(
+        &f.context,
+        &f.caller_with(immediate_call),
+        "sessions.spawn",
+        json!({"route":{"task_type":"go_replay"},"brief":"replay immediate",
+               "go_intent":{"kind":"explicit","account":GO_ACC_A}}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        old_changed.code,
+        Code::InvalidArguments,
+        "{}",
+        old_changed.message
+    );
+
+    set_go_policy(
+        &f,
+        "go_replay",
+        vec![
+            go_candidate(
+                "opencode",
+                Some(GoIntentInput::explicit(GO_ACC_A)),
+                None,
+                &[],
+            ),
+            go_candidate("pi", Some(GoIntentInput::auto()), None, &[]),
+        ],
+    )
+    .await;
+    let queue_call = Uuid::now_v7();
+    let queued = session_tools::call(
+        &f.context,
+        &f.caller_with(queue_call),
+        "sessions.spawn",
+        router_args.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(queued["status"], "queued", "{queued}");
+    assert_eq!(queued["reason"], "stagger", "{queued}");
+    let queue_id: Uuid = serde_json::from_value(queued["queue_id"].clone()).unwrap();
+    set_go_policy(
+        &f,
+        "go_replay",
+        vec![go_candidate(
+            "opencode",
+            Some(GoIntentInput::explicit(GO_ACC_A)),
+            None,
+            &[],
+        )],
+    )
+    .await;
+    let retry = session_tools::call(
+        &f.context,
+        &f.caller_with(queue_call),
+        "sessions.spawn",
+        router_args.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(retry["status"], "queued", "{retry}");
+    assert_eq!(retry["queue_id"], json!(queue_id), "{retry}");
+    let changed = session_tools::call(
+        &f.context,
+        &f.caller_with(queue_call),
+        "sessions.spawn",
+        json!({"route":{"task_type":"go_replay"},"brief":"replay immediate",
+               "go_intent":{"kind":"explicit","account":GO_ACC_A}}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(changed.code, Code::InvalidArguments, "{}", changed.message);
+    let queue_rows: i64 = sqlx::query_scalar("select count(*) from spawn_queue where parent_id=$1")
+        .bind(f.parent)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(queue_rows, 1);
+
+    // Карточка с явным кандидатом без верхнего go_intent: повтор после смены
+    // политики возвращает ту же заявку, а изменённый запрос отклоняется.
+    set_go_permissions(&f.pool, f.owner, GO_ACC_A, false, false).await;
+    set_go_permissions(&f.pool, f.owner, GO_ACC_B, false, false).await;
+    set_go_policy(
+        &f,
+        "go_approval_replay",
+        vec![go_candidate(
+            "opencode",
+            Some(GoIntentInput::explicit(GO_ACC_B)),
+            None,
+            &[],
+        )],
+    )
+    .await;
+    let pending_call = Uuid::now_v7();
+    let pending_args = json!({"route":{"task_type":"go_approval_replay"},"brief":"pending replay"});
+    let pending = session_tools::call(
+        &f.context,
+        &f.caller_with(pending_call),
+        "sessions.spawn",
+        pending_args.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pending["status"], "pending_approval", "{pending}");
+    let request: Uuid = serde_json::from_value(pending["request_id"].clone()).unwrap();
+    set_go_policy(
+        &f,
+        "go_approval_replay",
+        vec![go_candidate(
+            "pi",
+            Some(GoIntentInput::explicit(GO_ACC_B)),
+            None,
+            &[],
+        )],
+    )
+    .await;
+    let retry = session_tools::call(
+        &f.context,
+        &f.caller_with(pending_call),
+        "sessions.spawn",
+        pending_args.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(retry["status"], "pending_approval", "{retry}");
+    assert_eq!(retry["request_id"], json!(request), "{retry}");
+    let changed = session_tools::call(
+        &f.context,
+        &f.caller_with(pending_call),
+        "sessions.spawn",
+        json!({"route":{"task_type":"go_approval_replay"},"brief":"pending replay",
+               "go_intent":{"kind":"explicit","account":GO_ACC_A}}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(changed.code, Code::InvalidArguments, "{}", changed.message);
+    // Старая запись без нового поля всё ещё повторяется при прежнем запросе.
+    sqlx::query(
+        "update requests
+            set request_payload = request_payload
+                  - 'caller_go_intent_recorded' - 'caller_go_intent'
+          where id=$1",
+    )
+    .bind(request)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let old_pending = session_tools::call(
+        &f.context,
+        &f.caller_with(pending_call),
+        "sessions.spawn",
+        pending_args.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(old_pending["request_id"], json!(request), "{old_pending}");
+    let requests: i64 =
+        sqlx::query_scalar("select count(*) from requests where conversation_id=$1")
+            .bind(f.parent)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(requests, 1, "no duplicate card on replay");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from conversations where parent_conversation_id=$1"
+        )
+        .bind(f.parent)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn named_queue_http_start_now_revocation_and_attachments_stay_bounded() {
+    let pool = canterlot_hub::testkit::db().await;
+    let (f, _connection, _restore) =
+        named_go_fx(pool, staggered(), (100, 100, 100), (20, 20, 20)).await;
+    set_go_policy(
+        &f,
+        "go_queue",
+        vec![
+            go_candidate(
+                "opencode",
+                Some(GoIntentInput::explicit(GO_ACC_A)),
+                None,
+                &[],
+            ),
+            go_candidate("pi", Some(GoIntentInput::auto()), None, &[]),
+        ],
+    )
+    .await;
+    let route_args = json!({"route":{"task_type":"go_queue"},"brief":"named queue"});
+    let base_call = Uuid::now_v7();
+    let base = session_tools::call(
+        &f.context,
+        &f.caller_with(base_call),
+        "sessions.spawn",
+        route_args.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(base["status"], "started", "{base}");
+    let base_child: Uuid = serde_json::from_value(base["session_id"].clone()).unwrap();
+
+    let start_call = Uuid::now_v7();
+    let queued = session_tools::call(
+        &f.context,
+        &f.caller_with(start_call),
+        "sessions.spawn",
+        route_args.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(queued["status"], "queued", "{queued}");
+    assert_eq!(queued["reason"], "stagger", "{queued}");
+    assert_eq!(queued["go_account"], GO_ACC_B, "{queued}");
+    let start_queue: Uuid = serde_json::from_value(queued["queue_id"].clone()).unwrap();
+
+    let (mut deps, _dir) =
+        testkit::test_app_deps(f.pool.clone(), testkit::test_http_config(), None).await;
+    assert_eq!(deps.installation.owner_id, f.owner);
+    deps.registry = f.context.registry.clone();
+    let client = TestClient::in_process(http::router(http::AppState::new(deps))).as_owner();
+    let listed = client
+        .send(
+            Method::GET,
+            &format!("/api/v1/conversations/{}/spawn-queue", f.parent),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(listed.status, 200, "{:?}", listed.body);
+    let listed = listed.json::<Value>();
+    let item = listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == start_queue.to_string())
+        .expect("queued named item");
+    assert_eq!(item["go_account"], GO_ACC_B, "{item}");
+    assert_eq!(item["task_type"], "go_queue", "{item}");
+    assert_eq!(item["reason"], "stagger", "{item}");
+
+    let started = client
+        .send(
+            Method::POST,
+            &format!(
+                "/api/v1/conversations/{}/spawn-queue/{}/start-now",
+                f.parent, start_queue
+            ),
+            Some("named-start-now"),
+            None,
+        )
+        .await;
+    assert_eq!(started.status, 200, "{:?}", started.body);
+    let started = started.json::<Value>();
+    assert_eq!(started["status"], "started", "{started}");
+    assert_eq!(started["go_account"], GO_ACC_B, "{started}");
+    let started_child: Uuid = serde_json::from_value(started["session_id"].clone()).unwrap();
+    assert_named_pair(&f.pool, started_child, "pi", GO_ACC_B).await;
+    assert_ne!(started_child, base_child);
+
+    let revoke_call = Uuid::now_v7();
+    let queued = session_tools::call(
+        &f.context,
+        &f.caller_with(revoke_call),
+        "sessions.spawn",
+        route_args.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(queued["status"], "queued", "{queued}");
+    assert_eq!(queued["reason"], "stagger", "{queued}");
+    let revoke_queue: Uuid = serde_json::from_value(queued["queue_id"].clone()).unwrap();
+    let before_revoke = named_work_counts(&f.pool, f.parent, f.owner).await;
+    set_go_permissions(&f.pool, f.owner, GO_ACC_B, false, false).await;
+    let outcome = f
+        .run_dequeue(revoke_queue, Utc::now() + TimeDelta::seconds(60))
+        .await;
+    assert!(matches!(outcome, JobOutcome::Done(_)), "{outcome:?}");
+    let (state, _reason, detail, child, _not_before) = queue_row(&f.pool, revoke_queue).await;
+    assert_eq!(state, "failed", "{detail}");
+    assert!(child.is_none(), "permission revocation must not substitute");
+    let after_revoke = named_work_counts(&f.pool, f.parent, f.owner).await;
+    assert_eq!(
+        after_revoke.0, before_revoke.0,
+        "revoked queue item must not create a child"
+    );
+    assert_eq!(
+        after_revoke.5, before_revoke.5,
+        "revoked queue item must not register a turn"
+    );
+
+    let before_attach = named_work_counts(&f.pool, f.parent, f.owner).await;
+    let refused_spawn = session_tools::call(
+        &f.context,
+        &f.caller_with(Uuid::now_v7()),
+        "sessions.spawn",
+        json!({"route":{"task_type":"go_queue"},"brief":"attachment must fail early",
+               "attachment_ids":[Uuid::now_v7()]}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused_spawn.code, Code::AttachmentNotAvailable);
+    let after_spawn_attach = named_work_counts(&f.pool, f.parent, f.owner).await;
+    assert_eq!(after_spawn_attach, before_attach);
+    let refused_send = session_tools::call(
+        &f.context,
+        &f.caller_with(Uuid::now_v7()),
+        "sessions.send",
+        json!({"session_id": started_child, "text":"attachment must fail early",
+               "attachment_ids":[Uuid::now_v7()]}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused_send.code, Code::AttachmentNotAvailable);
+    let after_send_attach = named_work_counts(&f.pool, f.parent, f.owner).await;
+    assert_eq!(after_send_attach, before_attach);
+}
+
+#[tokio::test]
+async fn named_one_time_approval_job_consumes_and_send_does_not_transfer_it() {
+    let pool = canterlot_hub::testkit::db().await;
+    let (f, _connection, _restore) =
+        named_go_fx(pool, staggered(), (20, 20, 20), (20, 20, 20)).await;
+    set_go_permissions(&f.pool, f.owner, GO_ACC_A, false, false).await;
+    set_go_policy(
+        &f,
+        "go_approval",
+        vec![go_candidate(
+            "opencode",
+            Some(GoIntentInput::explicit(GO_ACC_A)),
+            None,
+            &[],
+        )],
+    )
+    .await;
+    let approval_call = Uuid::now_v7();
+    let args = json!({"route":{"task_type":"go_approval"},"brief":"one-time approval"});
+    let pending = session_tools::call(
+        &f.context,
+        &f.caller_with(approval_call),
+        "sessions.spawn",
+        args.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pending["status"], "pending_approval", "{pending}");
+    assert_eq!(pending["go_account"], GO_ACC_A, "{pending}");
+    assert_eq!(pending["go_confirmed"], false, "{pending}");
+    let request: Uuid = serde_json::from_value(pending["request_id"].clone()).unwrap();
+    let (kind, state, account, intent_kind, caller_intent): (
+        String,
+        String,
+        String,
+        String,
+        Option<Value>,
+    ) = sqlx::query_as(
+        "select kind,state,request_payload #>> '{go,choice,account}',
+                request_payload #>> '{go,intent,kind}',
+                request_payload #> '{caller_go_intent}'
+           from requests where id=$1",
+    )
+    .bind(request)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(kind, "spawn_approval");
+    assert_eq!(state, "open");
+    assert_eq!(account, GO_ACC_A);
+    assert_eq!(intent_kind, "explicit");
+    assert!(caller_intent.is_none());
+    let approval: (String, String, String) = sqlx::query_as(
+        "select state,account,model from go_explicit_approvals
+          where owner_id=$1 and operation_key=$2",
+    )
+    .bind(f.owner)
+    .bind(format!("spawn:{request}"))
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        approval,
+        ("pending".into(), GO_ACC_A.into(), GO_MODEL.into())
+    );
+    let decided = owner_decides(&f.pool, f.owner, f.parent, request, "named-approval").await;
+    assert!(
+        matches!(decided, Ok(DecisionResult::Committed { .. })),
+        "{decided:?}"
+    );
+    let outcome = f
+        .run_job(json!({"action":"spawn","request_id":request}))
+        .await;
+    assert!(matches!(outcome, JobOutcome::Done(_)), "{outcome:?}");
+    let child: Uuid = sqlx::query_scalar(
+        "select id from conversations where parent_conversation_id=$1 order by created_at desc limit 1",
+    )
+    .bind(f.parent)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_named_pair(&f.pool, child, "opencode", GO_ACC_A).await;
+    let consumed: (String, Option<Uuid>, Option<Uuid>, Option<Uuid>) = sqlx::query_as(
+        "select state,consumed_conversation_id,consumed_turn_id,consumed_start_command_id
+           from go_explicit_approvals where owner_id=$1 and operation_key=$2",
+    )
+    .bind(f.owner)
+    .bind(format!("spawn:{request}"))
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(consumed.0, "consumed");
+    assert_eq!(consumed.1, Some(child));
+    assert!(consumed.2.is_some());
+    assert!(consumed.3.is_some());
+    let close_payload: Value = sqlx::query_scalar(
+        "select payload from scheduled_jobs
+          where conversation_id=$1 and payload->>'action'='spawn_close'
+            and payload->>'request_id'=$2
+          order by id desc limit 1",
+    )
+    .bind(f.parent)
+    .bind(request.to_string())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    let close = f.run_job(close_payload).await;
+    assert!(matches!(close, JobOutcome::Done(_)), "{close:?}");
+    let request_state: String = sqlx::query_scalar("select state from requests where id=$1")
+        .bind(request)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(request_state, "decision_applied");
+
+    let policies_before: i64 =
+        sqlx::query_scalar("select count(*) from go_command_policies where conversation_id=$1")
+            .bind(child)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    let rejected_call = Uuid::now_v7();
+    let rejected = session_tools::call(
+        &f.context,
+        &f.caller_with(rejected_call),
+        "sessions.send",
+        json!({"session_id": child, "text":"continuation without new right"}),
+    )
+    .await
+    .unwrap_err();
+    assert_ne!(rejected.code, Code::Internal, "{rejected:?}");
+    let policies_after: i64 =
+        sqlx::query_scalar("select count(*) from go_command_policies where conversation_id=$1")
+            .bind(child)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        policies_after, policies_before,
+        "one-time start approval must not authorize continuation"
+    );
+    let tool_origin: i64 = sqlx::query_scalar(
+        "select count(*) from go_command_policies
+          where conversation_id=$1 and origin='tool'",
+    )
+    .bind(child)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(tool_origin, 0);
+    set_go_permissions(&f.pool, f.owner, GO_ACC_A, true, true).await;
+    let sent = session_tools::call(
+        &f.context,
+        &f.caller_with(Uuid::now_v7()),
+        "sessions.send",
+        json!({"session_id": child, "text":"continuation with current right"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sent["go_account"], GO_ACC_A, "{sent}");
+    assert_eq!(sent["go_confirmed"], false, "{sent}");
+    let origin: (String, String, String, Option<Uuid>, String, String) = sqlx::query_as(
+        "select p.origin,p.actor,p.intent,p.approval_id,b.harness,b.account
+           from go_command_policies p
+           join go_command_bindings b on b.command_id=p.command_id
+          where p.conversation_id=$1 and b.kind='go_input' and p.origin='tool'
+          order by p.created_at desc limit 1",
+    )
+    .bind(child)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (
+            origin.0.as_str(),
+            origin.1.as_str(),
+            origin.2.as_str(),
+            origin.3,
+            origin.4.as_str(),
+            origin.5.as_str(),
+        ),
+        ("tool", "delegate", "explicit", None, "opencode", GO_ACC_A)
+    );
+}
+
+#[tokio::test]
+async fn named_same_model_candidates_pin_selected_identity_without_substitution() {
+    let pool = canterlot_hub::testkit::db().await;
+    let (f, _connection, _restore) =
+        named_go_fx(pool, staggered(), (100, 100, 100), (20, 20, 20)).await;
+    let custom_preset = Uuid::now_v7();
+    sqlx::query(
+        "insert into instruction_presets(id,owner_id,title,revision,origin)
+         values($1,$2,'Named route custom',1,'owner')",
+    )
+    .bind(custom_preset)
+    .bind(f.owner)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into instruction_preset_revisions(preset_id,revision,text,edited_by)
+         values($1,1,'Named route profile','owner')",
+    )
+    .bind(custom_preset)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let custom_preset = custom_preset.to_string();
+    let selected_candidates = vec![
+        go_candidate(
+            "opencode",
+            Some(GoIntentInput::explicit(GO_ACC_A)),
+            Some("clean"),
+            &["/tmp/w"],
+        ),
+        go_candidate(
+            "opencode",
+            Some(GoIntentInput::auto()),
+            Some(&custom_preset),
+            &[],
+        ),
+    ];
+    set_go_policy(&f, "go_duplicate", selected_candidates).await;
+    let preview = f
+        .call("routing.preview", json!({"task_type":"go_duplicate"}))
+        .await
+        .unwrap();
+    assert_eq!(preview["decision"]["harness"], "opencode", "{preview}");
+    assert_eq!(preview["decision"]["go_account"], GO_ACC_B, "{preview}");
+    assert_eq!(
+        preview["decision"]["preset"].as_str(),
+        Some(custom_preset.as_str()),
+        "{preview}"
+    );
+    let traces = preview["go"]["candidates"].as_array().unwrap();
+    let first = traces
+        .iter()
+        .find(|trace| trace["accounts"][0]["account"] == GO_ACC_A)
+        .unwrap();
+    assert_eq!(first["verdict"], "excluded_workdir", "{first}");
+    let second = traces
+        .iter()
+        .find(|trace| trace["verdict"] == "chosen")
+        .unwrap();
+    assert_eq!(second["selected_account"], GO_ACC_B, "{second}");
+
+    let route_args = json!({"route":{"task_type":"go_duplicate"},"brief":"duplicate named"});
+    let first_call = Uuid::now_v7();
+    let first = session_tools::call(
+        &f.context,
+        &f.caller_with(first_call),
+        "sessions.spawn",
+        route_args.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(first["status"], "started", "{first}");
+    assert_eq!(first["go_account"], GO_ACC_B, "{first}");
+    let first_child: Uuid = serde_json::from_value(first["session_id"].clone()).unwrap();
+    assert_named_pair(&f.pool, first_child, "opencode", GO_ACC_B).await;
+    let profile: String =
+        sqlx::query_scalar("select instruction_profile from conversations where id=$1")
+            .bind(first_child)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(profile, custom_preset);
+
+    let second_call = Uuid::now_v7();
+    let queued = session_tools::call(
+        &f.context,
+        &f.caller_with(second_call),
+        "sessions.spawn",
+        route_args.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(queued["status"], "queued", "{queued}");
+    assert_eq!(queued["reason"], "stagger", "{queued}");
+    let queue_id: Uuid = serde_json::from_value(queued["queue_id"].clone()).unwrap();
+    let (pin_preset, pin_intent, pin_excluded): (Option<String>, Option<String>, Value) =
+        sqlx::query_as(
+            "select spec #>> '{resolved_go,route,candidate,preset}',
+                    spec #>> '{resolved_go,route,candidate,go_intent,kind}',
+                    coalesce(spec #> '{resolved_go,route,candidate,exclude_workdirs}',
+                             '[]'::jsonb)
+               from spawn_queue where id=$1",
+        )
+        .bind(queue_id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(pin_preset.as_deref(), Some(custom_preset.as_str()));
+    assert_eq!(pin_intent.as_deref(), Some("auto"));
+    assert_eq!(pin_excluded, json!([]));
+    let (_state, _reason, _detail, _child, not_before) = queue_row(&f.pool, queue_id).await;
+    let outcome = f.run_dequeue(queue_id, not_before).await;
+    assert!(matches!(outcome, JobOutcome::Done(_)), "{outcome:?}");
+    let (state, _reason, _detail, child, _not_before) = queue_row(&f.pool, queue_id).await;
+    assert_eq!(state, "started");
+    let second_child = child.expect("dequeued duplicate candidate child");
+    assert_named_pair(&f.pool, second_child, "opencode", GO_ACC_B).await;
+    let profile: String =
+        sqlx::query_scalar("select instruction_profile from conversations where id=$1")
+            .bind(second_child)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(profile, custom_preset);
+
+    let third_call = Uuid::now_v7();
+    let queued = session_tools::call(
+        &f.context,
+        &f.caller_with(third_call),
+        "sessions.spawn",
+        route_args.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(queued["status"], "queued", "{queued}");
+    let third_queue: Uuid = serde_json::from_value(queued["queue_id"].clone()).unwrap();
+    // Удаляем именно выбранного второго кандидата, оставляя другой кандидат той же
+    // модели: выдача должна отказать, а не подставить сохранённый первым.
+    set_go_policy(
+        &f,
+        "go_duplicate",
+        vec![go_candidate(
+            "opencode",
+            Some(GoIntentInput::explicit(GO_ACC_A)),
+            Some("clean"),
+            &["/tmp/w"],
+        )],
+    )
+    .await;
+    let children_before: i64 =
+        sqlx::query_scalar("select count(*) from conversations where parent_conversation_id=$1")
+            .bind(f.parent)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    let outcome = f
+        .run_dequeue(third_queue, Utc::now() + TimeDelta::seconds(60))
+        .await;
+    assert!(matches!(outcome, JobOutcome::Done(_)), "{outcome:?}");
+    let (state, _reason, _detail, child, _not_before) = queue_row(&f.pool, third_queue).await;
+    assert_eq!(state, "failed");
+    assert!(
+        child.is_none(),
+        "removed selected candidate must not be replaced"
+    );
+    let children_after: i64 =
+        sqlx::query_scalar("select count(*) from conversations where parent_conversation_id=$1")
+            .bind(f.parent)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(children_after, children_before);
+}
+
+#[tokio::test]
+async fn typed_policy_change_keeps_absent_legacy_schedule_off_named_path() {
+    let pool = canterlot_hub::testkit::db().await;
+    let (f, _connection, _restore) =
+        named_go_fx(pool, no_stagger(), (20, 20, 20), (20, 20, 20)).await;
+    set_go_policy(
+        &f,
+        "legacy_typed",
+        vec![go_candidate("opencode", None, None, &[])],
+    )
+    .await;
+    let now = Utc::now();
+    let schedule = schedules::create(
+        &f.pool,
+        f.owner,
+        &format!("legacy-typed-{}", Uuid::now_v7()),
+        NewSchedule {
+            name: "Legacy route schedule".into(),
+            cron: "0 9 * * *".into(),
+            timezone: Some("UTC".into()),
+            target: ScheduleTarget::NewSession {
+                machine_id: f.machine,
+                workdir: "/tmp/w".into(),
+                route: Some(RouteTarget {
+                    task_type: "legacy_typed".into(),
+                    level: None,
+                }),
+                executor: None,
+                preset: None,
+                permission_mode: Some("bypass".into()),
+                group_id: None,
+            },
+            prompt: "legacy route prompt".into(),
+            precheck: None,
+            precheck_timeout_seconds: None,
+            catch_up_minutes: Some(60),
+            overlap: Some(OverlapPolicy::Allow),
+            title_template: None,
+        },
+        now,
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    // После создания расписания владельческая политика получает типизированное
+    // намерение у кандидата; пустое намерение расписания не должно стать Авто.
+    set_go_policy(
+        &f,
+        "legacy_typed",
+        vec![go_candidate(
+            "opencode",
+            Some(GoIntentInput::explicit(GO_ACC_A)),
+            None,
+            &[],
+        )],
+    )
+    .await;
+    sqlx::query("update schedules set next_fire_at=$2 where id=$1")
+        .bind(schedule.id)
+        .bind(now - TimeDelta::seconds(30))
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let subscribed = f.context.registry.clone();
+    let scheduler = Scheduler::new(
+        f.pool.clone(),
+        Dispatcher::channel().0,
+        SchedulerConfig::default(),
+    )
+    .with_limits(subscribed.clone(), LimitsConfig::default())
+    .with_named_authority(Arc::new(PolicyNamedAuthority::new(PriceBook::default())))
+    .with_session_tools((*f.context.config).clone())
+    .with_orchestrator(&Default::default());
+    let mut tx = canterlot_hub::db::begin(&f.pool).await.unwrap();
+    let claimed = schedules::claim_due(&mut tx, now, 32).await.unwrap();
+    tx.commit().await.unwrap();
+    let run = claimed
+        .into_iter()
+        .find(|claimed| claimed.run.schedule_id == schedule.id)
+        .expect("due legacy schedule");
+    schedules::admission::admit(&scheduler, run).await;
+    let (state, session_id): (String, Option<Uuid>) = sqlx::query_as(
+        "select state,session_id from schedule_runs where schedule_id=$1
+          order by created_at desc limit 1",
+    )
+    .bind(schedule.id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(state, "started");
+    let session = session_id.expect("legacy schedule session");
+    let named_bindings: i64 =
+        sqlx::query_scalar("select count(*) from go_chat_bindings where conversation_id=$1")
+            .bind(session)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        named_bindings, 0,
+        "absent schedule must stay on legacy path"
+    );
+    let named_commands: i64 =
+        sqlx::query_scalar("select count(*) from go_command_bindings where conversation_id=$1")
+            .bind(session)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(named_commands, 0, "legacy schedule must not issue go_start");
 }

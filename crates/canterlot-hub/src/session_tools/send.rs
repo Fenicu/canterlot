@@ -15,7 +15,9 @@ use crate::{
         ContentBlock, SubmitError, SubmitInput, submit_forwarded_message_input_in_tx,
         submit_input_in_tx,
     },
-    executions,
+    executions, go_accounts, go_named,
+    go_policy::NamedPolicyOrigin,
+    session_tools::{go_selection::Actor, spawn},
 };
 
 const MAX_TEXT_BYTES: usize = 32 * 1024;
@@ -187,14 +189,36 @@ async fn answer(
         (_, _, false) => HINT_NOT_SUBSCRIBED,
         (false, false, true) => HINT_SUBSCRIBED,
     };
-    Ok(json!({
+    let (go_account, go_confirmed) =
+        go_named::account_confirmation_in_tx(&mut *conn, target).await?;
+    let mut value = json!({
         "input_id": input_id,
         "deduplicated": deduplicated,
         "subscribed": subscribed,
         "target_stopped": target_stopped,
         "target_paused": target_paused,
         "hint": hint,
-    }))
+    });
+    if let Some(account) = go_account {
+        value["go_account"] = json!(account);
+        value["go_confirmed"] = json!(go_confirmed);
+    }
+    Ok(value)
+}
+
+fn named_error(error: go_named::NamedError) -> ToolError {
+    match error {
+        go_named::NamedError::Db(error) => error.into(),
+        go_named::NamedError::Submit(error) => submit_error(error),
+        go_named::NamedError::ConversationNotFound => {
+            ToolError::new(ToolErrorCode::SessionNotFound)
+        }
+        go_named::NamedError::ConversationMismatch => {
+            ToolError::new(ToolErrorCode::ConversationClosed)
+        }
+        go_named::NamedError::Invalid(_) => ToolError::new(ToolErrorCode::InvalidArguments),
+        other => ToolError::with_message(ToolErrorCode::NoExecutorAvailable, other.to_string()),
+    }
 }
 
 pub async fn send(
@@ -234,6 +258,13 @@ async fn send_in_tx(
     if harness.as_deref() == Some(super::cloud_propose::SYSTEM_HARNESS) {
         return Err(ToolError::new(ToolErrorCode::SystemConversation));
     }
+    if !args.attachment_ids.is_empty()
+        && go_named::chat_binding_in_tx(&mut *conn, target_id)
+            .await?
+            .is_some()
+    {
+        return Err(ToolError::new(ToolErrorCode::AttachmentNotAvailable));
+    }
     let sha256 = origin::text_sha256(&args.text);
     let key = format!("agent:{}", caller.call_id);
     if let Some(input_id) = replayed(conn, caller, &key, target_id, &sha256).await? {
@@ -252,6 +283,17 @@ async fn send_in_tx(
         return Err(ToolError::new(ToolErrorCode::ConversationClosed));
     }
     access::check_read_only(&sender, &target)?;
+    let named_chat = go_named::chat_binding_in_tx(&mut *conn, target_id).await?;
+    if let Some(chat) = named_chat.as_ref() {
+        crate::conversations::lock_owner(&mut *conn, caller.owner_id).await?;
+        go_accounts::prelock_machine_accounts_in_tx(
+            &mut *conn,
+            caller.owner_id,
+            chat.machine_id,
+            std::slice::from_ref(&chat.account),
+        )
+        .await?;
+    }
     lock_queue(conn, target_id).await?;
     // Пока отправка ждала очередь, запуск мог обнулить домен цели (или отправителя) и
     // закоммититься: `key share` ему не мешает. Домены читаются заново, уже под очередью.
@@ -292,13 +334,51 @@ async fn send_in_tx(
         correlation_id: caller.call_id,
         origin: Some(origin::message_origin(&from, depth + 1, &sha256)),
     };
-    let submitted = if args.attachment_ids.is_empty() {
-        submit_input_in_tx(conn, &request).await
+    let submitted = if let Some(chat) = named_chat.as_ref() {
+        let named_context = spawn::named_context_for_machine(
+            conn,
+            &context.registry,
+            chat.machine_id,
+            context.limits.stale_after,
+        )
+        .await?;
+        let (choice, intent) = go_named::continuation_target_in_tx(
+            &mut *conn,
+            caller.owner_id,
+            target_id,
+            &named_context,
+        )
+        .await
+        .map_err(named_error)?;
+        go_accounts::submit_go_input_in_tx(
+            conn,
+            go_accounts::SubmitGoInputRequest {
+                input: request,
+                choice: &choice,
+                actor: Actor::Delegate {
+                    can_request_approval: false,
+                },
+                origin: NamedPolicyOrigin::Tool,
+                intent,
+                approval: None,
+                target_effort: None,
+                context: &named_context,
+            },
+        )
+        .await
+        .map_err(|error| match error {
+            go_accounts::GoAccountError::Named(error) => named_error(error),
+            other => spawn::map_go_account_error(other),
+        })?
+    } else if args.attachment_ids.is_empty() {
+        submit_input_in_tx(conn, &request)
+            .await
+            .map_err(submit_error)?
     } else {
         submit_forwarded_message_input_in_tx(conn, &request, &args.attachment_ids, None, sender.id)
             .await
-    }
-    .map_err(submit_error)?;
+            .map_err(submit_error)?
+    };
     if args.subscribe {
         subs::subscribe_in_tx(conn, caller.owner_id, sender.id, target_id, depth).await?;
     }

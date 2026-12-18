@@ -1081,6 +1081,7 @@ async fn turns_count_distinct_across_harnesses_and_selector_facts_shape_auto_vs_
         actor: go_selection::Actor::Owner,
         turn_cost: go_selection::TurnCost::new(5).unwrap(),
         general_block: None,
+        bypass_soft_threshold: false,
         accounts: std::slice::from_ref(&account_input),
     };
     let auto = go_selection::select(&input(go_selection::AccountIntent::Auto));
@@ -1565,6 +1566,7 @@ fn auto_selection_outcome(
         actor: go_selection::Actor::Owner,
         turn_cost: go_selection::TurnCost::new(5).unwrap(),
         general_block: None,
+        bypass_soft_threshold: false,
         accounts: std::slice::from_ref(&account_input),
     })
     .outcome

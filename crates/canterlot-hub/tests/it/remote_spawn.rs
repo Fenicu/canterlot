@@ -291,6 +291,7 @@ impl Fx {
             routing_enabled: self.context.routing_enabled,
             routing_stale: self.context.routing_stale,
             routing_queue_horizon: self.context.routing_queue_horizon,
+            limits: Some((*self.context.limits).clone()),
         };
         let thresholds = Thresholds::from(&ActivityConfig::default());
         let mut tx = self.pool.begin().await.unwrap();

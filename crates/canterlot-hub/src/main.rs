@@ -770,7 +770,11 @@ async fn serve(
             ),
         }
     }
-    let registry = Registry::new(timers.clone());
+    let named_authority: std::sync::Arc<dyn canterlot_hub::go_named::NamedAuthority> =
+        std::sync::Arc::new(canterlot_hub::go_policy::PolicyNamedAuthority::new(
+            canterlot_hub::pricing::PriceBook::with_overrides(&pricing),
+        ));
+    let registry = Registry::new(timers.clone()).with_named_authority(named_authority.clone());
     let cloud = canterlot_hub::cloud::service::from_config(&pool, &registry, runners.cloud).await;
     // Проверка выпусков: тот же экземпляр у HTTP (ручной запуск) и у фоновой задачи.
     let release_check = std::sync::Arc::new(canterlot_hub::updates::Checker::new(
@@ -800,6 +804,7 @@ async fn serve(
         scheduler_config,
     )
     .with_limits(registry.clone(), limits.clone())
+    .with_named_authority(named_authority.clone())
     .with_session_tools(session_tools.clone())
     .with_orchestrator(&orchestrator)
     .with_trash_retention(sessions.trash_retention)

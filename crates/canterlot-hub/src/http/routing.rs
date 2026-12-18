@@ -15,8 +15,13 @@ use super::{
 use crate::{
     conversations::RouteRefusal,
     events::{self, NewEvent, Scope},
+    go_accounts,
+    go_intent::GoIntentInput,
     idempotency,
-    session_tools::routing::{self, Considered, Decision, MachineHeadroom, Policy},
+    session_tools::{
+        go_selection::Actor,
+        routing::{self, Considered, Decision, MachineHeadroom, Policy},
+    },
 };
 
 pub fn routes() -> OpenApiRouter<AppState> {
@@ -171,12 +176,17 @@ async fn replace(
 #[derive(Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RoutingPreviewBody {
-    pub task_type: String,
+    pub task_type: Option<String>,
     pub level: Option<String>,
     pub workdir: Option<String>,
     pub machine_id: Option<Uuid>,
     /// Режим разрешений новой сессии; только вместе с `machine_id`, без него — `bypass`.
     pub permission_mode: Option<String>,
+    /// Выбор подписки Go для кандидата-модели Go; пусто — прежний путь, не Авто.
+    pub go_intent: Option<GoIntentInput>,
+    /// Прямой предпросмотр конкретной модели без сохранённого типа задачи.
+    pub harness: Option<String>,
+    pub model: Option<String>,
 }
 
 /// Решение маршрута и запас машины; та же форма, что у `route_preview`.
@@ -186,6 +196,25 @@ pub struct RoutingPreviewView {
     pub machine: MachineHeadroom,
     pub guard: crate::session_tools::guard::GuardVerdict,
     pub considered: Vec<Considered>,
+    /// Публичная трасса выбора подписки Go: пара, цена, M, K, нагрузка и отказы.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<serde_json::Value>)]
+    pub go: Option<serde_json::Value>,
+}
+
+fn map_go_preview_error(error: go_accounts::GoAccountError) -> ApiError {
+    match error {
+        go_accounts::GoAccountError::Route(routing::RouteError::NoExecutor {
+            considered,
+            reset,
+        }) => RouteRefusal::NoExecutor { considered, reset }.into(),
+        go_accounts::GoAccountError::Route(routing::RouteError::UnknownTask { .. }) => {
+            ApiError::new(ErrorCode::TaskTypeUnknown)
+        }
+        go_accounts::GoAccountError::Invalid(_) => ApiError::new(ErrorCode::InvalidRequest),
+        go_accounts::GoAccountError::Db(error) => error.into(),
+        _ => ApiError::new(ErrorCode::NoExecutorAvailable),
+    }
 }
 
 #[utoipa::path(post,path="/api/v1/routing-policy/preview",tag="routing",request_body=RoutingPreviewBody,responses((status=200,description="Выбор маршрута и запас машины",body=RoutingPreviewView)))]
@@ -194,18 +223,38 @@ async fn preview(
     o: Owner,
     ApiJson(b): ApiJson<RoutingPreviewBody>,
 ) -> Result<Json<RoutingPreviewView>, ApiError> {
-    if b.task_type.trim().is_empty()
-        || b.task_type.contains('\0')
-        || b.level
-            .as_deref()
-            .is_some_and(|level| !routing::LEVELS.contains(&level))
+    let direct = b.harness.is_some() || b.model.is_some();
+    if direct
+        && (b.task_type.is_some()
+            || b.harness.is_none()
+            || b.model.is_none()
+            || b.go_intent.is_none())
+    {
+        return Err(ApiError::new(ErrorCode::InvalidRequest));
+    }
+    let task_type = if direct {
+        None
+    } else {
+        let Some(task_type) = b.task_type.clone() else {
+            return Err(ApiError::new(ErrorCode::InvalidRequest));
+        };
+        if task_type.trim().is_empty() || task_type.contains('\0') {
+            return Err(ApiError::new(ErrorCode::InvalidRequest));
+        }
+        Some(task_type)
+    };
+    if b.level
+        .as_deref()
+        .is_some_and(|level| !routing::LEVELS.contains(&level))
         || (b.machine_id.is_none() && b.permission_mode.is_some())
     {
         return Err(ApiError::new(ErrorCode::InvalidRequest));
     }
     let mut conn = s.pool.acquire().await?;
     let (policy, revision) = routing::load_policy(&mut conn, o.owner_id).await?;
-    if !policy.task_types.contains_key(&b.task_type) {
+    if let Some(task_type) = &task_type
+        && !policy.task_types.contains_key(task_type)
+    {
         return Err(ApiError::new(ErrorCode::TaskTypeUnknown));
     }
     let (machine, request) = match b.machine_id {
@@ -214,15 +263,85 @@ async fn preview(
                 return Err(RouteRefusal::Disabled.into());
             }
             crate::conversations::session_machine(&mut conn, o.owner_id, machine).await?;
-            let request = routing::root_request(
-                &b.task_type,
-                b.level.as_deref(),
-                b.workdir.as_deref().unwrap_or_default(),
-                b.permission_mode.as_deref(),
-            );
+            let request = if direct {
+                routing::RouteRequest {
+                    task_type: "__direct".to_owned(),
+                    level: b.level.clone(),
+                    parent_harness: String::new(),
+                    parent_mode: String::new(),
+                    explicit_mode: Some(
+                        b.permission_mode
+                            .clone()
+                            .filter(|mode| !mode.is_empty())
+                            .unwrap_or_else(|| {
+                                crate::conversations::DEFAULT_PERMISSION_MODE.to_owned()
+                            }),
+                    ),
+                    workdir: b.workdir.clone().unwrap_or_default(),
+                    remote: false,
+                }
+            } else {
+                routing::root_request(
+                    task_type.as_deref().unwrap_or_default(),
+                    b.level.as_deref(),
+                    b.workdir.as_deref().unwrap_or_default(),
+                    b.permission_mode.as_deref(),
+                )
+            };
             (machine, request)
         }
-        None => last_session_request(&mut conn, o.owner_id, &b).await?,
+        None => {
+            if direct {
+                let machine = default_machine(&mut conn, o.owner_id)
+                    .await?
+                    .or(sqlx::query_scalar(
+                        "select machine_id from machine_metrics order by observed_at desc limit 1",
+                    )
+                    .fetch_optional(&mut *conn)
+                    .await?);
+                let Some(machine) = machine else {
+                    return Err(ApiError::new(ErrorCode::MachineUnavailable));
+                };
+                let workdir = match &b.workdir {
+                    Some(workdir) => workdir.clone(),
+                    None => sqlx::query_scalar(
+                        "select workdir from conversations where id in (
+                            select id from conversations where owner_id=$1
+                            order by last_activity_at desc nulls last limit 1)",
+                    )
+                    .bind(o.owner_id)
+                    .fetch_optional(&mut *conn)
+                    .await?
+                    .unwrap_or_default(),
+                };
+                let parent: Option<(String, String, Option<String>)> = sqlx::query_as(
+                    "select harness,permission_mode,pending_settings->>'permission_mode' as pending_mode
+                      from conversations where owner_id=$1
+                      order by last_activity_at desc nulls last limit 1",
+                )
+                .bind(o.owner_id)
+                .fetch_optional(&mut *conn)
+                .await?;
+                let (parent_harness, parent_mode, pending_mode) =
+                    parent.unwrap_or_else(|| ("opencode".to_owned(), "owner".to_owned(), None));
+                let request = routing::RouteRequest {
+                    task_type: "__direct".to_owned(),
+                    level: b.level.clone(),
+                    parent_harness,
+                    parent_mode: crate::session_tools::spawn::parent_mode(
+                        &parent_mode,
+                        pending_mode.as_deref(),
+                    )
+                    .to_owned(),
+                    explicit_mode: None,
+                    workdir,
+                    remote: false,
+                };
+                (machine, request)
+            } else {
+                last_session_request(&mut conn, o.owner_id, &b).await?
+            }
+        }
     };
     let now = chrono::Utc::now();
     let headroom =
@@ -232,6 +351,110 @@ async fn preview(
         &mut conn, o.owner_id, machine, None, &s.guards, now,
     )
     .await?;
+    if direct {
+        let harness = b.harness.clone().unwrap_or_default();
+        let model = b.model.clone().unwrap_or_default();
+        let intent_input = b
+            .go_intent
+            .clone()
+            .unwrap_or_else(|| GoIntentInput::explicit(""));
+        intent_input
+            .validate_for(&harness, &model)
+            .map_err(|_| ApiError::new(ErrorCode::InvalidRequest))?;
+        let context = crate::session_tools::spawn::named_context_for_machine(
+            &mut conn,
+            &s.registry,
+            machine,
+            s.limits.stale_after,
+        )
+        .await
+        .map_err(|_| ApiError::new(ErrorCode::MachineUnavailable))?;
+        let direct_query = go_accounts::GoDirectQuery {
+            owner_id: o.owner_id,
+            machine_id: machine,
+            harness,
+            model,
+            effort: None,
+            intent: intent_input.to_intent(),
+            actor: Actor::Owner,
+            now,
+            stale: s.routing_stale,
+            request,
+        };
+        let mut tx = crate::db::begin(&s.pool).await?;
+        let preview = go_accounts::preview_direct_go_route_in_tx(&mut tx, &direct_query, &context)
+            .await
+            .map_err(map_go_preview_error)?;
+        let _ = tx.rollback().await;
+        let decision = preview.decision.clone().map_err(|error| match error {
+            routing::RouteError::UnknownTask { .. } => ApiError::new(ErrorCode::TaskTypeUnknown),
+            routing::RouteError::NoExecutor { considered, reset } => {
+                RouteRefusal::NoExecutor { considered, reset }.into()
+            }
+        })?;
+        let considered = decision.considered.clone();
+        return Ok(Json(RoutingPreviewView {
+            decision,
+            machine: headroom,
+            guard,
+            considered,
+            go: Some(go_accounts::preview_json(&preview)),
+        }));
+    }
+    let task_type = task_type.unwrap_or_default();
+    let intents = routing::candidate_intents(&policy, &task_type, b.go_intent.as_ref())
+        .map_err(|_| ApiError::new(ErrorCode::InvalidRequest))?;
+    let any_named = intents.iter().any(|intent| {
+        !matches!(
+            intent,
+            crate::session_tools::go_selection::AccountIntent::Absent
+        )
+    });
+    if any_named {
+        let task_policy = policy
+            .task_types
+            .get(&task_type)
+            .ok_or_else(|| ApiError::new(ErrorCode::TaskTypeUnknown))?;
+        let _ = task_policy;
+        let context = crate::session_tools::spawn::named_context_for_machine(
+            &mut conn,
+            &s.registry,
+            machine,
+            s.limits.stale_after,
+        )
+        .await
+        .map_err(|_| ApiError::new(ErrorCode::MachineUnavailable))?;
+        let query = go_accounts::GoRouteQuery {
+            owner_id: o.owner_id,
+            machine_id: machine,
+            request,
+            intents,
+            actor: Actor::Owner,
+            now,
+            stale: s.routing_stale,
+            force_busy: Vec::new(),
+            schedule_rules: None,
+        };
+        let mut tx = crate::db::begin(&s.pool).await?;
+        let preview = go_accounts::preview_go_route_in_tx(&mut tx, &query, &context)
+            .await
+            .map_err(map_go_preview_error)?;
+        let _ = tx.rollback().await;
+        let decision = preview.decision.clone().map_err(|error| match error {
+            routing::RouteError::UnknownTask { .. } => ApiError::new(ErrorCode::TaskTypeUnknown),
+            routing::RouteError::NoExecutor { considered, reset } => {
+                RouteRefusal::NoExecutor { considered, reset }.into()
+            }
+        })?;
+        let considered = decision.considered.clone();
+        return Ok(Json(RoutingPreviewView {
+            decision,
+            machine: headroom,
+            guard,
+            considered,
+            go: Some(go_accounts::preview_json(&preview)),
+        }));
+    }
     match routing::route_on_machine(
         &mut conn,
         o.owner_id,
@@ -251,6 +474,7 @@ async fn preview(
                 machine: headroom,
                 guard,
                 considered,
+                go: None,
             }))
         }
         Err(routing::RouteError::UnknownTask { .. }) => {
@@ -307,7 +531,7 @@ async fn last_session_request(
     let (parent_harness, parent_mode, pending_mode) =
         parent.unwrap_or_else(|| ("opencode".to_owned(), "owner".to_owned(), None));
     let request = routing::RouteRequest {
-        task_type: b.task_type.clone(),
+        task_type: b.task_type.clone().unwrap_or_default(),
         level: b.level.clone(),
         parent_harness,
         parent_mode: crate::session_tools::spawn::parent_mode(

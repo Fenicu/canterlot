@@ -78,6 +78,7 @@ fn revision_for(account: &str) -> Uuid {
 
 fn candidate(harness: &str, model: &str) -> Candidate {
     Candidate {
+        go_intent: None,
         harness: harness.to_owned(),
         model: model.to_owned(),
         effort: Some("medium".into()),

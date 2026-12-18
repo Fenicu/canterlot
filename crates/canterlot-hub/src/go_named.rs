@@ -37,10 +37,13 @@ use crate::quota_turns::{
     self, TurnAssignmentError, TurnBilling, TurnRegistration, TurnRegistrationOutcome, TurnState,
 };
 use crate::session::Registry;
-use crate::session_tools::go_selection::{BillingEvidence, EffectiveThresholds, TurnCost};
+use crate::session_tools::go_selection::{
+    AccountIntent, BillingEvidence, EffectiveThresholds, TurnCost,
+};
 
 /// Закрытый вид тарификации именованной операции.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum GoPricing {
     Free,
     Paid,
@@ -185,7 +188,7 @@ impl NamedValidationContext {
 /// Уже авторизованный #422 точный выбор аккаунта, профиля, ревизии, машины,
 /// харнесса, модели и цены. Модуль его не пересобирает и не подменяет: любое
 /// расхождение с текущим объявлением или сохранённой привязкой — отказ.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AuthorizedGoChoice {
     pub owner_id: Uuid,
     pub machine_id: Uuid,
@@ -688,6 +691,46 @@ pub(crate) async fn persist_command_policy_in_tx(
         crate::go_policy::GoPolicyError::Invalid(reason) => NamedError::Invalid(reason),
         _ => NamedError::PolicyDenied("command_policy"),
     })
+}
+
+/// Назначенная публичная учётная запись чата и признак того, что воркер уже
+/// подтвердил её старт в текущем исполнении и ревизии. Неподтверждённая выдача
+/// остаётся назначением, а не успешным запуском.
+pub async fn account_confirmation_in_tx(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+) -> Result<(Option<String>, bool), sqlx::Error> {
+    let row: Option<(String, bool)> = sqlx::query_as(
+        "select b.account,
+                exists(
+                  select 1
+                    from go_execution_bindings eb
+                    join executions e on e.id=eb.execution_id
+                     and e.conversation_id=eb.conversation_id
+                    join commands cmd on cmd.conversation_id=eb.conversation_id
+                     and cmd.execution_id=e.id
+                     and cmd.execution_generation=e.generation
+                     and cmd.kind='go_start'
+                     and cmd.delivery_state='completed'
+                     and cmd.result->>'started'='true'
+                   where eb.conversation_id=b.conversation_id
+                     and eb.execution_generation=e.generation
+                     and eb.machine_id=b.machine_id
+                     and eb.harness=b.harness
+                     and eb.account=b.account
+                     and eb.profile_id=b.profile_id
+                     and eb.binding_revision=b.current_binding_revision
+                     and e.state in ('running','stopping')
+                )
+           from go_chat_bindings b
+          where b.conversation_id=$1",
+    )
+    .bind(conversation_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(row.map_or((None, false), |(account, confirmed)| {
+        (Some(account), confirmed)
+    }))
 }
 
 pub async fn chat_binding_in_tx(
@@ -1810,6 +1853,107 @@ pub async fn steer_input_in_tx(
 /// Текущая эффективная модель чата обязана совпадать с моделью этой команды, а
 /// ожидающая смена модели закрывает автоматическое продолжение: сам пробуждающий
 /// ввод не начинает смену модели и не подменяет тариф.
+/// Выбор существующего именованного чата для входящего продолжения из другого
+/// инструмента: профиль и модель берутся из привязки чата, намерение — из
+/// последней принятой команды этого чата. Разовое согласие не переносится;
+/// действующие права проверит шов политики при сохранении новой команды.
+pub async fn continuation_target_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    conversation_id: Uuid,
+    context: &NamedValidationContext,
+) -> Result<(AuthorizedGoChoice, AccountIntent), NamedError> {
+    if owner_id.is_nil() || conversation_id.is_nil() {
+        return Err(NamedError::Invalid("invalid continuation identity"));
+    }
+    let chat = chat_binding_in_tx(&mut *conn, conversation_id)
+        .await?
+        .ok_or(NamedError::ConversationNotFound)?;
+    if chat.owner_id != owner_id {
+        return Err(NamedError::ConversationMismatch);
+    }
+    let Some(launch) = go_declarations::load_launch_set_in_tx(
+        &mut *conn,
+        owner_id,
+        chat.machine_id,
+        context.connection_id,
+        context.restore_generation,
+        &chat.harness,
+        &chat.account,
+    )
+    .await?
+    else {
+        return Err(NamedError::DeclarationMissing);
+    };
+    if launch.machine_id != chat.machine_id
+        || launch.harness != chat.harness
+        || launch.account != chat.account
+        || launch.profile_id != chat.profile_id
+        || launch.binding_revision != chat.current_binding_revision
+    {
+        return Err(NamedError::DeclarationChanged("chat_declaration"));
+    }
+    type ConversationRow = (Uuid, Uuid, String, String, Option<DateTime<Utc>>);
+    let row: Option<ConversationRow> = sqlx::query_as(
+        "select owner_id, machine_id, harness, model, trashed_at
+           from conversations where id=$1",
+    )
+    .bind(conversation_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((conv_owner, conv_machine, conv_harness, model, trashed)) = row else {
+        return Err(NamedError::ConversationNotFound);
+    };
+    if conv_owner != owner_id
+        || conv_machine != chat.machine_id
+        || conv_harness != chat.harness
+        || trashed.is_some()
+        || model.is_empty()
+    {
+        return Err(NamedError::ConversationMismatch);
+    }
+    let pricing = context
+        .authority
+        .resolve_price(&mut *conn, owner_id, &model)
+        .await?;
+    let choice = AuthorizedGoChoice::new(
+        owner_id,
+        chat.machine_id,
+        chat.harness.clone(),
+        chat.account.clone(),
+        chat.profile_id,
+        chat.current_binding_revision,
+        launch.account_revision,
+        launch.catalog_generation,
+        model,
+        pricing,
+    );
+    let intent: Option<String> = sqlx::query_scalar(
+        "select p.intent
+           from go_command_policies p
+           join commands c on c.id=p.command_id
+           left join inputs i
+             on i.command_id=c.id and i.conversation_id=p.conversation_id
+          where p.owner_id=$1 and p.conversation_id=$2
+            and (c.kind='go_start' or (c.kind='go_input' and i.state='accepted'))
+          order by c.created_at desc, p.command_id desc
+          limit 1",
+    )
+    .bind(owner_id)
+    .bind(conversation_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(intent) = intent else {
+        return Err(NamedError::PolicyDenied("go_intent_missing"));
+    };
+    let intent = match intent.as_str() {
+        "explicit" => AccountIntent::Explicit(chat.account),
+        "auto" => AccountIntent::Auto,
+        _ => return Err(NamedError::PolicyDenied("go_intent_missing")),
+    };
+    Ok((choice, intent))
+}
+
 pub(crate) async fn continuation_choice_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
