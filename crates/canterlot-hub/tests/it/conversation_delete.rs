@@ -296,6 +296,15 @@ async fn seed_everything(f: &Fixture, conversation: Uuid, machine: Uuid, group: 
         &[request, conversation, execution],
     )
     .await;
+    // Закрепление постоянных прав явного аккаунта уходит каскадом вместе с запросом.
+    exec(
+        pool,
+        "insert into go_request_permission_pins
+           (request_id,owner_id,account,auto_epoch,delegate_epoch)
+         values($1,$2,'seed-account',null,0)",
+        &[request, owner],
+    )
+    .await;
     exec(
         pool,
         "insert into runs(input_command_id,execution_id,conversation_id) values($1,$2,$3)",
