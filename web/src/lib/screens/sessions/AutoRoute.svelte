@@ -1,6 +1,9 @@
 <script lang="ts">
   // «Авто» новой сессии: тип задачи, уровень и выбор, который политика сделала бы сейчас.
   import { getRoutingPolicy, previewRouting } from '#lib/api/client.js';
+  import { withGoIntent } from '#lib/go/intent.js';
+  import { goRefusalText } from '#lib/go/text.js';
+  import type { GoChoice } from '#lib/go/types.js';
   import { errorText } from '#lib/api/errors.js';
   import { ApiError } from '#lib/api/http.js';
   import { effortLabel } from '#lib/format/labels.js';
@@ -19,7 +22,9 @@
     refresh = 0,
     titles,
     taskType = $bindable(''),
-    level = $bindable('medium')
+    level = $bindable('medium'),
+    goChoice = { kind: 'absent' },
+    ondecision = undefined
   }: {
     machineId: string;
     workdir: string;
@@ -31,15 +36,65 @@
     titles?: ModelTitles;
     taskType?: string;
     level?: string;
+    goChoice?: GoChoice;
+    ondecision?: (decision: RouteDecision | null) => void;
   } = $props();
 
   /** Набор пути не должен слать запрос на каждую букву. */
   const DEBOUNCE_MS = 300;
 
+  interface GoAccountTrace {
+    account?: string;
+    outcome?: string;
+    basis?: string | null;
+    refusal?: { code?: string; detail?: string } | null;
+    score?: {
+      M?: number;
+      K?: number;
+      margin?: number;
+      k?: number;
+      score?: number;
+      active_paid?: number;
+      awaiting_reflection_paid?: number;
+      unobserved?: number;
+    } | null;
+  }
+  interface GoCandidateTrace {
+    harness?: string;
+    model?: string;
+    account_intent?: string;
+    verdict?: string;
+    reason?: string;
+    selected_account?: string | null;
+    accounts?: GoAccountTrace[];
+  }
+  interface GoTrace {
+    turn_cost?: number;
+    selected?: { account?: string; pricing?: string; intent?: string; basis?: string } | null;
+    candidates?: GoCandidateTrace[];
+  }
+
   type Result =
-    | { kind: 'chosen'; decision: RouteDecision; violations: string[] }
+    | { kind: 'chosen'; decision: RouteDecision; violations: string[]; go: GoTrace | null }
     | { kind: 'refused'; candidates: Considered[] }
     | { kind: 'error'; text: string };
+
+  function parseGoTrace(value: unknown): GoTrace | null {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    const source = value as Record<string, unknown>;
+    const selected =
+      source.selected && typeof source.selected === 'object'
+        ? (source.selected as GoTrace['selected'])
+        : null;
+    const candidates = Array.isArray(source.candidates)
+      ? (source.candidates as GoCandidateTrace[])
+      : [];
+    return {
+      turn_cost: typeof source.turn_cost === 'number' ? source.turn_cost : undefined,
+      selected,
+      candidates
+    };
+  }
 
   let types = $state<{ key: string; title: string }[]>([]);
   let typesError = $state('');
@@ -65,12 +120,21 @@
       });
   });
 
+  const choiceKey = $derived(
+    goChoice.kind === 'explicit' ? `explicit:${goChoice.account}` : goChoice.kind
+  );
+
   $effect(() => {
     void revision;
     void refresh;
+    void choiceKey;
     const path = workdir.trim();
-    const body = { task_type: taskType, level, workdir: path || null, machine_id: machineId, permission_mode: permission || null };
+    const body = withGoIntent(
+      { task_type: taskType, level, workdir: path || null, machine_id: machineId, permission_mode: permission || null },
+      goChoice
+    );
     result = null;
+    untrack(() => ondecision?.(null));
     if (!body.machine_id || !body.task_type) return;
     // Ответ на прежний ввод, пришедший позже, не должен занять место нового.
     let current = true;
@@ -79,12 +143,21 @@
         const answer = await previewRouting(body);
         const decision = asDecision(answer.data.decision);
         const guard = answer.data.guard as { blocked?: boolean; violations?: string[] };
-        if (current && decision) result = { kind: 'chosen', decision, violations: guard.blocked ? (guard.violations ?? []) : [] };
+        if (current && decision) {
+          result = {
+            kind: 'chosen',
+            decision,
+            violations: guard.blocked ? (guard.violations ?? []) : [],
+            go: parseGoTrace(answer.data.go)
+          };
+          ondecision?.(decision);
+        }
       } catch (err) {
         if (!current) return;
         if (err instanceof ApiError && err.code === 'no_executor_available') {
           result = { kind: 'refused', candidates: (err.details as { candidates?: Considered[] } | undefined)?.candidates ?? [] };
         } else result = { kind: 'error', text: routeRefusalText(err, titles, 'Не удалось проверить маршрут') };
+        ondecision?.(null);
       }
     }, DEBOUNCE_MS);
     return () => {
@@ -117,11 +190,51 @@
   {#if !machineId}
     <p class="muted">Выберите машину, чтобы увидеть исполнителя</p>
   {:else if result?.kind === 'chosen'}
-    <p><span class="muted">Сейчас выберет</span> <strong>{chosenText(result.decision, titles)}</strong></p>
+    <p>
+      <span class="muted">Сейчас выберет</span> <strong>{chosenText(result.decision, titles)}</strong>
+      {#if result.decision.go_account}
+        <span data-role="auto-go-account"> · Подписка Go: <strong>{result.decision.go_account}</strong>{#if result.decision.go_pricing === 'free'} · бесплатно{/if}</span>
+      {/if}
+    </p>
     {#if result.violations.length > 0}
       <p class="warning">Машине не хватает ресурсов, сессия сейчас не создастся: {result.violations.map((item) => reasonText(item)).join('; ')}</p>
     {/if}
     {@render candidates(result.decision.considered)}
+    {#if result.go?.candidates && result.go.candidates.length > 0}
+      <details class="go-trace" data-role="auto-go-trace">
+        <summary>Подписки Go{result.go.turn_cost != null ? ` · запас на ход ${result.go.turn_cost}` : ''}</summary>
+        {#each result.go.candidates as candidate, index (index)}
+          <div class="go-candidate" data-go-model={candidate.model ?? ''}>
+            <span>{candidate.model ?? ''}</span>
+            {#if candidate.selected_account}<strong>· {candidate.selected_account}</strong>{/if}
+            {#if candidate.accounts && candidate.accounts.length > 0}
+              <ul>
+                {#each candidate.accounts as account, accountIndex (accountIndex)}
+                  <li data-go-account={account.account ?? ''} data-go-outcome={account.outcome ?? ''}>
+                    <span>{account.account ?? ''}</span>
+                    <span class="muted">
+                      {account.outcome === 'selected'
+                        ? account.basis === 'explicit'
+                          ? 'выбрана явно'
+                          : account.basis === 'auto_free'
+                            ? 'выбрана в бесплатном Авто'
+                            : 'выбрана в Авто'
+                        : 'отклонена'}
+                    </span>
+                    {#if account.score}
+                      <span class="muted">запас {account.score.M ?? account.score.margin ?? '—'}, K {account.score.K ?? account.score.k ?? '—'}, оценка {account.score.score ?? '—'}</span>
+                    {/if}
+                    {#if account.refusal?.code}
+                      <span class="why">{goRefusalText(account.refusal.code)}</span>
+                    {/if}
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+          </div>
+        {/each}
+      </details>
+    {/if}
   {:else if result?.kind === 'refused'}
     <p class="warning">Сейчас ни один исполнитель не подходит</p>
     {@render candidates(result.candidates)}
@@ -144,4 +257,8 @@
   .verdict { color: var(--secondary); font-size: var(--fs-sm); }
   li[data-verdict='chosen'] .verdict { color: var(--success); }
   .why { flex-basis: 100%; color: var(--secondary); font-size: var(--fs-sm); overflow-wrap: anywhere; }
+  .go-trace { display: flex; flex-direction: column; gap: var(--s2); min-width: 0; }
+  .go-trace ul { display: flex; flex-direction: column; gap: var(--s1); margin: var(--s0); padding-left: var(--s6); }
+  .go-trace li { display: flex; flex-wrap: wrap; gap: var(--s1) var(--s3); align-items: baseline; }
+  .go-candidate { display: flex; flex-direction: column; gap: var(--s1); min-width: 0; }
 </style>

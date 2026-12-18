@@ -20,6 +20,7 @@ import { errorText } from "#lib/api/errors.js";
 import { intents } from "#lib/ops/intent.js";
 import { imageSize } from "#lib/composer/imageEdit/decode.js";
 import { EDITABLE_MIMES, editableSize, type Size } from "#lib/composer/imageEdit/model.js";
+import { GO_ATTACHMENT_REFUSAL, goBindingOf } from "#lib/goBinding.js";
 
 const MAX_GOAL_OBJECTIVE_BYTES = 2048;
 
@@ -317,6 +318,12 @@ export class ComposerModel {
     // 0. Файл не загрузился: без него сообщение ушло бы молча неполным.
     if (uploadsList.some((u) => u.phase === "failed")) {
       return { ok: false, reason: "Файл не загрузился: повторите или уберите его" };
+    }
+
+    // Именованный чат Go не принимает вложения: текст и файлы остаются в поле,
+    // а сообщение не уходит в обычный путь.
+    if (goBindingOf(this.deps.chat.detail).account && activeUploads.length > 0) {
+      return { ok: false, reason: GO_ATTACHMENT_REFUSAL };
     }
 
     // 1. Пустой ввод без вложений

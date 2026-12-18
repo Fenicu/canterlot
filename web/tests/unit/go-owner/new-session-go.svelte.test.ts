@@ -1,0 +1,614 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { flushSync, mount, tick, unmount } from 'svelte';
+import NewSession from '#lib/screens/sessions/NewSession.svelte';
+import { ApiError } from '#lib/api/http.js';
+import type { GoAccountsView } from '#lib/go/types.js';
+import type { ListRow } from '#lib/stores/list.svelte.js';
+import { M1, MODEL, twoAccountsView } from './fixtures.js';
+
+const DEEPSEEK_TITLE = 'DeepSeek V4.1 Flash';
+
+const mocks = vi.hoisted(() => ({
+  previewRouting: vi.fn(),
+  getGoAccounts: vi.fn(),
+  bodies: [] as Record<string, unknown>[],
+  run: vi.fn(),
+  goto: vi.fn(async () => undefined),
+  state: {
+    ambientModels: [] as { id: string; title: string; efforts: string[] }[],
+    claudeModels: [{ id: 'opus', title: 'Opus', efforts: ['low', 'high'] }],
+    previous: null as Partial<ListRow> | null
+  }
+}));
+
+vi.mock('$app/state', () => ({ page: { url: new URL('https://chat.test/sessions/new') } }));
+vi.mock('$app/navigation', () => ({ goto: mocks.goto }));
+vi.mock('$app/paths', () => ({ resolve: (path: string) => path }));
+vi.mock('#lib/go/api.js', () => ({
+  getGoAccounts: mocks.getGoAccounts,
+  goAccountsUnavailable: (err: unknown) =>
+    Boolean(err && typeof err === 'object' && [404, 405].includes((err as { status?: number }).status ?? 0))
+}));
+vi.mock('#lib/api/client.js', () => ({
+  recentWorkdirs: vi.fn(async () => ({ data: { workdirs: [] } })),
+  suggestWorkdirs: vi.fn(async () => ({ data: { suggestions: [] } })),
+  claudeHistories: vi.fn(async () => ({ data: { histories: [] } })),
+  listPresets: vi.fn(async () => ({ data: [] })),
+  getRoutingPolicy: vi.fn(async () => ({
+    data: {
+      policy: null,
+      revision: 0,
+      builtin: { task_types: { bugfix: { title: 'Исправление' } } }
+    }
+  })),
+  previewRouting: mocks.previewRouting
+}));
+vi.mock('#lib/api/config.js', () => ({ loadConfig: vi.fn(async () => ({ defaults: {} })) }));
+vi.mock('#lib/app/browser.js', () => ({
+  browserRuntime: async () => ({
+    machines: {
+      items: new Map([
+        [
+          M1,
+          {
+            id: M1,
+            name: 'workstation',
+            availability: 'ready',
+            home_dir: '/srv/demo',
+            capabilities: ['pilot_v1'],
+            harnesses: [
+              {
+                id: 'claude_code',
+                title: 'Claude Code',
+                provider: 'claude',
+                permission_modes: ['bypass', 'ask'],
+                models: mocks.state.claudeModels
+              },
+              {
+                id: 'opencode',
+                title: 'OpenCode',
+                provider: 'opencode',
+                permission_modes: ['owner', 'bypass'],
+                models: mocks.state.ambientModels
+              },
+              {
+                id: 'pi',
+                title: 'Pi',
+                provider: 'pi',
+                permission_modes: ['owner', 'bypass'],
+                models: []
+              }
+            ]
+          }
+        ]
+      ])
+    },
+    list: {
+      presets: [],
+      status: 'live',
+      items: new Map(
+        mocks.state.previous?.id ? [[mocks.state.previous.id, mocks.state.previous]] : []
+      ),
+      routingRevision: 0
+    },
+    journal: {
+      ops: new Map(),
+      begin: async (kind: string, body: Record<string, unknown>, opts: { key: string }) => {
+        mocks.bodies.push(body);
+        return { key: opts.key, kind, body, state: 'saving' };
+      },
+      run: mocks.run,
+      discard() {}
+    }
+  })
+}));
+
+function decision(goAccount: string | null = 'go-primary') {
+  return {
+    policy_revision: 3,
+    task_type: 'bugfix',
+    level: 'medium',
+    harness: 'opencode',
+    model: MODEL,
+    effort: 'high',
+    nudge: false,
+    ...(goAccount ? { go_account: goAccount, go_pricing: 'paid', go_basis: 'auto_paid', go_intent: 'auto' } : {}),
+    considered: []
+  };
+}
+
+function previewBody(body: Record<string, unknown>) {
+  const go = body.go_intent as { kind?: string; account?: string } | undefined;
+  return {
+    data: {
+      decision: decision(),
+      considered: [],
+      machine: { stale: false },
+      guard: { stale: false, blocked: false, violations: [] },
+      go: {
+        policy_revision: 3,
+        turn_cost: 5,
+        selected: {
+          account: 'go-primary',
+          harness: 'opencode',
+          model: MODEL,
+          pricing: 'paid',
+          intent: go?.kind ?? 'auto',
+          basis: go?.kind === 'explicit' ? 'explicit' : 'auto_paid'
+        },
+        candidates: [
+          {
+            harness: 'opencode',
+            model: MODEL,
+            account_intent: go?.kind === 'explicit' ? `explicit:${go.account}` : 'auto',
+            verdict: 'chosen',
+            reason: '',
+            selected_account: 'go-primary',
+            accounts: [
+              {
+                account: 'go-primary',
+                outcome: 'chosen',
+                reason: '',
+                score: {
+                  M: 60,
+                  K: 5,
+                  score: 55,
+                  active_paid: 0,
+                  awaiting_reflection_paid: 0,
+                  unobserved: 0
+                }
+              }
+            ]
+          }
+        ]
+      }
+    }
+  };
+}
+
+let instance: ReturnType<typeof mount> | undefined;
+
+async function settle(): Promise<void> {
+  for (let i = 0; i < 6; i += 1) {
+    await vi.advanceTimersByTimeAsync(400);
+    await tick();
+  }
+  flushSync();
+}
+
+async function open(props: Record<string, unknown> = {}): Promise<HTMLElement> {
+  const target = document.createElement('div');
+  document.body.appendChild(target);
+  instance = mount(NewSession, { target, props: { goEnabled: true, ...props } as never });
+  await settle();
+  return target;
+}
+
+const radio = (target: HTMLElement, value: string) =>
+  target.querySelector<HTMLInputElement>(`input[type="radio"][value="${value}"]`)!;
+
+function selectOf(target: HTMLElement, label: string): HTMLSelectElement | null {
+  const node = [...target.querySelectorAll('label')].find((item) => item.textContent?.trim() === label);
+  return node ? target.querySelector<HTMLSelectElement>(`#${CSS.escape(node.htmlFor)}`) : null;
+}
+
+async function choose(select: HTMLSelectElement | null, value: string): Promise<void> {
+  expect(select).not.toBeNull();
+  select!.value = value;
+  select!.dispatchEvent(new Event('change', { bubbles: true }));
+  await settle();
+}
+
+async function pick(target: HTMLElement, harness: string): Promise<void> {
+  radio(target, harness).click();
+  await settle();
+}
+
+function pickerSelect(target: HTMLElement): HTMLSelectElement | null {
+  return target.querySelector<HTMLSelectElement>('[data-go-picker] select');
+}
+
+const button = (target: HTMLElement, text: string) =>
+  [...target.querySelectorAll('button')].find((item) => item.textContent?.trim() === text)!;
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  mocks.bodies.length = 0;
+  mocks.state.ambientModels = [];
+  mocks.state.previous = null;
+  mocks.getGoAccounts.mockReset();
+  mocks.getGoAccounts.mockResolvedValue({ data: twoAccountsView() satisfies GoAccountsView });
+  mocks.previewRouting.mockReset();
+  mocks.previewRouting.mockImplementation(async (body: Record<string, unknown>) => previewBody(body));
+  mocks.run.mockReset();
+  mocks.run.mockImplementation(async (op: { state: string; result?: unknown }) => {
+    op.state = 'committed';
+    op.result = { conversation_id: 'conv-new' };
+  });
+});
+
+afterEach(() => {
+  if (instance) unmount(instance);
+  instance = undefined;
+  document.body.replaceChildren();
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+describe('sessions/new Go picker', () => {
+  it('shows both same-model accounts on Pi, only A on OpenCode, and sends explicit without account null', async () => {
+    const target = await open();
+    expect(selectOf(target, 'Модель')).not.toBeNull();
+
+    await pick(target, 'pi');
+    await choose(selectOf(target, 'Модель'), MODEL);
+    await choose(selectOf(target, 'Усилие'), 'high');
+    const piPicker = pickerSelect(target);
+    expect(piPicker).not.toBeNull();
+    expect([...piPicker!.options].map((option) => option.value)).toEqual([
+      'absent',
+      'explicit:go-primary',
+      'explicit:go-pi',
+      'auto'
+    ]);
+    expect(target.textContent).toContain('Проектный конфиг OpenCode отключён');
+
+    await pick(target, 'opencode');
+    const opencodePicker = pickerSelect(target);
+    expect(opencodePicker).not.toBeNull();
+    expect([...opencodePicker!.options].map((option) => option.value)).toEqual([
+      'absent',
+      'explicit:go-primary',
+      'auto'
+    ]);
+    await choose(opencodePicker, 'explicit:go-primary');
+    button(target, 'Создать').click();
+    await settle();
+    expect(mocks.bodies).toHaveLength(1);
+    expect(mocks.bodies[0]).toMatchObject({
+      machine_id: M1,
+      harness: 'opencode',
+      model: MODEL,
+      effort: 'high',
+      go_intent: { kind: 'explicit', account: 'go-primary' },
+      start: true
+    });
+    expect(JSON.stringify(mocks.bodies[0]!.go_intent)).not.toContain('null');
+  });
+
+  it('does not implicitly choose Go from a previous session or its assigned account', async () => {
+    mocks.state.ambientModels = [{ id: MODEL, title: DEEPSEEK_TITLE, efforts: ['medium', 'high'] }];
+    mocks.state.previous = {
+      id: 'prev-go',
+      title: 'Прошлый именованный чат',
+      title_source: 'user',
+      color: null,
+      pinned: false,
+      archived: false,
+      groups: [],
+      group_pins: [],
+      parent_id: null,
+      spawn_depth: 0,
+      machine: { id: M1, name: 'workstation' },
+      harness: { id: 'opencode', title: 'OpenCode', provider: 'opencode' },
+      workdir: '/srv/demo',
+      created_at: '2026-12-17T09:00:00.000Z',
+      model: MODEL,
+      effort: 'high',
+      permission_mode: 'bypass',
+      activity: { state: 'idle', evidence: {} },
+      unread_count: 0,
+      queue: { queued: 0, pause_reasons: [], hold_reasons: [] },
+      crunch: { enabled: false },
+      last_activity_at: null,
+      go_account: 'go-primary',
+      go_confirmed: true
+    };
+    const target = await open();
+    const edit = target.querySelector<HTMLButtonElement>('[data-role="new-session-summary"] + button');
+    if (edit) {
+      edit.click();
+      await settle();
+    }
+    const picker = pickerSelect(target);
+    expect(picker).not.toBeNull();
+    expect(picker!.value).toBe('absent');
+    button(target, 'Создать').click();
+    await settle();
+    expect(mocks.bodies).toHaveLength(1);
+    expect('go_intent' in mocks.bodies[0]!).toBe(false);
+    expect(mocks.bodies[0]!.start).toBe(true);
+  });
+
+  it('hides the Go picker for another provider even after an explicit choice', async () => {
+    const target = await open();
+    await pick(target, 'opencode');
+    await choose(selectOf(target, 'Модель'), MODEL);
+    await choose(selectOf(target, 'Усилие'), 'high');
+    await choose(pickerSelect(target), 'explicit:go-primary');
+    expect(pickerSelect(target)).not.toBeNull();
+
+    await pick(target, 'claude_code');
+    await choose(selectOf(target, 'Модель'), 'opus');
+    await choose(selectOf(target, 'Усилие'), 'high');
+    expect(pickerSelect(target)).toBeNull();
+  });
+
+  it('requires an explicit Go choice for a model only declared by a named profile', async () => {
+    const target = await open();
+    await pick(target, 'opencode');
+    await choose(selectOf(target, 'Модель'), MODEL);
+    await choose(selectOf(target, 'Усилие'), 'high');
+
+    const create = button(target, 'Создать');
+    expect(create.disabled).toBe(true);
+    expect(target.textContent).toContain('Выберите подписку Go');
+    expect(pickerSelect(target)!.value).toBe('absent');
+
+    await choose(pickerSelect(target), 'explicit:go-primary');
+    expect(button(target, 'Создать').disabled).toBe(false);
+    button(target, 'Создать').click();
+    await settle();
+    expect(mocks.bodies[0]!.go_intent).toEqual({ kind: 'explicit', account: 'go-primary' });
+  });
+
+  it('rejects a mismatched explicit choice until the owner edits it', async () => {
+    const target = await open();
+    await pick(target, 'pi');
+    await choose(selectOf(target, 'Модель'), MODEL);
+    await choose(selectOf(target, 'Усилие'), 'high');
+    await choose(pickerSelect(target), 'explicit:go-pi');
+
+    await pick(target, 'opencode');
+    expect(pickerSelect(target)).not.toBeNull();
+    expect(pickerSelect(target)!.value).toBe('explicit:go-pi');
+    expect(button(target, 'Создать').disabled).toBe(true);
+    expect(target.textContent).toContain('не подходит');
+    expect(mocks.bodies).toEqual([]);
+
+    await choose(pickerSelect(target), 'explicit:go-primary');
+    expect(button(target, 'Создать').disabled).toBe(false);
+    button(target, 'Создать').click();
+    await settle();
+    expect(mocks.bodies[0]!.go_intent).toEqual({ kind: 'explicit', account: 'go-primary' });
+  });
+
+  it('preserves an explicit choice across a transient failure and ignores a stale inventory response', async () => {
+    const stale = Promise.withResolvers<{ data: GoAccountsView }>();
+    mocks.getGoAccounts.mockResolvedValueOnce({ data: twoAccountsView() });
+    mocks.getGoAccounts.mockReturnValueOnce(stale.promise);
+    mocks.getGoAccounts.mockResolvedValueOnce({ data: twoAccountsView() });
+
+    const target = await open();
+    await pick(target, 'opencode');
+    await choose(selectOf(target, 'Модель'), MODEL);
+    await choose(selectOf(target, 'Усилие'), 'high');
+    await choose(pickerSelect(target), 'explicit:go-primary');
+
+    const unavailable = new ApiError(
+      409,
+      'invalid_state',
+      'declaration changed',
+      'browser',
+      'never',
+      'c-1',
+      { reason: 'go_declaration_changed' }
+    );
+    mocks.run.mockRejectedValueOnce(unavailable);
+    button(target, 'Создать').click();
+    await settle();
+    // Обновление инвентаря временно не удалось: прежний снимок и выбор остаются пригодны.
+    expect(pickerSelect(target)).not.toBeNull();
+    expect(pickerSelect(target)!.value).toBe('explicit:go-primary');
+    expect(button(target, 'Создать').disabled).toBe(false);
+
+    mocks.run.mockRejectedValueOnce(unavailable);
+    button(target, 'Создать').click();
+    await settle();
+    expect(mocks.getGoAccounts).toHaveBeenCalledTimes(3);
+    // Запоздалый пустой ответ первого обновления не стирает более новый снимок.
+    stale.resolve({ data: { accounts: [], notice: '', turn_cost: { turn_cost: 5, revision: 1 } } });
+    await settle();
+    expect(pickerSelect(target)).not.toBeNull();
+    expect(pickerSelect(target)!.value).toBe('explicit:go-primary');
+    expect([...pickerSelect(target)!.options].map((option) => option.value)).toContain(
+      'explicit:go-primary'
+    );
+    expect(button(target, 'Создать').disabled).toBe(false);
+  });
+
+  it('shows the route Go picker after a Go preview, sends go_intent to preview and create, and never invents a separate candidate choice', async () => {
+    mocks.state.ambientModels = [{ id: MODEL, title: DEEPSEEK_TITLE, efforts: ['medium', 'high'] }];
+    const target = await open();
+    await pick(target, 'auto');
+    const preview = target.querySelector<HTMLElement>('[data-role="auto-preview"]')!;
+    expect(preview.textContent).toContain('go-primary');
+    expect(preview.textContent).toContain('запас на ход');
+    expect(preview.textContent).not.toContain('стоимость');
+    const picker = pickerSelect(target);
+    expect(picker).not.toBeNull();
+    expect(mocks.previewRouting).toHaveBeenCalled();
+    expect('go_intent' in mocks.previewRouting.mock.calls[0]![0]!).toBe(false);
+
+    await choose(picker, 'explicit:go-primary');
+    const lastPreview = mocks.previewRouting.mock.calls.at(-1)![0] as Record<string, unknown>;
+    expect(lastPreview.go_intent).toEqual({ kind: 'explicit', account: 'go-primary' });
+
+    button(target, 'Создать').click();
+    await settle();
+    expect(mocks.bodies).toHaveLength(1);
+    expect(mocks.bodies[0]).toMatchObject({
+      machine_id: M1,
+      workdir: '/srv/demo',
+      route: { task_type: 'bugfix', level: 'medium' },
+      go_intent: { kind: 'explicit', account: 'go-primary' },
+      start: true
+    });
+    for (const key of ['harness', 'model', 'effort']) {
+      expect(key in mocks.bodies[0]!).toBe(false);
+    }
+  });
+
+  it('keeps an explicit route override visible and sends it when a mixed rule falls back to a non-Go winner', async () => {
+    mocks.state.ambientModels = [{ id: MODEL, title: DEEPSEEK_TITLE, efforts: ['medium', 'high'] }];
+    mocks.previewRouting.mockImplementation(async (body: Record<string, unknown>) => {
+      const intent = body.go_intent as { kind?: string } | undefined;
+      if (intent) {
+        return {
+          data: {
+            decision: {
+              policy_revision: 3,
+              task_type: 'bugfix',
+              level: body.level ?? 'medium',
+              harness: 'claude_code',
+              model: 'opus',
+              effort: 'high',
+              nudge: false,
+              considered: []
+            },
+            considered: [],
+            machine: { stale: false },
+            guard: { stale: false, blocked: false, violations: [] },
+            go: null
+          }
+        };
+      }
+      return previewBody(body);
+    });
+    const target = await open();
+    await pick(target, 'auto');
+    expect(pickerSelect(target)).not.toBeNull();
+    await choose(pickerSelect(target), 'explicit:go-primary');
+    expect(mocks.previewRouting.mock.calls.at(-1)![0]).toMatchObject({
+      go_intent: { kind: 'explicit', account: 'go-primary' }
+    });
+    const picker = pickerSelect(target);
+    expect(picker).not.toBeNull();
+    expect(picker!.value).toBe('explicit:go-primary');
+    expect([...picker!.options].map((option) => option.value)).toContain('absent');
+    button(target, 'Создать').click();
+    await settle();
+    expect(mocks.bodies).toHaveLength(1);
+    expect(mocks.bodies[0]).toMatchObject({
+      route: { task_type: 'bugfix', level: 'medium' },
+      go_intent: { kind: 'explicit', account: 'go-primary' },
+      start: true
+    });
+  });
+
+  it('sends the same route override while a newer preview is still pending', async () => {
+    mocks.state.ambientModels = [{ id: MODEL, title: DEEPSEEK_TITLE, efforts: ['medium', 'high'] }];
+    const pending = Promise.withResolvers<unknown>();
+    mocks.previewRouting.mockImplementation(async (body: Record<string, unknown>) => {
+      const intent = body.go_intent as { kind?: string } | undefined;
+      if (intent && body.level === 'high') return pending.promise;
+      if (intent) {
+        return {
+          data: {
+            decision: {
+              policy_revision: 3,
+              task_type: 'bugfix',
+              level: body.level ?? 'medium',
+              harness: 'claude_code',
+              model: 'opus',
+              effort: 'high',
+              nudge: false,
+              considered: []
+            },
+            considered: [],
+            machine: { stale: false },
+            guard: { stale: false, blocked: false, violations: [] },
+            go: null
+          }
+        };
+      }
+      return previewBody(body);
+    });
+    const target = await open();
+    await pick(target, 'auto');
+    await choose(pickerSelect(target), 'explicit:go-primary');
+    await choose(selectOf(target, 'Уровень'), 'high');
+    expect(mocks.previewRouting.mock.calls.at(-1)![0]).toMatchObject({
+      level: 'high',
+      go_intent: { kind: 'explicit', account: 'go-primary' }
+    });
+    button(target, 'Создать').click();
+    await settle();
+    expect(mocks.bodies).toHaveLength(1);
+    expect(mocks.bodies[0]).toMatchObject({
+      route: { task_type: 'bugfix', level: 'high' },
+      go_intent: { kind: 'explicit', account: 'go-primary' },
+      start: true
+    });
+    pending.resolve({ data: {} });
+    await settle();
+  });
+
+  it('allows a stored-policy named-only routed winner without forcing an override or claiming legacy', async () => {
+    const target = await open();
+    await pick(target, 'auto');
+    const preview = target.querySelector<HTMLElement>('[data-role="auto-preview"]')!;
+    expect(preview.textContent).toContain('go-primary');
+    expect(target.textContent).not.toContain('Прежний путь');
+    expect(button(target, 'Создать').disabled).toBe(false);
+    button(target, 'Создать').click();
+    await settle();
+    expect(mocks.bodies).toHaveLength(1);
+    expect(mocks.bodies[0]).toMatchObject({
+      route: { task_type: 'bugfix', level: 'medium' },
+      start: true
+    });
+    expect('go_intent' in mocks.bodies[0]!).toBe(false);
+  });
+
+  it('preserves a named-only explicit model and selection when a refresh drops its declaration', async () => {
+    mocks.state.ambientModels = [{ id: 'ambient/other', title: 'Другая', efforts: ['medium', 'high'] }];
+    const target = await open();
+    await pick(target, 'opencode');
+    await choose(selectOf(target, 'Модель'), MODEL);
+    await choose(selectOf(target, 'Усилие'), 'high');
+    await choose(pickerSelect(target), 'explicit:go-primary');
+
+    const dropped = structuredClone(twoAccountsView());
+    for (const item of dropped.accounts) item.consumers = [];
+    mocks.getGoAccounts.mockResolvedValueOnce({ data: dropped });
+    mocks.run.mockRejectedValueOnce(
+      new ApiError(409, 'invalid_state', 'declaration changed', 'browser', 'never', 'c-2', {
+        reason: 'go_declaration_changed'
+      })
+    );
+    button(target, 'Создать').click();
+    await settle();
+    expect(selectOf(target, 'Модель')!.value).toBe(MODEL);
+    expect(pickerSelect(target)).not.toBeNull();
+    expect(pickerSelect(target)!.value).toBe('explicit:go-primary');
+    expect(button(target, 'Создать').disabled).toBe(true);
+    expect(target.textContent).toContain('не подходит');
+  });
+
+  it('requires Go when the ambient catalog does not support the exact declared effort', async () => {
+    mocks.state.ambientModels = [{ id: MODEL, title: DEEPSEEK_TITLE, efforts: ['medium'] }];
+    const target = await open();
+    await pick(target, 'opencode');
+    await choose(selectOf(target, 'Модель'), MODEL);
+    await choose(selectOf(target, 'Усилие'), 'high');
+    expect(button(target, 'Создать').disabled).toBe(true);
+    expect(target.textContent).toContain('Выберите подписку Go');
+    await choose(pickerSelect(target), 'explicit:go-primary');
+    expect(button(target, 'Создать').disabled).toBe(false);
+    button(target, 'Создать').click();
+    await settle();
+    expect(mocks.bodies[0]!.go_intent).toEqual({ kind: 'explicit', account: 'go-primary' });
+  });
+
+  it('stays on the legacy path without extra requests when the Go gate is off', async () => {
+    mocks.state.ambientModels = [{ id: MODEL, title: DEEPSEEK_TITLE, efforts: ['medium', 'high'] }];
+    mocks.getGoAccounts.mockClear();
+    const target = await open({ goEnabled: false });
+    await pick(target, 'opencode');
+    await choose(selectOf(target, 'Модель'), MODEL);
+    await choose(selectOf(target, 'Усилие'), 'high');
+    expect(mocks.getGoAccounts).not.toHaveBeenCalled();
+    expect(pickerSelect(target)).toBeNull();
+  });
+});

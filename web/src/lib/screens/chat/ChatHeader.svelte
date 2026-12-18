@@ -42,6 +42,7 @@
 	import { limitResetAt } from '#lib/screens/sessions/snooze.js';
 	import { heldQueueAction, heldQueueLine } from '#lib/screens/sessions/heldQueue.js';
 	import { sessionJobsText } from '#lib/screens/sessions/sessionJobs.js';
+	import { goBindingLong, goBindingOf } from '#lib/goBinding.js';
 
 	interface DetailLike {
 		title?: string;
@@ -166,6 +167,7 @@
 	}
 
 	const detail = $derived(chat.detail as DetailLike | null);
+	const goBinding = $derived(goBindingOf(chat.detail));
 	const parentId = $derived(((chat.detail as AcceptDetail | null)?.parent_id) ?? null);
 	const accept = $derived(acceptView(chat.detail as AcceptDetail | null));
 	const settings = $derived(chat.settings as SettingsLike | null);
@@ -400,6 +402,9 @@
 			</div>
 			{#if jobLine}
 				<p class="header-status job-line" role="status" data-role="header-jobs" title={jobLine}>{jobLine}</p>
+			{/if}
+			{#if goBinding.account}
+				<p class="header-status go-binding" role="status" data-role="go-binding" data-go-account={goBinding.account} data-go-confirmed={goBinding.confirmed ? 'true' : 'false'} title={goBindingLong(goBinding)}>{goBindingLong(goBinding)}</p>
 			{/if}
 			{#if goal && goalStateView}
 				<button type="button" class="goal-row" data-role="goal-state-line" data-tone={goalStateView.tone}
@@ -1008,4 +1013,5 @@
 		text-decoration: underline;
 		text-underline-offset: var(--s1);
 	}
+	.go-binding { overflow-wrap: anywhere; }
 </style>

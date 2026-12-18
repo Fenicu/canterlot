@@ -113,7 +113,7 @@
       <span class="l2">
         <span class="activity" data-tone={line.tone} data-preview={line.preview ? '' : undefined}>
           <span class="sr-only">{vendor ? VENDOR_TITLES[vendor] : ''}</span>
-          {#if line.who}<span class="who" title={modelNote}>{line.who}</span><span class="sep" aria-hidden="true">·</span>{/if}{#if line.live}<span class="live" aria-hidden="true"></span>{/if}<span class="text" use:swapOn={{ text: line.text, key: `${mark.state}:${line.tone}` }}></span>
+          {#if line.who}<span class="who" title={modelNote}>{line.who}</span><span class="sep" aria-hidden="true">·</span>{/if}{#if line.live}<span class="live" aria-hidden="true"></span>{/if}<span class="text" use:swapOn={{ text: item.go_account ? `${item.go_confirmed ? 'подтверждено' : 'ждёт'} ${item.go_account} ${line.text}` : line.text, key: `${mark.state}:${line.tone}` }}></span>
         </span>
         {#if depth > 0 && item.working_ms && !line.timed}
           <span class="worked" data-worked title={`работала ${fmt.durationCoarse(item.working_ms)}`}><span class="sr-only">{workedPrefix}</span>{fmt.durationCoarse(item.working_ms)}</span>

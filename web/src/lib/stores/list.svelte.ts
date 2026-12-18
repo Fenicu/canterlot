@@ -85,6 +85,10 @@ export interface ListRow {
   routing?: unknown;
   /** Начало последнего ответа агента без разметки; `null` — ответа ещё нет. */
   preview?: string | null;
+  /** Назначенная публичная подписка OpenCode Go; пусто у прежнего пути. */
+  go_account?: string | null;
+  /** Воркер уже подтвердил старт назначенной подписки. */
+  go_confirmed?: boolean;
 }
 
 export interface GroupCount {
@@ -403,12 +407,15 @@ export class ListStore {
       kind === "conversation_updated" &&
       event.kind === "conversation_updated"
     ) {
-      const row = this.items.get(event.payload.id);
+      const p = event.payload;
+      const row = this.items.get(p.id);
       if (row) {
-        copyAttributes(row, event.payload);
+        copyAttributes(row, p);
+        if ("go_account" in p) row.go_account = p.go_account;
+        if ("go_confirmed" in p) row.go_confirmed = !!p.go_confirmed;
         this.items.set(row.id, { ...row });
-      } else this.items.set(event.payload.id, rowFromUpdated(event.payload));
-      this.counts = event.payload.counts;
+      } else this.items.set(p.id, rowFromUpdated(p));
+      this.counts = p.counts;
       return;
     }
     if (kind === "conversation_deleted" && event.kind === "conversation_deleted") {
@@ -622,6 +629,8 @@ function rowFromCreated(payload: {
   queue: ListRow["queue"];
   crunch: { enabled: boolean };
   last_activity_at: string | null;
+  go_account?: string | null;
+  go_confirmed?: boolean;
 }): ListRow {
   return {
     parent_id: null,
@@ -650,6 +659,8 @@ function rowFromUpdated(payload: {
   created_at: string;
   parent_id?: string | null;
   spawn_depth?: number;
+  go_account?: string | null;
+  go_confirmed?: boolean;
 }): ListRow {
   return {
     parent_id: null,

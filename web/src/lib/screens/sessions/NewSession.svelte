@@ -17,7 +17,13 @@
   import StepUpPrompt from '#lib/auth/StepUpPrompt.svelte';
   import { authApi } from '#lib/auth/api.js';
   import { ApiError } from '#lib/api/http.js';
-  import { catalogTitles } from '#lib/routing/decision.js';
+  import { catalogTitles, type RouteDecision } from '#lib/routing/decision.js';
+  import GoSubscriptionPicker from '#lib/go/GoSubscriptionPicker.svelte';
+  import { getGoAccounts, goAccountsUnavailable } from '#lib/go/api.js';
+  import { goControlsEnabled } from '#lib/go/release.js';
+  import { goDeclaredModels, goOffersFor } from '#lib/go/inventory.js';
+  import type { GoAccountsView, GoChoice, GoConsumerScope } from '#lib/go/types.js';
+  import { GO_ISOLATION_NOTE, goScopeFor, isGoCandidate, mergeGoModels } from '#lib/goBinding.js';
   import { DEFAULT_PERMISSION_MODE, effortLabel, permissionLabel, permissionPickerHint } from '#lib/format/labels.js';
   import Button from '#lib/ui/Button.svelte';
   import Segmented from '#lib/ui/Segmented.svelte';
@@ -32,6 +38,8 @@
   import WorkdirField from './WorkdirField.svelte';
   import { BUILTIN_PRESETS, sortPresets } from '../presets/presetsModel.js';
   import { sessionMachines } from '../machines/runner.js';
+
+  let { goEnabled = goControlsEnabled() }: { goEnabled?: boolean } = $props();
 
   const touch = isTouchPrimary();
   let runtime = $state<Runtime | null>(null);
@@ -64,6 +72,13 @@
   let prefillDone = $state(false);
   let prefillModelBlock = $state('');
   let touched = $state(false);
+  let goView = $state<GoAccountsView | null>(null);
+  let goChoice = $state<GoChoice>({ kind: 'absent' });
+  let goLoading = $state(false);
+  let goUnavailable = $state(false);
+  let goEpoch = 0;
+  let routeDecision = $state.raw<RouteDecision | null>(null);
+  let stickyGoModel = $state<{ id: string; title: string; efforts: string[] } | null>(null);
   const groupId = page.url.searchParams.get('group') ?? '';
 
   // Раннеры исполняют только задачи: сессию на них не начать, поэтому в выборе их нет.
@@ -73,7 +88,26 @@
   const harnesses = $derived(machine?.harnesses ?? []);
   const selectedHarness = $derived(harnesses.find((item) => item.id === harness));
   const provider = $derived(selectedHarness?.provider ?? 'claude');
-  const models = $derived(selectedHarness?.models ?? []);
+  const baseModels = $derived(selectedHarness?.models ?? []);
+  const declaredGo = $derived(
+    goEnabled && goView && machineId && harness && harness !== AUTO_HARNESS
+      ? goDeclaredModels(goView, machineId, harness)
+      : []
+  );
+  const mergedGoModels = $derived(mergeGoModels(baseModels, declaredGo));
+  const models = $derived.by(() => {
+    if (
+      goEnabled &&
+      goChoice.kind !== 'absent' &&
+      isGoCandidate(harness, modelId) &&
+      stickyGoModel &&
+      stickyGoModel.id === modelId &&
+      !mergedGoModels.some((item) => item.id === modelId)
+    ) {
+      return [...mergedGoModels, stickyGoModel as (typeof mergedGoModels)[number]];
+    }
+    return mergedGoModels;
+  });
   const efforts = $derived(models.find((item) => item.id === modelId)?.efforts ?? []);
   const auto = $derived(harness === AUTO_HARNESS);
   const permissions = $derived(auto ? autoPermissions(harnesses) : (selectedHarness?.permission_modes ?? []));
@@ -106,6 +140,104 @@
     summaryModel ? catalogModelLabel(summaryModel) : modelId,
     effortLabel(effort)
   ].join(' · '));
+  function ambientSupports(
+    models: readonly { id: string; efforts: string[] }[],
+    model: string,
+    effort: string
+  ): boolean {
+    return models.some((item) => item.id === model && item.efforts.includes(effort));
+  }
+
+  const directGoScope = $derived(
+    goEnabled && harness !== AUTO_HARNESS
+      ? goScopeFor(machineId, harness, modelId, effort)
+      : null
+  );
+  const directNamedOnly = $derived(
+    directGoScope !== null &&
+      declaredGo.some((entry) => entry.model === modelId) &&
+      !ambientSupports(baseModels, modelId, effort)
+  );
+  const directOfferCount = $derived(
+    goView && directGoScope ? goOffersFor(goView, directGoScope).length : 0
+  );
+  const routeDeclared = $derived(
+    goEnabled && goView && machineId && routeDecision
+      ? goDeclaredModels(goView, machineId, routeDecision.harness)
+      : []
+  );
+  const routeAmbient = $derived(
+    routeDecision
+      ? (machine?.harnesses.find((item) => item.id === routeDecision!.harness)?.models ?? [])
+      : []
+  );
+  const routeGoScope = $derived.by(() => {
+    if (!goEnabled || !routeDecision || !machineId) return null;
+    if (!isGoCandidate(routeDecision.harness, routeDecision.model)) return null;
+    const scope = goScopeFor(machineId, routeDecision.harness, routeDecision.model, routeDecision.effort);
+    if (!scope) return null;
+    if (goView) {
+      const offers = goOffersFor(goView, scope);
+      if (offers.length > 0 || goChoice.kind !== 'absent' || routeDecision.go_account) return scope;
+    }
+    return goChoice.kind !== 'absent' ? scope : null;
+  });
+  const routeNamedOnly = $derived(
+    routeGoScope !== null &&
+      routeDecision !== null &&
+      routeDeclared.some((entry) => entry.model === routeDecision!.model) &&
+      !ambientSupports(routeAmbient, routeDecision!.model, routeDecision!.effort)
+  );
+  const routePickerScope = $derived.by((): GoConsumerScope | null => {
+    if (!goEnabled) return null;
+    if (goChoice.kind !== 'absent') {
+      return routeGoScope ?? {
+        machineId,
+        harness: routeDecision?.harness ?? '',
+        model: routeDecision?.model ?? '',
+        effort: routeDecision?.effort ?? ''
+      };
+    }
+    if (!routeGoScope || routeNamedOnly || !goView) return null;
+    return goOffersFor(goView, routeGoScope).length > 0 ? routeGoScope : null;
+  });
+  const effectiveGoChoice = $derived<GoChoice>(
+    auto
+      ? goEnabled ? goChoice : { kind: 'absent' }
+      : directGoScope ? goChoice : { kind: 'absent' }
+  );
+
+  function goChoiceProblem(scope: GoConsumerScope | null, namedOnly: boolean): string | null {
+    if (!goEnabled || !scope) return null;
+    const choice = goChoice;
+    if (choice.kind === 'absent') {
+      return namedOnly ? 'Выберите подписку Go: прежний путь для этой модели не объявлен' : null;
+    }
+    if (!goView) return null;
+    const offers = goOffersFor(goView, scope, 'owner');
+    if (choice.kind === 'explicit') {
+      const account = choice.account;
+      if (!offers.some((offer) => offer.account === account)) {
+        return `Выбранная подписка «${account}» не подходит для этой машины, модели и усилия. Выберите другую или измените выбор.`;
+      }
+      return null;
+    }
+    if (!offers.some((offer) => offer.auto)) {
+      return 'Авто сейчас недоступно для этой машины, модели и усилия: включите «Участвует в Авто» в настройках или выберите подписку.';
+    }
+    return null;
+  }
+
+  const goProblem = $derived.by(() => {
+    if (!goEnabled) return null;
+    if (auto) {
+      if (goChoice.kind === 'absent') return null;
+      if (!routeDecision || !isGoCandidate(routeDecision.harness, routeDecision.model) || !routeGoScope) return null;
+      return goChoiceProblem(routeGoScope, routeNamedOnly);
+    }
+    return goChoiceProblem(directGoScope, directNamedOnly);
+  });
+
   const gate = $derived.by(() => {
     if (!model) return { ok: false as const, reason: 'Открываю форму' };
     model.machineId = machineId;
@@ -120,7 +252,12 @@
     model.crunch = crunch;
     model.resumeText = resume;
     model.resumeNativeId = resumeNativeId;
-    return model.canSubmit;
+    model.goChoice = effectiveGoChoice;
+    model.effortsOverride = auto ? null : (models.find((item) => item.id === modelId)?.efforts ?? null);
+    const basic = model.canSubmit;
+    if (!basic.ok) return basic;
+    if (goProblem) return { ok: false as const, reason: goProblem };
+    return basic;
   });
 
   onMount(() => {
@@ -225,6 +362,35 @@
     }
   }
 
+  async function loadGoView(): Promise<void> {
+    if (!goEnabled) return;
+    const epoch = ++goEpoch;
+    if (goView === null) goLoading = true;
+    try {
+      const response = await getGoAccounts();
+      if (epoch !== goEpoch) return;
+      goView = response.data;
+      goUnavailable = false;
+    } catch (err) {
+      if (epoch !== goEpoch) return;
+      if (goAccountsUnavailable(err)) {
+        goView = null;
+        goUnavailable = true;
+      } else if (goView === null) {
+        goUnavailable = true;
+      }
+    } finally {
+      if (epoch === goEpoch) goLoading = false;
+    }
+  }
+
+  onMount(() => {
+    if (goEnabled) void loadGoView();
+    return () => {
+      goEpoch += 1;
+    };
+  });
+
   function chooseHistory(id: string) {
     resumeNativeId = resumeNativeId === id ? '' : id;
   }
@@ -259,6 +425,25 @@
     const list = efforts;
     untrack(() => {
       effort = soleEffort(list, effort);
+    });
+  });
+
+  $effect(() => {
+    const current = models.find((item) => item.id === modelId);
+    untrack(() => {
+      if (current && isGoCandidate(harness, current.id)) {
+        const same =
+          stickyGoModel !== null &&
+          stickyGoModel.id === current.id &&
+          stickyGoModel.title === current.title &&
+          stickyGoModel.efforts.length === current.efforts.length &&
+          stickyGoModel.efforts.every((value, index) => value === current.efforts[index]);
+        if (!same) {
+          stickyGoModel = { id: current.id, title: current.title, efforts: [...current.efforts] };
+        }
+      } else if (stickyGoModel && stickyGoModel.id !== modelId) {
+        stickyGoModel = null;
+      }
     });
   });
 
@@ -304,6 +489,7 @@
         loginRequired = err instanceof ApiError && err.code === 'harness_auth_required';
         routeCheck += 1;
       }
+      if (goEnabled) void loadGoView();
     } finally {
       creating = false;
     }
@@ -388,9 +574,50 @@
         </details>
       {/if}
       {#if auto}
-        <AutoRoute {machineId} workdir={path} permission={permission} revision={runtime?.list.routingRevision} refresh={routeCheck} titles={modelTitles} bind:taskType bind:level />
+        <AutoRoute
+          {machineId}
+          workdir={path}
+          permission={permission}
+          revision={runtime?.list.routingRevision}
+          refresh={routeCheck}
+          titles={modelTitles}
+          bind:taskType
+          bind:level
+          goChoice={goChoice}
+          ondecision={(next) => {
+            routeDecision = next;
+          }}
+        />
+        {#if routePickerScope}
+          <div class="go-choice" data-go-choice-block>
+            <GoSubscriptionPicker
+              enabled={goEnabled}
+              view={goView}
+              scope={routePickerScope}
+              bind:value={goChoice}
+              loading={goLoading && !goView}
+              unavailable={goUnavailable && !goView}
+              disabled={creating || Boolean(pending)}
+            />
+            <p class="hint" data-go-isolation-note>{GO_ISOLATION_NOTE}</p>
+          </div>
+        {/if}
       {:else}
         <ModelPickers {models} {harness} disabled={!selectedHarness} bind:modelId bind:effort />
+        {#if directGoScope && (goChoice.kind !== 'absent' || directOfferCount > 0)}
+          <div class="go-choice" data-go-choice-block>
+            <GoSubscriptionPicker
+              enabled={goEnabled}
+              view={goView}
+              scope={directGoScope}
+              bind:value={goChoice}
+              loading={goLoading && !goView}
+              unavailable={goUnavailable && !goView}
+              disabled={creating || Boolean(pending)}
+            />
+            <p class="hint" data-go-isolation-note>{GO_ISOLATION_NOTE}</p>
+          </div>
+        {/if}
       {/if}
     {/if}
     {#if permissionOptions.length > 0}
@@ -451,6 +678,7 @@
   }
   h2:focus { outline: none; }
   .fields { display: flex; flex-direction: column; gap: var(--s6); }
+  .go-choice { display: grid; gap: var(--s2); min-width: 0; }
   .agent { display: grid; gap: var(--s2); }
   /* Под кнопкой причина может оказаться за нижней границей листа. */
   .blocked { display: flex; flex-direction: column-reverse; gap: var(--s2); }

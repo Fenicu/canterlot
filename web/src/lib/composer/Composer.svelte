@@ -49,7 +49,7 @@
   // боковая копия передаёт false и всегда стоит развёрнутой.
   // `holdExpanded` — нажатие по нижнему ряду поверх поля ещё не отпущено: покой ждёт,
   // иначе ряд уезжает из-под пальца до клика (см. ChatScreen).
-  let { chat, onside, hint, compactPhone = true, holdExpanded = false }: { chat: ChatStore; onside?: (question: string) => boolean | void; hint?: string; compactPhone?: boolean; holdExpanded?: boolean } = $props();
+  let { chat, onside, hint, sideHint = null, compactPhone = true, holdExpanded = false }: { chat: ChatStore; onside?: (question: string) => boolean | void; hint?: string; sideHint?: string | null; compactPhone?: boolean; holdExpanded?: boolean } = $props();
   // Свой экземпляр хранилища перехватывается при монтаже (как и модель ниже):
   // родительский `{#key id}` при смене чата успевает обнулить/сменить живой проп
   // раньше teardown этого редактора, и очистки черновика/подсказки иначе читали бы
@@ -865,7 +865,7 @@
     if (!match) return false;
     const question = (match[1] ?? '').trim();
     if (onside(question) === false) {
-      model.errorMessage = 'Боковой чат здесь недоступен';
+      model.errorMessage = sideHint || 'Боковой чат здесь недоступен';
       return true;
     }
     model.text = '';

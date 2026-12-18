@@ -12,6 +12,7 @@
 	import ExportActions from './ExportActions.svelte';
 	import Sheet from '#lib/ui/Sheet.svelte';
 	import Button from '#lib/ui/Button.svelte';
+	import { GO_ISOLATION_NOTE, GO_PINNED_NOTE, goBindingOf } from '#lib/goBinding.js';
 
 	let {
 		chat,
@@ -36,6 +37,7 @@
 	let projectHidden = $state(false);
 	let projectEditor = $state<{ fileId: string; title: string; path: string; initial: InstructionFile } | null>(null);
 
+	const goBinding = $derived(goBindingOf(chat.detail));
 	const sessionModel = $derived(
 		((chat.settings as { effective?: { model?: string } } | null)?.effective?.model ||
 			(chat.detail as { model?: string } | null)?.model) ?? null
@@ -197,6 +199,21 @@
 		{:else if error}
 			<p class="error-msg">{error}</p>
 		{:else if summary}
+			{#if goBinding.account}
+				<h3>Подписка OpenCode Go</h3>
+				<div class="key-value-list" data-role="info-go">
+					<div class="key-value">
+						<span>Назначена</span>
+						<strong data-go-account={goBinding.account}>{goBinding.account}</strong>
+					</div>
+					<div class="key-value">
+						<span>Подтверждение воркера</span>
+						<strong data-go-confirmed={goBinding.confirmed ? 'true' : 'false'}>{goBinding.confirmed ? 'получено' : 'ещё не получено'}</strong>
+					</div>
+				</div>
+				<p class="meta">{GO_PINNED_NOTE}</p>
+				<p class="meta">{GO_ISOLATION_NOTE}</p>
+			{/if}
 			{#if mcpServers.length}
 				<h3>MCP-серверы</h3>
 				<ul class="mcp-list">

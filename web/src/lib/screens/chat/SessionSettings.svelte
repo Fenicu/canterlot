@@ -51,6 +51,10 @@
 		permissionValue,
 		presetChangeNote
 	} from '#lib/format/labels.js';
+	import { GO_PINNED_NOTE, goBindingOf, goNamedModels } from '#lib/goBinding.js';
+	import { getGoAccounts } from '#lib/go/api.js';
+	import { goControlsEnabled } from '#lib/go/release.js';
+	import type { GoModelEffortView } from '#lib/go/types.js';
 
 	type AppliedPreset = components['schemas']['AppliedPreset'];
 	type PresetSummary = components['schemas']['PresetSummary'];
@@ -64,16 +68,21 @@
 		chat,
 		machine = null,
 		desktop = false,
-		onclose
+		onclose,
+		goEnabled = goControlsEnabled()
 	}: {
 		chat: ChatStore;
 		machine?: MachineRecord | null;
 		desktop?: boolean;
 		onclose?: () => void;
+		goEnabled?: boolean;
 	} = $props();
 
 	// Harness and catalog lookup
 	const harnessId = $derived((chat.detail?.harness as { id?: string })?.id ?? 'claude');
+	const namedAccount = $derived(goBindingOf(chat.detail).account);
+	const namedGo = $derived(namedAccount !== null);
+	const goChatMachineId = $derived((chat.detail?.machine as { id?: string } | null)?.id ?? '');
 	const provider = $derived((chat.detail?.harness as { provider?: string })?.provider ?? 'claude');
 	const harness = $derived(machine?.harnesses?.find((h) => h.id === harnessId));
 
@@ -153,6 +162,7 @@
 	let selectedPreset = $state('clean');
 	let crunchEnabled = $state(false);
 	let resumeText = $state('Лимиты восстановлены, продолжай с того места, где остановился.');
+	let goModels = $state<GoModelEffortView[] | null>(null);
 
 	// Error state per field
 	let modelError = $state<string | null>(null);
@@ -213,14 +223,59 @@
 		void loadPresets();
 	});
 
-	// Available models from harness
-	const availableModels = $derived(
-		harness?.models ?? [{ id: selectedModel, title: selectedModel, efforts: ['low', 'medium', 'high'] }]
-	);
+	$effect(() => {
+		const account = namedAccount;
+		const chatMachine = goChatMachineId;
+		const chatHarness = harnessId;
+		if (!goEnabled || !namedGo || !account || !chatMachine || !chatHarness) {
+			goModels = null;
+			return;
+		}
+		let alive = true;
+		goModels = null;
+		void getGoAccounts()
+			.then((response) => {
+				if (!alive) return;
+				goModels = goNamedModels(response.data, chatMachine, chatHarness, account) ?? [];
+			})
+			.catch(() => undefined);
+		return () => {
+			alive = false;
+		};
+	});
+
+	// Available models: в именованном чате только объявления закреплённого профиля.
+	const declaredGoModels = $derived.by(() => {
+		if (!namedGo || !goEnabled || goModels === null) return null;
+		return goModels.map((entry) => ({
+			id: entry.model,
+			title: modelLabel(entry.model),
+			efforts: [...entry.efforts],
+			free: null,
+			benchmarks: null,
+			images: null
+		}));
+	});
+	const availableModels = $derived.by(() => {
+		if (namedGo) {
+			if (declaredGoModels !== null) return declaredGoModels;
+			const current = pending?.model ?? effective.model ?? '';
+			return current
+				? [{ id: current, title: modelLabel(current), efforts: [] as string[], free: null, benchmarks: null, images: null }]
+				: [];
+		}
+		return harness?.models ?? [{ id: selectedModel, title: selectedModel, efforts: ['low', 'medium', 'high'], free: null, benchmarks: null, images: null }];
+	});
 
 	// Available efforts for selected model
 	const currentModelRecord = $derived(availableModels.find((m) => m.id === selectedModel));
-	const availableEfforts = $derived(currentModelRecord?.efforts ?? availableModels[0]?.efforts ?? ['low', 'medium', 'high']);
+	const availableEfforts = $derived.by(() => {
+		if (namedGo) {
+			if (currentModelRecord && currentModelRecord.efforts.length > 0) return currentModelRecord.efforts;
+			return selectedEffort ? [selectedEffort] : effective.effort ? [effective.effort] : ['medium'];
+		}
+		return currentModelRecord?.efforts ?? availableModels[0]?.efforts ?? ['low', 'medium', 'high'];
+	});
 
 	$effect(() => {
 		const efforts = availableEfforts;
@@ -233,12 +288,26 @@
 	const availablePermissionModes = $derived(harness?.permission_modes ?? [...PERMISSION_MODES]);
 
 	// Модель сессии могли убрать из каталога: она остаётся видна, пока владелец не выберет другую.
-	const modelOptions = $derived([
-		...availableModels.map((m) => ({ value: m.id, label: catalogModelLabel(m), free: 'free' in m ? m.free : null, benchmarks: m.benchmarks })),
-		...(effective.model && !availableModels.some((m) => m.id === effective.model)
-			? [{ value: effective.model, label: modelLabel(effective.model), missing: true }]
-			: [])
-	]);
+	const modelOptions = $derived.by(() => {
+		const options: {
+			value: string;
+			label: string;
+			free?: boolean | null;
+			benchmarks?: components['schemas']['BenchmarkView'] | null;
+			missing?: boolean;
+		}[] = availableModels.map((m) => ({
+			value: m.id,
+			label: catalogModelLabel(m),
+			free: m.free ?? null,
+			benchmarks: m.benchmarks ?? null
+		}));
+		for (const value of [effective.model, selectedModel]) {
+			if (value && !options.some((option) => option.value === value)) {
+				options.push({ value, label: modelLabel(value), missing: true });
+			}
+		}
+		return options;
+	});
 	const effortOptions = $derived(availableEfforts.map((value) => ({ value, label: effortLabel(value) })));
 	const permissionOptions = $derived(availablePermissionModes.map((value) => ({ value, label: permissionLabel(value) })));
 	const presetSelectOptions = $derived(presetOptions.map((option) => ({ value: option.id, label: option.title })));
@@ -274,8 +343,10 @@
 			};
 			if (selectedModel !== shown.model) patch.model = selectedModel;
 			if (selectedEffort !== shown.effort && effortMidsessionSupported) patch.effort = selectedEffort;
-			if (selectedPermission !== permissionValue(shown.permission_mode)) patch.permission_mode = selectedPermission;
-			if (selectedPreset !== shown.instruction_profile) patch.instruction_profile = selectedPreset;
+			if (!namedGo) {
+				if (selectedPermission !== permissionValue(shown.permission_mode)) patch.permission_mode = selectedPermission;
+				if (selectedPreset !== shown.instruction_profile) patch.instruction_profile = selectedPreset;
+			}
 			if (Object.keys(patch).length > 0) await updateSettings(chat.id, patch);
 
 			await updateCrunch(chat.id, {
@@ -312,7 +383,7 @@
 	}
 
 	async function applyNewVersion(): Promise<void> {
-		if (saving) return;
+		if (saving || namedGo) return;
 		saving = true;
 		presetError = null;
 		generalError = null;
@@ -385,6 +456,7 @@
 				error={!effortMidsessionSupported && midsessionSupported ? EFFORT_RESTART_REASON : (effortError ?? undefined)}
 			/>
 		</div>
+		{#if namedGo}<p class="note" data-go-pinned>{GO_PINNED_NOTE}</p>{/if}
 		{#if routed}<p class="note" data-role="session-route">Модель выбрана маршрутом «{routingTitles.title(routed.task_type)}»</p>{/if}
 		{#if sessionResolved}<p class="note" data-session-model>{sessionResolved}</p>{/if}
 		<ModelResolutionNote entry={currentModelRecord} quiet={!!sessionResolved && selectedModel === effective.model} />
@@ -399,7 +471,7 @@
 				label="Новый режим"
 				options={permissionOptions}
 				bind:value={selectedPermission}
-				disabled={locked}
+				disabled={locked || namedGo}
 				hint={[permissionPickerHint(selectedPermission, provider, harness?.sandbox_unavailable), pending?.permission_mode ? 'Применится со следующего хода' : ''].filter(Boolean).join(' ')}
 				error={permissionError ?? undefined}
 			/>
@@ -416,7 +488,7 @@
 			</p>
 			{#if showApplyNewVersion}
 				<p class="note">Инструкции изменены после применения</p>
-				<Button onclick={() => void applyNewVersion()}>Применить новую версию</Button>
+				{#if !namedGo}<Button onclick={() => void applyNewVersion()}>Применить новую версию</Button>{/if}
 			{/if}
 			<Select
 				id="preset"
@@ -424,7 +496,7 @@
 				label="Новые инструкции"
 				options={presetSelectOptions}
 				bind:value={selectedPreset}
-				disabled={locked}
+				disabled={locked || namedGo}
 				hint={presetPending ? `${presetTitle(effectiveRef)} → ${presetTitle(presetPending)} со следующего хода` : undefined}
 				error={rejectedPresetDeleted ? 'Инструкции удалены, смена отменена' : (presetsError ?? presetError ?? undefined)}
 			/>

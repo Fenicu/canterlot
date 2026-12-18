@@ -49,6 +49,7 @@
 	import { authApi } from '#lib/auth/api.js';
 	import { childLive } from '#lib/screens/sessions/grouping.js';
 	import { sideHint as sideHintFor } from './side.js';
+	import { GO_SIDE_REFUSAL, goBindingOf } from '#lib/goBinding.js';
 	import { pane } from '#lib/shell/pane.svelte.js';
 	import type { ProviderLimits } from '#lib/stores/limits.js';
 	import type { MachineRecord } from '#lib/stores/machines.svelte.js';
@@ -355,6 +356,8 @@
 	});
 	const accept = $derived(acceptView(chat.detail as AcceptDetail | null));
 	const sessionHarnessId = $derived((chat.detail?.harness as { id?: string } | undefined)?.id ?? '');
+	const goBinding = $derived(goBindingOf(chat.detail));
+	const namedGo = $derived(goBinding.account !== null);
 	// Служебный разговор облачных карточек: поле ввода обещало бы ход, который хаб запрещает.
 	const systemChat = $derived(sessionHarnessId === 'cloud');
 	const continuedFromAt = $derived(
@@ -368,7 +371,7 @@
 			chat.turnRecorded
 	);
 	const sideHidden = $derived(sideIsParent || !sideHasNative);
-	const sideHint = $derived(sideHintFor(sessionHarnessId, chat.activity?.state));
+	const sideHint = $derived(namedGo ? GO_SIDE_REFUSAL : sideHintFor(sessionHarnessId, chat.activity?.state));
 	function openSide(question = '') {
 		sideQuestion = question;
 		sideSerial += 1;
@@ -482,7 +485,7 @@
 		}}
 		onOpenMessages={() => (showMessages = true)}
 		onOpenSearch={() => openSearch('', { id: chat.id, title: (chat.detail as { title?: string } | null)?.title ?? '' })}
-		onOpenSide={sideHidden ? undefined : () => openSide()}
+		onOpenSide={namedGo ? () => undefined : sideHidden ? undefined : () => openSide()}
 		{sideHint}
 		onOpenBookmarks={() => (showBookmarks = true)}
 		bookmarkCount={marks?.count ?? 0}
@@ -610,7 +613,7 @@
 	{#if systemChat}
 		<p class="system-note" data-role="cloud-composer-note">Здесь только карточки облачных окон</p>
 	{:else}
-		<Composer {chat} holdExpanded={dockHold} onside={(question) => { if (sideHidden) return false; openSide(question); return true; }} />
+		<Composer {chat} holdExpanded={dockHold} {sideHint} onside={(question) => { if (namedGo || sideHidden) return false; openSide(question); return true; }} />
 	{/if}
 
 	{#if showSide && SideChat && !sideHidden}

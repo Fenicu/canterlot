@@ -16,6 +16,7 @@
 
 <div class="decision" data-role="route-decision">
   <p class="chosen"><span class="label">Выбрано</span> <strong data-role="route-chosen">{chosenText(decision, titles)}</strong></p>
+  {#if decision.go_account}<p class="go" data-role="route-go-account">Подписка OpenCode Go: <strong>{decision.go_account}</strong> · назначена решением маршрута</p>{/if}
   <dl class="facts">
     {#if decision.level}<div><dt>уровень</dt><dd>{effortName(decision.level)}</dd></div>{/if}
     <div><dt>автопинок</dt><dd>{nudgeText(decision.nudge)}</dd></div>

@@ -19,6 +19,11 @@ export interface RouteDecision {
   preset?: string | null;
   nudge?: unknown;
   watchdog_minutes?: number | null;
+  /** Назначенная пара Go в решении маршрута; у прежнего пути пусто. */
+  go_account?: string | null;
+  go_pricing?: string | null;
+  go_basis?: string | null;
+  go_intent?: string | null;
   considered: Considered[];
 }
 

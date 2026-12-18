@@ -2,6 +2,7 @@
 import type { components } from '#lib/api/generated/openapi.js';
 import { fmt } from '#lib/format/ru.js';
 import type { InputView } from '#lib/stores/inputs.js';
+import { goBindingOf } from '#lib/goBinding.js';
 
 export const BRANCH_LABEL = 'Ветка отсюда';
 
@@ -15,6 +16,7 @@ export function branchingAllowed(
   detail: { side_of?: unknown; harness?: unknown } | null | undefined
 ): boolean {
   if (!detail || detail.side_of) return false;
+  if (goBindingOf(detail).account) return false;
   return (detail.harness as { id?: string } | undefined)?.id !== 'cloud';
 }
 

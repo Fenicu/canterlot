@@ -3,6 +3,8 @@ import { DEFAULT_PERMISSION_MODE, availabilityLabel } from "#lib/format/labels.j
 import { ApiError } from "#lib/api/http.js";
 import type { components } from "#lib/api/generated/openapi.js";
 import type { Op, OpJournal } from "#lib/ops/journal.js";
+import { withGoIntent } from "#lib/go/intent.js";
+import type { GoChoice } from "#lib/go/types.js";
 import type {
   MachineRecord,
   MachinesStore,
@@ -184,10 +186,15 @@ export class NewSessionModel {
   branch: components["schemas"]["BranchFrom"] | null = null;
   crunch = false;
   resumeText: string;
+  /** Намерение OpenCode Go: пустое поле — прежний путь, не Авто. */
+  goChoice: GoChoice = { kind: "absent" };
+  /** Объединённые усилия выбранной модели (каталог машины и объявления Go). */
+  effortsOverride: string[] | null = null;
   recent: string[] = [];
   #server: Partial<Record<Field, string>> = {};
   #refusedForm = "";
   #key = "";
+  #keyForm = "";
   #inflight: Promise<{ conversationId: string }> | null = null;
 
   constructor(
@@ -212,6 +219,9 @@ export class NewSessionModel {
       this.profile,
       this.resumeNativeId,
       this.branch,
+      this.goChoice.kind === "explicit"
+        ? `explicit:${this.goChoice.account}`
+        : this.goChoice.kind,
     ]);
   }
 
@@ -229,6 +239,7 @@ export class NewSessionModel {
   }
 
   get efforts(): string[] {
+    if (this.effortsOverride !== null) return this.effortsOverride;
     const machine = this.machines.items.get(this.machineId);
     const harness = machine?.harnesses.find((item) => item.id === this.harness);
     return (
@@ -309,9 +320,17 @@ export class NewSessionModel {
     const gate = this.canSubmit;
     if (!gate.ok) throw new Error(gate.reason);
     // Ключ назначается до первого await: второе нажатие не может получить другой.
-    this.#key ||= crypto.randomUUID();
-    const op = await this.ops.begin(
-      "create_conversation",
+    // Другой выбор или изменённая форма — новое намерение; одинаковый повтор ждёт тот же ключ.
+    const formKey = this.#form;
+    if (this.#key && this.#keyForm !== formKey) {
+      this.#key = "";
+      this.#keyForm = "";
+    }
+    if (!this.#key) {
+      this.#key = crypto.randomUUID();
+      this.#keyForm = formKey;
+    }
+    const request = withGoIntent(
       {
         machine_id: this.machineId,
         // Пробел с клавиатуры телефона дал бы сессию с несуществующей папкой, а косая
@@ -332,8 +351,12 @@ export class NewSessionModel {
         ...(this.branch ? { branch_from: this.branch } : {}),
         start: true,
       },
-      { persist: true, key: this.#key },
+      this.goChoice,
     );
+    const op = await this.ops.begin("create_conversation", request, {
+      persist: true,
+      key: this.#key,
+    });
     try {
       await this.ops.run(op);
     } catch (err) {
@@ -344,14 +367,22 @@ export class NewSessionModel {
           this.#refusedForm = this.#form;
         }
       }
+      // Отказ хаба — законченное намерение: изменённый выбор должен получить новый ключ.
+      if (op.state === "refused") {
+        this.#key = "";
+        this.#keyForm = "";
+      }
       throw err;
     }
     // Без исхода журнал возвращается только у снятой операции: это отмена, а не отказ хаба,
     // и следующее нажатие — новое намерение со своим ключом.
     if (op.state !== "committed") {
       this.#key = "";
+      this.#keyForm = "";
       throw new CreateCancelled();
     }
+    this.#key = "";
+    this.#keyForm = "";
     const result = op.result as { conversation_id?: string } | undefined;
     const conversationId = result?.conversation_id ?? "";
     if (!conversationId) throw new Error("empty_conversation");

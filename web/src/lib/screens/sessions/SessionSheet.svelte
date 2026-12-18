@@ -32,6 +32,7 @@
   import SheetSwitch from './SheetSwitch.svelte';
   import { isSnoozed, limitResetAt } from './snooze';
   import { menuTop } from './menuPlace';
+  import { GO_PINNED_NOTE, goBindingOf } from '#lib/goBinding.js';
 
   let {
     item,
@@ -76,6 +77,7 @@
   const STOP_POLLS = 60;
   const STOP_POLL_MS = 500;
   const seed = untrack(() => item);
+  const namedGo = $derived(goBindingOf(item).account !== null);
   // Окно живёт до смены строки или вкладки: группа закрепления не меняется на лету.
   const pinGroup = untrack(() => group);
   let view = $state<View>('root');
@@ -730,8 +732,9 @@
           {#if ModelPicker}<ModelPicker id="sheet-model" label="Модель" harness={item.harness.id} options={modelOptions} bind:value={model} onchange={(next) => void saveModel(next)} />{/if}
           <Select id="sheet-effort" label="Усилие" options={effortOptions} bind:value={effort} onchange={() => void saveEffort(effort)} />
         </div>
+        {#if namedGo}<p class="note" data-go-pinned>{GO_PINNED_NOTE}</p>{/if}
         <ModelResolutionNote entry={harness?.models.find((entry) => entry.id === model)} />
-        <Select id="sheet-permission" label="Режим разрешений" hint={permissionPickerHint(permission, harness?.provider ?? item.harness?.provider, harness?.sandbox_unavailable)} options={permissionOptions} bind:value={permission} onchange={() => void savePermission(permission)} />
+        <Select id="sheet-permission" label="Режим разрешений" disabled={namedGo} hint={permissionPickerHint(permission, harness?.provider ?? item.harness?.provider, harness?.sandbox_unavailable)} options={permissionOptions} bind:value={permission} onchange={() => void savePermission(permission)} />
         <Toggle block label="Автопродолжение после лимитов" bind:checked={crunch} />
         {#if crunch}
           <Textarea id="sheet-resume" label="Текст продолжения" rows={2} bind:value={resumeText} onblur={() => void saveCrunch()} />

@@ -2046,9 +2046,13 @@ export class ChatStore {
         return;
       case "execution_state_changed":
         if (event.kind === "execution_state_changed") {
+          const p = event.payload;
           const incoming = typeof event.execution_id === "string" ? event.execution_id : null;
-          const incomingGeneration = typeof event.payload.generation === "number" ? event.payload.generation : null;
+          const incomingGeneration = typeof p.generation === "number" ? p.generation : null;
           const currentGeneration = typeof this.execution?.generation === "number" ? this.execution.generation : null;
+          const newExecution =
+            (incoming !== null && incoming !== this.execution?.execution_id) ||
+            (incomingGeneration ?? 0) > (currentGeneration ?? 0);
           // Запоздавшая смена состояния старого исполнения не откатывает новое.
           if (incomingGeneration === null || currentGeneration === null || incomingGeneration >= currentGeneration) {
             if (incoming !== null) {
@@ -2064,9 +2068,18 @@ export class ChatStore {
             }
             this.execution = {
               ...this.execution,
-              ...event.payload,
+              ...p,
               execution_id: event.execution_id ?? this.execution?.execution_id,
             };
+            // Назначение и подтверждение воркера — часть факта исполнения, но показываются
+            // отдельно от слова «работает»: старый частичный кадр того же поколения поля не стирает,
+            // а новое поколение или другое исполнение без полей Go не наследует прежнюю квитанцию.
+            if ("go_account" in p || "go_confirmed" in p || newExecution) {
+              const d = (this.detail = { ...(this.detail ?? {}) });
+              if ("go_account" in p) d.go_account = p.go_account || null;
+              if ("go_confirmed" in p) d.go_confirmed = p.go_confirmed === true;
+              else if (newExecution) d.go_confirmed = false;
+            }
             // Исполнение кончилось: просьба о сжатии уже не исполнится.
             if (!executionLive(this.execution)) this.#settleCompactRequest();
             // Исход «Стоп» и «Продолжить» виден в потоке: потерянный ответ повторять незачем.
