@@ -447,7 +447,12 @@ async fn confirm_go_start(f: &Fixture, execution_id: Uuid) -> TestResult {
 }
 
 async fn stop_execution(f: &Fixture, execution_id: Uuid) -> TestResult {
-    ingest_execution_states(f, execution_id, &[("stopping", ""), ("stopped", "user_stop")]).await
+    ingest_execution_states(
+        f,
+        execution_id,
+        &[("stopping", ""), ("stopped", "user_stop")],
+    )
+    .await
 }
 
 async fn create_named(
@@ -647,7 +652,10 @@ async fn owner_resume_rotates_same_identity_and_preserves_strict_paths() -> Test
         .bind(conversation)
         .fetch_one(&f.pool)
         .await?;
-    assert_eq!(inputs, 0, "strict paths must not create work on a rotated declaration");
+    assert_eq!(
+        inputs, 0,
+        "strict paths must not create work on a rotated declaration"
+    );
 
     stop_execution(&f, old_execution).await?;
     let resumed = resume(&f, conversation, "rotate-resume").await;
@@ -659,7 +667,10 @@ async fn owner_resume_rotates_same_identity_and_preserves_strict_paths() -> Test
     );
     let resumed: Value = resumed.json();
     let new_execution: Uuid = serde_json::from_value(resumed["execution_id"].clone())?;
-    assert_ne!(new_execution, old_execution, "old execution must not be reused");
+    assert_ne!(
+        new_execution, old_execution,
+        "old execution must not be reused"
+    );
 
     let (account, profile, revision, account_revision, catalog_generation): (
         String,
@@ -699,7 +710,10 @@ async fn owner_resume_rotates_same_identity_and_preserves_strict_paths() -> Test
     .bind(old_execution)
     .fetch_one(&f.pool)
     .await?;
-    assert_eq!(old, (ACCOUNT.into(), PROFILE_A, REV_A, old_account_revision));
+    assert_eq!(
+        old,
+        (ACCOUNT.into(), PROFILE_A, REV_A, old_account_revision)
+    );
 
     let (new_start_command, new_start_revision): (Uuid, Uuid) = sqlx::query_as(
         "select c.id, b.binding_revision
@@ -872,14 +886,7 @@ async fn owner_resume_rotation_blocks_unresolved_old_assignment() -> TestResult 
         InputReceipt::TransmissionStarted,
         InputReceipt::Accepted,
     ] {
-        apply_input_receipt(
-            &f.pool,
-            command_id,
-            1,
-            receipt,
-            Uuid::now_v7(),
-        )
-        .await?;
+        apply_input_receipt(&f.pool, command_id, 1, receipt, Uuid::now_v7()).await?;
     }
     stop_execution(&f, old_execution).await?;
     declare(&f, PROFILE_A, REV_B).await?;
@@ -983,20 +990,25 @@ async fn pending_model_only_change_after_queue_rejects_stale_input_and_preserves
         .await?;
     assert_eq!(delivery_state, "completed");
     assert_eq!(attempt, 0);
-    assert_eq!(binding_model, MODEL_PAID, "stale command must not be rebound");
     assert_eq!(
-        result.as_ref().and_then(|value| value.get("reason")).and_then(Value::as_str),
+        binding_model, MODEL_PAID,
+        "stale command must not be rebound"
+    );
+    assert_eq!(
+        result
+            .as_ref()
+            .and_then(|value| value.get("reason"))
+            .and_then(Value::as_str),
         Some("source_revision_changed")
     );
     assert_eq!(slot_name(&f, conversation).await?, "free");
     assert_eq!(active_workload(&f, conversation).await?, 0);
-    let assignments: i64 = sqlx::query_scalar(
-        "select count(*) from quota_turn_assignments where turn_id=$1",
-    )
-    .bind(command_id)
-    .fetch_one(&f.pool)
-    .await?;
-    assert_eq!(assignments, 0);
+    let assignment: Option<(String,)> =
+        sqlx::query_as("select state from quota_turn_assignments where turn_id=$1")
+            .bind(command_id)
+            .fetch_optional(&f.pool)
+            .await?;
+    assert_eq!(assignment, Some(("cancelled".into(),)));
     let (model, pending, revision_final): (String, Value, i64) = sqlx::query_as(
         "select model, pending_settings, settings_rev from conversations where id=$1",
     )
@@ -1031,11 +1043,7 @@ async fn pending_model_only_change_after_queue_rejects_stale_input_and_preserves
     .await?;
     assert_eq!(
         next_binding,
-        (
-            MODEL_ALT.into(),
-            "paid".into(),
-            json!({"model": MODEL_ALT})
-        )
+        (MODEL_ALT.into(), "paid".into(), json!({"model": MODEL_ALT}))
     );
     assert!(claim_named(&f, next_command).await?);
     Ok(())
@@ -1106,7 +1114,10 @@ async fn pending_model_only_change_between_dispatch_and_claim_settles_unissued_d
         .fetch_one(&f.pool)
         .await?;
     assert_eq!(delivery_state, "completed");
-    assert_eq!(binding_model, MODEL_PAID, "stale command must not be rebound");
+    assert_eq!(
+        binding_model, MODEL_PAID,
+        "stale command must not be rebound"
+    );
     assert_eq!(claimed_at, None);
     let assignment: Option<(String,)> =
         sqlx::query_as("select state from quota_turn_assignments where turn_id=$1")
@@ -1121,12 +1132,11 @@ async fn pending_model_only_change_between_dispatch_and_claim_settles_unissued_d
     );
     assert_eq!(slot_name(&f, conversation).await?, "free");
     assert_eq!(active_workload(&f, conversation).await?, 0);
-    let (pending, revision_final): (Value, i64) = sqlx::query_as(
-        "select pending_settings, settings_rev from conversations where id=$1",
-    )
-    .bind(conversation)
-    .fetch_one(&f.pool)
-    .await?;
+    let (pending, revision_final): (Value, i64) =
+        sqlx::query_as("select pending_settings, settings_rev from conversations where id=$1")
+            .bind(conversation)
+            .fetch_one(&f.pool)
+            .await?;
     assert_eq!(pending, json!({"model": MODEL_ALT}));
     assert_eq!(revision_final, revision_after);
 
