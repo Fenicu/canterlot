@@ -705,7 +705,7 @@ async fn named_binding_start_first_input_and_protocol_are_exact() -> TestResult 
             Uuid::now_v7(),
         )
         .await,
-        Err(crate::conversations::SettingsError::MidsessionUnsupported)
+        Err(crate::conversations::SettingsError::NamedConversation)
     ));
     let _ = command_count(&env.pool, env.seed.conversation_id).await?;
     Ok(())

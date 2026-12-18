@@ -572,6 +572,7 @@ export const REASON_TEXT: Record<ErrorReason, string> = {
   request_open: "Дождитесь ответа на запрос",
   compacting: "Дождитесь конца сжатия",
   unsupported_harness: "Харнесс этой сессии так не умеет",
+  named_conversation: "Сессия привязана к именованному профилю OpenCode Go: обычные отправка и запуск недоступны",
   capability_missing: "Требуется обновление воркера",
   revision_conflict: "Сообщение уже изменено в другом месте",
   steer_in_flight: "Сообщение вливается в ход, дождитесь конца хода",

@@ -23556,6 +23556,7 @@
           "request_open",
           "compacting",
           "unsupported_harness",
+          "named_conversation",
           "capability_missing",
           "revision_conflict",
           "steer_in_flight",

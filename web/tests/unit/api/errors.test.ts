@@ -265,6 +265,20 @@ describe("api/errors", () => {
     );
   });
 
+  it("named_conversation_explains_the_named_chat_restriction", () => {
+    expect(REASON_TEXT.named_conversation).toBe(
+      "Сессия привязана к именованному профилю OpenCode Go: обычные отправка и запуск недоступны",
+    );
+    expect(
+      errorText(
+        new ApiError(409, "invalid_state", "Действие недопустимо", "delivery", "never", "c", {
+          reason: "named_conversation",
+        }),
+        "Не вышло",
+      ),
+    ).toBe(REASON_TEXT.named_conversation);
+  });
+
   it("error_text_never_shows_a_latin_code_to_the_owner", () => {
     expect(errorText(new NetworkError("timeout"), "Не вышло")).toBe("Нет связи с хабом");
     expect(errorText(new Error("empty_conversation"), "Не вышло")).toBe("Не вышло");

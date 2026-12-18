@@ -262,6 +262,7 @@ error_reasons! {
     RequestOpen => "request_open", InvalidState;
     Compacting => "compacting", InvalidState;
     UnsupportedHarness => "unsupported_harness", InvalidState;
+    NamedConversation => "named_conversation", InvalidState;
     CapabilityMissing => "capability_missing", CapabilityMissing;
     RevisionConflict => "revision_conflict", InvalidState;
     SteerInFlight => "steer_in_flight", InvalidState;
@@ -406,6 +407,7 @@ impl From<crate::conversations::SettingsError> for ApiError {
             E::CodexSandboxUnavailable => ErrorCode::CodexSandboxUnavailable,
             E::PresetUnknown => ErrorCode::ProfileUnknown,
             E::MidsessionUnsupported => ErrorCode::SettingsMidsessionUnsupported,
+            E::NamedConversation => return refusal("named_conversation"),
             E::IdempotencyConflict => ErrorCode::IdempotencyConflict,
             E::Db(error) => return error.into(),
         })
@@ -794,7 +796,7 @@ impl From<ExecutionError> for ApiError {
             ExecutionError::ProviderBusy => ApiError::new(ErrorCode::DbUnavailable),
             ExecutionError::BranchUnconfirmed => refusal("unconfirmed_delivery"),
             ExecutionError::GuardedCopy => ApiError::new(ErrorCode::InvalidState),
-            ExecutionError::NamedBindingRequired => refusal("named_binding_required"),
+            ExecutionError::NamedBindingRequired => refusal("named_conversation"),
             ExecutionError::InvalidTransition { .. } => ApiError::new(ErrorCode::InvalidState),
             ExecutionError::Db(error) => error.into(),
         }
@@ -1129,6 +1131,7 @@ mod tests {
             "request_open",
             "compacting",
             "unsupported_harness",
+            "named_conversation",
             "run_in_progress",
             "no_live_execution",
             "attachment_not_ready",
@@ -1147,6 +1150,35 @@ mod tests {
         ] {
             assert_eq!(refusal(reason).status, StatusCode::BAD_REQUEST, "{reason}");
         }
+    }
+
+    #[test]
+    fn named_chat_guards_share_one_published_refusal() {
+        let cases = [
+            ApiError::from(SubmitError::InvalidRequest {
+                reason: "named_conversation",
+            }),
+            ApiError::from(ControlError::InvalidRequest {
+                reason: "named_conversation",
+            }),
+            ApiError::from(ExecutionError::NamedBindingRequired),
+            ApiError::from(crate::conversations::SettingsError::NamedConversation),
+        ];
+        for error in cases {
+            assert_eq!(error.code, ErrorCode::InvalidState);
+            assert_eq!(error.status, StatusCode::CONFLICT);
+            assert_eq!(
+                error
+                    .details
+                    .as_ref()
+                    .and_then(|details| details.reason.as_deref()),
+                Some("named_conversation")
+            );
+        }
+        assert_eq!(
+            ErrorReason::NamedConversation.code(),
+            ErrorCode::InvalidState
+        );
     }
 
     #[test]

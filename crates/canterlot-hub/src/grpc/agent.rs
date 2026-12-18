@@ -512,6 +512,10 @@ async fn apply(
                 "settings_midsession_unsupported",
                 "Смена настроек во время исполнения не поддерживается".into(),
             ),
+            E::NamedConversation => err(
+                "named_conversation",
+                "Сессия привязана к именованному профилю OpenCode Go".into(),
+            ),
             E::CapabilityMissing => {
                 err("capability_missing", "Требуется обновление воркера".into())
             }

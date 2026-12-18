@@ -2296,6 +2296,8 @@ pub enum SettingsError {
     PresetUnknown,
     #[error("settings midsession unsupported")]
     MidsessionUnsupported,
+    #[error("named conversation uses its own path")]
+    NamedConversation,
     #[error("idempotency conflict")]
     IdempotencyConflict,
     #[error("database error")]
@@ -2444,7 +2446,7 @@ pub async fn change_settings(
     let requested_model = request["settings"]["model"].as_str().map(str::to_owned);
     Ok(idempotency::run_in_tx(pool, owner_id, key, "change_settings", &request, Some(id), move |conn| Box::pin(async move {
         if crate::go_named::is_named_conversation_in_tx(&mut *conn, id).await? {
-            return Err(SettingsError::MidsessionUnsupported);
+            return Err(SettingsError::NamedConversation);
         }
          prelock_settings_model_pairs_in_tx(&mut *conn, owner_id, id, requested_model.as_deref()).await?;
         sqlx::query("select q.conversation_id from queue_state q join conversations c on c.id=q.conversation_id where c.id=$1 and c.owner_id=$2 for update of q").bind(id).bind(owner_id).fetch_optional(&mut *conn).await?.ok_or(SettingsError::NotFound)?;

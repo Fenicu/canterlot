@@ -223,6 +223,138 @@ async fn closed_conversation_and_nul_content_answer_with_published_reasons(pool:
     refused(409, "conversation_closed", "conversation_closed", send_now);
 }
 
+/// Прежние запросы к именованному чату Go отвечают одним опубликованным
+/// `409 invalid_state` с причиной `named_conversation` и не создают команд.
+async fn legacy_named_chat_requests_answer_named_conversation_409(pool: PgPool) {
+    let (deps, _dir) =
+        testkit::test_app_deps(pool.clone(), testkit::test_http_config(), None).await;
+    let owner = deps.installation.owner_id;
+    let machine = Uuid::now_v7();
+    sqlx::query("insert into machines(id,owner_id,name) values($1,$2,'test')")
+        .bind(machine)
+        .bind(owner)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let conversation = testkit::seed_conversation(&pool, owner, machine).await;
+    sqlx::query(
+        "update conversations
+            set harness='opencode', model='opencode-go/deepseek-v4.1-flash'
+          where id=$1",
+    )
+    .bind(conversation)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let client = TestClient::in_process(http::router(AppState::new(deps))).as_owner();
+    let submitted = client
+        .send(
+            Method::POST,
+            &format!("/api/v1/conversations/{conversation}/inputs"),
+            Some("submit-before-named"),
+            Some(json!({"content":[{"type":"text","text":"первый"}]})),
+        )
+        .await;
+    assert_eq!(submitted.status, 201);
+    let input = submitted.json::<Value>()["input_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let profile = Uuid::from_u128(0x4580_0000_0000_7000_8000_0000_0000_0001);
+    let revision = Uuid::from_u128(0x4580_0000_0000_7000_8000_0000_0000_0002);
+    sqlx::query(
+        "insert into go_chat_bindings
+           (conversation_id, owner_id, machine_id, harness, account, profile_id,
+            current_binding_revision, last_account_revision, last_catalog_generation,
+            created_at, updated_at)
+         select c.id, c.owner_id, c.machine_id, c.harness, 'go-primary', $2, $3, 1, 1,
+                clock_timestamp(), clock_timestamp()
+           from conversations c where c.id=$1",
+    )
+    .bind(conversation)
+    .bind(profile)
+    .bind(revision)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let before: (i64, i64) = sqlx::query_as(
+        "select (select count(*) from commands where conversation_id=$1),
+                (select count(*) from executions where conversation_id=$1)",
+    )
+    .bind(conversation)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let refused = |response: testkit::TestResponse| {
+        assert_eq!(response.status, 409);
+        let body = response.json::<Value>();
+        assert_eq!(body["error"]["code"], "invalid_state");
+        assert_eq!(body["error"]["details"]["reason"], "named_conversation");
+    };
+    refused(
+        client
+            .send(
+                Method::POST,
+                &format!("/api/v1/conversations/{conversation}/inputs"),
+                Some("submit-named"),
+                Some(json!({"content":[{"type":"text","text":"второй"}]})),
+            )
+            .await,
+    );
+    refused(
+        client
+            .send(
+                Method::POST,
+                &format!("/api/v1/conversations/{conversation}/inputs/{input}/send-now"),
+                Some("send-now-named"),
+                None,
+            )
+            .await,
+    );
+    refused(
+        client
+            .send(
+                Method::POST,
+                &format!("/api/v1/conversations/{conversation}/executions"),
+                Some("start-named"),
+                None,
+            )
+            .await,
+    );
+    refused(
+        client
+            .send(
+                Method::POST,
+                &format!("/api/v1/conversations/{conversation}/resume"),
+                Some("resume-named"),
+                Some(json!({"continue_queue": false})),
+            )
+            .await,
+    );
+    refused(
+        client
+            .send(
+                Method::PATCH,
+                &format!("/api/v1/conversations/{conversation}/settings"),
+                Some("settings-named"),
+                Some(json!({"effort":"low"})),
+            )
+            .await,
+    );
+    let after: (i64, i64) = sqlx::query_as(
+        "select (select count(*) from commands where conversation_id=$1),
+                (select count(*) from executions where conversation_id=$1)",
+    )
+    .bind(conversation)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        after, before,
+        "refused legacy requests must not create work"
+    );
+}
+
 async fn submit_cancel_interrupt_stop_continue_map_to_domain_outcomes(pool: PgPool) {
     let (deps, _dir) =
         testkit::test_app_deps(pool.clone(), testkit::test_http_config(), None).await;
@@ -1276,6 +1408,7 @@ async fn control_endpoint_cases() {
         decision_endpoint_unknown_request_answers_404,
         queue_refusals_answer_409_with_a_published_reason,
         closed_conversation_and_nul_content_answer_with_published_reasons,
+        legacy_named_chat_requests_answer_named_conversation_409,
         submit_cancel_interrupt_stop_continue_map_to_domain_outcomes,
         cancel_replays_the_domain_outcome,
         attachment_ids_are_checked_and_part_of_the_request_hash,
