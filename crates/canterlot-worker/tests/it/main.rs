@@ -120,6 +120,8 @@ mod lease_scripts;
 mod limit_account;
 mod machine;
 mod memory_import;
+#[cfg(all(feature = "opencode-live", feature = "pi-live"))]
+mod mixed_go_profiles;
 #[cfg(feature = "synthetic-adapter")]
 mod opencode_adapter;
 mod opencode_auth;
