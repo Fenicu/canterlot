@@ -4,7 +4,7 @@ use std::{
     collections::BTreeMap,
     fs,
     future::{Future, poll_fn},
-    os::unix::fs::PermissionsExt,
+    os::unix::{fs::PermissionsExt, process::ExitStatusExt},
     path::{Path, PathBuf},
     process::Stdio,
     task::Poll,
@@ -448,6 +448,20 @@ impl Harness {
         }
     }
 
+    /// Дождаться намеренного SIGABRT, не читая кадры и не отвечая на них: после abort
+    /// сокет уже закрыт, и попутный SjAck из pump получил бы BrokenPipe.
+    async fn wait_aborted_exit(&mut self) {
+        let status = timeout(WAIT, self.child.wait())
+            .await
+            .expect("the supervisor did not abort in time")
+            .expect("failed to wait for the supervisor");
+        assert_eq!(
+            status.signal(),
+            Some(6),
+            "the supervisor must abort itself: {status:?}"
+        );
+    }
+
     async fn shutdown(mut self) {
         if self.conn.is_some() {
             self.send(down::Msg::Stop(StopRequest {
@@ -692,8 +706,7 @@ async fn intent_is_durable_before_first_byte_and_never_repeated() {
             ..Default::default()
         }))
         .await;
-    let status = harness.wait_exit().await;
-    assert!(!status.success(), "the supervisor must have aborted");
+    harness.wait_aborted_exit().await;
     let bodies: Vec<_> = read_sj(&harness.exec_dir)
         .into_iter()
         .map(|(_, b)| b)
@@ -3623,7 +3636,7 @@ async fn wave_w_group_commit_keeps_stopped_crash_boundary_durable() {
             ..Default::default()
         }))
         .await;
-    assert!(!timeout(WAIT, harness.wait_exit()).await.unwrap().success());
+    harness.wait_aborted_exit().await;
     let bodies = read_sj(&harness.exec_dir);
     assert!(matches!(bodies.last(), Some((_, Body::ExecutionState(f))) if f.state == "stopped"));
     assert!(
@@ -4904,7 +4917,7 @@ async fn a_codex_branch_killed_before_the_fork_is_written_sends_nothing() {
     .await;
     harness.attach_and_ship(0).await;
     start_codex_branch(&mut harness).await;
-    assert!(!harness.wait_exit().await.success());
+    harness.wait_aborted_exit().await;
     let entries = codex_stdin_entries(fake.path());
     assert!(
         entries.iter().all(|entry| entry["method"] != "thread/fork"),
@@ -4939,7 +4952,7 @@ async fn a_codex_branch_killed_after_the_fork_before_delivery_sends_no_prompt() 
             ..Default::default()
         }))
         .await;
-    assert!(!harness.wait_exit().await.success());
+    harness.wait_aborted_exit().await;
     let entries = codex_stdin_entries(fake.path());
     assert_eq!(
         entries
@@ -4985,7 +4998,7 @@ async fn a_codex_branch_killed_after_acceptance_delivers_the_prompt_once() {
             ..Default::default()
         }))
         .await;
-    assert!(!harness.wait_exit().await.success());
+    harness.wait_aborted_exit().await;
     let entries = codex_stdin_entries(fake.path());
     let prompts = entries
         .iter()
@@ -5088,8 +5101,7 @@ async fn a_branch_killed_before_the_fork_is_written_sends_nothing() {
     .await;
     harness.attach_and_ship(0).await;
     start_branch(&mut harness).await;
-    let status = harness.wait_exit().await;
-    assert!(!status.success(), "the supervisor must have been killed");
+    harness.wait_aborted_exit().await;
     assert!(
         !fake.path().join("args.json").exists(),
         "no CLI may be launched before the fork"
@@ -5123,8 +5135,7 @@ async fn a_branch_killed_after_the_fork_before_delivery_sends_no_prompt() {
             ..Default::default()
         }))
         .await;
-    let status = harness.wait_exit().await;
-    assert!(!status.success(), "the supervisor must have been killed");
+    harness.wait_aborted_exit().await;
     let stdin = fs::read_to_string(fake.path().join("stdin.log")).unwrap_or_default();
     assert!(stdin.is_empty(), "no prompt may reach the child: {stdin}");
     let bodies = journal_bodies(&harness.exec_dir);
@@ -5164,8 +5175,7 @@ async fn a_branch_killed_after_acceptance_delivers_the_prompt_once() {
             ..Default::default()
         }))
         .await;
-    let status = harness.wait_exit().await;
-    assert!(!status.success(), "the supervisor must have been killed");
+    harness.wait_aborted_exit().await;
     let stdin = fs::read_to_string(fake.path().join("stdin.log")).unwrap_or_default();
     assert_eq!(
         stdin.lines().count(),
