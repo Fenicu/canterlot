@@ -145,6 +145,19 @@ async fn named_turn(
     Ok((conversation, execution, generation, command))
 }
 
+#[derive(sqlx::FromRow)]
+struct TextBlockRow {
+    rev: i64,
+    state: String,
+    agent: String,
+    input_command_id: Option<Uuid>,
+    main_assistant_text: bool,
+    inline_suggestion_revision: Option<i64>,
+    checksum: Option<String>,
+    model: String,
+    tool_name: Option<String>,
+}
+
 async fn events_for(pool: &PgPool, block: Uuid) -> Vec<(String, i64, Value)> {
     sqlx::query_as(
         "select kind, scope_seq, payload from events
@@ -216,17 +229,7 @@ async fn named_journal_response_persists_and_rejects_foreign_blocks() -> TestRes
     let mut conn = f.pool.acquire().await?;
     let text = canterlot_hub::blocks::read_text(&mut conn, text_id).await?;
     assert_eq!(text, "Ответ готов.");
-    let row: (
-        i64,
-        String,
-        String,
-        Option<Uuid>,
-        bool,
-        Option<i64>,
-        Option<String>,
-        String,
-        Option<String>,
-    ) = sqlx::query_as(
+    let row: TextBlockRow = sqlx::query_as(
         "select rev, state, agent, input_command_id, main_assistant_text,
                 inline_suggestion_revision, checksum, model, tool_name
            from blocks where block_id=$1",
@@ -234,18 +237,15 @@ async fn named_journal_response_persists_and_rejects_foreign_blocks() -> TestRes
     .bind(text_id)
     .fetch_one(&mut *conn)
     .await?;
-    assert_eq!(row.0, 3);
-    assert_eq!(row.1, "final");
-    assert_eq!(row.2, "main");
-    assert_eq!(row.3, Some(command));
-    assert!(row.4, "main assistant text provenance");
-    assert_eq!(
-        row.5, None,
-        "named go_input must not prove inline suggestion provenance"
-    );
-    assert_eq!(row.6.as_deref(), Some(hash("Ответ готов.").as_str()));
-    assert_eq!(row.7, MODEL_PAID);
-    assert_eq!(row.8, None);
+    assert_eq!(row.rev, 3);
+    assert_eq!(row.state, "final");
+    assert_eq!(row.agent, "main");
+    assert_eq!(row.input_command_id, Some(command));
+    assert!(row.main_assistant_text, "main assistant text provenance");
+    assert!(row.inline_suggestion_revision.is_none());
+    assert_eq!(row.checksum.as_deref(), Some(hash("Ответ готов.").as_str()));
+    assert_eq!(row.model, MODEL_PAID);
+    assert_eq!(row.tool_name, None);
 
     let events = events_for(&f.pool, text_id).await;
     assert_eq!(
