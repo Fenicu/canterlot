@@ -491,7 +491,11 @@ async fn setup(
         .collect();
     let modes = json!(["bypass", "owner", "ask", "read_only"]);
     for harness in harnesses {
-        let provider = if *harness == "opencode" { "opencode" } else { "pi" };
+        let provider = if *harness == "opencode" {
+            "opencode"
+        } else {
+            "pi"
+        };
         sqlx::query(
             "insert into machine_harnesses
                (machine_id,harness,provider,title,settings_midsession,permission_modes,
@@ -796,7 +800,10 @@ async fn auto_paid_continuation_refuses_m8_k5_with_one_unobserved_assignment() -
     let placed = place_on(&env, &context, "opencode", &[AccountIntent::Auto]).await?;
     assert_eq!(placed.choice.account, ACC_A);
     assert_eq!(assignment_count(&env.pool, env.owner(), ACC_A).await?, 1);
-    assert_eq!(workload(&env.pool, env.owner(), ACC_A).await?.active_paid, 1);
+    assert_eq!(
+        workload(&env.pool, env.owner(), ACC_A).await?.active_paid,
+        1
+    );
 
     let refused = submit_continuation(
         &env,
@@ -816,7 +823,10 @@ async fn auto_paid_continuation_refuses_m8_k5_with_one_unobserved_assignment() -
         "M=8 with one unobserved turn and K=5 must refuse the paid Auto continuation: {refused:?}"
     );
     assert_eq!(assignment_count(&env.pool, env.owner(), ACC_A).await?, 1);
-    assert_eq!(workload(&env.pool, env.owner(), ACC_A).await?.active_paid, 1);
+    assert_eq!(
+        workload(&env.pool, env.owner(), ACC_A).await?.active_paid,
+        1
+    );
     Ok(())
 }
 
@@ -840,7 +850,10 @@ async fn auto_paid_continuation_counts_one_cross_harness_unobserved_turn() -> Te
         Uuid::now_v7(),
     )
     .await?;
-    assert_eq!(workload(&env.pool, env.owner(), ACC_A).await?.active_paid, 0);
+    assert_eq!(
+        workload(&env.pool, env.owner(), ACC_A).await?.active_paid,
+        0
+    );
 
     env.set_policy(vec![candidate("pi", MODEL_PAID)]).await?;
     let pi = place_on(
@@ -851,19 +864,16 @@ async fn auto_paid_continuation_counts_one_cross_harness_unobserved_turn() -> Te
     )
     .await?;
     assert_eq!(pi.choice.harness, "pi");
-    assert_eq!(workload(&env.pool, env.owner(), ACC_A).await?.active_paid, 1);
+    assert_eq!(
+        workload(&env.pool, env.owner(), ACC_A).await?.active_paid,
+        1
+    );
 
-    publish_snapshot(
-        &env.pool,
-        env.owner(),
-        env.machine(),
-        ACC_A,
-        92,
-        92,
-        92,
-    )
-    .await?;
-    assert_eq!(workload(&env.pool, env.owner(), ACC_A).await?.active_paid, 1);
+    publish_snapshot(&env.pool, env.owner(), env.machine(), ACC_A, 92, 92, 92).await?;
+    assert_eq!(
+        workload(&env.pool, env.owner(), ACC_A).await?.active_paid,
+        1
+    );
 
     let refused = submit_continuation(
         &env,
@@ -882,7 +892,10 @@ async fn auto_paid_continuation_counts_one_cross_harness_unobserved_turn() -> Te
         ),
         "one unobserved Pi turn must count for the OpenCode Auto continuation: {refused:?}"
     );
-    assert_eq!(workload(&env.pool, env.owner(), ACC_A).await?.active_paid, 1);
+    assert_eq!(
+        workload(&env.pool, env.owner(), ACC_A).await?.active_paid,
+        1
+    );
     Ok(())
 }
 
@@ -936,22 +949,12 @@ async fn auto_paid_continuation_replay_returns_same_command_without_second_assig
         "same body",
     )
     .await?;
-    publish_snapshot(
-        &env.pool,
-        env.owner(),
-        env.machine(),
-        ACC_A,
-        92,
-        92,
-        92,
-    )
-    .await?;
-    let commands_before: i64 = sqlx::query_scalar(
-        "select count(*) from commands where conversation_id=$1",
-    )
-    .bind(placed.created.conversation_id)
-    .fetch_one(&env.pool)
-    .await?;
+    publish_snapshot(&env.pool, env.owner(), env.machine(), ACC_A, 92, 92, 92).await?;
+    let commands_before: i64 =
+        sqlx::query_scalar("select count(*) from commands where conversation_id=$1")
+            .bind(placed.created.conversation_id)
+            .fetch_one(&env.pool)
+            .await?;
     let replay = submit_continuation(
         &env,
         &context,
@@ -964,12 +967,11 @@ async fn auto_paid_continuation_replay_returns_same_command_without_second_assig
     .await?;
     assert_eq!(replay, first);
     assert_eq!(assignment_count(&env.pool, env.owner(), ACC_A).await?, 2);
-    let commands_after: i64 = sqlx::query_scalar(
-        "select count(*) from commands where conversation_id=$1",
-    )
-    .bind(placed.created.conversation_id)
-    .fetch_one(&env.pool)
-    .await?;
+    let commands_after: i64 =
+        sqlx::query_scalar("select count(*) from commands where conversation_id=$1")
+            .bind(placed.created.conversation_id)
+            .fetch_one(&env.pool)
+            .await?;
     assert_eq!(commands_after, commands_before);
     Ok(())
 }
@@ -1026,16 +1028,7 @@ async fn explicit_paid_continuation_enforces_effective_policy_threshold() -> Tes
     .await?;
     env.set_policy_with_threshold(vec![candidate("opencode", MODEL_PAID)], 50.0)
         .await?;
-    publish_snapshot(
-        &env.pool,
-        env.owner(),
-        env.machine(),
-        ACC_A,
-        60,
-        60,
-        60,
-    )
-    .await?;
+    publish_snapshot(&env.pool, env.owner(), env.machine(), ACC_A, 60, 60, 60).await?;
     let refused = submit_continuation(
         &env,
         &context,
@@ -1067,6 +1060,7 @@ async fn paid_continuation_enforces_active_weekly_reserve() -> TestResult {
     )
     .await?;
     let context = ctx();
+    env.save_permissions(ACC_A, true, true).await?;
     let placed = place_on(&env, &context, "opencode", &[AccountIntent::Auto]).await?;
     sqlx::query(
         "insert into provider_limits(provider,account,weekly_reserve_active)
@@ -1111,16 +1105,7 @@ async fn auto_paid_continuation_refuses_without_reselecting_better_pair() -> Tes
     let context = ctx();
     let placed = place_on(&env, &context, "opencode", &[AccountIntent::Auto]).await?;
     assert_eq!(placed.choice.account, ACC_A);
-    publish_snapshot(
-        &env.pool,
-        env.owner(),
-        env.machine(),
-        ACC_A,
-        92,
-        92,
-        92,
-    )
-    .await?;
+    publish_snapshot(&env.pool, env.owner(), env.machine(), ACC_A, 92, 92, 92).await?;
     let refused = submit_continuation(
         &env,
         &context,
