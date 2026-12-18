@@ -235,6 +235,15 @@ impl NamedTurnContext {
     }
 }
 
+/// Эпохи отзыва прав, закреплённые за ожидающей карточкой или очередью.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionPin {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_epoch: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegate_epoch: Option<i64>,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum GoPolicyError {
     #[error("invalid policy input: {0}")]
@@ -287,6 +296,296 @@ pub async fn load_account_permissions_in_tx(
     })
 }
 
+async fn load_permission_epochs_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    account: &str,
+) -> Result<(i64, i64), sqlx::Error> {
+    let row: Option<(i64, i64)> = sqlx::query_as(
+        "select auto_epoch, delegate_epoch from go_account_permissions
+          where owner_id=$1 and provider=$2 and account=$3",
+    )
+    .bind(owner_id)
+    .bind(GO_PROVIDER)
+    .bind(account)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(row.unwrap_or((0, 0)))
+}
+
+async fn permission_epochs_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    account: Option<&str>,
+) -> Result<(i64, i64), sqlx::Error> {
+    if let Some(account) = account {
+        return load_permission_epochs_in_tx(&mut *conn, owner_id, account).await;
+    }
+    let row: Option<(Option<i64>, Option<i64>)> = sqlx::query_as(
+        "select sum(auto_epoch)::bigint, sum(delegate_epoch)::bigint
+           from go_account_permissions
+          where owner_id=$1 and provider=$2",
+    )
+    .bind(owner_id)
+    .bind(GO_PROVIDER)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(row
+        .map(|(auto, delegates)| (auto.unwrap_or(0), delegates.unwrap_or(0)))
+        .unwrap_or((0, 0)))
+}
+
+pub(crate) async fn stamp_pinned_permission_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    account: &str,
+    auto_required: bool,
+    delegates_required: bool,
+) -> Result<PermissionPin, sqlx::Error> {
+    let (auto_epoch, delegate_epoch) =
+        load_permission_epochs_in_tx(&mut *conn, owner_id, account).await?;
+    Ok(PermissionPin {
+        auto_epoch: auto_required.then_some(auto_epoch),
+        delegate_epoch: delegates_required.then_some(delegate_epoch),
+    })
+}
+
+pub(crate) async fn verify_pinned_permission_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    account: &str,
+    pin: &PermissionPin,
+) -> Result<bool, sqlx::Error> {
+    if pin.auto_epoch.is_none() && pin.delegate_epoch.is_none() {
+        return Ok(true);
+    }
+    let (auto_epoch, delegate_epoch) =
+        load_permission_epochs_in_tx(&mut *conn, owner_id, account).await?;
+    Ok(pin.auto_epoch.is_none_or(|value| value == auto_epoch)
+        && pin
+            .delegate_epoch
+            .is_none_or(|value| value == delegate_epoch))
+}
+
+pub(crate) async fn pin_schedule_request_permissions_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    request_id: Uuid,
+    after: &serde_json::Value,
+) -> Result<(), sqlx::Error> {
+    let Some(intent) = after.get("go_intent").filter(|value| !value.is_null()) else {
+        return Ok(());
+    };
+    let account = match intent.get("kind").and_then(serde_json::Value::as_str) {
+        Some("auto") => None,
+        Some("explicit") => match intent.get("account").and_then(serde_json::Value::as_str) {
+            Some(account) if valid_account(account) => Some(account.to_owned()),
+            _ => return Ok(()),
+        },
+        _ => return Ok(()),
+    };
+    let (auto_epoch, delegate_epoch) =
+        permission_epochs_in_tx(&mut *conn, owner_id, account.as_deref()).await?;
+    let (auto_epoch, delegate_epoch) = if account.is_none() {
+        (Some(auto_epoch), Some(delegate_epoch))
+    } else {
+        (None, Some(delegate_epoch))
+    };
+    sqlx::query(
+        "insert into go_request_permission_pins
+           (request_id, owner_id, account, auto_epoch, delegate_epoch)
+         values ($1,$2,$3,$4,$5)
+         on conflict (request_id) do nothing",
+    )
+    .bind(request_id)
+    .bind(owner_id)
+    .bind(account.as_deref())
+    .bind(auto_epoch)
+    .bind(delegate_epoch)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn request_permission_pin_valid_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    request_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let row: Option<(Option<String>, Option<i64>, Option<i64>)> = sqlx::query_as(
+        "select account, auto_epoch, delegate_epoch from go_request_permission_pins
+          where request_id=$1 and owner_id=$2",
+    )
+    .bind(request_id)
+    .bind(owner_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((account, auto_pin, delegate_pin)) = row else {
+        return Ok(true);
+    };
+    if auto_pin.is_none() && delegate_pin.is_none() {
+        return Ok(true);
+    }
+    let (auto_epoch, delegate_epoch) =
+        permission_epochs_in_tx(&mut *conn, owner_id, account.as_deref()).await?;
+    Ok(auto_pin.is_none_or(|value| value == auto_epoch)
+        && delegate_pin.is_none_or(|value| value == delegate_epoch))
+}
+
+async fn invalidate_unissued_operations_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    account: &str,
+    revoke_auto: bool,
+    revoke_delegates: bool,
+) -> Result<(), sqlx::Error> {
+    if !revoke_auto && !revoke_delegates {
+        return Ok(());
+    }
+    crate::go_usage::lock_poll_pair_in_tx(&mut *conn, owner_id, account).await?;
+    type Pending = (
+        Uuid,
+        String,
+        Uuid,
+        Uuid,
+        i32,
+        Option<Uuid>,
+        Option<Uuid>,
+        Option<String>,
+        Option<String>,
+    );
+    let rows: Vec<Pending> = sqlx::query_as(
+        "select c.id, c.kind, c.conversation_id, c.machine_id, c.dispatch_attempt,
+                c.execution_id,
+                (select i.id from inputs i where i.command_id=c.id),
+                (select i.state from inputs i where i.command_id=c.id),
+                (select e.state from executions e where e.id=c.execution_id)
+           from commands c
+           join go_command_policies p on p.command_id=c.id
+           join go_command_bindings b on b.command_id=c.id
+          where p.owner_id=$1 and b.account=$2
+            and c.kind in ('go_start','go_input','go_steer')
+            and c.delivery_state <> 'completed'
+            and c.dispatch_claimed_at is null
+            and (($3 and p.intent='auto') or ($4 and p.actor='delegate'))
+          order by case c.kind when 'go_steer' then 0 when 'go_input' then 1 else 2 end,
+                   c.conversation_id, c.id",
+    )
+    .bind(owner_id)
+    .bind(account)
+    .bind(revoke_auto)
+    .bind(revoke_delegates)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (
+        command_id,
+        kind,
+        conversation_id,
+        machine_id,
+        attempt,
+        execution_id,
+        input_id,
+        input_state,
+        execution_state,
+    ) in rows
+    {
+        match kind.as_str() {
+            "go_steer" => {
+                let applied = crate::delivery::receipts::apply_input_receipt_in_tx(
+                    &mut *conn,
+                    command_id,
+                    attempt,
+                    crate::delivery::receipts::InputReceipt::ExplicitRejection {
+                        reason: "policy_revoked".into(),
+                    },
+                    Uuid::now_v7(),
+                )
+                .await?;
+                if !matches!(
+                    applied,
+                    crate::delivery::receipts::ApplyOutcome::Applied { .. }
+                ) {
+                    sqlx::query(
+                        "update commands
+                            set delivery_state='completed',
+                                completed_at=coalesce(completed_at, now()),
+                                last_status='explicit_rejection', last_status_rank=3,
+                                result=jsonb_build_object('reason','policy_revoked'),
+                                dispatch_claimed_at=null
+                          where id=$1 and delivery_state <> 'completed'",
+                    )
+                    .bind(command_id)
+                    .execute(&mut *conn)
+                    .await?;
+                }
+            }
+            "go_input" => {
+                crate::go_named::cancel_named_turn_for_command_in_tx(&mut *conn, command_id).await?;
+                match input_state.as_deref() {
+                    Some("queued") => {
+                        let running: bool = sqlx::query_scalar(
+                            "select exists(select 1 from executions
+                              where conversation_id=$1 and state='running')",
+                        )
+                        .bind(conversation_id)
+                        .fetch_one(&mut *conn)
+                        .await?;
+                        if !running
+                            && let Some(input_id) = input_id
+                        {
+                            crate::go_named::reject_queued_named_in_tx(
+                                &mut *conn,
+                                owner_id,
+                                conversation_id,
+                                input_id,
+                                command_id,
+                                "policy_revoked",
+                                Uuid::now_v7(),
+                            )
+                            .await?;
+                        }
+                    }
+                    Some("dispatched") => {
+                        crate::delivery::receipts::apply_input_receipt_in_tx(
+                            &mut *conn,
+                            command_id,
+                            attempt,
+                            crate::delivery::receipts::InputReceipt::RejectedBeforeTransmission {
+                                reason: "policy_revoked".into(),
+                            },
+                            Uuid::now_v7(),
+                        )
+                        .await?;
+                    }
+                    _ => {}
+                }
+            }
+            "go_start" => {
+                let _ = execution_id;
+                if execution_state.as_deref() == Some("created") {
+                    crate::ingest::apply_command_rejected_in_tx(
+                        &mut *conn,
+                        machine_id,
+                        command_id,
+                        attempt,
+                        "policy_revoked",
+                        Uuid::now_v7(),
+                    )
+                    .await
+                    .map_err(|error| match error {
+                        crate::ingest::IngestError::Database => {
+                            sqlx::Error::Protocol("reject start database".into())
+                        }
+                        other => sqlx::Error::Protocol(format!("reject start: {other}")),
+                    })?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 pub async fn save_account_permissions_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
@@ -300,8 +599,10 @@ pub async fn save_account_permissions_in_tx(
         return Err(GoPolicyError::Invalid("account_permission_input"));
     }
     lock_writer(&mut *conn, owner_id).await?;
-    let existing: Option<i64> = sqlx::query_scalar(
-        "select revision from go_account_permissions
+    type ExistingPermission = (i64, bool, bool, i64, i64);
+    let existing: Option<ExistingPermission> = sqlx::query_as(
+        "select revision, auto_enabled, delegates_allowed, auto_epoch, delegate_epoch
+           from go_account_permissions
           where owner_id=$1 and provider=$2 and account=$3 for update",
     )
     .bind(owner_id)
@@ -309,15 +610,20 @@ pub async fn save_account_permissions_in_tx(
     .bind(account)
     .fetch_optional(&mut *conn)
     .await?;
-    let current = existing.unwrap_or(0);
+    let (current, previous_auto, previous_delegates, previous_auto_epoch, previous_delegate_epoch) =
+        existing.unwrap_or((0, false, false, 0, 0));
     if base_revision != current {
         return Err(GoPolicyError::Conflict(current));
     }
+    let revoke_auto = previous_auto && !auto_enabled;
+    let revoke_delegates = previous_delegates && !delegates_allowed;
+    let auto_epoch = previous_auto_epoch + if revoke_auto { 1 } else { 0 };
+    let delegate_epoch = previous_delegate_epoch + if revoke_delegates { 1 } else { 0 };
     let revision = if existing.is_some() {
         sqlx::query_scalar(
             "update go_account_permissions
                 set auto_enabled=$4, delegates_allowed=$5, revision=revision+1,
-                    updated_at=$6
+                    updated_at=$6, auto_epoch=$7, delegate_epoch=$8
               where owner_id=$1 and provider=$2 and account=$3
               returning revision",
         )
@@ -327,13 +633,16 @@ pub async fn save_account_permissions_in_tx(
         .bind(auto_enabled)
         .bind(delegates_allowed)
         .bind(now)
+        .bind(auto_epoch)
+        .bind(delegate_epoch)
         .fetch_one(&mut *conn)
         .await?
     } else {
         sqlx::query_scalar(
             "insert into go_account_permissions
-               (owner_id, provider, account, auto_enabled, delegates_allowed, revision, updated_at)
-             values ($1,$2,$3,$4,$5,1,$6)
+               (owner_id, provider, account, auto_enabled, delegates_allowed, revision,
+                updated_at, auto_epoch, delegate_epoch)
+             values ($1,$2,$3,$4,$5,1,$6,$7,$8)
              returning revision",
         )
         .bind(owner_id)
@@ -342,14 +651,16 @@ pub async fn save_account_permissions_in_tx(
         .bind(auto_enabled)
         .bind(delegates_allowed)
         .bind(now)
+        .bind(auto_epoch)
+        .bind(delegate_epoch)
         .fetch_one(&mut *conn)
         .await?
     };
-    if !delegates_allowed {
+    if revoke_delegates {
         sqlx::query(
             "update go_explicit_approvals
                 set state='revoked', decided_at=coalesce(decided_at,$3), updated_at=$3
-              where owner_id=$1 and account=$2 and state in ('pending','granted','consumed')",
+              where owner_id=$1 and account=$2 and state in ('pending','granted')",
         )
         .bind(owner_id)
         .bind(account)
@@ -357,6 +668,14 @@ pub async fn save_account_permissions_in_tx(
         .execute(&mut *conn)
         .await?;
     }
+    invalidate_unissued_operations_in_tx(
+        &mut *conn,
+        owner_id,
+        account,
+        revoke_auto,
+        revoke_delegates,
+    )
+    .await?;
     Ok(AccountPermissionView {
         auto_enabled,
         delegates_allowed,
@@ -781,10 +1100,13 @@ pub(crate) async fn persist_command_policy_in_tx(
             ));
         }
     }
+    let (auto_epoch, delegate_epoch) =
+        load_permission_epochs_in_tx(&mut *conn, owner_id, &choice.account).await?;
     sqlx::query(
         "insert into go_command_policies
-           (command_id, owner_id, conversation_id, actor, origin, intent, approval_id)
-         values ($1,$2,$3,$4,$5,$6,$7)",
+           (command_id, owner_id, conversation_id, actor, origin, intent, approval_id,
+            auto_epoch, delegate_epoch)
+         values ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
     )
     .bind(command_id)
     .bind(owner_id)
@@ -793,6 +1115,8 @@ pub(crate) async fn persist_command_policy_in_tx(
     .bind(turn.origin.as_str())
     .bind(turn.intent.as_str())
     .bind(turn.approval_id)
+    .bind(auto_epoch)
+    .bind(delegate_epoch)
     .execute(&mut *conn)
     .await?;
     Ok(())
@@ -834,20 +1158,47 @@ impl PolicyNamedAuthority {
         if conversation_id.is_nil() || choice.owner_id.is_nil() {
             return Err(NamedError::PolicyDenied("invalid_policy_subject"));
         }
+        let mut persisted_epochs: Option<(i64, i64)> = None;
+        let mut possibly_transmitted = false;
         let (owner_id, actor, intent, approval_id, persisted) = if let Some(command_id) =
             turn.persisted_command_id
         {
             if turn.accepted_command_id.is_some() {
                 return Err(NamedError::PolicyDenied("command_policy_mismatch"));
             }
-            let row: Option<(Uuid, Uuid, String, String, String, Option<Uuid>)> = sqlx::query_as(
-                "select owner_id, conversation_id, actor, origin, intent, approval_id
-                           from go_command_policies where command_id=$1",
+            type PolicyRow = (
+                Uuid,
+                Uuid,
+                String,
+                String,
+                String,
+                Option<Uuid>,
+                i64,
+                i64,
+                bool,
+            );
+            let row: Option<PolicyRow> = sqlx::query_as(
+                "select p.owner_id, p.conversation_id, p.actor, p.origin, p.intent,
+                        p.approval_id, p.auto_epoch, p.delegate_epoch,
+                        c.dispatch_claimed_at is not null
+                   from go_command_policies p
+                   join commands c on c.id=p.command_id
+                  where p.command_id=$1",
             )
             .bind(command_id)
             .fetch_optional(&mut *conn)
             .await?;
-            let Some((owner_id, policy_conversation, actor, origin, intent, approval_id)) = row
+            let Some((
+                owner_id,
+                policy_conversation,
+                actor,
+                origin,
+                intent,
+                approval_id,
+                auto_epoch,
+                delegate_epoch,
+                claimed,
+            )) = row
             else {
                 return Err(NamedError::PolicyDenied("command_policy_missing"));
             };
@@ -864,6 +1215,8 @@ impl PolicyNamedAuthority {
                 .ok_or(NamedError::PolicyDenied("command_policy_actor"))?;
             let intent = NamedPolicyIntent::parse(&intent)
                 .ok_or(NamedError::PolicyDenied("command_policy_intent"))?;
+            persisted_epochs = Some((auto_epoch, delegate_epoch));
+            possibly_transmitted = claimed;
             (owner_id, actor, intent, approval_id, true)
         } else if let Some(command_id) = turn.accepted_command_id {
             if turn.owner_id != choice.owner_id || turn.approval_id.is_some() {
@@ -928,6 +1281,10 @@ impl PolicyNamedAuthority {
                 GoPolicyError::Db(error) => NamedError::Db(error),
                 _ => NamedError::PolicyDenied("permissions_unavailable"),
             })?;
+        let (current_auto_epoch, current_delegate_epoch) =
+            load_permission_epochs_in_tx(&mut *conn, owner_id, &choice.account)
+                .await
+                .map_err(NamedError::Db)?;
         if let Some(approval_id) = approval_id {
             let approval = load_explicit_approval_in_tx(&mut *conn, owner_id, approval_id)
                 .await
@@ -982,6 +1339,9 @@ impl PolicyNamedAuthority {
                 }
             }
         }
+        if persisted && possibly_transmitted {
+            return Ok(());
+        }
         match actor {
             NamedPolicyActor::Owner => match intent {
                 NamedPolicyIntent::Auto => {
@@ -990,6 +1350,11 @@ impl PolicyNamedAuthority {
                     }
                     if !perms.auto_enabled {
                         return Err(NamedError::PolicyDenied("auto_disabled"));
+                    }
+                    if let Some((auto_epoch, _)) = persisted_epochs
+                        && auto_epoch != current_auto_epoch
+                    {
+                        return Err(NamedError::PolicyDenied("auto_revoked"));
                     }
                 }
                 NamedPolicyIntent::Explicit => {}
@@ -1005,6 +1370,14 @@ impl PolicyNamedAuthority {
                     if !perms.delegates_allowed {
                         return Err(NamedError::PolicyDenied("delegates_disabled"));
                     }
+                    if let Some((auto_epoch, delegate_epoch)) = persisted_epochs {
+                        if auto_epoch != current_auto_epoch {
+                            return Err(NamedError::PolicyDenied("auto_revoked"));
+                        }
+                        if delegate_epoch != current_delegate_epoch {
+                            return Err(NamedError::PolicyDenied("delegates_revoked"));
+                        }
+                    }
                 }
                 NamedPolicyIntent::Explicit => {
                     if approval_id.is_none() && !perms.delegates_allowed {
@@ -1015,6 +1388,11 @@ impl PolicyNamedAuthority {
                                 "delegates_disabled"
                             },
                         ));
+                    }
+                    if persisted_epochs
+                        .is_some_and(|(_, delegate_epoch)| delegate_epoch != current_delegate_epoch)
+                    {
+                        return Err(NamedError::PolicyDenied("delegates_revoked"));
                     }
                 }
             },

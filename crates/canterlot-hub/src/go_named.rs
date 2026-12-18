@@ -2241,7 +2241,7 @@ fn choice_from_command(
     ))
 }
 
-async fn reject_queued_named_in_tx(
+pub(crate) async fn reject_queued_named_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
     conversation_id: Uuid,
