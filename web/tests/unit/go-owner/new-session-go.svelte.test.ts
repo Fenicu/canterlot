@@ -147,7 +147,7 @@ function previewBody(body: Record<string, unknown>) {
             accounts: [
               {
                 account: 'go-primary',
-                outcome: 'chosen',
+                outcome: 'selected',
                 reason: '',
                 score: {
                   M: 60,
@@ -611,4 +611,124 @@ describe('sessions/new Go picker', () => {
     expect(mocks.getGoAccounts).not.toHaveBeenCalled();
     expect(pickerSelect(target)).toBeNull();
   });
+
+  it('labels the absent routed choice as the rule default and explains the saved candidate choice', async () => {
+    const target = await open();
+    await pick(target, 'auto');
+    const preview = target.querySelector<HTMLElement>('[data-role="auto-preview"]')!;
+    expect(preview.textContent).toContain('go-primary');
+    expect(button(target, 'Создать').disabled).toBe(false);
+    const picker = pickerSelect(target);
+    expect(picker, 'named-only saved winner picker').not.toBeNull();
+    expect(picker!.value).toBe('absent');
+    const absent = [...picker!.options].find((option) => option.value === 'absent');
+    expect(absent?.textContent).toBe('По правилу');
+    expect(target.textContent).toContain('сохранённый выбор');
+    expect(target.textContent).toContain('переопредел');
+    expect(target.textContent).not.toContain('Прежний путь');
+    expect('go_intent' in (mocks.previewRouting.mock.calls.at(-1)![0] as Record<string, unknown>)).toBe(false);
+  });
+
+  it('overrides a named-only saved routed winner with explicit and Auto, and clears to the saved policy', async () => {
+    const target = await open();
+    await pick(target, 'auto');
+    expect(pickerSelect(target)).not.toBeNull();
+    expect(pickerSelect(target)!.value).toBe('absent');
+
+    await choose(pickerSelect(target), 'explicit:go-primary');
+    expect(mocks.previewRouting.mock.calls.at(-1)![0]).toMatchObject({
+      go_intent: { kind: 'explicit', account: 'go-primary' }
+    });
+    button(target, 'Создать').click();
+    await settle();
+    expect(mocks.bodies).toHaveLength(1);
+    expect(mocks.bodies[0]).toMatchObject({
+      route: { task_type: 'bugfix', level: 'medium' },
+      go_intent: { kind: 'explicit', account: 'go-primary' },
+      start: true
+    });
+
+    await choose(pickerSelect(target), 'absent');
+    expect(pickerSelect(target)!.value).toBe('absent');
+    expect('go_intent' in (mocks.previewRouting.mock.calls.at(-1)![0] as Record<string, unknown>)).toBe(false);
+    button(target, 'Создать').click();
+    await settle();
+    expect(mocks.bodies).toHaveLength(2);
+    expect('go_intent' in mocks.bodies[1]!).toBe(false);
+
+    await choose(pickerSelect(target), 'auto');
+    expect(mocks.previewRouting.mock.calls.at(-1)![0]).toMatchObject({ go_intent: { kind: 'auto' } });
+    expect(JSON.stringify(mocks.previewRouting.mock.calls.at(-1)![0].go_intent)).not.toContain('account');
+    button(target, 'Создать').click();
+    await settle();
+    expect(mocks.bodies).toHaveLength(3);
+    expect(mocks.bodies[2]).toMatchObject({
+      route: { task_type: 'bugfix', level: 'medium' },
+      go_intent: { kind: 'auto' },
+      start: true
+    });
+    expect(JSON.stringify(mocks.bodies[2]!.go_intent)).not.toContain('account');
+
+    await choose(pickerSelect(target), 'absent');
+    expect('go_intent' in (mocks.previewRouting.mock.calls.at(-1)![0] as Record<string, unknown>)).toBe(false);
+    button(target, 'Создать').click();
+    await settle();
+    expect(mocks.bodies).toHaveLength(4);
+    expect('go_intent' in mocks.bodies[3]!).toBe(false);
+  });
+
+  it('labels the absent routed choice as the rule default with ambient catalog and keeps override and clear bodies', async () => {
+    mocks.state.ambientModels = [{ id: MODEL, title: DEEPSEEK_TITLE, efforts: ['medium', 'high'] }];
+    const target = await open();
+    await pick(target, 'auto');
+    const preview = target.querySelector<HTMLElement>('[data-role="auto-preview"]')!;
+    expect(preview.textContent).toContain('go-primary');
+    const picker = pickerSelect(target);
+    expect(picker).not.toBeNull();
+    expect(picker!.value).toBe('absent');
+    expect([...picker!.options].find((option) => option.value === 'absent')?.textContent).toBe('По правилу');
+    expect(target.textContent).toContain('сохранённый выбор');
+    expect(target.textContent).not.toContain('Прежний путь');
+    expect(button(target, 'Создать').disabled).toBe(false);
+
+    await choose(pickerSelect(target), 'explicit:go-primary');
+    expect(mocks.previewRouting.mock.calls.at(-1)![0]).toMatchObject({
+      go_intent: { kind: 'explicit', account: 'go-primary' }
+    });
+    button(target, 'Создать').click();
+    await settle();
+    expect(mocks.bodies).toHaveLength(1);
+    expect(mocks.bodies[0]).toMatchObject({
+      route: { task_type: 'bugfix', level: 'medium' },
+      go_intent: { kind: 'explicit', account: 'go-primary' },
+      start: true
+    });
+
+    await choose(pickerSelect(target), 'absent');
+    expect('go_intent' in (mocks.previewRouting.mock.calls.at(-1)![0] as Record<string, unknown>)).toBe(false);
+    button(target, 'Создать').click();
+    await settle();
+    expect(mocks.bodies).toHaveLength(2);
+    expect('go_intent' in mocks.bodies[1]!).toBe(false);
+
+    await choose(pickerSelect(target), 'auto');
+    expect(mocks.previewRouting.mock.calls.at(-1)![0]).toMatchObject({ go_intent: { kind: 'auto' } });
+    button(target, 'Создать').click();
+    await settle();
+    expect(mocks.bodies).toHaveLength(3);
+    expect(mocks.bodies[2]).toMatchObject({ go_intent: { kind: 'auto' }, start: true });
+    expect(JSON.stringify(mocks.bodies[2]!.go_intent)).not.toContain('account');
+  });
+
+  it('keeps the direct picker legacy wording for an absent choice', async () => {
+    const target = await open();
+    await pick(target, 'opencode');
+    await choose(selectOf(target, 'Модель'), MODEL);
+    await choose(selectOf(target, 'Усилие'), 'high');
+    const picker = pickerSelect(target);
+    expect(picker).not.toBeNull();
+    expect([...picker!.options].find((option) => option.value === 'absent')?.textContent).toBe('Как раньше');
+    expect(target.textContent).toContain('Прежний путь: именованный профиль Go не выбран.');
+  });
+
 });
