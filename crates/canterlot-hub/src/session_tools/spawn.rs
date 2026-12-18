@@ -1373,16 +1373,6 @@ pub(crate) async fn validate_routed(
     // Кандидаты, каталоги, исключения, лимиты и занятость — по целевой машине и её учётным записям.
     let machine = args.machine_id.unwrap_or(caller.machine_id);
     let remote = machine != caller.machine_id;
-    if !pin
-        .permission_epoch_valid_in_tx(&mut *conn, caller.owner_id)
-        .await
-        .map_err(|error| RouteFailure::Tool(ToolError::from(error)))?
-    {
-        return Err(RouteFailure::Tool(ToolError::with_message(
-            ToolErrorCode::NoExecutorAvailable,
-            "go permission was revoked",
-        )));
-    }
     let catalogs = super::routing::load_catalogs(conn, machine).await?;
     let place = place_for(
         conn,
@@ -1710,6 +1700,16 @@ pub(crate) async fn validate_pinned_go(
         return Err(RouteFailure::Tool(ToolError::with_message(
             ToolErrorCode::InvalidArguments,
             "pinned go machine mismatch",
+        )));
+    }
+    if !pin
+        .permission_epoch_valid_in_tx(&mut *conn, caller.owner_id)
+        .await
+        .map_err(|error| RouteFailure::Tool(ToolError::from(error)))?
+    {
+        return Err(RouteFailure::Tool(ToolError::with_message(
+            ToolErrorCode::NoExecutorAvailable,
+            "go permission was revoked",
         )));
     }
     let remote = machine != caller.machine_id;
