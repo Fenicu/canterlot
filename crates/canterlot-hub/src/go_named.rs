@@ -2327,7 +2327,9 @@ pub(crate) async fn settle_unissued_stale_named_in_tx(
     .await?
     .rows_affected();
     if updated_command != 1 {
-        return Err(sqlx::Error::Protocol("unissued stale command changed".into()));
+        return Err(sqlx::Error::Protocol(
+            "unissued stale command changed".into(),
+        ));
     }
     cancel_named_turn_for_command_in_tx(&mut *conn, command_id).await?;
     queue
