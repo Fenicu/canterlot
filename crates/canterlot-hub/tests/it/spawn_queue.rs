@@ -4769,6 +4769,7 @@ async fn typed_policy_change_keeps_absent_legacy_schedule_off_named_path() {
                 group_id: None,
             },
             prompt: "legacy route prompt".into(),
+            go_intent: None,
             precheck: None,
             precheck_timeout_seconds: None,
             catch_up_minutes: Some(60),
