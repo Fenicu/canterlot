@@ -2233,13 +2233,33 @@ fn go_input_model_conflict(
     binding_model: &str,
 ) -> bool {
     if let Some(model) = settings_model {
-        if model != binding_model || pending_model != Some(binding_model) {
+        if model != binding_model {
+            return true;
+        }
+        if pending_model.is_some() {
+            if pending_model != Some(binding_model) {
+                return true;
+            }
+        } else if conv_model != binding_model {
             return true;
         }
     } else if conv_model != binding_model {
         return true;
     }
     pending_model.is_some_and(|model| model != binding_model)
+}
+
+fn go_input_effort_conflict(
+    settings_effort: Option<&str>,
+    pending_effort: Option<&str>,
+    conv_effort: &str,
+) -> bool {
+    match settings_effort {
+        Some(effort) => {
+            pending_effort != Some(effort) && !(pending_effort.is_none() && conv_effort == effort)
+        }
+        None => false,
+    }
 }
 
 /// Снять доказанно невыданную устаревшую доставку после смены модели/усилия:
@@ -2278,8 +2298,8 @@ pub(crate) async fn settle_unissued_stale_named_in_tx(
     let Some((command_id, payload, binding_model, execution_id)) = row else {
         return Ok(());
     };
-    let pending_settings: Value =
-        sqlx::query_scalar("select pending_settings from conversations where id=$1")
+    let (conv_model, conv_effort, pending_settings): (String, String, Value) =
+        sqlx::query_as("select model, effort, pending_settings from conversations where id=$1")
             .bind(conversation_id)
             .fetch_one(&mut *conn)
             .await?;
@@ -2299,12 +2319,16 @@ pub(crate) async fn settle_unissued_stale_named_in_tx(
         .get("effort")
         .and_then(Value::as_str)
         .filter(|effort| !effort.is_empty());
-    let pending_model_conflict = match settings_model {
-        Some(model) => model == binding_model && pending_model != Some(binding_model.as_str()),
+    let model_conflict = match settings_model {
+        Some(model) if model == binding_model.as_str() => {
+            pending_model.is_some_and(|pending| pending != binding_model.as_str())
+                || (pending_model.is_none() && conv_model != binding_model)
+        }
+        Some(_) => false,
         None => pending_model.is_some_and(|model| model != binding_model),
     };
-    let effort_conflict = settings_effort.is_some() && pending_effort != settings_effort;
-    if !pending_model_conflict && !effort_conflict {
+    let effort_conflict = go_input_effort_conflict(settings_effort, pending_effort, &conv_effort);
+    if !model_conflict && !effort_conflict {
         return Ok(());
     }
     let rejected_settings = payload.get("settings").cloned();
@@ -2710,27 +2734,22 @@ pub(crate) async fn dispatch_named_next_in_tx(
         .get("effort")
         .and_then(Value::as_str)
         .filter(|effort| !effort.is_empty());
-    let target_effort = match settings_effort {
-        Some(effort) => {
-            if pending_effort != Some(effort) {
-                reject_queued_named_in_tx(
-                    &mut *conn,
-                    chat.owner_id,
-                    conversation_id,
-                    input_id,
-                    command_id,
-                    "source_revision_changed",
-                    correlation_id,
-                )
-                .await?;
-                return Ok(Some(DispatchOutcome::Blocked(vec![
-                    BlockReason::NamedBinding("declaration_changed"),
-                ])));
-            }
-            effort.to_owned()
-        }
-        None => conv_effort,
-    };
+    if go_input_effort_conflict(settings_effort, pending_effort, &conv_effort) {
+        reject_queued_named_in_tx(
+            &mut *conn,
+            chat.owner_id,
+            conversation_id,
+            input_id,
+            command_id,
+            "source_revision_changed",
+            correlation_id,
+        )
+        .await?;
+        return Ok(Some(DispatchOutcome::Blocked(vec![
+            BlockReason::NamedBinding("declaration_changed"),
+        ])));
+    }
+    let target_effort = settings_effort.unwrap_or(conv_effort.as_str()).to_owned();
     match validate_effort_in_tx(&mut *conn, &choice, &target_effort, context).await {
         Ok(()) => {}
         Err(NamedError::Db(error)) => return Err(error),
@@ -3484,7 +3503,7 @@ pub(crate) async fn verify_command_binding_in_tx(
         .get("effort")
         .and_then(Value::as_str)
         .filter(|effort| !effort.is_empty());
-    if settings_effort.is_some() && pending_effort != settings_effort {
+    if go_input_effort_conflict(settings_effort, pending_effort, &conv_effort) {
         return Ok(false);
     }
     let target_effort = match (kind, settings_effort) {
@@ -3520,14 +3539,7 @@ pub(crate) async fn verify_command_binding_in_tx(
             if state.as_deref() != Some("running") {
                 return Ok(false);
             }
-            if let Some(model) = settings_model {
-                if model != binding.model || pending_model != Some(binding.model.as_str()) {
-                    return Ok(false);
-                }
-            } else if conv_model != binding.model {
-                return Ok(false);
-            }
-            if pending_model.is_some_and(|model| model != binding.model.as_str()) {
+            if go_input_model_conflict(settings_model, pending_model, &conv_model, &binding.model) {
                 return Ok(false);
             }
             let Some((input_id, input_state)): Option<(Uuid, String)> = sqlx::query_as(

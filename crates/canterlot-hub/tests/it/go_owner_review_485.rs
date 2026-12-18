@@ -1861,15 +1861,8 @@ async fn run_effective_sibling_flow(
     expected_settings: Value,
     expected_effort: &str,
 ) -> TestResult {
-    let (conversation, execution_id) =
-        create_named(f, &format!("{key_prefix}-create")).await?;
-    let changed = patch_settings(
-        f,
-        conversation,
-        &format!("{key_prefix}-patch"),
-        patch,
-    )
-    .await;
+    let (conversation, execution_id) = create_named(f, &format!("{key_prefix}-create")).await?;
+    let changed = patch_settings(f, conversation, &format!("{key_prefix}-patch"), patch).await;
     assert_eq!(
         changed.status.as_u16(),
         200,
@@ -1919,12 +1912,11 @@ async fn run_effective_sibling_flow(
     ] {
         apply_input_receipt(&f.pool, first_command, 1, receipt, Uuid::now_v7()).await?;
     }
-    let (model, effort, pending): (String, String, Value) = sqlx::query_as(
-        "select model, effort, pending_settings from conversations where id=$1",
-    )
-    .bind(conversation)
-    .fetch_one(&f.pool)
-    .await?;
+    let (model, effort, pending): (String, String, Value) =
+        sqlx::query_as("select model, effort, pending_settings from conversations where id=$1")
+            .bind(conversation)
+            .fetch_one(&f.pool)
+            .await?;
     assert_eq!(model, MODEL_ALT, "acceptance must promote the target model");
     assert_eq!(effort, expected_effort);
     assert_eq!(
@@ -1932,11 +1924,10 @@ async fn run_effective_sibling_flow(
         json!({}),
         "acceptance must remove the promoted pending choice"
     );
-    let first_state: String =
-        sqlx::query_scalar("select state from inputs where id=$1")
-            .bind(first_input)
-            .fetch_one(&f.pool)
-            .await?;
+    let first_state: String = sqlx::query_scalar("select state from inputs where id=$1")
+        .bind(first_input)
+        .fetch_one(&f.pool)
+        .await?;
     assert_eq!(first_state, "accepted");
     let second_before_dispatch: (String, String, Value) = sqlx::query_as(
         "select i.state, b.model, c.payload->'settings'
@@ -1964,12 +1955,11 @@ async fn run_effective_sibling_flow(
         .await?;
         tx.commit().await?;
     }
-    let first_assignment: (String, Option<i64>) = sqlx::query_as(
-        "select state, completion_seq from quota_turn_assignments where turn_id=$1",
-    )
-    .bind(first_command)
-    .fetch_one(&f.pool)
-    .await?;
+    let first_assignment: (String, Option<i64>) =
+        sqlx::query_as("select state, completion_seq from quota_turn_assignments where turn_id=$1")
+            .bind(first_command)
+            .fetch_one(&f.pool)
+            .await?;
     assert_eq!(first_assignment, ("completed".into(), Some(1)));
     assert_eq!(slot_name(f, conversation).await?, "free");
 
@@ -2010,22 +2000,23 @@ async fn run_effective_sibling_flow(
     assert_eq!(pricing, "paid");
     assert_eq!(payload_settings, expected_settings);
     assert!(claimed_at.is_some());
-    let second_assignment: (String, String) = sqlx::query_as(
-        "select state, account from quota_turn_assignments where turn_id=$1",
-    )
-    .bind(second_command)
-    .fetch_one(&f.pool)
-    .await?;
+    let second_assignment: (String, String) =
+        sqlx::query_as("select state, account from quota_turn_assignments where turn_id=$1")
+            .bind(second_command)
+            .fetch_one(&f.pool)
+            .await?;
     assert_eq!(second_assignment, ("assigned".into(), ACCOUNT.into()));
     assert_eq!(slot_name(f, conversation).await?, "dispatching");
     assert_eq!(active_workload(f, conversation).await?, 1);
-    let (model, effort, pending): (String, String, Value) = sqlx::query_as(
-        "select model, effort, pending_settings from conversations where id=$1",
-    )
-    .bind(conversation)
-    .fetch_one(&f.pool)
-    .await?;
-    assert_eq!((model.as_str(), effort.as_str()), (MODEL_ALT, expected_effort));
+    let (model, effort, pending): (String, String, Value) =
+        sqlx::query_as("select model, effort, pending_settings from conversations where id=$1")
+            .bind(conversation)
+            .fetch_one(&f.pool)
+            .await?;
+    assert_eq!(
+        (model.as_str(), effort.as_str()),
+        (MODEL_ALT, expected_effort)
+    );
     assert_eq!(pending, json!({}));
     Ok(())
 }
