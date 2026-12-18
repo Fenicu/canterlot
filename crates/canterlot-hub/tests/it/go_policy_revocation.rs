@@ -1110,7 +1110,7 @@ async fn auto_card_opened_before_off_on_is_not_applied() -> TestResult {
 #[tokio::test]
 async fn queued_auto_launch_opened_before_off_on_is_not_started() -> TestResult {
     let pool = testkit::db().await;
-    let f = Fx::new(pool).await?;
+    let mut f = Fx::new(pool).await?;
     f.context.config = Arc::new(SessionToolsConfig {
         spawn_stagger: Duration::from_secs(20),
         ..Default::default()
