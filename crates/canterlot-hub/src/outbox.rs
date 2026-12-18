@@ -1335,6 +1335,18 @@ async fn claim_for_send_inner(
                 )
                 .await?
                 {
+                    // Доказанно невыданная устаревшая именованная выдача снимается
+                    // здесь же, под уже взятыми владельцем, парой, очередью и командой.
+                    if kind == "go_input"
+                        && let Some(conversation_id) = conversation_id
+                    {
+                        crate::go_named::settle_unissued_stale_named_in_tx(
+                            &mut *conn,
+                            conversation_id,
+                            Uuid::now_v7(),
+                        )
+                        .await?;
+                    }
                     return Ok(None);
                 }
             }

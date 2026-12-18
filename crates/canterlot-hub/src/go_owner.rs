@@ -311,6 +311,7 @@ async fn build_choice_in_tx(
     context: &NamedValidationContext,
     chat: &NamedChatBinding,
     target_model: &str,
+    allow_new_revision: bool,
 ) -> Result<(AuthorizedGoChoice, go_declarations::GoLaunchModel), OwnerChatError> {
     if !chat.harness.eq("pi") && !chat.harness.eq("opencode") {
         return Err(OwnerChatError::Named(NamedError::Invalid("harness")));
@@ -333,7 +334,7 @@ async fn build_choice_in_tx(
         || launch.harness != chat.harness
         || launch.account != chat.account
         || launch.profile_id != chat.profile_id
-        || launch.binding_revision != chat.current_binding_revision
+        || (!allow_new_revision && launch.binding_revision != chat.current_binding_revision)
     {
         return Err(OwnerChatError::Named(NamedError::DeclarationChanged(
             "chat_declaration",
@@ -368,7 +369,7 @@ async fn build_choice_in_tx(
         chat.harness.clone(),
         chat.account.clone(),
         chat.profile_id,
-        chat.current_binding_revision,
+        launch.binding_revision,
         launch.account_revision,
         launch.catalog_generation,
         target_model,
@@ -657,7 +658,7 @@ async fn submit_owner_message_in_tx(
     )
     .await?;
     let (choice, detail) =
-        build_choice_in_tx(&mut *conn, &context, &locked.chat, &target_model).await?;
+        build_choice_in_tx(&mut *conn, &context, &locked.chat, &target_model, false).await?;
     let effective_effort = target_effort
         .clone()
         .unwrap_or_else(|| locked.effort.clone());
@@ -855,7 +856,7 @@ pub async fn change_owner_settings(
                 )
                 .await?;
                 let (choice, detail) =
-                    build_choice_in_tx(&mut *conn, &context, &locked.chat, &model).await?;
+                    build_choice_in_tx(&mut *conn, &context, &locked.chat, &model, false).await?;
                 if !detail.efforts.iter().any(|known| known == &effort) {
                     return Err(OwnerChatError::Settings(SettingsError::EffortNotAllowed));
                 }
@@ -901,6 +902,7 @@ pub async fn change_owner_settings(
                 .bind(&pending)
                 .execute(&mut *conn)
                 .await?;
+                go_named::settle_unissued_stale_named_in_tx(&mut *conn, id, correlation_id).await?;
                 let view = conversations::detail(&mut *conn, owner_id, id)
                     .await?
                     .ok_or(SettingsError::NotFound)?
@@ -970,7 +972,8 @@ pub async fn start_or_resume_owner(
                 )
                 .await?;
                 let (choice, _) =
-                    build_choice_in_tx(&mut *conn, &context, &locked.chat, &locked.model).await?;
+                    build_choice_in_tx(&mut *conn, &context, &locked.chat, &locked.model, true)
+                        .await?;
                 let intent = go_named::chat_intent_in_tx(&mut *conn, owner_id, id).await?;
                 let turn = NamedTurnContext::placement(
                     owner_id,
@@ -1115,7 +1118,8 @@ pub async fn request_send_now_named(
                 )
                 .await?;
                 let (choice, _) =
-                    build_choice_in_tx(&mut *conn, &context, &locked.chat, &locked.model).await?;
+                    build_choice_in_tx(&mut *conn, &context, &locked.chat, &locked.model, false)
+                        .await?;
                 let intent =
                     go_named::chat_intent_in_tx(&mut *conn, owner_id, conversation_id).await?;
                 let turn = NamedTurnContext::placement(
