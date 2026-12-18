@@ -2073,15 +2073,28 @@ async fn legacy_purge_keeps_named_pair_workload_and_creates_no_quota_rows() -> T
     assert_eq!(pair_workload(&pool, owner, "a").await?.awaiting_reflection_paid, 1);
 
     let legacy = crate::testkit::seed_conversation(&pool, owner, machine).await;
+    let legacy_command = Uuid::now_v7();
+    sqlx::query(
+        "insert into commands
+           (id, machine_id, conversation_id, kind, payload, delivery_state)
+         values($1,$2,$3,'deliver_input','{}'::jsonb,'pending')",
+    )
+    .bind(legacy_command)
+    .bind(machine)
+    .bind(legacy)
+    .execute(&pool)
+    .await?;
     let legacy_input = Uuid::now_v7();
     sqlx::query(
         "insert into inputs
-           (id, conversation_id, owner_id, input_seq, idempotency_key, content, state, received_at)
-         values($1,$2,$3,1,'legacy-purge-input','[{\"type\":\"text\",\"text\":\"private-legacy-canary\"}]','accepted',clock_timestamp())",
+           (id, conversation_id, owner_id, input_seq, idempotency_key, content, state,
+            command_id, received_at)
+         values($1,$2,$3,1,'legacy-purge-input','[{\"type\":\"text\",\"text\":\"private-legacy-canary\"}]','accepted',$4,clock_timestamp())",
     )
     .bind(legacy_input)
     .bind(legacy)
     .bind(owner)
+    .bind(legacy_command)
     .execute(&pool)
     .await?;
     purge_conversation(&pool, owner, legacy, "purge-legacy").await?;
