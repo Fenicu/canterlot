@@ -1870,12 +1870,7 @@ async fn schedule_freshness_uses_hub_start_and_keeps_reserved_windows() -> TestR
 
 #[tokio::test]
 async fn mixed_accounts_auto_uses_hub_clock_and_nondefault_limit_settings() -> TestResult {
-    let f = fixture_models(
-        &[ACC_A, ACC_B],
-        &[MODEL_FREE],
-        &[(ACC_A, 20), (ACC_B, 20)],
-    )
-    .await?;
+    let f = fixture_models(&[ACC_A, ACC_B], &[MODEL_FREE], &[(ACC_A, 20), (ACC_B, 20)]).await?;
     f.save_permissions(ACC_A, true, false).await?;
     f.save_permissions(ACC_B, true, false).await?;
     {

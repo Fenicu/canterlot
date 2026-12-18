@@ -4162,7 +4162,7 @@ async fn preview_scheduled(
 ) -> Result<GoRoutePreview, GoAccountError> {
     let mut tx = crate::db::begin(&env.pool).await?;
     let result = preview_go_route_in_tx(&mut tx, query, context).await;
-    let _ = tx.rollback().await;
+    tx.rollback().await?;
     result
 }
 
@@ -4203,7 +4203,8 @@ async fn place_scheduled(
 
 async fn schedule_free_auto_env() -> Result<Env, Box<dyn std::error::Error + Send + Sync>> {
     let env = setup(&[ACC_A, ACC_B], &["opencode"], &[MODEL_FREE], &[]).await?;
-    env.set_policy(vec![candidate("opencode", MODEL_FREE)]).await?;
+    env.set_policy(vec![candidate("opencode", MODEL_FREE)])
+        .await?;
     env.save_permissions(ACC_A, true, true).await?;
     env.save_permissions(ACC_B, true, true).await?;
     Ok(env)
@@ -4411,8 +4412,104 @@ async fn schedule_rules_keep_pinned_explicit_and_ordinary_selection() -> TestRes
     assert!(place_scheduled(&env, &context, &explicit).await.is_err());
 
     // Без правил расписания обычные пороги маршрута не изменились.
-    let ordinary = route_query(&env, &[AccountIntent::Explicit(ACC_A.to_owned())], Actor::Owner);
+    let ordinary = route_query(
+        &env,
+        &[AccountIntent::Explicit(ACC_A.to_owned())],
+        Actor::Owner,
+    );
     let preview = preview_scheduled(&env, &context, &ordinary).await?;
     assert_eq!(preview.chosen_account(), Some(ACC_A));
+    Ok(())
+}
+
+#[tokio::test]
+async fn schedule_preview_preserves_outer_transaction_and_leaves_no_changes() -> TestResult {
+    let env = setup(&[ACC_A], &["opencode"], &[MODEL_PAID], &[]).await?;
+    let context = ctx();
+    let before_revision: i64 =
+        sqlx::query_scalar("select spawn_whitelist_revision from owners where id=$1")
+            .bind(env.owner())
+            .fetch_one(&env.pool)
+            .await?;
+    let before_conversations: i64 =
+        sqlx::query_scalar("select count(*) from conversations where owner_id=$1")
+            .bind(env.owner())
+            .fetch_one(&env.pool)
+            .await?;
+    let before_bindings: i64 =
+        sqlx::query_scalar("select count(*) from go_chat_bindings where owner_id=$1")
+            .bind(env.owner())
+            .fetch_one(&env.pool)
+            .await?;
+    let mut tx = crate::db::begin(&env.pool).await?;
+    let changed: i64 = sqlx::query_scalar(
+        "update owners set spawn_whitelist_revision=spawn_whitelist_revision+1
+          where id=$1 returning spawn_whitelist_revision",
+    )
+    .bind(env.owner())
+    .fetch_one(&mut *tx)
+    .await?;
+    let query = route_query(
+        &env,
+        &[AccountIntent::Explicit(ACC_A.to_owned())],
+        Actor::Owner,
+    );
+    let preview = preview_go_route_in_tx(&mut tx, &query, &context).await?;
+    assert_eq!(preview.chosen_account(), Some(ACC_A));
+    let inside: i64 = sqlx::query_scalar("select spawn_whitelist_revision from owners where id=$1")
+        .bind(env.owner())
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!(
+        inside, changed,
+        "outer write must survive successful preview"
+    );
+    let mut bad = query.clone();
+    bad.request.task_type = "missing_task".into();
+    let bad_preview = preview_go_route_in_tx(&mut tx, &bad, &context).await?;
+    assert!(
+        matches!(bad_preview.decision, Err(RouteError::UnknownTask { .. })),
+        "failed preview must report its error",
+    );
+    let still_inside: i64 =
+        sqlx::query_scalar("select spawn_whitelist_revision from owners where id=$1")
+            .bind(env.owner())
+            .fetch_one(&mut *tx)
+            .await?;
+    assert_eq!(
+        still_inside, changed,
+        "outer tx must stay usable after failure"
+    );
+    let inside_conversations: i64 =
+        sqlx::query_scalar("select count(*) from conversations where owner_id=$1")
+            .bind(env.owner())
+            .fetch_one(&mut *tx)
+            .await?;
+    let inside_bindings: i64 =
+        sqlx::query_scalar("select count(*) from go_chat_bindings where owner_id=$1")
+            .bind(env.owner())
+            .fetch_one(&mut *tx)
+            .await?;
+    assert_eq!(inside_conversations, before_conversations);
+    assert_eq!(inside_bindings, before_bindings);
+    tx.rollback().await?;
+    let after_revision: i64 =
+        sqlx::query_scalar("select spawn_whitelist_revision from owners where id=$1")
+            .bind(env.owner())
+            .fetch_one(&env.pool)
+            .await?;
+    assert_eq!(after_revision, before_revision);
+    let after_conversations: i64 =
+        sqlx::query_scalar("select count(*) from conversations where owner_id=$1")
+            .bind(env.owner())
+            .fetch_one(&env.pool)
+            .await?;
+    let after_bindings: i64 =
+        sqlx::query_scalar("select count(*) from go_chat_bindings where owner_id=$1")
+            .bind(env.owner())
+            .fetch_one(&env.pool)
+            .await?;
+    assert_eq!(after_conversations, before_conversations);
+    assert_eq!(after_bindings, before_bindings);
     Ok(())
 }

@@ -229,7 +229,7 @@ pub(crate) struct NamedNewPreview {
 }
 
 pub(crate) async fn preview_new(
-    conn: &mut PgConnection,
+    conn: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     runtime: &NamedRuntime<'_>,
     schedule: &Schedule,
     intent: &ScheduleGoIntent,
@@ -249,10 +249,9 @@ pub(crate) async fn preview_new(
         .as_ref()
         .ok_or(GoScheduleError::GoIntentRequiresRoute)?;
     let mode = schedule_mode(&schedule.target);
-    let context = named_context(&mut *conn, runtime, *machine_id).await?;
-    let rules = schedule_rules(&mut *conn, schedule.owner_id, runtime.limits).await?;
-    let intents =
-        load_candidate_intents(&mut *conn, schedule.owner_id, &route.task_type, intent).await?;
+    let context = named_context(conn, runtime, *machine_id).await?;
+    let rules = schedule_rules(conn, schedule.owner_id, runtime.limits).await?;
+    let intents = load_candidate_intents(conn, schedule.owner_id, &route.task_type, intent).await?;
     let query = GoRouteQuery {
         owner_id: schedule.owner_id,
         machine_id: *machine_id,
@@ -272,7 +271,7 @@ pub(crate) async fn preview_new(
         force_busy: Vec::new(),
         schedule_rules: Some(rules),
     };
-    let preview = go_accounts::preview_go_route_in_tx(&mut *conn, &query, &context)
+    let preview = go_accounts::preview_go_route_in_tx(conn, &query, &context)
         .await
         .map_err(map_account_error)?;
     let decision = preview.decision.map_err(GoScheduleError::Route)?;
@@ -280,7 +279,7 @@ pub(crate) async fn preview_new(
         return Err(GoScheduleError::Named("no_named_choice".to_owned()));
     };
     if let Some(detail) =
-        schedule_window_skip(&mut *conn, schedule, choice, &context, runtime.limits).await?
+        schedule_window_skip(conn, schedule, choice, &context, runtime.limits).await?
     {
         return Err(GoScheduleError::Window(detail));
     }

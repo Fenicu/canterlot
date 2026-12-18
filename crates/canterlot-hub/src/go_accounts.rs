@@ -7,7 +7,7 @@ use std::time::Duration;
 use canterlot_proto::limits::valid_account;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use sqlx::{Connection, PgConnection};
+use sqlx::{Connection, PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::config::LimitsConfig;
@@ -1212,13 +1212,15 @@ fn build_traces(
 }
 
 pub async fn preview_go_route_in_tx(
-    conn: &mut PgConnection,
+    conn: &mut Transaction<'_, Postgres>,
     query: &GoRouteQuery,
     context: &NamedValidationContext,
 ) -> Result<GoRoutePreview, GoAccountError> {
-    let mut savepoint = conn.begin().await?;
+    let mut savepoint = conn.begin().await?; // db::begin: savepoint
     let result = select_named_route_locked_in_tx(&mut savepoint, query, None, context).await;
-    let _ = savepoint.rollback().await;
+    if let Err(error) = savepoint.rollback().await {
+        return Err(GoAccountError::Db(error));
+    }
     let selected = result?;
     let candidates = build_traces(
         &selected.policy,

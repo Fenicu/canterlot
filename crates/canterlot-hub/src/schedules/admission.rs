@@ -501,16 +501,15 @@ async fn admit_inner(
     }
     let runtime = go::runtime_for(scheduler).map_err(go_error_skip)?;
 
-    let mut conn = scheduler
-        .pool()
-        .acquire()
+    let mut tx = crate::db::begin(scheduler.pool())
         .await
         .map_err(|_| Skip::new(RunState::Failed, "database_unavailable"))?;
+    let early: Result<(ResolvedExecutor, String, Value), AdmitEnd> = async {
     let copy_model = matches!(&schedule.target, ScheduleTarget::SessionReport { .. });
-    let intent = go::load_intent(&mut conn, schedule.id)
+    let intent = go::load_intent(&mut tx, schedule.id)
         .await
         .map_err(|_| Skip::new(RunState::Failed, "schedule_origin_unavailable"))?;
-    let agent_origin = go::is_agent_origin(&mut conn, schedule.id)
+    let agent_origin = go::is_agent_origin(&mut tx, schedule.id)
         .await
         .map_err(|_| Skip::new(RunState::Failed, "schedule_origin_unavailable"))?;
     enum AdmitPlan {
@@ -534,7 +533,7 @@ async fn admit_inner(
             )
             .bind(conversation_id)
             .bind(schedule.owner_id)
-            .fetch_one(&mut *conn)
+            .fetch_one(&mut *tx)
             .await
             .map_err(|_| Skip::new(RunState::Failed, "database_unavailable"))?;
             if bound {
@@ -551,7 +550,7 @@ async fn admit_inner(
             )
             .bind(conversation_id)
             .bind(schedule.owner_id)
-            .fetch_one(&mut *conn)
+            .fetch_one(&mut *tx)
             .await
             .map_err(|_| Skip::new(RunState::Failed, "database_unavailable"))?;
             if bound || !matches!(&intent, ScheduleGoIntent::Absent) {
@@ -566,7 +565,7 @@ async fn admit_inner(
     )> = None;
     let executor = match (&plan, existing_conversation) {
         (AdmitPlan::NamedNew, _) => {
-            let preview = go::preview_new(&mut conn, &runtime, schedule, &intent, agent_origin)
+            let preview = go::preview_new(&mut tx, &runtime, schedule, &intent, agent_origin)
                 .await
                 .map_err(go_error_skip)?;
             ResolvedExecutor {
@@ -578,15 +577,15 @@ async fn admit_inner(
             }
         }
         (AdmitPlan::NamedExisting, Some(conversation_id)) => {
-            let context = go::named_context(&mut conn, &runtime, machine_id)
+            let context = go::named_context(&mut tx, &runtime, machine_id)
                 .await
                 .map_err(go_error_skip)?;
             let existing =
-                go::existing_plan(&mut conn, schedule, conversation_id, &intent, &context)
+                go::existing_plan(&mut tx, schedule, conversation_id, &intent, &context)
                     .await
                     .map_err(go_error_skip)?;
             go::check_existing_policy(
-                &mut conn,
+                &mut tx,
                 conversation_id,
                 &existing,
                 agent_origin,
@@ -613,7 +612,7 @@ async fn admit_inner(
                 "select c.harness, c.model, c.pending_settings from conversations c where c.id = $1",
             )
             .bind(conversation_id)
-            .fetch_one(&mut *conn)
+            .fetch_one(&mut *tx)
             .await
             .map_err(|_| Skip::new(RunState::Failed, "conversation_not_found"))?;
             let model = if copy_model {
@@ -631,11 +630,11 @@ async fn admit_inner(
                 mode: None,
             }
         }
-        (_, None) => resolve_route(scheduler, &mut conn, schedule, run, run_anyway, &[]).await?,
+        (_, None) => resolve_route(scheduler, &mut tx, schedule, run, run_anyway, &[]).await?,
     };
 
     if let Err(reason) = super::agent::check_fire(
-        &mut conn,
+        &mut tx,
         schedule,
         machine_id,
         &executor.harness,
@@ -647,7 +646,7 @@ async fn admit_inner(
     }
     if let Some((existing, context)) = named_existing_plan.as_ref()
         && let Some(detail) = go::schedule_window_skip(
-            &mut conn,
+            &mut tx,
             schedule,
             &existing.choice,
             context,
@@ -664,7 +663,7 @@ async fn admit_inner(
     let mut limits_probe = json!({"limits": "unknown"});
     if !named && !run_anyway && !provider.is_empty() {
         let (skip, probe) = limits_skip(
-            &mut conn,
+            &mut tx,
             schedule.owner_id,
             machine_id,
             &executor.harness,
@@ -681,9 +680,16 @@ async fn admit_inner(
             return Err(Skip::with(RunState::SkippedLimits, detail).into());
         }
     }
-    // Соединение не держим через ожидание воркера: иначе каждый приём
-    // с предпроверкой паркует соединение пула на минуту.
-    drop(conn);
+
+        Ok((executor, provider.to_owned(), limits_probe))
+    }
+    .await;
+    // Транзакция ранних проверок и предпросмотра коротка и откатывается до
+    // ожидания воркера предпроверки; ошибка отката тоже останавливает приём.
+    if tx.rollback().await.is_err() {
+        return Err(Skip::new(RunState::Failed, "database_unavailable").into());
+    }
+    let (executor, provider, limits_probe) = early?;
 
     let mut from = RunState::Claimed;
     if !run_anyway && let Some(command) = schedule.precheck.as_deref() {
@@ -705,7 +711,7 @@ async fn admit_inner(
         schedule,
         run,
         &executor,
-        provider,
+        &provider,
         run_anyway,
         manual,
         limits_probe,
