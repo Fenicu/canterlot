@@ -11,7 +11,7 @@ use canterlot_hub::{
     config::{HubTimers, PriceConfig},
     delivery::{
         dispatch::{BlockReason, DispatchOutcome, GateInputs},
-        receipts::{InputReceipt, apply_input_receipt},
+        receipts::{InputReceipt, apply_input_receipt, apply_run_finished},
     },
     go_declarations::{self, DeclarationOutcome},
     go_named::NamedAuthority,
@@ -1852,4 +1852,206 @@ async fn uncertain_delivered_work_is_not_settled_after_model_change_and_release_
     assert_eq!(pending, json!({"model": MODEL_ALT}));
     assert_eq!((model.as_str(), effort.as_str()), (MODEL_PAID, "medium"));
     Ok(())
+}
+
+async fn run_effective_sibling_flow(
+    f: &Fixture,
+    key_prefix: &str,
+    patch: Value,
+    expected_settings: Value,
+    expected_effort: &str,
+) -> TestResult {
+    let (conversation, execution_id) =
+        create_named(f, &format!("{key_prefix}-create")).await?;
+    let changed = patch_settings(
+        f,
+        conversation,
+        &format!("{key_prefix}-patch"),
+        patch,
+    )
+    .await;
+    assert_eq!(
+        changed.status.as_u16(),
+        200,
+        "{}",
+        String::from_utf8_lossy(&changed.body)
+    );
+    let first = post_input(f, conversation, &format!("{key_prefix}-first"), "первый").await;
+    assert_eq!(
+        first.status.as_u16(),
+        201,
+        "{}",
+        String::from_utf8_lossy(&first.body)
+    );
+    let first: Value = first.json();
+    let first_input: Uuid = serde_json::from_value(first["input_id"].clone())?;
+    let first_command: Uuid = serde_json::from_value(first["command_id"].clone())?;
+    let second = post_input(f, conversation, &format!("{key_prefix}-second"), "второй").await;
+    assert_eq!(
+        second.status.as_u16(),
+        201,
+        "{}",
+        String::from_utf8_lossy(&second.body)
+    );
+    let second: Value = second.json();
+    let second_input: Uuid = serde_json::from_value(second["input_id"].clone())?;
+    let second_command: Uuid = serde_json::from_value(second["command_id"].clone())?;
+    for command in [first_command, second_command] {
+        let payload: Value = sqlx::query_scalar("select payload from commands where id=$1")
+            .bind(command)
+            .fetch_one(&f.pool)
+            .await?;
+        assert_eq!(payload["settings"], expected_settings, "{payload}");
+    }
+
+    assert!(matches!(
+        dispatch(f, conversation).await?,
+        DispatchOutcome::Dispatched { command_id: actual, .. } if actual == first_command
+    ));
+    assert!(
+        claim_named(f, first_command).await?,
+        "first sibling must claim before acceptance"
+    );
+    for receipt in [
+        InputReceipt::Stored,
+        InputReceipt::TransmissionStarted,
+        InputReceipt::Accepted,
+    ] {
+        apply_input_receipt(&f.pool, first_command, 1, receipt, Uuid::now_v7()).await?;
+    }
+    let (model, effort, pending): (String, String, Value) = sqlx::query_as(
+        "select model, effort, pending_settings from conversations where id=$1",
+    )
+    .bind(conversation)
+    .fetch_one(&f.pool)
+    .await?;
+    assert_eq!(model, MODEL_ALT, "acceptance must promote the target model");
+    assert_eq!(effort, expected_effort);
+    assert_eq!(
+        pending,
+        json!({}),
+        "acceptance must remove the promoted pending choice"
+    );
+    let first_state: String =
+        sqlx::query_scalar("select state from inputs where id=$1")
+            .bind(first_input)
+            .fetch_one(&f.pool)
+            .await?;
+    assert_eq!(first_state, "accepted");
+    let second_before_dispatch: (String, String, Value) = sqlx::query_as(
+        "select i.state, b.model, c.payload->'settings'
+           from inputs i join commands c on c.id=i.command_id
+           join go_command_bindings b on b.command_id=c.id
+          where i.id=$1",
+    )
+    .bind(second_input)
+    .fetch_one(&f.pool)
+    .await?;
+    assert_eq!(
+        second_before_dispatch,
+        ("queued".into(), MODEL_ALT.into(), expected_settings.clone())
+    );
+
+    apply_run_finished(&f.pool, execution_id, first_command, Uuid::now_v7()).await?;
+    {
+        let mut tx = canterlot_hub::db::begin(&f.pool).await?;
+        canterlot_hub::quota_turns::complete_turn_in_tx(
+            &mut tx,
+            f.owner,
+            first_command,
+            Utc::now(),
+        )
+        .await?;
+        tx.commit().await?;
+    }
+    let first_assignment: (String, Option<i64>) = sqlx::query_as(
+        "select state, completion_seq from quota_turn_assignments where turn_id=$1",
+    )
+    .bind(first_command)
+    .fetch_one(&f.pool)
+    .await?;
+    assert_eq!(first_assignment, ("completed".into(), Some(1)));
+    assert_eq!(slot_name(f, conversation).await?, "free");
+
+    assert!(
+        matches!(
+            dispatch(f, conversation).await?,
+            DispatchOutcome::Dispatched { command_id: actual, .. } if actual == second_command
+        ),
+        "the second compatible sibling must dispatch after the first accepted its identical target"
+    );
+    assert!(
+        claim_named(f, second_command).await?,
+        "the second compatible sibling must remain claimable"
+    );
+    let (state, reject_reason): (String, Option<String>) =
+        sqlx::query_as("select state, reject_reason from inputs where id=$1")
+            .bind(second_input)
+            .fetch_one(&f.pool)
+            .await?;
+    assert_eq!((state.as_str(), reject_reason), ("dispatched", None));
+    let (delivery_state, binding_model, pricing, payload_settings, claimed_at): (
+        String,
+        String,
+        String,
+        Value,
+        Option<DateTime<Utc>>,
+    ) = sqlx::query_as(
+        "select c.delivery_state, b.model, b.pricing, c.payload->'settings',
+                c.dispatch_claimed_at
+           from commands c join go_command_bindings b on b.command_id=c.id
+          where c.id=$1",
+    )
+    .bind(second_command)
+    .fetch_one(&f.pool)
+    .await?;
+    assert_eq!(delivery_state, "pending");
+    assert_eq!(binding_model, MODEL_ALT);
+    assert_eq!(pricing, "paid");
+    assert_eq!(payload_settings, expected_settings);
+    assert!(claimed_at.is_some());
+    let second_assignment: (String, String) = sqlx::query_as(
+        "select state, account from quota_turn_assignments where turn_id=$1",
+    )
+    .bind(second_command)
+    .fetch_one(&f.pool)
+    .await?;
+    assert_eq!(second_assignment, ("assigned".into(), ACCOUNT.into()));
+    assert_eq!(slot_name(f, conversation).await?, "dispatching");
+    assert_eq!(active_workload(f, conversation).await?, 1);
+    let (model, effort, pending): (String, String, Value) = sqlx::query_as(
+        "select model, effort, pending_settings from conversations where id=$1",
+    )
+    .bind(conversation)
+    .fetch_one(&f.pool)
+    .await?;
+    assert_eq!((model.as_str(), effort.as_str()), (MODEL_ALT, expected_effort));
+    assert_eq!(pending, json!({}));
+    Ok(())
+}
+
+#[tokio::test]
+async fn accepted_model_only_sibling_remains_dispatchable_and_claimable() -> TestResult {
+    let f = fixture().await?;
+    run_effective_sibling_flow(
+        &f,
+        "model-only-siblings",
+        json!({"model": MODEL_ALT}),
+        json!({"model": MODEL_ALT}),
+        "medium",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn accepted_model_and_effort_siblings_remain_dispatchable_and_claimable() -> TestResult {
+    let f = fixture().await?;
+    run_effective_sibling_flow(
+        &f,
+        "model-high-siblings",
+        json!({"model": MODEL_ALT, "effort": "high"}),
+        json!({"model": MODEL_ALT, "effort": "high"}),
+        "high",
+    )
+    .await
 }
