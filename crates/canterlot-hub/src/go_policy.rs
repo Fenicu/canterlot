@@ -520,7 +520,8 @@ async fn invalidate_unissued_operations_in_tx(
                 }
             }
             "go_input" => {
-                crate::go_named::cancel_named_turn_for_command_in_tx(&mut *conn, command_id).await?;
+                crate::go_named::cancel_named_turn_for_command_in_tx(&mut *conn, command_id)
+                    .await?;
                 match input_state.as_deref() {
                     Some("queued") => {
                         let running: bool = sqlx::query_scalar(
@@ -530,9 +531,7 @@ async fn invalidate_unissued_operations_in_tx(
                         .bind(conversation_id)
                         .fetch_one(&mut *conn)
                         .await?;
-                        if !running
-                            && let Some(input_id) = input_id
-                        {
+                        if !running && let Some(input_id) = input_id {
                             crate::go_named::reject_queued_named_in_tx(
                                 &mut *conn,
                                 owner_id,

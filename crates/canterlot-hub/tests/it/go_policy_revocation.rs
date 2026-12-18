@@ -18,8 +18,7 @@ use canterlot_hub::{
     go_declarations::{self, DeclarationOutcome},
     go_named::{AuthorizedGoChoice, GoPricing, NamedValidationContext},
     go_policy::{
-        self, ExplicitApprovalRequest, ExplicitApprovalUse, NamedPolicyOrigin,
-        PolicyNamedAuthority,
+        self, ExplicitApprovalRequest, ExplicitApprovalUse, NamedPolicyOrigin, PolicyNamedAuthority,
     },
     go_usage::{
         self, AuthenticatedConnection, PollReplyTrust, PollSource, PollStart, PollStartRequest,
@@ -32,12 +31,12 @@ use canterlot_hub::{
     scheduler::{ClaimedJob, JobKind},
     session::Registry,
     session_tools::{
-        self,
+        self, Caller, ToolContext,
         go_selection::{AccountIntent, Actor},
         jobs,
         routing::{self, Candidate, Policy, ProviderThresholds, TaskType, UnknownLimits},
         settle::SettleConfig,
-        spawn_queue, Caller, ToolContext,
+        spawn_queue,
     },
     testkit::{self, FakeSession},
 };
@@ -144,7 +143,11 @@ impl Fx {
             "free": false
         }]);
         for harness in ["opencode", "pi"] {
-            let provider = if harness == "opencode" { "opencode" } else { "pi" };
+            let provider = if harness == "opencode" {
+                "opencode"
+            } else {
+                "pi"
+            };
             sqlx::query(
                 "insert into machine_harnesses
                    (machine_id,harness,provider,title,settings_midsession,permission_modes,
@@ -187,8 +190,7 @@ impl Fx {
         .execute(&pool)
         .await?;
         let authority = Arc::new(PolicyNamedAuthority::new(price_book()));
-        let registry =
-            Registry::new(HubTimers::default()).with_named_authority(authority.clone());
+        let registry = Registry::new(HubTimers::default()).with_named_authority(authority.clone());
         let session = testkit::fake_session(
             &registry,
             machine,
@@ -202,8 +204,11 @@ impl Fx {
             ],
             true,
         );
-        let connection = registry.connection_id(machine).ok_or("missing connection")?;
-        let validation = NamedValidationContext::with_authority(connection, RESTORE, STALE, authority);
+        let connection = registry
+            .connection_id(machine)
+            .ok_or("missing connection")?;
+        let validation =
+            NamedValidationContext::with_authority(connection, RESTORE, STALE, authority);
         apply_declarations(&pool, owner, machine, connection).await?;
         for account in [ACC_A, ACC_B] {
             mark_named(&pool, owner, machine, account).await?;
@@ -486,11 +491,10 @@ impl Fx {
             .bind(self.owner)
             .fetch_optional(&mut *tx)
             .await?;
-        let generation: i64 =
-            sqlx::query_scalar("select generation from requests where id=$1")
-                .bind(request)
-                .fetch_one(&mut *tx)
-                .await?;
+        let generation: i64 = sqlx::query_scalar("select generation from requests where id=$1")
+            .bind(request)
+            .fetch_one(&mut *tx)
+            .await?;
         let decision = DecisionPayload::Permission {
             behavior: PermissionBehavior::Allow,
             message: None,
@@ -512,7 +516,11 @@ impl Fx {
         Ok(())
     }
 
-    async fn save_approval(&self, key: &str, grant: bool) -> Result<Uuid, Box<dyn std::error::Error + Send + Sync>> {
+    async fn save_approval(
+        &self,
+        key: &str,
+        grant: bool,
+    ) -> Result<Uuid, Box<dyn std::error::Error + Send + Sync>> {
         let choice = self.choice(ACC_A).await?;
         let mut tx = canterlot_hub::db::begin(&self.pool).await?;
         let approval = go_policy::request_explicit_approval_in_tx(
@@ -541,7 +549,10 @@ impl Fx {
         Ok(approval.approval_id)
     }
 
-    async fn choice(&self, account: &str) -> Result<AuthorizedGoChoice, Box<dyn std::error::Error + Send + Sync>> {
+    async fn choice(
+        &self,
+        account: &str,
+    ) -> Result<AuthorizedGoChoice, Box<dyn std::error::Error + Send + Sync>> {
         let mut conn = self.pool.acquire().await?;
         let launch = go_declarations::load_launch_set_in_tx(
             &mut conn,
@@ -592,7 +603,12 @@ fn template(owner: Uuid, machine: Uuid) -> canterlot_hub::conversations::NewConv
     }
 }
 
-async fn apply_declarations(pool: &PgPool, owner: Uuid, machine: Uuid, connection: Uuid) -> TestResult {
+async fn apply_declarations(
+    pool: &PgPool,
+    owner: Uuid,
+    machine: Uuid,
+    connection: Uuid,
+) -> TestResult {
     let accounts = [ACC_A, ACC_B];
     let sources = accounts
         .iter()
@@ -785,9 +801,7 @@ async fn auto_off_on_keeps_unissued_start_and_input_invalid() -> TestResult {
     let f = Fx::new(pool).await?;
     f.save_permissions(ACC_A, true, true).await?;
     let owner = Actor::Owner;
-    let placed = f
-        .place(&[AccountIntent::Auto], owner, None)
-        .await?;
+    let placed = f.place(&[AccountIntent::Auto], owner, None).await?;
     let start_command = placed.created.execution.as_ref().expect("start").command_id;
     let input_command = placed.submitted.command_id;
     assert_eq!(
@@ -818,12 +832,20 @@ async fn auto_off_on_keeps_unissued_start_and_input_invalid() -> TestResult {
         .await?;
     assert_ne!(input_state, "queued");
 
-    let fresh = f
-        .place(&[AccountIntent::Auto], owner, None)
-        .await?;
+    let fresh = f.place(&[AccountIntent::Auto], owner, None).await?;
     assert_eq!(fresh.choice.account, ACC_A);
-    let fresh_start = fresh.created.execution.as_ref().expect("fresh start").command_id;
-    let fresh_execution = fresh.created.execution.as_ref().expect("fresh start").execution_id;
+    let fresh_start = fresh
+        .created
+        .execution
+        .as_ref()
+        .expect("fresh start")
+        .command_id;
+    let fresh_execution = fresh
+        .created
+        .execution
+        .as_ref()
+        .expect("fresh start")
+        .execution_id;
     assert!(
         f.claim(fresh_start).await?,
         "a new auto operation after re-enable must be claimable"
@@ -859,29 +881,32 @@ async fn delegate_off_on_keeps_old_delegate_invalid_but_not_owner_or_other_accou
     };
     let owner = Actor::Owner;
     let old_delegate = f
-        .place(
-            &[AccountIntent::Explicit(ACC_A.into())],
-            delegate,
-            None,
-        )
+        .place(&[AccountIntent::Explicit(ACC_A.into())], delegate, None)
         .await?;
     let owner_chat = f
-        .place(
-            &[AccountIntent::Explicit(ACC_A.into())],
-            owner,
-            None,
-        )
+        .place(&[AccountIntent::Explicit(ACC_A.into())], owner, None)
         .await?;
     let other_delegate = f
-        .place(
-            &[AccountIntent::Explicit(ACC_B.into())],
-            delegate,
-            None,
-        )
+        .place(&[AccountIntent::Explicit(ACC_B.into())], delegate, None)
         .await?;
-    let old_delegate_start = old_delegate.created.execution.as_ref().expect("start").command_id;
-    let owner_start = owner_chat.created.execution.as_ref().expect("start").command_id;
-    let other_start = other_delegate.created.execution.as_ref().expect("start").command_id;
+    let old_delegate_start = old_delegate
+        .created
+        .execution
+        .as_ref()
+        .expect("start")
+        .command_id;
+    let owner_start = owner_chat
+        .created
+        .execution
+        .as_ref()
+        .expect("start")
+        .command_id;
+    let other_start = other_delegate
+        .created
+        .execution
+        .as_ref()
+        .expect("start")
+        .command_id;
 
     f.save_permissions(ACC_A, true, false).await?;
     assert_eq!(
@@ -895,13 +920,14 @@ async fn delegate_off_on_keeps_old_delegate_invalid_but_not_owner_or_other_accou
     );
 
     let fresh_delegate = f
-        .place(
-            &[AccountIntent::Explicit(ACC_A.into())],
-            delegate,
-            None,
-        )
+        .place(&[AccountIntent::Explicit(ACC_A.into())], delegate, None)
         .await?;
-    let fresh_start = fresh_delegate.created.execution.as_ref().expect("start").command_id;
+    let fresh_start = fresh_delegate
+        .created
+        .execution
+        .as_ref()
+        .expect("start")
+        .command_id;
 
     // Авто не относится к явному делегированию и к владельцу.
     f.save_permissions(ACC_A, false, true).await?;
@@ -1074,7 +1100,6 @@ async fn auto_card_opened_before_off_on_is_not_applied() -> TestResult {
         }),
     )
     .await
-    .ok()
     .expect("auto spawn card");
     assert_eq!(answer["status"], "pending_approval", "{answer}");
     let request: Uuid = serde_json::from_value(answer["request_id"].clone())?;
