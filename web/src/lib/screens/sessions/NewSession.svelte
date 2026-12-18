@@ -198,7 +198,7 @@
         effort: routeDecision?.effort ?? ''
       };
     }
-    if (!routeGoScope || routeNamedOnly || !goView) return null;
+    if (!routeGoScope || !goView) return null;
     return goOffersFor(goView, routeGoScope).length > 0 ? routeGoScope : null;
   });
   const effectiveGoChoice = $derived<GoChoice>(
@@ -598,6 +598,8 @@
               loading={goLoading && !goView}
               unavailable={goUnavailable && !goView}
               disabled={creating || Boolean(pending)}
+              absentLabel="По правилу"
+              absentNote="По правилу применяется сохранённый выбор подписки Go у кандидата, пока вы не переопределите его для этого запуска."
             />
             <p class="hint" data-go-isolation-note>{GO_ISOLATION_NOTE}</p>
           </div>

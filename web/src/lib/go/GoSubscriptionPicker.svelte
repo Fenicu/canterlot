@@ -16,6 +16,8 @@
     unavailable = false,
     refusal = null,
     disabled = false,
+    absentLabel = 'Как раньше',
+    absentNote = 'Прежний путь: именованный профиль Go не выбран.',
     enabled = goControlsEnabled()
   }: {
     view?: GoAccountsView | null;
@@ -27,6 +29,9 @@
     unavailable?: boolean;
     refusal?: string | null;
     disabled?: boolean;
+    /** Подпись пустого выбора: у маршрута это сохранённое намерение кандидата. */
+    absentLabel?: string;
+    absentNote?: string;
     enabled?: boolean;
   } = $props();
 
@@ -49,7 +54,7 @@
   const refusalText = $derived(goRefusalText(refusal));
 
   const options = $derived.by(() => {
-    const list: { value: string; label: string }[] = [{ value: 'absent', label: 'Как раньше' }];
+    const list: { value: string; label: string }[] = [{ value: 'absent', label: absentLabel }];
     for (const offer of offers) {
       list.push({ value: `explicit:${offer.account}`, label: offer.account });
     }
@@ -68,7 +73,7 @@
     if (missingSaved) {
       return `Сохранённый выбор «${savedLabel}» сейчас недоступен для этой машины, модели и усилия. Он сохранён и не заменён другим.`;
     }
-    if (value.kind === 'absent') return 'Прежний путь: именованный профиль Go не выбран.';
+    if (value.kind === 'absent') return absentNote;
     if (value.kind === 'auto') {
       return autoAvailable
         ? 'Авто выберет подходящую подписку на сервере по доступности, правам, лимитам и запасу.'
