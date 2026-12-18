@@ -38,7 +38,8 @@ use crate::quota_turns::{
 };
 use crate::session::Registry;
 use crate::session_tools::go_selection::{
-    AccountIntent, BillingEvidence, EffectiveThresholds, TurnCost,
+    AccountIntent, BillingEvidence, EffectiveThresholds, ForecastVerdict, Freshness, PaidWindows,
+    WindowStatus,
 };
 
 /// Закрытый вид тарификации именованной операции.
@@ -147,6 +148,7 @@ pub struct NamedValidationContext {
     pub stale_after: StdDuration,
     pub authority: Arc<dyn NamedAuthority>,
     pub turn: Option<crate::go_policy::NamedTurnContext>,
+    pub bypass_soft_threshold: bool,
 }
 
 impl NamedValidationContext {
@@ -157,6 +159,7 @@ impl NamedValidationContext {
             stale_after,
             authority: Arc::new(ClosedNamedAuthority),
             turn: None,
+            bypass_soft_threshold: false,
         }
     }
 
@@ -172,11 +175,17 @@ impl NamedValidationContext {
             stale_after,
             authority,
             turn: None,
+            bypass_soft_threshold: false,
         }
     }
 
     pub fn with_turn(mut self, turn: Option<crate::go_policy::NamedTurnContext>) -> Self {
         self.turn = turn;
+        self
+    }
+
+    pub fn with_bypass_soft_threshold(mut self, bypass_soft_threshold: bool) -> Self {
+        self.bypass_soft_threshold = bypass_soft_threshold;
         self
     }
 
@@ -485,11 +494,70 @@ pub(crate) async fn load_designated_pair_in_tx(
     Ok(pair)
 }
 
+#[derive(Clone, Copy)]
+enum ChoiceAdmission {
+    NewTurn,
+    Existing,
+}
+
+fn validate_paid_windows_for_new_turn(
+    windows: &PaidWindows,
+    thresholds: EffectiveThresholds,
+) -> Result<(), NamedError> {
+    for (threshold, reading) in [
+        (thresholds.five_hour, windows.five_hour.as_ref()),
+        (thresholds.weekly, windows.weekly.as_ref()),
+        (thresholds.monthly, windows.monthly.as_ref()),
+    ] {
+        if !threshold.is_finite() || !(0.0..=100.0).contains(&threshold) {
+            return Err(NamedError::QuotaUnavailable("invalid_threshold"));
+        }
+        let Some(reading) = reading else {
+            return Err(NamedError::QuotaUnavailable("missing_window"));
+        };
+        if reading.freshness != Freshness::Fresh {
+            return Err(NamedError::QuotaUnavailable("stale_window"));
+        }
+        if reading.status != WindowStatus::Ok {
+            return Err(NamedError::QuotaUnavailable("window_not_ok"));
+        }
+        if reading.used_percent >= 100.0 {
+            return Err(NamedError::QuotaUnavailable("window_exhausted"));
+        }
+        if reading.used_percent > threshold {
+            return Err(NamedError::QuotaUnavailable("over_threshold"));
+        }
+        if matches!(reading.forecast, ForecastVerdict::Blocked { .. }) {
+            return Err(NamedError::QuotaUnavailable("forecast_blocked"));
+        }
+    }
+    Ok(())
+}
+
 async fn validate_choice_in_tx(
     conn: &mut PgConnection,
     choice: &AuthorizedGoChoice,
     now: DateTime<Utc>,
     context: &NamedValidationContext,
+) -> Result<(), NamedError> {
+    validate_choice_for_admission_in_tx(conn, choice, now, context, ChoiceAdmission::Existing).await
+}
+
+async fn validate_new_turn_choice_in_tx(
+    conn: &mut PgConnection,
+    choice: &AuthorizedGoChoice,
+    now: DateTime<Utc>,
+    context: &NamedValidationContext,
+) -> Result<(), NamedError> {
+    validate_choice_for_admission_in_tx(conn, choice, now, context, ChoiceAdmission::NewTurn).await
+}
+
+async fn validate_choice_for_admission_in_tx(
+    conn: &mut PgConnection,
+    choice: &AuthorizedGoChoice,
+    now: DateTime<Utc>,
+    context: &NamedValidationContext,
+    admission: ChoiceAdmission,
 ) -> Result<(), NamedError> {
     choice.validate_shape()?;
     let price = context
@@ -530,6 +598,8 @@ async fn validate_choice_in_tx(
         GoPricing::Free => BillingEvidence::Free,
         GoPricing::Paid => BillingEvidence::Paid,
     };
+    let (thresholds, turn_cost) =
+        crate::go_accounts::load_choice_admission_in_tx(&mut *conn, choice.owner_id).await?;
     let request = quota_lifecycle::SelectorFactsRequest {
         owner_id: choice.owner_id,
         machine_id: choice.machine_id,
@@ -537,14 +607,10 @@ async fn validate_choice_in_tx(
         account: &choice.account,
         pair: &pair,
         billing,
-        thresholds: EffectiveThresholds {
-            five_hour: 100.0,
-            weekly: 100.0,
-            monthly: 100.0,
-        },
-        expected_minutes: 60,
+        thresholds,
+        expected_minutes: crate::session_tools::routing::DEFAULT_EXPECTED_MINUTES,
         stale_after: context.stale_after,
-        turn_cost: TurnCost::default(),
+        turn_cost,
         now,
     };
     let facts = quota_lifecycle::load_selector_account_facts_in_tx(&mut *conn, &request)
@@ -555,6 +621,14 @@ async fn validate_choice_in_tx(
         })?;
     if facts.source_mode != quota_lifecycle::PairSourceMode::Named {
         return Err(NamedError::PairNotNamed);
+    }
+    let state =
+        crate::go_usage::load_poll_state_in_tx(&mut *conn, choice.owner_id, &choice.account)
+            .await?;
+    if let Some(block) = crate::go_accounts::hard_access_block_from_state(state.as_ref()) {
+        return Err(NamedError::QuotaUnavailable(
+            crate::go_accounts::hard_access_reason(block),
+        ));
     }
     match choice.pricing {
         GoPricing::Free => {
@@ -581,6 +655,9 @@ async fn validate_choice_in_tx(
                     facts.eligibility_reason.unwrap_or("ineligible"),
                 ));
             }
+            if facts.reserve_active {
+                return Err(NamedError::QuotaUnavailable("reserve_active"));
+            }
             let current = quota_lifecycle::current_go_snapshot_in_tx(
                 &mut *conn,
                 choice.owner_id,
@@ -601,6 +678,23 @@ async fn validate_choice_in_tx(
                 || snapshot.restore_generation != context.restore_generation
             {
                 return Err(NamedError::QuotaUnavailable("snapshot_source_mismatch"));
+            }
+            if matches!(admission, ChoiceAdmission::NewTurn) {
+                if !context.bypass_soft_threshold {
+                    validate_paid_windows_for_new_turn(&facts.windows, thresholds)?;
+                }
+                let is_auto = context.turn.as_ref().is_some_and(|turn| {
+                    matches!(turn.intent, crate::go_policy::NamedPolicyIntent::Auto)
+                });
+                if is_auto && !context.bypass_soft_threshold {
+                    let positive = facts
+                        .headroom
+                        .as_ref()
+                        .is_some_and(|headroom| headroom.positive);
+                    if !positive {
+                        return Err(NamedError::QuotaUnavailable("score_not_positive"));
+                    }
+                }
             }
         }
     }
@@ -1381,7 +1475,6 @@ async fn submit_input_with_effort_impl_in_tx(
     target_effort: Option<&str>,
     idempotency: SubmitIdempotency<'_>,
 ) -> Result<SubmittedInput, NamedError> {
-    validate_choice_in_tx(&mut *conn, choice, now, context).await?;
     recheck_new_operation_policy_in_tx(&mut *conn, req.conversation_id, choice, context).await?;
     let chat = chat_binding_in_tx(&mut *conn, req.conversation_id)
         .await?
@@ -1463,6 +1556,7 @@ async fn submit_input_with_effort_impl_in_tx(
         }
         SubmitIdempotency::OwnerFresh(owner_hash) => (owner_hash.to_vec(), None),
     };
+    validate_new_turn_choice_in_tx(&mut *conn, choice, now, context).await?;
     #[derive(sqlx::FromRow)]
     struct QueueRow {
         next_input_seq: i64,

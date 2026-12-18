@@ -342,7 +342,7 @@ struct NamedRouteResult {
     approval_required: Option<ApprovalRequiredChoice>,
 }
 
-fn effective_thresholds(policy: &Policy) -> EffectiveThresholds {
+pub(crate) fn effective_thresholds(policy: &Policy) -> EffectiveThresholds {
     let thresholds: Option<&ProviderThresholds> = policy.providers.get(GO_SUBSCRIPTION);
     EffectiveThresholds {
         five_hour: thresholds
@@ -582,7 +582,7 @@ fn launch_unavailable_reason(
     None
 }
 
-fn hard_access_from_failure(code: &str) -> Option<HardAccessBlock> {
+pub(crate) fn hard_access_from_failure(code: &str) -> Option<HardAccessBlock> {
     match code {
         "wire_invalid_key" | "wire_unauthorized" | "wire_account_invalid" => {
             Some(HardAccessBlock::AuthUnavailable)
@@ -597,6 +597,40 @@ fn hard_access_from_failure(code: &str) -> Option<HardAccessBlock> {
         | "wire_revision_stale" => Some(HardAccessBlock::ProfileUnavailable),
         _ => None,
     }
+}
+
+pub(crate) fn hard_access_block_from_state(
+    state: Option<&crate::go_usage::PollState>,
+) -> Option<HardAccessBlock> {
+    state
+        .and_then(|state| state.last_failure.as_ref())
+        .and_then(|failure| hard_access_from_failure(&failure.code))
+}
+
+pub(crate) fn hard_access_reason(block: HardAccessBlock) -> &'static str {
+    match block {
+        HardAccessBlock::AuthUnavailable => "auth_unavailable",
+        HardAccessBlock::AccessDenied => "access_denied",
+        HardAccessBlock::BindingConflict => "binding_conflict",
+        HardAccessBlock::ProfileUnavailable => "profile_unavailable",
+    }
+}
+
+pub(crate) async fn load_choice_admission_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+) -> Result<(EffectiveThresholds, TurnCost), sqlx::Error> {
+    let (policy, _) = routing::load_policy(&mut *conn, owner_id).await?;
+    let thresholds = effective_thresholds(&policy);
+    let cost = go_policy::load_turn_cost_in_tx(&mut *conn, owner_id)
+        .await
+        .map_err(|error| match error {
+            GoPolicyError::Db(error) => error,
+            _ => sqlx::Error::Protocol("invalid go turn cost".into()),
+        })?;
+    let turn_cost = TurnCost::new(i16::from(cost.turn_cost))
+        .map_err(|_| sqlx::Error::Protocol("invalid go turn cost".into()))?;
+    Ok((thresholds, turn_cost))
 }
 
 async fn active_parallel_turns_in_tx(
@@ -983,10 +1017,7 @@ async fn build_named_selections_in_tx(
             };
             let state =
                 crate::go_usage::load_poll_state_in_tx(&mut *conn, owner_id, account).await?;
-            let hard_access = state
-                .as_ref()
-                .and_then(|state| state.last_failure.as_ref())
-                .and_then(|failure| hard_access_from_failure(&failure.code));
+            let hard_access = hard_access_block_from_state(state.as_ref());
             let explicit_approval_granted = approval.as_ref().is_some_and(|approval| {
                 approval.owner_id == owner_id
                     && approval.state == "granted"
@@ -2216,6 +2247,9 @@ async fn place_pinned_chat_inner(
         turn_cost: _,
         candidates: _,
     } = request;
+    let context = context
+        .clone()
+        .with_bypass_soft_threshold(bypass_soft_threshold);
     if owner_id.is_nil()
         || machine_id.is_nil()
         || choice.owner_id != owner_id
@@ -2285,7 +2319,7 @@ async fn place_pinned_chat_inner(
             effort: &effort,
             approval: approval.as_ref(),
             bypass_soft_threshold,
-            context,
+            context: &context,
         },
     )
     .await?;
@@ -2324,7 +2358,7 @@ async fn place_pinned_chat_inner(
             limits,
             registry,
             correlation_id,
-            context,
+            context: &context,
             turn_cost: preview.turn_cost,
             candidates: preview.candidates,
         },
