@@ -50,7 +50,7 @@
   import { rowFold } from '#lib/ui/fold.js';
   import type SessionSheet from './SessionSheet.svelte';
   import { loadLazy } from '#lib/pwa/lazy.js';
-  import TrashSection from './TrashSection.svelte';
+  import type TrashSection from './TrashSection.svelte';
   import TrashToast from './TrashToast.svelte';
   import UpdatesBanner from './UpdatesBanner.svelte';
   import { installation } from '#lib/pwa/register.js';
@@ -112,6 +112,12 @@
   let diskConfig = $state({ disk_warn_free_gb: 30, disk_critical_free_gb: 10 });
   let lowDiskActive = $state<string[]>([]);
   let diskNotice = $state<DiskNotice | null>(null);
+  // Корзина — отдельная вкладка: её строки и подтверждение удаления грузятся после выбора вкладки.
+  let Trash = $state<typeof TrashSection | null>(null);
+  $effect(() => {
+    if (tab.kind !== 'trash' || Trash) return;
+    void loadLazy(() => import('./TrashSection.svelte'), (value) => { Trash = value; });
+  });
   let trashToast = $state<{ id: string; key: string } | null>(null);
   let trashError = $state('');
   let trashRows = $state<ListRow[]>([]);
@@ -571,13 +577,17 @@
       {:else}
         <!-- Последняя строка корзины уходит вместе с разделом: он складывается, а не исчезает. -->
         <div data-section-slot="trash" out:rowFold>
-        <TrashSection
-          items={trashRows}
-          {now}
-          more={trashMore}
-          loading={trashLoading}
-          onmore={() => void loadTrash(false)}
-        />
+        {#if Trash}
+          <Trash
+            items={trashRows}
+            {now}
+            more={trashMore}
+            loading={trashLoading}
+            onmore={() => void loadTrash(false)}
+          />
+        {:else}
+          <p class="loading" role="status">Загружаю корзину</p>
+        {/if}
         </div>
       {/if}
     {:else if emptyTab}

@@ -6,7 +6,8 @@
   import LimitsIcons from './LimitsIcons.svelte';
   import LimitsLine from './LimitsLine.svelte';
   import LimitsWarnings from './LimitsWarnings.svelte';
-  import SubscriptionSheet from './SubscriptionSheet.svelte';
+  import type SubscriptionSheet from './SubscriptionSheet.svelte';
+  import { loadLazy } from '#lib/pwa/lazy.js';
   import { limitDisplay, loadLimitDisplay } from './store.svelte.js';
   import { buildOverview } from './subscriptions.js';
   import type { MachineCatalogSource } from './warnings.js';
@@ -25,6 +26,8 @@
 
   /** Ключ открытой пары; `all` — список всех подписок; пусто — лист закрыт. */
   let open = $state('');
+  // Лист подробностей нужен только после клика: входной экран не держит его в себе.
+  let Sheet = $state<typeof SubscriptionSheet | null>(null);
 
   const view = $derived(buildOverview({
     registry: limitDisplay.registry,
@@ -43,7 +46,10 @@
       : view.warnings.filter((warning) => warning.pairKey === open
         || (!warning.pairKey && warning.subscription === sheetPairs[0]?.id))
   );
-  const show = (key: string) => { open = key; };
+  function show(key: string) {
+    open = key;
+    if (!Sheet) void loadLazy(() => import('./SubscriptionSheet.svelte'), (value) => { Sheet = value; });
+  }
 
   onMount(() => { void loadLimitDisplay(); });
   // Дни до оплаты хаб считает на момент ответа: кэш обновляется раз в час по ходу `now`.
@@ -62,7 +68,7 @@
   {:else if view.main.length || view.note || view.warnings.length}
     <LimitsIcons pairs={view.main} note={view.note} onopen={show} />
   {/if}
-  {#if open && (sheetPairs.length || sheetWarnings.length)}
-    <SubscriptionSheet pairs={sheetPairs} warnings={sheetWarnings} single={open !== 'all'} updated={view.updated} updatedAt={view.updatedAt} onclose={() => { open = ''; }} />
+  {#if open && Sheet && (sheetPairs.length || sheetWarnings.length)}
+    <Sheet pairs={sheetPairs} warnings={sheetWarnings} single={open !== 'all'} updated={view.updated} updatedAt={view.updatedAt} onclose={() => { open = ''; }} />
   {/if}
 {/if}
