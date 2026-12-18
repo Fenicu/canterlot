@@ -1799,3 +1799,186 @@ async fn auto_paid_named_wake_reserves_turn_and_blocks_intervening_cross_harness
     assert_eq!(wake_inputs, 1, "no lost or duplicated wake input");
     Ok(())
 }
+
+#[sqlx::test(migrations = false)]
+async fn migration_0213_backfills_known_hard_failures_and_preserves_reporting(
+    pool: PgPool,
+) -> TestResult {
+    let old = sqlx::migrate::Migrator {
+        migrations: crate::db::MIGRATOR
+            .iter()
+            .filter(|migration| migration.version < 213)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into(),
+        ..sqlx::migrate::Migrator::DEFAULT
+    };
+    old.run(&pool).await?;
+    let owner = crate::testkit::seed(&pool).await.owner_id;
+    let failed_at = at(5);
+    let due_at = at(300);
+    for (account, code, attempt, retry) in [
+        (
+            "go-auth",
+            Some("wire_unauthorized"),
+            Some(4_i64),
+            None::<i32>,
+        ),
+        (
+            "go-wire-source",
+            Some("wire_source_changed"),
+            Some(5_i64),
+            None::<i32>,
+        ),
+        (
+            "go-internal-source",
+            Some("source_changed"),
+            Some(6_i64),
+            None::<i32>,
+        ),
+        ("go-timeout", Some("wire_timeout"), Some(7_i64), None),
+        (
+            "go-rate",
+            Some("wire_rate_limited"),
+            Some(8_i64),
+            Some(120_i32),
+        ),
+        ("go-clean", None, None, None),
+    ] {
+        if let Some(code) = code {
+            sqlx::query(
+                "insert into go_usage_poll_state
+                   (owner_id, provider, account, last_failure_at, last_failure_attempt,
+                    last_failure_code, last_failure_retry_after_seconds, next_due_at)
+                 values($1, 'opencode', $2, $3, $4, $5, $6, $7)",
+            )
+            .bind(owner)
+            .bind(account)
+            .bind(failed_at)
+            .bind(attempt.expect("failure attempt"))
+            .bind(code)
+            .bind(retry)
+            .bind(due_at)
+            .execute(&pool)
+            .await?;
+        } else {
+            sqlx::query(
+                "insert into go_usage_poll_state(owner_id, provider, account)
+                 values($1, 'opencode', $2)",
+            )
+            .bind(owner)
+            .bind(account)
+            .execute(&pool)
+            .await?;
+        }
+    }
+
+    crate::db::MIGRATOR.run(&pool).await?;
+
+    let expected = [
+        (
+            "go-auth",
+            Some("wire_unauthorized"),
+            Some("wire_unauthorized"),
+            Some(4_i64),
+            None,
+            Some(failed_at),
+            Some(due_at),
+        ),
+        (
+            "go-wire-source",
+            Some("wire_source_changed"),
+            Some("wire_source_changed"),
+            Some(5_i64),
+            None,
+            Some(failed_at),
+            Some(due_at),
+        ),
+        (
+            "go-internal-source",
+            Some("source_changed"),
+            None,
+            Some(6_i64),
+            None,
+            Some(failed_at),
+            Some(due_at),
+        ),
+        (
+            "go-timeout",
+            Some("wire_timeout"),
+            None,
+            Some(7_i64),
+            None,
+            Some(failed_at),
+            Some(due_at),
+        ),
+        (
+            "go-rate",
+            Some("wire_rate_limited"),
+            None,
+            Some(8_i64),
+            Some(120),
+            Some(failed_at),
+            Some(due_at),
+        ),
+        ("go-clean", None, None, None, None, None, None),
+    ];
+    for (
+        account,
+        last_code,
+        hard_code,
+        attempt,
+        retry_after,
+        failure_at,
+        next_due,
+    ) in expected
+    {
+        let row: (
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            Option<i32>,
+            Option<DateTime<Utc>>,
+            Option<DateTime<Utc>>,
+        ) = sqlx::query_as(
+            "select last_failure_code, hard_failure_code, last_failure_attempt,
+                    last_failure_retry_after_seconds, last_failure_at, next_due_at
+               from go_usage_poll_state
+              where owner_id=$1 and provider='opencode' and account=$2",
+        )
+        .bind(owner)
+        .bind(account)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(
+            row,
+            (
+                last_code.map(str::to_owned),
+                hard_code.map(str::to_owned),
+                attempt,
+                retry_after,
+                failure_at,
+                next_due,
+            ),
+            "migration row preservation for {account}"
+        );
+    }
+
+    for invalid in ["wire_timeout", "source_changed"] {
+        let error = sqlx::query(
+            "update go_usage_poll_state set hard_failure_code=$2
+              where owner_id=$1 and provider='opencode' and account='go-auth'",
+        )
+        .bind(owner)
+        .bind(invalid)
+        .execute(&pool)
+        .await
+        .expect_err("non-hard code must be rejected by constraint");
+        let error = error.as_database_error().expect("database error");
+        assert_eq!(
+            error.constraint(),
+            Some("go_usage_poll_state_hard_failure_code_valid")
+        );
+    }
+    Ok(())
+}

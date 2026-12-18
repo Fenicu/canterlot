@@ -1055,3 +1055,294 @@ async fn concurrent_completion_and_reply_settle_preserve_newer_demand() -> TestR
     assert_eq!(snapshot.completion_boundary, 0);
     Ok(())
 }
+
+async fn stored_hard_code(
+    pool: &PgPool,
+    owner: Uuid,
+    account: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "select hard_failure_code from go_usage_poll_state
+          where owner_id=$1 and provider='opencode' and account=$2",
+    )
+    .bind(owner)
+    .bind(account)
+    .fetch_one(pool)
+    .await
+}
+
+#[tokio::test]
+async fn hard_auth_failure_persists_timeout_source_invalidation_and_ignored_replies() -> TestResult
+{
+    let pool = crate::testkit::db().await;
+    seed(&pool).await?;
+    let conn_a = connection(MACHINE_A, CONN_A);
+    set_source(&pool, OWNER, "account-a", source(MACHINE_A), at(0)).await?;
+    request(&pool, OWNER, "account-a", at(0)).await?;
+    let baseline = started(
+        start(
+            &pool,
+            &start_request(OWNER, "account-a", conn_a, at(20)),
+            at(0),
+        )
+        .await?,
+    );
+    published(
+        record(
+            &pool,
+            trust(OWNER, conn_a, at(5), at(300)),
+            &success_reply(&baseline),
+        )
+        .await?,
+    );
+    assert_eq!(stored_hard_code(&pool, OWNER, "account-a").await?, None);
+
+    request(&pool, OWNER, "account-a", at(300)).await?;
+    let denied = started(
+        start(
+            &pool,
+            &start_request(OWNER, "account-a", conn_a, at(320)),
+            at(300),
+        )
+        .await?,
+    );
+    record(
+        &pool,
+        trust(OWNER, conn_a, at(305), at(310)),
+        &failure_reply(&denied, GoUsagePollFailureCode::Unauthorized, None),
+    )
+    .await?;
+    assert_eq!(
+        stored_hard_code(&pool, OWNER, "account-a").await?,
+        Some("wire_unauthorized".into())
+    );
+
+    request(&pool, OWNER, "account-a", at(310)).await?;
+    let timed_out = started(
+        start(
+            &pool,
+            &start_request(OWNER, "account-a", conn_a, at(330)),
+            at(310),
+        )
+        .await?,
+    );
+    record(
+        &pool,
+        trust(OWNER, conn_a, at(315), at(320)),
+        &failure_reply(&timed_out, GoUsagePollFailureCode::Timeout, None),
+    )
+    .await?;
+    let state = read_state(&pool, OWNER, "account-a").await?.expect("state");
+    assert_eq!(
+        state
+            .last_failure
+            .as_ref()
+            .map(|failure| failure.code.as_str()),
+        Some("wire_timeout"),
+        "latest poll reporting stays accurate after timeout"
+    );
+    assert_eq!(
+        stored_hard_code(&pool, OWNER, "account-a").await?,
+        Some("wire_unauthorized".into()),
+        "transient timeout must not clear the hard auth denial"
+    );
+    assert!(matches!(
+        crate::go_accounts::hard_access_block_from_state(Some(&state)),
+        Some(crate::session_tools::go_selection::HardAccessBlock::AuthUnavailable)
+    ));
+
+    request(&pool, OWNER, "account-a", at(320)).await?;
+    let old_source_poll = started(
+        start(
+            &pool,
+            &start_request(OWNER, "account-a", conn_a, at(340)),
+            at(320),
+        )
+        .await?,
+    );
+    let rotated = PollSource {
+        machine_id: MACHINE_A,
+        profile_id: PROFILE_B,
+        binding_revision: REVISION_B,
+    };
+    set_source(&pool, OWNER, "account-a", rotated, at(325)).await?;
+    let stale_reply = record(
+        &pool,
+        trust(OWNER, conn_a, at(330), at(600)),
+        &success_reply(&old_source_poll),
+    )
+    .await?;
+    assert!(matches!(
+        stale_reply,
+        RecordedPollReply::Ignored(IgnoreReason::AlreadySettled)
+    ));
+    let state = read_state(&pool, OWNER, "account-a").await?.expect("state");
+    assert_eq!(
+        state
+            .last_failure
+            .as_ref()
+            .map(|failure| failure.code.as_str()),
+        Some("source_changed")
+    );
+    assert_eq!(
+        stored_hard_code(&pool, OWNER, "account-a").await?,
+        Some("wire_unauthorized".into()),
+        "stale old-source reply and internal source_changed preserve hard denial"
+    );
+
+    request(&pool, OWNER, "account-a", at(326)).await?;
+    let matching_poll = started(
+        start(
+            &pool,
+            &start_request(OWNER, "account-a", conn_a, at(346)),
+            at(326),
+        )
+        .await?,
+    );
+    let mut wrong_source = success_reply(&matching_poll);
+    wrong_source.profile_id = PROFILE_A.to_string();
+    let wrong_reply = record(
+        &pool,
+        trust(OWNER, conn_a, at(331), at(600)),
+        &wrong_source,
+    )
+    .await?;
+    assert!(matches!(
+        wrong_reply,
+        RecordedPollReply::Ignored(IgnoreReason::Mismatched)
+    ));
+    assert_eq!(
+        stored_hard_code(&pool, OWNER, "account-a").await?,
+        Some("wire_unauthorized".into()),
+        "wrong-source reply must not clear the hard denial"
+    );
+
+    let recovered = record(
+        &pool,
+        trust(OWNER, conn_a, at(332), at(600)),
+        &success_reply(&matching_poll),
+    )
+    .await?;
+    assert!(matches!(recovered, RecordedPollReply::Published { .. }));
+    let state = read_state(&pool, OWNER, "account-a").await?.expect("state");
+    assert!(state.last_failure.is_none());
+    assert_eq!(stored_hard_code(&pool, OWNER, "account-a").await?, None);
+    assert_eq!(
+        crate::go_accounts::hard_access_block_from_state(Some(&state)),
+        None
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn hard_failure_is_pair_isolated_and_timeout_alone_is_not_hard() -> TestResult {
+    let pool = crate::testkit::db().await;
+    seed(&pool).await?;
+    let conn_a = connection(MACHINE_A, CONN_A);
+    let conn_b = connection(MACHINE_B, CONN_B);
+    set_source(&pool, OWNER, "account-a", source(MACHINE_A), at(0)).await?;
+    set_source(&pool, OWNER, "account-b", source(MACHINE_B), at(0)).await?;
+    request(&pool, OWNER, "account-a", at(0)).await?;
+    request(&pool, OWNER, "account-b", at(0)).await?;
+    let poll_a = started(
+        start(
+            &pool,
+            &start_request(OWNER, "account-a", conn_a, at(20)),
+            at(0),
+        )
+        .await?,
+    );
+    let poll_b = started(
+        start(
+            &pool,
+            &start_request(OWNER, "account-b", conn_b, at(20)),
+            at(0),
+        )
+        .await?,
+    );
+    record(
+        &pool,
+        trust(OWNER, conn_a, at(5), at(300)),
+        &failure_reply(&poll_a, GoUsagePollFailureCode::Unauthorized, None),
+    )
+    .await?;
+    record(
+        &pool,
+        trust(OWNER, conn_b, at(5), at(300)),
+        &failure_reply(&poll_b, GoUsagePollFailureCode::Timeout, None),
+    )
+    .await?;
+    let state_a = read_state(&pool, OWNER, "account-a").await?.expect("state a");
+    let state_b = read_state(&pool, OWNER, "account-b").await?.expect("state b");
+    assert!(matches!(
+        crate::go_accounts::hard_access_block_from_state(Some(&state_a)),
+        Some(crate::session_tools::go_selection::HardAccessBlock::AuthUnavailable)
+    ));
+    assert_eq!(
+        crate::go_accounts::hard_access_block_from_state(Some(&state_b)),
+        None,
+        "timeout alone must not be hard access"
+    );
+    assert_eq!(
+        stored_hard_code(&pool, OWNER, "account-b").await?,
+        None
+    );
+
+    request(&pool, OWNER, "account-b", at(300)).await?;
+    let recovered_b = started(
+        start(
+            &pool,
+            &start_request(OWNER, "account-b", conn_b, at(320)),
+            at(300),
+        )
+        .await?,
+    );
+    let published_b = published(
+        record(
+            &pool,
+            trust(OWNER, conn_b, at(305), at(600)),
+            &success_reply(&recovered_b),
+        )
+        .await?,
+    );
+    assert_eq!(published_b.pair, QuotaPair::new("opencode", "account-b")?);
+    assert_eq!(
+        stored_hard_code(&pool, OWNER, "account-a").await?,
+        Some("wire_unauthorized".into()),
+        "pair B success must not clear pair A hard denial"
+    );
+
+    request(&pool, OWNER, "account-b", at(600)).await?;
+    let _outstanding_b = started(
+        start(
+            &pool,
+            &start_request(OWNER, "account-b", conn_b, at(620)),
+            at(600),
+        )
+        .await?,
+    );
+    let clean_rotation = PollSource {
+        machine_id: MACHINE_B,
+        profile_id: PROFILE_B,
+        binding_revision: REVISION_B,
+    };
+    set_source(&pool, OWNER, "account-b", clean_rotation, at(605)).await?;
+    let state_b = read_state(&pool, OWNER, "account-b").await?.expect("state b");
+    assert_eq!(
+        state_b
+            .last_failure
+            .as_ref()
+            .map(|failure| failure.code.as_str()),
+        Some("source_changed")
+    );
+    assert_eq!(
+        stored_hard_code(&pool, OWNER, "account-b").await?,
+        None,
+        "internal source_changed is not by itself an auth denial"
+    );
+    assert_eq!(
+        crate::go_accounts::hard_access_block_from_state(Some(&state_b)),
+        None
+    );
+    Ok(())
+}
