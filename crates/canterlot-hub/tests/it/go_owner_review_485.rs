@@ -1235,3 +1235,608 @@ async fn pending_model_change_does_not_erase_already_claimed_delivery() -> TestR
     assert_eq!(slot_name(&f, conversation).await?, "dispatching");
     Ok(())
 }
+
+#[tokio::test]
+async fn pending_model_revert_keeps_new_settings_and_rejects_both_queued_stale_inputs()
+-> TestResult {
+    let f = fixture().await?;
+    let (conversation, _execution) = create_named(&f, "create-revert-queued").await?;
+    let changed = patch_settings(
+        &f,
+        conversation,
+        "pending-alt-high",
+        json!({"model": MODEL_ALT, "effort": "high"}),
+    )
+    .await;
+    assert_eq!(
+        changed.status.as_u16(),
+        200,
+        "{}",
+        String::from_utf8_lossy(&changed.body)
+    );
+    let (pending, revision_before): (Value, i64) =
+        sqlx::query_as("select pending_settings, settings_rev from conversations where id=$1")
+            .bind(conversation)
+            .fetch_one(&f.pool)
+            .await?;
+    assert_eq!(pending, json!({"model": MODEL_ALT, "effort": "high"}));
+
+    let first = post_input(&f, conversation, "stale-queued-one", "первый").await;
+    assert_eq!(
+        first.status.as_u16(),
+        201,
+        "{}",
+        String::from_utf8_lossy(&first.body)
+    );
+    let first: Value = first.json();
+    let first_input: Uuid = serde_json::from_value(first["input_id"].clone())?;
+    let first_command: Uuid = serde_json::from_value(first["command_id"].clone())?;
+    let second = post_input(&f, conversation, "stale-queued-two", "второй").await;
+    assert_eq!(
+        second.status.as_u16(),
+        201,
+        "{}",
+        String::from_utf8_lossy(&second.body)
+    );
+    let second: Value = second.json();
+    let second_input: Uuid = serde_json::from_value(second["input_id"].clone())?;
+    let second_command: Uuid = serde_json::from_value(second["command_id"].clone())?;
+    for command in [first_command, second_command] {
+        let payload: Value = sqlx::query_scalar("select payload from commands where id=$1")
+            .bind(command)
+            .fetch_one(&f.pool)
+            .await?;
+        assert_eq!(
+            payload["settings"],
+            json!({"model": MODEL_ALT, "effort": "high"}),
+            "{payload}"
+        );
+        assert_eq!(payload["settings_rev"], json!(revision_before));
+    }
+
+    let back = patch_settings(
+        &f,
+        conversation,
+        "revert-model-keep-high",
+        json!({"model": MODEL_PAID}),
+    )
+    .await;
+    assert_eq!(
+        back.status.as_u16(),
+        200,
+        "{}",
+        String::from_utf8_lossy(&back.body)
+    );
+    let (pending, revision_after): (Value, i64) =
+        sqlx::query_as("select pending_settings, settings_rev from conversations where id=$1")
+            .bind(conversation)
+            .fetch_one(&f.pool)
+            .await?;
+    assert_eq!(pending, json!({"effort": "high"}));
+    assert!(revision_after > revision_before);
+
+    assert!(matches!(
+        dispatch(&f, conversation).await?,
+        DispatchOutcome::Blocked(ref reasons)
+            if reasons.contains(&BlockReason::NamedBinding("declaration_changed"))
+    ));
+    let (pending, revision_kept): (Value, i64) =
+        sqlx::query_as("select pending_settings, settings_rev from conversations where id=$1")
+            .bind(conversation)
+            .fetch_one(&f.pool)
+            .await?;
+    assert_eq!(
+        pending,
+        json!({"effort": "high"}),
+        "rejecting one stale input must not restore the old pending model"
+    );
+    assert_eq!(revision_kept, revision_after);
+    let (state, binding_model): (String, String) = sqlx::query_as(
+        "select i.state, b.model
+           from inputs i join commands c on c.id=i.command_id
+           join go_command_bindings b on b.command_id=c.id
+          where i.id=$1",
+    )
+    .bind(first_input)
+    .fetch_one(&f.pool)
+    .await?;
+    assert_eq!((state.as_str(), binding_model.as_str()), ("rejected", MODEL_ALT));
+
+    assert!(
+        matches!(
+            dispatch(&f, conversation).await?,
+            DispatchOutcome::Blocked(ref reasons)
+                if reasons.contains(&BlockReason::NamedBinding("declaration_changed"))
+        ),
+        "the second stale input must also be rejected before dispatch"
+    );
+    let (state, binding_model): (String, String) = sqlx::query_as(
+        "select i.state, b.model
+           from inputs i join commands c on c.id=i.command_id
+           join go_command_bindings b on b.command_id=c.id
+          where i.id=$1",
+    )
+    .bind(second_input)
+    .fetch_one(&f.pool)
+    .await?;
+    assert_eq!((state.as_str(), binding_model.as_str()), ("rejected", MODEL_ALT));
+    let (pending, revision_after_both, model, effort): (Value, i64, String, String) =
+        sqlx::query_as(
+            "select pending_settings, settings_rev, model, effort
+               from conversations where id=$1",
+        )
+        .bind(conversation)
+        .fetch_one(&f.pool)
+        .await?;
+    assert_eq!(
+        pending,
+        json!({"effort": "high"}),
+        "rejecting both stale inputs must keep the requested high effort and no old model"
+    );
+    assert_eq!(revision_after_both, revision_after);
+    assert_eq!((model.as_str(), effort.as_str()), (MODEL_PAID, "medium"));
+    assert_eq!(slot_name(&f, conversation).await?, "free");
+    assert_eq!(active_workload(&f, conversation).await?, 0);
+    let accepted_stale: i64 = sqlx::query_scalar(
+        "select count(*) from inputs where id = any($1) and state='accepted'",
+    )
+    .bind(vec![first_input, second_input])
+    .fetch_one(&f.pool)
+    .await?;
+    assert_eq!(accepted_stale, 0);
+
+    let fresh = post_input(&f, conversation, "fresh-after-queued-revert", "новый").await;
+    assert_eq!(
+        fresh.status.as_u16(),
+        201,
+        "{}",
+        String::from_utf8_lossy(&fresh.body)
+    );
+    let fresh: Value = fresh.json();
+    let fresh_command: Uuid = serde_json::from_value(fresh["command_id"].clone())?;
+    let (binding_model, pricing, settings): (String, String, Value) = sqlx::query_as(
+        "select b.model, b.pricing, c.payload->'settings'
+           from commands c join go_command_bindings b on b.command_id=c.id
+          where c.id=$1",
+    )
+    .bind(fresh_command)
+    .fetch_one(&f.pool)
+    .await?;
+    assert_eq!(
+        (binding_model.as_str(), pricing.as_str(), settings),
+        (MODEL_PAID, "paid", json!({"effort": "high"}))
+    );
+    assert!(matches!(
+        dispatch(&f, conversation).await?,
+        DispatchOutcome::Dispatched { command_id: actual, .. } if actual == fresh_command
+    ));
+    assert!(claim_named(&f, fresh_command).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn pending_model_revert_settles_dispatched_stale_input_without_retargeting_queued_sibling()
+-> TestResult {
+    let f = fixture().await?;
+    let (conversation, _execution) = create_named(&f, "create-revert-dispatched").await?;
+    let changed = patch_settings(
+        &f,
+        conversation,
+        "pending-alt-high-dispatched",
+        json!({"model": MODEL_ALT, "effort": "high"}),
+    )
+    .await;
+    assert_eq!(
+        changed.status.as_u16(),
+        200,
+        "{}",
+        String::from_utf8_lossy(&changed.body)
+    );
+    let revision_before: i64 =
+        sqlx::query_scalar("select settings_rev from conversations where id=$1")
+            .bind(conversation)
+            .fetch_one(&f.pool)
+            .await?;
+    let first = post_input(&f, conversation, "stale-dispatched-one", "первый").await;
+    assert_eq!(
+        first.status.as_u16(),
+        201,
+        "{}",
+        String::from_utf8_lossy(&first.body)
+    );
+    let first: Value = first.json();
+    let first_input: Uuid = serde_json::from_value(first["input_id"].clone())?;
+    let first_command: Uuid = serde_json::from_value(first["command_id"].clone())?;
+    let second = post_input(&f, conversation, "stale-dispatched-two", "второй").await;
+    assert_eq!(
+        second.status.as_u16(),
+        201,
+        "{}",
+        String::from_utf8_lossy(&second.body)
+    );
+    let second: Value = second.json();
+    let second_input: Uuid = serde_json::from_value(second["input_id"].clone())?;
+    let second_command: Uuid = serde_json::from_value(second["command_id"].clone())?;
+    assert!(matches!(
+        dispatch(&f, conversation).await?,
+        DispatchOutcome::Dispatched { command_id: actual, .. } if actual == first_command
+    ));
+    assert_eq!(slot_name(&f, conversation).await?, "dispatching");
+
+    let back = patch_settings(
+        &f,
+        conversation,
+        "revert-dispatched-keep-high",
+        json!({"model": MODEL_PAID}),
+    )
+    .await;
+    assert_eq!(
+        back.status.as_u16(),
+        200,
+        "{}",
+        String::from_utf8_lossy(&back.body)
+    );
+    let (pending, revision_after, model, effort): (Value, i64, String, String) =
+        sqlx::query_as(
+            "select pending_settings, settings_rev, model, effort
+               from conversations where id=$1",
+        )
+        .bind(conversation)
+        .fetch_one(&f.pool)
+        .await?;
+    assert_eq!(
+        pending,
+        json!({"effort": "high"}),
+        "settling the dispatched stale input must not restore the old pending model"
+    );
+    assert!(revision_after > revision_before);
+    assert_eq!((model.as_str(), effort.as_str()), (MODEL_PAID, "medium"));
+    let (state, reject_reason): (String, Option<String>) =
+        sqlx::query_as("select state, reject_reason from inputs where id=$1")
+            .bind(first_input)
+            .fetch_one(&f.pool)
+            .await?;
+    assert_eq!(state, "rejected");
+    assert_eq!(reject_reason.as_deref(), Some("source_revision_changed"));
+    let (delivery_state, attempt, binding_model, result, claimed_at): (
+        String,
+        i32,
+        String,
+        Option<Value>,
+        Option<DateTime<Utc>>,
+    ) = sqlx::query_as(
+        "select c.delivery_state, c.dispatch_attempt, b.model, c.result, c.dispatch_claimed_at
+           from commands c join go_command_bindings b on b.command_id=c.id
+          where c.id=$1",
+    )
+    .bind(first_command)
+    .fetch_one(&f.pool)
+    .await?;
+    assert_eq!(delivery_state, "completed");
+    assert_eq!(attempt, 1);
+    assert_eq!(binding_model, MODEL_ALT);
+    assert_eq!(claimed_at, None);
+    assert_eq!(
+        result
+            .as_ref()
+            .and_then(|value| value.get("reason"))
+            .and_then(Value::as_str),
+        Some("source_revision_changed")
+    );
+    let assignment: Option<(String,)> =
+        sqlx::query_as("select state from quota_turn_assignments where turn_id=$1")
+            .bind(first_command)
+            .fetch_optional(&f.pool)
+            .await?;
+    assert_eq!(assignment, Some(("cancelled".into(),)));
+    assert_eq!(slot_name(&f, conversation).await?, "free");
+
+    assert!(
+        matches!(
+            dispatch(&f, conversation).await?,
+            DispatchOutcome::Blocked(ref reasons)
+                if reasons.contains(&BlockReason::NamedBinding("declaration_changed"))
+        ),
+        "the queued sibling must be rejected instead of being sent to the old model"
+    );
+    let (state, reject_reason): (String, Option<String>) =
+        sqlx::query_as("select state, reject_reason from inputs where id=$1")
+            .bind(second_input)
+            .fetch_one(&f.pool)
+            .await?;
+    assert_eq!(state, "rejected");
+    assert_eq!(reject_reason.as_deref(), Some("source_revision_changed"));
+    let binding_model: String = sqlx::query_scalar(
+        "select b.model from commands c join go_command_bindings b on b.command_id=c.id
+          where c.id=$1",
+    )
+    .bind(second_command)
+    .fetch_one(&f.pool)
+    .await?;
+    assert_eq!(binding_model, MODEL_ALT);
+    let (pending, revision_both): (Value, i64) = sqlx::query_as(
+        "select pending_settings, settings_rev from conversations where id=$1",
+    )
+    .bind(conversation)
+    .fetch_one(&f.pool)
+    .await?;
+    assert_eq!(
+        pending,
+        json!({"effort": "high"}),
+        "rejecting the second stale input must keep the requested high effort"
+    );
+    assert_eq!(revision_both, revision_after);
+    assert_eq!(slot_name(&f, conversation).await?, "free");
+    assert_eq!(active_workload(&f, conversation).await?, 0);
+
+    let fresh = post_input(&f, conversation, "fresh-after-dispatched-revert", "новый").await;
+    assert_eq!(
+        fresh.status.as_u16(),
+        201,
+        "{}",
+        String::from_utf8_lossy(&fresh.body)
+    );
+    let fresh: Value = fresh.json();
+    let fresh_command: Uuid = serde_json::from_value(fresh["command_id"].clone())?;
+    let (binding_model, pricing, settings): (String, String, Value) = sqlx::query_as(
+        "select b.model, b.pricing, c.payload->'settings'
+           from commands c join go_command_bindings b on b.command_id=c.id
+          where c.id=$1",
+    )
+    .bind(fresh_command)
+    .fetch_one(&f.pool)
+    .await?;
+    assert_eq!(
+        (binding_model.as_str(), pricing.as_str(), settings),
+        (MODEL_PAID, "paid", json!({"effort": "high"}))
+    );
+    assert!(matches!(
+        dispatch(&f, conversation).await?,
+        DispatchOutcome::Dispatched { command_id: actual, .. } if actual == fresh_command
+    ));
+    assert!(claim_named(&f, fresh_command).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn released_unclaimed_delivery_settles_after_pending_model_change_and_frees_slot()
+-> TestResult {
+    let f = fixture().await?;
+    let (conversation, _execution) = create_named(&f, "create-released-claimed").await?;
+    let input = post_input(&f, conversation, "released-stale", "старый ход").await;
+    assert_eq!(
+        input.status.as_u16(),
+        201,
+        "{}",
+        String::from_utf8_lossy(&input.body)
+    );
+    let input: Value = input.json();
+    let input_id: Uuid = serde_json::from_value(input["input_id"].clone())?;
+    let command_id: Uuid = serde_json::from_value(input["command_id"].clone())?;
+    assert!(matches!(
+        dispatch(&f, conversation).await?,
+        DispatchOutcome::Dispatched { command_id: actual, .. } if actual == command_id
+    ));
+    assert_eq!(slot_name(&f, conversation).await?, "dispatching");
+    assert_eq!(active_workload(&f, conversation).await?, 1);
+    assert!(
+        claim_named(&f, command_id).await?,
+        "positive control: first claim succeeds before settings change"
+    );
+    let claimed_at: Option<DateTime<Utc>> =
+        sqlx::query_scalar("select dispatch_claimed_at from commands where id=$1")
+            .bind(command_id)
+            .fetch_one(&f.pool)
+            .await?;
+    assert!(claimed_at.is_some());
+
+    let changed = patch_settings(
+        &f,
+        conversation,
+        "model-only-while-claimed",
+        json!({"model": MODEL_ALT}),
+    )
+    .await;
+    assert_eq!(
+        changed.status.as_u16(),
+        200,
+        "{}",
+        String::from_utf8_lossy(&changed.body)
+    );
+    let (pending, revision_after): (Value, i64) =
+        sqlx::query_as("select pending_settings, settings_rev from conversations where id=$1")
+            .bind(conversation)
+            .fetch_one(&f.pool)
+            .await?;
+    assert_eq!(pending, json!({"model": MODEL_ALT}));
+    let (state, delivery_state, binding_model, still_claimed): (
+        String,
+        String,
+        String,
+        Option<DateTime<Utc>>,
+    ) = sqlx::query_as(
+        "select i.state, c.delivery_state, b.model, c.dispatch_claimed_at
+           from inputs i join commands c on c.id=i.command_id
+           join go_command_bindings b on b.command_id=c.id
+          where i.id=$1",
+    )
+    .bind(input_id)
+    .fetch_one(&f.pool)
+    .await?;
+    assert_eq!(
+        (state.as_str(), delivery_state.as_str(), binding_model.as_str()),
+        ("dispatched", "pending", MODEL_PAID)
+    );
+    assert_eq!(still_claimed, claimed_at);
+    assert_eq!(slot_name(&f, conversation).await?, "dispatching");
+    assert_eq!(active_workload(&f, conversation).await?, 1);
+
+    let row = command_row(&f.pool, command_id).await?;
+    outbox::test_release_claim(&f.pool, &row).await;
+    assert!(
+        !claim_named(&f, command_id).await?,
+        "definitively unsent stale delivery must not be claimed"
+    );
+    let (state, reject_reason): (String, Option<String>) =
+        sqlx::query_as("select state, reject_reason from inputs where id=$1")
+            .bind(input_id)
+            .fetch_one(&f.pool)
+            .await?;
+    assert_eq!(state, "rejected");
+    assert_eq!(reject_reason.as_deref(), Some("source_revision_changed"));
+    let (delivery_state, binding_model, result, claimed_after): (
+        String,
+        String,
+        Option<Value>,
+        Option<DateTime<Utc>>,
+    ) = sqlx::query_as(
+        "select c.delivery_state, b.model, c.result, c.dispatch_claimed_at
+           from commands c join go_command_bindings b on b.command_id=c.id
+          where c.id=$1",
+    )
+    .bind(command_id)
+    .fetch_one(&f.pool)
+    .await?;
+    assert_eq!(delivery_state, "completed");
+    assert_eq!(binding_model, MODEL_PAID, "released command must not be rebound");
+    assert_eq!(claimed_after, None);
+    assert_eq!(
+        result
+            .as_ref()
+            .and_then(|value| value.get("reason"))
+            .and_then(Value::as_str),
+        Some("source_revision_changed")
+    );
+    let assignment: Option<(String,)> =
+        sqlx::query_as("select state from quota_turn_assignments where turn_id=$1")
+            .bind(command_id)
+            .fetch_optional(&f.pool)
+            .await?;
+    assert_eq!(assignment, Some(("cancelled".into(),)));
+    assert_eq!(slot_name(&f, conversation).await?, "free");
+    assert_eq!(active_workload(&f, conversation).await?, 0);
+    let (pending, revision_final): (Value, i64) =
+        sqlx::query_as("select pending_settings, settings_rev from conversations where id=$1")
+            .bind(conversation)
+            .fetch_one(&f.pool)
+            .await?;
+    assert_eq!(pending, json!({"model": MODEL_ALT}));
+    assert_eq!(revision_final, revision_after);
+
+    let fresh = post_input(&f, conversation, "fresh-after-release", "новый ход").await;
+    assert_eq!(
+        fresh.status.as_u16(),
+        201,
+        "{}",
+        String::from_utf8_lossy(&fresh.body)
+    );
+    let fresh: Value = fresh.json();
+    let fresh_command: Uuid = serde_json::from_value(fresh["command_id"].clone())?;
+    let (binding_model, pricing): (String, String) = sqlx::query_as(
+        "select b.model, b.pricing
+           from commands c join go_command_bindings b on b.command_id=c.id
+          where c.id=$1",
+    )
+    .bind(fresh_command)
+    .fetch_one(&f.pool)
+    .await?;
+    assert_eq!(
+        (binding_model.as_str(), pricing.as_str()),
+        (MODEL_ALT, "paid")
+    );
+    assert!(matches!(
+        dispatch(&f, conversation).await?,
+        DispatchOutcome::Dispatched { command_id: actual, .. } if actual == fresh_command
+    ));
+    assert!(
+        claim_named(&f, fresh_command).await?,
+        "fresh B input must progress once the released stale delivery is settled"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn uncertain_delivered_work_is_not_settled_after_model_change_and_release_claim()
+-> TestResult {
+    let f = fixture().await?;
+    let (conversation, _execution) = create_named(&f, "create-uncertain-delivery").await?;
+    let input = post_input(&f, conversation, "uncertain-stale", "неясный ход").await;
+    assert_eq!(
+        input.status.as_u16(),
+        201,
+        "{}",
+        String::from_utf8_lossy(&input.body)
+    );
+    let input: Value = input.json();
+    let input_id: Uuid = serde_json::from_value(input["input_id"].clone())?;
+    let command_id: Uuid = serde_json::from_value(input["command_id"].clone())?;
+    assert!(matches!(
+        dispatch(&f, conversation).await?,
+        DispatchOutcome::Dispatched { command_id: actual, .. } if actual == command_id
+    ));
+    assert!(claim_named(&f, command_id).await?);
+    for receipt in [
+        InputReceipt::Stored,
+        InputReceipt::TransmissionStarted,
+        InputReceipt::AcceptanceUndetermined,
+    ] {
+        apply_input_receipt(&f.pool, command_id, 1, receipt, Uuid::now_v7()).await?;
+    }
+
+    let changed = patch_settings(
+        &f,
+        conversation,
+        "model-only-uncertain",
+        json!({"model": MODEL_ALT}),
+    )
+    .await;
+    assert_eq!(
+        changed.status.as_u16(),
+        200,
+        "{}",
+        String::from_utf8_lossy(&changed.body)
+    );
+    let row = command_row(&f.pool, command_id).await?;
+    outbox::test_release_claim(&f.pool, &row).await;
+    assert!(!claim_named(&f, command_id).await?);
+
+    let (input_state, command_state, binding_model, result): (
+        String,
+        String,
+        String,
+        Option<Value>,
+    ) = sqlx::query_as(
+        "select i.state, c.delivery_state, b.model, c.result
+           from inputs i join commands c on c.id=i.command_id
+           join go_command_bindings b on b.command_id=c.id
+          where i.id=$1",
+    )
+    .bind(input_id)
+    .fetch_one(&f.pool)
+    .await?;
+    assert_eq!(input_state, "acceptance_unconfirmed");
+    assert_eq!(command_state, "completed");
+    assert_eq!(binding_model, MODEL_PAID, "uncertain work must not be rebound");
+    assert_eq!(
+        result
+            .as_ref()
+            .and_then(|value| value.get("reason"))
+            .and_then(Value::as_str),
+        None,
+        "uncertain work must not be rewritten with a pre-transmission rejection"
+    );
+    let assignment: Option<(String,)> =
+        sqlx::query_as("select state from quota_turn_assignments where turn_id=$1")
+            .bind(command_id)
+            .fetch_optional(&f.pool)
+            .await?;
+    assert_eq!(assignment, Some(("uncertain".into(),)));
+    let (pending, model, effort): (Value, String, String) =
+        sqlx::query_as("select pending_settings, model, effort from conversations where id=$1")
+            .bind(conversation)
+            .fetch_one(&f.pool)
+            .await?;
+    assert_eq!(pending, json!({"model": MODEL_ALT}));
+    assert_eq!((model.as_str(), effort.as_str()), (MODEL_PAID, "medium"));
+    Ok(())
+}
