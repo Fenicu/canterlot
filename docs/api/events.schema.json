@@ -11997,6 +11997,52 @@
             },
             "revision": {
               "type": "integer"
+            },
+            "go_intent": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "explicit"
+                    },
+                    "account": {
+                      "type": "string",
+                      "pattern": "^[a-z0-9-]{1,40}$"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "account"
+                  ]
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "auto"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "go_account": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           },
           "required": [

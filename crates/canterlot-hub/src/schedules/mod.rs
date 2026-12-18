@@ -51,6 +51,14 @@ fn nullable_string<'de, D: serde::Deserializer<'de>>(
     Ok(Some(Option::<String>::deserialize(d)?))
 }
 
+/// `Option<Option<ScheduleGoIntentValue>>`: пропуск сохраняет прежний выбор,
+/// явный `null` очищает его, объект заменяет намерение.
+fn nullable_go_intent<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Option<ScheduleGoIntentValue>>, D::Error> {
+    Ok(Some(Option::<ScheduleGoIntentValue>::deserialize(d)?))
+}
+
 const MAX_NAME_BYTES: usize = 200;
 const MAX_PRECHECK_BYTES: usize = 4096;
 const DEFAULT_TITLE_TEMPLATE: &str = "{name} · {date}";
@@ -83,6 +91,72 @@ pub enum ScheduleTarget {
     SessionReport {
         conversation_id: Uuid,
     },
+}
+
+/// Публичное намерение именованного OpenCode Go в HTTP и MCP.
+/// `{"kind":"explicit","account":"…"}` или `{"kind":"auto"}`; отсутствие
+/// поля или `null` означает прежний путь, а не Авто.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ScheduleGoIntentValue {
+    Explicit { account: String },
+    Auto,
+}
+
+impl<'de> Deserialize<'de> for ScheduleGoIntentValue {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            kind: String,
+            #[serde(default, deserialize_with = "nullable_string")]
+            account: Option<Option<String>>,
+        }
+        let wire = Wire::deserialize(d)?;
+        match wire.kind.as_str() {
+            "explicit" => match wire.account {
+                Some(Some(account)) if canterlot_proto::limits::valid_account(&account) => {
+                    Ok(Self::Explicit { account })
+                }
+                Some(Some(_)) => Err(serde::de::Error::custom("invalid go account")),
+                _ => Err(serde::de::Error::custom(
+                    "explicit go_intent requires account",
+                )),
+            },
+            "auto" => match wire.account {
+                None => Ok(Self::Auto),
+                Some(_) => Err(serde::de::Error::custom(
+                    "auto go_intent must not carry account",
+                )),
+            },
+            _ => Err(serde::de::Error::custom("unknown go_intent kind")),
+        }
+    }
+}
+
+impl ScheduleGoIntentValue {
+    pub(crate) fn from_intent(intent: &ScheduleGoIntent) -> Option<Self> {
+        match intent {
+            ScheduleGoIntent::Absent => None,
+            ScheduleGoIntent::Explicit(account) => Some(Self::Explicit {
+                account: account.clone(),
+            }),
+            ScheduleGoIntent::Auto => Some(Self::Auto),
+        }
+    }
+}
+
+impl TryFrom<ScheduleGoIntentValue> for ScheduleGoIntent {
+    type Error = ScheduleError;
+
+    fn try_from(value: ScheduleGoIntentValue) -> Result<Self, Self::Error> {
+        let intent = match value {
+            ScheduleGoIntentValue::Explicit { account } => Self::Explicit(account),
+            ScheduleGoIntentValue::Auto => Self::Auto,
+        };
+        intent.validate()?;
+        Ok(intent)
+    }
 }
 
 /// Намерение именованного OpenCode Go, сохранённое владельцем или агентом.
@@ -198,6 +272,9 @@ pub struct NewSchedule {
     pub overlap: Option<OverlapPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_template: Option<String>,
+    /// Необязательное намерение именованного Go; отсутствие или `null` — прежний путь.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_intent: Option<ScheduleGoIntentValue>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
@@ -228,6 +305,13 @@ pub struct PatchSchedule {
     pub overlap: Option<OverlapPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_template: Option<String>,
+    /// Пропуск сохраняет прежний выбор, `null` очищает, объект заменяет.
+    #[serde(
+        default,
+        deserialize_with = "nullable_go_intent",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub go_intent: Option<Option<ScheduleGoIntentValue>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
@@ -252,6 +336,12 @@ pub struct Schedule {
     #[serde(with = "crate::activity::time")]
     pub updated_at: DateTime<Utc>,
     pub revision: i64,
+    /// Сохранённое намерение владельца; `null` — прежний путь.
+    #[serde(default)]
+    pub go_intent: Option<ScheduleGoIntentValue>,
+    /// Публичный явно выбранный аккаунт; не подтверждение воркера.
+    #[serde(default)]
+    pub go_account: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -342,6 +432,8 @@ struct ScheduleRow {
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
     revision: i64,
+    go_intent: Option<String>,
+    go_account: Option<String>,
 }
 impl ScheduleRow {
     fn into_schedule(self) -> Result<Schedule, sqlx::Error> {
@@ -351,6 +443,11 @@ impl ScheduleRow {
             "skip" => OverlapPolicy::Skip,
             "allow" => OverlapPolicy::Allow,
             _ => return Err(sqlx::Error::Decode("invalid overlap policy".into())),
+        };
+        let intent = ScheduleGoIntent::from_columns(self.go_intent, self.go_account)?;
+        let go_account = match &intent {
+            ScheduleGoIntent::Explicit(account) => Some(account.clone()),
+            ScheduleGoIntent::Absent | ScheduleGoIntent::Auto => None,
         };
         Ok(Schedule {
             id: self.id,
@@ -370,6 +467,8 @@ impl ScheduleRow {
             created_at: self.created_at,
             updated_at: self.updated_at,
             revision: self.revision,
+            go_intent: ScheduleGoIntentValue::from_intent(&intent),
+            go_account,
         })
     }
 }
@@ -586,6 +685,42 @@ async fn changed(
     Ok(())
 }
 
+/// Один источник намерения у создания: явный аргумент шва и поле запроса не
+/// смешиваются молча. Поле переносится в явный аргумент до хеша идемпотентности.
+fn merge_create_intent(
+    req: &mut NewSchedule,
+    explicit: ScheduleGoIntent,
+) -> Result<ScheduleGoIntent, ScheduleError> {
+    let embedded = req
+        .go_intent
+        .take()
+        .map(ScheduleGoIntent::try_from)
+        .transpose()?;
+    match (embedded, matches!(explicit, ScheduleGoIntent::Absent)) {
+        (Some(embedded), true) => Ok(embedded),
+        (Some(_), false) => Err(ScheduleError::Invalid("conflicting_go_intent")),
+        (None, _) => Ok(explicit),
+    }
+}
+
+/// Один источник намерения у правки: `None` — пропуск поля, `Some(None)` —
+/// явная очистка, `Some(Some(..))` — замена.
+fn merge_update_intent(
+    patch: &mut PatchSchedule,
+    explicit: Option<ScheduleGoIntent>,
+) -> Result<Option<ScheduleGoIntent>, ScheduleError> {
+    let embedded = match patch.go_intent.take() {
+        None => None,
+        Some(None) => Some(ScheduleGoIntent::Absent),
+        Some(Some(wire)) => Some(ScheduleGoIntent::try_from(wire)?),
+    };
+    match (embedded, explicit) {
+        (Some(_), Some(_)) => Err(ScheduleError::Invalid("conflicting_go_intent")),
+        (Some(embedded), None) => Ok(Some(embedded)),
+        (None, explicit) => Ok(explicit),
+    }
+}
+
 /// Создание расписания. Ключ идемпотентности защищает повтор lost-response.
 pub async fn create(
     pool: &PgPool,
@@ -613,11 +748,12 @@ pub async fn create_with_go_intent(
     pool: &PgPool,
     owner_id: Uuid,
     key: &str,
-    req: NewSchedule,
+    mut req: NewSchedule,
     go_intent: ScheduleGoIntent,
     now: DateTime<Utc>,
     correlation_id: Uuid,
 ) -> Result<Schedule, ScheduleError> {
+    let go_intent = merge_create_intent(&mut req, go_intent)?;
     go_intent.validate()?;
     let mut conn = pool.acquire().await?;
     let timezone = match req.timezone.as_deref() {
@@ -722,7 +858,7 @@ pub(crate) async fn domain_of_target(
 
 /// Агент не создаёт и не меняет намерение Go без действующего постоянного
 /// разрешения владельца: разовая карточка не заменяет его на будущих запусках.
-async fn validate_agent_go_intent(
+pub(crate) async fn validate_agent_go_intent(
     conn: &mut PgConnection,
     owner_id: Uuid,
     target: &ScheduleTarget,
@@ -739,18 +875,32 @@ async fn validate_agent_go_intent(
     match intent {
         ScheduleGoIntent::Absent => Ok(()),
         ScheduleGoIntent::Explicit(account) => {
-            let allowed: Option<bool> = sqlx::query_scalar(
-                "select delegates_allowed from go_account_permissions
-                  where owner_id=$1 and provider='opencode' and account=$2",
+            let allowed: bool = sqlx::query_scalar(
+                "select exists(
+                   select 1 from go_launch_declarations l
+                     join machines m on m.id=l.machine_id and m.owner_id=$1
+                     join go_profile_sources s
+                       on s.machine_id=l.machine_id and s.account=l.account
+                      and s.profile_id=l.profile_id
+                      and s.binding_revision=l.binding_revision
+                     join go_account_permissions p
+                       on p.owner_id=$1 and p.provider='opencode' and p.account=l.account
+                     join quota_pair_lifecycle q
+                       on q.owner_id=$1 and q.provider='opencode' and q.account=l.account
+                  where l.machine_id=$2 and l.account=$3
+                    and l.harness in ('pi','opencode')
+                    and l.catalog_state='ready' and s.source_state='ready'
+                    and q.mode='named' and p.delegates_allowed)",
             )
             .bind(owner_id)
+            .bind(machine_id)
             .bind(account)
-            .fetch_optional(&mut *conn)
-            .await?
-            .flatten();
-            if allowed != Some(true) {
+            .fetch_one(&mut *conn)
+            .await?;
+            if !allowed {
                 return Err(ScheduleError::AgentRefused(
-                    "the owner has not allowed delegates to use this Go account".to_owned(),
+                    "the owner has not allowed delegates to use this Go account on a ready named profile of this machine"
+                        .to_owned(),
                 ));
             }
             Ok(())
@@ -760,13 +910,17 @@ async fn validate_agent_go_intent(
                 "select exists(
                    select 1 from go_launch_declarations l
                      join machines m on m.id=l.machine_id and m.owner_id=$1
+                     join go_profile_sources s
+                       on s.machine_id=l.machine_id and s.account=l.account
+                      and s.profile_id=l.profile_id
+                      and s.binding_revision=l.binding_revision
                      join go_account_permissions p
                        on p.owner_id=$1 and p.provider='opencode' and p.account=l.account
                      join quota_pair_lifecycle q
                        on q.owner_id=$1 and q.provider='opencode' and q.account=l.account
                   where l.machine_id=$2 and l.harness in ('pi','opencode')
-                    and l.catalog_state='ready' and q.mode='named'
-                    and p.auto_enabled and p.delegates_allowed)",
+                    and l.catalog_state='ready' and s.source_state='ready'
+                    and q.mode='named' and p.auto_enabled and p.delegates_allowed)",
             )
             .bind(owner_id)
             .bind(machine_id)
@@ -783,7 +937,7 @@ async fn validate_agent_go_intent(
     }
 }
 
-async fn validate_go_intent_target(
+pub(crate) async fn validate_go_intent_target(
     conn: &mut PgConnection,
     owner_id: Uuid,
     target: &ScheduleTarget,
@@ -827,6 +981,22 @@ async fn validate_go_intent_target(
     }
 }
 
+/// Проверка предложенного агентом расписания до карточки: сочетание цели и
+/// намерения, затем действующее постоянное право делегата.
+pub(crate) async fn validate_agent_go_intent_proposal(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    target: &ScheduleTarget,
+    intent: &ScheduleGoIntent,
+    agent: bool,
+) -> Result<(), ScheduleError> {
+    validate_go_intent_target(&mut *conn, owner_id, target, intent).await?;
+    if agent {
+        validate_agent_go_intent(&mut *conn, owner_id, target, intent).await?;
+    }
+    Ok(())
+}
+
 pub(crate) struct NewScheduleWrite {
     pub request: NewSchedule,
     pub timezone: String,
@@ -838,33 +1008,6 @@ pub(crate) struct NewScheduleWrite {
 
 /// Вставка расписания в уже открытой транзакции: та же проверка, что у HTTP-маршрута.
 /// `agent` включает дополнительные ограничения для предложения из карточки.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn create_in_tx(
-    conn: &mut PgConnection,
-    owner_id: Uuid,
-    req: NewSchedule,
-    timezone: String,
-    enabled: bool,
-    now: DateTime<Utc>,
-    correlation_id: Uuid,
-    agent: Option<&agent::AgentScheduleContext<'_>>,
-) -> Result<Schedule, ScheduleError> {
-    create_in_tx_with_go_intent(
-        conn,
-        owner_id,
-        NewScheduleWrite {
-            request: req,
-            timezone,
-            enabled,
-            go_intent: ScheduleGoIntent::Absent,
-            now,
-            correlation_id,
-        },
-        agent,
-    )
-    .await
-}
-
 pub(crate) async fn create_in_tx_with_go_intent(
     conn: &mut PgConnection,
     owner_id: Uuid,
@@ -879,6 +1022,7 @@ pub(crate) async fn create_in_tx_with_go_intent(
         now,
         correlation_id,
     } = write;
+    let go_intent = merge_create_intent(&mut req, go_intent)?;
     go_intent.validate()?;
     // Пробельная предпроверка — та же пустая: нормализуем до проверки и записи.
     req.precheck = req.precheck.filter(|text| !text.trim().is_empty());
@@ -1028,6 +1172,20 @@ pub struct ScheduleSummary {
     pub cron: String,
     pub timezone: String,
     pub revision: i64,
+    pub go_intent: Option<ScheduleGoIntentValue>,
+    pub go_account: Option<String>,
+}
+
+#[derive(sqlx::FromRow)]
+struct SummaryRow {
+    id: Uuid,
+    name: String,
+    enabled: bool,
+    cron: String,
+    timezone: String,
+    revision: i64,
+    go_intent: Option<String>,
+    go_account: Option<String>,
 }
 
 pub async fn summaries(
@@ -1035,27 +1193,33 @@ pub async fn summaries(
     owner_id: Uuid,
     domain: Option<&str>,
 ) -> Result<Vec<ScheduleSummary>, sqlx::Error> {
-    let rows: Vec<(Uuid, String, bool, String, String, i64)> = sqlx::query_as(
-        "select id,name,enabled,cron,timezone,revision from schedules
+    let rows: Vec<SummaryRow> = sqlx::query_as(
+        "select id,name,enabled,cron,timezone,revision,go_intent,go_account from schedules
           where owner_id=$1 and memory_domain=$2 order by created_at desc,id desc limit 200",
     )
     .bind(owner_id)
     .bind(domain)
     .fetch_all(conn)
     .await?;
-    Ok(rows
-        .into_iter()
-        .map(
-            |(id, name, enabled, cron, timezone, revision)| ScheduleSummary {
-                id,
-                name,
-                enabled,
-                cron,
-                timezone,
-                revision,
-            },
-        )
-        .collect())
+    rows.into_iter()
+        .map(|row| {
+            let intent = ScheduleGoIntent::from_columns(row.go_intent, row.go_account)?;
+            let account = match &intent {
+                ScheduleGoIntent::Explicit(account) => Some(account.clone()),
+                ScheduleGoIntent::Absent | ScheduleGoIntent::Auto => None,
+            };
+            Ok(ScheduleSummary {
+                id: row.id,
+                name: row.name,
+                enabled: row.enabled,
+                cron: row.cron,
+                timezone: row.timezone,
+                revision: row.revision,
+                go_intent: ScheduleGoIntentValue::from_intent(&intent),
+                go_account: account,
+            })
+        })
+        .collect()
 }
 
 /// Правка с проверкой ревизии; смена cron или пояса пересчитывает следующий запуск от now.
@@ -1068,23 +1232,19 @@ pub async fn update(
     now: DateTime<Utc>,
     correlation_id: Uuid,
 ) -> Result<Schedule, ScheduleError> {
-    let base_revision = patch.base_revision;
-    let value = idempotency::run_in_tx(
+    update_with_go_intent(
         pool,
         owner_id,
-        key,
-        "update_schedule",
-        &json!({"id": id, "base_revision": base_revision, "patch": &patch}),
-        None,
-        move |conn| {
-            Box::pin(async move {
-                update_in_tx(conn, owner_id, id, patch, None, now, correlation_id, None).await
-            })
+        ScheduleUpdateRequest {
+            key,
+            id,
+            patch,
+            go_intent: None,
+            now,
+            correlation_id,
         },
     )
-    .await?
-    .value;
-    Ok(value)
+    .await
 }
 
 pub struct ScheduleUpdateRequest<'a> {
@@ -1106,11 +1266,12 @@ pub async fn update_with_go_intent(
     let ScheduleUpdateRequest {
         key,
         id,
-        patch,
+        mut patch,
         go_intent,
         now,
         correlation_id,
     } = request;
+    let go_intent = merge_update_intent(&mut patch, go_intent)?;
     if let Some(intent) = &go_intent {
         intent.validate()?;
     }
@@ -1162,33 +1323,6 @@ pub(crate) struct UpdateScheduleWrite {
 /// Правка в уже открытой транзакции: та же проверка, что у HTTP-маршрута. `agent` включает
 /// дополнительные ограничения для предложения из карточки; `enabled` меняет паузу вместе
 /// с остальными полями одним событием и одной ревизией.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn update_in_tx(
-    conn: &mut PgConnection,
-    owner_id: Uuid,
-    id: Uuid,
-    patch: PatchSchedule,
-    enabled: Option<bool>,
-    now: DateTime<Utc>,
-    correlation_id: Uuid,
-    agent: Option<&agent::AgentScheduleContext<'_>>,
-) -> Result<Schedule, ScheduleError> {
-    update_in_tx_with_go_intent(
-        conn,
-        owner_id,
-        UpdateScheduleWrite {
-            id,
-            patch,
-            enabled,
-            go_intent: None,
-            now,
-            correlation_id,
-        },
-        agent,
-    )
-    .await
-}
-
 pub(crate) async fn update_in_tx_with_go_intent(
     conn: &mut PgConnection,
     owner_id: Uuid,
@@ -1203,6 +1337,7 @@ pub(crate) async fn update_in_tx_with_go_intent(
         now,
         correlation_id,
     } = write;
+    let go_intent = merge_update_intent(&mut patch, go_intent)?;
     if let Some(intent) = &go_intent {
         intent.validate()?;
     }
@@ -1325,6 +1460,8 @@ pub(crate) async fn update_in_tx_with_go_intent(
     let (intent_col, account_col) = effective_intent.columns();
     let go_intent_col = intent_col.map(str::to_owned);
     let go_account_col = account_col.map(str::to_owned);
+    schedule.go_intent = ScheduleGoIntentValue::from_intent(&effective_intent);
+    schedule.go_account = account_col.map(str::to_owned);
     schedule.revision += 1;
     schedule.updated_at = Utc::now();
     sqlx::query(

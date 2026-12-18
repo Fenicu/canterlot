@@ -237,6 +237,100 @@ impl Fx {
         .await
     }
 
+    /// Синтетическая готовая именованная пара и права владельца через штатные швы.
+    async fn activate_go_pair(&self, account: &str, auto: bool, delegates: bool) {
+        use canterlot_proto::worker::v1::{
+            GoCatalogState, GoDeclarations, GoLaunchDeclaration, GoLaunchModel,
+            GoSourceDeclaration, GoSourceState,
+        };
+        let connection = self
+            .context
+            .registry
+            .connection_id(self.machine)
+            .expect("test machine connection");
+        let restore: Uuid = sqlx::query_scalar("select restore_generation from installation")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap();
+        let profile_id = Uuid::now_v7();
+        let binding_revision = Uuid::now_v7();
+        let mut tx = self.pool.begin().await.unwrap();
+        let outcome = canterlot_hub::go_declarations::apply_report_declarations_in_tx(
+            &mut tx,
+            self.owner,
+            self.machine,
+            connection,
+            restore,
+            true,
+            Some(&GoDeclarations {
+                schema_version: canterlot_proto::go_declarations::SCHEMA_VERSION,
+                sources: vec![GoSourceDeclaration {
+                    account: account.to_owned(),
+                    profile_id: profile_id.to_string(),
+                    binding_revision: binding_revision.to_string(),
+                    source_state: GoSourceState::Ready as i32,
+                }],
+                launches: vec![GoLaunchDeclaration {
+                    harness: "opencode".to_owned(),
+                    account: account.to_owned(),
+                    profile_id: profile_id.to_string(),
+                    binding_revision: binding_revision.to_string(),
+                    catalog_state: GoCatalogState::Ready as i32,
+                    models: vec!["opencode-go/test-model".to_owned()],
+                    model_details: vec![GoLaunchModel {
+                        model: "opencode-go/test-model".to_owned(),
+                        efforts: vec!["medium".to_owned()],
+                        default_effort: "medium".to_owned(),
+                    }],
+                }],
+            }),
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                canterlot_hub::go_declarations::DeclarationOutcome::Applied { .. }
+            ),
+            "{outcome:?}"
+        );
+        let current =
+            canterlot_hub::go_policy::load_account_permissions_in_tx(&mut tx, self.owner, account)
+                .await
+                .unwrap();
+        canterlot_hub::go_policy::save_account_permissions_in_tx(
+            &mut tx,
+            self.owner,
+            account,
+            auto,
+            delegates,
+            current.revision,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "insert into quota_pair_lifecycle
+               (owner_id, provider, account, mode, origin, converted_at, confirmation_id,
+                polling_machine_id, updated_at)
+             values($1,'opencode',$2,'named','fresh',clock_timestamp(),$3,$4,clock_timestamp())
+             on conflict (owner_id, provider, account) do update set
+               mode='named', origin='fresh', converted_at=excluded.converted_at,
+               confirmation_id=excluded.confirmation_id,
+               polling_machine_id=excluded.polling_machine_id,
+               updated_at=excluded.updated_at",
+        )
+        .bind(self.owner)
+        .bind(account)
+        .bind(Uuid::now_v7())
+        .bind(self.machine)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
     async fn seed_schedule(
         &self,
         name: &str,
@@ -2244,6 +2338,613 @@ async fn owner_change_closes_the_opencode_card(pool: PgPool) {
     );
 }
 
+fn http_schedule_value(machine: Uuid) -> Value {
+    json!({
+        "name": "HTTP Go-проверка",
+        "cron": "0 3 * * *",
+        "timezone": "Europe/Moscow",
+        "target": {
+            "kind": "new_session",
+            "machine_id": machine,
+            "workdir": "/tmp/w",
+            "route": {"task_type": "bugfix"},
+            "permission_mode": "ask",
+        },
+        "prompt": "прогони тесты",
+    })
+}
+
+async fn http_schedule(
+    f: &Fx,
+    method: Method,
+    path: &str,
+    key: &str,
+    body: Option<Value>,
+) -> (u16, Value) {
+    let response = f.client.send(method, path, Some(key), body).await;
+    (response.status.as_u16(), response.json())
+}
+
+/// HTTP-транспорт go_intent: стабильные поля, PATCH-семантика, идемпотентность и строгие отказы.
+async fn schedule_http_go_intent_transport_strict_and_stable(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    let mut body = http_schedule_value(f.machine);
+    body["go_intent"] = json!({"kind": "explicit", "account": "go-primary"});
+    let (code, created) = http_schedule(
+        &f,
+        Method::POST,
+        "/api/v1/schedules",
+        "http-sched-explicit",
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(code, 200, "{created}");
+    assert_eq!(
+        created["go_intent"],
+        json!({"kind": "explicit", "account": "go-primary"})
+    );
+    assert_eq!(created["go_account"], "go-primary");
+    let id: Uuid = serde_json::from_value(created["id"].clone()).unwrap();
+    let stored: (Option<String>, Option<String>) =
+        sqlx::query_as("select go_intent,go_account from schedules where id=$1")
+            .bind(id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, (Some("explicit".into()), Some("go-primary".into())));
+    let list = f.get("/api/v1/schedules").await;
+    assert_eq!(list[0]["go_intent"], created["go_intent"]);
+    assert_eq!(list[0]["go_account"], "go-primary");
+    let got = f.get(&format!("/api/v1/schedules/{id}")).await;
+    assert_eq!(got["go_intent"], created["go_intent"]);
+    assert_eq!(got["go_account"], "go-primary");
+    let opened: Option<Value> = sqlx::query_scalar(
+        "select payload->'go_intent' from events where kind='schedule_changed' order by id desc limit 1",
+    )
+    .fetch_optional(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        opened,
+        Some(json!({"kind": "explicit", "account": "go-primary"})),
+        "event payload must carry the public choice"
+    );
+
+    // Повтор той же операции возвращает сохранённое; изменённое намерение под тем же ключом конфликт.
+    let (code, replay) = http_schedule(
+        &f,
+        Method::POST,
+        "/api/v1/schedules",
+        "http-sched-explicit",
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(code, 200, "{replay}");
+    assert_eq!(replay["id"], created["id"]);
+    assert_eq!(replay["revision"], 1);
+    let mut changed = body.clone();
+    changed["go_intent"] = json!({"kind": "auto"});
+    let (code, conflict) = http_schedule(
+        &f,
+        Method::POST,
+        "/api/v1/schedules",
+        "http-sched-explicit",
+        Some(changed),
+    )
+    .await;
+    assert_eq!(code, 409, "{conflict}");
+    assert_eq!(
+        f.get("/api/v1/schedules").await.as_array().unwrap().len(),
+        1
+    );
+
+    // PATCH без поля сохраняет выбор, null очищает, auto меняет на Авто без выбранного аккаунта.
+    let (code, kept) = http_schedule(
+        &f,
+        Method::PATCH,
+        &format!("/api/v1/schedules/{id}"),
+        "http-sched-patch-keep",
+        Some(json!({"base_revision": 1, "name": "Имя без смены"})),
+    )
+    .await;
+    assert_eq!(code, 200, "{kept}");
+    assert_eq!(kept["go_intent"], created["go_intent"]);
+    let (code, cleared) = http_schedule(
+        &f,
+        Method::PATCH,
+        &format!("/api/v1/schedules/{id}"),
+        "http-sched-patch-clear",
+        Some(json!({"base_revision": 2, "go_intent": null})),
+    )
+    .await;
+    assert_eq!(code, 200, "{cleared}");
+    assert_eq!(cleared["go_intent"], Value::Null);
+    assert_eq!(cleared["go_account"], Value::Null);
+    let (code, auto) = http_schedule(
+        &f,
+        Method::PATCH,
+        &format!("/api/v1/schedules/{id}"),
+        "http-sched-patch-auto",
+        Some(json!({"base_revision": 3, "go_intent": {"kind": "auto"}})),
+    )
+    .await;
+    assert_eq!(code, 200, "{auto}");
+    assert_eq!(auto["go_intent"], json!({"kind": "auto"}));
+    assert_eq!(auto["go_account"], Value::Null);
+    let (code, replay) = http_schedule(
+        &f,
+        Method::PATCH,
+        &format!("/api/v1/schedules/{id}"),
+        "http-sched-patch-auto",
+        Some(json!({"base_revision": 3, "go_intent": {"kind": "auto"}})),
+    )
+    .await;
+    assert_eq!(code, 200, "{replay}");
+    assert_eq!(replay["revision"], auto["revision"]);
+    let (code, conflict) = http_schedule(
+        &f,
+        Method::PATCH,
+        &format!("/api/v1/schedules/{id}"),
+        "http-sched-patch-auto",
+        Some(json!({"base_revision": 3, "go_intent": null})),
+    )
+    .await;
+    assert_eq!(code, 409, "{conflict}");
+    let (code, stale) = http_schedule(
+        &f,
+        Method::PATCH,
+        &format!("/api/v1/schedules/{id}"),
+        "http-sched-patch-stale",
+        Some(json!({"base_revision": 3, "name": "устарело"})),
+    )
+    .await;
+    assert_eq!(code, 409, "{stale}");
+
+    // Пауза и возобновление сохраняют публичное намерение.
+    let revision = auto["revision"].as_i64().unwrap();
+    let (code, paused) = http_schedule(
+        &f,
+        Method::POST,
+        &format!("/api/v1/schedules/{id}/pause"),
+        "http-sched-pause",
+        Some(json!({"base_revision": revision})),
+    )
+    .await;
+    assert_eq!(code, 200, "{paused}");
+    assert_eq!(paused["go_intent"], json!({"kind": "auto"}));
+    let (code, resumed) = http_schedule(
+        &f,
+        Method::POST,
+        &format!("/api/v1/schedules/{id}/resume"),
+        "http-sched-resume",
+        Some(json!({"base_revision": revision + 1})),
+    )
+    .await;
+    assert_eq!(code, 200, "{resumed}");
+    assert_eq!(resumed["go_intent"], json!({"kind": "auto"}));
+    assert_eq!(resumed["go_account"], Value::Null);
+
+    // Старый клиент без поля создаёт прежнее расписание; поле не превращается в Авто.
+    let (code, legacy) = http_schedule(
+        &f,
+        Method::POST,
+        "/api/v1/schedules",
+        "http-sched-legacy",
+        Some(http_schedule_value(f.machine)),
+    )
+    .await;
+    assert_eq!(code, 200, "{legacy}");
+    assert_eq!(legacy["go_intent"], Value::Null);
+    assert_eq!(legacy["go_account"], Value::Null);
+    let legacy_id: Uuid = serde_json::from_value(legacy["id"].clone()).unwrap();
+    let legacy_stored: (Option<String>, Option<String>) =
+        sqlx::query_as("select go_intent,go_account from schedules where id=$1")
+            .bind(legacy_id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(legacy_stored, (None, None));
+    let (code, legacy_edit) = http_schedule(
+        &f,
+        Method::PATCH,
+        &format!("/api/v1/schedules/{legacy_id}"),
+        "http-sched-legacy-edit",
+        Some(json!({"base_revision": 1, "name": "Старый клиент правит"})),
+    )
+    .await;
+    assert_eq!(code, 200, "{legacy_edit}");
+    assert_eq!(legacy_edit["go_intent"], Value::Null);
+
+    // Старые сохранённые квитанции идемпотентности без новых полей переигрываются.
+    sqlx::query(
+        "update idempotency_keys set response = response - 'go_intent' - 'go_account'
+          where owner_id=$1 and key='http-sched-legacy' and operation='create_schedule'",
+    )
+    .bind(f.owner)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let (code, legacy_replay) = http_schedule(
+        &f,
+        Method::POST,
+        "/api/v1/schedules",
+        "http-sched-legacy",
+        Some(http_schedule_value(f.machine)),
+    )
+    .await;
+    assert_eq!(code, 200, "{legacy_replay}");
+    assert_eq!(legacy_replay["id"], legacy["id"]);
+    assert_eq!(legacy_replay["go_intent"], Value::Null);
+    assert_eq!(legacy_replay["go_account"], Value::Null);
+    sqlx::query(
+        "update idempotency_keys set response = response - 'go_intent' - 'go_account'
+          where owner_id=$1 and key='http-sched-legacy-edit' and operation='update_schedule'",
+    )
+    .bind(f.owner)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let (code, edit_replay) = http_schedule(
+        &f,
+        Method::PATCH,
+        &format!("/api/v1/schedules/{legacy_id}"),
+        "http-sched-legacy-edit",
+        Some(json!({"base_revision": 1, "name": "Старый клиент правит"})),
+    )
+    .await;
+    assert_eq!(code, 200, "{edit_replay}");
+    assert_eq!(edit_replay["id"], legacy_edit["id"]);
+    assert_eq!(edit_replay["revision"], legacy_edit["revision"]);
+    assert_eq!(edit_replay["go_intent"], Value::Null);
+    assert_eq!(edit_replay["go_account"], Value::Null);
+
+    // Форма go_intent строгая: строки, магические имена, лишние поля и неверные варианты отклоняются.
+    let count_before: i64 = sqlx::query_scalar("select count(*) from schedules")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    for (index, intent) in [
+        json!("auto"),
+        json!("go-primary"),
+        json!({"kind": "explicit"}),
+        json!({"kind": "explicit", "account": null}),
+        json!({"kind": "explicit", "account": ""}),
+        json!({"kind": "explicit", "account": "Bad!"}),
+        json!({"kind": "auto", "account": null}),
+        json!({"kind": "auto", "account": ""}),
+        json!({"kind": "auto", "account": "go-primary"}),
+        json!({"kind": "other"}),
+        json!({"kind": "explicit", "account": "go-primary", "extra": true}),
+        json!({"kind": "auto", "extra": true}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut malformed = http_schedule_value(f.machine);
+        malformed["go_intent"] = intent.clone();
+        let (code, answer) = http_schedule(
+            &f,
+            Method::POST,
+            "/api/v1/schedules",
+            &format!("http-sched-bad-{index}"),
+            Some(malformed),
+        )
+        .await;
+        assert!(
+            (400..500).contains(&code),
+            "malformed {intent}: {code} {answer}"
+        );
+    }
+    let count_after: i64 = sqlx::query_scalar("select count(*) from schedules")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(count_after, count_before, "bad intents must not be stored");
+
+    // Неподдерживаемые комбинации отклоняются сразу, без молчаливого перехода на старый путь.
+    let mut executor = http_schedule_value(f.machine);
+    executor["target"] = json!({
+        "kind": "new_session",
+        "machine_id": f.machine,
+        "workdir": "/tmp/w",
+        "executor": {"harness": "claude_code", "model": "opus", "effort": "high"},
+        "permission_mode": "ask"
+    });
+    executor["go_intent"] = json!({"kind": "explicit", "account": "go-primary"});
+    let (code, answer) = http_schedule(
+        &f,
+        Method::POST,
+        "/api/v1/schedules",
+        "http-sched-executor",
+        Some(executor),
+    )
+    .await;
+    assert_eq!(code, 422, "{answer}");
+    let mut existing = http_schedule_value(f.machine);
+    existing["target"] = json!({"kind": "existing_session", "conversation_id": f.conversation});
+    existing["go_intent"] = json!({"kind": "explicit", "account": "go-primary"});
+    let (code, answer) = http_schedule(
+        &f,
+        Method::POST,
+        "/api/v1/schedules",
+        "http-sched-existing",
+        Some(existing),
+    )
+    .await;
+    assert_eq!(code, 422, "{answer}");
+}
+
+/// MCP: согласие делегата на конкретные права, видимый выбор в карточке и применение решения.
+async fn schedule_go_intent_mcp_consent_and_apply(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    let proposal_count = |pool: PgPool, conversation: Uuid| async move {
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from requests where conversation_id=$1 and kind='settings_change'",
+        )
+        .bind(conversation)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    // Без постоянного права делегата явный выбор и Авто отказываются до карточки.
+    let mut explicit = schedule_value(f.machine, "/tmp/w");
+    explicit["go_intent"] = json!({"kind": "explicit", "account": "go-primary"});
+    let error = f
+        .call(
+            "settings.propose",
+            schedule_proposal(explicit.clone(), None, 0),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code.as_str(), "invalid_arguments", "{error:?}");
+    assert!(error.message.contains("delegates"), "{}", error.message);
+    let mut auto = schedule_value(f.machine, "/tmp/w");
+    auto["go_intent"] = json!({"kind": "auto"});
+    let error = f
+        .call("settings.propose", schedule_proposal(auto, None, 0))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code.as_str(), "invalid_arguments", "{error:?}");
+    assert!(
+        error.message.contains("delegated Auto"),
+        "{}",
+        error.message
+    );
+    assert_eq!(proposal_count(f.pool.clone(), f.conversation).await, 0);
+
+    // Малая форма и неподдерживаемая копия отчёта тоже отказ до карточки.
+    for bad in [json!("auto"), json!({"kind": "explicit"})] {
+        let mut after = schedule_value(f.machine, "/tmp/w");
+        after["go_intent"] = bad.clone();
+        let error = f
+            .call("settings.propose", schedule_proposal(after, None, 0))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code.as_str(), "invalid_arguments", "{bad}: {error:?}");
+    }
+    let mut report = schedule_value(f.machine, "/tmp/w");
+    report["target"] = json!({"kind": "session_report", "conversation_id": f.conversation});
+    report["go_intent"] = json!({"kind": "explicit", "account": "go-primary"});
+    let error = f
+        .call("settings.propose", schedule_proposal(report, None, 0))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code.as_str(), "invalid_arguments", "{error:?}");
+    assert!(
+        error.message.contains("named_report") || error.message.contains("Go account intent"),
+        "{}",
+        error.message
+    );
+    assert_eq!(proposal_count(f.pool.clone(), f.conversation).await, 0);
+
+    // Владелец разрешил делегату конкретный аккаунт: карточка показывает выбор и применение его сохраняет.
+    f.activate_go_pair("go-primary", true, true).await;
+    // Строгая форма настройки отклоняется до карточки и при готовой паре.
+    for bad in [
+        json!({"kind": "auto", "account": null}),
+        json!({"kind": "auto", "account": ""}),
+        json!({"kind": "explicit", "account": "Bad!"}),
+    ] {
+        let mut after = schedule_value(f.machine, "/tmp/w");
+        after["go_intent"] = bad.clone();
+        let error = f
+            .call("settings.propose", schedule_proposal(after, None, 0))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code.as_str(), "invalid_arguments", "{bad}: {error:?}");
+    }
+    assert_eq!(proposal_count(f.pool.clone(), f.conversation).await, 0);
+    let (request, payload) = f
+        .proposal(
+            "settings.propose",
+            schedule_proposal(explicit.clone(), None, 0),
+        )
+        .await;
+    assert_eq!(payload["before"], Value::Null);
+    assert_eq!(
+        payload["after"]["go_intent"],
+        json!({"kind": "explicit", "account": "go-primary"})
+    );
+    assert_eq!(payload["after"]["go_account"], "go-primary");
+    f.allow(request).await;
+    assert_eq!(f.request_state(request).await, "decision_applied");
+    let list = f.get("/api/v1/schedules").await;
+    assert_eq!(list.as_array().unwrap().len(), 1, "{list}");
+    assert_eq!(
+        list[0]["go_intent"],
+        json!({"kind": "explicit", "account": "go-primary"})
+    );
+    assert_eq!(list[0]["go_account"], "go-primary");
+    let id: Uuid = serde_json::from_value(list[0]["id"].clone()).unwrap();
+    let stored: (Option<String>, Option<String>) =
+        sqlx::query_as("select go_intent,go_account from schedules where id=$1")
+            .bind(id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, (Some("explicit".into()), Some("go-primary".into())));
+    let read = f.read_schedule(Some(id)).await;
+    assert_eq!(
+        read["value"]["go_intent"],
+        json!({"kind": "explicit", "account": "go-primary"})
+    );
+    assert_eq!(read["value"]["go_account"], "go-primary");
+    let summaries = f.read_schedule(None).await;
+    assert_eq!(
+        summaries["schedules"][0]["go_intent"],
+        json!({"kind": "explicit", "account": "go-primary"})
+    );
+    assert_eq!(summaries["schedules"][0]["go_account"], "go-primary");
+
+    // Правка имени сохраняет выбор и делает его видимым в «до → после».
+    let mut edit = read["value"].clone();
+    edit["name"] = json!("Новое имя с тем же выбором");
+    let (edit_request, edit_payload) = f
+        .proposal("settings.propose", schedule_proposal(edit, Some(id), 1))
+        .await;
+    assert_eq!(
+        edit_payload["before"]["go_intent"],
+        json!({"kind": "explicit", "account": "go-primary"})
+    );
+    assert_eq!(
+        edit_payload["after"]["go_intent"],
+        json!({"kind": "explicit", "account": "go-primary"})
+    );
+    f.allow(edit_request).await;
+    assert_eq!(f.request_state(edit_request).await, "decision_applied");
+    let after_edit = f.read_schedule(Some(id)).await;
+    assert_eq!(after_edit["value"]["name"], "Новое имя с тем же выбором");
+    assert_eq!(
+        after_edit["value"]["go_intent"],
+        json!({"kind": "explicit", "account": "go-primary"})
+    );
+
+    // Явный null в после очищает выбор, и карточка показывает переход к прежнему пути.
+    let mut clear = after_edit["value"].clone();
+    clear["go_intent"] = Value::Null;
+    let (clear_request, clear_payload) = f
+        .proposal("settings.propose", schedule_proposal(clear, Some(id), 2))
+        .await;
+    assert_eq!(
+        clear_payload["before"]["go_intent"],
+        json!({"kind": "explicit", "account": "go-primary"})
+    );
+    assert_eq!(clear_payload["after"]["go_intent"], Value::Null);
+    assert_eq!(clear_payload["after"]["go_account"], Value::Null);
+    f.allow(clear_request).await;
+    assert_eq!(f.request_state(clear_request).await, "decision_applied");
+    let cleared: (Option<String>, Option<String>) =
+        sqlx::query_as("select go_intent,go_account from schedules where id=$1")
+            .bind(id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(cleared, (None, None));
+    let read_cleared = f.read_schedule(Some(id)).await;
+    assert_eq!(read_cleared["value"]["go_intent"], Value::Null);
+    assert_eq!(read_cleared["value"]["go_account"], Value::Null);
+}
+
+/// Старые клиенты и старые предложения без go_intent работают как прежний путь.
+async fn schedule_go_intent_mcp_legacy_old_shape(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    let old_shape = schedule_value(f.machine, "/tmp/w");
+    assert!(old_shape.get("go_intent").is_none());
+    let (request, payload) = f
+        .proposal("settings.propose", schedule_proposal(old_shape, None, 0))
+        .await;
+    assert_eq!(payload["before"], Value::Null);
+    assert_eq!(payload["after"]["go_intent"], Value::Null);
+    assert_eq!(payload["after"]["go_account"], Value::Null);
+    // Сохранённое старое предложение без новых полей тоже применяется.
+    sqlx::query(
+        "update requests
+            set request_payload = request_payload #- '{after,go_intent}' #- '{after,go_account}'
+          where id=$1",
+    )
+    .bind(request)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    f.allow(request).await;
+    let list = f.get("/api/v1/schedules").await;
+    assert_eq!(list[0]["go_intent"], Value::Null);
+    assert_eq!(list[0]["go_account"], Value::Null);
+    let id: Uuid = serde_json::from_value(list[0]["id"].clone()).unwrap();
+    let read = f.read_schedule(Some(id)).await;
+    assert_eq!(read["value"]["go_intent"], Value::Null);
+    assert_eq!(read["value"]["go_account"], Value::Null);
+    assert_eq!(read["revision"], 1);
+
+    // Правка старой формой без полей go_intent сохраняет прежний путь и применяется.
+    let mut after = read["value"].clone();
+    after.as_object_mut().unwrap().remove("go_intent");
+    after.as_object_mut().unwrap().remove("go_account");
+    after["name"] = json!("Старая форма правит");
+    let (edit, _) = f
+        .proposal("settings.propose", schedule_proposal(after, Some(id), 1))
+        .await;
+    sqlx::query(
+        "update requests
+            set request_payload = request_payload #- '{after,go_intent}' #- '{after,go_account}'
+          where id=$1",
+    )
+    .bind(edit)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    f.allow(edit).await;
+    assert_eq!(f.request_state(edit).await, "decision_applied");
+    let stored: (String, Option<String>, Option<String>) =
+        sqlx::query_as("select name,go_intent,go_account from schedules where id=$1")
+            .bind(id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, ("Старая форма правит".into(), None, None));
+}
+
+/// Правка владельца меняет намерение, пока карточка открыта: агентское предложение не применяется.
+async fn schedule_go_intent_mcp_owner_change_closes_card(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    f.activate_go_pair("go-primary", false, true).await;
+    let mut explicit = schedule_value(f.machine, "/tmp/w");
+    explicit["go_intent"] = json!({"kind": "explicit", "account": "go-primary"});
+    let (create, _) = f
+        .proposal("settings.propose", schedule_proposal(explicit, None, 0))
+        .await;
+    f.allow(create).await;
+    let list = f.get("/api/v1/schedules").await;
+    let id: Uuid = serde_json::from_value(list[0]["id"].clone()).unwrap();
+    let read = f.read_schedule(Some(id)).await;
+    assert_eq!(
+        read["value"]["go_intent"],
+        json!({"kind": "explicit", "account": "go-primary"})
+    );
+    let mut edit = read["value"].clone();
+    edit["name"] = json!("Правка агента");
+    let (stale, _) = f
+        .proposal("settings.propose", schedule_proposal(edit, Some(id), 1))
+        .await;
+    assert_eq!(
+        f.patch_schedule(
+            id,
+            json!({"base_revision": 1, "name": "Правка владельца", "go_intent": null})
+        )
+        .await,
+        200
+    );
+    f.allow(stale).await;
+    assert_eq!(f.request_state(stale).await, "setting_changed");
+    let stored: (String, Option<String>, Option<String>) =
+        sqlx::query_as("select name,go_intent,go_account from schedules where id=$1")
+            .bind(id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, ("Правка владельца".into(), None, None));
+}
+
 #[tokio::test]
 async fn settings_change_cases() {
     let pool = canterlot_hub::testkit::db().await;
@@ -2271,6 +2972,10 @@ async fn settings_change_cases() {
         limit_thresholds_cannot_carry_the_reserve,
         snippet_proposal_creates_and_updates,
         schedule_create_applies,
+        schedule_http_go_intent_transport_strict_and_stable,
+        schedule_go_intent_mcp_consent_and_apply,
+        schedule_go_intent_mcp_legacy_old_shape,
+        schedule_go_intent_mcp_owner_change_closes_card,
         schedule_edit_pause_and_resume_apply,
         schedule_owner_change_closes_as_setting_changed,
         schedule_guardrails_refuse_at_open,

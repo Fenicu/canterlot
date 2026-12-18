@@ -4,7 +4,10 @@ use super::{
     error::{ApiError, ErrorCode, ErrorEnvelope},
     extract::{ApiJson, ApiPath, ApiQuery},
 };
-use crate::schedules::{self, NewSchedule, PatchSchedule, Schedule, ScheduleRun};
+use crate::schedules::{
+    self, NewSchedule, PatchSchedule, Schedule, ScheduleGoIntent, ScheduleRun,
+    ScheduleUpdateRequest,
+};
 use axum::{Json, extract::State};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
@@ -33,7 +36,11 @@ fn map(error: schedules::ScheduleError) -> ApiError {
         schedules::ScheduleError::Invalid(
             reason @ ("invalid_report_target"
             | "report_capability_missing"
-            | "report_target_changed"),
+            | "report_target_changed"
+            | "go_intent_requires_route"
+            | "named_chat_required"
+            | "pinned_account_mismatch"
+            | "named_report_unsupported"),
         ) => {
             tracing::debug!(reason, "schedule target refused");
             ApiError::new(ErrorCode::ScheduleInvalid).with_details(super::error::ErrorDetails {
@@ -128,8 +135,15 @@ async fn create(
     owner: Owner,
     IdempotencyKey(key): IdempotencyKey,
     Correlation(correlation): Correlation,
-    ApiJson(req): ApiJson<NewSchedule>,
+    ApiJson(mut req): ApiJson<NewSchedule>,
 ) -> Result<Json<Schedule>, ApiError> {
+    let go_intent = req
+        .go_intent
+        .take()
+        .map(ScheduleGoIntent::try_from)
+        .transpose()
+        .map_err(map)?
+        .unwrap_or(ScheduleGoIntent::Absent);
     schedules::check_target(
         &mut *state.pool.acquire().await?,
         &state.registry,
@@ -139,11 +153,12 @@ async fn create(
     .await
     .map_err(map)?;
     Ok(Json(
-        schedules::create(
+        schedules::create_with_go_intent(
             &state.pool,
             owner.owner_id,
             &key,
             req,
+            go_intent,
             chrono::Utc::now(),
             correlation,
         )
@@ -199,8 +214,13 @@ async fn update(
     ApiPath(id): ApiPath<Uuid>,
     IdempotencyKey(key): IdempotencyKey,
     Correlation(correlation): Correlation,
-    ApiJson(patch): ApiJson<PatchSchedule>,
+    ApiJson(mut patch): ApiJson<PatchSchedule>,
 ) -> Result<Json<Schedule>, ApiError> {
+    let go_intent = match patch.go_intent.take() {
+        None => None,
+        Some(None) => Some(ScheduleGoIntent::Absent),
+        Some(Some(wire)) => Some(ScheduleGoIntent::try_from(wire).map_err(map)?),
+    };
     if let Some(target) = &patch.target {
         schedules::check_target(
             &mut *state.pool.acquire().await?,
@@ -212,14 +232,17 @@ async fn update(
         .map_err(map)?;
     }
     Ok(Json(
-        schedules::update(
+        schedules::update_with_go_intent(
             &state.pool,
             owner.owner_id,
-            id,
-            &key,
-            patch,
-            chrono::Utc::now(),
-            correlation,
+            ScheduleUpdateRequest {
+                key: &key,
+                id,
+                patch,
+                go_intent,
+                now: chrono::Utc::now(),
+                correlation_id: correlation,
+            },
         )
         .await
         .map_err(map)?,

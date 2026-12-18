@@ -2374,6 +2374,16 @@ export interface ScheduleChanged {
     created_at: Time;
     updated_at: Time;
     revision: number;
+    go_intent?:
+      | {
+          kind: "explicit";
+          account: string;
+        }
+      | {
+          kind: "auto";
+        }
+      | null;
+    go_account?: string | null;
   };
 }
 export interface ScheduleRunChanged {

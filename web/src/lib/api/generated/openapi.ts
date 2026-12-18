@@ -6086,6 +6086,7 @@ export interface components {
             /** Format: int32 */
             catch_up_minutes?: number | null;
             cron: string;
+            go_intent?: components["schemas"]["ScheduleGoIntentValue"] | null;
             name: string;
             overlap?: components["schemas"]["OverlapPolicy"] | null;
             precheck?: string | null;
@@ -6406,6 +6407,7 @@ export interface components {
             /** Format: int32 */
             catch_up_minutes?: number | null;
             cron?: string | null;
+            go_intent?: components["schemas"]["ScheduleGoIntentValue"] | null;
             name?: string | null;
             overlap?: components["schemas"]["OverlapPolicy"] | null;
             precheck?: string | null;
@@ -7526,6 +7528,9 @@ export interface components {
             created_at: string;
             cron: string;
             enabled: boolean;
+            /** @description Публичный явно выбранный аккаунт; не подтверждение воркера. */
+            go_account?: string | null;
+            go_intent?: components["schemas"]["ScheduleGoIntentValue"] | null;
             /** Format: uuid */
             id: string;
             name: string;
@@ -7558,6 +7563,19 @@ export interface components {
         ScheduleDefaults: {
             /** @description Пояс владельца из настроек пушей (IANA); без настройки — `Europe/Moscow`. */
             timezone: string;
+        };
+        /**
+         * @description Публичное намерение именованного OpenCode Go в HTTP и MCP.
+         *     `{"kind":"explicit","account":"…"}` или `{"kind":"auto"}`; отсутствие
+         *     поля или `null` означает прежний путь, а не Авто.
+         */
+        ScheduleGoIntentValue: {
+            account: string;
+            /** @enum {string} */
+            kind: "explicit";
+        } | {
+            /** @enum {string} */
+            kind: "auto";
         };
         ScheduleRun: {
             /** Format: uuid */

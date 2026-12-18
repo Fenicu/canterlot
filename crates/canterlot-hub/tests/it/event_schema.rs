@@ -745,6 +745,8 @@ fn schedule_events_carry_full_payloads() {
         created_at: at,
         updated_at: at,
         revision: 1,
+        go_intent: None,
+        go_account: None,
     };
     let run = ScheduleRun {
         id: Uuid::now_v7(),
@@ -785,6 +787,49 @@ fn schedule_events_carry_full_payloads() {
         schedule_schema.is_valid(&schedule_event),
         "{schedule_event}"
     );
+    // Старое событие 1.77 без новых полей остаётся читаемым для повтора.
+    let mut old_payload = serde_json::to_value(&schedule).unwrap();
+    old_payload.as_object_mut().unwrap().remove("go_intent");
+    old_payload.as_object_mut().unwrap().remove("go_account");
+    let old_event = event("schedule_changed", old_payload);
+    assert!(
+        schedule_schema.is_valid(&old_event),
+        "old 1.77 payload must stay readable: {old_event}"
+    );
+    let legacy = serde_json::to_value(&schedule).unwrap();
+    assert!(legacy.get("go_intent").is_some_and(Value::is_null));
+    assert!(legacy.get("go_account").is_some_and(Value::is_null));
+    for (intent, account) in [
+        (
+            json!({"kind": "explicit", "account": "go-primary"}),
+            json!("go-primary"),
+        ),
+        (json!({"kind": "auto"}), Value::Null),
+    ] {
+        let mut payload = serde_json::to_value(&schedule).unwrap();
+        payload["go_intent"] = intent;
+        payload["go_account"] = account;
+        let emitted = event("schedule_changed", payload);
+        assert!(schedule_schema.is_valid(&emitted), "{emitted}");
+    }
+    for malformed in [
+        json!({"kind": "auto", "account": null}),
+        json!({"kind": "auto", "account": "go-primary"}),
+        json!({"kind": "explicit"}),
+        json!({"kind": "explicit", "account": 1}),
+        json!({"kind": "explicit", "account": "Bad!"}),
+        json!({"kind": "explicit", "account": "go-primary", "extra": true}),
+        json!({"kind": "other"}),
+        json!("auto"),
+    ] {
+        let mut payload = serde_json::to_value(&schedule).unwrap();
+        payload["go_intent"] = malformed.clone();
+        let emitted = event("schedule_changed", payload);
+        assert!(
+            !schedule_schema.is_valid(&emitted),
+            "malformed {malformed} must be rejected: {emitted}"
+        );
+    }
     let run_schema = validator("schedule_run_changed");
     let run_event = event("schedule_run_changed", serde_json::to_value(&run).unwrap());
     assert!(run_schema.is_valid(&run_event), "{run_event}");

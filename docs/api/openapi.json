@@ -29620,6 +29620,17 @@
           "cron": {
             "type": "string"
           },
+          "go_intent": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ScheduleGoIntentValue",
+                "description": "Необязательное намерение именованного Go; отсутствие или `null` — прежний путь."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "name": {
             "type": "string"
           },
@@ -30705,6 +30716,17 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "go_intent": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ScheduleGoIntentValue",
+                "description": "Пропуск сохраняет прежний выбор, `null` очищает, объект заменяет."
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "name": {
@@ -34218,6 +34240,24 @@
           "enabled": {
             "type": "boolean"
           },
+          "go_account": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Публичный явно выбранный аккаунт; не подтверждение воркера."
+          },
+          "go_intent": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ScheduleGoIntentValue",
+                "description": "Сохранённое намерение владельца; `null` — прежний путь."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "id": {
             "type": "string",
             "format": "uuid"
@@ -34314,6 +34354,43 @@
             "description": "Пояс владельца из настроек пушей (IANA); без настройки — `Europe/Moscow`."
           }
         }
+      },
+      "ScheduleGoIntentValue": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "account",
+              "kind"
+            ],
+            "properties": {
+              "account": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "explicit"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "auto"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "Публичное намерение именованного OpenCode Go в HTTP и MCP.\n`{\"kind\":\"explicit\",\"account\":\"…\"}` или `{\"kind\":\"auto\"}`; отсутствие\nполя или `null` означает прежний путь, а не Авто."
       },
       "ScheduleRun": {
         "type": "object",

@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use super::{
     CronSchedule, NewSchedule, OverlapPolicy, PatchSchedule, Schedule, ScheduleError,
-    ScheduleTarget, cron, owner_timezone,
+    ScheduleGoIntent, ScheduleGoIntentValue, ScheduleTarget, cron, owner_timezone,
 };
 use crate::{
     config::SessionToolsConfig,
@@ -37,6 +37,7 @@ pub fn without_display(value: &Value) -> Value {
     let mut copy = object.clone();
     copy.remove("machine_name");
     copy.remove("workdir");
+    copy.remove("go_account");
     copy.remove("next_fires");
     copy.remove("parent_title");
     copy.remove("group_name");
@@ -83,6 +84,12 @@ pub struct ScheduleValue {
     pub overlap: OverlapPolicy,
     #[serde(default = "default_title_template")]
     pub title_template: String,
+    /// `null` — прежний путь; пропуск в после сохраняет прежний выбор, `null` очищает.
+    #[serde(default, deserialize_with = "super::nullable_go_intent")]
+    pub go_intent: Option<Option<ScheduleGoIntentValue>>,
+    /// Заполняет хаб: публичный явно выбранный аккаунт, не подтверждение воркера.
+    #[serde(default)]
+    pub go_account: Option<String>,
     /// Заполняет хаб: имя машины запуска.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine_name: Option<String>,
@@ -186,6 +193,8 @@ impl ScheduleDraft {
             created_at: now,
             updated_at: now,
             revision: 0,
+            go_intent: None,
+            go_account: None,
         }
     }
 }
@@ -246,6 +255,10 @@ async fn fill_display(
     value: &mut ScheduleValue,
     now: DateTime<Utc>,
 ) -> Result<(), sqlx::Error> {
+    value.go_account = match value.go_intent.as_ref().and_then(Option::as_ref) {
+        Some(ScheduleGoIntentValue::Explicit { account }) => Some(account.clone()),
+        Some(ScheduleGoIntentValue::Auto) | None => None,
+    };
     let place = place_of(conn, owner, &value.target).await?;
     if let Some((machine, workdir)) = place {
         value.machine_name = machine_name(conn, owner, machine).await?;
@@ -308,6 +321,8 @@ impl ScheduleValue {
             catch_up_minutes: schedule.catch_up_minutes,
             overlap: schedule.overlap,
             title_template: schedule.title_template.clone(),
+            go_intent: schedule.go_intent.clone().map(Some),
+            go_account: schedule.go_account.clone(),
             machine_name: None,
             workdir: None,
             next_fires: Vec::new(),
@@ -330,6 +345,7 @@ impl ScheduleValue {
             catch_up_minutes: Some(self.catch_up_minutes),
             overlap: Some(self.overlap),
             title_template: Some(self.title_template.clone()),
+            go_intent: None,
         }
     }
 
@@ -346,6 +362,22 @@ impl ScheduleValue {
             catch_up_minutes: Some(self.catch_up_minutes),
             overlap: Some(self.overlap),
             title_template: Some(self.title_template.clone()),
+            go_intent: None,
+        }
+    }
+
+    pub fn create_go_intent(&self) -> Result<ScheduleGoIntent, ScheduleError> {
+        match self.go_intent.as_ref() {
+            None | Some(None) => Ok(ScheduleGoIntent::Absent),
+            Some(Some(wire)) => ScheduleGoIntent::try_from(wire.clone()),
+        }
+    }
+
+    pub fn update_go_intent(&self) -> Result<Option<ScheduleGoIntent>, ScheduleError> {
+        match self.go_intent.as_ref() {
+            None => Ok(None),
+            Some(None) => Ok(Some(ScheduleGoIntent::Absent)),
+            Some(Some(wire)) => Ok(Some(ScheduleGoIntent::try_from(wire.clone())?)),
         }
     }
 }
@@ -384,6 +416,9 @@ pub async fn canonical_value(
     )
     .map_err(|error| format!("schedule: {error}"))?;
     super::validate_target(&value.target).map_err(|error| format!("schedule: {error}"))?;
+    if let Some(Some(wire)) = value.go_intent.as_ref() {
+        ScheduleGoIntent::try_from(wire.clone()).map_err(|error| format!("schedule: {error}"))?;
+    }
     value.timezone = Some(timezone);
     fill_display(&mut *conn, owner, &mut value, now)
         .await
@@ -802,6 +837,8 @@ mod tests {
             catch_up_minutes: 30,
             overlap: OverlapPolicy::Skip,
             title_template: DEFAULT_TITLE_TEMPLATE.into(),
+            go_intent: None,
+            go_account: None,
             machine_name: None,
             workdir: None,
             next_fires: Vec::new(),

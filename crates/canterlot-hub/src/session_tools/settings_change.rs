@@ -706,14 +706,6 @@ fn unknown_setting(error: sqlx::Error) -> ToolError {
     }
 }
 
-fn schedule_value(value: &Value) -> Result<crate::schedules::agent::ScheduleValue, ToolError> {
-    serde_json::from_value(value.clone()).map_err(|error| {
-        invalid(format!(
-            "schedule: expected the full schedule value: {error}"
-        ))
-    })
-}
-
 fn schedule_tool_error(error: crate::schedules::ScheduleError) -> ToolError {
     match error {
         crate::schedules::ScheduleError::Db(error) => error.into(),
@@ -842,6 +834,7 @@ pub async fn propose_setting(
     } else {
         None
     };
+    let mut schedule_value_opt: Option<crate::schedules::agent::ScheduleValue> = None;
     let mut after = if id == owner_settings::SettingId::Schedule {
         let value = crate::schedules::agent::canonical_value(
             &mut conn,
@@ -851,7 +844,10 @@ pub async fn propose_setting(
         )
         .await
         .map_err(invalid)?;
-        serde_json::to_value(value).map_err(|_| ToolError::new(ToolErrorCode::Internal))?
+        let encoded =
+            serde_json::to_value(&value).map_err(|_| ToolError::new(ToolErrorCode::Internal))?;
+        schedule_value_opt = Some(value);
+        encoded
     } else {
         owner_settings::canonical(id, &args.after).map_err(invalid)?
     };
@@ -874,7 +870,9 @@ pub async fn propose_setting(
             &context.config,
             Some(&context.registry),
         );
-        let proposed = crate::schedules::agent::ScheduleDraft::from_value(&schedule_value(&after)?);
+        let mut value = schedule_value_opt
+            .take()
+            .ok_or_else(|| ToolError::new(ToolErrorCode::Internal))?;
         match schedule {
             Some(id) => {
                 // Значение карточки скрывает предпроверку, поэтому ограничение проверяем
@@ -887,6 +885,29 @@ pub async fn propose_setting(
                 )
                 .await?
                 .ok_or_else(|| invalid("not_found"))?;
+                // Пропущенное поле в правке сохраняет прежний выбор и остаётся
+                // видимым владельцу в карточке «до → после».
+                if value.go_intent.is_none() {
+                    value.go_intent = before.go_intent.clone().map(Some);
+                    value.go_account = before.go_account.clone();
+                    after = serde_json::to_value(&value)
+                        .map_err(|_| ToolError::new(ToolErrorCode::Internal))?;
+                }
+                let effective = match value.go_intent.as_ref() {
+                    None | Some(None) => crate::schedules::ScheduleGoIntent::Absent,
+                    Some(Some(wire)) => crate::schedules::ScheduleGoIntent::try_from(wire.clone())
+                        .map_err(schedule_tool_error)?,
+                };
+                crate::schedules::validate_agent_go_intent_proposal(
+                    &mut conn,
+                    caller.owner_id,
+                    &value.target,
+                    &effective,
+                    true,
+                )
+                .await
+                .map_err(schedule_tool_error)?;
+                let proposed = crate::schedules::agent::ScheduleDraft::from_value(&value);
                 let before = crate::schedules::agent::ScheduleDraft::from_schedule(&before);
                 crate::schedules::agent::check_edit(
                     &mut conn,
@@ -899,6 +920,21 @@ pub async fn propose_setting(
                 .map_err(schedule_tool_error)?;
             }
             None => {
+                let effective = match value.go_intent.as_ref() {
+                    None | Some(None) => crate::schedules::ScheduleGoIntent::Absent,
+                    Some(Some(wire)) => crate::schedules::ScheduleGoIntent::try_from(wire.clone())
+                        .map_err(schedule_tool_error)?,
+                };
+                crate::schedules::validate_agent_go_intent_proposal(
+                    &mut conn,
+                    caller.owner_id,
+                    &value.target,
+                    &effective,
+                    true,
+                )
+                .await
+                .map_err(schedule_tool_error)?;
+                let proposed = crate::schedules::agent::ScheduleDraft::from_value(&value);
                 crate::schedules::agent::check_new(
                     &mut conn,
                     &proposed,

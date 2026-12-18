@@ -399,6 +399,9 @@ pub fn canonical(id: SettingId, after: &Value) -> Result<Value, String> {
         SettingId::Schedule => {
             let value: ScheduleValue = serde_json::from_value(after.clone())
                 .map_err(|error| format!("schedule: expected the full schedule value: {error}"))?;
+            value
+                .create_go_intent()
+                .map_err(|error| format!("schedule: {error}"))?;
             Ok(json(value))
         }
         SettingId::CloudBudget => {
@@ -968,6 +971,14 @@ async fn apply_schedule(
         Ok(value) => value,
         Err(message) => return Ok(Applied::Invalid(message)),
     };
+    let create_intent = match value.create_go_intent() {
+        Ok(intent) => intent,
+        Err(error) => return Ok(Applied::Invalid(format!("schedule: {error}"))),
+    };
+    let update_intent = match value.update_go_intent() {
+        Ok(intent) => intent,
+        Err(error) => return Ok(Applied::Invalid(format!("schedule: {error}"))),
+    };
     let timezone = value.timezone.clone().unwrap_or_default();
     let context = caller.context(owner, conversation_id, session_tools, registry);
     if let Some(schedule_id) = change.schedule_id
@@ -987,14 +998,17 @@ async fn apply_schedule(
                     "schedule: base_revision must be 0 for a new schedule".to_owned(),
                 ));
             }
-            match schedules::create_in_tx(
+            match schedules::create_in_tx_with_go_intent(
                 &mut *conn,
                 owner,
-                value.to_new(timezone.clone()),
-                timezone,
-                value.enabled,
-                now,
-                correlation,
+                schedules::NewScheduleWrite {
+                    request: value.to_new(timezone.clone()),
+                    timezone,
+                    enabled: value.enabled,
+                    go_intent: create_intent,
+                    now,
+                    correlation_id: correlation,
+                },
                 Some(&context),
             )
             .await
@@ -1005,14 +1019,17 @@ async fn apply_schedule(
         }
         Some(schedule_id) => {
             let patch = value.to_patch(change.base_revision, timezone);
-            match schedules::update_in_tx(
+            match schedules::update_in_tx_with_go_intent(
                 &mut *conn,
                 owner,
-                schedule_id,
-                patch,
-                Some(value.enabled),
-                now,
-                correlation,
+                schedules::UpdateScheduleWrite {
+                    id: schedule_id,
+                    patch,
+                    enabled: Some(value.enabled),
+                    go_intent: update_intent,
+                    now,
+                    correlation_id: correlation,
+                },
                 Some(&context),
             )
             .await

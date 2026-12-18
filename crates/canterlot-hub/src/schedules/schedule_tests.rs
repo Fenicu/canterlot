@@ -3,6 +3,7 @@ use super::*;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::http::Method;
 use canterlot_proto::go_declarations::SCHEMA_VERSION;
 use canterlot_proto::worker::v1::{
     GoCatalogState, GoDeclarations, GoLaunchDeclaration, GoSourceDeclaration, GoSourceState,
@@ -119,6 +120,7 @@ struct Fixture {
     pool: PgPool,
     seed: Seed,
     scheduler: Scheduler,
+    registry: Registry,
     connection: Uuid,
     restore: Uuid,
     _session: FakeSession,
@@ -153,6 +155,22 @@ impl Fixture {
 
     fn scheduler(&self) -> &Scheduler {
         &self.scheduler
+    }
+
+    async fn http_client(&self) -> (crate::testkit::TestClient, tempfile::TempDir) {
+        let (mut deps, dir) = crate::testkit::test_app_deps(
+            self.pool.clone(),
+            crate::testkit::test_http_config(),
+            None,
+        )
+        .await;
+        deps.scheduler = self.scheduler.clone();
+        deps.registry = self.registry.clone();
+        let state = crate::http::AppState::new(deps);
+        (
+            crate::testkit::TestClient::in_process(crate::http::router(state)).as_owner(),
+            dir,
+        )
     }
 
     fn named_context(&self) -> NamedValidationContext {
@@ -267,6 +285,263 @@ impl Fixture {
         tx.commit().await?;
         Ok(())
     }
+}
+
+/// Синтетическая готовая именованная пара и права владельца через штатные швы.
+async fn prepare_agent_schedule_target(f: &Fixture) -> TestResult {
+    sqlx::query(
+        "update machines
+            set capabilities=array['pilot_v1','memory_scope_v1'],
+                memory_work_roots='[\"/tmp\"]'::jsonb,
+                availability='available'
+          where id=$1",
+    )
+    .bind(f.machine())
+    .execute(&f.pool)
+    .await?;
+    Ok(())
+}
+
+fn agent_schedule_after(f: &Fixture, intent: Option<Value>) -> Value {
+    let mut body = json!({
+        "name": "MCP Go-проверка",
+        "enabled": true,
+        "cron": "0 9 * * *",
+        "timezone": "Europe/Moscow",
+        "target": {
+            "kind": "new_session",
+            "machine_id": f.machine(),
+            "workdir": "/tmp/w",
+            "route": {"task_type": TASK},
+            "permission_mode": "ask"
+        },
+        "prompt": "посмотреть коммиты"
+    });
+    if let Some(intent) = intent {
+        body["go_intent"] = intent;
+    }
+    body
+}
+
+fn agent_schedule_with_target(f: &Fixture, target: Value, intent: Option<Value>) -> Value {
+    let mut body = agent_schedule_after(f, intent);
+    body["target"] = target;
+    body
+}
+
+struct McpHarness {
+    context: crate::session_tools::ToolContext,
+    caller: crate::session_tools::Caller,
+    client: crate::testkit::TestClient,
+    pool: PgPool,
+    _dir: tempfile::TempDir,
+}
+
+impl Fixture {
+    async fn mcp_harness(&self) -> McpHarness {
+        let execution = Uuid::now_v7();
+        sqlx::query(
+            "insert into executions(id,conversation_id,generation,state) values($1,$2,1,'running')",
+        )
+        .bind(execution)
+        .bind(self.seed.conversation_id)
+        .execute(&self.pool)
+        .await
+        .expect("seed MCP execution");
+        let context = crate::session_tools::ToolContext {
+            pool: self.pool.clone(),
+            config: Arc::new(crate::config::SessionToolsConfig::default()),
+            memory: Default::default(),
+            limits: Arc::new(LimitsConfig::default()),
+            settle: Default::default(),
+            alarms_enabled: true,
+            nudge_enabled: true,
+            routing_enabled: true,
+            routing_stale: Duration::from_secs(1800),
+            routing_queue_horizon: Duration::from_secs(6 * 3600),
+            spawn_queue: Default::default(),
+            guards: Default::default(),
+            dispatcher: None,
+            cloud: None,
+            registry: self.registry.clone(),
+            shutdown: tokio_util::sync::CancellationToken::new(),
+        };
+        let caller = crate::session_tools::Caller {
+            owner_id: self.owner(),
+            conversation_id: self.seed.conversation_id,
+            execution_id: execution,
+            machine_id: self.machine(),
+            call_id: Uuid::now_v7(),
+        };
+        let (client, dir) = self.http_client().await;
+        McpHarness {
+            context,
+            caller,
+            client,
+            pool: self.pool.clone(),
+            _dir: dir,
+        }
+    }
+}
+
+impl McpHarness {
+    async fn propose(
+        &self,
+        after: Value,
+        schedule_id: Option<Uuid>,
+        base_revision: i64,
+    ) -> Result<Value, crate::session_tools::ToolError> {
+        let mut args = json!({
+            "setting": "schedule",
+            "after": after,
+            "reason": "нужно по ночам",
+            "base_revision": base_revision,
+        });
+        if let Some(id) = schedule_id {
+            args["schedule_id"] = json!(id);
+        }
+        crate::session_tools::call(&self.context, &self.caller, "settings.propose", args).await
+    }
+
+    async fn open_card(
+        &self,
+        after: Value,
+        schedule_id: Option<Uuid>,
+        base_revision: i64,
+    ) -> (Uuid, Value) {
+        let answer = self
+            .propose(after, schedule_id, base_revision)
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "settings.propose refused: {} / {}",
+                    error.code.as_str(),
+                    error.message
+                )
+            });
+        assert_eq!(answer["status"], "pending_approval", "{answer}");
+        let request: Uuid = serde_json::from_value(answer["request_id"].clone()).unwrap();
+        let payload: Value = sqlx::query_scalar("select request_payload from requests where id=$1")
+            .bind(request)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap();
+        (request, payload)
+    }
+
+    async fn run_job(&self, action: &str) {
+        let row: Option<(Uuid, Value)> = sqlx::query_as(
+            "select id,payload from scheduled_jobs where kind='session_task' and state='pending'
+               and payload->>'action'=$1 order by id limit 1",
+        )
+        .bind(action)
+        .fetch_optional(&self.pool)
+        .await
+        .unwrap();
+        let Some((id, payload)) = row else {
+            panic!("no pending {action} job");
+        };
+        let now = Utc::now();
+        let job = crate::scheduler::ClaimedJob {
+            id,
+            kind: crate::scheduler::JobKind::SessionTask,
+            owner_id: self.caller.owner_id,
+            conversation_id: Some(self.caller.conversation_id),
+            run_at: now,
+            payload,
+            attempts: 0,
+        };
+        let mut tx = crate::db::begin(&self.pool).await.unwrap();
+        let outcome = crate::session_tools::jobs::run_in_tx_with_cloud(
+            &mut tx,
+            &job,
+            now,
+            Uuid::now_v7(),
+            Some(&self.context.registry),
+            &self.context.settle,
+            &crate::activity::Thresholds::from(&crate::config::ActivityConfig::default()),
+            None,
+            None,
+            None,
+            &self.context.limits,
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+        let _ = outcome;
+        tx.commit().await.unwrap();
+    }
+
+    async fn allow_card(&self, request: Uuid) {
+        let response = self
+            .client
+            .send(
+                Method::POST,
+                &format!(
+                    "/api/v1/conversations/{}/requests/{request}/decision",
+                    self.caller.conversation_id
+                ),
+                Some(&format!("mcp-allow-{request}")),
+                Some(json!({"kind":"permission","behavior":"allow","message":null})),
+            )
+            .await;
+        assert_eq!(
+            response.status.as_u16(),
+            200,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        self.run_job("settings_change").await;
+        self.run_job("note").await;
+        sqlx::query(
+            "delete from scheduled_jobs
+              where payload->>'action' in ('settings_change','note')
+                and conversation_id=$1",
+        )
+        .bind(self.caller.conversation_id)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+    }
+
+    async fn request_state(&self, request: Uuid) -> String {
+        sqlx::query_scalar("select state from requests where id=$1")
+            .bind(request)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+}
+
+async fn owned_counts(f: &Fixture) -> TestResult2<(i64, i64, i64, i64, i64)> {
+    let owner = f.owner();
+    let conversations: i64 =
+        sqlx::query_scalar("select count(*) from conversations where owner_id=$1")
+            .bind(owner)
+            .fetch_one(&f.pool)
+            .await?;
+    let bindings: i64 =
+        sqlx::query_scalar("select count(*) from go_chat_bindings where owner_id=$1")
+            .bind(owner)
+            .fetch_one(&f.pool)
+            .await?;
+    let inputs: i64 = sqlx::query_scalar("select count(*) from inputs where owner_id=$1")
+        .bind(owner)
+        .fetch_one(&f.pool)
+        .await?;
+    let commands: i64 = sqlx::query_scalar(
+        "select count(*) from commands c join conversations v on v.id=c.conversation_id
+          where v.owner_id=$1",
+    )
+    .bind(owner)
+    .fetch_one(&f.pool)
+    .await?;
+    let assignments: i64 =
+        sqlx::query_scalar("select count(*) from quota_turn_assignments where owner_id=$1")
+            .bind(owner)
+            .fetch_one(&f.pool)
+            .await?;
+    Ok((conversations, bindings, inputs, commands, assignments))
 }
 
 type TestResult2<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -487,7 +762,12 @@ async fn fixture_with(
     .execute(&pool)
     .await?;
     let registry = Registry::new(HubTimers::default());
-    let session = testkit::fake_session(&registry, seed.machine_id, &["pilot_v1"], true);
+    let session = testkit::fake_session(
+        &registry,
+        seed.machine_id,
+        &["pilot_v1", "instructions_v1"],
+        true,
+    );
     let connection = registry
         .connection_id(seed.machine_id)
         .expect("test connection id");
@@ -511,6 +791,7 @@ async fn fixture_with(
         pool,
         seed,
         scheduler,
+        registry,
         connection,
         restore,
         _session: session,
@@ -545,6 +826,7 @@ fn new_schedule(target: ScheduleTarget) -> NewSchedule {
         catch_up_minutes: Some(60),
         overlap: Some(OverlapPolicy::Allow),
         title_template: None,
+        go_intent: None,
     }
 }
 
@@ -764,15 +1046,19 @@ async fn cosmetic_edit_does_not_launder_agent_origin_to_owner() -> TestResult {
         catch_up_minutes: None,
         overlap: None,
         title_template: None,
+        go_intent: None,
     };
-    update_in_tx(
+    update_in_tx_with_go_intent(
         &mut conn,
         f.owner(),
-        id,
-        patch,
-        None,
-        Utc::now(),
-        Uuid::now_v7(),
+        UpdateScheduleWrite {
+            id,
+            patch,
+            enabled: None,
+            go_intent: None,
+            now: Utc::now(),
+            correlation_id: Uuid::now_v7(),
+        },
         None,
     )
     .await?;
@@ -1776,6 +2062,7 @@ async fn save_rejects_unsupported_named_go_targets_without_waiting_for_fire() ->
                 catch_up_minutes: None,
                 overlap: None,
                 title_template: None,
+                go_intent: None,
             },
             go_intent: Some(ScheduleGoIntent::Explicit(ACC_A.into())),
             now: Utc::now(),
@@ -1935,5 +2222,1203 @@ async fn mixed_accounts_auto_uses_hub_clock_and_nondefault_limit_settings() -> T
             .fetch_one(&f.pool)
             .await?;
     assert_eq!(account, ACC_B);
+    Ok(())
+}
+
+fn http_schedule_json(machine: Uuid, intent: Option<Value>) -> Value {
+    let mut body = json!({
+        "name": "HTTP-проверка Go",
+        "cron": "0 9 * * *",
+        "timezone": "Europe/Moscow",
+        "target": {
+            "kind": "new_session",
+            "machine_id": machine,
+            "workdir": "/tmp/w",
+            "route": {"task_type": TASK},
+            "permission_mode": "ask"
+        },
+        "prompt": "посмотреть коммиты"
+    });
+    if let Some(intent) = intent {
+        body["go_intent"] = intent;
+    }
+    body
+}
+
+async fn send_json(
+    client: &crate::testkit::TestClient,
+    method: Method,
+    path: &str,
+    key: &str,
+    body: Option<Value>,
+) -> (u16, Value) {
+    let response = client.send(method, path, Some(key), body).await;
+    (response.status.as_u16(), response.json())
+}
+
+#[tokio::test]
+async fn http_go_intent_transport_reaches_fire_and_keeps_target_rules() -> TestResult {
+    let f = fixture(&[ACC_A], &[(ACC_A, 20)]).await?;
+    let (client, _dir) = f.http_client().await;
+    let base = Utc::now();
+
+    // Явный выбор через HTTP сохраняется и доходит до реального размещения.
+    let (code, created) = send_json(
+        &client,
+        Method::POST,
+        "/api/v1/schedules",
+        "http-go-explicit",
+        Some(http_schedule_json(
+            f.machine(),
+            Some(json!({"kind": "explicit", "account": ACC_A})),
+        )),
+    )
+    .await;
+    assert_eq!(code, 200, "{created}");
+    assert_eq!(
+        created["go_intent"],
+        json!({"kind": "explicit", "account": ACC_A})
+    );
+    assert_eq!(created["go_account"], ACC_A);
+    let id: Uuid = serde_json::from_value(created["id"].clone())?;
+    let stored: (Option<String>, Option<String>) =
+        sqlx::query_as("select go_intent,go_account from schedules where id=$1")
+            .bind(id)
+            .fetch_one(&f.pool)
+            .await?;
+    assert_eq!(stored, (Some("explicit".into()), Some(ACC_A.into())));
+
+    let (code, list) = send_json(&client, Method::GET, "/api/v1/schedules", "unused", None).await;
+    assert_eq!(code, 200);
+    assert_eq!(list[0]["go_intent"], created["go_intent"]);
+    assert_eq!(list[0]["go_account"], ACC_A);
+    let (code, detail) = send_json(
+        &client,
+        Method::GET,
+        &format!("/api/v1/schedules/{id}"),
+        "unused",
+        None,
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(detail["go_intent"], created["go_intent"]);
+
+    // Старый клиент не передаёт go_intent: пустое поле остаётся прежним путём, не Авто.
+    let mut legacy_body = http_schedule_json(f.machine(), None);
+    legacy_body["name"] = json!("Старый клиент");
+    let (code, legacy) = send_json(
+        &client,
+        Method::POST,
+        "/api/v1/schedules",
+        "http-go-legacy",
+        Some(legacy_body),
+    )
+    .await;
+    assert_eq!(code, 200, "{legacy}");
+    assert_eq!(legacy["go_intent"], Value::Null);
+    assert_eq!(legacy["go_account"], Value::Null);
+    let legacy_id: Uuid = serde_json::from_value(legacy["id"].clone())?;
+    let legacy_stored: (Option<String>, Option<String>) =
+        sqlx::query_as("select go_intent,go_account from schedules where id=$1")
+            .bind(legacy_id)
+            .fetch_one(&f.pool)
+            .await?;
+    assert_eq!(legacy_stored, (None, None));
+
+    // PATCH без поля сохраняет выбор; явный null очищает; Авто не выдаёт выбранный аккаунт.
+    let (code, patched) = send_json(
+        &client,
+        Method::PATCH,
+        &format!("/api/v1/schedules/{id}"),
+        "http-go-keep",
+        Some(json!({"base_revision": 1, "name": "Имя без смены аккаунта"})),
+    )
+    .await;
+    assert_eq!(code, 200, "{patched}");
+    assert_eq!(
+        patched["go_intent"],
+        json!({"kind": "explicit", "account": ACC_A})
+    );
+    let (code, cleared) = send_json(
+        &client,
+        Method::PATCH,
+        &format!("/api/v1/schedules/{id}"),
+        "http-go-clear",
+        Some(json!({"base_revision": 2, "go_intent": null})),
+    )
+    .await;
+    assert_eq!(code, 200, "{cleared}");
+    assert_eq!(cleared["go_intent"], Value::Null);
+    assert_eq!(cleared["go_account"], Value::Null);
+    let (code, auto) = send_json(
+        &client,
+        Method::PATCH,
+        &format!("/api/v1/schedules/{id}"),
+        "http-go-auto",
+        Some(json!({"base_revision": 3, "go_intent": {"kind": "auto"}})),
+    )
+    .await;
+    assert_eq!(code, 200, "{auto}");
+    assert_eq!(auto["go_intent"], json!({"kind": "auto"}));
+    assert_eq!(auto["go_account"], Value::Null);
+    let (code, replay) = send_json(
+        &client,
+        Method::PATCH,
+        &format!("/api/v1/schedules/{id}"),
+        "http-go-auto",
+        Some(json!({"base_revision": 3, "go_intent": {"kind": "auto"}})),
+    )
+    .await;
+    assert_eq!(code, 200, "{replay}");
+    assert_eq!(replay["revision"], auto["revision"]);
+    let (code, changed_replay) = send_json(
+        &client,
+        Method::PATCH,
+        &format!("/api/v1/schedules/{id}"),
+        "http-go-auto",
+        Some(json!({"base_revision": 3, "go_intent": {"kind": "auto"}, "name": "другой запрос"})),
+    )
+    .await;
+    assert_eq!(code, 409, "{changed_replay}");
+    let (code, stale) = send_json(
+        &client,
+        Method::PATCH,
+        &format!("/api/v1/schedules/{id}"),
+        "http-go-stale",
+        Some(json!({"base_revision": 3, "name": "устаревшее имя"})),
+    )
+    .await;
+    assert_eq!(code, 409, "{stale}");
+
+    // Пауза и возобновление сохраняют намерение и не меняют аккаунт.
+    let revision = auto["revision"].as_i64().unwrap();
+    let (code, paused) = send_json(
+        &client,
+        Method::POST,
+        &format!("/api/v1/schedules/{id}/pause"),
+        "http-go-pause",
+        Some(json!({"base_revision": revision})),
+    )
+    .await;
+    assert_eq!(code, 200, "{paused}");
+    assert_eq!(paused["go_intent"], json!({"kind": "auto"}));
+    let (code, resumed) = send_json(
+        &client,
+        Method::POST,
+        &format!("/api/v1/schedules/{id}/resume"),
+        "http-go-resume",
+        Some(json!({"base_revision": revision + 1})),
+    )
+    .await;
+    assert_eq!(code, 200, "{resumed}");
+    assert_eq!(resumed["go_intent"], json!({"kind": "auto"}));
+
+    // Авто выбирает разрешённую пару на реальном запуске.
+    f.save_permissions(ACC_A, true, false).await?;
+    let auto_id = id;
+    let auto_run = due_and_tick(&f, auto_id, base - TimeDelta::seconds(30)).await?;
+    let (auto_state, auto_detail) = wait_settled(&f.pool, auto_run).await;
+    assert_eq!(auto_state, "started", "{auto_detail}");
+    assert_eq!(auto_detail["go"]["account"], ACC_A, "{auto_detail}");
+    let auto_conversation: Uuid =
+        sqlx::query_scalar("select session_id from schedule_runs where id=$1")
+            .bind(auto_run)
+            .fetch_one(&f.pool)
+            .await?;
+    let policy: (String, String, String) = sqlx::query_as(
+        "select actor,origin,intent from go_command_policies where conversation_id=$1 order by created_at limit 1",
+    )
+    .bind(auto_conversation)
+    .fetch_one(&f.pool)
+    .await?;
+    assert_eq!(policy, ("owner".into(), "schedule".into(), "auto".into()));
+
+    // Расписание с явным аккаунтом доходит до чата и привязки на реальном запуске.
+    let explicit_id = {
+        let (code, explicit) = send_json(
+            &client,
+            Method::POST,
+            "/api/v1/schedules",
+            "http-go-explicit-fire",
+            Some(http_schedule_json(
+                f.machine(),
+                Some(json!({"kind": "explicit", "account": ACC_A})),
+            )),
+        )
+        .await;
+        assert_eq!(code, 200, "{explicit}");
+        serde_json::from_value::<Uuid>(explicit["id"].clone())?
+    };
+    let explicit_run = due_and_tick(&f, explicit_id, base - TimeDelta::seconds(10)).await?;
+    let explicit_detail = wait_state(&f.pool, explicit_run, "started").await;
+    assert_eq!(explicit_detail["go"]["account"], ACC_A, "{explicit_detail}");
+    let explicit_conversation: Uuid =
+        sqlx::query_scalar("select session_id from schedule_runs where id=$1")
+            .bind(explicit_run)
+            .fetch_one(&f.pool)
+            .await?;
+    let binding: (String, String) =
+        sqlx::query_as("select account,harness from go_chat_bindings where conversation_id=$1")
+            .bind(explicit_conversation)
+            .fetch_one(&f.pool)
+            .await?;
+    assert_eq!(binding, (ACC_A.into(), "opencode".into()));
+
+    // Продолжение существующего именованного чата привязано к принятому разговору.
+    let initial_input: Uuid = sqlx::query_scalar("select input_id from schedule_runs where id=$1")
+        .bind(explicit_run)
+        .fetch_one(&f.pool)
+        .await?;
+    sqlx::query("update inputs set state='accepted' where id=$1")
+        .bind(initial_input)
+        .execute(&f.pool)
+        .await?;
+    let mismatch = {
+        let mut body = http_schedule_json(
+            f.machine(),
+            Some(json!({"kind": "explicit", "account": ACC_B})),
+        );
+        body["target"] =
+            json!({"kind": "existing_session", "conversation_id": explicit_conversation});
+        send_json(
+            &client,
+            Method::POST,
+            "/api/v1/schedules",
+            "http-go-existing-b",
+            Some(body),
+        )
+        .await
+    };
+    assert_eq!(mismatch.0, 422, "{}", mismatch.1);
+    let existing_id = {
+        let mut body = http_schedule_json(
+            f.machine(),
+            Some(json!({"kind": "explicit", "account": ACC_A})),
+        );
+        body["target"] =
+            json!({"kind": "existing_session", "conversation_id": explicit_conversation});
+        let (code, body) = send_json(
+            &client,
+            Method::POST,
+            "/api/v1/schedules",
+            "http-go-existing-a",
+            Some(body),
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+        serde_json::from_value::<Uuid>(body["id"].clone())?
+    };
+    // Продолжение без явного усилия сохраняет действующее усилие беседы (target_effort None).
+    sqlx::query("update conversations set effort='high', pending_settings='{}'::jsonb where id=$1")
+        .bind(explicit_conversation)
+        .execute(&f.pool)
+        .await?;
+    let existing_run = due_and_tick(&f, existing_id, base + TimeDelta::seconds(5)).await?;
+    wait_state(&f.pool, existing_run, "started").await;
+    let inputs: i64 = sqlx::query_scalar("select count(*) from inputs where conversation_id=$1")
+        .bind(explicit_conversation)
+        .fetch_one(&f.pool)
+        .await?;
+    assert_eq!(inputs, 2);
+    let (effort, pending): (String, Value) =
+        sqlx::query_as("select effort, pending_settings from conversations where id=$1")
+            .bind(explicit_conversation)
+            .fetch_one(&f.pool)
+            .await?;
+    assert_eq!(effort, "high");
+    assert!(pending.get("effort").is_none(), "{pending}");
+    let settings: Option<Value> = sqlx::query_scalar(
+        "select c.payload->'settings' from commands c
+           join inputs i on i.command_id=c.id
+          where i.conversation_id=$1 and c.kind='go_input'
+          order by i.input_seq desc limit 1",
+    )
+    .bind(explicit_conversation)
+    .fetch_one(&f.pool)
+    .await?;
+    assert!(
+        settings
+            .as_ref()
+            .and_then(|value| value.get("effort"))
+            .is_none(),
+        "{settings:?}"
+    );
+    let latest_policy: (String, String, String, Option<Uuid>) = sqlx::query_as(
+        "select p.actor,p.origin,p.intent,p.approval_id
+           from go_command_policies p join inputs i on i.command_id=p.command_id
+          where i.conversation_id=$1 order by i.input_seq desc limit 1",
+    )
+    .bind(explicit_conversation)
+    .fetch_one(&f.pool)
+    .await?;
+    assert_eq!(
+        latest_policy,
+        ("owner".into(), "schedule".into(), "explicit".into(), None)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_go_intent_rejects_malformed_and_inactive_without_fallback() -> TestResult {
+    let f = fixture(&[ACC_A], &[(ACC_A, 20)]).await?;
+    let (client, _dir) = f.http_client().await;
+    let before: i64 = sqlx::query_scalar("select count(*) from schedules")
+        .fetch_one(&f.pool)
+        .await?;
+    for (index, intent) in [
+        json!("auto"),
+        json!("go-a"),
+        json!({"kind": "explicit"}),
+        json!({"kind": "explicit", "account": null}),
+        json!({"kind": "explicit", "account": ""}),
+        json!({"kind": "explicit", "account": "Bad!"}),
+        json!({"kind": "auto", "account": ACC_A}),
+        json!({"kind": "other"}),
+        json!({"kind": "explicit", "account": ACC_A, "extra": true}),
+        json!({"kind": "auto", "extra": true}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (code, body) = send_json(
+            &client,
+            Method::POST,
+            "/api/v1/schedules",
+            &format!("http-bad-{index}"),
+            Some(http_schedule_json(f.machine(), Some(intent.clone()))),
+        )
+        .await;
+        assert!(
+            (400..500).contains(&code),
+            "malformed {intent}: {code} {body}"
+        );
+    }
+    let after: i64 = sqlx::query_scalar("select count(*) from schedules")
+        .fetch_one(&f.pool)
+        .await?;
+    assert_eq!(after, before, "malformed schedules must not be stored");
+
+    // Неподдерживаемый прямой исполнитель и несвязанный существующий чат отказывают сразу.
+    let mut executor = http_schedule_json(
+        f.machine(),
+        Some(json!({"kind": "explicit", "account": ACC_A})),
+    );
+    executor["target"] = json!({
+        "kind": "new_session",
+        "machine_id": f.machine(),
+        "workdir": "/tmp/w",
+        "executor": {"harness": "opencode", "model": MODEL_PAID, "effort": "medium"},
+        "permission_mode": "ask"
+    });
+    let (code, body) = send_json(
+        &client,
+        Method::POST,
+        "/api/v1/schedules",
+        "http-unsupported-executor",
+        Some(executor),
+    )
+    .await;
+    assert_eq!(code, 422, "{body}");
+    let mut existing = http_schedule_json(
+        f.machine(),
+        Some(json!({"kind": "explicit", "account": ACC_A})),
+    );
+    existing["target"] =
+        json!({"kind": "existing_session", "conversation_id": f.seed.conversation_id});
+    let (code, body) = send_json(
+        &client,
+        Method::POST,
+        "/api/v1/schedules",
+        "http-unsupported-existing",
+        Some(existing),
+    )
+    .await;
+    assert_eq!(code, 422, "{body}");
+
+    // Неактивный/необъявленный аккаунт не подменяется другим и не запускает сессию.
+    let (code, created) = send_json(
+        &client,
+        Method::POST,
+        "/api/v1/schedules",
+        "http-inactive",
+        Some(http_schedule_json(
+            f.machine(),
+            Some(json!({"kind": "explicit", "account": ACC_B})),
+        )),
+    )
+    .await;
+    assert_eq!(code, 200, "{created}");
+    let id: Uuid = serde_json::from_value(created["id"].clone())?;
+    let run = due_and_tick(&f, id, Utc::now() - TimeDelta::seconds(30)).await?;
+    let (state, detail) = wait_settled(&f.pool, run).await;
+    assert_ne!(state, "started", "{detail}");
+    assert_eq!(
+        count(
+            &f.pool,
+            "select count(*) from conversations where owner_id=$1",
+            f.owner()
+        )
+        .await?,
+        1,
+        "only the seed conversation may exist"
+    );
+    assert_eq!(
+        count(
+            &f.pool,
+            "select count(*) from go_chat_bindings where owner_id=$1",
+            f.owner()
+        )
+        .await?,
+        0
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_go_intent_strict_wire_and_route_constraints() -> TestResult {
+    let f = fixture(&[ACC_A], &[(ACC_A, 20)]).await?;
+    prepare_agent_schedule_target(&f).await?;
+    f.save_permissions(ACC_A, true, true).await?;
+    let h = f.mcp_harness().await;
+    for bad in [
+        json!({"kind": "auto", "account": null}),
+        json!({"kind": "auto", "account": ""}),
+        json!({"kind": "explicit", "account": "Bad!"}),
+        json!({"kind": "explicit", "account": "a".repeat(41)}),
+    ] {
+        let error = h
+            .propose(agent_schedule_after(&f, Some(bad.clone())), None, 0)
+            .await
+            .expect_err(&format!("malformed {bad} must be refused"));
+        assert_eq!(error.code.as_str(), "invalid_arguments", "{bad}: {error:?}");
+    }
+    let executor = json!({
+        "kind": "new_session",
+        "machine_id": f.machine(),
+        "workdir": "/tmp/w",
+        "executor": {"harness": "opencode", "model": MODEL_PAID, "effort": "medium"},
+        "permission_mode": "ask"
+    });
+    let report = json!({
+        "kind": "session_report",
+        "conversation_id": f.seed.conversation_id
+    });
+    let existing = json!({
+        "kind": "existing_session",
+        "conversation_id": f.seed.conversation_id
+    });
+    for target in [executor, report, existing] {
+        for intent in [
+            json!({"kind": "explicit", "account": ACC_A}),
+            json!({"kind": "auto"}),
+        ] {
+            let error = h
+                .propose(
+                    agent_schedule_with_target(&f, target.clone(), Some(intent.clone())),
+                    None,
+                    0,
+                )
+                .await
+                .expect_err(&format!("unsupported target {target} / {intent}"));
+            assert_eq!(
+                error.code.as_str(),
+                "invalid_arguments",
+                "{target} / {intent}: {error:?}"
+            );
+        }
+    }
+    let requests: i64 = sqlx::query_scalar(
+        "select count(*) from requests where conversation_id=$1 and kind='settings_change'",
+    )
+    .bind(f.seed.conversation_id)
+    .fetch_one(&f.pool)
+    .await?;
+    assert_eq!(requests, 0, "refusals must not open cards");
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_explicit_approval_fires_delegate_schedule_and_revocation_stops_after_cosmetic_edit()
+-> TestResult {
+    let f = fixture(&[ACC_A], &[(ACC_A, 20)]).await?;
+    prepare_agent_schedule_target(&f).await?;
+    f.save_permissions(ACC_A, true, true).await?;
+    let caller_harness: String =
+        sqlx::query_scalar("select harness from conversations where id=$1")
+            .bind(f.seed.conversation_id)
+            .fetch_one(&f.pool)
+            .await?;
+    let caller_mode: String =
+        sqlx::query_scalar("select permission_mode from conversations where id=$1")
+            .bind(f.seed.conversation_id)
+            .fetch_one(&f.pool)
+            .await?;
+    let h = f.mcp_harness().await;
+    let (request, payload) = h
+        .open_card(
+            agent_schedule_after(&f, Some(json!({"kind": "explicit", "account": ACC_A}))),
+            None,
+            0,
+        )
+        .await;
+    assert_eq!(payload["before"], Value::Null);
+    assert_eq!(
+        payload["after"]["go_intent"],
+        json!({"kind": "explicit", "account": ACC_A})
+    );
+    assert_eq!(payload["after"]["go_account"], ACC_A);
+    h.allow_card(request).await;
+    assert_eq!(h.request_state(request).await, "decision_applied");
+    let (id, intent, account): (Uuid, Option<String>, Option<String>) =
+        sqlx::query_as("select id,go_intent,go_account from schedules where owner_id=$1")
+            .bind(f.owner())
+            .fetch_one(&f.pool)
+            .await?;
+    let (author, harness, mode, machine): (bool, Option<String>, Option<String>, Option<Uuid>) =
+        sqlx::query_as(
+            "select agent_origin,agent_origin_harness,agent_origin_mode,agent_origin_machine_id
+           from schedules where owner_id=$1",
+        )
+        .bind(f.owner())
+        .fetch_one(&f.pool)
+        .await?;
+    assert_eq!(intent.as_deref(), Some("explicit"));
+    assert_eq!(account.as_deref(), Some(ACC_A));
+    assert!(author);
+    assert_eq!(harness.as_deref(), Some(caller_harness.as_str()));
+    assert_eq!(mode.as_deref(), Some(caller_mode.as_str()));
+    assert_eq!(machine, Some(f.machine()));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from go_explicit_approvals where owner_id=$1"
+        )
+        .bind(f.owner())
+        .fetch_one(&f.pool)
+        .await?,
+        0,
+        "recurring schedule must not consume or create a one-shot approval"
+    );
+
+    let base = Utc::now();
+    let first = due_and_tick(&f, id, base - TimeDelta::seconds(30)).await?;
+    let detail = wait_state(&f.pool, first, "started").await;
+    assert_eq!(detail["go"]["account"], ACC_A, "{detail}");
+    let conversation_id: Uuid =
+        sqlx::query_scalar("select session_id from schedule_runs where id=$1")
+            .bind(first)
+            .fetch_one(&f.pool)
+            .await?;
+    let binding: (String, String) =
+        sqlx::query_as("select account,harness from go_chat_bindings where conversation_id=$1")
+            .bind(conversation_id)
+            .fetch_one(&f.pool)
+            .await?;
+    assert_eq!(binding, (ACC_A.into(), "opencode".into()));
+    let policy: (String, String, String, Option<Uuid>) = sqlx::query_as(
+        "select actor,origin,intent,approval_id from go_command_policies
+          where conversation_id=$1 order by created_at limit 1",
+    )
+    .bind(conversation_id)
+    .fetch_one(&f.pool)
+    .await?;
+    assert_eq!(
+        policy,
+        (
+            "delegate".into(),
+            "schedule".into(),
+            "explicit".into(),
+            None
+        )
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from go_explicit_approvals where owner_id=$1"
+        )
+        .bind(f.owner())
+        .fetch_one(&f.pool)
+        .await?,
+        0
+    );
+
+    let before = owned_counts(&f).await?;
+    let response = h
+        .client
+        .send(
+            Method::PATCH,
+            &format!("/api/v1/schedules/{id}"),
+            Some("owner-cosmetic-mcp"),
+            Some(json!({"base_revision": 1, "name": "Имя владельца"})),
+        )
+        .await;
+    assert_eq!(
+        response.status.as_u16(),
+        200,
+        "{}",
+        String::from_utf8_lossy(&response.body)
+    );
+    let patched: Value = response.json();
+    assert_eq!(
+        patched["go_intent"],
+        json!({"kind": "explicit", "account": ACC_A})
+    );
+    assert_eq!(patched["revision"], 2);
+    let after_patch: (
+        Option<String>,
+        Option<String>,
+        bool,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "select go_intent,go_account,agent_origin,agent_origin_harness,agent_origin_mode
+               from schedules where id=$1",
+    )
+    .bind(id)
+    .fetch_one(&f.pool)
+    .await?;
+    assert_eq!(after_patch.0.as_deref(), Some("explicit"));
+    assert_eq!(after_patch.1.as_deref(), Some(ACC_A));
+    assert!(
+        after_patch.2,
+        "cosmetic owner edit preserves authored origin"
+    );
+    assert_eq!(after_patch.3.as_deref(), Some(caller_harness.as_str()));
+    assert_eq!(after_patch.4.as_deref(), Some(caller_mode.as_str()));
+
+    f.save_permissions(ACC_A, false, false).await?;
+    let denied = due_and_tick(&f, id, base + TimeDelta::seconds(30)).await?;
+    let (state, denied_detail) = wait_settled(&f.pool, denied).await;
+    assert_ne!(state, "started", "{denied_detail}");
+    assert_eq!(
+        owned_counts(&f).await?,
+        before,
+        "revoked delegate must not add assignment, input or command"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from go_explicit_approvals where owner_id=$1"
+        )
+        .bind(f.owner())
+        .fetch_one(&f.pool)
+        .await?,
+        0
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_auto_approval_and_legacy_proposal_fire_on_real_rows() -> TestResult {
+    let f = fixture(&[ACC_A], &[(ACC_A, 20)]).await?;
+    prepare_agent_schedule_target(&f).await?;
+    f.save_permissions(ACC_A, true, true).await?;
+    let h = f.mcp_harness().await;
+    let (auto_request, auto_payload) = h
+        .open_card(
+            agent_schedule_after(&f, Some(json!({"kind": "auto"}))),
+            None,
+            0,
+        )
+        .await;
+    assert_eq!(auto_payload["after"]["go_intent"], json!({"kind": "auto"}));
+    assert_eq!(auto_payload["after"]["go_account"], Value::Null);
+    h.allow_card(auto_request).await;
+    assert_eq!(h.request_state(auto_request).await, "decision_applied");
+    let auto_id: Uuid = sqlx::query_scalar(
+        "select id from schedules where owner_id=$1 and go_intent='auto' and go_account is null",
+    )
+    .bind(f.owner())
+    .fetch_one(&f.pool)
+    .await?;
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "select agent_origin from schedules where id=$1 and owner_id=$2",
+        )
+        .bind(auto_id)
+        .bind(f.owner())
+        .fetch_one(&f.pool)
+        .await?
+    );
+    let base = Utc::now();
+    let auto_run = due_and_tick(&f, auto_id, base - TimeDelta::seconds(30)).await?;
+    let auto_detail = wait_state(&f.pool, auto_run, "started").await;
+    assert_eq!(auto_detail["go"]["account"], ACC_A, "{auto_detail}");
+    let auto_conversation: Uuid =
+        sqlx::query_scalar("select session_id from schedule_runs where id=$1")
+            .bind(auto_run)
+            .fetch_one(&f.pool)
+            .await?;
+    let policy: (String, String, String, Option<Uuid>) = sqlx::query_as(
+        "select actor,origin,intent,approval_id from go_command_policies
+          where conversation_id=$1 order by created_at limit 1",
+    )
+    .bind(auto_conversation)
+    .fetch_one(&f.pool)
+    .await?;
+    assert_eq!(
+        policy,
+        ("delegate".into(), "schedule".into(), "auto".into(), None)
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from go_explicit_approvals where owner_id=$1"
+        )
+        .bind(f.owner())
+        .fetch_one(&f.pool)
+        .await?,
+        0
+    );
+
+    // Старое предложение без go_intent создаёт прежнее расписание и идёт прежним путём.
+    let (legacy_request, legacy_payload) =
+        h.open_card(agent_schedule_after(&f, None), None, 0).await;
+    assert_eq!(legacy_payload["after"]["go_intent"], Value::Null);
+    assert_eq!(legacy_payload["after"]["go_account"], Value::Null);
+    h.allow_card(legacy_request).await;
+    assert_eq!(h.request_state(legacy_request).await, "decision_applied");
+    let legacy_id: Uuid = sqlx::query_scalar(
+        "select id from schedules
+          where owner_id=$1 and go_intent is null and go_account is null and id<>$2
+          order by created_at desc limit 1",
+    )
+    .bind(f.owner())
+    .bind(auto_id)
+    .fetch_one(&f.pool)
+    .await?;
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "select agent_origin from schedules where id=$1 and owner_id=$2",
+        )
+        .bind(legacy_id)
+        .bind(f.owner())
+        .fetch_one(&f.pool)
+        .await?
+    );
+    let legacy_run = due_and_tick(&f, legacy_id, base + TimeDelta::seconds(30)).await?;
+    let (legacy_state, legacy_detail) = wait_settled(&f.pool, legacy_run).await;
+    assert_eq!(legacy_state, "started", "{legacy_detail}");
+    assert!(
+        legacy_detail.get("go").is_none(),
+        "legacy schedule must not opt into named Go: {legacy_detail}"
+    );
+    let legacy_conversation: Uuid =
+        sqlx::query_scalar("select session_id from schedule_runs where id=$1")
+            .bind(legacy_run)
+            .fetch_one(&f.pool)
+            .await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from go_chat_bindings where conversation_id=$1",
+        )
+        .bind(legacy_conversation)
+        .fetch_one(&f.pool)
+        .await?,
+        0
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from go_command_policies where conversation_id=$1",
+        )
+        .bind(legacy_conversation)
+        .fetch_one(&f.pool)
+        .await?,
+        0
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_explicit_revocation_between_open_and_approval_refuses_changes() -> TestResult {
+    let f = fixture(&[ACC_A], &[(ACC_A, 20)]).await?;
+    prepare_agent_schedule_target(&f).await?;
+    f.save_permissions(ACC_A, false, true).await?;
+    let h = f.mcp_harness().await;
+    let (request, payload) = h
+        .open_card(
+            agent_schedule_after(&f, Some(json!({"kind": "explicit", "account": ACC_A}))),
+            None,
+            0,
+        )
+        .await;
+    assert_eq!(
+        payload["after"]["go_intent"],
+        json!({"kind": "explicit", "account": ACC_A})
+    );
+    f.save_permissions(ACC_A, false, false).await?;
+    h.allow_card(request).await;
+    assert_eq!(h.request_state(request).await, "decision_not_applied");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("select count(*) from schedules where owner_id=$1")
+            .bind(f.owner())
+            .fetch_one(&f.pool)
+            .await?,
+        0,
+        "revoked delegate consent must not persist a schedule"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("select count(*) from conversations where owner_id=$1")
+            .bind(f.owner())
+            .fetch_one(&f.pool)
+            .await?,
+        1
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("select count(*) from go_chat_bindings where owner_id=$1",)
+            .bind(f.owner())
+            .fetch_one(&f.pool)
+            .await?,
+        0
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from inputs where owner_id=$1 and conversation_id<>$2",
+        )
+        .bind(f.owner())
+        .bind(f.seed.conversation_id)
+        .fetch_one(&f.pool)
+        .await?,
+        0
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from commands c join conversations v on v.id=c.conversation_id
+              where v.owner_id=$1 and v.id<>$2",
+        )
+        .bind(f.owner())
+        .bind(f.seed.conversation_id)
+        .fetch_one(&f.pool)
+        .await?,
+        0
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from quota_turn_assignments
+              where owner_id=$1 and conversation_id<>$2",
+        )
+        .bind(f.owner())
+        .bind(f.seed.conversation_id)
+        .fetch_one(&f.pool)
+        .await?,
+        0
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn closed_release_refuses_named_authorization_and_fire_but_keeps_legacy_edits() -> TestResult
+{
+    let f = fixture_closed(&[ACC_A], &[(ACC_A, 20)]).await?;
+    prepare_agent_schedule_target(&f).await?;
+    {
+        let mut conn = f.pool.acquire().await?;
+        let outcome = go_declarations::apply_report_declarations_in_tx(
+            &mut conn,
+            f.owner(),
+            f.machine(),
+            f.connection,
+            f.restore,
+            false,
+            None,
+            Utc::now(),
+        )
+        .await?;
+        assert_eq!(outcome, DeclarationOutcome::Unsupported);
+    }
+    f.save_permissions(ACC_A, true, true).await?;
+    let h = f.mcp_harness().await;
+    for intent in [
+        json!({"kind": "explicit", "account": ACC_A}),
+        json!({"kind": "auto"}),
+    ] {
+        let error = h
+            .propose(agent_schedule_after(&f, Some(intent.clone())), None, 0)
+            .await
+            .expect_err(&format!("closed release must refuse {intent}"));
+        assert_eq!(
+            error.code.as_str(),
+            "invalid_arguments",
+            "{intent}: {error:?}"
+        );
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from requests where conversation_id=$1 and kind='settings_change'",
+        )
+        .bind(f.seed.conversation_id)
+        .fetch_one(&f.pool)
+        .await?,
+        0,
+        "closed release must not open named schedule cards"
+    );
+
+    let (client, _dir) = f.http_client().await;
+    let (code, created) = send_json(
+        &client,
+        Method::POST,
+        "/api/v1/schedules",
+        "closed-explicit",
+        Some(http_schedule_json(
+            f.machine(),
+            Some(json!({"kind": "explicit", "account": ACC_A})),
+        )),
+    )
+    .await;
+    assert_eq!(code, 200, "{created}");
+    let id: Uuid = serde_json::from_value(created["id"].clone())?;
+    let (code, edited) = send_json(
+        &client,
+        Method::PATCH,
+        &format!("/api/v1/schedules/{id}"),
+        "closed-explicit-edit",
+        Some(json!({"base_revision": 1, "name": "Правка владельца"})),
+    )
+    .await;
+    assert_eq!(code, 200, "{edited}");
+    assert_eq!(
+        edited["go_intent"],
+        json!({"kind": "explicit", "account": ACC_A})
+    );
+    let before_fire = owned_counts(&f).await?;
+    let named_run = due_and_tick(&f, id, Utc::now() - TimeDelta::seconds(30)).await?;
+    let (state, detail) = wait_settled(&f.pool, named_run).await;
+    assert_ne!(state, "started", "{detail}");
+    assert_eq!(
+        owned_counts(&f).await?,
+        before_fire,
+        "closed named fire must not create assignment, input or command"
+    );
+
+    // Прежний путь без намерения продолжает работать при закрытом выпуске.
+    let mut legacy = http_schedule_json(f.machine(), None);
+    legacy["target"] = json!({
+        "kind": "existing_session",
+        "conversation_id": f.seed.conversation_id
+    });
+    let (code, legacy) = send_json(
+        &client,
+        Method::POST,
+        "/api/v1/schedules",
+        "closed-legacy",
+        Some(legacy),
+    )
+    .await;
+    assert_eq!(code, 200, "{legacy}");
+    assert_eq!(legacy["go_intent"], Value::Null);
+    let legacy_id: Uuid = serde_json::from_value(legacy["id"].clone())?;
+    let legacy_run = due_and_tick(&f, legacy_id, Utc::now() - TimeDelta::seconds(20)).await?;
+    let legacy_detail = wait_state(&f.pool, legacy_run, "started").await;
+    assert!(legacy_detail.get("go").is_none(), "{legacy_detail}");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("select count(*) from inputs where conversation_id=$1")
+            .bind(f.seed.conversation_id)
+            .fetch_one(&f.pool)
+            .await?,
+        1
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("select count(*) from go_chat_bindings where owner_id=$1",)
+            .bind(f.owner())
+            .fetch_one(&f.pool)
+            .await?,
+        0
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn public_create_update_wrappers_keep_embedded_go_intent_and_reject_conflict() -> TestResult {
+    let f = fixture(&[ACC_A], &[(ACC_A, 20)]).await?;
+    let mut req = new_schedule(new_chat_target(f.machine()));
+    req.go_intent = Some(ScheduleGoIntentValue::Explicit {
+        account: ACC_A.into(),
+    });
+    let created = super::create(
+        &f.pool,
+        f.owner(),
+        "wrapper-embedded-create",
+        req.clone(),
+        Utc::now(),
+        Uuid::now_v7(),
+    )
+    .await?;
+    assert_eq!(
+        created.go_intent,
+        Some(ScheduleGoIntentValue::Explicit {
+            account: ACC_A.into()
+        })
+    );
+    assert_eq!(created.go_account.as_deref(), Some(ACC_A));
+    let stored: (Option<String>, Option<String>) =
+        sqlx::query_as("select go_intent,go_account from schedules where id=$1")
+            .bind(created.id)
+            .fetch_one(&f.pool)
+            .await?;
+    assert_eq!(stored, (Some("explicit".into()), Some(ACC_A.into())));
+    let replay = super::create(
+        &f.pool,
+        f.owner(),
+        "wrapper-embedded-create",
+        req.clone(),
+        Utc::now(),
+        Uuid::now_v7(),
+    )
+    .await?;
+    assert_eq!(replay.id, created.id);
+    assert_eq!(replay.revision, 1);
+    let mut changed_req = req.clone();
+    changed_req.go_intent = Some(ScheduleGoIntentValue::Auto);
+    assert!(matches!(
+        super::create(
+            &f.pool,
+            f.owner(),
+            "wrapper-embedded-create",
+            changed_req,
+            Utc::now(),
+            Uuid::now_v7(),
+        )
+        .await,
+        Err(ScheduleError::Conflict(_))
+    ));
+    assert!(matches!(
+        create_with_go_intent(
+            &f.pool,
+            f.owner(),
+            "wrapper-embedded-conflict",
+            req.clone(),
+            ScheduleGoIntent::Auto,
+            Utc::now(),
+            Uuid::now_v7(),
+        )
+        .await,
+        Err(ScheduleError::Invalid("conflicting_go_intent"))
+    ));
+
+    let legacy_req = new_schedule(new_chat_target(f.machine()));
+    assert!(legacy_req.go_intent.is_none());
+    let legacy = super::create(
+        &f.pool,
+        f.owner(),
+        "wrapper-legacy",
+        legacy_req,
+        Utc::now(),
+        Uuid::now_v7(),
+    )
+    .await?;
+    assert_eq!(legacy.go_intent, None);
+    let patch = PatchSchedule {
+        base_revision: legacy.revision,
+        name: Some("Встраиваемый выбор".into()),
+        cron: None,
+        timezone: None,
+        target: None,
+        prompt: None,
+        precheck: None,
+        precheck_timeout_seconds: None,
+        catch_up_minutes: None,
+        overlap: None,
+        title_template: None,
+        go_intent: Some(Some(ScheduleGoIntentValue::Explicit {
+            account: ACC_A.into(),
+        })),
+    };
+    let updated = super::update(
+        &f.pool,
+        f.owner(),
+        legacy.id,
+        "wrapper-embedded-update",
+        patch.clone(),
+        Utc::now(),
+        Uuid::now_v7(),
+    )
+    .await?;
+    assert_eq!(
+        updated.go_intent,
+        Some(ScheduleGoIntentValue::Explicit {
+            account: ACC_A.into()
+        })
+    );
+    assert_eq!(updated.go_account.as_deref(), Some(ACC_A));
+    let update_replay = super::update(
+        &f.pool,
+        f.owner(),
+        legacy.id,
+        "wrapper-embedded-update",
+        patch.clone(),
+        Utc::now(),
+        Uuid::now_v7(),
+    )
+    .await?;
+    assert_eq!(update_replay.id, updated.id);
+    assert_eq!(update_replay.revision, updated.revision);
+    assert!(matches!(
+        update_with_go_intent(
+            &f.pool,
+            f.owner(),
+            ScheduleUpdateRequest {
+                key: "wrapper-update-conflict",
+                id: legacy.id,
+                patch,
+                go_intent: Some(ScheduleGoIntent::Auto),
+                now: Utc::now(),
+                correlation_id: Uuid::now_v7(),
+            },
+        )
+        .await,
+        Err(ScheduleError::Invalid("conflicting_go_intent"))
+    ));
+    let omitted = PatchSchedule {
+        base_revision: updated.revision,
+        name: Some("Имя без смены".into()),
+        cron: None,
+        timezone: None,
+        target: None,
+        prompt: None,
+        precheck: None,
+        precheck_timeout_seconds: None,
+        catch_up_minutes: None,
+        overlap: None,
+        title_template: None,
+        go_intent: None,
+    };
+    let preserved = super::update(
+        &f.pool,
+        f.owner(),
+        legacy.id,
+        "wrapper-update-preserve",
+        omitted,
+        Utc::now(),
+        Uuid::now_v7(),
+    )
+    .await?;
+    assert_eq!(
+        preserved.go_intent,
+        Some(ScheduleGoIntentValue::Explicit {
+            account: ACC_A.into()
+        })
+    );
+    let clear = PatchSchedule {
+        base_revision: preserved.revision,
+        name: None,
+        cron: None,
+        timezone: None,
+        target: None,
+        prompt: None,
+        precheck: None,
+        precheck_timeout_seconds: None,
+        catch_up_minutes: None,
+        overlap: None,
+        title_template: None,
+        go_intent: Some(None),
+    };
+    let cleared = super::update(
+        &f.pool,
+        f.owner(),
+        legacy.id,
+        "wrapper-update-clear",
+        clear,
+        Utc::now(),
+        Uuid::now_v7(),
+    )
+    .await?;
+    assert_eq!(cleared.go_intent, None);
+    assert_eq!(cleared.go_account, None);
     Ok(())
 }
