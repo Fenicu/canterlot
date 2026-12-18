@@ -431,6 +431,8 @@ async fn validate_lifecycle_expectation_in_tx(
     Ok(())
 }
 
+type LegacyAffectedChat = (Uuid, String, Uuid, String, String, String, Option<String>);
+
 /// Затронутые старые чаты выбранной пары: без именованных привязок
 /// `go_chat_bindings`, включая ожидающую смену модели, исторические чаты и
 /// ручные правила на эту пару.
@@ -464,10 +466,10 @@ pub(crate) async fn legacy_go_affected_chats_in_tx(
     let snapshot = crate::quota_snapshot::load_snapshot_in_tx(&mut *conn, owner_id).await?;
     let manual_machines: Vec<Uuid> = manual_scopes.iter().map(|s| s.0).collect();
     let manual_harnesses: Vec<String> = manual_scopes.iter().map(|s| s.1.clone()).collect();
-    let mut conversations: Vec<(Uuid, String, Uuid, String, String, Option<String>)> =
-        sqlx::query_as(
-            "select c.id, c.title, c.machine_id, c.harness,
+    let mut conversations: Vec<LegacyAffectedChat> = sqlx::query_as(
+        "select c.id, c.title, c.machine_id, c.harness,
                 coalesce(nullif(c.pending_settings->>'model',''), c.model),
+                c.model,
                 c.pending_settings->>'model'
            from conversations c
           where c.owner_id=$1
@@ -487,24 +489,36 @@ pub(crate) async fn legacy_go_affected_chats_in_tx(
                    and h.account=$6)
             )
           order by c.created_at, c.id",
-        )
-        .bind(owner_id)
-        .bind(all_scopes.iter().map(|s| s.0).collect::<Vec<_>>())
-        .bind(all_scopes.iter().map(|s| s.1.clone()).collect::<Vec<_>>())
-        .bind(&manual_machines)
-        .bind(&manual_harnesses)
-        .bind(&pair.account)
-        .fetch_all(&mut *conn)
-        .await?;
+    )
+    .bind(owner_id)
+    .bind(all_scopes.iter().map(|s| s.0).collect::<Vec<_>>())
+    .bind(all_scopes.iter().map(|s| s.1.clone()).collect::<Vec<_>>())
+    .bind(&manual_machines)
+    .bind(&manual_harnesses)
+    .bind(&pair.account)
+    .fetch_all(&mut *conn)
+    .await?;
     let mut affected = Vec::new();
-    for (id, title, machine_id, harness, model, pending_model) in conversations.drain(..) {
+    for (id, title, machine_id, harness, model, current_model, pending_model) in
+        conversations.drain(..)
+    {
         let pending = pending_model
             .as_deref()
             .is_some_and(|value| !value.is_empty());
-        let delivery = crate::limits_exemption::resolve_command_from_snapshot(
+        // Текущий ход и ожидающая смена могут относиться к разным парам:
+        // проверяем обе модели, иначе живой старый ход теряется при смене на не-Go.
+        let current = crate::limits_exemption::resolve_command_from_snapshot(
+            &snapshot,
+            owner_id,
+            machine_id,
+            &harness,
+            &current_model,
+            false,
+        );
+        let next = crate::limits_exemption::resolve_command_from_snapshot(
             &snapshot, owner_id, machine_id, &harness, &model, pending,
         );
-        if delivery.pair() == Some(pair) {
+        if current.pair() == Some(pair) || (pending && next.pair() == Some(pair)) {
             affected.push((id, title, machine_id, harness, model));
         }
     }
@@ -615,11 +629,16 @@ pub(crate) async fn legacy_go_idle_blocker_in_tx(
         return Ok(Some("poll_in_flight"));
     }
     if !chats.is_empty() {
+        // owner_lost с незакрытым журналом можно вернуть в running; закрытый
+        // журнал — терминальная история и конверсию не держит.
         let live: bool = sqlx::query_scalar(
             "select exists(
                select 1 from executions e
                 where e.conversation_id = any($1::uuid[])
-                  and e.state in ('created','starting','running','stopping'))",
+                  and (e.state in ('created','starting','running','stopping')
+                       or (e.state = 'owner_lost'
+                           and not exists(select 1 from journal_cursors j
+                                          where j.execution_id = e.id and j.closed))))",
         )
         .bind(chats)
         .fetch_one(&mut *conn)
@@ -656,11 +675,24 @@ pub(crate) async fn legacy_go_idle_blocker_in_tx(
     }
     let ids: Vec<Uuid> = schedules.iter().map(|schedule| schedule.id).collect();
     if !ids.is_empty() {
+        // `started` — и успешный итог; активным его делают незавершённый ввод,
+        // работа сессии или собираемый отчёт, как в политике пересечения.
         let active_runs: bool = sqlx::query_scalar(
             "select exists(
                select 1 from schedule_runs r
+                left join inputs i on i.id = r.input_id
+                left join conversation_derived d on d.conversation_id = r.session_id
                 where r.schedule_id = any($1::uuid[])
-                  and r.state in ('claimed','prechecking','started'))",
+                  and (r.state in ('claimed','prechecking')
+                       or (r.state = 'started'
+                           and case when r.detail ? 'report'
+                                then exists(select 1 from routine_reports rr
+                                             where rr.run_id = r.id and rr.state = 'pending')
+                                else (i.state in ('queued','dispatched','on_machine',
+                                                  'transmitting','acceptance_unconfirmed')
+                                      or d.activity_state in ('working','waiting_for_user',
+                                                               'stalled'))
+                                end)))",
         )
         .bind(&ids)
         .fetch_one(&mut *conn)
