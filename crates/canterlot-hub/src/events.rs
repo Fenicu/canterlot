@@ -475,6 +475,7 @@ pub const CLIENT_KINDS: &[&str] = &[
     "spawn_whitelist_changed",
     "spawn_queue_changed",
     "limits_changed",
+    "limits_pair_invalidated",
     "limits_providers_changed",
     "provider_status_changed",
     "limit_reached",

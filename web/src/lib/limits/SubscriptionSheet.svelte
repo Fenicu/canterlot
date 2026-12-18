@@ -88,9 +88,20 @@
           {/each}
         </div>
       {/if}
+      {#if pair.poll}
+        <div class="block poll" data-poll>
+          <p class="poll-line">Опрашивает: {pair.poll.poller ?? 'не назначен'}</p>
+          <p class="poll-line">Расходуют: {pair.poll.consumers.length ? pair.poll.consumers.map((item) => item.label).join(', ') : 'нет объявленных харнессов'}</p>
+          {#if pair.poll.started}<p class="poll-line">Запрос начат: {pair.poll.started}</p>{/if}
+          {#if pair.poll.fetched}<p class="poll-line">Ответ воркера: {pair.poll.fetched}</p>{/if}
+          {#if pair.poll.received}<p class="poll-line">Получен хабом: {pair.poll.received}</p>{/if}
+          {#if pair.poll.inFlight}<p class="poll-line">Идёт опрос…</p>{/if}
+          {#if pair.poll.failure}<p class="poll-line poll-failure" data-poll-failure>Ошибка опроса: {pair.poll.failure}{pair.poll.failureTime ? ` · ${pair.poll.failureTime}` : ''}{pair.poll.retryText ? ` · ${pair.poll.retryText}` : ''}</p>{/if}
+        </div>
+      {/if}
       {#each pair.windows as window (window.id)}
         <div class="block" data-window={window.id} data-state={window.state} data-tone={window.tone}>
-          <div class="row"><span>{window.label}</span><b>{value(window)}</b></div>
+          <div class="row"><span>{window.label}{#if window.meter.limited}<span class="limited" data-window-status="rate_limited">&#32;· ограничено</span>{/if}</span><b>{value(window)}</b></div>
           {#if window.state === 'live' || window.state === 'stale'}
             <span class="gauge"><Gauge value={window.meter.fill} tone={window.tone} quiet dim={window.state === 'stale'} label="{pair.name}, {window.label}" /></span>
           {/if}
@@ -147,6 +158,9 @@
   .meta { display: flex; flex-wrap: wrap; gap: var(--s1) var(--s4); margin: var(--s3) var(--s0) var(--s0); color: var(--muted); font-size: var(--fs-sm); }
   .forecast[data-before] { color: var(--warning); }
   .line { color: var(--secondary); font-size: var(--fs-meta); overflow-wrap: anywhere; }
+  .poll-line { margin: var(--s0); color: var(--secondary); font-size: var(--fs-sm); overflow-wrap: anywhere; }
+  .poll-failure { color: var(--warning); }
+  .limited { color: var(--danger); font-weight: var(--weight-semibold); }
   ul { list-style: none; color: var(--secondary); font-size: var(--fs-meta); }
   .when { color: var(--secondary); text-align: end; }
   .history { display: inline-flex; align-items: center; min-height: var(--target); color: var(--accent-link); }

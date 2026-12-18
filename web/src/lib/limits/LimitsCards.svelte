@@ -25,8 +25,8 @@
               <b>{window.meter.text}</b>
             </span>
           {/each}
-          {#if pair.status || pair.reserve || pair.estimated}
-            <span class="marks" aria-hidden="true">{[pair.status?.text, pair.reserve ? 'резерв' : '', pair.estimated ? 'оценка' : ''].filter(Boolean).join(' · ')}</span>
+          {#if pair.status || pair.reserve || pair.estimated || pair.poll?.failure}
+            <span class="marks" aria-hidden="true">{[pair.status?.text, pair.reserve ? 'резерв' : '', pair.estimated ? 'оценка' : '', pair.poll?.failure ? 'ошибка опроса' : ''].filter(Boolean).join(' · ')}</span>
           {/if}
           {#if note}<span class="note" data-note={note.kind} data-tone={note.tone} aria-hidden="true">{note.brief}</span>{/if}
         </button>

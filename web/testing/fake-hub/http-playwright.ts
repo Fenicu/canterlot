@@ -2011,6 +2011,18 @@ export async function installChatRoutes(page: Page, hub: FakeHub, api: FakeHubAp
     await route.fulfill({ headers: headers(), json: { subscriptions: api.subscriptions } });
   });
 
+  await page.route(/\/api\/v1\/limits(?:\?|$)/, async (route) => {
+    if (route.request().method() !== 'GET') return route.fallback();
+    const url = new URL(route.request().url());
+    const provider = url.searchParams.get('provider');
+    const account = url.searchParams.get('account');
+    const rows = api.limits.filter((row) =>
+      (!provider || row.provider === provider)
+      && (!account || (row.account ?? 'owner') === account)
+    );
+    await route.fulfill({ headers: headers(), json: rows });
+  });
+
   await page.route('**/api/v1/limit-display', async (route) => {
     const method = route.request().method();
     if (method === 'GET') {

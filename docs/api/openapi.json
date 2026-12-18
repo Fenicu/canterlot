@@ -12358,6 +12358,26 @@
           "limits"
         ],
         "operationId": "get__api_v1_limits",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "query",
+            "description": "Только этот провайдер.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "account",
+            "in": "query",
+            "description": "Только эта учётная запись провайдера.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Текущие лимиты провайдеров, чьи харнессы есть в каталоге машин владельца",
@@ -23111,6 +23131,105 @@
           }
         }
       },
+      "DirectConsumerView": {
+        "type": "object",
+        "required": [
+          "machine_id",
+          "machine_name",
+          "harness"
+        ],
+        "properties": {
+          "harness": {
+            "type": "string"
+          },
+          "machine_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "machine_name": {
+            "type": "string"
+          }
+        }
+      },
+      "DirectPollView": {
+        "type": "object",
+        "required": [
+          "consumers",
+          "in_flight"
+        ],
+        "properties": {
+          "consumers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DirectConsumerView"
+            },
+            "description": "Машины и харнессы, объявленные доступными для пары."
+          },
+          "fetched_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Время получения ответа воркером (`fetched_at`) и хабом (`received_at`)."
+          },
+          "in_flight": {
+            "type": "boolean",
+            "description": "Есть незавершённая попытка опроса."
+          },
+          "last_failure": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GoPollFailureView",
+                "description": "Типизированный сбой последней попытки; `null` — последний опрос успешен."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "last_failure_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "poller_machine_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Машина, назначенная опросчиком пары; `null` — источник ещё не назначен."
+          },
+          "poller_machine_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "received_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "retry_after_seconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "started_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Время начала запроса последнего успешного опроса по часам хаба."
+          }
+        }
+      },
       "DiskView": {
         "type": "object",
         "required": [
@@ -24023,6 +24142,19 @@
             "description": "У какого-то хода фактов нет или они обрезаны."
           }
         }
+      },
+      "GoPollFailureView": {
+        "type": "string",
+        "description": "Типизированный сбой прямого опроса без ключей, путей и текста ответа.",
+        "enum": [
+          "no_key",
+          "unauthorized",
+          "access_not_confirmed",
+          "rate_limited",
+          "unavailable",
+          "invalid_response",
+          "binding_conflict"
+        ]
       },
       "GoalBody": {
         "type": "object",
@@ -31911,6 +32043,16 @@
               "$ref": "#/components/schemas/Point"
             }
           },
+          "monthly": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/Point"
+            },
+            "description": "Месячная история; поля нет у старого ответа."
+          },
           "provider": {
             "type": "string"
           },
@@ -32084,6 +32226,17 @@
           "data_confidence": {
             "$ref": "#/components/schemas/DataConfidence",
             "description": "`estimated`, когда CodexBar вывел расход из локальных журналов, иначе `exact`."
+          },
+          "direct": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DirectPollView",
+                "description": "Прямой опрос OpenCode Go; поля нет у прежнего режима без именованных профилей."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "five_hour": {
             "oneOf": [
@@ -36744,6 +36897,14 @@
           }
         }
       },
+      "WindowStatusView": {
+        "type": "string",
+        "description": "Явный статус окна из прямого снимка OpenCode Go.",
+        "enum": [
+          "ok",
+          "rate_limited"
+        ]
+      },
       "WindowView": {
         "type": "object",
         "required": [
@@ -36770,6 +36931,17 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "status": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/WindowStatusView",
+                "description": "Статус окна прямого опроса; поля нет у прежнего канала."
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "used_pct": {

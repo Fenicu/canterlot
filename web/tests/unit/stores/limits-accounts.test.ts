@@ -176,9 +176,9 @@ describe("account label on the strip", () => {
     expect(strip.rows.map((item) => item.label)).toEqual(["Claude", "OpenCode"]);
   });
 
-  it("a_single_non_owner_account_has_no_label_either", () => {
+  it("a_single_named_account_stays_identifiable", () => {
     const strip = limitStrip(rows([["opencode", "b-opencode"]]), NOW, DEFAULT_LIMIT_THRESHOLDS);
-    expect(strip.rows.map((item) => item.label)).toEqual(["OpenCode"]);
+    expect(strip.rows.map((item) => item.label)).toEqual(["OpenCode · b-opencode"]);
   });
 
   it("two_accounts_of_one_provider_are_labelled_and_the_owner_comes_first", () => {

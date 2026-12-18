@@ -10,11 +10,15 @@ export interface WindowForecast {
   before_reset: boolean;
 }
 
+export type LimitWindowStatus = "ok" | "rate_limited";
+
 export interface LimitWindow {
   used_permille: number;
   resets_at: string | null;
   observed_at: string;
   forecast?: WindowForecast | null;
+  /** Явный статус окна прямого опроса OpenCode Go; у прежних каналов поля нет. */
+  status?: LimitWindowStatus | null;
 }
 
 export type ProviderStatusLevel = "ok" | "degraded" | "maintenance" | "partial_outage" | "major_outage" | "unknown";
@@ -66,7 +70,10 @@ export function multiAccountProviders(items: { provider: string; account?: strin
     known.add(accountOf(item));
     accounts.set(item.provider, known);
   }
-  return new Set([...accounts].filter(([, known]) => known.size > 1).map(([provider]) => provider));
+  // Именованная запись остаётся узнаваемой и без второй записи; прежний owner один — без суффикса.
+  return new Set([...accounts]
+    .filter(([, known]) => known.size > 1 || [...known].some((account) => account !== OWNER_ACCOUNT))
+    .map(([provider]) => provider));
 }
 
 /** «OpenCode · b-opencode» у провайдера с несколькими записями, иначе просто «OpenCode». */
@@ -86,6 +93,27 @@ export interface MachineCredential {
 export interface MachineCredits extends ProviderCredits {
   machine_id: string;
   machine_name: string;
+}
+
+export type GoPollFailure = "no_key" | "unauthorized" | "access_not_confirmed" | "rate_limited" | "unavailable" | "invalid_response" | "binding_conflict";
+
+export interface GoPollConsumer {
+  machine_id: string;
+  machine_name: string;
+  harness: string;
+}
+
+export interface GoDirectPoll {
+  poller_machine_id: string | null;
+  poller_machine_name: string | null;
+  consumers: GoPollConsumer[];
+  started_at: string | null;
+  fetched_at: string | null;
+  received_at: string | null;
+  last_failure_at: string | null;
+  last_failure: GoPollFailure | null;
+  retry_after_seconds: number | null;
+  in_flight: boolean;
 }
 
 export interface ProviderLimits {
@@ -114,6 +142,8 @@ export interface ProviderLimits {
   machine_credentials?: MachineCredential[];
   /** Сбросы лимитов по машинам. */
   machine_credits?: MachineCredits[];
+  /** Прямой опрос OpenCode Go; поля нет у прежнего режима без именованных профилей. */
+  direct?: GoDirectPoll | null;
 }
 
 /** Сброс лимитов, подаренный провайдером: заголовок и срок, когда он сгорит. */
@@ -318,6 +348,8 @@ export interface MeterView {
   tone: MeterTone;
   /** Сброс окна уже прошёл или показание старше порога. */
   stale: boolean;
+  /** Провайдер явно пометил окно как ограниченное (`rate_limited`). */
+  limited: boolean;
   /** «через 2 ч 15 мин» до сброса; у устаревшего окна и после сброса пусто. */
   reset: string;
   /** Без «через» для узкой раскрытой полосы: «2 ч 15 мин». */
@@ -424,6 +456,7 @@ const NOT_SEEN: MeterView = {
   text: NO_LIMIT_DATA,
   tone: "normal",
   stale: false,
+  limited: false,
   reset: "",
   resetSpan: "",
   resetShort: "",
@@ -452,13 +485,15 @@ export function windowText(
   const remaining = remainingPct(window.used_permille);
   const resetShown = !stale && Number.isFinite(resetAt);
   const left = resetAt - now;
+  const limited = window.status === "rate_limited";
   return {
     absent: false,
     known: true,
     fill: remaining,
     text: stale ? STALE_DATA : remainingText(window.used_permille),
-    tone: stale ? "normal" : meterTone(remaining, options?.thresholds),
+    tone: limited ? "danger" : stale ? "normal" : meterTone(remaining, options?.thresholds),
     stale,
+    limited,
     reset: resetShown ? untilText(left) : "",
     resetSpan: resetShown ? spanText(left) : "",
     resetShort: resetShown ? untilShort(left) : "",

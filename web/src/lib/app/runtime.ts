@@ -1,6 +1,7 @@
 import {
   me,
   eventsRange,
+  getLimits,
   listUpdates,
   snapshotConversations,
   snapshotMachines,
@@ -180,6 +181,8 @@ export async function createRuntime(deps: RuntimeDeps): Promise<Runtime> {
           return { events: body.events ?? [], head: body.head ?? after };
         },
       },
+      reloadLimits: async (provider, account) =>
+        (await getLimits({ provider, account })).data as unknown as ListSnapshot["limits"],
     });
     list.onDeleted((id) => {
       journal.discardConversation(id);

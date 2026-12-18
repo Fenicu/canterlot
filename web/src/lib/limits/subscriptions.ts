@@ -24,6 +24,7 @@ import { paymentDate, paymentMarker, type ProviderBillingView } from '#lib/scree
 import { fmt } from '#lib/format/ru.js';
 import type { LimitDisplay, Subscription, WindowId } from './api.js';
 import { orderedSubscriptions } from './display.js';
+import { directPollStale, directPollView, type PairPoll } from './direct.js';
 import { displayName, subscriptionPlan } from './names.js';
 import {
   catalogWarnings,
@@ -109,6 +110,8 @@ export interface Pair {
   /** «обновлено 13:02»; пусто — показаний нет. */
   updated: string;
   updatedAt: number;
+  /** Прямой опрос OpenCode Go; `null` у прежнего канала и без именованных профилей. */
+  poll: PairPoll | null;
 }
 
 export interface Summary {
@@ -153,7 +156,7 @@ function windowViews(subscription: Subscription, row: ProviderLimits | null, now
     const seen = view?.[METER[id]] ?? null;
     if (!listed && !seen?.known) return [];
     const meter: MeterView = seen ?? {
-      absent: false, known: false, fill: 0, text: 'нет данных', tone: 'normal', stale: false,
+      absent: false, known: false, fill: 0, text: 'нет данных', tone: 'normal', stale: false, limited: false,
       reset: '', resetSpan: '', resetShort: '', resetLong: '', resetAt: Number.NaN, forecast: null, observedAt: Number.NaN
     };
     const state: WindowState = meter.absent ? 'absent' : !meter.known ? 'unknown' : meter.stale ? 'stale' : 'live';
@@ -224,6 +227,38 @@ function notesOf(pair: Pair, row: ProviderLimits | null, input: OverviewInput): 
     }
   }
   return notes.sort(urgency);
+}
+
+function pairWarnings(pair: Pair, row: ProviderLimits | null, input: OverviewInput): WarningView[] {
+  if (!row?.direct || !pair.poll) return [];
+  const warnings: WarningView[] = [];
+  const { poll } = pair;
+  if (poll.failure) {
+    const detail = [
+      poll.failureTime ? `последняя ошибка ${poll.failureTime}` : '',
+      poll.retryText
+    ].filter(Boolean).join(' · ');
+    warnings.push({
+      key: `poll:${pair.key}`, subscription: pair.id, pairKey: pair.key, kind: 'poll',
+      text: `${pair.name}: ошибка опроса — ${poll.failure}`, detail, tone: 'warning'
+    });
+  }
+  if (directPollStale(poll, input.now, input.thresholds.stale_after_secs * 1000)) {
+    warnings.push({
+      key: `stale:${pair.key}`, subscription: pair.id, pairKey: pair.key, kind: 'stale',
+      text: `${pair.name}: последний успешный запрос опроса устарел`,
+      detail: poll.started ? `запрос начат ${poll.started}` : '', tone: 'warning'
+    });
+  }
+  for (const item of pair.windows) {
+    if (!item.meter.limited) continue;
+    warnings.push({
+      key: `window:${pair.key}:${item.id}`, subscription: pair.id, pairKey: pair.key, kind: 'window',
+      text: `${pair.name}: ${item.label.toLocaleLowerCase('ru-RU')} ограничено провайдером`,
+      detail: '', tone: 'danger'
+    });
+  }
+  return warnings;
 }
 
 function summaryOf(main: Pair[], note: Note | null): Summary | null {
@@ -303,12 +338,19 @@ export function buildOverview(input: OverviewInput): Overview {
         credits: row ? accountCreditEntries(row) : [],
         payment: null,
         updated: updatedAt ? `обновлено ${dayClock(updatedAt, now)}` : '',
-        updatedAt
+        updatedAt,
+        poll: directPollView(row?.direct, now)
       };
     });
     for (const pair of built) {
-      pair.notes = notesOf(pair, rowOf.get(pair.key) ?? null, input);
-      addWarning(consoleWarning(pair.id, statusLabel, rowOf.get(pair.key)?.status));
+      const row = rowOf.get(pair.key) ?? null;
+      pair.notes = notesOf(pair, row, input);
+      for (const warning of pairWarnings(pair, row, input)) addWarning(warning);
+      addWarning(consoleWarning(pair.id, statusLabel, row?.status));
+      if ((pair.poll?.failure || pair.stale
+        || directPollStale(pair.poll, now, thresholds.stale_after_secs * 1000)) && pair.tone === 'normal') {
+        pair.tone = 'warning';
+      }
     }
     const payer = built.find((pair) => pair.hasData) ?? built[0];
     if (payer && payment) {

@@ -1,3 +1,4 @@
+import { directPollView, type PairPoll } from "#lib/limits/direct.js";
 import {
   accountRank,
   accountCreditEntries,
@@ -52,6 +53,8 @@ export interface LimitRow {
   creditLines: CreditsLine[];
   /** Каждый сброс со сроком: полный экран лимитов перечисляет их поимённо. */
   creditList: CreditEntry[];
+  /** Прямой опрос OpenCode Go: опросчик, потребители, возраст и сбой; `null` у прежнего канала. */
+  poll: PairPoll | null;
 }
 
 export interface LimitStrip {
@@ -91,8 +94,12 @@ export function limitStrip(
     view: limitView(provider, now, cfg),
   }));
   let tone: LimitStrip["tone"] = "default";
-  for (const { view } of views) {
-    if (TONE_RANK[view.tone] > TONE_RANK[tone]) tone = view.tone;
+  for (const { provider, view } of views) {
+    const started = provider.direct?.started_at ? Date.parse(provider.direct.started_at) : Number.NaN;
+    const unhealthy = Boolean(provider.direct?.last_failure)
+      || (Number.isFinite(started) && now - started > cfg.stale_after_secs * 1000);
+    const effective = unhealthy && view.tone === "default" ? "warning" : view.tone;
+    if (TONE_RANK[effective] > TONE_RANK[tone]) tone = effective;
   }
   const seen = views
     .flatMap(({ view }) => [view.five.observedAt, view.week.observedAt, view.fable?.observedAt ?? Number.NaN])
@@ -140,6 +147,7 @@ function limitRow(
     credentials: accountCredentialLines(provider, label, now),
     creditLines: accountCreditLines(provider, label, now),
     creditList: accountCreditEntries(provider),
+    poll: directPollView(provider.direct, now),
   };
 }
 

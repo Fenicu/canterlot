@@ -39,6 +39,8 @@ export interface WindowRow {
   forecast: ForecastView | null;
   /** Остаток без слова: «4%», «<1%» или «устарело». */
   pct: string;
+  /** Провайдер явно пометил окно как ограниченное (`rate_limited`). */
+  limited: boolean;
 }
 
 /** Сброс лимитов на полном экране: заголовок и, если срок есть, когда он сгорит. */
@@ -90,13 +92,22 @@ export function currentBlocks(
         value: meter.stale ? meter.text : `осталось ${meter.text}`,
         tone: meter.tone, stale: meter.stale, pct: meter.text,
         reset: resetPhrase(meter.reset), resetShort: meter.resetShort, resetAt: meter.resetAt,
-        resetLong: meter.resetLong ? `сброс ${meter.resetLong}` : '', forecast: meter.forecast
+        resetLong: meter.resetLong ? `сброс ${meter.resetLong}` : '', forecast: meter.forecast,
+        limited: meter.limited
       }));
-    const markers = [row.estimated ? 'оценка' : '', row.reserve ? 'резерв недели' : ''].filter(Boolean);
+    const markers = [
+      row.estimated ? 'оценка' : '',
+      row.reserve ? 'резерв недели' : '',
+      row.poll?.failure ? 'ошибка опроса' : ''
+    ].filter(Boolean);
     const lead = leadWindow(windows);
+    const started = row.poll?.startedAt ?? Number.NaN;
+    const pollStale = Number.isFinite(started) && now - started > cfg.stale_after_secs * 1000;
+    const unhealthy = Boolean(row.poll?.failure) || pollStale;
+    const tone = unhealthy && (!lead || lead.tone === "normal") ? "warning" : lead?.tone ?? "normal";
     const seenAt = Math.max(...meters.flatMap(([, meter]) => meter && Number.isFinite(meter.observedAt) ? [meter.observedAt] : []));
     return {
-      provider: row.provider, account: row.account, key: row.key, named: row.named, label: row.label, windows, empty: windows.length === 0, markers, reserve: row.reserve, lead,
+      provider: row.provider, account: row.account, key: row.key, named: row.named, label: row.label, windows, empty: windows.length === 0, markers, reserve: row.reserve, lead, tone,
       /** Все окна устарели: крупного числа нет, вместо него время последнего показания. */
       stale: windows.length > 0 && !lead,
       seen: Number.isFinite(seenAt) ? `показание ${dayClock(seenAt, now)}` : '',
@@ -109,6 +120,8 @@ export function currentBlocks(
       catalogWarnings: attachCatalog ? catalog : [],
       /** Конец входа по машинам: дата, предупреждение или «закончился»; у нескольких машин — с именем машины. */
       credentials: row.credentials,
+      /** Прямой опрос OpenCode Go: опросчик, потребители, возраст и сбой; `null` у прежнего канала. */
+      poll: row.poll,
       /** Сбросы лимитов: каждый поимённо, со сроком сгорания; у нескольких машин — с именем машины. */
       credits: row.creditList.map((credit, index) => ({
         key: index,

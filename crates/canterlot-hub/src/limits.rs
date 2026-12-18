@@ -170,6 +170,8 @@ pub struct ProviderLimits {
     /// Публичный статус провайдера; `None`, пока хаб его не опрашивал.
     #[serde(skip)]
     pub status: Option<crate::provider_status::Status>,
+    /// Прямой опрос OpenCode Go: опросчик, потребители, времена, сбой и активная попытка.
+    pub direct: Option<DirectPoll>,
 }
 impl ProviderLimits {
     /// У пары есть хоть одно окно лимита. Pi лимитов не отдаёт: его строка, созданная
@@ -193,6 +195,44 @@ pub struct WindowState {
     pub observed_at: DateTime<Utc>,
     /// Прогноз по темпу; `None` — данных мало или окно без времени сброса.
     pub forecast: Option<crate::limits_forecast::Forecast>,
+    /// Явный статус окна прямого опроса; `None` у прежнего канала.
+    #[serde(skip)]
+    pub status: Option<crate::go_usage::WindowStatus>,
+}
+
+/// Машина, назначенная опросчиком пары.
+#[derive(Clone, Debug, Serialize)]
+pub struct DirectMachine {
+    pub machine_id: Uuid,
+    pub machine_name: String,
+}
+
+/// Машина и харнесс, объявленные потребителями пары.
+#[derive(Clone, Debug, Serialize)]
+pub struct DirectConsumer {
+    pub machine_id: Uuid,
+    pub machine_name: String,
+    pub harness: String,
+}
+
+/// Типизированный сбой последней попытки прямого опроса без ключей и путей.
+#[derive(Clone, Debug, Serialize)]
+pub struct DirectFailure {
+    pub code: String,
+    pub at: DateTime<Utc>,
+    pub retry_after_seconds: Option<u32>,
+}
+
+/// Данные прямого опроса пары для чтения владельцем.
+#[derive(Clone, Debug, Serialize)]
+pub struct DirectPoll {
+    pub poller: Option<DirectMachine>,
+    pub consumers: Vec<DirectConsumer>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub fetched_at: Option<DateTime<Utc>>,
+    pub received_at: Option<DateTime<Utc>>,
+    pub failure: Option<DirectFailure>,
+    pub in_flight: bool,
 }
 
 /// Машина `pc.machine_id` относится к учётной записи `$3` провайдера `pc.provider`: её харнесс
@@ -771,6 +811,31 @@ pub(crate) async fn emit_changed(
             .await?;
         }
     }
+    Ok(())
+}
+/// Адресный сигнал перечитать пару через `GET /api/v1/limits?provider=...&account=...`.
+/// Старые события `limits_changed` остаются для прежних клиентов без изменений.
+pub(crate) async fn emit_pair_invalidated(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    account: &str,
+    correlation_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    if !canterlot_proto::limits::valid_account(account) {
+        return Ok(());
+    }
+    events::append(
+        conn,
+        NewEvent {
+            scope: Scope::Conversations { owner_id },
+            kind: "limits_pair_invalidated",
+            conversation_id: None,
+            execution_id: None,
+            payload: json!({"provider": "opencode", "account": account}),
+            correlation_id,
+        },
+    )
+    .await?;
     Ok(())
 }
 /// Записать успешный прямой снимок в проекцию и историю и провести его через
@@ -1777,6 +1842,7 @@ async fn window_state(
         resets_at,
         observed_at,
         forecast,
+        status: None,
     }))
 }
 
@@ -1866,6 +1932,7 @@ pub async fn current_for(
             machine_credentials: Vec::new(),
             machine_credits: Vec::new(),
             status,
+            direct: None,
         });
     }
     Ok(out)
@@ -2040,19 +2107,297 @@ pub async fn shown(
     conn: &mut PgConnection,
     owner_id: Uuid,
 ) -> Result<Vec<ProviderLimits>, sqlx::Error> {
+    shown_filtered(conn, owner_id, None, None).await
+}
+
+/// То же с необязательным фильтром пары: его использует клиент после адресной
+/// инвалидации, чтобы перечитать одну пару без обхода всех окон и пар.
+pub async fn shown_filtered(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    provider_filter: Option<&str>,
+    account_filter: Option<&str>,
+) -> Result<Vec<ProviderLimits>, sqlx::Error> {
     let offered = offered_accounts(&mut *conn, owner_id).await?;
-    let mut rows: Vec<ProviderLimits> = current(conn)
-        .await?
-        .into_iter()
-        .filter(|p| {
-            offered
-                .iter()
-                .any(|(provider, account)| *provider == p.provider && *account == p.account)
-        })
+    let matches = |provider: &str, account: &str| {
+        provider_filter.is_none_or(|wanted| wanted == provider)
+            && account_filter.is_none_or(|wanted| wanted == account)
+    };
+    let offered_matching: Vec<(String, String)> = offered
+        .iter()
+        .filter(|(provider, account)| matches(provider, account))
+        .cloned()
         .collect();
+    if offered_matching.is_empty() {
+        return Ok(Vec::new());
+    }
+    let only = match (provider_filter, account_filter) {
+        (Some(provider), Some(account))
+            if offered_matching
+                .iter()
+                .any(|(p, a)| p == provider && a == account) =>
+        {
+            Some((provider, account))
+        }
+        _ => None,
+    };
+    let mut rows: Vec<ProviderLimits> = match only {
+        Some((provider, account)) => current_for(&mut *conn, Some((provider, account))).await?,
+        None => current(&mut *conn).await?,
+    }
+    .into_iter()
+    .filter(|p| {
+        offered_matching
+            .iter()
+            .any(|(provider, account)| *provider == p.provider && *account == p.account)
+    })
+    .collect();
     // У Pi нет понятия лимитов: его пустая строка только сбивает полосу и отчёт,
     // а с первым окном строка вернётся сама.
     rows.retain(|row| row.provider != "pi" || row.has_windows());
+
+    let now = Utc::now();
+    // Прямые пары OpenCode Go определяются текущим режимом жизненного цикла пары,
+    // а не историческими state/snapshot после возврата в прежний канал.
+    let mut named_pairs: Vec<(String, Option<Uuid>)> = Vec::new();
+    for (provider, account) in &offered_matching {
+        if provider != "opencode" {
+            continue;
+        }
+        let lifecycle: Option<(String, Option<Uuid>)> = sqlx::query_as(
+            "select mode, polling_machine_id from quota_pair_lifecycle
+              where owner_id=$1 and provider='opencode' and account=$2",
+        )
+        .bind(owner_id)
+        .bind(account)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some((mode, polling_machine)) = lifecycle
+            && mode == "named"
+        {
+            named_pairs.push((account.clone(), polling_machine));
+        }
+    }
+    let opencode_status = match rows
+        .iter()
+        .find(|row| row.provider == "opencode")
+        .and_then(|row| row.status.clone())
+    {
+        Some(status) => Some(status),
+        None if !named_pairs.is_empty() => crate::provider_status::load_all(&mut *conn, now)
+            .await?
+            .get("opencode")
+            .cloned(),
+        None => None,
+    };
+    for (account, _) in &named_pairs {
+        if rows
+            .iter()
+            .any(|row| row.provider == "opencode" && row.account == *account)
+        {
+            continue;
+        }
+        rows.push(ProviderLimits {
+            provider: "opencode".into(),
+            account: account.clone(),
+            plan: plan(&mut *conn, "opencode", account).await?,
+            weekly: None,
+            five_hour: None,
+            monthly: None,
+            weekly_fable: None,
+            weekly_reserve_active: false,
+            weekly_reserve_resets_at: None,
+            five_hour_absent: false,
+            five_hour_absent_at: None,
+            data_confidence: DataConfidence::Exact,
+            credential_expires_at: None,
+            credits: None,
+            machine_credentials: Vec::new(),
+            machine_credits: Vec::new(),
+            status: opencode_status.clone(),
+            direct: None,
+        });
+    }
+    rows.sort_by(|left, right| {
+        (left.provider.as_str(), left.account.as_str())
+            .cmp(&(right.provider.as_str(), right.account.as_str()))
+    });
+    for (account, polling_machine) in named_pairs {
+        let Some(row) = rows
+            .iter_mut()
+            .find(|row| row.provider == "opencode" && row.account == account)
+        else {
+            continue;
+        };
+        let state = crate::go_usage::load_poll_state_in_tx(&mut *conn, owner_id, &account).await?;
+        let snapshot =
+            crate::go_usage::load_latest_snapshot_in_tx(&mut *conn, owner_id, &account).await?;
+        let declarations: Vec<(Uuid, String, Uuid, Uuid, String)> = sqlx::query_as(
+            "select s.machine_id, m.name, s.profile_id, s.binding_revision, s.source_state
+               from go_profile_sources s
+               join machines m on m.id=s.machine_id
+              where m.owner_id=$1 and s.account=$2
+              order by s.machine_id",
+        )
+        .bind(owner_id)
+        .bind(&account)
+        .fetch_all(&mut *conn)
+        .await?;
+        let authoritative = match (polling_machine, declarations.as_slice()) {
+            (Some(machine), [declaration])
+                if declaration.0 == machine && declaration.4 == "ready" =>
+            {
+                Some((
+                    declaration.0,
+                    declaration.1.clone(),
+                    declaration.2,
+                    declaration.3,
+                ))
+            }
+            _ => None,
+        };
+        // Позднее состояние опроса от прежней ревизии/машины не считается текущим:
+        // иначе старый опросчик и его снимок выглядели бы действующими.
+        let state_matches = state
+            .as_ref()
+            .and_then(|state| state.source)
+            .is_none_or(|source| {
+                authoritative
+                    .as_ref()
+                    .is_some_and(|(machine, _, profile, revision)| {
+                        source.machine_id == *machine
+                            && source.profile_id == *profile
+                            && source.binding_revision == *revision
+                    })
+            });
+        let effective_source = if state_matches { authoritative } else { None };
+        let poller = effective_source
+            .as_ref()
+            .map(|(machine_id, machine_name, _, _)| DirectMachine {
+                machine_id: *machine_id,
+                machine_name: machine_name.clone(),
+            });
+        let consumers: Vec<(Uuid, String, String)> = if effective_source.is_some() {
+            sqlx::query_as(
+                "select l.machine_id, m.name, l.harness
+                   from go_launch_declarations l
+                   join machines m on m.id=l.machine_id
+                   join go_profile_sources s
+                     on s.machine_id=l.machine_id and s.account=l.account
+                    and s.profile_id=l.profile_id
+                    and s.binding_revision=l.binding_revision
+                  where m.owner_id=$1 and l.account=$2 and l.catalog_state='ready'
+                  order by m.name, l.machine_id, l.harness",
+            )
+            .bind(owner_id)
+            .bind(&account)
+            .fetch_all(&mut *conn)
+            .await?
+        } else {
+            Vec::new()
+        };
+        let valid_snapshot = snapshot.as_ref().filter(|snapshot| {
+            let Some((machine_id, _, profile_id, revision)) = effective_source.as_ref() else {
+                return false;
+            };
+            let Some(state) = state.as_ref() else {
+                return false;
+            };
+            snapshot.machine_id == *machine_id
+                && snapshot.profile_id == *profile_id
+                && snapshot.binding_revision == *revision
+                && snapshot.attempt > 0
+                && snapshot.attempt <= state.latest_attempt
+                && state.last_success_attempt == Some(snapshot.attempt)
+        });
+        let provider = row.provider.clone();
+        let account_key = row.account.clone();
+        if let Some(snapshot) = valid_snapshot {
+            row.five_hour = Some(
+                direct_window_state(
+                    &mut *conn,
+                    &provider,
+                    &account_key,
+                    Window::FiveHour,
+                    snapshot,
+                    now,
+                )
+                .await?,
+            );
+            row.weekly = Some(
+                direct_window_state(
+                    &mut *conn,
+                    &provider,
+                    &account_key,
+                    Window::Weekly,
+                    snapshot,
+                    now,
+                )
+                .await?,
+            );
+            row.monthly = Some(
+                direct_window_state(
+                    &mut *conn,
+                    &provider,
+                    &account_key,
+                    Window::Monthly,
+                    snapshot,
+                    now,
+                )
+                .await?,
+            );
+            row.weekly_fable = None;
+            row.five_hour_absent = false;
+        } else {
+            // У именованной пары нет действительного снимка текущего источника:
+            // старые окна проекции provider_limits не выдаются за её данные.
+            row.five_hour = None;
+            row.weekly = None;
+            row.monthly = None;
+            row.weekly_fable = None;
+            row.five_hour_absent = false;
+        }
+        let failure = if effective_source.is_some() {
+            state.as_ref().and_then(|state| {
+                let failure = state.last_failure.as_ref()?;
+                if state
+                    .last_success_attempt
+                    .is_some_and(|success| failure.attempt < success)
+                {
+                    return None;
+                }
+                Some(DirectFailure {
+                    code: failure.code.clone(),
+                    at: failure.at,
+                    retry_after_seconds: failure.retry_after_seconds,
+                })
+            })
+        } else {
+            None
+        };
+        let started_at = valid_snapshot.map(|snapshot| snapshot.hub_started_at);
+        let fetched_at = valid_snapshot.map(|snapshot| snapshot.worker_fetched_at);
+        let received_at = valid_snapshot.map(|snapshot| snapshot.hub_received_at);
+        row.direct = Some(DirectPoll {
+            poller,
+            consumers: consumers
+                .into_iter()
+                .map(|(machine_id, machine_name, harness)| DirectConsumer {
+                    machine_id,
+                    machine_name,
+                    harness,
+                })
+                .collect(),
+            started_at,
+            fetched_at,
+            received_at,
+            failure,
+            in_flight: effective_source.is_some()
+                && state
+                    .as_ref()
+                    .is_some_and(|state| state.outstanding.is_some()),
+        });
+    }
     for row in &mut rows {
         row.credential_expires_at =
             credential_expires_at(&mut *conn, owner_id, &row.provider, &row.account).await?;
@@ -2063,6 +2408,42 @@ pub async fn shown(
             machine_credits(&mut *conn, owner_id, &row.provider, &row.account).await?;
     }
     Ok(rows)
+}
+
+async fn direct_window_state(
+    conn: &mut PgConnection,
+    provider: &str,
+    account: &str,
+    window: Window,
+    snapshot: &crate::go_usage::PublishedSnapshot,
+    now: DateTime<Utc>,
+) -> Result<WindowState, sqlx::Error> {
+    let window_snapshot = match window {
+        Window::FiveHour => &snapshot.rolling,
+        Window::Weekly => &snapshot.weekly,
+        Window::Monthly => &snapshot.monthly,
+        Window::WeeklyFable => {
+            return Err(sqlx::Error::InvalidArgument(
+                "no direct weekly fable window".into(),
+            ));
+        }
+    };
+    let used_permille = u16::from(window_snapshot.percent) * 10;
+    let resets_at = Some(window_snapshot.resets_at);
+    let current = crate::limits_forecast::Reading {
+        used_permille,
+        resets_at,
+        observed_at: snapshot.worker_fetched_at,
+    };
+    let forecast =
+        crate::limits_forecast::load(&mut *conn, provider, account, window, current, now).await?;
+    Ok(WindowState {
+        used_permille,
+        resets_at,
+        observed_at: snapshot.hub_started_at,
+        forecast,
+        status: Some(window_snapshot.status),
+    })
 }
 
 /// Самый ранний конец входа провайдера среди машин владельца с этой учётной записью:
@@ -2351,6 +2732,9 @@ pub(crate) async fn emit_offered_changed(
                 correlation_id,
             )
             .await?;
+        }
+        if provider == "opencode" {
+            emit_pair_invalidated(&mut *conn, owner_id, account, correlation_id).await?;
         }
     }
     Ok(())

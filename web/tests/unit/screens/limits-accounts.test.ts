@@ -54,7 +54,7 @@ describe("limits screen with two accounts of one provider", () => {
     expect(blocks.map((block) => block.label)).toEqual(["Claude", "OpenCode · owner", "OpenCode · b-opencode"]);
     expect(new Set(blocks.map((block) => block.key)).size).toBe(3);
     const single = currentBlocks([row("opencode", "b-opencode", 400)], NOW, DEFAULT_LIMIT_THRESHOLDS);
-    expect(single.map((block) => block.label)).toEqual(["OpenCode"]);
+    expect(single.map((block) => block.label)).toEqual(["OpenCode · b-opencode"]);
   });
 
   it("charts_are_one_per_account_and_follow_the_card_order", () => {
@@ -72,7 +72,7 @@ describe("limits screen with two accounts of one provider", () => {
   it("a_chart_label_follows_the_limits_rows_when_the_other_account_has_no_snapshots_yet", () => {
     const charts = historyCharts([series("opencode", "b-opencode", 400)], ["2026-11-20"], "UTC", new Set(["opencode"]));
     expect(charts.map((chart) => chart.label)).toEqual(["OpenCode · b-opencode"]);
-    expect(historyCharts([series("opencode", "b-opencode", 400)], ["2026-11-20"], "UTC")[0]!.label).toBe("OpenCode");
+    expect(historyCharts([series("opencode", "b-opencode", 400)], ["2026-11-20"], "UTC")[0]!.label).toBe("OpenCode · b-opencode");
   });
 
   it("today_usage_is_grouped_per_account_with_its_own_weekly_flag", () => {

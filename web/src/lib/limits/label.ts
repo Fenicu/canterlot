@@ -11,6 +11,7 @@ export function pairLabel(pair: Pair): string {
     tight?.meter.forecast?.before ? tight.meter.forecast.long : '',
     pair.reserve ? 'резерв недели' : '',
     pair.estimated ? 'оценка' : '',
-    pair.status ? `${pair.status.company}: ${pair.status.text}` : ''
+    pair.status ? `${pair.status.company}: ${pair.status.text}` : '',
+    pair.poll?.failure ? `ошибка опроса: ${pair.poll.failure}` : ''
   ].filter(Boolean).join(', ');
 }

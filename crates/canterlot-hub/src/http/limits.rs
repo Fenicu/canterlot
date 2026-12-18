@@ -41,6 +41,13 @@ impl From<limits::Forecast> for ForecastView {
         }
     }
 }
+/// Явный статус окна из прямого снимка OpenCode Go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowStatusView {
+    Ok,
+    RateLimited,
+}
 #[derive(Serialize, ToSchema)]
 pub struct WindowView {
     pub used_permille: u16,
@@ -50,6 +57,9 @@ pub struct WindowView {
     /// Прогноз по темпу; поля нет, когда данных мало.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub forecast: Option<ForecastView>,
+    /// Статус окна прямого опроса; поля нет у прежнего канала.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<WindowStatusView>,
 }
 fn window(w: limits::WindowState) -> WindowView {
     WindowView {
@@ -58,6 +68,102 @@ fn window(w: limits::WindowState) -> WindowView {
         resets_at: w.resets_at.map(time),
         observed_at: time(w.observed_at),
         forecast: w.forecast.map(ForecastView::from),
+        status: w.status.map(|status| match status {
+            crate::go_usage::WindowStatus::Ok => WindowStatusView::Ok,
+            crate::go_usage::WindowStatus::RateLimited => WindowStatusView::RateLimited,
+        }),
+    }
+}
+/// Типизированный сбой прямого опроса без ключей, путей и текста ответа.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GoPollFailureView {
+    NoKey,
+    Unauthorized,
+    AccessNotConfirmed,
+    RateLimited,
+    Unavailable,
+    InvalidResponse,
+    BindingConflict,
+}
+fn poll_failure(code: &str) -> GoPollFailureView {
+    match code {
+        "wire_invalid_key" => GoPollFailureView::NoKey,
+        "wire_unauthorized" => GoPollFailureView::Unauthorized,
+        "wire_access_not_confirmed" => GoPollFailureView::AccessNotConfirmed,
+        "wire_rate_limited" => GoPollFailureView::RateLimited,
+        "wire_invalid_response"
+        | "invalid_result"
+        | "invalid_timing"
+        | "fetched_before_poll_start"
+        | "fetched_after_hub_receipt"
+        | "reset_not_future"
+        | "reset_expired_at_receipt"
+        | "reset_horizon_too_far"
+        | "wire_duplicate" => GoPollFailureView::InvalidResponse,
+        "wire_source_changed"
+        | "wire_source_linked"
+        | "wire_source_overpermissive"
+        | "wire_profile_not_found"
+        | "wire_revision_stale"
+        | "wire_source_missing"
+        | "wire_account_invalid"
+        | "wire_state_invalid"
+        | "connection_replaced"
+        | "source_changed" => GoPollFailureView::BindingConflict,
+        _ => GoPollFailureView::Unavailable,
+    }
+}
+#[derive(Serialize, ToSchema)]
+pub struct DirectConsumerView {
+    pub machine_id: uuid::Uuid,
+    pub machine_name: String,
+    pub harness: String,
+}
+#[derive(Serialize, ToSchema)]
+pub struct DirectPollView {
+    /// Машина, назначенная опросчиком пары; `null` — источник ещё не назначен.
+    pub poller_machine_id: Option<uuid::Uuid>,
+    pub poller_machine_name: Option<String>,
+    /// Машины и харнессы, объявленные доступными для пары.
+    pub consumers: Vec<DirectConsumerView>,
+    /// Время начала запроса последнего успешного опроса по часам хаба.
+    pub started_at: Option<String>,
+    /// Время получения ответа воркером (`fetched_at`) и хабом (`received_at`).
+    pub fetched_at: Option<String>,
+    pub received_at: Option<String>,
+    pub last_failure_at: Option<String>,
+    /// Типизированный сбой последней попытки; `null` — последний опрос успешен.
+    pub last_failure: Option<GoPollFailureView>,
+    pub retry_after_seconds: Option<u32>,
+    /// Есть незавершённая попытка опроса.
+    pub in_flight: bool,
+}
+impl From<limits::DirectPoll> for DirectPollView {
+    fn from(direct: limits::DirectPoll) -> Self {
+        let poller_machine_id = direct.poller.as_ref().map(|poller| poller.machine_id);
+        let poller_machine_name = direct.poller.map(|poller| poller.machine_name);
+        let failure = direct.failure;
+        Self {
+            poller_machine_id,
+            poller_machine_name,
+            consumers: direct
+                .consumers
+                .into_iter()
+                .map(|consumer| DirectConsumerView {
+                    machine_id: consumer.machine_id,
+                    machine_name: consumer.machine_name,
+                    harness: consumer.harness,
+                })
+                .collect(),
+            started_at: direct.started_at.map(time),
+            fetched_at: direct.fetched_at.map(time),
+            received_at: direct.received_at.map(time),
+            last_failure_at: failure.as_ref().map(|failure| time(failure.at)),
+            last_failure: failure.as_ref().map(|failure| poll_failure(&failure.code)),
+            retry_after_seconds: failure.and_then(|failure| failure.retry_after_seconds),
+            in_flight: direct.in_flight,
+        }
     }
 }
 /// Сброс лимитов, подаренный провайдером (сбросы Codex): когда сгорит.
@@ -147,6 +253,9 @@ pub struct ProviderView {
     /// Публичный статус провайдера со страницы статуса (statuspage у Claude и Codex, лента
     /// OpenCode); `null`, пока хаб её не опрашивал или провайдер без такой страницы.
     pub status: Option<crate::provider_status::ProviderStatusView>,
+    /// Прямой опрос OpenCode Go; поля нет у прежнего режима без именованных профилей.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direct: Option<DirectPollView>,
 }
 impl From<limits::ProviderLimits> for ProviderView {
     fn from(p: limits::ProviderLimits) -> Self {
@@ -186,6 +295,7 @@ impl From<limits::ProviderLimits> for ProviderView {
                 .status
                 .as_ref()
                 .map(crate::provider_status::ProviderStatusView::from),
+            direct: p.direct.map(DirectPollView::from),
         }
     }
 }
@@ -228,6 +338,9 @@ pub struct ProviderSeries {
     pub five_hour: Vec<Point>,
     pub weekly: Vec<Point>,
     pub weekly_fable: Vec<Point>,
+    /// Месячная история; поля нет у старого ответа.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monthly: Option<Vec<Point>>,
 }
 #[derive(Serialize, ToSchema)]
 pub struct History {
@@ -236,14 +349,40 @@ pub struct History {
     /// Медианы скорости ответа по моделям; Codex не передаёт времени генерации и сюда не попадает.
     pub speed: Vec<crate::speed::ModelSpeedSummary>,
 }
-#[utoipa::path(get,path="/api/v1/limits",tag="limits",responses((status=200,description="Текущие лимиты провайдеров, чьи харнессы есть в каталоге машин владельца",body=Vec<ProviderView>)))]
-async fn current(State(s): State<AppState>, o: Owner) -> Result<Json<Vec<ProviderView>>, ApiError> {
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct LimitsParams {
+    /// Только этот провайдер.
+    pub provider: Option<String>,
+    /// Только эта учётная запись провайдера.
+    pub account: Option<String>,
+}
+#[utoipa::path(get,path="/api/v1/limits",tag="limits",params(LimitsParams),responses((status=200,description="Текущие лимиты провайдеров, чьи харнессы есть в каталоге машин владельца",body=Vec<ProviderView>)))]
+async fn current(
+    State(s): State<AppState>,
+    o: Owner,
+    ApiQuery(p): ApiQuery<LimitsParams>,
+) -> Result<Json<Vec<ProviderView>>, ApiError> {
+    if p.provider
+        .as_deref()
+        .is_some_and(|provider| !limits::has_readings(provider))
+        || p.account
+            .as_deref()
+            .is_some_and(|account| !canterlot_proto::limits::valid_account(account))
+    {
+        return Err(ApiError::new(ErrorCode::InvalidRequest));
+    }
     Ok(Json(
-        limits::shown(&mut *s.pool.acquire().await?, o.owner_id)
-            .await?
-            .into_iter()
-            .map(ProviderView::from)
-            .collect(),
+        limits::shown_filtered(
+            &mut *s.pool.acquire().await?,
+            o.owner_id,
+            p.provider.as_deref(),
+            p.account.as_deref(),
+        )
+        .await?
+        .into_iter()
+        .map(ProviderView::from)
+        .collect(),
     ))
 }
 #[utoipa::path(get,path="/api/v1/limits/history",tag="limits",params(HistoryParams),responses((status=200,description="Расход и история лимитов",body=History)))]
@@ -362,12 +501,24 @@ async fn history(
             )
             .await?,
         );
+        let monthly = points(
+            limits::series(
+                &s.pool,
+                &provider,
+                &account,
+                limits::Window::Monthly,
+                from,
+                to,
+            )
+            .await?,
+        );
         series.push(ProviderSeries {
             provider,
             account,
             five_hour,
             weekly,
             weekly_fable,
+            monthly: Some(monthly),
         });
     }
     Ok(Json(History {

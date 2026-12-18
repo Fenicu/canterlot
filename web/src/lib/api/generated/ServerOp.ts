@@ -53,6 +53,7 @@ export type ServerOp =
         | PlanTaskChanged
         | GoalChanged
         | LimitsChanged
+        | LimitsPairInvalidated
         | LimitsProvidersChanged
         | ProviderStatusChanged
         | LimitReached
@@ -1479,6 +1480,23 @@ export interface LimitsChanged {
       exhausts_at: Time | null;
       before_reset: boolean;
     } | null;
+  };
+}
+export interface LimitsPairInvalidated {
+  v: 1;
+  id: Uuid;
+  scope: Scope;
+  scope_seq: Seq;
+  scope_seq_from: Seq;
+  committed_at: Time;
+  committed_at_from: Time;
+  conversation_id: Uuid | null;
+  execution_id: Uuid | null;
+  correlation_id: Uuid;
+  kind: "limits_pair_invalidated";
+  payload: {
+    provider: string;
+    account: string;
   };
 }
 export interface LimitsProvidersChanged {

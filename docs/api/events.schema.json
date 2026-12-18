@@ -121,6 +121,9 @@
       "$ref": "#/$defs/limits_changed"
     },
     {
+      "$ref": "#/$defs/limits_pair_invalidated"
+    },
+    {
       "$ref": "#/$defs/limits_providers_changed"
     },
     {
@@ -6677,6 +6680,90 @@
       ],
       "additionalProperties": false
     },
+    "limits_pair_invalidated": {
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "id": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "scope": {
+          "$ref": "#/$defs/Scope"
+        },
+        "scope_seq": {
+          "$ref": "#/$defs/Seq"
+        },
+        "scope_seq_from": {
+          "$ref": "#/$defs/Seq"
+        },
+        "committed_at": {
+          "$ref": "#/$defs/Time"
+        },
+        "committed_at_from": {
+          "$ref": "#/$defs/Time"
+        },
+        "conversation_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Uuid"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "execution_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Uuid"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "correlation_id": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "kind": {
+          "const": "limits_pair_invalidated"
+        },
+        "payload": {
+          "type": "object",
+          "properties": {
+            "provider": {
+              "type": "string"
+            },
+            "account": {
+              "type": "string",
+              "pattern": "^[a-z0-9-]{1,40}$"
+            }
+          },
+          "required": [
+            "provider",
+            "account"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "scope",
+        "scope_seq",
+        "scope_seq_from",
+        "committed_at",
+        "committed_at_from",
+        "conversation_id",
+        "execution_id",
+        "correlation_id",
+        "kind",
+        "payload"
+      ],
+      "additionalProperties": false
+    },
     "limit_reached": {
       "type": "object",
       "properties": {
@@ -8869,6 +8956,9 @@
                 },
                 {
                   "$ref": "#/$defs/limits_changed"
+                },
+                {
+                  "$ref": "#/$defs/limits_pair_invalidated"
                 },
                 {
                   "$ref": "#/$defs/limits_providers_changed"

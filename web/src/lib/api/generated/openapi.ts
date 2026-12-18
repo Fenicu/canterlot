@@ -4143,6 +4143,33 @@ export interface components {
             /** @description Почему недоступна: `disabled`, `no_service` или `unhealthy`. */
             reason: string | null;
         };
+        DirectConsumerView: {
+            harness: string;
+            /** Format: uuid */
+            machine_id: string;
+            machine_name: string;
+        };
+        DirectPollView: {
+            /** @description Машины и харнессы, объявленные доступными для пары. */
+            consumers: components["schemas"]["DirectConsumerView"][];
+            /** @description Время получения ответа воркером (`fetched_at`) и хабом (`received_at`). */
+            fetched_at?: string | null;
+            /** @description Есть незавершённая попытка опроса. */
+            in_flight: boolean;
+            last_failure?: components["schemas"]["GoPollFailureView"] | null;
+            last_failure_at?: string | null;
+            /**
+             * Format: uuid
+             * @description Машина, назначенная опросчиком пары; `null` — источник ещё не назначен.
+             */
+            poller_machine_id?: string | null;
+            poller_machine_name?: string | null;
+            received_at?: string | null;
+            /** Format: int32 */
+            retry_after_seconds?: number | null;
+            /** @description Время начала запроса последнего успешного опроса по часам хаба. */
+            started_at?: string | null;
+        };
         DiskView: {
             /** Format: int64 */
             free_bytes: number;
@@ -4384,6 +4411,11 @@ export interface components {
             /** @description У какого-то хода фактов нет или они обрезаны. */
             partial: boolean;
         };
+        /**
+         * @description Типизированный сбой прямого опроса без ключей, путей и текста ответа.
+         * @enum {string}
+         */
+        GoPollFailureView: "no_key" | "unauthorized" | "access_not_confirmed" | "rate_limited" | "unavailable" | "invalid_response" | "binding_conflict";
         GoalBody: {
             /** @description `set`, `clear`, `pause` или `resume`. */
             action: string;
@@ -6787,6 +6819,8 @@ export interface components {
         ProviderSeries: {
             account: string;
             five_hour: components["schemas"]["Point"][];
+            /** @description Месячная история; поля нет у старого ответа. */
+            monthly?: components["schemas"]["Point"][] | null;
             provider: string;
             weekly: components["schemas"]["Point"][];
             weekly_fable: components["schemas"]["Point"][];
@@ -6855,6 +6889,7 @@ export interface components {
             credits?: components["schemas"]["CreditsView"] | null;
             /** @description `estimated`, когда CodexBar вывел расход из локальных журналов, иначе `exact`. */
             data_confidence: components["schemas"]["DataConfidence"];
+            direct?: components["schemas"]["DirectPollView"] | null;
             five_hour?: components["schemas"]["WindowView"] | null;
             /** @description У провайдера нет пятичасового окна (например, план без этого лимита): счётчик скрывается. */
             five_hour_absent: boolean;
@@ -8322,10 +8357,16 @@ export interface components {
              */
             provider_block_code?: string | null;
         };
+        /**
+         * @description Явный статус окна из прямого снимка OpenCode Go.
+         * @enum {string}
+         */
+        WindowStatusView: "ok" | "rate_limited";
         WindowView: {
             forecast?: components["schemas"]["ForecastView"] | null;
             observed_at: string;
             resets_at?: string | null;
+            status?: components["schemas"]["WindowStatusView"] | null;
             /** Format: double */
             used_pct: number;
             /** Format: int32 */
@@ -15465,7 +15506,12 @@ export interface operations {
     };
     get__api_v1_limits: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Только этот провайдер. */
+                provider?: string;
+                /** @description Только эта учётная запись провайдера. */
+                account?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;

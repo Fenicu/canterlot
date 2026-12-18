@@ -640,6 +640,7 @@ pub async fn set_poll_source_in_tx(
         .bind(account)
         .execute(&mut *conn)
         .await?;
+        crate::limits::emit_pair_invalidated(&mut *conn, owner_id, account, Uuid::now_v7()).await?;
         return Ok(SourceUpdate {
             changed: true,
             invalidated_attempt: Some(attempt),
@@ -660,6 +661,7 @@ pub async fn set_poll_source_in_tx(
     .bind(account)
     .execute(&mut *conn)
     .await?;
+    crate::limits::emit_pair_invalidated(&mut *conn, owner_id, account, Uuid::now_v7()).await?;
     Ok(SourceUpdate {
         changed: true,
         invalidated_attempt: None,
@@ -1295,6 +1297,7 @@ async fn settle_failure_in_tx(
     if result.rows_affected() != 1 {
         return Err(invalid("poll attempt changed under lock"));
     }
+    crate::limits::emit_pair_invalidated(&mut *conn, owner_id, account, Uuid::now_v7()).await?;
     Ok(next_due_at)
 }
 
@@ -1586,6 +1589,7 @@ async fn publish_snapshot_in_tx(
     if result.rows_affected() != 1 {
         return Err(invalid("poll attempt changed during publication"));
     }
+    crate::limits::emit_pair_invalidated(&mut *conn, owner_id, account, correlation_id).await?;
     Ok(())
 }
 

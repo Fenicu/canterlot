@@ -920,9 +920,10 @@ export function putProjectInstruction(
 }
 
 export function getLimits(
+  query?: Query,
   opts?: RequestOptions,
 ): Promise<HttpResponse<Ok<operations["get__api_v1_limits"]>>> {
-  return http("GET", "/api/v1/limits", undefined, opts);
+  return http("GET", withQuery("/api/v1/limits", query), undefined, opts);
 }
 
 export function refreshLimits(

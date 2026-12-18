@@ -41,7 +41,7 @@ export function goMissingMachines(
   );
 }
 
-export type WarningKind = 'console' | 'catalog';
+export type WarningKind = 'console' | 'catalog' | 'poll' | 'window' | 'stale';
 
 /** Отдельное предупреждение в полосе и подробностях лимитов. */
 export interface WarningView {

@@ -173,6 +173,12 @@ export class ListStore {
   #onSnippet: ((payload: { snippet: unknown; deleted: boolean }) => void)[] = [];
   #onSuggestionConsent: ((change: { harness: string; enabled: boolean; revision: number }) => void)[] = [];
   #onLimitsProviders: (() => void)[] = [];
+  #limitsEpoch = 0;
+  #limitReloadQueue = new SvelteMap<string, { provider: string; account: string }>();
+  #limitReloadScheduled = false;
+  #limitKeyVersions = new SvelteMap<string, number>();
+  #removedLimitKeys = new SvelteSet<string>();
+  #providerStatusVersions = new SvelteMap<string, number>();
 
   constructor(
     private deps: {
@@ -181,6 +187,8 @@ export class ListStore {
         events(after: string, limit: number): Promise<RangeResult>;
       };
       connection: ConnectionManager;
+      /** Перечитать авторитетную пару после инвалидации; без него старые события работают как раньше. */
+      reloadLimits?: (provider: string, account: string) => Promise<ProviderLimits[]>;
     },
   ) {}
 
@@ -248,6 +256,72 @@ export class ListStore {
     };
   }
 
+  #limitKeyVersion(key: string): number {
+    return this.#limitKeyVersions.get(key) ?? 0;
+  }
+
+  #bumpLimitKey(key: string): void {
+    this.#limitKeyVersions.set(key, this.#limitKeyVersion(key) + 1);
+  }
+
+  #queueLimitReload(provider: string, account: string): void {
+    if (!this.deps.reloadLimits) return;
+    this.#limitReloadQueue.set(limitKey(provider, account), { provider, account });
+    if (this.#limitReloadScheduled) return;
+    this.#limitReloadScheduled = true;
+    void Promise.resolve().then(async () => {
+      try {
+        while (this.#limitReloadQueue.size) {
+          const items = [...this.#limitReloadQueue.values()];
+          this.#limitReloadQueue.clear();
+          await Promise.all(items.map((item) => this.#reloadLimitPair(item.provider, item.account)));
+        }
+      } finally {
+        this.#limitReloadScheduled = false;
+        if (this.#limitReloadQueue.size) this.#queueLimitReload(
+          this.#limitReloadQueue.values().next().value!.provider,
+          this.#limitReloadQueue.values().next().value!.account,
+        );
+      }
+    });
+  }
+
+  async #reloadLimitPair(provider: string, account: string): Promise<void> {
+    const key = limitKey(provider, account);
+    const epoch = this.#limitsEpoch;
+    const version = this.#limitKeyVersion(key);
+    const statusVersion = this.#providerStatusVersions.get(provider) ?? 0;
+    let rows: ProviderLimits[];
+    try {
+      rows = (await this.deps.reloadLimits?.(provider, account)) ?? [];
+    } catch {
+      return;
+    }
+    if (epoch !== this.#limitsEpoch || version !== this.#limitKeyVersion(key)) return;
+    const row = rows.find((item) => limitKey(item.provider, item.account) === key);
+    if (!row) {
+      // Чужая строка не меняет ни эту пару, ни статус провайдера.
+      // Только пустой ответ означает, что пара больше недоступна.
+      if (rows.length > 0) return;
+      const next = this.limits.filter((item) => limitKey(item.provider, item.account) !== key);
+      if (next.length !== this.limits.length) this.limits = next;
+      return;
+    }
+    const statusChanged = statusVersion !== (this.#providerStatusVersions.get(provider) ?? 0);
+    const applied = statusChanged && this.providerStatus[provider]
+      ? { ...row, status: this.providerStatus[provider] }
+      : row;
+    const next = this.limits.slice();
+    const index = next.findIndex((item) => limitKey(item.provider, item.account) === key);
+    if (index >= 0) next[index] = applied;
+    else next.push(applied);
+    this.limits = next;
+    this.#removedLimitKeys.delete(key);
+    if (!statusChanged && row.status) {
+      this.providerStatus = { ...this.providerStatus, [provider]: row.status };
+    }
+  }
+
   #markDeleted(id: string): void {
     this.items.delete(id);
     this.deleted.add(id);
@@ -294,6 +368,8 @@ export class ListStore {
     this.groups = data.groups ?? [];
     this.counts = data.counts ?? this.counts;
     this.limits = data.limits ?? [];
+    this.#limitsEpoch += 1;
+    this.#removedLimitKeys.clear();
     this.providerStatus = Object.fromEntries(
       this.limits.flatMap((item) => (item.status ? [[item.provider, item.status]] : [])),
     );
@@ -397,12 +473,20 @@ export class ListStore {
       this.presets = next;
       return;
     }
+    if (kind === "limits_pair_invalidated" && event.kind === "limits_pair_invalidated") {
+      this.#bumpLimitKey(limitKey(event.payload.provider, event.payload.account));
+      this.#queueLimitReload(event.payload.provider, event.payload.account);
+      return;
+    }
     if (kind === "limits_changed" && event.kind === "limits_changed") {
       const payload = event.payload;
       const next = this.limits.map((item) => ({ ...item }));
       // Строка лимитов — пара (провайдер, учётная запись); событие без записи касается `owner`.
       const key = limitKey(payload.provider, payload.account);
       let provider = next.find((item) => limitKey(item.provider, item.account) === key);
+      // Числовая проекция не должна перетирать известную прямую пару: статус окна,
+      // возраст хаба и сбой обновляет только авторитетное перечитывание пары.
+      if (provider?.direct) return;
       if (!provider) {
         provider = {
           provider: payload.provider,
@@ -455,6 +539,7 @@ export class ListStore {
     }
     if (kind === "provider_status_changed" && event.kind === "provider_status_changed") {
       const { provider, status } = event.payload;
+      this.#providerStatusVersions.set(provider, (this.#providerStatusVersions.get(provider) ?? 0) + 1);
       this.providerStatus = { ...this.providerStatus, [provider]: status };
       // Статус приходит и для провайдера, которого нет в полосе: он ждёт его первого окна.
       this.limits = this.limits.map((item) => (item.provider === provider ? { ...item, status } : item));
@@ -465,10 +550,35 @@ export class ListStore {
       // Старый хаб не присылает пары и называет только провайдеров.
       const { providers, accounts } = event.payload;
       const offered = accounts ? new SvelteSet(accounts.map((pair) => limitKey(pair.provider, pair.account))) : null;
-      this.limits = this.limits.filter((item) =>
-        offered ? offered.has(limitKey(item.provider, item.account)) : providers.includes(item.provider),
-      );
+      if (offered) {
+        const known = new SvelteSet([
+          ...this.limits.map((item) => limitKey(item.provider, item.account)),
+          ...this.#limitKeyVersions.keys(),
+        ]);
+        for (const key of known) {
+          if (!offered.has(key)) this.#bumpLimitKey(key);
+        }
+      }
+      const removed = new SvelteSet<string>();
+      this.limits = this.limits.filter((item) => {
+        const key = limitKey(item.provider, item.account);
+        const keep = offered ? offered.has(key) : providers.includes(item.provider);
+        if (!keep) {
+          removed.add(key);
+          this.#removedLimitKeys.add(key);
+        }
+        return keep;
+      });
+      for (const key of removed) this.#bumpLimitKey(key);
       for (const listener of this.#onLimitsProviders) listener();
+      if (accounts) {
+        for (const pair of accounts) {
+          const key = limitKey(pair.provider, pair.account);
+          if (!this.#removedLimitKeys.has(key)) continue;
+          this.#removedLimitKeys.delete(key);
+          this.#queueLimitReload(pair.provider, pair.account);
+        }
+      }
       return;
     }
     if (kind === "routing_policy_changed" && event.kind === "routing_policy_changed") {
