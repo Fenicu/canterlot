@@ -21918,6 +21918,17 @@
               "type": "string"
             }
           },
+          "go_intent": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GoIntentInput",
+                "description": "Выбор подписки Go для этого кандидата; пусто — прежний путь, не Авто."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "harness": {
             "type": "string"
           },
@@ -22672,6 +22683,17 @@
                   }
                 ]
               },
+              "go_account": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Назначенная публичная подписка Go; пусто у прежнего пути."
+              },
+              "go_confirmed": {
+                "type": "boolean",
+                "description": "Воркер уже подтвердил старт назначенной подписки."
+              },
               "holds": {
                 "type": "array",
                 "items": {
@@ -23329,6 +23351,34 @@
             "type": "integer",
             "format": "int64",
             "description": "Ожидаемая длительность задачи, по которой считался прогноз лимита."
+          },
+          "go_account": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Назначенная подписка Go (публичное имя); у прежнего пути пусто."
+          },
+          "go_basis": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Основание выбора пары Go: `explicit`, `auto_paid` или `auto_free`."
+          },
+          "go_intent": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Намерение выбранной пары Go: `explicit` или `auto`."
+          },
+          "go_pricing": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Вид тарификации выбранной пары Go: `paid` или `free`."
           },
           "harness": {
             "type": "string"
@@ -25335,6 +25385,31 @@
             "type": "string"
           }
         }
+      },
+      "GoIntentInput": {
+        "type": "object",
+        "required": [
+          "kind"
+        ],
+        "properties": {
+          "account": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/GoIntentKind"
+          }
+        },
+        "additionalProperties": false
+      },
+      "GoIntentKind": {
+        "type": "string",
+        "enum": [
+          "explicit",
+          "auto"
+        ]
       },
       "GoLegacyScopeView": {
         "type": "object",
@@ -29161,6 +29236,17 @@
               },
               "effort": {
                 "type": "string"
+              },
+              "go_account": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Назначенная публичная подписка Go; пусто у прежнего пути."
+              },
+              "go_confirmed": {
+                "type": "boolean",
+                "description": "Воркер уже подтвердил старт назначенной подписки."
               },
               "jobs": {
                 "$ref": "#/components/schemas/SessionJobsView",
@@ -33948,6 +34034,13 @@
             "type": "string",
             "format": "date-time"
           },
+          "go_account": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Назначенная подписка Go, если пара уже закреплена за элементом."
+          },
           "harness": {
             "type": [
               "string",
@@ -35161,10 +35254,25 @@
       "RoutingPreviewBody": {
         "type": "object",
         "description": "Предпросмотр выбора для типа задачи; `workdir` переопределяет каталог последней сессии.\nС `machine_id` это предпросмотр новой сессии владельца на этой машине: тот же выбор, что\nсделает создание с `route`.",
-        "required": [
-          "task_type"
-        ],
         "properties": {
+          "go_intent": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GoIntentInput",
+                "description": "Выбор подписки Go для кандидата-модели Go; пусто — прежний путь, не Авто."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "harness": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Прямой предпросмотр конкретной модели без сохранённого типа задачи."
+          },
           "level": {
             "type": [
               "string",
@@ -35178,6 +35286,12 @@
             ],
             "format": "uuid"
           },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "permission_mode": {
             "type": [
               "string",
@@ -35186,7 +35300,10 @@
             "description": "Режим разрешений новой сессии; только вместе с `machine_id`, без него — `bypass`."
           },
           "task_type": {
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "workdir": {
             "type": [
@@ -35215,6 +35332,9 @@
           },
           "decision": {
             "$ref": "#/components/schemas/Decision"
+          },
+          "go": {
+            "description": "Публичная трасса выбора подписки Go: пара, цена, M, K, нагрузка и отказы."
           },
           "guard": {
             "$ref": "#/components/schemas/GuardVerdict"
@@ -36974,6 +37094,12 @@
           "queue_id"
         ],
         "properties": {
+          "go_account": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "harness": {
             "type": [
               "string",

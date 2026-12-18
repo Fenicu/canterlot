@@ -3725,6 +3725,7 @@ export interface components {
         Candidate: {
             effort?: string | null;
             exclude_workdirs?: string[];
+            go_intent?: components["schemas"]["GoIntentInput"] | null;
             harness: string;
             levels?: string[] | null;
             model: string;
@@ -3978,6 +3979,10 @@ export interface components {
             crunch: components["schemas"]["CrunchDetail"];
             effort: string;
             execution?: components["schemas"]["LiveExecutionView"] | null;
+            /** @description Назначенная публичная подписка Go; пусто у прежнего пути. */
+            go_account?: string | null;
+            /** @description Воркер уже подтвердил старт назначенной подписки. */
+            go_confirmed?: boolean;
             holds: components["schemas"]["HoldView"][];
             last_activity_at?: string | null;
             /** @description Последний снимок подключённых MCP-серверов CLI; `null` — CLI не сообщал. */
@@ -4147,6 +4152,14 @@ export interface components {
              * @description Ожидаемая длительность задачи, по которой считался прогноз лимита.
              */
             expected_minutes?: number;
+            /** @description Назначенная подписка Go (публичное имя); у прежнего пути пусто. */
+            go_account?: string | null;
+            /** @description Основание выбора пары Go: `explicit`, `auto_paid` или `auto_free`. */
+            go_basis?: string | null;
+            /** @description Намерение выбранной пары Go: `explicit` или `auto`. */
+            go_intent?: string | null;
+            /** @description Вид тарификации выбранной пары Go: `paid` или `free`. */
+            go_pricing?: string | null;
             harness: string;
             level?: string | null;
             model: string;
@@ -4675,6 +4688,12 @@ export interface components {
             profile_id: string;
             source_state: string;
         };
+        GoIntentInput: {
+            account?: string | null;
+            kind: components["schemas"]["GoIntentKind"];
+        };
+        /** @enum {string} */
+        GoIntentKind: "explicit" | "auto";
         GoLegacyScopeView: {
             harness: string;
             /** Format: uuid */
@@ -5798,6 +5817,10 @@ export interface components {
             activity: components["schemas"]["ActivityView"];
             crunch: components["schemas"]["CrunchView"];
             effort: string;
+            /** @description Назначенная публичная подписка Go; пусто у прежнего пути. */
+            go_account?: string | null;
+            /** @description Воркер уже подтвердил старт назначенной подписки. */
+            go_confirmed?: boolean;
             /**
              * @description Незавершённые задачи на месте этого разговора: шапка и строка списка показывают
              *     их короткой сводкой, не трогая активность харнесса.
@@ -7295,6 +7318,8 @@ export interface components {
             detail: unknown;
             /** Format: date-time */
             expires_at: string;
+            /** @description Назначенная подписка Go, если пара уже закреплена за элементом. */
+            go_account?: string | null;
             /** @description Пара прямого запуска; у маршрута появляется только после старта. */
             harness?: string | null;
             /** Format: uuid */
@@ -7696,18 +7721,24 @@ export interface components {
          *     сделает создание с `route`.
          */
         RoutingPreviewBody: {
+            go_intent?: components["schemas"]["GoIntentInput"] | null;
+            /** @description Прямой предпросмотр конкретной модели без сохранённого типа задачи. */
+            harness?: string | null;
             level?: string | null;
             /** Format: uuid */
             machine_id?: string | null;
+            model?: string | null;
             /** @description Режим разрешений новой сессии; только вместе с `machine_id`, без него — `bypass`. */
             permission_mode?: string | null;
-            task_type: string;
+            task_type?: string | null;
             workdir?: string | null;
         };
         /** @description Решение маршрута и запас машины; та же форма, что у `route_preview`. */
         RoutingPreviewView: {
             considered: components["schemas"]["Considered"][];
             decision: components["schemas"]["Decision"];
+            /** @description Публичная трасса выбора подписки Go: пара, цена, M, K, нагрузка и отказы. */
+            go?: unknown;
             guard: components["schemas"]["GuardVerdict"];
             machine: components["schemas"]["MachineHeadroom"];
         };
@@ -8261,6 +8292,7 @@ export interface components {
             rev: string;
         };
         SpawnQueueActionView: {
+            go_account?: string | null;
             harness?: string | null;
             model?: string | null;
             /** Format: uuid */
