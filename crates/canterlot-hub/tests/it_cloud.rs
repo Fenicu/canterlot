@@ -31,6 +31,8 @@ mod delete_running_job;
 mod dispatch;
 #[path = "it/execution_control.rs"]
 mod execution_control;
+#[path = "it/go_policy_revocation.rs"]
+mod go_policy_revocation;
 #[path = "it/executions.rs"]
 mod executions;
 #[path = "it/inplace_jobs.rs"]
