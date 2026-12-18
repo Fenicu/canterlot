@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod cases;
 pub mod fake_yandex;
+pub mod go_named_fixture;
 pub mod inline;
 pub mod locks;
 pub mod mmdb;
