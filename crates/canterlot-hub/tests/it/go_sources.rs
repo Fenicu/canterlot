@@ -2985,3 +2985,996 @@ async fn partial_release_gates_keep_confirmation_closed_with_ready_preview() -> 
     );
     Ok(())
 }
+
+type TestValue<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+async fn insert_harness(
+    pool: &PgPool,
+    machine: Uuid,
+    harness: &str,
+    provider: &str,
+    account: &str,
+    models: &[&str],
+) -> TestResult {
+    let models = Value::Array(
+        models
+            .iter()
+            .map(|id| json!({"id": id.to_string()}))
+            .collect(),
+    );
+    sqlx::query(
+        "insert into machine_harnesses(machine_id,harness,provider,title,account,models)
+         values($1,$2,$3,$4,$5,$6::jsonb)
+         on conflict (machine_id,harness)
+         do update set provider=excluded.provider, title=excluded.title,
+                       account=excluded.account, models=excluded.models",
+    )
+    .bind(machine)
+    .bind(harness)
+    .bind(provider)
+    .bind(harness)
+    .bind(account)
+    .bind(models.to_string())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn seed_conversion_account(
+    pool: &PgPool,
+    owner: Uuid,
+    machine: Uuid,
+    account: &str,
+) -> TestResult {
+    insert_harness(pool, machine, "opencode", "opencode", account, &[MODEL]).await?;
+    apply_declarations_for(pool, owner, machine, account, PROFILE, REVISION).await?;
+    publish_snapshot_for(pool, owner, machine, account, PROFILE, REVISION, CONNECTION).await?;
+    Ok(())
+}
+
+async fn insert_go_conversation(
+    pool: &PgPool,
+    owner: Uuid,
+    machine: Uuid,
+    harness: &str,
+    model: &str,
+    pending_model: Option<&str>,
+) -> TestValue<Uuid> {
+    let conversation = testkit::seed_conversation(pool, owner, machine).await;
+    sqlx::query(
+        "update conversations
+            set harness=$2, model=$3, workdir='/tmp/w',
+                pending_settings = case when $4::text is null then '{}'::jsonb
+                    else jsonb_build_object('model', $4::text) end
+          where id=$1",
+    )
+    .bind(conversation)
+    .bind(harness)
+    .bind(model)
+    .bind(pending_model)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "insert into conversation_derived(conversation_id,activity_state)
+         values($1,'idle')
+         on conflict (conversation_id) do nothing",
+    )
+    .bind(conversation)
+    .execute(pool)
+    .await?;
+    Ok(conversation)
+}
+
+async fn insert_execution(
+    pool: &PgPool,
+    conversation: Uuid,
+    generation: i64,
+    state: &str,
+) -> TestValue<Uuid> {
+    let execution = Uuid::now_v7();
+    sqlx::query(
+        "insert into executions(id,conversation_id,generation,state)
+         values($1,$2,$3,$4)",
+    )
+    .bind(execution)
+    .bind(conversation)
+    .bind(generation)
+    .bind(state)
+    .execute(pool)
+    .await?;
+    Ok(execution)
+}
+
+async fn conversion_preview(
+    client: &TestClient,
+    machine: Uuid,
+    account: &str,
+) -> testkit::TestResponse {
+    client
+        .send(
+            Method::POST,
+            "/api/v1/go-accounts/conversion/preview",
+            None,
+            Some(json!({
+                "kind": "conversion",
+                "account": account,
+                "polling_machine_id": machine,
+                "legacy_scopes": [],
+            })),
+        )
+        .await
+}
+
+async fn confirm_preview(client: &TestClient, preview: &Value, key: &str) -> testkit::TestResponse {
+    client
+        .send(
+            Method::POST,
+            "/api/v1/go-accounts/conversion/confirm",
+            Some(key),
+            Some(json!({
+                "preview_id": preview["preview_id"],
+                "confirmation_id": preview["confirmation_id"],
+                "kind": preview["kind"],
+                "account": preview["account"],
+                "expected": preview["expected"],
+            })),
+        )
+        .await
+}
+
+fn blocker_codes(preview: &Value) -> Vec<String> {
+    preview["blockers"]
+        .as_array()
+        .expect("blockers array")
+        .iter()
+        .map(|blocker| blocker["code"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+fn affected_ids(preview: &Value, section: &str, key: &str) -> Vec<String> {
+    preview["affected"][section]
+        .as_array()
+        .expect("affected section array")
+        .iter()
+        .map(|row| row[key].as_str().expect("affected id").to_owned())
+        .collect()
+}
+
+async fn lifecycle_count(pool: &PgPool, owner: Uuid, account: &str) -> TestValue<i64> {
+    Ok(sqlx::query_scalar(
+        "select count(*) from quota_pair_lifecycle
+          where owner_id=$1 and provider='opencode' and account=$2",
+    )
+    .bind(owner)
+    .bind(account)
+    .fetch_one(pool)
+    .await?)
+}
+
+async fn insert_schedule(
+    pool: &PgPool,
+    owner: Uuid,
+    name: &str,
+    target: Value,
+    enabled: bool,
+) -> TestValue<Uuid> {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "insert into schedules(id,owner_id,name,enabled,cron,timezone,target,prompt,next_fire_at)
+         values($1,$2,$3,$4,'0 9 * * *','UTC',$5::jsonb,'prompt',now()+interval '1 day')",
+    )
+    .bind(id)
+    .bind(owner)
+    .bind(name)
+    .bind(enabled)
+    .bind(target.to_string())
+    .execute(pool)
+    .await?;
+    Ok(id)
+}
+
+async fn insert_terminal_input(
+    pool: &PgPool,
+    owner: Uuid,
+    machine: Uuid,
+    conversation: Uuid,
+    input_seq: i64,
+) -> TestValue<Uuid> {
+    let command = Uuid::now_v7();
+    sqlx::query(
+        "insert into commands
+           (id,machine_id,conversation_id,kind,payload,delivery_state,
+            last_status,last_status_rank,completed_at)
+         values($1,$2,$3,'deliver_input','{}'::jsonb,'completed','accepted',3,now())",
+    )
+    .bind(command)
+    .bind(machine)
+    .bind(conversation)
+    .execute(pool)
+    .await?;
+    let input = Uuid::now_v7();
+    sqlx::query(
+        "insert into inputs
+           (id,conversation_id,owner_id,input_seq,idempotency_key,content,state,
+            command_id,received_at,agent_confirmed_at)
+         values($1,$2,$3,$4,$5,'[]'::jsonb,'accepted',$6,now(),now())",
+    )
+    .bind(input)
+    .bind(conversation)
+    .bind(owner)
+    .bind(input_seq)
+    .bind(format!("terminal-input-{input}"))
+    .bind(command)
+    .execute(pool)
+    .await?;
+    Ok(input)
+}
+
+async fn insert_schedule_run(
+    pool: &PgPool,
+    schedule: Uuid,
+    owner: Uuid,
+    state: &str,
+    session_id: Option<Uuid>,
+    input_id: Option<Uuid>,
+) -> TestValue<Uuid> {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "insert into schedule_runs
+           (id,schedule_id,owner_id,scheduled_at,claimed_revision,state,
+            started_at,session_id,input_id,idempotency_key,detail)
+         values($1,$2,$3,now(),1,$4::text,
+                case when $4::text='started' then now() else null end,
+                $5,$6,$7,'{}'::jsonb)",
+    )
+    .bind(id)
+    .bind(schedule)
+    .bind(owner)
+    .bind(state)
+    .bind(session_id)
+    .bind(input_id)
+    .bind(format!("run-{id}"))
+    .execute(pool)
+    .await?;
+    Ok(id)
+}
+
+#[tokio::test]
+async fn legacy_conversion_checks_both_model_directions_with_live_turns() -> TestResult {
+    let pool = testkit::db().await;
+    let fixture = crate::support::task7::Fixture::new(pool.clone()).await;
+    let owner = fixture.seed.owner_id;
+    let machine = fixture.seed.machine_id;
+    seed_conversion_account(&pool, owner, machine, "owner").await?;
+    let client = TestClient::in_process(canterlot_hub::http::router(
+        fixture
+            .state
+            .clone()
+            .with_go_declarations_and_usage_poll_for_tests(),
+    ))
+    .as_owner();
+
+    for (label, current, pending) in [
+        (
+            "current-go-pending-outside",
+            MODEL,
+            Some("opencode/anthropic/claude"),
+        ),
+        (
+            "current-outside-pending-go",
+            "opencode/anthropic/claude",
+            Some(MODEL),
+        ),
+    ] {
+        let chat =
+            insert_go_conversation(&pool, owner, machine, "opencode", current, pending).await?;
+        let execution = insert_execution(&pool, chat, 1, "running").await?;
+        let preview = conversion_preview(&client, machine, "owner").await;
+        assert_eq!(status_of(&preview), 200, "{label}");
+        let preview_json: Value = preview.json();
+        let confirm = confirm_preview(&client, &preview_json, &format!("confirm-{label}")).await;
+        let chats = affected_ids(&preview_json, "chats", "conversation_id");
+        assert!(
+            chats.contains(&chat.to_string()),
+            "{label}: live current Go turn must keep the chat affected: {preview_json}"
+        );
+        assert!(
+            blocker_codes(&preview_json)
+                .iter()
+                .any(|code| code == "turn_in_flight"),
+            "{label}: live turn blocks conversion: {preview_json}"
+        );
+        assert_eq!(
+            status_of(&confirm),
+            409,
+            "{label}: {:?}",
+            confirm.json::<Value>()
+        );
+        assert_eq!(lifecycle_count(&pool, owner, "owner").await?, 0, "{label}");
+        sqlx::query("update executions set state='failed', outcome='test_done' where id=$1")
+            .bind(execution)
+            .execute(&pool)
+            .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_conversion_blocks_reclaimable_owner_lost_and_closed_terminal_history() -> TestResult
+{
+    let pool = testkit::db().await;
+    let fixture = crate::support::task7::Fixture::new(pool.clone()).await;
+    let owner = fixture.seed.owner_id;
+    let machine = fixture.seed.machine_id;
+    seed_conversion_account(&pool, owner, machine, "owner").await?;
+    let client = TestClient::in_process(canterlot_hub::http::router(
+        fixture
+            .state
+            .clone()
+            .with_go_declarations_and_usage_poll_for_tests(),
+    ))
+    .as_owner();
+
+    let chat = insert_go_conversation(&pool, owner, machine, "opencode", MODEL, None).await?;
+    let lost = insert_execution(&pool, chat, 1, "owner_lost").await?;
+    let preview = conversion_preview(&client, machine, "owner").await;
+    assert_eq!(status_of(&preview), 200);
+    let preview_json: Value = preview.json();
+    let blocked_confirm = confirm_preview(&client, &preview_json, "confirm-owner-lost").await;
+    assert_ne!(
+        preview_json["status"], "ready",
+        "reclaimable owner_lost execution blocks conversion: {preview_json}"
+    );
+    assert!(blocked_confirm.json::<Value>()["error"]["details"]["detail"] == "turn_in_flight");
+    assert_eq!(blocked_confirm.status.as_u16(), 409);
+    assert_eq!(lifecycle_count(&pool, owner, "owner").await?, 0);
+
+    sqlx::query(
+        "insert into journal_cursors(machine_id,journal_id,kind,execution_id,closed)
+         values($1,$2,'sj',$3,true)",
+    )
+    .bind(machine)
+    .bind(Uuid::now_v7())
+    .bind(lost)
+    .execute(&pool)
+    .await?;
+    let failed = Uuid::now_v7();
+    sqlx::query(
+        "insert into executions(id,conversation_id,generation,state,outcome)
+         values($1,$2,2,'failed','supervisor_died')",
+    )
+    .bind(failed)
+    .bind(chat)
+    .execute(&pool)
+    .await?;
+    insert_terminal_input(&pool, owner, machine, chat, 1).await?;
+    let ready = conversion_preview(&client, machine, "owner").await;
+    assert_eq!(status_of(&ready), 200);
+    let ready_json: Value = ready.json();
+    assert_eq!("ready", ready_json["status"], "{ready_json}");
+    assert!(blocker_codes(&ready_json).is_empty(), "{ready_json}");
+    assert!(
+        affected_ids(&ready_json, "chats", "conversation_id").contains(&chat.to_string()),
+        "historical chat remains listed: {ready_json}"
+    );
+    let confirmed = confirm_preview(&client, &ready_json, "confirm-closed-history").await;
+    assert_eq!(
+        status_of(&confirmed),
+        200,
+        "{:?}",
+        confirmed.json::<Value>()
+    );
+    assert_eq!(lifecycle_count(&pool, owner, "owner").await?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_conversion_blocks_pending_command_and_input() -> TestResult {
+    let pool = testkit::db().await;
+    let fixture = crate::support::task7::Fixture::new(pool.clone()).await;
+    let owner = fixture.seed.owner_id;
+    let machine = fixture.seed.machine_id;
+    seed_conversion_account(&pool, owner, machine, "owner").await?;
+    let client = TestClient::in_process(canterlot_hub::http::router(
+        fixture
+            .state
+            .clone()
+            .with_go_declarations_and_usage_poll_for_tests(),
+    ))
+    .as_owner();
+
+    let chat = insert_go_conversation(&pool, owner, machine, "opencode", MODEL, None).await?;
+    let command = Uuid::now_v7();
+    sqlx::query(
+        "insert into commands(id,machine_id,conversation_id,kind,payload,delivery_state)
+         values($1,$2,$3,'deliver_input','{}'::jsonb,'pending')",
+    )
+    .bind(command)
+    .bind(machine)
+    .bind(chat)
+    .execute(&pool)
+    .await?;
+    let preview = conversion_preview(&client, machine, "owner").await;
+    assert_eq!(status_of(&preview), 200);
+    let preview_json: Value = preview.json();
+    let confirm = confirm_preview(&client, &preview_json, "confirm-command").await;
+    assert!(
+        blocker_codes(&preview_json)
+            .iter()
+            .any(|code| code == "command_in_flight"),
+        "{preview_json}"
+    );
+    assert_eq!(
+        confirm.json::<Value>()["error"]["details"]["detail"],
+        "command_in_flight"
+    );
+    assert_eq!(status_of(&confirm), 409);
+    assert_eq!(lifecycle_count(&pool, owner, "owner").await?, 0);
+
+    sqlx::query(
+        "update commands
+            set delivery_state='completed', last_status='transmission_started',
+                last_status_rank=2, completed_at=now()
+          where id=$1",
+    )
+    .bind(command)
+    .execute(&pool)
+    .await?;
+    let uncertain = conversion_preview(&client, machine, "owner").await;
+    let uncertain_json: Value = uncertain.json();
+    assert!(
+        blocker_codes(&uncertain_json)
+            .iter()
+            .any(|code| code == "command_in_flight"),
+        "completed command with uncertain transmission still blocks: {uncertain_json}"
+    );
+    assert_eq!(lifecycle_count(&pool, owner, "owner").await?, 0);
+
+    sqlx::query(
+        "update commands
+            set last_status='fork_failed', last_status_rank=3,
+                result='{\"reason\":\"fork_failed\"}'::jsonb
+          where id=$1",
+    )
+    .bind(command)
+    .execute(&pool)
+    .await?;
+    let input = Uuid::now_v7();
+    sqlx::query(
+        "insert into inputs
+           (id,conversation_id,owner_id,input_seq,idempotency_key,content,state,
+            command_id,received_at)
+         values($1,$2,$3,1,$4,'[]'::jsonb,'queued',$5,now())",
+    )
+    .bind(input)
+    .bind(chat)
+    .bind(owner)
+    .bind(format!("queued-input-{input}"))
+    .bind(command)
+    .execute(&pool)
+    .await?;
+    let queued = conversion_preview(&client, machine, "owner").await;
+    let queued_json: Value = queued.json();
+    let queued_confirm = confirm_preview(&client, &queued_json, "confirm-input").await;
+    assert!(
+        blocker_codes(&queued_json)
+            .iter()
+            .any(|code| code == "input_in_flight"),
+        "{queued_json}"
+    );
+    assert_eq!(
+        queued_confirm.json::<Value>()["error"]["details"]["detail"],
+        "input_in_flight"
+    );
+    assert_eq!(status_of(&queued_confirm), 409);
+    assert_eq!(lifecycle_count(&pool, owner, "owner").await?, 0);
+
+    sqlx::query("update inputs set state='accepted', agent_confirmed_at=now() where id=$1")
+        .bind(input)
+        .execute(&pool)
+        .await?;
+    sqlx::query("update commands set last_status='accepted', result=null where id=$1")
+        .bind(command)
+        .execute(&pool)
+        .await?;
+    let ready = conversion_preview(&client, machine, "owner").await;
+    let ready_json: Value = ready.json();
+    assert_eq!("ready", ready_json["status"], "{ready_json}");
+    let confirmed = confirm_preview(&client, &ready_json, "confirm-input-accepted").await;
+    assert_eq!(
+        status_of(&confirmed),
+        200,
+        "{:?}",
+        confirmed.json::<Value>()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_conversion_uses_scheduler_activity_and_suspends_affected_schedules() -> TestResult {
+    let pool = testkit::db().await;
+    let fixture = crate::support::task7::Fixture::new(pool.clone()).await;
+    let owner = fixture.seed.owner_id;
+    let machine = fixture.seed.machine_id;
+    seed_conversion_account(&pool, owner, machine, "owner").await?;
+    let client = TestClient::in_process(canterlot_hub::http::router(
+        fixture
+            .state
+            .clone()
+            .with_go_declarations_and_usage_poll_for_tests(),
+    ))
+    .as_owner();
+
+    let existing_chat =
+        insert_go_conversation(&pool, owner, machine, "opencode", MODEL, None).await?;
+    let new_chat = insert_go_conversation(&pool, owner, machine, "opencode", MODEL, None).await?;
+    let unrelated_chat = insert_go_conversation(
+        &pool,
+        owner,
+        machine,
+        "opencode",
+        "opencode/anthropic/claude",
+        None,
+    )
+    .await?;
+    let existing_schedule = insert_schedule(
+        &pool,
+        owner,
+        "existing-a",
+        json!({"kind":"existing_session","conversation_id":existing_chat}),
+        true,
+    )
+    .await?;
+    let new_schedule = insert_schedule(
+        &pool,
+        owner,
+        "new-a",
+        json!({
+            "kind":"new_session",
+            "machine_id":machine,
+            "workdir":"/tmp/w",
+            "executor":{"harness":"opencode","model":MODEL,"effort":"medium"}
+        }),
+        true,
+    )
+    .await?;
+    let unrelated_schedule = insert_schedule(
+        &pool,
+        owner,
+        "existing-unrelated",
+        json!({"kind":"existing_session","conversation_id":unrelated_chat}),
+        true,
+    )
+    .await?;
+    let existing_input = insert_terminal_input(&pool, owner, machine, existing_chat, 1).await?;
+    let new_input = insert_terminal_input(&pool, owner, machine, new_chat, 1).await?;
+    let existing_run = insert_schedule_run(
+        &pool,
+        existing_schedule,
+        owner,
+        "started",
+        Some(existing_chat),
+        Some(existing_input),
+    )
+    .await?;
+    let new_run = insert_schedule_run(
+        &pool,
+        new_schedule,
+        owner,
+        "started",
+        Some(new_chat),
+        Some(new_input),
+    )
+    .await?;
+
+    sqlx::query(
+        "update conversation_derived set activity_state='working' where conversation_id=$1",
+    )
+    .bind(existing_chat)
+    .execute(&pool)
+    .await?;
+    let active = conversion_preview(&client, machine, "owner").await;
+    assert_eq!(status_of(&active), 200);
+    let active_json: Value = active.json();
+    let active_confirm = confirm_preview(&client, &active_json, "confirm-schedule-active").await;
+    assert!(
+        blocker_codes(&active_json)
+            .iter()
+            .any(|code| code == "schedule_in_flight"),
+        "started run with working session blocks conversion: {active_json}"
+    );
+    assert_eq!(
+        active_confirm.json::<Value>()["error"]["details"]["detail"],
+        "schedule_in_flight"
+    );
+    assert_eq!(status_of(&active_confirm), 409);
+    assert_eq!(lifecycle_count(&pool, owner, "owner").await?, 0);
+
+    sqlx::query("update conversation_derived set activity_state='idle' where conversation_id=$1")
+        .bind(existing_chat)
+        .execute(&pool)
+        .await?;
+    sqlx::query("update schedule_runs set state='claimed', started_at=null where id=$1")
+        .bind(new_run)
+        .execute(&pool)
+        .await?;
+    let claimed = conversion_preview(&client, machine, "owner").await;
+    let claimed_json: Value = claimed.json();
+    let claimed_confirm = confirm_preview(&client, &claimed_json, "confirm-schedule-claimed").await;
+    assert!(
+        blocker_codes(&claimed_json)
+            .iter()
+            .any(|code| code == "schedule_in_flight"),
+        "{claimed_json}"
+    );
+    assert_eq!(status_of(&claimed_confirm), 409);
+    assert_eq!(lifecycle_count(&pool, owner, "owner").await?, 0);
+
+    sqlx::query("update schedule_runs set state='started', started_at=now() where id=$1")
+        .bind(new_run)
+        .execute(&pool)
+        .await?;
+    let ready = conversion_preview(&client, machine, "owner").await;
+    assert_eq!(status_of(&ready), 200);
+    let ready_json: Value = ready.json();
+    assert_eq!(
+        "ready", ready_json["status"],
+        "retained started history alone must not block: {ready_json}"
+    );
+    let schedules = affected_ids(&ready_json, "schedules", "schedule_id");
+    assert!(
+        schedules.contains(&existing_schedule.to_string()),
+        "{ready_json}"
+    );
+    assert!(
+        schedules.contains(&new_schedule.to_string()),
+        "{ready_json}"
+    );
+    assert!(
+        !schedules.contains(&unrelated_schedule.to_string()),
+        "{ready_json}"
+    );
+    let confirmed = confirm_preview(&client, &ready_json, "confirm-schedule-idle").await;
+    assert_eq!(
+        status_of(&confirmed),
+        200,
+        "{:?}",
+        confirmed.json::<Value>()
+    );
+    let states: Vec<(Uuid, bool, i64)> = sqlx::query_as(
+        "select id, enabled, revision from schedules where id = any($1::uuid[]) order by id",
+    )
+    .bind(vec![existing_schedule, new_schedule, unrelated_schedule])
+    .fetch_all(&pool)
+    .await?;
+    for (id, enabled, revision) in states {
+        if id == unrelated_schedule {
+            assert!(enabled, "unrelated schedule stays enabled");
+            assert_eq!(revision, 1);
+        } else {
+            assert!(!enabled, "affected schedule is suspended");
+            assert_eq!(revision, 2);
+        }
+    }
+    let events: i64 =
+        sqlx::query_scalar("select count(*) from events where kind='schedule_changed'")
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(events, 2);
+    let runs: Vec<(Uuid, String)> = sqlx::query_as(
+        "select id, state from schedule_runs where id = any($1::uuid[]) order by id",
+    )
+    .bind(vec![existing_run, new_run])
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(runs.len(), 2);
+    assert!(runs.iter().all(|(_, state)| state == "started"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_conversion_detects_pi_and_manual_mapped_work() -> TestResult {
+    let pool = testkit::db().await;
+    let fixture = crate::support::task7::Fixture::new(pool.clone()).await;
+    let owner = fixture.seed.owner_id;
+    let machine = fixture.seed.machine_id;
+    insert_harness(&pool, machine, "opencode", "opencode", "owner", &[MODEL]).await?;
+    insert_harness(
+        &pool,
+        machine,
+        "pi",
+        "pi",
+        "owner",
+        &[MODEL, "openai/gpt-6.1-sol"],
+    )
+    .await?;
+    apply_declarations_for(&pool, owner, machine, "owner", PROFILE, REVISION).await?;
+    publish_snapshot_for(
+        &pool, owner, machine, "owner", PROFILE, REVISION, CONNECTION,
+    )
+    .await?;
+    let client = TestClient::in_process(canterlot_hub::http::router(
+        fixture
+            .state
+            .clone()
+            .with_go_declarations_and_usage_poll_for_tests(),
+    ))
+    .as_owner();
+
+    let pi_chat = insert_go_conversation(&pool, owner, machine, "pi", MODEL, None).await?;
+    let pi_execution = insert_execution(&pool, pi_chat, 1, "running").await?;
+    let pi_preview = conversion_preview(&client, machine, "owner").await;
+    assert_eq!(status_of(&pi_preview), 200);
+    let pi_json: Value = pi_preview.json();
+    let pi_confirm = confirm_preview(&client, &pi_json, "confirm-pi").await;
+    assert!(
+        affected_ids(&pi_json, "chats", "conversation_id").contains(&pi_chat.to_string()),
+        "Pi chat using the legacy Go pair is affected: {pi_json}"
+    );
+    let scopes = pi_json["legacy_scopes"]
+        .as_array()
+        .expect("legacy scopes")
+        .iter()
+        .filter_map(|scope| scope["harness"].as_str())
+        .collect::<Vec<_>>();
+    assert!(scopes.contains(&"opencode"), "{pi_json}");
+    assert!(scopes.contains(&"pi"), "{pi_json}");
+    assert!(
+        blocker_codes(&pi_json)
+            .iter()
+            .any(|code| code == "turn_in_flight"),
+        "{pi_json}"
+    );
+    assert_eq!(status_of(&pi_confirm), 409);
+    assert_eq!(lifecycle_count(&pool, owner, "owner").await?, 0);
+    sqlx::query("update executions set state='failed', outcome='test_done' where id=$1")
+        .bind(pi_execution)
+        .execute(&pool)
+        .await?;
+
+    sqlx::query(
+        "insert into quota_binding_overrides
+           (owner_id,machine_id,harness,group_kind,provider_group,target_kind,
+            target_subscription,target_account,revision)
+         values($1,$2,'pi','prefix','openai','pair','opencode','owner',1)",
+    )
+    .bind(owner)
+    .bind(machine)
+    .execute(&pool)
+    .await?;
+    let manual_chat =
+        insert_go_conversation(&pool, owner, machine, "pi", "openai/gpt-6.1-sol", None).await?;
+    let _manual_execution = insert_execution(&pool, manual_chat, 1, "running").await?;
+    let manual_schedule = insert_schedule(
+        &pool,
+        owner,
+        "manual-pi-a",
+        json!({
+            "kind":"new_session",
+            "machine_id":machine,
+            "workdir":"/tmp/w",
+            "executor":{"harness":"pi","model":"openai/gpt-6.1-sol","effort":"medium"}
+        }),
+        true,
+    )
+    .await?;
+    let manual_preview = conversion_preview(&client, machine, "owner").await;
+    assert_eq!(status_of(&manual_preview), 200);
+    let manual_json: Value = manual_preview.json();
+    let manual_confirm = confirm_preview(&client, &manual_json, "confirm-manual").await;
+    assert!(
+        affected_ids(&manual_json, "chats", "conversation_id").contains(&manual_chat.to_string()),
+        "manual mapping chat is affected: {manual_json}"
+    );
+    assert!(
+        manual_json["affected"]["rules"]
+            .as_array()
+            .expect("affected rules")
+            .iter()
+            .any(|rule| {
+                rule["harness"] == "pi"
+                    && rule["group_kind"] == "prefix"
+                    && rule["provider_group"] == "openai"
+                    && rule["target_subscription"] == "opencode"
+                    && rule["target_account"] == "owner"
+            }),
+        "manual rule is listed: {manual_json}"
+    );
+    assert!(
+        affected_ids(&manual_json, "schedules", "schedule_id")
+            .contains(&manual_schedule.to_string()),
+        "new-chat schedule with manual Pi model is affected: {manual_json}"
+    );
+    assert!(
+        blocker_codes(&manual_json)
+            .iter()
+            .any(|code| code == "turn_in_flight"),
+        "{manual_json}"
+    );
+    assert_eq!(status_of(&manual_confirm), 409);
+    assert_eq!(lifecycle_count(&pool, owner, "owner").await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_conversion_rejects_preview_changed_before_confirm() -> TestResult {
+    let pool = testkit::db().await;
+    let fixture = crate::support::task7::Fixture::new(pool.clone()).await;
+    let owner = fixture.seed.owner_id;
+    let machine = fixture.seed.machine_id;
+    seed_conversion_account(&pool, owner, machine, "owner").await?;
+    let client = TestClient::in_process(canterlot_hub::http::router(
+        fixture
+            .state
+            .clone()
+            .with_go_declarations_and_usage_poll_for_tests(),
+    ))
+    .as_owner();
+
+    let chat = insert_go_conversation(&pool, owner, machine, "opencode", MODEL, None).await?;
+    let preview = conversion_preview(&client, machine, "owner").await;
+    assert_eq!(status_of(&preview), 200);
+    let preview_json: Value = preview.json();
+    assert_eq!("ready", preview_json["status"], "{preview_json}");
+
+    let execution = insert_execution(&pool, chat, 1, "running").await?;
+    let stale = confirm_preview(&client, &preview_json, "confirm-race-work").await;
+    assert_eq!(status_of(&stale), 409);
+    assert_eq!(
+        stale.json::<Value>()["error"]["details"]["detail"],
+        "preview_changed"
+    );
+    assert_eq!(lifecycle_count(&pool, owner, "owner").await?, 0);
+    sqlx::query("update executions set state='failed', outcome='test_done' where id=$1")
+        .bind(execution)
+        .execute(&pool)
+        .await?;
+
+    let preview2 = conversion_preview(&client, machine, "owner").await;
+    assert_eq!(status_of(&preview2), 200);
+    let preview2_json: Value = preview2.json();
+    assert_eq!("ready", preview2_json["status"], "{preview2_json}");
+    sqlx::query(
+        "update conversations set pending_settings=jsonb_build_object('model',$2) where id=$1",
+    )
+    .bind(chat)
+    .bind("opencode/anthropic/claude")
+    .execute(&pool)
+    .await?;
+    let stale_pending = confirm_preview(&client, &preview2_json, "confirm-race-pending").await;
+    assert_eq!(status_of(&stale_pending), 409);
+    assert_eq!(
+        stale_pending.json::<Value>()["error"]["details"]["detail"],
+        "preview_changed"
+    );
+    assert_eq!(lifecycle_count(&pool, owner, "owner").await?, 0);
+
+    let fresh = conversion_preview(&client, machine, "owner").await;
+    assert_eq!(status_of(&fresh), 200);
+    let fresh_json: Value = fresh.json();
+    assert_eq!("ready", fresh_json["status"], "{fresh_json}");
+    let confirmed = confirm_preview(&client, &fresh_json, "confirm-race-fresh").await;
+    assert_eq!(
+        status_of(&confirmed),
+        200,
+        "{:?}",
+        confirmed.json::<Value>()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_conversion_leaves_other_pairs_and_their_schedules_untouched() -> TestResult {
+    let pool = testkit::db().await;
+    let fixture = crate::support::task7::Fixture::new(pool.clone()).await;
+    let owner = fixture.seed.owner_id;
+    let machine = fixture.seed.machine_id;
+    seed_conversion_account(&pool, owner, machine, "owner").await?;
+    let other_machine = Uuid::now_v7();
+    sqlx::query("insert into machines(id,owner_id,name) values($1,$2,'other')")
+        .bind(other_machine)
+        .bind(owner)
+        .execute(&pool)
+        .await?;
+    insert_harness(
+        &pool,
+        other_machine,
+        "opencode",
+        "opencode",
+        "other",
+        &[MODEL],
+    )
+    .await?;
+    let client = TestClient::in_process(canterlot_hub::http::router(
+        fixture
+            .state
+            .clone()
+            .with_go_declarations_and_usage_poll_for_tests(),
+    ))
+    .as_owner();
+
+    let other_chat =
+        insert_go_conversation(&pool, owner, other_machine, "opencode", MODEL, None).await?;
+    let other_execution = insert_execution(&pool, other_chat, 1, "running").await?;
+    let other_schedule = insert_schedule(
+        &pool,
+        owner,
+        "other-pair",
+        json!({
+            "kind":"new_session",
+            "machine_id":other_machine,
+            "workdir":"/tmp/w",
+            "executor":{"harness":"opencode","model":MODEL,"effort":"medium"}
+        }),
+        true,
+    )
+    .await?;
+    let a_schedule = insert_schedule(
+        &pool,
+        owner,
+        "a-pair",
+        json!({
+            "kind":"new_session",
+            "machine_id":machine,
+            "workdir":"/tmp/w",
+            "executor":{"harness":"opencode","model":MODEL,"effort":"medium"}
+        }),
+        true,
+    )
+    .await?;
+
+    let preview = conversion_preview(&client, machine, "owner").await;
+    assert_eq!(status_of(&preview), 200);
+    let preview_json: Value = preview.json();
+    assert_eq!("ready", preview_json["status"], "{preview_json}");
+    assert!(
+        !affected_ids(&preview_json, "chats", "conversation_id").contains(&other_chat.to_string()),
+        "{preview_json}"
+    );
+    let schedules = affected_ids(&preview_json, "schedules", "schedule_id");
+    assert!(
+        schedules.contains(&a_schedule.to_string()),
+        "{preview_json}"
+    );
+    assert!(
+        !schedules.contains(&other_schedule.to_string()),
+        "{preview_json}"
+    );
+    let confirmed = confirm_preview(&client, &preview_json, "confirm-other-pair").await;
+    assert_eq!(
+        status_of(&confirmed),
+        200,
+        "{:?}",
+        confirmed.json::<Value>()
+    );
+    let other_state: (bool, i64) =
+        sqlx::query_as("select enabled, revision from schedules where id=$1")
+            .bind(other_schedule)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(other_state, (true, 1));
+    let a_state: (bool, i64) =
+        sqlx::query_as("select enabled, revision from schedules where id=$1")
+            .bind(a_schedule)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(a_state, (false, 2));
+    let other_lifecycle: i64 =
+        sqlx::query_scalar("select count(*) from quota_pair_lifecycle where account='other'")
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(other_lifecycle, 0);
+    let other_mapped: i64 =
+        sqlx::query_scalar("select count(*) from quota_pair_legacy_scopes where machine_id=$1")
+            .bind(other_machine)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(other_mapped, 0);
+    let other_exec: (String, Option<String>) =
+        sqlx::query_as("select state, outcome from executions where id=$1")
+            .bind(other_execution)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(other_exec, ("running".to_owned(), None));
+    Ok(())
+}
