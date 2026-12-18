@@ -110,12 +110,12 @@ async fn assignment(
     f: &Fixture,
     command: Uuid,
 ) -> Result<(String, Option<i64>), Box<dyn std::error::Error + Send + Sync>> {
-    Ok(sqlx::query_as(
-        "select state, completion_seq from quota_turn_assignments where turn_id=$1",
+    Ok(
+        sqlx::query_as("select state, completion_seq from quota_turn_assignments where turn_id=$1")
+            .bind(command)
+            .fetch_one(&f.pool)
+            .await?,
     )
-    .bind(command)
-    .fetch_one(&f.pool)
-    .await?)
 }
 
 async fn assignment_details(
@@ -159,10 +159,8 @@ async fn input_state(
 async fn command_delivery(
     f: &Fixture,
     command: Uuid,
-) -> Result<
-    (String, Option<String>, i32, Option<Value>),
-    Box<dyn std::error::Error + Send + Sync>,
-> {
+) -> Result<(String, Option<String>, i32, Option<Value>), Box<dyn std::error::Error + Send + Sync>>
+{
     Ok(sqlx::query_as(
         "select delivery_state, last_status, dispatch_attempt, result
            from commands where id=$1",
@@ -280,14 +278,8 @@ async fn successful_manual_steer_releases_reserved_turn_once() -> TestResult {
     // возвращает и ввод, и команду, и назначение.
     let correlation = Uuid::now_v7();
     let mut tx = canterlot_hub::db::begin(&f.pool).await?;
-    let outcome = apply_input_receipt_in_tx(
-        &mut tx,
-        steer,
-        1,
-        InputReceipt::Accepted,
-        correlation,
-    )
-    .await?;
+    let outcome =
+        apply_input_receipt_in_tx(&mut tx, steer, 1, InputReceipt::Accepted, correlation).await?;
     assert!(matches!(
         outcome,
         ApplyOutcome::Applied {
@@ -310,17 +302,13 @@ async fn successful_manual_steer_releases_reserved_turn_once() -> TestResult {
         ("assigned".into(), None)
     );
     let (delivery, last_status, _, result) = command_delivery(&f, turn.second_command).await?;
-    assert_eq!((delivery.as_str(), last_status, result), ("held", None, None));
+    assert_eq!(
+        (delivery.as_str(), last_status, result),
+        ("held", None, None)
+    );
 
     assert!(matches!(
-        apply_input_receipt(
-            &f.pool,
-            steer,
-            1,
-            InputReceipt::Accepted,
-            Uuid::now_v7(),
-        )
-        .await?,
+        apply_input_receipt(&f.pool, steer, 1, InputReceipt::Accepted, Uuid::now_v7(),).await?,
         ApplyOutcome::Applied {
             input_state: InputState::Accepted
         }
@@ -355,14 +343,8 @@ async fn successful_manual_steer_releases_reserved_turn_once() -> TestResult {
     .bind(turn.conversation)
     .fetch_one(&f.pool)
     .await?;
-    let duplicate = apply_input_receipt(
-        &f.pool,
-        steer,
-        1,
-        InputReceipt::Accepted,
-        Uuid::now_v7(),
-    )
-    .await?;
+    let duplicate =
+        apply_input_receipt(&f.pool, steer, 1, InputReceipt::Accepted, Uuid::now_v7()).await?;
     assert!(matches!(
         duplicate,
         ApplyOutcome::Ignored(Ignored::Terminal) | ApplyOutcome::Ignored(Ignored::NotMonotonic)
@@ -546,10 +528,12 @@ async fn ambiguous_and_late_accepted_steer_keeps_reservation_until_proof() -> Te
             .fetch_one(&f.pool)
             .await?;
     assert!(
-        pauses.as_array().is_some_and(|reasons| reasons.iter().any(|reason| {
-            reason["reason"] == "unconfirmed_delivery"
-                && reason["input_id"] == json!(turn.second_input)
-        })),
+        pauses
+            .as_array()
+            .is_some_and(|reasons| reasons.iter().any(|reason| {
+                reason["reason"] == "unconfirmed_delivery"
+                    && reason["input_id"] == json!(turn.second_input)
+            })),
         "ambiguous steer must be visible to the owner: {pauses}"
     );
     assert_eq!(
@@ -581,7 +565,10 @@ async fn ambiguous_and_late_accepted_steer_keeps_reservation_until_proof() -> Te
         ),
         "an ambiguous steer must not be retransmitted"
     );
-    assert_eq!(input_state(&f, turn.second_input).await?, "acceptance_unconfirmed");
+    assert_eq!(
+        input_state(&f, turn.second_input).await?,
+        "acceptance_unconfirmed"
+    );
     assert_eq!(
         command_delivery(&f, turn.second_command).await?,
         ("held".into(), None, 0, None)
@@ -609,14 +596,7 @@ async fn ambiguous_and_late_accepted_steer_keeps_reservation_until_proof() -> Te
 
     // Позднее доказательство принятия освобождает резерв ровно один раз.
     assert!(matches!(
-        apply_input_receipt(
-            &f.pool,
-            steer,
-            1,
-            InputReceipt::Accepted,
-            Uuid::now_v7(),
-        )
-        .await?,
+        apply_input_receipt(&f.pool, steer, 1, InputReceipt::Accepted, Uuid::now_v7(),).await?,
         ApplyOutcome::Applied {
             input_state: InputState::Accepted
         }
@@ -643,14 +623,7 @@ async fn ambiguous_and_late_accepted_steer_keeps_reservation_until_proof() -> Te
     assert_eq!(pauses, json!([]));
     assert_eq!(workload(&f).await?.active_paid, 1);
     assert!(matches!(
-        apply_input_receipt(
-            &f.pool,
-            steer,
-            1,
-            InputReceipt::Accepted,
-            Uuid::now_v7(),
-        )
-        .await?,
+        apply_input_receipt(&f.pool, steer, 1, InputReceipt::Accepted, Uuid::now_v7(),).await?,
         ApplyOutcome::Ignored(Ignored::Terminal) | ApplyOutcome::Ignored(Ignored::NotMonotonic)
     ));
     assert_eq!(

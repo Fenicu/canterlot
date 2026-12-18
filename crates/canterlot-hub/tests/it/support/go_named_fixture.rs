@@ -26,8 +26,8 @@ use canterlot_proto::{
     go_declarations::SCHEMA_VERSION,
     worker::v1::{
         GoCatalogState, GoDeclarations, GoLaunchDeclaration, GoLaunchModel, GoSourceDeclaration,
-        GoSourceState, GoUsagePollResult, GoUsagePollSuccess, GoUsagePollWindow, GoUsageWindowStatus,
-        JournalRecord, JournalRecords, RecordBody, record_body,
+        GoSourceState, GoUsagePollResult, GoUsagePollSuccess, GoUsagePollWindow,
+        GoUsageWindowStatus, JournalRecord, JournalRecords, RecordBody, record_body,
     },
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -138,8 +138,7 @@ impl Fixture {
             testkit::test_app_deps(pool.clone(), testkit::test_http_config(), None).await;
         let owner = deps.installation.owner_id;
         let restore = deps.installation.restore_generation;
-        let authority: Arc<dyn NamedAuthority> =
-            Arc::new(PolicyNamedAuthority::new(price_book()));
+        let authority: Arc<dyn NamedAuthority> = Arc::new(PolicyNamedAuthority::new(price_book()));
         let registry = Registry::new(HubTimers::default()).with_named_authority(authority);
         deps.registry = registry.clone();
         let state = AppState::new(deps).with_go_execution_for_tests();
@@ -348,11 +347,10 @@ impl Fixture {
         &self,
         execution_id: Uuid,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let generation: i64 =
-            sqlx::query_scalar("select generation from executions where id=$1")
-                .bind(execution_id)
-                .fetch_one(&self.pool)
-                .await?;
+        let generation: i64 = sqlx::query_scalar("select generation from executions where id=$1")
+            .bind(execution_id)
+            .fetch_one(&self.pool)
+            .await?;
         self.ingest_sj(
             Uuid::now_v7(),
             0,
@@ -422,12 +420,7 @@ impl Fixture {
             records,
         };
         let outcome = Ingest::new(self.pool.clone())
-            .apply_batch(
-                self.machine,
-                &self.credential,
-                JournalKind::Sj,
-                &batch,
-            )
+            .apply_batch(self.machine, &self.credential, JournalKind::Sj, &batch)
             .await?;
         assert_eq!(
             outcome,
@@ -438,9 +431,7 @@ impl Fixture {
         Ok(start_seq + count)
     }
 
-    pub async fn publish_snapshot(
-        &self,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    pub async fn publish_snapshot(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         publish_snapshot(
             &self.pool,
             self.owner,

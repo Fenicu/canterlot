@@ -134,9 +134,14 @@ async fn named_turn(
         .bind(execution)
         .fetch_one(&f.pool)
         .await?;
-    let command =
-        dispatch_and_accept(f, conversation, execution, &format!("{prefix}-input"), "вопрос")
-            .await?;
+    let command = dispatch_and_accept(
+        f,
+        conversation,
+        execution,
+        &format!("{prefix}-input"),
+        "вопрос",
+    )
+    .await?;
     Ok((conversation, execution, generation, command))
 }
 
@@ -171,16 +176,10 @@ async fn named_journal_response_persists_and_rejects_foreign_blocks() -> TestRes
                     supervisor_protocol_version: 1,
                 }),
                 Body::ExecutionState(crate::support::go_named_fixture::execution_state(
-                    execution,
-                    generation,
-                    "starting",
-                    "",
+                    execution, generation, "starting", "",
                 )),
                 Body::ExecutionState(crate::support::go_named_fixture::execution_state(
-                    execution,
-                    generation,
-                    "running",
-                    "",
+                    execution, generation, "running", "",
                 )),
             ],
         )
@@ -250,19 +249,14 @@ async fn named_journal_response_persists_and_rejects_foreign_blocks() -> TestRes
 
     let events = events_for(&f.pool, text_id).await;
     assert_eq!(
-        events.iter().map(|event| event.0.as_str()).collect::<Vec<_>>(),
-        [
-            "block_started",
-            "block_delta",
-            "block_delta",
-            "block_final"
-        ]
+        events
+            .iter()
+            .map(|event| event.0.as_str())
+            .collect::<Vec<_>>(),
+        ["block_started", "block_delta", "block_delta", "block_final"]
     );
     assert!(events.windows(2).all(|pair| pair[1].1 == pair[0].1 + 1));
-    assert_eq!(
-        events[0].2["input_command_id"],
-        json!(command.to_string())
-    );
+    assert_eq!(events[0].2["input_command_id"], json!(command.to_string()));
     assert_eq!(events[0].2["parent_block_id"], Value::Null);
     assert_eq!(events[0].2["main_assistant_text"], json!(true));
     assert_eq!(events[0].2["agent"], json!("main"));
@@ -282,13 +276,7 @@ async fn named_journal_response_persists_and_rejects_foreign_blocks() -> TestRes
     assert_eq!(tool.1, None);
     assert!(!tool.2);
     assert_eq!(tool.3, Some(command));
-    let result: (
-        String,
-        Option<Uuid>,
-        bool,
-        Option<Uuid>,
-        String,
-    ) = sqlx::query_as(
+    let result: (String, Option<Uuid>, bool, Option<Uuid>, String) = sqlx::query_as(
         "select state, parent_block_id, main_assistant_text, input_command_id, tool_name
            from blocks where block_id=$1",
     )
@@ -347,20 +335,16 @@ async fn named_journal_response_persists_and_rejects_foreign_blocks() -> TestRes
         cross_parent_events.is_empty(),
         "a block of another conversation cannot be a parent: {cross_parent_events:?}"
     );
-    let stray: i64 = sqlx::query_scalar(
-        "select count(*) from blocks where block_id = any($1)",
-    )
-    .bind(vec![foreign_block, cross_parent])
-    .fetch_one(&mut *conn)
-    .await?;
+    let stray: i64 = sqlx::query_scalar("select count(*) from blocks where block_id = any($1)")
+        .bind(vec![foreign_block, cross_parent])
+        .fetch_one(&mut *conn)
+        .await?;
     assert_eq!(stray, 0);
     // Второй разговор не пострадал от чужих записей.
-    let untouched: i64 = sqlx::query_scalar(
-        "select count(*) from blocks where conversation_id=$1",
-    )
-    .bind(other_conversation)
-    .fetch_one(&mut *conn)
-    .await?;
+    let untouched: i64 = sqlx::query_scalar("select count(*) from blocks where conversation_id=$1")
+        .bind(other_conversation)
+        .fetch_one(&mut *conn)
+        .await?;
     assert_eq!(untouched, 0);
     Ok(())
 }

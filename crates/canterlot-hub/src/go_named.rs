@@ -3072,9 +3072,7 @@ pub(crate) async fn on_input_receipt_in_tx(
     };
     if command_kind == "go_steer" {
         if binding.kind != "go_steer" {
-            return Err(sqlx::Error::Protocol(
-                "named steer binding mismatch".into(),
-            ));
+            return Err(sqlx::Error::Protocol("named steer binding mismatch".into()));
         }
         // Неудачное или неясное вливание не тратит отдельный ход: ввод остаётся в
         // очереди или ждёт владельца, а его резерв сохраняется. Только принятое
@@ -3091,9 +3089,7 @@ pub(crate) async fn on_input_receipt_in_tx(
         .fetch_optional(&mut *conn)
         .await?;
         let Some(Some(target_command)) = target else {
-            return Err(sqlx::Error::Protocol(
-                "named steer target missing".into(),
-            ));
+            return Err(sqlx::Error::Protocol("named steer target missing".into()));
         };
         let Some(target_binding) = command_binding_in_tx(&mut *conn, target_command).await? else {
             return Err(sqlx::Error::Protocol(
@@ -3104,9 +3100,7 @@ pub(crate) async fn on_input_receipt_in_tx(
             || target_binding.conversation_id != binding.conversation_id
             || target_binding.machine_id != binding.machine_id
         {
-            return Err(sqlx::Error::Protocol(
-                "named steer target mismatch".into(),
-            ));
+            return Err(sqlx::Error::Protocol("named steer target mismatch".into()));
         }
         let owner_id: Uuid = sqlx::query_scalar("select owner_id from conversations where id=$1")
             .bind(binding.conversation_id)
