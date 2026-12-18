@@ -287,6 +287,20 @@ impl AppState {
         self.release = ReleaseGates::tests_with_go_declarations();
         self
     }
+
+    /// Тестовый шов только прямого опроса Go, без объявлений.
+    #[cfg(feature = "testkit")]
+    pub fn with_go_usage_poll_for_tests(mut self) -> Self {
+        self.release = ReleaseGates::tests_with_go_usage_poll();
+        self
+    }
+
+    /// Тестовый шов совместного хаба: объявления и прямой опрос вместе.
+    #[cfg(feature = "testkit")]
+    pub fn with_go_declarations_and_usage_poll_for_tests(mut self) -> Self {
+        self.release = ReleaseGates::tests_with_go_declarations_and_usage_poll();
+        self
+    }
 }
 
 /// Читает секрет прокси: пробелы и перевод строки по краям отбрасываются,

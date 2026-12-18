@@ -541,7 +541,8 @@ async fn refresh(
             .filter(|offering| crate::subscription_registry::by_id(&offering.provider).is_some())
             .map(|offering| (offering.provider, offering.account))
             .collect();
-    if s.release.go_declarations() {
+    let direct_poll = s.release.go_direct_poll();
+    if direct_poll {
         let trial_accounts: Vec<String> = sqlx::query_scalar(
             "select distinct s.account
                from go_profile_sources s
@@ -571,7 +572,7 @@ async fn refresh(
                 owner_id: o.owner_id,
                 provider: &provider,
                 account: &account,
-                direct_poll_enabled: s.release.go_declarations(),
+                direct_poll_enabled: direct_poll,
             },
             REFRESH_MIN_INTERVAL,
             true,

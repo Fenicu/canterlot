@@ -229,6 +229,81 @@ impl LiveLimits {
     }
 }
 
+/// Ворота старого опроса OpenCode Go по авторитетному статусу хаба для этой
+/// локальной учётной записи. Живут одно управляющее соединение: без
+/// согласованной возможности они открыты, с ней до первого валидного статуса и
+/// после некорректного статуса закрывают `opencode`, а подтверждённое именованное
+/// состояние уже не открывается повтором старого статуса в том же соединении.
+pub struct LegacyOpencodeGate {
+    state: Mutex<LegacyOpencodeGateState>,
+}
+
+#[derive(Default)]
+enum LegacyOpencodeGateState {
+    #[default]
+    Disabled,
+    /// Нет валидного статуса или последний статус некорректен: fail closed.
+    Blocked,
+    /// Хаб авторитетно подтвердил, что локальная запись не именованная.
+    Allowed,
+    /// Хаб подтвердил именованную пару: переход односторонний до переподключения.
+    Suppressed,
+}
+
+impl LegacyOpencodeGate {
+    /// Возможность не согласована: обычный локальный путь не меняется.
+    pub fn disabled() -> Self {
+        Self {
+            state: Mutex::new(LegacyOpencodeGateState::Disabled),
+        }
+    }
+
+    /// Возможность согласована, но валидный статус ещё не пришёл: старый
+    /// `opencodego` закрыт до ответа хаба.
+    pub fn awaiting_status() -> Self {
+        Self {
+            state: Mutex::new(LegacyOpencodeGateState::Blocked),
+        }
+    }
+
+    /// Применить авторитетный ответ. Некорректный или чужой ответ закрывает
+    /// `opencode` до следующего валидного; подтверждённое подавление не
+    /// открывается запоздалым статусом до переподключения.
+    pub fn apply_status(&self, valid: bool, suppressed: bool) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if matches!(
+            *state,
+            LegacyOpencodeGateState::Disabled | LegacyOpencodeGateState::Suppressed
+        ) {
+            return;
+        }
+        *state = if !valid {
+            LegacyOpencodeGateState::Blocked
+        } else if suppressed {
+            LegacyOpencodeGateState::Suppressed
+        } else {
+            LegacyOpencodeGateState::Allowed
+        };
+    }
+
+    /// Можно ли начинать старый опрос этого провайдера на соединении.
+    pub fn allows_legacy(&self, provider: &str) -> bool {
+        if provider != "opencode" {
+            return true;
+        }
+        matches!(
+            *self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            LegacyOpencodeGateState::Disabled | LegacyOpencodeGateState::Allowed
+        )
+    }
+}
+
 /// Общий тикер опроса лимитов без живых сессий: каждый провайдер со своим интервалом,
 /// первый тик не позже чем через минуту после регистрации: при перезапусках чаще
 /// интервала иначе не дошло бы до первого опроса. Решение, опрашивать ли на самом деле,
@@ -926,6 +1001,55 @@ mod idle_ticker_tests {
 
         tokio::time::advance(Duration::from_secs(5)).await;
         assert_eq!(ticker.tick().await, vec!["claude".to_owned()]);
+    }
+}
+
+#[cfg(test)]
+mod legacy_opencode_gate_tests {
+    use super::LegacyOpencodeGate;
+
+    #[test]
+    fn disabled_gate_leaves_normal_local_legacy_path_unchanged() {
+        let gate = LegacyOpencodeGate::disabled();
+        assert!(gate.allows_legacy("opencode"));
+        assert!(gate.allows_legacy("claude"));
+    }
+
+    #[test]
+    fn awaiting_gate_blocks_only_legacy_opencode_until_valid_status_arrives() {
+        let gate = LegacyOpencodeGate::awaiting_status();
+        assert!(!gate.allows_legacy("opencode"));
+        assert!(gate.allows_legacy("claude"));
+        gate.apply_status(true, false);
+        assert!(gate.allows_legacy("opencode"));
+    }
+
+    #[test]
+    fn invalid_status_after_allowing_fails_closed_until_valid_sync() {
+        let gate = LegacyOpencodeGate::awaiting_status();
+        gate.apply_status(true, false);
+        assert!(gate.allows_legacy("opencode"));
+        gate.apply_status(false, false);
+        assert!(
+            !gate.allows_legacy("opencode"),
+            "malformed status closes opencode"
+        );
+        assert!(gate.allows_legacy("claude"));
+        gate.apply_status(true, false);
+        assert!(gate.allows_legacy("opencode"), "valid sync recovers");
+    }
+
+    #[test]
+    fn suppressed_pair_cannot_reopen_on_stale_or_invalid_status_in_same_connection() {
+        let gate = LegacyOpencodeGate::awaiting_status();
+        gate.apply_status(true, false);
+        gate.apply_status(true, true);
+        assert!(!gate.allows_legacy("opencode"));
+        gate.apply_status(true, false);
+        assert!(!gate.allows_legacy("opencode"));
+        gate.apply_status(false, false);
+        assert!(!gate.allows_legacy("opencode"));
+        assert!(gate.allows_legacy("claude"));
     }
 }
 

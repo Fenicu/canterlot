@@ -36,6 +36,10 @@ impl Timeline {
         }
     }
 
+    pub fn origin(&self) -> Instant {
+        self.origin
+    }
+
     pub async fn at(&self, offset: Duration) {
         let elapsed = self.origin.elapsed();
         assert!(

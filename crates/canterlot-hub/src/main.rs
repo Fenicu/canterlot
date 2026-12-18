@@ -955,7 +955,7 @@ fn go_usage_poll_config(
     release: canterlot_proto::release::ReleaseGates,
 ) -> Option<canterlot_hub::go_usage::GoUsageSchedulerConfig> {
     release
-        .go_declarations()
+        .go_direct_poll()
         .then(canterlot_hub::go_usage::GoUsageSchedulerConfig::default)
 }
 
@@ -970,7 +970,22 @@ mod tests {
             super::go_usage_poll_config(
                 canterlot_proto::release::ReleaseGates::tests_with_go_declarations()
             )
-            .is_some()
+            .is_none(),
+            "declarations-only seam must not enable production direct polling"
+        );
+        assert!(
+            super::go_usage_poll_config(
+                canterlot_proto::release::ReleaseGates::tests_with_go_usage_poll()
+            )
+            .is_none(),
+            "polling-only seam must not enable production direct polling"
+        );
+        assert!(
+            super::go_usage_poll_config(
+                canterlot_proto::release::ReleaseGates::tests_with_go_declarations_and_usage_poll()
+            )
+            .is_some(),
+            "joint seam enables direct polling"
         );
         let source = include_str!("main.rs");
         let start = source.find("async fn serve(").expect("serve function");

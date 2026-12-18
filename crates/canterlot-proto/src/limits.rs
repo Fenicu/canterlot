@@ -1,10 +1,10 @@
 use prost::Message;
 
 use crate::worker::v1::{
-    Command, ContentBlock, GoExecutionBinding, GoInput, GoPricing, GoStart, GoSteer, GoUsagePoll,
-    GoUsagePollFailure, GoUsagePollFailureCode, GoUsagePollResult, GoUsagePollSuccess,
-    GoUsagePollWindow, GoUsageWindowStatus, JournalRecords, NamedGoCommandOutcome,
-    NamedGoCommandOutcomeKind, SettingsOverride, command, content_block,
+    Command, ContentBlock, GoExecutionBinding, GoInput, GoLegacySuppression, GoPricing, GoStart,
+    GoSteer, GoUsagePoll, GoUsagePollFailure, GoUsagePollFailureCode, GoUsagePollResult,
+    GoUsagePollSuccess, GoUsagePollWindow, GoUsageWindowStatus, JournalRecords,
+    NamedGoCommandOutcome, NamedGoCommandOutcomeKind, SettingsOverride, command, content_block,
 };
 
 /// Учётная запись лимитов по умолчанию: её несёт всё, что не назвало другую.
@@ -308,6 +308,12 @@ pub fn valid_go_usage_poll_result(result: &GoUsagePollResult) -> bool {
         (None, Some(failure)) => valid_go_poll_failure(failure),
         _ => false,
     }
+}
+
+/// Структурная проверка адресного статуса подавления: ровно одно допустимое
+/// локальное имя учётной записи; списка владельца здесь нет.
+pub fn valid_go_legacy_suppression(status: &GoLegacySuppression) -> bool {
+    valid_account(&status.account)
 }
 
 /// Пробелы по краям убраны, текст не длиннее `MAX_PROMPT_SUGGESTION_BYTES`; пустой — `None`.

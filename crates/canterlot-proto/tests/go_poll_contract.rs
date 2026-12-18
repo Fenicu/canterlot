@@ -1,10 +1,11 @@
 use canterlot_proto::limits::{
-    MAX_GO_EPOCH_MS, MAX_GO_EPOCH_SECONDS, MAX_GO_POLL_RETRY_AFTER_SECONDS, valid_go_usage_poll,
-    valid_go_usage_poll_result,
+    MAX_GO_EPOCH_MS, MAX_GO_EPOCH_SECONDS, MAX_GO_POLL_RETRY_AFTER_SECONDS,
+    valid_go_legacy_suppression, valid_go_usage_poll, valid_go_usage_poll_result,
 };
 use canterlot_proto::worker::v1::{
-    ControlDown, ControlUp, GoUsagePoll, GoUsagePollResult, LimitDataConfidence, LimitObservation,
-    LimitWindow, LimitsReport, PollLimits, control_down, control_up,
+    ControlDown, ControlUp, GoLegacyAccount, GoLegacySuppression, GoUsagePoll, GoUsagePollResult,
+    LimitDataConfidence, LimitObservation, LimitWindow, LimitsReport, PollLimits, control_down,
+    control_up,
 };
 use prost::Message;
 
@@ -857,5 +858,112 @@ fn named_poll_debug_redacts_correlation_strings_even_nested() {
                 "Debug output must redact named poll correlation strings"
             );
         }
+    }
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct WireGoLegacySuppression {
+    #[prost(string, tag = "1")]
+    account: String,
+    #[prost(bool, tag = "2")]
+    suppressed: bool,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct WireControlDownLegacySync {
+    #[prost(message, optional, tag = "29")]
+    suppression: Option<WireGoLegacySuppression>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct WireGoLegacyAccount {
+    #[prost(string, tag = "1")]
+    account: String,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct WireControlUpLegacyAccount {
+    #[prost(message, optional, tag = "31")]
+    go_legacy_account: Option<WireGoLegacyAccount>,
+}
+
+#[test]
+fn legacy_suppression_status_roundtrips_without_becoming_legacy_limits() {
+    let status = GoLegacySuppression {
+        account: "account-a".into(),
+        suppressed: true,
+    };
+    let wire = WireGoLegacySuppression {
+        account: status.account.clone(),
+        suppressed: status.suppressed,
+    };
+    let bytes = WireControlDownLegacySync {
+        suppression: Some(wire),
+    }
+    .encode_to_vec();
+    assert_named_invisible_to_legacy(&bytes);
+    let decoded = ControlDown::decode(bytes.as_slice()).expect("suppression status envelope");
+    assert!(decoded.encode_to_vec() == bytes);
+    match decoded.msg {
+        Some(control_down::Msg::GoLegacySuppression(status)) => {
+            assert_eq!(status.account, "account-a");
+            assert!(status.suppressed);
+            assert!(valid_go_legacy_suppression(&status));
+        }
+        _ => panic!("suppression status must decode to its dedicated arm"),
+    }
+    // Старый читатель, знающий только теги 5 и 28, не принимает новый
+    // статус за обычный PollLimits или именованный опрос.
+    let old = WireControlDown::decode(bytes.as_slice()).expect("old reader must tolerate field 29");
+    assert!(old.named_poll.is_none());
+    let old_legacy = WireLegacyControlDown::decode(bytes.as_slice())
+        .expect("old legacy reader must tolerate field 29");
+    assert!(old_legacy.poll_limits.is_none());
+}
+
+#[test]
+fn legacy_account_announcement_roundtrips_and_is_ignored_by_old_up_reader() {
+    let announcement = GoLegacyAccount {
+        account: "account-a".into(),
+    };
+    let bytes = WireControlUpLegacyAccount {
+        go_legacy_account: Some(WireGoLegacyAccount {
+            account: announcement.account.clone(),
+        }),
+    }
+    .encode_to_vec();
+    let decoded = ControlUp::decode(bytes.as_slice()).expect("legacy account announcement");
+    assert!(decoded.encode_to_vec() == bytes);
+    match decoded.msg {
+        Some(control_up::Msg::GoLegacyAccount(announcement)) => {
+            assert_eq!(announcement.account, "account-a");
+        }
+        _ => panic!("legacy account announcement must decode to its dedicated arm"),
+    }
+    let old = WireControlUp::decode(bytes.as_slice()).expect("old reader must tolerate field 31");
+    assert!(old.named_result.is_none());
+    let old_legacy = WireLegacyControlUp::decode(bytes.as_slice())
+        .expect("old legacy reader must tolerate field 31");
+    assert!(old_legacy.limits_report.is_none());
+}
+
+#[test]
+fn legacy_suppression_status_validates_exact_single_account() {
+    assert!(valid_go_legacy_suppression(&GoLegacySuppression {
+        account: "a".into(),
+        suppressed: false,
+    }));
+    assert!(valid_go_legacy_suppression(&GoLegacySuppression {
+        account: "account-b-2".into(),
+        suppressed: true,
+    }));
+    for account in [String::new(), "Owner".into(), "a".repeat(41), "a b".into()] {
+        assert!(
+            !valid_go_legacy_suppression(&GoLegacySuppression {
+                account,
+                suppressed: true,
+            }),
+            "invalid targeted suppression status must fail closed"
+        );
     }
 }

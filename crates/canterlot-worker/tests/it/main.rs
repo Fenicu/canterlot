@@ -117,6 +117,7 @@ mod instructions;
 mod jobs;
 mod lease;
 mod lease_scripts;
+mod legacy_go_suppression;
 mod limit_account;
 mod machine;
 mod memory_import;

@@ -404,7 +404,9 @@ async fn declaration_poll_inventory_policy_conversion_and_old_path_roundtrip() -
     .await?;
 
     let client = TestClient::in_process(canterlot_hub::http::router(
-        hub.app().clone().with_go_declarations_for_tests(),
+        hub.app()
+            .clone()
+            .with_go_declarations_and_usage_poll_for_tests(),
     ))
     .as_owner();
     let (mut worker, capabilities) = connect(
@@ -1210,7 +1212,10 @@ async fn fresh_pair_source_conflict_failure_rollback_and_legacy_owner_compatibil
     apply_declarations(&pool, owner, machine, "go-fresh").await?;
     publish_snapshot(&pool, owner, machine, "go-fresh").await?;
     let client = TestClient::in_process(canterlot_hub::http::router(
-        fixture.state.clone().with_go_declarations_for_tests(),
+        fixture
+            .state
+            .clone()
+            .with_go_declarations_and_usage_poll_for_tests(),
     ))
     .as_owner();
     let preview_path = "/api/v1/go-accounts/conversion/preview";
@@ -1509,7 +1514,10 @@ async fn trial_poll_is_isolated_until_exact_confirmation_and_stale_after_blocks(
     let pool = testkit::db().await;
     let fixture = crate::support::task7::Fixture::new(pool.clone()).await;
     let client = TestClient::in_process(canterlot_hub::http::router(
-        fixture.state.clone().with_go_declarations_for_tests(),
+        fixture
+            .state
+            .clone()
+            .with_go_declarations_and_usage_poll_for_tests(),
     ))
     .as_owner();
     let owner = fixture.seed.owner_id;
@@ -1932,7 +1940,10 @@ async fn refresh_is_owner_provider_scoped_and_release_gate_closes_mutations() ->
         vec![2],
     );
     let client = TestClient::in_process(canterlot_hub::http::router(
-        fixture.state.clone().with_go_declarations_for_tests(),
+        fixture
+            .state
+            .clone()
+            .with_go_declarations_and_usage_poll_for_tests(),
     ))
     .as_owner();
     let refreshed = client
@@ -2318,7 +2329,10 @@ async fn conversion_isolates_named_b_and_active_work_and_keeps_old_reentry_close
     let pool = testkit::db().await;
     let fixture = crate::support::task7::Fixture::new(pool.clone()).await;
     let client = TestClient::in_process(canterlot_hub::http::router(
-        fixture.state.clone().with_go_declarations_for_tests(),
+        fixture
+            .state
+            .clone()
+            .with_go_declarations_and_usage_poll_for_tests(),
     ))
     .as_owner();
     let owner = fixture.seed.owner_id;
@@ -2739,9 +2753,78 @@ async fn refresh_gate_off_keeps_legacy_and_creates_no_trial_demand() -> TestResu
         &[CAPABILITY_PILOT_V1.to_owned()],
         vec![1],
     );
-    let ungated =
-        TestClient::in_process(canterlot_hub::http::router(fixture.state.clone())).as_owner();
-    let refreshed = ungated
+    for (name, state) in [
+        ("release", fixture.state.clone()),
+        (
+            "declarations",
+            fixture.state.clone().with_go_declarations_for_tests(),
+        ),
+        ("poll", fixture.state.clone().with_go_usage_poll_for_tests()),
+    ] {
+        sqlx::query("delete from limit_polls")
+            .execute(&pool)
+            .await?;
+        while lease.commands().try_recv().is_ok() {}
+        let client = TestClient::in_process(canterlot_hub::http::router(state)).as_owner();
+        let refreshed = client
+            .send(Method::POST, "/api/v1/limits/refresh", None, None)
+            .await;
+        assert_eq!(
+            status_of(&refreshed),
+            202,
+            "{name}: {:?}",
+            refreshed.json::<Value>()
+        );
+        let body: Value = refreshed.json();
+        assert!(
+            !body["requested_accounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["account"] == "go-b" || row["account"] == "go-trial"),
+            "{name}: partial gate must not demand trial/named pairs"
+        );
+        let mut providers = Vec::new();
+        while let Ok(message) = lease.commands().try_recv() {
+            if let Some(canterlot_proto::worker::v1::control_down::Msg::PollLimits(poll)) =
+                message.msg
+            {
+                providers.push((poll.provider, poll.account));
+            }
+        }
+        providers.sort();
+        assert_eq!(
+            providers,
+            vec![
+                ("claude".to_owned(), "owner".to_owned()),
+                ("opencode".to_owned(), "owner".to_owned())
+            ],
+            "{name}: legacy refresh stays intact"
+        );
+        let direct: i64 = sqlx::query_scalar(
+            "select count(*) from go_usage_poll_state
+              where owner_id=$1 and account in ('owner','go-b','go-trial')",
+        )
+        .bind(owner)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(
+            direct, 0,
+            "{name}: gate-off HTTP refresh must not create trial demand"
+        );
+    }
+    sqlx::query("delete from limit_polls")
+        .execute(&pool)
+        .await?;
+    while lease.commands().try_recv().is_ok() {}
+    let joint = TestClient::in_process(canterlot_hub::http::router(
+        fixture
+            .state
+            .clone()
+            .with_go_declarations_and_usage_poll_for_tests(),
+    ))
+    .as_owner();
+    let refreshed = joint
         .send(Method::POST, "/api/v1/limits/refresh", None, None)
         .await;
     assert_eq!(
@@ -2751,38 +2834,154 @@ async fn refresh_gate_off_keeps_legacy_and_creates_no_trial_demand() -> TestResu
         refreshed.json::<Value>()
     );
     let body: Value = refreshed.json();
-    assert!(
-        !body["requested_accounts"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|row| row["account"] == "go-b" || row["account"] == "go-trial")
-    );
-    let mut providers = Vec::new();
-    while let Ok(message) = lease.commands().try_recv() {
-        if let Some(canterlot_proto::worker::v1::control_down::Msg::PollLimits(poll)) = message.msg
-        {
-            providers.push((poll.provider, poll.account));
-        }
+    for account in ["go-b", "go-trial"] {
+        assert!(
+            body["requested_accounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["provider"] == "opencode" && row["account"] == account),
+            "joint seam must request trial/named pair {account}"
+        );
     }
-    providers.sort();
-    assert_eq!(
-        providers,
-        vec![
-            ("claude".to_owned(), "owner".to_owned()),
-            ("opencode".to_owned(), "owner".to_owned())
-        ]
-    );
-    let direct: i64 = sqlx::query_scalar(
+    let pending: i64 = sqlx::query_scalar(
         "select count(*) from go_usage_poll_state
-          where owner_id=$1 and account in ('owner','go-b','go-trial')",
+          where owner_id=$1 and account in ('owner','go-b','go-trial') and pending_refresh",
     )
     .bind(owner)
     .fetch_one(&pool)
     .await?;
     assert_eq!(
-        direct, 0,
-        "gate-off HTTP refresh must not create trial demand"
+        pending, 3,
+        "joint seam must create direct demand for owner, named B and trial"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn partial_release_gates_keep_confirmation_closed_with_ready_preview() -> TestResult {
+    let pool = testkit::db().await;
+    let fixture = crate::support::task7::Fixture::new(pool.clone()).await;
+    let owner = fixture.seed.owner_id;
+    let machine = fixture.seed.machine_id;
+    sqlx::query(
+        "insert into machine_harnesses(machine_id,harness,provider,title,account)
+         values($1,'opencode','opencode','OpenCode','legacy-a')
+         on conflict (machine_id,harness)
+         do update set provider=excluded.provider, account=excluded.account",
+    )
+    .bind(machine)
+    .execute(&pool)
+    .await?;
+    apply_declarations(&pool, owner, machine, "legacy-a").await?;
+    publish_snapshot(&pool, owner, machine, "legacy-a").await?;
+    let preview_path = "/api/v1/go-accounts/conversion/preview";
+    let confirm_path = "/api/v1/go-accounts/conversion/confirm";
+    let preview_body = json!({
+        "kind": "conversion",
+        "account": "legacy-a",
+        "polling_machine_id": machine,
+        "legacy_scopes": [],
+    });
+    let reader =
+        TestClient::in_process(canterlot_hub::http::router(fixture.state.clone())).as_owner();
+    let preview = reader
+        .send(Method::POST, preview_path, None, Some(preview_body))
+        .await;
+    assert_eq!(status_of(&preview), 200, "{:?}", preview.json::<Value>());
+    let preview_json: Value = preview.json();
+    assert_eq!(preview_json["status"], "ready", "{preview_json}");
+    let confirm_body = json!({
+        "preview_id": preview_json["preview_id"],
+        "confirmation_id": preview_json["confirmation_id"],
+        "kind": "conversion",
+        "account": "legacy-a",
+        "expected": preview_json["expected"],
+    });
+    for (name, state) in [
+        ("release", fixture.state.clone()),
+        (
+            "declarations",
+            fixture.state.clone().with_go_declarations_for_tests(),
+        ),
+        ("poll", fixture.state.clone().with_go_usage_poll_for_tests()),
+    ] {
+        let client = TestClient::in_process(canterlot_hub::http::router(state)).as_owner();
+        let denied = client
+            .send(
+                Method::POST,
+                confirm_path,
+                Some(&format!("confirm-{name}")),
+                Some(confirm_body.clone()),
+            )
+            .await;
+        assert_eq!(
+            status_of(&denied),
+            409,
+            "{name}: {:?}",
+            denied.json::<Value>()
+        );
+        assert_eq!(
+            denied.json::<Value>()["error"]["code"],
+            "capability_missing",
+            "{name}"
+        );
+        let lifecycle: i64 = sqlx::query_scalar(
+            "select count(*) from quota_pair_lifecycle where owner_id=$1 and account='legacy-a'",
+        )
+        .bind(owner)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(lifecycle, 0, "{name}: partial gates must not switch pair");
+    }
+    let joint = TestClient::in_process(canterlot_hub::http::router(
+        fixture
+            .state
+            .clone()
+            .with_go_declarations_and_usage_poll_for_tests(),
+    ))
+    .as_owner();
+    let confirmed = joint
+        .send(
+            Method::POST,
+            confirm_path,
+            Some("confirm-joint"),
+            Some(confirm_body),
+        )
+        .await;
+    assert_eq!(
+        status_of(&confirmed),
+        200,
+        "{:?}",
+        confirmed.json::<Value>()
+    );
+    let lifecycle: (String, String, Option<Uuid>) = sqlx::query_as(
+        "select mode, origin, polling_machine_id from quota_pair_lifecycle
+          where owner_id=$1 and provider='opencode' and account='legacy-a'",
+    )
+    .bind(owner)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        lifecycle,
+        ("named".to_owned(), "converted".to_owned(), Some(machine))
+    );
+    let projection: (Option<i32>, Option<i32>, Option<i32>) = sqlx::query_as(
+        "select five_hour_used_permille, weekly_used_permille, monthly_used_permille
+           from provider_limits where provider='opencode' and account='legacy-a'",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(projection, (Some(200), Some(300), Some(400)));
+    let invalidations: i64 = sqlx::query_scalar(
+        "select count(*) from events
+          where kind='limits_pair_invalidated' and payload->>'account'='legacy-a'",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert!(
+        invalidations >= 1,
+        "joint confirmation must emit invalidation"
     );
     Ok(())
 }

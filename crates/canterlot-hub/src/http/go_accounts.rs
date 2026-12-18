@@ -187,7 +187,7 @@ async fn confirm_conversion(
     Correlation(_correlation): Correlation,
     ApiJson(body): ApiJson<GoConversionConfirmBody>,
 ) -> Result<Json<GoAccountsView>, ApiError> {
-    if !s.release.go_declarations() {
+    if !s.release.go_direct_poll() {
         return Err(ApiError::new(ErrorCode::CapabilityMissing));
     }
     let owner = o.owner_id;

@@ -543,8 +543,17 @@ impl HubGrpc {
         connection_id: Uuid,
         journal_id: Uuid,
         credential: Vec<u8>,
-    ) -> Result<Result<(crate::session::ControlLease, mpsc::Receiver<ControlDown>), Rejected>, Status>
-    {
+    ) -> Result<
+        Result<
+            (
+                Uuid,
+                crate::session::ControlLease,
+                mpsc::Receiver<ControlDown>,
+            ),
+            Rejected,
+        >,
+        Status,
+    > {
         let mut tx = crate::db::begin(&self.pool)
             .await
             .map_err(|_| Status::internal("database"))?;
@@ -634,7 +643,8 @@ impl HubGrpc {
         tx.commit()
             .await
             .map_err(|_| Status::internal("database"))?;
-        Ok(Ok(session))
+        let (lease, commands) = session;
+        Ok(Ok((owner_id, lease, commands)))
     }
 
     fn validate_hello(
@@ -696,13 +706,19 @@ impl HubGrpc {
             })
             .map(|capability| (*capability).to_owned())
             .collect();
-        if self.go_usage_poll.is_some()
-            && hello
-                .optional_capabilities
-                .iter()
-                .any(|capability| capability == crate::session::CAPABILITY_GO_USAGE_POLL_V1)
-        {
-            capabilities.push(crate::session::CAPABILITY_GO_USAGE_POLL_V1.to_owned());
+        if self.go_usage_poll.is_some() {
+            for capability in [
+                crate::session::CAPABILITY_GO_USAGE_POLL_V1,
+                crate::session::CAPABILITY_GO_LEGACY_SUPPRESSION_V1,
+            ] {
+                if hello
+                    .optional_capabilities
+                    .iter()
+                    .any(|offered| offered == capability)
+                {
+                    capabilities.push(capability.to_owned());
+                }
+            }
         }
         capabilities
     }

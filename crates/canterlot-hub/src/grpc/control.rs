@@ -47,6 +47,73 @@ async fn opencode_setting_if_changed(
     }))
 }
 
+/// Авторитетный статус одной локальной учётной записи `opencode`, объявленной
+/// воркером для этого соединения. Владелец берётся из машины соединения, а не из
+/// сообщения; ответ адресный и ограничен одной строкой lifecycle. Первый ответ
+/// уходит даже при `false`, чтобы воркер вышел из ожидания. Подтверждённое
+/// именованное состояние уже не открывается в том же соединении.
+async fn legacy_suppression_if_changed(
+    state: &HubGrpc,
+    owner_id: Uuid,
+    account: Option<&str>,
+    sent: &mut Option<bool>,
+) -> Result<Option<ControlDown>, sqlx::Error> {
+    let Some(account) = account.filter(|account| canterlot_proto::limits::valid_account(account))
+    else {
+        return Ok(None);
+    };
+    let named: bool = sqlx::query_scalar(
+        "select exists(
+           select 1 from quota_pair_lifecycle
+            where owner_id=$1 and provider='opencode' and account=$2 and mode='named')",
+    )
+    .bind(owner_id)
+    .bind(account)
+    .fetch_one(&state.pool)
+    .await?;
+    let suppressed = named || *sent == Some(true);
+    if *sent == Some(suppressed) {
+        return Ok(None);
+    }
+    *sent = Some(suppressed);
+    Ok(Some(ControlDown {
+        msg: Some(control_down::Msg::GoLegacySuppression(
+            GoLegacySuppression {
+                account: account.to_owned(),
+                suppressed,
+            },
+        )),
+    }))
+}
+
+async fn legacy_suppression_notice(
+    notices: &mut Option<tokio::sync::broadcast::Receiver<std::sync::Arc<crate::bus::Notice>>>,
+    scope: &str,
+) -> Next {
+    let Some(notices) = notices.as_mut() else {
+        return std::future::pending().await;
+    };
+    loop {
+        match notices.recv().await {
+            Ok(notice) => {
+                if notice.scope == "*"
+                    || (notice.scope == scope
+                        && matches!(
+                            notice.kind.as_str(),
+                            "limits_pair_invalidated" | "limits_providers_changed"
+                        ))
+                {
+                    return Next::GoSync;
+                }
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => return Next::GoSync,
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                return std::future::pending().await;
+            }
+        }
+    }
+}
+
 fn negotiated_runners(state: &HubGrpc, machine_id: Uuid, connection_id: Uuid) -> bool {
     state
         .registry
@@ -66,6 +133,8 @@ enum Next {
     Command(Option<ControlDown>),
     /// Пора сверить то, что хаб шлёт по изменению: раннеры несущей и настройку OpenCode.
     Periodic,
+    /// Уведомление о смене подтверждённых именованных пар: обновить статус подавления.
+    GoSync,
     #[cfg(feature = "fault-injection")]
     Fault(tonic::Code),
 }
@@ -233,7 +302,7 @@ impl WorkerControl for HubGrpc {
                     return;
                 }
             };
-            let (lease, mut commands) = match state.admit_control(machine_id, connection_id,
+            let (owner_id, lease, mut commands) = match state.admit_control(machine_id, connection_id,
                 Uuid::parse_str(&hello.cj_journal_id).expect("validated journal"), authenticated.credential.clone()).await.map_err(|error| session_log.error(error))? {
                 Ok(session) => session,
                 Err(rejected) => {
@@ -312,6 +381,17 @@ impl WorkerControl for HubGrpc {
             let opencode_enabled = negotiated(&state, machine_id, connection_id,
                 crate::session::CAPABILITY_OPENCODE_CATALOG_V1);
             let mut opencode_sent = None;
+            let go_suppression_enabled = negotiated(
+                &state,
+                machine_id,
+                connection_id,
+                crate::session::CAPABILITY_GO_LEGACY_SUPPRESSION_V1,
+            );
+            let mut go_suppression_account: Option<String> = None;
+            let mut go_suppression_sent: Option<bool> = None;
+            let go_suppression_scope = format!("owner:{owner_id}:conversations");
+            let mut go_suppression_notices = go_suppression_enabled
+                .then(|| crate::bus::EventBus::local().subscribe());
             let mut runners_tick = tokio::time::interval(state.timers.dispatch_sweep);
             runners_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -320,12 +400,34 @@ impl WorkerControl for HubGrpc {
                     _ = state.shutdown.cancelled() => break,
                     _ = lease.cancel.cancelled() => break,
                     fault = fault_signal(&mut failures) => fault,
+                    notice = legacy_suppression_notice(&mut go_suppression_notices, &go_suppression_scope) => notice,
                     ack = lane.next_ack() => Next::Ack(ack),
                     next = inbound.message() => Next::Inbound(next),
                     command = commands.recv() => Next::Command(command),
-                    _ = runners_tick.tick(), if runners_enabled || opencode_enabled => Next::Periodic,
+                    _ = runners_tick.tick(), if runners_enabled || opencode_enabled || go_suppression_enabled => Next::Periodic,
                 };
                 match next {
+                    Next::GoSync => {
+                        if go_suppression_enabled {
+                            match legacy_suppression_if_changed(
+                                &state,
+                                owner_id,
+                                go_suppression_account.as_deref(),
+                                &mut go_suppression_sent,
+                            )
+                            .await
+                            {
+                                Ok(Some(status)) => yield checked(status)?,
+                                Ok(None) => {}
+                                Err(error) => tracing::warn!(
+                                    kind = "go_legacy_suppression_database",
+                                    error = %crate::dberr::describe(&error),
+                                    machine_id = %machine_id,
+                                    "legacy Go suppression status load failed"
+                                ),
+                            }
+                        }
+                    }
                     Next::Periodic => {
                         if runners_enabled {
                             match state.runners_assigned_if_changed(machine_id, &mut runners_sent).await {
@@ -343,6 +445,25 @@ impl WorkerControl for HubGrpc {
                                 Err(error) => tracing::warn!(kind = "opencode_setting_database",
                                     error = %crate::dberr::describe(&error), machine_id = %machine_id,
                                     "OpenCode catalog setting check failed"),
+                            }
+                        }
+                        if go_suppression_enabled {
+                            match legacy_suppression_if_changed(
+                                &state,
+                                owner_id,
+                                go_suppression_account.as_deref(),
+                                &mut go_suppression_sent,
+                            )
+                            .await
+                            {
+                                Ok(Some(status)) => yield checked(status)?,
+                                Ok(None) => {}
+                                Err(error) => tracing::warn!(
+                                    kind = "go_legacy_suppression_database",
+                                    error = %crate::dberr::describe(&error),
+                                    machine_id = %machine_id,
+                                    "legacy Go suppression status load failed"
+                                ),
                             }
                         }
                     }
@@ -566,6 +687,51 @@ impl WorkerControl for HubGrpc {
                                             );
                                         }
                                     }
+                                }
+                            }
+                            Some(control_up::Msg::GoLegacyAccount(announcement)) => {
+                                if !go_suppression_enabled {
+                                    Err(session_log.error(Status::invalid_argument("capability_missing")))?;
+                                }
+                                if canterlot_proto::limits::valid_account(&announcement.account) {
+                                    match &go_suppression_account {
+                                        None => go_suppression_account = Some(announcement.account.clone()),
+                                        Some(first) if *first != announcement.account => {
+                                            tracing::warn!(
+                                                kind = "go_legacy_account_ignored",
+                                                machine_id = %machine_id,
+                                                "repeated legacy Go account announcement differs; keeping first"
+                                            );
+                                        }
+                                        Some(_) => {}
+                                    }
+                                    if go_suppression_account.as_deref()
+                                        == Some(announcement.account.as_str())
+                                    {
+                                        match legacy_suppression_if_changed(
+                                            &state,
+                                            owner_id,
+                                            go_suppression_account.as_deref(),
+                                            &mut go_suppression_sent,
+                                        )
+                                        .await
+                                        {
+                                            Ok(Some(status)) => yield checked(status)?,
+                                            Ok(None) => {}
+                                            Err(error) => tracing::warn!(
+                                                kind = "go_legacy_suppression_database",
+                                                error = %crate::dberr::describe(&error),
+                                                machine_id = %machine_id,
+                                                "legacy Go suppression status load failed"
+                                            ),
+                                        }
+                                    }
+                                } else {
+                                    tracing::warn!(
+                                        kind = "go_legacy_account_invalid",
+                                        machine_id = %machine_id,
+                                        "invalid legacy Go account announcement ignored"
+                                    );
                                 }
                             }
                             _ => Err(session_log.error(Status::invalid_argument("unexpected control message")))?,

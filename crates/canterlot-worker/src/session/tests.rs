@@ -1317,14 +1317,15 @@ mod go_poll_lane_tests {
 
     async fn start_worker_with_lane(start: NamedGoPollStart) -> RunningWorker {
         let (hub, store) = support::ProtocolHub::start(support::Behavior {
-            capabilities: vec!["pilot_v1".into()],
+            capabilities: vec!["pilot_v1".into(), "go_usage_poll_v1".into()],
             ..Default::default()
         })
         .await;
         let mut worker =
             Worker::new(hub.config.clone(), store).with_limits_source(Arc::new(FixedLimitsSource));
-        worker.go_poll_test_enabled = true;
         worker.go_poll_test_start = Some(start);
+        let worker = worker
+            .with_release_gates(canterlot_proto::release::ReleaseGates::tests_with_go_usage_poll());
         spawn_live_worker(hub, worker).await
     }
 
@@ -1633,9 +1634,8 @@ mod go_poll_lane_tests {
             factory_calls.fetch_add(1, Ordering::SeqCst);
             GoUsagePoller::new(GoProfiles::new(data_dir.clone())).map(Arc::new)
         });
-        let mut worker = Worker::new_with_go_poll_factory(hub.config.clone(), store, factory)
+        let worker = Worker::new_with_go_poll_factory(hub.config.clone(), store, factory)
             .with_limits_source(Arc::new(FixedLimitsSource));
-        worker.go_poll_test_enabled = false;
         assert_eq!(
             calls.load(Ordering::SeqCst),
             0,
@@ -1687,7 +1687,7 @@ mod go_poll_lane_tests {
     async fn go_poll_factory_initializes_lazily_recovers_typed_unavailable_and_reuses_on_reconnect()
     {
         let (hub, store) = support::ProtocolHub::start(support::Behavior {
-            capabilities: vec!["pilot_v1".into()],
+            capabilities: vec!["pilot_v1".into(), "go_usage_poll_v1".into()],
             ..Default::default()
         })
         .await;
@@ -1701,9 +1701,9 @@ mod go_poll_lane_tests {
             }
             GoUsagePoller::new(GoProfiles::new(data_dir.clone())).map(Arc::new)
         });
-        let mut worker = Worker::new_with_go_poll_factory(hub.config.clone(), store, factory)
-            .with_limits_source(Arc::new(FixedLimitsSource));
-        worker.go_poll_test_enabled = true;
+        let worker = Worker::new_with_go_poll_factory(hub.config.clone(), store, factory)
+            .with_limits_source(Arc::new(FixedLimitsSource))
+            .with_release_gates(canterlot_proto::release::ReleaseGates::tests_with_go_usage_poll());
         assert_eq!(
             calls.load(Ordering::SeqCst),
             0,
@@ -1866,6 +1866,524 @@ mod go_poll_lane_tests {
             "new control connection must have a new connection id"
         );
         stop_worker(worker).await;
+    }
+}
+
+mod legacy_go_suppression_tests {
+    use super::support;
+    use crate::config::{ClaudeCodeConfig, OpenCodeConfig};
+    use crate::machine::go_poll::{GoPollOutcome, GoPollReply, PollFailure};
+    use crate::machine::limits::{LimitsFetch, LimitsSource};
+    use crate::session::go_poll::NamedGoPollStart;
+    use crate::session::{SessionState, Worker, WorkerError};
+    use canterlot_proto::release::ReleaseGates;
+    use canterlot_proto::worker::v1::{
+        ControlDown, GoLegacyAccount, GoLegacySuppression, GoUsagePoll, LimitObservation,
+        PollLimits, StreamKind, control_down, control_up,
+    };
+    use std::{path::PathBuf, sync::Arc, time::Duration};
+    use tokio::sync::{mpsc, watch};
+
+    type Call = (String, bool);
+
+    struct SpySource {
+        calls: mpsc::UnboundedSender<Call>,
+        gate: Arc<tokio::sync::Mutex<()>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LimitsSource for SpySource {
+        async fn poll(&self, provider: &str) -> Vec<LimitObservation> {
+            let _ = self.calls.send((provider.to_owned(), false));
+            Vec::new()
+        }
+
+        async fn poll_report(&self, provider: &str, idle: bool) -> LimitsFetch {
+            let _ = self.calls.send((provider.to_owned(), idle));
+            if provider == "claude" {
+                let _guard = self.gate.lock().await;
+            }
+            LimitsFetch::default()
+        }
+
+        async fn poll_refresh(&self, provider: &str) -> LimitsFetch {
+            self.poll_report(provider, false).await
+        }
+    }
+
+    struct RunningWorker {
+        hub: support::ProtocolHub,
+        state: watch::Receiver<SessionState>,
+        stop: watch::Sender<bool>,
+        join: tokio::task::JoinHandle<Result<(), WorkerError>>,
+    }
+
+    async fn live_worker(
+        capabilities: Vec<String>,
+        with_release_gate: bool,
+    ) -> (
+        RunningWorker,
+        mpsc::UnboundedReceiver<Call>,
+        Arc<tokio::sync::Mutex<()>>,
+        watch::Receiver<Option<bool>>,
+    ) {
+        live_worker_with_start(capabilities, with_release_gate, None).await
+    }
+
+    async fn live_worker_with_start(
+        capabilities: Vec<String>,
+        with_release_gate: bool,
+        poll_start: Option<NamedGoPollStart>,
+    ) -> (
+        RunningWorker,
+        mpsc::UnboundedReceiver<Call>,
+        Arc<tokio::sync::Mutex<()>>,
+        watch::Receiver<Option<bool>>,
+    ) {
+        let (hub, store) = support::ProtocolHub::start(support::Behavior {
+            capabilities,
+            ..Default::default()
+        })
+        .await;
+        let (calls_tx, calls_rx) = mpsc::unbounded_channel();
+        let (status_tx, status_rx) = watch::channel(None);
+        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        let source = Arc::new(SpySource {
+            calls: calls_tx,
+            gate: Arc::clone(&gate),
+        });
+        let mut config = hub.config.clone();
+        config.opencode = Some(OpenCodeConfig {
+            executable: PathBuf::from("/bin/false"),
+            account: "legacy-a".into(),
+            ..Default::default()
+        });
+        config.claude_code = Some(ClaudeCodeConfig {
+            account: "legacy-a".into(),
+            ..Default::default()
+        });
+        if with_release_gate {
+            crate::go_profiles::GoProfiles::new(config.data_dir.clone())
+                .create(
+                    "legacy-a",
+                    &["pi".to_owned()],
+                    true,
+                    true,
+                    b"synthetic-local-profile-key-0000000000",
+                )
+                .expect("synthetic local profile");
+        }
+        let mut worker = Worker::new(config, store)
+            .with_limits_source(source)
+            .with_legacy_go_status_watch(status_tx);
+        if let Some(start) = poll_start {
+            worker.go_poll_test_start = Some(start);
+        }
+        if with_release_gate {
+            worker = worker.with_release_gates(ReleaseGates::tests_with_go_usage_poll());
+        }
+        let mut state = worker.state();
+        let (stop, shutdown) = watch::channel(false);
+        let join = tokio::spawn(worker.run(shutdown));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while *state.borrow_and_update() != SessionState::Live {
+                state.changed().await.expect("session state channel");
+            }
+        })
+        .await
+        .expect("worker must become live");
+        (
+            RunningWorker {
+                hub,
+                state,
+                stop,
+                join,
+            },
+            calls_rx,
+            gate,
+            status_rx,
+        )
+    }
+
+    async fn next_hello(hub: &mut support::ProtocolHub) -> canterlot_proto::worker::v1::Hello {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let support::Observed::Hello(hello, _) = hub.event().await
+                    && hello.stream_kind == StreamKind::Control as i32
+                {
+                    return hello;
+                }
+            }
+        })
+        .await
+        .expect("control hello event")
+    }
+
+    async fn wait_live(worker: &mut RunningWorker) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while *worker.state.borrow_and_update() != SessionState::Live {
+                worker.state.changed().await.expect("session state channel");
+            }
+        })
+        .await
+        .expect("worker must become live again");
+    }
+
+    async fn stop(worker: RunningWorker) {
+        worker.stop.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(10), worker.join)
+            .await
+            .expect("worker stop must finish")
+            .expect("worker task")
+            .expect("worker run result");
+    }
+
+    async fn send_status(hub: &support::ProtocolHub, account: &str, suppressed: bool) {
+        hub.send(ControlDown {
+            msg: Some(control_down::Msg::GoLegacySuppression(
+                GoLegacySuppression {
+                    account: account.into(),
+                    suppressed,
+                },
+            )),
+        })
+        .await;
+    }
+
+    async fn expect_announcement(hub: &mut support::ProtocolHub, expected: &str) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let support::Observed::Control(message) = hub.event().await
+                    && let Some(control_up::Msg::GoLegacyAccount(GoLegacyAccount { account })) =
+                        message.msg
+                {
+                    assert_eq!(account, expected);
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("worker must announce its local legacy opencode account");
+    }
+
+    async fn send_poll(hub: &support::ProtocolHub, provider: &str, account: &str) {
+        hub.send(ControlDown {
+            msg: Some(control_down::Msg::PollLimits(PollLimits {
+                provider: provider.into(),
+                owner_refresh: false,
+                account: account.into(),
+            })),
+        })
+        .await;
+    }
+
+    async fn next_call(calls: &mut mpsc::UnboundedReceiver<Call>) -> Call {
+        tokio::time::timeout(Duration::from_secs(5), calls.recv())
+            .await
+            .expect("limits source call in time")
+            .expect("limits source channel")
+    }
+
+    async fn wait_status(status: &mut watch::Receiver<Option<bool>>, expected: bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            status
+                .wait_for(|value| *value == Some(expected))
+                .await
+                .expect("legacy status watch open")
+        })
+        .await
+        .unwrap_or_else(|_| panic!("legacy status {expected} was not delivered"));
+    }
+
+    fn counted_start() -> (NamedGoPollStart, mpsc::UnboundedReceiver<()>) {
+        let (started, received) = mpsc::unbounded_channel();
+        let start: NamedGoPollStart = Arc::new(move |request| {
+            let _ = started.send(());
+            Box::pin(async move {
+                GoPollReply {
+                    correlation: request,
+                    outcome: GoPollOutcome::Failure(PollFailure::Unavailable),
+                }
+            })
+        });
+        (start, received)
+    }
+
+    fn both_caps() -> Vec<String> {
+        vec![
+            "pilot_v1".into(),
+            "go_usage_poll_v1".into(),
+            "go_legacy_suppression_v1".into(),
+        ]
+    }
+
+    #[tokio::test]
+    async fn local_named_profile_without_committed_lifecycle_does_not_suppress_legacy() {
+        let (mut worker, mut calls, _gate, _status) = live_worker(both_caps(), true).await;
+        let _ = next_hello(&mut worker.hub).await;
+        send_status(&worker.hub, "legacy-a", false).await;
+        send_poll(&worker.hub, "opencode", "legacy-a").await;
+        assert_eq!(next_call(&mut calls).await.0, "opencode");
+        stop(worker).await;
+    }
+
+    #[tokio::test]
+    async fn before_first_status_legacy_opencode_waits_and_allowing_status_releases_it() {
+        let (mut worker, mut calls, _gate, _status) = live_worker(both_caps(), true).await;
+        let hello = next_hello(&mut worker.hub).await;
+        assert!(
+            hello
+                .optional_capabilities
+                .iter()
+                .any(|cap| cap == "go_usage_poll_v1"),
+            "release seam must advertise named poll"
+        );
+        assert!(
+            hello
+                .optional_capabilities
+                .iter()
+                .any(|cap| cap == "go_legacy_suppression_v1"),
+            "release seam must advertise legacy suppression sync"
+        );
+        expect_announcement(&mut worker.hub, "legacy-a").await;
+
+        // Before the authoritative status only legacy opencode is held back.
+        send_poll(&worker.hub, "opencode", "legacy-a").await;
+        send_poll(&worker.hub, "claude", "legacy-a").await;
+        assert_eq!(next_call(&mut calls).await.0, "claude");
+
+        send_status(&worker.hub, "legacy-a", false).await;
+        send_poll(&worker.hub, "opencode", "legacy-a").await;
+        assert_eq!(next_call(&mut calls).await.0, "opencode");
+        stop(worker).await;
+    }
+
+    #[tokio::test]
+    async fn status_suppresses_local_account_only_and_keeps_other_provider() {
+        let (mut worker, mut calls, _gate, _status) = live_worker(both_caps(), true).await;
+        let _ = next_hello(&mut worker.hub).await;
+        // A fresh named B or unrelated pairs leave legacy A allowed via an explicit false status.
+        send_status(&worker.hub, "legacy-a", false).await;
+        send_poll(&worker.hub, "opencode", "legacy-a").await;
+        assert_eq!(next_call(&mut calls).await.0, "opencode");
+
+        send_status(&worker.hub, "legacy-a", true).await;
+        send_poll(&worker.hub, "opencode", "legacy-a").await;
+        send_poll(&worker.hub, "claude", "legacy-a").await;
+        assert_eq!(next_call(&mut calls).await.0, "claude");
+        stop(worker).await;
+    }
+
+    #[tokio::test]
+    async fn stale_false_and_malformed_status_cannot_reopen_suppressed_pair() {
+        let (mut worker, mut calls, _gate, _status) = live_worker(both_caps(), true).await;
+        let _ = next_hello(&mut worker.hub).await;
+        send_status(&worker.hub, "legacy-a", true).await;
+        send_poll(&worker.hub, "opencode", "legacy-a").await;
+        send_poll(&worker.hub, "claude", "legacy-a").await;
+        assert_eq!(next_call(&mut calls).await.0, "claude");
+
+        // Stale pre-confirmation replay inside the same connection cannot reopen.
+        send_status(&worker.hub, "legacy-a", false).await;
+        send_poll(&worker.hub, "opencode", "legacy-a").await;
+        send_poll(&worker.hub, "claude", "legacy-a").await;
+        assert_eq!(next_call(&mut calls).await.0, "claude");
+
+        // Malformed status after suppression stays closed too.
+        send_status(&worker.hub, "Bad", false).await;
+        send_poll(&worker.hub, "opencode", "legacy-a").await;
+        send_poll(&worker.hub, "claude", "legacy-a").await;
+        assert_eq!(next_call(&mut calls).await.0, "claude");
+        stop(worker).await;
+    }
+
+    #[tokio::test]
+    async fn status_rechecks_queued_poll_before_starting_legacy_invocation() {
+        let (mut worker, mut calls, gate, mut status) = live_worker(both_caps(), true).await;
+        let _ = next_hello(&mut worker.hub).await;
+        send_status(&worker.hub, "legacy-a", false).await;
+        wait_status(&mut status, false).await;
+
+        let held = gate.lock().await;
+        send_poll(&worker.hub, "claude", "legacy-a").await;
+        assert_eq!(next_call(&mut calls).await.0, "claude");
+        // While the first provider blocks in flight, opencode waits in the queue.
+        send_poll(&worker.hub, "opencode", "legacy-a").await;
+        send_status(&worker.hub, "legacy-a", true).await;
+        wait_status(&mut status, true).await;
+        drop(held);
+        send_poll(&worker.hub, "claude", "legacy-a").await;
+        assert_eq!(
+            next_call(&mut calls).await.0,
+            "claude",
+            "queued legacy opencode must be dropped when suppression arrives first"
+        );
+        stop(worker).await;
+    }
+
+    #[tokio::test]
+    async fn malformed_status_after_allowing_fails_closed_until_valid_sync() {
+        let (mut worker, mut calls, _gate, _status) = live_worker(both_caps(), true).await;
+        let _ = next_hello(&mut worker.hub).await;
+        send_status(&worker.hub, "legacy-a", false).await;
+        send_poll(&worker.hub, "opencode", "legacy-a").await;
+        assert_eq!(next_call(&mut calls).await.0, "opencode");
+
+        // Malformed account name closes opencode until a valid targeted status arrives.
+        send_status(&worker.hub, "Bad", false).await;
+        send_poll(&worker.hub, "opencode", "legacy-a").await;
+        send_poll(&worker.hub, "claude", "legacy-a").await;
+        assert_eq!(next_call(&mut calls).await.0, "claude");
+
+        // A mismatched valid name is also fail-closed, not an implicit allow.
+        send_status(&worker.hub, "legacy-b", false).await;
+        send_poll(&worker.hub, "opencode", "legacy-a").await;
+        send_poll(&worker.hub, "claude", "legacy-a").await;
+        assert_eq!(next_call(&mut calls).await.0, "claude");
+
+        send_status(&worker.hub, "legacy-a", false).await;
+        send_poll(&worker.hub, "opencode", "legacy-a").await;
+        assert_eq!(next_call(&mut calls).await.0, "opencode");
+        stop(worker).await;
+    }
+
+    #[tokio::test]
+    async fn reconnect_requires_fresh_status_before_legacy_opencode_can_start() {
+        let (mut worker, mut calls, _gate, _status) = live_worker(both_caps(), true).await;
+        let _ = next_hello(&mut worker.hub).await;
+        send_status(&worker.hub, "legacy-a", false).await;
+        send_poll(&worker.hub, "opencode", "legacy-a").await;
+        assert_eq!(next_call(&mut calls).await.0, "opencode");
+
+        worker.hub.fail(tonic::Status::unavailable("drop")).await;
+        let _ = next_hello(&mut worker.hub).await;
+        wait_live(&mut worker).await;
+        send_poll(&worker.hub, "opencode", "legacy-a").await;
+        send_poll(&worker.hub, "claude", "legacy-a").await;
+        assert_eq!(next_call(&mut calls).await.0, "claude");
+        send_status(&worker.hub, "legacy-a", false).await;
+        send_poll(&worker.hub, "opencode", "legacy-a").await;
+        assert_eq!(next_call(&mut calls).await.0, "opencode");
+        stop(worker).await;
+    }
+
+    #[tokio::test]
+    async fn old_hub_refusal_keeps_legacy_and_does_not_enable_named_poll() {
+        let (start, mut started) = counted_start();
+        let (mut worker, mut calls, _gate, _status) =
+            live_worker_with_start(vec!["pilot_v1".into()], true, Some(start)).await;
+        let hello = next_hello(&mut worker.hub).await;
+        assert!(
+            hello
+                .optional_capabilities
+                .iter()
+                .any(|cap| cap == "go_usage_poll_v1"),
+            "worker still offers capability under its release seam"
+        );
+        let poll = GoUsagePoll {
+            account: "legacy-a".into(),
+            profile_id: "00000000-0000-4a00-8000-000000000005".into(),
+            binding_revision: "00000000-0000-4000-8000-000000000006".into(),
+            attempt: 7,
+            restore_generation: hello.restore_generation.clone(),
+            connection_id: hello.connection_id.clone(),
+        };
+        worker
+            .hub
+            .send(ControlDown {
+                msg: Some(control_down::Msg::GoUsagePoll(poll)),
+            })
+            .await;
+        send_poll(&worker.hub, "opencode", "legacy-a").await;
+        assert_eq!(next_call(&mut calls).await.0, "opencode");
+        assert!(
+            started.try_recv().is_err(),
+            "hub refusal must not start the named poll lane even when worker offered it"
+        );
+        stop(worker).await;
+    }
+
+    #[tokio::test]
+    async fn unactivated_release_default_does_not_offer_or_enable_negotiated_paths() {
+        let (start, mut started) = counted_start();
+        let (mut worker, mut calls, _gate, _status) =
+            live_worker_with_start(both_caps(), false, Some(start)).await;
+        let hello = next_hello(&mut worker.hub).await;
+        let poll = GoUsagePoll {
+            account: "legacy-a".into(),
+            profile_id: "00000000-0000-4a00-8000-000000000005".into(),
+            binding_revision: "00000000-0000-4000-8000-000000000006".into(),
+            attempt: 7,
+            restore_generation: hello.restore_generation.clone(),
+            connection_id: hello.connection_id.clone(),
+        };
+        assert!(
+            !hello
+                .optional_capabilities
+                .iter()
+                .any(|cap| cap == "go_usage_poll_v1"),
+            "production default must not advertise named poll"
+        );
+        assert!(
+            !hello
+                .optional_capabilities
+                .iter()
+                .any(|cap| cap == "go_legacy_suppression_v1"),
+            "production default must not advertise suppression sync"
+        );
+        worker
+            .hub
+            .send(ControlDown {
+                msg: Some(control_down::Msg::GoUsagePoll(poll)),
+            })
+            .await;
+        send_poll(&worker.hub, "opencode", "legacy-a").await;
+        assert_eq!(next_call(&mut calls).await.0, "opencode");
+        assert!(
+            started.try_recv().is_err(),
+            "release default must keep the named poll lane off even if a peer accepts it"
+        );
+        stop(worker).await;
+    }
+
+    #[tokio::test]
+    async fn pi_only_worker_offers_named_poll_without_opencode_table() {
+        let (mut hub, store) = support::ProtocolHub::start(support::Behavior {
+            capabilities: vec!["pilot_v1".into(), "go_usage_poll_v1".into()],
+            ..Default::default()
+        })
+        .await;
+        let mut config = hub.config.clone();
+        config.pi = Some(crate::config::PiConfig {
+            executable: PathBuf::from("/bin/false"),
+            ..Default::default()
+        });
+        let worker =
+            Worker::new(config, store).with_release_gates(ReleaseGates::tests_with_go_usage_poll());
+        let mut state = worker.state();
+        let (stop_tx, shutdown) = watch::channel(false);
+        let join = tokio::spawn(worker.run(shutdown));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while *state.borrow_and_update() != SessionState::Live {
+                state.changed().await.expect("session state channel");
+            }
+        })
+        .await
+        .expect("pi-only worker must become live");
+        let hello = next_hello(&mut hub).await;
+        assert!(
+            hello
+                .optional_capabilities
+                .iter()
+                .any(|cap| cap == "go_usage_poll_v1"),
+            "Pi-only worker advertises named Go poll"
+        );
+        stop_tx.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(10), join)
+            .await
+            .expect("worker stop must finish")
+            .expect("worker task")
+            .expect("worker run result");
     }
 }
 

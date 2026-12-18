@@ -12,16 +12,16 @@ use canterlot_hub::{
     },
     grpc::PROTOCOL_VERSION,
     machines::{self, NewMachine},
-    session::CAPABILITY_GO_USAGE_POLL_V1,
+    session::{CAPABILITY_GO_LEGACY_SUPPRESSION_V1, CAPABILITY_GO_USAGE_POLL_V1},
     testkit::{self, TestHub, TestHubOptions},
 };
 use canterlot_proto::{
     limits::MAX_MESSAGE_BYTES,
     worker::v1::{
-        ControlDown, ControlUp, GoUsagePoll, GoUsagePollResult, GoUsagePollSuccess,
-        GoUsagePollWindow, GoUsageWindowStatus, Heartbeat, Hello, HelloReply, LimitDataConfidence,
-        LimitObservation, LimitWindow, LimitsReport, StreamKind, control_down, control_up,
-        hello_reply, worker_control_client::WorkerControlClient,
+        ControlDown, ControlUp, GoLegacyAccount, GoUsagePoll, GoUsagePollResult,
+        GoUsagePollSuccess, GoUsagePollWindow, GoUsageWindowStatus, Heartbeat, Hello, HelloReply,
+        LimitDataConfidence, LimitObservation, LimitWindow, LimitsReport, StreamKind, control_down,
+        control_up, hello_reply, worker_control_client::WorkerControlClient,
     },
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -153,6 +153,57 @@ impl Worker {
             .await
             .expect("control stream send");
     }
+}
+
+async fn next_legacy_status(worker: &mut Worker) -> (String, bool) {
+    loop {
+        if let control_down::Msg::GoLegacySuppression(status) = worker.next().await {
+            assert!(
+                canterlot_proto::limits::valid_go_legacy_suppression(&status),
+                "hub status must name exactly one valid local account"
+            );
+            return (status.account, status.suppressed);
+        }
+    }
+}
+
+async fn announce_legacy_account(worker: &Worker, account: &str) {
+    worker
+        .send(control_up::Msg::GoLegacyAccount(GoLegacyAccount {
+            account: account.into(),
+        }))
+        .await;
+}
+
+async fn insert_named_lifecycle(
+    pool: &PgPool,
+    owner: Uuid,
+    account: &str,
+    machine: Uuid,
+) -> TestResult2 {
+    sqlx::query(
+        "insert into quota_pair_lifecycle
+           (owner_id, provider, account, mode, origin, converted_at, confirmation_id,
+            polling_machine_id, updated_at)
+         values($1, 'opencode', $2, 'named', 'fresh', now(), $3, $4, now())",
+    )
+    .bind(owner)
+    .bind(account)
+    .bind(Uuid::now_v7())
+    .bind(machine)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+type TestResult2 = Result<(), sqlx::Error>;
+
+async fn wait_connection_gone(registry: &canterlot_hub::session::Registry, machine: Uuid) {
+    wait_until("control connection removed", || {
+        let registry = registry.clone();
+        async move { registry.connection_id(machine).is_none() }
+    })
+    .await;
 }
 
 async fn connect(
@@ -632,6 +683,247 @@ async fn real_stream_disconnect_cancels_blocked_reply_without_publishing() -> Te
     })
     .await;
     drop(worker_two);
+    hub.shutdown.send(()).unwrap();
+    hub.join.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn real_control_stream_negotiates_legacy_suppression_and_reconciles_status() -> TestResult {
+    let pool = testkit::db().await;
+    let hub = testkit::spawn_test_hub_with(
+        pool.clone(),
+        TestHubOptions {
+            timers: HubTimers {
+                handshake: Duration::from_secs(5),
+                dispatch_sweep: Duration::from_millis(25),
+                ..HubTimers::default()
+            },
+            limits: short_limits(),
+            go_usage_poll: Some(config()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let owner = hub.installation.owner_id;
+    let machine = machines::add(&pool, owner, "synthetic-legacy-sync").await?;
+    testkit::offer_provider(&pool, machine.machine_id, "opencode").await;
+    let journal = Uuid::now_v7();
+
+    // Более 32 подтверждённых чужих пар владельца не мешают адресному статусу A.
+    for index in 0..40 {
+        insert_named_lifecycle(
+            &pool,
+            owner,
+            &format!("other-{index:02}"),
+            machine.machine_id,
+        )
+        .await?;
+    }
+    sqlx::query(
+        "insert into quota_pair_lifecycle
+           (owner_id, provider, account, mode, origin, updated_at)
+         values($1, 'opencode', 'account-b', 'legacy', 'converted', now())",
+    )
+    .bind(owner)
+    .execute(&pool)
+    .await?;
+
+    let old_connection = Uuid::now_v7();
+    let (old, old_caps) = connect(&hub, &machine, old_connection, journal, &["pilot_v1"]).await;
+    assert!(
+        !old_caps
+            .iter()
+            .any(|cap| cap == CAPABILITY_GO_LEGACY_SUPPRESSION_V1)
+    );
+    assert!(
+        !old_caps
+            .iter()
+            .any(|cap| cap == CAPABILITY_GO_USAGE_POLL_V1)
+    );
+    drop(old);
+    wait_connection_gone(&hub.registry, machine.machine_id).await;
+
+    let connection = Uuid::now_v7();
+    let (mut worker, caps) = connect(
+        &hub,
+        &machine,
+        connection,
+        journal,
+        &[
+            "pilot_v1",
+            CAPABILITY_GO_USAGE_POLL_V1,
+            CAPABILITY_GO_LEGACY_SUPPRESSION_V1,
+        ],
+    )
+    .await;
+    assert!(
+        caps.iter()
+            .any(|cap| cap == CAPABILITY_GO_LEGACY_SUPPRESSION_V1)
+    );
+    assert!(caps.iter().any(|cap| cap == CAPABILITY_GO_USAGE_POLL_V1));
+    announce_legacy_account(&worker, "account-a").await;
+    assert_eq!(
+        next_legacy_status(&mut worker).await,
+        ("account-a".to_owned(), false),
+        "40 unrelated named pairs and a legacy row must still return an exact allowing status for A"
+    );
+
+    insert_named_lifecycle(&pool, owner, "account-a", machine.machine_id).await?;
+    assert_eq!(
+        next_legacy_status(&mut worker).await,
+        ("account-a".to_owned(), true),
+        "periodic reconciliation must deliver the committed named status for A"
+    );
+
+    // Повторный объявленный аккаунт не меняет адресацию и не открывает пару.
+    announce_legacy_account(&worker, "account-a").await;
+    drop(worker);
+    wait_connection_gone(&hub.registry, machine.machine_id).await;
+    let reconnected = Uuid::now_v7();
+    let (mut worker, _) = connect(
+        &hub,
+        &machine,
+        reconnected,
+        journal,
+        &[
+            "pilot_v1",
+            CAPABILITY_GO_USAGE_POLL_V1,
+            CAPABILITY_GO_LEGACY_SUPPRESSION_V1,
+        ],
+    )
+    .await;
+    announce_legacy_account(&worker, "account-a").await;
+    assert_eq!(
+        next_legacy_status(&mut worker).await,
+        ("account-a".to_owned(), true),
+        "reconnect gets the current authoritative status for the announced local account"
+    );
+
+    // Старый воркер без возможности не получает новый тип сообщения.
+    drop(worker);
+    wait_connection_gone(&hub.registry, machine.machine_id).await;
+    let old_connection = Uuid::now_v7();
+    let (mut worker_old, caps) = connect(
+        &hub,
+        &machine,
+        old_connection,
+        journal,
+        &["pilot_v1", CAPABILITY_GO_USAGE_POLL_V1],
+    )
+    .await;
+    assert!(caps.iter().any(|cap| cap == CAPABILITY_GO_USAGE_POLL_V1));
+    assert!(
+        !caps
+            .iter()
+            .any(|cap| cap == CAPABILITY_GO_LEGACY_SUPPRESSION_V1)
+    );
+    insert_named_lifecycle(&pool, owner, "account-c", machine.machine_id).await?;
+    assert!(
+        timeout(Duration::from_millis(200), worker_old.stream.message())
+            .await
+            .is_err(),
+        "worker without suppression capability must not receive the new message"
+    );
+    drop(worker_old);
+    hub.shutdown.send(()).unwrap();
+    hub.join.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_suppression_event_notice_wakes_control_sync_without_periodic_tick() -> TestResult {
+    let pool = testkit::db().await;
+    let hub = testkit::spawn_test_hub_with(
+        pool.clone(),
+        TestHubOptions {
+            timers: HubTimers {
+                handshake: Duration::from_secs(5),
+                dispatch_sweep: Duration::from_secs(60),
+                ..HubTimers::default()
+            },
+            limits: short_limits(),
+            go_usage_poll: Some(config()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let owner = hub.installation.owner_id;
+    let machine = machines::add(&pool, owner, "synthetic-legacy-event").await?;
+    let journal = Uuid::now_v7();
+    let connection = Uuid::now_v7();
+    let (mut worker, caps) = connect(
+        &hub,
+        &machine,
+        connection,
+        journal,
+        &[
+            "pilot_v1",
+            CAPABILITY_GO_USAGE_POLL_V1,
+            CAPABILITY_GO_LEGACY_SUPPRESSION_V1,
+        ],
+    )
+    .await;
+    assert!(
+        caps.iter()
+            .any(|cap| cap == CAPABILITY_GO_LEGACY_SUPPRESSION_V1)
+    );
+    announce_legacy_account(&worker, "account-a").await;
+    assert_eq!(
+        next_legacy_status(&mut worker).await,
+        ("account-a".to_owned(), false)
+    );
+
+    insert_named_lifecycle(&pool, owner, "account-a", machine.machine_id).await?;
+    canterlot_hub::bus::EventBus::local().publish(
+        &format!("owner:{owner}:conversations"),
+        "limits_pair_invalidated",
+        0,
+    );
+    assert_eq!(
+        next_legacy_status(&mut worker).await,
+        ("account-a".to_owned(), true),
+        "post-commit notice must wake sync without waiting for the 60s sweep"
+    );
+    hub.shutdown.send(()).unwrap();
+    hub.join.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn hub_refuses_suppression_without_usage_poll_gate_even_if_worker_offers_it() -> TestResult {
+    let pool = testkit::db().await;
+    let hub = testkit::spawn_test_hub_with(pool.clone(), TestHubOptions::default()).await;
+    let owner = hub.installation.owner_id;
+    let machine = machines::add(&pool, owner, "synthetic-legacy-refusal").await?;
+    let journal = Uuid::now_v7();
+    let connection = Uuid::now_v7();
+    let (mut worker, caps) = connect(
+        &hub,
+        &machine,
+        connection,
+        journal,
+        &[
+            "pilot_v1",
+            CAPABILITY_GO_USAGE_POLL_V1,
+            CAPABILITY_GO_LEGACY_SUPPRESSION_V1,
+        ],
+    )
+    .await;
+    assert!(!caps.iter().any(|cap| cap == CAPABILITY_GO_USAGE_POLL_V1));
+    assert!(
+        !caps
+            .iter()
+            .any(|cap| cap == CAPABILITY_GO_LEGACY_SUPPRESSION_V1)
+    );
+    insert_named_lifecycle(&pool, owner, "account-a", machine.machine_id).await?;
+    assert!(
+        timeout(Duration::from_millis(200), worker.stream.message())
+            .await
+            .is_err(),
+        "hub without enabled direct poll gate must not send suppression sync"
+    );
+    drop(worker);
     hub.shutdown.send(()).unwrap();
     hub.join.await??;
     Ok(())
