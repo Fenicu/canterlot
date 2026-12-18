@@ -902,6 +902,8 @@ pub async fn change_owner_settings(
                 .bind(&pending)
                 .execute(&mut *conn)
                 .await?;
+                go_named::settle_unissued_stale_named_in_tx(&mut *conn, id, correlation_id)
+                    .await?;
                 let view = conversations::detail(&mut *conn, owner_id, id)
                     .await?
                     .ok_or(SettingsError::NotFound)?

@@ -450,7 +450,10 @@ async fn stop_execution(f: &Fixture, execution_id: Uuid) -> TestResult {
     ingest_execution_states(f, execution_id, &[("stopping", ""), ("stopped", "user_stop")]).await
 }
 
-async fn create_named(f: &Fixture, key: &str) -> Result<(Uuid, Uuid), Box<dyn std::error::Error + Send + Sync>> {
+async fn create_named(
+    f: &Fixture,
+    key: &str,
+) -> Result<(Uuid, Uuid), Box<dyn std::error::Error + Send + Sync>> {
     let response = f.create(key, create_body(f.machine)).await;
     assert_eq!(
         response.status.as_u16(),
