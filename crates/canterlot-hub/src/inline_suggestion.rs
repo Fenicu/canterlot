@@ -908,6 +908,49 @@ mod tests {
     }
 
     #[test]
+    fn guidance_example_is_accepted_after_prose_and_a_dil_card() {
+        const INLINE_ASSET: &str =
+            include_str!("../../canterlot-worker/src/adapter/inline_next_guidance.txt");
+        const DIL_ASSET: &str = include_str!("../../canterlot-worker/src/adapter/dil_guidance.txt");
+        let examples: Vec<&str> = INLINE_ASSET
+            .lines()
+            .filter(|line| {
+                line.starts_with("⟦next: ")
+                    && line.ends_with('⟧')
+                    && !line.contains('<')
+                    && !line.contains('>')
+            })
+            .collect();
+        assert_eq!(examples.len(), 1, "one concrete example expected");
+        let example = examples[0];
+        let expected = example
+            .strip_prefix("⟦next: ")
+            .and_then(|line| line.strip_suffix('⟧'))
+            .expect("example marker");
+        let open = "[[DIL-SAMPLE:comparison]]\n";
+        let close = "\n[[/DIL-SAMPLE]]";
+        let rest = DIL_ASSET
+            .split_once(open)
+            .map(|(_, rest)| rest)
+            .expect("comparison sample");
+        let card = rest
+            .split_once(close)
+            .map(|(card, _)| card.trim())
+            .expect("sample close");
+        assert!(!card.is_empty(), "comparison sample");
+        let main = format!("До карточки.\n\n{card}\n\nПосле карточки: вывод в прозе.");
+        let text = format!("{main}\n\n{example}");
+        let (phrase, start, end) = terminal_marker(&text).expect("accepted example");
+        assert!(phrase == expected, "example marker mismatch");
+        assert!(start > 0 && end > start, "marker byte bounds");
+        assert!(
+            text[..text.len() - example.len() - 2] == main,
+            "main text preserved"
+        );
+        assert!(!main.contains("⟦next"));
+    }
+
+    #[test]
     fn marker_text_rejects_edges_controls_and_commands() {
         for text in [
             "",

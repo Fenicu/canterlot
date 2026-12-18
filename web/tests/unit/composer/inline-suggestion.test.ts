@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
   safeInlineInsert,
@@ -7,6 +8,37 @@ import {
   type InlineSuggestionView
 } from '#lib/composer/inlineSuggestion.js';
 import { standaloneTopLevelParagraph } from '#lib/render/dil/document.js';
+import { parseDilDocument, type DilCardPart } from '#lib/render/dil/index.js';
+
+const INLINE_ASSET = readFileSync(
+  '../crates/canterlot-worker/src/adapter/inline_next_guidance.txt',
+  'utf8'
+);
+const DIL_ASSET = readFileSync(
+  '../crates/canterlot-worker/src/adapter/dil_guidance.txt',
+  'utf8'
+);
+
+function inlineExamples(asset: string): string[] {
+  return asset
+    .split('\n')
+    .filter(
+      (line) =>
+        line.startsWith('⟦next: ') &&
+        line.endsWith('⟧') &&
+        !line.includes('<') &&
+        !line.includes('>')
+    );
+}
+
+function dilSample(asset: string, name: string): string {
+  const pattern = new RegExp(
+    `\\[\\[DIL-SAMPLE:${name}\\]\\]\\n([\\s\\S]*?)\\n\\[\\[/DIL-SAMPLE\\]\\]`
+  );
+  const match = pattern.exec(asset);
+  expect(match, name).not.toBeNull();
+  return match![1]!.trim();
+}
 
 const BLOCK: InlineSuggestionBlock = {
   id: '00000000-0000-4000-8000-000000000101',
@@ -172,6 +204,71 @@ describe('validateInlineView', () => {
     const unsafeSource = view();
     unsafeSource.suggestion!.source.execution_generation = Number.MAX_SAFE_INTEGER + 2;
     expect(validateInlineView(BLOCK, unsafeSource)).toBeNull();
+  });
+});
+
+describe('inline next guidance asset', () => {
+  it('keeps the delimiter, byte budget, active preference and safety contract', () => {
+    const lines = INLINE_ASSET.trimEnd().split('\n');
+    expect(lines[0] === '<<<CANTERLOT-INLINE-NEXT>>>').toBe(true);
+    expect(lines[lines.length - 1] === '<<<END-CANTERLOT-INLINE-NEXT>>>').toBe(true);
+    expect(new TextEncoder().encode(INLINE_ASSET).length).toBeLessThanOrEqual(1024);
+    const has = (pattern: RegExp) => expect(pattern.test(INLINE_ASSET), pattern.source).toBe(true);
+    has(/optional suggestion/i);
+    has(/prefer one plausible short next (?:user )?message/i);
+    has(/user's language/i);
+    has(/outside any DIL card or code/i);
+    has(/one blank line/i);
+    has(/exactly one last line/i);
+    has(/512 UTF-8 bytes/i);
+    has(/leading or trailing spaces/i);
+    has(/control, invisible or bidirectional characters/i);
+    has(/Markdown/i);
+    has(/HTML/i);
+    has(/URLs?/i);
+    has(/secrets/i);
+    has(/permissions?/i);
+    has(/paid or dangerous actions/i);
+    has(/ambiguous guesses/i);
+    has(/extra calls/i);
+    has(/never replace the answer/i);
+    has(/second line/i);
+    has(/mention/i);
+    has(/exact response format/i);
+    has(/only result is code/i);
+    has(/continuation/i);
+  });
+
+  it('offers one concrete example accepted by the marker contract after a DIL card', () => {
+    const examples = inlineExamples(INLINE_ASSET);
+    expect(examples.length, 'inline examples').toBe(1);
+    const line = examples[0]!;
+    const phrase = line.slice('⟦next: '.length, -1);
+    expect(new TextEncoder().encode(phrase).length <= 512).toBe(true);
+    expect(phrase.trim() === phrase).toBe(true);
+
+    const plainMain = 'Готово, тест прошёл.';
+    const plain = terminalMarker(`${plainMain}\n\n${line}`);
+    expect(plain !== null).toBe(true);
+    expect(plain?.text === phrase).toBe(true);
+    expect(plain?.display === plainMain).toBe(true);
+
+    const card = dilSample(DIL_ASSET, 'comparison');
+    const main = `До карточки.\n\n${card}\n\nПосле карточки: вывод в прозе.`;
+    const combined = `${main}\n\n${line}`;
+    const marker = terminalMarker(combined);
+    expect(marker !== null).toBe(true);
+    expect(marker?.text === phrase).toBe(true);
+    expect(marker?.display === main).toBe(true);
+
+    const isCard = (part: { kind: string }): part is DilCardPart => part.kind === 'card';
+    expect(parseDilDocument(marker!.display, true).parts.filter(isCard).length).toBe(1);
+    const raw = parseDilDocument(combined, true);
+    const rawCards = raw.parts.filter(isCard);
+    expect(rawCards.length).toBe(1);
+    const afterCard = combined.slice(rawCards[0]!.end);
+    expect(afterCard.includes('После карточки: вывод в прозе.')).toBe(true);
+    expect(afterCard.includes(line)).toBe(true);
   });
 });
 

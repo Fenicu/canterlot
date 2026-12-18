@@ -40,6 +40,34 @@ function findElement(node: DilNode, tag: string): DilElement | undefined {
   return undefined;
 }
 
+function findElements(node: DilNode, tag: string): DilElement[] {
+  if (node.kind !== 'element') return [];
+  const found = node.tag === tag ? [node] : [];
+  for (const child of node.children) found.push(...findElements(child, tag));
+  return found;
+}
+
+function elementText(node: DilElement): string {
+  return node.children
+    .map((child) => {
+      if (child.kind === 'text') return child.text;
+      if (child.kind === 'element') return elementText(child);
+      return '';
+    })
+    .join('')
+    .trim();
+}
+
+function numberAttr(node: DilElement, name: string): number | undefined {
+  const value = node.attrs.find((attr) => attr.name === name)?.value;
+  return value?.kind === 'number' ? value.value : undefined;
+}
+
+function stringAttr(node: DilElement, name: string): string | undefined {
+  const value = node.attrs.find((attr) => attr.name === name)?.value;
+  return value?.kind === 'string' ? value.value : undefined;
+}
+
 describe('DIL guidance asset', () => {
   test('is_delimited_compact_and_carries_parseable_samples', () => {
     const lines = ASSET.trimEnd().split('\n');
@@ -104,6 +132,70 @@ describe('DIL guidance asset', () => {
       expect(sample, name).not.toMatch(/\b(?:width|height|x|y|r)="\d+"/);
       expect(sample, name).not.toMatch(/\b2xl\b/);
     }
+  });
+
+  test('teaches_when_one_card_helps_and_when_plain_text_stays_plain', () => {
+    const has = (pattern: RegExp) => expect(pattern.test(ASSET), pattern.source).toBe(true);
+    has(/prefer\b[^.]*\bcard\b/i);
+    for (const subject of [
+      /side-by-side/i,
+      /comparisons?/i,
+      /statistics|metrics/i,
+      /status|progress/i,
+      /diagrams?/i,
+      /choices?/i
+    ]) {
+      has(subject);
+    }
+    for (const plain of [
+      /simple conversation/i,
+      /\bcode\b/i,
+      /exact|plain/i,
+      /short replies?/i
+    ]) {
+      has(plain);
+    }
+    has(/\bURLs?\b/i);
+    has(/privileged/i);
+    has(/permission/i);
+    has(/previews locally/i);
+    has(/never sends or grants/i);
+    has(/raw colors?/i);
+  });
+
+  test('comparison_sample_shows_numeric_side_by_side_metrics', () => {
+    const sample = samples(ASSET).get('comparison')!;
+    const [part] = cards(sample);
+    expect(part).toBeDefined();
+    const labels = findElements(part!.card.root, 'badge').map(elementText);
+    expect(labels.length).toBeGreaterThanOrEqual(2);
+    expect(labels.some((label) => /\d/.test(label))).toBe(true);
+    expect(labels.some((label) => /\d\s*(?:ms|%|s|MB|GB)\b/.test(label))).toBe(true);
+  });
+
+  test('diagram_sample_has_explicit_font_size_and_safe_label_margins', () => {
+    const sample = samples(ASSET).get('diagram')!;
+    const [part] = cards(sample);
+    expect(part).toBeDefined();
+    const svg = findElement(part!.card.root, 'svg')!;
+    const text = findElement(part!.card.root, 'text')!;
+    const viewBox = stringAttr(svg, 'viewBox');
+    const fontSize = numberAttr(text, 'font-size');
+    const x = numberAttr(text, 'x');
+    const y = numberAttr(text, 'y');
+    expect(typeof viewBox).toBe('string');
+    expect(typeof fontSize).toBe('number');
+    expect(typeof x).toBe('number');
+    expect(typeof y).toBe('number');
+    const [, , widthText, heightText] = viewBox!.split(' ');
+    const width = Number(widthText);
+    const height = Number(heightText);
+    const label = elementText(text);
+    expect(fontSize!).toBeGreaterThanOrEqual(10);
+    expect(x!).toBeGreaterThan(0);
+    expect(y! - fontSize!).toBeGreaterThan(0);
+    expect(y! + fontSize! * 0.3).toBeLessThan(height);
+    expect(width - x!).toBeGreaterThan(label.length * fontSize! * 0.75);
   });
 
   test('the_choice_sample_is_a_scalar_preview_with_a_suggestion_button', () => {
