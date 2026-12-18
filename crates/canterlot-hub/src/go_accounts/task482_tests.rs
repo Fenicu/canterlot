@@ -1410,6 +1410,112 @@ async fn auto_placement_outbox_claim_does_not_double_count_own_turn() -> TestRes
 }
 
 #[tokio::test]
+async fn free_auth_denial_survives_transient_timeout_until_successful_recovery() -> TestResult {
+    let env = setup(&[ACC_A], &["opencode"], &[MODEL_FREE], &[]).await?;
+    env.set_policy(vec![candidate("opencode", MODEL_FREE)])
+        .await?;
+    env.save_permissions(ACC_A, true, true).await?;
+    let context = ctx();
+    let (placed, command_id) = placed_and_dispatched_free(&env, &context).await?;
+    fail_poll(
+        &env.pool,
+        env.owner(),
+        env.machine(),
+        ACC_A,
+        GoUsagePollFailureCode::Unauthorized,
+    )
+    .await?;
+    fail_poll(
+        &env.pool,
+        env.owner(),
+        env.machine(),
+        ACC_A,
+        GoUsagePollFailureCode::Timeout,
+    )
+    .await?;
+    {
+        let mut conn = env.pool.acquire().await?;
+        let state = go_usage::load_poll_state_in_tx(&mut conn, env.owner(), ACC_A)
+            .await?
+            .expect("poll state");
+        assert_eq!(
+            state
+                .last_failure
+                .as_ref()
+                .map(|failure| failure.code.as_str()),
+            Some("wire_timeout"),
+            "latest poll reporting must remain the accurate timeout"
+        );
+    }
+    let preview_choice = preview_for(&env, &context, &[AccountIntent::Auto])
+        .await?
+        .chosen_account()
+        .map(str::to_owned);
+    let claim_allowed = claim(&env, &context, command_id).await?;
+    if claim_allowed {
+        release_claim(&env.pool, command_id).await?;
+    }
+    let continuation = submit_continuation(
+        &env,
+        &context,
+        placed.created.conversation_id,
+        &placed.choice,
+        &AccountIntent::Auto,
+        "free-auth-timeout-continuation",
+        "next",
+    )
+    .await;
+    assert!(
+        preview_choice.is_none(),
+        "free selection must not treat a transient timeout as recovery after auth denial: {preview_choice:?}"
+    );
+    assert!(
+        !claim_allowed,
+        "outbox revalidation must refuse recovery after auth denial masked by transient timeout"
+    );
+    assert!(
+        matches!(
+            continuation,
+            Err(GoAccountError::Named(NamedError::QuotaUnavailable(_)))
+        ),
+        "fresh continuation must refuse after auth denial masked by transient timeout: {continuation:?}"
+    );
+    assert_eq!(assignment_count(&env.pool, env.owner(), ACC_A).await?, 1);
+
+    publish_snapshot(&env.pool, env.owner(), env.machine(), ACC_A, 20, 20, 20).await?;
+    {
+        let mut conn = env.pool.acquire().await?;
+        let state = go_usage::load_poll_state_in_tx(&mut conn, env.owner(), ACC_A)
+            .await?
+            .expect("poll state");
+        assert!(
+            state.last_failure.is_none(),
+            "successful matching poll must clear the failure"
+        );
+    }
+    let recovered_preview = preview_for(&env, &context, &[AccountIntent::Auto]).await?;
+    assert_eq!(recovered_preview.chosen_account(), Some(ACC_A));
+    assert!(
+        claim(&env, &context, command_id).await?,
+        "successful matching recovery must allow re-claim"
+    );
+    release_claim(&env.pool, command_id).await?;
+    let recovered = submit_continuation(
+        &env,
+        &context,
+        placed.created.conversation_id,
+        &placed.choice,
+        &AccountIntent::Auto,
+        "free-auth-recovered-after-timeout",
+        "next",
+    )
+    .await?;
+    assert_eq!(recovered.state, crate::model::InputState::Queued);
+    assert_eq!(assignment_count(&env.pool, env.owner(), ACC_A).await?, 2);
+    Ok(())
+}
+
+#[tokio::test]
 async fn free_transient_timeout_alone_does_not_block_selection_continuation_or_claim() -> TestResult
 {
     let env = setup(&[ACC_A], &["opencode"], &[MODEL_FREE], &[]).await?;
