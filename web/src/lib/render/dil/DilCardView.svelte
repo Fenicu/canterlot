@@ -6,19 +6,24 @@
   import type { DilCard, DilTemplate } from './types.js';
   import { previewDilSuggestion, type DilDraftReason } from '#lib/composer/dilDraft.js';
   import type { DilControls, DilSession } from '#lib/timeline/dilSession.svelte.js';
+  import { enterCard } from '#lib/timeline/cardEnter.js';
 
   let {
     card,
     session = null,
-    cardKey = null
+    cardKey = null,
+    claim = null
   }: {
     card: DilCard;
     /** Сеанс открытого чата; без него карточка — только отключённый предпросмотр. */
     session?: DilSession | null;
     /** Точный ключ карточки в сеансе (блок, позиция, содержимое); в DOM не попадает. */
     cardKey?: string | null;
+    /** Живое появление новой карточки ответа: вход один раз при монтировании. */
+    claim?: (() => boolean) | null;
   } = $props();
 
+  const entering = untrack(() => claim?.() ?? false);
   const interactive = $derived(session !== null && cardKey !== null);
   const defaults = $derived(stateDefaults(card));
   const fieldValues = $derived(
@@ -97,7 +102,7 @@
   };
 </script>
 
-<figure class="dil-card" data-dil="card" aria-label={CARD_LABEL}>
+<figure class="dil-card" data-dil="card" aria-label={CARD_LABEL} use:enterCard={entering}>
   <figcaption class="agent-tag" data-dil="agent-tag">
     <span class="agent-dot" aria-hidden="true"></span>
     {AGENT_TAG}

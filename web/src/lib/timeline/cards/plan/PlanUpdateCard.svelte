@@ -1,7 +1,7 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import { STATE_TONE, STATE_WORD } from '#lib/screens/plan/planText.js';
-  import { arrivedNow } from '#lib/timeline/arrival.js';
+  import { liveArrival } from '#lib/timeline/arrival.js';
   import CardShell from '../CardShell.svelte';
   import type { Tone } from '../copy';
   import { planTaskName, updateTail, type PlanUpdateData } from '../defs/plan';
@@ -14,7 +14,8 @@
   let { call, data, line, word, env }: CardProps<PlanUpdateData> = $props();
   const plan = livePlan();
   // Новое состояние входит сдвигом только у правки на глазах: прочитанная история стоит сразу.
-  const fresh = untrack(() => arrivedNow(`plan-update:${call.block.id}`, call.block.createdAt));
+  const arrival = liveArrival();
+  const fresh = untrack(() => arrival?.claimKey(`plan-update:${call.block.id}`, call.block.id) ?? false);
   const running = $derived(call.state === 'running' || !call.output);
   const name = $derived(planTaskName(data));
   const now = $derived(data.error ? null : liveTask(plan, call.conversationId, { id: data.task?.id, number: data.number }));

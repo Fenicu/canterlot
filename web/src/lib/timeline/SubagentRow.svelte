@@ -6,7 +6,7 @@
   import StatusPill from '#lib/timeline/StatusPill.svelte';
   import Icon from '#lib/ui/Icon.svelte';
   import { untrack } from 'svelte';
-  import { arrivedNow } from '#lib/timeline/arrival.js';
+  import { liveArrival } from '#lib/timeline/arrival.js';
   let {
     call,
     nodes,
@@ -25,7 +25,8 @@
     conversationId: string;
   } = $props();
   // Субагент, запущенный на глазах, вырастает из значка ветки; прочитанная история стоит сразу.
-  const grows = untrack(() => arrivedNow(call.id, call.createdAt));
+  const arrival = liveArrival();
+  const grows = untrack(() => arrival?.claimKey(`subagent:${call.id}`, call.id) ?? false);
   const copy = $derived(subagentCopy(call, nodes, { result, working, background }));
   const pill = $derived(toolPillText({ ...toolTiming(call, result, working, background), error: copy.state === 'error', now }));
 </script>

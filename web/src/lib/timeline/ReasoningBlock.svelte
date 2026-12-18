@@ -669,6 +669,13 @@
       frame = 0;
       if (hidden) return;
       const time = wallNow();
+      if (prefersReducedMotion() || motionScale() === 0) {
+        snapSlide();
+        const liveBlock = block.state === 'streaming' || block.state === 'stale';
+        reveal.update(block.text, { final: !liveBlock, now: time, instant: true, scale: 0 });
+        bumpRevision();
+        return;
+      }
       reveal.tick(time);
       stepSlide(time);
       bumpRevision();

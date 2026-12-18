@@ -7,7 +7,7 @@
   import Button from '#lib/ui/Button.svelte';
   import { untrack } from 'svelte';
   import { durationMs } from '#lib/motion.js';
-  import { arrivedNow } from '#lib/timeline/arrival.js';
+  import { liveArrival } from '#lib/timeline/arrival.js';
   import Icon from '#lib/ui/Icon.svelte';
   import IconButton from '#lib/ui/IconButton.svelte';
   import InkIcon from '#lib/ui/InkIcon.svelte';
@@ -20,7 +20,8 @@
     open,
     onToggle,
     onCompact,
-    bookmark = null
+    bookmark = null,
+    claim = null
   }: {
     view: SystemView;
     createdAt: number | null;
@@ -29,12 +30,18 @@
     onCompact?: () => void;
     /** Закладка на блок пузыря: у ошибки API своя отметка, как у карточки ответа. */
     bookmark?: { marked: boolean; label: string; onToggle: () => void } | null;
+    /** Живое появление блока-пузыря: история и повторный показ не прописывают значок. */
+    claim?: (() => boolean) | null;
   } = $props();
   const today = $derived(ticker.day);
 
   // Значок пузыря, пришедшего на глазах, один раз прописывается чернилами; история и строка, вернувшаяся в окно ленты, стоят сразу.
+  const arrival = liveArrival();
   let ink = $state<InkState>(
-    untrack(() => (createdAt !== null && arrivedNow(`bubble:${view.kind}:${createdAt}`, createdAt) && durationMs('--duration-ink') > 0 ? 'ink' : 'dry'))
+    untrack(() => {
+      const fresh = claim ? claim() : (arrival?.claimKey(`bubble:${view.kind}:${createdAt ?? ''}`, undefined, () => false) ?? false);
+      return createdAt !== null && fresh && durationMs('--duration-ink') > 0 ? 'ink' : 'dry';
+    })
   );
   function dried(event: AnimationEvent): void {
     if (ink === 'ink' && event.animationName.endsWith('mark-settle')) ink = 'dry';

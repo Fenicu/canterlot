@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { ConversationBookmarks } from '#lib/bookmarks/store.svelte.js';
+  import { liveArrival } from '#lib/timeline/arrival.js';
   import type { BlockModel } from '#lib/stores/blocks.js';
   import SystemBubble from '#lib/timeline/SystemBubble.svelte';
   import { apiErrorView } from '#lib/timeline/system.js';
@@ -19,6 +20,7 @@
     onToggle: () => void;
   } = $props();
 
+  const arrival = liveArrival();
   const view = $derived(apiErrorView(block, harness));
   const marked = $derived(bookmarks?.has('block', block.id) === true);
 </script>
@@ -30,6 +32,7 @@
     createdAt={block.createdAt > 0 ? block.createdAt : null}
     {open}
     {onToggle}
+    claim={() => arrival?.claimKey(`bubble:${block.id}`, block.id) ?? false}
     bookmark={bookmarks
       ? {
           marked,

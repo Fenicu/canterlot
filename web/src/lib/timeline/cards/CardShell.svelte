@@ -6,7 +6,8 @@
   import InkIcon from '#lib/ui/InkIcon.svelte';
   import type { InkState } from '#lib/ui/ink.js';
   import { swapOn } from '#lib/ui/swap.js';
-  import { arrivedNow } from '#lib/timeline/arrival.js';
+  import { liveArrival } from '#lib/timeline/arrival.js';
+  import { enterCard } from '#lib/timeline/cardEnter.js';
   import ToolOutput from '#lib/timeline/ToolOutput.svelte';
   import { callCaption } from '#lib/timeline/present.js';
   import type { Tone } from './copy';
@@ -51,14 +52,22 @@
   } = $props();
 
   const called = $derived(call.block.text.trim().length > 0 && call.block.state !== 'streaming');
+  const arrival = liveArrival();
 
   // Значок семейства стоит на месте шеврона и сам рассказывает о состоянии вызова: набросок, пока он идёт,
   // росчерк один раз, когда он закончился на глазах, и ровный набросок при отказе.
   const icon = $derived(quiet ? null : env.icon);
   const inks = (): boolean => durationMs('--duration-ink') > 0;
   const resting = (state: CardState): InkState => (state === 'running' ? 'sketch' : state === 'done' ? 'dry' : 'refused');
+  // Свои анимации карточек уже двигают карточку или её содержимое: общий вход к ним не добавляется.
+  const customArrival = (id: string): boolean =>
+    id === 'canterlot.session_spawn' ||
+    id === 'todo.write' ||
+    id === 'canterlot.plan_update' ||
+    id === 'agent.task';
+  const enters = untrack(() => !grows && !customArrival(call.id) && (arrival?.claimEnter(call.block.id) ?? false));
   // Чернила идут только у вызова, пришедшего или завершившегося на глазах: история и строка, вернувшаяся в окно ленты, стоят сразу.
-  let phase = $state<InkState>(untrack(() => (call.state === 'done' && env.icon && arrivedNow(`mark:${call.block.id}`, call.block.createdAt) && inks() ? 'ink' : resting(call.state))));
+  let phase = $state<InkState>(untrack(() => (call.state === 'done' && env.icon && (arrival?.claimKey(`mark:${call.block.id}`, call.block.id) ?? false) && inks() ? 'ink' : resting(call.state))));
   let was = untrack(() => call.state);
   $effect(() => {
     const state = call.state;
@@ -76,7 +85,7 @@
   const wordKey = $derived(`${tone}:${status.replace(/\d+/g, '#')}`);
 </script>
 
-<div class="feed-card" data-card={call.id} data-state={call.state} data-open={env.open ? '' : undefined} data-quiet={quiet ? '' : undefined} data-grows={grows ? '' : undefined} data-icon={icon ?? undefined}>
+<div class="feed-card" data-card={call.id} data-state={call.state} data-open={env.open ? '' : undefined} data-quiet={quiet ? '' : undefined} data-grows={grows ? '' : undefined} data-icon={icon ?? undefined} use:enterCard={enters}>
   <div class="head">
     <!-- Кнопка лежит под всей шапкой: ссылки в шапке стоят поверх неё и остаются ссылками. -->
     <button type="button" class="hit" aria-expanded={env.open} aria-label={`${line}. ${env.open ? 'Скрыть' : 'Показать'} ${reveal}`} onclick={env.onToggle}></button>

@@ -8,6 +8,16 @@ const INTENT_FRAMES = 3;
 /** Прижатие на промежуточной раскладке доходит событием прокрутки не позже следующего кадра после правки ленты. */
 const CHANGE_FRAMES = 2;
 
+/** Содержимое хвоста выросло: по этому поводу можно плавно сдвинуть уже видимые строки. */
+export type FollowReason = "tail-growth" | "content";
+
+export interface ScrollHooks {
+  /** Автоматическая доводка прижатой ленты сдвинула scrollTop на delta пикселей. */
+  onFollow?: (delta: number, reason: FollowReason) => void;
+  /** Владелец взял ленту, раскрытие или прыжок: временный сдвиг строк пора снять. */
+  onInterrupt?: () => void;
+}
+
 /**
  * Держит ленту у низа, пока владелец сам не уведёт её вверх.
  *
@@ -38,9 +48,11 @@ export class ScrollController {
   #observer: ResizeObserver | null = null;
   #mutations: MutationObserver | null = null;
   #off: (() => void)[] = [];
+  readonly #hooks: ScrollHooks;
 
-  constructor(el: HTMLElement) {
+  constructor(el: HTMLElement, hooks: ScrollHooks = {}) {
     this.#el = el;
+    this.#hooks = hooks;
     this.#last = el.scrollTop;
     this.#remember();
     this.#listen(el, "scroll", () => this.#readScroll());
@@ -104,14 +116,17 @@ export class ScrollController {
   }
 
   onContentChange(
-    kind: "tail-growth" | "prepend" | "height-above" | "resize",
+    kind: "tail-growth" | "prepend" | "height-above" | "resize" | "content",
   ): void {
     this.#touch();
-    if (kind === "prepend" || kind === "height-above") return;
-    if (this.pinned) this.#toBottom();
+    if (kind === "prepend" || kind === "height-above") {
+      this.#hooks.onInterrupt?.();
+      return;
+    }
+    if (this.pinned) this.#toBottom(false, kind);
     if (this.pinned) return;
     // Хвост вырос, а окно уже не прижато: показываем кнопку возврата.
-    if (kind !== "tail-growth") return;
+    if (kind !== "tail-growth" && kind !== "content") return;
     if (this.#gap() <= PIN_PX) this.#pinned.set(true);
     else this.#showJump.set(true);
   }
@@ -128,12 +143,31 @@ export class ScrollController {
     this.#remember();
   }
 
+  /**
+   * Прерванный сдвиг строк переносится в положение прокрутки: содержимое остаётся
+   * на том же месте экрана, а движение дальше не тянет ленту за владельца.
+   */
+  absorbShift(offset: number): void {
+    if (!(offset > 0.01)) return;
+    const target = Math.max(0, this.#el.scrollTop - offset);
+    this.#el.scrollTop = target;
+    this.#last = this.#el.scrollTop;
+    this.#remember();
+    this.#target = null;
+    if (this.#gap() <= PIN_PX) {
+      this.#pinned.set(true);
+      this.#showJump.set(false);
+    } else this.#pinned.set(false);
+  }
+
   /** Владелец раскрыл строку: окно перестаёт следовать за хвостом до возвращения вниз. */
   release(): void {
+    this.#hooks.onInterrupt?.();
     this.#pinned.set(false);
   }
 
   jumpToBottom(): void {
+    this.#hooks.onInterrupt?.();
     this.#pinned.set(true);
     this.#showJump.set(false);
     this.#toBottom(true);
@@ -169,6 +203,7 @@ export class ScrollController {
 
   #intent(): void {
     this.#intentUntil = this.#now() + INTENT_MS;
+    this.#hooks.onInterrupt?.();
     if (typeof requestAnimationFrame === "undefined") return;
     this.#intentFrames = INTENT_FRAMES;
     if (this.#intentFrame) return;
@@ -189,7 +224,7 @@ export class ScrollController {
     return this.#changing === 0 && height === this.#lastHeight && view === this.#lastView;
   }
 
-  #toBottom(explicit = false): void {
+  #toBottom(explicit = false, kind?: "tail-growth" | "prepend" | "height-above" | "resize" | "content"): void {
     // Прокрутка идёт в том же кадре, что и рост текста: иначе кадр рисуется
     // с подвалом ниже низа, а следующий кадр рывком возвращает его на место.
     if (!this.pinned) return;
@@ -199,7 +234,15 @@ export class ScrollController {
     if (!this.pinned) return;
     // Жест владельца ведёт ленту сам: рост под пальцем не тянет её к низу.
     if (!explicit && this.ownerActive) return;
+    const before = this.#el.scrollTop;
     this.ownScroll(this.#el.scrollHeight);
+    const delta = this.#el.scrollTop - before;
+    if (
+      !explicit &&
+      delta > 0 &&
+      (kind === "tail-growth" || kind === "content")
+    )
+      this.#hooks.onFollow?.(delta, kind);
   }
 
   /** Геометрия запоминается вместе с положением: другая высота к событию прокрутки значит, что scrollTop мог сдвинуть браузер. */

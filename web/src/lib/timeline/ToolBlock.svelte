@@ -1,5 +1,8 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { blockFold } from '#lib/ui/fold.js';
+  import { liveArrival } from '#lib/timeline/arrival.js';
+  import { enterCard } from '#lib/timeline/cardEnter.js';
   import type { Component } from 'svelte';
   import type { BackgroundFact } from '#lib/stores/background.svelte.js';
   import type { BlockModel, BlockMedia, BlockPage } from '#lib/stores/blocks.js';
@@ -32,6 +35,8 @@
     onToggle: () => void;
     load: (blockId: string, offset: number) => Promise<BlockPage>;
   } = $props();
+  const arrival = liveArrival();
+  const entering = untrack(() => arrival?.claimEnter(block.id) ?? false);
   let viewing = $state<{ index: number; anchor: GalleryAnchor } | null>(null);
   let Viewer = $state<Component<{ shots: ViewerShot[]; start?: number; title: string; heading?: string; anchor?: GalleryAnchor | null; onclose: () => void }> | null>(null);
 
@@ -104,7 +109,7 @@
   const isCliPolicy = $derived(block.approvedBy === 'cli_policy' || result?.approvedBy === 'cli_policy');
 </script>
 
-<div class="tool" data-open={open ? '' : undefined}>
+<div class="tool" data-open={open ? '' : undefined} use:enterCard={entering}>
   <StepHead name={title.name || 'Шаг'} {detail} dir={label.dir} {status} state={error ? 'error' : running ? 'running' : stopped ? 'stopped' : launched ? 'background' : 'done'} {open} ontoggle={onToggle}>
     {#snippet badge()}
       {#if background}<span class="policy-badge">Фоном</span>{/if}

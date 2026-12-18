@@ -8,6 +8,7 @@
   import { tryDilDocument, type DilDocument, type DilRejectReason } from '#lib/render/dil/index.js';
   import { hasDilCandidate } from '#lib/render/dil/parser.js';
   import DilCardView from '#lib/render/dil/DilCardView.svelte';
+  import { liveArrival } from '#lib/timeline/arrival.js';
   import { dilSession } from '#lib/timeline/dilContext.js';
   import { dilBlockEligible } from '#lib/timeline/dilGate.js';
   import { theme } from '#lib/theme.js';
@@ -32,6 +33,7 @@
 
   // Сеанс ставит экран открытого чата; поток и чужие экраны его не получают и остаются предпросмотром.
   const session = dilSession();
+  const arrival = liveArrival();
   // Служебная строка снята только после проверки ответа хаба и настоящего разбора;
   // ревизия блока сверяется ещё раз, чтобы старый ответ не описывал новый текст.
   const shownSuggestion = $derived(
@@ -297,6 +299,7 @@
             card={part.card}
             session={doc.final && block.state === 'final' && session ? session : null}
             cardKey={doc.final && block.state === 'final' && session ? session.keyFor(block.id, part.start, src) : null}
+            claim={() => arrival ? arrival.take(`dil:${block.id}:${part.start}`, () => arrival.freshBlock(block.id)) : false}
           />
           <button
             type="button"

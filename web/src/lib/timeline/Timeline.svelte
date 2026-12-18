@@ -1,18 +1,19 @@
 <script lang="ts">
   import { flushSync, onMount, setContext, tick, untrack } from 'svelte';
-  import { SvelteMap } from 'svelte/reactivity';
+  import { SvelteMap, SvelteSet } from 'svelte/reactivity';
   import { announce } from '#lib/a11y/announce.js';
   import RequestCard from '#lib/requests/RequestCard.svelte';
   import SecretRequestCard from '#lib/requests/SecretRequestCard.svelte';
   import { openPermissionCommands } from '#lib/requests/pending.js';
   import { clock } from '#lib/clock.js';
-  import { durationMs } from '#lib/motion.js';
+  import { durationMs, easing, motionScale, prefersReducedMotion } from '#lib/motion.js';
   import { probe } from '#lib/perf/probe.js';
   import type { BlockModel, BlockPage } from '#lib/stores/blocks.js';
   import type { ChatStore } from '#lib/stores/chat.svelte.js';
   import type { ConversationBookmarks } from '#lib/bookmarks/store.svelte.js';
   import type { TimelineSource } from '#lib/stores/timeline.js';
   import AnswerCard from '#lib/timeline/AnswerCard.svelte';
+  import { provideLiveArrival } from '#lib/timeline/arrival.js';
   import { dilChatContext, type DilChatDetail } from '#lib/timeline/dilGate.js';
   import ApiErrorBubble from '#lib/timeline/ApiErrorBubble.svelte';
   import { INTERRUPT_FAILED, INTERRUPT_FAILED_OUTCOME, INTERRUPT_IDLE, type InterruptControl } from '#lib/composer/interrupt.svelte.js';
@@ -35,6 +36,7 @@
   import { rowIndexOfInput } from '#lib/timeline/ownerMessages.js';
   import { turnIsLive } from '#lib/composer/sendRules.js';
   import { ScrollController } from '#lib/timeline/scrollController.js';
+  import { onMotionStop } from '#lib/ui/motion-stop.js';
   import { setGallerySource } from '#lib/viewer/gallery-context.js';
   import { feedEvents, listSession, memorySubject, planBefore, previousCall, setFeedCards } from '#lib/timeline/cards/context.js';
   import {
@@ -85,6 +87,16 @@
     /** «Откатить сюда» с сообщения владельца; там же, где и ветка. */
     onRewind?: (inputId: string) => void;
   } = $props();
+  const arrival = provideLiveArrival(untrack(() => chat));
+  let seenLiveSerial = untrack(() => chat.liveArrivalSerial ?? 0);
+  $effect(() => {
+    const serial = chat.liveArrivalSerial ?? 0;
+    if (serial === seenLiveSerial) return;
+    seenLiveSerial = serial;
+    // Компоненты этой волны уже смонтировались и забрали свидетельство; невидимые
+    // строки не должны оживать позже при раскрытии группы или виртуализации.
+    queueMicrotask(() => untrack(() => arrival.freeze()));
+  });
   let host = $state<HTMLDivElement | null>(null);
   let controller = $state<ScrollController | null>(null);
   let range = $state({ start: 0, end: 0, padTop: 0, padBottom: 0 });
@@ -112,6 +124,18 @@
   const SETTLE_TRAIL_MS = 500;
   let measuring = false;
   let queued: { key: string; height: number }[] = [];
+  let displacementReady = false;
+  let readyFrame = 0;
+  let shiftOffset = 0;
+  let shiftFrom = 0;
+  let shiftStart = 0;
+  let shiftDuration = 0;
+  let shiftEase: (value: number) => number = (value) => value;
+  let shiftFrame = 0;
+  let shiftNodes = new SvelteSet<HTMLElement>();
+  let lastHostWidth = 0;
+  let suppressSmoothFrames = 0;
+  let suppressSmoothFrame = 0;
   const folds = new FeedFolds(keepInPlace);
   const PIN_PX = 48;
   const OLDER_PAGE = 100;
@@ -401,6 +425,7 @@
       let index: Map<string, number> | null = null;
       let changed = false;
       let moved = false;
+      let tailSmoothed = false;
       for (const { key, height } of items) {
         const prev = known.get(key);
         if (prev !== undefined && Math.abs(prev - height) < 1) continue;
@@ -420,11 +445,14 @@
         known.set(key, height);
         ix.set(at, height);
         changed = true;
-        if (Math.abs(height - baseline) >= 1) moved = true;
+        if (Math.abs(height - baseline) >= 1) {
+          moved = true;
+          if (at === list.length - 1 && liveRow(list[at])) tailSmoothed = true;
+        }
       }
       if (changed && host && controller) {
         layout(list, host.scrollTop, host.clientHeight || 1);
-        if (moved && controller.pinned) controller.onContentChange('resize');
+        if (moved && controller.pinned) controller.onContentChange(tailSmoothed ? 'content' : 'resize');
       }
     } finally {
       measuring = false;
@@ -455,7 +483,12 @@
       }
       if (sizes.length > 0) applyHeights(sizes);
       if (hostResized) {
-        if (host) layout(rows, host.scrollTop, host.clientHeight || 1);
+        if (host) {
+          lastHostWidth = host.clientWidth;
+          layout(rows, host.scrollTop, host.clientHeight || 1);
+        }
+        suppressSmooth();
+        snapShift();
         controller?.onContentChange('resize');
       } else if (spacerResized && controller?.pinned) controller.onContentChange('resize');
     });
@@ -493,8 +526,22 @@
   function measure(node: HTMLElement): { destroy: () => void } {
     const current = watch();
     current.observe(node);
+    if (
+      shiftOffset > 0.01 &&
+      !node.closest('.tail-measure') &&
+      node.matches('.row[data-row][data-key]')
+    ) {
+      shiftNodes.add(node);
+      applyShiftNode(node, shiftOffset);
+    }
     if (mounted.push(node) === 1) queueMicrotask(measureMounted);
-    return { destroy: () => current.unobserve(node) };
+    return {
+      destroy: () => {
+        current.unobserve(node);
+        shiftNodes.delete(node);
+        node.style.transform = '';
+      }
+    };
   }
 
   function sentinel(node: HTMLElement): { destroy: () => void } {
@@ -795,9 +842,171 @@
   }
 
   function scrollTo(top: number): void {
+    absorbShift();
     if (!controller) return;
     ownedTop = top;
     controller.ownScroll(top);
+  }
+
+  function wallNow(): number {
+    return typeof performance === 'undefined' ? Date.now() : performance.now();
+  }
+
+  function applyShiftNode(node: HTMLElement, offset: number): void {
+    node.style.transform =
+      offset > 0.25 ? `translate3d(0, ${offset.toFixed(3)}px, 0)` : '';
+  }
+
+  function suppressSmooth(frames = 3): void {
+    suppressSmoothFrames = Math.max(suppressSmoothFrames, frames);
+    if (suppressSmoothFrame || typeof requestAnimationFrame === 'undefined') return;
+    const step = (): void => {
+      suppressSmoothFrame = 0;
+      suppressSmoothFrames = Math.max(0, suppressSmoothFrames - 1);
+      if (suppressSmoothFrames > 0) suppressSmoothFrame = requestAnimationFrame(step);
+    };
+    suppressSmoothFrame = requestAnimationFrame(step);
+  }
+
+  function liveRow(row: Row | undefined): boolean {
+    if (!row || !arrival) return false;
+    return row.entries.some((entry) =>
+      entry.kind === 'block'
+        ? arrival.touchedBlock(entry.block.id)
+        : entry.kind === 'input' && arrival.touchedInput(entry.input.key)
+    );
+  }
+
+  function resetShiftState(): void {
+    if (shiftFrame) {
+      cancelAnimationFrame(shiftFrame);
+      shiftFrame = 0;
+    }
+    shiftOffset = 0;
+    shiftFrom = 0;
+    shiftDuration = 0;
+  }
+
+  function snapShift(): void {
+    resetShiftState();
+    for (const node of shiftNodes) {
+      if (node.isConnected) applyShiftNode(node, 0);
+    }
+    shiftNodes.clear();
+  }
+
+  /** Прервали движение: сдвиг строк уходит в scrollTop, поэтому содержимое не прыгает. */
+  function absorbShift(): void {
+    const offset = shiftOffset;
+    if (!(offset > 0.01) || !host || !controller) {
+      snapShift();
+      return;
+    }
+    controller.absorbShift(offset);
+    resetShiftState();
+    for (const node of shiftNodes) {
+      if (node.isConnected) applyShiftNode(node, 0);
+    }
+    shiftNodes.clear();
+    layout(rows, host.scrollTop, host.clientHeight || 1);
+  }
+
+  function ensureShiftFrame(): void {
+    if (shiftFrame || typeof requestAnimationFrame === 'undefined') return;
+    const step = (): void => {
+      shiftFrame = 0;
+      if (!(shiftOffset > 0.01)) {
+        snapShift();
+        return;
+      }
+      if (
+        !host ||
+        document.hidden ||
+        prefersReducedMotion() ||
+        motionScale() <= 0 ||
+        !displacementReady ||
+        suppressSmoothFrames > 0
+      ) {
+        snapShift();
+        return;
+      }
+      const progress = shiftDuration > 0
+        ? Math.min(1, Math.max(0, (wallNow() - shiftStart) / shiftDuration))
+        : 1;
+      if (progress >= 1) {
+        snapShift();
+        return;
+      }
+      const offset = shiftFrom * (1 - shiftEase(progress));
+      shiftOffset = offset;
+      for (const node of [...shiftNodes]) {
+        if (!node.isConnected) {
+          shiftNodes.delete(node);
+          continue;
+        }
+        applyShiftNode(node, offset);
+      }
+      if (shiftNodes.size === 0) {
+        snapShift();
+        return;
+      }
+      shiftFrame = requestAnimationFrame(step);
+    };
+    shiftFrame = requestAnimationFrame(step);
+  }
+
+  /** Новый блок у низа: весь видимый поток едет вместе, без наезда старых строк на новые. */
+  function smoothShift(delta: number): void {
+    if (!(delta > 0.5) || !host || !controller) return;
+    if (
+      !displacementReady ||
+      !controller.pinned ||
+      jumping > 0 ||
+      loading ||
+      placing > 0 ||
+      document.hidden
+    ) {
+      snapShift();
+      return;
+    }
+    const width = host.clientWidth;
+    if (width !== lastHostWidth) {
+      lastHostWidth = width;
+      suppressSmooth();
+      snapShift();
+      return;
+    }
+    if (suppressSmoothFrames > 0) {
+      snapShift();
+      return;
+    }
+    if (prefersReducedMotion() || motionScale() <= 0) {
+      snapShift();
+      return;
+    }
+    const duration = durationMs('--duration-expand');
+    if (!(duration > 0)) {
+      snapShift();
+      return;
+    }
+    const view = host.clientHeight || 0;
+    if (!(view > 0)) return;
+    let next = shiftOffset + delta;
+    if (next > view) next = view;
+    if (!(next > 0.5)) return;
+    for (const node of [...shiftNodes]) if (!node.isConnected) shiftNodes.delete(node);
+    for (const node of host.querySelectorAll<HTMLElement>('.row[data-row][data-key]')) {
+      if (node.closest('.tail-measure')) continue;
+      shiftNodes.add(node);
+    }
+    if (shiftNodes.size === 0) return;
+    shiftOffset = next;
+    shiftFrom = next;
+    shiftStart = wallNow();
+    shiftDuration = duration;
+    shiftEase = easing('--ease-expand');
+    for (const node of shiftNodes) applyShiftNode(node, next);
+    ensureShiftFrame();
   }
 
   // До отрисовки: окно считается по индексам, и старшая страница иначе на такт сняла бы с экрана строку, которую читают.
@@ -835,7 +1044,7 @@
         if (room && el.scrollHeight - el.clientHeight <= PIN_PX) void pullOlder();
       });
       requestAnimationFrame(() => {
-        if (grew) controller?.onContentChange('tail-growth');
+        if (grew) controller?.onContentChange(liveRow(list.at(-1)) ? 'tail-growth' : 'resize');
         if (!anchor) return;
         const nudge = (): void => {
           if (!held) return;
@@ -857,14 +1066,29 @@
     const current = watch();
     current.observe(host);
     const scroller = host;
-    controller = new ScrollController(scroller);
+    lastHostWidth = scroller.clientWidth;
+    previous = rows.map((row) => row.key);
+    previousTail = tailKey(rows) + (rows.at(-1)?.kind === 'report' ? `|${rows.at(-1)!.key}` : '');
+    controller = new ScrollController(scroller, {
+      onFollow: (delta, reason) => {
+        if (reason === 'tail-growth' || reason === 'content') smoothShift(delta);
+      },
+      onInterrupt: () => absorbShift()
+    });
     layout(rows, scroller.scrollTop, scroller.clientHeight || 1);
     controller.jumpToBottom();
     // Тёплый разговор оставили у якоря или с обрезанным окном: открытие возвращает
     // к последним сообщениям, а не к низу прежнего окна.
     if (!feed && !laneRoot && chat.timeline.tailDetached) void jumpToLatest();
+    readyFrame = requestAnimationFrame(() => {
+      readyFrame = requestAnimationFrame(() => {
+        readyFrame = 0;
+        displacementReady = true;
+      });
+    });
     const onScroll = () => {
       if (!host) return;
+      if (!controller?.pinned || controller?.ownerActive) absorbShift();
       const top = host.scrollTop;
       if (ownedTop !== null && Math.abs(top - ownedTop) <= 1) ownedTop = null;
       else hold();
@@ -873,10 +1097,26 @@
       pageAtEdges();
     };
     scroller.addEventListener('scroll', onScroll, { passive: true });
-    const onVisible = () => { if (document.visibilityState === 'visible') shown += 1; };
+    const onResize = () => {
+      suppressSmooth();
+      snapShift();
+    };
+    window.addEventListener('resize', onResize);
+    const stopMotion = onMotionStop(() => snapShift());
+    const onVisible = () => {
+      if (document.hidden) {
+        arrival.freeze();
+        snapShift();
+      } else shown += 1;
+    };
     document.addEventListener('visibilitychange', onVisible);
     return () => {
       document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('resize', onResize);
+      stopMotion();
+      if (readyFrame) cancelAnimationFrame(readyFrame);
+      if (suppressSmoothFrame) cancelAnimationFrame(suppressSmoothFrame);
+      snapShift();
       scroller.removeEventListener('scroll', onScroll);
       controller?.destroy();
       observer?.disconnect();
@@ -899,6 +1139,7 @@
     data-rows={windowRows.length}
     data-renders="0"
   >
+    <div class="flow">
     <div class="sentinel" use:sentinel></div>
     <div class="pad" style:height={`${range.padTop}px`} use:spacer></div>
     {#each windowRows as row (row.key)}
@@ -932,6 +1173,7 @@
     {:else if rows.length === 0 && !feed && !compacting && !earlyLive && !abortText && chat.requests.items.size === 0}
       <p class="empty" data-feed-empty>Сообщений пока нет. Напишите агенту задачу</p>
     {/if}
+    </div>
   </div>
   {#if !feed && chat.timeline.tailDetached}
     <button type="button" class="jump" onclick={() => void jumpToLatest()}>К последним сообщениям</button>
@@ -999,6 +1241,8 @@
   .feed-wrap { position: relative; flex: 1; min-height: 0; display: flex; container-type: inline-size; }
   .feed { overflow: auto; overflow-anchor: none; scrollbar-gutter: stable; flex: 1; min-width: 0; padding-inline: max(var(--gutter), calc((100% - var(--feed-max)) / 2 + var(--gutter))); padding-block: var(--s6); mask-image: linear-gradient(to bottom, var(--transparent), var(--text) var(--s6), var(--text) calc(100% - var(--s6)), var(--transparent)); }
   .feed :global(*) { overflow-anchor: none; }
+  /* Сдвиг строк при исчезновении/появлении у низа обрезается границей потока, а не раздувает scrollHeight. */
+  .flow { overflow: clip; }
   /* Карточка запроса в ленте не ограничена по высоте, но остаётся скроллером с contain для
      случая у поля ввода. Chrome держит касание в таком скроллере, даже когда прокручивать
      нечего: карточка во весь экран запирала ленту. В ленте жест уходит в саму ленту. */

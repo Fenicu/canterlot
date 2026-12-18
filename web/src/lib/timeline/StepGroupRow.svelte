@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { blockFold } from '#lib/ui/fold.js';
   import type { Snippet } from 'svelte';
   import { fmt } from '#lib/format/ru.js';
@@ -7,6 +8,8 @@
   import { isMainAgent, liveElapsed, toolLabel, toolTitle } from '#lib/timeline/present.js';
   import StepHead from '#lib/timeline/StepHead.svelte';
   import { stepName, type StepGroup } from '#lib/timeline/steps.js';
+  import { liveArrival } from '#lib/timeline/arrival.js';
+  import { enterCard } from '#lib/timeline/cardEnter.js';
   import { feedCards } from '#lib/timeline/cards/context.js';
   import { browserCounts, browserHead, browserTally } from '#lib/timeline/cards/defs/browser.js';
   import { exploreCounts, exploreHead, exploreTally } from '#lib/timeline/cards/defs/explore.js';
@@ -14,6 +17,8 @@
 
   let { group, folds, row, now = 0 }: { group: StepGroup; folds: FeedFolds; row: Snippet<[TimelineEntry]>; now?: number } = $props();
   const feed = feedCards();
+  const arrival = liveArrival();
+  const enters = untrack(() => arrival?.claimGroup(group.key, group.entries) ?? false);
   const open = $derived(folds.isOpen(group.key));
   const view = $derived(open ? folds.view(group.key, group.entries, false) : null);
   const current = $derived(group.current);
@@ -33,7 +38,7 @@
   });
 </script>
 
-<div class="steps" data-role="step-group" data-family={browser ? 'browser' : group.explore ? 'explore' : undefined} data-open={open ? '' : undefined}>
+<div class="steps" data-role="step-group" data-family={browser ? 'browser' : group.explore ? 'explore' : undefined} data-open={open ? '' : undefined} use:enterCard={enters}>
   <div class="surface">
     <StepHead {name} {detail} {status} state={current ? 'running' : group.failed > 0 ? 'error' : 'done'} {open} ontoggle={() => folds.toggle(group.key)}>
       {#snippet badge()}

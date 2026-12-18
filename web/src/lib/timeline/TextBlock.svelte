@@ -9,6 +9,8 @@
   import { StreamingMarkdown } from '#lib/render/streamingMarkdown.js';
   import { durationMs, motionScale, prefersReducedMotion } from '#lib/motion.js';
   import { theme } from '#lib/theme.js';
+  import { liveArrival } from '#lib/timeline/arrival.js';
+  import { onMotionStop } from '#lib/ui/motion-stop.js';
   import type { BlockModel } from '#lib/stores/blocks.js';
 
   let {
@@ -24,6 +26,7 @@
   } = $props();
   const engine = new StreamingMarkdown(sharedMarkdown);
   const reveal = new TextReveal();
+  const arrival = liveArrival();
 
   const shownText = $derived(text ?? block.text);
   const streaming = $derived(block.state === 'streaming' || block.state === 'stale');
@@ -33,15 +36,25 @@
       ? undefined
       : `${block.id}:${block.checksum ?? block.rev ?? 0}:${shownText.length}`
   );
-  // Блок, открытый посреди потока, показывает уже принятое сразу; дальше идёт проявление.
+  // История и открытый посреди потока блок показывают уже принятое сразу; первое живое
+  // появление проявляется с первого слова, даже если весь текст пришёл одной пачкой.
+  const initialFresh = untrack(() => arrival?.claimText(block.id) ?? false);
   const initial = untrack(() => ({
     text: shownText,
     live: block.state === 'streaming' || block.state === 'stale'
   }));
+  const initialInstant = untrack(() =>
+    !initialFresh ||
+    (typeof document !== 'undefined' && document.hidden) ||
+    prefersReducedMotion() ||
+    motionScale() === 0
+  );
   reveal.update(initial.text, {
     final: !initial.live,
     now: wallNow(),
-    instant: true
+    instant: initialInstant,
+    scale: initialInstant ? 0 : motionScale(),
+    finishMs: durationMs('--duration-text-reveal')
   });
 
   /** Кадр проявления: его смена перерисовывает показанный префикс. */
@@ -50,9 +63,11 @@
     clock = untrack(() => clock) + 1;
   }
   let frame = 0;
-  let animate = $state(false);
+  let animate = $state(untrack(() => !initialInstant));
   let hidden = $state(typeof document !== "undefined" && document.hidden);
-  let shownBefore = '';
+  // У первого живого появления первое слово ещё не показано: его нужно завернуть в проявление.
+  let shownBefore = untrack(() => (initialFresh && !initialInstant ? '' : reveal.text));
+  let root: HTMLDivElement | undefined = $state();
 
   const shown = $derived.by(() => {
     void clock;
@@ -88,6 +103,20 @@
   /** Слова, доигравшие анимацию: снять обёртку можно только в кадре проявления. */
   const finishedWords: HTMLElement[] = [];
 
+  /** Выключили движение посреди проявления: остаток текста виден сразу, без ожидания кадров. */
+  function snapReveal(): void {
+    const live = block.state === 'streaming' || block.state === 'stale';
+    reveal.update(shownText, {
+      final: !live,
+      now: wallNow(),
+      instant: true,
+      scale: 0
+    });
+    if (root) for (const node of root.querySelectorAll<HTMLElement>('.reveal-word')) finishedWords.push(node);
+    unwrapFinished();
+    bumpClock();
+  }
+
   // Снятие обёрток — такая же правка DOM, как шаг проявления: обе идут в одном кадре,
   // иначе событие анимации добавляет кадру лишнюю пачку изменений.
   function unwrapFinished(): void {
@@ -109,6 +138,10 @@
     frame = requestAnimationFrame(() => {
       frame = 0;
       if (hidden) return;
+      if (prefersReducedMotion() || motionScale() === 0) {
+        snapReveal();
+        return;
+      }
       reveal.tick(wallNow());
       unwrapFinished();
       bumpClock();
@@ -122,6 +155,17 @@
     };
     document.addEventListener("visibilitychange", onChange);
     return () => document.removeEventListener("visibilitychange", onChange);
+  });
+
+  $effect(() => {
+    return onMotionStop(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (frame) {
+        cancelAnimationFrame(frame);
+        frame = 0;
+      }
+      snapReveal();
+    });
   });
 
   $effect(() => {
@@ -181,7 +225,7 @@
 
     const update = (next: { text: string; animate: boolean }) => {
       if (next.text.startsWith(shown)) {
-        append(next.text.slice(shown.length), next.animate && shown.length > 0);
+        append(next.text.slice(shown.length), next.animate);
       } else {
         node.replaceChildren();
         append(next.text, false);
@@ -205,11 +249,12 @@
   }
 </script>
 
-<div class="text prose" data-block={block.id}
+<div class="text prose" data-block={block.id} bind:this={root}
      use:highlightFinal={streaming ? null : shownText}
      use:mermaidWithin={{ streaming, themeKey }} use:edgeFade>
-  {#each rendered.chunks as chunk (chunk.id)}
-    <Html html={chunk.html} copy source={streaming ? undefined : block.text} final={!streaming} />
+  {#each rendered.chunks as chunk, index (chunk.id)}
+    {@const html = shown.settled && index === rendered.chunks.length - 1 ? markRevealWords(chunk.html, animate ? shown.newWords : 0) : chunk.html}
+    <Html {html} copy source={streaming ? undefined : block.text} final={!streaming} />
   {/each}
   {#if rendered.tail.plain}
     <div class="tail"><div use:revealTail={{ text: rendered.tail.text ?? '', animate }}></div>{#if streaming}<span class="caret" aria-hidden="true"></span>{/if}</div>

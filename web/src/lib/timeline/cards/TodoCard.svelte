@@ -1,14 +1,15 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import { TODO_STATUS_LABEL } from '#lib/screens/chat/todo.js';
-  import { arrivedNow } from '#lib/timeline/arrival.js';
+  import { liveArrival } from '#lib/timeline/arrival.js';
   import CardShell from './CardShell.svelte';
   import type { TodoData, TodoEntry } from './defs/todo';
   import type { CardProps } from './types';
 
   let { call, data, line, env }: CardProps<TodoData> = $props();
   // Черта проводится только у пункта, закрытого на глазах: история показывает готовое сразу зачёркнутым.
-  const fresh = untrack(() => arrivedNow(`todo:${call.block.id}`, call.block.createdAt));
+  const arrival = liveArrival();
+  const fresh = untrack(() => arrival?.claimKey(`todo:${call.block.id}`, call.block.id) ?? false);
   const key = $derived(`todo:${call.block.id}`);
   const all = $derived(env.folds.isOpen(key));
   // Свёрнутая карточка — только перемены и текущий пункт: план целиком лежит в панели над вводом.

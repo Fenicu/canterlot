@@ -22,6 +22,7 @@
   } from '#lib/timeline/hubEvent.js';
   import { alarmView, contextView, limitView, machineView } from '#lib/timeline/system.js';
   import { nudgeEntryLine, nudgeExhaustedLine } from '#lib/timeline/nudge.js';
+  import { liveArrival } from '#lib/timeline/arrival.js';
   import Icon from '#lib/ui/Icon.svelte';
   import { timeTip } from '#lib/ui/time-tip.js';
 
@@ -32,6 +33,7 @@
     onToggle
   }: { input: InputView; conversationId: string; open: boolean; onToggle: () => void } = $props();
   const today = $derived(ticker.day);
+  const arrival = liveArrival();
 
   const origin = $derived(input.origin);
   const event = $derived(origin?.event ?? null);
@@ -68,6 +70,7 @@
     {open}
     {onToggle}
     onCompact={() => void compactSessionContext(conversationId).catch(() => undefined)}
+    claim={() => arrival?.claimSystemInput(input.key) ?? false}
   />
 {:else if session && event}
   <article class="card" data-event-kind={event.kind} data-event-state={event.state}>

@@ -404,6 +404,7 @@ function textOf(content: HistoryInput["content"]): string {
 }
 
 const MAX_DELTA_MARKS = 512;
+const LIVE_TRACK_LIMIT = 512;
 const MAX_DIAGNOSTICS = 200;
 /** Сколько событий ленты ждут страницу истории; больше — состояние берётся из нового снимка. */
 const MAX_HELD = 2000;
@@ -587,6 +588,19 @@ export class ChatStore {
   following = true;
   deltaMarks: string[] = [];
   deltaSerial = $state(0);
+  /** Номер живого появления записи: история, снимки и страницы его не меняют. */
+  liveArrivalSerial = $state(0);
+  /** Записи (block:id, input:key), впервые пришедшие живым событием при открытом разговоре. */
+  readonly #liveArrived = new SvelteMap<string, number>();
+  /** Записи, которые живое событие меняло после последнего снимка: свидетельство для плавного сдвига. */
+  readonly #liveTouched = new SvelteSet<string>();
+  /** Номер живого появления записи; 0 — запись пришла историей или снимком. */
+  liveArrivalFor(key: string): number {
+    return this.#liveArrived.get(key) ?? 0;
+  }
+  liveTouchedFor(key: string): boolean {
+    return this.#liveTouched.has(key);
+  }
   /** Первый ввод этой сессии, если она ветка: в нём перед сообщением лежит история. */
   #branchInput: string | null = null;
 
@@ -830,6 +844,8 @@ export class ChatStore {
     this.blocks.clear();
     this.inputs.clear();
     this.timeline.clear();
+    this.#liveArrived.clear();
+    this.#liveTouched.clear();
     this.#compactions.clear();
     this.attachments.clear();
     this.requests.items.clear();
@@ -1245,6 +1261,17 @@ export class ChatStore {
     for (const entry of this.#laneLive.get())
       if (entry.kind === "block") keep.push(entry.block.id);
     pruneBlocks(this.blocks, keep);
+    this.#pruneLiveTracking();
+  }
+
+  /** Старые вытесненные записи не тянут за собой след живого появления. */
+  #pruneLiveTracking(): void {
+    const alive = (key: string): boolean =>
+      key.startsWith("block:")
+        ? this.blocks.has(key.slice("block:".length))
+        : key.startsWith("input:") && this.inputs.has(key.slice("input:".length));
+    for (const key of [...this.#liveArrived.keys()]) if (!alive(key)) this.#liveArrived.delete(key);
+    for (const key of [...this.#liveTouched]) if (!alive(key)) this.#liveTouched.delete(key);
   }
 
   /**
@@ -2536,6 +2563,16 @@ export class ChatStore {
     this.#sync.handle(effects);
     for (const effect of effects)
       if (effect.type === "diag") this.#diagnose(effect);
+    if (blockId !== null && this.blocks.has(blockId)) {
+      this.#touchLive(`block:${blockId}`);
+      if (
+        freshBlock &&
+        (event.kind === "block_started" ||
+          event.kind === "block_final" ||
+          event.kind === "block_incomplete")
+      )
+        this.#markLiveBlock(blockId);
+    }
     if (event.kind === "block_delta") {
       this.deltaMarks.push(event.committed_at_from);
       if (this.deltaMarks.length > MAX_DELTA_MARKS)
@@ -2574,6 +2611,38 @@ export class ChatStore {
         this.scanInlineProjections();
         this.#maybeLiveCheck();
       });
+    }
+  }
+
+  /** Запись впервые пришла живым событием, пока разговор видим: свидетельство для появления. */
+  #markLiveRecord(key: string): void {
+    if (typeof document !== "undefined" && document.hidden) return;
+    this.liveArrivalSerial += 1;
+    this.#liveArrived.delete(key);
+    this.#liveArrived.set(key, this.liveArrivalSerial);
+    while (this.#liveArrived.size > LIVE_TRACK_LIMIT) {
+      const oldest = this.#liveArrived.keys().next().value;
+      if (oldest === undefined) break;
+      this.#liveArrived.delete(oldest);
+    }
+  }
+
+  #markLiveBlock(blockId: string): void {
+    this.#markLiveRecord(`block:${blockId}`);
+  }
+
+  #markLiveInput(key: string): void {
+    this.#markLiveRecord(`input:${key}`);
+  }
+
+  #touchLive(key: string): void {
+    if (typeof document !== "undefined" && document.hidden) return;
+    this.#liveTouched.delete(key);
+    this.#liveTouched.add(key);
+    while (this.#liveTouched.size > LIVE_TRACK_LIMIT) {
+      const oldest = this.#liveTouched.values().next().value;
+      if (oldest === undefined) break;
+      this.#liveTouched.delete(oldest);
     }
   }
 
@@ -2683,6 +2752,7 @@ export class ChatStore {
           image: b.image === true,
         }));
     }
+    const hadFeedSeq = input.feedSeq !== null;
     assignFeedSeq(input, state, event.scope_seq);
     if (state === "cancelled") {
       input.optimistic = false;
@@ -2706,6 +2776,8 @@ export class ChatStore {
         seq: input.feedSeq,
         input,
       });
+      if (!hadFeedSeq) this.#markLiveInput(input.key);
+      this.#touchLive(`input:${input.key}`);
     } else this.timeline.remove(`input:${input.key}`);
   }
 
@@ -2741,6 +2813,8 @@ export class ChatStore {
   #applySnapshot(data: SnapshotData): void {
     // Снимок новее всего, что ждало страницу: повтор этих событий вернул бы старое.
     this.#epoch += 1;
+    this.#liveArrived.clear();
+    this.#liveTouched.clear();
     this.#held = [];
     this.#lost = false;
     const prevExecution = this.execution;

@@ -2,7 +2,7 @@
   import { untrack } from 'svelte';
   import type { BackgroundFact } from '#lib/stores/background.svelte.js';
   import type { BlockModel, BlockPage } from '#lib/stores/blocks.js';
-  import { arrivedNow } from '#lib/timeline/arrival.js';
+  import { liveArrival } from '#lib/timeline/arrival.js';
   import type { FeedFolds } from '#lib/timeline/folds.js';
   import { scriptCalls, type BlockLinks } from '#lib/timeline/rows.js';
   import ToolBlock from '#lib/timeline/ToolBlock.svelte';
@@ -40,6 +40,7 @@
   } = $props();
 
   const feed = feedCards();
+  const arrival = liveArrival();
   const call = $derived(
     cardCall(block, result, {
       working,
@@ -74,7 +75,7 @@
     block.kind === 'tool_call' && callTextWhole(call) && feed.requestedCommands().has(str(call.input.command).trim())
   );
   // Растёт только карточка, пришедшая на глазах; прочитанная история стоит сразу.
-  const grows = untrack(() => (card?.def.grows ? arrivedNow(`card:${block.id}`, block.createdAt) : false));
+  const grows = untrack(() => (card?.def.grows ? (arrival?.claimKey(`grow:${block.id}`, block.id) ?? false) : false));
   const env: CardEnv = $derived({ open, onToggle, load, now, working, links, background, conversationId, folds, icon: card?.icon ?? null, requested });
 </script>
 
