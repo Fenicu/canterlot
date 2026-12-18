@@ -481,14 +481,21 @@ impl Fx {
 
     async fn running_auto_chat(
         &self,
-    ) -> Result<(Uuid, Uuid, Uuid, Uuid, AuthorizedGoChoice), Box<dyn std::error::Error + Send + Sync>>
-    {
+    ) -> Result<
+        (Uuid, Uuid, Uuid, Uuid, AuthorizedGoChoice),
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
         let placed = self
             .place(&[AccountIntent::Auto], Actor::Owner, None)
             .await
             .map_err(|error| std::io::Error::other(format!("{error:?}")))?;
         let start = placed.created.execution.as_ref().expect("start").command_id;
-        let execution = placed.created.execution.as_ref().expect("start").execution_id;
+        let execution = placed
+            .created
+            .execution
+            .as_ref()
+            .expect("start")
+            .execution_id;
         self.mark_started(start, execution).await?;
         let dispatched = self.dispatch(placed.created.conversation_id).await?;
         assert!(
@@ -1452,7 +1459,12 @@ async fn released_input_claim_after_off_on_settles_without_leaking_slot_or_load(
     f.save_permissions(ACC_A, true, true).await?;
     let placed = f.place(&[AccountIntent::Auto], Actor::Owner, None).await?;
     let start = placed.created.execution.as_ref().expect("start").command_id;
-    let execution = placed.created.execution.as_ref().expect("start").execution_id;
+    let execution = placed
+        .created
+        .execution
+        .as_ref()
+        .expect("start")
+        .execution_id;
     let conversation = placed.created.conversation_id;
     let input = placed.submitted.input_id;
     let command = placed.submitted.command_id;
@@ -1490,7 +1502,12 @@ async fn released_start_claim_after_off_on_settles_start_without_live_orphan() -
     f.save_permissions(ACC_A, true, true).await?;
     let placed = f.place(&[AccountIntent::Auto], Actor::Owner, None).await?;
     let start = placed.created.execution.as_ref().expect("start").command_id;
-    let execution = placed.created.execution.as_ref().expect("start").execution_id;
+    let execution = placed
+        .created
+        .execution
+        .as_ref()
+        .expect("start")
+        .execution_id;
     assert!(f.claim(start).await?);
     f.save_permissions(ACC_A, false, true).await?;
     f.save_permissions(ACC_A, true, true).await?;
@@ -1503,7 +1520,10 @@ async fn released_start_claim_after_off_on_settles_start_without_live_orphan() -
         .bind(start)
         .fetch_one(&f.pool)
         .await?;
-    assert_eq!(result.as_ref().and_then(|value| value.get("rejected")), Some(&json!("policy_revoked")));
+    assert_eq!(
+        result.as_ref().and_then(|value| value.get("rejected")),
+        Some(&json!("policy_revoked"))
+    );
     assert_eq!(f.execution_state(execution).await?, "failed");
     Ok(())
 }
@@ -1516,11 +1536,10 @@ async fn released_steer_claim_after_off_on_settles_steer_and_retired_target() ->
     let (conversation, _execution, _running_input, _running_command, choice) =
         f.running_auto_chat().await?;
     let target_input = f.submit_second_input(conversation, &choice).await?;
-    let target_command: Uuid =
-        sqlx::query_scalar("select command_id from inputs where id=$1")
-            .bind(target_input)
-            .fetch_one(&f.pool)
-            .await?;
+    let target_command: Uuid = sqlx::query_scalar("select command_id from inputs where id=$1")
+        .bind(target_input)
+        .fetch_one(&f.pool)
+        .await?;
     let steer = f.steer_queued_input(conversation, target_input).await?;
     assert!(f.claim(steer).await?);
     f.save_permissions(ACC_A, false, true).await?;
@@ -1545,7 +1564,12 @@ async fn withdrawn_receipt_after_off_on_never_revives_input() -> TestResult {
     f.save_permissions(ACC_A, true, true).await?;
     let placed = f.place(&[AccountIntent::Auto], Actor::Owner, None).await?;
     let start = placed.created.execution.as_ref().expect("start").command_id;
-    let execution = placed.created.execution.as_ref().expect("start").execution_id;
+    let execution = placed
+        .created
+        .execution
+        .as_ref()
+        .expect("start")
+        .execution_id;
     let conversation = placed.created.conversation_id;
     let input = placed.submitted.input_id;
     let command = placed.submitted.command_id;
@@ -1589,7 +1613,12 @@ async fn deferred_receipt_before_off_on_is_rejected_after_reenable() -> TestResu
     f.save_permissions(ACC_A, true, true).await?;
     let placed = f.place(&[AccountIntent::Auto], Actor::Owner, None).await?;
     let start = placed.created.execution.as_ref().expect("start").command_id;
-    let execution = placed.created.execution.as_ref().expect("start").execution_id;
+    let execution = placed
+        .created
+        .execution
+        .as_ref()
+        .expect("start")
+        .execution_id;
     let conversation = placed.created.conversation_id;
     let input = placed.submitted.input_id;
     let command = placed.submitted.command_id;
@@ -1642,7 +1671,12 @@ async fn deferred_receipt_without_revocation_can_dispatch_again() -> TestResult 
     f.save_permissions(ACC_A, true, true).await?;
     let placed = f.place(&[AccountIntent::Auto], Actor::Owner, None).await?;
     let start = placed.created.execution.as_ref().expect("start").command_id;
-    let execution = placed.created.execution.as_ref().expect("start").execution_id;
+    let execution = placed
+        .created
+        .execution
+        .as_ref()
+        .expect("start")
+        .execution_id;
     let conversation = placed.created.conversation_id;
     let input = placed.submitted.input_id;
     let command = placed.submitted.command_id;
@@ -1680,11 +1714,10 @@ async fn revocation_keeps_target_reservation_of_inflight_claimed_steer() -> Test
     let (conversation, _execution, _running_input, _running_command, choice) =
         f.running_auto_chat().await?;
     let target_input = f.submit_second_input(conversation, &choice).await?;
-    let target_command: Uuid =
-        sqlx::query_scalar("select command_id from inputs where id=$1")
-            .bind(target_input)
-            .fetch_one(&f.pool)
-            .await?;
+    let target_command: Uuid = sqlx::query_scalar("select command_id from inputs where id=$1")
+        .bind(target_input)
+        .fetch_one(&f.pool)
+        .await?;
     let steer = f.steer_queued_input(conversation, target_input).await?;
     assert!(f.claim(steer).await?);
     f.save_permissions(ACC_A, false, true).await?;

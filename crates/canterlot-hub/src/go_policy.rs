@@ -432,10 +432,7 @@ pub(crate) async fn request_permission_pin_valid_in_tx(
         && delegate_pin.is_none_or(|value| value == delegate_epoch))
 }
 
-fn claim_may_be_transmitted(
-    claimed_at: Option<DateTime<Utc>>,
-    delivery_state: &str,
-) -> bool {
+fn claim_may_be_transmitted(claimed_at: Option<DateTime<Utc>>, delivery_state: &str) -> bool {
     claimed_at.is_some() && matches!(delivery_state, "pending" | "stored_on_machine")
 }
 
@@ -443,15 +440,7 @@ async fn command_retired_by_permissions_in_tx(
     conn: &mut PgConnection,
     command_id: Uuid,
 ) -> Result<bool, sqlx::Error> {
-    type PolicyRow = (
-        Uuid,
-        String,
-        String,
-        String,
-        Option<Uuid>,
-        i64,
-        i64,
-    );
+    type PolicyRow = (Uuid, String, String, String, Option<Uuid>, i64, i64);
     let row: Option<PolicyRow> = sqlx::query_as(
         "select p.owner_id, b.account, p.actor, p.intent, p.approval_id,
                 p.auto_epoch, p.delegate_epoch
@@ -637,12 +626,11 @@ async fn settle_one_retired_command_in_tx(
                 .fetch_one(&mut *conn)
                 .await?;
                 if !running && let Some(input_id) = input_id {
-                    let conversation_id: Uuid = sqlx::query_scalar(
-                        "select conversation_id from commands where id=$1",
-                    )
-                    .bind(command_id)
-                    .fetch_one(&mut *conn)
-                    .await?;
+                    let conversation_id: Uuid =
+                        sqlx::query_scalar("select conversation_id from commands where id=$1")
+                            .bind(command_id)
+                            .fetch_one(&mut *conn)
+                            .await?;
                     crate::go_named::reject_queued_named_in_tx(
                         &mut *conn,
                         owner_id,
