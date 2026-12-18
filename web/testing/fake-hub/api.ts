@@ -23,6 +23,7 @@ import {
 	limitSourceKeyId,
 	type FakeLimitSourceWait
 } from './limit-sources';
+import { FakeGoAccounts } from './go-accounts';
 
 type PresetSummary = components['schemas']['PresetSummary'];
 type MessageSnippet = components['schemas']['MessageSnippet'];
@@ -461,6 +462,8 @@ export class FakeHubApi {
 	reserveSpendApplied = 0;
 	/** Источники лимитов: типизированный снимок, предпросмотр, сохранение и ожидающие ходы. */
 	readonly limitSources: FakeLimitSources;
+	/** Именованные подписки Go: обзор, права, стоимость хода и перевод пары. */
+	readonly goAccounts = new FakeGoAccounts();
 	readonly limitSourceWaits = new Map<string, FakeLimitSourceWait>();
 	readonly limitSourcesGates: Record<'get' | 'preview' | 'put', Promise<void>[]> = { get: [], preview: [], put: [] };
 	limitSourcesSaveApplied = 0;

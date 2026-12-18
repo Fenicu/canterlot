@@ -8,6 +8,8 @@
   import { me } from '#lib/api/client.js';
   import type { components } from '#lib/api/generated/openapi.js';
   import { compareVersions } from '#lib/changelog.js';
+  import { goControlsEnabled } from '#lib/go/release.js';
+  import GoAccountsSettings from '#lib/go/GoAccountsSettings.svelte';
   import { APP_VERSION } from '#lib/stores/appVersion.js';
   import { fmt } from '#lib/format/ru.js';
   import { ticker } from '#lib/ticker.svelte.js';
@@ -62,6 +64,8 @@
   const categoryTitle = $derived(SETTINGS_CATEGORIES.find((entry) => entry.id === category)?.title ?? 'Настройки');
   // Фильтр живёт только в компоненте: не пишется в адрес, историю или хранилище и не пересоздаёт открытую панель.
   let query = $state('');
+  // Управление подписками Go отложено выпускным рубильником: выключенная сборка не грузит ни куска, ни запросов.
+  const goControls = goControlsEnabled();
   const groups = $derived(settingsGroups(query));
 
   // Черновик живёт только на экране настроек, до отмены, сохранения или смены владельца.
@@ -285,6 +289,9 @@
         {:else if category === 'limits'}
           <LimitSettings />
           <LimitSourcesSettings />
+          {#if goControls}
+            <div class="setting embedded"><GoAccountsSettings machines={runtime ? [...runtime.machines.items.values()].map((item) => ({ id: item.id, name: item.name })) : []} /></div>
+          {/if}
           <div class="setting embedded"><HibernateSetting /></div>
           <ProviderBillingSetting />
           <a class="link-row" href={resolve('/limits')}><span>История лимитов</span><Icon name="chevron" /></a>

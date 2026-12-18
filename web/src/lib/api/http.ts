@@ -245,14 +245,8 @@ const SCOPES = new Set<ErrorScope>([
 const CONTENT_PATCH = /^\/api\/v1\/attachments\/[^/]+\/content$/;
 const DRAFT_PUT = /^\/api\/v1\/conversations\/[^/]+\/draft$/;
 const MARK_READ = /^\/api\/v1\/conversations\/[^/]+\/read$/;
-const LIMITS_REFRESH = /^\/api\/v1\/limits\/refresh$/;
-// Предпросмотр маршрута только читает: хаб принимает его без ключа идемпотентности.
-const ROUTING_PREVIEW = /^\/api\/v1\/routing-policy\/preview$/;
-const SCHEDULE_PREVIEW = /^\/api\/v1\/schedules\/preview$/;
-// Предпросмотр привязки источника лимитов читает снимок и ничего не пишет.
-const LIMIT_SOURCE_PREVIEW = /^\/api\/v1\/limit-sources\/preview$/;
-// Поиск по истории читает, а не меняет: POST только прячет запрос из адреса.
-const HISTORY_SEARCH = /^\/api\/v1\/search$/;
+const READ_ONLY_POST =
+  /^\/api\/v1\/(?:limits\/refresh|search|routing-policy\/preview|schedules\/preview|limit-sources\/preview|go-accounts\/conversion\/preview|machines\/[^/]+\/opencode-catalog\/preview)$/;
 // Закладка ставится и снимается по самой цели: повтор того же запроса даёт тот же итог.
 const BOOKMARK_WRITE =
   /^\/api\/v1\/conversations\/[^/]+\/bookmarks\/(?:input|block)\/[^/]+$/;
@@ -266,9 +260,8 @@ const PROJECT_FILE_PUT = /^\/api\/v1\/conversations\/[^/]+\/instructions\/[^/]+$
 const MCP_ADD = /^\/api\/v1\/machines\/[^/]+\/mcp-servers$/;
 const MCP_EDIT = /^\/api\/v1\/machines\/[^/]+\/mcp-servers\/[^/]+$/;
 const MCP_ENABLED = /^\/api\/v1\/machines\/[^/]+\/mcp-servers\/[^/]+\/enabled$/;
-// Настройка моделей OpenCode: замена и сброс идемпотентны сами, предпросмотр ничего не меняет.
+// Настройка моделей OpenCode: замена и сброс идемпотентны сами.
 const OPENCODE_CATALOG = /^\/api\/v1\/machines\/[^/]+\/opencode-catalog$/;
-const OPENCODE_PREVIEW = /^\/api\/v1\/machines\/[^/]+\/opencode-catalog\/preview$/;
 // Вход OpenCode: повторный старт возвращает ту же попытку, отмена идемпотентна.
 const OPENCODE_LOGIN = /^\/api\/v1\/machines\/[^/]+\/harnesses\/opencode\/login$/;
 
@@ -288,11 +281,8 @@ function isMutationExempt(method: HttpMethod, path: string): boolean {
   if (pathname.startsWith("/api/v1/auth/")) return true;
   if (method === "PATCH" && CONTENT_PATCH.test(pathname)) return true;
   if (method === "POST" && MARK_READ.test(pathname)) return true;
-  if (method === "POST" && LIMITS_REFRESH.test(pathname)) return true;
-  if (method === "POST" && ROUTING_PREVIEW.test(pathname)) return true;
-  if (method === "POST" && SCHEDULE_PREVIEW.test(pathname)) return true;
-  if (method === "POST" && LIMIT_SOURCE_PREVIEW.test(pathname)) return true;
-  if (method === "POST" && HISTORY_SEARCH.test(pathname)) return true;
+  // Только известные read-only POST-маршруты обходятся без ключа идемпотентности.
+  if (method === "POST" && READ_ONLY_POST.test(pathname)) return true;
   // Полная замена черновика идемпотентна: повтор того же тела даёт тот же текст.
   if (method === "PUT" && DRAFT_PUT.test(pathname)) return true;
   if ((method === "PUT" || method === "DELETE") && BOOKMARK_WRITE.test(pathname)) return true;
@@ -303,7 +293,6 @@ function isMutationExempt(method: HttpMethod, path: string): boolean {
   if ((method === "PUT" || method === "DELETE") && MCP_EDIT.test(pathname)) return true;
   if (method === "PUT" && MCP_ENABLED.test(pathname)) return true;
   if ((method === "PUT" || method === "DELETE") && OPENCODE_CATALOG.test(pathname)) return true;
-  if (method === "POST" && OPENCODE_PREVIEW.test(pathname)) return true;
   if ((method === "POST" || method === "PATCH" || method === "DELETE") && OPENCODE_LOGIN.test(pathname))
     return true;
   return false;

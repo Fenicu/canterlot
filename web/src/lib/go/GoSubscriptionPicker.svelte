@@ -1,0 +1,127 @@
+<script lang="ts">
+  import Select from '#lib/ui/Select.svelte';
+  import { goControlsEnabled } from './release.js';
+  import { goChoiceFromValue, goChoiceValue } from './intent.js';
+  import { goOfferFor, goOffersFor } from './inventory.js';
+  import { goBlockerText, goRefusalText, goStatusText } from './text.js';
+  import type { GoAccountsView, GoChoice, GoConsumerScope } from './types.js';
+
+  let {
+    view = null,
+    scope,
+    value = $bindable({ kind: 'absent' } as GoChoice),
+    onchange = undefined,
+    actor = 'owner',
+    loading = false,
+    unavailable = false,
+    refusal = null,
+    disabled = false,
+    enabled = goControlsEnabled()
+  }: {
+    view?: GoAccountsView | null;
+    scope: GoConsumerScope;
+    value?: GoChoice;
+    onchange?: (choice: GoChoice) => void;
+    actor?: 'owner' | 'delegate';
+    loading?: boolean;
+    unavailable?: boolean;
+    refusal?: string | null;
+    disabled?: boolean;
+    enabled?: boolean;
+  } = $props();
+
+  const id = $props.id();
+  const offers = $derived(view ? goOffersFor(view, scope, actor) : []);
+  const autoAvailable = $derived(offers.some((offer) => offer.auto));
+  const explicitAccount = $derived(value.kind === 'explicit' ? value.account : null);
+  const selectedOffer = $derived(
+    view && explicitAccount !== null ? goOfferFor(view, scope, explicitAccount, actor) : null
+  );
+  const missingSaved = $derived(
+    explicitAccount !== null
+      ? !offers.some((offer) => offer.account === explicitAccount)
+      : value.kind === 'auto'
+        ? !autoAvailable
+        : false
+  );
+  const visible = $derived(enabled && (offers.length > 0 || value.kind !== 'absent'));
+  const selectDisabled = $derived(disabled || loading || unavailable);
+  const refusalText = $derived(goRefusalText(refusal));
+
+  const options = $derived.by(() => {
+    const list: { value: string; label: string }[] = [{ value: 'absent', label: 'Как раньше' }];
+    for (const offer of offers) {
+      list.push({ value: `explicit:${offer.account}`, label: offer.account });
+    }
+    if (autoAvailable || value.kind === 'auto') list.push({ value: 'auto', label: 'Авто' });
+    if (explicitAccount !== null && !offers.some((offer) => offer.account === explicitAccount)) {
+      list.push({ value: `explicit:${explicitAccount}`, label: explicitAccount });
+    }
+    return list;
+  });
+
+  const savedLabel = $derived(value.kind === 'auto' ? 'Авто' : (explicitAccount ?? ''));
+
+  const note = $derived.by(() => {
+    if (loading) return 'Загружаю подписки Go…';
+    if (unavailable) return 'Данные подписок Go временно недоступны. Сохранённый выбор не изменён.';
+    if (missingSaved) {
+      return `Сохранённый выбор «${savedLabel}» сейчас недоступен для этой машины, модели и усилия. Он сохранён и не заменён другим.`;
+    }
+    if (value.kind === 'absent') return 'Прежний путь: именованный профиль Go не выбран.';
+    if (value.kind === 'auto') {
+      return autoAvailable
+        ? 'Авто выберет подходящую подписку на сервере по доступности, правам, лимитам и запасу.'
+        : 'Для Авто нет включённых подписок: включите «Участвует в Авто» в настройках.';
+    }
+    if (!selectedOffer) return 'Сохранённый выбор не объявлен для этой машины, модели и усилия.';
+    const reasons = selectedOffer.blockers.map((blocker) => goBlockerText(blocker.code));
+    return [`Статус подписки: ${goStatusText(selectedOffer.status)}.`, ...reasons].join(' ');
+  });
+
+  const offerNotes = $derived(
+    offers
+      .filter((offer) => offer.status !== 'ready' || offer.blockers.length > 0)
+      .map((offer) => ({
+        account: offer.account,
+        text: [
+          `Статус подписки ${offer.account}: ${goStatusText(offer.status)}.`,
+          ...offer.blockers.map((blocker) => goBlockerText(blocker.code))
+        ].join(' ')
+      }))
+  );
+
+  function chooseKey(key: string): void {
+    const next = goChoiceFromValue(key);
+    value = next;
+    onchange?.(next);
+  }
+</script>
+
+{#if visible}
+  <div class="go-picker" data-go-picker data-go-choice={value.kind}>
+    <Select
+      label="Подписка Go"
+      {id}
+      hint={note}
+      options={options}
+      disabled={selectDisabled}
+      value={goChoiceValue(value)}
+      onchange={(event) => chooseKey(event.currentTarget.value)}
+    />
+    {#if refusalText}<p class="warning" data-go-refusal role="alert">{refusalText}</p>{/if}
+    {#if offerNotes.length > 0}
+      <ul class="reasons" data-go-reasons aria-label="Причины и состояние подписок Go">
+        {#each offerNotes as item (item.account)}
+          <li data-go-reason={item.account}>{item.text}</li>
+        {/each}
+      </ul>
+    {/if}
+  </div>
+{/if}
+
+<style>
+  .go-picker { display: grid; gap: var(--s2); min-width: 0; }
+  .warning { margin: var(--s0); color: var(--warning); font-size: var(--fs-sm); overflow-wrap: anywhere; }
+  .reasons { display: grid; gap: var(--s1); margin: var(--s0); padding: var(--s0) var(--s0) var(--s0) var(--s6); list-style: disc; color: var(--secondary); font-size: var(--fs-sm); overflow-wrap: anywhere; }
+</style>

@@ -2,6 +2,7 @@ import type { Page, Route } from '@playwright/test';
 import type { FakeHub } from './hub';
 import { FakeDraftConflict, FakeInlineSuggestionError, FakeLimitDisplayError, FakeMemoryError, FakeReserveError, NUDGE_BUILTIN_TEXT, type FakeHubApi } from './api';
 import { FakeLimitSourceError } from './limit-sources';
+import { FakeGoAccountsError } from './go-accounts';
 import { APP_VERSION } from '../version';
 import { answerRange } from './range';
 import { installAuthRoutes } from './auth';
@@ -2146,6 +2147,80 @@ export async function installChatRoutes(page: Page, hub: FakeHub, api: FakeHubAp
     } catch (error) {
       await limitSourceFailure(route, error);
     }
+  });
+
+  const goFailure = async (route: Route, error: unknown) => {
+    if (!(error instanceof FakeGoAccountsError)) throw error;
+    if (error.status === 0) {
+      await route.abort('failed');
+      return;
+    }
+    await route.fulfill({
+      status: error.status,
+      headers: headers(),
+      json: errorBody(error.code, error.message, error.details)
+    });
+  };
+  const goMissingBody = Symbol('go-invalid-body');
+  const goJson = async (route: Route): Promise<unknown> => {
+    try {
+      return route.request().postDataJSON();
+    } catch {
+      await route.fulfill({ status: 400, headers: headers(), json: errorBody('invalid_request', 'Некорректное тело') });
+      return goMissingBody;
+    }
+  };
+  const goMutation = async (
+    route: Route,
+    run: (body: unknown, key: string, account?: string) => unknown,
+    account?: string
+  ) => {
+    const key = route.request().headers()['idempotency-key'];
+    if (!key) {
+      await route.fulfill({ status: 400, headers: headers(), json: errorBody('invalid_request', 'Нужен Idempotency-Key') });
+      return;
+    }
+    const body = await goJson(route);
+    if (body === goMissingBody) return;
+    try {
+      await route.fulfill({ headers: headers(), json: run(body, key, account) });
+    } catch (error) {
+      await goFailure(route, error);
+    }
+  };
+
+  await page.route(/\/api\/v1\/go-accounts(?:\?|$)/, async (route) => {
+    if (route.request().method() !== 'GET') return route.fallback();
+    await route.fulfill({ headers: headers(), json: api.goAccounts.view() });
+  });
+  await page.route('**/api/v1/go-accounts/conversion/preview', async (route) => {
+    if (route.request().method() !== 'POST') return route.fallback();
+    const body = await goJson(route);
+    if (body === goMissingBody) return;
+    try {
+      await route.fulfill({ headers: headers(), json: api.goAccounts.previewConversion(body) });
+    } catch (error) {
+      await goFailure(route, error);
+    }
+  });
+  await page.route('**/api/v1/go-accounts/conversion/confirm', async (route) => {
+    if (route.request().method() !== 'POST') return route.fallback();
+    await goMutation(route, (body, key) => api.goAccounts.confirmConversion(body, key));
+  });
+  await page.route(/\/api\/v1\/go-accounts\/[^/]+\/permissions$/, async (route) => {
+    if (route.request().method() !== 'PUT') return route.fallback();
+    const url = new URL(route.request().url());
+    const parts = url.pathname.split('/');
+    const account = decodeURIComponent(parts[4] ?? '');
+    await goMutation(
+      route,
+      (body, key, name) => api.goAccounts.putPermissions(name ?? '', body, key),
+      account
+    );
+  });
+  await page.route('**/api/v1/go-selection-settings', async (route) => {
+    if (route.request().method() !== 'PUT') return route.fallback();
+    await goMutation(route, (body, key) => api.goAccounts.putTurnCost(body, key));
   });
 
   await page.route('**/api/v1/limit-settings', async (route) => {
