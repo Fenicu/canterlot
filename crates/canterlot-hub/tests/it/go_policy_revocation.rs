@@ -9,14 +9,16 @@ use canterlot_hub::{
     activity::Thresholds,
     config::{HubTimers, LimitsConfig, SessionToolsConfig},
     delivery::{
-        ContentBlock,
-        dispatch::{DispatchOutcome, GateInputs, dispatch_next_with_named_context},
+        ContentBlock, SubmitInput,
+        control::SendNowOutcome,
+        dispatch::{BlockReason, DispatchOutcome, GateInputs, dispatch_next_with_named_context},
         receipts::{InputReceipt, apply_input_receipt},
     },
     executions,
     go_accounts::{self, GoRouteQuery, InitialGoInput, PlaceGoChatRequest},
     go_declarations::{self, DeclarationOutcome},
     go_named::{AuthorizedGoChoice, GoPricing, NamedValidationContext},
+    go_owner::{self, OwnerCallContext},
     go_policy::{
         self, ExplicitApprovalRequest, ExplicitApprovalUse, NamedPolicyOrigin, PolicyNamedAuthority,
     },
@@ -409,6 +411,183 @@ impl Fx {
         )
         .await?
         .is_some())
+    }
+
+    async fn command_row(&self, command_id: Uuid) -> Result<outbox::CommandRow, sqlx::Error> {
+        sqlx::query_as(
+            "select id, machine_id, conversation_id, execution_id, execution_generation,
+                    kind, payload, dispatch_attempt
+               from commands where id=$1",
+        )
+        .bind(command_id)
+        .fetch_one(&self.pool)
+        .await
+    }
+
+    async fn release_claim(&self, command_id: Uuid) -> TestResult {
+        let row = self.command_row(command_id).await?;
+        outbox::test_release_claim(&self.pool, &row).await;
+        Ok(())
+    }
+
+    async fn command_state(
+        &self,
+        command_id: Uuid,
+    ) -> Result<(String, Option<DateTime<Utc>>), sqlx::Error> {
+        sqlx::query_as("select delivery_state, dispatch_claimed_at from commands where id=$1")
+            .bind(command_id)
+            .fetch_one(&self.pool)
+            .await
+    }
+
+    async fn input_state(&self, input_id: Uuid) -> Result<String, sqlx::Error> {
+        sqlx::query_scalar("select state from inputs where id=$1")
+            .bind(input_id)
+            .fetch_one(&self.pool)
+            .await
+    }
+
+    async fn queue_slot(
+        &self,
+        conversation_id: Uuid,
+    ) -> Result<(String, Option<Uuid>, Option<i32>), sqlx::Error> {
+        sqlx::query_as(
+            "select run_slot, run_slot_input_id, run_slot_attempt
+               from queue_state where conversation_id=$1",
+        )
+        .bind(conversation_id)
+        .fetch_one(&self.pool)
+        .await
+    }
+
+    async fn execution_state(&self, execution_id: Uuid) -> Result<String, sqlx::Error> {
+        sqlx::query_scalar("select state from executions where id=$1")
+            .bind(execution_id)
+            .fetch_one(&self.pool)
+            .await
+    }
+
+    async fn mark_started(&self, start_command: Uuid, execution_id: Uuid) -> TestResult {
+        activate_execution(&self.pool, execution_id).await?;
+        sqlx::query(
+            "update commands set delivery_state='completed', completed_at=coalesce(completed_at,now()),
+                    result='{\"started\":true}' where id=$1 and kind='go_start'",
+        )
+        .bind(start_command)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn running_auto_chat(
+        &self,
+    ) -> Result<(Uuid, Uuid, Uuid, Uuid, AuthorizedGoChoice), Box<dyn std::error::Error + Send + Sync>>
+    {
+        let placed = self
+            .place(&[AccountIntent::Auto], Actor::Owner, None)
+            .await
+            .map_err(|error| std::io::Error::other(format!("{error:?}")))?;
+        let start = placed.created.execution.as_ref().expect("start").command_id;
+        let execution = placed.created.execution.as_ref().expect("start").execution_id;
+        self.mark_started(start, execution).await?;
+        let dispatched = self.dispatch(placed.created.conversation_id).await?;
+        assert!(
+            matches!(dispatched, DispatchOutcome::Dispatched { .. }),
+            "{dispatched:?}"
+        );
+        assert!(self.claim(placed.submitted.command_id).await?);
+        for receipt in [
+            InputReceipt::Stored,
+            InputReceipt::TransmissionStarted,
+            InputReceipt::Accepted,
+        ] {
+            apply_input_receipt(
+                &self.pool,
+                placed.submitted.command_id,
+                1,
+                receipt,
+                Uuid::now_v7(),
+            )
+            .await?;
+        }
+        Ok((
+            placed.created.conversation_id,
+            execution,
+            placed.submitted.input_id,
+            placed.submitted.command_id,
+            placed.choice,
+        ))
+    }
+
+    async fn submit_second_input(
+        &self,
+        conversation_id: Uuid,
+        choice: &AuthorizedGoChoice,
+    ) -> Result<Uuid, Box<dyn std::error::Error + Send + Sync>> {
+        let req = SubmitInput {
+            owner_id: self.owner,
+            conversation_id,
+            idempotency_key: format!("second-{}", Uuid::now_v7()),
+            content: vec![ContentBlock::Text {
+                text: "second".into(),
+            }],
+            received_at: Utc::now(),
+            correlation_id: Uuid::now_v7(),
+            origin: None,
+        };
+        let mut tx = canterlot_hub::db::begin(&self.pool).await?;
+        let result = go_accounts::submit_go_input_in_tx(
+            &mut tx,
+            go_accounts::SubmitGoInputRequest {
+                input: req,
+                choice,
+                actor: Actor::Owner,
+                origin: NamedPolicyOrigin::Continuation,
+                intent: AccountIntent::Auto,
+                approval: None,
+                target_effort: None,
+                context: &self.validation,
+            },
+        )
+        .await;
+        match result {
+            Ok(submitted) => {
+                tx.commit().await?;
+                Ok(submitted.input_id)
+            }
+            Err(error) => {
+                let _ = tx.rollback().await;
+                Err(Box::new(std::io::Error::other(format!("{error:?}"))))
+            }
+        }
+    }
+
+    async fn steer_queued_input(
+        &self,
+        conversation_id: Uuid,
+        input_id: Uuid,
+    ) -> Result<Uuid, Box<dyn std::error::Error + Send + Sync>> {
+        let capabilities = vec!["send_now_v1".to_owned()];
+        let call = OwnerCallContext {
+            correlation_id: Uuid::now_v7(),
+            limits: self.context.limits.as_ref(),
+            registry: &self.registry,
+        };
+        let outcome = go_owner::request_send_now_named(
+            &self.pool,
+            self.owner,
+            conversation_id,
+            input_id,
+            &format!("steer-{}", Uuid::now_v7()),
+            &capabilities,
+            &call,
+        )
+        .await
+        .map_err(|error| std::io::Error::other(format!("{error:?}")))?;
+        Ok(match outcome {
+            SendNowOutcome::Requested { steer_command_id }
+            | SendNowOutcome::AlreadyRequested { steer_command_id } => steer_command_id,
+        })
     }
 
     async fn dispatch(&self, conversation_id: Uuid) -> Result<DispatchOutcome, sqlx::Error> {
@@ -1264,5 +1443,267 @@ async fn schedule_auto_card_opened_before_off_on_is_not_applied() -> TestResult 
         .fetch_one(&f.pool)
         .await?;
     assert_eq!(state, "decision_not_applied");
+    Ok(())
+}
+#[tokio::test]
+async fn released_input_claim_after_off_on_settles_without_leaking_slot_or_load() -> TestResult {
+    let pool = testkit::db().await;
+    let f = Fx::new(pool).await?;
+    f.save_permissions(ACC_A, true, true).await?;
+    let placed = f.place(&[AccountIntent::Auto], Actor::Owner, None).await?;
+    let start = placed.created.execution.as_ref().expect("start").command_id;
+    let execution = placed.created.execution.as_ref().expect("start").execution_id;
+    let conversation = placed.created.conversation_id;
+    let input = placed.submitted.input_id;
+    let command = placed.submitted.command_id;
+    f.mark_started(start, execution).await?;
+    let dispatched = f.dispatch(conversation).await?;
+    assert!(
+        matches!(dispatched, DispatchOutcome::Dispatched { .. }),
+        "{dispatched:?}"
+    );
+    assert!(f.claim(command).await?);
+    assert!(f.command_state(command).await?.1.is_some());
+    f.save_permissions(ACC_A, false, true).await?;
+    f.save_permissions(ACC_A, true, true).await?;
+    f.release_claim(command).await?;
+    assert!(!f.claim(command).await?);
+    assert_eq!(f.input_state(input).await?, "rejected");
+    let (delivery, claimed) = f.command_state(command).await?;
+    assert_eq!(delivery, "completed");
+    assert_eq!(claimed, None);
+    assert_eq!(
+        f.queue_slot(conversation).await?,
+        ("free".to_owned(), None, None)
+    );
+    assert_eq!(
+        assignment_state(&f.pool, command).await?,
+        Some("cancelled".into())
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn released_start_claim_after_off_on_settles_start_without_live_orphan() -> TestResult {
+    let pool = testkit::db().await;
+    let f = Fx::new(pool).await?;
+    f.save_permissions(ACC_A, true, true).await?;
+    let placed = f.place(&[AccountIntent::Auto], Actor::Owner, None).await?;
+    let start = placed.created.execution.as_ref().expect("start").command_id;
+    let execution = placed.created.execution.as_ref().expect("start").execution_id;
+    assert!(f.claim(start).await?);
+    f.save_permissions(ACC_A, false, true).await?;
+    f.save_permissions(ACC_A, true, true).await?;
+    f.release_claim(start).await?;
+    assert!(!f.claim(start).await?);
+    let (delivery, claimed) = f.command_state(start).await?;
+    assert_eq!(delivery, "completed");
+    assert_eq!(claimed, None);
+    let result: Option<Value> = sqlx::query_scalar("select result from commands where id=$1")
+        .bind(start)
+        .fetch_one(&f.pool)
+        .await?;
+    assert_eq!(result.as_ref().and_then(|value| value.get("rejected")), Some(&json!("policy_revoked")));
+    assert_eq!(f.execution_state(execution).await?, "failed");
+    Ok(())
+}
+
+#[tokio::test]
+async fn released_steer_claim_after_off_on_settles_steer_and_retired_target() -> TestResult {
+    let pool = testkit::db().await;
+    let f = Fx::new(pool).await?;
+    f.save_permissions(ACC_A, true, true).await?;
+    let (conversation, _execution, _running_input, _running_command, choice) =
+        f.running_auto_chat().await?;
+    let target_input = f.submit_second_input(conversation, &choice).await?;
+    let target_command: Uuid =
+        sqlx::query_scalar("select command_id from inputs where id=$1")
+            .bind(target_input)
+            .fetch_one(&f.pool)
+            .await?;
+    let steer = f.steer_queued_input(conversation, target_input).await?;
+    assert!(f.claim(steer).await?);
+    f.save_permissions(ACC_A, false, true).await?;
+    f.save_permissions(ACC_A, true, true).await?;
+    f.release_claim(steer).await?;
+    assert!(!f.claim(steer).await?);
+    let (delivery, claimed) = f.command_state(steer).await?;
+    assert_eq!(delivery, "completed");
+    assert_eq!(claimed, None);
+    assert_ne!(f.input_state(target_input).await?, "accepted");
+    assert_eq!(
+        assignment_state(&f.pool, target_command).await?,
+        Some("cancelled".into())
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn withdrawn_receipt_after_off_on_never_revives_input() -> TestResult {
+    let pool = testkit::db().await;
+    let f = Fx::new(pool).await?;
+    f.save_permissions(ACC_A, true, true).await?;
+    let placed = f.place(&[AccountIntent::Auto], Actor::Owner, None).await?;
+    let start = placed.created.execution.as_ref().expect("start").command_id;
+    let execution = placed.created.execution.as_ref().expect("start").execution_id;
+    let conversation = placed.created.conversation_id;
+    let input = placed.submitted.input_id;
+    let command = placed.submitted.command_id;
+    f.mark_started(start, execution).await?;
+    assert!(matches!(
+        f.dispatch(conversation).await?,
+        DispatchOutcome::Dispatched { .. }
+    ));
+    assert!(f.claim(command).await?);
+    f.save_permissions(ACC_A, false, true).await?;
+    f.save_permissions(ACC_A, true, true).await?;
+    apply_input_receipt(&f.pool, command, 1, InputReceipt::Withdrawn, Uuid::now_v7()).await?;
+    assert_eq!(f.input_state(input).await?, "queued");
+    assert_eq!(f.command_state(command).await?.0, "held");
+    let outcome = f.dispatch(conversation).await?;
+    assert!(
+        matches!(
+            outcome,
+            DispatchOutcome::Blocked(ref reasons)
+                if reasons.iter().any(|reason| matches!(reason, BlockReason::NamedBinding("policy_refused")))
+        ),
+        "{outcome:?}"
+    );
+    assert!(!f.claim(command).await?);
+    assert_eq!(f.input_state(input).await?, "rejected");
+    assert_eq!(
+        f.queue_slot(conversation).await?,
+        ("free".to_owned(), None, None)
+    );
+    assert_eq!(
+        assignment_state(&f.pool, command).await?,
+        Some("cancelled".into())
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn deferred_receipt_before_off_on_is_rejected_after_reenable() -> TestResult {
+    let pool = testkit::db().await;
+    let f = Fx::new(pool).await?;
+    f.save_permissions(ACC_A, true, true).await?;
+    let placed = f.place(&[AccountIntent::Auto], Actor::Owner, None).await?;
+    let start = placed.created.execution.as_ref().expect("start").command_id;
+    let execution = placed.created.execution.as_ref().expect("start").execution_id;
+    let conversation = placed.created.conversation_id;
+    let input = placed.submitted.input_id;
+    let command = placed.submitted.command_id;
+    f.mark_started(start, execution).await?;
+    assert!(matches!(
+        f.dispatch(conversation).await?,
+        DispatchOutcome::Dispatched { .. }
+    ));
+    assert!(f.claim(command).await?);
+    apply_input_receipt(
+        &f.pool,
+        command,
+        1,
+        InputReceipt::DispatchDeferred {
+            reason: "capability_missing".into(),
+        },
+        Uuid::now_v7(),
+    )
+    .await?;
+    assert_eq!(f.input_state(input).await?, "queued");
+    assert_eq!(f.command_state(command).await?.0, "held");
+    f.save_permissions(ACC_A, false, true).await?;
+    f.save_permissions(ACC_A, true, true).await?;
+    let outcome = f.dispatch(conversation).await?;
+    assert!(
+        matches!(
+            outcome,
+            DispatchOutcome::Blocked(ref reasons)
+                if reasons.iter().any(|reason| matches!(reason, BlockReason::NamedBinding("policy_refused")))
+        ),
+        "{outcome:?}"
+    );
+    assert!(!f.claim(command).await?);
+    assert_eq!(f.input_state(input).await?, "rejected");
+    assert_eq!(
+        f.queue_slot(conversation).await?,
+        ("free".to_owned(), None, None)
+    );
+    assert_eq!(
+        assignment_state(&f.pool, command).await?,
+        Some("cancelled".into())
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn deferred_receipt_without_revocation_can_dispatch_again() -> TestResult {
+    let pool = testkit::db().await;
+    let f = Fx::new(pool).await?;
+    f.save_permissions(ACC_A, true, true).await?;
+    let placed = f.place(&[AccountIntent::Auto], Actor::Owner, None).await?;
+    let start = placed.created.execution.as_ref().expect("start").command_id;
+    let execution = placed.created.execution.as_ref().expect("start").execution_id;
+    let conversation = placed.created.conversation_id;
+    let input = placed.submitted.input_id;
+    let command = placed.submitted.command_id;
+    f.mark_started(start, execution).await?;
+    assert!(matches!(
+        f.dispatch(conversation).await?,
+        DispatchOutcome::Dispatched { .. }
+    ));
+    assert!(f.claim(command).await?);
+    apply_input_receipt(
+        &f.pool,
+        command,
+        1,
+        InputReceipt::DispatchDeferred {
+            reason: "capability_missing".into(),
+        },
+        Uuid::now_v7(),
+    )
+    .await?;
+    let outcome = f.dispatch(conversation).await?;
+    assert!(
+        matches!(outcome, DispatchOutcome::Dispatched { .. }),
+        "{outcome:?}"
+    );
+    assert!(f.claim(command).await?);
+    assert_eq!(f.input_state(input).await?, "dispatched");
+    Ok(())
+}
+
+#[tokio::test]
+async fn revocation_keeps_target_reservation_of_inflight_claimed_steer() -> TestResult {
+    let pool = testkit::db().await;
+    let f = Fx::new(pool).await?;
+    f.save_permissions(ACC_A, true, true).await?;
+    let (conversation, _execution, _running_input, _running_command, choice) =
+        f.running_auto_chat().await?;
+    let target_input = f.submit_second_input(conversation, &choice).await?;
+    let target_command: Uuid =
+        sqlx::query_scalar("select command_id from inputs where id=$1")
+            .bind(target_input)
+            .fetch_one(&f.pool)
+            .await?;
+    let steer = f.steer_queued_input(conversation, target_input).await?;
+    assert!(f.claim(steer).await?);
+    f.save_permissions(ACC_A, false, true).await?;
+    let (steer_delivery, steer_claimed) = f.command_state(steer).await?;
+    assert_eq!(steer_delivery, "pending");
+    assert!(steer_claimed.is_some());
+    assert_eq!(f.input_state(target_input).await?, "queued");
+    assert_eq!(
+        f.command_state(target_command).await?,
+        ("held".to_owned(), None)
+    );
+    assert_eq!(
+        assignment_state(&f.pool, target_command).await?,
+        Some("assigned".into())
+    );
+    f.save_permissions(ACC_A, true, true).await?;
+    assert_eq!(
+        assignment_state(&f.pool, target_command).await?,
+        Some("assigned".into())
+    );
     Ok(())
 }
