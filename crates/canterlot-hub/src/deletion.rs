@@ -783,6 +783,21 @@ async fn purge_rows(
     id: Uuid,
     execution_ids: &[Uuid],
 ) -> Result<(), sqlx::Error> {
+    // Согласие, использованное удаляемым разговором, не оживает: снимаем
+    // ссылку до каскада, иначе CHECK consumed требует непустой разговор.
+    sqlx::query(
+        "update go_explicit_approvals
+            set state='revoked',
+                decided_at=coalesce(decided_at, clock_timestamp()),
+                consumed_conversation_id=null,
+                consumed_turn_id=null,
+                consumed_start_command_id=null,
+                updated_at=clock_timestamp()
+          where state='consumed' and consumed_conversation_id=$1",
+    )
+    .bind(id)
+    .execute(&mut *conn)
+    .await?;
     const BY_CONVERSATION: &[&str] = &[
         "delete from requests where conversation_id=$1",
         "delete from owner_pushes where conversation_id=$1",
