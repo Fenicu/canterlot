@@ -10771,6 +10771,476 @@
         }
       }
     },
+    "/api/v1/go-accounts": {
+      "get": {
+        "tags": [
+          "limits"
+        ],
+        "operationId": "get__api_v1_go_accounts",
+        "responses": {
+          "200": {
+            "description": "Источники, права и готовность именованных пар OpenCode Go",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GoAccountsView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/go-accounts/conversion/confirm": {
+      "post": {
+        "tags": [
+          "limits"
+        ],
+        "operationId": "post__api_v1_go_accounts_conversion_confirm",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GoConversionConfirmBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Пара зарегистрирована или переведена, возвращён обновлённый обзор",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GoAccountsView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Предпросмотр устарел или есть препятствие",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Негодное подтверждение",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/go-accounts/conversion/preview": {
+      "post": {
+        "tags": [
+          "limits"
+        ],
+        "operationId": "post__api_v1_go_accounts_conversion_preview",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GoConversionPreviewBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Предпросмотр перевода или новой пары без изменений",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GoConversionPreviewView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Состояние изменилось",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Негодная цель",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/go-accounts/{account}/permissions": {
+      "put": {
+        "tags": [
+          "limits"
+        ],
+        "operationId": "put__api_v1_go_accounts__account__permissions",
+        "parameters": [
+          {
+            "name": "account",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GoAccountPermissionsBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Постоянные права пары сохранены",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GoAccountPermissionsView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Ревизия прав устарела",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Негодный запрос прав",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/go-selection-settings": {
+      "put": {
+        "tags": [
+          "limits"
+        ],
+        "operationId": "put__api_v1_go_selection_settings",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GoTurnCostBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Стоимость хода Авто сохранена",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GoTurnCostView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Ревизия настройки устарела",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Негодная стоимость хода",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/groups": {
       "get": {
         "tags": [
@@ -23502,6 +23972,8 @@
           "limit_settings_invalid",
           "limit_sources_invalid",
           "limit_sources_conflict",
+          "go_accounts_invalid",
+          "go_accounts_conflict",
           "provider_billing_invalid",
           "routing_policy_invalid",
           "routing_policy_conflict",
@@ -24143,9 +24615,822 @@
           }
         }
       },
+      "GoAccountBlockerView": {
+        "type": "object",
+        "required": [
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "harness": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "machine_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      },
+      "GoAccountEvidenceView": {
+        "type": "string",
+        "enum": [
+          "none",
+          "trial",
+          "published"
+        ]
+      },
+      "GoAccountPermissionsBody": {
+        "type": "object",
+        "required": [
+          "auto_enabled",
+          "delegates_allowed",
+          "base_revision"
+        ],
+        "properties": {
+          "auto_enabled": {
+            "type": "boolean"
+          },
+          "base_revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "delegates_allowed": {
+            "type": "boolean"
+          }
+        }
+      },
+      "GoAccountPermissionsView": {
+        "type": "object",
+        "required": [
+          "auto_enabled",
+          "delegates_allowed",
+          "revision"
+        ],
+        "properties": {
+          "auto_enabled": {
+            "type": "boolean"
+          },
+          "delegates_allowed": {
+            "type": "boolean"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "GoAccountPollView": {
+        "type": "object",
+        "required": [
+          "in_flight",
+          "last_good_retained"
+        ],
+        "properties": {
+          "age_seconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Возраст последнего успешного снимка по часам хаба, секунды."
+          },
+          "fetched_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "in_flight": {
+            "type": "boolean"
+          },
+          "last_failure": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GoPollFailureView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "last_failure_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_good_retained": {
+            "type": "boolean"
+          },
+          "received_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "retry_after_seconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "started_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "GoAccountStatus": {
+        "type": "string",
+        "enum": [
+          "ready",
+          "conflicted",
+          "missing",
+          "stale"
+        ]
+      },
+      "GoAccountView": {
+        "type": "object",
+        "required": [
+          "account",
+          "status",
+          "evidence",
+          "blockers",
+          "permissions",
+          "lifecycle",
+          "sources",
+          "consumers",
+          "legacy_scopes",
+          "poll"
+        ],
+        "properties": {
+          "account": {
+            "type": "string"
+          },
+          "blockers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GoAccountBlockerView"
+            }
+          },
+          "consumers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GoConsumerView"
+            }
+          },
+          "evidence": {
+            "$ref": "#/components/schemas/GoAccountEvidenceView"
+          },
+          "legacy_scopes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GoLegacyScopeView"
+            }
+          },
+          "lifecycle": {
+            "$ref": "#/components/schemas/GoPairLifecycleView"
+          },
+          "permissions": {
+            "$ref": "#/components/schemas/GoAccountPermissionsView"
+          },
+          "poll": {
+            "$ref": "#/components/schemas/GoAccountPollView"
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GoDeclaredSourceView"
+            }
+          },
+          "status": {
+            "$ref": "#/components/schemas/GoAccountStatus"
+          },
+          "windows": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GoAccountWindowsView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "GoAccountWindowsView": {
+        "type": "object",
+        "properties": {
+          "five_hour": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GoWindowView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "monthly": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GoWindowView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "weekly": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GoWindowView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "GoAccountsView": {
+        "type": "object",
+        "required": [
+          "turn_cost",
+          "accounts",
+          "notice"
+        ],
+        "properties": {
+          "accounts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GoAccountView"
+            }
+          },
+          "notice": {
+            "type": "string"
+          },
+          "turn_cost": {
+            "$ref": "#/components/schemas/GoTurnCostView"
+          }
+        }
+      },
+      "GoCatalogExpectationView": {
+        "type": "object",
+        "required": [
+          "harness",
+          "generation"
+        ],
+        "properties": {
+          "generation": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "harness": {
+            "type": "string"
+          }
+        }
+      },
+      "GoConsumerView": {
+        "type": "object",
+        "required": [
+          "machine_id",
+          "machine_name",
+          "harness",
+          "profile_id",
+          "binding_revision",
+          "account_revision",
+          "catalog_state",
+          "catalog_generation",
+          "models"
+        ],
+        "properties": {
+          "account_revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "binding_revision": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "catalog_generation": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "catalog_state": {
+            "type": "string"
+          },
+          "harness": {
+            "type": "string"
+          },
+          "machine_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "machine_name": {
+            "type": "string"
+          },
+          "models": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GoModelEffortView"
+            }
+          },
+          "profile_id": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
+      "GoConversionAffectedChatView": {
+        "type": "object",
+        "required": [
+          "conversation_id",
+          "title",
+          "machine_id",
+          "harness",
+          "model"
+        ],
+        "properties": {
+          "conversation_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "harness": {
+            "type": "string"
+          },
+          "machine_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "machine_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "model": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
+      "GoConversionAffectedRuleView": {
+        "type": "object",
+        "required": [
+          "machine_id",
+          "harness",
+          "group_kind",
+          "provider_group",
+          "target_kind",
+          "revision"
+        ],
+        "properties": {
+          "group_kind": {
+            "type": "string"
+          },
+          "harness": {
+            "type": "string"
+          },
+          "machine_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "provider_group": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "target_account": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_kind": {
+            "type": "string"
+          },
+          "target_subscription": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "GoConversionAffectedScheduleView": {
+        "type": "object",
+        "required": [
+          "schedule_id",
+          "name",
+          "enabled",
+          "revision"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "schedule_id": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
+      "GoConversionAffectedView": {
+        "type": "object",
+        "required": [
+          "chats",
+          "rules",
+          "schedules"
+        ],
+        "properties": {
+          "chats": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GoConversionAffectedChatView"
+            }
+          },
+          "rules": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GoConversionAffectedRuleView"
+            }
+          },
+          "schedules": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GoConversionAffectedScheduleView"
+            }
+          }
+        }
+      },
+      "GoConversionConfirmBody": {
+        "type": "object",
+        "required": [
+          "preview_id",
+          "confirmation_id",
+          "kind",
+          "account",
+          "expected"
+        ],
+        "properties": {
+          "account": {
+            "type": "string"
+          },
+          "confirmation_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "expected": {
+            "$ref": "#/components/schemas/GoConversionExpectedView"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/GoConversionKind"
+          },
+          "preview_id": {
+            "type": "string"
+          }
+        }
+      },
+      "GoConversionExpectedView": {
+        "type": "object",
+        "required": [
+          "polling_machine_id",
+          "legacy_scopes",
+          "launches",
+          "permission_revision",
+          "turn_cost_revision"
+        ],
+        "properties": {
+          "launches": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GoCatalogExpectationView"
+            }
+          },
+          "legacy_scopes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GoLegacyScopeView"
+            }
+          },
+          "lifecycle_updated_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "permission_revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "polling_machine_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "snapshot_attempt": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "snapshot_hub_started_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_account_revision": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "source_binding_revision": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "source_profile_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "turn_cost_revision": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "GoConversionKind": {
+        "type": "string",
+        "enum": [
+          "fresh",
+          "conversion"
+        ]
+      },
+      "GoConversionPreviewBody": {
+        "type": "object",
+        "required": [
+          "kind",
+          "account",
+          "polling_machine_id"
+        ],
+        "properties": {
+          "account": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/GoConversionKind"
+          },
+          "legacy_scopes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GoLegacyScopeView"
+            }
+          },
+          "polling_machine_id": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
+      "GoConversionPreviewView": {
+        "type": "object",
+        "required": [
+          "preview_id",
+          "confirmation_id",
+          "kind",
+          "account",
+          "status",
+          "blockers",
+          "polling_machine_id",
+          "legacy_scopes",
+          "required_legacy_scopes",
+          "expected",
+          "affected",
+          "notice"
+        ],
+        "properties": {
+          "account": {
+            "type": "string"
+          },
+          "affected": {
+            "$ref": "#/components/schemas/GoConversionAffectedView"
+          },
+          "blockers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GoAccountBlockerView"
+            }
+          },
+          "confirmation_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "expected": {
+            "$ref": "#/components/schemas/GoConversionExpectedView"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/GoConversionKind"
+          },
+          "legacy_scopes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GoLegacyScopeView"
+            }
+          },
+          "notice": {
+            "type": "string"
+          },
+          "polling_machine_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "polling_machine_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "preview_id": {
+            "type": "string"
+          },
+          "required_legacy_scopes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GoLegacyScopeView"
+            }
+          },
+          "status": {
+            "$ref": "#/components/schemas/GoAccountStatus"
+          }
+        }
+      },
+      "GoDeclaredSourceView": {
+        "type": "object",
+        "required": [
+          "machine_id",
+          "machine_name",
+          "profile_id",
+          "binding_revision",
+          "source_state",
+          "account_revision"
+        ],
+        "properties": {
+          "account_revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "binding_revision": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "machine_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "machine_name": {
+            "type": "string"
+          },
+          "profile_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "source_state": {
+            "type": "string"
+          }
+        }
+      },
+      "GoLegacyScopeView": {
+        "type": "object",
+        "required": [
+          "machine_id",
+          "harness"
+        ],
+        "properties": {
+          "harness": {
+            "type": "string"
+          },
+          "machine_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "machine_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "GoModelEffortView": {
+        "type": "object",
+        "required": [
+          "model",
+          "efforts",
+          "default_effort"
+        ],
+        "properties": {
+          "default_effort": {
+            "type": "string"
+          },
+          "efforts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "model": {
+            "type": "string"
+          }
+        }
+      },
+      "GoPairLifecycleMode": {
+        "type": "string",
+        "enum": [
+          "legacy",
+          "named"
+        ]
+      },
+      "GoPairLifecycleView": {
+        "type": "object",
+        "required": [
+          "mode"
+        ],
+        "properties": {
+          "converted_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mode": {
+            "$ref": "#/components/schemas/GoPairLifecycleMode"
+          },
+          "origin": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "polling_machine_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "polling_machine_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updated_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "GoPollFailureView": {
         "type": "string",
-        "description": "Типизированный сбой прямого опроса без ключей, путей и текста ответа.",
         "enum": [
           "no_key",
           "unauthorized",
@@ -24155,6 +25440,81 @@
           "invalid_response",
           "binding_conflict"
         ]
+      },
+      "GoTurnCostBody": {
+        "type": "object",
+        "required": [
+          "turn_cost",
+          "base_revision"
+        ],
+        "properties": {
+          "base_revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "turn_cost": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
+      },
+      "GoTurnCostView": {
+        "type": "object",
+        "required": [
+          "turn_cost",
+          "revision"
+        ],
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "turn_cost": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "GoWindowStatusView": {
+        "type": "string",
+        "enum": [
+          "ok",
+          "rate_limited"
+        ]
+      },
+      "GoWindowView": {
+        "type": "object",
+        "required": [
+          "used_permille",
+          "observed_at"
+        ],
+        "properties": {
+          "observed_at": {
+            "type": "string"
+          },
+          "resets_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GoWindowStatusView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "used_permille": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
       },
       "GoalBody": {
         "type": "object",

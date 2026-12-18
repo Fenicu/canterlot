@@ -511,6 +511,12 @@ pub struct QuotaSnapshot {
     pub machines: BTreeMap<Uuid, SnapshotMachine>,
     pub harnesses: BTreeMap<(Uuid, String), SnapshotHarness>,
     pub sources: BTreeMap<QuotaPair, SourcePair>,
+    /// Подтверждённо переведённые старые области: прежний путь этой пары
+    /// закрыт, пока пара живёт в именованном режиме.
+    pub converted_legacy: BTreeMap<(Uuid, String), QuotaPair>,
+    /// Пары, переведённые в именованный режим: старый путь не может
+    /// привязаться к ним заново, в том числе ручным правилом.
+    pub named_pairs: std::collections::BTreeSet<QuotaPair>,
     pub readings: BTreeMap<QuotaPair, ReadingState>,
     pub overrides: BTreeMap<BindingKey, BindingOverride>,
     pub generations: BTreeMap<BindingKey, i64>,
@@ -660,6 +666,18 @@ pub fn resolve(snapshot: &QuotaSnapshot, query: &ResolveQuery<'_>) -> QuotaIdent
         }
         match &rule.target {
             BindingTarget::Pair(pair) => {
+                if snapshot.named_pairs.contains(pair)
+                    || snapshot
+                        .converted_legacy
+                        .get(&(query.machine_id, query.harness.to_owned()))
+                        == Some(pair)
+                {
+                    return QuotaIdentity::Conflict {
+                        reason: ConflictReason::ManualTargetUnavailable { pair: pair.clone() },
+                        identity: Some(identity),
+                        evidence,
+                    };
+                }
                 if !snapshot.sources.contains_key(pair) {
                     return QuotaIdentity::Conflict {
                         reason: ConflictReason::ManualTargetUnavailable { pair: pair.clone() },
@@ -707,6 +725,18 @@ pub fn resolve(snapshot: &QuotaSnapshot, query: &ResolveQuery<'_>) -> QuotaIdent
                 subscription: subscription.to_owned(),
                 account: physical_account,
             };
+            if snapshot.named_pairs.contains(&pair)
+                || snapshot
+                    .converted_legacy
+                    .get(&(query.machine_id, query.harness.to_owned()))
+                    == Some(&pair)
+            {
+                return QuotaIdentity::Conflict {
+                    reason: ConflictReason::ManualTargetUnavailable { pair },
+                    identity: Some(identity),
+                    evidence,
+                };
+            }
             let local: Vec<String> = snapshot
                 .local_source_accounts(query.machine_id, subscription)
                 .into_iter()

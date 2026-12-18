@@ -33,6 +33,8 @@ pub enum QuotaLifecycleError {
     AmbiguousLegacyFree,
     #[error("direct poll snapshot is not current: {0}")]
     SnapshotRejected(&'static str),
+    #[error("pair confirmation is stale: {0}")]
+    ConfirmationStale(&'static str),
     #[error(transparent)]
     Db(#[from] sqlx::Error),
 }
@@ -95,11 +97,33 @@ pub struct LegacyFreeScope {
     pub harness: String,
 }
 
+/// Точные ревизии и свидетельство, с которыми владелец видел предпросмотр.
+/// Проверяются под замками пары до необратимого переключения.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct PairConfirmationExpectation {
+    pub source_profile_id: Option<Uuid>,
+    pub source_binding_revision: Option<Uuid>,
+    pub source_account_revision: Option<i64>,
+    pub snapshot_attempt: Option<u64>,
+    pub snapshot_hub_started_at: Option<DateTime<Utc>>,
+    pub lifecycle_updated_at: Option<DateTime<Utc>>,
+    pub launches: Option<Vec<CatalogExpectation>>,
+    pub permission_revision: Option<i64>,
+    pub turn_cost_revision: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogExpectation {
+    pub harness: String,
+    pub generation: i64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConversionConfirmation {
     pub confirmation_id: Uuid,
     pub polling_machine_id: Uuid,
     pub legacy_scopes: Vec<LegacyFreeScope>,
+    pub expected: Option<PairConfirmationExpectation>,
 }
 
 /// Явное подтверждение новой именованной пары, не связанной со старым входом.
@@ -108,6 +132,7 @@ pub struct ConversionConfirmation {
 pub struct FreshPairConfirmation {
     pub confirmation_id: Uuid,
     pub polling_machine_id: Uuid,
+    pub expected: Option<PairConfirmationExpectation>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -227,35 +252,495 @@ pub(crate) async fn current_go_snapshot_in_tx(
     Ok(Ok(CurrentGoSnapshot { snapshot, state }))
 }
 
-async fn refresh_projection_from_snapshot_in_tx(
+fn snapshot_max_age(limits: &crate::config::LimitsConfig) -> StdDuration {
+    limits.stale_after.min(StdDuration::from_secs(5 * 60))
+}
+
+pub async fn legacy_go_scopes_in_tx(
     conn: &mut PgConnection,
+    owner_id: Uuid,
     account: &str,
-    snapshot: &go_usage::PublishedSnapshot,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "update provider_limits
-            set five_hour_used_permille=$3, five_hour_resets_at=$4,
-                five_hour_observed_at=$5, weekly_used_permille=$6,
-                weekly_resets_at=$7, weekly_observed_at=$8,
-                monthly_used_permille=$9, monthly_resets_at=$10,
-                monthly_observed_at=$11, five_hour_absent_at=null,
-                data_confidence='exact', updated_at=$12
-          where provider=$1 and account=$2",
+) -> Result<Vec<LegacyFreeScope>, sqlx::Error> {
+    if owner_id.is_nil() || !valid_account(account) {
+        return Ok(Vec::new());
+    }
+    let rows: Vec<(Uuid, String)> = sqlx::query_as(
+        "select h.machine_id, h.harness
+           from machine_harnesses h
+           join machines m on m.id=h.machine_id
+          where m.owner_id=$1 and h.account=$2
+            and (
+              h.provider='opencode'
+              or exists(
+                select 1 from jsonb_array_elements(h.models) model
+                 where model->>'id' like 'opencode-go/%'
+              )
+            )
+          order by h.machine_id, h.harness collate \"C\"",
     )
+    .bind(owner_id)
+    .bind(account)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(machine_id, harness)| LegacyFreeScope {
+            machine_id,
+            harness,
+        })
+        .collect())
+}
+
+fn sorted_scopes(scopes: &[LegacyFreeScope]) -> Vec<(Uuid, String)> {
+    let mut out: Vec<(Uuid, String)> = scopes
+        .iter()
+        .map(|scope| (scope.machine_id, scope.harness.clone()))
+        .collect();
+    out.sort_by(|left, right| {
+        left.0
+            .as_bytes()
+            .cmp(right.0.as_bytes())
+            .then_with(|| left.1.as_bytes().cmp(right.1.as_bytes()))
+    });
+    out.dedup();
+    out
+}
+
+async fn validate_declared_source_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    account: &str,
+    polling_machine_id: Uuid,
+    expected: Option<&PairConfirmationExpectation>,
+) -> Result<Option<(Uuid, Uuid, Uuid, i64)>, QuotaLifecycleError> {
+    let rows: Vec<(Uuid, Uuid, Uuid, String, i64)> = sqlx::query_as(
+        "select s.machine_id, s.profile_id, s.binding_revision, s.source_state, s.account_revision
+           from go_profile_sources s
+           join machines m on m.id=s.machine_id
+          where m.owner_id=$1 and s.account=$2
+          order by s.machine_id",
+    )
+    .bind(owner_id)
+    .bind(account)
+    .fetch_all(&mut *conn)
+    .await?;
+    if rows.len() > 1 {
+        return Err(QuotaLifecycleError::Conflict("source_conflict"));
+    }
+    if rows.is_empty() {
+        if expected
+            .is_some_and(|e| e.source_profile_id.is_some() || e.source_binding_revision.is_some())
+        {
+            return Err(QuotaLifecycleError::ConfirmationStale("source_missing"));
+        }
+        return Ok(None);
+    }
+    let (machine_id, profile_id, binding_revision, state, account_revision) = &rows[0];
+    if *machine_id != polling_machine_id {
+        return Err(QuotaLifecycleError::Conflict("polling_machine"));
+    }
+    if state != "ready" {
+        return Err(QuotaLifecycleError::Conflict("source_not_ready"));
+    }
+    if let Some(expected) = expected
+        && (expected
+            .source_profile_id
+            .is_some_and(|value| value != *profile_id)
+            || expected
+                .source_binding_revision
+                .is_some_and(|value| value != *binding_revision)
+            || expected
+                .source_account_revision
+                .is_some_and(|value| value != *account_revision))
+    {
+        return Err(QuotaLifecycleError::ConfirmationStale("source_revision"));
+    }
+    Ok(Some((
+        *machine_id,
+        *profile_id,
+        *binding_revision,
+        *account_revision,
+    )))
+}
+
+async fn validate_lifecycle_expectation_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    account: &str,
+    expected: Option<&PairConfirmationExpectation>,
+) -> Result<(), QuotaLifecycleError> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let current: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "select updated_at from quota_pair_lifecycle
+          where owner_id=$1 and provider=$2 and account=$3 and mode='legacy'",
+    )
+    .bind(owner_id)
     .bind(GO_SUBSCRIPTION)
     .bind(account)
-    .bind(i32::from(snapshot.rolling.percent) * 10)
-    .bind(snapshot.rolling.resets_at)
-    .bind(snapshot.worker_fetched_at)
-    .bind(i32::from(snapshot.weekly.percent) * 10)
-    .bind(snapshot.weekly.resets_at)
-    .bind(snapshot.worker_fetched_at)
-    .bind(i32::from(snapshot.monthly.percent) * 10)
-    .bind(snapshot.monthly.resets_at)
-    .bind(snapshot.worker_fetched_at)
-    .bind(snapshot.hub_received_at)
-    .execute(&mut *conn)
+    .fetch_optional(&mut *conn)
     .await?;
+    if expected.lifecycle_updated_at != current {
+        // Для пакетного создания предпросмотр фиксирует отсутствие строки (None);
+        // отличие значит, что режим пары уже изменили.
+        if current.is_some() || expected.lifecycle_updated_at.is_some() {
+            return Err(QuotaLifecycleError::ConfirmationStale("lifecycle"));
+        }
+    }
+    if let Some(expected_launches) = &expected.launches {
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            "select l.harness, l.catalog_generation
+               from go_launch_declarations l
+               join machines m on m.id=l.machine_id
+              where m.owner_id=$1 and l.account=$2
+              order by l.harness collate \"C\"",
+        )
+        .bind(owner_id)
+        .bind(account)
+        .fetch_all(&mut *conn)
+        .await?;
+        let current: Vec<CatalogExpectation> = rows
+            .into_iter()
+            .map(|(harness, generation)| CatalogExpectation {
+                harness,
+                generation,
+            })
+            .collect();
+        if &current != expected_launches {
+            return Err(QuotaLifecycleError::ConfirmationStale("catalog"));
+        }
+    }
+    if let Some(revision) = expected.permission_revision {
+        let current =
+            crate::go_policy::load_account_permissions_in_tx(&mut *conn, owner_id, account)
+                .await
+                .map_err(|_| QuotaLifecycleError::ConfirmationStale("permissions"))?;
+        if current.revision != revision {
+            return Err(QuotaLifecycleError::ConfirmationStale("permissions"));
+        }
+    }
+    if let Some(revision) = expected.turn_cost_revision {
+        let current = crate::go_policy::load_turn_cost_in_tx(&mut *conn, owner_id)
+            .await
+            .map_err(|_| QuotaLifecycleError::ConfirmationStale("turn_cost"))?;
+        if current.revision != revision {
+            return Err(QuotaLifecycleError::ConfirmationStale("turn_cost"));
+        }
+    }
+    Ok(())
+}
+
+/// Затронутые старые чаты выбранной пары: без именованных привязок
+/// `go_chat_bindings`, включая ожидающую смену модели, исторические чаты и
+/// ручные правила на эту пару.
+pub(crate) async fn legacy_go_affected_chats_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    pair: &QuotaPair,
+    scopes: &[LegacyFreeScope],
+) -> Result<Vec<(Uuid, String, Uuid, String, String)>, sqlx::Error> {
+    let manual_scopes: Vec<(Uuid, String)> = sqlx::query_as(
+        "select machine_id, harness from quota_binding_overrides
+          where owner_id=$1 and target_kind='pair' and target_subscription=$2
+            and target_account=$3
+          order by machine_id, harness",
+    )
+    .bind(owner_id)
+    .bind(&pair.subscription)
+    .bind(&pair.account)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut all_scopes: Vec<(Uuid, String)> = scopes
+        .iter()
+        .map(|scope| (scope.machine_id, scope.harness.clone()))
+        .chain(manual_scopes.iter().cloned())
+        .collect();
+    all_scopes.sort();
+    all_scopes.dedup();
+    if all_scopes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let snapshot = crate::quota_snapshot::load_snapshot_in_tx(&mut *conn, owner_id).await?;
+    let manual_machines: Vec<Uuid> = manual_scopes.iter().map(|s| s.0).collect();
+    let manual_harnesses: Vec<String> = manual_scopes.iter().map(|s| s.1.clone()).collect();
+    let mut conversations: Vec<(Uuid, String, Uuid, String, String, Option<String>)> =
+        sqlx::query_as(
+            "select c.id, c.title, c.machine_id, c.harness,
+                coalesce(nullif(c.pending_settings->>'model',''), c.model),
+                c.pending_settings->>'model'
+           from conversations c
+          where c.owner_id=$1
+            and not exists(select 1 from go_chat_bindings b where b.conversation_id=c.id)
+            and exists(
+              select 1 from unnest($2::uuid[], $3::text[]) s(machine_id, harness)
+               where s.machine_id=c.machine_id and s.harness=c.harness)
+            and (
+              exists(
+                select 1 from unnest($4::uuid[], $5::text[]) m(machine_id, harness)
+                 where m.machine_id=c.machine_id and m.harness=c.harness)
+              or c.model like 'opencode-go/%'
+              or coalesce(c.pending_settings->>'model','') like 'opencode-go/%'
+              or exists(
+                select 1 from machine_harnesses h
+                 where h.machine_id=c.machine_id and h.harness=c.harness
+                   and h.account=$6)
+            )
+          order by c.created_at, c.id",
+        )
+        .bind(owner_id)
+        .bind(all_scopes.iter().map(|s| s.0).collect::<Vec<_>>())
+        .bind(all_scopes.iter().map(|s| s.1.clone()).collect::<Vec<_>>())
+        .bind(&manual_machines)
+        .bind(&manual_harnesses)
+        .bind(&pair.account)
+        .fetch_all(&mut *conn)
+        .await?;
+    let mut affected = Vec::new();
+    for (id, title, machine_id, harness, model, pending_model) in conversations.drain(..) {
+        let pending = pending_model
+            .as_deref()
+            .is_some_and(|value| !value.is_empty());
+        let delivery = crate::limits_exemption::resolve_command_from_snapshot(
+            &snapshot, owner_id, machine_id, &harness, &model, pending,
+        );
+        if delivery.pair() == Some(pair) {
+            affected.push((id, title, machine_id, harness, model));
+        }
+    }
+    Ok(affected)
+}
+
+/// Затронутые старые расписания: цель на затронутый чат либо новая сессия,
+/// чей исполнитель/маршрут разрешается в ту же старую пару. Именованные
+/// расписания (с явным go_intent) этим путём не переписываются.
+pub(crate) async fn legacy_go_affected_schedules_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    pair: &QuotaPair,
+    scopes: &[LegacyFreeScope],
+    affected_chats: &[Uuid],
+) -> Result<Vec<crate::schedules::Schedule>, sqlx::Error> {
+    if scopes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let manual_scopes: Vec<(Uuid, String)> = sqlx::query_as(
+        "select machine_id, harness from quota_binding_overrides
+          where owner_id=$1 and target_kind='pair' and target_subscription=$2
+            and target_account=$3",
+    )
+    .bind(owner_id)
+    .bind(&pair.subscription)
+    .bind(&pair.account)
+    .fetch_all(&mut *conn)
+    .await?;
+    let machine_ids: std::collections::BTreeSet<Uuid> = scopes
+        .iter()
+        .map(|scope| scope.machine_id)
+        .chain(manual_scopes.iter().map(|scope| scope.0))
+        .collect();
+    let snapshot = crate::quota_snapshot::load_snapshot_in_tx(&mut *conn, owner_id).await?;
+    let (policy, _) = crate::session_tools::routing::load_policy(&mut *conn, owner_id).await?;
+    let schedule_ids: Vec<Uuid> =
+        sqlx::query_scalar("select id from schedules where owner_id=$1 order by created_at, id")
+            .bind(owner_id)
+            .fetch_all(&mut *conn)
+            .await?;
+    let mut affected = Vec::new();
+    for schedule_id in schedule_ids {
+        let Some(schedule) = crate::schedules::get(&mut *conn, owner_id, schedule_id).await? else {
+            continue;
+        };
+        let intent = crate::schedules::go_intent_in_tx(&mut *conn, owner_id, schedule.id).await?;
+        if !matches!(intent, Some(crate::schedules::ScheduleGoIntent::Absent)) {
+            continue;
+        }
+        let hit = match &schedule.target {
+            crate::schedules::ScheduleTarget::ExistingSession { conversation_id }
+            | crate::schedules::ScheduleTarget::SessionReport { conversation_id } => {
+                affected_chats.contains(conversation_id)
+            }
+            crate::schedules::ScheduleTarget::NewSession {
+                machine_id,
+                executor,
+                route,
+                ..
+            } => {
+                if !machine_ids.contains(machine_id) {
+                    false
+                } else if let Some(executor) = executor {
+                    let delivery = crate::limits_exemption::resolve_command_from_snapshot(
+                        &snapshot,
+                        owner_id,
+                        *machine_id,
+                        &executor.harness,
+                        &executor.model,
+                        false,
+                    );
+                    delivery.pair() == Some(pair)
+                } else if let Some(route) = route {
+                    policy.task_types.get(&route.task_type).is_some_and(|task| {
+                        task.candidates.iter().any(|candidate| {
+                            let delivery = crate::limits_exemption::resolve_command_from_snapshot(
+                                &snapshot,
+                                owner_id,
+                                *machine_id,
+                                &candidate.harness,
+                                &candidate.model,
+                                false,
+                            );
+                            delivery.pair() == Some(pair)
+                        })
+                    })
+                } else {
+                    false
+                }
+            }
+        };
+        if hit {
+            affected.push(schedule);
+        }
+    }
+    Ok(affected)
+}
+
+pub(crate) async fn legacy_go_idle_blocker_in_tx(
+    conn: &mut PgConnection,
+    _owner_id: Uuid,
+    chats: &[Uuid],
+    schedules: &[crate::schedules::Schedule],
+    poll_in_flight: bool,
+) -> Result<Option<&'static str>, sqlx::Error> {
+    if poll_in_flight {
+        return Ok(Some("poll_in_flight"));
+    }
+    if !chats.is_empty() {
+        let live: bool = sqlx::query_scalar(
+            "select exists(
+               select 1 from executions e
+                where e.conversation_id = any($1::uuid[])
+                  and e.state in ('created','starting','running','stopping'))",
+        )
+        .bind(chats)
+        .fetch_one(&mut *conn)
+        .await?;
+        if live {
+            return Ok(Some("turn_in_flight"));
+        }
+        let commands: bool = sqlx::query_scalar(
+            "select exists(
+               select 1 from commands c
+                where c.conversation_id = any($1::uuid[])
+                  and (c.delivery_state <> 'completed'
+                       or c.last_status in ('transmission_started','acceptance_undetermined')))",
+        )
+        .bind(chats)
+        .fetch_one(&mut *conn)
+        .await?;
+        if commands {
+            return Ok(Some("command_in_flight"));
+        }
+        let inputs: bool = sqlx::query_scalar(
+            "select exists(
+               select 1 from inputs i
+                where i.conversation_id = any($1::uuid[])
+                  and i.state in ('queued','dispatched','on_machine','transmitting',
+                                  'acceptance_unconfirmed'))",
+        )
+        .bind(chats)
+        .fetch_one(&mut *conn)
+        .await?;
+        if inputs {
+            return Ok(Some("input_in_flight"));
+        }
+    }
+    let ids: Vec<Uuid> = schedules.iter().map(|schedule| schedule.id).collect();
+    if !ids.is_empty() {
+        let active_runs: bool = sqlx::query_scalar(
+            "select exists(
+               select 1 from schedule_runs r
+                where r.schedule_id = any($1::uuid[])
+                  and r.state in ('claimed','prechecking','started'))",
+        )
+        .bind(&ids)
+        .fetch_one(&mut *conn)
+        .await?;
+        if active_runs {
+            return Ok(Some("schedule_in_flight"));
+        }
+    }
+    Ok(None)
+}
+
+async fn assert_legacy_go_idle_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    chats: &[Uuid],
+    schedules: &[crate::schedules::Schedule],
+    state: &go_usage::PollState,
+) -> Result<(), QuotaLifecycleError> {
+    match legacy_go_idle_blocker_in_tx(
+        &mut *conn,
+        owner_id,
+        chats,
+        schedules,
+        state.outstanding.is_some(),
+    )
+    .await?
+    {
+        Some(code) => Err(QuotaLifecycleError::ConfirmationStale(code)),
+        None => Ok(()),
+    }
+}
+
+async fn suspend_legacy_go_schedules_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    schedules: &[crate::schedules::Schedule],
+    now: DateTime<Utc>,
+    correlation_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    for schedule in schedules {
+        if !schedule.enabled {
+            continue;
+        }
+        let locked: Option<Uuid> =
+            sqlx::query_scalar("select id from schedules where id=$1 and owner_id=$2 for update")
+                .bind(schedule.id)
+                .bind(owner_id)
+                .fetch_optional(&mut *conn)
+                .await?;
+        if locked.is_none() {
+            continue;
+        }
+        let changed = sqlx::query(
+            "update schedules set enabled=false, revision=revision+1, updated_at=$3
+              where id=$1 and owner_id=$2 and enabled",
+        )
+        .bind(schedule.id)
+        .bind(owner_id)
+        .bind(now)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected();
+        if changed > 0
+            && let Some(updated) = crate::schedules::get(&mut *conn, owner_id, schedule.id).await?
+        {
+            crate::events::append(
+                &mut *conn,
+                crate::events::NewEvent {
+                    scope: crate::events::Scope::Schedules { owner_id },
+                    kind: "schedule_changed",
+                    conversation_id: None,
+                    execution_id: None,
+                    payload: serde_json::to_value(&updated)
+                        .map_err(|error| sqlx::Error::Encode(Box::new(error)))?,
+                    correlation_id,
+                },
+            )
+            .await?;
+        }
+    }
     Ok(())
 }
 
@@ -265,6 +750,26 @@ pub async fn confirm_legacy_pair_conversion_in_tx(
     pair: &QuotaPair,
     confirmation: &ConversionConfirmation,
     now: DateTime<Utc>,
+) -> Result<ConversionOutcome, QuotaLifecycleError> {
+    let limits = crate::config::LimitsConfig::default();
+    confirm_legacy_pair_conversion_with_limits_in_tx(
+        conn,
+        owner_id,
+        pair,
+        confirmation,
+        now,
+        &limits,
+    )
+    .await
+}
+
+pub async fn confirm_legacy_pair_conversion_with_limits_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    pair: &QuotaPair,
+    confirmation: &ConversionConfirmation,
+    now: DateTime<Utc>,
+    limits: &crate::config::LimitsConfig,
 ) -> Result<ConversionOutcome, QuotaLifecycleError> {
     if owner_id.is_nil()
         || pair.subscription != GO_SUBSCRIPTION
@@ -304,6 +809,7 @@ pub async fn confirm_legacy_pair_conversion_in_tx(
             ));
         }
     }
+    crate::conversations::lock_owner(&mut *conn, owner_id).await?;
     go_usage::lock_poll_pair_in_tx(&mut *conn, owner_id, &pair.account).await?;
     let existing = sqlx::query_as::<_, (String, Option<Uuid>, String, Option<Uuid>)>(
         "select mode, confirmation_id, origin, polling_machine_id
@@ -315,7 +821,9 @@ pub async fn confirm_legacy_pair_conversion_in_tx(
     .bind(&pair.account)
     .fetch_optional(&mut *conn)
     .await?;
-    if let Some((mode, confirmation_id, origin, polling_machine_id)) = &existing {
+    if let Some((mode, confirmation_id, origin, polling_machine_id)) = &existing
+        && mode != "legacy"
+    {
         if mode == "named"
             && *confirmation_id == Some(confirmation.confirmation_id)
             && origin == "converted"
@@ -348,16 +856,31 @@ pub async fn confirm_legacy_pair_conversion_in_tx(
         ));
     }
 
+    validate_lifecycle_expectation_in_tx(
+        &mut *conn,
+        owner_id,
+        &pair.account,
+        confirmation.expected.as_ref(),
+    )
+    .await?;
+    let declared_source = validate_declared_source_in_tx(
+        &mut *conn,
+        owner_id,
+        &pair.account,
+        confirmation.polling_machine_id,
+        confirmation.expected.as_ref(),
+    )
+    .await?;
+
     // Доверенная машина опросчика отделена от старых областей исполнения:
     // переключение возможно только по строго текущему успешному снимку именно
-    // этой машины. Проверки остановки старых ходов и дренаж канала — часть
-    // будущей транзакции #422/#452 до вызова этого помощника.
+    // этой машины и после остановки ходов, команд и журнала.
     let current = match current_go_snapshot_in_tx(
         &mut *conn,
         owner_id,
         &pair.account,
         now,
-        StdDuration::from_secs(300),
+        snapshot_max_age(limits),
     )
     .await?
     {
@@ -370,6 +893,47 @@ pub async fn confirm_legacy_pair_conversion_in_tx(
     if current.snapshot.machine_id != confirmation.polling_machine_id {
         return Err(QuotaLifecycleError::SnapshotRejected("polling_machine"));
     }
+    if let Some((machine_id, profile_id, binding_revision, _)) = &declared_source {
+        let source = current.state.source;
+        if source.is_none_or(|source| {
+            source.machine_id != *machine_id
+                || source.profile_id != *profile_id
+                || source.binding_revision != *binding_revision
+        }) {
+            return Err(QuotaLifecycleError::ConfirmationStale("source_mismatch"));
+        }
+    }
+    if let Some(expected) = confirmation.expected.as_ref()
+        && (expected
+            .snapshot_attempt
+            .is_some_and(|attempt| attempt != current.snapshot.attempt)
+            || expected
+                .snapshot_hub_started_at
+                .is_some_and(|at| at != current.snapshot.hub_started_at))
+    {
+        return Err(QuotaLifecycleError::ConfirmationStale("snapshot"));
+    }
+    let declared = legacy_go_scopes_in_tx(&mut *conn, owner_id, &pair.account).await?;
+    if sorted_scopes(&declared) != sorted_scopes(&scopes) {
+        return Err(QuotaLifecycleError::Conflict("legacy_scopes_mismatch"));
+    }
+    let affected_chats: Vec<Uuid> =
+        legacy_go_affected_chats_in_tx(&mut *conn, owner_id, pair, &scopes)
+            .await?
+            .into_iter()
+            .map(|(id, _, _, _, _)| id)
+            .collect();
+    let affected_schedules =
+        legacy_go_affected_schedules_in_tx(&mut *conn, owner_id, pair, &scopes, &affected_chats)
+            .await?;
+    assert_legacy_go_idle_in_tx(
+        &mut *conn,
+        owner_id,
+        &affected_chats,
+        &affected_schedules,
+        &current.state,
+    )
+    .await?;
 
     for scope in &scopes {
         let mapped: Option<String> = sqlx::query_scalar(
@@ -395,20 +959,37 @@ pub async fn confirm_legacy_pair_conversion_in_tx(
         }
     }
 
-    sqlx::query(
-        "insert into quota_pair_lifecycle
-           (owner_id, provider, account, mode, origin, converted_at,
-            confirmation_id, polling_machine_id, updated_at)
-         values($1,$2,$3,'named','converted',$4,$5,$6,$4)",
-    )
-    .bind(owner_id)
-    .bind(GO_SUBSCRIPTION)
-    .bind(&pair.account)
-    .bind(now)
-    .bind(confirmation.confirmation_id)
-    .bind(confirmation.polling_machine_id)
-    .execute(&mut *conn)
-    .await?;
+    if existing.is_some() {
+        sqlx::query(
+            "update quota_pair_lifecycle
+                set mode='named', origin='converted', converted_at=$4,
+                    confirmation_id=$5, polling_machine_id=$6, updated_at=$4
+              where owner_id=$1 and provider=$2 and account=$3 and mode='legacy'",
+        )
+        .bind(owner_id)
+        .bind(GO_SUBSCRIPTION)
+        .bind(&pair.account)
+        .bind(now)
+        .bind(confirmation.confirmation_id)
+        .bind(confirmation.polling_machine_id)
+        .execute(&mut *conn)
+        .await?;
+    } else {
+        sqlx::query(
+            "insert into quota_pair_lifecycle
+               (owner_id, provider, account, mode, origin, converted_at,
+                confirmation_id, polling_machine_id, updated_at)
+             values($1,$2,$3,'named','converted',$4,$5,$6,$4)",
+        )
+        .bind(owner_id)
+        .bind(GO_SUBSCRIPTION)
+        .bind(&pair.account)
+        .bind(now)
+        .bind(confirmation.confirmation_id)
+        .bind(confirmation.polling_machine_id)
+        .execute(&mut *conn)
+        .await?;
+    }
     let mut copied = 0;
     for scope in &scopes {
         sqlx::query(
@@ -434,10 +1015,27 @@ pub async fn confirm_legacy_pair_conversion_in_tx(
         )
         .await?;
     }
-    // Первый успешный прямой снимок уже лежал в проекции; старый отчёт мог
-    // перезаписать её до атомарного переключения. Возвращаем последний
-    // авторитетный снимок пары в проекцию, не дублируя историю.
-    refresh_projection_from_snapshot_in_tx(&mut *conn, &pair.account, &current.snapshot).await?;
+    let correlation_id = Uuid::now_v7();
+    go_usage::publish_transition_snapshot_in_tx(
+        &mut *conn,
+        owner_id,
+        &pair.account,
+        &current.snapshot,
+        limits,
+        now,
+        correlation_id,
+    )
+    .await?;
+    suspend_legacy_go_schedules_in_tx(
+        &mut *conn,
+        owner_id,
+        &affected_schedules,
+        now,
+        correlation_id,
+    )
+    .await?;
+    crate::limits::emit_pair_invalidated(&mut *conn, owner_id, &pair.account, correlation_id)
+        .await?;
     Ok(ConversionOutcome::Confirmed {
         copied_free_blocks: copied,
     })
@@ -457,6 +1055,19 @@ pub async fn confirm_fresh_named_pair_in_tx(
     confirmation: &FreshPairConfirmation,
     now: DateTime<Utc>,
 ) -> Result<ConversionOutcome, QuotaLifecycleError> {
+    let limits = crate::config::LimitsConfig::default();
+    confirm_fresh_named_pair_with_limits_in_tx(conn, owner_id, pair, confirmation, now, &limits)
+        .await
+}
+
+pub async fn confirm_fresh_named_pair_with_limits_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    pair: &QuotaPair,
+    confirmation: &FreshPairConfirmation,
+    now: DateTime<Utc>,
+    limits: &crate::config::LimitsConfig,
+) -> Result<ConversionOutcome, QuotaLifecycleError> {
     if owner_id.is_nil()
         || pair.subscription != GO_SUBSCRIPTION
         || pair.validate().is_err()
@@ -473,6 +1084,7 @@ pub async fn confirm_fresh_named_pair_in_tx(
     if polling_owner != Some(owner_id) {
         return Err(QuotaLifecycleError::Invalid("polling machine is not owned"));
     }
+    crate::conversations::lock_owner(&mut *conn, owner_id).await?;
     go_usage::lock_poll_pair_in_tx(&mut *conn, owner_id, &pair.account).await?;
     let existing = sqlx::query_as::<_, (String, Option<Uuid>, String, Option<Uuid>)>(
         "select mode, confirmation_id, origin, polling_machine_id
@@ -519,30 +1131,33 @@ pub async fn confirm_fresh_named_pair_in_tx(
             "owner account requires explicit legacy conversion",
         ));
     }
-    let legacy_collision: bool = sqlx::query_scalar(
-        "select exists(
-           select 1 from machine_harnesses h join machines m on m.id=h.machine_id
-            where m.owner_id=$1 and h.provider='opencode' and h.account=$2
-              and not exists(
-                select 1 from quota_pair_legacy_scopes s
-                 where s.owner_id=$1 and s.provider='opencode' and s.account=$2
-                   and s.machine_id=h.machine_id and s.harness=h.harness))",
-    )
-    .bind(owner_id)
-    .bind(&pair.account)
-    .fetch_one(&mut *conn)
-    .await?;
-    if legacy_collision {
+    let legacy_scopes = legacy_go_scopes_in_tx(&mut *conn, owner_id, &pair.account).await?;
+    if !legacy_scopes.is_empty() {
         return Err(QuotaLifecycleError::Conflict(
             "account is already used by the legacy path",
         ));
     }
+    validate_lifecycle_expectation_in_tx(
+        &mut *conn,
+        owner_id,
+        &pair.account,
+        confirmation.expected.as_ref(),
+    )
+    .await?;
+    let declared_source = validate_declared_source_in_tx(
+        &mut *conn,
+        owner_id,
+        &pair.account,
+        confirmation.polling_machine_id,
+        confirmation.expected.as_ref(),
+    )
+    .await?;
     let current = match current_go_snapshot_in_tx(
         &mut *conn,
         owner_id,
         &pair.account,
         now,
-        StdDuration::from_secs(300),
+        snapshot_max_age(limits),
     )
     .await?
     {
@@ -554,6 +1169,29 @@ pub async fn confirm_fresh_named_pair_in_tx(
     };
     if current.snapshot.machine_id != confirmation.polling_machine_id {
         return Err(QuotaLifecycleError::SnapshotRejected("polling_machine"));
+    }
+    if current.state.outstanding.is_some() {
+        return Err(QuotaLifecycleError::ConfirmationStale("poll_in_flight"));
+    }
+    if let Some((machine_id, profile_id, binding_revision, _)) = &declared_source {
+        let source = current.state.source;
+        if source.is_none_or(|source| {
+            source.machine_id != *machine_id
+                || source.profile_id != *profile_id
+                || source.binding_revision != *binding_revision
+        }) {
+            return Err(QuotaLifecycleError::ConfirmationStale("source_mismatch"));
+        }
+    }
+    if let Some(expected) = confirmation.expected.as_ref()
+        && (expected
+            .snapshot_attempt
+            .is_some_and(|attempt| attempt != current.snapshot.attempt)
+            || expected
+                .snapshot_hub_started_at
+                .is_some_and(|at| at != current.snapshot.hub_started_at))
+    {
+        return Err(QuotaLifecycleError::ConfirmationStale("snapshot"));
     }
     sqlx::query(
         "insert into quota_pair_lifecycle
@@ -569,7 +1207,19 @@ pub async fn confirm_fresh_named_pair_in_tx(
     .bind(confirmation.polling_machine_id)
     .execute(&mut *conn)
     .await?;
-    refresh_projection_from_snapshot_in_tx(&mut *conn, &pair.account, &current.snapshot).await?;
+    let correlation_id = Uuid::now_v7();
+    go_usage::publish_transition_snapshot_in_tx(
+        &mut *conn,
+        owner_id,
+        &pair.account,
+        &current.snapshot,
+        limits,
+        now,
+        correlation_id,
+    )
+    .await?;
+    crate::limits::emit_pair_invalidated(&mut *conn, owner_id, &pair.account, correlation_id)
+        .await?;
     Ok(ConversionOutcome::Confirmed {
         copied_free_blocks: 0,
     })

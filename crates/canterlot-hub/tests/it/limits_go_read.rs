@@ -61,7 +61,9 @@ async fn declare_pair(f: &Fixture, machine: Uuid, account: &str, harnesses: &[&s
     let profile = Uuid::now_v7();
     let revision = Uuid::now_v7();
     let connection = Uuid::now_v7();
-    let restore = Uuid::now_v7();
+    let restore: Uuid = sqlx::query_scalar("select restore_generation from installation")
+        .fetch_one(&f.pool)
+        .await?;
     sqlx::query(
         "insert into go_profile_sources
            (machine_id,account,profile_id,binding_revision,source_state,account_revision,
@@ -858,7 +860,9 @@ async fn source_switch_uses_current_declaration_and_hides_old_snapshot_windows()
     let profile_b = Uuid::now_v7();
     let revision_b = Uuid::now_v7();
     let connection_b = Uuid::now_v7();
-    let restore_b = Uuid::now_v7();
+    let restore_b: Uuid = sqlx::query_scalar("select restore_generation from installation")
+        .fetch_one(&f.pool)
+        .await?;
     sqlx::query("delete from go_profile_sources where account='go-primary'")
         .execute(&f.pool)
         .await?;

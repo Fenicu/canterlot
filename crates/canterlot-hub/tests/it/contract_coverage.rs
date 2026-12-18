@@ -246,7 +246,7 @@ fn coverage_table_matches_openapi_and_event_schema() {
             kinds.insert(span.to_owned());
         }
     }
-    assert_eq!(rows, 44, "screen coverage rows");
+    assert_eq!(rows, 45, "screen coverage rows");
     let in_document = operations(&document);
     let missing: Vec<_> = in_document.difference(&routes).collect();
     let unknown: Vec<_> = routes.difference(&in_document).collect();
@@ -327,8 +327,9 @@ fn exempt(method: &str, path: &str) -> bool {
         // Ручное обновление справочных данных: ключа нет, а частоту и квоту стережёт сам хаб.
         || (method == "POST" && path == "/api/v1/model-benchmarks/refresh")
         || (method == "POST" && path == "/api/v1/routing-policy/preview")
-        // Предпросмотр привязки источников лимитов ничего не меняет: ключ не нужен.
+        // Предпросмотр привязки источников лимитов и перевода Go ничего не меняет: ключ не нужен.
         || (method == "POST" && path == "/api/v1/limit-sources/preview")
+        || (method == "POST" && path == "/api/v1/go-accounts/conversion/preview")
         || (method == "POST" && path == "/api/v1/search")
         || (method == "POST" && path == "/api/v1/schedules/preview")
         // Отметка присутствия — идемпотентный образец: ключ повтора ничего не добавит.
@@ -568,7 +569,10 @@ async fn every_mutating_endpoint_records_its_key_once_across_the_whole_api() {
         // Голова ленты разговора без событий: счётчика ещё нет.
         rewindable.push((conversation, input));
     }
-    let client = TestClient::in_process(http::router(AppState::new(deps))).as_owner();
+    let client = TestClient::in_process(http::router(
+        AppState::new(deps).with_go_declarations_for_tests(),
+    ))
+    .as_owner();
     // Отдельный разговор с настоящим успешным ходом Codex: согласие pi выше по списку
     // остаётся нетронутым, а подстановка проверяется на живой привязке.
     let suggestion_conversation = testkit::seed_conversation(&pool, owner, machine).await;
@@ -1034,7 +1038,134 @@ async fn every_mutating_endpoint_records_its_key_once_across_the_whole_api() {
         "key": limit_sources_key,
         "action": {"kind": "auto"},
     });
+    // Именованная пара для фикстуры подтверждения: объявление, первый снимок и точный
+    // предпросмотр, привязанный к текущим ревизиям.
+    let go_cover_profile = Uuid::now_v7();
+    let go_cover_revision = Uuid::now_v7();
+    let go_cover_now: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("select clock_timestamp()")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    sqlx::query(
+        "insert into go_account_revisions(machine_id,account,revision) values($1,'go-cover',1)",
+    )
+    .bind(machine)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into go_profile_sources(machine_id,account,profile_id,binding_revision,source_state,
+                                        account_revision,connection_id,restore_generation)
+         select $1,'go-cover',$2,$3,'ready',1,gen_random_uuid(),restore_generation from installation",
+    )
+    .bind(machine)
+    .bind(go_cover_profile)
+    .bind(go_cover_revision)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into go_launch_declarations(machine_id,harness,account,profile_id,binding_revision,
+                                            catalog_state,catalog_generation,connection_id,restore_generation)
+         select $1,'pi','go-cover',$2,$3,'ready',1,gen_random_uuid(),restore_generation from installation",
+    )
+    .bind(machine)
+    .bind(go_cover_profile)
+    .bind(go_cover_revision)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into go_launch_models(machine_id,harness,account,model,efforts,default_effort)
+         values($1,'pi','go-cover','opencode-go/deepseek-v4.1-flash',
+                array['medium','high'],'medium')",
+    )
+    .bind(machine)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("insert into provider_limits(provider,account) values('opencode','go-cover') on conflict do nothing")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into go_usage_poll_state(owner_id,account,source_machine_id,source_profile_id,
+                                         source_binding_revision,latest_attempt,last_success_attempt,
+                                         last_success_fetched_at,last_success_received_at,updated_at)
+         values($1,'go-cover',$2,$3,$4,1,1,$5,$5,$5)",
+    )
+    .bind(owner)
+    .bind(machine)
+    .bind(go_cover_profile)
+    .bind(go_cover_revision)
+    .bind(go_cover_now)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into go_usage_snapshots(id,owner_id,account,source_machine_id,connection_id,
+            restore_generation,profile_id,binding_revision,attempt,hub_started_at,worker_fetched_at,
+            hub_received_at,completion_boundary,provider_as_of,
+            rolling_status,rolling_percent,rolling_resets_at,
+            weekly_status,weekly_percent,weekly_resets_at,
+            monthly_status,monthly_percent,monthly_resets_at)
+         select $1,$2,'go-cover',$3,gen_random_uuid(),restore_generation,$4,$5,1,$6,$6,$6,0,null,
+            'ok',20,$6+interval '4 hours','ok',30,$6+interval '6 days','ok',40,$6+interval '20 days'
+           from installation",
+    )
+    .bind(Uuid::now_v7())
+    .bind(owner)
+    .bind(machine)
+    .bind(go_cover_profile)
+    .bind(go_cover_revision)
+    .bind(go_cover_now)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let go_preview = setup(
+        Method::POST,
+        "/api/v1/go-accounts/conversion/preview".into(),
+        "setup_go_preview",
+        Some(json!({
+            "kind": "fresh",
+            "account": "go-cover",
+            "polling_machine_id": machine,
+            "legacy_scopes": [],
+        })),
+    )
+    .await;
+    let go_confirm = json!({
+        "preview_id": go_preview["preview_id"],
+        "confirmation_id": go_preview["confirmation_id"],
+        "kind": "fresh",
+        "account": "go-cover",
+        "expected": go_preview["expected"],
+    });
+    let mut go_confirm_changed = go_confirm.clone();
+    go_confirm_changed["expected"]["snapshot_attempt"] = json!(999);
     let cases = vec![
+        case(
+            Method::POST,
+            "/api/v1/go-accounts/conversion/confirm",
+            "/api/v1/go-accounts/conversion/confirm".into(),
+            Some(go_confirm),
+            Some(go_confirm_changed),
+        ),
+        case(
+            Method::PUT,
+            "/api/v1/go-accounts/{account}/permissions",
+            "/api/v1/go-accounts/go-cover-perms/permissions".into(),
+            Some(json!({"auto_enabled":false,"delegates_allowed":false,"base_revision":0})),
+            Some(json!({"auto_enabled":true,"delegates_allowed":false,"base_revision":0})),
+        ),
+        case(
+            Method::PUT,
+            "/api/v1/go-selection-settings",
+            "/api/v1/go-selection-settings".into(),
+            Some(json!({"turn_cost":5,"base_revision":0})),
+            Some(json!({"turn_cost":6,"base_revision":0})),
+        ),
         case(
             Method::POST,
             "/api/v1/machines/{id}/revoke",

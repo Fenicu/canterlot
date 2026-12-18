@@ -199,6 +199,34 @@ pub async fn load_snapshot_in_tx(
         );
     }
 
+    let named: Vec<(String, String)> = sqlx::query_as(
+        "select provider, account from quota_pair_lifecycle
+          where owner_id=$1 and mode='named' order by provider, account",
+    )
+    .bind(owner_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (provider, account) in named {
+        let pair = QuotaPair::new(provider, account).map_err(|_| invalid())?;
+        snapshot.named_pairs.insert(pair);
+    }
+
+    let converted: Vec<(Uuid, String, String, String)> = sqlx::query_as(
+        "select machine_id, harness, provider, account
+           from quota_pair_legacy_scopes
+          where owner_id=$1
+          order by machine_id, harness",
+    )
+    .bind(owner_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (machine_id, harness, provider, account) in converted {
+        let pair = QuotaPair::new(provider, account).map_err(|_| invalid())?;
+        snapshot
+            .converted_legacy
+            .insert((machine_id, harness), pair);
+    }
+
     let generations: Vec<(Uuid, String, String, String, i64)> = sqlx::query_as(
         "select machine_id, harness, group_kind, provider_group, generation
            from quota_binding_generations where owner_id=$1",

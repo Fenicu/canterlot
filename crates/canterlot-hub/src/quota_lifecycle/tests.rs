@@ -311,6 +311,7 @@ async fn converted_pair_filters_old_channel_and_carries_confirmed_free_block() -
             machine_id: machine,
             harness: "opencode".into(),
         }],
+        expected: None,
     };
     let mut tx = crate::db::begin(&pool).await?;
     assert!(matches!(
@@ -357,6 +358,7 @@ async fn converted_pair_filters_old_channel_and_carries_confirmed_free_block() -
         confirmation_id: confirmation.confirmation_id,
         polling_machine_id: polling_machine,
         legacy_scopes: confirmation.legacy_scopes.clone(),
+        expected: None,
     };
     let mut tx = crate::db::begin(&pool).await?;
     let outcome =
@@ -1474,6 +1476,7 @@ async fn setup_fresh_pair(pool: &PgPool, owner: Uuid, machine: Uuid, account: &s
     let confirmation = FreshPairConfirmation {
         confirmation_id: Uuid::now_v7(),
         polling_machine_id: machine,
+        expected: None,
     };
     assert_eq!(
         confirm_fresh_pair(pool, owner, machine, account, &confirmation, at(4)).await?,
@@ -1607,6 +1610,7 @@ async fn fresh_named_pair_b_registers_without_legacy_scope_and_keeps_legacy_owne
     let confirmation = FreshPairConfirmation {
         confirmation_id: Uuid::now_v7(),
         polling_machine_id: machine,
+        expected: None,
     };
     assert_eq!(
         confirm_fresh_pair(&pool, owner, machine, "b", &confirmation, at(10)).await?,
@@ -1654,6 +1658,7 @@ async fn fresh_named_pair_b_registers_without_legacy_scope_and_keeps_legacy_owne
     let other = FreshPairConfirmation {
         confirmation_id: Uuid::now_v7(),
         polling_machine_id: machine,
+        expected: None,
     };
     assert!(matches!(
         confirm_fresh_pair(&pool, owner, machine, "b", &other, at(11)).await,
@@ -1662,6 +1667,7 @@ async fn fresh_named_pair_b_registers_without_legacy_scope_and_keeps_legacy_owne
     let owner_confirmation = FreshPairConfirmation {
         confirmation_id: Uuid::now_v7(),
         polling_machine_id: machine,
+        expected: None,
     };
     assert!(matches!(
         confirm_fresh_pair(&pool, owner, machine, "owner", &owner_confirmation, at(11)).await,
@@ -2012,6 +2018,7 @@ async fn strict_current_snapshot_guards_rotation_failure_expiry_age_and_pending_
     let exp_confirmation = FreshPairConfirmation {
         confirmation_id: Uuid::now_v7(),
         polling_machine_id: machine,
+        expected: None,
     };
     assert_eq!(
         confirm_fresh_pair(&pool, owner, machine, "exp", &exp_confirmation, at(3)).await?,
@@ -2488,6 +2495,7 @@ async fn setup_fresh_pair_at(
     let confirmation = FreshPairConfirmation {
         confirmation_id: Uuid::now_v7(),
         polling_machine_id: machine,
+        expected: None,
     };
     assert_eq!(
         confirm_fresh_pair(

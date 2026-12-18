@@ -1,0 +1,215 @@
+//! HTTP владельца для источников OpenCode Go: обзор, права пары, стоимость
+//! хода Авто и явный предпросмотр/подтверждение перевода или новой пары.
+
+use super::{
+    AppState,
+    auth::{Correlation, IdempotencyKey, Owner},
+    error::{ApiError, ErrorCode, ErrorDetails},
+    extract::{ApiJson, ApiPath},
+};
+use crate::{
+    go_policy::GoPolicyError,
+    go_sources::{
+        self, GoAccountPermissionsBody, GoAccountPermissionsView, GoAccountsView,
+        GoConversionConfirmBody, GoConversionPreviewBody, GoConversionPreviewView, GoSourcesError,
+        GoTurnCostBody, GoTurnCostView,
+    },
+    idempotency,
+};
+use axum::{Json, extract::State};
+use chrono::Utc;
+use serde::Serialize;
+use utoipa_axum::{router::OpenApiRouter, routes};
+
+pub fn routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(read))
+        .routes(routes!(put_permissions))
+        .routes(routes!(put_turn_cost))
+        .routes(routes!(preview_conversion))
+        .routes(routes!(confirm_conversion))
+}
+
+fn map_error(error: GoSourcesError) -> ApiError {
+    match error {
+        GoSourcesError::Invalid(reason) => ApiError::new(ErrorCode::GoAccountsInvalid)
+            .with_details(ErrorDetails {
+                detail: Some(reason.to_owned()),
+                ..Default::default()
+            }),
+        GoSourcesError::NotFound => ApiError::new(ErrorCode::NotFound),
+        GoSourcesError::Conflict(reason) | GoSourcesError::Stale(reason) => {
+            ApiError::new(ErrorCode::GoAccountsConflict).with_details(ErrorDetails {
+                detail: Some(reason.to_owned()),
+                ..Default::default()
+            })
+        }
+        GoSourcesError::RevisionConflict(current) => ApiError::new(ErrorCode::GoAccountsConflict)
+            .with_details(ErrorDetails {
+                current_revision: Some(current),
+                detail: Some("revision_conflict".to_owned()),
+                ..Default::default()
+            }),
+        GoSourcesError::Policy(GoPolicyError::Conflict(current)) => {
+            ApiError::new(ErrorCode::GoAccountsConflict).with_details(ErrorDetails {
+                current_revision: Some(current),
+                detail: Some("revision_conflict".to_owned()),
+                ..Default::default()
+            })
+        }
+        GoSourcesError::Policy(GoPolicyError::Invalid(reason)) => {
+            ApiError::new(ErrorCode::GoAccountsInvalid).with_details(ErrorDetails {
+                detail: Some(reason.to_owned()),
+                ..Default::default()
+            })
+        }
+        GoSourcesError::Policy(other) => {
+            let _ = other;
+            ApiError::new(ErrorCode::GoAccountsConflict).with_details(ErrorDetails {
+                detail: Some("policy_conflict".to_owned()),
+                ..Default::default()
+            })
+        }
+        GoSourcesError::Lifecycle(error) => map_error(GoSourcesError::from(error)),
+        GoSourcesError::Db(error) => ApiError::from(error),
+    }
+}
+
+#[derive(Serialize)]
+struct PermissionsWrite {
+    account: String,
+    body: GoAccountPermissionsBody,
+}
+
+#[utoipa::path(get,path="/api/v1/go-accounts",tag="limits",responses((status=200,description="Источники, права и готовность именованных пар OpenCode Go",body=GoAccountsView)))]
+async fn read(State(s): State<AppState>, o: Owner) -> Result<Json<GoAccountsView>, ApiError> {
+    Ok(Json(
+        go_sources::inventory(&s.pool, o.owner_id, Utc::now(), &s.limits)
+            .await
+            .map_err(map_error)?,
+    ))
+}
+
+#[utoipa::path(put,path="/api/v1/go-accounts/{account}/permissions",tag="limits",params(("account"=String,Path),("Idempotency-Key"=String,Header)),request_body=GoAccountPermissionsBody,responses((status=200,description="Постоянные права пары сохранены",body=GoAccountPermissionsView),(status=409,description="Ревизия прав устарела",body=super::error::ErrorEnvelope),(status=422,description="Негодный запрос прав",body=super::error::ErrorEnvelope)))]
+async fn put_permissions(
+    State(s): State<AppState>,
+    o: Owner,
+    ApiPath(account): ApiPath<String>,
+    IdempotencyKey(key): IdempotencyKey,
+    Correlation(correlation): Correlation,
+    ApiJson(body): ApiJson<GoAccountPermissionsBody>,
+) -> Result<Json<GoAccountPermissionsView>, ApiError> {
+    if !s.release.go_declarations() {
+        return Err(ApiError::new(ErrorCode::CapabilityMissing));
+    }
+    if !canterlot_proto::limits::valid_account(&account) {
+        return Err(map_error(GoSourcesError::Invalid("account")));
+    }
+    let owner = o.owner_id;
+    let request = PermissionsWrite {
+        account: account.clone(),
+        body: body.clone(),
+    };
+    let now = Utc::now();
+    let outcome = idempotency::run_in_tx(
+        &s.pool,
+        owner,
+        &key,
+        "put_go_account_permissions",
+        &request,
+        None,
+        move |conn| {
+            let account = account.clone();
+            let body = body.clone();
+            Box::pin(async move {
+                go_sources::save_permissions_in_tx(conn, owner, &account, &body, now, correlation)
+                    .await
+                    .map_err(map_error)
+            })
+        },
+    )
+    .await?;
+    Ok(Json(outcome.value))
+}
+
+#[utoipa::path(put,path="/api/v1/go-selection-settings",tag="limits",params(("Idempotency-Key"=String,Header)),request_body=GoTurnCostBody,responses((status=200,description="Стоимость хода Авто сохранена",body=GoTurnCostView),(status=409,description="Ревизия настройки устарела",body=super::error::ErrorEnvelope),(status=422,description="Негодная стоимость хода",body=super::error::ErrorEnvelope)))]
+async fn put_turn_cost(
+    State(s): State<AppState>,
+    o: Owner,
+    IdempotencyKey(key): IdempotencyKey,
+    Correlation(correlation): Correlation,
+    ApiJson(body): ApiJson<GoTurnCostBody>,
+) -> Result<Json<GoTurnCostView>, ApiError> {
+    if !s.release.go_declarations() {
+        return Err(ApiError::new(ErrorCode::CapabilityMissing));
+    }
+    let owner = o.owner_id;
+    let request = body.clone();
+    let now = Utc::now();
+    let outcome = idempotency::run_in_tx(
+        &s.pool,
+        owner,
+        &key,
+        "put_go_selection_settings",
+        &request,
+        None,
+        move |conn| {
+            let body = body.clone();
+            Box::pin(async move {
+                go_sources::save_turn_cost_in_tx(conn, owner, &body, now, correlation)
+                    .await
+                    .map_err(map_error)
+            })
+        },
+    )
+    .await?;
+    Ok(Json(outcome.value))
+}
+
+#[utoipa::path(post,path="/api/v1/go-accounts/conversion/preview",tag="limits",request_body=GoConversionPreviewBody,responses((status=200,description="Предпросмотр перевода или новой пары без изменений",body=GoConversionPreviewView),(status=409,description="Состояние изменилось",body=super::error::ErrorEnvelope),(status=422,description="Негодная цель",body=super::error::ErrorEnvelope)))]
+async fn preview_conversion(
+    State(s): State<AppState>,
+    o: Owner,
+    ApiJson(body): ApiJson<GoConversionPreviewBody>,
+) -> Result<Json<GoConversionPreviewView>, ApiError> {
+    Ok(Json(
+        go_sources::preview_conversion(&s.pool, o.owner_id, &body, Utc::now(), &s.limits)
+            .await
+            .map_err(map_error)?,
+    ))
+}
+
+#[utoipa::path(post,path="/api/v1/go-accounts/conversion/confirm",tag="limits",params(("Idempotency-Key"=String,Header)),request_body=GoConversionConfirmBody,responses((status=200,description="Пара зарегистрирована или переведена, возвращён обновлённый обзор",body=GoAccountsView),(status=409,description="Предпросмотр устарел или есть препятствие",body=super::error::ErrorEnvelope),(status=422,description="Негодное подтверждение",body=super::error::ErrorEnvelope)))]
+async fn confirm_conversion(
+    State(s): State<AppState>,
+    o: Owner,
+    IdempotencyKey(key): IdempotencyKey,
+    Correlation(_correlation): Correlation,
+    ApiJson(body): ApiJson<GoConversionConfirmBody>,
+) -> Result<Json<GoAccountsView>, ApiError> {
+    if !s.release.go_declarations() {
+        return Err(ApiError::new(ErrorCode::CapabilityMissing));
+    }
+    let owner = o.owner_id;
+    let request = body.clone();
+    let now = Utc::now();
+    let limits = (*s.limits).clone();
+    let outcome = idempotency::run_in_tx(
+        &s.pool,
+        owner,
+        &key,
+        "confirm_go_conversion",
+        &request,
+        None,
+        move |conn| {
+            let body = body.clone();
+            Box::pin(async move {
+                go_sources::confirm_conversion_in_tx(conn, owner, &body, now, &limits)
+                    .await
+                    .map_err(map_error)
+            })
+        },
+    )
+    .await?;
+    Ok(Json(outcome.value))
+}

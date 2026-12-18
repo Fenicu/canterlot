@@ -43,6 +43,7 @@ pub mod drafts;
 pub mod enroll;
 pub mod error;
 pub mod extract;
+pub mod go_accounts;
 pub mod groups;
 pub mod health;
 pub mod hibernate;
@@ -279,6 +280,13 @@ impl AppState {
         self.release = ReleaseGates::tests_with_project_skills_catalog();
         self
     }
+
+    /// Тестовый шов положительного пути объявлений Go.
+    #[cfg(feature = "testkit")]
+    pub fn with_go_declarations_for_tests(mut self) -> Self {
+        self.release = ReleaseGates::tests_with_go_declarations();
+        self
+    }
 }
 
 /// Читает секрет прокси: пробелы и перевод строки по краям отбрасываются,
@@ -323,6 +331,7 @@ pub fn api_routes() -> OpenApiRouter<AppState> {
         .merge(suggestion_consent::routes())
         .merge(limit_settings::routes())
         .merge(limit_sources::routes())
+        .merge(go_accounts::routes())
         .merge(limit_display::routes())
         .merge(provider_billing::routes())
         .merge(prompt_suggestions::routes())

@@ -530,26 +530,49 @@ async fn history(
 #[utoipa::path(post,path="/api/v1/limits/refresh",tag="limits",responses((status=202,description="Просьба об опросе отправлена воркерам; новые показания придут событием limits_changed",body=RefreshView),(status=429,description="Опрос просили слишком недавно",body=super::error::ErrorEnvelope),(status=409,description="Нет доступного воркера с лимитами",body=super::error::ErrorEnvelope)))]
 async fn refresh(
     State(s): State<AppState>,
-    _o: Owner,
+    o: Owner,
 ) -> Result<(StatusCode, Json<RefreshView>), ApiError> {
-    use crate::crunch::{PollRequest, request_poll_outcome};
-    // Опрашиваются подписки реестра, которые предлагает хоть одна машина.
+    use crate::crunch::PollRequest;
+    // Опрашиваются только пары владельца, которые предлагает его машина.
     let mut pairs: Vec<(String, String)> =
-        limits::offerings(&mut *s.pool.acquire().await?, None, None)
+        limits::offerings(&mut *s.pool.acquire().await?, Some(o.owner_id), None)
             .await?
             .into_iter()
-            .filter(|o| crate::subscription_registry::by_id(&o.provider).is_some())
-            .map(|o| (o.provider, o.account))
+            .filter(|offering| crate::subscription_registry::by_id(&offering.provider).is_some())
+            .map(|offering| (offering.provider, offering.account))
             .collect();
+    if s.release.go_declarations() {
+        let trial_accounts: Vec<String> = sqlx::query_scalar(
+            "select distinct s.account
+               from go_profile_sources s
+               join machines m on m.id=s.machine_id
+              where m.owner_id=$1 and s.source_state='ready'
+              order by s.account",
+        )
+        .bind(o.owner_id)
+        .fetch_all(&mut *s.pool.acquire().await?)
+        .await?;
+        for account in trial_accounts {
+            if canterlot_proto::limits::valid_account(&account) {
+                pairs.push(("opencode".to_owned(), account));
+            }
+        }
+    }
+    pairs.sort();
     pairs.dedup();
     let now = Utc::now();
     let (mut requested, mut requested_accounts, mut throttled) = (Vec::new(), Vec::new(), false);
     for (provider, account) in pairs {
-        match request_poll_outcome(
+        match crate::crunch::request_poll_outcome_for_owner_with_limits(
             &s.pool,
             &s.registry,
-            &provider,
-            &account,
+            &s.limits,
+            crate::crunch::OwnerPollTarget {
+                owner_id: o.owner_id,
+                provider: &provider,
+                account: &account,
+                direct_poll_enabled: s.release.go_declarations(),
+            },
             REFRESH_MIN_INTERVAL,
             true,
             now,

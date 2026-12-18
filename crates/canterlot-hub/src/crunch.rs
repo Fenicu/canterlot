@@ -7487,7 +7487,7 @@ pub(crate) async fn request_poll_outcome_with_limits(
     owner_refresh: bool,
     now: DateTime<Utc>,
 ) -> Result<PollRequest, sqlx::Error> {
-    let owners: Vec<Uuid> = sqlx::query_scalar(
+    let named_owners: Vec<Uuid> = sqlx::query_scalar(
         "select owner_id from quota_pair_lifecycle
           where provider=$1 and account=$2 and mode='named'
           order by owner_id",
@@ -7496,9 +7496,9 @@ pub(crate) async fn request_poll_outcome_with_limits(
     .bind(account)
     .fetch_all(&mut *pool.acquire().await?)
     .await?;
-    if !owners.is_empty() {
+    if !named_owners.is_empty() {
         let mut tx = crate::db::begin(pool).await?;
-        for owner_id in owners {
+        for owner_id in named_owners {
             crate::go_usage::request_poll_with_interval_in_tx(
                 &mut tx,
                 owner_id,
@@ -7512,6 +7512,34 @@ pub(crate) async fn request_poll_outcome_with_limits(
         crate::go_usage::notify_poll_demand();
         return Ok(PollRequest::Sent);
     }
+    let mut direct_requested = false;
+    if provider == "opencode" {
+        let declared_owners: Vec<Uuid> = sqlx::query_scalar(
+            "select distinct m.owner_id from go_profile_sources s
+               join machines m on m.id=s.machine_id
+              where s.account=$1 and s.source_state='ready'
+              order by m.owner_id",
+        )
+        .bind(account)
+        .fetch_all(&mut *pool.acquire().await?)
+        .await?;
+        if !declared_owners.is_empty() {
+            let mut tx = crate::db::begin(pool).await?;
+            for owner_id in declared_owners {
+                crate::go_usage::request_poll_with_interval_in_tx(
+                    &mut tx,
+                    owner_id,
+                    account,
+                    crate::go_usage::configured_floor(limits),
+                    now,
+                )
+                .await?;
+            }
+            tx.commit().await?;
+            crate::go_usage::notify_poll_demand();
+            direct_requested = true;
+        }
+    }
     let machines =
         limits::offering_machines(&mut *pool.acquire().await?, provider, account).await?;
     let Some(sender) = machines
@@ -7522,15 +7550,154 @@ pub(crate) async fn request_poll_outcome_with_limits(
         })
         .find_map(|m| registry.command_sender(m))
     else {
-        return Ok(PollRequest::NoMachine);
+        return Ok(if direct_requested {
+            PollRequest::Sent
+        } else {
+            PollRequest::NoMachine
+        });
     };
     let Ok(permit) = sender.try_reserve() else {
-        return Ok(PollRequest::NoMachine);
+        return Ok(if direct_requested {
+            PollRequest::Sent
+        } else {
+            PollRequest::NoMachine
+        });
     };
     let claimed: Option<String> = sqlx::query_scalar("insert into limit_polls(provider,account,last_requested_at) values($1,$4,$2) on conflict(provider,account) do update set last_requested_at=excluded.last_requested_at where limit_polls.last_requested_at <= $3 returning provider")
         .bind(provider).bind(now).bind(now - delta(min_interval)?).bind(account).fetch_optional(pool).await?;
     if claimed.is_none() {
-        return Ok(PollRequest::Throttled);
+        return Ok(if direct_requested {
+            PollRequest::Sent
+        } else {
+            PollRequest::Throttled
+        });
+    }
+    permit.send(ControlDown {
+        msg: Some(control_down::Msg::PollLimits(PollLimits {
+            provider: provider.into(),
+            owner_refresh,
+            account: account.into(),
+        })),
+    });
+    Ok(PollRequest::Sent)
+}
+
+pub(crate) struct OwnerPollTarget<'a> {
+    pub owner_id: Uuid,
+    pub provider: &'a str,
+    pub account: &'a str,
+    pub direct_poll_enabled: bool,
+}
+
+/// Ручное обновление владельца: только его пары и точные provider/account.
+/// Для ещё не переведённой пары прямой пробный спрос не заменяет обычный
+/// запрос старого канала.
+pub(crate) async fn request_poll_outcome_for_owner_with_limits(
+    pool: &PgPool,
+    registry: &Registry,
+    limits: &LimitsConfig,
+    target: OwnerPollTarget<'_>,
+    min_interval: Duration,
+    owner_refresh: bool,
+    now: DateTime<Utc>,
+) -> Result<PollRequest, sqlx::Error> {
+    let OwnerPollTarget {
+        owner_id,
+        provider,
+        account,
+        direct_poll_enabled,
+    } = target;
+    if owner_id.is_nil() || !canterlot_proto::limits::valid_account(account) {
+        return Ok(PollRequest::NoMachine);
+    }
+    let named: bool = sqlx::query_scalar(
+        "select exists(select 1 from quota_pair_lifecycle
+          where owner_id=$1 and provider=$2 and account=$3 and mode='named')",
+    )
+    .bind(owner_id)
+    .bind(provider)
+    .bind(account)
+    .fetch_one(&mut *pool.acquire().await?)
+    .await?;
+    if named {
+        if !direct_poll_enabled {
+            return Ok(PollRequest::NoMachine);
+        }
+        let mut tx = crate::db::begin(pool).await?;
+        crate::go_usage::request_poll_with_interval_in_tx(
+            &mut tx,
+            owner_id,
+            account,
+            crate::go_usage::configured_floor(limits),
+            now,
+        )
+        .await?;
+        tx.commit().await?;
+        crate::go_usage::notify_poll_demand();
+        return Ok(PollRequest::Sent);
+    }
+    let mut direct_requested = false;
+    if provider == "opencode" && direct_poll_enabled {
+        let declared: bool = sqlx::query_scalar(
+            "select exists(
+               select 1 from go_profile_sources s
+                 join machines m on m.id=s.machine_id
+                where m.owner_id=$1 and s.account=$2 and s.source_state='ready')",
+        )
+        .bind(owner_id)
+        .bind(account)
+        .fetch_one(&mut *pool.acquire().await?)
+        .await?;
+        if declared {
+            let mut tx = crate::db::begin(pool).await?;
+            crate::go_usage::request_poll_with_interval_in_tx(
+                &mut tx,
+                owner_id,
+                account,
+                crate::go_usage::configured_floor(limits),
+                now,
+            )
+            .await?;
+            tx.commit().await?;
+            crate::go_usage::notify_poll_demand();
+            direct_requested = true;
+        }
+    }
+    let machines: Vec<Uuid> = limits::offerings(&mut *pool.acquire().await?, Some(owner_id), None)
+        .await?
+        .into_iter()
+        .filter(|offering| offering.provider == provider && offering.account == account)
+        .map(|offering| offering.machine_id)
+        .collect();
+    let Some(sender) = machines
+        .into_iter()
+        .filter(|m| {
+            registry.has_capability(*m, CAPABILITY_PILOT_V1)
+                && registry.availability(*m) == Availability::Available
+        })
+        .find_map(|m| registry.command_sender(m))
+    else {
+        return Ok(if direct_requested {
+            PollRequest::Sent
+        } else {
+            PollRequest::NoMachine
+        });
+    };
+    let Ok(permit) = sender.try_reserve() else {
+        return Ok(if direct_requested {
+            PollRequest::Sent
+        } else {
+            PollRequest::NoMachine
+        });
+    };
+    let claimed: Option<String> = sqlx::query_scalar("insert into limit_polls(provider,account,last_requested_at) values($1,$4,$2) on conflict(provider,account) do update set last_requested_at=excluded.last_requested_at where limit_polls.last_requested_at <= $3 returning provider")
+        .bind(provider).bind(now).bind(now - delta(min_interval)?).bind(account).fetch_optional(pool).await?;
+    if claimed.is_none() {
+        return Ok(if direct_requested {
+            PollRequest::Sent
+        } else {
+            PollRequest::Throttled
+        });
     }
     permit.send(ControlDown {
         msg: Some(control_down::Msg::PollLimits(PollLimits {

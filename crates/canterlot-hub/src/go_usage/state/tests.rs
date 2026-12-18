@@ -166,6 +166,25 @@ async fn seed(pool: &PgPool) -> TestResult {
     Ok(())
 }
 
+async fn mark_named(pool: &PgPool, owner: Uuid, account: &str) -> TestResult {
+    sqlx::query(
+        "insert into quota_pair_lifecycle
+           (owner_id, provider, account, mode, origin, converted_at, confirmation_id,
+            polling_machine_id, updated_at)
+         values($1,'opencode',$2,'named','fresh',$3,$4,$5,$3)
+         on conflict (owner_id, provider, account) do update set
+           mode='named', updated_at=excluded.updated_at",
+    )
+    .bind(owner)
+    .bind(account)
+    .bind(at(0))
+    .bind(Uuid::now_v7())
+    .bind(MACHINE_A)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 async fn set_source(
     pool: &PgPool,
     owner: Uuid,
@@ -301,6 +320,7 @@ async fn assert_poll_row_free_without_wait(
 async fn lifecycle_publishes_atomic_snapshot_projection_history_and_forecast() -> TestResult {
     let pool = crate::testkit::db().await;
     seed(&pool).await?;
+    mark_named(&pool, OWNER, "account-a").await?;
     let ctx = connection(MACHINE_A, CONN_A);
     set_source(&pool, OWNER, "account-a", source(MACHINE_A), at(0)).await?;
     let first_demand = request(&pool, OWNER, "account-a", at(0)).await?;
@@ -541,6 +561,7 @@ async fn ignored_replies_do_not_refresh_or_consume_attempt() -> TestResult {
 async fn failures_preserve_last_success_and_coverage_and_respect_retry_after() -> TestResult {
     let pool = crate::testkit::db().await;
     seed(&pool).await?;
+    mark_named(&pool, OWNER, "account-a").await?;
     let ctx = connection(MACHINE_A, CONN_A);
     set_source(&pool, OWNER, "account-a", source(MACHINE_A), at(0)).await?;
     request(&pool, OWNER, "account-a", at(0)).await?;

@@ -280,6 +280,18 @@ fn validate_source(source: PollSource) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
+async fn emit_pair_invalidated_if_named_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    account: &str,
+    correlation_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    if crate::quota_lifecycle::is_named_pair_in_tx(&mut *conn, owner_id, PROVIDER, account).await? {
+        crate::limits::emit_pair_invalidated(conn, owner_id, account, correlation_id).await?;
+    }
+    Ok(())
+}
+
 fn status_text(status: WindowStatus) -> &'static str {
     match status {
         WindowStatus::Ok => "ok",
@@ -640,7 +652,7 @@ pub async fn set_poll_source_in_tx(
         .bind(account)
         .execute(&mut *conn)
         .await?;
-        crate::limits::emit_pair_invalidated(&mut *conn, owner_id, account, Uuid::now_v7()).await?;
+        emit_pair_invalidated_if_named_in_tx(&mut *conn, owner_id, account, Uuid::now_v7()).await?;
         return Ok(SourceUpdate {
             changed: true,
             invalidated_attempt: Some(attempt),
@@ -661,7 +673,7 @@ pub async fn set_poll_source_in_tx(
     .bind(account)
     .execute(&mut *conn)
     .await?;
-    crate::limits::emit_pair_invalidated(&mut *conn, owner_id, account, Uuid::now_v7()).await?;
+    emit_pair_invalidated_if_named_in_tx(&mut *conn, owner_id, account, Uuid::now_v7()).await?;
     Ok(SourceUpdate {
         changed: true,
         invalidated_attempt: None,
@@ -943,6 +955,34 @@ async fn start_poll_with_policy_in_tx(
         return Ok(PollStart::SourceMissing);
     };
     validate_source(source)?;
+    // Если у пары есть объявления, опрашивать можно только единственный
+    // текущий готовый источник с тем же поколением восстановления.
+    let declarations: Vec<(Uuid, Uuid, Uuid, String, Uuid)> = sqlx::query_as(
+        "select s.machine_id, s.profile_id, s.binding_revision, s.source_state, s.restore_generation
+           from go_profile_sources s
+           join machines m on m.id=s.machine_id
+          where m.owner_id=$1 and s.account=$2
+          order by s.machine_id",
+    )
+    .bind(request.owner_id)
+    .bind(&request.account)
+    .fetch_all(&mut *conn)
+    .await?;
+    if !declarations.is_empty() {
+        let [(machine_id, profile_id, binding_revision, state, restore_generation)] =
+            declarations.as_slice()
+        else {
+            return Ok(PollStart::SourceMissing);
+        };
+        if state != "ready"
+            || *machine_id != source.machine_id
+            || *profile_id != source.profile_id
+            || *binding_revision != source.binding_revision
+            || *restore_generation != request.restore_generation
+        {
+            return Ok(PollStart::SourceMissing);
+        }
+    }
     if request.connection.machine_id != source.machine_id {
         return Err(sqlx::Error::InvalidArgument(
             "poll connection machine does not match source".into(),
@@ -1297,7 +1337,7 @@ async fn settle_failure_in_tx(
     if result.rows_affected() != 1 {
         return Err(invalid("poll attempt changed under lock"));
     }
-    crate::limits::emit_pair_invalidated(&mut *conn, owner_id, account, Uuid::now_v7()).await?;
+    emit_pair_invalidated_if_named_in_tx(&mut *conn, owner_id, account, Uuid::now_v7()).await?;
     Ok(next_due_at)
 }
 
@@ -1433,11 +1473,48 @@ async fn record_reply_locked_in_tx(
     let latest_attempt =
         u64::try_from(row.latest_attempt).map_err(|_| invalid("invalid latest attempt"))?;
     let stored_attempt = row_attempt(&row)?;
-    if stored_attempt
-        .as_ref()
-        .is_some_and(|attempt| attempt.machine_id != source.machine_id)
-    {
+    if stored_attempt.as_ref().is_some_and(|attempt| {
+        attempt.machine_id != source.machine_id
+            || attempt.request.profile_id != source.profile_id
+            || attempt.request.binding_revision != source.binding_revision
+            || attempt.request.restore_generation != trust.restore_generation
+    }) {
         return Ok(RecordedPollReply::Ignored(IgnoreReason::WrongContext));
+    }
+    // Объявление источника могло смениться, появиться конфликт или откат
+    // поколения восстановления, пока ответ ждал блокировку пары.
+    let declarations: Vec<(Uuid, Uuid, Uuid, String, Uuid)> = sqlx::query_as(
+        "select s.machine_id, s.profile_id, s.binding_revision, s.source_state, s.restore_generation
+           from go_profile_sources s
+           join machines m on m.id=s.machine_id
+          where m.owner_id=$1 and s.account=$2
+          order by s.machine_id",
+    )
+    .bind(trust.owner_id)
+    .bind(&row.account)
+    .fetch_all(&mut *conn)
+    .await?;
+    if !declarations.is_empty() {
+        let [(machine_id, profile_id, binding_revision, state, restore_generation)] =
+            declarations.as_slice()
+        else {
+            return Ok(RecordedPollReply::Ignored(IgnoreReason::WrongContext));
+        };
+        if state != "ready"
+            || *machine_id != source.machine_id
+            || *profile_id != source.profile_id
+            || *binding_revision != source.binding_revision
+            || *restore_generation != trust.restore_generation
+        {
+            return Ok(RecordedPollReply::Ignored(IgnoreReason::WrongContext));
+        }
+        let installation_restore: Option<Uuid> =
+            sqlx::query_scalar("select restore_generation from installation")
+                .fetch_optional(&mut *conn)
+                .await?;
+        if installation_restore != Some(trust.restore_generation) {
+            return Ok(RecordedPollReply::Ignored(IgnoreReason::WrongContext));
+        }
     }
     let context = TrustedPollContext {
         source: TrustedSource {
@@ -1552,16 +1629,21 @@ async fn publish_snapshot_in_tx(
     .execute(&mut *conn)
     .await?;
 
-    crate::limits::project_published_poll_in_tx(
-        &mut *conn,
-        owner_id,
-        account,
-        snapshot,
-        limits,
-        received_at,
-        correlation_id,
-    )
-    .await?;
+    let named =
+        crate::quota_lifecycle::is_named_pair_in_tx(&mut *conn, owner_id, PROVIDER, account)
+            .await?;
+    if named {
+        crate::limits::project_published_poll_in_tx(
+            &mut *conn,
+            owner_id,
+            account,
+            snapshot,
+            limits,
+            received_at,
+            correlation_id,
+        )
+        .await?;
+    }
 
     let result = sqlx::query(
         "update go_usage_poll_state
@@ -1589,8 +1671,174 @@ async fn publish_snapshot_in_tx(
     if result.rows_affected() != 1 {
         return Err(invalid("poll attempt changed during publication"));
     }
-    crate::limits::emit_pair_invalidated(&mut *conn, owner_id, account, correlation_id).await?;
+    if named {
+        crate::limits::emit_pair_invalidated(&mut *conn, owner_id, account, correlation_id).await?;
+    }
     Ok(())
+}
+
+/// Опубликовать текущий успешный снимок при подтверждённом переходе в
+/// именованный режим: проекция, история, резерв и будильники получают его
+/// ровно в транзакции переключения, не раньше согласия владельца.
+pub(crate) async fn publish_transition_snapshot_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    account: &str,
+    snapshot: &PublishedSnapshot,
+    limits: &crate::config::LimitsConfig,
+    now: DateTime<Utc>,
+    correlation_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    crate::limits::project_published_poll_in_tx(
+        conn,
+        owner_id,
+        account,
+        snapshot,
+        limits,
+        now,
+        correlation_id,
+    )
+    .await
+}
+
+/// Сверить выбранные источники после отчёта объявлений машины: готовое
+/// единственное объявление пары становится опросчиком (или обновляет ревизию),
+/// исчезнувшее объявление снимает источник без живости старого опроса.
+pub async fn reconcile_declared_sources_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    machine_id: Uuid,
+    previous_accounts: &[String],
+    now: DateTime<Utc>,
+) -> Result<bool, sqlx::Error> {
+    if owner_id.is_nil() || machine_id.is_nil() {
+        return Ok(false);
+    }
+    let current: Vec<String> = sqlx::query_scalar(
+        "select s.account
+           from go_profile_sources s
+           join machines m on m.id=s.machine_id
+          where m.owner_id=$1 and s.machine_id=$2 and s.source_state='ready'
+          order by s.account",
+    )
+    .bind(owner_id)
+    .bind(machine_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut affected: std::collections::BTreeSet<String> = previous_accounts
+        .iter()
+        .chain(current.iter())
+        .filter(|account| valid_account(account))
+        .cloned()
+        .collect();
+    let mut changed = false;
+    for account in std::mem::take(&mut affected) {
+        lock_poll_pair_in_tx(&mut *conn, owner_id, &account).await?;
+        let declarations: Vec<(Uuid, Uuid, Uuid, String)> = sqlx::query_as(
+            "select s.machine_id, s.profile_id, s.binding_revision, s.source_state
+               from go_profile_sources s
+               join machines m on m.id=s.machine_id
+              where m.owner_id=$1 and s.account=$2
+              order by s.machine_id",
+        )
+        .bind(owner_id)
+        .bind(&account)
+        .fetch_all(&mut *conn)
+        .await?;
+        let desired = if let [(machine, profile, binding, state)] = declarations.as_slice()
+            && state == "ready"
+        {
+            let lifecycle: Option<(String, Option<Uuid>)> = sqlx::query_as(
+                "select mode, polling_machine_id from quota_pair_lifecycle
+                  where owner_id=$1 and provider=$2 and account=$3",
+            )
+            .bind(owner_id)
+            .bind(PROVIDER)
+            .bind(&account)
+            .fetch_optional(&mut *conn)
+            .await?;
+            let allowed = match lifecycle {
+                Some((mode, polling)) if mode == "named" => polling == Some(*machine),
+                _ => true,
+            };
+            allowed.then_some(PollSource {
+                machine_id: *machine,
+                profile_id: *profile,
+                binding_revision: *binding,
+            })
+        } else {
+            None
+        };
+        let existing_source = load_poll_state_in_tx(&mut *conn, owner_id, &account)
+            .await?
+            .and_then(|state| state.source);
+        if existing_source == desired {
+            continue;
+        }
+        match desired {
+            Some(source) => {
+                let update =
+                    set_poll_source_in_tx(&mut *conn, owner_id, &account, source, now).await?;
+                changed |= update.changed;
+            }
+            None => {
+                let Some(row) =
+                    fetch_state_for_update_in_tx(&mut *conn, owner_id, &account).await?
+                else {
+                    continue;
+                };
+                if row.source_machine_id.is_none() {
+                    continue;
+                }
+                if let Some(outstanding) = row.outstanding_attempt {
+                    sqlx::query(
+                        "update go_usage_poll_state
+                            set source_machine_id=null, source_profile_id=null,
+                                source_binding_revision=null, outstanding_attempt=null,
+                                attempt_machine_id=null, attempt_profile_id=null,
+                                attempt_binding_revision=null, attempt_connection_id=null,
+                                attempt_restore_generation=null, attempt_started_at=null,
+                                attempt_reply_deadline=null, attempt_cutoff=null,
+                                last_failure_at=$4, last_failure_attempt=$5,
+                                last_failure_code='source_changed',
+                                last_failure_retry_after_seconds=null,
+                                pending_refresh=false, next_due_at=null, updated_at=$4
+                          where owner_id=$1 and provider=$2 and account=$3",
+                    )
+                    .bind(owner_id)
+                    .bind(PROVIDER)
+                    .bind(&account)
+                    .bind(now)
+                    .bind(outstanding)
+                    .execute(&mut *conn)
+                    .await?;
+                } else {
+                    sqlx::query(
+                        "update go_usage_poll_state
+                            set source_machine_id=null, source_profile_id=null,
+                                source_binding_revision=null, pending_refresh=false,
+                                next_due_at=null, updated_at=$4
+                          where owner_id=$1 and provider=$2 and account=$3",
+                    )
+                    .bind(owner_id)
+                    .bind(PROVIDER)
+                    .bind(&account)
+                    .bind(now)
+                    .execute(&mut *conn)
+                    .await?;
+                }
+                emit_pair_invalidated_if_named_in_tx(
+                    &mut *conn,
+                    owner_id,
+                    &account,
+                    Uuid::now_v7(),
+                )
+                .await?;
+                changed = true;
+            }
+        }
+    }
+    Ok(changed)
 }
 
 /// Прочитать последний авторитетный снимок пары для допуска и показа.

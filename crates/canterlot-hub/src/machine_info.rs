@@ -298,7 +298,7 @@ pub async fn apply_report_with_origin(
     let origin_registry = origin.registry;
     let mut report = report.clone();
     replace_nul(&mut report);
-    crate::db::in_tx(pool, move |conn| {
+    let result = crate::db::in_tx::<(Vec<Uuid>, bool), sqlx::Error, _>(pool, move |conn| {
         Box::pin(async move {
     crate::conversations::lock_owner(&mut *conn, owner_id).await?;
     machine(&mut *conn, owner_id, machine_id).await?;
@@ -307,12 +307,42 @@ pub async fn apply_report_with_origin(
             .is_some_and(|connection_id| registry.connection_id(machine_id) != Some(connection_id))
     {
         // Старый поток управления не переписывает состояние после принятия нового.
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     }
     let now = Utc::now();
+    let mut previous_declared_accounts: Vec<String> = Vec::new();
+    let mut previous_source_signature: Vec<(String, Uuid, Uuid, String, i64)> = Vec::new();
+    let mut previous_launch_signature: Vec<(String, String, Uuid, Uuid, String, i64)> = Vec::new();
     if let Some(restore_generation) =
         crate::go_declarations::load_installation_restore_generation_in_tx(&mut *conn).await?
     {
+        previous_declared_accounts = sqlx::query_scalar(
+            "select s.account from go_profile_sources s join machines m on m.id=s.machine_id
+              where m.owner_id=$1 and s.machine_id=$2 order by s.account",
+        )
+        .bind(owner_id)
+        .bind(machine_id)
+        .fetch_all(&mut *conn)
+        .await?;
+        previous_source_signature = sqlx::query_as(
+            "select s.account, s.profile_id, s.binding_revision, s.source_state, s.account_revision
+               from go_profile_sources s join machines m on m.id=s.machine_id
+              where m.owner_id=$1 and s.machine_id=$2 order by s.account",
+        )
+        .bind(owner_id)
+        .bind(machine_id)
+        .fetch_all(&mut *conn)
+        .await?;
+        previous_launch_signature = sqlx::query_as(
+            "select l.harness, l.account, l.profile_id, l.binding_revision,
+                    l.catalog_state, l.catalog_generation
+               from go_launch_declarations l join machines m on m.id=l.machine_id
+              where m.owner_id=$1 and l.machine_id=$2 order by l.harness, l.account",
+        )
+        .bind(owner_id)
+        .bind(machine_id)
+        .fetch_all(&mut *conn)
+        .await?;
         crate::go_declarations::apply_report_declarations_in_tx(
             &mut *conn,
             owner_id,
@@ -324,6 +354,69 @@ pub async fn apply_report_with_origin(
             now,
         )
         .await?;
+    }
+    let poll_changed = crate::go_usage::reconcile_declared_sources_in_tx(
+        &mut *conn,
+        owner_id,
+        machine_id,
+        &previous_declared_accounts,
+        now,
+    )
+    .await?;
+    let current_source_signature: Vec<(String, Uuid, Uuid, String, i64)> = sqlx::query_as(
+        "select s.account, s.profile_id, s.binding_revision, s.source_state, s.account_revision
+           from go_profile_sources s join machines m on m.id=s.machine_id
+          where m.owner_id=$1 and s.machine_id=$2 order by s.account",
+    )
+    .bind(owner_id)
+    .bind(machine_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let current_launch_signature: Vec<(String, String, Uuid, Uuid, String, i64)> = sqlx::query_as(
+        "select l.harness, l.account, l.profile_id, l.binding_revision,
+                l.catalog_state, l.catalog_generation
+           from go_launch_declarations l join machines m on m.id=l.machine_id
+          where m.owner_id=$1 and l.machine_id=$2 order by l.harness, l.account",
+    )
+    .bind(owner_id)
+    .bind(machine_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    if previous_source_signature != current_source_signature
+        || previous_launch_signature != current_launch_signature
+    {
+        let mut accounts = std::collections::BTreeSet::new();
+        for (account, _, _, _, _) in previous_source_signature
+            .iter()
+            .chain(current_source_signature.iter())
+        {
+            accounts.insert(account.clone());
+        }
+        for (_, account, _, _, _, _) in previous_launch_signature
+            .iter()
+            .chain(current_launch_signature.iter())
+        {
+            accounts.insert(account.clone());
+        }
+        for account in accounts {
+            if canterlot_proto::limits::valid_account(&account)
+                && crate::quota_lifecycle::is_named_pair_in_tx(
+                    &mut *conn,
+                    owner_id,
+                    "opencode",
+                    &account,
+                )
+                .await?
+            {
+                crate::limits::emit_pair_invalidated(
+                    &mut *conn,
+                    owner_id,
+                    &account,
+                    correlation_id,
+                )
+                .await?;
+            }
+        }
     }
     let previous: Vec<(Uuid, String, String, String)> = sqlx::query_as(
         "select c.id,c.harness,coalesce(h.title,'Неизвестный харнесс'),coalesce(h.provider,'')
@@ -770,10 +863,16 @@ pub async fn apply_report_with_origin(
     }
     crate::limits::emit_offered_changed(&mut *conn, owner_id, &offered, correlation_id).await?;
     emit(&mut *conn,owner_id,"machine_report_updated",json!({"machine_id":machine_id,"worker_version":report.worker_version,"capabilities":capabilities,"limits_ok":report.max_attachment_bytes==MAX_ATTACHMENT_BYTES&&report.max_attachments_per_input as usize==MAX_ATTACHMENTS_PER_INPUT,"home_dir":(!report.home_dir.is_empty()).then_some(&report.home_dir),"missing_harnesses":missing}),correlation_id).await?;
-    Ok(released)
+    let declarations_changed = previous_source_signature != current_source_signature
+        || previous_launch_signature != current_launch_signature;
+    Ok((released, poll_changed || declarations_changed))
         })
     })
-    .await
+    .await?;
+    if result.1 {
+        crate::go_usage::notify_poll_demand();
+    }
+    Ok(result.0)
 }
 /// Метка харнесса, которую отчёт делает сохранённой. Воркер с учётными записями всегда
 /// называет метку явно, в том числе `owner`; пустая метка значит воркер старше учётных

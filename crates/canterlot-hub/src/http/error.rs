@@ -180,6 +180,8 @@ error_codes! {
     LimitSettingsInvalid => "limit_settings_invalid", 422, Browser, Never, "Некорректные пороги лимитов";
     LimitSourcesInvalid => "limit_sources_invalid", 422, Browser, Never, "Некорректная привязка источников лимитов";
     LimitSourcesConflict => "limit_sources_conflict", 409, Browser, AfterCondition, "Источники лимитов изменились, обновите данные";
+    GoAccountsInvalid => "go_accounts_invalid", 422, Browser, Never, "Некорректный запрос источников OpenCode Go";
+    GoAccountsConflict => "go_accounts_conflict", 409, Browser, AfterCondition, "Состояние источников OpenCode Go изменилось, обновите данные";
     ProviderBillingInvalid => "provider_billing_invalid", 422, Browser, Never, "Некорректный день оплаты";
     RoutingPolicyInvalid => "routing_policy_invalid", 422, Browser, Never, "Некорректная политика маршрутизации";
     RoutingPolicyConflict => "routing_policy_conflict", 409, Browser, AfterCondition, "Политика уже изменена";

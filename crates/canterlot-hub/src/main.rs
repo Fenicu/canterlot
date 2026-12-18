@@ -810,6 +810,7 @@ async fn serve(
     .with_thresholds(canterlot_hub::activity::Thresholds::from(&activity))
     .with_blobs(blobs.clone())
     .with_cloud(cloud.clone());
+    let go_usage_poll = go_usage_poll_config(canterlot_proto::release::ReleaseGates::RELEASE);
     let mut state =
         grpc::HubGrpc::new(pool.clone(), registry.clone(), installation, timers.clone())
             .with_blob_store(blobs.clone())
@@ -821,6 +822,7 @@ async fn serve(
             .with_activity(&activity)
             .with_dispatcher(dispatcher.clone())
             .with_cloud(cloud.clone())
+            .with_go_usage_poll(go_usage_poll.clone())
             .with_enroll(enroll_settings.clone());
     state.ingest = std::sync::Arc::new(
         ingest::Ingest::new(pool.clone())
@@ -853,7 +855,11 @@ async fn serve(
         release_check: Some(release_check.clone()),
         cloud: cloud.clone(),
         secrets_ready: None,
-        go_usage_poll: None,
+        go_usage_poll: go_usage_poll.map(|config| canterlot_hub::go_usage::GoUsageBackground {
+            config,
+            limits: std::sync::Arc::new(limits.clone()),
+            restore_generation: installation.restore_generation,
+        }),
     });
     let root = tokio_util::sync::CancellationToken::new();
     let trigger = root.clone();
@@ -940,8 +946,41 @@ async fn serve(
     grpc_result
 }
 
+fn go_usage_poll_config(
+    release: canterlot_proto::release::ReleaseGates,
+) -> Option<canterlot_hub::go_usage::GoUsageSchedulerConfig> {
+    release
+        .go_declarations()
+        .then(canterlot_hub::go_usage::GoUsageSchedulerConfig::default)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn go_usage_poll_config_follows_release_gate_and_same_option_is_wired() {
+        assert!(
+            super::go_usage_poll_config(canterlot_proto::release::ReleaseGates::RELEASE).is_none()
+        );
+        assert!(
+            super::go_usage_poll_config(
+                canterlot_proto::release::ReleaseGates::tests_with_go_declarations()
+            )
+            .is_some()
+        );
+        let source = include_str!("main.rs");
+        let start = source.find("async fn serve(").expect("serve function");
+        let rest = &source[start..];
+        let end = rest
+            .find("\nfn go_usage_poll_config(")
+            .expect("helper after serve");
+        let serve = &rest[..end];
+        assert!(serve.contains("let go_usage_poll = go_usage_poll_config("));
+        assert!(serve.contains(".with_go_usage_poll(go_usage_poll.clone())"));
+        let forbidden = ["with_go_usage_poll", "(Some("].concat();
+        assert!(!serve.contains(&forbidden));
+        assert!(serve.contains("go_usage_poll: go_usage_poll.map("));
+    }
+
     /// Всё, что хаб делает с базой в `serve` до начала обслуживания, должно быть либо
     /// миграциями из `MIGRATOR` (их видит манифест выката), либо перечислено здесь, а
     /// файлы этих вызовов — в `MIGRATION_CODE` у `scripts/deploy/fastpath-classify.py`.

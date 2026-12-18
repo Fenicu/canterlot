@@ -1749,6 +1749,86 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/go-accounts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get__api_v1_go_accounts"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/go-accounts/conversion/confirm": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["post__api_v1_go_accounts_conversion_confirm"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/go-accounts/conversion/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["post__api_v1_go_accounts_conversion_preview"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/go-accounts/{account}/permissions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: operations["put__api_v1_go_accounts__account__permissions"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/go-selection-settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: operations["put__api_v1_go_selection_settings"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/groups": {
         parameters: {
             query?: never;
@@ -4220,7 +4300,7 @@ export interface components {
             scope: components["schemas"]["ErrorScope"];
         };
         /** @enum {string} */
-        ErrorCode: "unauthenticated" | "invalid_credentials" | "too_many_attempts" | "session_revoked" | "session_expired" | "reauth_required" | "wrong_password" | "qr_expired" | "qr_approvals_exhausted" | "passkey_rejected" | "no_passkeys" | "passkeys_unavailable" | "origin_rejected" | "invalid_request" | "invalid_offset" | "not_found" | "method_not_allowed" | "idempotency_conflict" | "draft_revision_conflict" | "stale_revision" | "decision_conflict" | "request_not_open" | "decision_invalid" | "cloud_hours_out_of_range" | "resource_limit" | "not_implemented" | "too_many_requests" | "db_unavailable" | "internal" | "queue_full" | "conversation_closed" | "execution_already_live" | "invalid_state" | "not_pending" | "schedule_time_out_of_range" | "too_many_scheduled" | "schedule_invalid" | "schedule_revision_conflict" | "machine_not_found" | "machine_unavailable" | "machine_is_runner" | "machine_not_pending" | "ca_unavailable" | "enroll_endpoint_missing" | "system_conversation" | "machine_offline" | "changed_on_disk" | "too_large" | "invalid_encoding" | "symlink" | "not_regular" | "outside_root" | "parent_missing" | "create_not_allowed" | "session_not_running" | "not_open" | "not_delivered" | "limit" | "capability_missing" | "limits_mismatch" | "harness_unknown" | "harness_auth_required" | "model_unknown" | "model_not_in_catalog" | "effort_not_allowed" | "permission_mode_unknown" | "codex_sandbox_unavailable" | "settings_midsession_unsupported" | "profile_unknown" | "workdir_not_allowed" | "resume_harness_unsupported" | "group_not_found" | "group_name_taken" | "archive_active" | "conversation_deleted" | "conversation_live" | "attachment_not_ready" | "attachment_not_uploadable" | "attachment_unsupported" | "attachment_unavailable" | "offset_mismatch" | "upload_in_progress" | "checksum_mismatch" | "attachment_conflict" | "preset_not_found" | "preset_builtin" | "preset_revision_conflict" | "preset_title_taken" | "preset_limit_reached" | "preset_invalid" | "message_snippet_not_found" | "message_snippet_revision_conflict" | "message_snippet_title_taken" | "message_snippet_limit_reached" | "message_snippet_invalid" | "spawn_whitelist_invalid" | "limit_settings_invalid" | "limit_sources_invalid" | "limit_sources_conflict" | "provider_billing_invalid" | "routing_policy_invalid" | "routing_policy_conflict" | "task_type_unknown" | "no_executor_available" | "machine_busy" | "not_delegated" | "worktree_removed" | "worktree_not_removed" | "too_many_terms" | "term_empty" | "term_too_long" | "duplicate_term" | "version_conflict" | "looks_like_secret" | "subject_exists" | "domain_full" | "bad_level" | "not_latest" | "not_enabled" | "unavailable" | "running" | "half_updated" | "downgrade_refused" | "unknown_release" | "no_restore" | "environment_mismatch" | "low_disk" | "verify_failed" | "file_dropped" | "prepare_timeout" | "updater_rejected" | "benchmarks_refresh_too_soon" | "benchmarks_budget_low" | "benchmarks_disabled";
+        ErrorCode: "unauthenticated" | "invalid_credentials" | "too_many_attempts" | "session_revoked" | "session_expired" | "reauth_required" | "wrong_password" | "qr_expired" | "qr_approvals_exhausted" | "passkey_rejected" | "no_passkeys" | "passkeys_unavailable" | "origin_rejected" | "invalid_request" | "invalid_offset" | "not_found" | "method_not_allowed" | "idempotency_conflict" | "draft_revision_conflict" | "stale_revision" | "decision_conflict" | "request_not_open" | "decision_invalid" | "cloud_hours_out_of_range" | "resource_limit" | "not_implemented" | "too_many_requests" | "db_unavailable" | "internal" | "queue_full" | "conversation_closed" | "execution_already_live" | "invalid_state" | "not_pending" | "schedule_time_out_of_range" | "too_many_scheduled" | "schedule_invalid" | "schedule_revision_conflict" | "machine_not_found" | "machine_unavailable" | "machine_is_runner" | "machine_not_pending" | "ca_unavailable" | "enroll_endpoint_missing" | "system_conversation" | "machine_offline" | "changed_on_disk" | "too_large" | "invalid_encoding" | "symlink" | "not_regular" | "outside_root" | "parent_missing" | "create_not_allowed" | "session_not_running" | "not_open" | "not_delivered" | "limit" | "capability_missing" | "limits_mismatch" | "harness_unknown" | "harness_auth_required" | "model_unknown" | "model_not_in_catalog" | "effort_not_allowed" | "permission_mode_unknown" | "codex_sandbox_unavailable" | "settings_midsession_unsupported" | "profile_unknown" | "workdir_not_allowed" | "resume_harness_unsupported" | "group_not_found" | "group_name_taken" | "archive_active" | "conversation_deleted" | "conversation_live" | "attachment_not_ready" | "attachment_not_uploadable" | "attachment_unsupported" | "attachment_unavailable" | "offset_mismatch" | "upload_in_progress" | "checksum_mismatch" | "attachment_conflict" | "preset_not_found" | "preset_builtin" | "preset_revision_conflict" | "preset_title_taken" | "preset_limit_reached" | "preset_invalid" | "message_snippet_not_found" | "message_snippet_revision_conflict" | "message_snippet_title_taken" | "message_snippet_limit_reached" | "message_snippet_invalid" | "spawn_whitelist_invalid" | "limit_settings_invalid" | "limit_sources_invalid" | "limit_sources_conflict" | "go_accounts_invalid" | "go_accounts_conflict" | "provider_billing_invalid" | "routing_policy_invalid" | "routing_policy_conflict" | "task_type_unknown" | "no_executor_available" | "machine_busy" | "not_delegated" | "worktree_removed" | "worktree_not_removed" | "too_many_terms" | "term_empty" | "term_too_long" | "duplicate_term" | "version_conflict" | "looks_like_secret" | "subject_exists" | "domain_full" | "bad_level" | "not_latest" | "not_enabled" | "unavailable" | "running" | "half_updated" | "downgrade_refused" | "unknown_release" | "no_restore" | "environment_mismatch" | "low_disk" | "verify_failed" | "file_dropped" | "prepare_timeout" | "updater_rejected" | "benchmarks_refresh_too_soon" | "benchmarks_budget_low" | "benchmarks_disabled";
         /** @description Детали ответа владельцу; содержимое решения не должно попадать в журналы ошибок. */
         ErrorDetails: {
             /** @description Разбор кандидатов маршрута (`no_executor_available`): не текст в `reason`. */
@@ -4411,11 +4491,235 @@ export interface components {
             /** @description У какого-то хода фактов нет или они обрезаны. */
             partial: boolean;
         };
-        /**
-         * @description Типизированный сбой прямого опроса без ключей, путей и текста ответа.
-         * @enum {string}
-         */
+        GoAccountBlockerView: {
+            code: string;
+            harness?: string | null;
+            /** Format: uuid */
+            machine_id?: string | null;
+            message: string;
+        };
+        /** @enum {string} */
+        GoAccountEvidenceView: "none" | "trial" | "published";
+        GoAccountPermissionsBody: {
+            auto_enabled: boolean;
+            /** Format: int64 */
+            base_revision: number;
+            delegates_allowed: boolean;
+        };
+        GoAccountPermissionsView: {
+            auto_enabled: boolean;
+            delegates_allowed: boolean;
+            /** Format: int64 */
+            revision: number;
+        };
+        GoAccountPollView: {
+            /**
+             * Format: int64
+             * @description Возраст последнего успешного снимка по часам хаба, секунды.
+             */
+            age_seconds?: number | null;
+            fetched_at?: string | null;
+            in_flight: boolean;
+            last_failure?: components["schemas"]["GoPollFailureView"] | null;
+            last_failure_at?: string | null;
+            last_good_retained: boolean;
+            received_at?: string | null;
+            /** Format: int32 */
+            retry_after_seconds?: number | null;
+            started_at?: string | null;
+        };
+        /** @enum {string} */
+        GoAccountStatus: "ready" | "conflicted" | "missing" | "stale";
+        GoAccountView: {
+            account: string;
+            blockers: components["schemas"]["GoAccountBlockerView"][];
+            consumers: components["schemas"]["GoConsumerView"][];
+            evidence: components["schemas"]["GoAccountEvidenceView"];
+            legacy_scopes: components["schemas"]["GoLegacyScopeView"][];
+            lifecycle: components["schemas"]["GoPairLifecycleView"];
+            permissions: components["schemas"]["GoAccountPermissionsView"];
+            poll: components["schemas"]["GoAccountPollView"];
+            sources: components["schemas"]["GoDeclaredSourceView"][];
+            status: components["schemas"]["GoAccountStatus"];
+            windows?: components["schemas"]["GoAccountWindowsView"] | null;
+        };
+        GoAccountWindowsView: {
+            five_hour?: components["schemas"]["GoWindowView"] | null;
+            monthly?: components["schemas"]["GoWindowView"] | null;
+            weekly?: components["schemas"]["GoWindowView"] | null;
+        };
+        GoAccountsView: {
+            accounts: components["schemas"]["GoAccountView"][];
+            notice: string;
+            turn_cost: components["schemas"]["GoTurnCostView"];
+        };
+        GoCatalogExpectationView: {
+            /** Format: int64 */
+            generation: number;
+            harness: string;
+        };
+        GoConsumerView: {
+            /** Format: int64 */
+            account_revision: number;
+            /** Format: uuid */
+            binding_revision: string;
+            /** Format: int64 */
+            catalog_generation: number;
+            catalog_state: string;
+            harness: string;
+            /** Format: uuid */
+            machine_id: string;
+            machine_name: string;
+            models: components["schemas"]["GoModelEffortView"][];
+            /** Format: uuid */
+            profile_id: string;
+        };
+        GoConversionAffectedChatView: {
+            /** Format: uuid */
+            conversation_id: string;
+            harness: string;
+            /** Format: uuid */
+            machine_id: string;
+            machine_name?: string | null;
+            model: string;
+            title: string;
+        };
+        GoConversionAffectedRuleView: {
+            group_kind: string;
+            harness: string;
+            /** Format: uuid */
+            machine_id: string;
+            provider_group: string;
+            /** Format: int64 */
+            revision: number;
+            target_account?: string | null;
+            target_kind: string;
+            target_subscription?: string | null;
+        };
+        GoConversionAffectedScheduleView: {
+            enabled: boolean;
+            name: string;
+            /** Format: int64 */
+            revision: number;
+            /** Format: uuid */
+            schedule_id: string;
+        };
+        GoConversionAffectedView: {
+            chats: components["schemas"]["GoConversionAffectedChatView"][];
+            rules: components["schemas"]["GoConversionAffectedRuleView"][];
+            schedules: components["schemas"]["GoConversionAffectedScheduleView"][];
+        };
+        GoConversionConfirmBody: {
+            account: string;
+            /** Format: uuid */
+            confirmation_id: string;
+            expected: components["schemas"]["GoConversionExpectedView"];
+            kind: components["schemas"]["GoConversionKind"];
+            preview_id: string;
+        };
+        GoConversionExpectedView: {
+            launches: components["schemas"]["GoCatalogExpectationView"][];
+            legacy_scopes: components["schemas"]["GoLegacyScopeView"][];
+            lifecycle_updated_at?: string | null;
+            /** Format: int64 */
+            permission_revision: number;
+            /** Format: uuid */
+            polling_machine_id: string;
+            /** Format: int64 */
+            snapshot_attempt?: number | null;
+            snapshot_hub_started_at?: string | null;
+            /** Format: int64 */
+            source_account_revision?: number | null;
+            /** Format: uuid */
+            source_binding_revision?: string | null;
+            /** Format: uuid */
+            source_profile_id?: string | null;
+            /** Format: int64 */
+            turn_cost_revision: number;
+        };
+        /** @enum {string} */
+        GoConversionKind: "fresh" | "conversion";
+        GoConversionPreviewBody: {
+            account: string;
+            kind: components["schemas"]["GoConversionKind"];
+            legacy_scopes?: components["schemas"]["GoLegacyScopeView"][];
+            /** Format: uuid */
+            polling_machine_id: string;
+        };
+        GoConversionPreviewView: {
+            account: string;
+            affected: components["schemas"]["GoConversionAffectedView"];
+            blockers: components["schemas"]["GoAccountBlockerView"][];
+            /** Format: uuid */
+            confirmation_id: string;
+            expected: components["schemas"]["GoConversionExpectedView"];
+            kind: components["schemas"]["GoConversionKind"];
+            legacy_scopes: components["schemas"]["GoLegacyScopeView"][];
+            notice: string;
+            /** Format: uuid */
+            polling_machine_id: string;
+            polling_machine_name?: string | null;
+            preview_id: string;
+            required_legacy_scopes: components["schemas"]["GoLegacyScopeView"][];
+            status: components["schemas"]["GoAccountStatus"];
+        };
+        GoDeclaredSourceView: {
+            /** Format: int64 */
+            account_revision: number;
+            /** Format: uuid */
+            binding_revision: string;
+            /** Format: uuid */
+            machine_id: string;
+            machine_name: string;
+            /** Format: uuid */
+            profile_id: string;
+            source_state: string;
+        };
+        GoLegacyScopeView: {
+            harness: string;
+            /** Format: uuid */
+            machine_id: string;
+            machine_name?: string | null;
+        };
+        GoModelEffortView: {
+            default_effort: string;
+            efforts: string[];
+            model: string;
+        };
+        /** @enum {string} */
+        GoPairLifecycleMode: "legacy" | "named";
+        GoPairLifecycleView: {
+            converted_at?: string | null;
+            mode: components["schemas"]["GoPairLifecycleMode"];
+            origin?: string | null;
+            /** Format: uuid */
+            polling_machine_id?: string | null;
+            polling_machine_name?: string | null;
+            updated_at?: string | null;
+        };
+        /** @enum {string} */
         GoPollFailureView: "no_key" | "unauthorized" | "access_not_confirmed" | "rate_limited" | "unavailable" | "invalid_response" | "binding_conflict";
+        GoTurnCostBody: {
+            /** Format: int64 */
+            base_revision: number;
+            /** Format: int32 */
+            turn_cost: number;
+        };
+        GoTurnCostView: {
+            /** Format: int64 */
+            revision: number;
+            /** Format: int32 */
+            turn_cost: number;
+        };
+        /** @enum {string} */
+        GoWindowStatusView: "ok" | "rate_limited";
+        GoWindowView: {
+            observed_at: string;
+            resets_at?: string | null;
+            status?: components["schemas"]["GoWindowStatusView"] | null;
+            /** Format: int32 */
+            used_permille: number;
+        };
         GoalBody: {
             /** @description `set`, `clear`, `pause` или `resume`. */
             action: string;
@@ -14566,6 +14870,283 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RangeResponse"];
+                };
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get__api_v1_go_accounts: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Источники, права и готовность именованных пар OpenCode Go */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GoAccountsView"];
+                };
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    post__api_v1_go_accounts_conversion_confirm: {
+        parameters: {
+            query?: never;
+            header: {
+                "Idempotency-Key": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GoConversionConfirmBody"];
+            };
+        };
+        responses: {
+            /** @description Пара зарегистрирована или переведена, возвращён обновлённый обзор */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GoAccountsView"];
+                };
+            };
+            /** @description Предпросмотр устарел или есть препятствие */
+            409: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Негодное подтверждение */
+            422: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    post__api_v1_go_accounts_conversion_preview: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GoConversionPreviewBody"];
+            };
+        };
+        responses: {
+            /** @description Предпросмотр перевода или новой пары без изменений */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GoConversionPreviewView"];
+                };
+            };
+            /** @description Состояние изменилось */
+            409: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Негодная цель */
+            422: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    put__api_v1_go_accounts__account__permissions: {
+        parameters: {
+            query?: never;
+            header: {
+                "Idempotency-Key": string;
+            };
+            path: {
+                account: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GoAccountPermissionsBody"];
+            };
+        };
+        responses: {
+            /** @description Постоянные права пары сохранены */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GoAccountPermissionsView"];
+                };
+            };
+            /** @description Ревизия прав устарела */
+            409: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Негодный запрос прав */
+            422: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    put__api_v1_go_selection_settings: {
+        parameters: {
+            query?: never;
+            header: {
+                "Idempotency-Key": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GoTurnCostBody"];
+            };
+        };
+        responses: {
+            /** @description Стоимость хода Авто сохранена */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GoTurnCostView"];
+                };
+            };
+            /** @description Ревизия настройки устарела */
+            409: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Негодная стоимость хода */
+            422: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
             /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
