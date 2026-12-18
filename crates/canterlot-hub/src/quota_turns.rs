@@ -844,23 +844,23 @@ pub async fn turn_workload_in_tx(
             "invalid turn workload pair".into(),
         ));
     }
-    let covered: i64 = sqlx::query_scalar(
-        "select coalesce((select covered_completion_seq from go_usage_poll_state
-                           where owner_id=$1 and provider=$2 and account=$3), 0)",
+    // Завершённые платные ходы считаются по устойчивым границам пары: строки
+    // назначений исчезают при уборке разговора, а разница счётчиков сохраняет
+    // неотражённую нагрузку до покрывающего снимка без двойного учёта.
+    let counters: (i64, i64) = sqlx::query_as(
+        "select completion_seq, covered_completion_seq from go_usage_poll_state
+          where owner_id=$1 and provider=$2 and account=$3",
     )
     .bind(owner_id)
     .bind(&pair.subscription)
     .bind(&pair.account)
-    .fetch_one(&mut *conn)
-    .await?;
-    let row: (i64, i64, i64, i64) = sqlx::query_as(
+    .fetch_optional(&mut *conn)
+    .await?
+    .unwrap_or((0, 0));
+    let row: (i64, i64, i64) = sqlx::query_as(
         "select
            count(*) filter (
              where billing='paid' and state in ('assigned','active','uncertain')
-           )::bigint,
-           count(*) filter (
-             where billing='paid' and state='completed'
-               and completion_seq is not null and completion_seq > $4
            )::bigint,
            count(*) filter (
              where billing='free' and state in ('assigned','active','uncertain')
@@ -874,14 +874,14 @@ pub async fn turn_workload_in_tx(
     .bind(owner_id)
     .bind(&pair.subscription)
     .bind(&pair.account)
-    .bind(covered)
     .fetch_one(&mut *conn)
     .await?;
+    let awaiting_reflection = counters.0.saturating_sub(counters.1);
     Ok(TurnWorkload {
         active_paid: u64::try_from(row.0).unwrap_or(u64::MAX),
-        awaiting_reflection_paid: u64::try_from(row.1).unwrap_or(u64::MAX),
-        free: u64::try_from(row.2).unwrap_or(u64::MAX),
-        uncertain_paid: u64::try_from(row.3).unwrap_or(u64::MAX),
+        awaiting_reflection_paid: u64::try_from(awaiting_reflection).unwrap_or(u64::MAX),
+        free: u64::try_from(row.1).unwrap_or(u64::MAX),
+        uncertain_paid: u64::try_from(row.2).unwrap_or(u64::MAX),
     })
 }
 
