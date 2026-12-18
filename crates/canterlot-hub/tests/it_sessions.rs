@@ -38,8 +38,12 @@ mod event_schema;
 mod events;
 #[path = "it/forwarded_attachment_delete.rs"]
 mod forwarded_attachment_delete;
+#[path = "it/go_named_blocks.rs"]
+mod go_named_blocks;
 #[path = "it/go_named_outcome.rs"]
 mod go_named_outcome;
+#[path = "it/go_named_steer.rs"]
+mod go_named_steer;
 #[path = "it/go_owner_chat.rs"]
 mod go_owner_chat;
 #[path = "it/go_usage_poll.rs"]
