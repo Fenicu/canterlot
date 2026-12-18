@@ -128,7 +128,7 @@ impl Fx {
             "update machines
                 set capabilities=array['pilot_v1','instructions_v1','session_tools_v1',
                                        'go_execution_v1','memory_scope_v1','send_now_v1'],
-                    allowed_roots='[\"/tmp\"]', memory_work_roots='[\"/tmp\"]',
+                    allowed_roots='[\"/tmp\"]', memory_work_roots='[]'::jsonb,
                     availability='available', limits_ok=true, worktree_root='/data/worktrees'
               where id=$1",
         )
