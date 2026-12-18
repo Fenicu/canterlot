@@ -948,14 +948,9 @@ async fn one_time_approval_is_narrow_and_revocation_is_not_revived() -> TestResu
     assert_eq!(state, "revoked");
     f.save_permissions(ACC_A, true, true).await?;
     let mut tx = canterlot_hub::db::begin(&f.pool).await?;
-    let replayed = go_policy::decide_explicit_approval_in_tx(
-        &mut tx,
-        f.owner,
-        pending,
-        true,
-        Utc::now(),
-    )
-    .await;
+    let replayed =
+        go_policy::decide_explicit_approval_in_tx(&mut tx, f.owner, pending, true, Utc::now())
+            .await;
     tx.rollback().await?;
     assert!(
         replayed.is_err(),
@@ -1001,15 +996,14 @@ async fn transmitted_and_ambiguous_work_is_not_cancelled() -> TestResult {
     let pool = testkit::db().await;
     let f = Fx::new(pool).await?;
     f.save_permissions(ACC_A, true, true).await?;
-    let placed = f
-        .place(
-            &[AccountIntent::Auto],
-            Actor::Owner,
-            None,
-        )
-        .await?;
+    let placed = f.place(&[AccountIntent::Auto], Actor::Owner, None).await?;
     let start_command = placed.created.execution.as_ref().expect("start").command_id;
-    let execution_id = placed.created.execution.as_ref().expect("start").execution_id;
+    let execution_id = placed
+        .created
+        .execution
+        .as_ref()
+        .expect("start")
+        .execution_id;
     activate_execution(&f.pool, execution_id).await?;
     sqlx::query(
         "update commands set delivery_state='completed', completed_at=coalesce(completed_at,now()),
@@ -1089,12 +1083,11 @@ async fn auto_card_opened_before_off_on_is_not_applied() -> TestResult {
     f.decide_allow(request).await?;
     f.run_job("spawn").await?;
     let _ = f.run_job("spawn_close").await;
-    let children: i64 = sqlx::query_scalar(
-        "select count(*) from conversations where parent_conversation_id=$1",
-    )
-    .bind(f.parent)
-    .fetch_one(&f.pool)
-    .await?;
+    let children: i64 =
+        sqlx::query_scalar("select count(*) from conversations where parent_conversation_id=$1")
+            .bind(f.parent)
+            .fetch_one(&f.pool)
+            .await?;
     assert_eq!(
         children, 0,
         "the old pending automatic spawn card must not start after re-enable"
@@ -1131,20 +1124,17 @@ async fn queued_auto_launch_opened_before_off_on_is_not_started() -> TestResult 
         .map_err(|error| format!("{}: {}", error.code.as_str(), error.message))?;
     assert_eq!(queued["status"], "queued", "{queued}");
     let queue_id: Uuid = serde_json::from_value(queued["queue_id"].clone())?;
-    let children_before: i64 = sqlx::query_scalar(
-        "select count(*) from conversations where parent_conversation_id=$1",
-    )
-    .bind(f.parent)
-    .fetch_one(&f.pool)
-    .await?;
+    let children_before: i64 =
+        sqlx::query_scalar("select count(*) from conversations where parent_conversation_id=$1")
+            .bind(f.parent)
+            .fetch_one(&f.pool)
+            .await?;
     f.save_permissions(ACC_A, false, true).await?;
     f.save_permissions(ACC_A, true, true).await?;
-    sqlx::query(
-        "update spawn_queue set not_before=now()-interval '1 second' where id=$1",
-    )
-    .bind(queue_id)
-    .execute(&f.pool)
-    .await?;
+    sqlx::query("update spawn_queue set not_before=now()-interval '1 second' where id=$1")
+        .bind(queue_id)
+        .execute(&f.pool)
+        .await?;
     let job = ClaimedJob {
         id: Uuid::now_v7(),
         kind: JobKind::SessionTask,
@@ -1188,12 +1178,11 @@ async fn queued_auto_launch_opened_before_off_on_is_not_started() -> TestResult 
             .await?;
     assert_eq!(state, "failed");
     assert!(child.is_none());
-    let children_after: i64 = sqlx::query_scalar(
-        "select count(*) from conversations where parent_conversation_id=$1",
-    )
-    .bind(f.parent)
-    .fetch_one(&f.pool)
-    .await?;
+    let children_after: i64 =
+        sqlx::query_scalar("select count(*) from conversations where parent_conversation_id=$1")
+            .bind(f.parent)
+            .fetch_one(&f.pool)
+            .await?;
     assert_eq!(children_after, children_before);
     Ok(())
 }
