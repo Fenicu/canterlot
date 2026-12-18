@@ -265,6 +265,9 @@ pub struct PiAdapter {
     transport_failed: bool,
     /// Текущая модель принимает картинки; `None` — Pi не назвал вход модели.
     model_images: Option<bool>,
+    /// Именованная смена модели/усилия не доказана или не восстановлена:
+    /// процесс больше не получает ввод, пока не подтверждён его выход.
+    go_switch_unusable: bool,
     /// Брокер MCP этого исполнения: сокет, секрет и вызовы инструментов canterlot.
     broker: Option<Broker>,
     /// Чем запускать relay; по умолчанию — текущий бинарник воркера.
@@ -360,6 +363,7 @@ impl PiAdapter {
             compacting: false,
             transport_failed: false,
             model_images: None,
+            go_switch_unusable: false,
             broker: None,
             relay_executable: None,
             delegate_mcp: Vec::new(),
@@ -1887,7 +1891,301 @@ impl PiAdapter {
         }
     }
 
+    fn named_state_matches(state: &Value, model: &str, effort: &str) -> bool {
+        Self::state_model(state) == model
+            && (effort.is_empty()
+                || state
+                    .get("thinkingLevel")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    == effort)
+    }
+
+    fn commit_proven_named_state(
+        &mut self,
+        model: &str,
+        effort: &str,
+        previous_images: Option<bool>,
+        state: &Value,
+    ) {
+        self.model = model.to_owned();
+        let actual_effort = state
+            .get("thinkingLevel")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        self.effort = if actual_effort.is_empty() {
+            effort.to_owned()
+        } else {
+            actual_effort.to_owned()
+        };
+        self.model_images = state
+            .get("model")
+            .and_then(Self::images_of_model)
+            .or(previous_images)
+            .or(self.model_images);
+        if let Some(translator) = self.translator.as_mut() {
+            translator.set_model(model);
+        }
+    }
+
+    fn fail_named_switch_closed(&mut self) {
+        if self.go_switch_unusable {
+            return;
+        }
+        self.go_switch_unusable = true;
+        self.stop_process();
+        self.diagnostic("settings_restore_failed", true);
+    }
+
+    async fn prove_named_state(
+        &mut self,
+        model: &str,
+        requested_effort: Option<&str>,
+    ) -> Result<Value, &'static str> {
+        let state = self.get_state().await.map_err(|_| "settings_not_applied")?;
+        if Self::state_model(&state) != model {
+            return Err("settings_not_applied");
+        }
+        if let Some(effort) = requested_effort.filter(|effort| !effort.is_empty())
+            && state
+                .get("thinkingLevel")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                != effort
+        {
+            return Err("settings_not_applied");
+        }
+        Ok(state)
+    }
+
+    /// Восстановление после отказа/недоказанной смены всегда начинается с
+    /// положительного чтения состояния, а не со сравнения кэша: изменённый
+    /// процесс мог не совпасть с прежним кэшем. Неопределённый ответ на
+    /// изменение не перепроверяется гонящимся чтением — процесс закрывается
+    /// насовсем до доказанного выхода.
+    async fn recover_named_switch(
+        &mut self,
+        previous_model: &str,
+        previous_effort: &str,
+        previous_images: Option<bool>,
+    ) -> bool {
+        if self.go_switch_unusable {
+            return false;
+        }
+        let Ok(state) = self.get_state().await else {
+            self.fail_named_switch_closed();
+            return false;
+        };
+        if Self::named_state_matches(&state, previous_model, previous_effort) {
+            self.commit_proven_named_state(
+                previous_model,
+                previous_effort,
+                previous_images,
+                &state,
+            );
+            return true;
+        }
+        let model_ok = Self::state_model(&state) == previous_model;
+        let effort_ok = previous_effort.is_empty()
+            || state
+                .get("thinkingLevel")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                == previous_effort;
+        if !model_ok {
+            let Some((provider, model_id)) = Self::split_model(previous_model) else {
+                self.fail_named_switch_closed();
+                return false;
+            };
+            match self
+                .request(
+                    "set_model",
+                    json!({"provider": provider, "modelId": model_id}),
+                )
+                .await
+            {
+                Ok(_) | Err(rpc::RpcError::Refused(_)) => {}
+                Err(_) => {
+                    self.fail_named_switch_closed();
+                    return false;
+                }
+            }
+        }
+        if !previous_effort.is_empty() && (!model_ok || !effort_ok) {
+            match self
+                .request("set_thinking_level", json!({"level": previous_effort}))
+                .await
+            {
+                Ok(_) | Err(rpc::RpcError::Refused(_)) => {}
+                Err(_) => {
+                    self.fail_named_switch_closed();
+                    return false;
+                }
+            }
+        }
+        let Ok(state) = self.get_state().await else {
+            self.fail_named_switch_closed();
+            return false;
+        };
+        if !Self::named_state_matches(&state, previous_model, previous_effort) {
+            self.fail_named_switch_closed();
+            return false;
+        }
+        self.commit_proven_named_state(previous_model, previous_effort, previous_images, &state);
+        true
+    }
+
     async fn apply_settings(
+        &mut self,
+        change: Option<&SettingsChange>,
+        group: &dyn Containment,
+    ) -> Result<(), &'static str> {
+        if self.go_profile.is_some() {
+            self.apply_named_settings(change, group).await
+        } else {
+            self.apply_settings_inner(change, group).await
+        }
+    }
+
+    async fn apply_named_settings(
+        &mut self,
+        change: Option<&SettingsChange>,
+        group: &dyn Containment,
+    ) -> Result<(), &'static str> {
+        let Some(change) = change else {
+            return Ok(());
+        };
+        if self.go_switch_unusable {
+            return Err("settings_not_applied");
+        }
+        if let Some(binding) = &self.go_profile
+            && let Some(model) = change.model.as_deref()
+            && !binding.allows_model(model)
+        {
+            return Err(go_profile::MODEL_DISALLOWED);
+        }
+        if let Some(mode) = change.permission_mode.as_deref() {
+            let parsed = RunMode::parse(mode).ok_or("settings_not_applied")?;
+            if self.mode.tightens_to(parsed) {
+                match self.invalidate_open(false).await {
+                    Ok(closed) => {
+                        for request_id in closed {
+                            self.events.push_back(AdapterEvent::RequestClosed {
+                                request_id,
+                                reason: "mode_changed".into(),
+                            });
+                        }
+                    }
+                    Err(_) => {
+                        self.stop_process();
+                        return Err("settings_not_applied");
+                    }
+                }
+            }
+            let generation = self
+                .write_control(parsed)
+                .map_err(|_| "settings_not_applied")?;
+            self.control_generation = generation;
+            self.invalidate_live_catalog();
+            self.mode = parsed;
+            self.gate.set_policy(parsed, generation);
+            if let Some(translator) = self.translator.as_mut() {
+                translator.set_mode(parsed);
+            }
+        }
+        if let Some(change_instructions) = change.instructions.as_ref() {
+            let applied = self
+                .spec
+                .as_ref()
+                .map(|spec| &spec.instructions)
+                .is_some_and(|current| current.same_effect(change_instructions));
+            if !applied {
+                self.restart_for_instructions(change, group).await?;
+            }
+        }
+        let requested_model = change.model.clone().filter(|model| !model.is_empty());
+        let requested_effort = change.effort.clone().filter(|effort| !effort.is_empty());
+        let target_model = requested_model.unwrap_or_else(|| self.model.clone());
+        let target_effort = requested_effort
+            .clone()
+            .unwrap_or_else(|| self.effort.clone());
+        let model_moved = !target_model.is_empty() && target_model != self.model;
+        let effort_moved = requested_effort
+            .as_deref()
+            .is_some_and(|effort| effort != self.effort);
+        if !model_moved && !effort_moved {
+            return Ok(());
+        }
+        let previous_model = self.model.clone();
+        let previous_effort = self.effort.clone();
+        let previous_images = self.model_images;
+        if model_moved {
+            let Some((provider, model_id)) = Self::split_model(&target_model) else {
+                return Err("settings_not_applied");
+            };
+            let provider = provider.to_owned();
+            let model_id = model_id.to_owned();
+            match self
+                .request(
+                    "set_model",
+                    json!({"provider": provider, "modelId": model_id}),
+                )
+                .await
+            {
+                Ok(_) => {}
+                Err(rpc::RpcError::Refused(_)) => {
+                    let _ = self
+                        .recover_named_switch(&previous_model, &previous_effort, previous_images)
+                        .await;
+                    return Err("settings_not_applied");
+                }
+                Err(_) => {
+                    self.fail_named_switch_closed();
+                    return Err("settings_not_applied");
+                }
+            }
+        }
+        if !target_effort.is_empty() && (model_moved || effort_moved) {
+            match self
+                .request("set_thinking_level", json!({"level": target_effort}))
+                .await
+            {
+                Ok(_) => {}
+                Err(rpc::RpcError::Refused(_)) => {
+                    let _ = self
+                        .recover_named_switch(&previous_model, &previous_effort, previous_images)
+                        .await;
+                    return Err("settings_not_applied");
+                }
+                Err(_) => {
+                    self.fail_named_switch_closed();
+                    return Err("settings_not_applied");
+                }
+            }
+        }
+        match self
+            .prove_named_state(&target_model, requested_effort.as_deref())
+            .await
+        {
+            Ok(state) => {
+                self.commit_proven_named_state(
+                    &target_model,
+                    &target_effort,
+                    previous_images,
+                    &state,
+                );
+                Ok(())
+            }
+            Err(reason) => {
+                let _ = self
+                    .recover_named_switch(&previous_model, &previous_effort, previous_images)
+                    .await;
+                Err(reason)
+            }
+        }
+    }
+
+    async fn apply_settings_inner(
         &mut self,
         change: Option<&SettingsChange>,
         group: &dyn Containment,
@@ -2037,12 +2335,30 @@ impl PiAdapter {
         self.clear_late_prompt();
         // Доказательство прежнего хода новому вводу не достаётся.
         self.clear_settled_candidate();
+        let previous_model_for_switch = self.model.clone();
+        let previous_effort_for_switch = self.effort.clone();
+        let previous_images_for_switch = self.model_images;
         if let Err(reason) = self.apply_settings(input.settings.as_ref(), group).await {
             return TransmitOutcome::Rejected(reason.into());
         }
+        let named_go = self.go_profile.is_some();
         let body = match input::prompt_frame(input, self.attach_images()) {
             Ok(body) => body,
-            Err(reason) => return TransmitOutcome::Rejected(reason.into()),
+            Err(reason) => {
+                if named_go
+                    && (self.model != previous_model_for_switch
+                        || self.effort != previous_effort_for_switch)
+                {
+                    let _ = self
+                        .recover_named_switch(
+                            &previous_model_for_switch,
+                            &previous_effort_for_switch,
+                            previous_images_for_switch,
+                        )
+                        .await;
+                }
+                return TransmitOutcome::Rejected(reason.into());
+            }
         };
         let id = input::proof_id(input.command_id, input.attempt);
         // Имя команды берётся из отправляемого кадра, а не из исходного текста:
@@ -2055,7 +2371,7 @@ impl PiAdapter {
         if let Some(translator) = self.translator.as_mut() {
             translator.begin_run(input.command_id);
         }
-        match self.request_prompt(&id, body, watch.as_deref()).await {
+        let outcome = match self.request_prompt(&id, body, watch.as_deref()).await {
             Ok((reply, command_failed)) => {
                 let disposition = reply
                     .get("disposition")
@@ -2108,7 +2424,14 @@ impl PiAdapter {
                         if let Some(translator) = self.translator.as_mut() {
                             translator.abandon_run();
                         }
-                        TransmitOutcome::Rejected("pi_disposition_unknown".into())
+                        if named_go {
+                            // Ответ с неизвестным disposition не доказывает
+                            // отсутствие передачи: не откатываем модель и не
+                            // повторяем ввод, оставляя исход неопределённым.
+                            TransmitOutcome::Undetermined
+                        } else {
+                            TransmitOutcome::Rejected("pi_disposition_unknown".into())
+                        }
                     }
                 }
             }
@@ -2155,7 +2478,24 @@ impl PiAdapter {
                 }
                 TransmitOutcome::Undetermined
             }
+        };
+        if named_go
+            && matches!(&outcome, TransmitOutcome::Rejected(_))
+            && (self.model != previous_model_for_switch
+                || self.effort != previous_effort_for_switch)
+        {
+            let restored = self
+                .recover_named_switch(
+                    &previous_model_for_switch,
+                    &previous_effort_for_switch,
+                    previous_images_for_switch,
+                )
+                .await;
+            if !restored {
+                return TransmitOutcome::Rejected("settings_not_applied".into());
+            }
         }
+        outcome
     }
 
     /// Кандидат доказательства перед передачей: только покойный процесс с
@@ -3822,15 +4162,46 @@ impl Adapter for PiAdapter {
         (evidence.attempt() == attempt).then(|| settled::late_evidence_of(&evidence))
     }
 
+    fn authorize_go_switch(&mut self, model: &str) -> Result<(), &'static str> {
+        match self.go_profile.as_mut() {
+            Some(binding) => binding.allow_model(model),
+            None => Err(go_profile::MODEL_DISALLOWED),
+        }
+    }
+
     fn validate_transmission(&self, input: &Transmission) -> Result<(), &'static str> {
-        if let Some(binding) = &self.go_profile
-            && let Some(model) = input
+        if let Some(binding) = &self.go_profile {
+            if self.go_switch_unusable {
+                return Err("settings_not_applied");
+            }
+            if let Some(model) = input
                 .settings
                 .as_ref()
                 .and_then(|change| change.model.as_deref())
-            && !binding.allows_model(model)
-        {
-            return Err(go_profile::MODEL_DISALLOWED);
+                && !binding.allows_model(model)
+            {
+                return Err(go_profile::MODEL_DISALLOWED);
+            }
+            let moved = input.settings.as_ref().is_some_and(|change| {
+                change
+                    .model
+                    .as_deref()
+                    .is_some_and(|model| model != self.model)
+                    || change
+                        .effort
+                        .as_deref()
+                        .is_some_and(|effort| effort != self.effort)
+            });
+            if moved
+                && (self.running
+                    || self.compacting
+                    || self.manual_compact.is_some()
+                    || self.finishing.is_some()
+                    || self.gate.has_open()
+                    || self.aborting.load(std::sync::atomic::Ordering::Relaxed))
+            {
+                return Err("settings_not_applied");
+            }
         }
         input::prompt_frame(input, self.attach_images()).map(|_| ())
     }
@@ -3857,6 +4228,9 @@ impl Adapter for PiAdapter {
         if self.proc.is_none() || self.exited {
             return TransmitOutcome::Undetermined;
         }
+        if self.go_profile.is_some() && self.go_switch_unusable {
+            return TransmitOutcome::Rejected("settings_not_applied".into());
+        }
         // Начало хода делает снимок каталога чужим ещё до первого кадра Pi.
         self.invalidate_live_catalog();
         self.transmit_inner(input, group).await
@@ -3869,6 +4243,9 @@ impl Adapter for PiAdapter {
     ) -> DecisionOutcome {
         if self.proc.is_none() || self.exited {
             return DecisionOutcome::NotApplied("request_not_pending".into());
+        }
+        if self.go_profile.is_some() && self.go_switch_unusable {
+            return DecisionOutcome::NotApplied("settings_not_applied".into());
         }
         let allowed = match decision {
             DecisionPayload::Permission {
@@ -3980,6 +4357,9 @@ impl Adapter for PiAdapter {
     async fn steer(&mut self, input: &Transmission) -> SteerOutcome {
         if self.proc.is_none() || self.exited {
             return SteerOutcome::Undetermined;
+        }
+        if self.go_profile.is_some() && self.go_switch_unusable {
+            return SteerOutcome::Rejected("settings_not_applied".into());
         }
         // Вливание в ход несовместимо со снимком каталога по построению.
         self.invalidate_live_catalog();

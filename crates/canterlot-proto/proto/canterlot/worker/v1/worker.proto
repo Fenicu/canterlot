@@ -159,7 +159,34 @@ message ControlUp {
     // коррелированный результат опроса мимо заменяемого слота `LimitsReport`.
     // Поле 28 оставлено свободным.
     GoUsagePollResult go_usage_poll_result = 29;
+    // Только при согласованной возможности `go_execution_v1`: типизированный
+    // исход обработки именованной команды воркером. Непостоянное сообщение:
+    // в журнал не пишется и после переподключения не повторяется.
+    NamedGoCommandOutcome named_go_command_outcome = 30;
   }
+}
+
+// Исход обработки именованной команды Go на воркере. Приватные данные и
+// содержимое команды в сообщение не входят; идентификаторы сверяются хабом
+// с точной машиной, соединением, поколением восстановления и попыткой.
+enum NamedGoCommandOutcomeKind {
+  NAMED_GO_COMMAND_OUTCOME_KIND_UNSPECIFIED = 0;
+  NAMED_GO_COMMAND_OUTCOME_KIND_ADMITTED = 1;
+  NAMED_GO_COMMAND_OUTCOME_KIND_DUPLICATE = 2;
+  NAMED_GO_COMMAND_OUTCOME_KIND_STALE = 3;
+  NAMED_GO_COMMAND_OUTCOME_KIND_REJECTED = 4;
+  NAMED_GO_COMMAND_OUTCOME_KIND_COLLISION = 5;
+  NAMED_GO_COMMAND_OUTCOME_KIND_DROPPED_INVALID_ID = 6;
+}
+
+message NamedGoCommandOutcome {
+  string command_id = 1;
+  uint32 dispatch_attempt = 2;
+  string restore_generation = 3;
+  string connection_id = 4;
+  NamedGoCommandOutcomeKind kind = 5;
+  // Закрытый короткий код причины только для REJECTED; иначе пусто.
+  string reason = 6;
 }
 
 // Запрос каталога активного исполнения. Идентификаторы чеканит хаб и сверяет

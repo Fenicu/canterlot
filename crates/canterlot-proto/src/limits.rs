@@ -3,8 +3,8 @@ use prost::Message;
 use crate::worker::v1::{
     Command, ContentBlock, GoExecutionBinding, GoInput, GoPricing, GoStart, GoSteer, GoUsagePoll,
     GoUsagePollFailure, GoUsagePollFailureCode, GoUsagePollResult, GoUsagePollSuccess,
-    GoUsagePollWindow, GoUsageWindowStatus, JournalRecords, SettingsOverride, command,
-    content_block,
+    GoUsagePollWindow, GoUsageWindowStatus, JournalRecords, NamedGoCommandOutcome,
+    NamedGoCommandOutcomeKind, SettingsOverride, command, content_block,
 };
 
 /// Учётная запись лимитов по умолчанию: её несёт всё, что не назвало другую.
@@ -103,6 +103,110 @@ pub fn valid_go_steer(value: &GoSteer) -> bool {
         return false;
     };
     valid_go_binding(binding) && valid_go_settings(binding, steer.settings.as_ref())
+}
+
+/// Закрытый список коротких причин отказа именованной команде Go. Неизвестная
+/// причина сворачивается к общему отказу, чтобы провод и журнал не получили
+/// недоверенную строку.
+pub const NAMED_GO_REJECTION_REASON_CODES: &[&str] = &[
+    "already_transmitted",
+    "unsupported_command",
+    "capability_missing",
+    "resource_limit",
+    "generation_mismatch",
+    "stale_generation",
+    "execution_closed",
+    "hub_capability_missing",
+    "harness_unavailable",
+    "workdir_not_allowed",
+    "workdir_not_canonical",
+    "attachment_unavailable",
+    "resume_transcript_missing",
+    "supervisor_start_failed",
+    "fork_failed",
+    "unknown_profile",
+    "go_profile_account_invalid",
+    "go_profile_harness_invalid",
+    "go_profile_confirmation_required",
+    "go_profile_key_missing",
+    "go_profile_key_too_large",
+    "go_profile_key_invalid",
+    "go_profile_key_interactive",
+    "go_profile_already_exists",
+    "go_profile_source_duplicate",
+    "go_profile_not_found",
+    "go_profile_revision_stale",
+    "go_profile_rotation_busy",
+    "go_profile_commit_uncertain",
+    "go_profile_state_invalid",
+    "go_profile_config_invalid",
+    "go_profile_source_missing",
+    "go_profile_source_changed",
+    "go_profile_source_linked",
+    "go_profile_source_overpermissive",
+    "go_opencode_harness_disabled",
+    "go_opencode_profile_mismatch",
+    "go_opencode_identity_invalid",
+    "go_opencode_state_invalid",
+    "go_opencode_lock_timeout",
+    "go_opencode_warmup_failed",
+    "go_opencode_warmup_aborted",
+    "go_opencode_warmup_crashed",
+    "go_opencode_warmup_identity_changed",
+    "go_opencode_draining",
+    "go_profile_binding_invalid",
+    "go_profile_model_disallowed",
+    "go_profile_model_switch_unsupported",
+    "go_profile_model_not_in_catalog",
+    "go_profile_effort_unsupported",
+    "go_profile_session_mismatch",
+    "go_profile_projection_failed",
+    "go_profile_harness_disabled",
+    "go_profile_private_tmpfs_required",
+    "go_registry_adapter_conflict",
+    "go_profile_config_missing",
+];
+
+pub fn valid_named_go_rejection_reason(reason: &str) -> bool {
+    NAMED_GO_REJECTION_REASON_CODES.contains(&reason)
+}
+
+pub fn normalize_named_go_rejection_reason(reason: &str) -> &'static str {
+    NAMED_GO_REJECTION_REASON_CODES
+        .iter()
+        .copied()
+        .find(|known| *known == reason)
+        .unwrap_or("unsupported_command")
+}
+
+/// Верхняя граница закодированного исхода именованной команды.
+pub const MAX_NAMED_GO_COMMAND_OUTCOME_BYTES: usize = 512;
+
+/// Структурная проверка исхода именованной команды: канонические
+/// идентификаторы, известный вид, причина только у отказа из закрытого списка.
+pub fn valid_named_go_command_outcome(outcome: &NamedGoCommandOutcome) -> bool {
+    let kind = match NamedGoCommandOutcomeKind::try_from(outcome.kind) {
+        Ok(kind) => kind,
+        Err(_) => return false,
+    };
+    if outcome.encoded_len() > MAX_NAMED_GO_COMMAND_OUTCOME_BYTES
+        || !valid_go_pin_uuid(&outcome.command_id)
+        || !valid_go_pin_uuid(&outcome.restore_generation)
+        || !valid_go_pin_uuid(&outcome.connection_id)
+        || outcome.dispatch_attempt == 0
+        || i32::try_from(outcome.dispatch_attempt).is_err()
+    {
+        return false;
+    }
+    match kind {
+        NamedGoCommandOutcomeKind::Unspecified => false,
+        NamedGoCommandOutcomeKind::Rejected => valid_named_go_rejection_reason(&outcome.reason),
+        NamedGoCommandOutcomeKind::Admitted
+        | NamedGoCommandOutcomeKind::Duplicate
+        | NamedGoCommandOutcomeKind::Stale
+        | NamedGoCommandOutcomeKind::Collision
+        | NamedGoCommandOutcomeKind::DroppedInvalidId => outcome.reason.is_empty(),
+    }
 }
 
 /// Верхняя безопасная граница представимого времени провода: 9999-12-31T23:59:59.999Z.

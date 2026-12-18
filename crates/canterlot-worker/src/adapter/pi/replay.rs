@@ -113,6 +113,19 @@ struct Options {
     compact_other_rpc: bool,
     /// Начать ручное сжатие и сразу выйти, не закрывая эпизод.
     compact_exit_after_start: bool,
+    /// Номер вызова `set_model` (с единицы), на котором двойник лжёт об
+    /// успехе: отвечает запрошенной моделью, не меняя состояние.
+    lie_model_call: Option<u32>,
+    /// Номер вызова `set_model`, на котором двойник меняет модель, но не
+    /// отвечает (поздний/потерянный ответ).
+    lost_model_reply_call: Option<u32>,
+    /// Номер вызова `set_model`, на котором двойник меняет модель и затем
+    /// отвечает отказом.
+    mutate_refuse_model_call: Option<u32>,
+    /// Отказать только в первом `prompt`, последующие пропускать.
+    prompt_refused_once: bool,
+    /// Ответить на `prompt` успехом с неизвестным disposition.
+    prompt_unknown_disposition: bool,
     /// После первого обработанного запроса закрыть stdin, оставив stdout живым:
     /// ждём подключения к `break-release.sock`, затем заменяем процесс.
     break_stdin_gate: Option<PathBuf>,
@@ -174,6 +187,20 @@ fn parse_options(args: &[String]) -> Options {
             "--compact-exit-after-start" => options.compact_exit_after_start = true,
             "--break-stdin-gate" => options.break_stdin_gate = Some(value(index).into()),
             "--prompt-refused" => options.prompt_refused = true,
+            "--prompt-refused-once" => options.prompt_refused_once = true,
+            "--prompt-unknown-disposition" => options.prompt_unknown_disposition = true,
+            "--lie-model-call" => {
+                options.lie_model_call = value(index).parse().ok();
+                index += 1;
+            }
+            "--lost-model-reply-call" => {
+                options.lost_model_reply_call = value(index).parse().ok();
+                index += 1;
+            }
+            "--mutate-refuse-model-call" => {
+                options.mutate_refuse_model_call = value(index).parse().ok();
+                index += 1;
+            }
             "--text-only-model" => options.text_only_model = true,
             "--no-relay" => options.no_relay = true,
             "--fail-once" => options.fail_once = Some(value(index).into()),
@@ -221,6 +248,8 @@ struct Fake {
     /// Пропуск барьера `compact` уже дан один раз.
     compact_gate_released: bool,
     stdin_broken: bool,
+    set_model_calls: u32,
+    prompt_refused_once_done: bool,
 }
 
 impl Fake {
@@ -558,13 +587,23 @@ impl Fake {
         }
         match kind.as_str() {
             "prompt" => {
-                if self.options.prompt_refused {
+                let refuse_once =
+                    self.options.prompt_refused_once && !self.prompt_refused_once_done;
+                if self.options.prompt_refused || refuse_once {
+                    if refuse_once {
+                        self.prompt_refused_once_done = true;
+                    }
                     self.refuse(
                         &id,
                         "prompt",
                         "Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.",
                     )
                     .await;
+                    return true;
+                }
+                if self.options.prompt_unknown_disposition {
+                    self.respond(&id, "prompt", json!({"disposition": "mystery"}))
+                        .await;
                     return true;
                 }
                 if self.options.queued_prompt {
@@ -677,6 +716,8 @@ impl Fake {
                     .unwrap_or("m")
                     .to_owned();
                 let requested = format!("{provider}/{model_id}");
+                self.set_model_calls += 1;
+                let call = self.set_model_calls;
                 if self.options.missing_model.as_deref() == Some(requested.as_str())
                     && !self.options.resumed
                 {
@@ -684,17 +725,38 @@ impl Fake {
                         .await;
                     return true;
                 }
+                if self.options.lost_model_reply_call == Some(call) {
+                    self.model_provider = provider;
+                    self.model_id = model_id;
+                    return true;
+                }
+                let mutate_refuse = self.options.mutate_refuse_model_call == Some(call);
+                let lie_success = self.options.lie_model_call == Some(call);
                 let claim_only = self.options.model_mismatch
                     || (self.options.resumed && self.options.resumed_wrong_model)
                     || (self.options.resumed
-                        && self.options.missing_model.as_deref() == Some(requested.as_str()));
+                        && self.options.missing_model.as_deref() == Some(requested.as_str()))
+                    || mutate_refuse
+                    || lie_success;
                 if !claim_only {
                     self.model_provider = provider.clone();
                     self.model_id = model_id.clone();
                 }
+                if mutate_refuse {
+                    self.model_provider = provider;
+                    self.model_id = model_id;
+                    self.refuse(&id, "set_model", "synthetic refusal after mutation")
+                        .await;
+                    return true;
+                }
+                let (reply_provider, reply_id) = if lie_success {
+                    (provider, model_id)
+                } else {
+                    (self.model_provider.clone(), self.model_id.clone())
+                };
                 let model = json!({
-                    "provider": self.model_provider,
-                    "id": self.model_id,
+                    "provider": reply_provider,
+                    "id": reply_id,
                     "name": "Shared",
                     "api": "openai-completions",
                     "reasoning": true,
@@ -929,6 +991,8 @@ pub async fn main(args: Vec<String>) -> ExitCode {
         prompt_gate_released: false,
         compact_gate_released: false,
         stdin_broken: false,
+        set_model_calls: 0,
+        prompt_refused_once_done: false,
     };
     let replaced = project_replaces_canterlot();
     if !fake.options.no_relay && !replaced {

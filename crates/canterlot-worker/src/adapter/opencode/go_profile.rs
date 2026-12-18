@@ -267,6 +267,16 @@ impl GoProfileBinding {
         &self.allowed_models
     }
 
+    pub(crate) fn allow_model(&mut self, model: &str) -> Result<(), &'static str> {
+        if !valid_go_model(model) {
+            return Err(MODEL_DISALLOWED);
+        }
+        if !self.allowed_models.iter().any(|allowed| allowed == model) {
+            self.allowed_models.push(model.to_owned());
+        }
+        Ok(())
+    }
+
     pub(crate) fn layout(&self) -> DataLayout {
         DataLayout::for_profile(self.profile_root.clone())
     }

@@ -2531,7 +2531,7 @@ pub async fn drop_rejected_settings_in_tx(
 const SETTINGS_UNAVAILABLE: &str = "settings_unavailable";
 
 /// Причины отказа воркера, вызванные самими настройками ввода.
-pub const SETTINGS_REJECTION_REASONS: [&str; 7] = [
+pub const SETTINGS_REJECTION_REASONS: [&str; 11] = [
     SETTINGS_UNAVAILABLE,
     "effort_change_unsupported",
     "effort_change_failed",
@@ -2539,6 +2539,10 @@ pub const SETTINGS_REJECTION_REASONS: [&str; 7] = [
     "instructions_change_failed",
     "codex_home_failed",
     "codex_home_unusable",
+    "go_profile_model_disallowed",
+    "go_profile_model_switch_unsupported",
+    "go_profile_model_not_in_catalog",
+    "go_profile_effort_unsupported",
 ];
 
 /// Отклонённые воркером настройки снимаются с ожидания, иначе каждый следующий ввод

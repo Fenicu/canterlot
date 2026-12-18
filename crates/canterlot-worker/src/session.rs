@@ -34,7 +34,7 @@ use crate::{
     attachments::{AttachmentSource, ChunkStream, FetchError},
     config::{ConfigError, ConfigErrorCategory, WorkerConfig, read_token},
     exec::{
-        ExecutionManager, MAX_SESSION_CATALOGS_PER_MACHINE, SESSION_CATALOG_WAIT,
+        ExecutionManager, MAX_SESSION_CATALOGS_PER_MACHINE, NamedGoOutcome, SESSION_CATALOG_WAIT,
         SessionCatalogBinding, SjRelay, valid_session_catalog_request,
     },
     media::{MediaSink, PutError},
@@ -128,6 +128,47 @@ pub const CAPABILITY_MCP_SERVERS_V1: &str = "mcp_servers_v1";
 pub const CAPABILITY_MCP_CONFIG_V1: &str = "mcp_config_v1";
 /// Именованное исполнение Go; объявляется только явным тестовым рубильником.
 pub const CAPABILITY_GO_EXECUTION_V1: &str = "go_execution_v1";
+
+/// Безопасное представление исхода именованной команды для хаба: только класс и
+/// закрытый код причины, без квитанций и содержимого команды.
+fn named_go_outcome_kind(
+    outcome: NamedGoOutcome,
+) -> Option<(NamedGoCommandOutcomeKind, Option<&'static str>)> {
+    use NamedGoCommandOutcomeKind as Kind;
+    Some(match outcome {
+        NamedGoOutcome::NotNamed => return None,
+        NamedGoOutcome::Admitted => (Kind::Admitted, None),
+        NamedGoOutcome::Duplicate => (Kind::Duplicate, None),
+        NamedGoOutcome::Stale => (Kind::Stale, None),
+        NamedGoOutcome::Rejected { reason } => (Kind::Rejected, Some(reason)),
+        NamedGoOutcome::Collision => (Kind::Collision, None),
+        NamedGoOutcome::DroppedInvalidId => (Kind::DroppedInvalidId, None),
+    })
+}
+
+/// Собрать и проверить исход до очереди отправки: испорченный ID, чужие
+/// идентификаторы соединения/поколения или вне диапазона попытка не занимают
+/// ограниченную очередь и не задерживают прогресс сеанса.
+fn named_go_outcome_message(
+    outcome: NamedGoOutcome,
+    command_id: String,
+    dispatch_attempt: u32,
+    restore_generation: &str,
+    connection_id: Uuid,
+) -> Option<ControlUp> {
+    let (kind, reason) = named_go_outcome_kind(outcome)?;
+    let message = NamedGoCommandOutcome {
+        command_id,
+        dispatch_attempt,
+        restore_generation: restore_generation.to_owned(),
+        connection_id: connection_id.to_string(),
+        kind: kind as i32,
+        reason: reason.unwrap_or_default().to_owned(),
+    };
+    canterlot_proto::limits::valid_named_go_command_outcome(&message).then_some(ControlUp {
+        msg: Some(control_up::Msg::NamedGoCommandOutcome(message)),
+    })
+}
 
 /// Согласование именованного опроса Go ещё не включено: возможность не объявляется.
 #[cfg(not(test))]
@@ -3150,6 +3191,9 @@ impl Worker {
         let mut heartbeat_at = Instant::now() + self.config.timers.heartbeat;
         let journal_id = cursor.journal_id;
         let mut commands = VecDeque::new();
+        // Непостоянные типизированные исходы именованных команд: ограничены,
+        // пока не отправлены, приём новых команд приостанавливается.
+        let mut named_go_outcomes: VecDeque<ControlUp> = VecDeque::new();
         let mut store_ack: Option<u64> = None;
         let mut dirty = true;
         let cj_grown = self.store.cj_grown();
@@ -3341,8 +3385,13 @@ impl Worker {
         let limits_source = self.limits_source.clone();
         type StoreFuture = Pin<Box<dyn Future<Output = Result<StoreReply, WorkerError>> + Send>>;
         let mut operation: Option<StoreFuture> = None;
-        type ExecutionFuture<'a> =
-            Pin<Box<dyn Future<Output = Result<(), WorkerError>> + Send + 'a>>;
+        type ExecutionFuture<'a> = Pin<
+            Box<
+                dyn Future<Output = Result<Option<(NamedGoOutcome, String, u32)>, WorkerError>>
+                    + Send
+                    + 'a,
+            >,
+        >;
         let mut execution_operation: Option<ExecutionFuture<'_>> = None;
         // Команда могла быть принята в хранилище (квитанция CommandStored уже
         // ушла в хаб), но прошлый сеанс оборвался до передачи её исполнению.
@@ -3791,6 +3840,7 @@ impl Worker {
                     })));
                     dirty = false;
                 } else if execution_operation.is_none()
+                    && named_go_outcomes.len() < 32
                     && let Some(command) = replay.pop_front().or_else(|| commands.pop_front())
                 {
                     operation = Some(Box::pin(self.store.call(move |slot| {
@@ -3837,6 +3887,7 @@ impl Worker {
                 || runners_outbound.is_some()
                 || watch_outbound.is_some()
                 || report_outbound.is_some()
+                || !named_go_outcomes.is_empty()
                 || range_outbound.is_some()
                 || (ready_batch.is_some() && pending_batches.len() < 8);
             tokio::select! {
@@ -4150,12 +4201,18 @@ impl Worker {
                                 // исполнению; цикл сеанса при этом продолжает работу.
                                 #[cfg(test)]
                                 let gate = self.command_gate.clone();
+                                let command_id = command.command_id.clone();
+                                let dispatch_attempt = command.dispatch_attempt;
                                 execution_operation = Some(Box::pin(async move {
                                     #[cfg(test)]
                                     if let Some(gate) = gate {
                                         gate.notified().await;
                                     }
-                                    manager.handle(*command, accept).await.map_err(|_| WorkerError::Execution)
+                                    let outcome = manager
+                                        .handle_with_outcome(*command, accept)
+                                        .await
+                                        .map_err(|_| WorkerError::Execution)?;
+                                    Ok(Some((outcome, command_id, dispatch_attempt)))
                                 }));
                             }
                         },
@@ -4172,7 +4229,24 @@ impl Worker {
                 }
                 result = async { execution_operation.as_mut().unwrap().await }, if execution_operation.is_some() => {
                     execution_operation = None;
-                    result?;
+                    if let Some((outcome, command_id, dispatch_attempt)) = result?
+                        && named_go_enabled
+                    {
+                        if let Some(message) = named_go_outcome_message(
+                            outcome,
+                            command_id,
+                            dispatch_attempt,
+                            &accepted.restore_generation,
+                            connection_id,
+                        ) {
+                            named_go_outcomes.push_back(message);
+                        } else if !matches!(outcome, NamedGoOutcome::NotNamed) {
+                            tracing::debug!(
+                                kind = "named_go_outcome_dropped_invalid",
+                                "named go outcome rejected before enqueue"
+                            );
+                        }
+                    }
                     dirty = true;
                 }
                 progress = go_poll_lane.wait_progress(), if go_poll_lane.needs_poll() => {
@@ -4181,6 +4255,7 @@ impl Worker {
                 permit = tx.reserve(), if can_send => {
                     let permit = permit.map_err(|_| WorkerError::Transport)?;
                     let mut message = if let Some(message) = heartbeat_outbound.take() { message }
+                    else if let Some(message)=named_go_outcomes.pop_front() {message}
                     else if let Some(message)=machine_outbound.take() {message}
                     else if let Some(message)=go_poll::take_named_or_legacy(&mut go_poll_lane, &mut limits_outbound, &mut go_poll_take_limits) {message}
                     else if let Some(message)=suggest_outbound.take() {message}

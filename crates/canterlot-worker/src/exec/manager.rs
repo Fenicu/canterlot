@@ -3271,13 +3271,15 @@ impl Actor {
                     .await
             }
             Some(Kind::GoInput(go)) => {
+                let Some(start) = self.go_binding.as_ref() else {
+                    return reject(&self.shared, &command, "unsupported_command").await;
+                };
+                let Some(binding) = go.binding.as_ref() else {
+                    return reject(&self.shared, &command, "unsupported_command").await;
+                };
                 if !self.shared.go_execution.load(Ordering::SeqCst)
-                    || self.go_binding.is_none()
-                    || go.binding.as_ref() != self.go_binding.as_ref()
-                    || go
-                        .binding
-                        .as_ref()
-                        .is_none_or(|binding| !crate::go_execution::valid_binding_shape(binding))
+                    || !crate::go_execution::same_go_identity(start, binding)
+                    || !crate::go_execution::valid_binding_shape(binding)
                     || !canterlot_proto::limits::valid_go_input(&go)
                 {
                     return reject(&self.shared, &command, "unsupported_command").await;
@@ -3291,14 +3293,23 @@ impl Actor {
                     .await
             }
             Some(Kind::GoSteer(go)) => {
+                let Some(start) = self.go_binding.as_ref() else {
+                    return reject(&self.shared, &command, "unsupported_command").await;
+                };
+                let Some(binding) = go.binding.as_ref() else {
+                    return reject(&self.shared, &command, "unsupported_command").await;
+                };
+                let settings = go.steer.as_ref().and_then(|steer| steer.settings.as_ref());
                 if !self.shared.go_execution.load(Ordering::SeqCst)
-                    || self.go_binding.is_none()
-                    || go.binding.as_ref() != self.go_binding.as_ref()
-                    || go
-                        .binding
-                        .as_ref()
-                        .is_none_or(|binding| !crate::go_execution::valid_binding_shape(binding))
+                    || !crate::go_execution::same_go_identity(start, binding)
+                    || !crate::go_execution::valid_binding_shape(binding)
                     || !canterlot_proto::limits::valid_go_steer(&go)
+                    || settings.is_some_and(|settings| {
+                        !settings.model.is_empty()
+                            || !settings.effort.is_empty()
+                            || !settings.permission_mode.is_empty()
+                            || settings.instructions.is_some()
+                    })
                 {
                     return reject(&self.shared, &command, "unsupported_command").await;
                 }
@@ -3594,7 +3605,7 @@ impl Actor {
     ) -> Result<(), ExecError> {
         let (cid_text, attempt) = (command.command_id.clone(), command.dispatch_attempt);
         if named {
-            let Some(binding) = self.go_binding.clone() else {
+            let Some(binding) = crate::go_execution::command_binding(&command).cloned() else {
                 return reject(&self.shared, &command, "unsupported_command").await;
             };
             let already_handed = Uuid::parse_str(&cid_text)
@@ -3688,7 +3699,7 @@ impl Actor {
     ) -> Result<(), ExecError> {
         let id = Uuid::parse_str(&command.command_id).map_err(|_| ExecError::InvalidCommand)?;
         let message = if named {
-            let Some(binding) = self.go_binding.clone() else {
+            let Some(binding) = crate::go_execution::command_binding(&command).cloned() else {
                 return reject(&self.shared, &command, "unsupported_command").await;
             };
             down::Msg::GoDeliver(canterlot_proto::worker::ipc::GoDeliver {

@@ -6,7 +6,8 @@
 use super::{Bench, WAIT, instructions};
 use canterlot_worker::{
     adapter::{
-        Adapter, AdapterError, CloseMode, SettingsChange, StartSpec, Started, Transmission,
+        Adapter, AdapterError, AdapterEvent, CloseMode, SettingsChange, StartSpec, Started,
+        SteerOutcome, Transmission, TransmitOutcome,
         pi::{
             PiAdapter,
             go_profile::{self, GoProfileBinding},
@@ -2814,4 +2815,526 @@ async fn live_generation_blocks_rotation_and_stale_revision_is_refused_after_rec
     assert!(!old_key_leaked, "new projection exposed the old key");
     assert!(!fresh_agent.exists());
     assert!(Path::new(&old_session).is_file());
+}
+
+struct NamedSwitchHarness {
+    _root: TempDir,
+    _tmpfs: TmpfsRoot,
+    fx: NamedFixture,
+    profile: PublicProfile,
+    adapter: PiAdapter,
+    group: TreeContainment,
+}
+
+async fn start_named_switch(
+    flags: &str,
+    deadline: Duration,
+    script: Option<&str>,
+) -> NamedSwitchHarness {
+    let root = TempDir::new().unwrap();
+    let tmpfs = TmpfsRoot::new();
+    let fx = NamedFixture::prepare(root.path(), &tmpfs.path);
+    if let Some(script) = script {
+        fs::write(fx.root.join("script.jsonl"), script).unwrap();
+    }
+    if !flags.is_empty() {
+        fx.write_wrapper(flags);
+    }
+    let profile = create_profile(&fx.data, "alpha", &synthetic_key("switch-flow"));
+    let binding = binding(&fx.data, &profile, &[MODEL, OTHER_GO_MODEL]);
+    let group = TreeContainment::new().unwrap();
+    let mut adapter = PiAdapter::new(fx.cfg(), fx.exec.clone(), deadline)
+        .with_ready_wait(WAIT)
+        .with_data_dir(fx.data.clone())
+        .with_env(fx.base_env(&fx.tmpfs))
+        .with_go_profile(binding);
+    start_timeout(&mut adapter, &fx.spec(MODEL), &group)
+        .await
+        .expect("named Pi starts");
+    NamedSwitchHarness {
+        _root: root,
+        _tmpfs: tmpfs,
+        fx,
+        profile,
+        adapter,
+        group,
+    }
+}
+
+fn switch_transmission(text: &str, model: Option<&str>, effort: Option<&str>) -> Transmission {
+    Transmission {
+        command_id: Uuid::now_v7(),
+        attempt: 1,
+        text: text.into(),
+        files: Vec::new(),
+        settings: (model.is_some() || effort.is_some()).then(|| SettingsChange {
+            model: model.map(str::to_owned),
+            effort: effort.map(str::to_owned),
+            permission_mode: None,
+            instructions: None,
+        }),
+    }
+}
+
+fn switch_frames(fx: &NamedFixture) -> Vec<Value> {
+    fs::read_to_string(&fx.log)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|frame| frame.get("fake_pi_start").is_none())
+        .collect()
+}
+
+fn frame_model_ids(frames: &[Value]) -> Vec<String> {
+    frames
+        .iter()
+        .filter(|frame| frame.get("type").and_then(Value::as_str) == Some("set_model"))
+        .filter_map(|frame| frame.get("modelId").and_then(Value::as_str))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn frame_prompts(frames: &[Value]) -> Vec<String> {
+    frames
+        .iter()
+        .filter(|frame| frame.get("type").and_then(Value::as_str) == Some("prompt"))
+        .filter_map(|frame| frame.get("message").and_then(Value::as_str))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn position_of(frames: &[Value], wanted: impl Fn(&Value) -> bool) -> Option<usize> {
+    frames.iter().position(wanted)
+}
+
+async fn transmit_switch(
+    harness: &mut NamedSwitchHarness,
+    input: &Transmission,
+) -> TransmitOutcome {
+    tokio::time::timeout(WAIT, harness.adapter.transmit(input, &harness.group))
+        .await
+        .expect("transmit must finish")
+}
+
+#[tokio::test]
+async fn named_switch_proves_effective_state_before_prompt_even_without_effort() {
+    let mut harness = start_named_switch("", Duration::from_secs(10), None).await;
+    let before = switch_frames(&harness.fx).len();
+    let outcome = transmit_switch(
+        &mut harness,
+        &switch_transmission("switched", Some(OTHER_GO_MODEL), None),
+    )
+    .await;
+    assert!(
+        matches!(outcome, TransmitOutcome::Accepted(_)),
+        "unexpected transmit outcome"
+    );
+    let frames = &switch_frames(&harness.fx)[before..];
+    let model_at = position_of(frames, |frame| {
+        frame.get("type").and_then(Value::as_str) == Some("set_model")
+            && frame.get("modelId").and_then(Value::as_str) == Some("deepseek-v4-pro")
+    })
+    .expect("switch set_model");
+    let prompt_at = position_of(frames, |frame| {
+        frame.get("type").and_then(Value::as_str) == Some("prompt")
+            && frame.get("message").and_then(Value::as_str) == Some("switched")
+    })
+    .expect("switched prompt");
+    assert!(
+        frames[model_at + 1..prompt_at]
+            .iter()
+            .any(|frame| frame.get("type").and_then(Value::as_str) == Some("get_state")),
+        "switched prompt must be preceded by positive get_state proof"
+    );
+    close_timeout(&mut harness.adapter, &harness.group, CloseMode::Force).await;
+}
+
+#[tokio::test]
+async fn named_switch_lying_success_rejects_without_prompt_and_keeps_previous_model() {
+    let mut harness = start_named_switch("--lie-model-call 2", Duration::from_secs(10), None).await;
+    let outcome = transmit_switch(
+        &mut harness,
+        &switch_transmission("switch-liar", Some(OTHER_GO_MODEL), None),
+    )
+    .await;
+    match outcome {
+        TransmitOutcome::Rejected(reason) => assert_eq!(reason, "settings_not_applied"),
+        _ => panic!("lying success must be rejected"),
+    }
+    let plain = switch_transmission("after-liar", None, None);
+    assert!(matches!(
+        transmit_switch(&mut harness, &plain).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    let frames = switch_frames(&harness.fx);
+    assert!(
+        frame_prompts(&frames) == vec!["after-liar"],
+        "only the follow-up input may reach the provider"
+    );
+    assert!(
+        frame_model_ids(&frames) == vec!["deepseek-v4.1-flash", "deepseek-v4-pro"],
+        "model sequence must match the proven switch/restore path"
+    );
+    close_timeout(&mut harness.adapter, &harness.group, CloseMode::Force).await;
+}
+
+#[tokio::test]
+async fn named_switch_refused_after_mutation_restores_previous_verified_model() {
+    let mut harness = start_named_switch(
+        "--mutate-refuse-model-call 2",
+        Duration::from_secs(10),
+        None,
+    )
+    .await;
+    let outcome = transmit_switch(
+        &mut harness,
+        &switch_transmission("switch-refused", Some(OTHER_GO_MODEL), None),
+    )
+    .await;
+    match outcome {
+        TransmitOutcome::Rejected(reason) => assert_eq!(reason, "settings_not_applied"),
+        _ => panic!("mutated refusal must be rejected"),
+    }
+    assert!(matches!(
+        transmit_switch(
+            &mut harness,
+            &switch_transmission("after-refused", None, None)
+        )
+        .await,
+        TransmitOutcome::Accepted(_)
+    ));
+    let frames = switch_frames(&harness.fx);
+    assert!(
+        frame_prompts(&frames) == vec!["after-refused"],
+        "only the follow-up input may reach the provider"
+    );
+    assert!(
+        frame_model_ids(&frames)
+            == vec![
+                "deepseek-v4.1-flash",
+                "deepseek-v4-pro",
+                "deepseek-v4.1-flash"
+            ],
+        "model sequence must match the proven switch/restore path"
+    );
+    let pro_at = position_of(&frames, |frame| {
+        frame.get("type").and_then(Value::as_str) == Some("set_model")
+            && frame.get("modelId").and_then(Value::as_str) == Some("deepseek-v4-pro")
+    })
+    .expect("mutated set_model");
+    let restore_at = frames
+        .iter()
+        .enumerate()
+        .skip(pro_at + 1)
+        .find(|(_, frame)| {
+            frame.get("type").and_then(Value::as_str) == Some("set_model")
+                && frame.get("modelId").and_then(Value::as_str) == Some("deepseek-v4.1-flash")
+        })
+        .map(|(index, _)| index)
+        .expect("restore set_model after mutation");
+    let prompt_at = position_of(&frames, |frame| {
+        frame.get("type").and_then(Value::as_str) == Some("prompt")
+    })
+    .unwrap();
+    assert!(
+        frames[restore_at + 1..prompt_at]
+            .iter()
+            .any(|frame| frame.get("type").and_then(Value::as_str) == Some("get_state")),
+        "restore must be positively proved before the next prompt"
+    );
+    close_timeout(&mut harness.adapter, &harness.group, CloseMode::Force).await;
+}
+
+#[tokio::test]
+async fn named_switch_lost_reply_fails_closed_and_keeps_guard_until_exit() {
+    let mut harness = start_named_switch(
+        "--lost-model-reply-call 2 --stay-alive",
+        Duration::from_millis(200),
+        None,
+    )
+    .await;
+    let outcome = transmit_switch(
+        &mut harness,
+        &switch_transmission("switch-lost", Some(OTHER_GO_MODEL), None),
+    )
+    .await;
+    match outcome {
+        TransmitOutcome::Rejected(reason) => assert_eq!(reason, "settings_not_applied"),
+        _ => panic!("lost reply must reject"),
+    }
+    let frames = switch_frames(&harness.fx);
+    let switch_at = position_of(&frames, |frame| {
+        frame.get("type").and_then(Value::as_str) == Some("set_model")
+            && frame.get("modelId").and_then(Value::as_str) == Some("deepseek-v4-pro")
+    })
+    .expect("lost-reply set_model");
+    assert!(
+        frames[switch_at + 1..].is_empty(),
+        "uncertain mutation must not race a state read"
+    );
+    let later = transmit_switch(
+        &mut harness,
+        &switch_transmission("plain-after-lost", None, None),
+    )
+    .await;
+    assert!(matches!(later, TransmitOutcome::Rejected(reason) if reason == "settings_not_applied"));
+    let steer = switch_transmission("steer-after-lost", None, None);
+    assert!(matches!(
+        harness.adapter.steer(&steer).await,
+        SteerOutcome::Rejected(reason) if reason == "settings_not_applied"
+    ));
+    let frames = switch_frames(&harness.fx);
+    assert!(
+        frames == frames[..=switch_at].to_vec(),
+        "unusable adapter must not write further frames"
+    );
+
+    let agent = harness.fx.last_agent_dir().expect("named projection");
+    let generation = agent.parent().unwrap().to_path_buf();
+    assert!(
+        generation.exists(),
+        "projection stays while process may live"
+    );
+    let rotated = GoProfiles::new(&harness.fx.data).rotate(
+        &harness.profile.account,
+        &harness.profile.binding_revision,
+        true,
+        true,
+        true,
+        synthetic_key("switch-lost-next").as_bytes(),
+    );
+    assert!(matches!(rotated, Err(GoProfileError::RotationBusy)));
+    close_timeout(&mut harness.adapter, &harness.group, CloseMode::Force).await;
+    assert!(!generation.exists(), "proven exit cleans the projection");
+    let rotated = GoProfiles::new(&harness.fx.data).rotate(
+        &harness.profile.account,
+        &harness.profile.binding_revision,
+        true,
+        true,
+        true,
+        synthetic_key("switch-lost-after").as_bytes(),
+    );
+    assert!(rotated.is_ok(), "proven exit releases rotation guard");
+}
+
+#[tokio::test]
+async fn named_switch_lying_restore_fails_closed_even_when_terminate_ignored() {
+    let mut harness = start_named_switch(
+        "--prompt-refused-once --lie-model-call 3 --stay-alive",
+        Duration::from_secs(10),
+        None,
+    )
+    .await;
+    let outcome = transmit_switch(
+        &mut harness,
+        &switch_transmission("switch-restore-lie", Some(OTHER_GO_MODEL), None),
+    )
+    .await;
+    match outcome {
+        TransmitOutcome::Rejected(reason) => assert_eq!(reason, "settings_not_applied"),
+        _ => panic!("lying restore must reject"),
+    }
+    assert!(matches!(
+        transmit_switch(
+            &mut harness,
+            &switch_transmission("plain-after-lying-restore", None, None)
+        )
+        .await,
+        TransmitOutcome::Rejected(reason) if reason == "settings_not_applied"
+    ));
+    let steer = switch_transmission("steer-after-lying-restore", None, None);
+    assert!(matches!(
+        harness.adapter.steer(&steer).await,
+        SteerOutcome::Rejected(reason) if reason == "settings_not_applied"
+    ));
+    let frames = switch_frames(&harness.fx);
+    assert!(
+        frame_prompts(&frames) == vec!["switch-restore-lie"],
+        "only the rejected switched prompt may reach the provider"
+    );
+    assert!(
+        frame_model_ids(&frames)
+            == vec![
+                "deepseek-v4.1-flash",
+                "deepseek-v4-pro",
+                "deepseek-v4.1-flash"
+            ],
+        "model sequence must match the proven switch/restore path"
+    );
+    close_timeout(&mut harness.adapter, &harness.group, CloseMode::Force).await;
+}
+
+#[tokio::test]
+async fn named_prompt_rejection_after_switch_restores_verified_previous_model() {
+    let mut harness =
+        start_named_switch("--prompt-refused-once", Duration::from_secs(10), None).await;
+    let outcome = transmit_switch(
+        &mut harness,
+        &switch_transmission("switch-rejected", Some(OTHER_GO_MODEL), None),
+    )
+    .await;
+    assert!(
+        matches!(outcome, TransmitOutcome::Rejected(ref reason) if reason.contains("Cannot submit a prompt")),
+        "original Pi refusal must surface after verified restore"
+    );
+    assert!(matches!(
+        transmit_switch(
+            &mut harness,
+            &switch_transmission("after-restored", None, None)
+        )
+        .await,
+        TransmitOutcome::Accepted(_)
+    ));
+    let frames = switch_frames(&harness.fx);
+    assert!(
+        frame_prompts(&frames) == vec!["switch-rejected", "after-restored"],
+        "only the rejected attempt and verified follow-up may reach the provider"
+    );
+    assert!(
+        frame_model_ids(&frames)
+            == vec![
+                "deepseek-v4.1-flash",
+                "deepseek-v4-pro",
+                "deepseek-v4.1-flash"
+            ],
+        "model sequence must match the proven switch/restore path"
+    );
+    let last_restore = frames
+        .iter()
+        .rposition(|frame| {
+            frame.get("type").and_then(Value::as_str) == Some("set_model")
+                && frame.get("modelId").and_then(Value::as_str) == Some("deepseek-v4.1-flash")
+        })
+        .unwrap();
+    let last_prompt = frames
+        .iter()
+        .rposition(|frame| frame.get("type").and_then(Value::as_str) == Some("prompt"))
+        .unwrap();
+    assert!(
+        frames[last_restore + 1..last_prompt]
+            .iter()
+            .any(|frame| frame.get("type").and_then(Value::as_str) == Some("get_state")),
+        "restored model must be positively proved before the next prompt"
+    );
+    close_timeout(&mut harness.adapter, &harness.group, CloseMode::Force).await;
+}
+
+#[tokio::test]
+async fn named_prompt_unknown_disposition_after_switch_does_not_rollback_or_retry() {
+    let mut harness = start_named_switch(
+        "--prompt-unknown-disposition",
+        Duration::from_secs(10),
+        None,
+    )
+    .await;
+    let outcome = transmit_switch(
+        &mut harness,
+        &switch_transmission("ambiguous-after-switch", Some(OTHER_GO_MODEL), None),
+    )
+    .await;
+    assert!(
+        matches!(outcome, TransmitOutcome::Undetermined),
+        "unknown disposition after possible send must remain undetermined"
+    );
+    let frames = switch_frames(&harness.fx);
+    assert!(
+        frame_prompts(&frames) == vec!["ambiguous-after-switch"],
+        "ambiguous prompt must not be retried"
+    );
+    assert!(
+        frame_model_ids(&frames) == vec!["deepseek-v4.1-flash", "deepseek-v4-pro"],
+        "model sequence must match the proven switch/restore path"
+    );
+    close_timeout(&mut harness.adapter, &harness.group, CloseMode::Force).await;
+}
+
+#[tokio::test]
+async fn named_switched_prompt_late_proof_never_rolls_back_or_duplicates() {
+    let hold = TempDir::new().unwrap();
+    let gate = hold.path().to_string_lossy().into_owned();
+    let script = format!(
+        "> {}\n{}\n{}\n{}\n",
+        json!({"type": "prompt", "message": "late-switch"}),
+        json!({
+            "type": "response",
+            "command": "prompt",
+            "success": true,
+            "data": {"disposition": "started"}
+        }),
+        json!({"type": "agent_start"}),
+        json!({"type": "agent_settled", "aborted": false}),
+    );
+    let flags = format!("--prompt-gate '{gate}'");
+    let root = TempDir::new().unwrap();
+    let tmpfs = TmpfsRoot::new();
+    let fx = NamedFixture::prepare(root.path(), &tmpfs.path);
+    fs::write(fx.root.join("script.jsonl"), script).unwrap();
+    fx.write_wrapper(&flags);
+    let profile = create_profile(&fx.data, "alpha", &synthetic_key("switch-late"));
+    let binding = binding(&fx.data, &profile, &[MODEL, OTHER_GO_MODEL]);
+    let group = TreeContainment::new().unwrap();
+    let mut adapter = PiAdapter::new(fx.cfg(), fx.exec.clone(), Duration::from_millis(200))
+        .with_ready_wait(WAIT)
+        .with_data_dir(fx.data.clone())
+        .with_env(fx.base_env(&fx.tmpfs))
+        .with_go_profile(binding);
+    start_timeout(&mut adapter, &fx.spec(MODEL), &group)
+        .await
+        .expect("named Pi starts");
+    let input = switch_transmission("late-switch", Some(OTHER_GO_MODEL), None);
+    let command_id = input.command_id;
+    let outcome = tokio::time::timeout(WAIT, adapter.transmit(&input, &group))
+        .await
+        .expect("transmit must finish");
+    assert!(
+        matches!(outcome, TransmitOutcome::Undetermined),
+        "unexpected transmit outcome"
+    );
+    let requested = hold.path().join("prompt-requested");
+    let mut attempts = 0;
+    while !requested.exists() {
+        attempts += 1;
+        assert!(attempts < 100_000, "fake never held prompt");
+        tokio::task::yield_now().await;
+    }
+    tokio::net::UnixStream::connect(hold.path().join("prompt-release.sock"))
+        .await
+        .expect("prompt gate socket");
+    let mut events = Vec::new();
+    let deadline = tokio::time::timeout(WAIT, async {
+        loop {
+            let event = adapter.next_event().await;
+            let done = matches!(event, AdapterEvent::RunFinished { .. });
+            events.push(event);
+            if done {
+                break;
+            }
+        }
+    })
+    .await;
+    deadline.expect("late response settles the run");
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            AdapterEvent::InputAccepted { command_id: accepted } if *accepted == command_id
+        )),
+        "late proof must accept exactly the original command"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, AdapterEvent::InputAccepted { .. }))
+            .count(),
+        1
+    );
+    let frames = switch_frames(&fx);
+    assert!(
+        frame_prompts(&frames) == vec!["late-switch"],
+        "late proof must not duplicate the prompt"
+    );
+    assert!(
+        frame_model_ids(&frames) == vec!["deepseek-v4.1-flash", "deepseek-v4-pro"],
+        "model sequence must match the proven switch/restore path"
+    );
+    close_timeout(&mut adapter, &group, CloseMode::Force).await;
 }

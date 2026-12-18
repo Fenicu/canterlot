@@ -894,6 +894,10 @@ async fn start_pi_with_script(
 /// Именованный профиль Pi в настоящем сопровождении: запуск идёт только по
 /// закреплённой версии реестра, обычный конверт отклоняется, повтор не дублирует ход.
 async fn start_named_pi() -> (Harness, TempDir, TempDir) {
+    start_named_pi_logged("", None).await
+}
+
+async fn start_named_pi_logged(flags: &str, log: Option<&Path>) -> (Harness, TempDir, TempDir) {
     let pi = TempDir::new().unwrap();
     let owner = pi.path().join("owner");
     let package = pi.path().join("pi-package");
@@ -909,10 +913,13 @@ async fn start_named_pi() -> (Harness, TempDir, TempDir) {
     let script = canterlot_worker::adapter::pi::events::evidence_path("turn");
     let fake = env!("CARGO_BIN_EXE_fake-pi");
     let node = pi.path().join("node");
+    let log_arg = log
+        .map(|path| format!(" --log '{}'", path.display()))
+        .unwrap_or_default();
     fs::write(
         &node,
         format!(
-            "#!/bin/sh\nexec '{}' --script '{}' \"$@\"\n",
+            "#!/bin/sh\nexec '{}' --script '{}' {flags}{log_arg} \"$@\"\n",
             fake,
             script.display()
         ),
@@ -1113,6 +1120,178 @@ async fn named_pi_ipc_executes_sealed_binding_and_rejects_plain_envelope() {
     harness.shutdown().await;
 }
 
+fn named_pi_input_command(
+    harness: &Harness,
+    binding: &canterlot_proto::worker::v1::GoExecutionBinding,
+    settings_model: Option<&str>,
+    text: &str,
+) -> Command {
+    Command {
+        command_id: Uuid::now_v7().to_string(),
+        dispatch_attempt: 1,
+        execution_id: harness.execution_id.to_string(),
+        execution_generation: 1,
+        kind: Some(Kind::GoInput(GoInput {
+            binding: Some(binding.clone()),
+            input: Some(DeliverInput {
+                input_id: Uuid::now_v7().to_string(),
+                conversation_id: harness.conversation_id.to_string(),
+                content: vec![ContentBlock {
+                    block: Some(content_block::Block::Text(TextBlock { text: text.into() })),
+                }],
+                settings: settings_model.map(|model| SettingsOverride {
+                    model: model.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        })),
+    }
+}
+
+async fn named_pi_deliver(
+    harness: &mut Harness,
+    binding: &canterlot_proto::worker::v1::GoExecutionBinding,
+    command: Command,
+) {
+    harness
+        .send(down::Msg::GoDeliver(
+            canterlot_proto::worker::ipc::GoDeliver {
+                binding: Some(binding.clone()),
+                deliver: Some(canterlot_proto::worker::ipc::Deliver {
+                    command: Some(command),
+                    files: Vec::new(),
+                }),
+            },
+        ))
+        .await;
+}
+
+#[tokio::test]
+async fn named_pi_switch_between_paid_and_free_continues_without_double_send() {
+    use canterlot_proto::worker::v1::GoPricing;
+    let log_dir = TempDir::new().unwrap();
+    let log = log_dir.path().join("rpc.log");
+    let (mut harness, _pi, _runtime) = start_named_pi_logged("", Some(&log)).await;
+    harness.attach_and_ship(0).await;
+    let profile = create_named_profile(&harness).await;
+    let paid = named_go_binding(&profile);
+    let mut free = paid.clone();
+    free.model = "opencode-go/subq-savant-1.4-free".into();
+    free.pricing = GoPricing::Free as i32;
+    let (_start_command, ipc_start) = named_pi_start_commands(&harness, &paid);
+    harness.send(down::Msg::GoStart(ipc_start)).await;
+    harness
+        .next_message(|message| matches!(message, up::Msg::CliStarted(_)))
+        .await;
+
+    let switch_free =
+        named_pi_input_command(&harness, &free, Some(&free.model), "switch-paid-free");
+    let first = Uuid::parse_str(&switch_free.command_id).unwrap();
+    named_pi_deliver(&mut harness, &free, switch_free).await;
+    harness
+        .wait_records("free switch accepted", |bodies| {
+            bodies.iter().any(|body| {
+                matches!(
+                    body,
+                    Body::InputAccepted(fact) if fact.command_id == first.to_string()
+                )
+            }) && run_finished(bodies, first)
+        })
+        .await;
+
+    let next_free = named_pi_input_command(&harness, &free, None, "follow-free");
+    let second = Uuid::parse_str(&next_free.command_id).unwrap();
+    named_pi_deliver(&mut harness, &free, next_free).await;
+    harness
+        .wait_records("input on free effective model", |bodies| {
+            bodies.iter().any(|body| {
+                matches!(
+                    body,
+                    Body::InputAccepted(fact) if fact.command_id == second.to_string()
+                )
+            }) && run_finished(bodies, second)
+        })
+        .await;
+
+    let switch_paid =
+        named_pi_input_command(&harness, &paid, Some(&paid.model), "switch-free-paid");
+    let third = Uuid::parse_str(&switch_paid.command_id).unwrap();
+    named_pi_deliver(&mut harness, &paid, switch_paid).await;
+    harness
+        .wait_records("paid switch accepted", |bodies| {
+            bodies.iter().any(|body| {
+                matches!(
+                    body,
+                    Body::InputAccepted(fact) if fact.command_id == third.to_string()
+                )
+            }) && run_finished(bodies, third)
+        })
+        .await;
+
+    let next_paid = named_pi_input_command(&harness, &paid, None, "follow-paid");
+    let fourth = Uuid::parse_str(&next_paid.command_id).unwrap();
+    named_pi_deliver(&mut harness, &paid, next_paid).await;
+    let bodies = harness
+        .wait_records("input on paid effective model", |bodies| {
+            bodies.iter().any(|body| {
+                matches!(
+                    body,
+                    Body::InputAccepted(fact) if fact.command_id == fourth.to_string()
+                )
+            }) && bodies
+                .iter()
+                .filter(|body| {
+                    matches!(
+                        body,
+                        Body::InputAccepted(fact) if fact.command_id == fourth.to_string()
+                    )
+                })
+                .count()
+                == 1
+        })
+        .await;
+    for id in [first, second, third, fourth] {
+        assert_eq!(transmissions(&bodies, id), 1, "no double send for {id}");
+        assert_eq!(
+            bodies
+                .iter()
+                .filter(|body| matches!(
+                    body,
+                    Body::InputAccepted(fact) if fact.command_id == id.to_string()
+                ))
+                .count(),
+            1,
+            "one acceptance for {id}"
+        );
+    }
+    let frames: Vec<serde_json::Value> = fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let models: Vec<String> = frames
+        .iter()
+        .filter(|frame| frame.get("type").and_then(serde_json::Value::as_str) == Some("set_model"))
+        .filter_map(|frame| frame.get("modelId").and_then(serde_json::Value::as_str))
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        models.contains(&"subq-savant-1.4-free".to_owned()),
+        "{models:?}"
+    );
+    assert!(
+        models.contains(&"deepseek-v4.1-flash".to_owned()),
+        "{models:?}"
+    );
+    let prompts = frames
+        .iter()
+        .filter(|frame| frame.get("type").and_then(serde_json::Value::as_str) == Some("prompt"))
+        .count();
+    assert_eq!(prompts, 4, "each named input is transmitted once");
+    harness.shutdown().await;
+}
+
 #[tokio::test]
 async fn named_pi_start_with_stale_revision_fails_before_cli_start() {
     let (mut harness, _pi, _runtime) = start_named_pi().await;
@@ -1143,6 +1322,199 @@ async fn named_pi_start_with_stale_revision_fails_before_cli_start() {
             .all(|message| !matches!(message.msg, Some(up::Msg::CliStarted(_)))),
         "no positive start acknowledgement for stale binding"
     );
+    harness.shutdown().await;
+}
+
+#[cfg(feature = "pi-live")]
+#[tokio::test]
+#[ignore = "L2: настоящий Pi 1.10.0 и loopback-заглушка в изолированном namespace"]
+async fn supervisor_pi_real_switch_paid_free_roundtrip_and_reconnect() {
+    use canterlot_proto::worker::v1::GoPricing;
+    use canterlot_worker::go_profiles::GoProfiles;
+    use std::os::unix::fs::PermissionsExt as _;
+    let pi = std::env::var("CANTERLOT_PI_EXECUTABLE")
+        .expect("CANTERLOT_PI_EXECUTABLE is required for Pi L2");
+    assert_eq!(
+        std::env::var("CANTERLOT_GO_L2_ISOLATED").ok().as_deref(),
+        Some("1")
+    );
+    assert_ne!(rustix::process::geteuid().as_raw(), 0);
+    let stub = crate::opencode_stub::Stub::start(vec![
+        crate::opencode_stub::Reply::text("PI-L2-ONE"),
+        crate::opencode_stub::Reply::text("PI-L2-TWO"),
+        crate::opencode_stub::Reply::text("PI-L2-THREE"),
+        crate::opencode_stub::Reply::text("PI-L2-FOUR"),
+    ])
+    .await;
+    let iso = TempDir::new().unwrap();
+    let owner = iso.path().join("owner");
+    let home = iso.path().join("home");
+    for dir in [
+        &owner,
+        &home,
+        &home.join("config"),
+        &home.join("data"),
+        &home.join("state"),
+        &home.join("cache"),
+        &home.join("tmp"),
+    ] {
+        fs::create_dir_all(dir).unwrap();
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let runtime = PathBuf::from("/dev/shm").join(format!("cl-pi-l2-{}", Uuid::now_v7()));
+    fs::create_dir(&runtime).unwrap();
+    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+    let loopback = format!("http://127.0.0.1:{}", stub.port);
+    let home_s = home.to_string_lossy().into_owned();
+    let config_s = home.join("config").to_string_lossy().into_owned();
+    let data_s = home.join("data").to_string_lossy().into_owned();
+    let state_s = home.join("state").to_string_lossy().into_owned();
+    let cache_s = home.join("cache").to_string_lossy().into_owned();
+    let tmp_s = home.join("tmp").to_string_lossy().into_owned();
+    let runtime_s = runtime.to_string_lossy().into_owned();
+    let owner_s = owner.to_string_lossy().into_owned();
+    let extra_spec = format!("[pi]\nexecutable = \"{pi}\"\nagent_dir = \"{owner_s}\"\n");
+    let env: Vec<(&str, &str)> = vec![
+        ("CANTERLOT_TEST_SEAMS_GO_EXECUTION", "1"),
+        ("CANTERLOT_GO_L2_ISOLATED", "1"),
+        ("CANTERLOT_PI_GO_LOOPBACK", &loopback),
+        ("HOME", &home_s),
+        ("XDG_CONFIG_HOME", &config_s),
+        ("XDG_DATA_HOME", &data_s),
+        ("XDG_STATE_HOME", &state_s),
+        ("XDG_CACHE_HOME", &cache_s),
+        ("TMPDIR", &tmp_s),
+        ("XDG_RUNTIME_DIR", &runtime_s),
+    ];
+    let mut harness = Harness::start_named_layout(&env, "1s", &extra_spec).await;
+    harness.attach_and_ship(0).await;
+    let data = harness._root.path().join("data");
+    let profile = GoProfiles::new(&data)
+        .create(
+            "go-primary",
+            &["pi".to_owned()],
+            true,
+            true,
+            b"synthetic-pi-supervisor-l2-key-0001",
+        )
+        .expect("create profile");
+    let paid = canterlot_proto::worker::v1::GoExecutionBinding {
+        account: profile.account.clone(),
+        profile_id: profile.profile_id.clone(),
+        binding_revision: profile.binding_revision.clone(),
+        harness: "pi".into(),
+        model: "opencode-go/deepseek-v4.1-flash".into(),
+        pricing: GoPricing::Paid as i32,
+    };
+    let mut free = paid.clone();
+    free.model = "opencode-go/subq-savant-1.4-free".into();
+    free.pricing = GoPricing::Free as i32;
+    let (_start, ipc) = named_pi_start_commands(&harness, &paid);
+    harness.send(down::Msg::GoStart(ipc)).await;
+    harness
+        .next_message(|message| matches!(message, up::Msg::CliStarted(_)))
+        .await;
+
+    let switch_free = named_pi_input_command(&harness, &free, Some(&free.model), "L2-FREE-SWITCH");
+    let first = Uuid::parse_str(&switch_free.command_id).unwrap();
+    named_pi_deliver(&mut harness, &free, switch_free).await;
+    harness
+        .wait_records("pi free switch", |b| {
+            b.iter().any(
+                |body| matches!(body, Body::InputAccepted(f) if f.command_id == first.to_string()),
+            ) && run_finished(b, first)
+        })
+        .await;
+    let next_free = named_pi_input_command(&harness, &free, None, "L2-FREE-NEXT");
+    let second = Uuid::parse_str(&next_free.command_id).unwrap();
+    named_pi_deliver(&mut harness, &free, next_free).await;
+    harness
+        .wait_records("pi free next", |b| {
+            b.iter().any(
+                |body| matches!(body, Body::InputAccepted(f) if f.command_id == second.to_string()),
+            ) && run_finished(b, second)
+        })
+        .await;
+
+    // Разрыв управляющего соединения не теряет действующую границу и не повторяет ввод.
+    let conn = harness.conn.take().expect("attached");
+    conn.detach().await;
+    let mut conn = connect(&harness.exec_dir).await;
+    write_message(
+        &mut conn.write,
+        &harness.attach_message(&harness.secret.clone(), 1, 1, harness.execution_id),
+    )
+    .await
+    .unwrap();
+    let _ = conn.rx.recv().await.expect("reattached");
+    harness.conn = Some(conn);
+    harness
+        .send(down::Msg::ShipFrom(ShipFrom { committed_seq: 0 }))
+        .await;
+
+    let switch_paid = named_pi_input_command(&harness, &paid, Some(&paid.model), "L2-PAID-SWITCH");
+    let third = Uuid::parse_str(&switch_paid.command_id).unwrap();
+    named_pi_deliver(&mut harness, &paid, switch_paid).await;
+    harness
+        .wait_records("pi paid switch", |b| {
+            b.iter().any(
+                |body| matches!(body, Body::InputAccepted(f) if f.command_id == third.to_string()),
+            ) && run_finished(b, third)
+        })
+        .await;
+    let next_paid = named_pi_input_command(&harness, &paid, None, "L2-PAID-NEXT");
+    let fourth = Uuid::parse_str(&next_paid.command_id).unwrap();
+    named_pi_deliver(&mut harness, &paid, next_paid).await;
+    let bodies = harness
+        .wait_records("pi paid next", |b| {
+            b.iter().any(
+                |body| matches!(body, Body::InputAccepted(f) if f.command_id == fourth.to_string()),
+            ) && run_finished(b, fourth)
+        })
+        .await;
+    for id in [first, second, third, fourth] {
+        assert_eq!(transmissions(&bodies, id), 1, "one send for {id}");
+    }
+    let requests = stub.requests();
+    let models: Vec<String> = requests
+        .iter()
+        .filter_map(|request| request.get("model").and_then(|model| model.as_str()))
+        .map(str::to_owned)
+        .collect();
+    assert!(models.len() >= 4, "four transmitted model requests");
+    assert!(
+        models[..models.len() / 2]
+            .iter()
+            .all(|m| m.ends_with("subq-savant-1.4-free")),
+        "first half must use free model"
+    );
+    assert!(
+        models[models.len() / 2..]
+            .iter()
+            .all(|m| m.ends_with("deepseek-v4.1-flash")),
+        "second half must use paid model"
+    );
+    for text in [
+        "L2-FREE-SWITCH",
+        "L2-FREE-NEXT",
+        "L2-PAID-SWITCH",
+        "L2-PAID-NEXT",
+    ] {
+        assert!(
+            requests
+                .iter()
+                .any(|request| serde_json::to_string(request).unwrap().contains(text)),
+            "named input reaches the provider: {text}"
+        );
+        assert!(
+            requests.iter().all(|request| serde_json::to_string(request)
+                .unwrap()
+                .matches(text)
+                .count()
+                <= 1),
+            "named input reaches each provider request at most once: {text}"
+        );
+    }
     harness.shutdown().await;
 }
 

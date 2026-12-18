@@ -206,6 +206,16 @@ impl GoProfileBinding {
         self.allowed_models.iter().any(|allowed| allowed == model)
     }
 
+    pub(crate) fn allow_model(&mut self, model: &str) -> Result<(), &'static str> {
+        if !valid_go_model(model) {
+            return Err(MODEL_DISALLOWED);
+        }
+        if !self.allows_model(model) {
+            self.allowed_models.push(model.to_owned());
+        }
+        Ok(())
+    }
+
     pub fn acquire_verified(&self) -> Result<VerifiedGoProfile, &'static str> {
         let lease = GoProfiles::new(&self.registry_data_dir)
             .acquire_pinned(&self.account, &self.profile_id, &self.binding_revision)
@@ -720,10 +730,9 @@ impl GoProfileProjection {
         }))
         .map_err(|_| PROJECTION_FAILED)?;
         write_new_private(&self.agent_dir.join("auth.json"), &auth, 0o400)?;
-        let models = serde_json::to_vec(&json!({
-            "providers": {GO_PROVIDER: {}}
-        }))
-        .map_err(|_| PROJECTION_FAILED)?;
+        let config =
+            test_loopback_models().unwrap_or_else(|| json!({"providers": {GO_PROVIDER: {}}}));
+        let models = serde_json::to_vec(&config).map_err(|_| PROJECTION_FAILED)?;
         write_new_private(&self.agent_dir.join("models.json"), &models, 0o600)?;
         Ok(())
     }
@@ -740,6 +749,62 @@ impl GoProfileProjection {
         }
         Ok(())
     }
+}
+
+#[cfg(feature = "pi-live")]
+fn test_loopback_models() -> Option<Value> {
+    if std::env::var("CANTERLOT_GO_L2_ISOLATED").ok().as_deref() != Some("1") {
+        return None;
+    }
+    let url = std::env::var("CANTERLOT_PI_GO_LOOPBACK").ok()?;
+    let parsed = url::Url::parse(&url).ok()?;
+    let loopback = match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
+    };
+    if parsed.scheme() != "http"
+        || !loopback
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    let base = format!("{}/v1", url.trim_end_matches('/'));
+    Some(json!({
+        "providers": {
+            GO_PROVIDER: {
+                "name": "OpenCode Go",
+                "baseUrl": base,
+                "api": "openai-completions",
+                "models": [
+                    {
+                        "id": "deepseek-v4.1-flash",
+                        "name": "DeepSeek",
+                        "reasoning": true,
+                        "input": ["text"],
+                        "contextWindow": 200000,
+                        "maxTokens": 8192,
+                    },
+                    {
+                        "id": "subq-savant-1.4-free",
+                        "name": "Savant",
+                        "reasoning": false,
+                        "input": ["text"],
+                        "contextWindow": 200000,
+                        "maxTokens": 8192,
+                    },
+                ],
+            },
+        },
+    }))
+}
+
+#[cfg(not(feature = "pi-live"))]
+fn test_loopback_models() -> Option<Value> {
+    None
 }
 
 fn write_manifest_file(

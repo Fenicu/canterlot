@@ -503,6 +503,71 @@ impl WorkerControl for HubGrpc {
                                     );
                                 }
                             }
+                            Some(control_up::Msg::NamedGoCommandOutcome(outcome)) => {
+                                if !negotiated(
+                                    &state,
+                                    machine_id,
+                                    connection_id,
+                                    crate::session::CAPABILITY_GO_EXECUTION_V1,
+                                ) {
+                                    Err(session_log.error(Status::invalid_argument("capability_missing")))?;
+                                }
+                                if !state.registry.go_usage_poll_current(
+                                    machine_id,
+                                    connection_id,
+                                    crate::session::CAPABILITY_GO_EXECUTION_V1,
+                                ) {
+                                    tracing::debug!(
+                                        kind = "named_go_outcome_stale_connection",
+                                        machine_id = %machine_id,
+                                        connection_id = %connection_id,
+                                        "named go outcome ignored on a replaced control connection"
+                                    );
+                                } else if !canterlot_proto::limits::valid_named_go_command_outcome(&outcome) {
+                                    tracing::debug!(
+                                        kind = "named_go_outcome_malformed",
+                                        machine_id = %machine_id,
+                                        connection_id = %connection_id,
+                                        "malformed named go outcome ignored"
+                                    );
+                                } else {
+                                    match crate::go_named::apply_named_command_outcome(
+                                        &state.pool,
+                                        machine_id,
+                                        connection_id,
+                                        state.installation.restore_generation,
+                                        &outcome,
+                                        || {
+                                            state.registry.go_usage_poll_current(
+                                                machine_id,
+                                                connection_id,
+                                                crate::session::CAPABILITY_GO_EXECUTION_V1,
+                                            )
+                                        },
+                                    )
+                                    .await
+                                    {
+                                        Ok(crate::go_named::NamedOutcomeApply::Conflict) => {
+                                            tracing::warn!(
+                                                kind = "named_go_command_conflict",
+                                                machine_id = %machine_id,
+                                                command_id = %outcome.command_id,
+                                                dispatch_attempt = outcome.dispatch_attempt,
+                                                "named command conflict reported by worker"
+                                            );
+                                        }
+                                        Ok(crate::go_named::NamedOutcomeApply::Ignored) => {}
+                                        Err(error) => {
+                                            tracing::warn!(
+                                                kind = "named_go_outcome_database",
+                                                error = %crate::dberr::describe(&error),
+                                                machine_id = %machine_id,
+                                                "named go outcome store failed"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
                             _ => Err(session_log.error(Status::invalid_argument("unexpected control message")))?,
                         }
                     }

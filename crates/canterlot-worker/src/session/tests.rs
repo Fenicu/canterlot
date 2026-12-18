@@ -1878,7 +1878,8 @@ mod named_go_replay_tests {
     use canterlot_proto::release::ReleaseGates;
     use canterlot_proto::worker::v1::{
         Command, ContentBlock, ControlDown, DeliverInput, GoExecutionBinding, GoInput, GoPricing,
-        SettingsOverride, TextBlock, command, content_block, control_down, control_up,
+        NamedGoCommandOutcomeKind, SettingsOverride, TextBlock, command, content_block,
+        control_down, control_up,
     };
     use std::{fs, path::Path, time::Duration};
     use tokio::sync::watch;
@@ -2162,4 +2163,300 @@ mod named_go_replay_tests {
             "later negotiated session did not resume the pending named replay"
         );
     }
+
+    fn changed_input(original: &Command) -> Command {
+        let mut changed = original.clone();
+        changed.dispatch_attempt = 3;
+        let Some(command::Kind::GoInput(go)) = changed.kind.as_mut() else {
+            unreachable!()
+        };
+        let model = {
+            let binding = go.binding.as_mut().expect("binding");
+            binding.model = "opencode-go/subq-savant-1.4-free".into();
+            binding.pricing = GoPricing::Free as i32;
+            binding.model.clone()
+        };
+        let input = go.input.as_mut().expect("input");
+        input.settings = Some(SettingsOverride {
+            model,
+            ..Default::default()
+        });
+        changed
+    }
+
+    async fn wait_outcome(
+        hub: &mut support::ProtocolHub,
+    ) -> canterlot_proto::worker::v1::NamedGoCommandOutcome {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let support::Observed::Control(message) = hub.event().await
+                    && let Some(control_up::Msg::NamedGoCommandOutcome(outcome)) = message.msg
+                {
+                    assert!(
+                        canterlot_proto::limits::valid_named_go_command_outcome(&outcome),
+                        "worker must send a valid typed outcome"
+                    );
+                    return outcome;
+                }
+            }
+        })
+        .await
+        .expect("named go outcome in time")
+    }
+
+    async fn wait_live_with_connection(
+        hub: &mut support::ProtocolHub,
+        state: &mut watch::Receiver<crate::session::SessionState>,
+    ) -> String {
+        let mut control_connection = None;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if *state.borrow_and_update() == crate::session::SessionState::Live {
+                    break;
+                }
+                tokio::select! {
+                    changed = state.changed() => {
+                        changed.expect("session state channel");
+                    }
+                    event = hub.event() => {
+                        if let support::Observed::Hello(hello, _) = event
+                            && hello.stream_kind == canterlot_proto::worker::v1::StreamKind::Control as i32
+                        {
+                            control_connection = Some(hello.connection_id);
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("worker live in time");
+        while control_connection.is_none() {
+            if let support::Observed::Hello(hello, _) = hub.event().await
+                && hello.stream_kind == canterlot_proto::worker::v1::StreamKind::Control as i32
+            {
+                control_connection = Some(hello.connection_id);
+            }
+        }
+        control_connection.expect("control connection")
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn named_command_outcomes_reach_hub_across_restart_compaction_and_changed_attempts() {
+        let generation = Uuid::now_v7();
+        let (mut hub, initial_store) = support::ProtocolHub::start(support::Behavior {
+            generation,
+            capabilities: vec!["exec_v1".into(), "go_execution_v1".into()],
+            ..Default::default()
+        })
+        .await;
+        let data_dir = hub.config.data_dir.clone();
+        drop(initial_store);
+        fs::write(
+            data_dir.join("hub.toml"),
+            format!("restore_generation = {{ version = 3, uuid = \"{generation}\" }}\n"),
+        )
+        .unwrap();
+        fs::write(data_dir.join(".bound-reader-floor.toml"), b"version = 3\n").unwrap();
+        create_profile(&data_dir);
+        let mut store = WorkerStore::open(&data_dir).unwrap();
+        store.ensure_bound_reader_floor().unwrap();
+        let authorization =
+            NamedGoLocalOptInAuthorized::from_release_gate(ReleaseGates::tests_with_go_execution())
+                .expect("test release gate authorizes floor three");
+        let activation = store.activate_named_go_local_opt_in(authorization).unwrap();
+        assert_eq!(activation.outcome, NamedGoLocalOptInOutcome::Activated);
+        let admission = activation.admission().expect("admitted named opt-in");
+        let original = named_input();
+        let accepted = store
+            .accept_named_command_authorized(&original, admission)
+            .unwrap();
+        assert!(matches!(accepted, Accept::Stored { .. }));
+        store
+            .mark_terminal(&original.command_id, original.dispatch_attempt)
+            .unwrap();
+        let before_state = store.command_state(&original.command_id).unwrap().unwrap();
+        let before_inbox = store
+            .inbox_command(&original.command_id, original.dispatch_attempt)
+            .unwrap();
+        drop(store);
+
+        let worker = Worker::new(hub.config.clone(), WorkerStore::open(&data_dir).unwrap())
+            .with_release_gates(ReleaseGates::tests_with_go_execution());
+        let mut state = worker.state();
+        let (stop, shutdown) = watch::channel(false);
+        let join = tokio::spawn(worker.run(shutdown));
+        let connection = wait_live_with_connection(&mut hub, &mut state).await;
+        let restore = generation.to_string();
+
+        // Изменённое назначение с известным ID — безопасный конфликт без изменения
+        // прежней квитанции; повтор и меньшая попытка дают свои типы.
+        let changed = changed_input(&original);
+        hub.send(ControlDown {
+            msg: Some(control_down::Msg::Command(changed.clone())),
+        })
+        .await;
+        let outcome = wait_outcome(&mut hub).await;
+        assert_eq!(outcome.command_id, original.command_id);
+        assert_eq!(outcome.dispatch_attempt, changed.dispatch_attempt);
+        assert_eq!(outcome.kind, NamedGoCommandOutcomeKind::Collision as i32);
+        assert_eq!(outcome.connection_id, connection);
+        assert_eq!(outcome.restore_generation, restore);
+        assert!(outcome.reason.is_empty());
+
+        hub.send(ControlDown {
+            msg: Some(control_down::Msg::Command(original.clone())),
+        })
+        .await;
+        let duplicate = wait_outcome(&mut hub).await;
+        assert_eq!(duplicate.kind, NamedGoCommandOutcomeKind::Duplicate as i32);
+        assert_eq!(duplicate.command_id, original.command_id);
+
+        let mut stale = original.clone();
+        stale.dispatch_attempt = 1;
+        hub.send(ControlDown {
+            msg: Some(control_down::Msg::Command(stale)),
+        })
+        .await;
+        let stale_outcome = wait_outcome(&mut hub).await;
+        assert_eq!(stale_outcome.kind, NamedGoCommandOutcomeKind::Stale as i32);
+        assert_eq!(stale_outcome.command_id, original.command_id);
+        stop.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(10), join)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        let mut store = WorkerStore::open(&data_dir).unwrap();
+        assert_eq!(
+            store.command_state(&original.command_id).unwrap(),
+            Some(before_state.clone())
+        );
+        assert_eq!(
+            store
+                .inbox_command(&original.command_id, original.dispatch_attempt)
+                .unwrap(),
+            before_inbox
+        );
+        let cursor = store.cj_cursor().unwrap();
+        let records = store
+            .cj_records_from(cursor.first_stored_seq, usize::MAX)
+            .unwrap();
+        let stored: Vec<_> = records
+            .iter()
+            .filter_map(|record| record.body.as_ref().and_then(|body| body.body.as_ref()))
+            .filter(|body| {
+                matches!(
+                    body,
+                    canterlot_proto::worker::v1::record_body::Body::CommandStored(fact)
+                        if fact.command_id == original.command_id
+                )
+            })
+            .collect();
+        assert!(stored.len() <= 1, "outcomes add no stored fact");
+        assert!(
+            !records.iter().any(|record| matches!(
+                record.body.as_ref().and_then(|body| body.body.as_ref()),
+                Some(canterlot_proto::worker::v1::record_body::Body::CommandRejected(fact))
+                    if fact.command_id == original.command_id
+            )),
+            "collision/duplicate/stale must not become a rejection"
+        );
+        // Уплотнение CJ и переоткрытие сохраняют прежнюю личность.
+        store.on_cj_ack(cursor.last_seq).unwrap();
+        drop(store);
+        let store = WorkerStore::open(&data_dir).unwrap();
+        let worker = Worker::new(hub.config.clone(), store)
+            .with_release_gates(ReleaseGates::tests_with_go_execution());
+        let mut state = worker.state();
+        let (stop, shutdown) = watch::channel(false);
+        let join = tokio::spawn(worker.run(shutdown));
+        let new_connection = wait_live_with_connection(&mut hub, &mut state).await;
+        assert_ne!(new_connection, connection, "restart uses a new connection");
+        hub.send(ControlDown {
+            msg: Some(control_down::Msg::Command(changed)),
+        })
+        .await;
+        let after_restart = wait_outcome(&mut hub).await;
+        assert_eq!(
+            after_restart.kind,
+            NamedGoCommandOutcomeKind::Collision as i32
+        );
+        assert_eq!(after_restart.command_id, original.command_id);
+        assert_eq!(after_restart.connection_id, new_connection);
+        assert_eq!(after_restart.restore_generation, restore);
+        stop.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(10), join)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let store = WorkerStore::open(&data_dir).unwrap();
+        assert_eq!(
+            store.command_state(&original.command_id).unwrap(),
+            Some(before_state)
+        );
+    }
+}
+
+#[test]
+fn named_go_outcome_is_validated_before_enqueue() {
+    let restore = Uuid::now_v7().to_string();
+    let connection = Uuid::now_v7();
+    let command = Uuid::now_v7().to_string();
+    assert!(
+        super::named_go_outcome_message(
+            crate::exec::NamedGoOutcome::Collision,
+            command.clone(),
+            1,
+            &restore,
+            connection,
+        )
+        .is_some()
+    );
+    for (outcome, command_id, attempt, restore, connection) in [
+        (
+            crate::exec::NamedGoOutcome::Collision,
+            "not-a-uuid".to_owned(),
+            1,
+            restore.clone(),
+            connection,
+        ),
+        (
+            crate::exec::NamedGoOutcome::Collision,
+            command.clone(),
+            0,
+            restore.clone(),
+            connection,
+        ),
+        (
+            crate::exec::NamedGoOutcome::Collision,
+            command,
+            u32::MAX,
+            restore,
+            connection,
+        ),
+        (
+            crate::exec::NamedGoOutcome::Collision,
+            Uuid::now_v7().to_string(),
+            1,
+            Uuid::now_v7().to_string(),
+            Uuid::nil(),
+        ),
+    ] {
+        assert!(
+            super::named_go_outcome_message(outcome, command_id, attempt, &restore, connection,)
+                .is_none()
+        );
+    }
+    assert!(
+        super::named_go_outcome_message(
+            crate::exec::NamedGoOutcome::NotNamed,
+            Uuid::now_v7().to_string(),
+            1,
+            &Uuid::now_v7().to_string(),
+            connection,
+        )
+        .is_none()
+    );
 }

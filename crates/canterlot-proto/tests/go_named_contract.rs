@@ -1,20 +1,22 @@
 use canterlot_proto::limits::{
     LimitError, MAX_INPUT_META_BYTES, MAX_INPUT_TEXT_BYTES, MAX_MESSAGE_BYTES,
-    MAX_PRESET_TEXT_BYTES, check_deliver_input, valid_go_binding, valid_go_input, valid_go_start,
-    valid_go_steer,
+    MAX_NAMED_GO_COMMAND_OUTCOME_BYTES, MAX_PRESET_TEXT_BYTES, check_deliver_input,
+    valid_go_binding, valid_go_input, valid_go_start, valid_go_steer,
+    valid_named_go_command_outcome,
 };
 use canterlot_proto::worker::{
     ipc,
     ipc::{Ownership, OwnershipPhase},
     v1::{
-        Command, ContentBlock, DeliverInput, GoExecutionBinding, GoInput, GoPricing, GoStart,
-        GoSteer, GuardedInput, GuardedStart, Instructions, NativeChildBinding, SettingsOverride,
-        StartExecution, SteerInput, TextBlock, command, content_block,
+        Command, ContentBlock, ControlUp, DeliverInput, GoExecutionBinding, GoInput, GoPricing,
+        GoStart, GoSteer, GuardedInput, GuardedStart, Instructions, NamedGoCommandOutcome,
+        NamedGoCommandOutcomeKind, NativeChildBinding, SettingsOverride, StartExecution,
+        SteerInput, TextBlock, command, content_block, control_up,
     },
 };
 use prost::Message;
 
-const COMMAND_ID: &str = "00000000-0000-0000-0000-000000000001";
+const COMMAND_ID: &str = "00000000-0000-0000-0000-00000000000a";
 const EXECUTION_ID: &str = "00000000-0000-0000-0000-000000000002";
 const CONVERSATION_ID: &str = "00000000-0000-0000-0000-000000000003";
 const INPUT_ID: &str = "00000000-0000-0000-0000-000000000004";
@@ -141,6 +143,28 @@ struct WireOwnership {
     native_conversation_id: String,
     #[prost(message, optional, tag = "20")]
     go_binding: Option<WireGoBinding>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct WireNamedGoOutcome {
+    #[prost(string, tag = "1")]
+    command_id: String,
+    #[prost(uint32, tag = "2")]
+    dispatch_attempt: u32,
+    #[prost(string, tag = "3")]
+    restore_generation: String,
+    #[prost(string, tag = "4")]
+    connection_id: String,
+    #[prost(int32, tag = "5")]
+    kind: i32,
+    #[prost(string, tag = "6")]
+    reason: String,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct WireControlUp30 {
+    #[prost(message, optional, tag = "30")]
+    named_go_command_outcome: Option<WireNamedGoOutcome>,
 }
 
 fn binding(account: &str, harness: &str, model: &str, pricing: i32) -> WireGoBinding {
@@ -1363,4 +1387,125 @@ fn go_named_debug_redacts_binding_paths_content_and_settings() {
             "{debug}"
         );
     }
+}
+
+#[test]
+fn named_go_command_outcome_uses_control_up_field_thirty_and_roundtrips() {
+    let outcome = NamedGoCommandOutcome {
+        command_id: COMMAND_ID.into(),
+        dispatch_attempt: 3,
+        restore_generation: PROFILE_ID.into(),
+        connection_id: BINDING_REVISION.into(),
+        kind: NamedGoCommandOutcomeKind::Collision as i32,
+        reason: String::new(),
+    };
+    let bytes = WireControlUp30 {
+        named_go_command_outcome: Some(WireNamedGoOutcome {
+            command_id: COMMAND_ID.into(),
+            dispatch_attempt: 3,
+            restore_generation: PROFILE_ID.into(),
+            connection_id: BINDING_REVISION.into(),
+            kind: NamedGoCommandOutcomeKind::Collision as i32,
+            reason: String::new(),
+        }),
+    }
+    .encode_to_vec();
+    let decoded = ControlUp::decode(bytes.as_slice()).unwrap();
+    assert_eq!(
+        decoded.msg,
+        Some(control_up::Msg::NamedGoCommandOutcome(outcome))
+    );
+    assert_eq!(decoded.encode_to_vec(), bytes);
+    // Поле 28 не занято: неизвестный тег не становится известным сообщением.
+    let mut unknown = Vec::new();
+    // 28 << 3 | 2 = 226 -> varint e2 01, длина 2, пустое поле 1 внутри.
+    unknown.extend_from_slice(&[0xe2, 0x01, 0x02, 0x08, 0x00]);
+    let decoded = ControlUp::decode(unknown.as_slice()).unwrap();
+    assert!(decoded.msg.is_none(), "field 28 stays unused");
+}
+
+#[test]
+fn named_go_command_outcome_validation_is_bounded_and_closed() {
+    let valid = |kind: NamedGoCommandOutcomeKind, reason: &str| NamedGoCommandOutcome {
+        command_id: COMMAND_ID.into(),
+        dispatch_attempt: 2,
+        restore_generation: PROFILE_ID.into(),
+        connection_id: BINDING_REVISION.into(),
+        kind: kind as i32,
+        reason: reason.into(),
+    };
+    for kind in [
+        NamedGoCommandOutcomeKind::Admitted,
+        NamedGoCommandOutcomeKind::Duplicate,
+        NamedGoCommandOutcomeKind::Stale,
+        NamedGoCommandOutcomeKind::Collision,
+        NamedGoCommandOutcomeKind::DroppedInvalidId,
+    ] {
+        assert!(valid_named_go_command_outcome(&valid(kind, "")));
+        assert!(!valid_named_go_command_outcome(&valid(kind, "extra")));
+    }
+    assert_eq!(
+        COMMAND_ID.to_uppercase(),
+        "00000000-0000-0000-0000-00000000000A"
+    );
+    assert!(valid_named_go_command_outcome(&valid(
+        NamedGoCommandOutcomeKind::Collision,
+        ""
+    )));
+    assert!(valid_named_go_command_outcome(&valid(
+        NamedGoCommandOutcomeKind::Rejected,
+        "capability_missing"
+    )));
+    assert!(!valid_named_go_command_outcome(&valid(
+        NamedGoCommandOutcomeKind::Rejected,
+        ""
+    )));
+    assert!(!valid_named_go_command_outcome(&valid(
+        NamedGoCommandOutcomeKind::Rejected,
+        "unknown_custom_reason"
+    )));
+    let mut bad = valid(NamedGoCommandOutcomeKind::Collision, "");
+    bad.kind = NamedGoCommandOutcomeKind::Unspecified as i32;
+    assert!(!valid_named_go_command_outcome(&bad));
+    bad.kind = 99;
+    assert!(!valid_named_go_command_outcome(&bad));
+    let mut bad = valid(NamedGoCommandOutcomeKind::Collision, "");
+    bad.dispatch_attempt = 0;
+    assert!(!valid_named_go_command_outcome(&bad));
+    bad.dispatch_attempt = u32::MAX;
+    assert!(!valid_named_go_command_outcome(&bad));
+    bad.dispatch_attempt = i32::MAX as u32 + 1;
+    assert!(!valid_named_go_command_outcome(&bad));
+    for mutate in [
+        (|value: &mut NamedGoCommandOutcome| value.command_id.clear())
+            as fn(&mut NamedGoCommandOutcome),
+        |value| value.command_id = format!("{{{COMMAND_ID}}}"),
+        |value| value.command_id = COMMAND_ID.to_uppercase(),
+        |value| value.command_id = "00000000-0000-0000-0000-000000000000".into(),
+        |value| value.restore_generation = "not-a-uuid".into(),
+        |value| value.connection_id.clear(),
+    ] {
+        let mut bad = valid(NamedGoCommandOutcomeKind::Collision, "");
+        mutate(&mut bad);
+        assert!(!valid_named_go_command_outcome(&bad));
+    }
+    let mut big = valid(NamedGoCommandOutcomeKind::Collision, "");
+    big.reason = "x".repeat(MAX_NAMED_GO_COMMAND_OUTCOME_BYTES);
+    assert!(!valid_named_go_command_outcome(&big));
+}
+
+#[test]
+fn named_go_command_outcome_debug_is_redacted() {
+    let canary = "GO_OUTCOME_DEBUG_CANARY";
+    let outcome = NamedGoCommandOutcome {
+        command_id: format!("{canary}-command"),
+        dispatch_attempt: 4,
+        restore_generation: format!("{canary}-restore"),
+        connection_id: format!("{canary}-connection"),
+        kind: NamedGoCommandOutcomeKind::Rejected as i32,
+        reason: format!("{canary}-reason"),
+    };
+    let debug = format!("{outcome:?}");
+    assert!(!debug.contains(canary), "{debug}");
+    assert!(debug.contains("_bytes"), "{debug}");
 }

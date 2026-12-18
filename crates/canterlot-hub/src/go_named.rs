@@ -13,21 +13,24 @@ use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
 use canterlot_proto::go_declarations::valid_launch_model;
-use canterlot_proto::limits::{valid_account, valid_go_binding};
-use canterlot_proto::worker::v1::{GoExecutionBinding, GoPricing as WirePricing};
+use canterlot_proto::limits::{valid_account, valid_go_binding, valid_named_go_command_outcome};
+use canterlot_proto::worker::v1::{
+    GoExecutionBinding, GoPricing as WirePricing, NamedGoCommandOutcome, NamedGoCommandOutcomeKind,
+};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
-use sqlx::PgConnection;
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::config::LimitsConfig;
 use crate::conversations::{CreateError, Created, NewConversation};
 use crate::delivery::LockedQueue;
 use crate::delivery::dispatch::{BlockReason, DispatchOutcome, GateInputs};
+use crate::delivery::receipts::{ApplyOutcome, InputReceipt, apply_input_receipt_in_tx};
 use crate::delivery::submit::{QUEUE_LIMIT, SubmitError, SubmitInput, SubmittedInput};
 use crate::executions::{ExecutionError, StartedExecution};
 use crate::go_declarations;
-use crate::model::{InputState, RunSlot};
+use crate::model::{ExecutionState, InputState, RunSlot};
 use crate::quota_identity::QuotaPair;
 use crate::quota_lifecycle::{self, GO_SUBSCRIPTION};
 use crate::quota_turns::{
@@ -600,6 +603,16 @@ pub async fn chat_binding_in_tx(
         .await
 }
 
+pub async fn command_binding_in_tx(
+    conn: &mut PgConnection,
+    command_id: Uuid,
+) -> Result<Option<NamedCommandBinding>, sqlx::Error> {
+    sqlx::query_as("select * from go_command_bindings where command_id=$1")
+        .bind(command_id)
+        .fetch_optional(&mut *conn)
+        .await
+}
+
 pub async fn execution_binding_in_tx(
     conn: &mut PgConnection,
     execution_id: Uuid,
@@ -610,14 +623,49 @@ pub async fn execution_binding_in_tx(
         .await
 }
 
-pub async fn command_binding_in_tx(
+/// Текущее действующее состояние модели и цены исполнения: последняя принятая
+/// команда `go_input` этого же исполнения, иначе неизменяемые стартовые данные
+/// исполнения. Стартовая строка исполнения остаётся закреплением старта и не
+/// переписывается последующими сменами модели/цены.
+pub(crate) async fn effective_named_binding_in_tx(
     conn: &mut PgConnection,
-    command_id: Uuid,
-) -> Result<Option<NamedCommandBinding>, sqlx::Error> {
-    sqlx::query_as("select * from go_command_bindings where command_id=$1")
-        .bind(command_id)
-        .fetch_optional(&mut *conn)
-        .await
+    execution_id: Uuid,
+) -> Result<Option<(String, String)>, sqlx::Error> {
+    let Some(execution) = execution_binding_in_tx(&mut *conn, execution_id).await? else {
+        return Ok(None);
+    };
+    type AcceptedRow = (String, String, Uuid, String, String, Uuid, Uuid, String);
+    let latest: Option<AcceptedRow> = sqlx::query_as(
+        "select b.model, b.pricing, b.conversation_id, b.harness, b.account,
+                b.profile_id, b.binding_revision, b.kind
+           from go_command_bindings b
+           join commands c on c.id=b.command_id
+           join inputs i on i.command_id=c.id
+          where b.execution_id=$1 and b.execution_generation=$2
+            and b.kind='go_input' and c.kind='go_input'
+            and i.conversation_id=b.conversation_id and i.state='accepted'
+          order by i.input_seq desc, b.command_id desc
+          limit 1",
+    )
+    .bind(execution.execution_id)
+    .bind(execution.execution_generation)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((model, pricing, conversation_id, harness, account, profile_id, revision, kind)) =
+        latest
+    else {
+        return Ok(Some((execution.model, execution.pricing)));
+    };
+    if kind != "go_input"
+        || conversation_id != execution.conversation_id
+        || harness != execution.harness
+        || account != execution.account
+        || profile_id != execution.profile_id
+        || revision != execution.binding_revision
+    {
+        return Ok(None);
+    }
+    Ok(Some((model, pricing)))
 }
 
 pub(crate) async fn is_named_conversation_in_tx(
@@ -900,6 +948,7 @@ pub async fn start_execution_in_tx(
     let updated = sqlx::query(
         "update commands
             set kind='go_start',
+                dispatch_attempt=greatest(dispatch_attempt, 1),
                 payload = payload || jsonb_build_object(
                   'conversation_id', $2::text,
                   'go_binding', $3::jsonb)
@@ -1272,14 +1321,6 @@ pub async fn steer_input_in_tx(
         return Err(NamedError::NoLiveExecution);
     }
     let (execution_id, generation, _) = live;
-    let running_input = match queue.slot()? {
-        RunSlot::Running { input_id } => input_id,
-        _ => return Err(NamedError::NoLiveExecution),
-    };
-    let running_command_id: Uuid = sqlx::query_scalar("select command_id from inputs where id=$1")
-        .bind(running_input)
-        .fetch_one(&mut *conn)
-        .await?;
     let target_binding = command_binding_in_tx(&mut *conn, target_command)
         .await?
         .ok_or(NamedError::ImmutableConflict("steer_binding"))?;
@@ -1309,11 +1350,34 @@ pub async fn steer_input_in_tx(
     {
         return Err(NamedError::RotationBlocked("old_revision_live"));
     }
-    if execution_binding.model != choice.model
-        || execution_binding.pricing != choice.pricing.as_str()
+    let (conversation_model, pending_settings): (String, Value) =
+        sqlx::query_as("select model, pending_settings from conversations where id=$1")
+            .bind(conversation_id)
+            .fetch_one(&mut *conn)
+            .await?;
+    if pending_settings
+        .get("model")
+        .is_some_and(|value| !value.is_null())
+        || conversation_model != choice.model
     {
         return Err(NamedError::ImmutableConflict("steer_binding"));
     }
+    let Some((effective_model, effective_pricing)) =
+        effective_named_binding_in_tx(&mut *conn, execution_id).await?
+    else {
+        return Err(NamedError::ImmutableConflict("steer_binding"));
+    };
+    if effective_model != choice.model || effective_pricing != choice.pricing.as_str() {
+        return Err(NamedError::ImmutableConflict("steer_binding"));
+    }
+    let running_input = match queue.slot()? {
+        RunSlot::Running { input_id } => input_id,
+        _ => return Err(NamedError::NoLiveExecution),
+    };
+    let running_command_id: Uuid = sqlx::query_scalar("select command_id from inputs where id=$1")
+        .bind(running_input)
+        .fetch_one(&mut *conn)
+        .await?;
     if let Some(existing) = sqlx::query_scalar::<_, Uuid>(
         "select id from commands where kind='go_steer' and target_command_id=$1
            and delivery_state<>'completed' order by created_at, id limit 1",
@@ -1873,68 +1937,66 @@ pub(crate) async fn dispatch_named_next_in_tx(
             ])));
         }
     }
-    if let Some(previous_execution) = binding.execution_id {
-        if previous_execution != live_id
+    let Some(execution_binding) = execution_binding_in_tx(&mut *conn, live_id).await? else {
+        reject_queued_named_in_tx(
+            &mut *conn,
+            chat.owner_id,
+            conversation_id,
+            input_id,
+            command_id,
+            "named_binding_missing",
+            correlation_id,
+        )
+        .await?;
+        return Ok(Some(DispatchOutcome::Blocked(vec![
+            BlockReason::NamedBinding("command_not_named"),
+        ])));
+    };
+    if execution_binding.conversation_id != conversation_id
+        || execution_binding.execution_generation != live_gen
+        || execution_binding.machine_id != choice.machine_id
+        || execution_binding.harness != choice.harness
+        || execution_binding.account != choice.account
+        || execution_binding.profile_id != choice.profile_id
+        || execution_binding.binding_revision != choice.binding_revision
+    {
+        reject_queued_named_in_tx(
+            &mut *conn,
+            chat.owner_id,
+            conversation_id,
+            input_id,
+            command_id,
+            "immutable_assignment_conflict",
+            correlation_id,
+        )
+        .await?;
+        return Ok(Some(DispatchOutcome::Blocked(vec![
+            BlockReason::NamedBinding("immutable_conflict"),
+        ])));
+    }
+    if let Some(previous_execution) = binding.execution_id
+        && (previous_execution != live_id
             || binding.execution_generation != Some(live_gen)
             || command_execution.is_some_and(|execution| execution != live_id)
             || command_generation.is_some_and(|generation| generation != live_gen)
             || matches!(
                 last_status.as_deref(),
                 Some("transmission_started" | "accepted" | "acceptance_undetermined")
-            )
-        {
-            reject_queued_named_in_tx(
-                &mut *conn,
-                chat.owner_id,
-                conversation_id,
-                input_id,
-                command_id,
-                "immutable_assignment_conflict",
-                correlation_id,
-            )
-            .await?;
-            return Ok(Some(DispatchOutcome::Blocked(vec![
-                BlockReason::NamedBinding("immutable_conflict"),
-            ])));
-        }
-    } else {
-        let Some(execution_binding) = execution_binding_in_tx(&mut *conn, live_id).await? else {
-            reject_queued_named_in_tx(
-                &mut *conn,
-                chat.owner_id,
-                conversation_id,
-                input_id,
-                command_id,
-                "named_binding_missing",
-                correlation_id,
-            )
-            .await?;
-            return Ok(Some(DispatchOutcome::Blocked(vec![
-                BlockReason::NamedBinding("command_not_named"),
-            ])));
-        };
-        if execution_binding.conversation_id != conversation_id
-            || execution_binding.execution_generation != live_gen
-            || execution_binding.machine_id != choice.machine_id
-            || execution_binding.harness != choice.harness
-            || execution_binding.account != choice.account
-            || execution_binding.profile_id != choice.profile_id
-            || execution_binding.binding_revision != choice.binding_revision
-        {
-            reject_queued_named_in_tx(
-                &mut *conn,
-                chat.owner_id,
-                conversation_id,
-                input_id,
-                command_id,
-                "immutable_assignment_conflict",
-                correlation_id,
-            )
-            .await?;
-            return Ok(Some(DispatchOutcome::Blocked(vec![
-                BlockReason::NamedBinding("immutable_conflict"),
-            ])));
-        }
+            ))
+    {
+        reject_queued_named_in_tx(
+            &mut *conn,
+            chat.owner_id,
+            conversation_id,
+            input_id,
+            command_id,
+            "immutable_assignment_conflict",
+            correlation_id,
+        )
+        .await?;
+        return Ok(Some(DispatchOutcome::Blocked(vec![
+            BlockReason::NamedBinding("immutable_conflict"),
+        ])));
     }
     let first_binding_target = binding.execution_id.is_none();
     let pair = QuotaPair::new(GO_SUBSCRIPTION, &chat.account)
@@ -2575,11 +2637,18 @@ pub(crate) async fn verify_command_binding_in_tx(
             .fetch_optional(&mut *conn)
             .await?;
             if state.as_deref() != Some("running")
-                || execution.model != binding.model
-                || execution.pricing != binding.pricing
                 || conv_model != binding.model
+                || pending_model.is_some()
                 || settings_model.is_some()
             {
+                return Ok(false);
+            }
+            let Some((effective_model, effective_pricing)) =
+                effective_named_binding_in_tx(&mut *conn, execution_id).await?
+            else {
+                return Ok(false);
+            };
+            if effective_model != binding.model || effective_pricing != binding.pricing {
                 return Ok(false);
             }
             let Some(expected_running) = payload
@@ -2624,8 +2693,8 @@ pub(crate) async fn verify_command_binding_in_tx(
                 || running_binding.account != binding.account
                 || running_binding.profile_id != binding.profile_id
                 || running_binding.binding_revision != binding.binding_revision
-                || running_binding.model != execution.model
-                || running_binding.pricing != execution.pricing
+                || running_binding.model != binding.model
+                || running_binding.pricing != binding.pricing
             {
                 return Ok(false);
             }
@@ -2652,6 +2721,200 @@ pub(crate) async fn verify_command_binding_in_tx(
         _ => return Ok(false),
     }
     Ok(true)
+}
+
+/// Безопасно применить исход именованной команды, полученный от воркера.
+/// Конфликт не доказывает отсутствие прежней передачи того же идентификатора,
+/// поэтому неподтверждённый ввод переводится в явную восстановимую
+/// неопределённость (пауза, свободный слот, неопределённый ход), старт — в
+/// `owner_lost`, а вливание — в неопределённость без освобождения чужого слота.
+/// Исходная квитанция, уже принятый ввод, журнал и квота не переписываются;
+/// повтор, чужая/устаревшая попытка и смена соединения во время ожидания замка
+/// игнорируются.
+pub(crate) async fn apply_named_command_outcome<F>(
+    pool: &PgPool,
+    machine_id: Uuid,
+    current_connection: Uuid,
+    restore_generation: Uuid,
+    outcome: &NamedGoCommandOutcome,
+    still_current: F,
+) -> Result<NamedOutcomeApply, sqlx::Error>
+where
+    F: FnOnce() -> bool,
+{
+    if !valid_named_go_command_outcome(outcome)
+        || outcome.connection_id != current_connection.to_string()
+        || outcome.restore_generation != restore_generation.to_string()
+    {
+        return Ok(NamedOutcomeApply::Ignored);
+    }
+    let kind = NamedGoCommandOutcomeKind::try_from(outcome.kind)
+        .map_err(|_| sqlx::Error::Protocol("invalid named outcome kind".into()))?;
+    if kind != NamedGoCommandOutcomeKind::Collision {
+        return Ok(NamedOutcomeApply::Ignored);
+    }
+    let command_id = Uuid::parse_str(&outcome.command_id)
+        .map_err(|_| sqlx::Error::Protocol("invalid named outcome command".into()))?;
+    let attempt = i32::try_from(outcome.dispatch_attempt)
+        .map_err(|_| sqlx::Error::Protocol("invalid named outcome attempt".into()))?;
+    let mut tx = crate::db::begin(pool).await?;
+    let applied = async {
+        crate::go_named::prelock_named_input_pair_for_command_in_tx(&mut tx, command_id).await?;
+        let conversation: Option<Uuid> = sqlx::query_scalar(
+            "select q.conversation_id from queue_state q
+               join commands c on c.conversation_id = q.conversation_id
+              where c.id=$1 for update of q",
+        )
+        .bind(command_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(conversation_id) = conversation else {
+            return Ok(false);
+        };
+        type CommandRow = (
+            String,
+            String,
+            i32,
+            Uuid,
+            Uuid,
+            Option<Uuid>,
+            Option<String>,
+            i32,
+        );
+        let row: Option<CommandRow> = sqlx::query_as(
+            "select kind, delivery_state, dispatch_attempt, machine_id, conversation_id,
+                    execution_id, last_status, last_status_rank
+               from commands where id=$1 for update",
+        )
+        .bind(command_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((
+            command_kind,
+            delivery,
+            row_attempt,
+            row_machine,
+            row_conversation,
+            execution,
+            last_status,
+            last_rank,
+        )) = row
+        else {
+            return Ok(false);
+        };
+        if row_machine != machine_id
+            || row_conversation != conversation_id
+            || row_attempt != attempt
+            || delivery != "pending"
+            || last_status.is_some()
+            || last_rank != 0
+            || !matches!(command_kind.as_str(), "go_start" | "go_input" | "go_steer")
+        {
+            return Ok(false);
+        }
+        if !still_current() {
+            return Ok(false);
+        }
+        match command_kind.as_str() {
+            "go_input" | "go_steer" => {
+                let receipt = apply_input_receipt_in_tx(
+                    &mut tx,
+                    command_id,
+                    attempt,
+                    InputReceipt::AcceptanceUndetermined,
+                    Uuid::now_v7(),
+                )
+                .await?;
+                if !matches!(receipt, ApplyOutcome::Applied { .. }) {
+                    return Ok(false);
+                }
+                let updated = sqlx::query(
+                    "update commands
+                        set last_status='collision', last_status_rank=3,
+                            result=jsonb_build_object('status','collision')
+                      where id=$1 and dispatch_attempt=$2
+                        and delivery_state='completed'
+                        and last_status='acceptance_undetermined'",
+                )
+                .bind(command_id)
+                .bind(attempt)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+                Ok(updated == 1)
+            }
+            "go_start" => {
+                let Some(execution_id) = execution else {
+                    return Ok(false);
+                };
+                let state: Option<String> = sqlx::query_scalar(
+                    "select state from executions where id=$1 and conversation_id=$2",
+                )
+                .bind(execution_id)
+                .bind(conversation_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if !matches!(state.as_deref(), Some("created" | "starting")) {
+                    return Ok(false);
+                }
+                match crate::executions::set_state_in_tx(
+                    &mut tx,
+                    execution_id,
+                    ExecutionState::OwnerLost,
+                    None,
+                    Uuid::now_v7(),
+                )
+                .await
+                {
+                    Ok(()) => {}
+                    Err(ExecutionError::InvalidTransition { .. }) => return Ok(false),
+                    Err(ExecutionError::Db(error)) => return Err(error),
+                    Err(_) => {
+                        return Err(sqlx::Error::Protocol(
+                            "named start collision state failed".into(),
+                        ));
+                    }
+                }
+                let updated = sqlx::query(
+                    "update commands
+                        set delivery_state='completed',
+                            completed_at=coalesce(completed_at,now()),
+                            last_status='collision', last_status_rank=3,
+                            result=jsonb_build_object('status','collision')
+                      where id=$1 and dispatch_attempt=$2 and delivery_state='pending'
+                        and last_status is null and last_status_rank=0",
+                )
+                .bind(command_id)
+                .bind(attempt)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+                Ok(updated == 1)
+            }
+            _ => Ok(false),
+        }
+    }
+    .await;
+    match applied {
+        Ok(true) => {
+            tx.commit().await?;
+            Ok(NamedOutcomeApply::Conflict)
+        }
+        Ok(false) => {
+            tx.rollback().await?;
+            Ok(NamedOutcomeApply::Ignored)
+        }
+        Err(error) => {
+            let _ = tx.rollback().await;
+            Err(error)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NamedOutcomeApply {
+    Conflict,
+    Ignored,
 }
 
 pub(crate) fn proto_binding_from_value(value: &Value) -> Option<GoExecutionBinding> {

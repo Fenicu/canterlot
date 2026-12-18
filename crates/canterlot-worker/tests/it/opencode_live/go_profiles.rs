@@ -3640,3 +3640,538 @@ async fn real_go_registry_fifteen_starts_cold_and_after_rotation() {
         "no extra warmup may run during clean recovery close"
     );
 }
+
+#[cfg(feature = "opencode-live")]
+mod supervisor_l2 {
+    use super::*;
+    use canterlot_proto::worker::ipc::{
+        Attach, Attached, ControlToSupervisor, Deliver, GoDeliver, GoStart as IpcGoStart, ShipFrom,
+        SjAck, StartCli, StopRequest, SupervisorToControl, control_to_supervisor as down,
+        supervisor_to_control as up,
+    };
+    use canterlot_proto::worker::v1::{
+        Command, ContentBlock, DeliverInput, GoExecutionBinding, GoInput, GoPricing, GoStart,
+        Instructions, SettingsOverride, StartExecution, TextBlock, command::Kind, content_block,
+        record_body::Body,
+    };
+    use canterlot_worker::supervisor::ipc::{read_message, write_message};
+    use std::collections::BTreeMap;
+    use std::process::Stdio;
+    use tempfile::TempDir;
+    use tokio::process::Child;
+    use tokio::sync::mpsc;
+    use tokio::time::timeout;
+
+    const WAIT: Duration = Duration::from_secs(90);
+
+    struct SupervisorL2 {
+        _root: TempDir,
+        exec_dir: PathBuf,
+        secret: Vec<u8>,
+        execution_id: Uuid,
+        conversation_id: Uuid,
+        child: Child,
+        conn: Option<Conn>,
+        records: BTreeMap<u64, Body>,
+        others: Vec<SupervisorToControl>,
+    }
+
+    struct Conn {
+        write: tokio::net::unix::OwnedWriteHalf,
+        rx: mpsc::UnboundedReceiver<SupervisorToControl>,
+    }
+
+    impl Conn {
+        async fn detach(mut self) {
+            self.write.shutdown().await.unwrap();
+            let _ = timeout(WAIT, async { while self.rx.recv().await.is_some() {} }).await;
+        }
+    }
+
+    impl SupervisorL2 {
+        async fn start(
+            root: TempDir,
+            exec_dir: PathBuf,
+            secret: Vec<u8>,
+            execution_id: Uuid,
+            conversation_id: Uuid,
+            env: &[(String, String)],
+        ) -> Self {
+            let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_canterlot-worker"));
+            command
+                .args(["supervise", "--exec-dir"])
+                .arg(&exec_dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            for (key, value) in env {
+                command.env(key, value);
+            }
+            let child = command.spawn().unwrap();
+            Self {
+                _root: root,
+                exec_dir,
+                secret,
+                execution_id,
+                conversation_id,
+                child,
+                conn: None,
+                records: BTreeMap::new(),
+                others: Vec::new(),
+            }
+        }
+
+        async fn connect(&mut self) -> Conn {
+            let socket = self.exec_dir.join("ipc.sock");
+            let child = &mut self.child;
+            if timeout(WAIT, async {
+                loop {
+                    if socket.exists() {
+                        break;
+                    }
+                    if child.try_wait().expect("supervisor wait").is_some() {
+                        panic!("supervisor exited before ipc socket");
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .is_err()
+            {
+                panic!("ipc socket timeout");
+            }
+            let stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+            let (mut read, write) = stream.into_split();
+            let (tx, rx) = mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                while let Ok(message) = read_message::<SupervisorToControl, _>(&mut read).await {
+                    if tx.send(message).is_err() {
+                        break;
+                    }
+                }
+            });
+            Conn { write, rx }
+        }
+
+        async fn attach(&mut self) -> Attached {
+            let mut conn = self.connect().await;
+            write_message(
+                &mut conn.write,
+                &ControlToSupervisor {
+                    msg: Some(down::Msg::Attach(Attach {
+                        protocol_version: 1,
+                        secret: self.secret.clone(),
+                        execution_id: self.execution_id.to_string(),
+                        generation: 1,
+                    })),
+                },
+            )
+            .await
+            .unwrap();
+            let reply = timeout(WAIT, conn.rx.recv())
+                .await
+                .unwrap()
+                .expect("attached");
+            let Some(up::Msg::Attached(attached)) = reply.msg else {
+                panic!("expected Attached");
+            };
+            self.conn = Some(conn);
+            self.send(down::Msg::ShipFrom(ShipFrom { committed_seq: 0 }))
+                .await;
+            attached
+        }
+
+        async fn send(&mut self, message: down::Msg) {
+            let conn = self.conn.as_mut().expect("attached");
+            write_message(&mut conn.write, &ControlToSupervisor { msg: Some(message) })
+                .await
+                .unwrap();
+        }
+
+        async fn pump(&mut self, within: Duration) -> bool {
+            let received = {
+                let conn = self.conn.as_mut().expect("attached");
+                timeout(within, conn.rx.recv()).await
+            };
+            match received {
+                Ok(Some(message)) => {
+                    match message.msg {
+                        Some(up::Msg::SjBatch(batch)) => {
+                            let last = batch.records.last().map(|record| record.seq);
+                            for record in batch.records {
+                                self.records
+                                    .insert(record.seq, record.body.unwrap().body.unwrap());
+                            }
+                            if let Some(last) = last {
+                                self.send(down::Msg::SjAck(SjAck { up_to_seq: last })).await;
+                            }
+                        }
+                        other => self.others.push(SupervisorToControl { msg: other }),
+                    }
+                    true
+                }
+                _ => false,
+            }
+        }
+
+        async fn next_message(&mut self, wanted: impl Fn(&up::Msg) -> bool) -> up::Msg {
+            timeout(WAIT, async {
+                loop {
+                    if let Some(index) = self
+                        .others
+                        .iter()
+                        .position(|m| m.msg.as_ref().is_some_and(&wanted))
+                    {
+                        return self.others.remove(index).msg.unwrap();
+                    }
+                    assert!(self.pump(WAIT).await, "connection closed");
+                }
+            })
+            .await
+            .expect("supervisor message timeout")
+        }
+
+        async fn wait_records(
+            &mut self,
+            what: &str,
+            wanted: impl Fn(&[Body]) -> bool,
+        ) -> Vec<Body> {
+            timeout(WAIT, async {
+                loop {
+                    let bodies: Vec<Body> = self.records.values().cloned().collect();
+                    if wanted(&bodies) {
+                        return bodies;
+                    }
+                    if !self.pump(WAIT).await {
+                        panic!("connection closed waiting for {what}");
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+        }
+
+        async fn shutdown(mut self) {
+            if self.conn.is_some() {
+                self.send(down::Msg::Stop(StopRequest {
+                    command_id: Uuid::now_v7().to_string(),
+                    dispatch_attempt: 1,
+                    force: true,
+                    ..Default::default()
+                }))
+                .await;
+                let _ = timeout(WAIT, self.child.wait()).await;
+            }
+        }
+    }
+
+    fn run_finished(bodies: &[Body], id: Uuid) -> bool {
+        bodies.iter().any(
+            |body| matches!(body, Body::RunFinished(f) if f.input_command_id == id.to_string()),
+        )
+    }
+
+    async fn deliver_input(
+        supervisor: &mut SupervisorL2,
+        binding: &GoExecutionBinding,
+        settings_model: Option<&str>,
+        attempt: u32,
+        text: &str,
+    ) -> Uuid {
+        let command_id = Uuid::now_v7();
+        let command = Command {
+            command_id: command_id.to_string(),
+            dispatch_attempt: attempt,
+            execution_id: supervisor.execution_id.to_string(),
+            execution_generation: 1,
+            kind: Some(Kind::GoInput(GoInput {
+                binding: Some(binding.clone()),
+                input: Some(DeliverInput {
+                    input_id: Uuid::now_v7().to_string(),
+                    conversation_id: supervisor.conversation_id.to_string(),
+                    content: vec![ContentBlock {
+                        block: Some(content_block::Block::Text(TextBlock { text: text.into() })),
+                    }],
+                    settings: settings_model.map(|model| SettingsOverride {
+                        model: model.into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+            })),
+        };
+        supervisor
+            .send(down::Msg::GoDeliver(GoDeliver {
+                binding: Some(binding.clone()),
+                deliver: Some(Deliver {
+                    command: Some(command),
+                    files: Vec::new(),
+                }),
+            }))
+            .await;
+        command_id
+    }
+
+    #[tokio::test]
+    #[ignore = "L2: настоящий OpenCode и loopback-заглушка в изолированном namespace"]
+    async fn supervisor_opencode_real_switch_paid_free_roundtrip_and_reconnect() {
+        require_isolated_runner();
+        let mock = Mock::start(
+            vec![
+                Step::text("OC-L2-ONE", Usage::small()),
+                Step::text("OC-L2-TWO", Usage::small()),
+                Step::text("OC-L2-THREE", Usage::small()),
+                Step::text("OC-L2-FOUR", Usage::small()),
+            ],
+            Step::text("OC-L2-EXTRA", Usage::small()),
+        )
+        .await;
+        let root = TempDir::new().unwrap();
+        let home = root.path().join("home");
+        let config = root.path().join("config");
+        let data_home = root.path().join("data-home");
+        let cache = root.path().join("cache");
+        let state = root.path().join("state");
+        let work = root.path().join("work");
+        let data = root.path().join("data");
+        let exec_dir = data.join("executions/exec");
+        for dir in [
+            &home,
+            &config.join("opencode"),
+            &data_home,
+            &cache,
+            &state,
+            &work,
+            &data,
+            &data.join("executions"),
+            &exec_dir,
+        ] {
+            fs::create_dir_all(dir).unwrap();
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let wrapper = root.path().join("opencode");
+        crate::fake_exec::write_executable(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nexport HOME='{}'\ncase \"$XDG_CONFIG_HOME\" in '{}'/*) ;; *) export XDG_CONFIG_HOME='{}' ;; esac\nexport OPENCODE_DISABLE_MODELS_FETCH=1\nexport OPENCODE_DISABLE_AUTOUPDATE=1\nexec '{}' \"$@\"\n",
+                home.display(),
+                root.path().display(),
+                config.display(),
+                real_binary(),
+            ),
+            0o700,
+        );
+        let runtime = PathBuf::from("/dev/shm").join(format!("cl-oc-l2-{}", Uuid::now_v7()));
+        fs::create_dir(&runtime).unwrap();
+        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+        let profile = GoProfiles::new(&data)
+            .create(
+                "go-primary",
+                &["opencode".to_owned()],
+                true,
+                true,
+                GO_KEY.as_bytes(),
+            )
+            .expect("create synthetic profile");
+        let execution_id = Uuid::now_v7();
+        let conversation_id = Uuid::now_v7();
+        let secret: Vec<u8> = Uuid::now_v7()
+            .as_bytes()
+            .iter()
+            .chain(Uuid::now_v7().as_bytes())
+            .copied()
+            .collect();
+        fs::write(exec_dir.join("secret"), &secret).unwrap();
+        fs::set_permissions(exec_dir.join("secret"), fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(
+            exec_dir.join("spec.toml"),
+            format!(
+                "execution_id = \"{execution_id}\"\ngeneration = 1\nconversation_id = \"{conversation_id}\"\nprotocol_version = 1\n[timers]\nattach_wait = \"30s\"\nready_deadline = \"20s\"\ntransmit_deadline = \"10s\"\nstop_grace = \"1s\"\nstop_retry = \"200ms\"\n[opencode]\nexecutable = \"{}\"\n",
+                wrapper.display()
+            ),
+        )
+        .unwrap();
+        let env: Vec<(String, String)> = vec![
+            ("CANTERLOT_TEST_SEAMS_GO_EXECUTION".into(), "1".into()),
+            ("CANTERLOT_GO_L2_ISOLATED".into(), "1".into()),
+            (
+                "CANTERLOT_OPENCODE_GO_LOOPBACK".into(),
+                format!("http://127.0.0.1:{}/go/v1", mock.port),
+            ),
+            ("HOME".into(), home.to_string_lossy().into_owned()),
+            (
+                "XDG_CONFIG_HOME".into(),
+                config.to_string_lossy().into_owned(),
+            ),
+            (
+                "XDG_DATA_HOME".into(),
+                data_home.to_string_lossy().into_owned(),
+            ),
+            (
+                "XDG_CACHE_HOME".into(),
+                cache.to_string_lossy().into_owned(),
+            ),
+            (
+                "XDG_STATE_HOME".into(),
+                state.to_string_lossy().into_owned(),
+            ),
+            (
+                "TMPDIR".into(),
+                root.path().join("tmp").to_string_lossy().into_owned(),
+            ),
+            (
+                "XDG_RUNTIME_DIR".into(),
+                runtime.to_string_lossy().into_owned(),
+            ),
+        ];
+        let mut supervisor =
+            SupervisorL2::start(root, exec_dir, secret, execution_id, conversation_id, &env).await;
+        supervisor.attach().await;
+        let paid = GoExecutionBinding {
+            account: profile.account.clone(),
+            profile_id: profile.profile_id.clone(),
+            binding_revision: profile.binding_revision.clone(),
+            harness: "opencode".into(),
+            model: format!("{GO_PROVIDER}/{DEEPSEEK}"),
+            pricing: GoPricing::Paid as i32,
+        };
+        let mut free = paid.clone();
+        free.model = format!("{GO_PROVIDER}/{SAVANT}");
+        free.pricing = GoPricing::Free as i32;
+        let workdir = work.to_string_lossy().into_owned();
+        let instructions = Some(Instructions {
+            mode: "clean".into(),
+            ..Default::default()
+        });
+        let start = StartExecution {
+            conversation_id: conversation_id.to_string(),
+            harness: "opencode".into(),
+            workdir: workdir.clone(),
+            model: paid.model.clone(),
+            effort: String::new(),
+            permission_mode: "bypass".into(),
+            instructions: instructions.clone(),
+            ..Default::default()
+        };
+        let command = Command {
+            command_id: Uuid::now_v7().to_string(),
+            dispatch_attempt: 1,
+            execution_id: execution_id.to_string(),
+            execution_generation: 1,
+            kind: Some(Kind::GoStart(GoStart {
+                binding: Some(paid.clone()),
+                start: Some(start),
+            })),
+        };
+        supervisor
+            .send(down::Msg::GoStart(IpcGoStart {
+                binding: Some(paid.clone()),
+                start: Some(StartCli {
+                    profile: "opencode".into(),
+                    workdir,
+                    native_conversation_id: String::new(),
+                    model: paid.model.clone(),
+                    effort: String::new(),
+                    permission_mode: "bypass".into(),
+                    instructions,
+                    ..Default::default()
+                }),
+                command: Some(command),
+            }))
+            .await;
+        supervisor
+            .next_message(|message| matches!(message, up::Msg::CliStarted(_)))
+            .await;
+
+        let first = deliver_input(
+            &mut supervisor,
+            &free,
+            Some(&free.model),
+            1,
+            "OC-L2-FREE-SWITCH",
+        )
+        .await;
+        supervisor
+            .wait_records("opencode free switch", |bodies| {
+                bodies.iter().any(|body| matches!(body, Body::InputAccepted(f) if f.command_id == first.to_string()))
+                    && run_finished(bodies, first)
+            })
+            .await;
+        let second = deliver_input(&mut supervisor, &free, None, 2, "OC-L2-FREE-NEXT").await;
+        supervisor
+            .wait_records("opencode free next", |bodies| {
+                bodies.iter().any(|body| matches!(body, Body::InputAccepted(f) if f.command_id == second.to_string()))
+                    && run_finished(bodies, second)
+            })
+            .await;
+
+        let conn = supervisor.conn.take().expect("attached");
+        conn.detach().await;
+        supervisor.attach().await;
+
+        let third = deliver_input(
+            &mut supervisor,
+            &paid,
+            Some(&paid.model),
+            3,
+            "OC-L2-PAID-SWITCH",
+        )
+        .await;
+        supervisor
+            .wait_records("opencode paid switch", |bodies| {
+                bodies.iter().any(|body| matches!(body, Body::InputAccepted(f) if f.command_id == third.to_string()))
+                    && run_finished(bodies, third)
+            })
+            .await;
+        let fourth = deliver_input(&mut supervisor, &paid, None, 4, "OC-L2-PAID-NEXT").await;
+        let bodies = supervisor
+            .wait_records("opencode paid next", |bodies| {
+                bodies.iter().any(|body| matches!(body, Body::InputAccepted(f) if f.command_id == fourth.to_string()))
+                    && run_finished(bodies, fourth)
+            })
+            .await;
+        for id in [first, second, third, fourth] {
+            assert_eq!(
+                bodies
+                    .iter()
+                    .filter(|body| matches!(
+                        body,
+                        Body::TransmissionStarted(fact) if fact.command_id == id.to_string()
+                    ))
+                    .count(),
+                1,
+                "one transmission for {id}"
+            );
+        }
+        let requests = mock.requests();
+        assert_request_sequence(
+            &requests,
+            &[
+                (SAVANT, "/go/v1/responses"),
+                (SAVANT, "/go/v1/responses"),
+                (DEEPSEEK, "/go/v1/chat/completions"),
+                (DEEPSEEK, "/go/v1/chat/completions"),
+            ],
+        );
+        for text in [
+            "OC-L2-FREE-SWITCH",
+            "OC-L2-FREE-NEXT",
+            "OC-L2-PAID-SWITCH",
+            "OC-L2-PAID-NEXT",
+        ] {
+            assert!(
+                requests.iter().any(|r| r.body_text.contains(text)),
+                "missing transmitted input {text}"
+            );
+            assert!(
+                requests
+                    .iter()
+                    .all(|r| r.body_text.matches(text).count() <= 1),
+                "duplicate transmitted input {text}"
+            );
+        }
+        supervisor.shutdown().await;
+        let _ = fs::remove_dir_all(&runtime);
+    }
+}

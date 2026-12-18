@@ -426,74 +426,14 @@ fn valid_go_model_name(model: &str) -> bool {
             .any(|c| c.is_whitespace() || c.is_control() || c == '*')
 }
 
-const NAMED_REJECTION_REASON_CODES: &[&str] = &[
-    "already_transmitted",
-    "unsupported_command",
-    "capability_missing",
-    "resource_limit",
-    "generation_mismatch",
-    "stale_generation",
-    "execution_closed",
-    "hub_capability_missing",
-    "harness_unavailable",
-    "workdir_not_allowed",
-    "workdir_not_canonical",
-    "attachment_unavailable",
-    "resume_transcript_missing",
-    "supervisor_start_failed",
-    "fork_failed",
-    "unknown_profile",
-    "go_profile_account_invalid",
-    "go_profile_harness_invalid",
-    "go_profile_confirmation_required",
-    "go_profile_key_missing",
-    "go_profile_key_too_large",
-    "go_profile_key_invalid",
-    "go_profile_key_interactive",
-    "go_profile_already_exists",
-    "go_profile_source_duplicate",
-    "go_profile_not_found",
-    "go_profile_revision_stale",
-    "go_profile_rotation_busy",
-    "go_profile_commit_uncertain",
-    "go_profile_state_invalid",
-    "go_profile_config_invalid",
-    "go_profile_source_missing",
-    "go_profile_source_changed",
-    "go_profile_source_linked",
-    "go_profile_source_overpermissive",
-    "go_opencode_harness_disabled",
-    "go_opencode_profile_mismatch",
-    "go_opencode_identity_invalid",
-    "go_opencode_state_invalid",
-    "go_opencode_lock_timeout",
-    "go_opencode_warmup_failed",
-    "go_opencode_warmup_aborted",
-    "go_opencode_warmup_crashed",
-    "go_opencode_warmup_identity_changed",
-    "go_opencode_draining",
-    "go_profile_binding_invalid",
-    "go_profile_model_disallowed",
-    "go_profile_session_mismatch",
-    "go_profile_projection_failed",
-    "go_profile_harness_disabled",
-    "go_profile_private_tmpfs_required",
-    "go_registry_adapter_conflict",
-    "go_profile_config_missing",
-];
-
 fn valid_named_rejection_reason(reason: &str) -> bool {
-    NAMED_REJECTION_REASON_CODES.contains(&reason)
+    limits::valid_named_go_rejection_reason(reason)
 }
 
 /// Стабильный код причины отказа именованной команде; неизвестная причина
 /// сворачивается к общему отказу, чтобы журнал не получил недоверенную строку.
 pub(crate) fn normalize_named_rejection_reason(reason: &str) -> &'static str {
-    NAMED_REJECTION_REASON_CODES
-        .iter()
-        .copied()
-        .find(|known| *known == reason)
-        .unwrap_or("unsupported_command")
+    limits::normalize_named_go_rejection_reason(reason)
 }
 
 #[derive(Clone, Serialize, Deserialize)]

@@ -103,3 +103,60 @@ pub(crate) fn valid_binding_shape(binding: &GoExecutionBinding) -> bool {
         && canonical_uuid(&binding.binding_revision)
         && valid_go_model(&binding.model)
 }
+
+/// Неизменяемая личность исполнения именованного Go: машина, харнесс,
+/// аккаунт, профиль и ревизия входа. Модель и цена операции могут меняться
+/// только явной согласованной командой ввода того же исполнения.
+pub(crate) fn same_go_identity(a: &GoExecutionBinding, b: &GoExecutionBinding) -> bool {
+    a.account == b.account
+        && a.profile_id == b.profile_id
+        && a.binding_revision == b.binding_revision
+        && a.harness == b.harness
+}
+
+/// Точная привязка, вложенная в именованную команду, без проверки совпадения
+/// с эффективным состоянием (её сверяет сопровождение перед передачей).
+pub(crate) fn command_binding(command: &Command) -> Option<&GoExecutionBinding> {
+    match command.kind.as_ref()? {
+        command::Kind::GoStart(go) => go.binding.as_ref(),
+        command::Kind::GoInput(go) => go.binding.as_ref(),
+        command::Kind::GoSteer(go) => go.binding.as_ref(),
+        _ => None,
+    }
+}
+
+/// Проверка формы смены модели/цены для именованного ввода: неизменяемая
+/// личность совпадает с эффективной, команда и настройки называют одну модель.
+pub(crate) fn valid_go_input_switch(
+    effective: &GoExecutionBinding,
+    binding: &GoExecutionBinding,
+    settings_model: Option<&str>,
+) -> bool {
+    if !same_go_identity(effective, binding) || !valid_binding_shape(binding) {
+        return false;
+    }
+    let settings_model = settings_model.filter(|model| !model.is_empty());
+    if binding == effective {
+        return settings_model.is_none_or(|model| model == binding.model);
+    }
+    if binding.model != effective.model {
+        settings_model == Some(binding.model.as_str())
+    } else {
+        // Смена только цены при той же модели не требует отдельной настройки модели.
+        settings_model.is_none_or(|model| model == binding.model)
+    }
+}
+
+/// Вливание (steer) не перенацеливает ни модель, ни цену: привязка обязана
+/// точно совпадать с действующей, а собственных настроек модели быть не должно.
+pub(crate) fn valid_go_steer_effective(
+    effective: &GoExecutionBinding,
+    binding: &GoExecutionBinding,
+    settings_model: Option<&str>,
+    other_settings_present: bool,
+) -> bool {
+    if binding != effective || !valid_binding_shape(binding) || other_settings_present {
+        return false;
+    }
+    settings_model.is_none_or(str::is_empty)
+}

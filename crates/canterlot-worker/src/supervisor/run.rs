@@ -192,6 +192,9 @@ struct Input {
     merge_branches: Vec<String>,
     /// Обычный прямой ввод владельца для Codex multiple-choice (`codex_multiple_choice_v1`).
     direct_owner_input: bool,
+    /// Предложенная привязка именованного ввода; действующей становится только
+    /// после подтверждения приёма, а не при постановке в очередь.
+    go_binding: Option<canterlot_proto::worker::v1::GoExecutionBinding>,
 }
 
 #[derive(Clone)]
@@ -368,8 +371,14 @@ struct Supervisor {
     unconfirmed_cleanups: BTreeSet<String>,
     /// Выпускные рубильники: в бою всегда [`ReleaseGates::RELEASE`].
     release: ReleaseGates,
-    /// Неизменяемая привязка именованного исполнения Go; у прежних запусков нет.
-    go_binding: Option<canterlot_proto::worker::v1::GoExecutionBinding>,
+    /// Стартовая неизменяемая привязка именованного исполнения Go.
+    go_start_binding: Option<canterlot_proto::worker::v1::GoExecutionBinding>,
+    /// Действующая подтверждённая привязка того же исполнения: модель и цена
+    /// меняются только принятым вводом, стартовая строка остаётся закреплением.
+    go_effective_binding: Option<canterlot_proto::worker::v1::GoExecutionBinding>,
+    /// Неподтверждённая передача смены модели/цены блокирует новые именованные
+    /// вводы до позднего доказательства или конца исполнения.
+    go_switch_blocked: bool,
     /// Команда именованного запуска для идемпотентного повтора.
     go_start_command: Option<String>,
     /// Этот процесс уже заявлен именованным путём: обычный запуск и ввод
@@ -697,7 +706,9 @@ pub(super) async fn run(exec_dir: PathBuf) -> Result<ExitCode, SupervisorError> 
         storage_retry: None,
         unconfirmed_cleanups: BTreeSet::new(),
         release,
-        go_binding: None,
+        go_start_binding: None,
+        go_effective_binding: None,
+        go_switch_blocked: false,
         go_start_command: None,
         named_only: false,
         pending_catalog: None,
@@ -1540,7 +1551,7 @@ impl Supervisor {
             down::Msg::StartCli(start) => {
                 // Именованный процесс не запускает обычный CLI даже подсунутым
                 // конвертом; без именованного запуска прежний путь не меняется.
-                if self.named_only || self.go_binding.is_some() {
+                if self.named_only || self.go_start_binding.is_some() {
                     return Ok(());
                 }
                 self.start_cli(start).await?
@@ -1548,7 +1559,7 @@ impl Supervisor {
             down::Msg::Deliver(deliver) => {
                 // В именованное исполнение обычный конверт не превращается во
                 // ввод: только явный отказ без очереди и передачи.
-                if self.named_only || self.go_binding.is_some() {
+                if self.named_only || self.go_start_binding.is_some() {
                     if let Some(command) = deliver.command {
                         self.send(up::Msg::DeliverAck(DeliverAck {
                             command_id: command.command_id,
@@ -2818,7 +2829,7 @@ impl Supervisor {
             return self.fail_named_start("go_profile_binding_invalid");
         }
         if self.start_attempted || self.started.is_some() {
-            if self.go_binding.as_ref() == Some(&binding)
+            if self.go_start_binding.as_ref() == Some(&binding)
                 && self.go_start_command.as_deref() == Some(command.command_id.as_str())
                 && let Some(started) = self.started.clone()
             {
@@ -2829,7 +2840,9 @@ impl Supervisor {
         if !matches!(self.lifecycle, Lifecycle::Starting) {
             return Ok(());
         }
-        self.go_binding = Some(binding.clone());
+        self.go_start_binding = Some(binding.clone());
+        self.go_effective_binding = Some(binding.clone());
+        self.go_switch_blocked = false;
         self.go_start_command = Some(command.command_id.clone());
         self.start_cli_impl(start, Some((binding, command))).await
     }
@@ -3050,12 +3063,18 @@ impl Supervisor {
 
     fn valid_named_delivery(
         &self,
-        binding: &canterlot_proto::worker::v1::GoExecutionBinding,
+        envelope: &canterlot_proto::worker::v1::GoExecutionBinding,
         command: &Command,
     ) -> bool {
+        let (Some(start), Some(effective)) = (
+            self.go_start_binding.as_ref(),
+            self.go_effective_binding.as_ref(),
+        ) else {
+            return false;
+        };
         if !self.release.go_execution()
-            || !crate::go_execution::valid_binding_shape(binding)
-            || self.go_binding.as_ref() != Some(binding)
+            || !crate::go_execution::same_go_identity(start, effective)
+            || !crate::go_execution::valid_binding_shape(envelope)
             || !crate::go_execution::canonical_uuid(&command.command_id)
             || !crate::go_execution::canonical_uuid(&command.execution_id)
             || command.execution_id != self.spec.execution_id.to_string()
@@ -3067,9 +3086,19 @@ impl Supervisor {
         let conversation = self.spec.conversation_id.to_string();
         match &command.kind {
             Some(canterlot_proto::worker::v1::command::Kind::GoInput(go)) => {
-                go.binding
-                    .as_ref()
-                    .is_some_and(|current| current == binding)
+                let Some(current) = go.binding.as_ref() else {
+                    return false;
+                };
+                current == envelope
+                    && crate::go_execution::same_go_identity(start, current)
+                    && crate::go_execution::valid_go_input_switch(
+                        effective,
+                        current,
+                        go.input
+                            .as_ref()
+                            .and_then(|input| input.settings.as_ref())
+                            .map(|settings| settings.model.as_str()),
+                    )
                     && canterlot_proto::limits::valid_go_input(go)
                     && go.input.as_ref().is_some_and(|input| {
                         crate::go_execution::canonical_uuid(&input.input_id)
@@ -3077,9 +3106,27 @@ impl Supervisor {
                     })
             }
             Some(canterlot_proto::worker::v1::command::Kind::GoSteer(go)) => {
-                go.binding
-                    .as_ref()
-                    .is_some_and(|current| current == binding)
+                let Some(current) = go.binding.as_ref() else {
+                    return false;
+                };
+                current == envelope
+                    && crate::go_execution::same_go_identity(start, current)
+                    && crate::go_execution::valid_go_steer_effective(
+                        effective,
+                        current,
+                        go.steer
+                            .as_ref()
+                            .and_then(|steer| steer.settings.as_ref())
+                            .map(|settings| settings.model.as_str()),
+                        go.steer
+                            .as_ref()
+                            .and_then(|steer| steer.settings.as_ref())
+                            .is_some_and(|settings| {
+                                !settings.effort.is_empty()
+                                    || !settings.permission_mode.is_empty()
+                                    || settings.instructions.is_some()
+                            }),
+                    )
                     && canterlot_proto::limits::valid_go_steer(go)
                     && go.steer.as_ref().is_some_and(|steer| {
                         crate::go_execution::canonical_uuid(&steer.input_id)
@@ -3143,7 +3190,7 @@ impl Supervisor {
             }));
             return Ok(());
         }
-        let Some(binding) = self.go_binding.clone() else {
+        let Some(binding) = crate::go_execution::command_binding(&command).cloned() else {
             self.send(ack_result("invalid"));
             return Ok(());
         };
@@ -3231,6 +3278,10 @@ impl Supervisor {
         };
         let attempt = command.dispatch_attempt;
         let key = (id, attempt);
+        let proposed_go_binding = match &command.kind {
+            Some(canterlot_proto::worker::v1::command::Kind::GoInput(go)) => go.binding.clone(),
+            _ => None,
+        };
         let result = if command.execution_id != self.spec.execution_id.to_string()
             || command.execution_generation != self.spec.generation
         {
@@ -3256,6 +3307,7 @@ impl Supervisor {
                     settings: None,
                     merge_branches: Vec::new(),
                     direct_owner_input: false,
+                    go_binding: None,
                 },
             );
             "duplicate"
@@ -3279,6 +3331,7 @@ impl Supervisor {
                     settings,
                     merge_branches,
                     direct_owner_input,
+                    go_binding: proposed_go_binding,
                 },
             );
             self.queue.push_back(key);
@@ -3413,6 +3466,7 @@ impl Supervisor {
                 settings,
                 merge_branches: Vec::new(),
                 direct_owner_input: false,
+                go_binding: None,
             },
         );
         let transmission = Transmission {
@@ -3558,6 +3612,7 @@ impl Supervisor {
                     settings: None,
                     merge_branches: Vec::new(),
                     direct_owner_input: false,
+                    go_binding: None,
                 },
             );
             self.record(Body::CancelWon(InputCancelWon {
@@ -3597,6 +3652,7 @@ impl Supervisor {
                         settings: None,
                         merge_branches: Vec::new(),
                         direct_owner_input: false,
+                        go_binding: None,
                     },
                 );
                 self.record(Body::InputWithdrawn(InputWithdrawn {
@@ -3646,11 +3702,15 @@ impl Supervisor {
             || self.active_turn.is_some()
             || self.compaction_holds_input()
             || self.faults.gate_held(&self.exec_dir)
+            || (self.go_start_binding.is_some() && self.go_switch_blocked)
         {
             return Ok(());
         }
         while let Some(key) = self.queue.pop_front() {
-            if let Some(binding) = self.go_binding.clone() {
+            let mut proposed_go_binding: Option<canterlot_proto::worker::v1::GoExecutionBinding> =
+                None;
+            let mut is_go_switch = false;
+            if let Some(effective) = self.go_effective_binding.clone() {
                 let candidate = self.inputs.get(&key).is_some_and(|input| {
                     input.state == InputState::Queued
                         && !self
@@ -3658,17 +3718,54 @@ impl Supervisor {
                             .get(&key.0)
                             .is_some_and(|from| key.1 >= *from)
                 });
-                if candidate && let Err(reason) = self.recheck_go_binding(&binding).await {
-                    if let Some(input) = self.inputs.get_mut(&key) {
-                        input.state = InputState::Done;
-                        input.text.clear();
+                if candidate {
+                    let Some(input) = self.inputs.get(&key) else {
+                        continue;
+                    };
+                    let proposed = input
+                        .go_binding
+                        .clone()
+                        .unwrap_or_else(|| effective.clone());
+                    let settings_model = input
+                        .settings
+                        .as_ref()
+                        .and_then(|settings| settings.model.as_deref());
+                    is_go_switch = proposed != effective;
+                    let mut refusal: Option<&'static str> = None;
+                    if is_go_switch
+                        && !crate::go_execution::valid_go_input_switch(
+                            &effective,
+                            &proposed,
+                            settings_model,
+                        )
+                    {
+                        refusal = Some("unsupported_command");
                     }
-                    self.record(Body::InputRejected(InputRejected {
-                        command_id: key.0.to_string(),
-                        dispatch_attempt: key.1,
-                        reason: reason.into(),
-                    }))?;
-                    continue;
+                    if refusal.is_none()
+                        && is_go_switch
+                        && let Some(adapter) = self.adapter.as_mut()
+                        && let Err(reason) = adapter.authorize_go_switch(&proposed.model)
+                    {
+                        refusal = Some(reason);
+                    }
+                    if refusal.is_none()
+                        && let Err(reason) = self.recheck_go_binding(&proposed).await
+                    {
+                        refusal = Some(reason);
+                    }
+                    if let Some(reason) = refusal {
+                        if let Some(input) = self.inputs.get_mut(&key) {
+                            input.state = InputState::Done;
+                            input.text.clear();
+                        }
+                        self.record(Body::InputRejected(InputRejected {
+                            command_id: key.0.to_string(),
+                            dispatch_attempt: key.1,
+                            reason: reason.into(),
+                        }))?;
+                        continue;
+                    }
+                    proposed_go_binding = input.go_binding.clone();
                 }
             }
             let Some(input) = self.inputs.get_mut(&key) else {
@@ -3794,6 +3891,12 @@ impl Supervisor {
                     if let Some(input) = self.inputs.get_mut(&key) {
                         input.accepted = true;
                     }
+                    if let Some(proposed) = proposed_go_binding.clone()
+                        && self.go_start_binding.is_some()
+                    {
+                        self.go_effective_binding = Some(proposed);
+                        self.go_switch_blocked = false;
+                    }
                     self.record_late_transmitted(key, late_facts);
                     let accepted = self.input_accepted(key.0.to_string(), key.1);
                     self.record(Body::InputAccepted(accepted))?;
@@ -3819,6 +3922,9 @@ impl Supervisor {
                     self.pending_steers.insert(key, None);
                 }
                 TransmitOutcome::Undetermined => {
+                    if is_go_switch {
+                        self.go_switch_blocked = true;
+                    }
                     self.record(Body::AcceptanceUnconfirmed(InputAcceptanceUnconfirmed {
                         command_id: key.0.to_string(),
                         dispatch_attempt: key.1,
@@ -4124,13 +4230,24 @@ impl Supervisor {
                 // Ввод, который CLI держал за своим ходом, кончился без доказательства: ждать
                 // нечего, и «передаётся» хаб показывал бы до конца исполнения.
                 let mut unproven = Vec::new();
+                let mut switch_unproven = false;
                 for (key, input) in self.inputs.iter_mut() {
                     if key.0 == input_command_id && input.state == InputState::Transmitting {
                         input.state = InputState::Done;
+                        if !input.accepted
+                            && input.go_binding.as_ref().is_some_and(|proposed| {
+                                self.go_effective_binding.as_ref() != Some(proposed)
+                            })
+                        {
+                            switch_unproven = true;
+                        }
                         if !input.accepted && self.pending_steers.remove(key).is_some() {
                             unproven.push(*key);
                         }
                     }
+                }
+                if switch_unproven {
+                    self.go_switch_blocked = true;
                 }
                 for key in unproven {
                     if self.reported.insert((key.0, key.1, "unconfirmed")) {
@@ -4283,8 +4400,18 @@ impl Supervisor {
                     .map(|(key, _)| *key);
                 if let Some(key) = key {
                     self.pending_steers.remove(&key);
+                    let proposed = self
+                        .inputs
+                        .get(&key)
+                        .and_then(|input| input.go_binding.clone());
                     if let Some(input) = self.inputs.get_mut(&key) {
                         input.accepted = true;
+                    }
+                    if let Some(proposed) = proposed
+                        && self.go_start_binding.is_some()
+                    {
+                        self.go_effective_binding = Some(proposed);
+                        self.go_switch_blocked = false;
                     }
                     let accepted = self.input_accepted(key.0.to_string(), key.1);
                     self.record(Body::InputAccepted(accepted))?;
@@ -6320,7 +6447,9 @@ mod tests {
             storage_retry: None,
             unconfirmed_cleanups: BTreeSet::new(),
             release: ReleaseGates::tests_with_project_skills_catalog(),
-            go_binding: None,
+            go_start_binding: None,
+            go_effective_binding: None,
+            go_switch_blocked: false,
             go_start_command: None,
             named_only: false,
             pending_catalog: None,
@@ -7218,6 +7347,7 @@ mod tests {
                 settings: None,
                 merge_branches: Vec::new(),
                 direct_owner_input: false,
+                go_binding: None,
             },
         );
         supervisor.queue.push_back((id, 1));
@@ -9223,6 +9353,7 @@ mod tests {
                 settings: None,
                 merge_branches: Vec::new(),
                 direct_owner_input: false,
+                go_binding: None,
             },
         );
         supervisor.queue.push_back((id, 1));
@@ -9299,6 +9430,7 @@ mod tests {
                 settings: None,
                 merge_branches: Vec::new(),
                 direct_owner_input: false,
+                go_binding: None,
             },
         );
         supervisor.late_transmitted.insert(
@@ -11215,5 +11347,320 @@ mod tests {
             state.lock().unwrap().transmit_calls.is_empty(),
             "smuggled bound commands never reach the adapter"
         );
+    }
+
+    fn named_switch_supervisor() -> (
+        tempfile::TempDir,
+        Supervisor,
+        std::sync::Arc<std::sync::Mutex<StubState>>,
+        canterlot_proto::worker::v1::GoExecutionBinding,
+        canterlot_proto::worker::v1::GoExecutionBinding,
+    ) {
+        use canterlot_proto::worker::v1::{GoExecutionBinding, GoPricing};
+        let (dir, mut supervisor, state) = test_supervisor();
+        let data = dir.path().join("data");
+        let exec = data.join("executions/exec");
+        std::fs::create_dir_all(&exec).unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        for path in [&data, &data.join("executions"), &exec] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let profile = crate::go_profiles::GoProfiles::new(&data)
+            .create(
+                "go-primary",
+                &["pi".to_owned()],
+                true,
+                true,
+                b"synthetic-switch-key",
+            )
+            .unwrap();
+        let start = GoExecutionBinding {
+            account: profile.account,
+            profile_id: profile.profile_id,
+            binding_revision: profile.binding_revision,
+            harness: "pi".into(),
+            model: "opencode-go/deepseek-v4.1-flash".into(),
+            pricing: GoPricing::Paid as i32,
+        };
+        let mut switched = start.clone();
+        switched.model = "opencode-go/subq-savant-1.4-free".into();
+        switched.pricing = GoPricing::Free as i32;
+        supervisor.exec_dir = exec;
+        supervisor.harness = "pi".into();
+        supervisor.release = ReleaseGates::tests_with_go_execution();
+        supervisor.named_only = true;
+        supervisor.go_start_binding = Some(start.clone());
+        supervisor.go_effective_binding = Some(start.clone());
+        (dir, supervisor, state, start, switched)
+    }
+
+    fn named_input_command(
+        supervisor: &Supervisor,
+        binding: &canterlot_proto::worker::v1::GoExecutionBinding,
+        attempt: u32,
+        settings_model: Option<&str>,
+        text: &str,
+    ) -> Command {
+        use canterlot_proto::worker::v1::{
+            ContentBlock, DeliverInput, GoInput, SettingsOverride, TextBlock, command,
+            content_block,
+        };
+        Command {
+            command_id: Uuid::now_v7().to_string(),
+            dispatch_attempt: attempt,
+            execution_id: supervisor.spec.execution_id.to_string(),
+            execution_generation: supervisor.spec.generation,
+            kind: Some(command::Kind::GoInput(GoInput {
+                binding: Some(binding.clone()),
+                input: Some(DeliverInput {
+                    input_id: Uuid::now_v7().to_string(),
+                    conversation_id: supervisor.spec.conversation_id.to_string(),
+                    content: vec![ContentBlock {
+                        block: Some(content_block::Block::Text(TextBlock { text: text.into() })),
+                    }],
+                    settings: settings_model.map(|model| SettingsOverride {
+                        model: model.into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+            })),
+        }
+    }
+
+    async fn deliver_named(
+        supervisor: &mut Supervisor,
+        binding: &canterlot_proto::worker::v1::GoExecutionBinding,
+        command: Command,
+    ) {
+        supervisor
+            .on_go_deliver(canterlot_proto::worker::ipc::GoDeliver {
+                binding: Some(binding.clone()),
+                deliver: Some(canterlot_proto::worker::ipc::Deliver {
+                    command: Some(command),
+                    files: Vec::new(),
+                }),
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn supervisor_applies_accepted_switch_and_keeps_effective_for_next_input() {
+        let (_dir, mut supervisor, state, start, switched) = named_switch_supervisor();
+        let first = named_input_command(&supervisor, &switched, 1, Some(&switched.model), "switch");
+        deliver_named(&mut supervisor, &switched, first.clone()).await;
+        assert!(
+            supervisor
+                .inputs
+                .contains_key(&(Uuid::parse_str(&first.command_id).unwrap(), 1))
+        );
+        assert_eq!(supervisor.go_effective_binding.as_ref(), Some(&start));
+        supervisor.try_transmit().await.unwrap();
+        assert_eq!(supervisor.go_effective_binding.as_ref(), Some(&switched));
+        let bodies = shipped_bodies(&mut supervisor);
+        assert!(bodies.iter().any(|body| matches!(
+            body,
+            Body::InputAccepted(fact) if fact.command_id == first.command_id
+        )));
+        let first_id = Uuid::parse_str(&first.command_id).unwrap();
+        supervisor
+            .on_adapter_event(run_finished(first_id, crate::adapter::RunEnd::Completed))
+            .await
+            .unwrap();
+        supervisor
+            .on_adapter_event(AdapterEvent::Phase {
+                phase: crate::adapter::Phase::AwaitingInput,
+                tool_name: None,
+                summary: None,
+            })
+            .await
+            .unwrap();
+        // Следующий ввод идёт без смены и остаётся на действующей границе.
+        let second = named_input_command(&supervisor, &switched, 2, None, "next");
+        deliver_named(&mut supervisor, &switched, second.clone()).await;
+        supervisor.try_transmit().await.unwrap();
+        assert_eq!(supervisor.go_effective_binding.as_ref(), Some(&switched));
+        assert_eq!(state.lock().unwrap().transmit_calls.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn supervisor_rejected_switch_leaves_effective_intact() {
+        let (_dir, mut supervisor, state, start, switched) = named_switch_supervisor();
+        state.lock().unwrap().reject_reason = Some("go_profile_model_switch_unsupported".into());
+        let failed = named_input_command(
+            &supervisor,
+            &switched,
+            1,
+            Some(&switched.model),
+            "rejected switch",
+        );
+        deliver_named(&mut supervisor, &switched, failed.clone()).await;
+        supervisor.try_transmit().await.unwrap();
+        assert_eq!(supervisor.go_effective_binding.as_ref(), Some(&start));
+        let bodies = shipped_bodies(&mut supervisor);
+        assert!(bodies.iter().any(|body| matches!(
+            body,
+            Body::InputRejected(fact) if fact.command_id == failed.command_id
+        )));
+        assert!(!bodies.iter().any(|body| matches!(
+            body,
+            Body::InputAccepted(fact) if fact.command_id == failed.command_id
+        )));
+        // После отказа прежняя модель остаётся действующей и принимает ввод.
+        state.lock().unwrap().reject_reason = None;
+        let next = named_input_command(&supervisor, &start, 2, None, "old model");
+        deliver_named(&mut supervisor, &start, next.clone()).await;
+        supervisor.try_transmit().await.unwrap();
+        assert_eq!(supervisor.go_effective_binding.as_ref(), Some(&start));
+        let bodies = shipped_bodies(&mut supervisor);
+        assert!(bodies.iter().any(|body| matches!(
+            body,
+            Body::InputAccepted(fact) if fact.command_id == next.command_id
+        )));
+    }
+
+    #[tokio::test]
+    async fn supervisor_undetermined_switch_blocks_until_late_proof_and_updates_effective() {
+        let (_dir, mut supervisor, state, start, switched) = named_switch_supervisor();
+        state.lock().unwrap().transmit_undetermined = true;
+        let switch = named_input_command(
+            &supervisor,
+            &switched,
+            1,
+            Some(&switched.model),
+            "uncertain switch",
+        );
+        deliver_named(&mut supervisor, &switched, switch.clone()).await;
+        supervisor.try_transmit().await.unwrap();
+        assert_eq!(supervisor.go_effective_binding.as_ref(), Some(&start));
+        assert!(supervisor.go_switch_blocked);
+        let bodies = shipped_bodies(&mut supervisor);
+        assert!(bodies.iter().any(|body| matches!(
+            body,
+            Body::AcceptanceUnconfirmed(fact) if fact.command_id == switch.command_id
+        )));
+        // Новый ввод не передаётся, пока исход смены не подтверждён.
+        state.lock().unwrap().transmit_undetermined = false;
+        let next = named_input_command(
+            &supervisor,
+            &switched,
+            2,
+            Some(&switched.model),
+            "after switch",
+        );
+        deliver_named(&mut supervisor, &switched, next.clone()).await;
+        supervisor.try_transmit().await.unwrap();
+        assert_eq!(state.lock().unwrap().transmit_calls.len(), 1);
+        // Позднее доказательство обновляет действующую границу без повтора.
+        supervisor
+            .on_adapter_event(AdapterEvent::InputAccepted {
+                command_id: Uuid::parse_str(&switch.command_id).unwrap(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(supervisor.go_effective_binding.as_ref(), Some(&switched));
+        assert!(!supervisor.go_switch_blocked);
+        supervisor
+            .on_adapter_event(run_finished(
+                Uuid::parse_str(&switch.command_id).unwrap(),
+                crate::adapter::RunEnd::Completed,
+            ))
+            .await
+            .unwrap();
+        supervisor
+            .on_adapter_event(AdapterEvent::Phase {
+                phase: crate::adapter::Phase::AwaitingInput,
+                tool_name: None,
+                summary: None,
+            })
+            .await
+            .unwrap();
+        supervisor.try_transmit().await.unwrap();
+        assert_eq!(state.lock().unwrap().transmit_calls.len(), 2);
+        let bodies = shipped_bodies(&mut supervisor);
+        assert!(bodies.iter().any(|body| matches!(
+            body,
+            Body::InputAccepted(fact) if fact.command_id == next.command_id
+        )));
+    }
+
+    #[tokio::test]
+    async fn supervisor_refuses_incompatible_retarget_and_cancelled_switch_keeps_effective() {
+        let (_dir, mut supervisor, state, start, switched) = named_switch_supervisor();
+        // Смена модели без совпадающей настройки модели отклоняется до очереди.
+        let bad = named_input_command(&supervisor, &switched, 1, None, "missing settings");
+        deliver_named(&mut supervisor, &switched, bad).await;
+        assert!(supervisor.inputs.is_empty());
+        // Вливание с другой моделью — перенацеливание, а не вливание.
+        let steer = Command {
+            command_id: Uuid::now_v7().to_string(),
+            dispatch_attempt: 1,
+            execution_id: supervisor.spec.execution_id.to_string(),
+            execution_generation: supervisor.spec.generation,
+            kind: Some(canterlot_proto::worker::v1::command::Kind::GoSteer(
+                canterlot_proto::worker::v1::GoSteer {
+                    binding: Some(switched.clone()),
+                    steer: Some(canterlot_proto::worker::v1::SteerInput {
+                        input_id: Uuid::now_v7().to_string(),
+                        conversation_id: supervisor.spec.conversation_id.to_string(),
+                        content: Vec::new(),
+                        settings: None,
+                        expected_running_command_id: Uuid::now_v7().to_string(),
+                    }),
+                },
+            )),
+        };
+        deliver_named(&mut supervisor, &switched, steer).await;
+        assert!(supervisor.inputs.is_empty());
+        // Отменённая до передачи смена не меняет действующую границу.
+        let cancelled = named_input_command(
+            &supervisor,
+            &switched,
+            2,
+            Some(&switched.model),
+            "cancelled switch",
+        );
+        let key = (Uuid::parse_str(&cancelled.command_id).unwrap(), 2);
+        deliver_named(&mut supervisor, &switched, cancelled).await;
+        supervisor.on_cancel(&key.0.to_string(), key.1).unwrap();
+        supervisor.try_transmit().await.unwrap();
+        assert_eq!(supervisor.go_effective_binding.as_ref(), Some(&start));
+        assert!(state.lock().unwrap().transmit_calls.is_empty());
+        assert!(matches!(
+            supervisor.inputs[&key].state,
+            InputState::Cancelled
+        ));
+    }
+
+    #[test]
+    fn go_steer_effective_identity_rejects_old_model_after_switch() {
+        use canterlot_proto::worker::v1::{GoExecutionBinding, GoPricing};
+        let paid = GoExecutionBinding {
+            account: "go-primary".into(),
+            profile_id: "00000000-0000-0000-0000-000000000005".into(),
+            binding_revision: "00000000-0000-0000-0000-000000000006".into(),
+            harness: "pi".into(),
+            model: "opencode-go/deepseek-v4.1-flash".into(),
+            pricing: GoPricing::Paid as i32,
+        };
+        let mut free = paid.clone();
+        free.model = "opencode-go/subq-savant-1.4-free".into();
+        free.pricing = GoPricing::Free as i32;
+        assert!(crate::go_execution::valid_go_steer_effective(
+            &free, &free, None, false
+        ));
+        assert!(!crate::go_execution::valid_go_steer_effective(
+            &free, &paid, None, false
+        ));
+        assert!(!crate::go_execution::valid_go_steer_effective(
+            &free,
+            &free,
+            Some("opencode-go/deepseek-v4.1-flash"),
+            false
+        ));
+        assert!(!crate::go_execution::valid_go_steer_effective(
+            &free, &free, None, true
+        ));
     }
 }

@@ -1479,6 +1479,11 @@ pub trait Adapter: Send {
     ) -> Result<(), &'static str> {
         Ok(())
     }
+    /// Разрешить ровно одну новую модель для согласованной смены внутри того же
+    /// именованного исполнения. Вызывается только после проверки привязки.
+    fn authorize_go_switch(&mut self, _model: &str) -> Result<(), &'static str> {
+        Ok(())
+    }
     /// Умеет ли адаптер запуститься без MCP-серверов владельца. Без этого делегированная
     /// сессия не стартует: молчаливый запуск с серверами владельца запрещён.
     fn isolates_mcp(&self) -> bool {
@@ -1680,6 +1685,16 @@ pub(crate) fn registry_with_named_go(
                 opencode::OpenCodeAdapter::new(cfg, ctx.exec_dir.clone(), ctx.transmit_deadline)
                     .with_delegate_mcp_servers(&ctx.delegate_mcp_servers)
                     .with_go_registry_profile(lease, allowed_models)?;
+            #[cfg(feature = "opencode-live")]
+            let adapter = if std::env::var("CANTERLOT_GO_L2_ISOLATED").ok().as_deref() == Some("1")
+                && let Ok(url) = std::env::var("CANTERLOT_OPENCODE_GO_LOOPBACK")
+            {
+                adapter
+                    .with_go_profile_loopback(&url)
+                    .map_err(|_| "go_profile_test_loopback_invalid")?
+            } else {
+                adapter
+            };
             Ok(Some(Box::new(adapter)))
         }
         _ => Err("go_profile_harness_disabled"),

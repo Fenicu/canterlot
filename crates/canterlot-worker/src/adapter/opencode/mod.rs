@@ -3887,6 +3887,29 @@ impl OpenCodeAdapter {
         // подтверждена в каталоге этого процесса; успешный старт процесса не
         // равен готовности каталога.
         if !self.go_dispatch_ready(&model) {
+            if self.go_profile.is_some()
+                && (self.model != previous.model || self.effort != previous.effort)
+            {
+                if self
+                    .launch_go_process(
+                        &previous.model,
+                        &previous.effort,
+                        &previous_applied,
+                        previous.mode,
+                        group,
+                    )
+                    .await
+                    .is_ok()
+                {
+                    self.model = previous.model.clone();
+                    self.effort = previous.effort.clone();
+                    self.mode = previous.mode;
+                    self.applied = previous_applied.clone();
+                    self.instructions = previous.instructions.clone();
+                } else {
+                    self.fail_closed_go_rules().await;
+                }
+            }
             return TransmitOutcome::Rejected(go_profile::MODEL_NOT_IN_CATALOG.into());
         }
         // Перезапуск мог сменить адрес и пароль.
@@ -4389,6 +4412,13 @@ impl Adapter for OpenCodeAdapter {
             runtime.release();
         }
         result
+    }
+
+    fn authorize_go_switch(&mut self, model: &str) -> Result<(), &'static str> {
+        match self.go_profile.as_mut() {
+            Some(binding) => binding.allow_model(model),
+            None => Err(go_profile::MODEL_DISALLOWED),
+        }
     }
 
     fn validate_transmission(&self, input: &Transmission) -> Result<(), &'static str> {

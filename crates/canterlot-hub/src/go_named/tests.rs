@@ -1427,6 +1427,146 @@ async fn steer_live_continuation_uses_go_steer_and_never_second_turn() -> TestRe
 }
 
 #[tokio::test]
+async fn steer_after_accepted_model_switch_uses_effective_tariff_and_never_retargets() -> TestResult
+{
+    let env = setup(MODEL_PAID, GoPricing::Paid).await?;
+    bind(&env, &env.choice).await?;
+    let started = start(&env, &env.choice).await?;
+    let first = submit(&env, &env.choice, "switch-first", "hello").await?;
+    dispatch_named(&env).await?;
+    for receipt in [
+        InputReceipt::Stored,
+        InputReceipt::TransmissionStarted,
+        InputReceipt::Accepted,
+    ] {
+        apply_input_receipt(&env.pool, first.command_id, 1, receipt, Uuid::now_v7()).await?;
+    }
+    apply_run_finished(
+        &env.pool,
+        started.execution_id,
+        first.command_id,
+        Uuid::now_v7(),
+    )
+    .await?;
+    {
+        let mut tx = crate::db::begin(&env.pool).await?;
+        quota_turns::complete_turn_in_tx(&mut tx, env.seed.owner_id, first.command_id, at(11))
+            .await?;
+        tx.commit().await?;
+    }
+
+    let mut free_choice = env.choice.clone();
+    free_choice.model = MODEL_FREE.into();
+    free_choice.pricing = GoPricing::Free;
+    let switched = submit(&env, &free_choice, "switch-free", CANARY).await?;
+    let binding = read_command(&env.pool, switched.command_id)
+        .await?
+        .expect("switch command binding");
+    assert_eq!(binding.model, MODEL_FREE);
+    assert_eq!(binding.pricing, "free");
+    dispatch_named(&env).await?;
+    let (pending_model,): (serde_json::Value,) =
+        sqlx::query_as("select pending_settings->'model' from conversations where id=$1")
+            .bind(env.seed.conversation_id)
+            .fetch_one(&env.pool)
+            .await?;
+    assert_eq!(pending_model, serde_json::json!(MODEL_FREE));
+    for receipt in [InputReceipt::Stored, InputReceipt::TransmissionStarted] {
+        apply_input_receipt(&env.pool, switched.command_id, 1, receipt, Uuid::now_v7()).await?;
+    }
+    // До принятия действующая модель и цена остаются стартовыми, вливание не
+    // проходит по новой цене.
+    let queued = submit(&env, &free_choice, "steer-target", "queued").await?;
+    let mut tx = crate::db::begin(&env.pool).await?;
+    let early = steer_input_in_tx(
+        &mut tx,
+        env.seed.owner_id,
+        env.seed.conversation_id,
+        queued.input_id,
+        &env.choice,
+        Uuid::now_v7(),
+        at(10),
+        &validation_context(),
+    )
+    .await;
+    assert!(matches!(early, Err(NamedError::ImmutableConflict(_))));
+    tx.rollback().await?;
+
+    apply_input_receipt(
+        &env.pool,
+        switched.command_id,
+        1,
+        InputReceipt::Accepted,
+        Uuid::now_v7(),
+    )
+    .await?;
+    let (effective_model, pending): (String, serde_json::Value) =
+        sqlx::query_as("select model, pending_settings from conversations where id=$1")
+            .bind(env.seed.conversation_id)
+            .fetch_one(&env.pool)
+            .await?;
+    assert_eq!(effective_model, MODEL_FREE);
+    assert!(pending.get("model").is_none());
+    // Стартовая строка исполнения и его неизменяемая личность не переписаны.
+    let execution = read_execution(&env.pool, started.execution_id)
+        .await?
+        .expect("start binding");
+    assert_eq!(execution.model, MODEL_PAID);
+    assert_eq!(execution.pricing, "paid");
+    assert_eq!(execution.account, ACCOUNT);
+
+    let steer_id = {
+        let mut tx = crate::db::begin(&env.pool).await?;
+        let id = steer_input_in_tx(
+            &mut tx,
+            env.seed.owner_id,
+            env.seed.conversation_id,
+            queued.input_id,
+            &free_choice,
+            Uuid::now_v7(),
+            at(10),
+            &validation_context(),
+        )
+        .await?;
+        tx.commit().await?;
+        id
+    };
+    let steer_binding = read_command(&env.pool, steer_id)
+        .await?
+        .expect("steer binding");
+    assert_eq!(steer_binding.kind, "go_steer");
+    assert_eq!(steer_binding.model, MODEL_FREE);
+    assert_eq!(steer_binding.pricing, "free");
+    let row = command_row(&env.pool, steer_id).await?;
+    assert!(
+        claim_named(&env, &row, validation_context()).await?,
+        "steer on the accepted effective tariff must be claimable"
+    );
+    // Повторное вливание по старой цене — перенацеливание, а не вливание.
+    let mut paid_choice = env.choice.clone();
+    paid_choice.model = MODEL_PAID.into();
+    paid_choice.pricing = GoPricing::Paid;
+    let mut tx = crate::db::begin(&env.pool).await?;
+    let retarget = steer_input_in_tx(
+        &mut tx,
+        env.seed.owner_id,
+        env.seed.conversation_id,
+        queued.input_id,
+        &paid_choice,
+        Uuid::now_v7(),
+        at(10),
+        &validation_context(),
+    )
+    .await;
+    assert!(matches!(
+        retarget,
+        Err(NamedError::ImmutableConflict("steer_binding"))
+    ));
+    tx.rollback().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn immutable_conflict_response_does_not_overwrite_original_and_idempotency_replays()
 -> TestResult {
     let env = setup(MODEL_PAID, GoPricing::Paid).await?;
@@ -2536,5 +2676,370 @@ async fn named_dispatch_control_requires_trusted_context_without_fallback() -> T
         DispatchOutcome::Dispatched { command_id, attempt: 1, .. }
             if command_id == first.command_id
     ));
+    Ok(())
+}
+
+async fn named_command_state(
+    pool: &PgPool,
+    command: Uuid,
+) -> Result<(String, Option<String>, Option<serde_json::Value>), sqlx::Error> {
+    sqlx::query_as("select delivery_state, last_status, result from commands where id=$1")
+        .bind(command)
+        .fetch_one(pool)
+        .await
+}
+
+async fn input_state(pool: &PgPool, input: Uuid) -> Result<String, sqlx::Error> {
+    sqlx::query_scalar("select state from inputs where id=$1")
+        .bind(input)
+        .fetch_one(pool)
+        .await
+}
+
+fn named_outcome(
+    command: Uuid,
+    attempt: u32,
+    kind: canterlot_proto::worker::v1::NamedGoCommandOutcomeKind,
+) -> canterlot_proto::worker::v1::NamedGoCommandOutcome {
+    canterlot_proto::worker::v1::NamedGoCommandOutcome {
+        command_id: command.to_string(),
+        dispatch_attempt: attempt,
+        restore_generation: RESTORE.to_string(),
+        connection_id: CONNECTION.to_string(),
+        kind: kind as i32,
+        reason: String::new(),
+    }
+}
+
+#[tokio::test]
+async fn collision_outcome_preserves_claim_uncertainty_and_late_acceptance() -> TestResult {
+    use canterlot_proto::worker::v1::NamedGoCommandOutcomeKind;
+    let env = setup(MODEL_PAID, GoPricing::Paid).await?;
+    bind(&env, &env.choice).await?;
+    let started = start(&env, &env.choice).await?;
+    let first = submit(&env, &env.choice, "collision-late", CANARY).await?;
+    dispatch_named(&env).await?;
+    let row = command_row(&env.pool, first.command_id).await?;
+    assert!(claim_named(&env, &row, validation_context()).await?);
+    assert_eq!(
+        assignment_state(&env.pool, first.command_id).await?,
+        Some(("assigned".into(), None))
+    );
+
+    let outcome = named_outcome(first.command_id, 1, NamedGoCommandOutcomeKind::Collision);
+    assert_eq!(
+        apply_named_command_outcome(
+            &env.pool,
+            env.seed.machine_id,
+            CONNECTION,
+            RESTORE,
+            &outcome,
+            || true,
+        )
+        .await?,
+        NamedOutcomeApply::Conflict
+    );
+    assert_eq!(
+        named_command_state(&env.pool, first.command_id).await?,
+        (
+            "completed".into(),
+            Some("collision".into()),
+            Some(serde_json::json!({"status": "collision"}))
+        )
+    );
+    assert_eq!(
+        input_state(&env.pool, first.input_id).await?,
+        "acceptance_unconfirmed"
+    );
+    let queue: (String, Option<Uuid>, serde_json::Value) = sqlx::query_as(
+        "select run_slot, run_slot_input_id, pause_reasons from queue_state where conversation_id=$1",
+    )
+    .bind(env.seed.conversation_id)
+    .fetch_one(&env.pool)
+    .await?;
+    assert_eq!(queue.0, "free");
+    assert!(queue.1.is_none());
+    assert!(queue.2.to_string().contains("unconfirmed_delivery"));
+    assert_eq!(
+        assignment_state(&env.pool, first.command_id).await?,
+        Some(("uncertain".into(), None))
+    );
+
+    // Повтор, чужая попытка и неверное соединение ничего не меняют.
+    let before = named_command_state(&env.pool, first.command_id).await?;
+    for bad in [
+        outcome.clone(),
+        named_outcome(first.command_id, 2, NamedGoCommandOutcomeKind::Collision),
+        canterlot_proto::worker::v1::NamedGoCommandOutcome {
+            connection_id: Uuid::now_v7().to_string(),
+            ..outcome.clone()
+        },
+    ] {
+        assert_eq!(
+            apply_named_command_outcome(
+                &env.pool,
+                env.seed.machine_id,
+                CONNECTION,
+                RESTORE,
+                &bad,
+                || true,
+            )
+            .await?,
+            NamedOutcomeApply::Ignored
+        );
+    }
+    assert_eq!(
+        named_command_state(&env.pool, first.command_id).await?,
+        before
+    );
+
+    // Поздняя достоверная квитанция исходного хода снимает неопределённость и
+    // возвращает слот, не подменяя исход конфликтом.
+    apply_input_receipt(
+        &env.pool,
+        first.command_id,
+        1,
+        InputReceipt::Accepted,
+        Uuid::now_v7(),
+    )
+    .await?;
+    assert_eq!(input_state(&env.pool, first.input_id).await?, "accepted");
+    let queue: (String, Option<Uuid>, serde_json::Value) = sqlx::query_as(
+        "select run_slot, run_slot_input_id, pause_reasons from queue_state where conversation_id=$1",
+    )
+    .bind(env.seed.conversation_id)
+    .fetch_one(&env.pool)
+    .await?;
+    assert_eq!(queue.0, "running");
+    assert_eq!(queue.1, Some(first.input_id));
+    assert!(!queue.2.to_string().contains("unconfirmed_delivery"));
+    assert_eq!(
+        named_command_state(&env.pool, first.command_id).await?,
+        ("completed".into(), Some("accepted".into()), None)
+    );
+    apply_run_finished(
+        &env.pool,
+        started.execution_id,
+        first.command_id,
+        Uuid::now_v7(),
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn collision_outcome_on_steer_keeps_running_slot_and_marks_target_uncertain() -> TestResult {
+    use canterlot_proto::worker::v1::NamedGoCommandOutcomeKind;
+    let env = setup(MODEL_PAID, GoPricing::Paid).await?;
+    bind(&env, &env.choice).await?;
+    let started = start(&env, &env.choice).await?;
+    let running = submit(&env, &env.choice, "steer-running", "first").await?;
+    dispatch_named(&env).await?;
+    for receipt in [
+        InputReceipt::Stored,
+        InputReceipt::TransmissionStarted,
+        InputReceipt::Accepted,
+    ] {
+        apply_input_receipt(&env.pool, running.command_id, 1, receipt, Uuid::now_v7()).await?;
+    }
+    let queued = submit(&env, &env.choice, "steer-target", "second").await?;
+    let steer_id = {
+        let mut tx = crate::db::begin(&env.pool).await?;
+        let id = steer_input_in_tx(
+            &mut tx,
+            env.seed.owner_id,
+            env.seed.conversation_id,
+            queued.input_id,
+            &env.choice,
+            Uuid::now_v7(),
+            at(10),
+            &validation_context(),
+        )
+        .await?;
+        tx.commit().await?;
+        id
+    };
+    let row = command_row(&env.pool, steer_id).await?;
+    assert!(claim_named(&env, &row, validation_context()).await?);
+    let outcome = named_outcome(steer_id, 1, NamedGoCommandOutcomeKind::Collision);
+    assert_eq!(
+        apply_named_command_outcome(
+            &env.pool,
+            env.seed.machine_id,
+            CONNECTION,
+            RESTORE,
+            &outcome,
+            || true,
+        )
+        .await?,
+        NamedOutcomeApply::Conflict
+    );
+    assert_eq!(
+        input_state(&env.pool, queued.input_id).await?,
+        "acceptance_unconfirmed"
+    );
+    let queue: (String, Option<Uuid>, serde_json::Value) = sqlx::query_as(
+        "select run_slot, run_slot_input_id, pause_reasons from queue_state where conversation_id=$1",
+    )
+    .bind(env.seed.conversation_id)
+    .fetch_one(&env.pool)
+    .await?;
+    assert_eq!(queue.0, "running");
+    assert_eq!(queue.1, Some(running.input_id));
+    assert!(queue.2.to_string().contains("unconfirmed_delivery"));
+    assert_eq!(
+        named_command_state(&env.pool, steer_id).await?,
+        (
+            "completed".into(),
+            Some("collision".into()),
+            Some(serde_json::json!({"status": "collision"}))
+        )
+    );
+    // Позднее доказательство вливания снимает паузу, не занимая второй слот.
+    apply_input_receipt(
+        &env.pool,
+        steer_id,
+        1,
+        InputReceipt::Accepted,
+        Uuid::now_v7(),
+    )
+    .await?;
+    assert_eq!(input_state(&env.pool, queued.input_id).await?, "accepted");
+    let queue: (String, Option<Uuid>, serde_json::Value) = sqlx::query_as(
+        "select run_slot, run_slot_input_id, pause_reasons from queue_state where conversation_id=$1",
+    )
+    .bind(env.seed.conversation_id)
+    .fetch_one(&env.pool)
+    .await?;
+    assert_eq!(queue.0, "running");
+    assert_eq!(queue.1, Some(running.input_id));
+    assert!(!queue.2.to_string().contains("unconfirmed_delivery"));
+    let _ = started;
+    Ok(())
+}
+
+#[tokio::test]
+async fn collision_outcome_on_start_leaves_explicit_owner_lost_uncertainty() -> TestResult {
+    use canterlot_proto::worker::v1::NamedGoCommandOutcomeKind;
+    let env = setup(MODEL_PAID, GoPricing::Paid).await?;
+    bind(&env, &env.choice).await?;
+    let started = start_pending(&env, &env.choice).await?;
+    let outcome = named_outcome(started.command_id, 1, NamedGoCommandOutcomeKind::Collision);
+    assert_eq!(
+        apply_named_command_outcome(
+            &env.pool,
+            env.seed.machine_id,
+            CONNECTION,
+            RESTORE,
+            &outcome,
+            || true,
+        )
+        .await?,
+        NamedOutcomeApply::Conflict
+    );
+    let state: String = sqlx::query_scalar("select state from executions where id=$1")
+        .bind(started.execution_id)
+        .fetch_one(&env.pool)
+        .await?;
+    assert_eq!(state, "owner_lost");
+    let pause: serde_json::Value =
+        sqlx::query_scalar("select pause_reasons from queue_state where conversation_id=$1")
+            .bind(env.seed.conversation_id)
+            .fetch_one(&env.pool)
+            .await?;
+    assert!(pause.to_string().contains("owner_lost"));
+    assert_eq!(
+        named_command_state(&env.pool, started.command_id).await?,
+        (
+            "completed".into(),
+            Some("collision".into()),
+            Some(serde_json::json!({"status": "collision"}))
+        )
+    );
+    // Попытка объявить прежний старт живым не обходит неопределённость.
+    assert!(
+        crate::executions::set_state(
+            &env.pool,
+            started.execution_id,
+            ExecutionState::Running,
+            None,
+            Uuid::now_v7(),
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        apply_named_command_outcome(
+            &env.pool,
+            env.seed.machine_id,
+            CONNECTION,
+            RESTORE,
+            &outcome,
+            || true,
+        )
+        .await?,
+        NamedOutcomeApply::Ignored
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn collision_outcome_is_ignored_when_connection_changes_during_db_wait() -> TestResult {
+    use canterlot_proto::worker::v1::NamedGoCommandOutcomeKind;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let env = setup(MODEL_PAID, GoPricing::Paid).await?;
+    bind(&env, &env.choice).await?;
+    let _started = start(&env, &env.choice).await?;
+    let first = submit(&env, &env.choice, "collision-stale-conn", CANARY).await?;
+    dispatch_named(&env).await?;
+    let outcome = named_outcome(first.command_id, 1, NamedGoCommandOutcomeKind::Collision);
+    let mut holder = crate::db::begin(&env.pool).await?;
+    sqlx::query("select conversation_id from queue_state where conversation_id=$1 for update")
+        .bind(env.seed.conversation_id)
+        .execute(&mut *holder)
+        .await?;
+    let replaced = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&replaced);
+    let pool = env.pool.clone();
+    let machine = env.seed.machine_id;
+    let apply = tokio::spawn(async move {
+        apply_named_command_outcome(&pool, machine, CONNECTION, RESTORE, &outcome, || {
+            !flag.load(Ordering::SeqCst)
+        })
+        .await
+    });
+    // Ждём, пока транзакция исхода действительно встанет на замок очереди.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let blocked: i64 = sqlx::query_scalar(
+                "select count(*) from pg_stat_activity
+                  where datname = current_database()
+                    and wait_event_type = 'Lock'
+                    and query ilike '%queue_state%'",
+            )
+            .fetch_one(&env.pool)
+            .await?;
+            if blocked > 0 {
+                break Ok::<_, sqlx::Error>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await??;
+    replaced.store(true, Ordering::SeqCst);
+    holder.commit().await?;
+    assert_eq!(apply.await??, NamedOutcomeApply::Ignored);
+    assert_eq!(
+        named_command_state(&env.pool, first.command_id).await?,
+        ("pending".into(), None, None)
+    );
+    assert_eq!(input_state(&env.pool, first.input_id).await?, "dispatched");
+    assert_eq!(
+        assignment_state(&env.pool, first.command_id).await?,
+        Some(("assigned".into(), None))
+    );
     Ok(())
 }
