@@ -570,7 +570,7 @@ async fn every_mutating_endpoint_records_its_key_once_across_the_whole_api() {
         rewindable.push((conversation, input));
     }
     let client = TestClient::in_process(http::router(
-        AppState::new(deps).with_go_declarations_for_tests(),
+        AppState::new(deps).with_go_declarations_and_usage_poll_for_tests(),
     ))
     .as_owner();
     // Отдельный разговор с настоящим успешным ходом Codex: согласие pi выше по списку
