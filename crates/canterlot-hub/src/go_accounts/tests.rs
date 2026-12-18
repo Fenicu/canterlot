@@ -4103,3 +4103,316 @@ async fn named_continuation_principal_comes_from_accepted_command_and_never_reus
     assert_eq!(approval_state, "consumed");
     Ok(())
 }
+
+#[derive(Clone, Copy)]
+struct ScheduleProbe {
+    hub_secs: i64,
+    worker_secs: i64,
+    rolling: u32,
+    weekly: u32,
+    reset_secs: i64,
+    rolling_status: Option<&'static str>,
+    weekly_status: Option<&'static str>,
+}
+
+async fn set_schedule_probe(env: &Env, account: &str, probe: ScheduleProbe) -> TestResult {
+    let now = Utc::now();
+    sqlx::query(
+        "update go_usage_snapshots
+            set hub_started_at=$3, worker_fetched_at=$4, hub_received_at=$5,
+                rolling_percent=$6, weekly_percent=$7,
+                rolling_status=coalesce($8::text, rolling_status),
+                weekly_status=coalesce($9::text, weekly_status),
+                rolling_resets_at=$10, weekly_resets_at=$11
+          where owner_id=$1 and account=$2",
+    )
+    .bind(env.owner())
+    .bind(account)
+    .bind(now + ChronoDuration::seconds(probe.hub_secs))
+    .bind(now + ChronoDuration::seconds(probe.worker_secs))
+    .bind(now)
+    .bind(probe.rolling as i32)
+    .bind(probe.weekly as i32)
+    .bind(probe.rolling_status)
+    .bind(probe.weekly_status)
+    .bind(now + ChronoDuration::seconds(probe.reset_secs))
+    .bind(now + ChronoDuration::seconds(probe.reset_secs))
+    .execute(&env.pool)
+    .await?;
+    Ok(())
+}
+
+async fn corrupt_schedule_snapshot_profile(env: &Env, account: &str) -> TestResult {
+    sqlx::query(
+        "update go_usage_snapshots set profile_id=$3
+          where owner_id=$1 and account=$2",
+    )
+    .bind(env.owner())
+    .bind(account)
+    .bind(Uuid::now_v7())
+    .execute(&env.pool)
+    .await?;
+    Ok(())
+}
+
+async fn preview_scheduled(
+    env: &Env,
+    context: &NamedValidationContext,
+    query: &GoRouteQuery,
+) -> Result<GoRoutePreview, GoAccountError> {
+    let mut tx = crate::db::begin(&env.pool).await?;
+    let result = preview_go_route_in_tx(&mut tx, query, context).await;
+    let _ = tx.rollback().await;
+    result
+}
+
+async fn place_scheduled(
+    env: &Env,
+    context: &NamedValidationContext,
+    query: &GoRouteQuery,
+) -> Result<PlacedGoChat, Box<dyn std::error::Error + Send + Sync>> {
+    let mut tx = crate::db::begin(&env.pool).await?;
+    let registry = Registry::new(HubTimers::default());
+    let initial = initial_input("schedule-place");
+    let result = place_new_chat_in_tx(
+        &mut tx,
+        PlaceGoChatRequest {
+            query: query.clone(),
+            origin: NamedPolicyOrigin::NewChat,
+            approval: None,
+            template: template(),
+            initial,
+            limits: LimitsConfig::default(),
+            registry: &registry,
+            correlation_id: Uuid::now_v7(),
+            context,
+        },
+    )
+    .await;
+    match result {
+        Ok(placed) => {
+            tx.commit().await?;
+            Ok(placed)
+        }
+        Err(error) => {
+            let _ = tx.rollback().await;
+            Err(Box::new(error))
+        }
+    }
+}
+
+async fn schedule_free_auto_env() -> Result<Env, Box<dyn std::error::Error + Send + Sync>> {
+    let env = setup(&[ACC_A, ACC_B], &["opencode"], &[MODEL_FREE], &[]).await?;
+    env.set_policy(vec![candidate("opencode", MODEL_FREE)]).await?;
+    env.save_permissions(ACC_A, true, true).await?;
+    env.save_permissions(ACC_B, true, true).await?;
+    Ok(env)
+}
+
+fn scheduled_query(env: &Env, intents: &[AccountIntent]) -> GoRouteQuery {
+    let mut query = route_query(env, intents, Actor::Owner);
+    query.schedule_rules = Some(routing::ScheduleRules {
+        danger_remaining_pct: 20.0,
+        fresh_for: STALE,
+    });
+    query
+}
+
+#[tokio::test]
+async fn schedule_mixed_ab_preview_and_place_use_authoritative_hub_clock() -> TestResult {
+    let env = schedule_free_auto_env().await?;
+    let context = ctx();
+    let query = scheduled_query(&env, &[AccountIntent::Auto]);
+
+    // A: красное окно по времени хаба, хотя выборка воркера старая. B зелёный.
+    set_schedule_probe(
+        &env,
+        ACC_A,
+        ScheduleProbe {
+            hub_secs: -60,
+            worker_secs: -2 * 24 * 3600,
+            rolling: 90,
+            weekly: 90,
+            reset_secs: 3600,
+            rolling_status: None,
+            weekly_status: None,
+        },
+    )
+    .await?;
+    set_schedule_probe(
+        &env,
+        ACC_B,
+        ScheduleProbe {
+            hub_secs: -60,
+            worker_secs: -60,
+            rolling: 5,
+            weekly: 5,
+            reset_secs: 3600,
+            rolling_status: None,
+            weekly_status: None,
+        },
+    )
+    .await?;
+    let preview = preview_scheduled(&env, &context, &query).await?;
+    assert_eq!(preview.chosen_account(), Some(ACC_B));
+    assert!(preview.decision.is_ok(), "{:?}", preview.decision);
+    let placed = place_scheduled(&env, &context, &query).await?;
+    assert_eq!(placed.choice.account, ACC_B);
+
+    // A: старт опроса по часам хаба устарел, хотя выборка воркера свежая:
+    // окно не красно, Авто снова выбирает A по стабильному имени.
+    set_schedule_probe(
+        &env,
+        ACC_A,
+        ScheduleProbe {
+            hub_secs: -2 * 3600,
+            worker_secs: -60,
+            rolling: 90,
+            weekly: 90,
+            reset_secs: 3600,
+            rolling_status: None,
+            weekly_status: None,
+        },
+    )
+    .await?;
+    let preview = preview_scheduled(&env, &context, &query).await?;
+    assert_eq!(preview.chosen_account(), Some(ACC_A));
+    let placed = place_scheduled(&env, &context, &query).await?;
+    assert_eq!(placed.choice.account, ACC_A);
+    Ok(())
+}
+
+#[tokio::test]
+async fn schedule_rate_limited_reset_and_source_rules_match_shared_window_facts() -> TestResult {
+    let env = schedule_free_auto_env().await?;
+    let context = ctx();
+    let query = scheduled_query(&env, &[AccountIntent::Auto]);
+    set_schedule_probe(
+        &env,
+        ACC_B,
+        ScheduleProbe {
+            hub_secs: -60,
+            worker_secs: -60,
+            rolling: 5,
+            weekly: 5,
+            reset_secs: 3600,
+            rolling_status: None,
+            weekly_status: None,
+        },
+    )
+    .await?;
+
+    // Низкий процент с rate_limited по одному окну отображается как красное
+    // окно: Авто выбирает разрешённый B, а не A по имени.
+    set_schedule_probe(
+        &env,
+        ACC_A,
+        ScheduleProbe {
+            hub_secs: -60,
+            worker_secs: -60,
+            rolling: 5,
+            weekly: 5,
+            reset_secs: 3600,
+            rolling_status: Some("rate_limited"),
+            weekly_status: None,
+        },
+    )
+    .await?;
+    let preview = preview_scheduled(&env, &context, &query).await?;
+    assert_eq!(preview.chosen_account(), Some(ACC_B));
+    let placed = place_scheduled(&env, &context, &query).await?;
+    assert_eq!(placed.choice.account, ACC_B);
+
+    // Срок сброса rate_limited окна уже прошёл: окно не учитывается, A снова
+    // разрешён и выбирается по имени.
+    set_schedule_probe(
+        &env,
+        ACC_A,
+        ScheduleProbe {
+            hub_secs: -60,
+            worker_secs: -60,
+            rolling: 5,
+            weekly: 5,
+            reset_secs: -60,
+            rolling_status: Some("rate_limited"),
+            weekly_status: None,
+        },
+    )
+    .await?;
+    let preview = preview_scheduled(&env, &context, &query).await?;
+    assert_eq!(preview.chosen_account(), Some(ACC_A));
+    let placed = place_scheduled(&env, &context, &query).await?;
+    assert_eq!(placed.choice.account, ACC_A);
+
+    // Снимок не от текущего источника не считается доверенным для окон:
+    // красный процент из чужого профиля не блокирует A в предвыборе и размещении.
+    set_schedule_probe(
+        &env,
+        ACC_A,
+        ScheduleProbe {
+            hub_secs: -60,
+            worker_secs: -60,
+            rolling: 90,
+            weekly: 90,
+            reset_secs: 3600,
+            rolling_status: None,
+            weekly_status: None,
+        },
+    )
+    .await?;
+    corrupt_schedule_snapshot_profile(&env, ACC_A).await?;
+    let preview = preview_scheduled(&env, &context, &query).await?;
+    assert_eq!(preview.chosen_account(), Some(ACC_A));
+    let placed = place_scheduled(&env, &context, &query).await?;
+    assert_eq!(placed.choice.account, ACC_A);
+    Ok(())
+}
+
+#[tokio::test]
+async fn schedule_rules_keep_pinned_explicit_and_ordinary_selection() -> TestResult {
+    let env = schedule_free_auto_env().await?;
+    let context = ctx();
+    set_schedule_probe(
+        &env,
+        ACC_A,
+        ScheduleProbe {
+            hub_secs: -60,
+            worker_secs: -2 * 24 * 3600,
+            rolling: 90,
+            weekly: 90,
+            reset_secs: 3600,
+            rolling_status: None,
+            weekly_status: None,
+        },
+    )
+    .await?;
+    set_schedule_probe(
+        &env,
+        ACC_B,
+        ScheduleProbe {
+            hub_secs: -60,
+            worker_secs: -60,
+            rolling: 5,
+            weekly: 5,
+            reset_secs: 3600,
+            rolling_status: None,
+            weekly_status: None,
+        },
+    )
+    .await?;
+    let explicit = scheduled_query(&env, &[AccountIntent::Explicit(ACC_A.to_owned())]);
+    let preview = preview_scheduled(&env, &context, &explicit).await?;
+    assert!(
+        matches!(preview.decision, Err(RouteError::NoExecutor { .. })),
+        "explicit red A must fail closed, not fallback to B: {:?}",
+        preview.decision
+    );
+    assert!(preview.selected_choice.is_none());
+    assert!(place_scheduled(&env, &context, &explicit).await.is_err());
+
+    // Без правил расписания обычные пороги маршрута не изменились.
+    let ordinary = route_query(&env, &[AccountIntent::Explicit(ACC_A.to_owned())], Actor::Owner);
+    let preview = preview_scheduled(&env, &context, &ordinary).await?;
+    assert_eq!(preview.chosen_account(), Some(ACC_A));
+    Ok(())
+}

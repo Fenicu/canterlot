@@ -746,6 +746,9 @@ impl Scheduler {
     pub(crate) fn routing_stale(&self) -> Duration {
         self.routing_stale
     }
+    pub(crate) fn named_authority(&self) -> Arc<dyn crate::go_named::NamedAuthority> {
+        self.named_authority.clone()
+    }
 
     /// Готовая проба пути для этого задания, если она ему нужна.
     async fn prepare_probe(

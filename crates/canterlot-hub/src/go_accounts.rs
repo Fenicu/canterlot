@@ -463,6 +463,91 @@ async fn active_parallel_turns_in_tx(
     Ok(u64::try_from(count).unwrap_or(0))
 }
 
+pub(crate) type ScheduleWindow = Option<(f64, DateTime<Utc>, Option<DateTime<Utc>>)>;
+
+fn schedule_window_reading(
+    window: &crate::go_usage::WindowSnapshot,
+    observed_at: DateTime<Utc>,
+) -> (f64, DateTime<Utc>, Option<DateTime<Utc>>) {
+    let used = if window.status == crate::go_usage::WindowStatus::Ok {
+        f64::from(window.percent)
+    } else {
+        100.0
+    };
+    (used, observed_at, Some(window.resets_at))
+}
+
+/// Общие факты окон расписания для предвыбора и окончательного допуска:
+/// доверенный источник пары, актуальный успех без более позднего отказа,
+/// время хаба как момент наблюдения, отдельное отображение каждого
+/// rate_limited окна и его собственный срок сброса.
+pub(crate) fn schedule_window_facts(
+    choice: &AuthorizedGoChoice,
+    context: &NamedValidationContext,
+    state: Option<&crate::go_usage::PollState>,
+    snapshot: Option<&crate::go_usage::PublishedSnapshot>,
+    now: DateTime<Utc>,
+) -> (ScheduleWindow, ScheduleWindow) {
+    let Some(state) = state else {
+        return (None, None);
+    };
+    let Some(source) = state.source.as_ref() else {
+        return (None, None);
+    };
+    if source.machine_id != choice.machine_id
+        || source.profile_id != choice.profile_id
+        || source.binding_revision != choice.binding_revision
+    {
+        return (None, None);
+    }
+    let Some(snapshot) = snapshot else {
+        return (None, None);
+    };
+    if snapshot.owner_id != choice.owner_id
+        || snapshot.pair.subscription != GO_SUBSCRIPTION
+        || snapshot.pair.account != choice.account
+        || snapshot.machine_id != choice.machine_id
+        || snapshot.profile_id != choice.profile_id
+        || snapshot.binding_revision != choice.binding_revision
+        || snapshot.connection_id != context.connection_id
+        || snapshot.restore_generation != context.restore_generation
+        || state.last_success_attempt != Some(snapshot.attempt)
+        || state
+            .last_failure
+            .as_ref()
+            .is_some_and(|failure| failure.attempt >= snapshot.attempt)
+        || snapshot.hub_started_at > now
+    {
+        return (None, None);
+    }
+    let observed_at = snapshot.hub_started_at;
+    (
+        Some(schedule_window_reading(&snapshot.rolling, observed_at)),
+        Some(schedule_window_reading(&snapshot.weekly, observed_at)),
+    )
+}
+
+pub(crate) async fn schedule_window_facts_in_tx(
+    conn: &mut PgConnection,
+    choice: &AuthorizedGoChoice,
+    context: &NamedValidationContext,
+    now: DateTime<Utc>,
+) -> Result<(ScheduleWindow, ScheduleWindow), sqlx::Error> {
+    let state =
+        crate::go_usage::load_poll_state_in_tx(&mut *conn, choice.owner_id, &choice.account)
+            .await?;
+    let snapshot =
+        crate::go_usage::load_latest_snapshot_in_tx(&mut *conn, choice.owner_id, &choice.account)
+            .await?;
+    Ok(schedule_window_facts(
+        choice,
+        context,
+        state.as_ref(),
+        snapshot.as_ref(),
+        now,
+    ))
+}
+
 async fn build_named_selections_in_tx(
     conn: &mut PgConnection,
     ctx: &NamedSelectionContext<'_>,
@@ -757,21 +842,13 @@ async fn build_named_selections_in_tx(
                 account,
             )
             .await?;
-            let (schedule_five, schedule_weekly) = match facts.last_success_snapshot.as_ref() {
-                Some(snapshot) => (
-                    Some((
-                        f64::from(snapshot.rolling.percent),
-                        snapshot.worker_fetched_at,
-                        Some(snapshot.rolling.resets_at),
-                    )),
-                    Some((
-                        f64::from(snapshot.weekly.percent),
-                        snapshot.worker_fetched_at,
-                        Some(snapshot.weekly.resets_at),
-                    )),
-                ),
-                None => (None, None),
-            };
+            let (schedule_five, schedule_weekly) = schedule_window_facts(
+                &choice,
+                context,
+                state.as_ref(),
+                facts.last_success_snapshot.as_ref(),
+                observed_at,
+            );
             let input = AccountInput {
                 identity: AccountIdentity {
                     harness: candidate.harness.clone(),

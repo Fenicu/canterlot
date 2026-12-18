@@ -21,9 +21,10 @@ use crate::{
     session_tools::routing::{self, QuotaRouteInputs, RouteError, RouteRequest},
 };
 
+use super::go::{self, ExistingNamedPlan, GoScheduleError};
 use super::{
-    ClaimedRun, OverlapPolicy, RunState, Schedule, ScheduleError, ScheduleRun, ScheduleTarget,
-    delay_ms, render_title,
+    ClaimedRun, OverlapPolicy, RunState, Schedule, ScheduleError, ScheduleGoIntent, ScheduleRun,
+    ScheduleTarget, delay_ms, render_title,
 };
 
 #[derive(Debug)]
@@ -260,6 +261,112 @@ fn merge(target: &mut Value, extra: Value) {
     }
 }
 
+fn route_error_skip(error: RouteError) -> Skip {
+    match error {
+        // Только лимитные вердикты — пропуск по лимитам; остальные
+        // (не в списке, не тот уровень, каталога нет) — ошибка расписания.
+        RouteError::NoExecutor { considered, reset } => {
+            let limit_only = !considered.is_empty()
+                && considered.iter().all(|entry| {
+                    matches!(
+                        entry.verdict.as_str(),
+                        "limits_over"
+                            | "projected_over_threshold"
+                            | "quota_paused"
+                            | "model_exhausted"
+                            | "limits_unknown"
+                            | "parallel_busy"
+                    )
+                });
+            if limit_only {
+                Skip::with(
+                    RunState::SkippedLimits,
+                    json!({"reason": "no_executor", "considered": considered, "reset": reset}),
+                )
+            } else {
+                Skip::with(
+                    RunState::Failed,
+                    json!({"reason": "no_executor", "considered": considered, "reset": reset}),
+                )
+            }
+        }
+        RouteError::UnknownTask { available } => Skip::with(
+            RunState::Failed,
+            json!({"reason": "unknown_task_type", "available": available}),
+        ),
+    }
+}
+
+fn go_error_skip(error: GoScheduleError) -> Skip {
+    match error {
+        GoScheduleError::Route(error) => route_error_skip(error),
+        GoScheduleError::Window(detail) => Skip::with(RunState::SkippedLimits, detail),
+        GoScheduleError::Policy(reason) => Skip::with(
+            RunState::Failed,
+            json!({"reason": "go_policy_denied", "detail": reason}),
+        ),
+        GoScheduleError::Named(reason) => Skip::with(
+            RunState::Failed,
+            json!({"reason": "go_named_failed", "detail": reason}),
+        ),
+        GoScheduleError::PinnedAccountMismatch => Skip::with(
+            RunState::Failed,
+            json!({"reason": "pinned_account_mismatch"}),
+        ),
+        GoScheduleError::NamedChatRequired => {
+            Skip::with(RunState::Failed, json!({"reason": "named_chat_required"}))
+        }
+        GoScheduleError::NamedReportUnsupported => Skip::with(
+            RunState::Failed,
+            json!({"reason": "named_report_unsupported"}),
+        ),
+        GoScheduleError::GoIntentRequiresRoute => Skip::with(
+            RunState::Failed,
+            json!({"reason": "go_intent_requires_route"}),
+        ),
+        GoScheduleError::DeclarationMissing => {
+            Skip::with(RunState::Failed, json!({"reason": "declaration_missing"}))
+        }
+        GoScheduleError::DeclarationChanged => {
+            Skip::with(RunState::Failed, json!({"reason": "declaration_changed"}))
+        }
+        GoScheduleError::MissingChatPolicy => {
+            Skip::with(RunState::Failed, json!({"reason": "go_intent_missing"}))
+        }
+        GoScheduleError::MissingModel => Skip::with(
+            RunState::Failed,
+            json!({"reason": "conversation_model_missing"}),
+        ),
+        GoScheduleError::PendingSettingsUnresolved => Skip::with(
+            RunState::Failed,
+            json!({"reason": "pending_settings_unresolved"}),
+        ),
+        GoScheduleError::TargetUnavailable => Skip::with(
+            RunState::Failed,
+            json!({"reason": "conversation_not_found"}),
+        ),
+        GoScheduleError::WorkerOffline => {
+            Skip::with(RunState::Failed, json!({"reason": "worker_offline"}))
+        }
+        GoScheduleError::InstallationMissing => {
+            Skip::with(RunState::Failed, json!({"reason": "installation_missing"}))
+        }
+        GoScheduleError::Database => {
+            Skip::with(RunState::Failed, json!({"reason": "database_unavailable"}))
+        }
+        GoScheduleError::PricingUnavailable => {
+            Skip::with(RunState::Failed, json!({"reason": "pricing_unavailable"}))
+        }
+        GoScheduleError::InvalidIntent => {
+            Skip::with(RunState::Failed, json!({"reason": "invalid_go_intent"}))
+        }
+        GoScheduleError::SettingsUnavailable => Skip::with(
+            RunState::Failed,
+            json!({"reason": "limit_settings_unavailable"}),
+        ),
+    }
+}
+
 /// Более ранние запуски, блокирующие данный при политике `skip`:
 /// `claimed/prechecking` или `started`, чей ввод ещё не принят
 /// (`queued/dispatched/on_machine/transmitting/acceptance_unconfirmed`)
@@ -392,6 +499,7 @@ async fn admit_inner(
     if registry.command_sender(machine_id).is_none() {
         return Err(Skip::new(RunState::SkippedMachineOffline, "worker_offline").into());
     }
+    let runtime = go::runtime_for(scheduler).map_err(go_error_skip)?;
 
     let mut conn = scheduler
         .pool()
@@ -399,33 +507,131 @@ async fn admit_inner(
         .await
         .map_err(|_| Skip::new(RunState::Failed, "database_unavailable"))?;
     let copy_model = matches!(&schedule.target, ScheduleTarget::SessionReport { .. });
-    let executor = if let Some(conversation_id) = existing_conversation {
-        // Модель — из авторитетной строки: проекция `conversation_derived`
-        // отстаёт от подтверждённой смены настроек. Ожидающая смена главнее: её несёт
-        // следующий ввод, и окна проверяются по ней. Копия отчёта идёт на подтверждённой
-        // модели родителя, поэтому ожидающую смену не берёт.
-        let row: (String, Option<String>, Option<Value>) = sqlx::query_as(
-            "select c.harness, c.model, c.pending_settings from conversations c where c.id = $1",
-        )
-        .bind(conversation_id)
-        .fetch_one(&mut *conn)
+    let intent = go::load_intent(&mut conn, schedule.id)
         .await
-        .map_err(|_| Skip::new(RunState::Failed, "conversation_not_found"))?;
-        let model = if copy_model {
-            row.1.unwrap_or_default()
-        } else {
-            effective_next_model(row.1.as_deref().unwrap_or_default(), row.2.as_ref()).to_owned()
-        };
-        ResolvedExecutor {
-            harness: row.0,
-            // Окно Fable существующей сессии — по её действующей модели.
-            model,
-            effort: String::new(),
-            preset: "clean".to_owned(),
-            mode: None,
+        .map_err(|_| Skip::new(RunState::Failed, "schedule_origin_unavailable"))?;
+    let agent_origin = go::is_agent_origin(&mut conn, schedule.id)
+        .await
+        .map_err(|_| Skip::new(RunState::Failed, "schedule_origin_unavailable"))?;
+    enum AdmitPlan {
+        Legacy,
+        NamedNew,
+        NamedExisting,
+    }
+    let plan = match &schedule.target {
+        ScheduleTarget::NewSession { executor, .. } => {
+            if matches!(&intent, ScheduleGoIntent::Absent) {
+                AdmitPlan::Legacy
+            } else if executor.is_some() {
+                return Err(go_error_skip(GoScheduleError::GoIntentRequiresRoute).into());
+            } else {
+                AdmitPlan::NamedNew
+            }
         }
-    } else {
-        resolve_route(scheduler, &mut conn, schedule, run, run_anyway, &[]).await?
+        ScheduleTarget::ExistingSession { conversation_id } => {
+            let bound: bool = sqlx::query_scalar(
+                "select exists(select 1 from go_chat_bindings where conversation_id=$1 and owner_id=$2)",
+            )
+            .bind(conversation_id)
+            .bind(schedule.owner_id)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|_| Skip::new(RunState::Failed, "database_unavailable"))?;
+            if bound {
+                AdmitPlan::NamedExisting
+            } else if !matches!(&intent, ScheduleGoIntent::Absent) {
+                return Err(go_error_skip(GoScheduleError::NamedChatRequired).into());
+            } else {
+                AdmitPlan::Legacy
+            }
+        }
+        ScheduleTarget::SessionReport { conversation_id } => {
+            let bound: bool = sqlx::query_scalar(
+                "select exists(select 1 from go_chat_bindings where conversation_id=$1 and owner_id=$2)",
+            )
+            .bind(conversation_id)
+            .bind(schedule.owner_id)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|_| Skip::new(RunState::Failed, "database_unavailable"))?;
+            if bound || !matches!(&intent, ScheduleGoIntent::Absent) {
+                return Err(go_error_skip(GoScheduleError::NamedReportUnsupported).into());
+            }
+            AdmitPlan::Legacy
+        }
+    };
+    let mut named_existing_plan: Option<(
+        ExistingNamedPlan,
+        crate::go_named::NamedValidationContext,
+    )> = None;
+    let executor = match (&plan, existing_conversation) {
+        (AdmitPlan::NamedNew, _) => {
+            let preview = go::preview_new(&mut conn, &runtime, schedule, &intent, agent_origin)
+                .await
+                .map_err(go_error_skip)?;
+            ResolvedExecutor {
+                harness: preview.harness,
+                model: preview.model,
+                effort: preview.effort,
+                preset: preview.preset,
+                mode: Some(preview.mode),
+            }
+        }
+        (AdmitPlan::NamedExisting, Some(conversation_id)) => {
+            let context = go::named_context(&mut conn, &runtime, machine_id)
+                .await
+                .map_err(go_error_skip)?;
+            let existing =
+                go::existing_plan(&mut conn, schedule, conversation_id, &intent, &context)
+                    .await
+                    .map_err(go_error_skip)?;
+            go::check_existing_policy(
+                &mut conn,
+                conversation_id,
+                &existing,
+                agent_origin,
+                &context,
+            )
+            .await
+            .map_err(go_error_skip)?;
+            let executor = ResolvedExecutor {
+                harness: existing.choice.harness.clone(),
+                model: existing.choice.model.clone(),
+                effort: String::new(),
+                preset: "clean".to_owned(),
+                mode: None,
+            };
+            named_existing_plan = Some((existing, context));
+            executor
+        }
+        (_, Some(conversation_id)) => {
+            // Модель — из авторитетной строки: проекция `conversation_derived`
+            // отстаёт от подтверждённой смены настроек. Ожидающая смена главнее: её несёт
+            // следующий ввод, и окна проверяются по ней. Копия отчёта идёт на подтверждённой
+            // модели родителя, поэтому ожидающую смену не берёт.
+            let row: (String, Option<String>, Option<Value>) = sqlx::query_as(
+                "select c.harness, c.model, c.pending_settings from conversations c where c.id = $1",
+            )
+            .bind(conversation_id)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|_| Skip::new(RunState::Failed, "conversation_not_found"))?;
+            let model = if copy_model {
+                row.1.unwrap_or_default()
+            } else {
+                effective_next_model(row.1.as_deref().unwrap_or_default(), row.2.as_ref())
+                    .to_owned()
+            };
+            ResolvedExecutor {
+                harness: row.0,
+                // Окно Fable существующей сессии — по её действующей модели.
+                model,
+                effort: String::new(),
+                preset: "clean".to_owned(),
+                mode: None,
+            }
+        }
+        (_, None) => resolve_route(scheduler, &mut conn, schedule, run, run_anyway, &[]).await?,
     };
 
     if let Err(reason) = super::agent::check_fire(
@@ -439,10 +645,24 @@ async fn admit_inner(
     {
         return Err(Skip::new(RunState::SkippedChanged, &reason).into());
     }
+    if let Some((existing, context)) = named_existing_plan.as_ref()
+        && let Some(detail) = go::schedule_window_skip(
+            &mut conn,
+            schedule,
+            &existing.choice,
+            context,
+            runtime.limits,
+        )
+        .await
+        .map_err(go_error_skip)?
+    {
+        return Err(Skip::with(RunState::SkippedLimits, detail).into());
+    }
     let provider = canterlot_proto::harness::provider_of(&executor.harness).unwrap_or("");
+    let named = !matches!(plan, AdmitPlan::Legacy);
     // Зонд лимитов (`known`/`unknown`) едет в журнал запуска дальше.
     let mut limits_probe = json!({"limits": "unknown"});
-    if !run_anyway && !provider.is_empty() {
+    if !named && !run_anyway && !provider.is_empty() {
         let (skip, probe) = limits_skip(
             &mut conn,
             schedule.owner_id,
@@ -614,39 +834,7 @@ async fn resolve_route(
         exhausted: &exhausted,
         schedule_rules: Some(rules),
     })
-    .map_err(|error| match error {
-        // Только лимитные вердикты — пропуск по лимитам; остальные
-        // (не в списке, не тот уровень, каталога нет) — ошибка расписания.
-        RouteError::NoExecutor { considered, reset } => {
-            let limit_only = !considered.is_empty()
-                && considered.iter().all(|entry| {
-                    matches!(
-                        entry.verdict.as_str(),
-                        "limits_over"
-                            | "projected_over_threshold"
-                            | "quota_paused"
-                            | "model_exhausted"
-                            | "limits_unknown"
-                            | "parallel_busy"
-                    )
-                });
-            if limit_only {
-                Skip::with(
-                    RunState::SkippedLimits,
-                    json!({"reason": "no_executor", "considered": considered, "reset": reset}),
-                )
-            } else {
-                Skip::with(
-                    RunState::Failed,
-                    json!({"reason": "no_executor", "considered": considered, "reset": reset}),
-                )
-            }
-        }
-        RouteError::UnknownTask { available } => Skip::with(
-            RunState::Failed,
-            json!({"reason": "unknown_task_type", "available": available}),
-        ),
-    })?;
+    .map_err(route_error_skip)?;
     let _ = run;
     // Пресет расписания важнее политики: владелец выбрал его в редакторе.
     let preset = match &schedule.target {
@@ -1236,6 +1424,108 @@ async fn dispatch(
             "earlier_run_in_flight",
         )));
     }
+    let go_intent = match go::load_intent(&mut tx, schedule.id).await {
+        Ok(intent) => intent,
+        Err(_) => {
+            let _ = tx.rollback().await;
+            return Err(fail(Skip::new(
+                RunState::Failed,
+                "schedule_origin_unavailable",
+            )));
+        }
+    };
+    let agent_origin = match go::is_agent_origin(&mut tx, schedule.id).await {
+        Ok(origin) => origin,
+        Err(_) => {
+            let _ = tx.rollback().await;
+            return Err(fail(Skip::new(
+                RunState::Failed,
+                "schedule_origin_unavailable",
+            )));
+        }
+    };
+    enum GoDispatch {
+        Legacy,
+        New,
+        Existing(Uuid),
+    }
+    let go_path = match &current.target {
+        ScheduleTarget::NewSession { executor, .. } => {
+            if matches!(&go_intent, ScheduleGoIntent::Absent) {
+                GoDispatch::Legacy
+            } else if executor.is_some() {
+                let _ = tx.rollback().await;
+                return Err(fail(go_error_skip(GoScheduleError::GoIntentRequiresRoute)));
+            } else {
+                GoDispatch::New
+            }
+        }
+        ScheduleTarget::ExistingSession { conversation_id } => {
+            let bound: bool = sqlx::query_scalar(
+                "select exists(select 1 from go_chat_bindings where conversation_id=$1 and owner_id=$2)",
+            )
+            .bind(conversation_id)
+            .bind(schedule.owner_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|_| Skip::new(RunState::Failed, "database_unavailable"))
+            .map_err(fail)?;
+            if bound {
+                GoDispatch::Existing(*conversation_id)
+            } else if !matches!(&go_intent, ScheduleGoIntent::Absent) {
+                let _ = tx.rollback().await;
+                return Err(fail(go_error_skip(GoScheduleError::NamedChatRequired)));
+            } else {
+                GoDispatch::Legacy
+            }
+        }
+        ScheduleTarget::SessionReport { conversation_id } => {
+            let bound: bool = sqlx::query_scalar(
+                "select exists(select 1 from go_chat_bindings where conversation_id=$1 and owner_id=$2)",
+            )
+            .bind(conversation_id)
+            .bind(schedule.owner_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|_| Skip::new(RunState::Failed, "database_unavailable"))
+            .map_err(fail)?;
+            if bound || !matches!(&go_intent, ScheduleGoIntent::Absent) {
+                let _ = tx.rollback().await;
+                return Err(fail(go_error_skip(GoScheduleError::NamedReportUnsupported)));
+            }
+            GoDispatch::Legacy
+        }
+    };
+    match go_path {
+        GoDispatch::New => {
+            return dispatch_named_new(NamedNewDispatch {
+                scheduler,
+                tx,
+                schedule: &current,
+                run,
+                from,
+                intent: go_intent,
+                agent_origin,
+                run_anyway,
+            })
+            .await;
+        }
+        GoDispatch::Existing(conversation_id) => {
+            return dispatch_named_existing(NamedExistingDispatch {
+                scheduler,
+                tx,
+                schedule: &current,
+                run,
+                from,
+                conversation_id,
+                intent: go_intent,
+                agent_origin,
+                run_anyway,
+            })
+            .await;
+        }
+        GoDispatch::Legacy => {}
+    }
     let mut executor = executor.clone();
     let mut provider = provider.to_owned();
     // Пересчёт параллельности с корнями: `live_counts` в маршрутизации видит
@@ -1553,6 +1843,51 @@ async fn dispatch(
     {
         final_detail["queue_hold"] = holds;
     }
+    finish_started(StartedRun {
+        scheduler,
+        tx,
+        schedule,
+        run,
+        from,
+        final_detail,
+        session_id,
+        input_id,
+        wake,
+        now,
+        delay,
+    })
+    .await
+}
+
+struct StartedRun<'a> {
+    scheduler: &'a Scheduler,
+    tx: sqlx::Transaction<'static, sqlx::Postgres>,
+    schedule: &'a Schedule,
+    run: &'a ScheduleRun,
+    from: RunState,
+    final_detail: Value,
+    session_id: Uuid,
+    input_id: Uuid,
+    wake: Uuid,
+    now: DateTime<Utc>,
+    delay: i64,
+}
+
+async fn finish_started(started: StartedRun<'_>) -> AdmitResult {
+    let StartedRun {
+        scheduler,
+        mut tx,
+        schedule,
+        run,
+        from,
+        final_detail,
+        session_id,
+        input_id,
+        wake,
+        now,
+        delay,
+    } = started;
+    let fail = |skip: Skip| stop(skip, from);
     // `started` и его событие — одна транзакция dispatch (14): крах между
     // commit'ами больше невозможен. Переход условный (A): чужую строку
     // не перезаписываем.
@@ -1578,7 +1913,7 @@ async fn dispatch(
     let started = apply_outcome(
         run,
         RunState::Started,
-        final_detail.clone(),
+        final_detail,
         Some(session_id),
         Some(input_id),
         Some(now),
@@ -1619,6 +1954,271 @@ async fn dispatch(
         .map_err(fail)?;
     scheduler.dispatcher().trigger(wake);
     Ok(AdmitOk)
+}
+
+struct NamedNewDispatch<'a> {
+    scheduler: &'a Scheduler,
+    tx: sqlx::Transaction<'static, sqlx::Postgres>,
+    schedule: &'a Schedule,
+    run: &'a ScheduleRun,
+    from: RunState,
+    intent: ScheduleGoIntent,
+    agent_origin: bool,
+    run_anyway: bool,
+}
+
+async fn dispatch_named_new(dispatch: NamedNewDispatch<'_>) -> AdmitResult {
+    let NamedNewDispatch {
+        scheduler,
+        mut tx,
+        schedule,
+        run,
+        from,
+        intent,
+        agent_origin,
+        run_anyway,
+    } = dispatch;
+    let fail = |skip: Skip| stop(skip, from);
+    let runtime = match go::runtime_for(scheduler) {
+        Ok(runtime) => runtime,
+        Err(_) => {
+            let _ = tx.rollback().await;
+            return Err(fail(Skip::new(
+                RunState::SkippedMachineOffline,
+                "no_registry",
+            )));
+        }
+    };
+    let ScheduleTarget::NewSession {
+        permission_mode, ..
+    } = &schedule.target
+    else {
+        let _ = tx.rollback().await;
+        return Err(fail(Skip::new(RunState::Failed, "invalid_executor")));
+    };
+    let mode = permission_mode
+        .clone()
+        .unwrap_or_else(|| crate::conversations::DEFAULT_PERMISSION_MODE.to_owned());
+    let placed = match go::place_new(
+        &mut tx,
+        go::NewPlacement {
+            runtime: &runtime,
+            schedule,
+            run,
+            intent: &intent,
+            agent_origin,
+            correlation_id: Uuid::now_v7(),
+        },
+    )
+    .await
+    {
+        Ok(placed) => placed,
+        Err(error) => {
+            let _ = tx.rollback().await;
+            return Err(fail(go_error_skip(error)));
+        }
+    };
+    if let Err(reason) = super::agent::check_fire(
+        &mut tx,
+        schedule,
+        placed.choice.machine_id,
+        &placed.choice.harness,
+        Some(&mode),
+    )
+    .await
+    {
+        let _ = tx.rollback().await;
+        return Err(fail(Skip::new(RunState::SkippedChanged, &reason)));
+    }
+    let provider = canterlot_proto::harness::provider_of(&placed.choice.harness).unwrap_or("");
+    let mut final_detail = if run_anyway {
+        json!({"reason": "run_anyway", "provider": provider})
+    } else {
+        json!({
+            "provider": provider,
+            "limits": if placed.choice.pricing == crate::go_named::GoPricing::Paid {
+                "known"
+            } else {
+                "unknown"
+            }
+        })
+    };
+    final_detail["go"] = go::go_detail(&placed.choice, &placed.intent);
+    let now = Utc::now();
+    let delay = delay_ms(run.scheduled_at, now);
+    let session_id = placed.created.conversation_id;
+    let input_id = placed.submitted.input_id;
+    finish_started(StartedRun {
+        scheduler,
+        tx,
+        schedule,
+        run,
+        from,
+        final_detail,
+        session_id,
+        input_id,
+        wake: session_id,
+        now,
+        delay,
+    })
+    .await
+}
+
+struct NamedExistingDispatch<'a> {
+    scheduler: &'a Scheduler,
+    tx: sqlx::Transaction<'static, sqlx::Postgres>,
+    schedule: &'a Schedule,
+    run: &'a ScheduleRun,
+    from: RunState,
+    conversation_id: Uuid,
+    intent: ScheduleGoIntent,
+    agent_origin: bool,
+    run_anyway: bool,
+}
+
+async fn dispatch_named_existing(dispatch: NamedExistingDispatch<'_>) -> AdmitResult {
+    let NamedExistingDispatch {
+        scheduler,
+        mut tx,
+        schedule,
+        run,
+        from,
+        conversation_id,
+        intent,
+        agent_origin,
+        run_anyway,
+    } = dispatch;
+    let fail = |skip: Skip| stop(skip, from);
+    let runtime = match go::runtime_for(scheduler) {
+        Ok(runtime) => runtime,
+        Err(_) => {
+            let _ = tx.rollback().await;
+            return Err(fail(Skip::new(
+                RunState::SkippedMachineOffline,
+                "no_registry",
+            )));
+        }
+    };
+    let machine: Option<Uuid> = sqlx::query_scalar(
+        "select machine_id from conversations where id=$1 and owner_id=$2 and trashed_at is null",
+    )
+    .bind(conversation_id)
+    .bind(schedule.owner_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|_| Skip::new(RunState::Failed, "database_unavailable"))
+    .map_err(fail)?;
+    let Some(machine_id) = machine else {
+        let _ = tx.rollback().await;
+        return Err(fail(Skip::new(RunState::Failed, "conversation_not_found")));
+    };
+    sqlx::query("select id from machines where id=$1 and owner_id=$2 for no key update")
+        .bind(machine_id)
+        .bind(schedule.owner_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| Skip::new(RunState::Failed, "database_unavailable"))
+        .map_err(fail)?;
+    if let Some(chat) = crate::go_named::chat_binding_in_tx(&mut tx, conversation_id)
+        .await
+        .map_err(|_| Skip::new(RunState::Failed, "database_unavailable"))
+        .map_err(fail)?
+    {
+        crate::go_usage::lock_poll_pair_in_tx(&mut tx, chat.owner_id, &chat.account)
+            .await
+            .map_err(|_| Skip::new(RunState::Failed, "database_unavailable"))
+            .map_err(fail)?;
+    }
+    let context = match go::named_context(&mut tx, &runtime, machine_id).await {
+        Ok(context) => context,
+        Err(error) => {
+            let _ = tx.rollback().await;
+            return Err(fail(go_error_skip(error)));
+        }
+    };
+    let plan = match go::existing_plan(&mut tx, schedule, conversation_id, &intent, &context).await
+    {
+        Ok(plan) => plan,
+        Err(error) => {
+            let _ = tx.rollback().await;
+            return Err(fail(go_error_skip(error)));
+        }
+    };
+    if let Err(reason) =
+        super::agent::check_fire(&mut tx, schedule, machine_id, &plan.choice.harness, None).await
+    {
+        let _ = tx.rollback().await;
+        return Err(fail(Skip::new(RunState::SkippedChanged, &reason)));
+    }
+    let window_skip =
+        match go::schedule_window_skip(&mut tx, schedule, &plan.choice, &context, runtime.limits)
+            .await
+        {
+            Ok(detail) => detail,
+            Err(error) => {
+                let _ = tx.rollback().await;
+                return Err(fail(go_error_skip(error)));
+            }
+        };
+    if let Some(detail) = window_skip {
+        let _ = tx.rollback().await;
+        return Err(fail(Skip::with(RunState::SkippedLimits, detail)));
+    }
+    let content = vec![ContentBlock::Text {
+        text: schedule.prompt.clone(),
+    }];
+    let submitted = match go::submit_existing(
+        &mut tx,
+        go::ExistingSubmitRequest {
+            owner_id: schedule.owner_id,
+            conversation_id,
+            key: format!("scheduled-input:{}", run.id),
+            content,
+            received_at: run.scheduled_at,
+            correlation_id: Uuid::now_v7(),
+            plan: &plan,
+            agent_origin,
+            context: &context,
+        },
+    )
+    .await
+    {
+        Ok(submitted) => submitted,
+        Err(error) => {
+            let _ = tx.rollback().await;
+            return Err(fail(go_error_skip(error)));
+        }
+    };
+    let provider = canterlot_proto::harness::provider_of(&plan.choice.harness).unwrap_or("");
+    let mut final_detail = if run_anyway {
+        json!({"reason": "run_anyway", "provider": provider})
+    } else {
+        json!({
+            "provider": provider,
+            "limits": if plan.choice.pricing == crate::go_named::GoPricing::Paid {
+                "known"
+            } else {
+                "unknown"
+            }
+        })
+    };
+    final_detail["go"] = go::go_detail(&plan.choice, &plan.intent);
+    let now = Utc::now();
+    let delay = delay_ms(run.scheduled_at, now);
+    finish_started(StartedRun {
+        scheduler,
+        tx,
+        schedule,
+        run,
+        from,
+        final_detail,
+        session_id: conversation_id,
+        input_id: submitted.input_id,
+        wake: conversation_id,
+        now,
+        delay,
+    })
+    .await
 }
 
 struct StartedReport {

@@ -642,16 +642,45 @@ pub async fn check_fire(
     Ok(())
 }
 
+/// Сохранённое происхождение полномочия расписания.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ScheduleOrigin {
+    pub agent: bool,
+    pub harness: Option<String>,
+    pub mode: Option<String>,
+    pub machine_id: Option<Uuid>,
+}
+
+pub(crate) async fn load_origin_in_tx(
+    conn: &mut PgConnection,
+    schedule_id: Uuid,
+) -> Result<Option<ScheduleOrigin>, sqlx::Error> {
+    type OriginRow = (bool, Option<String>, Option<String>, Option<Uuid>);
+    let row: Option<OriginRow> = sqlx::query_as(
+        "select agent_origin,agent_origin_harness,agent_origin_mode,agent_origin_machine_id
+           from schedules where id=$1",
+    )
+    .bind(schedule_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(
+        row.map(|(agent, harness, mode, machine_id)| ScheduleOrigin {
+            agent,
+            harness,
+            mode,
+            machine_id,
+        }),
+    )
+}
+
 /// Создана ли сессия по агентскому расписанию: для неё воркер сверит канонический путь.
 pub async fn is_agent_origin(
     conn: &mut PgConnection,
     schedule_id: Uuid,
 ) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("select agent_origin from schedules where id=$1")
-        .bind(schedule_id)
-        .fetch_optional(conn)
-        .await
-        .map(Option::unwrap_or_default)
+    Ok(load_origin_in_tx(&mut *conn, schedule_id)
+        .await?
+        .is_some_and(|origin| origin.agent))
 }
 
 async fn check_preset(conn: &mut PgConnection, owner: Uuid, preset: &str) -> Result<(), String> {

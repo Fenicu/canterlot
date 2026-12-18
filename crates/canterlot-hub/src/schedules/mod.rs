@@ -4,6 +4,9 @@ pub mod admission;
 pub mod agent;
 pub mod cron;
 pub mod fault;
+pub(crate) mod go;
+#[cfg(test)]
+mod schedule_tests;
 
 use std::fmt;
 
@@ -80,6 +83,58 @@ pub enum ScheduleTarget {
     SessionReport {
         conversation_id: Uuid,
     },
+}
+
+/// Намерение именованного OpenCode Go, сохранённое владельцем или агентом.
+/// `Absent` — прежний путь расписания, а не неявное Авто.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScheduleGoIntent {
+    Absent,
+    Explicit(String),
+    Auto,
+}
+
+impl ScheduleGoIntent {
+    pub(crate) fn from_columns(
+        intent: Option<String>,
+        account: Option<String>,
+    ) -> Result<Self, sqlx::Error> {
+        match (intent.as_deref(), account) {
+            (None, None) => Ok(Self::Absent),
+            (Some("explicit"), Some(account))
+                if canterlot_proto::limits::valid_account(&account) =>
+            {
+                Ok(Self::Explicit(account))
+            }
+            (Some("auto"), None) => Ok(Self::Auto),
+            _ => Err(sqlx::Error::Decode("invalid schedule go intent".into())),
+        }
+    }
+
+    pub(crate) fn columns(&self) -> (Option<&'static str>, Option<&str>) {
+        match self {
+            Self::Absent => (None, None),
+            Self::Explicit(account) => (Some("explicit"), Some(account.as_str())),
+            Self::Auto => (Some("auto"), None),
+        }
+    }
+
+    fn validate(&self) -> Result<(), ScheduleError> {
+        if let Self::Explicit(account) = self
+            && !canterlot_proto::limits::valid_account(account)
+        {
+            return Err(ScheduleError::Invalid("invalid_go_account"));
+        }
+        Ok(())
+    }
+
+    fn hash_value(&self) -> Value {
+        match self {
+            Self::Absent => Value::Null,
+            Self::Explicit(account) => json!({"explicit": account}),
+            Self::Auto => json!("auto"),
+        }
+    }
 }
 
 impl ScheduleTarget {
@@ -540,13 +595,40 @@ pub async fn create(
     now: DateTime<Utc>,
     correlation_id: Uuid,
 ) -> Result<Schedule, ScheduleError> {
+    create_with_go_intent(
+        pool,
+        owner_id,
+        key,
+        req,
+        ScheduleGoIntent::Absent,
+        now,
+        correlation_id,
+    )
+    .await
+}
+
+/// Создание с явным намерением именованного Go в той же транзакции идемпотентности.
+/// Для пустого намерения хеш запроса совпадает с прежним `create`.
+pub async fn create_with_go_intent(
+    pool: &PgPool,
+    owner_id: Uuid,
+    key: &str,
+    req: NewSchedule,
+    go_intent: ScheduleGoIntent,
+    now: DateTime<Utc>,
+    correlation_id: Uuid,
+) -> Result<Schedule, ScheduleError> {
+    go_intent.validate()?;
     let mut conn = pool.acquire().await?;
     let timezone = match req.timezone.as_deref() {
         Some(tz) => tz.to_owned(),
         None => owner_timezone(&mut conn).await?,
     };
     drop(conn);
-    let body = json!({"owner_id": owner_id, "request": &req, "resolved_timezone": timezone});
+    let mut body = json!({"owner_id": owner_id, "request": &req, "resolved_timezone": timezone});
+    if !matches!(&go_intent, ScheduleGoIntent::Absent) {
+        body["go_intent"] = go_intent.hash_value();
+    }
     let hash = idempotency::request_hash("create_schedule", &body);
     let owned_key = key.to_owned();
     let value = idempotency::run_in_tx(
@@ -570,14 +652,17 @@ pub async fn create(
                     }
                     idempotency::Begin::New => {}
                 }
-                create_in_tx(
+                create_in_tx_with_go_intent(
                     conn,
                     owner_id,
-                    req,
-                    timezone,
-                    true,
-                    now,
-                    correlation_id,
+                    NewScheduleWrite {
+                        request: req,
+                        timezone,
+                        enabled: true,
+                        go_intent,
+                        now,
+                        correlation_id,
+                    },
                     None,
                 )
                 .await
@@ -587,6 +672,22 @@ pub async fn create(
     .await?
     .value;
     Ok(value)
+}
+
+/// Намерение Go в транзакции вызывающего; отсутствие строки или расписания — ошибка.
+pub async fn go_intent_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    id: Uuid,
+) -> Result<Option<ScheduleGoIntent>, sqlx::Error> {
+    let row: Option<(Option<String>, Option<String>)> =
+        sqlx::query_as("select go_intent,go_account from schedules where id=$1 and owner_id=$2")
+            .bind(id)
+            .bind(owner_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    row.map(|(intent, account)| ScheduleGoIntent::from_columns(intent, account))
+        .transpose()
 }
 
 /// Область памяти расписания: по каталогу цели у новой сессии, по разговору у отчёта и
@@ -619,22 +720,170 @@ pub(crate) async fn domain_of_target(
     }
 }
 
+/// Агент не создаёт и не меняет намерение Go без действующего постоянного
+/// разрешения владельца: разовая карточка не заменяет его на будущих запусках.
+async fn validate_agent_go_intent(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    target: &ScheduleTarget,
+    intent: &ScheduleGoIntent,
+) -> Result<(), ScheduleError> {
+    if matches!(intent, ScheduleGoIntent::Absent) {
+        return Ok(());
+    }
+    let ScheduleTarget::NewSession { machine_id, .. } = target else {
+        return Err(ScheduleError::AgentRefused(
+            "Go account intent is available only for a new session target".to_owned(),
+        ));
+    };
+    match intent {
+        ScheduleGoIntent::Absent => Ok(()),
+        ScheduleGoIntent::Explicit(account) => {
+            let allowed: Option<bool> = sqlx::query_scalar(
+                "select delegates_allowed from go_account_permissions
+                  where owner_id=$1 and provider='opencode' and account=$2",
+            )
+            .bind(owner_id)
+            .bind(account)
+            .fetch_optional(&mut *conn)
+            .await?
+            .flatten();
+            if allowed != Some(true) {
+                return Err(ScheduleError::AgentRefused(
+                    "the owner has not allowed delegates to use this Go account".to_owned(),
+                ));
+            }
+            Ok(())
+        }
+        ScheduleGoIntent::Auto => {
+            let allowed: bool = sqlx::query_scalar(
+                "select exists(
+                   select 1 from go_launch_declarations l
+                     join machines m on m.id=l.machine_id and m.owner_id=$1
+                     join go_account_permissions p
+                       on p.owner_id=$1 and p.provider='opencode' and p.account=l.account
+                     join quota_pair_lifecycle q
+                       on q.owner_id=$1 and q.provider='opencode' and q.account=l.account
+                  where l.machine_id=$2 and l.harness in ('pi','opencode')
+                    and l.catalog_state='ready' and q.mode='named'
+                    and p.auto_enabled and p.delegates_allowed)",
+            )
+            .bind(owner_id)
+            .bind(machine_id)
+            .fetch_one(&mut *conn)
+            .await?;
+            if !allowed {
+                return Err(ScheduleError::AgentRefused(
+                    "the owner has not allowed delegated Auto for any Go profile on this machine"
+                        .to_owned(),
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn validate_go_intent_target(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    target: &ScheduleTarget,
+    intent: &ScheduleGoIntent,
+) -> Result<(), ScheduleError> {
+    if matches!(intent, ScheduleGoIntent::Absent) {
+        return Ok(());
+    }
+    match target {
+        ScheduleTarget::NewSession {
+            route, executor, ..
+        } => {
+            if executor.is_some() || route.is_none() {
+                return Err(ScheduleError::Invalid("go_intent_requires_route"));
+            }
+            Ok(())
+        }
+        ScheduleTarget::ExistingSession { conversation_id } => {
+            let binding: Option<(Uuid, String)> = sqlx::query_as(
+                "select owner_id,account from go_chat_bindings where conversation_id=$1",
+            )
+            .bind(conversation_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+            let Some((binding_owner, account)) = binding else {
+                return Err(ScheduleError::Invalid("named_chat_required"));
+            };
+            if binding_owner != owner_id {
+                return Err(ScheduleError::Invalid("named_chat_required"));
+            }
+            if let ScheduleGoIntent::Explicit(target_account) = intent
+                && target_account != &account
+            {
+                return Err(ScheduleError::Invalid("pinned_account_mismatch"));
+            }
+            Ok(())
+        }
+        ScheduleTarget::SessionReport { .. } => {
+            Err(ScheduleError::Invalid("named_report_unsupported"))
+        }
+    }
+}
+
+pub(crate) struct NewScheduleWrite {
+    pub request: NewSchedule,
+    pub timezone: String,
+    pub enabled: bool,
+    pub go_intent: ScheduleGoIntent,
+    pub now: DateTime<Utc>,
+    pub correlation_id: Uuid,
+}
+
 /// Вставка расписания в уже открытой транзакции: та же проверка, что у HTTP-маршрута.
 /// `agent` включает дополнительные ограничения для предложения из карточки.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn create_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
-    mut req: NewSchedule,
+    req: NewSchedule,
     timezone: String,
     enabled: bool,
     now: DateTime<Utc>,
     correlation_id: Uuid,
     agent: Option<&agent::AgentScheduleContext<'_>>,
 ) -> Result<Schedule, ScheduleError> {
+    create_in_tx_with_go_intent(
+        conn,
+        owner_id,
+        NewScheduleWrite {
+            request: req,
+            timezone,
+            enabled,
+            go_intent: ScheduleGoIntent::Absent,
+            now,
+            correlation_id,
+        },
+        agent,
+    )
+    .await
+}
+
+pub(crate) async fn create_in_tx_with_go_intent(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    write: NewScheduleWrite,
+    agent: Option<&agent::AgentScheduleContext<'_>>,
+) -> Result<Schedule, ScheduleError> {
+    let NewScheduleWrite {
+        request: mut req,
+        timezone,
+        enabled,
+        go_intent,
+        now,
+        correlation_id,
+    } = write;
+    go_intent.validate()?;
     // Пробельная предпроверка — та же пустая: нормализуем до проверки и записи.
     req.precheck = req.precheck.filter(|text| !text.trim().is_empty());
     validate_target(&req.target)?;
+    validate_go_intent_target(&mut *conn, owner_id, &req.target, &go_intent).await?;
     let (parsed, tz) = validate_common(
         &req.name,
         &req.cron,
@@ -669,6 +918,7 @@ pub(crate) async fn create_in_tx(
                 .unwrap_or_else(|| DEFAULT_TITLE_TEMPLATE.to_owned()),
         };
         agent::check_new(conn, &draft, now, context).await?;
+        validate_agent_go_intent(&mut *conn, owner_id, &req.target, &go_intent).await?;
     }
     let memory_domain = domain_of_target(&mut *conn, owner_id, &req.target).await?;
     let (agent_origin, agent_harness, agent_mode, agent_machine) = match agent {
@@ -680,12 +930,14 @@ pub(crate) async fn create_in_tx(
         ),
         None => (false, None, None, None),
     };
+    let (go_intent_col, go_account_col) = go_intent.columns();
     let id = Uuid::now_v7();
     let row: ScheduleRow = sqlx::query_as(
         "insert into schedules(id,owner_id,name,cron,timezone,target,prompt,precheck,
             precheck_timeout_seconds,catch_up_minutes,overlap,title_template,next_fire_at,enabled,
-            memory_domain,agent_origin,agent_origin_harness,agent_origin_mode,agent_origin_machine_id)
-         values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+            memory_domain,agent_origin,agent_origin_harness,agent_origin_mode,agent_origin_machine_id,
+            go_intent,go_account)
+         values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
          returning *",
     )
     .bind(id)
@@ -711,6 +963,8 @@ pub(crate) async fn create_in_tx(
     .bind(agent_harness)
     .bind(agent_mode)
     .bind(agent_machine)
+    .bind(go_intent_col)
+    .bind(go_account_col)
     .fetch_one(&mut *conn)
     .await?;
     let schedule = row.into_schedule()?;
@@ -833,6 +1087,78 @@ pub async fn update(
     Ok(value)
 }
 
+pub struct ScheduleUpdateRequest<'a> {
+    pub key: &'a str,
+    pub id: Uuid,
+    pub patch: PatchSchedule,
+    pub go_intent: Option<ScheduleGoIntent>,
+    pub now: DateTime<Utc>,
+    pub correlation_id: Uuid,
+}
+
+/// Правка с намерением Go: `None` сохраняет прежнее, `Some` заменяет его в той же
+/// транзакции. Пустое прежнее намерение оставляет хеш запроса совместимым с `update`.
+pub async fn update_with_go_intent(
+    pool: &PgPool,
+    owner_id: Uuid,
+    request: ScheduleUpdateRequest<'_>,
+) -> Result<Schedule, ScheduleError> {
+    let ScheduleUpdateRequest {
+        key,
+        id,
+        patch,
+        go_intent,
+        now,
+        correlation_id,
+    } = request;
+    if let Some(intent) = &go_intent {
+        intent.validate()?;
+    }
+    let base_revision = patch.base_revision;
+    let mut body = json!({"id": id, "base_revision": base_revision, "patch": &patch});
+    if let Some(intent) = &go_intent {
+        body["go_intent"] = intent.hash_value();
+    }
+    let value = idempotency::run_in_tx(
+        pool,
+        owner_id,
+        key,
+        "update_schedule",
+        &body,
+        None,
+        move |conn| {
+            Box::pin(async move {
+                update_in_tx_with_go_intent(
+                    conn,
+                    owner_id,
+                    UpdateScheduleWrite {
+                        id,
+                        patch,
+                        enabled: None,
+                        go_intent,
+                        now,
+                        correlation_id,
+                    },
+                    None,
+                )
+                .await
+            })
+        },
+    )
+    .await?
+    .value;
+    Ok(value)
+}
+
+pub(crate) struct UpdateScheduleWrite {
+    pub id: Uuid,
+    pub patch: PatchSchedule,
+    pub enabled: Option<bool>,
+    pub go_intent: Option<ScheduleGoIntent>,
+    pub now: DateTime<Utc>,
+    pub correlation_id: Uuid,
+}
+
 /// Правка в уже открытой транзакции: та же проверка, что у HTTP-маршрута. `agent` включает
 /// дополнительные ограничения для предложения из карточки; `enabled` меняет паузу вместе
 /// с остальными полями одним событием и одной ревизией.
@@ -841,12 +1167,45 @@ pub(crate) async fn update_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
     id: Uuid,
-    mut patch: PatchSchedule,
+    patch: PatchSchedule,
     enabled: Option<bool>,
     now: DateTime<Utc>,
     correlation_id: Uuid,
     agent: Option<&agent::AgentScheduleContext<'_>>,
 ) -> Result<Schedule, ScheduleError> {
+    update_in_tx_with_go_intent(
+        conn,
+        owner_id,
+        UpdateScheduleWrite {
+            id,
+            patch,
+            enabled,
+            go_intent: None,
+            now,
+            correlation_id,
+        },
+        agent,
+    )
+    .await
+}
+
+pub(crate) async fn update_in_tx_with_go_intent(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    write: UpdateScheduleWrite,
+    agent: Option<&agent::AgentScheduleContext<'_>>,
+) -> Result<Schedule, ScheduleError> {
+    let UpdateScheduleWrite {
+        id,
+        mut patch,
+        enabled,
+        go_intent,
+        now,
+        correlation_id,
+    } = write;
+    if let Some(intent) = &go_intent {
+        intent.validate()?;
+    }
     if let Some(Some(text)) = &patch.precheck
         && text.trim().is_empty()
     {
@@ -889,6 +1248,13 @@ pub(crate) async fn update_in_tx(
         validate_target(&target)?;
         schedule.target = target;
     }
+    let effective_intent = match &go_intent {
+        Some(intent) => intent.clone(),
+        None => go_intent_in_tx(&mut *conn, owner_id, id)
+            .await?
+            .ok_or(ScheduleError::NotFound)?,
+    };
+    validate_go_intent_target(&mut *conn, owner_id, &schedule.target, &effective_intent).await?;
     let cron_changed = patch
         .cron
         .as_deref()
@@ -931,17 +1297,34 @@ pub(crate) async fn update_in_tx(
         let before = agent::ScheduleDraft::from_schedule(&current);
         let after = agent::ScheduleDraft::from_schedule(&schedule);
         agent::check_edit(conn, &before, &after, now, context).await?;
+        validate_agent_go_intent(&mut *conn, owner_id, &schedule.target, &effective_intent).await?;
     }
     let memory_domain = domain_of_target(&mut *conn, owner_id, &schedule.target).await?;
-    let (agent_origin, agent_harness, agent_mode, agent_machine) = match agent {
-        Some(context) => (
+    // Происхождение полномочия не переписывается косметической правкой: однажды
+    // агентское расписание остаётся агентским и после правки владельцем.
+    let existing_origin = agent::load_origin_in_tx(&mut *conn, id)
+        .await?
+        .ok_or(ScheduleError::NotFound)?;
+    let (agent_origin, agent_harness, agent_mode, agent_machine) = if existing_origin.agent {
+        (
+            true,
+            existing_origin.harness,
+            existing_origin.mode,
+            existing_origin.machine_id,
+        )
+    } else if let Some(context) = agent {
+        (
             true,
             Some(context.harness.to_owned()),
             Some(context.mode.to_owned()),
             Some(context.machine_id),
-        ),
-        None => (false, None, None, None),
+        )
+    } else {
+        (false, None, None, None)
     };
+    let (intent_col, account_col) = effective_intent.columns();
+    let go_intent_col = intent_col.map(str::to_owned);
+    let go_account_col = account_col.map(str::to_owned);
     schedule.revision += 1;
     schedule.updated_at = Utc::now();
     sqlx::query(
@@ -949,7 +1332,7 @@ pub(crate) async fn update_in_tx(
             precheck_timeout_seconds=$8,catch_up_minutes=$9,overlap=$10,title_template=$11,
             next_fire_at=$12,updated_at=clock_timestamp(),revision=$13,enabled=$14,
             memory_domain=$15,agent_origin=$16,agent_origin_harness=$17,agent_origin_mode=$18,
-            agent_origin_machine_id=$19 where id=$1",
+            agent_origin_machine_id=$19,go_intent=$20,go_account=$21 where id=$1",
     )
     .bind(id)
     .bind(&schedule.name)
@@ -970,6 +1353,8 @@ pub(crate) async fn update_in_tx(
     .bind(agent_harness)
     .bind(agent_mode)
     .bind(agent_machine)
+    .bind(go_intent_col)
+    .bind(go_account_col)
     .execute(&mut *conn)
     .await?;
     changed(conn, &schedule, "schedule_changed", correlation_id).await?;
