@@ -64,7 +64,7 @@
   const categoryTitle = $derived(SETTINGS_CATEGORIES.find((entry) => entry.id === category)?.title ?? 'Настройки');
   // Фильтр живёт только в компоненте: не пишется в адрес, историю или хранилище и не пересоздаёт открытую панель.
   let query = $state('');
-  // Управление подписками Go отложено выпускным рубильником: выключенная сборка не грузит ни куска, ни запросов.
+  // Выпускной рубильник управляет подписками Go: выключенная сборка не грузит ни куска, ни запросов.
   const goControls = goControlsEnabled();
   const groups = $derived(settingsGroups(query));
 

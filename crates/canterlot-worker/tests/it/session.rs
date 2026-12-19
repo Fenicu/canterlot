@@ -2642,10 +2642,10 @@ fn remote_spawn_capability_is_advertised() {
     assert!(canterlot_worker::session::OPTIONAL_CAPABILITIES.contains(&"remote_spawn_v1"));
 }
 
-/// Выпуск не объявляет каталог навыков проекта даже с настроенными харнессами.
-/// Возможность остаётся в протоколе и включается только тестовым швом.
+/// Базовая таблица возможностей не открывает именованное исполнение Go без
+/// подтверждённого локального профиля, даже когда выпускной рубильник открыт.
 #[test]
-fn released_worker_does_not_advertise_go_execution() {
+fn released_worker_does_not_advertise_go_execution_without_local_profile() {
     let config: WorkerConfig = toml::from_str(
         r#"
 hub_url = "https://localhost:1"
@@ -2665,10 +2665,14 @@ executable = "/opt/opencode"
     let capabilities = canterlot_worker::session::advertised_capabilities(&config, true);
     assert!(
         !capabilities.iter().any(|cap| cap == "go_execution_v1"),
-        "released worker must not advertise named Go execution"
+        "released worker must not advertise named Go execution without a verified local profile"
     );
+    assert!(canterlot_proto::release::ReleaseGates::RELEASE.go_execution());
+    assert!(!canterlot_proto::release::ReleaseGates::tests_with_go_off().go_execution());
 }
 
+/// Выпуск не объявляет каталог навыков проекта даже с настроенными харнессами.
+/// Возможность остаётся в протоколе и включается только тестовым швом.
 #[test]
 fn released_worker_does_not_advertise_project_skills_catalog() {
     let config: WorkerConfig = toml::from_str(

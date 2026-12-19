@@ -7,5 +7,5 @@
 // Каталог навыков проекта живого чата отложен до следующего выпуска.
 export const PROJECT_SKILLS_CATALOG_ENABLED = false;
 
-// Именованные подписки OpenCode Go и общий выбор пары отложены до следующего выпуска.
-export const GO_SUBSCRIPTIONS_ENABLED = false;
+// Именованные подписки OpenCode Go и общий выбор пары включены в выпуске.
+export const GO_SUBSCRIPTIONS_ENABLED = true;

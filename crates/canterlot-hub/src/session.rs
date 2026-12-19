@@ -99,8 +99,8 @@ pub const CAPABILITY_SESSION_CATALOG_PI_V1: &str = "session_catalog_pi_v1";
 /// сервера OpenCode 2.4.6, согласованной отдельно на том же соединении.
 pub const CAPABILITY_SESSION_CATALOG_OPENCODE_V1: &str = "session_catalog_opencode_v1";
 /// Воркер принимает адресный `GoUsagePoll` и отвечает `GoUsagePollResult` мимо
-/// заменяемого слота `LimitsReport`. В производстве объявляется отдельно после
-/// совместной приёмки; тестовый стенд включает её явно.
+/// заменяемого слота `LimitsReport`. В производстве объявляется по выпускному
+/// рубильнику прямого опроса вместе с объявлениями Go.
 pub const CAPABILITY_GO_USAGE_POLL_V1: &str = "go_usage_poll_v1";
 /// Воркер принимает адресный авторитетный статус своей локальной учётной записи
 /// OpenCode Go и прекращает для неё старый опрос CodexBar.

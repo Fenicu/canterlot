@@ -303,10 +303,17 @@ impl AppState {
     }
 
     /// Тестовый шов: только тесты, доказывающие положительный путь
-    /// именованного исполнения Go; выпускной рубильник остаётся выключен.
+    /// именованного исполнения Go; объявления и прямой опрос выключены.
     #[cfg(feature = "testkit")]
     pub fn with_go_execution_for_tests(mut self) -> Self {
         self.release = ReleaseGates::tests_with_go_execution();
+        self
+    }
+
+    /// Тестовый шов явно выключенных рубильников Go для отрицательных проверок.
+    #[cfg(feature = "testkit")]
+    pub fn with_go_off_for_tests(mut self) -> Self {
+        self.release = ReleaseGates::tests_with_go_off();
         self
     }
 }

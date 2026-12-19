@@ -1802,15 +1802,17 @@ async fn trial_poll_is_isolated_until_exact_confirmation_and_stale_after_blocks(
 }
 
 #[tokio::test]
-async fn refresh_is_owner_provider_scoped_and_release_gate_closes_mutations() -> TestResult {
+async fn refresh_is_owner_provider_scoped_and_explicit_off_closes_mutations() -> TestResult {
     use canterlot_hub::session::CAPABILITY_PILOT_V1;
     let pool = testkit::db().await;
     let fixture = crate::support::task7::Fixture::new(pool.clone()).await;
     let owner = fixture.seed.owner_id;
     let machine = fixture.seed.machine_id;
-    // Disabled deployment refuses new owner mutations even with ready rows.
-    let ungated =
-        TestClient::in_process(canterlot_hub::http::router(fixture.state.clone())).as_owner();
+    // Explicitly disabled Go gates refuse new owner mutations even with ready rows.
+    let ungated = TestClient::in_process(canterlot_hub::http::router(
+        fixture.state.clone().with_go_off_for_tests(),
+    ))
+    .as_owner();
     let denied = ungated
         .send(
             Method::PUT,
@@ -2754,7 +2756,7 @@ async fn refresh_gate_off_keeps_legacy_and_creates_no_trial_demand() -> TestResu
         vec![1],
     );
     for (name, state) in [
-        ("release", fixture.state.clone()),
+        ("off", fixture.state.clone().with_go_off_for_tests()),
         (
             "declarations",
             fixture.state.clone().with_go_declarations_for_tests(),
@@ -2817,14 +2819,9 @@ async fn refresh_gate_off_keeps_legacy_and_creates_no_trial_demand() -> TestResu
         .execute(&pool)
         .await?;
     while lease.commands().try_recv().is_ok() {}
-    let joint = TestClient::in_process(canterlot_hub::http::router(
-        fixture
-            .state
-            .clone()
-            .with_go_declarations_and_usage_poll_for_tests(),
-    ))
-    .as_owner();
-    let refreshed = joint
+    let released =
+        TestClient::in_process(canterlot_hub::http::router(fixture.state.clone())).as_owner();
+    let refreshed = released
         .send(Method::POST, "/api/v1/limits/refresh", None, None)
         .await;
     assert_eq!(
@@ -2841,7 +2838,7 @@ async fn refresh_gate_off_keeps_legacy_and_creates_no_trial_demand() -> TestResu
                 .unwrap()
                 .iter()
                 .any(|row| row["provider"] == "opencode" && row["account"] == account),
-            "joint seam must request trial/named pair {account}"
+            "release must request trial/named pair {account}"
         );
     }
     let pending: i64 = sqlx::query_scalar(
@@ -2853,7 +2850,7 @@ async fn refresh_gate_off_keeps_legacy_and_creates_no_trial_demand() -> TestResu
     .await?;
     assert_eq!(
         pending, 3,
-        "joint seam must create direct demand for owner, named B and trial"
+        "release must create direct demand for owner, named B and trial"
     );
     Ok(())
 }
@@ -2899,7 +2896,7 @@ async fn partial_release_gates_keep_confirmation_closed_with_ready_preview() -> 
         "expected": preview_json["expected"],
     });
     for (name, state) in [
-        ("release", fixture.state.clone()),
+        ("off", fixture.state.clone().with_go_off_for_tests()),
         (
             "declarations",
             fixture.state.clone().with_go_declarations_for_tests(),
@@ -2932,20 +2929,15 @@ async fn partial_release_gates_keep_confirmation_closed_with_ready_preview() -> 
         .bind(owner)
         .fetch_one(&pool)
         .await?;
-        assert_eq!(lifecycle, 0, "{name}: partial gates must not switch pair");
+        assert_eq!(lifecycle, 0, "{name}: off/partial gates must not switch pair");
     }
-    let joint = TestClient::in_process(canterlot_hub::http::router(
-        fixture
-            .state
-            .clone()
-            .with_go_declarations_and_usage_poll_for_tests(),
-    ))
-    .as_owner();
-    let confirmed = joint
+    let released =
+        TestClient::in_process(canterlot_hub::http::router(fixture.state.clone())).as_owner();
+    let confirmed = released
         .send(
             Method::POST,
             confirm_path,
-            Some("confirm-joint"),
+            Some("confirm-release"),
             Some(confirm_body),
         )
         .await;

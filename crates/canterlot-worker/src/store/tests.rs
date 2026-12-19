@@ -5036,10 +5036,16 @@ mod named_go_assignment_red {
     }
 
     #[test]
-    fn release_gate_alone_authorizes_nothing() {
+    fn release_gate_authorizes_local_opt_in_only_when_go_execution_enabled() {
         assert!(
             NamedGoLocalOptInAuthorized::from_release_gate(
                 canterlot_proto::release::ReleaseGates::RELEASE
+            )
+            .is_some()
+        );
+        assert!(
+            NamedGoLocalOptInAuthorized::from_release_gate(
+                canterlot_proto::release::ReleaseGates::tests_with_go_off()
             )
             .is_none()
         );

@@ -409,8 +409,8 @@ const STORAGE_RETRY: Duration = Duration::from_secs(2);
 /// приём будет назван неподтверждённым: обычно новый ход стартует сразу.
 const STEER_IDLE_GRACE: Duration = Duration::from_secs(30);
 
-/// Возможности IPC в `Attached`: выпуск не объявляет отложенный каталог
-/// навыков, тестовый набор объявляет его вместе с остальными.
+/// Возможности IPC в `Attached`: выпуск объявляет именованное исполнение Go и
+/// не объявляет отложенный каталог навыков; тестовый набор открывает каталог.
 fn attached_ipc_capabilities(release: ReleaseGates) -> Vec<String> {
     canterlot_proto::limits::IPC_CAPABILITIES
         .iter()
@@ -6568,14 +6568,26 @@ mod tests {
     }
 
     #[test]
-    fn released_supervisor_announces_no_project_skills_catalog() {
+    fn released_supervisor_announces_go_execution_and_no_project_skills_catalog() {
         let released = attached_ipc_capabilities(ReleaseGates::RELEASE);
+        assert!(
+            released
+                .iter()
+                .any(|capability| capability == IPC_CAP_GO_EXECUTION_V1),
+            "released supervisor must announce named Go execution"
+        );
         assert!(
             !released
                 .iter()
                 .any(|capability| capability == IPC_CAP_SESSION_CATALOG_CODEX_V1
                     || capability == IPC_CAP_SESSION_CATALOG_PI_V1
                     || capability == IPC_CAP_SESSION_CATALOG_OPENCODE_V1)
+        );
+        let off = attached_ipc_capabilities(ReleaseGates::tests_with_go_off());
+        assert!(
+            !off.iter()
+                .any(|capability| capability == IPC_CAP_GO_EXECUTION_V1),
+            "explicit off seam must hide named Go execution"
         );
         let tests = attached_ipc_capabilities(ReleaseGates::tests_with_project_skills_catalog());
         assert!(
@@ -11241,6 +11253,7 @@ mod tests {
             Command, GoExecutionBinding, GoInput, GoPricing, GoStart, GoSteer, command,
         };
         let (_dir, mut supervisor, state) = test_supervisor();
+        supervisor.release = ReleaseGates::tests_with_go_off();
         let (tx, mut rx) = mpsc::channel(16);
         supervisor.conns.insert(0, Conn { tx, attached: true });
         supervisor.attached = Some(0);

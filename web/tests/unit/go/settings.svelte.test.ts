@@ -866,10 +866,10 @@ describe('GoAccountsSettings owner management', () => {
     await vi.waitFor(() => expect(switchInput(primary, 'Участвует в Авто').disabled).toBe(false));
   });
 
-  it('renders nothing and performs no fetch when the release gate is off', async () => {
+  it('renders nothing and performs no fetch when the explicit off seam is set', async () => {
     const target = document.createElement('div');
     document.body.appendChild(target);
-    instance = mount(GoAccountsSettings, { target });
+    instance = mount(GoAccountsSettings, { target, props: { enabled: false } });
     flushSync();
     await settle();
     expect(target.textContent?.trim()).toBe('');

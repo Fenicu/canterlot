@@ -964,7 +964,13 @@ mod tests {
     #[test]
     fn go_usage_poll_config_follows_release_gate_and_same_option_is_wired() {
         assert!(
-            super::go_usage_poll_config(canterlot_proto::release::ReleaseGates::RELEASE).is_none()
+            super::go_usage_poll_config(canterlot_proto::release::ReleaseGates::RELEASE).is_some(),
+            "release enables direct polling together with declarations"
+        );
+        assert!(
+            super::go_usage_poll_config(canterlot_proto::release::ReleaseGates::tests_with_go_off())
+                .is_none(),
+            "explicit off seam keeps direct polling closed"
         );
         assert!(
             super::go_usage_poll_config(

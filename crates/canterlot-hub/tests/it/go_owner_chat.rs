@@ -139,9 +139,9 @@ async fn fixture_with_release(
     let registry = Registry::new(HubTimers::default()).with_named_authority(authority);
     deps.registry = registry.clone();
     let state = if release_go_execution {
-        AppState::new(deps).with_go_execution_for_tests()
-    } else {
         AppState::new(deps)
+    } else {
+        AppState::new(deps).with_go_off_for_tests()
     };
     let machine = Uuid::now_v7();
     sqlx::query("insert into machines(id,owner_id,name) values($1,$2,'go-owner-test')")
@@ -2262,7 +2262,7 @@ async fn owner_named_confirmation_follows_worker_journal_and_clears_on_loss()
 }
 
 #[tokio::test]
-async fn owner_named_default_release_gate_blocks_owner_named_http_even_with_ready_profiles()
+async fn owner_named_explicit_off_gate_blocks_owner_named_http_even_with_ready_profiles()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let f = fixture_with_release(
         &[ACC_A],
@@ -2323,7 +2323,7 @@ async fn owner_named_default_release_gate_blocks_owner_named_http_even_with_read
     let conversations: i64 = sqlx::query_scalar("select count(*) from conversations")
         .fetch_one(&f.pool)
         .await?;
-    assert_eq!(conversations, 0, "gated creation must not make a chat");
+    assert_eq!(conversations, 0, "disabled gate must not make a chat");
 
     let conversation = testkit::seed_conversation(&f.pool, f.owner, f.machine).await;
     sqlx::query(
@@ -2416,7 +2416,7 @@ async fn owner_named_default_release_gate_blocks_owner_named_http_even_with_read
     .bind(conversation)
     .fetch_one(&f.pool)
     .await?;
-    assert_eq!(after, before, "release gate must not create work");
+    assert_eq!(after, before, "disabled gate must not create work");
 
     // Прежний путь без go_intent не затронут выпускным рубильником.
     sqlx::query(

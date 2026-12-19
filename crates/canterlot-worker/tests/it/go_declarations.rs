@@ -279,9 +279,11 @@ executable = "/opt/pi"
     .unwrap();
     assert!(
         !advertised_capabilities(&config, false)
-            .contains(&CAPABILITY_GO_DECLARATIONS_V1.to_string())
+            .contains(&CAPABILITY_GO_DECLARATIONS_V1.to_string()),
+        "base legacy advertisement stays free of release-gated capabilities"
     );
-    assert!(!canterlot_proto::release::ReleaseGates::RELEASE.go_declarations());
+    assert!(canterlot_proto::release::ReleaseGates::RELEASE.go_declarations());
+    assert!(!canterlot_proto::release::ReleaseGates::tests_with_go_off().go_declarations());
 }
 
 struct RawEvidence {

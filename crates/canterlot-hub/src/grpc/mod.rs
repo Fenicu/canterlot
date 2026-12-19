@@ -191,7 +191,8 @@ pub struct HubGrpc {
     agent_slots: agent::AgentSlots,
     #[cfg(feature = "fault-injection")]
     pub faults: crate::fault_injection::Faults,
-    /// Явное включение возможности именованного опроса Go; в производстве `None`.
+    /// Явное включение возможности именованного опроса Go; `serve` передаёт
+    /// планировщик выпускного рубильника, голый конструктор оставляет `None`.
     pub(crate) go_usage_poll: Option<crate::go_usage::GoUsageSchedulerConfig>,
     shutdown: CancellationToken,
 }

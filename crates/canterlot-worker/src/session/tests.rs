@@ -1918,21 +1918,28 @@ mod legacy_go_suppression_tests {
         join: tokio::task::JoinHandle<Result<(), WorkerError>>,
     }
 
+    #[derive(Clone, Copy)]
+    enum ReleaseMode {
+        GoUsagePollSeam,
+        OffSeam,
+        Release,
+    }
+
     async fn live_worker(
         capabilities: Vec<String>,
-        with_release_gate: bool,
+        mode: ReleaseMode,
     ) -> (
         RunningWorker,
         mpsc::UnboundedReceiver<Call>,
         Arc<tokio::sync::Mutex<()>>,
         watch::Receiver<Option<bool>>,
     ) {
-        live_worker_with_start(capabilities, with_release_gate, None).await
+        live_worker_with_start(capabilities, mode, None).await
     }
 
     async fn live_worker_with_start(
         capabilities: Vec<String>,
-        with_release_gate: bool,
+        mode: ReleaseMode,
         poll_start: Option<NamedGoPollStart>,
     ) -> (
         RunningWorker,
@@ -1962,7 +1969,7 @@ mod legacy_go_suppression_tests {
             account: "legacy-a".into(),
             ..Default::default()
         });
-        if with_release_gate {
+        if matches!(mode, ReleaseMode::GoUsagePollSeam) {
             crate::go_profiles::GoProfiles::new(config.data_dir.clone())
                 .create(
                     "legacy-a",
@@ -1979,9 +1986,13 @@ mod legacy_go_suppression_tests {
         if let Some(start) = poll_start {
             worker.go_poll_test_start = Some(start);
         }
-        if with_release_gate {
-            worker = worker.with_release_gates(ReleaseGates::tests_with_go_usage_poll());
-        }
+        worker = match mode {
+            ReleaseMode::GoUsagePollSeam => {
+                worker.with_release_gates(ReleaseGates::tests_with_go_usage_poll())
+            }
+            ReleaseMode::OffSeam => worker.with_release_gates(ReleaseGates::tests_with_go_off()),
+            ReleaseMode::Release => worker,
+        };
         let mut state = worker.state();
         let (stop, shutdown) = watch::channel(false);
         let join = tokio::spawn(worker.run(shutdown));
@@ -2119,7 +2130,8 @@ mod legacy_go_suppression_tests {
 
     #[tokio::test]
     async fn local_named_profile_without_committed_lifecycle_does_not_suppress_legacy() {
-        let (mut worker, mut calls, _gate, _status) = live_worker(both_caps(), true).await;
+        let (mut worker, mut calls, _gate, _status) =
+            live_worker(both_caps(), ReleaseMode::GoUsagePollSeam).await;
         let _ = next_hello(&mut worker.hub).await;
         send_status(&worker.hub, "legacy-a", false).await;
         send_poll(&worker.hub, "opencode", "legacy-a").await;
@@ -2129,7 +2141,8 @@ mod legacy_go_suppression_tests {
 
     #[tokio::test]
     async fn before_first_status_legacy_opencode_waits_and_allowing_status_releases_it() {
-        let (mut worker, mut calls, _gate, _status) = live_worker(both_caps(), true).await;
+        let (mut worker, mut calls, _gate, _status) =
+            live_worker(both_caps(), ReleaseMode::GoUsagePollSeam).await;
         let hello = next_hello(&mut worker.hub).await;
         assert!(
             hello
@@ -2160,7 +2173,8 @@ mod legacy_go_suppression_tests {
 
     #[tokio::test]
     async fn status_suppresses_local_account_only_and_keeps_other_provider() {
-        let (mut worker, mut calls, _gate, _status) = live_worker(both_caps(), true).await;
+        let (mut worker, mut calls, _gate, _status) =
+            live_worker(both_caps(), ReleaseMode::GoUsagePollSeam).await;
         let _ = next_hello(&mut worker.hub).await;
         // A fresh named B or unrelated pairs leave legacy A allowed via an explicit false status.
         send_status(&worker.hub, "legacy-a", false).await;
@@ -2176,7 +2190,8 @@ mod legacy_go_suppression_tests {
 
     #[tokio::test]
     async fn stale_false_and_malformed_status_cannot_reopen_suppressed_pair() {
-        let (mut worker, mut calls, _gate, _status) = live_worker(both_caps(), true).await;
+        let (mut worker, mut calls, _gate, _status) =
+            live_worker(both_caps(), ReleaseMode::GoUsagePollSeam).await;
         let _ = next_hello(&mut worker.hub).await;
         send_status(&worker.hub, "legacy-a", true).await;
         send_poll(&worker.hub, "opencode", "legacy-a").await;
@@ -2199,7 +2214,8 @@ mod legacy_go_suppression_tests {
 
     #[tokio::test]
     async fn status_rechecks_queued_poll_before_starting_legacy_invocation() {
-        let (mut worker, mut calls, gate, mut status) = live_worker(both_caps(), true).await;
+        let (mut worker, mut calls, gate, mut status) =
+            live_worker(both_caps(), ReleaseMode::GoUsagePollSeam).await;
         let _ = next_hello(&mut worker.hub).await;
         send_status(&worker.hub, "legacy-a", false).await;
         wait_status(&mut status, false).await;
@@ -2223,7 +2239,8 @@ mod legacy_go_suppression_tests {
 
     #[tokio::test]
     async fn malformed_status_after_allowing_fails_closed_until_valid_sync() {
-        let (mut worker, mut calls, _gate, _status) = live_worker(both_caps(), true).await;
+        let (mut worker, mut calls, _gate, _status) =
+            live_worker(both_caps(), ReleaseMode::GoUsagePollSeam).await;
         let _ = next_hello(&mut worker.hub).await;
         send_status(&worker.hub, "legacy-a", false).await;
         send_poll(&worker.hub, "opencode", "legacy-a").await;
@@ -2249,7 +2266,8 @@ mod legacy_go_suppression_tests {
 
     #[tokio::test]
     async fn reconnect_requires_fresh_status_before_legacy_opencode_can_start() {
-        let (mut worker, mut calls, _gate, _status) = live_worker(both_caps(), true).await;
+        let (mut worker, mut calls, _gate, _status) =
+            live_worker(both_caps(), ReleaseMode::GoUsagePollSeam).await;
         let _ = next_hello(&mut worker.hub).await;
         send_status(&worker.hub, "legacy-a", false).await;
         send_poll(&worker.hub, "opencode", "legacy-a").await;
@@ -2270,8 +2288,12 @@ mod legacy_go_suppression_tests {
     #[tokio::test]
     async fn old_hub_refusal_keeps_legacy_and_does_not_enable_named_poll() {
         let (start, mut started) = counted_start();
-        let (mut worker, mut calls, _gate, _status) =
-            live_worker_with_start(vec!["pilot_v1".into()], true, Some(start)).await;
+        let (mut worker, mut calls, _gate, _status) = live_worker_with_start(
+            vec!["pilot_v1".into()],
+            ReleaseMode::GoUsagePollSeam,
+            Some(start),
+        )
+        .await;
         let hello = next_hello(&mut worker.hub).await;
         assert!(
             hello
@@ -2304,10 +2326,10 @@ mod legacy_go_suppression_tests {
     }
 
     #[tokio::test]
-    async fn unactivated_release_default_does_not_offer_or_enable_negotiated_paths() {
+    async fn go_off_seam_does_not_offer_or_enable_negotiated_paths() {
         let (start, mut started) = counted_start();
         let (mut worker, mut calls, _gate, _status) =
-            live_worker_with_start(both_caps(), false, Some(start)).await;
+            live_worker_with_start(both_caps(), ReleaseMode::OffSeam, Some(start)).await;
         let hello = next_hello(&mut worker.hub).await;
         let poll = GoUsagePoll {
             account: "legacy-a".into(),
@@ -2322,14 +2344,14 @@ mod legacy_go_suppression_tests {
                 .optional_capabilities
                 .iter()
                 .any(|cap| cap == "go_usage_poll_v1"),
-            "production default must not advertise named poll"
+            "explicit off seam must not advertise named poll"
         );
         assert!(
             !hello
                 .optional_capabilities
                 .iter()
                 .any(|cap| cap == "go_legacy_suppression_v1"),
-            "production default must not advertise suppression sync"
+            "explicit off seam must not advertise suppression sync"
         );
         worker
             .hub
@@ -2341,8 +2363,49 @@ mod legacy_go_suppression_tests {
         assert_eq!(next_call(&mut calls).await.0, "opencode");
         assert!(
             started.try_recv().is_err(),
-            "release default must keep the named poll lane off even if a peer accepts it"
+            "explicit off seam must keep the named poll lane off even if a peer accepts it"
         );
+        stop(worker).await;
+    }
+
+    #[tokio::test]
+    async fn release_default_offers_and_enables_negotiated_paths() {
+        let (start, mut started) = counted_start();
+        let (mut worker, _calls, _gate, _status) =
+            live_worker_with_start(both_caps(), ReleaseMode::Release, Some(start)).await;
+        let hello = next_hello(&mut worker.hub).await;
+        assert!(
+            hello
+                .optional_capabilities
+                .iter()
+                .any(|cap| cap == "go_usage_poll_v1"),
+            "release default must advertise named poll"
+        );
+        assert!(
+            hello
+                .optional_capabilities
+                .iter()
+                .any(|cap| cap == "go_legacy_suppression_v1"),
+            "release default must advertise suppression sync"
+        );
+        let poll = GoUsagePoll {
+            account: "legacy-a".into(),
+            profile_id: "00000000-0000-4a00-8000-000000000005".into(),
+            binding_revision: "00000000-0000-4000-8000-000000000006".into(),
+            attempt: 7,
+            restore_generation: hello.restore_generation.clone(),
+            connection_id: hello.connection_id.clone(),
+        };
+        worker
+            .hub
+            .send(ControlDown {
+                msg: Some(control_down::Msg::GoUsagePoll(poll)),
+            })
+            .await;
+        tokio::time::timeout(Duration::from_secs(5), started.recv())
+            .await
+            .expect("release default must start the named poll lane")
+            .expect("named poll start channel stays open");
         stop(worker).await;
     }
 
