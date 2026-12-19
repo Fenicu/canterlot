@@ -107,6 +107,9 @@ VARINT_TYPES = {
 }
 
 
+EXPECTED_IMPORT = "canterlot/worker/v1/worker.proto"
+
+
 def _parse_proto(proto_path):
     with open(proto_path, encoding="utf-8") as fh:
         text = fh.read()
@@ -116,7 +119,7 @@ def _parse_proto(proto_path):
     imports = []
     for m in re.finditer(
             r'^\s*import\s+(?:(public|weak)\s+)?"([^"]*)"\s*;', text, re.M):
-        imports.append((m.group(2), m.group(1) == "public"))
+        imports.append((m.group(2), m.group(1)))
     messages = set(re.findall(r"^\s*message\s+(\w+)\s*\{", text, re.M))
     enums = set(re.findall(r"^\s*enum\s+(\w+)\s*\{", text, re.M))
     return {
@@ -128,113 +131,65 @@ def _parse_proto(proto_path):
     }
 
 
-def _resolve_import(proto_path, import_path):
-    """Находит объявленный import в корне proto-дерева вокруг файла.
-
-    Путь импорта обязан быть относительным без '.', '..' и пустых сегментов;
-    выбирается ближайший предок файла, где такой путь есть, и результат не
-    может выйти из этого корня по ссылке. Корень файловой системы не считается
-    корнем proto-дерева, чтобы импорт не уводил в произвольный системный файл.
-    """
-    if (not import_path or import_path.startswith("/")
-            or "\\" in import_path or "\x00" in import_path):
-        raise ValueError(f"invalid proto import path '{import_path}'")
-    parts = import_path.split("/")
-    if any(part in ("", ".", "..") for part in parts):
-        raise ValueError(f"invalid proto import path '{import_path}'")
-    root = os.path.realpath(os.path.dirname(os.path.abspath(proto_path)))
-    while True:
-        parent = os.path.dirname(root)
-        if parent == root:
-            break  # не ищем от корня '/'
-        candidate = os.path.join(root, *parts)
-        if os.path.isfile(candidate):
-            real = os.path.realpath(candidate)
-            try:
-                common = os.path.commonpath((root, real))
-            except ValueError:
-                common = ""
-            if common != root:
-                raise ValueError(
-                    f"proto import '{import_path}' escapes its root")
-            return real
-        root = parent
-    raise ValueError(f"proto import '{import_path}' not found")
-
-
-def _exported_symbols(proto_path, visited):
-    """Видимые из файла типы: свои плюс публичные импорты транзитивно."""
-    real = os.path.realpath(proto_path)
-    if real in visited:
-        return {}
-    visited.add(real)
-    parsed = _parse_proto(real)
-    package = parsed["package"]
-    symbols = {}
-
-    def add(kind, names):
-        for name in names:
-            full = f"{package}.{name}" if package else name
-            existing = symbols.get(full)
-            if existing is not None and existing != kind:
-                raise ValueError(
-                    f"proto type '{full}' is both {existing} and {kind}")
-            symbols[full] = kind
-
-    add("message", parsed["messages"])
-    add("enum", parsed["enums"])
-    for import_path, is_public in parsed["imports"]:
-        if not is_public:
-            continue
-        child = _resolve_import(real, import_path)
-        for full, kind in _exported_symbols(child, visited).items():
-            existing = symbols.get(full)
-            if existing is not None and existing != kind:
-                raise ValueError(
-                    f"proto type '{full}' is both {existing} and {kind}")
-            symbols[full] = kind
-    return symbols
-
-
-def _resolve_named_type(tp, package, visible):
+def _resolve_named_type(tp, package, symbols):
     if tp.startswith("."):
         full = tp[1:]
-        if full in visible:
-            return full, visible[full]
+        if full in symbols:
+            return full, symbols[full]
         raise ValueError(
             f"cannot map proto type '{tp}' to a wire type (unknown type)")
-    parts = package.split(".") if package else []
-    # Как protoc: относительное имя ищется от текущего package к корню, а полное
-    # имя из другого package совпадает на корневой попытке.
-    for i in range(len(parts), -1, -1):
-        prefix = ".".join(parts[:i])
-        full = f"{prefix}.{tp}" if prefix else tp
-        if full in visible:
-            return full, visible[full]
+    if tp in symbols:
+        return tp, symbols[tp]
+    if "." not in tp:
+        local_full = f"{package}.{tp}" if package else tp
+        if local_full in symbols:
+            return local_full, symbols[local_full]
     raise ValueError(
         f"cannot map proto type '{tp}' to a wire type (unknown type)")
 
 
 def message_fields(proto_path, message):
     """{number: (name, wire_type, integer_kind|None)} для message; wire type
-    выводится из типа поля и известных message/enum имён файла и объявленных
-    импортов, integer_kind — диапазон для varint-полей."""
+    выводится из типа поля и известных message/enum имён файла, а для
+    объявленного импорта worker.proto — только из соседнего файла;
+    integer_kind — диапазон для varint-полей."""
     parsed = _parse_proto(proto_path)
     if message not in parsed["messages"]:
         raise ValueError(f"message {message} not found in {proto_path}")
-    visible = {}
-    visited = set()
-    real = os.path.realpath(proto_path)
-    for full, kind in _exported_symbols(real, visited).items():
-        visible[full] = kind
-    for import_path, _is_public in parsed["imports"]:
-        child = _resolve_import(real, import_path)
-        for full, kind in _exported_symbols(child, visited).items():
-            existing = visible.get(full)
-            if existing is not None and existing != kind:
-                raise ValueError(
-                    f"proto type '{full}' is both {existing} and {kind}")
-            visible[full] = kind
+    symbols = {}
+
+    def add_symbols(package, messages, enums):
+        def add(kind, names):
+            for name in names:
+                full = f"{package}.{name}" if package else name
+                existing = symbols.get(full)
+                if existing is not None and existing != kind:
+                    raise ValueError(
+                        f"proto type '{full}' is both {existing} and {kind}")
+                symbols[full] = kind
+
+        add("message", messages)
+        add("enum", enums)
+
+    add_symbols(parsed["package"], parsed["messages"], parsed["enums"])
+    for import_path, modifier in parsed["imports"]:
+        if import_path != EXPECTED_IMPORT or modifier is not None:
+            raise ValueError(f"unsupported proto import '{import_path}'")
+        proto_dir = os.path.realpath(os.path.dirname(os.path.abspath(proto_path)))
+        sibling = os.path.join(proto_dir, "worker.proto")
+        if not os.path.isfile(sibling):
+            raise ValueError(
+                f"declared import '{import_path}' has no sibling worker.proto")
+        real_sibling = os.path.realpath(sibling)
+        try:
+            common = os.path.commonpath((proto_dir, real_sibling))
+        except ValueError:
+            common = ""
+        if common != proto_dir:
+            raise ValueError(
+                f"sibling worker.proto escapes proto directory of {proto_path}")
+        imported = _parse_proto(real_sibling)
+        add_symbols(imported["package"], imported["messages"], imported["enums"])
     text = parsed["text"]
     start = text.index(f"message {message} {{")
     depth = 0
@@ -262,7 +217,7 @@ def message_fields(proto_path, message):
             wt = 0
             integer_kind = tp
         else:
-            _full, kind = _resolve_named_type(tp, parsed["package"], visible)
+            _full, kind = _resolve_named_type(tp, parsed["package"], symbols)
             if kind == "message":
                 wt = 2
             else:
