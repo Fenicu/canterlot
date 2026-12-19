@@ -18,7 +18,7 @@ vi.mock('#lib/api/http.js', async (original) => ({
   http: vi.fn().mockRejectedValue(new Error('offline'))
 }));
 vi.mock('#lib/app/browser.js', () => ({
-  browserRuntime: async () => ({ ownerId: (await api.me()).data.owner_id, list: {}, connection: { status: { phase: 'live' } } })
+  browserRuntime: async () => ({ ownerId: (await api.me()).data.owner_id, list: {}, machines: { items: new Map() }, connection: { status: { phase: 'live' } } })
 }));
 const { default: SettingsScreen } = await import('#lib/screens/settings/SettingsScreen.svelte');
 

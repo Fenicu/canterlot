@@ -2929,7 +2929,10 @@ async fn partial_release_gates_keep_confirmation_closed_with_ready_preview() -> 
         .bind(owner)
         .fetch_one(&pool)
         .await?;
-        assert_eq!(lifecycle, 0, "{name}: off/partial gates must not switch pair");
+        assert_eq!(
+            lifecycle, 0,
+            "{name}: off/partial gates must not switch pair"
+        );
     }
     let released =
         TestClient::in_process(canterlot_hub::http::router(fixture.state.clone())).as_owner();
