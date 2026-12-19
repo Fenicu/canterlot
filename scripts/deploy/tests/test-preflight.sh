@@ -773,6 +773,25 @@ else
 fi
 assert_contains "${FAKE_ROOT}/check/own-go-unknown.log" "cannot parse ipc.proto" "unknown type fails proto parsing"
 assert_contains "${FAKE_ROOT}/check/own-go-unknown.log" "other.v1.GoExecutionBinding" "unknown type is named"
+
+# Объявленный import обязан разрешаться только в соседний worker.proto, а не в
+# одноимённый файл выше по дереву: приманка в предке не должна спасать пропажу.
+mkdir -p "${FAKE_ROOT}/own-go-missing/ownership" \
+    "${FAKE_ROOT}/own-go-missing/nested/canterlot/worker/v1" \
+    "${FAKE_ROOT}/own-go-missing/canterlot/worker/v1"
+cp "${REPO_ROOT}/crates/canterlot-proto/proto/canterlot/worker/v1/worker.proto" \
+    "${FAKE_ROOT}/own-go-missing/canterlot/worker/v1/worker.proto"
+cp "${IPC_PROTO}" "${FAKE_ROOT}/own-go-missing/nested/canterlot/worker/v1/ipc.proto"
+printf 'seq = 0\nrecords = []\n' >"${FAKE_ROOT}/own-go-missing/ownership/snapshot.toml"
+if python3 "${DEPLOY_DIR}/ownership-check.py" \
+        "${FAKE_ROOT}/own-go-missing/nested/canterlot/worker/v1/ipc.proto" \
+        "${FAKE_ROOT}/own-go-missing" >"${FAKE_ROOT}/check/own-go-missing.log" 2>&1; then
+    case_fail "missing sibling worker.proto accepted via an ancestor decoy"
+else
+    case_ok "missing sibling worker.proto fails closed despite ancestor decoy"
+fi
+assert_contains "${FAKE_ROOT}/check/own-go-missing.log" "cannot parse ipc.proto" "missing sibling fails proto parsing"
+assert_contains "${FAKE_ROOT}/check/own-go-missing.log" "no sibling worker.proto" "missing sibling is named"
 teardown_case
 case_end
 
