@@ -626,7 +626,7 @@
               <ul class="blockers" aria-label="Препятствия подписки">
                 {#each account.blockers as blocker (`${blocker.code}:${blocker.harness ?? ''}:${blocker.machine_id ?? ''}`)}
                   <li>
-                    {goBlockerText(blocker.code)}{#if blocker.harness} · {harnessTitle(blocker.harness)}{/if}
+                    {goBlockerText(blocker.code)}{blocker.harness ? ` · ${harnessTitle(blocker.harness)}` : ''}
                   </li>
                 {/each}
               </ul>

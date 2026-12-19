@@ -18,7 +18,7 @@
   <p class="chosen"><span class="label">Выбрано</span> <strong data-role="route-chosen">{chosenText(decision, titles)}</strong></p>
   {#if decision.go_account}
     <p class="chosen" data-role="route-go">
-      <span class="label">Подписка Go</span> <strong>{decision.go_account}</strong> · назначена решением маршрута{#if goPricingText(decision.go_pricing)} · {goPricingText(decision.go_pricing)}{/if}{#if goBasisText(decision.go_basis)} · {goBasisText(decision.go_basis)}{/if}
+      <span class="label">Подписка Go</span> <strong>{decision.go_account}</strong> · назначена решением маршрута{goPricingText(decision.go_pricing) ? ` · ${goPricingText(decision.go_pricing)}` : ''}{goBasisText(decision.go_basis) ? ` · ${goBasisText(decision.go_basis)}` : ''}
     </p>
   {/if}
   <dl class="facts">

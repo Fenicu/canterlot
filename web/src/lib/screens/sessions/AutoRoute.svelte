@@ -191,10 +191,7 @@
     <p class="muted">Выберите машину, чтобы увидеть исполнителя</p>
   {:else if result?.kind === 'chosen'}
     <p>
-      <span class="muted">Сейчас выберет</span> <strong>{chosenText(result.decision, titles)}</strong>
-      {#if result.decision.go_account}
-        <span data-role="auto-go-account"> · Подписка Go: <strong>{result.decision.go_account}</strong>{#if result.decision.go_pricing === 'free'} · бесплатно{/if}</span>
-      {/if}
+      <span class="muted">Сейчас выберет</span> <strong>{chosenText(result.decision, titles)}</strong>{#if result.decision.go_account}<span data-role="auto-go-account">{result.decision.go_account ? ' · Подписка Go: ' : ''}<strong>{result.decision.go_account}</strong>{result.decision.go_pricing === 'free' ? ' · бесплатно' : ''}</span>{/if}
     </p>
     {#if result.violations.length > 0}
       <p class="warning">Машине не хватает ресурсов, сессия сейчас не создастся: {result.violations.map((item) => reasonText(item)).join('; ')}</p>
@@ -206,7 +203,7 @@
         {#each result.go.candidates as candidate, index (index)}
           <div class="go-candidate" data-go-model={candidate.model ?? ''}>
             <span>{candidate.model ?? ''}</span>
-            {#if candidate.selected_account}<strong>· {candidate.selected_account}</strong>{/if}
+            {#if candidate.selected_account}<strong>{` · ${candidate.selected_account}`}</strong>{/if}
             {#if candidate.accounts && candidate.accounts.length > 0}
               <ul>
                 {#each candidate.accounts as account, accountIndex (accountIndex)}

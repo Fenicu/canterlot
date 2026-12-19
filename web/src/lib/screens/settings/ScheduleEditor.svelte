@@ -495,7 +495,13 @@
     {:else if goEnabled && targetKind === 'existing_session' && sessionId}
       {#if pinnedAccount}
         <p class="note" role="status" data-role="schedule-go-pinned">
-          Существующий чат продолжается в закреплённом аккаунте {pinnedAccount}; аккаунт не меняется.{#if goRaw !== undefined} Сохранённый выбор расписания не распознан и не заменён.{:else if goChoice.kind === 'auto'} Выбор расписания — Авто.{:else if goChoice.kind === 'explicit'} В расписании выбран аккаунт {goChoice.account}.{/if}
+          Существующий чат продолжается в закреплённом аккаунте {pinnedAccount}; аккаунт не меняется.{goRaw !== undefined
+            ? ' Сохранённый выбор расписания не распознан и не заменён.'
+            : goChoice.kind === 'auto'
+              ? ' Выбор расписания — Авто.'
+              : goChoice.kind === 'explicit'
+                ? ` В расписании выбран аккаунт ${goChoice.account}.`
+                : ''}
         </p>
       {:else if goChoice.kind !== 'absent' || goRaw !== undefined}
         <p class="note" role="status" data-role="schedule-go-pinned">

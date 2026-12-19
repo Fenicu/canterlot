@@ -20,16 +20,13 @@
     {#if trace.selected}
       {@const selected = trace.selected}
       <p class="selected" data-role="go-selected">
-        Подписка Go: <strong>{selected.account}</strong>{#if selected.pricing} · {selected.pricing}{/if}{#if selected.basis} · {selected.basis}{/if}
-        {#if selected.harness || selected.model}
-          <span class="meta"> · {pairName(selected.harness, selected.model, titles)}</span>
-        {/if}
+        Подписка Go: <strong>{selected.account}</strong>{selected.pricing ? ` · ${selected.pricing}` : ''}{selected.basis ? ` · ${selected.basis}` : ''}{#if selected.harness || selected.model}<span class="meta">{` · ${pairName(selected.harness, selected.model, titles)}`}</span>{/if}
       </p>
     {/if}
     {#if trace.approvalRequired}
       {@const approval = trace.approvalRequired}
       <p class="warning" data-role="go-approval-required">
-        Нужно разовое согласие владельца: аккаунт {approval.account}{#if approval.pricing} · {approval.pricing}{/if}
+        Нужно разовое согласие владельца: аккаунт {approval.account}{approval.pricing ? ` · ${approval.pricing}` : ''}
       </p>
     {/if}
     {#if trace.candidates.length > 0}
@@ -42,7 +39,7 @@
               <span class="verdict" data-role="go-candidate-verdict">{goCandidateVerdictText(candidate.verdict)}</span>
             </p>
             <p class="meta" data-role="go-intent">
-              Намерение: {candidate.accountIntent}{#if why} · {why}{/if}
+              Намерение: {candidate.accountIntent}{why ? ` · ${why}` : ''}
             </p>
             {#if candidate.accounts.length > 0}
               <ul class="accounts">
