@@ -107,14 +107,90 @@ VARINT_TYPES = {
 }
 
 
-def message_fields(proto_path, message):
-    """{number: (name, wire_type, integer_kind|None)} для message; wire type
-    выводится из типа поля и известных message/enum имён файла, integer_kind —
-    диапазон для varint-полей."""
+EXPECTED_IMPORT = "canterlot/worker/v1/worker.proto"
+
+
+def _parse_proto(proto_path):
     with open(proto_path, encoding="utf-8") as fh:
         text = fh.read()
-    messages = set(re.findall(r"^\s*message\s+(\w+)", text, re.M))
-    enums = set(re.findall(r"^\s*enum\s+(\w+)", text, re.M))
+    pkg_match = re.search(
+        r"^\s*package\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*;", text, re.M)
+    package = pkg_match.group(1) if pkg_match else ""
+    imports = []
+    for m in re.finditer(
+            r'^\s*import\s+(?:(public|weak)\s+)?"([^"]*)"\s*;', text, re.M):
+        imports.append((m.group(2), m.group(1)))
+    messages = set(re.findall(r"^\s*message\s+(\w+)\s*\{", text, re.M))
+    enums = set(re.findall(r"^\s*enum\s+(\w+)\s*\{", text, re.M))
+    return {
+        "text": text,
+        "package": package,
+        "imports": imports,
+        "messages": messages,
+        "enums": enums,
+    }
+
+
+def _resolve_named_type(tp, package, symbols):
+    if tp.startswith("."):
+        full = tp[1:]
+        if full in symbols:
+            return full, symbols[full]
+        raise ValueError(
+            f"cannot map proto type '{tp}' to a wire type (unknown type)")
+    if tp in symbols:
+        return tp, symbols[tp]
+    if "." not in tp:
+        local_full = f"{package}.{tp}" if package else tp
+        if local_full in symbols:
+            return local_full, symbols[local_full]
+    raise ValueError(
+        f"cannot map proto type '{tp}' to a wire type (unknown type)")
+
+
+def message_fields(proto_path, message):
+    """{number: (name, wire_type, integer_kind|None)} для message; wire type
+    выводится из типа поля и известных message/enum имён файла, а для
+    объявленного импорта worker.proto — только из соседнего файла;
+    integer_kind — диапазон для varint-полей."""
+    parsed = _parse_proto(proto_path)
+    if message not in parsed["messages"]:
+        raise ValueError(f"message {message} not found in {proto_path}")
+    symbols = {}
+
+    def add_symbols(package, messages, enums):
+        def add(kind, names):
+            for name in names:
+                full = f"{package}.{name}" if package else name
+                existing = symbols.get(full)
+                if existing is not None and existing != kind:
+                    raise ValueError(
+                        f"proto type '{full}' is both {existing} and {kind}")
+                symbols[full] = kind
+
+        add("message", messages)
+        add("enum", enums)
+
+    add_symbols(parsed["package"], parsed["messages"], parsed["enums"])
+    for import_path, modifier in parsed["imports"]:
+        if import_path != EXPECTED_IMPORT or modifier is not None:
+            raise ValueError(f"unsupported proto import '{import_path}'")
+        proto_dir = os.path.realpath(os.path.dirname(os.path.abspath(proto_path)))
+        sibling = os.path.join(proto_dir, "worker.proto")
+        if not os.path.isfile(sibling):
+            raise ValueError(
+                f"declared import '{import_path}' has no sibling worker.proto")
+        real_sibling = os.path.realpath(sibling)
+        try:
+            common = os.path.commonpath((proto_dir, real_sibling))
+        except ValueError:
+            common = ""
+        if common != proto_dir:
+            raise ValueError(
+                f"sibling worker.proto escapes proto directory of {proto_path}")
+        imported = _parse_proto(real_sibling)
+        add_symbols(imported["package"], imported["messages"], imported["enums"])
+    text = parsed["text"]
     start = text.index(f"message {message} {{")
     depth = 0
     body = []
@@ -125,27 +201,28 @@ def message_fields(proto_path, message):
             break
     out = {}
     for line in body:
-        m = re.match(r"\s*(?:repeated\s+|optional\s+)?(\w[\w.]*)\s+(\w+)\s*=\s*(\d+)\s*;",
+        m = re.match(r"\s*(?:repeated\s+|optional\s+)?(\.?\w[\w.]*)\s+(\w+)\s*=\s*(\d+)\s*;",
                      line)
         if not m:
             continue
         tp, name, num = m.group(1), m.group(2), int(m.group(3))
-        base = tp.split(".")[-1]
         integer_kind = None
-        if base in ("string", "bytes") or base in messages:
+        if tp in ("string", "bytes"):
             wt = 2
-        elif base in ("fixed64", "sfixed64", "double"):
+        elif tp in ("fixed64", "sfixed64", "double"):
             wt = 1
-        elif base in ("fixed32", "sfixed32", "float"):
+        elif tp in ("fixed32", "sfixed32", "float"):
             wt = 5
-        elif base in VARINT_TYPES or base in enums:
+        elif tp in VARINT_TYPES:
             wt = 0
-            if base in VARINT_TYPES:
-                integer_kind = base
-            else:
-                integer_kind = "int32"  # enum хранится как i32
+            integer_kind = tp
         else:
-            raise ValueError(f"cannot map proto type '{tp}' to a wire type")
+            _full, kind = _resolve_named_type(tp, parsed["package"], symbols)
+            if kind == "message":
+                wt = 2
+            else:
+                wt = 0
+                integer_kind = "int32"  # enum хранится как i32
         if num in out:
             raise ValueError(f"duplicate field number {num}")
         out[num] = (name, wt, integer_kind)

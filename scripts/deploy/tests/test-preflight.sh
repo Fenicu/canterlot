@@ -690,6 +690,111 @@ assert_contains "${FAKE_ROOT}/check/unknown-table.log" "unknown key 'nonsense'" 
 teardown_case
 case_end
 
+# 7. ownership-check: поле 20 Go-bindings разрешается через объявленный импорт
+# worker.proto; старые записи без поля 20 принимаются, чужой wire type и
+# неизвестный/не тот package тип отвергаются.
+case_begin "ownership-check resolves Go binding field 20 from the declared import"
+setup_case own-go
+IPC_PROTO="${REPO_ROOT}/crates/canterlot-proto/proto/canterlot/worker/v1/ipc.proto"
+mkdir -p "${FAKE_ROOT}/check" "${FAKE_ROOT}/own-go/ownership"
+python3 - "${FAKE_ROOT}/own-go/ownership/snapshot.toml" <<'PYEOF'
+import sys
+def varint(n):
+    out = b""
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        out += bytes([b | (0x80 if n else 0)])
+        if not n:
+            return out
+def ld(num, payload):
+    return varint(num << 3 | 2) + varint(len(payload)) + payload
+def rec(exec_id, phase, binding=None):
+    b = ld(1, exec_id.encode()) + varint(14 << 3 | 0) + varint(phase)
+    if binding is not None:
+        b += ld(20, binding)
+    return "[" + ", ".join(str(x) for x in b) + "]"
+binding = ld(1, b"account-synthetic-secret") + ld(2, b"profile")
+live = "33333333-3333-4333-8333-333333333333"
+legacy = "44444444-4444-4444-8444-444444444444"
+open(sys.argv[1], "w").write(
+    "seq = 0\nrecords = [%s, %s]\n" % (rec(live, 0, binding), rec(legacy, 0)))
+PYEOF
+if python3 "${DEPLOY_DIR}/ownership-check.py" "${IPC_PROTO}" "${FAKE_ROOT}/own-go" \
+        >"${FAKE_ROOT}/check/own-go.log" 2>&1; then
+    case_ok "field 20 with a legacy record accepted"
+else
+    case_fail "field 20 with a legacy record rejected"; cat "${FAKE_ROOT}/check/own-go.log"
+fi
+assert_contains "${FAKE_ROOT}/check/own-go.log" "ownership OK: 2 unreleased of 2 records" "both unreleased records decoded"
+assert_contains "${FAKE_ROOT}/check/own-go.log" "UNRELEASED 33333333-3333-4333-8333-333333333333" "new record listed"
+assert_contains "${FAKE_ROOT}/check/own-go.log" "UNRELEASED 44444444-4444-4444-8444-444444444444" "legacy record listed"
+assert_not_contains "${FAKE_ROOT}/check/own-go.log" "account-synthetic-secret" "nested binding value not leaked"
+
+mkdir -p "${FAKE_ROOT}/own-go-wire/ownership"
+python3 - "${FAKE_ROOT}/own-go-wire/ownership/snapshot.toml" <<'PYEOF'
+import sys
+def varint(n):
+    out = b""
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        out += bytes([b | (0x80 if n else 0)])
+        if not n:
+            return out
+def ld(num, payload):
+    return varint(num << 3 | 2) + varint(len(payload)) + payload
+eid = b"55555555-5555-4555-8555-555555555555"
+b = (ld(1, eid) + varint(14 << 3 | 0) + varint(0)
+     + varint(20 << 3 | 0) + varint(1))
+open(sys.argv[1], "w").write("seq = 0\nrecords = [%s]\n" % list(b))
+PYEOF
+if python3 "${DEPLOY_DIR}/ownership-check.py" "${IPC_PROTO}" "${FAKE_ROOT}/own-go-wire" \
+        >"${FAKE_ROOT}/check/own-go-wire.log" 2>&1; then
+    case_fail "wrong wire type for field 20 accepted"
+else
+    case_ok "wrong wire type for field 20 rejected"
+fi
+assert_contains "${FAKE_ROOT}/check/own-go-wire.log" "field 20 (go_binding) has wire type 0, expected 2" "wrong wire type reported"
+
+mkdir -p "${FAKE_ROOT}/own-go-unknown/ownership"
+mkdir -p "${FAKE_ROOT}/protos/canterlot/worker/v1"
+cp "${REPO_ROOT}/crates/canterlot-proto/proto/canterlot/worker/v1/worker.proto" \
+    "${FAKE_ROOT}/protos/canterlot/worker/v1/worker.proto"
+sed 's/canterlot\.worker\.v1\.GoExecutionBinding go_binding = 20;/other.v1.GoExecutionBinding go_binding = 20;/' \
+    "${IPC_PROTO}" >"${FAKE_ROOT}/protos/canterlot/worker/v1/ipc.proto"
+printf 'seq = 0\nrecords = []\n' >"${FAKE_ROOT}/own-go-unknown/ownership/snapshot.toml"
+if python3 "${DEPLOY_DIR}/ownership-check.py" \
+        "${FAKE_ROOT}/protos/canterlot/worker/v1/ipc.proto" "${FAKE_ROOT}/own-go-unknown" \
+        >"${FAKE_ROOT}/check/own-go-unknown.log" 2>&1; then
+    case_fail "unknown dotted type accepted"
+else
+    case_ok "unknown dotted type rejected"
+fi
+assert_contains "${FAKE_ROOT}/check/own-go-unknown.log" "cannot parse ipc.proto" "unknown type fails proto parsing"
+assert_contains "${FAKE_ROOT}/check/own-go-unknown.log" "other.v1.GoExecutionBinding" "unknown type is named"
+
+# Объявленный import обязан разрешаться только в соседний worker.proto, а не в
+# одноимённый файл выше по дереву: приманка в предке не должна спасать пропажу.
+mkdir -p "${FAKE_ROOT}/own-go-missing/ownership" \
+    "${FAKE_ROOT}/own-go-missing/nested/canterlot/worker/v1" \
+    "${FAKE_ROOT}/own-go-missing/canterlot/worker/v1"
+cp "${REPO_ROOT}/crates/canterlot-proto/proto/canterlot/worker/v1/worker.proto" \
+    "${FAKE_ROOT}/own-go-missing/canterlot/worker/v1/worker.proto"
+cp "${IPC_PROTO}" "${FAKE_ROOT}/own-go-missing/nested/canterlot/worker/v1/ipc.proto"
+printf 'seq = 0\nrecords = []\n' >"${FAKE_ROOT}/own-go-missing/ownership/snapshot.toml"
+if python3 "${DEPLOY_DIR}/ownership-check.py" \
+        "${FAKE_ROOT}/own-go-missing/nested/canterlot/worker/v1/ipc.proto" \
+        "${FAKE_ROOT}/own-go-missing" >"${FAKE_ROOT}/check/own-go-missing.log" 2>&1; then
+    case_fail "missing sibling worker.proto accepted via an ancestor decoy"
+else
+    case_ok "missing sibling worker.proto fails closed despite ancestor decoy"
+fi
+assert_contains "${FAKE_ROOT}/check/own-go-missing.log" "cannot parse ipc.proto" "missing sibling fails proto parsing"
+assert_contains "${FAKE_ROOT}/check/own-go-missing.log" "no sibling worker.proto" "missing sibling is named"
+teardown_case
+case_end
+
 # 8. имя развёрнутого релиза с хоста с shell-метасимволами: громкий отказ,
 # ничего не исполняется ни в preflight, ни в verify/retain/cutover --dry-run.
 case_begin "hostile deployed release name from a host"
