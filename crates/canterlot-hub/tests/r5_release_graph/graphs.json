@@ -1,0 +1,148 @@
+{
+  "late_cycle": {
+    "nodes": [
+      "A", "B", "P01", "P02", "P03", "P04", "P05", "P06", "P07", "P08",
+      "P09", "P10", "P11", "P12", "P13", "P14", "P15", "P16", "P17", "P18",
+      "P19", "P20", "C"
+    ],
+    "page_size": 20,
+    "archived": "C",
+    "before": [["B", "C", "accepted"], ["C", "A", "accepted"]],
+    "neighbor": {
+      "add": [["B", "A", "accepted"]],
+      "after": [["B", "C", "accepted"], ["C", "A", "accepted"], ["B", "A", "accepted"]]
+    },
+    "rejected": {
+      "include_new": ["N"],
+      "add": [["B", "N", "accepted"], ["A", "B", "accepted"]],
+      "cycle": ["A", "B", "C", "A"],
+      "disputed_edge": ["A", "B", "accepted"],
+      "after": [["B", "C", "accepted"], ["C", "A", "accepted"]],
+      "new_members": [],
+      "new_numbers": [],
+      "new_decisions": [],
+      "new_runs": []
+    },
+    "visibility": {
+      "same_assigned_task": "A",
+      "first_visible_predecessor": "C",
+      "without_path": [["B", "C", "accepted"]],
+      "with_path": [["B", "C", "accepted"], ["C", "A", "accepted"]],
+      "preview_edge": ["A", "B", "accepted"],
+      "unknown_end": "MISSING"
+    }
+  },
+  "replacement": {
+    "nodes": ["A", "B", "C"],
+    "before": [["A", "B", "accepted"], ["B", "C", "accepted"]],
+    "operations": [
+      ["add", "C", "A", "accepted"],
+      ["remove", "B", "C", "accepted"]
+    ],
+    "add_alone_cycle": ["C", "A", "B", "C"],
+    "after": [["C", "A", "accepted"], ["A", "B", "accepted"]],
+    "normalized_change_count": 2,
+    "invalid_additions": {
+      "self_edge": ["A", "A", "accepted"],
+      "other_release": ["A", "OTHER_RELEASE", "accepted"],
+      "outside_release": ["A", "ORDINARY", "accepted"],
+      "unknown": ["A", "MISSING", "accepted"]
+    },
+    "condition_per_pair": {
+      "code_producer": "A",
+      "non_code_producer": "C",
+      "branch": "refs/heads/main",
+      "different_branch": "refs/heads/side",
+      "observation_source": "copy-local",
+      "result_before": [["A", "B", "accepted"], ["C", "A", "accepted"]],
+      "expected_after_duplicate": [["A", "B", "accepted"], ["C", "A", "accepted"]],
+      "duplicate_change_count": 0,
+      "expected_after_explicit_replacement": [
+        ["A", "B", "included", "refs/heads/main", "copy-local"],
+        ["C", "A", "accepted"]
+      ]
+    }
+  },
+  "concurrent": {
+    "nodes": ["A", "B", "C"],
+    "opposite_pair": {
+      "before": [],
+      "first": ["A", "B", "accepted"],
+      "second": ["B", "A", "accepted"],
+      "after_first_wins": [["A", "B", "accepted"]],
+      "after_second_wins": [["B", "A", "accepted"]],
+      "cycle_on_retry": ["A", "B", "A"]
+    },
+    "through_third_node": {
+      "before": [["B", "C", "accepted"]],
+      "first": ["A", "B", "accepted"],
+      "second": ["C", "A", "accepted"],
+      "after_first_wins": [["B", "C", "accepted"], ["A", "B", "accepted"]],
+      "after_second_wins": [["B", "C", "accepted"], ["C", "A", "accepted"]],
+      "cycle_on_retry": ["A", "B", "C", "A"]
+    }
+  },
+  "accepted_diamond": {
+    "nodes": ["R", "L", "M", "D", "Q", "P", "W", "K", "I", "J"],
+    "root": "R",
+    "archived": ["R", "D"],
+    "target_before": "refs/heads/main",
+    "target_after": "refs/heads/next",
+    "source": "copy-local",
+    "accepted_revisions": {
+      "R": "R1",
+      "L": "L1",
+      "M": "M1",
+      "D": "D1",
+      "K": "K1",
+      "I": "I1",
+      "J": "J1"
+    },
+    "root_code": "code-r1",
+    "evidence_before": ["R1", "code-r1", "refs/heads/main", "copy-local", "witness-main-r1"],
+    "revision_after_return": "R2",
+    "revalidation_of_same_results": {"L": "L2", "M": "M2", "D": "D2"},
+    "unstarted": "Q",
+    "queued_unissued": "P",
+    "possibly_issued": "W",
+    "edges_before": [
+      ["R", "L", "included", "refs/heads/main", "copy-local"],
+      ["R", "M", "included", "refs/heads/main", "copy-local"],
+      ["L", "D", "accepted"], ["M", "D", "accepted"], ["D", "Q", "accepted"],
+      ["D", "P", "accepted"], ["D", "W", "accepted"],
+      ["R", "K", "accepted"], ["I", "J", "accepted"]
+    ],
+    "edges_after_retarget": [
+      ["R", "L", "included", "refs/heads/next", "copy-local"],
+      ["R", "M", "included", "refs/heads/next", "copy-local"],
+      ["L", "D", "accepted"], ["M", "D", "accepted"], ["D", "Q", "accepted"],
+      ["D", "P", "accepted"], ["D", "W", "accepted"],
+      ["R", "K", "accepted"], ["I", "J", "accepted"]
+    ],
+    "after_retarget": {
+      "review_once": ["L", "M", "D"],
+      "current_acceptance": ["R1", "K1", "I1", "J1"],
+      "stale_historical_acceptance": ["L1", "M1", "D1"],
+      "direct_reasons_at_D": ["L", "M"],
+      "rootward_paths_from_D": [["R", "L", "D"], ["R", "M", "D"]],
+      "archived": ["R", "D"],
+      "blocked_before_start": ["Q"],
+      "retire_unissued": ["P"],
+      "review_existing_attempt": ["W"],
+      "new_runs": []
+    },
+    "after_root_return": {
+      "review_once": ["L", "M", "D", "K"],
+      "current_acceptance": ["I1", "J1"],
+      "stale_historical_acceptance": ["R1", "L1", "M1", "D1", "K1"],
+      "direct_reasons_at_D": ["L", "M"],
+      "archived_dependents": ["D"],
+      "new_runs": []
+    },
+    "after_revalidation": {
+      "after_confirm_L": {"blocked_D_by": ["M"], "current_D": null},
+      "after_confirm_M": {"blocked_D_by": [], "current_D": null},
+      "after_explicit_confirm_D": {"current_D": "D2", "historical_D": "D1"}
+    }
+  }
+}
