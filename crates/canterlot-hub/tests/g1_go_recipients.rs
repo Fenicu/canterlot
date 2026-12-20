@@ -396,13 +396,9 @@ impl Peer {
             .machine_report(self.machine, self.connection, report.clone())
             .await
             .unwrap();
-        let pairs = limits::offerings(
-            &mut pool.acquire().await.unwrap(),
-            None,
-            Some(self.machine),
-        )
-        .await
-        .unwrap();
+        let pairs = limits::offerings(&mut pool.acquire().await.unwrap(), None, Some(self.machine))
+            .await
+            .unwrap();
         eprintln!("report machine={} pairs={pairs:?}", self.machine);
         for s in &report.go_declarations.as_ref().unwrap().sources {
             assert!(
