@@ -291,7 +291,7 @@
   .summary { padding-block: var(--s4) var(--s6); border-block-end: var(--hairline) solid var(--control-line); }
   /* Итоги не привязаны к дорожкам рейтинга: пара подпись–значение переносится целиком. */
   .sum-grid { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--s4) var(--s8); min-width: 0; padding-inline: var(--s2); }
-  .sum-cap { flex: 1 1 12rem; display: flex; flex-direction: column; gap: var(--s1); min-width: 0; align-self: center; }
+  .sum-cap { flex: 1 1 calc(var(--s8) * 12); display: flex; flex-direction: column; gap: var(--s1); min-width: 0; align-self: center; }
   .sum-values { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--s4) var(--s6); min-width: 0; max-width: 100%; margin-inline-start: auto; }
   .sum-pair { display: flex; flex-direction: column; align-items: flex-end; gap: var(--s1); min-width: 0; max-width: 100%; }
   .sum-cap-title { color: var(--muted); font-size: var(--fs-sm); font-weight: var(--weight-medium); }
