@@ -651,128 +651,259 @@ async fn machine_report_backlog_preserves_independent_provider_reports() {
     );
 }
 
+async fn installed_weekly_history(client: &testkit::TestClient) -> Vec<u16> {
+    let reply = within(
+        "read installed owner history",
+        client.send(
+            testkit::Method::GET,
+            "/api/v1/limits/history?provider=opencode&account=owner",
+            None,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(reply.status.as_u16(), 200);
+    let history = reply.json::<serde_json::Value>();
+    let series = history["series"].as_array().expect("weekly history series");
+    assert_eq!(series.len(), 1);
+    assert_eq!(series[0]["provider"], GO);
+    assert_eq!(series[0]["account"], "owner");
+    series[0]["weekly"]
+        .as_array()
+        .expect("weekly history points")
+        .iter()
+        .map(|point| point["used_permille"].as_u64().unwrap().try_into().unwrap())
+        .collect()
+}
+
+async fn installed_quota(pool: &PgPool, owner: Uuid) -> PairState {
+    let mut rows = limits::shown_filtered(
+        &mut pool.acquire().await.unwrap(),
+        owner,
+        Some(GO),
+        Some("owner"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rows.len(),
+        1,
+        "installed owner should have one visible pair"
+    );
+    rows.pop().unwrap().into()
+}
+
+async fn poll_time(pool: &PgPool) -> Option<DateTime<Utc>> {
+    sqlx::query_scalar(
+        "select last_requested_at from limit_polls where provider='opencode' and account='owner'",
+    )
+    .fetch_optional(pool)
+    .await
+    .unwrap()
+}
+
+fn go_weekly_frames(peer: &Peer) -> Vec<u32> {
+    peer.snapshots
+        .iter()
+        .filter(|s| s.provider == GO && s.account == "owner")
+        .flat_map(|s| &s.current)
+        .filter(|w| w.window == LimitWindow::Weekly as i32)
+        .map(|w| w.used_permille)
+        .collect()
+}
+
+#[derive(Clone, Default)]
+struct VolatileErrors(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for VolatileErrors {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        struct ErrorKind(bool);
+
+        impl tracing::field::Visit for ErrorKind {
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                if field.name() == "kind" && value == "volatile_ingest_failed" {
+                    self.0 = true;
+                }
+            }
+
+            fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+        }
+
+        let mut kind = ErrorKind(false);
+        event.record(&mut kind);
+        if kind.0 {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
 #[tokio::test]
-async fn equal_labels_on_synthetic_distinct_owners_keep_independent_quota_views() {
+async fn foreign_machine_cannot_share_the_installed_owners_legacy_quota() {
+    use tracing_subscriber::prelude::*;
+
+    // Ошибка приёма отчёта скрыта от потока и не доказывает изоляцию.
+    let ingest_errors = VolatileErrors::default();
+    let _trace = tracing::subscriber::set_default(
+        tracing_subscriber::registry().with(ingest_errors.clone()),
+    );
     let pool = testkit::db().await;
-    let hub = start(&pool).await;
-    let owner_a = hub.installation.owner_id;
-    let owner_b = Uuid::now_v7();
+    let hub = testkit::spawn_test_hub_with(
+        pool.clone(),
+        testkit::TestHubOptions {
+            http: Some(testkit::test_http_config()),
+            go_usage_poll: Some(canterlot_hub::go_usage::GoUsageSchedulerConfig {
+                tick: std::time::Duration::from_secs(3600),
+                startup_invalidate: false,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    )
+    .await;
+    let owner = hub.installation.owner_id;
+    let client = testkit::TestClient::over_socket(hub.http_addr())
+        .await
+        .as_owner();
+    let installed_machine = machines::add(&pool, owner, "installed-machine")
+        .await
+        .unwrap();
+    let mut installed = Peer::connect(&hub, &installed_machine, "owner").await;
+    installed.catalog(catalog(&[(GO, "owner")])).await;
+    let anchor = clock(&pool).await;
+    let early = anchor - TimeDelta::minutes(2);
+    installed.transport_fence(millis(anchor)).await;
+    healthy(
+        &mut installed,
+        report(GO, "owner", 402, Some(302), "Installed Base", early),
+    )
+    .await;
+    installed.command_fence(&hub).await;
+    let baseline = installed_quota(&pool, owner).await;
+    assert_eq!(baseline.used(), [Some(302), Some(402), Some(392)]);
+    assert_eq!(baseline.plan.as_deref(), Some("Installed Base"));
+    assert_eq!(baseline.reserve, (false, None));
+    assert_eq!(installed_weekly_history(&client).await, [402]);
+
     let dir = testkit::scratch_dir().unwrap();
     assert!(matches!(
         installation::init(&pool, &dir.path().join("manifest")).await,
         Err(installation::InstallationError::AlreadyInitialized)
     ));
-    // Установка поддерживает одного владельца. Отдельно проверяем область
-    // источника в схеме, разрешающей строку второго владельца и его машину.
+    // Строка из другой области проверяет защиту установки с одним владельцем.
+    let outside = Uuid::now_v7();
     sqlx::query("insert into owners (id) values ($1)")
-        .bind(owner_b)
+        .bind(outside)
         .execute(&pool)
         .await
         .unwrap();
-    let a = machines::add(&pool, owner_a, "owner-a").await.unwrap();
-    let b = machines::add(&pool, owner_b, "owner-b").await.unwrap();
-    let mut left = Peer::connect(&hub, &a, "owner").await;
-    let mut right = Peer::connect(&hub, &b, "owner").await;
-    left.catalog(catalog(&[(GO, "owner"), (CLAUDE, "left")]))
-        .await;
-    right
-        .catalog(catalog(&[(GO, "owner"), (CLAUDE, "right")]))
-        .await;
-    let anchor = clock(&pool).await;
-    let early = anchor - TimeDelta::minutes(2);
-    left.transport_fence(millis(anchor)).await;
-    right.transport_fence(millis(anchor)).await;
-    healthy(
-        &mut left,
-        report(CLAUDE, "left", 131, Some(121), "Left", early),
-    )
-    .await;
-    healthy(
-        &mut right,
-        report(CLAUDE, "right", 291, Some(281), "Right", early),
-    )
-    .await;
-    left.command_fence(&hub).await;
-    right.command_fence(&hub).await;
-    assert!(left.snapshots.iter().all(|s| s.account != "right"));
-    assert!(right.snapshots.iter().all(|s| s.account != "left"));
-
-    healthy(
-        &mut left,
-        report(GO, "owner", 402, Some(302), "First Owner", early),
-    )
-    .await;
-    right.command_fence(&hub).await;
-    healthy(
-        &mut right,
-        report(
+    let foreign_machine = machines::add(&pool, outside, "outside-machine")
+        .await
+        .unwrap();
+    let mut foreign = Peer::admit(&hub, &foreign_machine, "owner").await;
+    let before_poll = poll_time(&pool).await;
+    if let Some(peer) = &mut foreign {
+        peer.catalog(catalog(&[(GO, "owner")])).await;
+        peer.transport_fence(millis(anchor)).await;
+        peer.send(Up::LimitsReport(report(
             GO,
             "owner",
             981,
-            Some(882),
-            "Second Owner",
+            None,
+            "Outside Plan",
             early + TimeDelta::seconds(1),
+        )))
+        .await;
+        peer.transport_fence(0).await;
+        // Отчёт машины и квитанция дают отдельную границу проверки рассылки.
+        peer.catalog(catalog(&[(GO, "owner")])).await;
+        peer.command_fence(&hub).await;
+    } else {
+        assert_eq!(hub.registry.connection_id(foreign_machine.machine_id), None);
+    }
+    installed.command_fence(&hub).await;
+    let after_report = installed_quota(&pool, owner).await;
+    let after_report_history = installed_weekly_history(&client).await;
+    let after_report_poll = poll_time(&pool).await;
+
+    let refresh = within(
+        "request installed owner refresh",
+        client.send(testkit::Method::POST, "/api/v1/limits/refresh", None, None),
+    )
+    .await;
+    assert_eq!(refresh.status.as_u16(), 202, "installed owner refresh");
+    assert_eq!(
+        refresh.json::<serde_json::Value>()["requested_accounts"],
+        serde_json::json!([{"provider": GO, "account": "owner"}])
+    );
+    installed.command_fence(&hub).await;
+    assert_eq!(
+        installed.polls,
+        [PollLimits {
+            provider: GO.into(),
+            account: "owner".into(),
+            owner_refresh: true
+        }]
+    );
+    let after_owner_refresh = poll_time(&pool).await;
+    assert!(after_owner_refresh > after_report_poll);
+
+    healthy(
+        &mut installed,
+        report(
+            GO,
+            "owner",
+            472,
+            Some(372),
+            "Installed Current",
+            early + TimeDelta::seconds(2),
         ),
     )
     .await;
-    left.command_fence(&hub).await;
-    right.command_fence(&hub).await;
-    let mut reads = Vec::new();
-    for owner in [owner_a, owner_b] {
-        let view = limits::shown_filtered(
-            &mut pool.acquire().await.unwrap(),
-            owner,
-            Some(GO),
-            Some("owner"),
-        )
-        .await
-        .unwrap()
-        .pop()
-        .expect("both owners published a reading");
-        reads.push(PairState::from(view));
+    installed.transport_fence(0).await;
+    installed.command_fence(&hub).await;
+    if let Some(peer) = &mut foreign {
+        peer.transport_fence(0).await;
+        peer.command_fence(&hub).await;
     }
-    let wire_values = |peer: &Peer| {
-        let mut values: Vec<_> = peer
-            .snapshots
-            .iter()
-            .filter(|s| s.provider == GO && s.account == "owner")
-            .flat_map(|s| &s.current)
-            .filter(|w| w.window == LimitWindow::Weekly as i32)
-            .map(|w| w.used_permille)
-            .collect();
-        values.sort_unstable();
-        values.dedup();
-        values
-    };
-    let fanout = [wire_values(&left), wire_values(&right)];
+    let final_quota = installed_quota(&pool, owner).await;
+    let final_history = installed_weekly_history(&client).await;
+    let installed_frames = go_weekly_frames(&installed);
+    let foreign_frames = foreign.as_ref().map(go_weekly_frames).unwrap_or_default();
+    let foreign_polls = foreign
+        .as_ref()
+        .map(|p| p.polls.as_slice())
+        .unwrap_or_default();
+    let foreign_received_owner_data = foreign_frames.iter().any(|used| [402, 472].contains(used));
+    let owner_received_foreign_data = installed_frames.contains(&981);
     eprintln!(
-        "synthetic owner views={reads:?}; distinct weekly wire values={fanout:?}; snapshot frame counts={}/{} commands={}/{}",
-        left.snapshots.len(),
-        right.snapshots.len(),
-        left.commands.len(),
-        right.commands.len()
+        "other owner admitted={} installed after report={after_report:?} history={after_report_history:?} poll={before_poll:?}->{after_report_poll:?}; final={final_quota:?} history={final_history:?}; weekly frames installed={installed_frames:?} other={foreign_frames:?}; polls installed={:?} other={foreign_polls:?}; commands installed={} other={}",
+        foreign.is_some(),
+        installed.polls,
+        installed.commands.len(),
+        foreign.as_ref().map_or(0, |p| p.commands.len()),
     );
-    drop((left, right));
+    let foreign_poll_count = foreign_polls.len();
+    drop((installed, foreign));
     stop(hub).await;
     assert_eq!(
-        (
-            reads[0].used(),
-            reads[0].plan.as_deref(),
-            reads[0].reserve.0,
-            reads[1].used(),
-            reads[1].plan.as_deref(),
-            reads[1].reserve.0,
-            fanout
-        ),
-        (
-            [Some(302), Some(402), Some(392)],
-            Some("First Owner"),
-            false,
-            [Some(882), Some(981), Some(971)],
-            Some("Second Owner"),
-            true,
-            [vec![402], vec![981]]
-        ),
-        "provider/account input retains its source owner in projections and deliveries",
+        ingest_errors.0.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "volatile ingest failed before isolation could be measured",
     );
+    assert_eq!(
+        (
+            after_report,
+            after_report_history,
+            after_report_poll,
+            foreign_received_owner_data,
+            owner_received_foreign_data,
+            foreign_poll_count
+        ),
+        (baseline, vec![402], before_poll, false, false, 0),
+        "identical labels must not cross the installation owner boundary",
+    );
+    assert_eq!(final_quota.used(), [Some(372), Some(472), Some(462)]);
+    assert_eq!(final_quota.plan.as_deref(), Some("Installed Current"));
+    assert_eq!(final_quota.reserve, (false, None));
+    assert_eq!(final_history, [402, 472]);
 }

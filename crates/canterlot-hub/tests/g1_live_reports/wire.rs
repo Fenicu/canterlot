@@ -43,11 +43,18 @@ pub struct Peer {
     rx: Streaming<ControlDown>,
     heartbeat: u64,
     pub snapshots: Vec<LimitsSnapshot>,
+    pub polls: Vec<PollLimits>,
     pub commands: Vec<String>,
 }
 
 impl Peer {
     pub async fn connect(hub: &TestHub, machine: &NewMachine, account: &str) -> Self {
+        Self::admit(hub, machine, account)
+            .await
+            .expect("fixture Control hello rejected")
+    }
+
+    pub async fn admit(hub: &TestHub, machine: &NewMachine, account: &str) -> Option<Self> {
         let connection = Uuid::now_v7();
         let caps = [
             "exec_v1",
@@ -87,23 +94,48 @@ impl Peer {
         })
         .await
         .unwrap();
-        let mut rx = within(
+        let result = within(
             "open Control",
             worker_control_client::WorkerControlClient::new(channel.clone())
                 .control(request(ReceiverStream::new(rx), machine)),
         )
-        .await
-        .unwrap()
-        .into_inner();
-        let Some(Down::HelloReply(HelloReply {
-            result: Some(hello_reply::Result::Accepted(accepted)),
-        })) = within("Control hello", rx.message())
-            .await
-            .unwrap()
-            .unwrap()
-            .msg
-        else {
-            panic!("fixture Control hello rejected");
+        .await;
+        let mut rx = match result {
+            Err(status) if status.code() == tonic::Code::PermissionDenied => {
+                eprintln!("Control denied at admission: {status}");
+                return None;
+            }
+            result => result.expect("open Control status").into_inner(),
+        };
+        let hello_frame = within("Control hello", rx.message()).await;
+        let accepted = match hello_frame {
+            Err(status) if status.code() == tonic::Code::PermissionDenied => {
+                eprintln!("Control denied at hello: {status}");
+                return None;
+            }
+            result => match result
+                .expect("Control hello status")
+                .expect("Control ended before hello")
+                .msg
+            {
+                Some(Down::HelloReply(HelloReply {
+                    result: Some(hello_reply::Result::Accepted(accepted)),
+                })) => accepted,
+                Some(Down::HelloReply(HelloReply {
+                    result: Some(hello_reply::Result::Rejected(rejected)),
+                })) if rejected.reason == RejectReason::InstallationMismatch as i32 => {
+                    eprintln!("Control rejected installation mismatch: {rejected:?}");
+                    assert!(
+                        within("end after explicit rejection", rx.message())
+                            .await
+                            .unwrap()
+                            .is_none(),
+                        "rejected stream sent another frame",
+                    );
+                    return None;
+                }
+                other => panic!("unexpected Control hello: {other:?}"),
+            },
         };
         for cap in caps {
             assert!(
@@ -120,6 +152,7 @@ impl Peer {
             rx,
             heartbeat: 0,
             snapshots: Vec::new(),
+            polls: Vec::new(),
             commands: Vec::new(),
         };
         peer.send(Up::GoLegacyAccount(GoLegacyAccount {
@@ -130,7 +163,7 @@ impl Peer {
             "Control accepted machine={} connection={connection} declaration={account}",
             peer.machine_id
         );
-        peer
+        Some(peer)
     }
 
     pub async fn send(&self, msg: Up) {
@@ -180,7 +213,8 @@ impl Peer {
                         eprintln!("{phase} suppression={status:?}")
                     }
                     Down::PollLimits(poll) => {
-                        eprintln!("{phase} poll={}/{}", poll.provider, poll.account)
+                        eprintln!("{phase} poll={}/{}", poll.provider, poll.account);
+                        self.polls.push(poll);
                     }
                     other => panic!("unexpected Control frame in {phase}: {other:?}"),
                 }
