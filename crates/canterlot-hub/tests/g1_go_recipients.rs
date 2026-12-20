@@ -397,7 +397,7 @@ impl Peer {
             .await
             .unwrap();
         let pairs = limits::offerings(
-            &mut *pool.acquire().await.unwrap(),
+            &mut pool.acquire().await.unwrap(),
             None,
             Some(self.machine),
         )
