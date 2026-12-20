@@ -135,12 +135,18 @@
                 Всего токенов: {view.summary.total} · {view.modelCount} {fmt.plural(view.modelCount, ['модель', 'модели', 'моделей'])}
               </span>
             </div>
-            <span class="sum-label lab-in">Вход</span>
-            <span class="sum-label lab-out">Выход</span>
-            <span class="sum-value val-in" aria-hidden="true">{view.summary.input}</span>
-            <span class="sr-only">Вход, точно: {view.exactTotals.input} токенов.</span>
-            <span class="sum-value val-out" aria-hidden="true">{view.summary.output}</span>
-            <span class="sr-only">Выход, точно: {view.exactTotals.output} токенов.</span>
+            <div class="sum-values">
+              <div class="sum-pair">
+                <span class="sum-label lab-in">Вход</span>
+                <span class="sum-value val-in" aria-hidden="true">{view.summary.input}</span>
+                <span class="sr-only">Вход, точно: {view.exactTotals.input} токенов.</span>
+              </div>
+              <div class="sum-pair">
+                <span class="sum-label lab-out">Выход</span>
+                <span class="sum-value val-out" aria-hidden="true">{view.summary.output}</span>
+                <span class="sr-only">Выход, точно: {view.exactTotals.output} токенов.</span>
+              </div>
+            </div>
           </div>
           {#if summaryRounded}
             <button
@@ -276,24 +282,24 @@
   }
   .controls { margin-block-end: var(--s6); }
 
-  /* Сводка и строки рейтинга делят одни числовые дорожки: числа не плавают между экранами. */
-  .sum-grid, .colhead, .rating .rowhead {
+  .colhead, .rating .rowhead {
     display: grid;
     grid-template-columns: var(--mu-rank) minmax(0, 1fr) var(--mu-num) var(--mu-num) var(--mu-chev);
     column-gap: var(--s4);
     min-width: 0;
   }
   .summary { padding-block: var(--s4) var(--s6); border-block-end: var(--hairline) solid var(--control-line); }
-  .sum-grid { grid-template-areas: "cap cap cap cap ." ". . labin labout ." ". . valin valout ."; row-gap: var(--s1); align-items: end; }
-  .sum-cap { grid-area: cap; display: flex; flex-direction: column; gap: var(--s1); min-width: 0; align-self: center; }
+  /* Итоги не привязаны к дорожкам рейтинга: пара подпись–значение переносится целиком. */
+  .sum-grid { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--s4) var(--s8); min-width: 0; padding-inline: var(--s2); }
+  .sum-cap { flex: 1 1 12rem; display: flex; flex-direction: column; gap: var(--s1); min-width: 0; align-self: center; }
+  .sum-values { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--s4) var(--s6); min-width: 0; max-width: 100%; margin-inline-start: auto; }
+  .sum-pair { display: flex; flex-direction: column; align-items: flex-end; gap: var(--s1); min-width: 0; max-width: 100%; }
   .sum-cap-title { color: var(--muted); font-size: var(--fs-sm); font-weight: var(--weight-medium); }
   .sum-total { color: var(--muted); font-size: var(--fs-meta); font-variant-numeric: tabular-nums; overflow-wrap: break-word; }
-  .sum-label { font-size: var(--fs-sm); font-weight: var(--weight-medium); text-align: right; }
-  .lab-in { grid-area: labin; color: var(--accent-link); }
-  .lab-out { grid-area: labout; color: var(--chart-secondary); }
+  .sum-label { font-size: var(--fs-sm); font-weight: var(--weight-medium); text-align: right; white-space: nowrap; }
+  .lab-in { color: var(--accent-link); }
+  .lab-out { color: var(--chart-secondary); }
   .sum-value { font-size: clamp(var(--fs-meta), 4.8cqw, var(--fs-heading)); font-weight: var(--weight-semibold); line-height: var(--lh-tight); font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
-  .val-in { grid-area: valin; }
-  .val-out { grid-area: valout; }
 
   .summary-exact-toggle { display: inline-flex; align-items: center; gap: var(--s2); min-height: var(--target); margin-block-start: var(--s2); padding: var(--s2) var(--s4); border: 0; border-radius: var(--radius-pill); background: transparent; color: var(--accent-link); font-size: var(--fs-meta); font-weight: var(--weight-medium); white-space: nowrap; cursor: pointer; }
   .summary-exact-toggle:hover { background: var(--hover); }
@@ -370,7 +376,6 @@
   /* Широкий экран: имя и числа в один ряд на тех же дорожках. */
   @container model-usage (min-width: 40rem) {
     .model-usage { --mu-num: calc(var(--s8) * 10); }
-    .sum-grid { grid-template-areas: "cap cap labin labout ." "cap cap valin valout ."; }
     .colhead { grid-template-areas: "rank model in out chev"; align-items: center; }
     .rating .rowhead { grid-template-areas: "rank name in out chev"; align-items: center; }
     .detail { margin-inline-start: calc(var(--mu-rank) + var(--s4)); }
