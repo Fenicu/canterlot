@@ -63,8 +63,18 @@ export function spacing(value: number | undefined, max = 16): string {
   return String(Math.min(max, Math.max(0, Math.round(value))));
 }
 
+/** Рамка есть у коробки с границей или видимой подложкой. */
+export function hasFrame(element: DilElement): boolean {
+  return boolAttr(element, 'border') || backgroundClass(stringAttr(element, 'background')) !== '';
+}
+
+/** У рамки без атрибута padding остаётся собственный отступ: два шага, --s4. */
+const DEFAULT_FRAME_PADDING = 2;
+
 /** Глубокие вложения не должны съедать ширину телефона отступами. */
-export function padding(value: number | undefined, depth: number): string {
+export function padding(value: number | undefined, depth: number, framed = false): string {
+  // Явный ноль и явные значения сохраняются; вложенной рамке тоже нужен зазор от скругления.
+  if (value === undefined && framed) return String(DEFAULT_FRAME_PADDING);
   // Сумма отступов по всем уровням не выше 28 px на сторону: 16 + 8 + 4.
   const cap = depth <= 0 ? 4 : depth === 1 ? 2 : depth === 2 ? 1 : 0;
   return spacing(value, cap);
