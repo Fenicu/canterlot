@@ -279,7 +279,7 @@ async fn open_wait_claims_only_its_own_event_before_projection() {
     assert!(f.jobs().await.is_empty());
     assert!(f.deliveries().await.is_empty());
 
-    finish_input(&mut *pool.acquire().await.unwrap(), independent).await;
+    finish_input(&mut pool.acquire().await.unwrap(), independent).await;
     for target in [target, independent] {
         f.refresh(target, f.at).await;
         f.refresh(target, f.at).await;
@@ -315,7 +315,7 @@ async fn projected_completion_survives_wait_and_fresh_subscriber_gets_one_immedi
     let f = Fixture::new(pool.clone()).await;
     let target = f.pending_target().await;
     f.subscribe_pending(f.source, target).await;
-    finish_input(&mut *pool.acquire().await.unwrap(), target).await;
+    finish_input(&mut pool.acquire().await.unwrap(), target).await;
     f.refresh(target, f.at).await;
 
     let projected = f.subscription(f.source, target).await;
