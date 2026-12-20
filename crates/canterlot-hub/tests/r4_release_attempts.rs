@@ -123,6 +123,9 @@ async fn ordinary_queued_intent_spawn_dispatch_receipt_and_review_are_distinct()
 
     acknowledge_stop(&f, &mut control, "normal_exit").await;
     let now = queued.not_before.max(f.clock().await);
+    println!(
+        "request {queue_id} queued for task {task_id}; control turn completed and executor stopped"
+    );
     f.tick(now).await;
     let issued = f.queue(queue_id).await;
     assert_eq!(issued.state, "started", "{:?}", issued.result);

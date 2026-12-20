@@ -584,7 +584,8 @@ impl Fixture {
     }
 
     pub async fn tick(&self, at: DateTime<Utc>) {
-        self.scheduler.tick(at).await.unwrap();
+        // Отложенный запуск вкладывает будущую операцию создания сессии в тик.
+        Box::pin(self.scheduler.tick(at)).await.unwrap();
     }
 
     pub async fn cleanup(&self, conversation: Uuid) -> Vec<(Uuid, String, DateTime<Utc>)> {
