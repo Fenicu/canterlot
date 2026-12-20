@@ -2174,7 +2174,6 @@ async fn wave_w_d3_exit_during_outage_reattaches_draining_supervisor() {
     fixture.submit(json!({"synthetic":steps}).to_string()).await;
     fixture.wait_deltas(1).await;
     let hub = fixture.hub.take().unwrap();
-    let addr = hub.addr;
     let pki = hub.pki.clone();
     let faults = hub.faults.clone();
     hub.shutdown.send(()).unwrap();
@@ -2195,8 +2194,10 @@ async fn wave_w_d3_exit_during_outage_reattaches_draining_supervisor() {
         "draining supervisor exited without ACK"
     );
     assert!(!same_process(identities.1));
-    fixture.hub =
-        Some(spawn_test_hub_with_faults(pool.clone(), hub_timers(), Some(addr), pki, faults).await);
+    // За время простоя другой тест мог занять порт. Воркер остановлен и получит новый адрес.
+    let hub = spawn_test_hub_with_faults(pool.clone(), hub_timers(), None, pki, faults).await;
+    fixture.config.hub_url = format!("https://localhost:{}", hub.addr.port());
+    fixture.hub = Some(hub);
     fixture.start_worker().await;
     fixture.wait_state("stopped").await;
     until("closed ingested", async || {
