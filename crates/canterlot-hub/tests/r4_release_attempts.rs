@@ -75,14 +75,17 @@ async fn ordinary_queued_intent_spawn_dispatch_receipt_and_review_are_distinct()
     f.add("Проверить образец").await;
     let task_id = id(&f.add("Проверить формат").await, "id");
     let (mut control, control_turn) = live_turn(&mut f, 1, "Control brief").await;
-    let control_report = f
-        .report(&mut control, &control_turn, "Control result")
-        .await;
-    f.settle(&control).await;
-    let ready = f.task(1).await;
-    assert_eq!(ready["state"], "in_review");
-    assert_eq!(ready["report_block_id"], json!(control_report));
-    assert_eq!(f.marks(control.conversation).await, (false, false));
+    f.refresh_at(&control, f.clock().await).await;
+    let activity: String = sqlx::query_scalar(
+        "select activity_state from conversation_derived where conversation_id=$1",
+    )
+    .bind(control.conversation)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(activity, "working", "the control turn must occupy the pair");
+    assert_eq!(f.task(1).await["state"], "in_progress");
+    assert_eq!(f.input_state(&control).await, "accepted");
 
     let waiting = f.task(2).await;
     assignment(&waiting, task_id, 2, 0, None);
@@ -108,6 +111,15 @@ async fn ordinary_queued_intent_spawn_dispatch_receipt_and_review_are_distinct()
         f.starts().await,
         [(control.start, control.conversation, control.execution)]
     );
+
+    let control_report = f
+        .report(&mut control, &control_turn, "Control result")
+        .await;
+    f.settle(&control).await;
+    let ready = f.task(1).await;
+    assert_eq!(ready["state"], "in_review");
+    assert_eq!(ready["report_block_id"], json!(control_report));
+    assert_eq!(f.marks(control.conversation).await, (false, false));
 
     acknowledge_stop(&f, &mut control, "normal_exit").await;
     let now = queued.not_before.max(f.clock().await);
