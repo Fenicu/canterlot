@@ -84,7 +84,7 @@ impl Fixture {
         .unwrap();
         sqlx::query(
             "update conversations set harness=$2,model=$3,effort='medium',
-             permission_mode='bypass',workdir=$4 where id=$1",
+             permission_mode='bypass',workdir=$4,memory_domain='personal' where id=$1",
         )
         .bind(seed.conversation_id)
         .bind(HARNESS)
@@ -263,7 +263,15 @@ impl Fixture {
                 .await
                 .unwrap();
         assert_eq!(state, "fired", "{result:?}");
-        println!("queue={queue} scheduler_job={job} result={result:?}");
+        let (queue_state, queue_result): (String, Option<Value>) =
+            sqlx::query_as("select state,result from spawn_queue where id=$1")
+                .bind(queue)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        println!(
+            "queue={queue} scheduler_job={job} result={result:?} queue_state={queue_state} queue_result={queue_result:?}"
+        );
         result.expect("fired dequeue result")
     }
 
