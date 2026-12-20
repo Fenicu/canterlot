@@ -19,9 +19,10 @@ use canterlot_proto::{
     limits::MAX_MESSAGE_BYTES,
     worker::v1::{
         ControlDown, ControlUp, GoLegacyAccount, GoUsagePoll, GoUsagePollResult,
-        GoUsagePollSuccess, GoUsagePollWindow, GoUsageWindowStatus, Heartbeat, Hello, HelloReply,
-        LimitDataConfidence, LimitObservation, LimitWindow, LimitsReport, StreamKind, control_down,
-        control_up, hello_reply, worker_control_client::WorkerControlClient,
+        GoUsagePollSuccess, GoUsagePollWindow, GoUsageWindowStatus, HarnessInfo, Heartbeat, Hello,
+        HelloReply, LimitDataConfidence, LimitObservation, LimitWindow, LimitsReport,
+        MachineReport, ModelInfo, StreamKind, control_down, control_up, hello_reply,
+        worker_control_client::WorkerControlClient,
     },
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -762,6 +763,36 @@ async fn real_control_stream_negotiates_legacy_suppression_and_reconciles_status
             .any(|cap| cap == CAPABILITY_GO_LEGACY_SUPPRESSION_V1)
     );
     assert!(caps.iter().any(|cap| cap == CAPABILITY_GO_USAGE_POLL_V1));
+    // Разрешение старого опроса требует отчёта о том же адресе на этом соединении.
+    worker
+        .send(control_up::Msg::MachineReport(MachineReport {
+            worker_version: "1.78.1".into(),
+            harnesses: vec![HarnessInfo {
+                harness: "opencode".into(),
+                provider: "opencode".into(),
+                title: "OpenCode".into(),
+                account: "account-a".into(),
+                models: vec![ModelInfo {
+                    id: "opencode-go/deepseek-v4.1-flash".into(),
+                    title: "Synthetic model".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }))
+        .await;
+    wait_until("current report confirms account-a", || async {
+        sqlx::query_scalar(
+            "select exists(select 1 from machine_harnesses
+             where machine_id=$1 and provider='opencode' and account='account-a')",
+        )
+        .bind(machine.machine_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read reported legacy scope")
+    })
+    .await;
     announce_legacy_account(&worker, "account-a").await;
     assert_eq!(
         next_legacy_status(&mut worker).await,
