@@ -75,7 +75,8 @@ impl Fixture {
         .unwrap();
         sqlx::query(
             "update conversations set title='Доска', harness='opencode', model=$2,
-             effort='medium', permission_mode='bypass', workdir=$3 where id=$1",
+             effort='medium', permission_mode='bypass', workdir=$3, memory_domain='personal'
+             where id=$1",
         )
         .bind(seed.conversation_id)
         .bind(PRIMARY)
