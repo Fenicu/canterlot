@@ -633,10 +633,35 @@ pub fn claude_histories_reply(
     }
 }
 
-/// Принадлежит ли сообщение хаба о лимитах учётной записи, которую эта машина держит для
-/// провайдера. Пустая метка — хаб старше учётных записей: сообщение считается своим.
-fn account_is_mine(config: &WorkerConfig, provider: &str, account: &str) -> bool {
-    account.is_empty() || account == config.account_for_provider(provider)
+/// Историческая пустая метка старого хаба значит `owner` только у машины, чья
+/// локальная запись провайдера действительно `owner`. Чужая метка не становится
+/// своим адресом и не выбирается по умолчанию.
+fn legacy_address_matches(config: &WorkerConfig, provider: &str, account: &str) -> Option<String> {
+    let local = config.account_for_provider(provider);
+    if account.is_empty() {
+        (local == canterlot_proto::limits::OWNER_ACCOUNT).then(|| local.to_owned())
+    } else {
+        (account == local).then(|| local.to_owned())
+    }
+}
+
+/// Снимок применяется целиком: все вложенные окна должны называть тот же
+/// провайдер и тот же подтверждённый адрес. Чужая метка внутри не стирает и не
+/// заменяет локальную запись.
+fn legacy_snapshot_matches(config: &WorkerConfig, snapshot: &LimitsSnapshot) -> bool {
+    let Some(account) = legacy_address_matches(config, &snapshot.provider, &snapshot.account)
+    else {
+        return false;
+    };
+    snapshot.current.iter().all(|observation| {
+        let inner = if observation.account.is_empty() {
+            canterlot_proto::limits::OWNER_ACCOUNT
+        } else {
+            observation.account.as_str()
+        };
+        (observation.provider.is_empty() || observation.provider == snapshot.provider)
+            && inner == account.as_str()
+    })
 }
 
 #[derive(Clone)]
@@ -666,6 +691,9 @@ impl LimitsCache {
                 received_at: Instant::now(),
             },
         );
+    }
+    pub fn clear(&self, provider: &str) {
+        self.0.lock().expect("limits cache lock").remove(provider);
     }
 }
 #[derive(Clone, Default)]
@@ -3947,12 +3975,17 @@ impl Worker {
                 message = inbound.message(), if commands.len() < 32 && polls.len()<8 => {
                     let message = message.map_err(status_error)?.ok_or(WorkerError::Transport)?;
                     match message.msg {
-                        // Просьба или снимок чужой учётной записи этого провайдера не про нас:
-                        // у машины одна учётная запись на провайдера.
-                        Some(control_down::Msg::PollLimits(request)) if pilot && account_is_mine(&self.config, &request.provider, &request.account) => {
-                            if legacy_go_gate.allows_legacy(&request.provider) {
-                                let kind = if request.owner_refresh { PollKind::OwnerRefresh } else { PollKind::Hub };
-                                polls.push_back((request.provider, kind));
+                        // Корректная просьба старого формата не по адресу этой машины
+                        // отбрасывается без вызова источника и без разрыва связи.
+                        Some(control_down::Msg::PollLimits(request)) => {
+                            if !pilot { return Err(WorkerError::Protocol); }
+                            if legacy_address_matches(&self.config, &request.provider, &request.account).is_some() {
+                                if legacy_go_gate.allows_legacy(&request.provider) {
+                                    let kind = if request.owner_refresh { PollKind::OwnerRefresh } else { PollKind::Hub };
+                                    polls.push_back((request.provider, kind));
+                                }
+                            } else {
+                                tracing::debug!(kind = "limits_poll_ignored", reason = "address", provider = %request.provider, "legacy limits poll for another address ignored");
                             }
                         }
                         Some(control_down::Msg::GoUsagePoll(request)) => {
@@ -3963,6 +3996,12 @@ impl Worker {
                                 let valid = canterlot_proto::limits::valid_go_legacy_suppression(&status)
                                     && status.account == legacy_opencode_account;
                                 legacy_go_gate.apply_status(valid, valid && status.suppressed);
+                                if valid && status.suppressed {
+                                    // Окончательное подавление новой версии: прежняя
+                                    // запись вместе с окнами, резервом и временем больше
+                                    // не действует на этом соединении.
+                                    self.limits_cache.clear("opencode");
+                                }
                                 #[cfg(feature = "test-seams")]
                                 if let Some(watch) = &legacy_go_status_watch {
                                     watch.send_replace(if valid { Some(status.suppressed) } else { None });
@@ -3972,7 +4011,16 @@ impl Worker {
                                 }
                             }
                         }
-                        Some(control_down::Msg::LimitsSnapshot(snapshot)) if pilot && account_is_mine(&self.config, &snapshot.provider, &snapshot.account) => {self.limits_cache.update(snapshot);}
+                        Some(control_down::Msg::LimitsSnapshot(snapshot)) => {
+                            if !pilot { return Err(WorkerError::Protocol); }
+                            if !legacy_snapshot_matches(&self.config, &snapshot) {
+                                tracing::debug!(kind = "limits_snapshot_ignored", reason = "address", provider = %snapshot.provider, "legacy limits snapshot for another address ignored");
+                            } else if !legacy_go_gate.allows_legacy(&snapshot.provider) {
+                                tracing::debug!(kind = "limits_snapshot_ignored", reason = "suppressed", provider = %snapshot.provider, "legacy limits snapshot held by local gate ignored");
+                            } else {
+                                self.limits_cache.update(snapshot);
+                            }
+                        }
                         Some(control_down::Msg::SuggestWorkdirs(request)) if suggest_enabled => {suggest_next = Some(request);}
                         Some(control_down::Msg::ListClaudeHistories(request)) if histories_enabled => {histories_next = Some(request);}
                         Some(control_down::Msg::ReadOwner(request)) if owner_enabled => {owner_next = Some(request);}
