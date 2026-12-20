@@ -22,6 +22,22 @@ const GO: &str = "opencode";
 const CLAUDE: &str = "claude";
 const MODEL: &str = "opencode-go/deepseek-v4.1-flash";
 
+async fn start(pool: &PgPool) -> testkit::TestHub {
+    testkit::spawn_test_hub_with(
+        pool.clone(),
+        testkit::TestHubOptions {
+            // Старый адрес согласуется только при включённой возможности Go.
+            go_usage_poll: Some(canterlot_hub::go_usage::GoUsageSchedulerConfig {
+                tick: std::time::Duration::from_secs(3600),
+                startup_invalidate: false,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
 fn catalog(accounts: &[(&str, &str)]) -> MachineReport {
     MachineReport {
         worker_version: "1.78.1".into(),
@@ -260,7 +276,7 @@ async fn stop(hub: testkit::TestHub) {
 #[tokio::test]
 async fn disagreeing_live_address_keeps_pair_state_and_ordinary_journal_history() {
     let pool = testkit::db().await;
-    let hub = testkit::spawn_test_hub(pool.clone(), Default::default()).await;
+    let hub = start(&pool).await;
     let owner = hub.installation.owner_id;
     let rightful = machines::add(&pool, owner, "rightful").await.unwrap();
     let reporter = machines::add(&pool, owner, "reporter").await.unwrap();
@@ -338,7 +354,7 @@ async fn disagreeing_live_address_keeps_pair_state_and_ordinary_journal_history(
 #[tokio::test]
 async fn empty_legacy_stamp_uses_sole_owner_when_named_beta_is_visible() {
     let pool = testkit::db().await;
-    let hub = testkit::spawn_test_hub(pool.clone(), Default::default()).await;
+    let hub = start(&pool).await;
     let owner = hub.installation.owner_id;
     let machine = machines::add(&pool, owner, "mixed").await.unwrap();
     let beta_machine = machines::add(&pool, owner, "old-beta").await.unwrap();
@@ -493,7 +509,7 @@ async fn empty_legacy_stamp_uses_sole_owner_when_named_beta_is_visible() {
 #[tokio::test]
 async fn machine_report_backlog_preserves_independent_provider_reports() {
     let pool = testkit::db().await;
-    let hub = testkit::spawn_test_hub(pool.clone(), Default::default()).await;
+    let hub = start(&pool).await;
     let machine = machines::add(&pool, hub.installation.owner_id, "backlog")
         .await
         .unwrap();
@@ -628,7 +644,7 @@ async fn machine_report_backlog_preserves_independent_provider_reports() {
 #[tokio::test]
 async fn equal_labels_on_synthetic_distinct_owners_keep_independent_quota_views() {
     let pool = testkit::db().await;
-    let hub = testkit::spawn_test_hub(pool.clone(), Default::default()).await;
+    let hub = start(&pool).await;
     let owner_a = hub.installation.owner_id;
     let owner_b = Uuid::now_v7();
     let dir = testkit::scratch_dir().unwrap();
