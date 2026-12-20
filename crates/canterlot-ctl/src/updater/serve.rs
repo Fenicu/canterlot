@@ -392,7 +392,7 @@ impl Serve {
             run.sticky_no_restore = true;
         }
         if let Some(previous) = &previous {
-            let mut last = (**previous).clone();
+            let mut last = previous.clone();
             last.previous = None;
             run.previous = Some(Box::new(last));
         }

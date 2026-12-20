@@ -420,7 +420,7 @@ pub fn forget_request(state: &Path, request_id: &str, run_id: &str) -> Result<()
     crate::fsx::write_atomic_mode(&requests_path(state), &bytes, 0o600)
 }
 
-fn load_requests(state: &Path) -> Result<Vec<RequestEntry>, CtlError> {
+fn load_requests(state: &Path) -> Result<Vec<RequestBinding>, CtlError> {
     match fs::read(requests_path(state)) {
         Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
