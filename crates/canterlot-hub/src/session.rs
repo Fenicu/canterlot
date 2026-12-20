@@ -218,7 +218,6 @@ struct SessionEntry {
 #[derive(Clone)]
 pub(crate) struct LegacyControlChannel {
     pub sender: mpsc::Sender<ControlDown>,
-    pub connection_id: Uuid,
     pub capabilities: Vec<String>,
     pub announced_account: Option<String>,
     pub suppressed: bool,
@@ -590,7 +589,6 @@ impl Registry {
     ) -> LegacyControlChannel {
         LegacyControlChannel {
             sender: entry.commands.clone(),
-            connection_id: entry.info.connection_id,
             capabilities: entry.capabilities.clone(),
             announced_account: entry.legacy_go_account.clone(),
             suppressed: entry.legacy_go_suppressed,
