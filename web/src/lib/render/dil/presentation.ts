@@ -68,16 +68,16 @@ export function hasFrame(element: DilElement): boolean {
   return boolAttr(element, 'border') || backgroundClass(stringAttr(element, 'background')) !== '';
 }
 
-/** У рамки без атрибута padding остаётся собственный отступ: два шага, --s4. */
+/** Рамка без атрибута padding получает собственный отступ: два шага, --s4, в пределах предела глубины. */
 const DEFAULT_FRAME_PADDING = 2;
 
 /** Глубокие вложения не должны съедать ширину телефона отступами. */
 export function padding(value: number | undefined, depth: number, framed = false): string {
   // Явный ноль и явные значения сохраняются; вложенной рамке тоже нужен зазор от скругления.
-  if (value === undefined && framed) return String(DEFAULT_FRAME_PADDING);
+  const chosen = value === undefined && framed ? DEFAULT_FRAME_PADDING : value;
   // Сумма отступов по всем уровням не выше 28 px на сторону: 16 + 8 + 4.
   const cap = depth <= 0 ? 4 : depth === 1 ? 2 : depth === 2 ? 1 : 0;
-  return spacing(value, cap);
+  return spacing(chosen, cap);
 }
 
 export function gap(value: number | undefined): string {
