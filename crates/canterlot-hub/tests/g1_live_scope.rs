@@ -300,7 +300,7 @@ async fn pi_only_reconnect_does_not_inherit_open_code_from_the_previous_stream()
     assert_eq!(poll(&pool, &hub, CLAUDE, OWNER).await, PollRequest::Sent);
     let confirmed = next.fence(&hub, "Pi plus independent Claude").await;
     assert_eq!(confirmed.counts(CLAUDE, OWNER), (1, 1));
-    confirmed.assert_addresses(&[(CLAUDE, OWNER), ("pi", OWNER)]);
+    confirmed.assert_addresses(&[(CLAUDE, OWNER), ("pi", OWNER), ("kimi", OWNER)]);
     next.close(&hub).await;
     finish(hub).await;
 

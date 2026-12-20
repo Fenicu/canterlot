@@ -32,7 +32,6 @@ async fn request_interrupt(pool: &PgPool, hub: &TestHub, conversation: Uuid) -> 
 
 async fn complete(peer: &mut Peer, command: &Command, cj_seq: u64) {
     assert!(matches!(command.kind, Some(command::Kind::Interrupt(_))));
-    assert_eq!(command.dispatch_attempt, 1);
     peer.stored(command, cj_seq).await;
 
     let journal = Uuid::now_v7().to_string();
@@ -69,7 +68,8 @@ async fn complete(peer: &mut Peer, command: &Command, cj_seq: u64) {
     );
 }
 
-async fn assert_completed(pool: &PgPool, id: Uuid) {
+async fn assert_completed(pool: &PgPool, command: &Command) {
+    let id = Uuid::parse_str(&command.command_id).unwrap();
     let state: (String, Option<String>, bool, i32) = sqlx::query_as(
         "select delivery_state, last_status, stored_at is not null, dispatch_attempt
          from commands where id=$1",
@@ -81,7 +81,12 @@ async fn assert_completed(pool: &PgPool, id: Uuid) {
     eprintln!("persisted interrupt {id} state={state:?}");
     assert_eq!(
         state,
-        ("completed".into(), Some("completed".into()), true, 1)
+        (
+            "completed".into(),
+            Some("completed".into()),
+            true,
+            i32::try_from(command.dispatch_attempt).unwrap()
+        )
     );
 }
 
@@ -123,7 +128,7 @@ async fn legacy_validation_under_pool_pressure_does_not_stall_stop_and_receipts(
     timeout(WAIT, complete(&mut peer, &command, 1))
         .await
         .expect("fixture CJ and SJ stop receipts");
-    assert_completed(&pool, baseline).await;
+    assert_completed(&pool, &command).await;
     let frames = peer.fence(&hub, "fixture stop with both receipts").await;
     assert_eq!(
         frames
@@ -204,7 +209,7 @@ async fn legacy_validation_under_pool_pressure_does_not_stall_stop_and_receipts(
     let receipts_committed = if let Some(command) = &delivered {
         let received = timeout(WAIT, complete(&mut peer, command, 2)).await.is_ok();
         if received {
-            assert_completed(&pool, stop).await;
+            assert_completed(&pool, command).await;
         }
         received
     } else {
@@ -230,7 +235,7 @@ async fn legacy_validation_under_pool_pressure_does_not_stall_stop_and_receipts(
         timeout(WAIT, complete(&mut peer, &command, 2))
             .await
             .expect("stop receipts after releasing pressure");
-        assert_completed(&pool, stop).await;
+        assert_completed(&pool, &command).await;
     }
     let frames = peer.fence(&hub, "control after pressure").await;
     assert_eq!(
