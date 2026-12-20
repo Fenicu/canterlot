@@ -2830,10 +2830,11 @@ fn snapshot_message(
         })),
     }
 }
-/// Единое правило адресата старых снимков и запросов лимитов: текущее соединение,
-/// подтверждённая область отчёта, активный прежний режим пары и для OpenCode
-/// объявленный на этом же соединении адрес, а не общий список видимых пар.
-async fn legacy_limits_address_allowed(
+/// Общая часть правила адресата на текущем соединении: согласованный `pilot_v1`,
+/// активный прежний режим пары и для OpenCode объявленный на том же соединении
+/// адрес. Подтверждённость области отчёта проверяет вызывающая сторона, когда
+/// нужен полный отбор нового пакета.
+async fn legacy_control_address_allowed(
     conn: &mut PgConnection,
     machine_id: Uuid,
     provider: &str,
@@ -2870,6 +2871,24 @@ async fn legacy_limits_address_allowed(
         {
             return Ok(false);
         }
+    }
+    Ok(true)
+}
+
+/// Единое правило адресата старых снимков и запросов лимитов: текущее соединение,
+/// подтверждённая область отчёта, активный прежний режим пары и для OpenCode
+/// объявленный на этом же соединении адрес, а не общий список видимых пар.
+async fn legacy_limits_address_allowed(
+    conn: &mut PgConnection,
+    machine_id: Uuid,
+    provider: &str,
+    account: &str,
+    channel: &LegacyControlChannel,
+) -> Result<bool, sqlx::Error> {
+    if !legacy_control_address_allowed(conn, machine_id, provider, account, channel).await? {
+        return Ok(false);
+    }
+    if provider == "opencode" {
         return opencode_legacy_scope(conn, machine_id, account).await;
     }
     Ok(offerings(conn, None, Some(machine_id))
@@ -2893,7 +2912,7 @@ pub(crate) async fn legacy_poll_channel(
         if channel.availability != Availability::Available {
             continue;
         }
-        if legacy_limits_address_allowed(&mut *conn, machine, provider, account, &channel).await? {
+        if legacy_limits_address_allowed(&mut conn, machine, provider, account, &channel).await? {
             return Ok(Some(channel));
         }
     }
@@ -2933,7 +2952,7 @@ pub(crate) async fn legacy_queued_delivery_allowed(
     let Ok(mut conn) = pool.acquire().await else {
         return false;
     };
-    legacy_limits_address_allowed(&mut *conn, machine_id, provider, account, &channel)
+    legacy_control_address_allowed(&mut conn, machine_id, provider, account, &channel)
         .await
         .unwrap_or(false)
 }
@@ -2949,13 +2968,13 @@ pub async fn push_limits_snapshot(
 ) -> Result<usize, sqlx::Error> {
     let recipients = {
         let mut conn = pool.acquire().await?;
-        let machines = offering_machines(&mut *conn, provider, account).await?;
+        let machines = offering_machines(&mut conn, provider, account).await?;
         let mut recipients = Vec::new();
         for machine in machines {
             let Some(channel) = registry.legacy_control_channel(machine) else {
                 continue;
             };
-            if legacy_limits_address_allowed(&mut *conn, machine, provider, account, &channel)
+            if legacy_limits_address_allowed(&mut conn, machine, provider, account, &channel)
                 .await?
             {
                 recipients.push((machine, channel));
@@ -3000,13 +3019,13 @@ pub(crate) async fn push_machine_snapshot(
     };
     let pairs = {
         let mut conn = pool.acquire().await?;
-        let offered = offerings(&mut *conn, None, Some(machine)).await?;
+        let offered = offerings(&mut conn, None, Some(machine)).await?;
         let mut pairs = Vec::new();
         for Offering {
             provider, account, ..
         } in offered
         {
-            if legacy_limits_address_allowed(&mut *conn, machine, &provider, &account, &channel)
+            if legacy_limits_address_allowed(&mut conn, machine, &provider, &account, &channel)
                 .await?
             {
                 pairs.push((provider, account));
