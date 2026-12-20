@@ -73,7 +73,7 @@ async fn ordinary_queued_intent_spawn_dispatch_receipt_and_review_are_distinct()
     let pool = testkit::db().await;
     let mut f = Fixture::new(pool, true).await;
     f.add("Проверить образец").await;
-    let task_id = id(&f.add("Проверить формат"), "id");
+    let task_id = id(&f.add("Проверить формат").await, "id");
     let (mut control, control_turn) = live_turn(&mut f, 1, "Control brief").await;
     let control_report = f
         .report(&mut control, &control_turn, "Control result")
@@ -160,7 +160,7 @@ async fn ordinary_queued_intent_spawn_dispatch_receipt_and_review_are_distinct()
 async fn ordinary_blocked_task_closes_only_when_its_current_delegate_is_accepted() {
     let pool = testkit::db().await;
     let mut f = Fixture::new(pool, false).await;
-    let task_id = id(&f.add("Проверить ответ"), "id");
+    let task_id = id(&f.add("Проверить ответ").await, "id");
     let (mut delegate, turn) = live_turn(&mut f, 1, "Blocked result brief").await;
     f.call(
         "plan.update",
@@ -224,7 +224,7 @@ async fn ordinary_blocked_task_closes_only_when_its_current_delegate_is_accepted
 async fn late_report_and_archive_of_replaced_ordinary_executor_leave_replacement_intact() {
     let pool = testkit::db().await;
     let mut f = Fixture::new(pool, false).await;
-    let task_id = id(&f.add("Сверить выборку"), "id");
+    let task_id = id(&f.add("Сверить выборку").await, "id");
     let (mut first, first_turn) = live_turn(&mut f, 1, "First brief").await;
     let findings = json!(["Observation made during the first assignment"]);
     f.call("plan.update", json!({"number": 1, "findings": findings}))
@@ -296,7 +296,7 @@ async fn late_report_and_archive_of_replaced_ordinary_executor_leave_replacement
 async fn ordinary_archive_and_plan_update_do_not_record_session_acceptance() {
     let pool = testkit::db().await;
     let mut f = Fixture::new(pool, false).await;
-    let task_id = id(&f.add("Сверить строки"), "id");
+    let task_id = id(&f.add("Сверить строки").await, "id");
     let (mut delegate, turn) = live_turn(&mut f, 1, "Archive control brief").await;
     let report = f
         .report(&mut delegate, &turn, "Report before archive")
@@ -355,7 +355,7 @@ async fn ordinary_archive_and_plan_update_do_not_record_session_acceptance() {
 async fn deleting_stopped_delegate_preserves_ordinary_task_and_assignment_count() {
     let pool = testkit::db().await;
     let mut f = Fixture::new(pool, false).await;
-    let task_id = id(&f.add("Проверить метки"), "id");
+    let task_id = id(&f.add("Проверить метки").await, "id");
     let (mut delegate, turn) = live_turn(&mut f, 1, "Deletion control brief").await;
     let report = f
         .report(&mut delegate, &turn, "Private report for deletion")
