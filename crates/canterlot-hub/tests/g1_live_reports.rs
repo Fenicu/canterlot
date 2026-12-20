@@ -545,6 +545,16 @@ async fn machine_report_backlog_preserves_independent_provider_reports() {
         .execute(&mut *held)
         .await
         .unwrap();
+    // Отчёты остаются незафиксированными и при раздельных очередях приёма.
+    let locked: Vec<String> = sqlx::query_scalar(
+        "select provider from provider_limits
+         where account='owner' and provider in ('claude','codex')
+         order by provider for update",
+    )
+    .fetch_all(&mut *held)
+    .await
+    .unwrap();
+    assert_eq!(locked, [CLAUDE, "codex"], "fixture provider locks");
     catalog.worker_version = "1.78.1-queued".into();
     peer.send(Up::MachineReport(catalog.clone())).await;
     // Подтверждаем ожидающий SQL отчёта, а не только доставку пакета до потока.
@@ -633,7 +643,7 @@ async fn machine_report_backlog_preserves_independent_provider_reports() {
             [Some(202), Some(391), None],
             [Some(491), Some(581), None],
             Some("Claude Queued"),
-            Some("Codex Queued"),
+            Some("ChatGPT Codex Queued"),
             4,
             4
         ),
