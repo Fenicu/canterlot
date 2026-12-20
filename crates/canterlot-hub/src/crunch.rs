@@ -37,7 +37,7 @@ use crate::{
         wake_recheck_in_tx,
     },
     scheduler::ClaimedJob,
-    session::{Availability, CAPABILITY_PILOT_V1, Registry},
+    session::Registry,
     subscription_registry,
 };
 
@@ -7585,13 +7585,8 @@ pub(crate) async fn request_poll_outcome_with_limits(
     }
     let machines =
         limits::offering_machines(&mut *pool.acquire().await?, provider, account).await?;
-    let Some(sender) = machines
-        .into_iter()
-        .filter(|m| {
-            registry.has_capability(*m, CAPABILITY_PILOT_V1)
-                && registry.availability(*m) == Availability::Available
-        })
-        .find_map(|m| registry.command_sender(m))
+    let Some(channel) =
+        limits::legacy_poll_channel(pool, registry, provider, account, machines).await?
     else {
         return Ok(if direct_requested {
             PollRequest::Sent
@@ -7599,7 +7594,7 @@ pub(crate) async fn request_poll_outcome_with_limits(
             PollRequest::NoMachine
         });
     };
-    let Ok(permit) = sender.try_reserve() else {
+    let Ok(permit) = channel.sender.try_reserve() else {
         return Ok(if direct_requested {
             PollRequest::Sent
         } else {
@@ -7712,13 +7707,8 @@ pub(crate) async fn request_poll_outcome_for_owner_with_limits(
         .filter(|offering| offering.provider == provider && offering.account == account)
         .map(|offering| offering.machine_id)
         .collect();
-    let Some(sender) = machines
-        .into_iter()
-        .filter(|m| {
-            registry.has_capability(*m, CAPABILITY_PILOT_V1)
-                && registry.availability(*m) == Availability::Available
-        })
-        .find_map(|m| registry.command_sender(m))
+    let Some(channel) =
+        limits::legacy_poll_channel(pool, registry, provider, account, machines).await?
     else {
         return Ok(if direct_requested {
             PollRequest::Sent
@@ -7726,7 +7716,7 @@ pub(crate) async fn request_poll_outcome_for_owner_with_limits(
             PollRequest::NoMachine
         });
     };
-    let Ok(permit) = sender.try_reserve() else {
+    let Ok(permit) = channel.sender.try_reserve() else {
         return Ok(if direct_requested {
             PollRequest::Sent
         } else {

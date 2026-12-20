@@ -9,7 +9,10 @@ use crate::{
     events::{self, NewEvent, Scope},
     model::PauseReason,
     quota_identity::QuotaPair,
-    session::{CAPABILITY_PILOT_V1, Registry},
+    session::{
+        Availability, CAPABILITY_GO_LEGACY_SUPPRESSION_V1, CAPABILITY_PILOT_V1,
+        LegacyControlChannel, Registry,
+    },
     subscription_registry::{self, subscription_of},
 };
 use canterlot_proto::{
@@ -378,6 +381,23 @@ pub async fn fact_account(
     Ok(account)
 }
 
+/// Подтверждённая текущим отчётом старая область OpenCode для этой машины.
+async fn opencode_legacy_scope(
+    conn: &mut PgConnection,
+    machine_id: Uuid,
+    account: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "select exists(
+           select 1 from machine_harnesses
+            where machine_id=$1 and provider='opencode' and account=$2)",
+    )
+    .bind(machine_id)
+    .bind(account)
+    .fetch_one(conn)
+    .await
+}
+
 /// То же без предупреждения и без ошибки на негодной метке (`None`): им блокируют строки пар
 /// до разбора записей, а разбор уже называет причину.
 pub async fn fact_account_quiet(
@@ -387,13 +407,32 @@ pub async fn fact_account_quiet(
     stamped: &str,
 ) -> Result<Option<String>, sqlx::Error> {
     if !stamped.is_empty() {
-        return Ok(canterlot_proto::limits::valid_account(stamped).then(|| stamped.to_owned()));
+        if !canterlot_proto::limits::valid_account(stamped) {
+            return Ok(None);
+        }
+        if provider == "opencode" && !opencode_legacy_scope(conn, machine_id, stamped).await? {
+            tracing::debug!(
+                kind = "limit_fact_address_rejected",
+                provider,
+                reason = "unconfirmed_legacy_scope",
+                "opencode limit fact for an address not confirmed by the current report dropped"
+            );
+            return Ok(None);
+        }
+        return Ok(Some(stamped.to_owned()));
     }
     let foreign = offerings(conn, None, Some(machine_id))
         .await?
         .into_iter()
         .any(|o| o.provider == provider && o.account != canterlot_proto::limits::OWNER_ACCOUNT);
-    Ok((!foreign).then(crate::model::owner_account))
+    let account = (!foreign).then(crate::model::owner_account);
+    if provider == "opencode"
+        && let Some(account) = &account
+        && !opencode_legacy_scope(conn, machine_id, account).await?
+    {
+        return Ok(None);
+    }
+    Ok(account)
 }
 pub async fn record_observation_in_tx(
     conn: &mut PgConnection,
@@ -2791,39 +2830,162 @@ fn snapshot_message(
         })),
     }
 }
-/// Снимок состояния пары уходит только машинам, чей харнесс этого провайдера
-/// держит эту учётную запись.
+/// Единое правило адресата старых снимков и запросов лимитов: текущее соединение,
+/// подтверждённая область отчёта, активный прежний режим пары и для OpenCode
+/// объявленный на этом же соединении адрес, а не общий список видимых пар.
+async fn legacy_limits_address_allowed(
+    conn: &mut PgConnection,
+    machine_id: Uuid,
+    provider: &str,
+    account: &str,
+    channel: &LegacyControlChannel,
+) -> Result<bool, sqlx::Error> {
+    if !canterlot_proto::limits::valid_account(account)
+        || !channel
+            .capabilities
+            .iter()
+            .any(|capability| capability == CAPABILITY_PILOT_V1)
+    {
+        return Ok(false);
+    }
+    if provider == "opencode" {
+        let suppressed_or_named: bool = sqlx::query_scalar(
+            "select exists(
+               select 1 from machines m
+                 join quota_pair_lifecycle l on l.owner_id=m.owner_id
+                where m.id=$1 and l.provider='opencode' and l.account=$2 and l.mode='named')",
+        )
+        .bind(machine_id)
+        .bind(account)
+        .fetch_one(&mut *conn)
+        .await?;
+        if suppressed_or_named || channel.suppressed {
+            return Ok(false);
+        }
+        if channel
+            .capabilities
+            .iter()
+            .any(|capability| capability == CAPABILITY_GO_LEGACY_SUPPRESSION_V1)
+            && channel.announced_account.as_deref() != Some(account)
+        {
+            return Ok(false);
+        }
+        return opencode_legacy_scope(conn, machine_id, account).await;
+    }
+    Ok(offerings(conn, None, Some(machine_id))
+        .await?
+        .into_iter()
+        .any(|offering| offering.provider == provider && offering.account == account))
+}
+
+pub(crate) async fn legacy_poll_channel(
+    pool: &PgPool,
+    registry: &Registry,
+    provider: &str,
+    account: &str,
+    machines: Vec<Uuid>,
+) -> Result<Option<LegacyControlChannel>, sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    for machine in machines {
+        let Some(channel) = registry.legacy_control_channel(machine) else {
+            continue;
+        };
+        if channel.availability != Availability::Available {
+            continue;
+        }
+        if legacy_limits_address_allowed(&mut *conn, machine, provider, account, &channel).await? {
+            return Ok(Some(channel));
+        }
+    }
+    Ok(None)
+}
+
+/// Последняя проверка перед выдачей уже стоящего в очереди старого пакета лимитов:
+/// смена режима, соединения или адреса между отбором и отправкой его отменяет.
+pub(crate) async fn legacy_queued_delivery_allowed(
+    pool: &PgPool,
+    registry: &Registry,
+    machine_id: Uuid,
+    connection_id: Uuid,
+    command: &ControlDown,
+) -> bool {
+    let (provider, account, snapshot_ok) = match command.msg.as_ref() {
+        Some(control_down::Msg::LimitsSnapshot(snapshot)) => (
+            snapshot.provider.as_str(),
+            snapshot.account.as_str(),
+            snapshot
+                .current
+                .iter()
+                .all(|o| o.provider == snapshot.provider && o.account == snapshot.account),
+        ),
+        Some(control_down::Msg::PollLimits(poll)) => {
+            (poll.provider.as_str(), poll.account.as_str(), true)
+        }
+        _ => return true,
+    };
+    if !snapshot_ok {
+        return false;
+    }
+    let Some(channel) = registry.legacy_control_channel_for_connection(machine_id, connection_id)
+    else {
+        return false;
+    };
+    let Ok(mut conn) = pool.acquire().await else {
+        return false;
+    };
+    legacy_limits_address_allowed(&mut *conn, machine_id, provider, account, &channel)
+        .await
+        .unwrap_or(false)
+}
+
+/// Снимок состояния пары уходит только подтверждённым прежним адресатам. Полный
+/// канал не отзывает живое соединение: заменяемый снимок можно потерять, не
+/// выдавая недоставленное за отправленное.
 pub async fn push_limits_snapshot(
     pool: &PgPool,
     registry: &Registry,
     provider: &str,
     account: &str,
 ) -> Result<usize, sqlx::Error> {
-    let machines = offering_machines(&mut *pool.acquire().await?, provider, account).await?;
+    let recipients = {
+        let mut conn = pool.acquire().await?;
+        let machines = offering_machines(&mut *conn, provider, account).await?;
+        let mut recipients = Vec::new();
+        for machine in machines {
+            let Some(channel) = registry.legacy_control_channel(machine) else {
+                continue;
+            };
+            if legacy_limits_address_allowed(&mut *conn, machine, provider, account, &channel)
+                .await?
+            {
+                recipients.push((machine, channel));
+            }
+        }
+        recipients
+    };
     let stored = stored_provider(pool, provider, account).await?;
     let mut sent = 0;
-    for machine in machines {
-        if registry.has_capability(machine, CAPABILITY_PILOT_V1)
-            && let Some(sender) = registry.command_sender(machine)
-        {
-            let message = snapshot_message(
-                provider,
-                account,
-                stored.as_ref(),
-                registry.clock_offset(machine),
-            );
-            if message.encoded_len() > MAX_MESSAGE_BYTES {
-                return Err(sqlx::Error::InvalidArgument("limits snapshot bound".into()));
+    for (machine, channel) in recipients {
+        let message = snapshot_message(
+            provider,
+            account,
+            stored.as_ref(),
+            registry.clock_offset(machine),
+        );
+        if message.encoded_len() > MAX_MESSAGE_BYTES {
+            return Err(sqlx::Error::InvalidArgument("limits snapshot bound".into()));
+        }
+        match channel.sender.try_send(message) {
+            Ok(()) => sent += 1,
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                tracing::debug!(
+                    kind = "limits_snapshot_dropped",
+                    provider,
+                    machine_id = %machine,
+                    "control queue full; replaceable limits snapshot dropped"
+                );
             }
-            match sender.try_send(message) {
-                Ok(()) => sent += 1,
-                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                    if let Some(info) = registry.session_info(machine) {
-                        registry.revoke(machine, info.connection_id);
-                    }
-                }
-                Err(_) => {}
-            }
+            Err(_) => {}
         }
     }
     Ok(sent)
@@ -2833,14 +2995,26 @@ pub(crate) async fn push_machine_snapshot(
     registry: &Registry,
     machine: Uuid,
 ) -> Result<(), sqlx::Error> {
-    if !registry.has_capability(machine, CAPABILITY_PILOT_V1) {
+    let Some(channel) = registry.legacy_control_channel(machine) else {
         return Ok(());
-    }
-    let pairs = offerings(&mut *pool.acquire().await?, None, Some(machine)).await?;
-    for Offering {
-        provider, account, ..
-    } in pairs
-    {
+    };
+    let pairs = {
+        let mut conn = pool.acquire().await?;
+        let offered = offerings(&mut *conn, None, Some(machine)).await?;
+        let mut pairs = Vec::new();
+        for Offering {
+            provider, account, ..
+        } in offered
+        {
+            if legacy_limits_address_allowed(&mut *conn, machine, &provider, &account, &channel)
+                .await?
+            {
+                pairs.push((provider, account));
+            }
+        }
+        pairs
+    };
+    for (provider, account) in pairs {
         let stored = stored_provider(pool, &provider, &account).await?;
         let message = snapshot_message(
             &provider,
@@ -2848,10 +3022,26 @@ pub(crate) async fn push_machine_snapshot(
             stored.as_ref(),
             registry.clock_offset(machine),
         );
-        if let Some(sender) = registry.command_sender(machine)
-            && (message.encoded_len() > MAX_MESSAGE_BYTES || sender.try_send(message).is_err())
-        {
-            return Err(sqlx::Error::Protocol("limits snapshot unavailable".into()));
+        if message.encoded_len() > MAX_MESSAGE_BYTES {
+            tracing::debug!(
+                kind = "limits_snapshot_dropped",
+                provider = %provider,
+                machine_id = %machine,
+                "limits snapshot exceeds the message bound"
+            );
+            continue;
+        }
+        match channel.sender.try_send(message) {
+            Ok(()) => {}
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                tracing::debug!(
+                    kind = "limits_snapshot_dropped",
+                    provider = %provider,
+                    machine_id = %machine,
+                    "control queue full; replaceable limits snapshot dropped"
+                );
+            }
+            Err(_) => {}
         }
     }
     Ok(())

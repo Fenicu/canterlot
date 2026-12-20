@@ -55,6 +55,8 @@ async fn opencode_setting_if_changed(
 async fn legacy_suppression_if_changed(
     state: &HubGrpc,
     owner_id: Uuid,
+    machine_id: Uuid,
+    connection_id: Uuid,
     account: Option<&str>,
     sent: &mut Option<bool>,
 ) -> Result<Option<ControlDown>, sqlx::Error> {
@@ -76,6 +78,11 @@ async fn legacy_suppression_if_changed(
         return Ok(None);
     }
     *sent = Some(suppressed);
+    if suppressed {
+        state
+            .registry
+            .mark_legacy_go_suppressed(machine_id, connection_id);
+    }
     Ok(Some(ControlDown {
         msg: Some(control_down::Msg::GoLegacySuppression(
             GoLegacySuppression {
@@ -412,6 +419,8 @@ impl WorkerControl for HubGrpc {
                             match legacy_suppression_if_changed(
                                 &state,
                                 owner_id,
+                                machine_id,
+                                connection_id,
                                 go_suppression_account.as_deref(),
                                 &mut go_suppression_sent,
                             )
@@ -451,6 +460,8 @@ impl WorkerControl for HubGrpc {
                             match legacy_suppression_if_changed(
                                 &state,
                                 owner_id,
+                                machine_id,
+                                connection_id,
                                 go_suppression_account.as_deref(),
                                 &mut go_suppression_sent,
                             )
@@ -695,7 +706,14 @@ impl WorkerControl for HubGrpc {
                                 }
                                 if canterlot_proto::limits::valid_account(&announcement.account) {
                                     match &go_suppression_account {
-                                        None => go_suppression_account = Some(announcement.account.clone()),
+                                        None => {
+                                            go_suppression_account = Some(announcement.account.clone());
+                                            state.registry.set_legacy_go_account(
+                                                machine_id,
+                                                connection_id,
+                                                &announcement.account,
+                                            );
+                                        }
                                         Some(first) if *first != announcement.account => {
                                             tracing::warn!(
                                                 kind = "go_legacy_account_ignored",
@@ -711,6 +729,8 @@ impl WorkerControl for HubGrpc {
                                         match legacy_suppression_if_changed(
                                             &state,
                                             owner_id,
+                                            machine_id,
+                                            connection_id,
                                             go_suppression_account.as_deref(),
                                             &mut go_suppression_sent,
                                         )
@@ -748,9 +768,28 @@ impl WorkerControl for HubGrpc {
                                 _ = lease.cancel.cancelled() => break,
                                 _ = state.faults.pause(crate::fault_injection::Point::BeforeCommandSend) => {},
                             }
-                            if let Some(control_down::Msg::Command(value)) = &command.msg {
-                                state.faults.command(value.clone(), connection_id);
-                            }
+                        }
+                        if !crate::limits::legacy_queued_delivery_allowed(
+                            &state.pool,
+                            &state.registry,
+                            machine_id,
+                            connection_id,
+                            &command,
+                        )
+                        .await
+                        {
+                            tracing::debug!(
+                                kind = "legacy_limits_message_dropped",
+                                reason = "address",
+                                machine_id = %machine_id,
+                                connection_id = %connection_id,
+                                "queued legacy limits message is no longer addressable"
+                            );
+                            continue;
+                        }
+                        #[cfg(feature = "fault-injection")]
+                        if let Some(control_down::Msg::Command(value)) = &command.msg {
+                            state.faults.command(value.clone(), connection_id);
                         }
                         yield checked(command)?;
                     }

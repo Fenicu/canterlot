@@ -205,6 +205,24 @@ struct SessionEntry {
     reconciled: bool,
     capabilities: Vec<String>,
     clock_samples: VecDeque<chrono::Duration>,
+    /// Объявленный на этом соединении прежний адрес OpenCode Go.
+    legacy_go_account: Option<String>,
+    /// Окончательное подавление прежнего опроса OpenCode на этом соединении
+    /// необратимо до переподключения.
+    legacy_go_suppressed: bool,
+}
+
+/// Согласованные возможности, объявленный прежний адрес и отправитель одного
+/// живого управляющего канала: решение об адресате и отправка опираются на один
+/// снимок соединения, а не на отдельные проверки реестра.
+#[derive(Clone)]
+pub(crate) struct LegacyControlChannel {
+    pub sender: mpsc::Sender<ControlDown>,
+    pub connection_id: Uuid,
+    pub capabilities: Vec<String>,
+    pub announced_account: Option<String>,
+    pub suppressed: bool,
+    pub availability: Availability,
 }
 
 type Waiters<V> = Arc<Mutex<HashMap<(Uuid, Uuid), V>>>;
@@ -534,6 +552,85 @@ impl Registry {
             .get(&machine_id)
             .filter(|entry| !entry.revoked.load(std::sync::atomic::Ordering::SeqCst))
             .map(|entry| entry.info.connection_id)
+    }
+
+    /// Запоминает объявленный прежний адрес ровно на текущем соединении.
+    pub(crate) fn set_legacy_go_account(
+        &self,
+        machine_id: Uuid,
+        connection_id: Uuid,
+        account: &str,
+    ) {
+        let mut entries = self.entries.lock().expect("session registry lock");
+        if let Some(entry) = entries.get_mut(&machine_id).filter(|entry| {
+            entry.info.connection_id == connection_id
+                && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
+                && !entry.cancel.is_cancelled()
+        }) {
+            entry.legacy_go_account = Some(account.to_owned());
+        }
+    }
+
+    /// Отмечает окончательное подавление на этом соединении; новое соединение
+    /// начинает без него.
+    pub(crate) fn mark_legacy_go_suppressed(&self, machine_id: Uuid, connection_id: Uuid) {
+        let mut entries = self.entries.lock().expect("session registry lock");
+        if let Some(entry) = entries.get_mut(&machine_id).filter(|entry| {
+            entry.info.connection_id == connection_id
+                && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
+                && !entry.cancel.is_cancelled()
+        }) {
+            entry.legacy_go_suppressed = true;
+        }
+    }
+
+    fn legacy_channel(
+        entry: &mut SessionEntry,
+        availability: Availability,
+    ) -> LegacyControlChannel {
+        LegacyControlChannel {
+            sender: entry.commands.clone(),
+            connection_id: entry.info.connection_id,
+            capabilities: entry.capabilities.clone(),
+            announced_account: entry.legacy_go_account.clone(),
+            suppressed: entry.legacy_go_suppressed,
+            availability,
+        }
+    }
+
+    /// Живой управляющий канал машины для решения о старом адресе лимитов.
+    pub(crate) fn legacy_control_channel(&self, machine_id: Uuid) -> Option<LegacyControlChannel> {
+        let mut entries = self.entries.lock().expect("session registry lock");
+        let entry = entries.get_mut(&machine_id)?;
+        if entry.revoked.load(std::sync::atomic::Ordering::SeqCst) || entry.cancel.is_cancelled() {
+            return None;
+        }
+        let availability = self.refresh(entry);
+        if availability == Availability::Unavailable {
+            return None;
+        }
+        Some(Self::legacy_channel(entry, availability))
+    }
+
+    /// Тот же канал, но только если идентичность соединения не сменилась.
+    pub(crate) fn legacy_control_channel_for_connection(
+        &self,
+        machine_id: Uuid,
+        connection_id: Uuid,
+    ) -> Option<LegacyControlChannel> {
+        let mut entries = self.entries.lock().expect("session registry lock");
+        let entry = entries.get_mut(&machine_id)?;
+        if entry.info.connection_id != connection_id
+            || entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
+            || entry.cancel.is_cancelled()
+        {
+            return None;
+        }
+        let availability = self.refresh(entry);
+        if availability == Availability::Unavailable {
+            return None;
+        }
+        Some(Self::legacy_channel(entry, availability))
     }
 
     pub fn has_capability(&self, machine_id: Uuid, capability: &str) -> bool {
@@ -2063,6 +2160,8 @@ impl Registry {
             reconciled: false,
             capabilities: Vec::new(),
             clock_samples: VecDeque::new(),
+            legacy_go_account: None,
+            legacy_go_suppressed: false,
         };
         self.refresh(&mut entry);
         entries.insert(machine_id, entry);
