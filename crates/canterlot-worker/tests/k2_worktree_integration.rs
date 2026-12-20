@@ -109,7 +109,14 @@ async fn source_movement_leaves_the_accepted_commit_but_changes_worker_facts() {
             assert_ne!(after[1], checkouts[1]);
             assert_eq!(after[0], checkouts[0]);
             assert_eq!(after[2], checkouts[2]);
-            assert_eq!(fx.registrations(), registrations);
+            assert_eq!(
+                fx.registrations(),
+                registrations.replace(
+                    &format!("HEAD {}\nbranch {SOURCE}", fx.accepted),
+                    &format!("HEAD {s_next}\nbranch {SOURCE}")
+                ),
+                "only the reported source HEAD should change"
+            );
             println!(
                 "source race: S={} now={s_next}; T={}; refs={expected:?}",
                 fx.accepted, fx.base
@@ -342,8 +349,10 @@ async fn conflict_and_unavailable_inputs_leave_refs_and_checkouts_intact() {
             assert!(!git_output(&fx.repo, &["cat-file", "-e", &absent]).status.success());
             for input in [&unrelated, &absent] {
                 let refused = git_output(&fx.repo, &["merge-tree", "--write-tree", input, &fx.accepted]);
-                assert!(refused.status.code().is_some_and(|code| code > 1), "{refused:?}");
+                // Код 1 встречается и без прогноза. У конфликта есть дерево и список путей.
+                assert!(refused.status.code().is_some_and(|code| code != 0), "{refused:?}");
                 assert!(refused.stdout.is_empty(), "{refused:?}");
+                assert!(!refused.stderr.is_empty(), "{refused:?}");
                 assert_eq!(fx.refs(), refs);
                 assert_eq!(fx.registrations(), registrations);
                 assert_eq!(fx.checkouts(&[&target_writer]), checkouts);
