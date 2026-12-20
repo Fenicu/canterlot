@@ -14,7 +14,7 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use super::{
-    ApplyView, LatestRelease, UpdaterView, UpdatesView,
+    ApplyStateView, ApplyView, LatestRelease, RunView, UpdaterView, UpdatesView,
     updater_client::{ApplyOutcome, ClientError, Updater},
 };
 use crate::{
@@ -194,12 +194,24 @@ impl Checker {
         .fetch_one(&self.pool)
         .await?;
         let updater = if self.deployment == DeploymentKind::Compose {
-            self.updater.view().await
+            let view = self.updater.view().await;
+            if let Err(error) = self.reconcile_requests(&view).await {
+                tracing::warn!(
+                    kind = "hub_release_apply_reconcile",
+                    error = %crate::dberr::describe(&error),
+                    "update request bindings were not reconciled"
+                );
+            }
+            view
         } else {
             UpdaterView {
                 available: false,
                 reason: Some("not_enabled".to_owned()),
                 run: None,
+                revision: None,
+                current: None,
+                last: None,
+                observed_at: None,
             }
         };
         Ok(UpdatesView {
@@ -243,9 +255,13 @@ impl Checker {
                 Begin::Conflict => return Err(ApplyError::IdempotencyConflict),
                 Begin::New => {
                     self.check_target(version).await?;
+                    // Номер хода выделяется и сохраняется в ключе до любого вызова обновлялки.
+                    let reserved_run_id = Uuid::now_v7().to_string();
                     let pending = serde_json::json!({
                         "request_id": request_id,
                         "version": version,
+                        "run_id": reserved_run_id,
+                        "confirmed": false,
                     });
                     if idempotency::record(
                         &mut conn,
@@ -259,7 +275,9 @@ impl Checker {
                     .await?
                     {
                         drop(conn);
-                        return self.dispatch(owner_id, key, version, &request_id).await;
+                        return self
+                            .dispatch(owner_id, key, version, &request_id, &reserved_run_id)
+                            .await;
                     }
                 }
             }
@@ -279,8 +297,9 @@ impl Checker {
         Ok(())
     }
 
-    /// Повтор по сохранённому ответу: готовый ход отдаётся как есть, неотправленная
-    /// заявка уходит снова с тем же `request_id`.
+    /// Повтор по сохранённому ответу: подтверждённая связь отдаётся как есть,
+    /// неотправленная заявка уходит снова с тем же `request_id` и выделенным `run_id`,
+    /// а старая неполная связь после наблюдения чужого хода требует сверки.
     async fn replay(
         &self,
         response: serde_json::Value,
@@ -289,10 +308,22 @@ impl Checker {
         version: &str,
         request_id: &str,
     ) -> Result<ApplyView, ApplyError> {
-        if let Some(run_id) = response.get("run_id").and_then(serde_json::Value::as_str) {
+        if is_confirmed(&response) {
+            let Some(run_id) = response.get("run_id").and_then(serde_json::Value::as_str) else {
+                return Err(ApplyError::Corrupt);
+            };
             return Ok(ApplyView {
                 run_id: run_id.to_owned(),
             });
+        }
+        if response
+            .get("ambiguous")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        {
+            // Старая сторона могла принять заявку, а локальная связь неполна:
+            // повторять её нельзя, пока владелец не сверит исход по месту.
+            return Err(ApplyError::Updater(ClientError::Unavailable));
         }
         let Some(stored) = response
             .get("request_id")
@@ -305,7 +336,22 @@ impl Checker {
         }
         // Заявка ждала повтора: цель могла устареть, пока шёл чужой ход или лежал хаб.
         self.check_target(version).await?;
-        self.dispatch(owner_id, key, version, request_id).await
+        let reserved = match response.get("run_id").and_then(serde_json::Value::as_str) {
+            Some(run_id) => run_id.to_owned(),
+            None => {
+                let reserved = Uuid::now_v7().to_string();
+                let updated = serde_json::json!({
+                    "request_id": request_id,
+                    "version": version,
+                    "run_id": reserved,
+                    "confirmed": false,
+                });
+                self.store_binding(owner_id, key, &updated).await?;
+                reserved
+            }
+        };
+        self.dispatch(owner_id, key, version, request_id, &reserved)
+            .await
     }
 
     async fn dispatch(
@@ -314,16 +360,27 @@ impl Checker {
         key: &str,
         version: &str,
         request_id: &str,
+        reserved_run_id: &str,
     ) -> Result<ApplyView, ApplyError> {
         match self
             .updater
-            .apply(version, env!("CARGO_PKG_VERSION"), request_id)
+            .apply_with_reservation(
+                version,
+                env!("CARGO_PKG_VERSION"),
+                request_id,
+                reserved_run_id,
+            )
             .await
         {
             Ok(ApplyOutcome::Started { run_id }) => {
-                let view = ApplyView { run_id };
-                self.store_response(owner_id, key, &view).await;
-                Ok(view)
+                let stored = serde_json::json!({
+                    "request_id": request_id,
+                    "version": version,
+                    "run_id": run_id,
+                    "confirmed": true,
+                });
+                self.store_binding(owner_id, key, &stored).await?;
+                Ok(ApplyView { run_id })
             }
             Ok(ApplyOutcome::Refused { code, detail }) => {
                 // «Уже идёт» ничего не запустило: заявка остаётся, чтобы повтор после
@@ -344,21 +401,15 @@ impl Checker {
         }
     }
 
-    async fn store_response(&self, owner_id: Uuid, key: &str, view: &ApplyView) {
-        let response = serde_json::to_value(view).expect("apply view is JSON");
-        let stored = match self.pool.acquire().await {
-            Ok(mut conn) => idempotency::update_response(&mut conn, owner_id, key, &response)
-                .await
-                .map_err(|error| crate::dberr::describe(&error)),
-            Err(error) => Err(crate::dberr::describe(&error)),
-        };
-        if let Err(error) = stored {
-            tracing::warn!(
-                kind = "hub_release_apply_key",
-                error = %error,
-                "update started but its idempotency response was not stored"
-            );
-        }
+    async fn store_binding(
+        &self,
+        owner_id: Uuid,
+        key: &str,
+        response: &serde_json::Value,
+    ) -> Result<(), ApplyError> {
+        let mut conn = self.pool.acquire().await?;
+        idempotency::update_response(&mut conn, owner_id, key, response).await?;
+        Ok(())
     }
 
     async fn forget_pending(&self, owner_id: Uuid, key: &str) {
@@ -375,6 +426,171 @@ impl Checker {
                 "refused update left its idempotency key behind"
             );
         }
+    }
+
+    /// Сверяет незавершённые связи с наблюдёнными ходами по `request_id`/`run_id`,
+    /// а не по цели и времени. Чтение только сохраняет факт связи и никогда не посылает apply.
+    async fn reconcile_requests(&self, view: &UpdaterView) -> Result<(), sqlx::Error> {
+        let rows: Vec<(Uuid, String, serde_json::Value)> = sqlx::query_as(
+            "select owner_id, key, response from idempotency_keys
+              where operation = $1",
+        )
+        .bind(OPERATION_APPLY)
+        .fetch_all(&self.pool)
+        .await?;
+        let candidates: Vec<&RunView> =
+            [view.run.as_ref(), view.current.as_ref(), view.last.as_ref()]
+                .into_iter()
+                .flatten()
+                .collect();
+        for (owner_id, key, mut response) in rows {
+            if is_confirmed(&response) {
+                continue;
+            }
+            let Some(request_id) = response
+                .get("request_id")
+                .and_then(serde_json::Value::as_str)
+            else {
+                continue;
+            };
+            let matching = candidates
+                .iter()
+                .find(|run| run.request_id.as_deref() == Some(request_id));
+            let mut changed = false;
+            if let Some(run) = matching {
+                response["run_id"] = serde_json::json!(run.id);
+                response["confirmed"] = serde_json::json!(true);
+                if let Some(object) = response.as_object_mut() {
+                    object.remove("ambiguous");
+                }
+                changed = true;
+            } else if !is_explicit_pending(&response) && !candidates.is_empty() {
+                // Связь старого образца без подтверждения: наблюдённый ход не называет
+                // наш request_id, поэтому тождество по цели и времени не восстанавливаем.
+                if response
+                    .get("ambiguous")
+                    .and_then(serde_json::Value::as_bool)
+                    != Some(true)
+                {
+                    response["ambiguous"] = serde_json::json!(true);
+                    changed = true;
+                }
+            }
+            if changed {
+                let mut conn = self.pool.acquire().await?;
+                idempotency::update_response(&mut conn, owner_id, &key, &response).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Адресное чтение состояния заявки с ревизией, текущей и последней операциями
+    /// и серверной нижней оценкой прошедшего времени.
+    pub async fn request_state(
+        &self,
+        owner_id: Uuid,
+        address: &str,
+    ) -> Result<Option<ApplyStateView>, sqlx::Error> {
+        let row: Option<(String, serde_json::Value, DateTime<Utc>)> = sqlx::query_as(
+            "select key, response, created_at from idempotency_keys
+              where owner_id = $1 and operation = $2
+                and (response->>'request_id' = $3 or response->>'run_id' = $3)
+              order by created_at desc limit 1",
+        )
+        .bind(owner_id)
+        .bind(OPERATION_APPLY)
+        .bind(address)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((_, response, created_at)) = row else {
+            return Ok(None);
+        };
+        let updater = if self.deployment == DeploymentKind::Compose {
+            let view = self.updater.view().await;
+            if let Err(error) = self.reconcile_requests(&view).await {
+                tracing::warn!(
+                    kind = "hub_release_apply_reconcile",
+                    error = %crate::dberr::describe(&error),
+                    "update request bindings were not reconciled"
+                );
+            }
+            view
+        } else {
+            UpdaterView {
+                available: false,
+                reason: Some("not_enabled".to_owned()),
+                run: None,
+                revision: None,
+                current: None,
+                last: None,
+                observed_at: None,
+            }
+        };
+        let now = Utc::now();
+        let request_id = response
+            .get("request_id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(address)
+            .to_owned();
+        let version = response
+            .get("version")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let confirmed = is_confirmed(&response);
+        let ambiguous = response
+            .get("ambiguous")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+        let state = if ambiguous {
+            "ambiguous"
+        } else if confirmed {
+            "confirmed"
+        } else if response
+            .get("run_id")
+            .and_then(serde_json::Value::as_str)
+            .is_some()
+        {
+            "reserved"
+        } else {
+            "pending"
+        };
+        let reserved_run_id = response
+            .get("run_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let run_id = if confirmed {
+            reserved_run_id.clone()
+        } else {
+            None
+        };
+        let matched = [
+            updater.current.as_ref(),
+            updater.last.as_ref(),
+            updater.run.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|run| {
+            run_id.as_deref() == Some(run.id.as_str())
+                || run.request_id.as_deref() == Some(request_id.as_str())
+        });
+        let revision = matched.and_then(|run| run.revision).or(updater.revision);
+        let elapsed_seconds = now.signed_duration_since(created_at).num_seconds().max(0) as u64;
+        Ok(Some(ApplyStateView {
+            request_id,
+            version,
+            revision,
+            state: state.to_owned(),
+            run_id,
+            reserved_run_id,
+            current: updater.current,
+            last: updater.last,
+            requested_at: wire(created_at),
+            observed_at: wire(now),
+            elapsed_seconds,
+            elapsed_source: "hub_request_registered".to_owned(),
+        }))
     }
 
     /// Проверка при старте: только если прошлая была больше периода назад.
@@ -780,6 +996,26 @@ fn notes(text: &str) -> String {
         end -= 1;
     }
     text[..end].trim_end().to_owned()
+}
+
+fn is_confirmed(response: &serde_json::Value) -> bool {
+    match response
+        .get("confirmed")
+        .and_then(serde_json::Value::as_bool)
+    {
+        Some(confirmed) => confirmed,
+        None => response
+            .get("run_id")
+            .and_then(serde_json::Value::as_str)
+            .is_some(),
+    }
+}
+
+fn is_explicit_pending(response: &serde_json::Value) -> bool {
+    response
+        .get("confirmed")
+        .and_then(serde_json::Value::as_bool)
+        == Some(false)
 }
 
 /// Сжатый вид выпуска для журнала проверки.
