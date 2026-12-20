@@ -514,8 +514,8 @@ impl Fixture {
     }
 
     pub async fn assert_report(&self, delegate: &Delegate, turn: &Turn, block: Uuid, text: &str) {
-        let matches: Vec<(Uuid, String, String)> = sqlx::query_as(
-            "select b.block_id,b.content,b.state from runs r join blocks b
+        let matches: Vec<(Uuid, String, String, i32)> = sqlx::query_as(
+            "select b.block_id,b.content,b.state,r.finish_count from runs r join blocks b
              on b.execution_id=r.execution_id and b.input_command_id=r.input_command_id
              where r.conversation_id=$1 and r.execution_id=$2 and r.input_command_id=$3
                and r.finished_at is not null and b.kind='text'",
@@ -526,14 +526,29 @@ impl Fixture {
         .fetch_all(&self.pool)
         .await
         .unwrap();
-        assert_eq!(matches, [(block, text.to_owned(), "final".into())]);
+        assert_eq!(matches, [(block, text.to_owned(), "final".into(), 1)]);
     }
 
     pub async fn settle(&self, delegate: &Delegate) -> DateTime<Utc> {
-        // Первый пересчёт фиксирует начало покоя. Второй доходит до границы тишины.
-        let now = self.clock().await;
-        let quiet_at = now + TimeDelta::seconds(5);
-        self.refresh_at(delegate, now).await;
+        // Время конца синтетического хода считается от его начала и записанной длительности.
+        let (at, slot): (DateTime<Utc>, String) = sqlx::query_as(
+            "select greatest(clock_timestamp(),r.finished_at,e.last_event_at),q.run_slot
+             from runs r join executions e on e.id=r.execution_id
+             join queue_state q on q.conversation_id=r.conversation_id
+             where r.input_command_id=$1 and e.id=$2 and r.finished_at is not null",
+        )
+        .bind(delegate.input_command)
+        .bind(delegate.execution)
+        .fetch_one(&self.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            slot, "free",
+            "the completed turn must release its input slot"
+        );
+        let quiet = TimeDelta::from_std(ActivityConfig::default().idle_quiet).unwrap();
+        let quiet_at = at + quiet;
+        self.refresh_at(delegate, at).await;
         self.refresh_at(delegate, quiet_at).await;
         quiet_at
     }
