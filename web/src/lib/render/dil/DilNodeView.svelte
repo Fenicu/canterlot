@@ -11,6 +11,7 @@
     gap,
     gridColumns,
     gridSpan,
+    hasFrame,
     iconByName,
     numberAttr,
     numericText,
@@ -95,10 +96,10 @@
   {#if element.tag === 'box'}
     <div
       class="box {backgroundClass(stringAttr(element, 'background'))} {radiusClass(stringAttr(element, 'radius'))} {colorClass(stringAttr(element, 'color'))} {rowAlignClass(stringAttr(element, 'align'))} {rowJustifyClass(stringAttr(element, 'justify'))}"
-      class:has-frame={boolAttr(element, 'border') || backgroundClass(stringAttr(element, 'background')) !== ''}
+      class:has-frame={hasFrame(element)}
       data-dil="box"
       style:--dil-gap={gap(numberAttr(element, 'gap'))}
-      style:--dil-pad={padding(numberAttr(element, 'padding'), depth)}
+      style:--dil-pad={padding(numberAttr(element, 'padding'), depth, hasFrame(element))}
     >
       {#each element.children as child, index (index)}
         <DilNodeView controls={controls} node={child} state={stateValues} depth={depth + 1} {groupValue} {inSvg} />
