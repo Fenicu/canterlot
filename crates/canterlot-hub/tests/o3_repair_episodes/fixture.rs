@@ -143,7 +143,7 @@ impl Fixture {
             },
             context,
             worker,
-            workdir: workdir,
+            workdir,
         };
         fixture.board = fixture.start_board(seed.conversation_id).await;
         fixture
