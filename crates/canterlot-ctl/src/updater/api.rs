@@ -34,6 +34,8 @@ struct ApplyRequest {
     version: String,
     hub_version: String,
     request_id: String,
+    #[serde(default)]
+    run_id: Option<String>,
 }
 
 pub fn bind_socket(path: &Path) -> Result<UnixListener, CtlError> {
@@ -108,12 +110,22 @@ async fn handle(
                 eprintln!("updater: apply refused: bad_request: body is not the frozen schema");
                 return Ok(code(StatusCode::BAD_REQUEST, "bad_request"));
             };
-            if !crate::updater::serve::valid_request_id(&request.request_id) {
-                eprintln!("updater: apply refused: bad_request: request_id");
+            if !crate::updater::serve::valid_request_id(&request.request_id)
+                || request
+                    .run_id
+                    .as_deref()
+                    .is_some_and(|run_id| !crate::updater::serve::valid_request_id(run_id))
+            {
+                eprintln!("updater: apply refused: bad_request: request_id or run_id");
                 return Ok(code(StatusCode::BAD_REQUEST, "bad_request"));
             }
             match serve
-                .apply(&request.version, &request.hub_version, &request.request_id)
+                .apply_reserved(
+                    &request.version,
+                    &request.hub_version,
+                    &request.request_id,
+                    request.run_id.as_deref(),
+                )
                 .await
             {
                 Ok(accepted) => Ok(json(StatusCode::ACCEPTED, &accepted)),

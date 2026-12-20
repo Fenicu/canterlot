@@ -103,10 +103,17 @@ fn default_schema() -> u32 {
     SCHEMA
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+fn default_revision() -> u64 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunRecord {
     #[serde(default = "default_schema")]
     pub schema: u32,
+    /// Monotonic revision of the stored run record; it grows only when the visible record changes.
+    #[serde(default = "default_revision")]
+    pub revision: u64,
     pub id: String,
     /// Установленная версия на момент запроса.
     pub from: String,
@@ -143,12 +150,41 @@ pub struct RunRecord {
     pub started_at: DateTime<Utc>,
     #[serde(default)]
     pub finished_at: Option<DateTime<Utc>>,
+    /// Previous settled run kept next to the current one so the owner can recover it after losing local state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<Box<RunRecord>>,
 }
+
+impl PartialEq for RunRecord {
+    fn eq(&self, other: &Self) -> bool {
+        // Revision is storage bookkeeping, not part of the run identity compared by callers.
+        self.schema == other.schema
+            && self.id == other.id
+            && self.from == other.from
+            && self.target == other.target
+            && self.request_id == other.request_id
+            && self.state == other.state
+            && self.phase == other.phase
+            && self.files_replaced == other.files_replaced
+            && self.repositories == other.repositories
+            && self.helper == other.helper
+            && self.steps == other.steps
+            && self.outcome == other.outcome
+            && self.error_code == other.error_code
+            && self.sticky_no_restore == other.sticky_no_restore
+            && self.started_at == other.started_at
+            && self.finished_at == other.finished_at
+            && self.previous == other.previous
+    }
+}
+
+impl Eq for RunRecord {}
 
 impl RunRecord {
     pub fn new(id: impl Into<String>, from: impl Into<String>, target: impl Into<String>) -> Self {
         Self {
             schema: SCHEMA,
+            revision: default_revision(),
             id: id.into(),
             from: from.into(),
             target: target.into(),
@@ -164,6 +200,7 @@ impl RunRecord {
             sticky_no_restore: false,
             started_at: Utc::now(),
             finished_at: None,
+            previous: None,
         }
     }
 
@@ -201,9 +238,35 @@ pub fn load(state: &Path) -> Result<Option<RunRecord>, CtlError> {
 }
 
 /// Атомарная замена: временный файл рядом, fsync, rename, fsync каталога.
+/// Ревизия растёт только при изменении самой записи, чтобы повторное чтение могло отличить старый снимок.
 pub fn save(state: &Path, record: &RunRecord) -> Result<(), CtlError> {
     fs::create_dir_all(state)?;
-    let bytes = serde_json::to_vec_pretty(record)?;
+    let stored = match load(state) {
+        Ok(record) => record,
+        Err(err) => {
+            // Повреждённую запись нельзя молча считать прежней: новая ревизия всё равно должна быть выше.
+            eprintln!("updater: previous run record is unreadable: {err}");
+            None
+        }
+    };
+    let mut out = record.clone();
+    match stored {
+        Some(previous) => {
+            let mut probe = out.clone();
+            probe.revision = previous.revision;
+            if probe != previous {
+                out.revision = out.revision.max(previous.revision.saturating_add(1));
+            } else {
+                out.revision = previous.revision;
+            }
+        }
+        None => {
+            if out.revision == 0 {
+                out.revision = default_revision();
+            }
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(&out)?;
     crate::fsx::write_atomic_mode(&run_path(state), &bytes, 0o600)
 }
 
@@ -232,10 +295,16 @@ pub fn append_log(state: &Path, id: &str, text: &str) -> Result<(), CtlError> {
     crate::fsx::write_atomic_mode(&path, &kept, 0o600)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct RequestEntry {
-    id: String,
-    run: String,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestBinding {
+    pub id: String,
+    pub run: String,
+    /// Immutable requested target stored together with the run binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// Hub version observed when the request was first accepted, kept as evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_version: Option<String>,
 }
 
 fn requests_path(state: &Path) -> PathBuf {
@@ -245,25 +314,107 @@ fn requests_path(state: &Path) -> PathBuf {
 /// Принятый запрос → прогон. Хранится ограниченный хвост: повторная доставка после
 /// перезапуска не должна начинать второй прогон.
 pub fn request_run(state: &Path, request_id: &str) -> Result<Option<String>, CtlError> {
+    Ok(request_binding(state, request_id)?.map(|entry| entry.run))
+}
+
+/// Полная связь запроса с прогоном и исходным намерением.
+pub fn request_binding(state: &Path, request_id: &str) -> Result<Option<RequestBinding>, CtlError> {
     let entries = load_requests(state)?;
     Ok(entries
         .into_iter()
         .rev()
-        .find(|entry| entry.id == request_id)
-        .map(|entry| entry.run))
+        .find(|entry| entry.id == request_id))
 }
 
+fn current_target_for_run(state: &Path, run_id: &str) -> Option<(String, String)> {
+    load(state)
+        .ok()
+        .flatten()
+        .filter(|record| record.id == run_id)
+        .map(|record| (record.target, record.from))
+}
+
+/// Совместимый вход для прежних вызовов: сохраняет намерение, если текущая запись
+/// подтверждает тот же прогон. Повтор с тем же идентификатором и другим прогоном — ошибка.
 pub fn remember_request(state: &Path, request_id: &str, run_id: &str) -> Result<(), CtlError> {
+    let derived = current_target_for_run(state, run_id);
+    remember_request_inner(
+        state,
+        request_id,
+        run_id,
+        derived.as_ref().map(|(target, _)| target.as_str()),
+        derived.as_ref().map(|(_, hub)| hub.as_str()),
+    )
+}
+
+/// Сохраняет устойчивую связь запроса, неизменного намерения и выделенного прогона до эффекта.
+pub fn remember_request_with_intent(
+    state: &Path,
+    request_id: &str,
+    run_id: &str,
+    target: &str,
+    hub_version: &str,
+) -> Result<(), CtlError> {
+    remember_request_inner(state, request_id, run_id, Some(target), Some(hub_version))
+}
+
+fn remember_request_inner(
+    state: &Path,
+    request_id: &str,
+    run_id: &str,
+    target: Option<&str>,
+    hub_version: Option<&str>,
+) -> Result<(), CtlError> {
     fs::create_dir_all(state)?;
     let mut entries = load_requests(state)?;
-    entries.retain(|entry| entry.id != request_id);
-    entries.push(RequestEntry {
-        id: request_id.to_owned(),
-        run: run_id.to_owned(),
-    });
+    let existing = entries.iter().find(|entry| entry.id == request_id).cloned();
+    let entry = if let Some(existing) = existing {
+        if existing.run != run_id {
+            return Err(CtlError::Other(format!(
+                "request_run_conflict: {request_id} is already bound to {}",
+                existing.run
+            )));
+        }
+        if let (Some(old), Some(new)) = (existing.target.as_deref(), target)
+            && old != new
+        {
+            return Err(CtlError::Other(format!(
+                "request_target_conflict: {request_id} was bound to {old}"
+            )));
+        }
+        let mut entry = existing;
+        if entry.target.is_none() {
+            entry.target = target.map(str::to_owned);
+        }
+        if entry.hub_version.is_none() {
+            entry.hub_version = hub_version.map(str::to_owned);
+        }
+        entry
+    } else {
+        RequestBinding {
+            id: request_id.to_owned(),
+            run: run_id.to_owned(),
+            target: target.map(str::to_owned),
+            hub_version: hub_version.map(str::to_owned),
+        }
+    };
+    entries.retain(|current| current.id != request_id);
+    entries.push(entry);
     if entries.len() > REQUESTS_CAP {
         let extra = entries.len() - REQUESTS_CAP;
         entries.drain(..extra);
+    }
+    let bytes = serde_json::to_vec_pretty(&entries)?;
+    crate::fsx::write_atomic_mode(&requests_path(state), &bytes, 0o600)
+}
+
+/// Убирает связь, созданную неудавшимся сохранением записи прогона; чужой прогон не трогает.
+pub fn forget_request(state: &Path, request_id: &str, run_id: &str) -> Result<(), CtlError> {
+    let mut entries = load_requests(state)?;
+    let before = entries.len();
+    entries.retain(|entry| !(entry.id == request_id && entry.run == run_id));
+    if entries.len() == before {
+        return Ok(());
     }
     let bytes = serde_json::to_vec_pretty(&entries)?;
     crate::fsx::write_atomic_mode(&requests_path(state), &bytes, 0o600)

@@ -47,6 +47,16 @@ pub struct StatusView {
     pub reason: Option<String>,
     pub installed_version: String,
     pub run: Option<RunRecord>,
+    /// Revision of the latest stored run; stale address reads can be rejected by comparing it.
+    pub revision: u64,
+    /// Active operation, when a run is currently being applied.
+    pub current: Option<RunRecord>,
+    /// Previous settled operation preserved when the current run replaced it.
+    pub last: Option<RunRecord>,
+    /// Server time of this snapshot, RFC 3339 with milliseconds.
+    pub observed_at: String,
+    /// The updater understands a hub-reserved `run_id` in `/apply`.
+    pub run_reservation: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -212,13 +222,33 @@ impl Serve {
         let check = self.check();
         let installed = preflight::compose_header_version(self.config.install.join("compose.yaml"))
             .or_else(|| check.installed.clone());
+        let run = record::load(&self.config.state).ok().flatten();
+        let revision = run.as_ref().map_or(0, |record| record.revision);
+        let current = run
+            .as_ref()
+            .filter(|record| record.state.is_active())
+            .cloned();
+        let last = match run.as_ref() {
+            Some(record) if record.state.is_active() => record.previous.as_deref().cloned(),
+            Some(record) => {
+                let mut settled = record.clone();
+                settled.previous = None;
+                Some(settled)
+            }
+            None => None,
+        };
         StatusView {
             available: check.available,
             reason: check.reason.clone(),
             installed_version: installed
                 .map(|version| version.as_str().to_owned())
                 .unwrap_or_default(),
-            run: record::load(&self.config.state).ok().flatten(),
+            run,
+            revision,
+            current,
+            last,
+            observed_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            run_reservation: true,
         }
     }
 
@@ -248,27 +278,33 @@ impl Serve {
         hub_version: &str,
         request_id: &str,
     ) -> Result<ApplyAccepted, Refusal> {
+        self.apply_reserved(version, hub_version, request_id, None)
+            .await
+    }
+
+    /// То же самое с необязательным `run_id`, выделенным хабом до возможного эффекта.
+    pub async fn apply_reserved(
+        self: &Arc<Self>,
+        version: &str,
+        hub_version: &str,
+        request_id: &str,
+        requested_run_id: Option<&str>,
+    ) -> Result<ApplyAccepted, Refusal> {
         if !valid_request_id(request_id) {
             return Err(Refusal::with_detail(
                 codes::UNKNOWN_RELEASE,
                 "bad request_id",
             ));
         }
+        if let Some(run_id) = requested_run_id
+            && !valid_request_id(run_id)
+        {
+            return Err(Refusal::with_detail(codes::UNKNOWN_RELEASE, "bad run_id"));
+        }
         // Идемпотентность важнее всех проверок: повтор доставки того же запроса
         // возвращает прежний прогон и ничего не запускает.
-        if let Some(run_id) = record::request_run(&self.config.state, request_id)
-            .map_err(|_| Refusal::with_detail(codes::UNAVAILABLE, "requests_unreadable"))?
-        {
+        if let Some(run_id) = self.replay_request(request_id, version, hub_version)? {
             return Ok(ApplyAccepted { run_id });
-        }
-        let current = record::load(&self.config.state)
-            .map_err(|_| Refusal::with_detail(codes::UNAVAILABLE, "record_unreadable"))?;
-        if let Some(record) = &current
-            && record.request_id.as_deref() == Some(request_id)
-        {
-            return Ok(ApplyAccepted {
-                run_id: record.id.clone(),
-            });
         }
         let _apply = self
             .apply_lock
@@ -279,15 +315,11 @@ impl Serve {
         };
         // Под блокировкой запись перечитывается: до неё её мог закончить другой процесс,
         // и проверки должны видеть то, что лежит на диске сейчас.
+        if let Some(run_id) = self.replay_request(request_id, version, hub_version)? {
+            return Ok(ApplyAccepted { run_id });
+        }
         let previous = record::load(&self.config.state)
             .map_err(|_| Refusal::with_detail(codes::UNAVAILABLE, "record_unreadable"))?;
-        if let Some(record) = &previous
-            && record.request_id.as_deref() == Some(request_id)
-        {
-            return Ok(ApplyAccepted {
-                run_id: record.id.clone(),
-            });
-        }
         if previous
             .as_ref()
             .is_some_and(|record| record.state.is_active())
@@ -333,7 +365,25 @@ impl Serve {
             }
         };
 
-        let mut run = RunRecord::new(Uuid::now_v7().to_string(), from.as_str(), target.as_str());
+        let run_id = match requested_run_id {
+            Some(run_id) => {
+                if previous.as_ref().is_some_and(|record| {
+                    record.id == run_id && record.request_id.as_deref() != Some(request_id)
+                }) || record::request_run(&self.config.state, request_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|bound| bound != run_id)
+                {
+                    return Err(Refusal::with_detail(
+                        codes::UNKNOWN_RELEASE,
+                        "run_id_conflict",
+                    ));
+                }
+                run_id.to_owned()
+            }
+            None => Uuid::now_v7().to_string(),
+        };
+        let mut run = RunRecord::new(run_id.clone(), from.as_str(), target.as_str());
         run.request_id = Some(request_id.to_owned());
         run.state = State::Applying;
         run.phase = Some("prepared".into());
@@ -341,12 +391,25 @@ impl Serve {
         if retry.is_some_and(|record| record.sticky_no_restore) {
             run.sticky_no_restore = true;
         }
+        if let Some(previous) = &previous {
+            let mut last = (**previous).clone();
+            last.previous = None;
+            run.previous = Some(Box::new(last));
+        }
         run.step(format!("request accepted: target {target}"));
-        record::save(&self.config.state, &run)
-            .map_err(|_| Refusal::with_detail(codes::UNAVAILABLE, "record_write"))?;
-        let run_id = run.id.clone();
-        if record::remember_request(&self.config.state, request_id, &run_id).is_err() {
-            eprintln!("updater: could not remember request {request_id}");
+        // Связь запроса и неизменного намерения с выделенным прогоном сохраняется до
+        // возможного эффекта. Отказ записи не запускает подготовку helper-а.
+        record::remember_request_with_intent(
+            &self.config.state,
+            request_id,
+            &run_id,
+            target.as_str(),
+            hub_version,
+        )
+        .map_err(|_| Refusal::with_detail(codes::UNAVAILABLE, "request_binding_write"))?;
+        if record::save(&self.config.state, &run).is_err() {
+            let _ = record::forget_request(&self.config.state, request_id, &run_id);
+            return Err(Refusal::with_detail(codes::UNAVAILABLE, "record_write"));
         }
         let this = self.clone();
         let target = target.clone();
@@ -356,6 +419,76 @@ impl Serve {
                 .await;
         });
         Ok(ApplyAccepted { run_id: accepted })
+    }
+
+    /// Повтор уже принятого запроса: проверяет неизменность цели и не даёт переназначить
+    /// связь другому прогону или принять старую неполную связь за подтверждение.
+    fn replay_request(
+        &self,
+        request_id: &str,
+        version: &str,
+        hub_version: &str,
+    ) -> Result<Option<String>, Refusal> {
+        let current = record::load(&self.config.state)
+            .map_err(|_| Refusal::with_detail(codes::UNAVAILABLE, "record_unreadable"))?;
+        if let Some(binding) = record::request_binding(&self.config.state, request_id)
+            .map_err(|_| Refusal::with_detail(codes::UNAVAILABLE, "requests_unreadable"))?
+        {
+            let target = binding.target.clone().or_else(|| {
+                current
+                    .as_ref()
+                    .filter(|record| {
+                        record.id == binding.run && record.request_id.as_deref() == Some(request_id)
+                    })
+                    .map(|record| record.target.clone())
+            });
+            match target.as_deref() {
+                Some(target) if target == version => {
+                    if binding.target.is_none() {
+                        let _ = record::remember_request_with_intent(
+                            &self.config.state,
+                            request_id,
+                            &binding.run,
+                            version,
+                            hub_version,
+                        );
+                    }
+                    return Ok(Some(binding.run));
+                }
+                Some(_) => {
+                    return Err(Refusal::with_detail(
+                        codes::UNKNOWN_RELEASE,
+                        "request_intent_conflict",
+                    ));
+                }
+                None => {
+                    return Err(Refusal::with_detail(
+                        codes::UNAVAILABLE,
+                        "request_link_requires_reconciliation",
+                    ));
+                }
+            }
+        }
+        if let Some(record) =
+            current.filter(|record| record.request_id.as_deref() == Some(request_id))
+        {
+            if record.target != version {
+                return Err(Refusal::with_detail(
+                    codes::UNKNOWN_RELEASE,
+                    "request_intent_conflict",
+                ));
+            }
+            record::remember_request_with_intent(
+                &self.config.state,
+                request_id,
+                &record.id,
+                version,
+                hub_version,
+            )
+            .map_err(|_| Refusal::with_detail(codes::UNAVAILABLE, "request_binding_write"))?;
+            return Ok(Some(record.id));
+        }
+        Ok(None)
     }
 
     /// Синхронная часть: скачивание, проверка, окружение, место, compose config.
