@@ -2833,10 +2833,10 @@ pub(crate) async fn stored_provider(
             .next(),
     )
 }
-fn legacy_testkit_db_fallback(channel: &LegacyControlChannel) -> bool {
+fn legacy_testkit_db_fallback(_channel: &LegacyControlChannel) -> bool {
     #[cfg(feature = "testkit")]
     {
-        channel.testkit_legacy_db_fallback && channel.report_scopes.is_none()
+        _channel.testkit_legacy_db_fallback && _channel.report_scopes.is_none()
     }
     #[cfg(not(feature = "testkit"))]
     {

@@ -719,7 +719,8 @@ impl WorkerControl for HubGrpc {
                         served_fast = 0;
                         service_turn = 0;
                     }
-                    _ => {}
+                    #[cfg(feature = "fault-injection")]
+                    Next::Fault(_) => {}
                 }
                 if fast_turns >= FAST_BUDGET {
                     fast_turns = 0;
