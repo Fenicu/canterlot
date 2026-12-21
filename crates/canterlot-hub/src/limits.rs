@@ -26,7 +26,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use prost::Message;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sqlx::{Acquire, PgConnection, PgPool, Row};
+use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
 
 /// Допустимое опережение часов машины: более позднее показание прижимается к now,
@@ -3008,8 +3008,7 @@ pub(crate) async fn legacy_queued_delivery_allowed(
     }
     let legacy_db_scope = channel.report_scopes.is_none();
     let bounded = async {
-        let mut conn = pool.acquire().await?;
-        let mut tx = conn.begin().await?;
+        let mut tx = crate::db::begin(pool).await?;
         sqlx::query("set local lock_timeout = '20ms'")
             .execute(&mut *tx)
             .await?;
