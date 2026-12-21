@@ -323,12 +323,19 @@ async fn dispatch(
     stale_after: Duration,
     authority: &Arc<dyn crate::go_named::NamedAuthority>,
 ) {
-    let machine: Result<Uuid, _> =
-        sqlx::query_scalar("select machine_id from conversations where id = $1")
-            .bind(conversation)
-            .fetch_one(pool)
-            .await;
-    if let Ok(machine) = machine {
+    // Без ожидающего ввода и неприменённых настроек выдача ничего не изменит.
+    // Не занимаем очередь этим запуском: иначе чтение квоты под очередью задержит
+    // журнальные квитанции, пока внешняя блокировка держит таблицу пар.
+    let work: Result<(Uuid, bool), _> = sqlx::query_as(
+        "select c.machine_id,
+                exists(select 1 from inputs i where i.conversation_id = c.id and i.state = 'queued')
+                or c.pending_settings <> '{}'::jsonb
+           from conversations c where c.id = $1",
+    )
+    .bind(conversation)
+    .fetch_one(pool)
+    .await;
+    if let Ok((machine, true)) = work {
         let restore_generation: Option<Uuid> =
             sqlx::query_scalar("select restore_generation from installation")
                 .fetch_optional(pool)
