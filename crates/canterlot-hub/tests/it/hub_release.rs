@@ -1829,3 +1829,187 @@ async fn review_addressed_a_does_not_inherit_b_revision_or_result() {
     );
     assert!(later["current"].is_null(), "A inherited B current: {later}");
 }
+#[tokio::test]
+async fn review_stale_get_does_not_overwrite_confirmed_observation() {
+    use canterlot_hub::updates::discovery::ReconcileGate;
+    let fake = crate::support::updater::FakeUpdater::start().await;
+    let pool = testkit::db().await;
+    let latest = next_version();
+    set_release(&pool, &latest).await;
+    let seed_router = owner_router(&pool, updater_checker(&pool, fake.socket())).await;
+    let owner = TestClient::in_process(seed_router).as_owner();
+    fake.drop_response(true);
+    let lost = owner
+        .send(
+            axum::http::Method::POST,
+            APPLY,
+            Some("stale-get"),
+            Some(json!({"version": latest})),
+        )
+        .await;
+    assert_eq!(lost.status, 409);
+    let request_id = fake.apply_requests()[0]["request_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fake.drop_response(false);
+
+    let run_with = |revision: u64| {
+        let mut run = crate::support::updater::run("done", true);
+        run["id"] = json!("run-1");
+        run["from"] = json!(env!("CARGO_PKG_VERSION"));
+        run["target"] = json!(latest);
+        run["request_id"] = json!(request_id);
+        run["revision"] = json!(revision);
+        json!({
+            "available": true,
+            "reason": null,
+            "installed_version": latest,
+            "run": run.clone(),
+            "revision": revision,
+            "last": run,
+        })
+    };
+    fake.set_status(run_with(7));
+    let gate = ReconcileGate {
+        entered: Arc::new(tokio::sync::Notify::new()),
+        release: Arc::new(tokio::sync::Notify::new()),
+    };
+    let checker = Arc::new(
+        Checker::new(
+            pool.clone(),
+            &UpdatesConfig {
+                check: true,
+                ..Default::default()
+            },
+            DeploymentKind::Compose,
+        )
+        .with_updater_socket(fake.socket())
+        .with_reconcile_gate(gate.clone()),
+    );
+    let router = owner_router(&pool, checker).await;
+    let entered = gate.entered.clone();
+    let release = gate.release.clone();
+    let stale = tokio::spawn(async move {
+        let owner = TestClient::in_process(router).as_owner();
+        owner
+            .send(axum::http::Method::GET, "/api/v1/hub-release", None, None)
+            .await
+    });
+    entered.notified().await;
+
+    fake.set_status(run_with(8));
+    let fresh_router = owner_router(&pool, updater_checker(&pool, fake.socket())).await;
+    let fresh = TestClient::in_process(fresh_router).as_owner();
+    let confirmed = fresh
+        .send(
+            axum::http::Method::GET,
+            &format!("/api/v1/hub-release/requests/{request_id}"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(confirmed.status, 200);
+    assert_eq!(confirmed.json::<Value>()["revision"], 8);
+    release.notify_one();
+    let stale = stale.await.unwrap();
+    assert_eq!(stale.status, 200);
+    let stored: Value =
+        sqlx::query_scalar("select response from idempotency_keys where key = 'stale-get'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stored["confirmed"], true);
+    assert_eq!(stored["run_id"], "run-1");
+    assert_eq!(
+        stored["observed_run"]["revision"], 8,
+        "stale GET overwrote: {stored}"
+    );
+}
+
+#[tokio::test]
+async fn review_reconcile_requires_target_and_reserved_identity() {
+    // Несовпадающая цель не подтверждает старую неполную запись.
+    let fake = crate::support::updater::FakeUpdater::start().await;
+    let pool = testkit::db().await;
+    let latest = next_version();
+    set_release(&pool, &latest).await;
+    let router = owner_router(&pool, updater_checker(&pool, fake.socket())).await;
+    let request_id = insert_legacy_pending(&pool, "target-mismatch", &latest).await;
+    let mut wrong_target = crate::support::updater::run("done", true);
+    wrong_target["id"] = json!("run-1");
+    wrong_target["from"] = json!(env!("CARGO_PKG_VERSION"));
+    wrong_target["target"] = json!("0.0.1");
+    wrong_target["request_id"] = json!(request_id);
+    fake.set_status(crate::support::updater::status(wrong_target));
+    let owner = TestClient::in_process(router).as_owner();
+    let replay = owner
+        .send(
+            axum::http::Method::POST,
+            APPLY,
+            Some("target-mismatch"),
+            Some(json!({"version": latest})),
+        )
+        .await;
+    assert_eq!(replay.status, 409, "{:?}", replay.body);
+    assert_eq!(replay.json::<Value>()["error"]["code"], "unavailable");
+    assert!(fake.apply_requests().is_empty());
+    let stored: Value =
+        sqlx::query_scalar("select response from idempotency_keys where key = 'target-mismatch'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(stored["run_id"].is_null(), "{stored}");
+
+    // Поддерживаемая обновлялка с выделенным run_id не подтверждается чужим номером.
+    let fake = crate::support::updater::FakeUpdater::start().await;
+    fake.set_status(json!({
+        "available": true,
+        "reason": null,
+        "installed_version": latest,
+        "run": null,
+        "run_reservation": true,
+    }));
+    let pool = testkit::db().await;
+    set_release(&pool, &latest).await;
+    let router = owner_router(&pool, updater_checker(&pool, fake.socket())).await;
+    let owner = TestClient::in_process(router).as_owner();
+    fake.drop_response(true);
+    let lost = owner
+        .send(
+            axum::http::Method::POST,
+            APPLY,
+            Some("reserved-mismatch"),
+            Some(json!({"version": latest})),
+        )
+        .await;
+    assert_eq!(lost.status, 409);
+    let request_id = fake.apply_requests()[0]["request_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fake.drop_response(false);
+    let mut other_run = crate::support::updater::run("done", true);
+    other_run["id"] = json!("unrelated-run-id");
+    other_run["from"] = json!(env!("CARGO_PKG_VERSION"));
+    other_run["target"] = json!(latest);
+    other_run["request_id"] = json!(request_id);
+    fake.set_status(crate::support::updater::status(other_run));
+    let fresh = owner_router(&pool, updater_checker(&pool, fake.socket())).await;
+    let fresh = TestClient::in_process(fresh).as_owner();
+    let replay = fresh
+        .send(
+            axum::http::Method::POST,
+            APPLY,
+            Some("reserved-mismatch"),
+            Some(json!({"version": latest})),
+        )
+        .await;
+    assert_eq!(replay.status, 409, "{:?}", replay.body);
+    assert_eq!(replay.json::<Value>()["error"]["code"], "unavailable");
+    assert_eq!(
+        fake.apply_requests().len(),
+        1,
+        "mismatched reserved run resent apply"
+    );
+}

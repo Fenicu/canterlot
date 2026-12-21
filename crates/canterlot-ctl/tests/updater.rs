@@ -3694,3 +3694,64 @@ async fn review_evicted_request_cannot_restart_after_64_runs() {
         "evicted request restarted work over the current record"
     );
 }
+
+#[tokio::test]
+async fn review_post_rename_sync_uncertainty_resumes_once() {
+    let install = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let run_dir = tempfile::tempdir().unwrap();
+    write_install(install.path());
+    let server = ReleaseServer::start("1.1.0", &release_files("1.1.0")).await;
+    let fake = FakeDocker::new();
+    script_stack(&fake, install.path());
+    let serve = ready_serve(
+        &fake,
+        install.path(),
+        state.path(),
+        server.source.clone(),
+        run_dir.path(),
+    )
+    .await;
+    record::remember_request_with_intent(
+        state.path(),
+        "req-sync-uncertain",
+        "run-sync-uncertain",
+        "1.1.0",
+        "1.0.0",
+    )
+    .unwrap();
+    canterlot_ctl::fsx::fail_next_atomic_parent_sync_for("requests_ledger.json");
+    let failed = serve
+        .apply_reserved(
+            "1.1.0",
+            "1.0.0",
+            "req-sync-uncertain",
+            Some("run-sync-uncertain"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(failed.code, "unavailable", "{failed:?}");
+    assert_eq!(failed.detail.as_deref(), Some("request_binding_write"));
+    let saved = run_record::load(state.path()).unwrap().unwrap();
+    assert_eq!(saved.id, "run-sync-uncertain");
+    assert!(saved.helper.is_none());
+    assert!(fake.calls_starting(&["run", "-d"]).is_empty());
+    assert!(fake.calls_starting(&["pull"]).is_empty());
+
+    let replay = serve
+        .apply_reserved(
+            "1.1.0",
+            "1.0.0",
+            "req-sync-uncertain",
+            Some("run-sync-uncertain"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay.run_id, "run-sync-uncertain");
+    serve.wait_prepared(&replay.run_id).await;
+    assert_eq!(fake.calls_starting(&["run", "-d"]).len(), 1);
+    assert_eq!(fake.calls_starting(&["pull"]).len(), 1);
+    let after = run_record::load(state.path()).unwrap().unwrap();
+    assert_eq!(after.id, "run-sync-uncertain");
+    assert!(after.helper.is_some());
+}
