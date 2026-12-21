@@ -922,6 +922,18 @@ async fn http_conversion_confirm_publishes_evidence_and_suppresses_connected_wor
     let connection_a = wait_legacy_discovery(&hub, &pool, machine_a.machine_id, "legacy-a").await;
     wait_status(&mut status_a, false).await;
 
+    // Первое обнаружение пары уже публикует событие. Проверяем последующие события перевода.
+    let scope = format!("owner:{owner}:conversations");
+    let discovery_seq: i64 =
+        sqlx::query_scalar("select coalesce(max(scope_seq), 0) from events where scope=$1")
+            .bind(&scope)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let invalidations = "select count(*) from events
+      where scope=$1 and scope_seq>$2 and kind='limits_pair_invalidated'
+        and payload->>'account'='legacy-a'";
+
     request_legacy_poll(&hub, &pool, "opencode", "legacy-a").await;
     wait_provider_count(&log_a, "opencodego", 1).await;
 
@@ -992,13 +1004,12 @@ async fn http_conversion_confirm_publishes_evidence_and_suppresses_connected_wor
     .await
     .unwrap();
     assert_eq!(lifecycle_before, 0);
-    let invalidations_before: i64 = sqlx::query_scalar(
-        "select count(*) from events
-          where kind='limits_pair_invalidated' and payload->>'account'='legacy-a'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let invalidations_before: i64 = sqlx::query_scalar(invalidations)
+        .bind(&scope)
+        .bind(discovery_seq)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     assert_eq!(invalidations_before, 0);
 
     // После неудачного подтверждения старый A всё ещё разрешён.
@@ -1086,13 +1097,12 @@ async fn http_conversion_confirm_publishes_evidence_and_suppresses_connected_wor
     .await
     .unwrap();
     assert_eq!(projection, (Some(200), Some(300), Some(400)));
-    let invalidations_after: i64 = sqlx::query_scalar(
-        "select count(*) from events
-          where kind='limits_pair_invalidated' and payload->>'account'='legacy-a'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let invalidations_after: i64 = sqlx::query_scalar(invalidations)
+        .bind(&scope)
+        .bind(discovery_seq)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     assert!(
         invalidations_after > invalidations_before,
         "successful confirmation must publish real postcommit invalidation"
