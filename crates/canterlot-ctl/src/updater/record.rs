@@ -147,6 +147,10 @@ pub struct RunRecord {
     /// Цель отказала после точки невозврата: автоматического отката больше не будет.
     #[serde(default)]
     pub sticky_no_restore: bool,
+    /// Запись намерения передать запуск helper до возможного эффекта; потеря записи
+    /// результата после этого не разрешает повторный запуск.
+    #[serde(default)]
+    pub handoff_started: bool,
     pub started_at: DateTime<Utc>,
     #[serde(default)]
     pub finished_at: Option<DateTime<Utc>>,
@@ -172,6 +176,7 @@ impl PartialEq for RunRecord {
             && self.outcome == other.outcome
             && self.error_code == other.error_code
             && self.sticky_no_restore == other.sticky_no_restore
+            && self.handoff_started == other.handoff_started
             && self.started_at == other.started_at
             && self.finished_at == other.finished_at
             && self.previous == other.previous
@@ -198,6 +203,7 @@ impl RunRecord {
             outcome: None,
             error_code: None,
             sticky_no_restore: false,
+            handoff_started: false,
             started_at: Utc::now(),
             finished_at: None,
             previous: None,
@@ -408,6 +414,7 @@ pub fn remember_request(state: &Path, request_id: &str, run_id: &str) -> Result<
         run_id,
         derived.as_ref().map(|(target, _)| target.as_str()),
         derived.as_ref().map(|(_, hub)| hub.as_str()),
+        true,
     )
 }
 
@@ -419,7 +426,14 @@ pub fn remember_request_with_intent(
     target: &str,
     hub_version: &str,
 ) -> Result<(), CtlError> {
-    remember_request_inner(state, request_id, run_id, Some(target), Some(hub_version))
+    remember_request_inner(
+        state,
+        request_id,
+        run_id,
+        Some(target),
+        Some(hub_version),
+        false,
+    )
 }
 
 fn remember_request_inner(
@@ -428,6 +442,7 @@ fn remember_request_inner(
     run_id: &str,
     target: Option<&str>,
     hub_version: Option<&str>,
+    write_legacy_cache: bool,
 ) -> Result<(), CtlError> {
     fs::create_dir_all(state)?;
     let mut ledger = load_ledger(state)?;
@@ -494,6 +509,11 @@ fn remember_request_inner(
     let ledger_bytes = serde_json::to_vec_pretty(&ledger)?;
     crate::fsx::write_atomic_mode(&ledger_path(state), &ledger_bytes, 0o600)?;
 
+    if !entry.committed && !write_legacy_cache {
+        // Старый бинарь читает requests.json без новых полей и принял бы одну лишь
+        // резервацию за 202. Она живёт только в durable ledger до записи прогона.
+        return Ok(());
+    }
     let mut entries = cache;
     entries.retain(|current| current.id != request_id);
     entries.push(entry);

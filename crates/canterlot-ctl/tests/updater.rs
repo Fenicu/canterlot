@@ -3636,11 +3636,15 @@ fn review_record_rejects_reusing_reserved_run_id_for_other_request() {
     assert!(b.is_err(), "run id reused by B");
     assert!(c.is_err(), "run id reused by C");
     assert_eq!(
-        record::request_run(dir.path(), "A").unwrap().as_deref(),
-        Some("run-X")
+        record::request_binding(dir.path(), "A")
+            .unwrap()
+            .unwrap()
+            .run
+            .as_str(),
+        "run-X"
     );
-    assert_eq!(record::request_run(dir.path(), "B").unwrap(), None);
-    assert_eq!(record::request_run(dir.path(), "C").unwrap(), None);
+    assert!(record::request_binding(dir.path(), "B").unwrap().is_none());
+    assert!(record::request_binding(dir.path(), "C").unwrap().is_none());
 }
 
 #[tokio::test]

@@ -309,7 +309,7 @@ impl Serve {
         }
         // Быстрый путь только для подтверждённой устойчивой связи; резервация или
         // запись без прогона сюда не попадают и проверяются под сериализацией.
-        if let Some(run_id) = self.fast_confirmed(request_id, version)? {
+        if let Some(run_id) = self.fast_confirmed(request_id, version, requested_run_id)? {
             return Ok(ApplyAccepted { run_id });
         }
         let _apply = self
@@ -319,7 +319,9 @@ impl Serve {
         let Some(lock) = lock_state(&self.config.state) else {
             return Err(Refusal::new(codes::RUNNING));
         };
-        let replay = self.locked_replay(request_id, version, hub_version)?;
+        let replay = self
+            .locked_replay(request_id, version, hub_version, requested_run_id)
+            .await?;
         if let LockedReplay::Accepted(run_id) = replay {
             return Ok(ApplyAccepted { run_id });
         }
@@ -524,7 +526,12 @@ impl Serve {
 
     /// Неблокирующая проверка подтверждённой связи: только чтение атомарных файлов,
     /// без ремонта. Активный прогон без helper при свободном замке требует продолжения.
-    fn fast_confirmed(&self, request_id: &str, version: &str) -> Result<Option<String>, Refusal> {
+    fn fast_confirmed(
+        &self,
+        request_id: &str,
+        version: &str,
+        requested_run_id: Option<&str>,
+    ) -> Result<Option<String>, Refusal> {
         let binding = record::request_binding(&self.config.state, request_id)
             .map_err(|_| Refusal::with_detail(codes::UNAVAILABLE, "request_binding_unreadable"))?;
         let Some(binding) = binding.filter(|entry| entry.committed) else {
@@ -537,6 +544,14 @@ impl Serve {
             return Err(Refusal::with_detail(
                 codes::UNKNOWN_RELEASE,
                 "request_intent_conflict",
+            ));
+        }
+        if let Some(requested) = requested_run_id
+            && requested != binding.run
+        {
+            return Err(Refusal::with_detail(
+                codes::UNKNOWN_RELEASE,
+                "run_id_conflict",
             ));
         }
         let current = record::load(&self.config.state)
@@ -556,11 +571,12 @@ impl Serve {
     }
 
     /// Повторяет проверки под сериализацией и чинит только доказанные связи.
-    fn locked_replay(
+    async fn locked_replay(
         &self,
         request_id: &str,
         version: &str,
         hub_version: &str,
+        requested_run_id: Option<&str>,
     ) -> Result<LockedReplay, Refusal> {
         let current = record::load(&self.config.state)
             .map_err(|_| Refusal::with_detail(codes::UNAVAILABLE, "record_unreadable"))?;
@@ -577,6 +593,14 @@ impl Serve {
             });
             match target.as_deref() {
                 Some(target) if target == version => {
+                    if let Some(requested) = requested_run_id
+                        && requested != binding.run
+                    {
+                        return Err(Refusal::with_detail(
+                            codes::UNKNOWN_RELEASE,
+                            "run_id_conflict",
+                        ));
+                    }
                     if binding.target.is_none() {
                         record::remember_request_with_intent(
                             &self.config.state,
@@ -615,26 +639,45 @@ impl Serve {
                     "run_id_conflict",
                 ));
             }
-            let current_matches = current.as_ref().filter(|record| {
-                record.id == binding.run
-                    && record.request_id.as_deref() == Some(request_id)
-                    && record.target == version
-            });
+            let current_matches = current
+                .as_ref()
+                .filter(|record| {
+                    record.id == binding.run
+                        && record.request_id.as_deref() == Some(request_id)
+                        && record.target == version
+                })
+                .cloned();
             if binding.committed {
-                if current_matches
-                    .is_some_and(|record| record.state.is_active() && record.helper.is_none())
-                {
-                    return Ok(LockedReplay::Resume {
-                        run_id: binding.run,
-                    });
+                if let Some(record) = current_matches {
+                    if record.state.is_active() && record.helper.is_none() {
+                        if record.handoff_started {
+                            self.reconcile_handoff(&record).await;
+                            return Ok(LockedReplay::Accepted(binding.run));
+                        }
+                        return Ok(LockedReplay::Resume {
+                            run_id: binding.run,
+                        });
+                    }
                 }
                 return Ok(LockedReplay::Accepted(binding.run));
             }
             if let Some(record) = current_matches {
                 if record.state.is_active() && record.helper.is_none() {
-                    return Ok(LockedReplay::Resume {
-                        run_id: record.id.clone(),
-                    });
+                    if record.handoff_started {
+                        record::remember_request_with_intent(
+                            &self.config.state,
+                            request_id,
+                            &record.id,
+                            version,
+                            hub_version,
+                        )
+                        .map_err(|_| {
+                            Refusal::with_detail(codes::UNAVAILABLE, "request_binding_write")
+                        })?;
+                        self.reconcile_handoff(&record).await;
+                        return Ok(LockedReplay::Accepted(record.id));
+                    }
+                    return Ok(LockedReplay::Resume { run_id: record.id });
                 }
                 record::remember_request_with_intent(
                     &self.config.state,
@@ -644,7 +687,7 @@ impl Serve {
                     hub_version,
                 )
                 .map_err(|_| Refusal::with_detail(codes::UNAVAILABLE, "request_binding_write"))?;
-                return Ok(LockedReplay::Accepted(record.id.clone()));
+                return Ok(LockedReplay::Accepted(record.id));
             }
             return Ok(LockedReplay::Resume {
                 run_id: binding.run,
@@ -659,6 +702,14 @@ impl Serve {
                     "request_intent_conflict",
                 ));
             }
+            if let Some(requested) = requested_run_id
+                && requested != record.id
+            {
+                return Err(Refusal::with_detail(
+                    codes::UNKNOWN_RELEASE,
+                    "run_id_conflict",
+                ));
+            }
             record::remember_request_with_intent(
                 &self.config.state,
                 request_id,
@@ -670,6 +721,50 @@ impl Serve {
             return Ok(LockedReplay::Accepted(record.id));
         }
         Ok(LockedReplay::New)
+    }
+
+    /// Сверяет возможный запуск helper после потери записи результата: находит
+    /// живой контейнер по метке прогона либо помечает прогон потерянным, но не запускает второй.
+    async fn reconcile_handoff(&self, record: &RunRecord) {
+        if let Some(helper) = self.find_run_helper(&record.id).await {
+            let mut repaired = record.clone();
+            repaired.helper = Some(helper);
+            let _ = record::save(&self.config.state, &repaired);
+            return;
+        }
+        let mut lost = record.clone();
+        lost.state = State::Failed;
+        lost.outcome = Some("failed".into());
+        lost.error_code = Some("helper_lost".into());
+        if may_have_migrated(&lost) {
+            lost.sticky_no_restore = true;
+        }
+        lost.finished_at = Some(Utc::now());
+        lost.step("helper container is not visible after uncertain handoff");
+        let _ = record::save(&self.config.state, &lost);
+    }
+
+    async fn find_run_helper(&self, run_id: &str) -> Option<String> {
+        let check = self.check();
+        if !check.available || check.project.is_empty() {
+            return None;
+        }
+        let label = format!("{}={}", crate::updater::HELPER_PROJECT_LABEL, check.project);
+        let ids = self.config.docker.containers_by_label(&label).await.ok()?;
+        for id in ids {
+            if let Ok(Some(container)) = self.config.docker.inspect_state(&id).await
+                && container
+                    .config
+                    .labels
+                    .get(crate::updater::HELPER_RUN_LABEL)
+                    .map(String::as_str)
+                    == Some(run_id)
+                && container.state.running
+            {
+                return Some(container.id);
+            }
+        }
+        None
     }
 
     /// Синхронная часть: скачивание, проверка, окружение, место, compose config.
@@ -780,6 +875,15 @@ impl Serve {
         }
         let name = self.helper_name(&target, &check).await;
         let args = helper_argv(&check, &name, &run.id, &prepared.updater_image);
+        // Намерение передать запуск фиксируется до возможного эффекта: если запись
+        // результата потом потеряется, повтор не запустит второй helper.
+        run.handoff_started = true;
+        run.step(format!("starting helper {name}"));
+        if record::save(&self.config.state, &run).is_err() {
+            eprintln!("updater: cannot persist helper handoff intent for run {run_id}");
+            self.mark_prepared(&run_id);
+            return;
+        }
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let output = self
             .config
@@ -796,7 +900,9 @@ impl Serve {
             run.helper = Some(helper);
             run.state = State::Applying;
             run.step(format!("helper {name} started"));
-            let _ = record::save(&self.config.state, &run);
+            if let Err(error) = record::save(&self.config.state, &run) {
+                eprintln!("updater: helper {name} started but its record was not saved: {error}");
+            }
         }
         self.mark_prepared(&run_id);
     }
