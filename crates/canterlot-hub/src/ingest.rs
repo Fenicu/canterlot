@@ -4328,16 +4328,14 @@ impl Ingest {
         let mut tx = crate::db::begin(&pool)
             .await
             .map_err(|_| tonic::Status::internal("limits_report_database"))?;
-        let outcome: Result<
-            (
-                BTreeSet<(String, String, Window)>,
-                u64,
-                bool,
-                Option<tokio::sync::OwnedMutexGuard<()>>,
-            ),
-            sqlx::Error,
-        > = async {
-            let conn: &mut PgConnection = &mut *tx;
+        type LimitsReportOutcome = (
+            BTreeSet<(String, String, Window)>,
+            u64,
+            bool,
+            Option<tokio::sync::OwnedMutexGuard<()>>,
+        );
+        let outcome: Result<LimitsReportOutcome, sqlx::Error> = async {
+            let conn: &mut PgConnection = &mut tx;
             let owner: Uuid = sqlx::query_scalar("select owner_id from machines where id=$1")
                 .bind(machine_id)
                 .fetch_one(&mut *conn)
