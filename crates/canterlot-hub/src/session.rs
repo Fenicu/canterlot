@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     mem::DropGuard,
     sync::{
         Arc, Mutex,
@@ -205,8 +205,13 @@ struct SessionEntry {
     reconciled: bool,
     capabilities: Vec<String>,
     clock_samples: VecDeque<chrono::Duration>,
+    /// Подтверждённые текущим отчётом этого соединения области провайдера.
+    report_scopes: Option<Vec<(String, String)>>,
     /// Объявленный на этом соединении прежний адрес OpenCode Go.
     legacy_go_account: Option<String>,
+    /// Противоречивое повторное объявление закрывает спорный старый OpenCode
+    /// на этом соединении.
+    legacy_go_disputed: bool,
     /// Окончательное подавление прежнего опроса OpenCode на этом соединении
     /// необратимо до переподключения.
     legacy_go_suppressed: bool,
@@ -221,7 +226,62 @@ pub(crate) struct LegacyControlChannel {
     pub capabilities: Vec<String>,
     pub announced_account: Option<String>,
     pub suppressed: bool,
+    pub disputed: bool,
+    pub report_scopes: Option<Vec<(String, String)>>,
+    /// До первого отчёта на этом процессе — совместимость старого пилота:
+    /// область берётся из прежнего каталога машины.
+    pub legacy_db_fallback: bool,
     pub availability: Availability,
+}
+
+/// Снимок текущего соединения для проверки живого отчёта о лимитах.
+#[derive(Clone)]
+pub(crate) struct LiveConnectionScope {
+    pub report_scopes: Option<Vec<(String, String)>>,
+    pub announced_account: Option<String>,
+    pub disputed: bool,
+    pub suppressed: bool,
+    pub capabilities: Vec<String>,
+}
+
+impl LiveConnectionScope {
+    /// Адрес пары в живом отчёте: только подтверждённый текущим отчётом
+    /// соединения и для OpenCode — действующим объявлением без спора.
+    pub(crate) fn resolve_report_account(&self, provider: &str, account: &str) -> Option<String> {
+        let scopes = self.report_scopes.as_ref()?;
+        let allowed: std::collections::BTreeSet<&str> = scopes
+            .iter()
+            .filter(|(p, _)| p == provider)
+            .map(|(_, a)| a.as_str())
+            .collect();
+        if provider == "opencode" {
+            let suppression = self
+                .capabilities
+                .iter()
+                .any(|capability| capability == CAPABILITY_GO_LEGACY_SUPPRESSION_V1);
+            if suppression {
+                if self.disputed || self.suppressed {
+                    return None;
+                }
+                if let Some(announced) = &self.announced_account {
+                    if !allowed.contains(announced.as_str()) {
+                        return None;
+                    }
+                    if account.is_empty() {
+                        return (announced == canterlot_proto::limits::OWNER_ACCOUNT)
+                            .then(|| announced.clone());
+                    }
+                    return (account == announced.as_str()).then(|| account.to_owned());
+                }
+            }
+        }
+        if account.is_empty() {
+            return allowed
+                .contains(canterlot_proto::limits::OWNER_ACCOUNT)
+                .then(|| canterlot_proto::limits::OWNER_ACCOUNT.to_owned());
+        }
+        allowed.contains(account).then(|| account.to_owned())
+    }
 }
 
 type Waiters<V> = Arc<Mutex<HashMap<(Uuid, Uuid), V>>>;
@@ -383,6 +443,8 @@ pub struct Registry {
     opencode_catalog: OpenCodeWaiters,
     /// Настроенный шов прав и цены именованных профилей Go; по умолчанию закрыт.
     named_authority: Arc<dyn crate::go_named::NamedAuthority>,
+    /// Машины, чей отчёт уже подтверждал область на соединении этого процесса.
+    confirmed_reports: Arc<Mutex<HashSet<Uuid>>>,
 }
 
 /// Снимает ожидание и на сроке, и при обрыве HTTP-запроса.
@@ -467,6 +529,7 @@ impl Registry {
             mcp_config: Arc::default(),
             opencode_catalog: Arc::default(),
             named_authority: Arc::new(crate::go_named::ClosedNamedAuthority),
+            confirmed_reports: Arc::default(),
         }
     }
 
@@ -553,6 +616,58 @@ impl Registry {
             .map(|entry| entry.info.connection_id)
     }
 
+    /// Запоминает подтверждённую текущим отчётом область ровно на этом соединении.
+    /// Смена отчёта заменяет набор целиком; чужое соединение его не переписывает.
+    pub(crate) fn set_report_scope(
+        &self,
+        machine_id: Uuid,
+        connection_id: Uuid,
+        scopes: Vec<(String, String)>,
+    ) -> bool {
+        let mut entries = self.entries.lock().expect("session registry lock");
+        let Some(entry) = entries.get_mut(&machine_id).filter(|entry| {
+            entry.info.connection_id == connection_id
+                && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
+                && !entry.cancel.is_cancelled()
+        }) else {
+            return false;
+        };
+        entry.report_scopes = Some(scopes);
+        drop(entries);
+        self.confirmed_reports
+            .lock()
+            .expect("confirmed report lock")
+            .insert(machine_id);
+        true
+    }
+
+    fn connection_scope(entry: &SessionEntry, capabilities: Vec<String>) -> LiveConnectionScope {
+        LiveConnectionScope {
+            report_scopes: entry.report_scopes.clone(),
+            announced_account: entry.legacy_go_account.clone(),
+            disputed: entry.legacy_go_disputed,
+            suppressed: entry.legacy_go_suppressed,
+            capabilities,
+        }
+    }
+
+    /// Снимок текущего соединения для проверки живого отчёта о лимитах.
+    pub(crate) fn live_connection_scope(
+        &self,
+        machine_id: Uuid,
+        connection_id: Uuid,
+    ) -> Option<LiveConnectionScope> {
+        let entries = self.entries.lock().expect("session registry lock");
+        let entry = entries.get(&machine_id)?;
+        if entry.info.connection_id != connection_id
+            || entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
+            || entry.cancel.is_cancelled()
+        {
+            return None;
+        }
+        Some(Self::connection_scope(entry, entry.capabilities.clone()))
+    }
+
     /// Запоминает объявленный прежний адрес ровно на текущем соединении.
     pub(crate) fn set_legacy_go_account(
         &self,
@@ -570,6 +685,20 @@ impl Registry {
         }
     }
 
+    /// Противоречивое объявление закрывает спорный старый OpenCode на этом
+    /// соединении, не закрывая остальные провайдеры и контроль.
+    pub(crate) fn dispute_legacy_go_account(&self, machine_id: Uuid, connection_id: Uuid) {
+        let mut entries = self.entries.lock().expect("session registry lock");
+        if let Some(entry) = entries.get_mut(&machine_id).filter(|entry| {
+            entry.info.connection_id == connection_id
+                && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
+                && !entry.cancel.is_cancelled()
+        }) {
+            entry.legacy_go_disputed = true;
+            entry.legacy_go_account = None;
+        }
+    }
+
     /// Отмечает окончательное подавление на этом соединении; новое соединение
     /// начинает без него.
     pub(crate) fn mark_legacy_go_suppressed(&self, machine_id: Uuid, connection_id: Uuid) {
@@ -584,14 +713,24 @@ impl Registry {
     }
 
     fn legacy_channel(
+        &self,
         entry: &mut SessionEntry,
         availability: Availability,
     ) -> LegacyControlChannel {
+        let legacy_db_fallback = entry.report_scopes.is_none()
+            && !self
+                .confirmed_reports
+                .lock()
+                .expect("confirmed report lock")
+                .contains(&entry.info.machine_id);
         LegacyControlChannel {
             sender: entry.commands.clone(),
             capabilities: entry.capabilities.clone(),
             announced_account: entry.legacy_go_account.clone(),
             suppressed: entry.legacy_go_suppressed,
+            disputed: entry.legacy_go_disputed,
+            report_scopes: entry.report_scopes.clone(),
+            legacy_db_fallback,
             availability,
         }
     }
@@ -607,7 +746,7 @@ impl Registry {
         if availability == Availability::Unavailable {
             return None;
         }
-        Some(Self::legacy_channel(entry, availability))
+        Some(self.legacy_channel(entry, availability))
     }
 
     /// Тот же канал, но только если идентичность соединения не сменилась.
@@ -628,7 +767,7 @@ impl Registry {
         if availability == Availability::Unavailable {
             return None;
         }
-        Some(Self::legacy_channel(entry, availability))
+        Some(self.legacy_channel(entry, availability))
     }
 
     pub fn has_capability(&self, machine_id: Uuid, capability: &str) -> bool {
@@ -2158,7 +2297,9 @@ impl Registry {
             reconciled: false,
             capabilities: Vec::new(),
             clock_samples: VecDeque::new(),
+            report_scopes: None,
             legacy_go_account: None,
+            legacy_go_disputed: false,
             legacy_go_suppressed: false,
         };
         self.refresh(&mut entry);
