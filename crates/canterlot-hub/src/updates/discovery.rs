@@ -39,7 +39,7 @@ pub const NOTES_CAP: usize = 32 * 1024;
 /// Ручная проверка не чаще раза в минуту.
 pub const MANUAL_INTERVAL: Duration = Duration::from_secs(60);
 /// Пространство ключа идемпотентности заявки на обновление.
-const OPERATION_APPLY: &str = "post_hub_release_apply";
+pub(crate) const OPERATION_APPLY: &str = "post_hub_release_apply";
 const API_BASE: &str = "https://api.github.com";
 const REPO: &str = "Fenicu/canterlot";
 const USER_AGENT: &str = "canterlot-hub";
@@ -390,13 +390,10 @@ impl Checker {
                         return Ok(ApplyView { run_id });
                     }
                     if let Some(current) = self.load_response(owner_id, key).await?
-                        && is_confirmed(&current)
                         && let Some(run_id) =
-                            current.get("run_id").and_then(serde_json::Value::as_str)
+                            confirmed_for_expected(&current, &response, Some(&run.id))
                     {
-                        return Ok(ApplyView {
-                            run_id: run_id.to_owned(),
-                        });
+                        return Ok(ApplyView { run_id });
                     }
                 }
                 Err(ApplyError::Updater(ClientError::Unavailable))
@@ -447,12 +444,9 @@ impl Checker {
             .await?
         {
             if let Some(current) = self.load_response(owner_id, key).await?
-                && is_confirmed(&current)
-                && let Some(run_id) = current.get("run_id").and_then(serde_json::Value::as_str)
+                && let Some(run_id) = confirmed_for_expected(&current, expected, None)
             {
-                return Ok(ApplyView {
-                    run_id: run_id.to_owned(),
-                });
+                return Ok(ApplyView { run_id });
             }
             return Err(ApplyError::Updater(ClientError::Unavailable));
         }
@@ -477,22 +471,23 @@ impl Checker {
                     .await?
                 {
                     if let Some(current) = self.load_response(owner_id, key).await?
-                        && is_confirmed(&current)
                         && let Some(existing) =
-                            current.get("run_id").and_then(serde_json::Value::as_str)
+                            confirmed_for_expected(&current, &dispatching, Some(&run_id))
                     {
-                        return Ok(ApplyView {
-                            run_id: existing.to_owned(),
-                        });
+                        return Ok(ApplyView { run_id: existing });
                     }
                     return Err(ApplyError::Updater(ClientError::Unavailable));
                 }
                 Ok(ApplyView { run_id })
             }
             Ok(ApplyOutcome::Refused { code, detail }) => {
-                if code == "running" || code == "prepare_timeout" {
-                    // Доказанный отказ до эффекта: «уже идёт» или подготовка не уложилась.
-                    // Заявка остаётся неотправленной для повтора с тем же request_id/run_id.
+                let definitive = definitive_pre_effect_refusal(&code, detail.as_deref());
+                let keep_refused = code == "running"
+                    || code == "prepare_timeout"
+                    || (mode == "reserved" && definitive);
+                if keep_refused {
+                    // Доказанный отказ до эффекта: заявка остаётся с той же целью,
+                    // request_id и выделенным run_id; явный повтор сверит цель.
                     let mut refused = dispatching.clone();
                     refused["phase"] = serde_json::json!("refused");
                     refused["refusal"] = serde_json::json!(code);
@@ -500,9 +495,9 @@ impl Checker {
                     let _ = self
                         .cas_response(owner_id, key, &dispatching, &refused)
                         .await?;
-                } else if definitive_pre_effect_refusal(&code, detail.as_deref()) {
-                    // Явный прежний отказ подготовки/проверки ничего не начал: ключ
-                    // освобождается условно, как и раньше.
+                } else if definitive {
+                    // Старая сторона без выделенного номера: явный прежний отказ
+                    // подготовки/проверки освобождает ключ условно, как и раньше.
                     let _ = self.delete_response(owner_id, key, &dispatching).await?;
                 }
                 // Неопределённый или конфликтующий 409 оставляет точную связь и фазу
@@ -609,18 +604,29 @@ impl Checker {
     /// выделенному `run_id`, а не по времени. Чтение только сохраняет факт связи
     /// условной заменой и никогда не посылает apply.
     async fn reconcile_requests(&self, view: &UpdaterView) -> Result<(), sqlx::Error> {
-        let rows: Vec<(Uuid, String, serde_json::Value)> = sqlx::query_as(
-            "select owner_id, key, response from idempotency_keys
-              where operation = $1",
-        )
-        .bind(OPERATION_APPLY)
-        .fetch_all(&self.pool)
-        .await?;
         let candidates: Vec<&RunView> =
             [view.run.as_ref(), view.current.as_ref(), view.last.as_ref()]
                 .into_iter()
                 .flatten()
                 .collect();
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let request_ids: Vec<String> = candidates
+            .iter()
+            .filter_map(|run| run.request_id.clone())
+            .collect();
+        let run_ids: Vec<String> = candidates.iter().map(|run| run.id.clone()).collect();
+        let rows: Vec<(Uuid, String, serde_json::Value)> = sqlx::query_as(
+            "select owner_id, key, response from idempotency_keys
+              where operation = $1
+                and (response->>'request_id' = any($2) or response->>'run_id' = any($3))",
+        )
+        .bind(OPERATION_APPLY)
+        .bind(&request_ids)
+        .bind(&run_ids)
+        .fetch_all(&self.pool)
+        .await?;
         #[cfg(any(test, feature = "testkit"))]
         {
             let gate = self
@@ -1291,6 +1297,40 @@ fn response_run_matches(response: &serde_json::Value, run: &RunView) -> bool {
         return false;
     }
     true
+}
+
+fn confirmed_for_expected(
+    current: &serde_json::Value,
+    expected: &serde_json::Value,
+    known_run_id: Option<&str>,
+) -> Option<String> {
+    if !is_confirmed(current) {
+        return None;
+    }
+    let run_id = current.get("run_id").and_then(serde_json::Value::as_str)?;
+    for field in ["request_id", "version", "reserved_run_id"] {
+        if let Some(expected_value) = expected.get(field).and_then(serde_json::Value::as_str) {
+            if current.get(field).and_then(serde_json::Value::as_str) != Some(expected_value) {
+                return None;
+            }
+        }
+    }
+    if let Some(mode) = expected.get("mode").and_then(serde_json::Value::as_str)
+        && current.get("mode").and_then(serde_json::Value::as_str) != Some(mode)
+    {
+        return None;
+    }
+    if let Some(expected_run) = expected.get("run_id").and_then(serde_json::Value::as_str)
+        && run_id != expected_run
+    {
+        return None;
+    }
+    if let Some(known) = known_run_id
+        && run_id != known
+    {
+        return None;
+    }
+    Some(run_id.to_owned())
 }
 
 fn matching_candidate<'a>(

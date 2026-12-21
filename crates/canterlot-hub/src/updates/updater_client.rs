@@ -333,9 +333,9 @@ impl Updater {
         hub_version: &str,
         request_id: &str,
     ) -> Result<ApplyOutcome, ClientError> {
-        let outcome = self.client.apply(version, hub_version, request_id).await?;
-        self.after_apply(&outcome);
-        Ok(outcome)
+        let result = self.client.apply(version, hub_version, request_id).await;
+        self.after_attempt(&result);
+        result
     }
 
     /// Узнаёт у `/status`, понимает ли обновлялка выделенный `run_id`.
@@ -353,21 +353,23 @@ impl Updater {
         request_id: &str,
         run_id: Option<&str>,
     ) -> Result<ApplyOutcome, ClientError> {
-        let outcome = self
+        let result = self
             .client
             .apply_reserved(version, hub_version, request_id, run_id)
-            .await?;
-        self.after_apply(&outcome);
-        Ok(outcome)
+            .await;
+        self.after_attempt(&result);
+        result
     }
 
-    fn after_apply(&self, outcome: &ApplyOutcome) {
-        if matches!(outcome, ApplyOutcome::Started { .. }) {
-            *self
-                .cache
-                .latest
-                .lock()
-                .unwrap_or_else(|error| error.into_inner()) = None;
+    /// После любой попытки отправки тёплый снимок `/status` уже не доказательство:
+    /// даже потерянный ответ требует свежего чтения для сверки.
+    fn after_attempt(&self, result: &Result<ApplyOutcome, ClientError>) {
+        *self
+            .cache
+            .latest
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
+        if matches!(result, Ok(ApplyOutcome::Started { .. })) {
             self.poll();
         }
     }

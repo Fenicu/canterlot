@@ -1688,7 +1688,17 @@ impl Scheduler {
             sqlx::query("delete from alarms where updated_at < clock_timestamp() - interval '30 days' and (state in ('cancelled','expired','failed') or (state='fired' and delivered_input_id is not null))").execute(&self.pool).await.map(|_| ()),
             sqlx::query("delete from machine_outages where ended_at is not null and ended_at < clock_timestamp() - interval '90 days'").execute(&self.pool).await.map(|_| ()),
             sqlx::query("delete from nudge_events where at < clock_timestamp() - interval '30 days'").execute(&self.pool).await.map(|_| ()),
-            sqlx::query("delete from idempotency_keys where created_at < clock_timestamp() - interval '7 days'").execute(&self.pool).await.map(|_| ()),
+            // Заявки обновления Compose хранят устойчивую связь ключа с ходом: их
+            // нельзя терять по общему сроку, иначе повтор потерянного ответа запустит замену.
+            sqlx::query(
+                "delete from idempotency_keys
+                  where created_at < clock_timestamp() - interval '7 days'
+                    and operation <> $1",
+            )
+            .bind(crate::updates::discovery::OPERATION_APPLY)
+            .execute(&self.pool)
+            .await
+            .map(|_| ()),
             // Вход владельца: отозванные сеансы в надгробия, неудачи, корзины, ссылки, устройства.
             crate::owner_auth::sessions::purge(&self.pool).await.map(|_| ()),
         ];
