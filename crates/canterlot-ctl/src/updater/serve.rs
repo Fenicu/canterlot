@@ -547,13 +547,11 @@ impl Serve {
                 && record.state.is_active()
                 && record.helper.is_none()
         });
-        if needs_resume {
-            if let Some(guard) = lock_state(&self.config.state) {
-                drop(guard);
-                return Ok(None);
-            }
-            // Замок держит идущая подготовка/запуск этого прогона.
+        if needs_resume && let Some(guard) = lock_state(&self.config.state) {
+            drop(guard);
+            return Ok(None);
         }
+        // Если замок занят, его держит идущая подготовка/запуск этого прогона.
         Ok(Some(binding.run))
     }
 

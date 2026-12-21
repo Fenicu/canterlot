@@ -608,12 +608,10 @@ impl Checker {
                 if let Some(previous) = response
                     .get("observed_run")
                     .and_then(|snapshot| serde_json::from_value::<RunView>(snapshot.clone()).ok())
+                    && let (Some(old), Some(new)) = (previous.revision, run.revision)
+                    && new < old
                 {
-                    if let (Some(old), Some(new)) = (previous.revision, run.revision)
-                        && new < old
-                    {
-                        continue;
-                    }
+                    continue;
                 }
                 let _ = self.cas_response(owner_id, &key, &response, &next).await?;
                 continue;
