@@ -186,6 +186,22 @@ fn expr_mentions(expr: &Expr, vars: &HashSet<String>) -> bool {
     finder.found
 }
 
+fn expr_is_var(expr: &Expr, vars: &HashSet<String>) -> bool {
+    match expr {
+        Expr::Path(path)
+            if path.qself.is_none()
+                && path.path.segments.len() == 1
+                && vars.contains(&path.path.segments[0].ident.to_string()) =>
+        {
+            true
+        }
+        Expr::Reference(reference) => expr_is_var(&reference.expr, vars),
+        Expr::Paren(paren) => expr_is_var(&paren.expr, vars),
+        Expr::Group(group) => expr_is_var(&group.expr, vars),
+        _ => false,
+    }
+}
+
 struct LegacyCallFinder {
     found: bool,
 }
@@ -302,7 +318,7 @@ impl<'ast> Visit<'ast> for BoundaryVisitor<'_> {
         let Some(init) = &node.init else {
             return;
         };
-        let raw_alias = expr_mentions(&init.expr, &self.raw_vars);
+        let raw_alias = expr_is_var(&init.expr, &self.raw_vars);
         let channel_alias =
             expr_mentions(&init.expr, &self.channel_vars) || expr_has_legacy_call(&init.expr);
         if raw_alias {
