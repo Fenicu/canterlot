@@ -882,6 +882,18 @@ async fn pending_report_sync_scope_waits_for_initial_snapshot_load() {
     let mut peer = Peer::connect(&hub, &machine, PILOT).await;
     let at = pulse_now(&pool, &mut peer).await;
 
+    // Исходный каталог уже подтверждён; следующий отчёт меняет только живую
+    // область, поэтому его фиксация не читает таблицу статусов и не упирается
+    // в замок, удерживающий начальную загрузку снимка.
+    apply(
+        &pool,
+        &hub,
+        &peer,
+        vec![harness(CLAUDE, CLAUDE, DELTA), harness(CODEX, CODEX, OWNER)],
+    )
+    .await;
+    peer.fence(&hub, "initial report before pending sync").await;
+
     let mut lock = pool.begin().await.unwrap();
     sqlx::query("lock table provider_status in access exclusive mode")
         .execute(&mut *lock)
@@ -912,7 +924,10 @@ async fn pending_report_sync_scope_waits_for_initial_snapshot_load() {
                 .machine_report(
                     machine_id,
                     connection_id,
-                    machine_report("pending-1.78.1", vec![harness(CLAUDE, CLAUDE, OWNER)]),
+                    machine_report(
+                        "pending-1.78.1",
+                        vec![harness(CLAUDE, CLAUDE, ""), harness(CODEX, CODEX, OWNER)],
+                    ),
                 )
                 .await
         }
@@ -944,7 +959,7 @@ async fn pending_report_sync_scope_waits_for_initial_snapshot_load() {
     })
     .await;
 
-    let outcome = poll(&pool, &hub, CLAUDE, OWNER).await;
+    let outcome = poll(&pool, &hub, CODEX, OWNER).await;
     assert_ne!(
         outcome,
         PollRequest::Sent,
@@ -952,13 +967,13 @@ async fn pending_report_sync_scope_waits_for_initial_snapshot_load() {
     );
     let frames = peer.fence(&hub, "during pending report sync").await;
     assert_eq!(
-        frames.counts(CLAUDE, OWNER),
+        frames.counts(CODEX, OWNER),
         (0, 0),
         "pending report scope sent legacy frames"
     );
-    limits_report(&pool, &hub, &peer, vec![weekly(CLAUDE, OWNER, 612, at)]).await;
+    limits_report(&pool, &hub, &peer, vec![weekly(CODEX, OWNER, 612, at)]).await;
     assert_eq!(
-        snapshots_of(&pool, CLAUDE, OWNER).await,
+        snapshots_of(&pool, CODEX, OWNER).await,
         (0, None),
         "pending report scope accepted live mutation"
     );
@@ -971,14 +986,14 @@ async fn pending_report_sync_scope_waits_for_initial_snapshot_load() {
         .expect("report after releasing snapshot lock");
     let initial = peer.fence(&hub, "report sync completed").await;
     assert!(
-        initial.counts(CLAUDE, OWNER).0 >= 1,
+        initial.counts(CODEX, OWNER).0 >= 1,
         "completed report sync did not send initial snapshot"
     );
     assert_poll_sent(
         &pool,
         &hub,
         &mut peer,
-        CLAUDE,
+        CODEX,
         OWNER,
         "completed report poll/snapshot",
     )
@@ -987,10 +1002,10 @@ async fn pending_report_sync_scope_waits_for_initial_snapshot_load() {
         &pool,
         &hub,
         &peer,
-        vec![weekly(CLAUDE, OWNER, 733, at + TimeDelta::seconds(1))],
+        vec![weekly(CODEX, OWNER, 733, at + TimeDelta::seconds(1))],
     )
     .await;
-    assert_eq!(snapshots_of(&pool, CLAUDE, OWNER).await, (1, Some(733)));
+    assert_eq!(snapshots_of(&pool, CODEX, OWNER).await, (1, Some(733)));
     peer.fence(&hub, "completed report live").await;
     peer.close(&hub).await;
     finish(hub).await;
