@@ -4000,3 +4000,154 @@ async fn review_round3_helper_save_loss_does_not_relaunch_helper() {
         "replay prepared again instead of reconciling uncertain handoff"
     );
 }
+
+fn seed_handoff_record(state: &Path, request: &str, run: &str, target: &str) {
+    let mut record = RunRecord::new(run, "1.0.0", target);
+    record.request_id = Some(request.into());
+    record.state = RunState::Applying;
+    record.phase = Some("prepared".into());
+    record.handoff_started = true;
+    run_record::save(state, &record).unwrap();
+    record::remember_request_with_intent(state, request, run, target, "1.0.0").unwrap();
+}
+
+fn live_helper_json(id: &str, project: &str, run: &str) -> String {
+    json!({
+        "Id": id,
+        "Name": format!("/{id}"),
+        "Config": {
+            "Image": "registry.example/canterlot-updater@sha256:dddd",
+            "Labels": {
+                "io.github.fenicu.canterlot.update-project": project,
+                "io.github.fenicu.canterlot.update-run": run
+            },
+            "Env": []
+        },
+        "State": {"Status": "running", "Running": true, "ExitCode": 0},
+        "Mounts": []
+    })
+    .to_string()
+}
+
+async fn assert_unavailable_handoff_evidence_preserved(ps_failure: bool) {
+    let install = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let run_dir = tempfile::tempdir().unwrap();
+    write_install(install.path());
+    seed_handoff_record(state.path(), "req-handoff", "run-handoff", "1.1.0");
+    let server = ReleaseServer::start("1.1.0", &release_files("1.1.0")).await;
+    let fake = FakeDocker::new();
+    if ps_failure {
+        fake.on(
+            &["ps", "-a", "--filter"],
+            FakeOutput::fail(1, "docker ps unavailable"),
+        );
+    } else {
+        fake.on(&["ps", "-a", "--filter"], FakeOutput::ok("helper-live\n"));
+        fake.on(
+            &["inspect", "--type", "container", "helper-live"],
+            FakeOutput::fail(1, "docker inspect unavailable"),
+        );
+    }
+    script_stack(&fake, install.path());
+    let serve = ready_serve(
+        &fake,
+        install.path(),
+        state.path(),
+        server.source.clone(),
+        run_dir.path(),
+    )
+    .await;
+    let saved = run_record::load(state.path()).unwrap().unwrap();
+    assert_eq!(
+        saved.state,
+        RunState::Applying,
+        "startup marked uncertain helper lost"
+    );
+    assert!(saved.helper.is_none());
+
+    serve.reconcile().await;
+    let saved = run_record::load(state.path()).unwrap().unwrap();
+    assert_eq!(
+        saved.state,
+        RunState::Applying,
+        "periodic reconcile marked uncertain helper lost"
+    );
+    assert!(saved.helper.is_none());
+
+    let stack_calls = fake.calls_starting(&["run", "--rm"]).len();
+    let replay = serve
+        .apply_reserved("1.1.0", "1.0.0", "req-handoff", Some("run-handoff"))
+        .await
+        .unwrap();
+    assert_eq!(replay.run_id, "run-handoff");
+    let saved = run_record::load(state.path()).unwrap().unwrap();
+    assert_eq!(saved.state, RunState::Applying);
+    assert!(saved.helper.is_none());
+    assert!(fake.calls_starting(&["run", "-d"]).is_empty());
+    assert_eq!(fake.calls_starting(&["run", "--rm"]).len(), stack_calls);
+}
+
+#[tokio::test]
+async fn review_round4_failed_ps_handoff_evidence_preserves_uncertainty() {
+    assert_unavailable_handoff_evidence_preserved(true).await;
+}
+
+#[tokio::test]
+async fn review_round4_failed_inspect_handoff_evidence_preserves_uncertainty() {
+    assert_unavailable_handoff_evidence_preserved(false).await;
+}
+
+#[tokio::test]
+async fn review_round4_live_helper_labels_reconciled_by_startup_periodic_and_replay() {
+    let install = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let run_dir = tempfile::tempdir().unwrap();
+    write_install(install.path());
+    seed_handoff_record(state.path(), "req-handoff", "run-handoff", "1.1.0");
+    let server = ReleaseServer::start("1.1.0", &release_files("1.1.0")).await;
+    let fake = FakeDocker::new();
+    fake.on(&["ps", "-a", "--filter"], FakeOutput::ok("helper-live\n"));
+    fake.on(
+        &["inspect", "--type", "container", "helper-live"],
+        FakeOutput::ok(format!(
+            "[{}]",
+            live_helper_json("helper-live", "canterlot-aio", "run-handoff")
+        )),
+    );
+    script_stack(&fake, install.path());
+    let serve = ready_serve(
+        &fake,
+        install.path(),
+        state.path(),
+        server.source.clone(),
+        run_dir.path(),
+    )
+    .await;
+    let saved = run_record::load(state.path()).unwrap().unwrap();
+    assert_eq!(saved.state, RunState::Applying);
+    assert_eq!(saved.helper.as_deref(), Some("helper-live"));
+
+    let mut reset = saved.clone();
+    reset.helper = None;
+    run_record::save(state.path(), &reset).unwrap();
+    serve.reconcile().await;
+    let saved = run_record::load(state.path()).unwrap().unwrap();
+    assert_eq!(saved.state, RunState::Applying);
+    assert_eq!(saved.helper.as_deref(), Some("helper-live"));
+
+    let mut reset = saved.clone();
+    reset.helper = None;
+    run_record::save(state.path(), &reset).unwrap();
+    let stack_calls = fake.calls_starting(&["run", "--rm"]).len();
+    let replay = serve
+        .apply_reserved("1.1.0", "1.0.0", "req-handoff", Some("run-handoff"))
+        .await
+        .unwrap();
+    assert_eq!(replay.run_id, "run-handoff");
+    let saved = run_record::load(state.path()).unwrap().unwrap();
+    assert_eq!(saved.state, RunState::Applying);
+    assert_eq!(saved.helper.as_deref(), Some("helper-live"));
+    assert!(fake.calls_starting(&["run", "-d"]).is_empty());
+    assert_eq!(fake.calls_starting(&["run", "--rm"]).len(), stack_calls);
+}

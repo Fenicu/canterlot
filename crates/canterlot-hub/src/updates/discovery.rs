@@ -128,6 +128,14 @@ pub struct ReconcileGate {
     pub release: std::sync::Arc<tokio::sync::Notify>,
 }
 
+/// Тестовые ворота перед пробой возможности обновлялки в отправке заявки.
+#[cfg(any(test, feature = "testkit"))]
+#[derive(Clone)]
+pub struct DispatchGate {
+    pub entered: std::sync::Arc<tokio::sync::Notify>,
+    pub release: std::sync::Arc<tokio::sync::Notify>,
+}
+
 /// Проверка выпусков: клиент GitHub, настройка и ворота повторов.
 pub struct Checker {
     pool: PgPool,
@@ -142,6 +150,8 @@ pub struct Checker {
     registered: Mutex<HashMap<String, Instant>>,
     #[cfg(any(test, feature = "testkit"))]
     reconcile_gate: Mutex<Option<ReconcileGate>>,
+    #[cfg(any(test, feature = "testkit"))]
+    dispatch_gate: Mutex<Option<DispatchGate>>,
 }
 
 impl Checker {
@@ -167,6 +177,8 @@ impl Checker {
             registered: Mutex::new(HashMap::new()),
             #[cfg(any(test, feature = "testkit"))]
             reconcile_gate: Mutex::new(None),
+            #[cfg(any(test, feature = "testkit"))]
+            dispatch_gate: Mutex::new(None),
         }
     }
 
@@ -195,6 +207,13 @@ impl Checker {
     #[cfg(any(test, feature = "testkit"))]
     pub fn with_reconcile_gate(mut self, gate: ReconcileGate) -> Self {
         self.reconcile_gate = Mutex::new(Some(gate));
+        self
+    }
+
+    /// Ворота, удерживающие отправку перед пробой возможности обновлялки.
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn with_dispatch_gate(mut self, gate: DispatchGate) -> Self {
+        self.dispatch_gate = Mutex::new(Some(gate));
         self
     }
 
@@ -400,6 +419,18 @@ impl Checker {
             return Err(ApplyError::Updater(ClientError::Unavailable));
         };
         let reserved_run_id = reserved_run_id.to_owned();
+        #[cfg(any(test, feature = "testkit"))]
+        {
+            let gate = self
+                .dispatch_gate
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take();
+            if let Some(gate) = gate {
+                gate.entered.notify_one();
+                gate.release.notified().await;
+            }
+        }
         // Отказ пробы статуса не доказывает старую возможность и не разрешает POST.
         let capability = self
             .updater
