@@ -219,7 +219,6 @@ enum IngestJob {
     Reconcile(ReconcileReport),
     MachineReport(MachineReport),
     MachineMetrics(MachineMetrics),
-    LimitsReport(LimitsReport),
     MachineWatch(MachineWatch),
     LeaseState(LeaseState),
     JobsReport(JobsReport),
@@ -233,7 +232,7 @@ fn volatile(result: Result<(), Status>) {
     }
 }
 
-type LimitsReportKey = Vec<(String, String, String)>;
+type LimitsReportKey = Vec<(String, String, String, i32)>;
 
 fn limits_report_key(report: &LimitsReport) -> LimitsReportKey {
     let mut keys = std::collections::BTreeSet::new();
@@ -242,6 +241,7 @@ fn limits_report_key(report: &LimitsReport) -> LimitsReportKey {
             "observation".to_owned(),
             observation.provider.clone(),
             observation.account.clone(),
+            observation.window,
         ));
     }
     for absence in &report.absent {
@@ -249,6 +249,7 @@ fn limits_report_key(report: &LimitsReport) -> LimitsReportKey {
             "absent".to_owned(),
             absence.provider.clone(),
             absence.account.clone(),
+            absence.window,
         ));
     }
     for plan in &report.plans {
@@ -256,6 +257,7 @@ fn limits_report_key(report: &LimitsReport) -> LimitsReportKey {
             "plan".to_owned(),
             plan.provider.clone(),
             plan.account.clone(),
+            0,
         ));
     }
     for credential in &report.credentials {
@@ -263,6 +265,7 @@ fn limits_report_key(report: &LimitsReport) -> LimitsReportKey {
             "credential".to_owned(),
             credential.provider.clone(),
             String::new(),
+            0,
         ));
     }
     for credits in &report.provider_credits {
@@ -270,6 +273,7 @@ fn limits_report_key(report: &LimitsReport) -> LimitsReportKey {
             "credits".to_owned(),
             credits.provider.clone(),
             String::new(),
+            0,
         ));
     }
     keys.into_iter().collect()
@@ -344,24 +348,41 @@ impl IngestLane {
         let (wake, mut wake_rx) = mpsc::channel::<()>(1);
         let limits = Arc::new(LimitsSlot::new(wake));
         let worker_limits = Arc::clone(&limits);
+        let limits_ingest = Arc::clone(&ingest);
         // Очередь машины — полное состояние: важен только последний снимок.
         let (leases, mut lease_latest) = tokio::sync::watch::channel(None);
         let stop = CancellationToken::new();
         let cancelled = stop.clone();
+        let limits_cancel = stop.clone();
         tokio::spawn(async move {
-            'run: loop {
-                let job = if let Ok(job) = queue.try_recv() {
-                    Some(job)
-                } else if let Some(report) = worker_limits.pop() {
-                    Some(IngestJob::LimitsReport(report))
-                } else {
+            loop {
+                if let Some(report) = worker_limits.pop() {
+                    let applied = limits_ingest.limits_report_on_connection(
+                        machine_id,
+                        connection_id,
+                        report,
+                    );
                     tokio::select! {
                         biased;
-                        _ = cancelled.cancelled() => None,
-                        records = queue.recv() => records,
-                        _ = wake_rx.recv() => continue 'run,
-                        changed = lease_latest.changed() => if changed.is_ok() { lease_latest.borrow_and_update().clone().map(IngestJob::LeaseState) } else { None },
+                        _ = limits_cancel.cancelled() => break,
+                        _ = applied => {}
                     }
+                    continue;
+                }
+                tokio::select! {
+                    biased;
+                    _ = limits_cancel.cancelled() => break,
+                    _ = wake_rx.recv() => {}
+                }
+            }
+        });
+        tokio::spawn(async move {
+            loop {
+                let job = tokio::select! {
+                    biased;
+                    _ = cancelled.cancelled() => None,
+                    records = queue.recv() => records,
+                    changed = lease_latest.changed() => if changed.is_ok() { lease_latest.borrow_and_update().clone().map(IngestJob::LeaseState) } else { None },
                 };
                 let Some(job) = job else {
                     break;
@@ -390,14 +411,6 @@ impl IngestLane {
                             .map(Err),
                         IngestJob::MachineMetrics(metrics) => {
                             volatile(ingest.machine_metrics(machine_id, metrics).await);
-                            None
-                        }
-                        IngestJob::LimitsReport(report) => {
-                            volatile(
-                                ingest
-                                    .limits_report_on_connection(machine_id, connection_id, report)
-                                    .await,
-                            );
                             None
                         }
                         IngestJob::MachineWatch(watch) => {
