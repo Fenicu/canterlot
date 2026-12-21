@@ -1548,13 +1548,15 @@ async fn review_elapsed_is_unknown_across_restart_and_clock_jumps() {
         .as_str()
         .unwrap()
         .to_owned();
-    for created in ["now() - interval '2 hours'", "now() + interval '2 hours'"] {
-        sqlx::query(&format!(
-            "update idempotency_keys set created_at = {created} where key = 'clock-jump'"
-        ))
-        .execute(&pool)
-        .await
-        .unwrap();
+    for (label, created) in [
+        ("past", Utc::now() - TimeDelta::hours(2)),
+        ("future", Utc::now() + TimeDelta::hours(2)),
+    ] {
+        sqlx::query("update idempotency_keys set created_at = $1 where key = 'clock-jump'")
+            .bind(created)
+            .execute(&pool)
+            .await
+            .unwrap();
         let fresh = owner_router(&pool, updater_checker(&pool, fake.socket())).await;
         let fresh = TestClient::in_process(fresh).as_owner();
         let state = fresh
@@ -1567,8 +1569,8 @@ async fn review_elapsed_is_unknown_across_restart_and_clock_jumps() {
             .await;
         assert_eq!(state.status, 200);
         let body = state.json::<Value>();
-        assert!(body["elapsed_seconds"].is_null(), "{created}: {body}");
-        assert_eq!(body["elapsed_source"], "unknown", "{created}: {body}");
+        assert!(body["elapsed_seconds"].is_null(), "{label}: {body}");
+        assert_eq!(body["elapsed_source"], "unknown", "{label}: {body}");
     }
 }
 
