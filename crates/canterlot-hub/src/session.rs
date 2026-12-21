@@ -596,6 +596,9 @@ pub struct Registry {
     /// Короткие замки финального решения и смены живой области по машине.
     /// Живут дольше одного соединения, чтобы замена не разминулась с отчётом.
     authority_gates: Arc<Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>>,
+    /// Тестовые одноразовые паузы публикации снимков по паре провайдера и счёта.
+    #[cfg(feature = "testkit")]
+    pub(crate) limits_snapshot_pauses: crate::testkit::LimitsSnapshotPauses,
 }
 
 /// Снимает ожидание и на сроке, и при обрыве HTTP-запроса.
@@ -681,6 +684,8 @@ impl Registry {
             opencode_catalog: Arc::default(),
             named_authority: Arc::new(crate::go_named::ClosedNamedAuthority),
             authority_gates: Arc::default(),
+            #[cfg(feature = "testkit")]
+            limits_snapshot_pauses: Default::default(),
         }
     }
 

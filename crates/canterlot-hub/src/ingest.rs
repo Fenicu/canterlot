@@ -5014,13 +5014,22 @@ impl crate::grpc::Ingest for Ingest {
         report: canterlot_proto::worker::v1::LimitsReport,
     ) -> Result<(), tonic::Status> {
         #[cfg(feature = "testkit")]
-        let completion = self.limits_report_completions.take(
-            connection_id,
-            report
-                .observations
-                .first()
-                .map(|item| item.observed_machine_ms),
-        );
+        let first_observed_ms = report
+            .observations
+            .first()
+            .map(|item| item.observed_machine_ms);
+        #[cfg(feature = "testkit")]
+        let reached = self
+            .limits_report_completions
+            .take_reached(connection_id, first_observed_ms);
+        #[cfg(feature = "testkit")]
+        let completion = self
+            .limits_report_completions
+            .take(connection_id, first_observed_ms);
+        #[cfg(feature = "testkit")]
+        if let Some(reached) = reached {
+            let _ = reached.send(());
+        }
         let result = self
             .apply_limits_report(machine_id, Some(connection_id), report)
             .await;

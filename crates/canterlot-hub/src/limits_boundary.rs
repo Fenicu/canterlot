@@ -187,6 +187,10 @@ pub(crate) async fn push_limits_snapshot(
         recipients
     };
     let stored = limits::stored_provider(pool, provider, account).await?;
+    #[cfg(feature = "testkit")]
+    registry
+        .testkit_pause_limits_snapshot_publication(provider, account)
+        .await;
     let mut sent = 0;
     let mut conn = pool.acquire().await?;
     for (machine, connection_id) in recipients {

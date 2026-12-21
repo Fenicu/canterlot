@@ -4,7 +4,7 @@ use std::{
 };
 
 use sqlx::{PgPool, types::Json};
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use uuid::Uuid;
 
 use crate::model::HoldReason;
@@ -57,9 +57,14 @@ pub fn test_auth_config(http: &crate::config::HttpConfig) -> crate::config::Auth
 }
 
 type LimitsReportWaiters = HashMap<(Uuid, Option<u64>), oneshot::Sender<Result<(), tonic::Code>>>;
+type LimitsReportReachedWaiters = HashMap<(Uuid, Option<u64>), oneshot::Sender<()>>;
 
 #[derive(Clone, Default)]
-pub(crate) struct LimitsReportCompletions(Arc<Mutex<LimitsReportWaiters>>);
+pub(crate) struct LimitsReportCompletions {
+    completions: Arc<Mutex<LimitsReportWaiters>>,
+    #[cfg(feature = "testkit")]
+    reached: Arc<Mutex<LimitsReportReachedWaiters>>,
+}
 
 impl LimitsReportCompletions {
     pub(crate) fn take(
@@ -67,10 +72,188 @@ impl LimitsReportCompletions {
         connection: Uuid,
         first_observed_ms: Option<u64>,
     ) -> Option<oneshot::Sender<Result<(), tonic::Code>>> {
-        self.0
+        self.completions
             .lock()
             .expect("limits report completion lock")
             .remove(&(connection, first_observed_ms))
+    }
+
+    #[cfg(feature = "testkit")]
+    pub(crate) fn take_reached(
+        &self,
+        connection: Uuid,
+        first_observed_ms: Option<u64>,
+    ) -> Option<oneshot::Sender<()>> {
+        self.reached
+            .lock()
+            .expect("limits report reached lock")
+            .remove(&(connection, first_observed_ms))
+    }
+}
+
+#[cfg(feature = "testkit")]
+type LimitsSnapshotPauseMap = Arc<Mutex<HashMap<(String, String), Arc<LimitsSnapshotPauseSlot>>>>;
+
+#[cfg(feature = "testkit")]
+#[derive(Default)]
+struct LimitsSnapshotPauseSlot {
+    state: Mutex<LimitsSnapshotPauseState>,
+    notify: Notify,
+}
+
+#[cfg(feature = "testkit")]
+#[derive(Default)]
+struct LimitsSnapshotPauseState {
+    entered: bool,
+    released: bool,
+    cancelled: bool,
+}
+
+#[cfg(feature = "testkit")]
+impl LimitsSnapshotPauseSlot {
+    async fn enter(&self) {
+        {
+            let mut state = self.state.lock().expect("limits snapshot pause state");
+            state.entered = true;
+        }
+        self.notify.notify_waiters();
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let state = self.state.lock().expect("limits snapshot pause state");
+                if state.released || state.cancelled {
+                    return;
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+/// Одноразовая пауза публикации снимка лимитов в `limits_boundary` для
+/// точной пары (`provider`, `account`) и конкретного реестра.
+///
+/// Создаётся через [`Registry::testkit_pause_limits_snapshot`]. Публикация
+/// выбирает получателей и читает сохранённое состояние, затем входит в паузу
+/// до повторной проверки каналов и захвата нового соединения. Пауза
+/// расходуется один раз; последующие публикации той же пары идут сразу.
+#[cfg(feature = "testkit")]
+pub struct LimitsSnapshotPause {
+    pauses: LimitsSnapshotPauses,
+    key: (String, String),
+    slot: Arc<LimitsSnapshotPauseSlot>,
+}
+
+#[cfg(feature = "testkit")]
+impl LimitsSnapshotPause {
+    /// Дождаться, что выбранная публикация дошла до точки паузы. Повторное
+    /// ожидание после входа возвращается сразу; уведомление не теряется.
+    pub async fn entered(&self) {
+        loop {
+            let notified = self.slot.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let state = self.slot.state.lock().expect("limits snapshot pause state");
+                if state.entered || state.cancelled {
+                    return;
+                }
+            }
+            notified.await;
+        }
+    }
+
+    /// Отпустить выбранную публикацию. Безопасно вызывать до входа: вход
+    /// тогда не задержится. Повторный вызов ничего не ломает.
+    pub fn release(&self) {
+        {
+            let mut state = self.slot.state.lock().expect("limits snapshot pause state");
+            state.released = true;
+        }
+        self.slot.notify.notify_waiters();
+    }
+}
+
+#[cfg(feature = "testkit")]
+impl Drop for LimitsSnapshotPause {
+    fn drop(&mut self) {
+        self.pauses.remove(&self.key, &self.slot);
+        {
+            let mut state = self.slot.state.lock().expect("limits snapshot pause state");
+            state.cancelled = true;
+            state.released = true;
+        }
+        self.slot.notify.notify_waiters();
+    }
+}
+
+#[cfg(feature = "testkit")]
+#[derive(Clone, Default)]
+pub(crate) struct LimitsSnapshotPauses(LimitsSnapshotPauseMap);
+
+#[cfg(feature = "testkit")]
+impl LimitsSnapshotPauses {
+    fn arm(&self, provider: &str, account: &str) -> LimitsSnapshotPause {
+        let key = (provider.to_owned(), account.to_owned());
+        let slot = Arc::new(LimitsSnapshotPauseSlot::default());
+        let previous = self
+            .0
+            .lock()
+            .expect("limits snapshot pauses lock")
+            .insert(key.clone(), slot.clone());
+        assert!(
+            previous.is_none(),
+            "duplicate limits snapshot pause observer"
+        );
+        LimitsSnapshotPause {
+            pauses: self.clone(),
+            key,
+            slot,
+        }
+    }
+
+    fn take(&self, provider: &str, account: &str) -> Option<Arc<LimitsSnapshotPauseSlot>> {
+        self.0
+            .lock()
+            .expect("limits snapshot pauses lock")
+            .remove(&(provider.to_owned(), account.to_owned()))
+    }
+
+    fn remove(&self, key: &(String, String), slot: &Arc<LimitsSnapshotPauseSlot>) {
+        let mut pauses = self.0.lock().expect("limits snapshot pauses lock");
+        if pauses
+            .get(key)
+            .is_some_and(|current| Arc::ptr_eq(current, slot))
+        {
+            pauses.remove(key);
+        }
+    }
+}
+
+#[cfg(feature = "testkit")]
+impl crate::session::Registry {
+    /// Вооружить одноразовую наблюдаемую паузу перед повторной проверкой
+    /// каналов в публикации снимка этой пары на этом реестре.
+    pub fn testkit_pause_limits_snapshot(
+        &self,
+        provider: &str,
+        account: &str,
+    ) -> LimitsSnapshotPause {
+        self.limits_snapshot_pauses.arm(provider, account)
+    }
+
+    /// Точка входа реальной публикации: забирает паузу ровно один раз.
+    pub(crate) async fn testkit_pause_limits_snapshot_publication(
+        &self,
+        provider: &str,
+        account: &str,
+    ) {
+        let Some(slot) = self.limits_snapshot_pauses.take(provider, account) else {
+            return;
+        };
+        slot.enter().await;
     }
 }
 
@@ -110,7 +293,7 @@ impl TestHub {
         let (sender, receiver) = oneshot::channel();
         let previous = self
             .limits_report_completions
-            .0
+            .completions
             .lock()
             .expect("limits report completion lock")
             .insert((connection, first_observed_ms), sender);
@@ -119,6 +302,40 @@ impl TestHub {
             "duplicate limits report completion observer"
         );
         receiver
+    }
+
+    /// Одноразовый неблокирующий сигнал, что входящий `LimitsReport` этого
+    /// соединения уже дошёл до обработчика, до вызова `apply_limits_report`.
+    /// Не ждёт решения, блокировок и commit; отменяется вместе с приёмником.
+    #[cfg(feature = "testkit")]
+    pub fn limits_report_reached(
+        &self,
+        connection: Uuid,
+        first_observed_ms: Option<u64>,
+    ) -> oneshot::Receiver<()> {
+        let (sender, receiver) = oneshot::channel();
+        let previous = self
+            .limits_report_completions
+            .reached
+            .lock()
+            .expect("limits report reached lock")
+            .insert((connection, first_observed_ms), sender);
+        assert!(
+            previous.is_none(),
+            "duplicate limits report reached observer"
+        );
+        receiver
+    }
+
+    /// То же вооружение паузы, что и на реестре; область — реестр этого хаба.
+    #[cfg(feature = "testkit")]
+    pub fn testkit_pause_limits_snapshot(
+        &self,
+        provider: &str,
+        account: &str,
+    ) -> LimitsSnapshotPause {
+        self.registry
+            .testkit_pause_limits_snapshot(provider, account)
     }
 }
 
