@@ -648,12 +648,13 @@ impl Serve {
                 })
                 .cloned();
             if binding.committed {
-                if let Some(record) = current_matches {
-                    if record.state.is_active() && record.helper.is_none() {
-                        if record.handoff_started {
-                            self.reconcile_handoff(&record).await;
-                            return Ok(LockedReplay::Accepted(binding.run));
-                        }
+                if let Some(record) = current_matches
+                    && record.state.is_active()
+                    && record.helper.is_none()
+                {
+                    if record.handoff_started {
+                        self.reconcile_handoff(&record).await;
+                    } else {
                         return Ok(LockedReplay::Resume {
                             run_id: binding.run,
                         });
@@ -662,21 +663,8 @@ impl Serve {
                 return Ok(LockedReplay::Accepted(binding.run));
             }
             if let Some(record) = current_matches {
-                if record.state.is_active() && record.helper.is_none() {
-                    if record.handoff_started {
-                        record::remember_request_with_intent(
-                            &self.config.state,
-                            request_id,
-                            &record.id,
-                            version,
-                            hub_version,
-                        )
-                        .map_err(|_| {
-                            Refusal::with_detail(codes::UNAVAILABLE, "request_binding_write")
-                        })?;
-                        self.reconcile_handoff(&record).await;
-                        return Ok(LockedReplay::Accepted(record.id));
-                    }
+                let active_without_helper = record.state.is_active() && record.helper.is_none();
+                if active_without_helper && !record.handoff_started {
                     return Ok(LockedReplay::Resume { run_id: record.id });
                 }
                 record::remember_request_with_intent(
@@ -687,6 +675,9 @@ impl Serve {
                     hub_version,
                 )
                 .map_err(|_| Refusal::with_detail(codes::UNAVAILABLE, "request_binding_write"))?;
+                if active_without_helper {
+                    self.reconcile_handoff(&record).await;
+                }
                 return Ok(LockedReplay::Accepted(record.id));
             }
             return Ok(LockedReplay::Resume {
