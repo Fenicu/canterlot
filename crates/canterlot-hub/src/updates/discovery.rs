@@ -1309,10 +1309,10 @@ fn confirmed_for_expected(
     }
     let run_id = current.get("run_id").and_then(serde_json::Value::as_str)?;
     for field in ["request_id", "version", "reserved_run_id"] {
-        if let Some(expected_value) = expected.get(field).and_then(serde_json::Value::as_str) {
-            if current.get(field).and_then(serde_json::Value::as_str) != Some(expected_value) {
-                return None;
-            }
+        if let Some(expected_value) = expected.get(field).and_then(serde_json::Value::as_str)
+            && current.get(field).and_then(serde_json::Value::as_str) != Some(expected_value)
+        {
+            return None;
         }
     }
     if let Some(mode) = expected.get("mode").and_then(serde_json::Value::as_str)
