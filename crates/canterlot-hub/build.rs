@@ -329,6 +329,24 @@ impl<'ast> Visit<'ast> for BoundaryVisitor<'_> {
         }
     }
 
+    fn visit_macro(&mut self, node: &'ast syn::Macro) {
+        if node
+            .path
+            .segments
+            .last()
+            .is_some_and(|segment| segment.ident == "try_stream")
+        {
+            let source = format!("{{{}}}", node.tokens);
+            match syn::parse_str::<syn::Block>(&source) {
+                Ok(block) => self.visit_block(&block),
+                Err(error) => {
+                    self.violation(format!("cannot parse try_stream! body: {error}"));
+                }
+            }
+        }
+        visit::visit_macro(self, node);
+    }
+
     fn visit_expr_method_call(&mut self, node: &'ast ExprMethodCall) {
         let method = node.method.to_string();
         if matches!(method.as_str(), "is_none" | "is_some")
