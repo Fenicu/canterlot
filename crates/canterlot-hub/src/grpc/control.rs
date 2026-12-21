@@ -124,8 +124,7 @@ async fn legacy_suppression_if_changed(
             )),
         }));
     }
-    let scope_confirmed = channel.availability == crate::session::Availability::Available
-        && !channel.report_sync_pending
+    let scope_confirmed = !channel.report_sync_pending
         && channel.announced_account.as_deref() == Some(account)
         && channel.report_scopes.as_ref().is_some_and(|scopes| {
             scopes
@@ -197,33 +196,39 @@ async fn legacy_suppression_notice(
         return std::future::pending().await;
     };
     let relevant = |notice: &crate::bus::Notice| {
-        notice.scope == "*"
-            || (notice.scope == scope
-                && matches!(
-                    notice.kind.as_str(),
-                    "limits_pair_invalidated" | "limits_providers_changed"
-                ))
+        let invalidated = notice.scope == "*"
+            || (notice.scope == scope && notice.kind == "limits_pair_invalidated");
+        let matched =
+            invalidated || (notice.scope == scope && notice.kind == "limits_providers_changed");
+        (matched, invalidated)
     };
     loop {
         match notices.recv().await {
             Ok(notice) => {
-                let mut matched = relevant(&notice);
+                let (mut matched, mut invalidated) = relevant(&notice);
                 loop {
                     match notices.try_recv() {
-                        Ok(queued) => matched |= relevant(&queued),
+                        Ok(queued) => {
+                            let (queued_matched, queued_invalidated) = relevant(&queued);
+                            matched |= queued_matched;
+                            invalidated |= queued_invalidated;
+                        }
                         Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
                         Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
                             matched = true;
+                            invalidated = true;
                             break;
                         }
                         Err(tokio::sync::broadcast::error::TryRecvError::Closed) => break,
                     }
                 }
                 if matched {
-                    return Next::GoSync;
+                    return Next::GoSync { invalidated };
                 }
             }
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => return Next::GoSync,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                return Next::GoSync { invalidated: true };
+            }
             Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                 return std::future::pending().await;
             }
@@ -251,7 +256,9 @@ enum Next {
     /// Пора сверить то, что хаб шлёт по изменению: раннеры несущей и настройку OpenCode.
     Periodic,
     /// Уведомление о смене подтверждённых именованных пар: обновить статус подавления.
-    GoSync,
+    GoSync {
+        invalidated: bool,
+    },
     #[cfg(feature = "fault-injection")]
     Fault(tonic::Code),
 }
@@ -525,26 +532,28 @@ impl WorkerControl for HubGrpc {
                     _ = runners_tick.tick(), if runners_enabled || opencode_enabled || go_suppression_enabled => Next::Periodic,
                 };
                 match next {
-                    Next::GoSync => {
+                    Next::GoSync { invalidated } => {
                         if go_suppression_enabled {
-                            match legacy_suppression_if_changed(
-                                &state,
-                                owner_id,
-                                machine_id,
-                                connection_id,
-                                go_suppression_account.as_deref(),
-                                &mut go_suppression_sent,
-                            )
-                            .await
-                            {
-                                Ok(Some(status)) => yield checked(status)?,
-                                Ok(None) => {}
-                                Err(error) => tracing::warn!(
-                                    kind = "go_legacy_suppression_database",
-                                    error = %crate::dberr::describe(&error),
-                                    machine_id = %machine_id,
-                                    "legacy Go suppression status load failed"
-                                ),
+                            if invalidated || go_suppression_sent != Some(false) {
+                                match legacy_suppression_if_changed(
+                                    &state,
+                                    owner_id,
+                                    machine_id,
+                                    connection_id,
+                                    go_suppression_account.as_deref(),
+                                    &mut go_suppression_sent,
+                                )
+                                .await
+                                {
+                                    Ok(Some(status)) => yield checked(status)?,
+                                    Ok(None) => {}
+                                    Err(error) => tracing::warn!(
+                                        kind = "go_legacy_suppression_database",
+                                        error = %crate::dberr::describe(&error),
+                                        machine_id = %machine_id,
+                                        "legacy Go suppression status load failed"
+                                    ),
+                                }
                             }
                             legacy_resync_snapshot(
                                 &state,
