@@ -369,6 +369,7 @@ impl IngestLane {
         let worker_limits = Arc::clone(&limits);
         let limits_ingest = Arc::clone(&ingest);
         let (report_sync, mut report_sync_rx) = mpsc::channel::<()>(1);
+        let report_sync_job = report_sync.clone();
         let snapshot_ingest = Arc::clone(&ingest);
         // Очередь машины — полное состояние: важен только последний снимок.
         let (leases, mut lease_latest) = tokio::sync::watch::channel(None);
@@ -460,7 +461,7 @@ impl IngestLane {
                                 .await
                             {
                                 Ok(()) => {
-                                    let _ = report_sync.try_send(());
+                                    let _ = report_sync_job.try_send(());
                                     None
                                 }
                                 Err(error) => Some(Err(error)),
