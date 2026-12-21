@@ -54,9 +54,18 @@ fn quota(
     report
 }
 
-async fn go_state(pool: &PgPool) -> (Value, Vec<Value>) {
-    let current = sqlx::query_scalar(
-        "select to_jsonb(p) from provider_limits p where provider=$1 and account=$2",
+#[derive(Debug, PartialEq)]
+struct GoState {
+    limits: Value,
+    plan: Value,
+    history: Vec<Value>,
+}
+
+async fn go_state(pool: &PgPool) -> GoState {
+    let (limits, plan) = sqlx::query_as(
+        "select to_jsonb(p), to_jsonb(t) from provider_limits p
+           join provider_plans t using(provider,account)
+          where p.provider=$1 and p.account=$2",
     )
     .bind(GO)
     .bind(ADDRESS)
@@ -71,7 +80,11 @@ async fn go_state(pool: &PgPool) -> (Value, Vec<Value>) {
     .fetch_all(pool)
     .await
     .unwrap();
-    (current, history)
+    GoState {
+        limits,
+        plan,
+        history,
+    }
 }
 
 async fn wait_for_advisory(pool: &PgPool, holder: i32) -> i32 {
@@ -125,7 +138,8 @@ async fn contradiction_during_weekly_go_advisory_wait_preserves_independent_clau
         peer.snapshot(provider, account, used).await;
     }
     let before = go_state(&pool).await;
-    assert_eq!(before.1.len(), 3);
+    assert_eq!(before.history.len(), 3);
+    assert_eq!(before.plan["plan"], "Synthetic Go before");
 
     let mut advisory = pool.begin().await.unwrap();
     let holder: i32 = sqlx::query_scalar("select pg_backend_pid()")
@@ -183,13 +197,23 @@ async fn contradiction_during_weekly_go_advisory_wait_preserves_independent_clau
         .unwrap();
     assert_eq!(current.weekly.unwrap().used_permille, 537);
     assert_eq!(current.five_hour.unwrap().used_permille, 211);
-    assert_eq!(current.plan.as_deref(), Some("Current Claude"));
+    let plan: String =
+        sqlx::query_scalar("select plan from provider_plans where provider=$1 and account=$2")
+            .bind(CLAUDE)
+            .bind(OWNER)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(plan, "Current Claude");
     let after = go_state(&pool).await;
     eprintln!(
-        "after contradiction: Go windows/history unchanged={} history {} -> {}; Claude weekly=537 five-hour=211 plan=Current Claude",
-        after == before,
-        before.1.len(),
-        after.1.len(),
+        "after contradiction: Go weekly {} -> {}, Go plan {} -> {}, Go history {} -> {}; Claude weekly=537 five-hour=211 plan={plan}",
+        before.limits["weekly_used_permille"],
+        after.limits["weekly_used_permille"],
+        before.plan["plan"],
+        after.plan["plan"],
+        before.history.len(),
+        after.history.len(),
     );
     peer.fence(&hub, "same Control after mixed commit").await;
     drop(peer);
