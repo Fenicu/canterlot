@@ -10,6 +10,8 @@ use canterlot_hub::{
     delivery::control::{StopOutcome, request_stop},
     executions,
     go_usage::GoUsageSchedulerConfig,
+    grpc::Ingest as _,
+    ingest::Ingest,
     machines,
     model::ExecutionState,
     session::Availability,
@@ -234,6 +236,32 @@ async fn deferred_legacy_drain_does_not_starve_control_or_receipts() {
     complete_stop(&mut peer, &healthy_cmd).await;
     peer.fence(&hub, "healthy stop receipts").await;
 
+    // Отложенный отчёт завершается ошибкой фиксации после того, как управление
+    // уже приняло 64 старых пакета в отложенную очередь.
+    sqlx::query(
+        "create function g1_drain_fail_report_commit() returns trigger
+         language plpgsql as $$
+         begin
+           if new.worker_version = 'fail-drain' then
+             raise exception 'g1_drain_report_commit_failed';
+           end if;
+           return new;
+         end
+         $$",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "create constraint trigger g1_drain_fail_report_commit_trigger
+         after insert or update on machines
+         deferrable initially deferred
+         for each row execute function g1_drain_fail_report_commit()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
     let mut machine_lock = pool.begin().await.unwrap();
     sqlx::query("select id from machines where id=$1 for update")
         .bind(peer.machine)
@@ -244,7 +272,18 @@ async fn deferred_legacy_drain_does_not_starve_control_or_receipts() {
         .fetch_one(&mut *machine_lock)
         .await
         .unwrap();
-    peer.send(Up::MachineReport(catalog("1.78.1-repeat"))).await;
+    let reporter = tokio::spawn({
+        let pool = pool.clone();
+        let registry = hub.registry.clone();
+        let machine = peer.machine;
+        let connection = peer.connection;
+        async move {
+            Ingest::new(pool)
+                .with_registry(registry)
+                .machine_report(machine, connection, catalog("fail-drain"))
+                .await
+        }
+    });
     wait_blocked(
         &pool,
         machine_holder,
@@ -287,30 +326,53 @@ async fn deferred_legacy_drain_does_not_starve_control_or_receipts() {
         .execute(&mut *lifecycle_lock)
         .await
         .unwrap();
-    let lifecycle_holder: i32 = sqlx::query_scalar("select pg_backend_pid()")
-        .fetch_one(&mut *lifecycle_lock)
+    machine_lock.rollback().await.unwrap();
+    let failed = timeout(Duration::from_secs(5), reporter)
+        .await
+        .expect("failed fixture report did not finish")
+        .expect("fixture report task panicked");
+    assert!(
+        failed.is_err(),
+        "fixture report commit unexpectedly succeeded"
+    );
+    sqlx::query("drop trigger g1_drain_fail_report_commit_trigger on machines")
+        .execute(&pool)
         .await
         .unwrap();
-    machine_lock.rollback().await.unwrap();
-    wait_blocked(&pool, lifecycle_holder, "%join quota_pair_lifecycle l%").await;
+    sqlx::query("drop function g1_drain_fail_report_commit()")
+        .execute(&pool)
+        .await
+        .unwrap();
     assert_eq!(
         hub.registry.availability(peer.machine),
         Availability::Available
     );
 
-    let heartbeat = peer.send_heartbeat(0).await;
-    let heartbeat_ok = timeout(
+    // Первое событие будит разбор отложенной очереди; второе сердцебиение должно
+    // обогнать оставшиеся 63 проверки под замком жизненного цикла.
+    let first = peer.send_heartbeat(0).await;
+    timeout(
+        Duration::from_secs(2),
+        peer.until(
+            "first control event after report",
+            |frame| matches!(frame, Down::HeartbeatAck(ack) if ack.seq == first),
+        ),
+    )
+    .await
+    .expect("first heartbeat during deferred drain");
+    let second = peer.send_heartbeat(0).await;
+    let second_ok = timeout(
         Duration::from_millis(500),
         peer.until(
-            "heartbeat during deferred drain",
-            |frame| matches!(frame, Down::HeartbeatAck(ack) if ack.seq == heartbeat),
+            "second heartbeat during deferred drain",
+            |frame| matches!(frame, Down::HeartbeatAck(ack) if ack.seq == second),
         ),
     )
     .await
     .is_ok();
     assert!(
-        heartbeat_ok,
-        "deferred legacy drain starved heartbeat for 500 ms"
+        second_ok,
+        "deferred legacy drain starved the second heartbeat for 500 ms"
     );
 
     let stop = issue_stop(&pool, &hub, conversation).await;
