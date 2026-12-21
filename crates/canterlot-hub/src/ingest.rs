@@ -4337,7 +4337,7 @@ impl Ingest {
             ),
             sqlx::Error,
         > = async {
-            let conn: &mut PgConnection = &mut tx;
+            let conn: &mut PgConnection = &mut *tx;
             let owner: Uuid = sqlx::query_scalar("select owner_id from machines where id=$1")
                 .bind(machine_id)
                 .fetch_one(&mut *conn)
