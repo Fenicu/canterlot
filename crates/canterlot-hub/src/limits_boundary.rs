@@ -59,11 +59,6 @@ pub(crate) fn snapshot_provider_account(message: &ControlDown) -> Option<(&str, 
     }
 }
 
-pub(crate) fn legacy_go_snapshot_account(command: &ControlDown) -> Option<&str> {
-    let (provider, account) = snapshot_provider_account(command)?;
-    (provider == "opencode" && !account.is_empty()).then_some(account)
-}
-
 // Время наблюдения уходит в часах машины-получателя: часы хаба минус смещение сеанса.
 fn snapshot_message(
     provider: &str,

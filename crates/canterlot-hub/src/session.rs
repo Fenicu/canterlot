@@ -817,9 +817,7 @@ impl Registry {
         connection_id: Uuid,
         scopes: Vec<(String, String)>,
     ) -> Option<u64> {
-        let Some(_gate) = self.lock_authority(machine_id, connection_id).await else {
-            return None;
-        };
+        let _gate = self.lock_authority(machine_id, connection_id).await?;
         let mut entries = self.entries.lock().expect("session registry lock");
         let entry = entries.get_mut(&machine_id).filter(|entry| {
             entry.info.connection_id == connection_id
@@ -1020,6 +1018,7 @@ impl Registry {
 
     /// Кадр снят до выдачи: очищаем только своё поколение и при необходимости
     /// планируем перечитать последний снимок этой пары.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn settle_frame_dropped(
         &self,
         machine_id: Uuid,
@@ -1123,21 +1122,6 @@ impl Registry {
                 .snapshot_retries
                 .values()
                 .any(|generation| *generation == entry.report_generation)
-    }
-
-    pub(crate) fn report_generation_current(
-        &self,
-        machine_id: Uuid,
-        connection_id: Uuid,
-        generation: u64,
-    ) -> bool {
-        let entries = self.entries.lock().expect("session registry lock");
-        entries.get(&machine_id).is_some_and(|entry| {
-            entry.info.connection_id == connection_id
-                && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
-                && !entry.cancel.is_cancelled()
-                && entry.report_generation == generation
-        })
     }
 
     /// Разрешающий статус OpenCode передан этому соединению.

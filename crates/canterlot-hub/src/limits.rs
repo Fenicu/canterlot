@@ -2917,10 +2917,6 @@ pub(crate) fn legacy_go_awaiting_status(channel: &LegacyControlChannel, provider
         && !channel.status_allowed
 }
 
-pub(crate) fn legacy_go_snapshot_account(command: &ControlDown) -> Option<&str> {
-    crate::limits_boundary::legacy_go_snapshot_account(command)
-}
-
 pub(crate) fn legacy_go_snapshot_ready(channel: &LegacyControlChannel, account: &str) -> bool {
     !channel.report_sync_pending
         && !channel.snapshot_synced
