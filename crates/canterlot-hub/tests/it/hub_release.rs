@@ -1337,8 +1337,8 @@ async fn review_legacy_pending_without_link_does_not_resend_or_reserve() {
     let pool = testkit::db().await;
     let latest = next_version();
     set_release(&pool, &latest).await;
-    insert_legacy_pending(&pool, "legacy-missing", &latest).await;
     let repeated = owner_router(&pool, updater_checker(&pool, fake.socket())).await;
+    insert_legacy_pending(&pool, "legacy-missing", &latest).await;
     let owner = TestClient::in_process(repeated).as_owner();
     let replay = owner
         .send(
@@ -1513,6 +1513,7 @@ async fn review_first_addressed_get_after_lost_reply_is_reconciled() {
 async fn review_addressed_get_legacy_run_only_does_not_invent_identity() {
     let fake = crate::support::updater::FakeUpdater::start().await;
     let pool = testkit::db().await;
+    let router = owner_router(&pool, updater_checker(&pool, fake.socket())).await;
     sqlx::query(
         "insert into idempotency_keys(owner_id, key, operation, request_hash, response)
          select owner_id, 'legacy-run-only', 'post_hub_release_apply', $1::bytea,
@@ -1522,7 +1523,6 @@ async fn review_addressed_get_legacy_run_only_does_not_invent_identity() {
     .execute(&pool)
     .await
     .unwrap();
-    let router = owner_router(&pool, updater_checker(&pool, fake.socket())).await;
     let owner = TestClient::in_process(router).as_owner();
     let state = owner
         .send(
@@ -1641,8 +1641,8 @@ async fn review_simultaneous_legacy_replays_do_not_invent_different_reservations
     let pool = testkit::db().await;
     let latest = next_version();
     set_release(&pool, &latest).await;
-    insert_legacy_pending(&pool, "legacy-concurrent", &latest).await;
     let router = owner_router(&pool, updater_checker(&pool, fake.socket())).await;
+    insert_legacy_pending(&pool, "legacy-concurrent", &latest).await;
     let barrier = Arc::new(tokio::sync::Barrier::new(2));
     let (a, b) = tokio::join!(
         async {

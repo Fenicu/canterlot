@@ -273,8 +273,8 @@ async fn answer(
                 }
                 _ => (404, json!({"code": "not_found"})),
             };
-            let drop =
-                state.drop_response || (state.drop_status && method == "GET" && path == "/status");
+            let drop = (state.drop_response && method == "POST" && path == "/apply")
+                || (state.drop_status && method == "GET" && path == "/status");
             (code, response, drop, None)
         }
     };
