@@ -1032,9 +1032,14 @@ impl Ingest {
                     };
                     let mut fact_account = None;
                     if crate::limits::known_provider(provider)
-                        && let Some(account) =
-                            crate::limits::fact_account_quiet(&mut *conn, machine_id, provider, stamped)
-                                .await?
+                        && let Some(account) = historical_limit_account(
+                            &mut *conn,
+                            machine_id,
+                            prepass_execution,
+                            provider,
+                            stamped,
+                        )
+                        .await?
                     {
                         providers.insert((provider.clone(), account.clone()));
                         fact_account = Some(account);
@@ -1603,6 +1608,69 @@ struct PilotConfig<'a> {
     prices: &'a crate::pricing::PriceBook,
 }
 
+/// Сверяет метку старого факта с исторически подтверждённой учётной записью
+/// исполнения: пустая метка допустима только для однозначного `owner`, непустая
+/// должна совпадать с сохранённой.
+fn stamped_historical_account(historical: &str, stamped: &str) -> Option<String> {
+    if stamped.is_empty() {
+        (historical == canterlot_proto::limits::OWNER_ACCOUNT).then(|| historical.to_owned())
+    } else {
+        (canterlot_proto::limits::valid_account(stamped) && stamped == historical)
+            .then(|| historical.to_owned())
+    }
+}
+
+/// Учётная запись старого факта журнала исполнения без опоры на текущий каталог:
+/// сначала сохранённая история того же исполнения или его хода, затем прежнее
+/// правило первого факта. Исполнение обязано принадлежать этой машине.
+async fn historical_limit_account(
+    conn: &mut PgConnection,
+    machine_id: Uuid,
+    execution_id: Option<Uuid>,
+    provider: &str,
+    stamped: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    if let Some(execution_id) = execution_id {
+        let owned: bool = sqlx::query_scalar(
+            "select exists(
+               select 1 from executions e join conversations c on c.id=e.conversation_id
+                where e.id=$1 and c.machine_id=$2)",
+        )
+        .bind(execution_id)
+        .bind(machine_id)
+        .fetch_one(&mut *conn)
+        .await?;
+        if !owned {
+            return Ok(None);
+        }
+        let recorded: Option<String> = sqlx::query_scalar(
+            "select account from limit_snapshots
+              where execution_id=$1 and provider=$2 and source='session'
+              order by id limit 1",
+        )
+        .bind(execution_id)
+        .bind(provider)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(historical) = recorded {
+            return Ok(stamped_historical_account(&historical, stamped));
+        }
+        let run_account: Option<String> = sqlx::query_scalar(
+            "select account from runs
+              where execution_id=$1 and provider=$2
+              order by started_at, input_command_id limit 1",
+        )
+        .bind(execution_id)
+        .bind(provider)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(historical) = run_account {
+            return Ok(stamped_historical_account(&historical, stamped));
+        }
+    }
+    crate::limits::fact_account_quiet(conn, machine_id, provider, stamped).await
+}
+
 impl Ingest {
     #[allow(clippy::too_many_arguments)]
     async fn apply_pilot_body(
@@ -1701,11 +1769,16 @@ impl Ingest {
                     let at = registry
                         .as_ref()
                         .and_then(|r| r.to_hub_time(machine, f.observed_machine_ms));
-                    // Факт без метки от машины с чужой учётной записью провайдера отбрасывается.
-                    let Some(account) =
-                        limits::fact_account(conn, machine, &f.provider, &f.account)
-                            .await
-                            .map_err(pilot_error)?
+                    // Факт без метки опирается на историю исполнения, а не на текущий каталог.
+                    let Some(account) = historical_limit_account(
+                        conn,
+                        machine,
+                        Some(run.execution_id),
+                        &f.provider,
+                        &f.account,
+                    )
+                    .await
+                    .map_err(pilot_error)?
                     else {
                         return Ok((true, None, false));
                     };
@@ -1834,11 +1907,16 @@ impl Ingest {
                             }
                         }
                     }
-                    // Факт без метки от машины с чужой учётной записью провайдера отбрасывается.
-                    let Some(account) =
-                        limits::fact_account(conn, machine, &f.provider, &f.account)
-                            .await
-                            .map_err(pilot_error)?
+                    // Факт без метки опирается на историю исполнения, а не на текущий каталог.
+                    let Some(account) = historical_limit_account(
+                        conn,
+                        machine,
+                        Some(run.execution_id),
+                        &f.provider,
+                        &f.account,
+                    )
+                    .await
+                    .map_err(pilot_error)?
                     else {
                         return Ok((true, None, false));
                     };
@@ -3965,6 +4043,23 @@ enum LiveLimitsScope {
     Scoped(crate::session::LiveConnectionScope),
 }
 
+fn live_limits_scope(
+    registry: Option<&crate::session::Registry>,
+    machine_id: Uuid,
+    connection_id: Option<Uuid>,
+) -> LiveLimitsScope {
+    match connection_id {
+        None => LiveLimitsScope::Legacy,
+        Some(connection_id) => match registry {
+            None => LiveLimitsScope::Legacy,
+            Some(registry) => match registry.live_connection_scope(machine_id, connection_id) {
+                None => LiveLimitsScope::Rejected,
+                Some(scope) => LiveLimitsScope::Scoped(scope),
+            },
+        },
+    }
+}
+
 async fn resolve_limit_account(
     conn: &mut PgConnection,
     machine_id: Uuid,
@@ -3996,17 +4091,8 @@ impl Ingest {
         use crate::limits::{self, DataConfidence, Observation, ObservationSource, Window};
         let mut observations = Vec::new();
         let now = chrono::Utc::now();
-        let live_scope = match connection_id {
-            None => LiveLimitsScope::Legacy,
-            Some(connection_id) => match &self.registry {
-                None => LiveLimitsScope::Legacy,
-                Some(registry) => match registry.live_connection_scope(machine_id, connection_id) {
-                    None => LiveLimitsScope::Rejected,
-                    Some(scope) if scope.report_scopes.is_none() => LiveLimitsScope::Legacy,
-                    Some(scope) => LiveLimitsScope::Scoped(scope),
-                },
-            },
-        };
+        let live_registry = self.registry.clone();
+        let live_scope = live_limits_scope(self.registry.as_ref(), machine_id, connection_id);
         for f in report.observations {
             let Ok(window) = Window::from_proto(f.window) else {
                 continue;
@@ -4113,6 +4199,8 @@ impl Ingest {
         let outcome = crate::db::in_tx(&pool, move |conn| {
             Box::pin(async move {
                 let live_scope = &live_scope;
+                let live_refresh = (connection_id.is_some() && live_registry.is_some())
+                    .then_some((&live_registry, connection_id));
                 let owner: Uuid = sqlx::query_scalar("select owner_id from machines where id=$1")
                     .bind(machine_id)
                     .fetch_one(&mut *conn)
@@ -4155,12 +4243,7 @@ impl Ingest {
                     o.account = account;
                     stamped.push((o, mapped));
                 }
-                let observations = stamped;
-                let weekly_pairs: BTreeSet<(String, String)> = observations
-                    .iter()
-                    .filter(|(o, _)| o.window == limits::Window::Weekly)
-                    .map(|(o, _)| (o.provider.clone(), o.account.clone()))
-                    .collect();
+                let mut observations = stamped;
                 let mut stamped_absences = Vec::with_capacity(absences.len());
                 for (provider, account, at) in absences {
                     if !accepts(&provider)
@@ -4179,7 +4262,7 @@ impl Ingest {
                     };
                     stamped_absences.push((provider, account, at));
                 }
-                let absences = stamped_absences;
+                let mut absences = stamped_absences;
                 // Тариф принимается только за то, что машина предлагает; учётная запись — по тому
                 // же правилу, что у показаний.
                 let mut stamped_plans = Vec::with_capacity(plans.len());
@@ -4200,7 +4283,7 @@ impl Ingest {
                     };
                     stamped_plans.push((provider, account, name, at));
                 }
-                let plans = stamped_plans;
+                let mut plans = stamped_plans;
                 // Даты входа и сбросы машины относятся к её собственным учётным записям.
                 let mut machine_pairs: Vec<(String, String)> = Vec::new();
                 for provider in credentials
@@ -4238,6 +4321,47 @@ impl Ingest {
                 for (provider, account) in providers {
                     limits::lock_provider(&mut *conn, provider, account).await?;
                 }
+                if let Some((registry, Some(connection_id))) = live_refresh {
+                    let refreshed =
+                        live_limits_scope(registry.as_ref(), machine_id, Some(connection_id));
+                    let recheck = |provider: &str, account: &str| -> Option<String> {
+                        match &refreshed {
+                            LiveLimitsScope::Legacy => Some(account.to_owned()),
+                            LiveLimitsScope::Rejected => None,
+                            LiveLimitsScope::Scoped(scope) => scope
+                                .resolve_report_account(provider, account)
+                                .filter(|resolved| {
+                                    canterlot_proto::limits::valid_account(resolved)
+                                }),
+                        }
+                    };
+                    observations = observations
+                        .into_iter()
+                        .filter_map(|(mut o, mapped)| {
+                            o.account = recheck(&o.provider, &o.account)?;
+                            Some((o, mapped))
+                        })
+                        .collect();
+                    absences = absences
+                        .into_iter()
+                        .filter_map(|(provider, account, at)| {
+                            let account = recheck(&provider, &account)?;
+                            Some((provider, account, at))
+                        })
+                        .collect();
+                    plans = plans
+                        .into_iter()
+                        .filter_map(|(provider, account, name, at)| {
+                            let account = recheck(&provider, &account)?;
+                            Some((provider, account, name, at))
+                        })
+                        .collect();
+                }
+                let weekly_pairs: BTreeSet<(String, String)> = observations
+                    .iter()
+                    .filter(|(o, _)| o.window == limits::Window::Weekly)
+                    .map(|(o, _)| (o.provider.clone(), o.account.clone()))
+                    .collect();
                 limits::lock_limit_pair_advisories_in_tx(&mut *conn, owner, &weekly_pairs).await?;
                 let mut changed = BTreeSet::new();
                 let mut unmapped = 0_u64;
@@ -4458,6 +4582,12 @@ impl crate::grpc::Ingest for Ingest {
         )
         .await
         .map_err(|_| tonic::Status::internal("machine_report_database"))?;
+        // Смена метки учётной записи сняла удержания: очереди этих разговоров снова идут.
+        if let Some(dispatcher) = &self.dispatcher {
+            for id in released {
+                dispatcher.trigger(id);
+            }
+        }
         if let Some(registry) = &self.registry {
             let mut conn = self
                 .pool
@@ -4469,23 +4599,16 @@ impl crate::grpc::Ingest for Ingest {
                 .map_err(|_| tonic::Status::internal("machine_report_database"))?;
             drop(conn);
             if registry.set_report_scope(machine_id, connection_id, scopes) {
+                let pushed =
+                    crate::limits::push_machine_snapshot(&self.pool, registry, machine_id).await;
+                registry.finish_report_scope_update(machine_id, connection_id);
                 crate::bus::EventBus::local().publish(
                     &format!("owner:{owner}:conversations"),
                     "limits_providers_changed",
                     0,
                 );
+                pushed.map_err(|_| tonic::Status::internal("limits_snapshot_database"))?;
             }
-        }
-        // Смена метки учётной записи сняла удержания: очереди этих разговоров снова идут.
-        if let Some(dispatcher) = &self.dispatcher {
-            for id in released {
-                dispatcher.trigger(id);
-            }
-        }
-        if let Some(registry) = &self.registry {
-            crate::limits::push_machine_snapshot(&self.pool, registry, machine_id)
-                .await
-                .map_err(|_| tonic::Status::internal("limits_snapshot_database"))?;
         }
         Ok(())
     }
