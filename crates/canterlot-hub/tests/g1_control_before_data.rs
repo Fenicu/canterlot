@@ -11,7 +11,9 @@ use std::time::Duration;
 use canterlot_hub::{
     config::HubTimers,
     crunch::{self, PollRequest},
-    db, limits,
+    db,
+    go_usage::GoUsageSchedulerConfig,
+    limits,
     machines::{self, NewMachine},
     testkit::{self, TestHub, TestHubOptions, tls::TestPki},
 };
@@ -28,7 +30,7 @@ const CURRENT_CLAUDE: Pair = ("claude", "after");
 const OWNER_GO: Pair = ("opencode", "owner");
 const REPORT_RECEIPT: &str = "g1_limits_report_committed";
 
-async fn start(pool: &PgPool, pki: Option<TestPki>) -> TestHub {
+async fn start(pool: &PgPool, pki: Option<TestPki>, negotiate_go: bool) -> TestHub {
     testkit::spawn_test_hub_with(
         pool.clone(),
         TestHubOptions {
@@ -38,6 +40,11 @@ async fn start(pool: &PgPool, pki: Option<TestPki>) -> TestHub {
                 ..Default::default()
             },
             pki,
+            go_usage_poll: negotiate_go.then_some(GoUsageSchedulerConfig {
+                tick: Duration::from_secs(3600),
+                startup_invalidate: false,
+                ..Default::default()
+            }),
             ..Default::default()
         },
     )
@@ -217,7 +224,8 @@ struct Fixture {
 
 impl Fixture {
     async fn restarted(pool: &PgPool, stale: Pair, caps: &[&str]) -> Self {
-        let hub = start(pool, None).await;
+        let negotiate_go = stale == OWNER_GO;
+        let hub = start(pool, None, negotiate_go).await;
         let installation = hub.installation;
         let pki = hub.pki.clone();
         let machine = machines::add(pool, installation.owner_id, "returning-worker")
@@ -231,7 +239,7 @@ impl Fixture {
             .await
             .unwrap();
         let mut original = Peer::connect(&hub, &machine, caps).await;
-        if stale == OWNER_GO {
+        if negotiate_go {
             original.announce(stale.1).await;
         }
         original.catalog(catalog(&[stale])).await;
@@ -249,7 +257,7 @@ impl Fixture {
         drop(original);
         finish(hub).await;
 
-        let hub = start(pool, Some(pki)).await;
+        let hub = start(pool, Some(pki), negotiate_go).await;
         assert_eq!(hub.installation, installation);
         assert!(hub.registry.session_info(machine.machine_id).is_none());
         let persisted: Vec<(String, String)> =
@@ -269,7 +277,7 @@ impl Fixture {
             PollRequest::NoMachine
         );
         let mut publisher = Peer::connect(&hub, &sibling, caps).await;
-        if stale == OWNER_GO {
+        if negotiate_go {
             publisher.announce(stale.1).await;
         }
         publisher.catalog(catalog(&[stale])).await;
