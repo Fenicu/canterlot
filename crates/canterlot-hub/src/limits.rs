@@ -3115,7 +3115,7 @@ pub(crate) async fn legacy_queued_delivery_state(
     if !snapshot_ok || !legacy_channel_structure_allowed(&channel, provider, account) {
         return LegacyQueuedState::Drop;
     }
-    if frame.is_snapshot && legacy_go_awaiting_status(&channel, provider) {
+    if (frame.is_snapshot || frame.is_poll) && legacy_go_awaiting_status(&channel, provider) {
         return LegacyQueuedState::Pending;
     }
     if frame.is_poll && channel.availability != Availability::Available {

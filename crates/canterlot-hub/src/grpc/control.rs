@@ -1050,6 +1050,15 @@ impl WorkerControl for HubGrpc {
                         if let Some(command) = deferred_legacy.pop_front() {
                             let snapshot_account = crate::limits::legacy_go_snapshot_account(&command)
                                 .map(str::to_owned);
+                            #[cfg(feature = "fault-injection")]
+                            {
+                                tokio::select! {
+                                    biased;
+                                    _ = state.shutdown.cancelled() => break,
+                                    _ = lease.cancel.cancelled() => break,
+                                    _ = state.faults.pause(crate::fault_injection::Point::BeforeCommandSend) => {}
+                                }
+                            }
                             match crate::limits::legacy_queued_delivery_state(
                                 &state.pool,
                                 &state.registry,
