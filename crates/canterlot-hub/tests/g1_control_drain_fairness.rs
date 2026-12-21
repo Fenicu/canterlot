@@ -321,11 +321,6 @@ async fn deferred_legacy_drain_does_not_starve_control_or_receipts() {
     )
     .await;
 
-    let mut lifecycle_lock = pool.begin().await.unwrap();
-    sqlx::query("lock table quota_pair_lifecycle in access exclusive mode")
-        .execute(&mut *lifecycle_lock)
-        .await
-        .unwrap();
     machine_lock.rollback().await.unwrap();
     let failed = timeout(Duration::from_secs(5), reporter)
         .await
@@ -341,6 +336,11 @@ async fn deferred_legacy_drain_does_not_starve_control_or_receipts() {
         .unwrap();
     sqlx::query("drop function g1_drain_fail_report_commit()")
         .execute(&pool)
+        .await
+        .unwrap();
+    let mut lifecycle_lock = pool.begin().await.unwrap();
+    sqlx::query("lock table quota_pair_lifecycle in access exclusive mode")
+        .execute(&mut *lifecycle_lock)
         .await
         .unwrap();
     assert_eq!(
