@@ -93,6 +93,12 @@ pub fn write_atomic_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(), Ctl
     file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
+    if take_fail_before_rename(path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(CtlError::Other(
+            "injected atomic write failure before rename".into(),
+        ));
+    }
     // rename заменяет саму ссылку, если она там была, и не идёт по ней.
     fs::rename(&tmp, path)?;
     if take_fail_atomic_sync(path) {
@@ -215,6 +221,41 @@ fn take_fail_atomic_sync(path: &Path) -> bool {
 
 #[cfg(not(debug_assertions))]
 fn take_fail_atomic_sync(_path: &Path) -> bool {
+    false
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static FAIL_ATOMIC_BEFORE_RENAME: std::cell::RefCell<Option<(String, PathBuf)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Тестовый шов: следующая атомарная запись файла с указанным суффиксом падает до
+/// переименования, как только существует файл-маркер (например, после запуска helper).
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn fail_next_atomic_before_rename_when_file_exists(suffix: &str, marker: impl Into<PathBuf>) {
+    FAIL_ATOMIC_BEFORE_RENAME.with(|flag| {
+        *flag.borrow_mut() = Some((suffix.to_owned(), marker.into()));
+    });
+}
+
+#[cfg(debug_assertions)]
+fn take_fail_before_rename(path: &Path) -> bool {
+    FAIL_ATOMIC_BEFORE_RENAME.with(|flag| {
+        let mut armed = flag.borrow_mut();
+        let matches = armed.as_ref().is_some_and(|(suffix, marker)| {
+            path.to_string_lossy().ends_with(suffix.as_str()) && marker.exists()
+        });
+        if matches {
+            armed.take();
+        }
+        matches
+    })
+}
+
+#[cfg(not(debug_assertions))]
+fn take_fail_before_rename(_path: &Path) -> bool {
     false
 }
 

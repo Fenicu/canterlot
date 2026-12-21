@@ -2013,3 +2013,204 @@ async fn review_reconcile_requires_target_and_reserved_identity() {
         "mismatched reserved run resent apply"
     );
 }
+#[tokio::test]
+async fn review_round3_parsed_unavailable_refusal_preserves_binding() {
+    let fake = crate::support::updater::FakeUpdater::start().await;
+    let pool = testkit::db().await;
+    let latest = next_version();
+    set_release(&pool, &latest).await;
+    let reservation_status = json!({
+        "available": true,
+        "reason": null,
+        "installed_version": "0.0.0",
+        "run": null,
+        "run_reservation": true,
+    });
+    fake.set_status(reservation_status.clone());
+    fake.set_apply(
+        409,
+        json!({"code": "unavailable", "detail": "request_binding_write"}),
+    );
+    let router = owner_router(&pool, updater_checker(&pool, fake.socket())).await;
+    let owner = TestClient::in_process(router).as_owner();
+    let body = Some(json!({"version": latest}));
+    let refused = owner
+        .send(
+            axum::http::Method::POST,
+            APPLY,
+            Some("parsed-uncertain"),
+            body.clone(),
+        )
+        .await;
+    assert_eq!(refused.status, 409);
+    assert_eq!(refused.json::<Value>()["error"]["code"], "unavailable");
+    assert_eq!(fake.apply_requests().len(), 1);
+    let reserved = fake.apply_requests()[0]["run_id"]
+        .as_str()
+        .expect("reservation run id")
+        .to_owned();
+    let stored: Value =
+        sqlx::query_scalar("select response from idempotency_keys where key = 'parsed-uncertain'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_ne!(stored["confirmed"], true, "{stored}");
+    assert!(stored["run_id"].as_str().is_none(), "{stored}");
+    assert_eq!(stored["reserved_run_id"], reserved);
+    let snapshot = stored.clone();
+
+    fake.clear_apply();
+    fake.set_status(reservation_status.clone());
+    let fresh = owner_router(&pool, updater_checker(&pool, fake.socket())).await;
+    let fresh = TestClient::in_process(fresh).as_owner();
+    let replay = fresh
+        .send(
+            axum::http::Method::POST,
+            APPLY,
+            Some("parsed-uncertain"),
+            body,
+        )
+        .await;
+    assert_eq!(replay.status, 409, "{:?}", replay.body);
+    assert_eq!(replay.json::<Value>()["error"]["code"], "unavailable");
+    assert_eq!(
+        fake.apply_requests().len(),
+        1,
+        "uncertain refusal resent apply"
+    );
+    assert_eq!(fake.run_count(), 0);
+    let after: Value =
+        sqlx::query_scalar("select response from idempotency_keys where key = 'parsed-uncertain'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(after, snapshot, "uncertain binding changed or vanished");
+
+    let changed = fresh
+        .send(
+            axum::http::Method::POST,
+            APPLY,
+            Some("parsed-uncertain"),
+            Some(json!({"version": "9.9.9"})),
+        )
+        .await;
+    assert_eq!(changed.status, 409, "{:?}", changed.body);
+    assert_eq!(
+        changed.json::<Value>()["error"]["code"],
+        "idempotency_conflict"
+    );
+    assert_eq!(fake.apply_requests().len(), 1);
+    let unchanged: Value =
+        sqlx::query_scalar("select response from idempotency_keys where key = 'parsed-uncertain'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(unchanged, snapshot);
+}
+
+#[tokio::test]
+async fn review_round3_prepare_timeout_refusal_reuses_reserved_identity() {
+    let fake = crate::support::updater::FakeUpdater::start().await;
+    let pool = testkit::db().await;
+    let latest = next_version();
+    set_release(&pool, &latest).await;
+    let reservation_status = json!({
+        "available": true,
+        "reason": null,
+        "installed_version": "0.0.0",
+        "run": null,
+        "run_reservation": true,
+    });
+    fake.set_status(reservation_status.clone());
+    fake.set_apply(409, json!({"code": "prepare_timeout"}));
+    let router = owner_router(&pool, updater_checker(&pool, fake.socket())).await;
+    let owner = TestClient::in_process(router).as_owner();
+    let body = Some(json!({"version": latest}));
+    let refused = owner
+        .send(
+            axum::http::Method::POST,
+            APPLY,
+            Some("timeout-retry"),
+            body.clone(),
+        )
+        .await;
+    assert_eq!(refused.status, 409);
+    assert_eq!(refused.json::<Value>()["error"]["code"], "prepare_timeout");
+    assert_eq!(fake.apply_requests().len(), 1);
+    let first_run = fake.apply_requests()[0]["run_id"]
+        .as_str()
+        .expect("reserved run id")
+        .to_owned();
+
+    fake.clear_apply();
+    fake.set_status(reservation_status);
+    let fresh = owner_router(&pool, updater_checker(&pool, fake.socket())).await;
+    let fresh = TestClient::in_process(fresh).as_owner();
+    let replay = fresh
+        .send(axum::http::Method::POST, APPLY, Some("timeout-retry"), body)
+        .await;
+    assert_eq!(replay.status, 202, "{:?}", replay.body);
+    assert_eq!(replay.json::<Value>()["run_id"], "run-1");
+    let requests = fake.apply_requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[1]["run_id"].as_str(),
+        Some(first_run.as_str()),
+        "pre-effect timeout retry allocated another run id"
+    );
+    assert_eq!(fake.run_count(), 1);
+}
+
+#[tokio::test]
+async fn review_round3_direct_202_wrong_run_id_not_confirmed_or_resent() {
+    let fake = crate::support::updater::FakeUpdater::start().await;
+    let pool = testkit::db().await;
+    let latest = next_version();
+    set_release(&pool, &latest).await;
+    fake.set_status(json!({
+        "available": true,
+        "reason": null,
+        "installed_version": "0.0.0",
+        "run": null,
+        "run_reservation": true,
+    }));
+    fake.set_apply(202, json!({"run_id": "wrong-returned-id"}));
+    let router = owner_router(&pool, updater_checker(&pool, fake.socket())).await;
+    let owner = TestClient::in_process(router).as_owner();
+    let body = Some(json!({"version": latest}));
+    let accepted = owner
+        .send(
+            axum::http::Method::POST,
+            APPLY,
+            Some("wrong-202"),
+            body.clone(),
+        )
+        .await;
+    assert_ne!(accepted.status, 202, "{:?}", accepted.body);
+    assert_eq!(accepted.status, 409, "{:?}", accepted.body);
+    assert_eq!(fake.apply_requests().len(), 1);
+    let stored: Value =
+        sqlx::query_scalar("select response from idempotency_keys where key = 'wrong-202'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_ne!(stored["confirmed"], true, "{stored}");
+    assert_ne!(stored["run_id"], "wrong-returned-id", "{stored}");
+    let snapshot = stored.clone();
+
+    fake.clear_apply();
+    let fresh = owner_router(&pool, updater_checker(&pool, fake.socket())).await;
+    let fresh = TestClient::in_process(fresh).as_owner();
+    let replay = fresh
+        .send(axum::http::Method::POST, APPLY, Some("wrong-202"), body)
+        .await;
+    assert_eq!(replay.status, 409, "{:?}", replay.body);
+    assert_eq!(replay.json::<Value>()["error"]["code"], "unavailable");
+    assert_eq!(fake.apply_requests().len(), 1, "wrong id caused a resend");
+    let after: Value =
+        sqlx::query_scalar("select response from idempotency_keys where key = 'wrong-202'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(after, snapshot);
+}

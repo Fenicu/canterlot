@@ -3755,3 +3755,236 @@ async fn review_post_rename_sync_uncertainty_resumes_once() {
     assert_eq!(after.id, "run-sync-uncertain");
     assert!(after.helper.is_some());
 }
+#[test]
+fn review_round3_old_lookup_ignores_uncommitted_reservation_until_confirmed() {
+    let dir = tempfile::tempdir().unwrap();
+    record::remember_request_with_intent(dir.path(), "req", "run", "1.1.0", "1.0.0").unwrap();
+    assert_eq!(
+        record::request_run(dir.path(), "req").unwrap(),
+        None,
+        "old-format lookup accepted an uncommitted reservation"
+    );
+    let binding = record::ledger_binding(dir.path(), "req").unwrap().unwrap();
+    assert!(!binding.committed);
+    let mut run = RunRecord::new("run", "1.0.0", "1.1.0");
+    run.request_id = Some("req".into());
+    record::save(dir.path(), &run).unwrap();
+    record::remember_request_with_intent(dir.path(), "req", "run", "1.1.0", "1.0.0").unwrap();
+    assert_eq!(
+        record::request_run(dir.path(), "req").unwrap().as_deref(),
+        Some("run")
+    );
+    assert!(
+        record::ledger_binding(dir.path(), "req")
+            .unwrap()
+            .unwrap()
+            .committed
+    );
+}
+
+#[tokio::test]
+async fn review_round3_failed_prepare_old_lookup_then_confirmed_compatible() {
+    let install = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let run_dir = tempfile::tempdir().unwrap();
+    write_install(install.path());
+    let broken = ReleaseServer::start_without_sums("1.1.0", &[]).await;
+    let fake1 = FakeDocker::new();
+    script_stack(&fake1, install.path());
+    let serve1 = ready_serve(
+        &fake1,
+        install.path(),
+        state.path(),
+        broken.source.clone(),
+        run_dir.path(),
+    )
+    .await;
+    let refusal = serve1
+        .apply("1.1.0", "1.0.0", "req-boundary")
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, "unknown_release", "{refusal:?}");
+    assert!(run_record::load(state.path()).unwrap().is_none());
+    assert_eq!(
+        record::request_run(state.path(), "req-boundary").unwrap(),
+        None,
+        "failed prepare left an old-visible acceptance"
+    );
+    let reserved = record::ledger_binding(state.path(), "req-boundary")
+        .unwrap()
+        .unwrap();
+    assert!(!reserved.committed);
+
+    let valid = ReleaseServer::start("1.1.0", &release_files("1.1.0")).await;
+    let fake2 = FakeDocker::new();
+    script_stack(&fake2, install.path());
+    let serve2 = ready_serve(
+        &fake2,
+        install.path(),
+        state.path(),
+        valid.source.clone(),
+        run_dir.path(),
+    )
+    .await;
+    let accepted = serve2
+        .apply("1.1.0", "1.0.0", "req-boundary")
+        .await
+        .unwrap();
+    assert_eq!(accepted.run_id, reserved.run);
+    serve2.wait_prepared(&accepted.run_id).await;
+    assert_eq!(
+        record::request_run(state.path(), "req-boundary")
+            .unwrap()
+            .as_deref(),
+        Some(reserved.run.as_str())
+    );
+    assert!(
+        record::ledger_binding(state.path(), "req-boundary")
+            .unwrap()
+            .unwrap()
+            .committed
+    );
+    assert_eq!(fake2.calls_starting(&["run", "-d"]).len(), 1);
+}
+
+#[tokio::test]
+async fn review_round3_explicit_run_id_conflict_fast_and_locked() {
+    // Быстрый подтверждённый путь.
+    let install = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let run_dir = tempfile::tempdir().unwrap();
+    write_install(install.path());
+    let server = ReleaseServer::start("1.1.0", &release_files("1.1.0")).await;
+    let fake = FakeDocker::new();
+    script_stack(&fake, install.path());
+    let serve = ready_serve(
+        &fake,
+        install.path(),
+        state.path(),
+        server.source.clone(),
+        run_dir.path(),
+    )
+    .await;
+    let accepted = serve
+        .apply_reserved("1.1.0", "1.0.0", "req-stable", Some("run-stable"))
+        .await
+        .unwrap();
+    serve.wait_prepared(&accepted.run_id).await;
+    let pulls = fake.calls_starting(&["pull"]).len();
+    let helpers = fake.calls_starting(&["run", "-d"]).len();
+    let conflict = serve
+        .apply_reserved("1.1.0", "1.0.0", "req-stable", Some("run-other"))
+        .await
+        .unwrap_err();
+    assert_eq!(conflict.code, "unknown_release", "{conflict:?}");
+    assert_eq!(conflict.detail.as_deref(), Some("run_id_conflict"));
+    assert_eq!(fake.calls_starting(&["pull"]).len(), pulls);
+    assert_eq!(fake.calls_starting(&["run", "-d"]).len(), helpers);
+    assert_eq!(
+        serve
+            .apply_reserved("1.1.0", "1.0.0", "req-stable", Some("run-stable"))
+            .await
+            .unwrap()
+            .run_id,
+        "run-stable"
+    );
+    assert_eq!(
+        serve
+            .apply("1.1.0", "1.0.0", "req-stable")
+            .await
+            .unwrap()
+            .run_id,
+        "run-stable"
+    );
+    assert_eq!(fake.calls_starting(&["pull"]).len(), pulls);
+    assert_eq!(fake.calls_starting(&["run", "-d"]).len(), helpers);
+
+    // Ранний возврат под сериализацией: запись прогона есть, устойчивой связи ещё нет.
+    let install2 = tempfile::tempdir().unwrap();
+    let state2 = tempfile::tempdir().unwrap();
+    let run_dir2 = tempfile::tempdir().unwrap();
+    write_install(install2.path());
+    let mut record = RunRecord::new("run-current", "1.0.0", "1.1.0");
+    record.request_id = Some("req-current".into());
+    record.state = RunState::Done;
+    record.outcome = Some("done".into());
+    record.finished_at = Some(record.started_at);
+    run_record::save(state2.path(), &record).unwrap();
+    let server2 = ReleaseServer::start("1.1.0", &release_files("1.1.0")).await;
+    let fake2 = FakeDocker::new();
+    script_stack(&fake2, install2.path());
+    let serve2 = ready_serve(
+        &fake2,
+        install2.path(),
+        state2.path(),
+        server2.source.clone(),
+        run_dir2.path(),
+    )
+    .await;
+    let conflict2 = serve2
+        .apply_reserved("1.1.0", "1.0.0", "req-current", Some("run-different"))
+        .await
+        .unwrap_err();
+    assert_eq!(conflict2.code, "unknown_release", "{conflict2:?}");
+    assert_eq!(conflict2.detail.as_deref(), Some("run_id_conflict"));
+    assert!(fake2.calls_starting(&["pull"]).is_empty());
+    assert!(fake2.calls_starting(&["run", "-d"]).is_empty());
+    let exact2 = serve2
+        .apply_reserved("1.1.0", "1.0.0", "req-current", None)
+        .await
+        .unwrap();
+    assert_eq!(exact2.run_id, "run-current");
+    assert!(fake2.calls_starting(&["pull"]).is_empty());
+    assert!(fake2.calls_starting(&["run", "-d"]).is_empty());
+}
+
+#[tokio::test]
+async fn review_round3_helper_save_loss_does_not_relaunch_helper() {
+    let install = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let run_dir = tempfile::tempdir().unwrap();
+    write_install(install.path());
+    let server = ReleaseServer::start("1.1.0", &release_files("1.1.0")).await;
+    let fake = FakeDocker::new();
+    let marker = run_dir.path().join("helper-started");
+    fake.on(
+        &["run", "-d"],
+        FakeOutput::ok("helper-id\n").writing(marker.clone(), "go"),
+    );
+    script_stack(&fake, install.path());
+    let serve = ready_serve(
+        &fake,
+        install.path(),
+        state.path(),
+        server.source.clone(),
+        run_dir.path(),
+    )
+    .await;
+    canterlot_ctl::fsx::fail_next_atomic_before_rename_when_file_exists("run.json", marker.clone());
+    let accepted = serve
+        .apply_reserved("1.1.0", "1.0.0", "req-handoff", Some("run-handoff"))
+        .await
+        .unwrap();
+    serve.wait_prepared(&accepted.run_id).await;
+    assert_eq!(fake.calls_starting(&["run", "-d"]).len(), 1);
+    let saved = run_record::load(state.path()).unwrap().unwrap();
+    assert_eq!(saved.state, RunState::Applying);
+    assert!(saved.helper.is_none());
+
+    let stack_calls_before = fake.calls_starting(&["run", "--rm"]).len();
+    let replay = serve
+        .apply_reserved("1.1.0", "1.0.0", "req-handoff", Some("run-handoff"))
+        .await
+        .unwrap();
+    assert_eq!(replay.run_id, "run-handoff");
+    assert_eq!(
+        fake.calls_starting(&["run", "-d"]).len(),
+        1,
+        "replay launched a second helper"
+    );
+    assert_eq!(
+        fake.calls_starting(&["run", "--rm"]).len(),
+        stack_calls_before,
+        "replay prepared again instead of reconciling uncertain handoff"
+    );
+}
