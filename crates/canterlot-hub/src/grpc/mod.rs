@@ -131,6 +131,14 @@ pub trait Ingest: Send + Sync {
     async fn limits_report(&self, _machine_id: Uuid, _report: LimitsReport) -> Result<(), Status> {
         Ok(())
     }
+    async fn limits_report_on_connection(
+        &self,
+        machine_id: Uuid,
+        _connection_id: Uuid,
+        report: LimitsReport,
+    ) -> Result<(), Status> {
+        self.limits_report(machine_id, report).await
+    }
     async fn machine_watch(&self, _machine_id: Uuid, _watch: MachineWatch) -> Result<(), Status> {
         Ok(())
     }
@@ -198,6 +206,7 @@ pub struct HubGrpc {
 }
 
 const INGEST_BACKLOG: usize = 32;
+const LIMITS_BACKLOG: usize = 32;
 
 #[derive(Clone, Copy)]
 enum LaneKind {
@@ -224,13 +233,101 @@ fn volatile(result: Result<(), Status>) {
     }
 }
 
+type LimitsReportKey = Vec<(String, String, String)>;
+
+fn limits_report_key(report: &LimitsReport) -> LimitsReportKey {
+    let mut keys = std::collections::BTreeSet::new();
+    for observation in &report.observations {
+        keys.insert((
+            "observation".to_owned(),
+            observation.provider.clone(),
+            observation.account.clone(),
+        ));
+    }
+    for absence in &report.absent {
+        keys.insert((
+            "absent".to_owned(),
+            absence.provider.clone(),
+            absence.account.clone(),
+        ));
+    }
+    for plan in &report.plans {
+        keys.insert((
+            "plan".to_owned(),
+            plan.provider.clone(),
+            plan.account.clone(),
+        ));
+    }
+    for credential in &report.credentials {
+        keys.insert((
+            "credential".to_owned(),
+            credential.provider.clone(),
+            String::new(),
+        ));
+    }
+    for credits in &report.provider_credits {
+        keys.insert((
+            "credits".to_owned(),
+            credits.provider.clone(),
+            String::new(),
+        ));
+    }
+    keys.into_iter().collect()
+}
+
+/// Ограниченная очередь отчётов о лимитах: заменяется только отчёт с тем же
+/// набором пар, независимые провайдеры не перезаписывают друг друга.
+struct LimitsSlot {
+    pending: std::sync::Mutex<std::collections::VecDeque<(LimitsReportKey, LimitsReport)>>,
+    wake: mpsc::Sender<()>,
+}
+
+impl LimitsSlot {
+    fn new(wake: mpsc::Sender<()>) -> Self {
+        Self {
+            pending: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            wake,
+        }
+    }
+
+    fn submit(&self, report: LimitsReport) {
+        let key = limits_report_key(&report);
+        {
+            let mut pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((_, existing)) = pending.iter_mut().find(|(known, _)| *known == key) {
+                *existing = report;
+            } else if pending.len() < LIMITS_BACKLOG {
+                pending.push_back((key, report));
+            } else {
+                tracing::warn!(
+                    kind = "limits_backlog_full",
+                    "control lane limits backlog is full; replaceable report dropped"
+                );
+                return;
+            }
+        }
+        let _ = self.wake.try_send(());
+    }
+
+    fn pop(&self) -> Option<LimitsReport> {
+        self.pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pop_front()
+            .map(|(_, report)| report)
+    }
+}
+
 /// Приём журнала потока в отдельной задаче: подтверждения уходят строго по порядку,
 /// а цикл потока продолжает обслуживать heartbeat и команды.
 struct IngestLane {
     batches: mpsc::Sender<IngestJob>,
     acks: mpsc::Receiver<Result<Option<JournalRangeAck>, Status>>,
     _stop: DropGuard,
-    limits: tokio::sync::watch::Sender<Option<LimitsReport>>,
+    limits: Arc<LimitsSlot>,
     leases: tokio::sync::watch::Sender<Option<LeaseState>>,
 }
 
@@ -244,19 +341,31 @@ impl IngestLane {
     ) -> Self {
         let (batches, mut queue) = mpsc::channel::<IngestJob>(INGEST_BACKLOG);
         let (reply, acks) = mpsc::channel(INGEST_BACKLOG);
-        let (limits, mut latest) = tokio::sync::watch::channel(None);
+        let (wake, mut wake_rx) = mpsc::channel::<()>(1);
+        let limits = Arc::new(LimitsSlot::new(wake));
+        let worker_limits = Arc::clone(&limits);
         // Очередь машины — полное состояние: важен только последний снимок.
         let (leases, mut lease_latest) = tokio::sync::watch::channel(None);
         let stop = CancellationToken::new();
         let cancelled = stop.clone();
         tokio::spawn(async move {
-            while let Some(job) = tokio::select! {
-                biased;
-                _ = cancelled.cancelled() => None,
-                records = queue.recv() => records,
-                changed=latest.changed()=>if changed.is_ok(){latest.borrow_and_update().clone().map(IngestJob::LimitsReport)}else{None},
-                changed=lease_latest.changed()=>if changed.is_ok(){lease_latest.borrow_and_update().clone().map(IngestJob::LeaseState)}else{None},
-            } {
+            'run: loop {
+                let job = if let Ok(job) = queue.try_recv() {
+                    Some(job)
+                } else if let Some(report) = worker_limits.pop() {
+                    Some(IngestJob::LimitsReport(report))
+                } else {
+                    tokio::select! {
+                        biased;
+                        _ = cancelled.cancelled() => None,
+                        records = queue.recv() => records,
+                        _ = wake_rx.recv() => continue 'run,
+                        changed = lease_latest.changed() => if changed.is_ok() { lease_latest.borrow_and_update().clone().map(IngestJob::LeaseState) } else { None },
+                    }
+                };
+                let Some(job) = job else {
+                    break;
+                };
                 let applied = async {
                     match job {
                         IngestJob::Records(records) => Some(
@@ -284,7 +393,11 @@ impl IngestLane {
                             None
                         }
                         IngestJob::LimitsReport(report) => {
-                            volatile(ingest.limits_report(machine_id, report).await);
+                            volatile(
+                                ingest
+                                    .limits_report_on_connection(machine_id, connection_id, report)
+                                    .await,
+                            );
                             None
                         }
                         IngestJob::MachineWatch(watch) => {
@@ -369,7 +482,7 @@ impl IngestLane {
         let _ = self.batches.try_send(IngestJob::MachineWatch(watch));
     }
     fn submit_limits(&self, report: LimitsReport) {
-        self.limits.send_replace(Some(report));
+        self.limits.submit(report);
     }
 
     async fn next_ack(&mut self) -> Option<Result<Option<JournalRangeAck>, Status>> {

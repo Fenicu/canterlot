@@ -31,6 +31,18 @@ pub(super) async fn intercept<T>(pool: &PgPool, request: &mut Request<T>) -> Res
         .await
         .map_err(|_| Status::internal("machine authentication unavailable"))?
         .ok_or_else(|| Status::unauthenticated("invalid machine credential"))?;
+    let belongs: bool = sqlx::query_scalar(
+        "select exists(
+           select 1 from machines m join installation i on i.owner_id=m.owner_id
+            where m.id=$1)",
+    )
+    .bind(machine_id)
+    .fetch_one(pool)
+    .await
+    .map_err(|_| Status::internal("machine authentication unavailable"))?;
+    if !belongs {
+        return Err(Status::permission_denied("machine_not_installation_owner"));
+    }
     let credential = Sha256::digest(token.as_bytes()).to_vec();
     request.extensions_mut().insert(AuthenticatedMachine {
         machine_id,

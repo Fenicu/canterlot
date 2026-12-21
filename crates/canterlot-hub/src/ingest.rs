@@ -3959,167 +3959,54 @@ pub(crate) async fn emit_journal_stops(
     Ok(())
 }
 
-#[tonic::async_trait]
-impl crate::grpc::Ingest for Ingest {
-    async fn reconcile(
-        &self,
-        machine_id: Uuid,
-        report: ReconcileReport,
-    ) -> Result<(), tonic::Status> {
-        Ingest::reconcile(self, machine_id, &report)
-            .await
-            .map_err(|error| match error {
-                IngestError::Busy => tonic::Status::unavailable(error.to_string()),
-                IngestError::InvalidRecord => tonic::Status::invalid_argument(error.to_string()),
-                _ => tonic::Status::internal(error.to_string()),
-            })
-    }
+enum LiveLimitsScope {
+    Legacy,
+    Rejected,
+    Scoped(crate::session::LiveConnectionScope),
+}
 
-    async fn machine_report(
-        &self,
-        machine_id: Uuid,
-        connection_id: Uuid,
-        report: canterlot_proto::worker::v1::MachineReport,
-    ) -> Result<(), tonic::Status> {
-        let owner: Uuid = sqlx::query_scalar("select owner_id from machines where id=$1")
-            .bind(machine_id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(|_| tonic::Status::internal("machine_report_database"))?;
-        let negotiated = self
-            .registry
-            .as_ref()
-            .and_then(|registry| registry.capabilities_for_connection(machine_id, connection_id))
-            .unwrap_or_default();
-        let origin = crate::machine_info::ReportOrigin {
-            connection_id: Some(connection_id),
-            registry: self.registry.clone(),
-        };
-        let released = crate::machine_info::apply_report_with_origin(
-            &self.pool,
-            owner,
-            machine_id,
-            &report,
-            &negotiated,
-            Uuid::now_v7(),
-            origin,
-        )
-        .await
-        .map_err(|_| tonic::Status::internal("machine_report_database"))?;
-        // Смена метки учётной записи сняла удержания: очереди этих разговоров снова идут.
-        if let Some(dispatcher) = &self.dispatcher {
-            for id in released {
-                dispatcher.trigger(id);
-            }
+async fn resolve_limit_account(
+    conn: &mut PgConnection,
+    machine_id: Uuid,
+    provider: &str,
+    account: &str,
+    live: &LiveLimitsScope,
+) -> Result<Option<String>, sqlx::Error> {
+    match live {
+        LiveLimitsScope::Legacy => {
+            crate::limits::fact_account(conn, machine_id, provider, account).await
         }
-        if let Some(registry) = &self.registry {
-            crate::limits::push_machine_snapshot(&self.pool, registry, machine_id)
-                .await
-                .map_err(|_| tonic::Status::internal("limits_snapshot_database"))?;
+        LiveLimitsScope::Rejected => Ok(None),
+        LiveLimitsScope::Scoped(scope) => {
+            let Some(resolved) = scope.resolve_report_account(provider, account) else {
+                return Ok(None);
+            };
+            Ok(canterlot_proto::limits::valid_account(&resolved).then_some(resolved))
         }
-        Ok(())
     }
-    async fn machine_metrics(
+}
+
+impl Ingest {
+    async fn apply_limits_report(
         &self,
         machine_id: Uuid,
-        metrics: canterlot_proto::worker::v1::MachineMetrics,
-    ) -> Result<(), tonic::Status> {
-        let owner: Uuid = sqlx::query_scalar("select owner_id from machines where id=$1")
-            .bind(machine_id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(|_| tonic::Status::internal("machine_metrics_database"))?;
-        crate::machine_info::apply_metrics_with_registry(
-            &self.pool,
-            owner,
-            machine_id,
-            &metrics,
-            self.registry.as_ref(),
-            Uuid::now_v7(),
-        )
-        .await
-        .map_err(|_| tonic::Status::internal("machine_metrics_database"))?;
-        Ok(())
-    }
-    async fn jobs_report(
-        &self,
-        machine_id: Uuid,
-        report: canterlot_proto::worker::v1::JobsReport,
-    ) -> Result<(), tonic::Status> {
-        crate::db::in_tx(&self.pool, move |conn| {
-            Box::pin(async move {
-                crate::inplace_jobs::facts::apply_report(conn, machine_id, &report, Uuid::now_v7())
-                    .await
-            })
-        })
-        .await
-        .map_err(|_: sqlx::Error| tonic::Status::internal("jobs_report_database"))
-    }
-    async fn job_log_chunk(
-        &self,
-        machine_id: Uuid,
-        chunk: canterlot_proto::worker::v1::JobLogChunk,
-    ) -> Result<(), tonic::Status> {
-        crate::db::in_tx(&self.pool, move |conn| {
-            Box::pin(async move {
-                crate::inplace_jobs::facts::apply_chunk(conn, machine_id, &chunk).await
-            })
-        })
-        .await
-        .map_err(|_: sqlx::Error| tonic::Status::internal("job_log_database"))
-    }
-    async fn lease_state(
-        &self,
-        machine_id: Uuid,
-        state: canterlot_proto::worker::v1::LeaseState,
-    ) -> Result<(), tonic::Status> {
-        let owner: Uuid = sqlx::query_scalar("select owner_id from machines where id=$1")
-            .bind(machine_id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(|_| tonic::Status::internal("machine_lease_database"))?;
-        crate::leases::apply(
-            &self.pool,
-            owner,
-            machine_id,
-            &state,
-            self.registry.as_ref(),
-            Uuid::now_v7(),
-        )
-        .await
-        .map_err(|_| tonic::Status::internal("machine_lease_database"))?;
-        Ok(())
-    }
-    async fn machine_watch(
-        &self,
-        machine_id: Uuid,
-        watch: canterlot_proto::worker::v1::MachineWatch,
-    ) -> Result<(), tonic::Status> {
-        let owner: Uuid = sqlx::query_scalar("select owner_id from machines where id=$1")
-            .bind(machine_id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(|_| tonic::Status::internal("machine_watch_database"))?;
-        crate::machine_watch::apply(
-            &self.pool,
-            owner,
-            machine_id,
-            &watch,
-            self.registry.as_ref(),
-            Uuid::now_v7(),
-        )
-        .await
-        .map_err(|_| tonic::Status::internal("machine_watch_database"))?;
-        Ok(())
-    }
-    async fn limits_report(
-        &self,
-        machine_id: Uuid,
+        connection_id: Option<Uuid>,
         report: canterlot_proto::worker::v1::LimitsReport,
     ) -> Result<(), tonic::Status> {
         use crate::limits::{self, DataConfidence, Observation, ObservationSource, Window};
         let mut observations = Vec::new();
         let now = chrono::Utc::now();
+        let live_scope = match connection_id {
+            None => LiveLimitsScope::Legacy,
+            Some(connection_id) => match &self.registry {
+                None => LiveLimitsScope::Legacy,
+                Some(registry) => match registry.live_connection_scope(machine_id, connection_id) {
+                    None => LiveLimitsScope::Rejected,
+                    Some(scope) if scope.report_scopes.is_none() => LiveLimitsScope::Legacy,
+                    Some(scope) => LiveLimitsScope::Scoped(scope),
+                },
+            },
+        };
         for f in report.observations {
             let Ok(window) = Window::from_proto(f.window) else {
                 continue;
@@ -4225,6 +4112,7 @@ impl crate::grpc::Ingest for Ingest {
         let has_credentials = !credentials.is_empty();
         let outcome = crate::db::in_tx(&pool, move |conn| {
             Box::pin(async move {
+                let live_scope = &live_scope;
                 let owner: Uuid = sqlx::query_scalar("select owner_id from machines where id=$1")
                     .bind(machine_id)
                     .fetch_one(&mut *conn)
@@ -4253,9 +4141,14 @@ impl crate::grpc::Ingest for Ingest {
                     {
                         continue;
                     }
-                    let Some(account) =
-                        limits::fact_account(&mut *conn, machine_id, &o.provider, &o.account)
-                            .await?
+                    let Some(account) = resolve_limit_account(
+                        &mut *conn,
+                        machine_id,
+                        &o.provider,
+                        &o.account,
+                        live_scope,
+                    )
+                    .await?
                     else {
                         continue;
                     };
@@ -4277,8 +4170,10 @@ impl crate::grpc::Ingest for Ingest {
                     {
                         continue;
                     }
-                    let Some(account) =
-                        limits::fact_account(&mut *conn, machine_id, &provider, &account).await?
+                    let Some(account) = resolve_limit_account(
+                        &mut *conn, machine_id, &provider, &account, live_scope,
+                    )
+                    .await?
                     else {
                         continue;
                     };
@@ -4296,8 +4191,10 @@ impl crate::grpc::Ingest for Ingest {
                     {
                         continue;
                     }
-                    let Some(account) =
-                        limits::fact_account(&mut *conn, machine_id, &provider, &account).await?
+                    let Some(account) = resolve_limit_account(
+                        &mut *conn, machine_id, &provider, &account, live_scope,
+                    )
+                    .await?
                     else {
                         continue;
                     };
@@ -4512,7 +4409,195 @@ impl crate::grpc::Ingest for Ingest {
         }
         Ok(())
     }
+}
 
+#[tonic::async_trait]
+impl crate::grpc::Ingest for Ingest {
+    async fn reconcile(
+        &self,
+        machine_id: Uuid,
+        report: ReconcileReport,
+    ) -> Result<(), tonic::Status> {
+        Ingest::reconcile(self, machine_id, &report)
+            .await
+            .map_err(|error| match error {
+                IngestError::Busy => tonic::Status::unavailable(error.to_string()),
+                IngestError::InvalidRecord => tonic::Status::invalid_argument(error.to_string()),
+                _ => tonic::Status::internal(error.to_string()),
+            })
+    }
+
+    async fn machine_report(
+        &self,
+        machine_id: Uuid,
+        connection_id: Uuid,
+        report: canterlot_proto::worker::v1::MachineReport,
+    ) -> Result<(), tonic::Status> {
+        let owner: Uuid = sqlx::query_scalar("select owner_id from machines where id=$1")
+            .bind(machine_id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|_| tonic::Status::internal("machine_report_database"))?;
+        let negotiated = self
+            .registry
+            .as_ref()
+            .and_then(|registry| registry.capabilities_for_connection(machine_id, connection_id))
+            .unwrap_or_default();
+        let origin = crate::machine_info::ReportOrigin {
+            connection_id: Some(connection_id),
+            registry: self.registry.clone(),
+        };
+        let released = crate::machine_info::apply_report_with_origin(
+            &self.pool,
+            owner,
+            machine_id,
+            &report,
+            &negotiated,
+            Uuid::now_v7(),
+            origin,
+        )
+        .await
+        .map_err(|_| tonic::Status::internal("machine_report_database"))?;
+        if let Some(registry) = &self.registry {
+            let mut conn = self
+                .pool
+                .acquire()
+                .await
+                .map_err(|_| tonic::Status::internal("machine_report_database"))?;
+            let scopes = crate::limits::machine_harness_scope(&mut conn, machine_id)
+                .await
+                .map_err(|_| tonic::Status::internal("machine_report_database"))?;
+            drop(conn);
+            if registry.set_report_scope(machine_id, connection_id, scopes) {
+                crate::bus::EventBus::local().publish(
+                    &format!("owner:{owner}:conversations"),
+                    "limits_providers_changed",
+                    0,
+                );
+            }
+        }
+        // Смена метки учётной записи сняла удержания: очереди этих разговоров снова идут.
+        if let Some(dispatcher) = &self.dispatcher {
+            for id in released {
+                dispatcher.trigger(id);
+            }
+        }
+        if let Some(registry) = &self.registry {
+            crate::limits::push_machine_snapshot(&self.pool, registry, machine_id)
+                .await
+                .map_err(|_| tonic::Status::internal("limits_snapshot_database"))?;
+        }
+        Ok(())
+    }
+    async fn machine_metrics(
+        &self,
+        machine_id: Uuid,
+        metrics: canterlot_proto::worker::v1::MachineMetrics,
+    ) -> Result<(), tonic::Status> {
+        let owner: Uuid = sqlx::query_scalar("select owner_id from machines where id=$1")
+            .bind(machine_id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|_| tonic::Status::internal("machine_metrics_database"))?;
+        crate::machine_info::apply_metrics_with_registry(
+            &self.pool,
+            owner,
+            machine_id,
+            &metrics,
+            self.registry.as_ref(),
+            Uuid::now_v7(),
+        )
+        .await
+        .map_err(|_| tonic::Status::internal("machine_metrics_database"))?;
+        Ok(())
+    }
+    async fn jobs_report(
+        &self,
+        machine_id: Uuid,
+        report: canterlot_proto::worker::v1::JobsReport,
+    ) -> Result<(), tonic::Status> {
+        crate::db::in_tx(&self.pool, move |conn| {
+            Box::pin(async move {
+                crate::inplace_jobs::facts::apply_report(conn, machine_id, &report, Uuid::now_v7())
+                    .await
+            })
+        })
+        .await
+        .map_err(|_: sqlx::Error| tonic::Status::internal("jobs_report_database"))
+    }
+    async fn job_log_chunk(
+        &self,
+        machine_id: Uuid,
+        chunk: canterlot_proto::worker::v1::JobLogChunk,
+    ) -> Result<(), tonic::Status> {
+        crate::db::in_tx(&self.pool, move |conn| {
+            Box::pin(async move {
+                crate::inplace_jobs::facts::apply_chunk(conn, machine_id, &chunk).await
+            })
+        })
+        .await
+        .map_err(|_: sqlx::Error| tonic::Status::internal("job_log_database"))
+    }
+    async fn lease_state(
+        &self,
+        machine_id: Uuid,
+        state: canterlot_proto::worker::v1::LeaseState,
+    ) -> Result<(), tonic::Status> {
+        let owner: Uuid = sqlx::query_scalar("select owner_id from machines where id=$1")
+            .bind(machine_id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|_| tonic::Status::internal("machine_lease_database"))?;
+        crate::leases::apply(
+            &self.pool,
+            owner,
+            machine_id,
+            &state,
+            self.registry.as_ref(),
+            Uuid::now_v7(),
+        )
+        .await
+        .map_err(|_| tonic::Status::internal("machine_lease_database"))?;
+        Ok(())
+    }
+    async fn machine_watch(
+        &self,
+        machine_id: Uuid,
+        watch: canterlot_proto::worker::v1::MachineWatch,
+    ) -> Result<(), tonic::Status> {
+        let owner: Uuid = sqlx::query_scalar("select owner_id from machines where id=$1")
+            .bind(machine_id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|_| tonic::Status::internal("machine_watch_database"))?;
+        crate::machine_watch::apply(
+            &self.pool,
+            owner,
+            machine_id,
+            &watch,
+            self.registry.as_ref(),
+            Uuid::now_v7(),
+        )
+        .await
+        .map_err(|_| tonic::Status::internal("machine_watch_database"))?;
+        Ok(())
+    }
+    async fn limits_report(
+        &self,
+        machine_id: Uuid,
+        report: canterlot_proto::worker::v1::LimitsReport,
+    ) -> Result<(), tonic::Status> {
+        self.apply_limits_report(machine_id, None, report).await
+    }
+    async fn limits_report_on_connection(
+        &self,
+        machine_id: Uuid,
+        connection_id: Uuid,
+        report: canterlot_proto::worker::v1::LimitsReport,
+    ) -> Result<(), tonic::Status> {
+        self.apply_limits_report(machine_id, Some(connection_id), report)
+            .await
+    }
     async fn cj_records(
         &self,
         machine_id: Uuid,
