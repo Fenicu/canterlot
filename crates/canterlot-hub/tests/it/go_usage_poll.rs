@@ -899,6 +899,38 @@ async fn legacy_suppression_event_notice_wakes_control_sync_without_periodic_tic
         caps.iter()
             .any(|cap| cap == CAPABILITY_GO_LEGACY_SUPPRESSION_V1)
     );
+    let bus = canterlot_hub::bus::EventBus::local();
+    let scope = format!("owner:{owner}:conversations");
+    let mut notices = bus.subscribe();
+    worker
+        .send(control_up::Msg::MachineReport(MachineReport {
+            worker_version: "1.78.1".into(),
+            harnesses: vec![HarnessInfo {
+                harness: "opencode".into(),
+                provider: "opencode".into(),
+                title: "OpenCode".into(),
+                account: "account-a".into(),
+                models: vec![ModelInfo {
+                    id: "opencode-go/deepseek-v4.1-flash".into(),
+                    title: "Synthetic model".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }))
+        .await;
+    // Уведомление отчёта должно дойти до подписки до объявления адреса.
+    timeout(WAIT, async {
+        loop {
+            let notice = notices.recv().await.expect("report notice transport");
+            if notice.scope == scope && notice.kind == "limits_providers_changed" {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("current report confirms account-a");
     announce_legacy_account(&worker, "account-a").await;
     assert_eq!(
         next_legacy_status(&mut worker).await,
@@ -906,11 +938,7 @@ async fn legacy_suppression_event_notice_wakes_control_sync_without_periodic_tic
     );
 
     insert_named_lifecycle(&pool, owner, "account-a", machine.machine_id).await?;
-    canterlot_hub::bus::EventBus::local().publish(
-        &format!("owner:{owner}:conversations"),
-        "limits_pair_invalidated",
-        0,
-    );
+    bus.publish(&scope, "limits_pair_invalidated", 0);
     assert_eq!(
         next_legacy_status(&mut worker).await,
         ("account-a".to_owned(), true),
