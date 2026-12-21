@@ -26,6 +26,9 @@ testkit = [
 ]
 fault-injection = []
 
+[build-dependencies]
+syn = { version = "2.0.119", features = ["full", "visit"] }
+
 [dev-dependencies]
 canterlot-hub = { path = ".", features = ["testkit"] }
 tokio-rustls = { version = "0.26.6", default-features = false }
