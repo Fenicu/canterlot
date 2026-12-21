@@ -399,6 +399,33 @@ async fn real_control_stream_publishes_parallel_pairs_and_keeps_legacy_limits_re
     assert_eq!(pair_a.attempt, 1);
     assert_eq!(pair_b.attempt, 1);
 
+    // Снимок текущего Control подтверждает адрес обычного отчёта до блокировки пары A.
+    worker
+        .send(control_up::Msg::MachineReport(MachineReport {
+            worker_version: "test".into(),
+            allowed_roots: vec!["/tmp".into()],
+            harnesses: vec![HarnessInfo {
+                harness: "claude".into(),
+                provider: "claude".into(),
+                account: "owner".into(),
+                title: "Synthetic Claude".into(),
+                models: vec![ModelInfo {
+                    id: "synthetic".into(),
+                    title: "Synthetic model".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }))
+        .await;
+    let control_down::Msg::LimitsSnapshot(initial) = worker.next().await else {
+        panic!("initial Claude snapshot");
+    };
+    assert_eq!(initial.provider, "claude");
+    assert_eq!(initial.account, "owner");
+    assert!(initial.current.is_empty());
+
     // Медленная блокировка пары A не мешает отчёту обычных лимитов, heartbeat и паре B.
     let mut blocker = canterlot_hub::db::begin(&pool).await?;
     sqlx::query(

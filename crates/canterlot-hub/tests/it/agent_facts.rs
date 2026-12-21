@@ -1706,16 +1706,32 @@ async fn limits_snapshot_reaches_pilot_sessions_of_that_provider() -> TestResult
     let a = installed_wire_seed(&pool, &hub).await;
     let b = installed_wire_seed(&pool, &hub).await;
     let c = installed_wire_seed(&pool, &hub).await;
-    for s in [&a, &b, &c] {
-        testkit::seed_catalog(&pool, s.machine_id).await;
-    }
-    sqlx::query("update machine_harnesses set provider='codex' where machine_id=$1")
-        .bind(b.machine_id)
-        .execute(&pool)
-        .await?;
+    // У сеанса без pilot_v1 есть сохранённый каталог, но нет права прислать отчёт.
+    testkit::seed_catalog(&pool, c.machine_id).await;
     let mut ca = connect(&hub, &a, Uuid::now_v7(), true, 1000).await;
     let mut cb = connect(&hub, &b, Uuid::now_v7(), true, 1000).await;
     let mut cc = connect(&hub, &c, Uuid::now_v7(), false, 1000).await;
+    for (client, provider) in [(&mut ca, "claude"), (&mut cb, "codex")] {
+        let mut current = report();
+        current.harnesses[0].provider = provider.into();
+        current.harnesses[0].account = "owner".into();
+        client
+            .tx
+            .send(ControlUp {
+                msg: Some(control_up::Msg::MachineReport(current)),
+            })
+            .await?;
+        // Начальный снимок подтверждает текущий адрес и отделён от проверяемой рассылки.
+        let initial = tokio::time::timeout(WAIT, client.stream.message())
+            .await??
+            .unwrap();
+        let Some(control_down::Msg::LimitsSnapshot(initial)) = initial.msg else {
+            panic!("initial snapshot");
+        };
+        assert_eq!(initial.provider, provider);
+        assert_eq!(initial.account, "owner");
+        assert!(initial.current.is_empty());
+    }
     record(&pool, &a, &obs(&a, 960, Utc::now())).await;
     assert_eq!(
         limits::push_limits_snapshot(&pool, &hub.registry, "claude", "owner").await?,
