@@ -283,14 +283,20 @@ fn take_quota_meta(
     command: &ControlDown,
 ) -> Option<crate::session::QuotaFrameMeta> {
     let frame = crate::limits_boundary::quota_frame_info(command)?;
-    frame.is_snapshot.then(|| {
+    if frame.is_snapshot {
         state.registry.take_snapshot_meta(
             machine_id,
             connection_id,
             &frame.provider,
             &frame.account,
         )
-    })?
+    } else if frame.is_poll {
+        state
+            .registry
+            .take_poll_meta(machine_id, connection_id, &frame.provider, &frame.account)
+    } else {
+        None
+    }
 }
 
 fn command_meta_current(
@@ -316,7 +322,7 @@ fn command_meta_current(
     )
 }
 
-fn settle_command(
+async fn settle_command(
     state: &HubGrpc,
     machine_id: Uuid,
     connection_id: Uuid,
@@ -341,6 +347,23 @@ fn settle_command(
             meta,
         );
     } else {
+        if frame.is_poll
+            && let Some(claimed_at) = meta.poll_claim
+            && let Err(error) = crate::limits::release_poll_claim(
+                &state.pool,
+                &frame.provider,
+                &frame.account,
+                claimed_at,
+            )
+            .await
+        {
+            tracing::warn!(
+                kind = "poll_claim_release_failed",
+                error = %crate::dberr::describe(&error),
+                machine_id = %machine_id,
+                "dropped poll reservation release failed"
+            );
+        }
         state.registry.settle_frame_dropped(
             machine_id,
             connection_id,
@@ -853,7 +876,16 @@ impl WorkerControl for HubGrpc {
                     }
                     Next::Ack(ack) => {
                         let Some(ack) = ack else { break; };
-                        let Some(ack) = ack.map_err(|error| session_log.error(state.revoked_by_ingest(machine_id, connection_id, error)))? else {
+                        let ack = match ack {
+                            Ok(ack) => ack,
+                            Err(error) => {
+                                let error = state
+                                    .revoked_by_ingest(machine_id, connection_id, error)
+                                    .await;
+                                Err(session_log.error(error))?
+                            }
+                        };
+                        let Some(ack) = ack else {
                             state.registry.mark_reconciled(machine_id, connection_id);
                             continue;
                         };
@@ -880,7 +912,14 @@ impl WorkerControl for HubGrpc {
                             }
                             Some(control_up::Msg::LimitsReport(report)) => {
                                 if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_PILOT_V1){Err(session_log.error(Status::invalid_argument("capability_missing")))?;}
-                                lane.submit_limits(report);
+                                let intake = crate::ingest::capture_limits_intake(
+                                    Some(&state.registry),
+                                    machine_id,
+                                    Some(connection_id),
+                                    report,
+                                    true,
+                                );
+                                lane.submit_limits(intake);
                             }
                             Some(control_up::Msg::LeaseState(lease_state)) => {
                                 if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_RESOURCE_LEASE_V1){Err(session_log.error(Status::invalid_argument("capability_missing")))?;}
@@ -1174,7 +1213,7 @@ impl WorkerControl for HubGrpc {
                         }
                         let meta = take_quota_meta(&state, machine_id, connection_id, &command);
                         if !command_meta_current(&state, machine_id, connection_id, &command, meta) {
-                            settle_command(&state, machine_id, connection_id, &command, meta, false, false);
+                            settle_command(&state, machine_id, connection_id, &command, meta, false, false).await;
                             tracing::debug!(
                                 kind = "legacy_limits_message_dropped",
                                 reason = "stale_generation",
@@ -1207,10 +1246,10 @@ impl WorkerControl for HubGrpc {
                                         let delivered = meta.is_some().then(|| command.clone());
                                         yield checked(command)?;
                                         if let Some(delivered) = delivered {
-                                            settle_command(&state, machine_id, connection_id, &delivered, meta, true, false);
+                                            settle_command(&state, machine_id, connection_id, &delivered, meta, true, false).await;
                                         }
                                     } else {
-                                        settle_command(&state, machine_id, connection_id, &command, meta, false, false);
+                                        settle_command(&state, machine_id, connection_id, &command, meta, false, false).await;
                                         tracing::debug!(
                                             kind = "legacy_limits_message_dropped",
                                             reason = "stale_generation",
@@ -1224,7 +1263,7 @@ impl WorkerControl for HubGrpc {
                                     if deferred_legacy.len() < MAX_DEFERRED_LEGACY {
                                         deferred_legacy.push_back(DeferredLegacy { command, meta });
                                     } else {
-                                        settle_command(&state, machine_id, connection_id, &command, meta, false, true);
+                                        settle_command(&state, machine_id, connection_id, &command, meta, false, true).await;
                                         tracing::debug!(
                                             kind = "legacy_limits_message_dropped",
                                             reason = "pending_backlog",
@@ -1235,7 +1274,7 @@ impl WorkerControl for HubGrpc {
                                     }
                                 }
                                 crate::limits::LegacyQueuedState::Drop => {
-                                    settle_command(&state, machine_id, connection_id, &command, meta, false, true);
+                                    settle_command(&state, machine_id, connection_id, &command, meta, false, true).await;
                                     tracing::debug!(
                                         kind = "legacy_limits_message_dropped",
                                         reason = "address",
@@ -1259,7 +1298,7 @@ impl WorkerControl for HubGrpc {
                                 }
                             }
                             if !command_meta_current(&state, machine_id, connection_id, &command, meta) {
-                                settle_command(&state, machine_id, connection_id, &command, meta, false, false);
+                                settle_command(&state, machine_id, connection_id, &command, meta, false, false).await;
                                 tracing::debug!(
                                     kind = "legacy_limits_message_dropped",
                                     reason = "stale_generation",
@@ -1292,17 +1331,17 @@ impl WorkerControl for HubGrpc {
                                             let delivered = meta.is_some().then(|| command.clone());
                                             yield checked(command)?;
                                             if let Some(delivered) = delivered {
-                                                settle_command(&state, machine_id, connection_id, &delivered, meta, true, false);
+                                                settle_command(&state, machine_id, connection_id, &delivered, meta, true, false).await;
                                             }
                                         } else {
-                                            settle_command(&state, machine_id, connection_id, &command, meta, false, false);
+                                            settle_command(&state, machine_id, connection_id, &command, meta, false, false).await;
                                         }
                                     }
                                     crate::limits::LegacyQueuedState::Pending => {
                                         deferred_legacy.push_back(DeferredLegacy { command, meta });
                                     }
                                     crate::limits::LegacyQueuedState::Drop => {
-                                        settle_command(&state, machine_id, connection_id, &command, meta, false, true);
+                                        settle_command(&state, machine_id, connection_id, &command, meta, false, true).await;
                                         tracing::debug!(
                                             kind = "legacy_limits_message_dropped",
                                             reason = "address",

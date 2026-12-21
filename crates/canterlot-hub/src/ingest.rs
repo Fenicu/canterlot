@@ -193,15 +193,6 @@ impl Ingest {
         self.registry = Some(registry);
         self
     }
-    fn hub_time(
-        &self,
-        machine: Uuid,
-        ms: u64,
-        now: chrono::DateTime<chrono::Utc>,
-    ) -> chrono::DateTime<chrono::Utc> {
-        Self::hub_time_for(&self.registry, machine, ms, now)
-    }
-
     fn hub_time_for(
         registry: &Option<crate::session::Registry>,
         machine: Uuid,
@@ -4041,7 +4032,7 @@ pub(crate) async fn emit_journal_stops(
     Ok(())
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 enum LiveLimitsScope {
     Legacy,
     Rejected,
@@ -4103,7 +4094,7 @@ type ReportCredits = (
     chrono::DateTime<chrono::Utc>,
 );
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct RawLimitsReport {
     observations: Vec<ReportObservation>,
     absences: Vec<ReportAbsence>,
@@ -4121,6 +4112,284 @@ struct StampedLimitsReport {
     credits: Vec<ReportCredits>,
     machine_pairs: Vec<(String, String)>,
     metadata_accounts: BTreeMap<String, Vec<String>>,
+}
+
+/// Отчёт лимитов, снятый с управляющего потока до очереди и любых ожиданий.
+/// Точные пары и метаданные уже заморожены по живому соединению этого момента.
+#[doc(hidden)]
+pub struct LimitsIntake {
+    pub(crate) report: canterlot_proto::worker::v1::LimitsReport,
+    raw: RawLimitsReport,
+    frozen: Option<StampedLimitsReport>,
+    scope: LiveLimitsScope,
+    generation: Option<u64>,
+    wire: bool,
+}
+
+impl LimitsIntake {
+    pub(crate) fn binding_compatible(&self, other: &Self) -> bool {
+        let compatible_scope = match (&self.scope, &other.scope) {
+            (LiveLimitsScope::Scoped(left), LiveLimitsScope::Scoped(right)) => {
+                left.without_sync_pending() == right.without_sync_pending()
+            }
+            (left, right) => left == right,
+        };
+        self.wire == other.wire && self.generation == other.generation && compatible_scope
+    }
+}
+
+fn limits_hub_time(
+    registry: Option<&crate::session::Registry>,
+    machine_id: Uuid,
+    ms: u64,
+    now: chrono::DateTime<chrono::Utc>,
+) -> chrono::DateTime<chrono::Utc> {
+    if ms == 0 {
+        return now;
+    }
+    registry
+        .and_then(|registry| registry.to_hub_time(machine_id, ms))
+        .or_else(|| {
+            i64::try_from(ms)
+                .ok()
+                .and_then(chrono::DateTime::from_timestamp_millis)
+        })
+        .unwrap_or(now)
+}
+
+fn convert_limits_report(
+    registry: Option<&crate::session::Registry>,
+    machine_id: Uuid,
+    report: &canterlot_proto::worker::v1::LimitsReport,
+    now: chrono::DateTime<chrono::Utc>,
+) -> RawLimitsReport {
+    use crate::limits::{self, DataConfidence, Observation, ObservationSource, Window};
+    let mut raw_observations: Vec<ReportObservation> = Vec::new();
+    for f in &report.observations {
+        let Ok(window) = Window::from_proto(f.window) else {
+            continue;
+        };
+        let Ok(used) = u16::try_from(f.used_permille) else {
+            continue;
+        };
+        if used > 1000 {
+            continue;
+        }
+        let Ok(reset) = limits::timestamp(f.resets_at_ms) else {
+            continue;
+        };
+        let at =
+            registry.and_then(|registry| registry.to_hub_time(machine_id, f.observed_machine_ms));
+        raw_observations.push((
+            Observation {
+                provider: f.provider.clone(),
+                account: f.account.clone(),
+                window,
+                used_permille: used,
+                resets_at: reset,
+                observed_at: at.unwrap_or_else(|| {
+                    limits_hub_time(registry, machine_id, f.observed_machine_ms, now)
+                }),
+                source: ObservationSource::Poll,
+                data_confidence: DataConfidence::from_proto(f.data_confidence),
+                machine_id,
+                execution_id: None,
+            },
+            at.is_some(),
+        ));
+    }
+    raw_observations.sort_by(|(a, _), (b, _)| a.provider.cmp(&b.provider));
+    let raw_absences: Vec<ReportAbsence> = report
+        .absent
+        .iter()
+        .filter(|a| a.window == canterlot_proto::worker::v1::LimitWindow::FiveHour as i32)
+        .filter_map(|a| {
+            let at = registry
+                .and_then(|registry| registry.to_hub_time(machine_id, a.observed_machine_ms))?;
+            Some((a.provider.clone(), a.account.clone(), at))
+        })
+        .collect();
+    let raw_credentials: Vec<ReportCredential> = report
+        .credentials
+        .iter()
+        .filter_map(|c| {
+            let expires = limits::timestamp(c.expires_at_ms).ok().flatten()?;
+            let at = registry
+                .and_then(|registry| registry.to_hub_time(machine_id, c.observed_machine_ms))
+                .unwrap_or_else(|| {
+                    limits_hub_time(registry, machine_id, c.observed_machine_ms, now)
+                });
+            Some((c.provider.clone(), expires, at))
+        })
+        .collect();
+    let raw_plans: Vec<ReportPlan> = report
+        .plans
+        .iter()
+        .filter_map(|p| {
+            let name = limits::plan_name(&p.plan)?.to_owned();
+            let at = registry
+                .and_then(|registry| registry.to_hub_time(machine_id, p.observed_machine_ms))
+                .unwrap_or_else(|| {
+                    limits_hub_time(registry, machine_id, p.observed_machine_ms, now)
+                });
+            Some((p.provider.clone(), p.account.clone(), name, at))
+        })
+        .collect();
+    let raw_credits: Vec<ReportCredits> = report
+        .provider_credits
+        .iter()
+        .filter(|c| limits::known_provider(&c.provider))
+        .map(|c| {
+            let at = registry
+                .and_then(|registry| registry.to_hub_time(machine_id, c.observed_machine_ms))
+                .unwrap_or_else(|| {
+                    limits_hub_time(registry, machine_id, c.observed_machine_ms, now)
+                });
+            (c.provider.clone(), c.clone(), at)
+        })
+        .collect();
+    RawLimitsReport {
+        observations: raw_observations,
+        absences: raw_absences,
+        plans: raw_plans,
+        credentials: raw_credentials,
+        credits: raw_credits,
+    }
+}
+
+fn freeze_scoped_limits_report(
+    raw: &RawLimitsReport,
+    scope: &crate::session::LiveConnectionScope,
+) -> StampedLimitsReport {
+    use crate::limits::{self, Window};
+    let mut out = StampedLimitsReport::default();
+    let resolve = |provider: &str, account: &str| -> Option<String> {
+        let resolved = scope.resolve_report_account(provider, account)?;
+        canterlot_proto::limits::valid_account(&resolved).then_some(resolved)
+    };
+    let accepts =
+        |provider: &str| limits::known_provider(provider) || limits::has_readings(provider);
+    let has_window = |provider: &str, window: Window| {
+        limits::known_provider(provider)
+            || crate::subscription_registry::by_id(provider)
+                .is_some_and(|subscription| subscription.windows.contains(&window))
+    };
+    for (observation, mapped) in &raw.observations {
+        let o = observation;
+        if !accepts(&o.provider)
+            || !has_window(&o.provider, o.window)
+            || !(o.account.is_empty() || canterlot_proto::limits::valid_account(&o.account))
+        {
+            continue;
+        }
+        let Some(account) = resolve(&o.provider, &o.account) else {
+            continue;
+        };
+        let mut observation = o.clone();
+        observation.account = account;
+        out.observations.push((observation, *mapped));
+    }
+    for (provider, account, at) in &raw.absences {
+        if !accepts(provider)
+            || !has_window(provider, Window::FiveHour)
+            || !(account.is_empty() || canterlot_proto::limits::valid_account(account))
+        {
+            continue;
+        }
+        if let Some(account) = resolve(provider, account) {
+            out.absences.push((provider.clone(), account, *at));
+        }
+    }
+    for (provider, account, name, at) in &raw.plans {
+        if !limits::has_readings(provider)
+            || !(account.is_empty() || canterlot_proto::limits::valid_account(account))
+        {
+            continue;
+        }
+        if let Some(account) = resolve(provider, account) {
+            out.plans
+                .push((provider.clone(), account, name.clone(), *at));
+        }
+    }
+    let mut metadata_providers = std::collections::BTreeSet::new();
+    for (provider, _, _) in &raw.credentials {
+        if limits::known_provider(provider) {
+            metadata_providers.insert(provider.clone());
+        }
+    }
+    for (provider, _, _) in &raw.credits {
+        if limits::known_provider(provider) {
+            metadata_providers.insert(provider.clone());
+        }
+    }
+    let mut allowed_accounts = std::collections::BTreeMap::new();
+    for provider in metadata_providers {
+        let accounts = scope.report_accounts(&provider);
+        if !accounts.is_empty() {
+            allowed_accounts.insert(provider, accounts);
+        }
+    }
+    for (provider, expires_at, observed_at) in &raw.credentials {
+        if let Some(accounts) = allowed_accounts.get(provider) {
+            out.credentials
+                .push((provider.clone(), *expires_at, *observed_at));
+            for account in accounts {
+                out.machine_pairs.push((provider.clone(), account.clone()));
+            }
+        }
+    }
+    for (provider, report, observed_at) in &raw.credits {
+        if let Some(accounts) = allowed_accounts.get(provider) {
+            out.credits
+                .push((provider.clone(), report.clone(), *observed_at));
+            for account in accounts {
+                out.machine_pairs.push((provider.clone(), account.clone()));
+            }
+        }
+    }
+    out.machine_pairs.sort();
+    out.machine_pairs.dedup();
+    out.metadata_accounts = allowed_accounts;
+    out
+}
+
+pub(crate) fn capture_limits_intake(
+    registry: Option<&crate::session::Registry>,
+    machine_id: Uuid,
+    connection_id: Option<Uuid>,
+    report: canterlot_proto::worker::v1::LimitsReport,
+    wire: bool,
+) -> LimitsIntake {
+    let now = chrono::Utc::now();
+    let raw = convert_limits_report(registry, machine_id, &report, now);
+    let scope = match (registry, connection_id) {
+        (Some(registry), Some(connection_id)) => {
+            match registry.live_connection_scope(machine_id, connection_id) {
+                Some(scope) => LiveLimitsScope::Scoped(scope),
+                None => LiveLimitsScope::Rejected,
+            }
+        }
+        _ => LiveLimitsScope::Legacy,
+    };
+    let generation = match &scope {
+        LiveLimitsScope::Scoped(scope) => Some(scope.report_generation),
+        _ => None,
+    };
+    let frozen = match &scope {
+        LiveLimitsScope::Rejected => Some(StampedLimitsReport::default()),
+        LiveLimitsScope::Scoped(scope) if !scope.allows_legacy_db_fallback() => Some(
+            freeze_scoped_limits_report(&raw, &scope.without_sync_pending()),
+        ),
+        _ => None,
+    };
+    LimitsIntake {
+        report,
+        raw,
+        frozen,
+        scope,
+        generation,
+        wire,
+    }
 }
 
 /// Назначает каждую пару по текущей подтверждённой области соединения. Повторяется
@@ -4310,112 +4579,40 @@ async fn revalidate_limits_report(
 }
 
 impl Ingest {
-    async fn apply_limits_report(
+    async fn apply_limits_intake(
         &self,
         machine_id: Uuid,
         connection_id: Option<Uuid>,
-        report: canterlot_proto::worker::v1::LimitsReport,
+        intake: LimitsIntake,
     ) -> Result<(), tonic::Status> {
-        use crate::limits::{self, DataConfidence, Observation, ObservationSource, Window};
-        let now = chrono::Utc::now();
+        use crate::limits::{self, Window};
+        let LimitsIntake {
+            report: _,
+            raw,
+            frozen: initial_frozen,
+            scope: intake_scope,
+            generation: _,
+            wire,
+        } = intake;
         let registry = self.registry.clone();
-        let mut raw_observations: Vec<ReportObservation> = Vec::new();
-        for f in report.observations {
-            let Ok(window) = Window::from_proto(f.window) else {
-                continue;
-            };
-            let Ok(used) = u16::try_from(f.used_permille) else {
-                continue;
-            };
-            if used > 1000 {
-                continue;
+        if wire
+            && let Some(connection_id) = connection_id
+            && let Some(registry) = &registry
+        {
+            let waited = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                registry.wait_report_sync(machine_id, connection_id),
+            )
+            .await;
+            match waited {
+                Ok(crate::session::ReportSyncWait::Ready) => {}
+                Ok(crate::session::ReportSyncWait::Gone) | Err(_) => return Ok(()),
             }
-            let Ok(reset) = limits::timestamp(f.resets_at_ms) else {
-                continue;
-            };
-            let at = self
-                .registry
-                .as_ref()
-                .and_then(|r| r.to_hub_time(machine_id, f.observed_machine_ms));
-            raw_observations.push((
-                Observation {
-                    provider: f.provider,
-                    account: f.account,
-                    window,
-                    used_permille: used,
-                    resets_at: reset,
-                    observed_at: at
-                        .unwrap_or_else(|| self.hub_time(machine_id, f.observed_machine_ms, now)),
-                    source: ObservationSource::Poll,
-                    data_confidence: DataConfidence::from_proto(f.data_confidence),
-                    machine_id,
-                    execution_id: None,
-                },
-                at.is_some(),
-            ));
         }
-        raw_observations.sort_by(|(a, _), (b, _)| a.provider.cmp(&b.provider));
-        let raw_absences: Vec<ReportAbsence> = report
-            .absent
-            .into_iter()
-            .filter(|a| a.window == canterlot_proto::worker::v1::LimitWindow::FiveHour as i32)
-            .filter_map(|a| {
-                let at = self
-                    .registry
-                    .as_ref()
-                    .and_then(|r| r.to_hub_time(machine_id, a.observed_machine_ms))?;
-                Some((a.provider, a.account, at))
-            })
-            .collect();
-        let raw_credentials: Vec<ReportCredential> = report
-            .credentials
-            .into_iter()
-            .filter_map(|c| {
-                let expires = limits::timestamp(c.expires_at_ms).ok().flatten()?;
-                let at = self
-                    .registry
-                    .as_ref()
-                    .and_then(|r| r.to_hub_time(machine_id, c.observed_machine_ms))
-                    .unwrap_or_else(|| self.hub_time(machine_id, c.observed_machine_ms, now));
-                Some((c.provider, expires, at))
-            })
-            .collect();
-        let raw_plans: Vec<ReportPlan> = report
-            .plans
-            .into_iter()
-            .filter_map(|p| {
-                let name = limits::plan_name(&p.plan)?.to_owned();
-                let at = self
-                    .registry
-                    .as_ref()
-                    .and_then(|r| r.to_hub_time(machine_id, p.observed_machine_ms))
-                    .unwrap_or_else(|| self.hub_time(machine_id, p.observed_machine_ms, now));
-                Some((p.provider, p.account, name, at))
-            })
-            .collect();
-        let raw_credits: Vec<ReportCredits> = report
-            .provider_credits
-            .into_iter()
-            .filter(|c| limits::known_provider(&c.provider))
-            .map(|c| {
-                let at = self
-                    .registry
-                    .as_ref()
-                    .and_then(|r| r.to_hub_time(machine_id, c.observed_machine_ms))
-                    .unwrap_or_else(|| self.hub_time(machine_id, c.observed_machine_ms, now));
-                (c.provider.clone(), c, at)
-            })
-            .collect();
-        let mut raw = RawLimitsReport {
-            observations: raw_observations,
-            absences: raw_absences,
-            plans: raw_plans,
-            credentials: raw_credentials,
-            credits: raw_credits,
-        };
+        let now = chrono::Utc::now();
         let pool = self.pool.clone();
         let limits_config = self.limits.clone();
-        let mut frozen: Option<StampedLimitsReport> = None;
+        let mut frozen: Option<StampedLimitsReport> = initial_frozen;
         let mut attempt = 0u8;
         loop {
             attempt = attempt.saturating_add(1);
@@ -4437,6 +4634,7 @@ impl Ingest {
                     .fetch_one(&mut *conn)
                     .await?;
                 if frozen.is_none() {
+                    let mut raw = raw.clone();
                     let offered = limits::offerings(&mut *conn, None, Some(machine_id)).await?;
                     let accepts = |provider: &str| {
                         limits::known_provider(provider)
@@ -4470,13 +4668,12 @@ impl Ingest {
                         .retain(|(provider, _, _)| limits::known_provider(provider));
                     raw.credits
                         .retain(|(provider, _, _)| limits::known_provider(provider));
-                    let initial_scope =
-                        match live_limits_scope(registry.as_ref(), machine_id, connection_id) {
-                            LiveLimitsScope::Scoped(scope) => {
-                                LiveLimitsScope::Scoped(scope.without_sync_pending())
-                            }
-                            other => other,
-                        };
+                    let initial_scope = match &intake_scope {
+                        LiveLimitsScope::Scoped(scope) => {
+                            LiveLimitsScope::Scoped(scope.without_sync_pending())
+                        }
+                        other => other.clone(),
+                    };
                     frozen = Some(
                         stamp_limits_report(&mut *conn, machine_id, &initial_scope, &raw).await?,
                     );
@@ -4784,6 +4981,40 @@ impl Ingest {
             return Ok(());
         }
     }
+
+    async fn finish_limits_intake(
+        &self,
+        machine_id: Uuid,
+        connection_id: Uuid,
+        intake: LimitsIntake,
+    ) -> Result<(), tonic::Status> {
+        #[cfg(feature = "testkit")]
+        let first_observed_ms = intake
+            .report
+            .observations
+            .first()
+            .map(|item| item.observed_machine_ms);
+        #[cfg(feature = "testkit")]
+        let reached = self
+            .limits_report_completions
+            .take_reached(connection_id, first_observed_ms);
+        #[cfg(feature = "testkit")]
+        let completion = self
+            .limits_report_completions
+            .take(connection_id, first_observed_ms);
+        #[cfg(feature = "testkit")]
+        if let Some(reached) = reached {
+            let _ = reached.send(());
+        }
+        let result = self
+            .apply_limits_intake(machine_id, Some(connection_id), intake)
+            .await;
+        #[cfg(feature = "testkit")]
+        if let Some(completion) = completion {
+            let _ = completion.send(result.as_ref().map(|_| ()).map_err(tonic::Status::code));
+        }
+        result
+    }
 }
 
 #[tonic::async_trait]
@@ -5005,7 +5236,8 @@ impl crate::grpc::Ingest for Ingest {
         machine_id: Uuid,
         report: canterlot_proto::worker::v1::LimitsReport,
     ) -> Result<(), tonic::Status> {
-        self.apply_limits_report(machine_id, None, report).await
+        let intake = capture_limits_intake(self.registry.as_ref(), machine_id, None, report, false);
+        self.apply_limits_intake(machine_id, None, intake).await
     }
     async fn limits_report_on_connection(
         &self,
@@ -5013,31 +5245,24 @@ impl crate::grpc::Ingest for Ingest {
         connection_id: Uuid,
         report: canterlot_proto::worker::v1::LimitsReport,
     ) -> Result<(), tonic::Status> {
-        #[cfg(feature = "testkit")]
-        let first_observed_ms = report
-            .observations
-            .first()
-            .map(|item| item.observed_machine_ms);
-        #[cfg(feature = "testkit")]
-        let reached = self
-            .limits_report_completions
-            .take_reached(connection_id, first_observed_ms);
-        #[cfg(feature = "testkit")]
-        let completion = self
-            .limits_report_completions
-            .take(connection_id, first_observed_ms);
-        #[cfg(feature = "testkit")]
-        if let Some(reached) = reached {
-            let _ = reached.send(());
-        }
-        let result = self
-            .apply_limits_report(machine_id, Some(connection_id), report)
-            .await;
-        #[cfg(feature = "testkit")]
-        if let Some(completion) = completion {
-            let _ = completion.send(result.as_ref().map(|_| ()).map_err(tonic::Status::code));
-        }
-        result
+        let intake = capture_limits_intake(
+            self.registry.as_ref(),
+            machine_id,
+            Some(connection_id),
+            report,
+            false,
+        );
+        self.finish_limits_intake(machine_id, connection_id, intake)
+            .await
+    }
+    async fn limits_report_intake_on_connection(
+        &self,
+        machine_id: Uuid,
+        connection_id: Uuid,
+        intake: LimitsIntake,
+    ) -> Result<(), tonic::Status> {
+        self.finish_limits_intake(machine_id, connection_id, intake)
+            .await
     }
     async fn cj_records(
         &self,

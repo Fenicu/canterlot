@@ -3007,77 +3007,115 @@ pub(crate) async fn legacy_poll_channel(
 
 /// Последняя проверка перед выдачей уже стоящего в очереди старого пакета лимитов:
 /// смена режима, соединения или адреса между отбором и отправкой его отменяет.
-/// Обращение к базе для заменяемого пакета ограничено по времени и блокировке:
-/// затор квоты не задерживает пульс, остановку и квитанции.
-pub(crate) async fn legacy_queued_channel_allowed(
-    pool: &PgPool,
+/// Идёт в транзакции резервирования опроса, не занимая второе соединение пула.
+pub(crate) async fn legacy_queued_channel_allowed_in_tx(
+    conn: &mut PgConnection,
     registry: &Registry,
     machine_id: Uuid,
     connection_id: Uuid,
     provider: &str,
     account: &str,
-) -> bool {
+) -> Result<bool, sqlx::Error> {
     let Some(channel) = registry.legacy_control_channel_for_connection(machine_id, connection_id)
     else {
-        return false;
+        return Ok(false);
     };
     if channel.availability != Availability::Available
         || !legacy_channel_structure_allowed(&channel, provider, account)
     {
-        return false;
+        return Ok(false);
     }
     let legacy_db_scope = legacy_testkit_db_fallback(&channel);
     if provider != "opencode" {
         if !legacy_db_scope {
-            return true;
+            return Ok(true);
         }
-        let bounded = async {
-            let mut conn = pool.acquire().await?;
-            let allowed = offerings(&mut conn, None, Some(machine_id))
-                .await?
+        sqlx::query("set local lock_timeout = '20ms'")
+            .execute(&mut *conn)
+            .await?;
+        let allowed = match offerings(&mut *conn, None, Some(machine_id)).await {
+            Ok(offerings) => offerings
                 .into_iter()
-                .any(|offering| offering.provider == provider && offering.account == account);
-            Ok::<bool, sqlx::Error>(allowed)
+                .any(|offering| offering.provider == provider && offering.account == account),
+            Err(error)
+                if error
+                    .as_database_error()
+                    .and_then(|error| error.code())
+                    .as_deref()
+                    == Some("55P03") =>
+            {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
         };
-        return matches!(
-            tokio::time::timeout(std::time::Duration::from_millis(150), bounded).await,
-            Ok(Ok(true))
-        );
+        return Ok(allowed);
     }
+    sqlx::query("set local lock_timeout = '20ms'")
+        .execute(&mut *conn)
+        .await?;
+    let suppressed_or_named: bool = match sqlx::query_scalar(
+        "select exists(
+           select 1 from machines m
+             join quota_pair_lifecycle l on l.owner_id=m.owner_id
+            where m.id=$1 and l.provider='opencode' and l.account=$2 and l.mode='named')",
+    )
+    .bind(machine_id)
+    .bind(account)
+    .fetch_one(&mut *conn)
+    .await
+    {
+        Ok(value) => value,
+        Err(error)
+            if error
+                .as_database_error()
+                .and_then(|error| error.code())
+                .as_deref()
+                == Some("55P03") =>
+        {
+            return Ok(false);
+        }
+        Err(error) => return Err(error),
+    };
+    if suppressed_or_named {
+        return Ok(false);
+    }
+    if legacy_db_scope && !opencode_legacy_scope(&mut *conn, machine_id, account).await? {
+        return Ok(false);
+    }
+    let Some(fresh) = registry.legacy_control_channel_for_connection(machine_id, connection_id)
+    else {
+        return Ok(false);
+    };
+    Ok(legacy_channel_structure_allowed(&fresh, provider, account))
+}
+
+/// Снимает резерв опроса, если кадр так и не был передан потоку: отменённый
+/// старым каталогом опрос не должен подавлять свежий запрос интервалом.
+pub(crate) async fn release_poll_claim(
+    pool: &PgPool,
+    provider: &str,
+    account: &str,
+    claimed_at: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
     let bounded = async {
         let mut tx = crate::db::begin(pool).await?;
         sqlx::query("set local lock_timeout = '20ms'")
             .execute(&mut *tx)
             .await?;
-        let suppressed_or_named: bool = sqlx::query_scalar(
-            "select exists(
-               select 1 from machines m
-                 join quota_pair_lifecycle l on l.owner_id=m.owner_id
-                where m.id=$1 and l.provider='opencode' and l.account=$2 and l.mode='named')",
+        sqlx::query(
+            "delete from limit_polls where provider=$1 and account=$2 and last_requested_at=$3",
         )
-        .bind(machine_id)
+        .bind(provider)
         .bind(account)
-        .fetch_one(&mut *tx)
+        .bind(claimed_at)
+        .execute(&mut *tx)
         .await?;
-        if suppressed_or_named {
-            return Ok::<bool, sqlx::Error>(false);
-        }
-        if legacy_db_scope {
-            return opencode_legacy_scope(&mut tx, machine_id, account).await;
-        }
-        Ok(true)
+        tx.commit().await
     };
-    if !matches!(
-        tokio::time::timeout(std::time::Duration::from_millis(150), bounded).await,
-        Ok(Ok(true))
-    ) {
-        return false;
+    match tokio::time::timeout(std::time::Duration::from_millis(150), bounded).await {
+        Ok(result) => result,
+        Err(_) => Ok(()),
     }
-    let Some(channel) = registry.legacy_control_channel_for_connection(machine_id, connection_id)
-    else {
-        return false;
-    };
-    legacy_channel_structure_allowed(&channel, provider, account)
 }
 
 pub(crate) enum LegacyQueuedState {

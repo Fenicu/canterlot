@@ -22,7 +22,7 @@ use canterlot_proto::{
     },
 };
 use chrono::{DateTime, Utc};
-use tokio::sync::{Notify, broadcast, mpsc, oneshot};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -224,6 +224,8 @@ struct SessionEntry {
     /// Тестовый сеанс без рукопожатия сверяет область с каталогом в базе.
     #[cfg(feature = "testkit")]
     testkit_legacy_db_fallback: bool,
+    /// Будит ожидающих отчёта при смене поколения или окончании синхронизации.
+    report_sync_watch: watch::Sender<u64>,
     /// Номер последнего зафиксированного отчёта машины на этом соединении.
     report_generation: u64,
     /// Поколение последнего переданного потоку снимка OpenCode.
@@ -240,12 +242,30 @@ struct SessionEntry {
     snapshot_meta: HashMap<(String, String), VecDeque<QuotaFrameMeta>>,
     /// Пары, чей снимок потерян под давлением и должен быть перечитан.
     snapshot_retries: BTreeMap<(String, String), u64>,
+    /// Порядковые номера поставленных в очередь старых запросов опроса.
+    poll_next_seq: u64,
+    /// Последний выданный номер запроса опроса по паре.
+    poll_latest_seq: HashMap<(String, String), u64>,
+    /// Метаданные поколения и порядка для кадров опроса, ждущих выдачи.
+    poll_meta: HashMap<(String, String), VecDeque<QuotaFrameMeta>>,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct QuotaFrameMeta {
     pub generation: u64,
     pub seq: u64,
+    /// Момент резервирования опроса в `limit_polls`; снимки его не занимают.
+    pub poll_claim: Option<DateTime<Utc>>,
+}
+
+impl QuotaFrameMeta {
+    fn snapshot(generation: u64, seq: u64) -> Self {
+        Self {
+            generation,
+            seq,
+            poll_claim: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -253,6 +273,12 @@ pub(crate) enum SnapshotEnqueue {
     Sent,
     Full,
     Stale,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReportSyncWait {
+    Ready,
+    Gone,
 }
 
 impl SessionEntry {
@@ -280,15 +306,15 @@ impl SessionEntry {
         }
     }
 
-    fn enqueue_snapshot_meta(&mut self, generation: u64, provider: &str, account: &str) {
-        self.snapshot_next_seq = self.snapshot_next_seq.saturating_add(1);
-        let seq = self.snapshot_next_seq;
+    fn enqueue_snapshot_meta(
+        &mut self,
+        generation: u64,
+        provider: &str,
+        account: &str,
+        meta: QuotaFrameMeta,
+    ) {
         let pair = (provider.to_owned(), account.to_owned());
-        self.snapshot_latest_seq.insert(pair.clone(), seq);
-        self.snapshot_meta
-            .entry(pair)
-            .or_default()
-            .push_back(QuotaFrameMeta { generation, seq });
+        self.snapshot_meta.entry(pair).or_default().push_back(meta);
         if provider == "opencode" && self.legacy_scope_matches(account) {
             self.legacy_go_snapshot_queued_generation = Some(generation);
         }
@@ -845,7 +871,39 @@ impl Registry {
         entry.report_sync_pending = true;
         entry.legacy_go_snapshot_synced_generation = None;
         entry.legacy_go_snapshot_queued_generation = None;
+        entry
+            .report_sync_watch
+            .send_modify(|value| *value = value.wrapping_add(1));
         Some(generation)
+    }
+
+    /// Ожидает окончания синхронизации текущего отчёта. Смена поколения будит
+    /// ожидающего и переводит его на новую синхронизацию без преждевременного
+    /// изменения области; отмена соединения завершает ожидание.
+    pub(crate) async fn wait_report_sync(
+        &self,
+        machine_id: Uuid,
+        connection_id: Uuid,
+    ) -> ReportSyncWait {
+        loop {
+            let mut changed = {
+                let entries = self.entries.lock().expect("session registry lock");
+                let Some(entry) = entries.get(&machine_id).filter(|entry| {
+                    entry.info.connection_id == connection_id
+                        && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
+                        && !entry.cancel.is_cancelled()
+                }) else {
+                    return ReportSyncWait::Gone;
+                };
+                if !entry.report_sync_pending {
+                    return ReportSyncWait::Ready;
+                }
+                entry.report_sync_watch.subscribe()
+            };
+            if changed.changed().await.is_err() {
+                return ReportSyncWait::Gone;
+            }
+        }
     }
 
     /// Начальные снимки отчёта ставятся в очередь и снимают ожидание атомарно:
@@ -857,7 +915,7 @@ impl Registry {
         connection_id: Uuid,
         generation: u64,
         scopes: &[(String, String)],
-        messages: Vec<ControlDown>,
+        messages: Vec<(QuotaFrameMeta, ControlDown)>,
     ) -> usize {
         let Some(_gate) = self.lock_authority(machine_id, connection_id).await else {
             return 0;
@@ -873,7 +931,7 @@ impl Registry {
             return 0;
         };
         let mut sent = 0;
-        for message in messages {
+        for (meta, message) in messages {
             let Some((provider, account)) =
                 crate::limits_boundary::snapshot_provider_account(&message)
             else {
@@ -881,10 +939,18 @@ impl Registry {
             };
             let provider = provider.to_owned();
             let account = account.to_owned();
+            if meta.generation != generation
+                || entry
+                    .snapshot_latest_seq
+                    .get(&(provider.clone(), account.clone()))
+                    != Some(&meta.seq)
+            {
+                continue;
+            }
             match entry.commands.try_send(message) {
                 Ok(()) => {
                     sent += 1;
-                    entry.enqueue_snapshot_meta(generation, &provider, &account);
+                    entry.enqueue_snapshot_meta(generation, &provider, &account, meta);
                 }
                 Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                     entry.note_snapshot_retry(generation, &provider, &account);
@@ -899,16 +965,48 @@ impl Registry {
             }
         }
         entry.report_sync_pending = false;
+        entry
+            .report_sync_watch
+            .send_modify(|value| *value = value.wrapping_add(1));
         sent
     }
 
-    /// Ставит снимок в очередь с новым порядковым номером в пределах своего
-    /// поколения. Полный канал не считается доставкой.
-    pub(crate) fn try_enqueue_snapshot(
+    /// Занимает порядковый номер снимка до чтения данных: старый загрузчик не
+    /// получит более поздний номер, даже если вернётся после нового.
+    pub(crate) fn reserve_snapshot_order(
         &self,
         machine_id: Uuid,
         connection_id: Uuid,
         expected_generation: u64,
+        provider: &str,
+        account: &str,
+    ) -> Option<QuotaFrameMeta> {
+        let mut entries = self.entries.lock().expect("session registry lock");
+        let entry = entries.get_mut(&machine_id).filter(|entry| {
+            entry.info.connection_id == connection_id
+                && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
+                && !entry.cancel.is_cancelled()
+        })?;
+        if entry.report_generation != expected_generation
+            || !entry.entry_scope_contains(provider, account)
+        {
+            return None;
+        }
+        entry.snapshot_next_seq = entry.snapshot_next_seq.saturating_add(1);
+        let seq = entry.snapshot_next_seq;
+        entry
+            .snapshot_latest_seq
+            .insert((provider.to_owned(), account.to_owned()), seq);
+        Some(QuotaFrameMeta::snapshot(expected_generation, seq))
+    }
+
+    /// Ставит снимок с заранее занятым номером. Полный канал не считается доставкой;
+    /// более позднее резервирование по паре отменяет старую выдачу.
+    pub(crate) fn try_enqueue_snapshot_ordered(
+        &self,
+        machine_id: Uuid,
+        connection_id: Uuid,
+        meta: QuotaFrameMeta,
         provider: &str,
         account: &str,
         message: ControlDown,
@@ -921,14 +1019,16 @@ impl Registry {
         }) else {
             return SnapshotEnqueue::Stale;
         };
-        if entry.report_generation != expected_generation
+        let pair = (provider.to_owned(), account.to_owned());
+        if meta.generation != entry.report_generation
             || !entry.entry_scope_contains(provider, account)
+            || entry.snapshot_latest_seq.get(&pair) != Some(&meta.seq)
         {
             return SnapshotEnqueue::Stale;
         }
         match entry.commands.try_send(message) {
             Ok(()) => {
-                entry.enqueue_snapshot_meta(expected_generation, provider, account);
+                entry.enqueue_snapshot_meta(meta.generation, provider, account, meta);
                 SnapshotEnqueue::Sent
             }
             Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => SnapshotEnqueue::Full,
@@ -936,7 +1036,98 @@ impl Registry {
         }
     }
 
-    /// Метаданные очередного кадра лимитов по паре: поколение и порядок.
+    /// Занимает поколение и порядок опроса до резервирования интервала в базе.
+    pub(crate) fn reserve_poll_order(
+        &self,
+        machine_id: Uuid,
+        connection_id: Uuid,
+        expected_generation: u64,
+        provider: &str,
+        account: &str,
+        claimed_at: DateTime<Utc>,
+    ) -> Option<QuotaFrameMeta> {
+        let mut entries = self.entries.lock().expect("session registry lock");
+        let entry = entries.get_mut(&machine_id).filter(|entry| {
+            entry.info.connection_id == connection_id
+                && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
+                && !entry.cancel.is_cancelled()
+        })?;
+        if entry.report_generation != expected_generation
+            || !entry.entry_scope_contains(provider, account)
+        {
+            return None;
+        }
+        entry.poll_next_seq = entry.poll_next_seq.saturating_add(1);
+        let seq = entry.poll_next_seq;
+        entry
+            .poll_latest_seq
+            .insert((provider.to_owned(), account.to_owned()), seq);
+        Some(QuotaFrameMeta {
+            generation: expected_generation,
+            seq,
+            poll_claim: Some(claimed_at),
+        })
+    }
+
+    /// Проверяет, что занятый номер опроса всё ещё последний в текущем поколении.
+    pub(crate) fn poll_order_current(
+        &self,
+        machine_id: Uuid,
+        connection_id: Uuid,
+        meta: QuotaFrameMeta,
+        provider: &str,
+        account: &str,
+    ) -> bool {
+        let entries = self.entries.lock().expect("session registry lock");
+        let Some(entry) = entries.get(&machine_id).filter(|entry| {
+            entry.info.connection_id == connection_id
+                && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
+                && !entry.cancel.is_cancelled()
+        }) else {
+            return false;
+        };
+        meta.generation == entry.report_generation
+            && entry.entry_scope_contains(provider, account)
+            && entry
+                .poll_latest_seq
+                .get(&(provider.to_owned(), account.to_owned()))
+                == Some(&meta.seq)
+    }
+
+    /// Передаёт заранее зарезервированный кадр опроса и его метаданные под одним
+    /// замком, чтобы порядок очереди и очереди метаданных не разошёлся.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn send_reserved_poll(
+        &self,
+        machine_id: Uuid,
+        connection_id: Uuid,
+        meta: QuotaFrameMeta,
+        provider: &str,
+        account: &str,
+        permit: mpsc::Permit<'_, ControlDown>,
+        command: ControlDown,
+    ) -> bool {
+        let mut entries = self.entries.lock().expect("session registry lock");
+        let Some(entry) = entries.get_mut(&machine_id).filter(|entry| {
+            entry.info.connection_id == connection_id
+                && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
+                && !entry.cancel.is_cancelled()
+        }) else {
+            return false;
+        };
+        let pair = (provider.to_owned(), account.to_owned());
+        if meta.generation != entry.report_generation
+            || !entry.entry_scope_contains(provider, account)
+            || entry.poll_latest_seq.get(&pair) != Some(&meta.seq)
+        {
+            return false;
+        }
+        entry.poll_meta.entry(pair).or_default().push_back(meta);
+        permit.send(command);
+        true
+    }
+
+    /// Метаданные очередного кадра снимка по паре: поколение и порядок.
     pub(crate) fn take_snapshot_meta(
         &self,
         machine_id: Uuid,
@@ -964,7 +1155,31 @@ impl Registry {
         Some(front)
     }
 
-    /// Кадр всё ещё относится к текущему поколению, паре и последнему снимку.
+    /// Метаданные очередного кадра опроса по паре: поколение, порядок и резерв.
+    pub(crate) fn take_poll_meta(
+        &self,
+        machine_id: Uuid,
+        connection_id: Uuid,
+        provider: &str,
+        account: &str,
+    ) -> Option<QuotaFrameMeta> {
+        let mut entries = self.entries.lock().expect("session registry lock");
+        let entry = entries.get_mut(&machine_id)?;
+        if entry.info.connection_id != connection_id
+            || entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
+            || entry.cancel.is_cancelled()
+        {
+            return None;
+        }
+        let pair = (provider.to_owned(), account.to_owned());
+        let front = entry.poll_meta.get_mut(&pair)?.pop_front()?;
+        if entry.poll_meta.get(&pair).is_some_and(VecDeque::is_empty) {
+            entry.poll_meta.remove(&pair);
+        }
+        Some(front)
+    }
+
+    /// Кадр всё ещё относится к текущему поколению, паре и последнему кадру своего вида.
     pub(crate) fn frame_meta_current(
         &self,
         machine_id: Uuid,
@@ -987,11 +1202,12 @@ impl Registry {
         {
             return false;
         }
-        !is_snapshot
-            || entry
-                .snapshot_latest_seq
-                .get(&(provider.to_owned(), account.to_owned()))
-                == Some(&meta.seq)
+        let pair = (provider.to_owned(), account.to_owned());
+        if is_snapshot {
+            entry.snapshot_latest_seq.get(&pair) == Some(&meta.seq)
+        } else {
+            entry.poll_latest_seq.get(&pair) == Some(&meta.seq)
+        }
     }
 
     /// Кадр передан потоку: только совпавшее поколение и пара меняют состояние.
@@ -2756,6 +2972,7 @@ impl Registry {
             .collect()
     }
 
+    #[cfg(test)]
     pub(crate) fn revoke(&self, machine_id: Uuid, connection_id: Uuid) {
         self.revoke_inner(machine_id, connection_id);
     }
@@ -2871,6 +3088,7 @@ impl Registry {
             data_was_attached: false,
             #[cfg(feature = "testkit")]
             testkit_legacy_db_fallback: false,
+            report_sync_watch: watch::channel(0).0,
             report_generation: 0,
             legacy_go_snapshot_synced_generation: None,
             legacy_go_snapshot_queued_generation: None,
@@ -2879,6 +3097,9 @@ impl Registry {
             snapshot_latest_seq: HashMap::new(),
             snapshot_meta: HashMap::new(),
             snapshot_retries: BTreeMap::new(),
+            poll_next_seq: 0,
+            poll_latest_seq: HashMap::new(),
+            poll_meta: HashMap::new(),
         };
         self.refresh(&mut entry);
         entries.insert(machine_id, entry);

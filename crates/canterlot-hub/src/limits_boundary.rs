@@ -118,6 +118,11 @@ pub(crate) async fn push_confirmed_opencode_snapshot(
         return Ok(());
     }
     let generation = channel.report_generation;
+    let Some(meta) =
+        registry.reserve_snapshot_order(machine_id, connection_id, generation, "opencode", account)
+    else {
+        return Ok(());
+    };
     let stored = limits::stored_provider(pool, "opencode", account).await?;
     let Some(fresh) = registry.legacy_control_channel_for_connection(machine_id, connection_id)
     else {
@@ -135,10 +140,10 @@ pub(crate) async fn push_confirmed_opencode_snapshot(
     if message.encoded_len() > MAX_MESSAGE_BYTES {
         return Ok(());
     }
-    match registry.try_enqueue_snapshot(
+    match registry.try_enqueue_snapshot_ordered(
         machine_id,
         connection_id,
-        generation,
+        meta,
         "opencode",
         account,
         message,
@@ -181,11 +186,19 @@ pub(crate) async fn push_limits_snapshot(
             )
             .await?
             {
-                recipients.push((machine, channel.connection_id));
+                recipients.push((machine, channel.connection_id, channel.report_generation));
             }
         }
         recipients
     };
+    let mut reserved = Vec::new();
+    for (machine, connection_id, generation) in recipients {
+        if let Some(meta) =
+            registry.reserve_snapshot_order(machine, connection_id, generation, provider, account)
+        {
+            reserved.push((machine, connection_id, generation, meta));
+        }
+    }
     let stored = limits::stored_provider(pool, provider, account).await?;
     #[cfg(feature = "testkit")]
     registry
@@ -193,12 +206,13 @@ pub(crate) async fn push_limits_snapshot(
         .await;
     let mut sent = 0;
     let mut conn = pool.acquire().await?;
-    for (machine, connection_id) in recipients {
+    for (machine, connection_id, generation, meta) in reserved {
         let Some(channel) = registry.legacy_control_channel_for_connection(machine, connection_id)
         else {
             continue;
         };
-        if legacy_go_awaiting_status(&channel, provider)
+        if channel.report_generation != generation
+            || legacy_go_awaiting_status(&channel, provider)
             || !limits::legacy_limits_address_allowed(
                 &mut conn, machine, provider, account, &channel,
             )
@@ -210,9 +224,7 @@ pub(crate) async fn push_limits_snapshot(
         else {
             continue;
         };
-        if fresh.report_generation != channel.report_generation
-            || legacy_go_awaiting_status(&fresh, provider)
-        {
+        if fresh.report_generation != generation || legacy_go_awaiting_status(&fresh, provider) {
             continue;
         }
         let message = snapshot_message(
@@ -224,23 +236,17 @@ pub(crate) async fn push_limits_snapshot(
         if message.encoded_len() > MAX_MESSAGE_BYTES {
             return Err(sqlx::Error::InvalidArgument("limits snapshot bound".into()));
         }
-        match registry.try_enqueue_snapshot(
+        match registry.try_enqueue_snapshot_ordered(
             machine,
             connection_id,
-            channel.report_generation,
+            meta,
             provider,
             account,
             message,
         ) {
             crate::session::SnapshotEnqueue::Sent => sent += 1,
             crate::session::SnapshotEnqueue::Full => {
-                registry.note_snapshot_retry(
-                    machine,
-                    connection_id,
-                    channel.report_generation,
-                    provider,
-                    account,
-                );
+                registry.note_snapshot_retry(machine, connection_id, generation, provider, account);
                 tracing::debug!(
                     kind = "limits_snapshot_dropped",
                     provider,
@@ -277,6 +283,15 @@ pub(crate) async fn push_machine_snapshot(
         if before.report_generation != generation {
             return Ok(());
         }
+        let Some(meta) = registry.reserve_snapshot_order(
+            machine,
+            connection_id,
+            generation,
+            &provider,
+            &account,
+        ) else {
+            return Ok(());
+        };
         let stored = limits::stored_provider(pool, &provider, &account).await?;
         let Some(fresh) = registry.legacy_control_channel_for_connection(machine, connection_id)
         else {
@@ -312,7 +327,7 @@ pub(crate) async fn push_machine_snapshot(
             );
             continue;
         }
-        messages.push(message);
+        messages.push((meta, message));
     }
     registry
         .finish_report_scope_update_and_send(machine, connection_id, generation, &scopes, messages)
@@ -347,6 +362,15 @@ pub(crate) async fn push_retry_snapshots(
         if legacy_go_awaiting_status(&channel, &provider) {
             continue;
         }
+        let Some(meta) = registry.reserve_snapshot_order(
+            machine,
+            connection_id,
+            generation,
+            &provider,
+            &account,
+        ) else {
+            break;
+        };
         let stored = limits::stored_provider(pool, &provider, &account).await?;
         let Some(fresh) = registry.legacy_control_channel_for_connection(machine, connection_id)
         else {
@@ -380,10 +404,10 @@ pub(crate) async fn push_retry_snapshots(
         if message.encoded_len() > MAX_MESSAGE_BYTES {
             continue;
         }
-        match registry.try_enqueue_snapshot(
+        match registry.try_enqueue_snapshot_ordered(
             machine,
             connection_id,
-            generation,
+            meta,
             &provider,
             &account,
             message,
@@ -426,44 +450,94 @@ pub(crate) async fn dispatch_poll_limits(
             PollRequest::NoMachine
         });
     };
+    let Some(meta) = registry.reserve_poll_order(
+        channel.machine_id,
+        channel.connection_id,
+        channel.report_generation,
+        provider,
+        account,
+        now,
+    ) else {
+        return Ok(if direct_requested {
+            PollRequest::Sent
+        } else {
+            PollRequest::NoMachine
+        });
+    };
     let interval = TimeDelta::from_std(min_interval)
         .map_err(|_| sqlx::Error::InvalidArgument("duration out of range".into()))?;
+    let mut tx = crate::db::begin(pool).await?;
     let claimed: Option<String> = sqlx::query_scalar("insert into limit_polls(provider,account,last_requested_at) values($1,$4,$2) on conflict(provider,account) do update set last_requested_at=excluded.last_requested_at where limit_polls.last_requested_at <= $3 returning provider")
         .bind(provider)
         .bind(now)
         .bind(now - interval)
         .bind(account)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *tx)
         .await?;
     if claimed.is_none() {
+        tx.rollback().await?;
         return Ok(if direct_requested {
             PollRequest::Sent
         } else {
             PollRequest::Throttled
         });
     }
-    if !limits::legacy_queued_channel_allowed(
-        pool,
+    let allowed = limits::legacy_queued_channel_allowed_in_tx(
+        &mut tx,
         registry,
         channel.machine_id,
         channel.connection_id,
         provider,
         account,
     )
-    .await
+    .await?;
+    if !allowed
+        || !registry.poll_order_current(
+            channel.machine_id,
+            channel.connection_id,
+            meta,
+            provider,
+            account,
+        )
     {
+        tx.rollback().await?;
         return Ok(if direct_requested {
             PollRequest::Sent
         } else {
             PollRequest::NoMachine
         });
     }
-    permit.send(ControlDown {
+    tx.commit().await?;
+    let command = ControlDown {
         msg: Some(control_down::Msg::PollLimits(PollLimits {
             provider: provider.into(),
             owner_refresh,
             account: account.into(),
         })),
-    });
+    };
+    if !registry.send_reserved_poll(
+        channel.machine_id,
+        channel.connection_id,
+        meta,
+        provider,
+        account,
+        permit,
+        command,
+    ) {
+        if let Err(error) = limits::release_poll_claim(pool, provider, account, now).await {
+            tracing::warn!(
+                kind = "poll_claim_release_failed",
+                provider,
+                account,
+                error = %crate::dberr::describe(&error),
+                "stale poll reservation release failed"
+            );
+        }
+        return Ok(if direct_requested {
+            PollRequest::Sent
+        } else {
+            PollRequest::NoMachine
+        });
+    }
     Ok(PollRequest::Sent)
 }

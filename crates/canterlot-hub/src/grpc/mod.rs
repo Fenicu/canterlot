@@ -173,6 +173,17 @@ pub trait Ingest: Send + Sync {
     ) -> Result<(), Status> {
         self.limits_report(machine_id, report).await
     }
+    /// Применяет отчёт, уже замороженный на управляющем входе до очереди.
+    async fn limits_report_intake_on_connection(
+        &self,
+        machine_id: Uuid,
+        connection_id: Uuid,
+        intake: crate::ingest::LimitsIntake,
+    ) -> Result<(), Status> {
+        let report = intake.report;
+        self.limits_report_on_connection(machine_id, connection_id, report)
+            .await
+    }
     async fn machine_watch(&self, _machine_id: Uuid, _watch: MachineWatch) -> Result<(), Status> {
         Ok(())
     }
@@ -316,7 +327,9 @@ fn limits_report_key(report: &LimitsReport) -> LimitsReportKey {
 /// Ограниченная очередь отчётов о лимитах: заменяется только отчёт с тем же
 /// набором пар, независимые провайдеры не перезаписывают друг друга.
 struct LimitsSlot {
-    pending: std::sync::Mutex<std::collections::VecDeque<(LimitsReportKey, LimitsReport)>>,
+    pending: std::sync::Mutex<
+        std::collections::VecDeque<(LimitsReportKey, crate::ingest::LimitsIntake)>,
+    >,
     wake: mpsc::Sender<()>,
 }
 
@@ -328,17 +341,20 @@ impl LimitsSlot {
         }
     }
 
-    fn submit(&self, report: LimitsReport) {
-        let key = limits_report_key(&report);
+    fn submit(&self, intake: crate::ingest::LimitsIntake) {
+        let key = limits_report_key(&intake.report);
         {
             let mut pending = self
                 .pending
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some((_, existing)) = pending.iter_mut().find(|(known, _)| *known == key) {
-                *existing = report;
+            if let Some((_, existing)) = pending
+                .iter_mut()
+                .find(|(known, existing)| *known == key && existing.binding_compatible(&intake))
+            {
+                *existing = intake;
             } else if pending.len() < LIMITS_BACKLOG {
-                pending.push_back((key, report));
+                pending.push_back((key, intake));
             } else {
                 tracing::warn!(
                     kind = "limits_backlog_full",
@@ -350,12 +366,12 @@ impl LimitsSlot {
         let _ = self.wake.try_send(());
     }
 
-    fn pop(&self) -> Option<LimitsReport> {
+    fn pop(&self) -> Option<crate::ingest::LimitsIntake> {
         self.pending
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .pop_front()
-            .map(|(_, report)| report)
+            .map(|(_, intake)| intake)
     }
 }
 
@@ -393,11 +409,11 @@ impl IngestLane {
         let limits_cancel = stop.clone();
         tokio::spawn(async move {
             loop {
-                if let Some(report) = worker_limits.pop() {
-                    let applied = limits_ingest.limits_report_on_connection(
+                if let Some(intake) = worker_limits.pop() {
+                    let applied = limits_ingest.limits_report_intake_on_connection(
                         machine_id,
                         connection_id,
-                        report,
+                        intake,
                     );
                     tokio::select! {
                         biased;
@@ -586,8 +602,8 @@ impl IngestLane {
     fn submit_watch(&self, watch: MachineWatch) {
         let _ = self.batches.try_send(IngestJob::MachineWatch(watch));
     }
-    fn submit_limits(&self, report: LimitsReport) {
-        self.limits.submit(report);
+    fn submit_limits(&self, intake: crate::ingest::LimitsIntake) {
+        self.limits.submit(intake);
     }
 
     async fn next_ack(&mut self) -> Option<Result<Option<JournalRangeAck>, Status>> {
@@ -748,10 +764,17 @@ impl HubGrpc {
 
     /// Приём заметил отзыв раньше слушателя: сессия помечается отозванной до закрытия потока,
     /// иначе парный поток закончится без `Unauthenticated`.
-    fn revoked_by_ingest(&self, machine_id: Uuid, connection_id: Uuid, status: Status) -> Status {
+    async fn revoked_by_ingest(
+        &self,
+        machine_id: Uuid,
+        connection_id: Uuid,
+        status: Status,
+    ) -> Status {
         if status.code() == tonic::Code::Unauthenticated && status.message() == "credential_revoked"
         {
-            self.registry.revoke(machine_id, connection_id);
+            self.registry
+                .revoke_serialized(machine_id, connection_id)
+                .await;
         }
         status
     }
