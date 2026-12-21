@@ -519,6 +519,7 @@ impl WorkerControl for HubGrpc {
                 .then(|| crate::bus::EventBus::local().subscribe());
             let mut runners_tick = tokio::time::interval(state.timers.dispatch_sweep);
             runners_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut deferred_legacy = std::collections::VecDeque::new();
             loop {
                 let next = tokio::select! {
                     biased;
@@ -924,7 +925,7 @@ impl WorkerControl for HubGrpc {
                                 _ = state.faults.pause(crate::fault_injection::Point::BeforeCommandSend) => {},
                             }
                         }
-                        if !crate::limits::legacy_queued_delivery_allowed(
+                        match crate::limits::legacy_queued_delivery_state(
                             &state.pool,
                             &state.registry,
                             machine_id,
@@ -933,6 +934,62 @@ impl WorkerControl for HubGrpc {
                         )
                         .await
                         {
+                            crate::limits::LegacyQueuedState::Deliver => {
+                                #[cfg(feature = "fault-injection")]
+                                if let Some(control_down::Msg::Command(value)) = &command.msg {
+                                    state.faults.command(value.clone(), connection_id);
+                                }
+                                yield checked(command)?;
+                            }
+                            crate::limits::LegacyQueuedState::Pending => {
+                                if deferred_legacy.len() < 64 {
+                                    deferred_legacy.push_back(command);
+                                } else {
+                                    tracing::debug!(
+                                        kind = "legacy_limits_message_dropped",
+                                        reason = "pending_backlog",
+                                        machine_id = %machine_id,
+                                        connection_id = %connection_id,
+                                        "queued legacy limits message dropped while report sync backlog is full"
+                                    );
+                                }
+                            }
+                            crate::limits::LegacyQueuedState::Drop => {
+                                tracing::debug!(
+                                    kind = "legacy_limits_message_dropped",
+                                    reason = "address",
+                                    machine_id = %machine_id,
+                                    connection_id = %connection_id,
+                                    "queued legacy limits message is no longer addressable"
+                                );
+                            }
+                        }
+                    }
+                    #[cfg(feature = "fault-injection")]
+                    Next::Fault(code) => Err(session_log.error(Status::new(code, "injected transport failure")))?,
+                }
+                while let Some(command) = deferred_legacy.pop_front() {
+                    match crate::limits::legacy_queued_delivery_state(
+                        &state.pool,
+                        &state.registry,
+                        machine_id,
+                        connection_id,
+                        &command,
+                    )
+                    .await
+                    {
+                        crate::limits::LegacyQueuedState::Deliver => {
+                            #[cfg(feature = "fault-injection")]
+                            if let Some(control_down::Msg::Command(value)) = &command.msg {
+                                state.faults.command(value.clone(), connection_id);
+                            }
+                            yield checked(command)?;
+                        }
+                        crate::limits::LegacyQueuedState::Pending => {
+                            deferred_legacy.push_front(command);
+                            break;
+                        }
+                        crate::limits::LegacyQueuedState::Drop => {
                             tracing::debug!(
                                 kind = "legacy_limits_message_dropped",
                                 reason = "address",
@@ -940,16 +997,8 @@ impl WorkerControl for HubGrpc {
                                 connection_id = %connection_id,
                                 "queued legacy limits message is no longer addressable"
                             );
-                            continue;
                         }
-                        #[cfg(feature = "fault-injection")]
-                        if let Some(control_down::Msg::Command(value)) = &command.msg {
-                            state.faults.command(value.clone(), connection_id);
-                        }
-                        yield checked(command)?;
                     }
-                    #[cfg(feature = "fault-injection")]
-                    Next::Fault(code) => Err(session_log.error(Status::new(code, "injected transport failure")))?,
                 }
             }
             if lease.is_revoked() {

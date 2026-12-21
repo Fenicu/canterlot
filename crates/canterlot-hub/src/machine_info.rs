@@ -253,6 +253,19 @@ pub struct ReportOrigin {
     pub registry: Option<Registry>,
 }
 
+struct ReportApplyGuard {
+    registry: Registry,
+    machine_id: Uuid,
+    connection_id: Uuid,
+}
+
+impl Drop for ReportApplyGuard {
+    fn drop(&mut self) {
+        self.registry
+            .finish_report_apply(self.machine_id, self.connection_id);
+    }
+}
+
 pub async fn apply_report_with_capabilities(
     pool: &PgPool,
     owner_id: Uuid,
@@ -297,6 +310,18 @@ pub async fn apply_report_with_origin(
     let origin_connection_id = origin.connection_id;
     let origin_registry = origin.registry;
     let published_registry = origin_registry.clone();
+    let apply_guard =
+        published_registry
+            .as_ref()
+            .zip(origin_connection_id)
+            .map(|(registry, connection_id)| {
+                registry.begin_report_apply(machine_id, connection_id);
+                ReportApplyGuard {
+                    registry: registry.clone(),
+                    machine_id,
+                    connection_id,
+                }
+            });
     let mut report = report.clone();
     replace_nul(&mut report);
     let result = crate::db::in_tx::<(Vec<Uuid>, bool, Vec<(String, String)>), sqlx::Error, _>(
@@ -881,6 +906,7 @@ pub async fn apply_report_with_origin(
     if let (Some(registry), Some(connection_id)) = (&published_registry, origin_connection_id) {
         let _ = registry.set_report_scope(machine_id, connection_id, result.2);
     }
+    drop(apply_guard);
     if result.1 {
         crate::go_usage::notify_poll_demand();
     }

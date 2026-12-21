@@ -3045,13 +3045,19 @@ pub(crate) async fn legacy_queued_channel_allowed(
     legacy_channel_structure_allowed(&channel, provider, account)
 }
 
-pub(crate) async fn legacy_queued_delivery_allowed(
+pub(crate) enum LegacyQueuedState {
+    Deliver,
+    Pending,
+    Drop,
+}
+
+pub(crate) async fn legacy_queued_delivery_state(
     pool: &PgPool,
     registry: &Registry,
     machine_id: Uuid,
     connection_id: Uuid,
     command: &ControlDown,
-) -> bool {
+) -> LegacyQueuedState {
     let (provider, account, snapshot_ok) = match command.msg.as_ref() {
         Some(control_down::Msg::LimitsSnapshot(snapshot)) => (
             snapshot.provider.as_str(),
@@ -3064,13 +3070,56 @@ pub(crate) async fn legacy_queued_delivery_allowed(
         Some(control_down::Msg::PollLimits(poll)) => {
             (poll.provider.as_str(), poll.account.as_str(), true)
         }
-        _ => return true,
+        _ => return LegacyQueuedState::Deliver,
     };
-    if !snapshot_ok {
-        return false;
+    let Some(channel) = registry.legacy_control_channel_for_connection(machine_id, connection_id)
+    else {
+        return LegacyQueuedState::Drop;
+    };
+    if channel.report_apply_pending || channel.report_sync_pending {
+        return LegacyQueuedState::Pending;
     }
-    legacy_queued_channel_allowed(pool, registry, machine_id, connection_id, provider, account)
-        .await
+    if !snapshot_ok || !legacy_channel_structure_allowed(&channel, provider, account) {
+        return LegacyQueuedState::Drop;
+    }
+    if provider != "opencode" {
+        return LegacyQueuedState::Deliver;
+    }
+    let bounded = async {
+        let mut tx = crate::db::begin(pool).await?;
+        sqlx::query("set local lock_timeout = '20ms'")
+            .execute(&mut *tx)
+            .await?;
+        let suppressed_or_named: bool = sqlx::query_scalar(
+            "select exists(
+               select 1 from machines m
+                 join quota_pair_lifecycle l on l.owner_id=m.owner_id
+                where m.id=$1 and l.provider='opencode' and l.account=$2 and l.mode='named')",
+        )
+        .bind(machine_id)
+        .bind(account)
+        .fetch_one(&mut *tx)
+        .await?;
+        Ok::<bool, sqlx::Error>(!suppressed_or_named)
+    };
+    if !matches!(
+        tokio::time::timeout(std::time::Duration::from_millis(150), bounded).await,
+        Ok(Ok(true))
+    ) {
+        return LegacyQueuedState::Drop;
+    }
+    let Some(fresh) = registry.legacy_control_channel_for_connection(machine_id, connection_id)
+    else {
+        return LegacyQueuedState::Drop;
+    };
+    if fresh.report_apply_pending || fresh.report_sync_pending {
+        return LegacyQueuedState::Pending;
+    }
+    if legacy_channel_structure_allowed(&fresh, provider, account) {
+        LegacyQueuedState::Deliver
+    } else {
+        LegacyQueuedState::Drop
+    }
 }
 
 /// Начальная синхронизация OpenCode после подтверждения объявления или

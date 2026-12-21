@@ -217,6 +217,8 @@ struct SessionEntry {
     legacy_go_suppressed: bool,
     /// Идёт применение отчёта: начальный снимок ещё не разослан.
     report_sync_pending: bool,
+    /// Идёт транзакция отчёта: новая область ещё не опубликована.
+    report_apply_pending: bool,
     /// Текущий снимок подтверждённого OpenCode уже поставлен этому соединению.
     legacy_go_snapshot_synced: bool,
 }
@@ -235,6 +237,7 @@ pub(crate) struct LegacyControlChannel {
     pub disputed: bool,
     pub report_scopes: Option<Vec<(String, String)>>,
     pub report_sync_pending: bool,
+    pub report_apply_pending: bool,
     pub snapshot_synced: bool,
     pub availability: Availability,
 }
@@ -623,6 +626,29 @@ impl Registry {
             .map(|entry| entry.info.connection_id)
     }
 
+    /// Отчёт начал транзакцию: область ещё не подтверждена фиксацией.
+    pub(crate) fn begin_report_apply(&self, machine_id: Uuid, connection_id: Uuid) {
+        let mut entries = self.entries.lock().expect("session registry lock");
+        if let Some(entry) = entries.get_mut(&machine_id).filter(|entry| {
+            entry.info.connection_id == connection_id
+                && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
+                && !entry.cancel.is_cancelled()
+        }) {
+            entry.report_apply_pending = true;
+        }
+    }
+
+    pub(crate) fn finish_report_apply(&self, machine_id: Uuid, connection_id: Uuid) {
+        let mut entries = self.entries.lock().expect("session registry lock");
+        if let Some(entry) = entries.get_mut(&machine_id).filter(|entry| {
+            entry.info.connection_id == connection_id
+                && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
+                && !entry.cancel.is_cancelled()
+        }) {
+            entry.report_apply_pending = false;
+        }
+    }
+
     /// Запоминает подтверждённую текущим отчётом область ровно на этом соединении.
     /// Смена отчёта заменяет набор целиком; чужое соединение его не переписывает.
     pub(crate) fn set_report_scope(
@@ -641,6 +667,7 @@ impl Registry {
         };
         let changed = entry.report_scopes.as_deref() != Some(scopes.as_slice());
         entry.report_scopes = Some(scopes);
+        entry.report_apply_pending = false;
         if changed || entry.report_sync_pending {
             entry.report_sync_pending = true;
         }
@@ -827,6 +854,7 @@ impl Registry {
             disputed: entry.legacy_go_disputed,
             report_scopes: entry.report_scopes.clone(),
             report_sync_pending: entry.report_sync_pending,
+            report_apply_pending: entry.report_apply_pending,
             snapshot_synced: entry.legacy_go_snapshot_synced,
             availability,
         }
@@ -2399,6 +2427,7 @@ impl Registry {
             legacy_go_disputed: false,
             legacy_go_suppressed: false,
             report_sync_pending: false,
+            report_apply_pending: false,
             legacy_go_snapshot_synced: false,
         };
         self.refresh(&mut entry);
