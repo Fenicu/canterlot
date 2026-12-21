@@ -26,7 +26,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use prost::Message;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sqlx::{PgConnection, PgPool, Row};
+use sqlx::{Acquire, PgConnection, PgPool, Row};
 use uuid::Uuid;
 
 /// Допустимое опережение часов машины: более позднее показание прижимается к now,
