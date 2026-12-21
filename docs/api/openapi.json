@@ -11885,6 +11885,103 @@
         }
       }
     },
+    "/api/v1/hub-release/requests/{request_id}": {
+      "get": {
+        "tags": [
+          "updates"
+        ],
+        "operationId": "get__api_v1_hub_release_requests__request_id_",
+        "parameters": [
+          {
+            "name": "request_id",
+            "in": "path",
+            "description": "Идентификатор заявки или подтверждённый номер хода",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Адресное состояние заявки: ревизия, текущая и последняя операции, серверная оценка ожидания",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApplyStateView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Требуется вход владельца",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Заявка не найдена",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/inputs/{id}/cancel": {
       "post": {
         "tags": [
@@ -20699,6 +20796,95 @@
           }
         },
         "additionalProperties": false
+      },
+      "ApplyStateView": {
+        "type": "object",
+        "description": "Адресное состояние заявки обновления по её `request_id` (или подтверждённому `run_id`).",
+        "required": [
+          "request_id",
+          "version",
+          "state",
+          "requested_at",
+          "observed_at",
+          "elapsed_seconds",
+          "elapsed_source"
+        ],
+        "properties": {
+          "current": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RunView",
+                "description": "Активная операция обновлялки, если она идёт."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "elapsed_seconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Нижняя оценка прошедшего времени с регистрации заявки, секунды.",
+            "minimum": 0
+          },
+          "elapsed_source": {
+            "type": "string",
+            "description": "Источник оценки: `hub_request_registered` или `unknown`."
+          },
+          "last": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RunView",
+                "description": "Последняя завершённая операция обновлялки."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "observed_at": {
+            "type": "string",
+            "description": "Время этого чтения на хабе, RFC 3339."
+          },
+          "request_id": {
+            "type": "string"
+          },
+          "requested_at": {
+            "type": "string",
+            "description": "Время регистрации заявки на хабе, RFC 3339."
+          },
+          "reserved_run_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Номер хода, выделенный при регистрации заявки, в том числе до подтверждения."
+          },
+          "revision": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Ревизия записи обновлялки для этого хода; `null`, пока ход не наблюдён.",
+            "minimum": 0
+          },
+          "run_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Подтверждённый номер хода; `null`, пока связь не подтверждена."
+          },
+          "state": {
+            "type": "string",
+            "description": "Состояние связи: `reserved`, `pending`, `confirmed` или `ambiguous`."
+          },
+          "version": {
+            "type": "string",
+            "description": "Неизменная цель исходной заявки."
+          }
+        }
       },
       "ApplyView": {
         "type": "object",
@@ -35687,6 +35873,22 @@
             ],
             "description": "Итог: `done`, `restored` или `failed`."
           },
+          "request_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Идентификатор заявки, по которому хаб связал ход со своим ключом."
+          },
+          "revision": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Ревизия записи хода; растёт при изменении записи.",
+            "minimum": 0
+          },
           "schema": {
             "type": "integer",
             "format": "int32",
@@ -38178,12 +38380,50 @@
           "available": {
             "type": "boolean"
           },
+          "current": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RunView",
+                "description": "Текущая активная операция, если она идёт."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "last": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RunView",
+                "description": "Последняя завершённая операция, сохранённая рядом с текущей."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "observed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Время снимка обновлялки по серверу, RFC 3339."
+          },
           "reason": {
             "type": [
               "string",
               "null"
             ],
             "description": "Почему кнопки нет; `not_enabled` — обновлялка не включена в `COMPOSE_FILE`."
+          },
+          "revision": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Ревизия последней записи обновлялки; отсутствует у старой обновлялки.",
+            "minimum": 0
           },
           "run": {
             "oneOf": [
