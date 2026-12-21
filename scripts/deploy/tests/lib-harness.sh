@@ -34,17 +34,14 @@ export -f date
 # $FAKE_ROOT/state/worker-capabilities, если сценарий его положил); `--version`
 # печатает имя по argv[0] и версию, `openapi` — файл $FAKE_ROOT/state/openapi.json.
 # Тот же бинарь служит хабом и воркером целевого dist: target-check спрашивает их.
-fake_worker_build() {
-    local cache uid source_tmp binary_tmp
-    uid="$(id -u)"
+fake_worker_build() (
+    local cache uid binary_tmp link_error
+    uid="$(id -u)" || return 1
     cache="${HARNESS_CACHE_DIR:-/tmp}/canterlot-fake-worker-v6.${uid}"
     if [ ! -x "${cache}" ]; then
-        # Наборы идут параллельно: исходник и бинарь — личные для процесса сборщика,
-        # чтобы чужой cat не обнулил компилируемый файл. Готовый бинарь встаёт на место
-        # атомарно, исходник после сборки убирается.
-        source_tmp="${cache}.c.$$"
-        binary_tmp="${cache}.tmp.$$"
-        cat >"${source_tmp}" <<'EOF'
+        binary_tmp="$(mktemp "${cache}.XXXXXXXX")" || return 1
+        trap 'if [ -e "${binary_tmp}" ]; then unlink -- "${binary_tmp}"; fi' EXIT
+        cc -x c -O0 -o "${binary_tmp}" - <<'EOF' || return 1
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -114,12 +111,15 @@ int main(int argc, char **argv) {
     for (;;) pause();
 }
 EOF
-        # Суффикс .$$ после .c не распознаётся gcc как язык: -x c задаёт его явно.
-        cc -x c -O0 -o "${binary_tmp}" "${source_tmp}" && mv -f "${binary_tmp}" "${cache}"
-        rm -f "${source_tmp}"
+        chmod 0755 "${binary_tmp}" || return 1
+        # Публикуем готовый бинарь только один раз, чтобы не менять inode под cp.
+        if ! link_error="$(ln -T -- "${binary_tmp}" "${cache}" 2>&1)" && [ ! -x "${cache}" ]; then
+            printf '%s\n' "${link_error}" >&2
+            return 1
+        fi
     fi
     printf '%s' "${cache}"
-}
+)
 
 # Токен подтверждения для боевого прогона в тестах: тот же план, что посчитает
 # cutover.sh (lib.sh в отдельном bash, чтобы set -e библиотеки не попал в тест).
@@ -132,6 +132,7 @@ issue_token() {
 }
 
 setup_case() {
+    local worker_cache
     FAKE_ROOT="$(mktemp -d /tmp/canterlot-deploy-test.XXXXXX)"
     export FAKE_ROOT
     HARNESS_PIDS=()
@@ -155,8 +156,9 @@ setup_case() {
     # у fake-процессов был подкомандой, а /proc/<pid>/exe указывал на релиз.
     FAKE_WORKER_BIN="${FAKE_ROOT}/fake-worker"
     export FAKE_WORKER_BIN
-    cp "$(fake_worker_build)" "${FAKE_WORKER_BIN}"
-    chmod 0755 "${FAKE_WORKER_BIN}"
+    worker_cache="$(fake_worker_build)" || exit 1
+    cp -- "${worker_cache}" "${FAKE_WORKER_BIN}" || exit 1
+    chmod 0755 "${FAKE_WORKER_BIN}" || exit 1
     # Дамп в тестах крошечный: порог «подозрительно маленького» дампа снижен.
     export DUMP_MIN_BYTES=1
     # Ожидания каталога и переподключения в тестах короче боевых.

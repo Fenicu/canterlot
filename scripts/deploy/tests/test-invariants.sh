@@ -21,6 +21,63 @@ source_deploy_lib() {
     source "${DEPLOY_DIR}/lib.sh"
 }
 
+check_fake_worker_publication() (
+    cd "${FAKE_ROOT}" || return 1
+    export HARNESS_CACHE_DIR="${PWD}/cache"
+    mkdir cache && mkfifo ready publish-first publish-late || return 1
+    exec 7<>ready 8<>publish-first 9<>publish-late || return 1
+
+    # Обе сборки начинают с пустого кэша. Выпускаем их из cc по очереди,
+    # чтобы второй сборщик публиковал бинарь после первой успешной копии.
+    # shellcheck disable=SC2317 # вызывается из дочерних bash через export -f
+    cc() {
+        command cc "$@" || return 1
+        printf '\n' >&7
+        read -r -t 30 -u "${PUBLISH_FD}" _
+    }
+    export -f cc
+    PUBLISH_FD=8 bash -c 'source "$1"; fake_worker_build' _ "${HARNESS_DIR}/lib-harness.sh" > first.path &
+    first=$!
+    PUBLISH_FD=9 bash -c 'source "$1"; fake_worker_build' _ "${HARNESS_DIR}/lib-harness.sh" > late.path &
+    late=$!
+    trap 'printf "\n" >&8; printf "\n" >&9; wait "${first}" "${late}" || true' EXIT
+    if ! read -r -t 30 -u 7 _ || ! read -r -t 30 -u 7 _; then
+        echo 'both cold builds did not reach the publication barrier' >&2
+        return 1
+    fi
+
+    printf '\n' >&8
+    wait "${first}" || return 1
+    cache=$(<first.path)
+    first_inode=$(stat -Lc '%d:%i' -- "${cache}") || return 1
+    cp -- "${cache}" reader-first || return 1
+    [ "$(./reader-first --version)" = 'reader-first 1.17.0' ] || return 1
+
+    printf '\n' >&9
+    wait "${late}" || return 1
+    [ "$(<late.path)" = "${cache}" ] || return 1
+    cp -- "${cache}" reader-late || return 1
+    [ "$(./reader-late --version)" = 'reader-late 1.17.0' ] || return 1
+    [[ ! reader-first -ef reader-late && ! reader-first -ef "${cache}" && ! reader-late -ef "${cache}" ]] || return 1
+    echo 'both readers made independent executable copies'
+
+    late_inode=$(stat -Lc '%d:%i' -- "${cache}") || return 1
+    if [ "${first_inode}" != "${late_inode}" ]; then
+        printf 'published inode changed from %s to %s\n' "${first_inode}" "${late_inode}" >&2
+        return 1
+    fi
+)
+
+case_begin "cold fake-worker builders preserve the first publication"
+FAKE_ROOT="$(mktemp -d /tmp/canterlot-deploy-test.XXXXXX)" || exit 1
+if check_fake_worker_publication; then
+    case_ok "late builder preserves the published executable"
+else
+    case_fail "fake-worker cold publication failed"
+fi
+teardown_case
+case_end
+
 # I1: путь обёртки содержит "canterlot-worker", но её basename — нет; скан не
 # должен принять её за управляющий воркер (ложное срабатывание 1.16.0).
 case_begin "control-worker scan ignores wrapper paths"
