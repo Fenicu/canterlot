@@ -143,7 +143,7 @@ impl Peer {
                 "missing {cap}"
             );
         }
-        let mut peer = Self {
+        let peer = Self {
             machine_id: machine.machine_id,
             connection,
             journal: open_data(channel, hello.clone(), machine).await,
