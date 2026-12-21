@@ -134,16 +134,30 @@ async fn pulse_now(pool: &PgPool, peer: &mut Peer) -> DateTime<Utc> {
     at
 }
 
-fn weekly(provider: &str, account: &str, used: u32, at: DateTime<Utc>) -> LimitObservation {
+fn reading(
+    provider: &str,
+    account: &str,
+    window: LimitWindow,
+    used: u32,
+    at: DateTime<Utc>,
+) -> LimitObservation {
     LimitObservation {
         provider: provider.into(),
         account: account.into(),
-        window: LimitWindow::Weekly as i32,
+        window: window as i32,
         used_permille: used,
         observed_machine_ms: millis(at),
         resets_at_ms: millis(at + TimeDelta::days(4)),
         data_confidence: LimitDataConfidence::Exact as i32,
     }
+}
+
+fn weekly(provider: &str, account: &str, used: u32, at: DateTime<Utc>) -> LimitObservation {
+    reading(provider, account, LimitWindow::Weekly, used, at)
+}
+
+fn monthly(provider: &str, account: &str, used: u32, at: DateTime<Utc>) -> LimitObservation {
+    reading(provider, account, LimitWindow::Monthly, used, at)
 }
 
 async fn limits_report(
@@ -538,7 +552,7 @@ async fn blank_report_after_non_owner_drops_subscription_authority() {
         "current subscription positive",
     )
     .await;
-    limits_report(&pool, &hub, &peer, vec![weekly(KIMI, DELTA, 621, at)]).await;
+    limits_report(&pool, &hub, &peer, vec![monthly(KIMI, DELTA, 621, at)]).await;
     assert_eq!(snapshots_of(&pool, KIMI, DELTA).await, (1, Some(621)));
     peer.fence(&hub, "subscription live positive").await;
 
@@ -577,7 +591,7 @@ async fn blank_report_after_non_owner_drops_subscription_authority() {
         &pool,
         &hub,
         &peer,
-        vec![weekly(KIMI, DELTA, 733, at + TimeDelta::seconds(1))],
+        vec![monthly(KIMI, DELTA, 733, at + TimeDelta::seconds(1))],
     )
     .await;
     assert_eq!(
@@ -626,7 +640,7 @@ async fn blank_report_after_non_owner_drops_subscription_authority() {
         &pool,
         &hub,
         &peer,
-        vec![weekly(KIMI, DELTA, 744, at + TimeDelta::seconds(2))],
+        vec![monthly(KIMI, DELTA, 744, at + TimeDelta::seconds(2))],
     )
     .await;
     assert_eq!(snapshots_of(&pool, KIMI, DELTA).await, (2, Some(744)));
@@ -877,6 +891,15 @@ async fn pending_report_sync_scope_waits_for_initial_snapshot_load() {
         .fetch_one(&mut *lock)
         .await
         .unwrap();
+    let baseline: i64 = sqlx::query_scalar(
+        "select count(*) from pg_stat_activity
+         where datname=current_database() and $1=any(pg_blocking_pids(pid))
+           and query like '%from provider_status%'",
+    )
+    .bind(holder)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
 
     let machine_id = peer.machine;
     let connection_id = peer.connection;
@@ -889,23 +912,31 @@ async fn pending_report_sync_scope_waits_for_initial_snapshot_load() {
                 .machine_report(
                     machine_id,
                     connection_id,
-                    machine_report("1.78.1", vec![harness(CLAUDE, CLAUDE, OWNER)]),
+                    machine_report("pending-1.78.1", vec![harness(CLAUDE, CLAUDE, OWNER)]),
                 )
                 .await
         }
     });
     within("pending report snapshot barrier", async {
         loop {
-            let blocked: bool = sqlx::query_scalar(
-                "select exists(select 1 from pg_stat_activity
+            let committed: bool = sqlx::query_scalar(
+                "select exists(select 1 from machines
+                 where id=$1 and worker_version='pending-1.78.1')",
+            )
+            .bind(machine_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            let blocked: i64 = sqlx::query_scalar(
+                "select count(*) from pg_stat_activity
                  where datname=current_database() and $1=any(pg_blocking_pids(pid))
-                   and query like '%from provider_status%')",
+                   and query like '%from provider_status%'",
             )
             .bind(holder)
             .fetch_one(&pool)
             .await
             .unwrap();
-            if blocked {
+            if committed && blocked > baseline {
                 break;
             }
             tokio::task::yield_now().await;
