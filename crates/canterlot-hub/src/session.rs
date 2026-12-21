@@ -219,6 +219,8 @@ struct SessionEntry {
     report_sync_pending: bool,
     /// Идёт транзакция отчёта: новая область ещё не опубликована.
     report_apply_pending: bool,
+    /// Поток данных хотя бы раз подключался к этому соединению.
+    data_was_attached: bool,
     /// Тестовый сеанс без рукопожатия сверяет область с каталогом в базе.
     #[cfg(feature = "testkit")]
     testkit_legacy_db_fallback: bool,
@@ -241,6 +243,7 @@ pub(crate) struct LegacyControlChannel {
     pub report_scopes: Option<Vec<(String, String)>>,
     pub report_sync_pending: bool,
     pub report_apply_pending: bool,
+    pub data_was_attached: bool,
     #[cfg(feature = "testkit")]
     pub testkit_legacy_db_fallback: bool,
     pub snapshot_synced: bool,
@@ -860,6 +863,7 @@ impl Registry {
             report_scopes: entry.report_scopes.clone(),
             report_sync_pending: entry.report_sync_pending,
             report_apply_pending: entry.report_apply_pending,
+            data_was_attached: entry.data_was_attached,
             #[cfg(feature = "testkit")]
             testkit_legacy_db_fallback: entry.testkit_legacy_db_fallback,
             snapshot_synced: entry.legacy_go_snapshot_synced,
@@ -2447,6 +2451,7 @@ impl Registry {
             legacy_go_suppressed: false,
             report_sync_pending: false,
             report_apply_pending: false,
+            data_was_attached: false,
             #[cfg(feature = "testkit")]
             testkit_legacy_db_fallback: false,
             legacy_go_snapshot_synced: false,
@@ -2494,6 +2499,7 @@ impl Registry {
             previous.cancel();
         }
         entry.info.data_attached = true;
+        entry.data_was_attached = true;
         self.refresh(entry);
         Some(DataLease {
             registry: self.clone(),

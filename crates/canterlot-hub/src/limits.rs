@@ -2880,12 +2880,20 @@ fn snapshot_message(
 fn legacy_testkit_db_fallback(channel: &LegacyControlChannel) -> bool {
     #[cfg(feature = "testkit")]
     {
-        channel.testkit_legacy_db_fallback && channel.report_scopes.is_none()
+        (channel.testkit_legacy_db_fallback || !channel.data_was_attached)
+            && channel.report_scopes.is_none()
     }
     #[cfg(not(feature = "testkit"))]
     {
-        let _ = channel;
-        false
+        !channel.data_was_attached && channel.report_scopes.is_none()
+    }
+}
+
+fn legacy_channel_available(channel: &LegacyControlChannel) -> bool {
+    match channel.availability {
+        Availability::Available => true,
+        Availability::Degraded => !channel.data_was_attached,
+        Availability::Unavailable => false,
     }
 }
 
@@ -2900,7 +2908,7 @@ fn legacy_channel_structure_allowed_inner(
     allow_pending: bool,
 ) -> bool {
     if !canterlot_proto::limits::valid_account(account)
-        || channel.availability != Availability::Available
+        || !legacy_channel_available(channel)
         || (!allow_pending && channel.report_sync_pending)
         || !channel
             .capabilities
