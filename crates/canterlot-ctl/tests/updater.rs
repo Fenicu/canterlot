@@ -3427,13 +3427,21 @@ async fn reserved_run_id_is_used_and_replayed_without_a_new_handoff() {
     let pulls = fake.calls_starting(&["pull"]).len();
     let helpers = fake.calls_starting(&["run", "-d"]).len();
 
-    let replay = serve
+    let mismatch = serve
         .apply_reserved("1.1.0", "1.0.0", "req-reserved", Some("another-run-id"))
+        .await
+        .unwrap_err();
+    assert_eq!(mismatch.code, "unknown_release");
+    assert_eq!(mismatch.detail.as_deref(), Some("run_id_conflict"));
+    let replay = serve
+        .apply_reserved("1.1.0", "1.0.0", "req-reserved", Some("reserved-run-id"))
         .await
         .unwrap();
     assert_eq!(replay.run_id, "reserved-run-id");
+    let replay_without_id = serve.apply("1.1.0", "1.0.0", "req-reserved").await.unwrap();
+    assert_eq!(replay_without_id.run_id, "reserved-run-id");
     let conflict = serve
-        .apply_reserved("1.2.0", "1.0.0", "req-reserved", Some("another-run-id"))
+        .apply_reserved("1.2.0", "1.0.0", "req-reserved", Some("reserved-run-id"))
         .await
         .unwrap_err();
     assert_eq!(conflict.code, "unknown_release");
