@@ -4588,27 +4588,20 @@ impl crate::grpc::Ingest for Ingest {
                 dispatcher.trigger(id);
             }
         }
-        if let Some(registry) = &self.registry {
-            let mut conn = self
-                .pool
-                .acquire()
-                .await
-                .map_err(|_| tonic::Status::internal("machine_report_database"))?;
-            let scopes = crate::limits::machine_harness_scope(&mut conn, machine_id)
-                .await
-                .map_err(|_| tonic::Status::internal("machine_report_database"))?;
-            drop(conn);
-            if registry.set_report_scope(machine_id, connection_id, scopes) {
-                let pushed =
-                    crate::limits::push_machine_snapshot(&self.pool, registry, machine_id).await;
-                registry.finish_report_scope_update(machine_id, connection_id);
-                crate::bus::EventBus::local().publish(
-                    &format!("owner:{owner}:conversations"),
-                    "limits_providers_changed",
-                    0,
-                );
-                pushed.map_err(|_| tonic::Status::internal("limits_snapshot_database"))?;
-            }
+        if let Some(registry) = &self.registry
+            && registry
+                .legacy_control_channel_for_connection(machine_id, connection_id)
+                .is_some()
+        {
+            let pushed =
+                crate::limits::push_machine_snapshot(&self.pool, registry, machine_id).await;
+            registry.finish_report_scope_update(machine_id, connection_id);
+            crate::bus::EventBus::local().publish(
+                &format!("owner:{owner}:conversations"),
+                "limits_providers_changed",
+                0,
+            );
+            pushed.map_err(|_| tonic::Status::internal("limits_snapshot_database"))?;
         }
         Ok(())
     }

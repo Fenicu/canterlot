@@ -442,6 +442,7 @@ pub async fn apply_report_with_origin(
             (harness.clone(), provider.clone(), account.clone())
         })
         .collect();
+
     // Пометки потерянного входа до отчёта: по их смене открывается и закрывается эпизод.
     let previous_auth: Vec<(String, sqlx::types::Json<Vec<AuthMark>>)> = sqlx::query_as(
         "select harness, auth_required from machine_harnesses where machine_id=$1",
@@ -865,6 +866,10 @@ pub async fn apply_report_with_origin(
     emit(&mut *conn,owner_id,"machine_report_updated",json!({"machine_id":machine_id,"worker_version":report.worker_version,"capabilities":capabilities,"limits_ok":report.max_attachment_bytes==MAX_ATTACHMENT_BYTES&&report.max_attachments_per_input as usize==MAX_ATTACHMENTS_PER_INPUT,"home_dir":(!report.home_dir.is_empty()).then_some(&report.home_dir),"missing_harnesses":missing}),correlation_id).await?;
     let declarations_changed = previous_source_signature != current_source_signature
         || previous_launch_signature != current_launch_signature;
+    if let (Some(registry), Some(connection_id)) = (&origin_registry, origin_connection_id) {
+        let scopes = crate::limits::machine_harness_scope(&mut *conn, machine_id).await?;
+        let _ = registry.set_report_scope(machine_id, connection_id, scopes);
+    }
     Ok((released, poll_changed || declarations_changed))
         })
     })
