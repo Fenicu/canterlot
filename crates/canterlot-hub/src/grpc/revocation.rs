@@ -53,7 +53,7 @@ pub(super) async fn start(pool: PgPool, registry: Registry) -> AbortOnDropHandle
                     }
                     .await;
                     match active {
-                        Ok(false) => registry.revoke(id, connection),
+                        Ok(false) => registry.revoke_serialized(id, connection).await,
                         Ok(true) => {}
                         Err(_) => {
                             tracing::warn!(kind = "revocation_check_database", machine_id = %id, "revocation check failed")

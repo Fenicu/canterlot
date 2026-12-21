@@ -4041,6 +4041,7 @@ pub(crate) async fn emit_journal_stops(
     Ok(())
 }
 
+#[derive(Clone)]
 enum LiveLimitsScope {
     Legacy,
     Rejected,
@@ -4119,6 +4120,7 @@ struct StampedLimitsReport {
     credentials: Vec<ReportCredential>,
     credits: Vec<ReportCredits>,
     machine_pairs: Vec<(String, String)>,
+    metadata_accounts: BTreeMap<String, Vec<String>>,
 }
 
 /// Назначает каждую пару по текущей подтверждённой области соединения. Повторяется
@@ -4215,7 +4217,95 @@ async fn stamp_limits_report(
     }
     out.machine_pairs.sort();
     out.machine_pairs.dedup();
-    // Держим импорт Window используемым в этом модуле до переноса ниже.
+    out.metadata_accounts = allowed_accounts;
+    Ok(out)
+}
+
+/// Пересекает уже замороженные при приёме точные привязки с текущей живой
+/// областью. Повторная разметка сырых фактов не допускается: иначе ожидание
+/// блокировки могло бы добавить новую власть объявления или переписать метку.
+async fn revalidate_limits_report(
+    conn: &mut PgConnection,
+    machine_id: Uuid,
+    live: &LiveLimitsScope,
+    frozen: &StampedLimitsReport,
+) -> Result<StampedLimitsReport, sqlx::Error> {
+    use crate::limits;
+    let mut out = StampedLimitsReport::default();
+    for (observation, mapped) in &frozen.observations {
+        if resolve_limit_account(
+            &mut *conn,
+            machine_id,
+            &observation.provider,
+            &observation.account,
+            live,
+        )
+        .await?
+        .as_deref()
+            == Some(observation.account.as_str())
+        {
+            out.observations.push((observation.clone(), *mapped));
+        }
+    }
+    for (provider, account, at) in &frozen.absences {
+        if resolve_limit_account(&mut *conn, machine_id, provider, account, live)
+            .await?
+            .as_deref()
+            == Some(account.as_str())
+        {
+            out.absences.push((provider.clone(), account.clone(), *at));
+        }
+    }
+    for (provider, account, name, at) in &frozen.plans {
+        if resolve_limit_account(&mut *conn, machine_id, provider, account, live)
+            .await?
+            .as_deref()
+            == Some(account.as_str())
+        {
+            out.plans
+                .push((provider.clone(), account.clone(), name.clone(), *at));
+        }
+    }
+    for (provider, frozen_accounts) in &frozen.metadata_accounts {
+        let current: std::collections::BTreeSet<String> = match live {
+            LiveLimitsScope::Rejected => std::collections::BTreeSet::new(),
+            LiveLimitsScope::Legacy => limits::machine_accounts(&mut *conn, machine_id, provider)
+                .await?
+                .into_iter()
+                .collect(),
+            LiveLimitsScope::Scoped(scope) => scope.report_accounts(provider).into_iter().collect(),
+        };
+        let accounts: Vec<String> = frozen_accounts
+            .iter()
+            .filter(|account| current.contains(*account))
+            .cloned()
+            .collect();
+        if !accounts.is_empty() {
+            out.metadata_accounts.insert(provider.clone(), accounts);
+        }
+    }
+    for (provider, expires_at, observed_at) in &frozen.credentials {
+        let Some(accounts) = out.metadata_accounts.get(provider) else {
+            continue;
+        };
+        out.credentials
+            .push((provider.clone(), *expires_at, *observed_at));
+        for account in accounts {
+            out.machine_pairs.push((provider.clone(), account.clone()));
+        }
+    }
+    for (provider, report, observed_at) in &frozen.credits {
+        let Some(accounts) = out.metadata_accounts.get(provider) else {
+            continue;
+        };
+        out.credits
+            .push((provider.clone(), report.clone(), *observed_at));
+        for account in accounts {
+            out.machine_pairs.push((provider.clone(), account.clone()));
+        }
+    }
+    out.machine_pairs.sort();
+    out.machine_pairs.dedup();
     Ok(out)
 }
 
@@ -4325,262 +4415,369 @@ impl Ingest {
         };
         let pool = self.pool.clone();
         let limits_config = self.limits.clone();
-        let mut tx = crate::db::begin(&pool)
-            .await
-            .map_err(|_| tonic::Status::internal("limits_report_database"))?;
-        type LimitsReportOutcome = (
-            BTreeSet<(String, String, Window)>,
-            u64,
-            bool,
-            Option<tokio::sync::OwnedMutexGuard<()>>,
-        );
-        let outcome: Result<LimitsReportOutcome, sqlx::Error> = async {
-            let conn: &mut PgConnection = &mut tx;
-            let owner: Uuid = sqlx::query_scalar("select owner_id from machines where id=$1")
-                .bind(machine_id)
-                .fetch_one(&mut *conn)
-                .await?;
-            let offered = limits::offerings(&mut *conn, None, Some(machine_id)).await?;
-            let accepts = |provider: &str| {
-                limits::known_provider(provider)
-                    || (limits::has_readings(provider)
-                        && offered.iter().any(|o| o.provider == provider))
-            };
-            let has_window = |provider: &str, window: Window| {
-                limits::known_provider(provider)
-                    || crate::subscription_registry::by_id(provider)
-                        .is_some_and(|s| s.windows.contains(&window))
-            };
-            raw.observations.retain(|(o, _)| {
-                accepts(&o.provider)
-                    && has_window(&o.provider, o.window)
-                    && (o.account.is_empty() || canterlot_proto::limits::valid_account(&o.account))
-            });
-            raw.absences.retain(|(provider, account, _)| {
-                accepts(provider)
-                    && has_window(provider, Window::FiveHour)
-                    && (account.is_empty() || canterlot_proto::limits::valid_account(account))
-            });
-            raw.plans.retain(|(provider, account, _, _)| {
-                limits::has_readings(provider)
-                    && offered.iter().any(|o| o.provider == *provider)
-                    && (account.is_empty() || canterlot_proto::limits::valid_account(account))
-            });
-            raw.credentials
-                .retain(|(provider, _, _)| limits::known_provider(provider));
-            raw.credits
-                .retain(|(provider, _, _)| limits::known_provider(provider));
-
-            let initial_scope = live_limits_scope(registry.as_ref(), machine_id, connection_id);
-            let initial = stamp_limits_report(&mut *conn, machine_id, &initial_scope, &raw).await?;
-            let mut providers: BTreeSet<(String, String)> = BTreeSet::new();
-            for (o, _) in &initial.observations {
-                providers.insert((o.provider.clone(), o.account.clone()));
+        let mut frozen: Option<StampedLimitsReport> = None;
+        let mut attempt = 0u8;
+        loop {
+            attempt = attempt.saturating_add(1);
+            let mut tx = crate::db::begin(&pool)
+                .await
+                .map_err(|_| tonic::Status::internal("limits_report_database"))?;
+            struct AttemptOutcome {
+                changed: BTreeSet<(String, String, Window)>,
+                unmapped: u64,
+                has_credentials: bool,
+                gate: Option<tokio::sync::OwnedMutexGuard<()>>,
+                retry: bool,
+                disconnected: bool,
             }
-            for (provider, account, _) in &initial.absences {
-                providers.insert((provider.clone(), account.clone()));
-            }
-            for (provider, account, _, _) in &initial.plans {
-                providers.insert((provider.clone(), account.clone()));
-            }
-            for (provider, account) in &initial.machine_pairs {
-                providers.insert((provider.clone(), account.clone()));
-            }
-            for (provider, account) in &providers {
-                limits::lock_provider(&mut *conn, provider, account).await?;
-            }
-
-            let scope_after_providers =
-                live_limits_scope(registry.as_ref(), machine_id, connection_id);
-            let after_providers =
-                stamp_limits_report(&mut *conn, machine_id, &scope_after_providers, &raw).await?;
-            let weekly_pairs: BTreeSet<(String, String)> = after_providers
-                .observations
-                .iter()
-                .filter(|(o, _)| o.window == Window::Weekly)
-                .map(|(o, _)| (o.provider.clone(), o.account.clone()))
-                .collect();
-            limits::lock_limit_pair_advisories_in_tx(&mut *conn, owner, &weekly_pairs).await?;
-
-            let scope_after_advisory =
-                live_limits_scope(registry.as_ref(), machine_id, connection_id);
-            let _ =
-                stamp_limits_report(&mut *conn, machine_id, &scope_after_advisory, &raw).await?;
-
-            let gate = match (&registry, connection_id) {
-                (Some(reg), Some(conn_id)) => {
-                    let Some(gate) = reg.lock_authority(machine_id, conn_id).await else {
-                        return Ok((BTreeSet::new(), 0, false, None));
+            let outcome: Result<AttemptOutcome, sqlx::Error> = async {
+                let conn: &mut PgConnection = &mut tx;
+                let owner: Uuid = sqlx::query_scalar("select owner_id from machines where id=$1")
+                    .bind(machine_id)
+                    .fetch_one(&mut *conn)
+                    .await?;
+                if frozen.is_none() {
+                    let offered = limits::offerings(&mut *conn, None, Some(machine_id)).await?;
+                    let accepts = |provider: &str| {
+                        limits::known_provider(provider)
+                            || (limits::has_readings(provider)
+                                && offered.iter().any(|o| o.provider == provider))
                     };
-                    Some(gate)
+                    let has_window = |provider: &str, window: Window| {
+                        limits::known_provider(provider)
+                            || crate::subscription_registry::by_id(provider)
+                                .is_some_and(|s| s.windows.contains(&window))
+                    };
+                    raw.observations.retain(|(o, _)| {
+                        accepts(&o.provider)
+                            && has_window(&o.provider, o.window)
+                            && (o.account.is_empty()
+                                || canterlot_proto::limits::valid_account(&o.account))
+                    });
+                    raw.absences.retain(|(provider, account, _)| {
+                        accepts(provider)
+                            && has_window(provider, Window::FiveHour)
+                            && (account.is_empty()
+                                || canterlot_proto::limits::valid_account(account))
+                    });
+                    raw.plans.retain(|(provider, account, _, _)| {
+                        limits::has_readings(provider)
+                            && offered.iter().any(|o| o.provider == *provider)
+                            && (account.is_empty()
+                                || canterlot_proto::limits::valid_account(account))
+                    });
+                    raw.credentials
+                        .retain(|(provider, _, _)| limits::known_provider(provider));
+                    raw.credits
+                        .retain(|(provider, _, _)| limits::known_provider(provider));
+                    let initial_scope =
+                        live_limits_scope(registry.as_ref(), machine_id, connection_id);
+                    frozen = Some(
+                        stamp_limits_report(&mut *conn, machine_id, &initial_scope, &raw).await?,
+                    );
                 }
-                _ => None,
-            };
-            let final_scope = live_limits_scope(registry.as_ref(), machine_id, connection_id);
-            let final_report =
-                stamp_limits_report(&mut *conn, machine_id, &final_scope, &raw).await?;
-            let mut changed = BTreeSet::new();
-            let mut unmapped = 0_u64;
-            for (o, mapped) in &final_report.observations {
-                if crate::quota_lifecycle::is_named_pair_in_tx(
-                    &mut *conn,
-                    owner,
-                    &o.provider,
-                    &o.account,
-                )
-                .await?
-                {
-                    continue;
+                let frozen_ref = frozen.as_ref().expect("frozen limits report");
+                let mut providers: BTreeSet<(String, String)> = BTreeSet::new();
+                for (o, _) in &frozen_ref.observations {
+                    providers.insert((o.provider.clone(), o.account.clone()));
                 }
-                let recorded = limits::record_in_tx_prelocked(
-                    &mut *conn,
-                    owner,
-                    o,
-                    now,
-                    &limits_config,
-                    *mapped,
-                    Uuid::now_v7(),
-                )
-                .await?;
-                if recorded.provider_changed || recorded.refreshed {
-                    changed.insert((o.provider.clone(), o.account.clone(), o.window));
+                for (provider, account, _) in &frozen_ref.absences {
+                    providers.insert((provider.clone(), account.clone()));
                 }
-                if !mapped {
-                    unmapped += 1;
+                for (provider, account, _, _) in &frozen_ref.plans {
+                    providers.insert((provider.clone(), account.clone()));
                 }
-            }
-            for (provider, report, observed_at) in &final_report.credits {
-                if limits::record_credits_in_tx(
+                for (provider, account) in &frozen_ref.machine_pairs {
+                    providers.insert((provider.clone(), account.clone()));
+                }
+                for (provider, account) in &providers {
+                    limits::lock_provider(&mut *conn, provider, account).await?;
+                }
+
+                let scope_after_providers =
+                    live_limits_scope(registry.as_ref(), machine_id, connection_id);
+                let after_providers = revalidate_limits_report(
                     &mut *conn,
                     machine_id,
-                    provider,
-                    report,
-                    *observed_at,
-                    now,
+                    &scope_after_providers,
+                    frozen_ref,
                 )
-                .await?
-                {
-                    for (pair_provider, account) in &final_report.machine_pairs {
-                        if pair_provider == provider {
+                .await?;
+                let mut weekly_pairs: BTreeSet<(String, String)> = frozen_ref
+                    .observations
+                    .iter()
+                    .filter(|(o, _)| o.window == Window::Weekly)
+                    .map(|(o, _)| (o.provider.clone(), o.account.clone()))
+                    .collect();
+                weekly_pairs.extend(
+                    after_providers
+                        .observations
+                        .iter()
+                        .filter(|(o, _)| o.window == Window::Weekly)
+                        .map(|(o, _)| (o.provider.clone(), o.account.clone())),
+                );
+                limits::lock_limit_pair_advisories_in_tx(&mut *conn, owner, &weekly_pairs).await?;
+
+                let scope_after_advisory =
+                    live_limits_scope(registry.as_ref(), machine_id, connection_id);
+                let final_report = revalidate_limits_report(
+                    &mut *conn,
+                    machine_id,
+                    &scope_after_advisory,
+                    frozen_ref,
+                )
+                .await?;
+                let mut changed = BTreeSet::new();
+                let mut unmapped = 0_u64;
+                for (o, mapped) in &final_report.observations {
+                    if crate::quota_lifecycle::is_named_pair_in_tx(
+                        &mut *conn,
+                        owner,
+                        &o.provider,
+                        &o.account,
+                    )
+                    .await?
+                    {
+                        continue;
+                    }
+                    let recorded = limits::record_in_tx_prelocked(
+                        &mut *conn,
+                        owner,
+                        o,
+                        now,
+                        &limits_config,
+                        *mapped,
+                        Uuid::now_v7(),
+                    )
+                    .await?;
+                    if recorded.provider_changed || recorded.refreshed {
+                        changed.insert((o.provider.clone(), o.account.clone(), o.window));
+                    }
+                    if !mapped {
+                        unmapped += 1;
+                    }
+                }
+                let mut metadata_accounts: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                for (provider, accounts) in &final_report.metadata_accounts {
+                    let mut kept = Vec::new();
+                    for account in accounts {
+                        if !crate::quota_lifecycle::is_named_pair_in_tx(
+                            &mut *conn, owner, provider, account,
+                        )
+                        .await?
+                        {
+                            kept.push(account.clone());
+                        }
+                    }
+                    if !kept.is_empty() {
+                        metadata_accounts.insert(provider.clone(), kept);
+                    }
+                }
+                for (provider, report, observed_at) in &final_report.credits {
+                    let Some(accounts) = metadata_accounts.get(provider) else {
+                        continue;
+                    };
+                    if limits::record_credits_in_tx(
+                        &mut *conn,
+                        machine_id,
+                        provider,
+                        report,
+                        *observed_at,
+                        now,
+                    )
+                    .await?
+                    {
+                        for account in accounts {
                             changed.insert((provider.clone(), account.clone(), Window::Weekly));
                         }
                     }
                 }
-            }
-            for (provider, account, name, observed_at) in &final_report.plans {
-                if crate::quota_lifecycle::is_named_pair_in_tx(&mut *conn, owner, provider, account)
+                for (provider, account, name, observed_at) in &final_report.plans {
+                    if crate::quota_lifecycle::is_named_pair_in_tx(
+                        &mut *conn, owner, provider, account,
+                    )
                     .await?
-                {
-                    continue;
+                    {
+                        continue;
+                    }
+                    if limits::record_plan_in_tx(
+                        &mut *conn,
+                        provider,
+                        account,
+                        name,
+                        *observed_at,
+                        now,
+                    )
+                    .await?
+                    {
+                        for window in [
+                            Window::FiveHour,
+                            Window::Weekly,
+                            Window::Monthly,
+                            Window::WeeklyFable,
+                        ] {
+                            changed.insert((provider.clone(), account.clone(), window));
+                        }
+                    }
                 }
-                if limits::record_plan_in_tx(&mut *conn, provider, account, name, *observed_at, now)
+                for (provider, account, window) in &changed {
+                    limits::emit_changed(
+                        &mut *conn,
+                        owner,
+                        provider,
+                        account,
+                        *window,
+                        Uuid::now_v7(),
+                    )
+                    .await?;
+                }
+                for (provider, account, at) in &final_report.absences {
+                    if crate::quota_lifecycle::is_named_pair_in_tx(
+                        &mut *conn, owner, provider, account,
+                    )
                     .await?
-                {
-                    for window in [
+                    {
+                        continue;
+                    }
+                    limits::record_absence_in_tx(
+                        &mut *conn,
+                        owner,
+                        provider,
+                        account,
                         Window::FiveHour,
-                        Window::Weekly,
-                        Window::Monthly,
-                        Window::WeeklyFable,
-                    ] {
-                        changed.insert((provider.clone(), account.clone(), window));
+                        *at,
+                        Uuid::now_v7(),
+                    )
+                    .await?;
+                }
+                let mut has_credentials = false;
+                for (provider, expires_at, observed_at) in &final_report.credentials {
+                    if !metadata_accounts.contains_key(provider) {
+                        continue;
                     }
+                    limits::record_credential_in_tx(
+                        &mut *conn,
+                        machine_id,
+                        provider,
+                        *expires_at,
+                        *observed_at,
+                        now,
+                    )
+                    .await?;
+                    has_credentials = true;
                 }
-            }
-            for (provider, account, window) in &changed {
-                limits::emit_changed(
-                    &mut *conn,
-                    owner,
-                    provider,
-                    account,
-                    *window,
-                    Uuid::now_v7(),
-                )
-                .await?;
-            }
-            for (provider, account, at) in &final_report.absences {
-                if crate::quota_lifecycle::is_named_pair_in_tx(&mut *conn, owner, provider, account)
-                    .await?
-                {
-                    continue;
+                if unmapped > 0 {
+                    events::append(
+                        &mut *conn,
+                        NewEvent {
+                            scope: Scope::Conversations { owner_id: owner },
+                            kind: "limit_observation_unmapped",
+                            conversation_id: None,
+                            execution_id: None,
+                            payload: json!({"machine_id":machine_id,"count":unmapped}),
+                            correlation_id: Uuid::now_v7(),
+                        },
+                    )
+                    .await?;
                 }
-                limits::record_absence_in_tx(
-                    &mut *conn,
-                    owner,
-                    provider,
-                    account,
-                    Window::FiveHour,
-                    *at,
-                    Uuid::now_v7(),
-                )
-                .await?;
+                // Короткое финальное решение: все ожидания базы (блокировки строк,
+                // advisory, чтение provider_status в emit_changed) уже окончены.
+                let gate = match (&registry, connection_id) {
+                    (Some(reg), Some(conn_id)) => {
+                        let Some(gate) = reg.lock_authority(machine_id, conn_id).await else {
+                            return Ok(AttemptOutcome {
+                                changed: BTreeSet::new(),
+                                unmapped: 0,
+                                has_credentials: false,
+                                gate: None,
+                                retry: false,
+                                disconnected: true,
+                            });
+                        };
+                        let current =
+                            live_limits_scope(registry.as_ref(), machine_id, connection_id);
+                        let same = matches!(
+                            (&scope_after_advisory, &current),
+                            (LiveLimitsScope::Scoped(expected), LiveLimitsScope::Scoped(now))
+                                if expected == now
+                        );
+                        if !same {
+                            drop(gate);
+                            return Ok(AttemptOutcome {
+                                changed: BTreeSet::new(),
+                                unmapped: 0,
+                                has_credentials: false,
+                                gate: None,
+                                retry: true,
+                                disconnected: false,
+                            });
+                        }
+                        Some(gate)
+                    }
+                    _ => None,
+                };
+                Ok(AttemptOutcome {
+                    changed,
+                    unmapped,
+                    has_credentials,
+                    gate,
+                    retry: false,
+                    disconnected: false,
+                })
             }
-            for (provider, expires_at, observed_at) in &final_report.credentials {
-                limits::record_credential_in_tx(
-                    &mut *conn,
-                    machine_id,
-                    provider,
-                    *expires_at,
-                    *observed_at,
-                    now,
-                )
-                .await?;
-            }
-            if unmapped > 0 {
-                events::append(
-                    &mut *conn,
-                    NewEvent {
-                        scope: Scope::Conversations { owner_id: owner },
-                        kind: "limit_observation_unmapped",
-                        conversation_id: None,
-                        execution_id: None,
-                        payload: json!({"machine_id":machine_id,"count":unmapped}),
-                        correlation_id: Uuid::now_v7(),
-                    },
-                )
-                .await?;
-            }
-            let has_credentials = !final_report.credentials.is_empty();
-            Ok((changed, unmapped, has_credentials, gate))
-        }
-        .await;
-        let (changed, unmapped, has_credentials, gate) = match outcome {
-            Ok(value) => value,
-            Err(error) => {
+            .await;
+            let outcome = match outcome {
+                Ok(value) => value,
+                Err(error) => {
+                    let _ = tx.rollback().await;
+                    return Err(match error {
+                        sqlx::Error::InvalidArgument(_) => {
+                            tonic::Status::invalid_argument("limits_report_invalid")
+                        }
+                        _ => tonic::Status::internal("limits_report_database"),
+                    });
+                }
+            };
+            if outcome.retry && attempt < 3 {
                 let _ = tx.rollback().await;
-                return Err(match error {
-                    sqlx::Error::InvalidArgument(_) => {
-                        tonic::Status::invalid_argument("limits_report_invalid")
-                    }
-                    _ => tonic::Status::internal("limits_report_database"),
+                continue;
+            }
+            if outcome.retry || outcome.disconnected {
+                let _ = tx.rollback().await;
+                return Ok(());
+            }
+            if let Err(error) = tx.commit().await {
+                drop(outcome.gate);
+                return Err(if matches!(error, sqlx::Error::InvalidArgument(_)) {
+                    tonic::Status::invalid_argument("limits_report_invalid")
+                } else {
+                    tonic::Status::internal("limits_report_database")
                 });
             }
-        };
-        tx.commit()
-            .await
-            .map_err(|_| tonic::Status::internal("limits_report_database"))?;
-        drop(gate);
-        crate::scheduler::notify_pool(&self.pool);
-        if has_credentials
-            && let Err(error) = crate::notify::credential_expiry_sweep(&self.pool).await
-        {
-            tracing::warn!(kind = "credential_push_failed", reason = %error, "credential push failed");
-        }
-        self.ignored.fetch_add(unmapped, Ordering::Relaxed);
-        if let Some(registry) = &self.registry {
-            let pairs: BTreeSet<_> = changed.iter().map(|(p, a, _)| (p, a)).collect();
-            for (provider, account) in pairs {
-                if limits::push_limits_snapshot(&self.pool, registry, provider, account)
-                    .await
-                    .is_err()
-                {
-                    tracing::warn!(
-                        kind = "limits_snapshot_push_failed",
-                        "limits snapshot push failed"
-                    );
+            drop(outcome.gate);
+            crate::scheduler::notify_pool(&self.pool);
+            if outcome.has_credentials
+                && let Err(error) = crate::notify::credential_expiry_sweep(&self.pool).await
+            {
+                tracing::warn!(kind = "credential_push_failed", reason = %error, "credential push failed");
+            }
+            self.ignored.fetch_add(outcome.unmapped, Ordering::Relaxed);
+            if let Some(registry) = &self.registry {
+                let pairs: BTreeSet<_> = outcome.changed.iter().map(|(p, a, _)| (p, a)).collect();
+                for (provider, account) in pairs {
+                    if limits::push_limits_snapshot(&self.pool, registry, provider, account)
+                        .await
+                        .is_err()
+                    {
+                        tracing::warn!(
+                            kind = "limits_snapshot_push_failed",
+                            "limits snapshot push failed"
+                        );
+                    }
                 }
             }
+            return Ok(());
         }
-        Ok(())
     }
 }
 
@@ -4657,17 +4854,35 @@ impl crate::grpc::Ingest for Ingest {
         {
             let pushed =
                 crate::limits::push_machine_snapshot(&self.pool, registry, machine_id).await;
-            registry
-                .finish_report_scope_update(machine_id, connection_id)
-                .await;
-            crate::bus::EventBus::local().publish(
-                &format!("owner:{owner}:conversations"),
-                "limits_providers_changed",
-                0,
-            );
+            if registry.connection_id(machine_id) == Some(connection_id) {
+                crate::bus::EventBus::local().publish(
+                    &format!("owner:{owner}:conversations"),
+                    "limits_providers_changed",
+                    0,
+                );
+            }
             pushed.map_err(|_| tonic::Status::internal("limits_snapshot_database"))?;
         }
         Ok(())
+    }
+
+    async fn machine_report_snapshot_retry(
+        &self,
+        machine_id: Uuid,
+        connection_id: Uuid,
+    ) -> Result<(), tonic::Status> {
+        if let Some(registry) = &self.registry {
+            crate::limits::push_retry_snapshots(&self.pool, registry, machine_id, connection_id)
+                .await
+                .map_err(|_| tonic::Status::internal("limits_snapshot_database"))?;
+        }
+        Ok(())
+    }
+
+    fn machine_report_snapshot_retry_pending(&self, machine_id: Uuid, connection_id: Uuid) -> bool {
+        self.registry
+            .as_ref()
+            .is_some_and(|registry| registry.has_snapshot_retries(machine_id, connection_id))
     }
 
     async fn machine_report(

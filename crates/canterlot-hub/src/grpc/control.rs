@@ -248,6 +248,111 @@ fn negotiated_runners(state: &HubGrpc, machine_id: Uuid, connection_id: Uuid) ->
         })
 }
 
+const MAX_DEFERRED_LEGACY: usize = 64;
+const FAST_BUDGET: u32 = 4;
+const FAST_ACK: u8 = 1;
+const FAST_INBOUND: u8 = 2;
+const FAST_NOTICE: u8 = 4;
+const FAST_COMMAND: u8 = 8;
+
+struct DeferredLegacy {
+    command: ControlDown,
+    meta: Option<crate::session::QuotaFrameMeta>,
+}
+
+fn go_snapshot_retry_condition(
+    state: &HubGrpc,
+    machine_id: Uuid,
+    connection_id: Uuid,
+    sent: Option<bool>,
+    account: Option<&str>,
+) -> bool {
+    sent == Some(false)
+        && account.is_some_and(|account| {
+            state
+                .registry
+                .legacy_control_channel_for_connection(machine_id, connection_id)
+                .is_some_and(|channel| crate::limits::legacy_go_snapshot_ready(&channel, account))
+        })
+}
+
+fn take_quota_meta(
+    state: &HubGrpc,
+    machine_id: Uuid,
+    connection_id: Uuid,
+    command: &ControlDown,
+) -> Option<crate::session::QuotaFrameMeta> {
+    let frame = crate::limits_boundary::quota_frame_info(command)?;
+    frame.is_snapshot.then(|| {
+        state.registry.take_snapshot_meta(
+            machine_id,
+            connection_id,
+            &frame.provider,
+            &frame.account,
+        )
+    })?
+}
+
+fn command_meta_current(
+    state: &HubGrpc,
+    machine_id: Uuid,
+    connection_id: Uuid,
+    command: &ControlDown,
+    meta: Option<crate::session::QuotaFrameMeta>,
+) -> bool {
+    let Some(meta) = meta else {
+        return true;
+    };
+    let Some(frame) = crate::limits_boundary::quota_frame_info(command) else {
+        return true;
+    };
+    state.registry.frame_meta_current(
+        machine_id,
+        connection_id,
+        &frame.provider,
+        &frame.account,
+        frame.is_snapshot,
+        meta,
+    )
+}
+
+fn settle_command(
+    state: &HubGrpc,
+    machine_id: Uuid,
+    connection_id: Uuid,
+    command: &ControlDown,
+    meta: Option<crate::session::QuotaFrameMeta>,
+    delivered: bool,
+    allow_retry: bool,
+) {
+    let Some(meta) = meta else {
+        return;
+    };
+    let Some(frame) = crate::limits_boundary::quota_frame_info(command) else {
+        return;
+    };
+    if delivered {
+        state.registry.settle_frame_delivered(
+            machine_id,
+            connection_id,
+            &frame.provider,
+            &frame.account,
+            frame.is_snapshot,
+            meta,
+        );
+    } else {
+        state.registry.settle_frame_dropped(
+            machine_id,
+            connection_id,
+            &frame.provider,
+            &frame.account,
+            frame.is_snapshot,
+            meta,
+            allow_retry,
+        );
+    }
+}
+
 // Команды растут с аддитивными полями; ожидание живёт на стеке один шаг.
 #[allow(clippy::large_enum_variant)]
 enum Next {
@@ -264,6 +369,8 @@ enum Next {
     GoRetry,
     /// Один шаг отложенной старой выдачи без монополии управляющего цикла.
     DrainDeferred,
+    /// Конец раунда быстрых источников: вернуть им очередь без ожидания.
+    ResetRound,
     #[cfg(feature = "fault-injection")]
     Fault(tonic::Code),
 }
@@ -522,34 +629,104 @@ impl WorkerControl for HubGrpc {
             let go_suppression_scope = format!("owner:{owner_id}:conversations");
             let mut go_suppression_notices = go_suppression_enabled
                 .then(|| crate::bus::EventBus::local().subscribe());
-            let mut runners_tick = tokio::time::interval(state.timers.dispatch_sweep);
-            runners_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let mut go_snapshot_retry = tokio::time::interval(std::time::Duration::from_millis(100));
-            go_snapshot_retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let mut deferred_tick = tokio::time::interval(std::time::Duration::from_millis(10));
-            deferred_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let mut deferred_legacy = std::collections::VecDeque::new();
+            let periodic_enabled =
+                runners_enabled || opencode_enabled || go_suppression_enabled;
+            let mut next_periodic = tokio::time::Instant::now();
+            let mut next_go_retry = tokio::time::Instant::now();
+            let mut next_deferred = tokio::time::Instant::now();
+            let mut served_fast: u8 = 0;
+            let mut fast_turns: u32 = 0;
+            let mut service_due = true;
+            let mut service_turn: u8 = 0;
+            let mut deferred_legacy: std::collections::VecDeque<DeferredLegacy> =
+                std::collections::VecDeque::new();
             loop {
+                let now = tokio::time::Instant::now();
+                let go_retry_cond = go_suppression_enabled
+                    && go_snapshot_retry_condition(
+                        &state,
+                        machine_id,
+                        connection_id,
+                        go_suppression_sent,
+                        go_suppression_account.as_deref(),
+                    );
+                let mut service_kind: Option<u8> = None;
+                if service_due {
+                    let candidates = [
+                        !deferred_legacy.is_empty(),
+                        periodic_enabled && now >= next_periodic,
+                        go_retry_cond && now >= next_go_retry,
+                    ];
+                    for offset in 0..3u8 {
+                        let kind = (service_turn + offset) % 3;
+                        if candidates[kind as usize] {
+                            service_kind = Some(kind);
+                            break;
+                        }
+                    }
+                }
+                let force_service = service_kind.is_some();
                 let next = tokio::select! {
                     biased;
                     _ = state.shutdown.cancelled() => break,
                     _ = lease.cancel.cancelled() => break,
                     fault = fault_signal(&mut failures) => fault,
-                    ack = lane.next_ack() => Next::Ack(ack),
-                    next = inbound.message() => Next::Inbound(next),
-                    notice = legacy_suppression_notice(&mut go_suppression_notices, &go_suppression_scope) => notice,
-                    command = commands.recv() => Next::Command(command),
-                    _ = runners_tick.tick(), if runners_enabled || opencode_enabled || go_suppression_enabled => Next::Periodic,
-                    _ = go_snapshot_retry.tick(), if go_suppression_enabled
-                        && go_suppression_sent == Some(false)
-                        && go_suppression_account.as_deref().is_some_and(|account| {
-                            state.registry
-                                .legacy_control_channel_for_connection(machine_id, connection_id)
-                                .is_some_and(|channel| crate::limits::legacy_go_snapshot_ready(&channel, account))
-                        }) => Next::GoRetry,
-                    _ = deferred_tick.tick(), if !deferred_legacy.is_empty() => Next::DrainDeferred,
+                    _ = std::future::ready(()), if service_kind == Some(0) => Next::DrainDeferred,
+                    _ = std::future::ready(()), if service_kind == Some(1) => Next::Periodic,
+                    _ = std::future::ready(()), if service_kind == Some(2) => Next::GoRetry,
+                    ack = lane.next_ack(), if served_fast & FAST_ACK == 0 => Next::Ack(ack),
+                    next = inbound.message(), if served_fast & FAST_INBOUND == 0 => Next::Inbound(next),
+                    notice = legacy_suppression_notice(&mut go_suppression_notices, &go_suppression_scope), if served_fast & FAST_NOTICE == 0 => notice,
+                    command = commands.recv(), if served_fast & FAST_COMMAND == 0 => Next::Command(command),
+                    _ = tokio::time::sleep_until(next_deferred), if !force_service && !deferred_legacy.is_empty() => Next::DrainDeferred,
+                    _ = tokio::time::sleep_until(next_periodic), if !force_service && periodic_enabled => Next::Periodic,
+                    _ = tokio::time::sleep_until(next_go_retry), if !force_service && go_retry_cond => Next::GoRetry,
+                    _ = tokio::task::yield_now(), if served_fast != 0 => Next::ResetRound,
                 };
+                match &next {
+                    Next::Ack(_) => {
+                        served_fast |= FAST_ACK;
+                        fast_turns = fast_turns.saturating_add(1);
+                    }
+                    Next::Inbound(_) => {
+                        served_fast |= FAST_INBOUND;
+                        fast_turns = fast_turns.saturating_add(1);
+                    }
+                    Next::GoSync { .. } => {
+                        served_fast |= FAST_NOTICE;
+                        fast_turns = fast_turns.saturating_add(1);
+                    }
+                    Next::Command(_) => {
+                        served_fast |= FAST_COMMAND;
+                        fast_turns = fast_turns.saturating_add(1);
+                    }
+                    Next::ResetRound => served_fast = 0,
+                    Next::DrainDeferred => {
+                        service_due = false;
+                        fast_turns = 0;
+                        served_fast = 0;
+                        service_turn = 1;
+                    }
+                    Next::Periodic => {
+                        service_due = false;
+                        fast_turns = 0;
+                        served_fast = 0;
+                        service_turn = 2;
+                    }
+                    Next::GoRetry => {
+                        service_due = false;
+                        fast_turns = 0;
+                        served_fast = 0;
+                        service_turn = 0;
+                    }
+                    _ => {}
+                }
+                if fast_turns >= FAST_BUDGET {
+                    fast_turns = 0;
+                    service_due = true;
+                }
                 match next {
+                    Next::ResetRound => {}
                     Next::GoSync { invalidated } => {
                         if go_suppression_enabled {
                             if invalidated || go_suppression_sent != Some(false) {
@@ -607,6 +784,8 @@ impl WorkerControl for HubGrpc {
                             )
                             .await;
                         }
+                        next_go_retry =
+                            tokio::time::Instant::now() + std::time::Duration::from_millis(100);
                     }
                     Next::Periodic => {
                         if runners_enabled {
@@ -669,6 +848,7 @@ impl WorkerControl for HubGrpc {
                             )
                             .await;
                         }
+                        next_periodic = tokio::time::Instant::now() + state.timers.dispatch_sweep;
                     }
                     Next::Ack(ack) => {
                         let Some(ack) = ack else { break; };
@@ -991,74 +1171,17 @@ impl WorkerControl for HubGrpc {
                                 _ = state.faults.pause(crate::fault_injection::Point::BeforeCommandSend) => {},
                             }
                         }
-                        let snapshot_account =
-                            crate::limits::legacy_go_snapshot_account(&command).map(str::to_owned);
-                        match crate::limits::legacy_queued_delivery_state(
-                            &state.pool,
-                            &state.registry,
-                            machine_id,
-                            connection_id,
-                            &command,
-                        )
-                        .await
-                        {
-                            crate::limits::LegacyQueuedState::Deliver => {
-                                #[cfg(feature = "fault-injection")]
-                                if let Some(control_down::Msg::Command(value)) = &command.msg {
-                                    state.faults.command(value.clone(), connection_id);
-                                }
-                                yield checked(command)?;
-                                if let Some(account) = snapshot_account {
-                                    state.registry.mark_legacy_go_snapshot_synced(
-                                        machine_id,
-                                        connection_id,
-                                        &account,
-                                    );
-                                }
-                            }
-                            crate::limits::LegacyQueuedState::Pending => {
-                                if deferred_legacy.len() < 64 {
-                                    deferred_legacy.push_back(command);
-                                } else {
-                                    tracing::debug!(
-                                        kind = "legacy_limits_message_dropped",
-                                        reason = "pending_backlog",
-                                        machine_id = %machine_id,
-                                        connection_id = %connection_id,
-                                        "queued legacy limits message dropped while report sync backlog is full"
-                                    );
-                                }
-                            }
-                            crate::limits::LegacyQueuedState::Drop => {
-                                if snapshot_account.is_some() {
-                                    state.registry.clear_legacy_go_snapshot_queued(
-                                        machine_id,
-                                        connection_id,
-                                    );
-                                }
-                                tracing::debug!(
-                                    kind = "legacy_limits_message_dropped",
-                                    reason = "address",
-                                    machine_id = %machine_id,
-                                    connection_id = %connection_id,
-                                    "queued legacy limits message is no longer addressable"
-                                );
-                            }
-                        }
-                    }
-                    Next::DrainDeferred => {
-                        if let Some(command) = deferred_legacy.pop_front() {
-                            let snapshot_account = crate::limits::legacy_go_snapshot_account(&command)
-                                .map(str::to_owned);
-                            #[cfg(feature = "fault-injection")]
-                            {
-                                tokio::select! {
-                                    biased;
-                                    _ = state.shutdown.cancelled() => break,
-                                    _ = lease.cancel.cancelled() => break,
-                                    _ = state.faults.pause(crate::fault_injection::Point::BeforeCommandSend) => {}
-                                }
-                            }
+                        let meta = take_quota_meta(&state, machine_id, connection_id, &command);
+                        if !command_meta_current(&state, machine_id, connection_id, &command, meta) {
+                            settle_command(&state, machine_id, connection_id, &command, meta, false, false);
+                            tracing::debug!(
+                                kind = "legacy_limits_message_dropped",
+                                reason = "stale_generation",
+                                machine_id = %machine_id,
+                                connection_id = %connection_id,
+                                "queued legacy limits snapshot superseded by another report generation"
+                            );
+                        } else {
                             match crate::limits::legacy_queued_delivery_state(
                                 &state.pool,
                                 &state.registry,
@@ -1069,29 +1192,46 @@ impl WorkerControl for HubGrpc {
                             .await
                             {
                                 crate::limits::LegacyQueuedState::Deliver => {
-                                    #[cfg(feature = "fault-injection")]
-                                    if let Some(control_down::Msg::Command(value)) = &command.msg {
-                                        state.faults.command(value.clone(), connection_id);
-                                    }
-                                    yield checked(command)?;
-                                    if let Some(account) = snapshot_account {
-                                        state.registry.mark_legacy_go_snapshot_synced(
-                                            machine_id,
-                                            connection_id,
-                                            &account,
+                                    if command_meta_current(
+                                        &state,
+                                        machine_id,
+                                        connection_id,
+                                        &command,
+                                        meta,
+                                    ) {
+                                        #[cfg(feature = "fault-injection")]
+                                        if let Some(control_down::Msg::Command(value)) = &command.msg {
+                                            state.faults.command(value.clone(), connection_id);
+                                        }
+                                        yield checked(command)?;
+                                        settle_command(&state, machine_id, connection_id, &command, meta, true, false);
+                                    } else {
+                                        settle_command(&state, machine_id, connection_id, &command, meta, false, false);
+                                        tracing::debug!(
+                                            kind = "legacy_limits_message_dropped",
+                                            reason = "stale_generation",
+                                            machine_id = %machine_id,
+                                            connection_id = %connection_id,
+                                            "queued legacy limits snapshot superseded before handoff"
                                         );
                                     }
                                 }
                                 crate::limits::LegacyQueuedState::Pending => {
-                                    deferred_legacy.push_front(command);
-                                }
-                                crate::limits::LegacyQueuedState::Drop => {
-                                    if snapshot_account.is_some() {
-                                        state.registry.clear_legacy_go_snapshot_queued(
-                                            machine_id,
-                                            connection_id,
+                                    if deferred_legacy.len() < MAX_DEFERRED_LEGACY {
+                                        deferred_legacy.push_back(DeferredLegacy { command, meta });
+                                    } else {
+                                        settle_command(&state, machine_id, connection_id, &command, meta, false, true);
+                                        tracing::debug!(
+                                            kind = "legacy_limits_message_dropped",
+                                            reason = "pending_backlog",
+                                            machine_id = %machine_id,
+                                            connection_id = %connection_id,
+                                            "queued legacy limits message dropped while report sync backlog is full"
                                         );
                                     }
+                                }
+                                crate::limits::LegacyQueuedState::Drop => {
+                                    settle_command(&state, machine_id, connection_id, &command, meta, false, true);
                                     tracing::debug!(
                                         kind = "legacy_limits_message_dropped",
                                         reason = "address",
@@ -1102,6 +1242,73 @@ impl WorkerControl for HubGrpc {
                                 }
                             }
                         }
+                    }
+                    Next::DrainDeferred => {
+                        if let Some(DeferredLegacy { command, meta }) = deferred_legacy.pop_front() {
+                            #[cfg(feature = "fault-injection")]
+                            {
+                                tokio::select! {
+                                    biased;
+                                    _ = state.shutdown.cancelled() => break,
+                                    _ = lease.cancel.cancelled() => break,
+                                    _ = state.faults.pause(crate::fault_injection::Point::BeforeCommandSend) => {}
+                                }
+                            }
+                            if !command_meta_current(&state, machine_id, connection_id, &command, meta) {
+                                settle_command(&state, machine_id, connection_id, &command, meta, false, false);
+                                tracing::debug!(
+                                    kind = "legacy_limits_message_dropped",
+                                    reason = "stale_generation",
+                                    machine_id = %machine_id,
+                                    connection_id = %connection_id,
+                                    "deferred legacy limits snapshot superseded by another report generation"
+                                );
+                            } else {
+                                match crate::limits::legacy_queued_delivery_state(
+                                    &state.pool,
+                                    &state.registry,
+                                    machine_id,
+                                    connection_id,
+                                    &command,
+                                )
+                                .await
+                                {
+                                    crate::limits::LegacyQueuedState::Deliver => {
+                                        if command_meta_current(
+                                            &state,
+                                            machine_id,
+                                            connection_id,
+                                            &command,
+                                            meta,
+                                        ) {
+                                            #[cfg(feature = "fault-injection")]
+                                            if let Some(control_down::Msg::Command(value)) = &command.msg {
+                                                state.faults.command(value.clone(), connection_id);
+                                            }
+                                            yield checked(command)?;
+                                            settle_command(&state, machine_id, connection_id, &command, meta, true, false);
+                                        } else {
+                                            settle_command(&state, machine_id, connection_id, &command, meta, false, false);
+                                        }
+                                    }
+                                    crate::limits::LegacyQueuedState::Pending => {
+                                        deferred_legacy.push_back(DeferredLegacy { command, meta });
+                                    }
+                                    crate::limits::LegacyQueuedState::Drop => {
+                                        settle_command(&state, machine_id, connection_id, &command, meta, false, true);
+                                        tracing::debug!(
+                                            kind = "legacy_limits_message_dropped",
+                                            reason = "address",
+                                            machine_id = %machine_id,
+                                            connection_id = %connection_id,
+                                            "queued legacy limits message is no longer addressable"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        next_deferred =
+                            tokio::time::Instant::now() + std::time::Duration::from_millis(10);
                     }
                     #[cfg(feature = "fault-injection")]
                     Next::Fault(code) => Err(session_log.error(Status::new(code, "injected transport failure")))?,

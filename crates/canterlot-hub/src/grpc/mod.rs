@@ -139,6 +139,22 @@ pub trait Ingest: Send + Sync {
     ) -> Result<(), Status> {
         Ok(())
     }
+    /// Повтор потерянного под давлением снимка без выбора и без нового опроса.
+    async fn machine_report_snapshot_retry(
+        &self,
+        _machine_id: Uuid,
+        _connection_id: Uuid,
+    ) -> Result<(), Status> {
+        Ok(())
+    }
+    /// Есть ли для этой пары машина-соединение потерянный снимок к повтору.
+    fn machine_report_snapshot_retry_pending(
+        &self,
+        _machine_id: Uuid,
+        _connection_id: Uuid,
+    ) -> bool {
+        false
+    }
     async fn machine_metrics(
         &self,
         _machine_id: Uuid,
@@ -398,6 +414,8 @@ impl IngestLane {
             }
         });
         tokio::spawn(async move {
+            let mut retry_tick = tokio::time::interval(std::time::Duration::from_millis(100));
+            retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
                     biased;
@@ -406,6 +424,24 @@ impl IngestLane {
                         if request.is_none() {
                             break;
                         }
+                    }
+                    _ = retry_tick.tick() => {
+                        if snapshot_ingest.machine_report_snapshot_retry_pending(machine_id, connection_id) {
+                            let result = tokio::select! {
+                                biased;
+                                _ = snapshot_cancel.cancelled() => break,
+                                result = snapshot_ingest.machine_report_snapshot_retry(machine_id, connection_id) => result,
+                            };
+                            if let Err(error) = result {
+                                tracing::warn!(
+                                    kind = "machine_report_snapshot_retry_failed",
+                                    machine_id = %machine_id,
+                                    error = ?error.code(),
+                                    "machine report snapshot retry failed"
+                                );
+                            }
+                        }
+                        continue;
                     }
                 }
                 while report_sync_rx.try_recv().is_ok() {}
@@ -803,7 +839,8 @@ impl HubGrpc {
         }
         let Some(session) = self
             .registry
-            .register(machine_id, connection_id, credential)
+            .register_serialized(machine_id, connection_id, credential)
+            .await
         else {
             let _ = tx.rollback().await;
             return Ok(Err(rejection(RejectReason::IdentityInUse)));

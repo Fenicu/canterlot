@@ -91,7 +91,7 @@ impl WorkerData for HubGrpc {
             };
             if !crate::machines::credential_active(&mut *state.pool.acquire().await.map_err(|_| Status::internal("database"))?, machine_id, &authenticated.credential)
                 .await.map_err(|_| Status::internal("database"))? {
-                state.registry.revoke(machine_id, connection_id);
+                state.registry.revoke_serialized(machine_id, connection_id).await;
                 Err(session_log.error(Status::unauthenticated("credential_revoked")))?;
             }
             state.registry.observe_clock(machine_id,hello.machine_time_ms,chrono::Utc::now());

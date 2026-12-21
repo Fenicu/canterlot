@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     mem::DropGuard,
     sync::{
         Arc, Mutex,
@@ -224,14 +224,66 @@ struct SessionEntry {
     /// Тестовый сеанс без рукопожатия сверяет область с каталогом в базе.
     #[cfg(feature = "testkit")]
     testkit_legacy_db_fallback: bool,
-    /// Текущий снимок подтверждённого OpenCode уже передан потоку.
-    legacy_go_snapshot_synced: bool,
-    /// Снимок уже стоит в очереди и ждёт финальной проверки перед выдачей.
-    legacy_go_snapshot_queued: bool,
+    /// Номер последнего зафиксированного отчёта машины на этом соединении.
+    report_generation: u64,
+    /// Поколение последнего переданного потоку снимка OpenCode.
+    legacy_go_snapshot_synced_generation: Option<u64>,
+    /// Поколение снимка OpenCode, стоящего в очереди.
+    legacy_go_snapshot_queued_generation: Option<u64>,
     /// Разрешающий статус OpenCode уже передан этому соединению.
     legacy_go_status_allowed: bool,
-    /// Короткий замок смены живой области и фиксации отчёта лимитов.
-    authority_gate: Arc<tokio::sync::Mutex<()>>,
+    /// Порядковый номер поставленных в очередь старых снимков.
+    snapshot_next_seq: u64,
+    /// Последний поставленный номер снимка по паре.
+    snapshot_latest_seq: HashMap<(String, String), u64>,
+    /// Метаданные поколения и порядка для кадров лимитов, ждущих выдачи.
+    snapshot_meta: HashMap<(String, String), VecDeque<QuotaFrameMeta>>,
+    /// Пары, чей снимок потерян под давлением и должен быть перечитан.
+    snapshot_retries: BTreeMap<(String, String), u64>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct QuotaFrameMeta {
+    pub generation: u64,
+    pub seq: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SnapshotEnqueue {
+    Sent,
+    Full,
+    Stale,
+}
+
+impl SessionEntry {
+    fn enqueue_snapshot_meta(&mut self, generation: u64, provider: &str, account: &str) {
+        self.snapshot_next_seq = self.snapshot_next_seq.saturating_add(1);
+        let seq = self.snapshot_next_seq;
+        let pair = (provider.to_owned(), account.to_owned());
+        self.snapshot_latest_seq.insert(pair.clone(), seq);
+        self.snapshot_meta
+            .entry(pair)
+            .or_default()
+            .push_back(QuotaFrameMeta { generation, seq });
+        if provider == "opencode" && Self::legacy_scope_matches(self, account) {
+            self.legacy_go_snapshot_queued_generation = Some(generation);
+        }
+    }
+
+    fn note_snapshot_retry(&mut self, generation: u64, provider: &str, account: &str) {
+        if self.report_generation == generation
+            && Self::entry_scope_contains(self, provider, account)
+        {
+            if provider == "opencode"
+                && Self::legacy_scope_matches(self, account)
+                && self.legacy_go_snapshot_queued_generation == Some(generation)
+            {
+                self.legacy_go_snapshot_queued_generation = None;
+            }
+            self.snapshot_retries
+                .insert((provider.to_owned(), account.to_owned()), generation);
+        }
+    }
 }
 
 /// Согласованные возможности, объявленный прежний адрес и отправитель одного
@@ -247,6 +299,7 @@ pub(crate) struct LegacyControlChannel {
     pub suppressed: bool,
     pub disputed: bool,
     pub report_scopes: Option<Vec<(String, String)>>,
+    pub report_generation: u64,
     pub report_sync_pending: bool,
     pub report_apply_pending: bool,
     pub data_was_attached: bool,
@@ -259,9 +312,10 @@ pub(crate) struct LegacyControlChannel {
 }
 
 /// Снимок текущего соединения для проверки живого отчёта о лимитах.
-#[derive(Clone)]
+#[derive(Clone, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LiveConnectionScope {
     pub report_scopes: Option<Vec<(String, String)>>,
+    pub report_generation: u64,
     pub report_sync_pending: bool,
     #[cfg(feature = "testkit")]
     pub testkit_legacy_db_fallback: bool,
@@ -508,6 +562,9 @@ pub struct Registry {
     opencode_catalog: OpenCodeWaiters,
     /// Настроенный шов прав и цены именованных профилей Go; по умолчанию закрыт.
     named_authority: Arc<dyn crate::go_named::NamedAuthority>,
+    /// Короткие замки финального решения и смены живой области по машине.
+    /// Живут дольше одного соединения, чтобы замена не разминулась с отчётом.
+    authority_gates: Arc<Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 /// Снимает ожидание и на сроке, и при обрыве HTTP-запроса.
@@ -592,6 +649,7 @@ impl Registry {
             mcp_config: Arc::default(),
             opencode_catalog: Arc::default(),
             named_authority: Arc::new(crate::go_named::ClosedNamedAuthority),
+            authority_gates: Arc::default(),
         }
     }
 
@@ -680,23 +738,30 @@ impl Registry {
 
     /// Короткий замок живой области: смена области и фиксация отчёта лимитов
     /// не пересекаются, но ожидание базы под ним не держится.
+    fn authority_gate(&self, machine_id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
+        let mut gates = self.authority_gates.lock().expect("authority gates lock");
+        gates
+            .entry(machine_id)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
     pub(crate) async fn lock_authority(
         &self,
         machine_id: Uuid,
         connection_id: Uuid,
     ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
-        let gate = {
+        let gate = self.authority_gate(machine_id);
+        let guard = gate.lock_owned().await;
+        let live = {
             let entries = self.entries.lock().expect("session registry lock");
-            let entry = entries.get(&machine_id)?;
-            if entry.info.connection_id != connection_id
-                || entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
-                || entry.cancel.is_cancelled()
-            {
-                return None;
-            }
-            entry.authority_gate.clone()
+            entries.get(&machine_id).is_some_and(|entry| {
+                entry.info.connection_id == connection_id
+                    && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
+                    && !entry.cancel.is_cancelled()
+            })
         };
-        Some(gate.lock_owned().await)
+        live.then_some(guard)
     }
 
     /// Отчёт начал транзакцию: область ещё не подтверждена фиксацией.
@@ -729,51 +794,34 @@ impl Registry {
         machine_id: Uuid,
         connection_id: Uuid,
         scopes: Vec<(String, String)>,
-    ) -> bool {
+    ) -> Option<u64> {
         let Some(_gate) = self.lock_authority(machine_id, connection_id).await else {
-            return false;
+            return None;
         };
         let mut entries = self.entries.lock().expect("session registry lock");
-        let Some(entry) = entries.get_mut(&machine_id).filter(|entry| {
+        let entry = entries.get_mut(&machine_id).filter(|entry| {
             entry.info.connection_id == connection_id
                 && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
                 && !entry.cancel.is_cancelled()
-        }) else {
-            return false;
-        };
-        let changed = entry.report_scopes.as_deref() != Some(scopes.as_slice());
+        })?;
+        entry.report_generation = entry.report_generation.saturating_add(1);
+        let generation = entry.report_generation;
         entry.report_scopes = Some(scopes);
         entry.report_apply_pending = false;
-        if changed || entry.report_sync_pending {
-            entry.report_sync_pending = true;
-        }
-        entry.legacy_go_snapshot_synced = false;
-        entry.legacy_go_snapshot_queued = false;
-        true
-    }
-
-    /// Отчёт разослал начальные снимки; дальнейшая синхронизация идёт по уведомлениям.
-    pub(crate) async fn finish_report_scope_update(&self, machine_id: Uuid, connection_id: Uuid) {
-        let Some(_gate) = self.lock_authority(machine_id, connection_id).await else {
-            return;
-        };
-        let mut entries = self.entries.lock().expect("session registry lock");
-        if let Some(entry) = entries.get_mut(&machine_id).filter(|entry| {
-            entry.info.connection_id == connection_id
-                && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
-                && !entry.cancel.is_cancelled()
-        }) {
-            entry.report_sync_pending = false;
-        }
+        entry.report_sync_pending = true;
+        entry.legacy_go_snapshot_synced_generation = None;
+        entry.legacy_go_snapshot_queued_generation = None;
+        Some(generation)
     }
 
     /// Начальные снимки отчёта ставятся в очередь и снимают ожидание атомарно:
-    /// проверка очереди видит уже разрешённую область, а прежний отчёт не может
-    /// очистить ожидание нового отчёта с другим набором.
+    /// только для своего поколения; старый отчёт не может открыть новую область
+    /// или очистить её ожидание.
     pub(crate) async fn finish_report_scope_update_and_send(
         &self,
         machine_id: Uuid,
         connection_id: Uuid,
+        generation: u64,
         scopes: &[(String, String)],
         messages: Vec<ControlDown>,
     ) -> usize {
@@ -785,24 +833,27 @@ impl Registry {
             entry.info.connection_id == connection_id
                 && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
                 && !entry.cancel.is_cancelled()
+                && entry.report_generation == generation
                 && entry.report_scopes.as_deref() == Some(scopes)
         }) else {
             return 0;
         };
         let mut sent = 0;
         for message in messages {
-            let opencode = crate::limits_boundary::snapshot_provider_account(&message)
-                .is_some_and(|(provider, _)| provider == "opencode");
+            let Some((provider, account)) =
+                crate::limits_boundary::snapshot_provider_account(&message)
+            else {
+                continue;
+            };
+            let provider = provider.to_owned();
+            let account = account.to_owned();
             match entry.commands.try_send(message) {
                 Ok(()) => {
                     sent += 1;
-                    if opencode {
-                        entry.legacy_go_snapshot_queued = true;
-                    }
+                    entry.enqueue_snapshot_meta(generation, &provider, &account);
                 }
-                Err(tokio::sync::mpsc::error::TrySendError::Full(returned)) => {
-                    let provider = crate::limits_boundary::snapshot_provider_account(&returned)
-                        .map_or("", |(provider, _)| provider);
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                    entry.note_snapshot_retry(generation, &provider, &account);
                     tracing::debug!(
                         kind = "limits_snapshot_dropped",
                         provider = %provider,
@@ -825,53 +876,272 @@ impl Registry {
         })
     }
 
-    /// Снимок подтверждённой пары OpenCode поставлен в очередь, но ещё не передан потоку.
-    pub(crate) fn mark_legacy_go_snapshot_queued(
-        &self,
-        machine_id: Uuid,
-        connection_id: Uuid,
-        account: &str,
-    ) {
-        let mut entries = self.entries.lock().expect("session registry lock");
-        if let Some(entry) = entries.get_mut(&machine_id).filter(|entry| {
-            entry.info.connection_id == connection_id
-                && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
-                && !entry.cancel.is_cancelled()
-        }) && Self::legacy_scope_matches(entry, account)
+    fn entry_scope_contains(entry: &SessionEntry, provider: &str, account: &str) -> bool {
+        let explicit = entry.report_scopes.as_ref().is_some_and(|scopes| {
+            scopes.iter().any(|(known_provider, known_account)| {
+                known_provider == provider && known_account == account
+            })
+        });
+        #[cfg(feature = "testkit")]
         {
-            entry.legacy_go_snapshot_queued = true;
+            explicit || (entry.report_scopes.is_none() && entry.testkit_legacy_db_fallback)
+        }
+        #[cfg(not(feature = "testkit"))]
+        {
+            explicit
         }
     }
 
-    /// Снимок прошёл финальную проверку и передан потоку этого соединения.
-    pub(crate) fn mark_legacy_go_snapshot_synced(
+    /// Ставит снимок в очередь с новым порядковым номером в пределах своего
+    /// поколения. Полный канал не считается доставкой.
+    pub(crate) fn try_enqueue_snapshot(
         &self,
         machine_id: Uuid,
         connection_id: Uuid,
+        expected_generation: u64,
+        provider: &str,
         account: &str,
-    ) {
+        message: ControlDown,
+    ) -> SnapshotEnqueue {
         let mut entries = self.entries.lock().expect("session registry lock");
-        if let Some(entry) = entries.get_mut(&machine_id).filter(|entry| {
+        let Some(entry) = entries.get_mut(&machine_id).filter(|entry| {
             entry.info.connection_id == connection_id
                 && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
                 && !entry.cancel.is_cancelled()
-        }) && Self::legacy_scope_matches(entry, account)
+        }) else {
+            return SnapshotEnqueue::Stale;
+        };
+        if entry.report_generation != expected_generation
+            || !Self::entry_scope_contains(entry, provider, account)
         {
-            entry.legacy_go_snapshot_synced = true;
-            entry.legacy_go_snapshot_queued = false;
+            return SnapshotEnqueue::Stale;
+        }
+        match entry.commands.try_send(message) {
+            Ok(()) => {
+                entry.enqueue_snapshot_meta(expected_generation, provider, account);
+                SnapshotEnqueue::Sent
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => SnapshotEnqueue::Full,
+            Err(_) => SnapshotEnqueue::Stale,
         }
     }
 
-    /// Снимок снят с очереди до выдачи: начальную синхронизацию можно повторить.
-    pub(crate) fn clear_legacy_go_snapshot_queued(&self, machine_id: Uuid, connection_id: Uuid) {
+    /// Метаданные очередного кадра лимитов по паре: поколение и порядок.
+    pub(crate) fn take_snapshot_meta(
+        &self,
+        machine_id: Uuid,
+        connection_id: Uuid,
+        provider: &str,
+        account: &str,
+    ) -> Option<QuotaFrameMeta> {
         let mut entries = self.entries.lock().expect("session registry lock");
-        if let Some(entry) = entries.get_mut(&machine_id).filter(|entry| {
+        let entry = entries.get_mut(&machine_id)?;
+        if entry.info.connection_id != connection_id
+            || entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
+            || entry.cancel.is_cancelled()
+        {
+            return None;
+        }
+        let pair = (provider.to_owned(), account.to_owned());
+        let front = entry.snapshot_meta.get_mut(&pair)?.pop_front()?;
+        if entry
+            .snapshot_meta
+            .get(&pair)
+            .is_some_and(VecDeque::is_empty)
+        {
+            entry.snapshot_meta.remove(&pair);
+        }
+        Some(front)
+    }
+
+    /// Кадр всё ещё относится к текущему поколению, паре и последнему снимку.
+    pub(crate) fn frame_meta_current(
+        &self,
+        machine_id: Uuid,
+        connection_id: Uuid,
+        provider: &str,
+        account: &str,
+        is_snapshot: bool,
+        meta: QuotaFrameMeta,
+    ) -> bool {
+        let entries = self.entries.lock().expect("session registry lock");
+        let Some(entry) = entries.get(&machine_id).filter(|entry| {
             entry.info.connection_id == connection_id
                 && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
                 && !entry.cancel.is_cancelled()
-        }) {
-            entry.legacy_go_snapshot_queued = false;
+        }) else {
+            return false;
+        };
+        if meta.generation != entry.report_generation
+            || !Self::entry_scope_contains(entry, provider, account)
+        {
+            return false;
         }
+        !is_snapshot
+            || entry
+                .snapshot_latest_seq
+                .get(&(provider.to_owned(), account.to_owned()))
+                == Some(&meta.seq)
+    }
+
+    /// Кадр передан потоку: только совпавшее поколение и пара меняют состояние.
+    pub(crate) fn settle_frame_delivered(
+        &self,
+        machine_id: Uuid,
+        connection_id: Uuid,
+        provider: &str,
+        account: &str,
+        is_snapshot: bool,
+        meta: QuotaFrameMeta,
+    ) {
+        let mut entries = self.entries.lock().expect("session registry lock");
+        let Some(entry) = entries.get_mut(&machine_id).filter(|entry| {
+            entry.info.connection_id == connection_id
+                && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
+                && !entry.cancel.is_cancelled()
+        }) else {
+            return;
+        };
+        if meta.generation != entry.report_generation
+            || !Self::entry_scope_contains(entry, provider, account)
+        {
+            return;
+        }
+        let pair = (provider.to_owned(), account.to_owned());
+        let latest = entry.snapshot_latest_seq.get(&pair) == Some(&meta.seq);
+        if is_snapshot && latest {
+            entry.snapshot_retries.remove(&pair);
+        }
+        if is_snapshot && provider == "opencode" && Self::legacy_scope_matches(entry, account) {
+            entry.legacy_go_snapshot_synced_generation = Some(meta.generation);
+            if latest {
+                entry.legacy_go_snapshot_queued_generation = None;
+            }
+        }
+    }
+
+    /// Кадр снят до выдачи: очищаем только своё поколение и при необходимости
+    /// планируем перечитать последний снимок этой пары.
+    pub(crate) fn settle_frame_dropped(
+        &self,
+        machine_id: Uuid,
+        connection_id: Uuid,
+        provider: &str,
+        account: &str,
+        is_snapshot: bool,
+        meta: QuotaFrameMeta,
+        allow_retry: bool,
+    ) {
+        let mut entries = self.entries.lock().expect("session registry lock");
+        let Some(entry) = entries.get_mut(&machine_id).filter(|entry| {
+            entry.info.connection_id == connection_id
+                && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
+                && !entry.cancel.is_cancelled()
+        }) else {
+            return;
+        };
+        if meta.generation != entry.report_generation {
+            return;
+        }
+        let pair = (provider.to_owned(), account.to_owned());
+        let latest = entry.snapshot_latest_seq.get(&pair) == Some(&meta.seq);
+        if is_snapshot && latest {
+            if provider == "opencode"
+                && Self::legacy_scope_matches(entry, account)
+                && entry.legacy_go_snapshot_queued_generation == Some(meta.generation)
+            {
+                entry.legacy_go_snapshot_queued_generation = None;
+            }
+            if allow_retry
+                && Self::entry_scope_contains(entry, provider, account)
+                && !(provider == "opencode"
+                    && (entry.legacy_go_disputed || entry.legacy_go_suppressed))
+            {
+                entry.snapshot_retries.insert(pair, meta.generation);
+            }
+        }
+    }
+
+    /// Потерянный под давлением снимок будет перечитан для той же пары.
+    pub(crate) fn note_snapshot_retry(
+        &self,
+        machine_id: Uuid,
+        connection_id: Uuid,
+        generation: u64,
+        provider: &str,
+        account: &str,
+    ) {
+        let mut entries = self.entries.lock().expect("session registry lock");
+        let Some(entry) = entries.get_mut(&machine_id).filter(|entry| {
+            entry.info.connection_id == connection_id
+                && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
+                && !entry.cancel.is_cancelled()
+        }) else {
+            return;
+        };
+        entry.note_snapshot_retry(generation, provider, account);
+    }
+
+    /// Забрать пары для повторного чтения текущего поколения, без ожидания отчёта.
+    pub(crate) fn take_snapshot_retry_targets(
+        &self,
+        machine_id: Uuid,
+        connection_id: Uuid,
+    ) -> Option<(u64, Vec<(String, String)>)> {
+        let mut entries = self.entries.lock().expect("session registry lock");
+        let entry = entries.get_mut(&machine_id).filter(|entry| {
+            entry.info.connection_id == connection_id
+                && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
+                && !entry.cancel.is_cancelled()
+        })?;
+        let generation = entry.report_generation;
+        entry
+            .snapshot_retries
+            .retain(|_, retry_generation| *retry_generation >= generation);
+        if entry.report_apply_pending || entry.report_sync_pending {
+            return None;
+        }
+        let mut pairs = Vec::new();
+        for ((provider, account), retry_generation) in std::mem::take(&mut entry.snapshot_retries) {
+            if retry_generation == generation
+                && Self::entry_scope_contains(entry, &provider, &account)
+            {
+                pairs.push((provider, account));
+            }
+        }
+        (!pairs.is_empty()).then_some((generation, pairs))
+    }
+
+    pub(crate) fn has_snapshot_retries(&self, machine_id: Uuid, connection_id: Uuid) -> bool {
+        let entries = self.entries.lock().expect("session registry lock");
+        let Some(entry) = entries.get(&machine_id).filter(|entry| {
+            entry.info.connection_id == connection_id
+                && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
+                && !entry.cancel.is_cancelled()
+        }) else {
+            return false;
+        };
+        !entry.report_apply_pending
+            && !entry.report_sync_pending
+            && entry
+                .snapshot_retries
+                .values()
+                .any(|generation| *generation == entry.report_generation)
+    }
+
+    pub(crate) fn report_generation_current(
+        &self,
+        machine_id: Uuid,
+        connection_id: Uuid,
+        generation: u64,
+    ) -> bool {
+        let entries = self.entries.lock().expect("session registry lock");
+        entries.get(&machine_id).is_some_and(|entry| {
+            entry.info.connection_id == connection_id
+                && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
+                && !entry.cancel.is_cancelled()
+                && entry.report_generation == generation
+        })
     }
 
     /// Разрешающий статус OpenCode передан этому соединению.
@@ -889,6 +1159,7 @@ impl Registry {
     fn connection_scope(entry: &SessionEntry, capabilities: Vec<String>) -> LiveConnectionScope {
         LiveConnectionScope {
             report_scopes: entry.report_scopes.clone(),
+            report_generation: entry.report_generation,
             report_sync_pending: entry.report_sync_pending,
             #[cfg(feature = "testkit")]
             testkit_legacy_db_fallback: entry.testkit_legacy_db_fallback,
@@ -933,8 +1204,8 @@ impl Registry {
                 && !entry.cancel.is_cancelled()
         }) {
             entry.legacy_go_account = Some(account.to_owned());
-            entry.legacy_go_snapshot_synced = false;
-            entry.legacy_go_snapshot_queued = false;
+            entry.legacy_go_snapshot_synced_generation = None;
+            entry.legacy_go_snapshot_queued_generation = None;
         }
     }
 
@@ -952,8 +1223,8 @@ impl Registry {
         }) {
             entry.legacy_go_disputed = true;
             entry.legacy_go_account = None;
-            entry.legacy_go_snapshot_synced = false;
-            entry.legacy_go_snapshot_queued = false;
+            entry.legacy_go_snapshot_synced_generation = None;
+            entry.legacy_go_snapshot_queued_generation = None;
         }
     }
 
@@ -987,13 +1258,16 @@ impl Registry {
             suppressed: entry.legacy_go_suppressed,
             disputed: entry.legacy_go_disputed,
             report_scopes: entry.report_scopes.clone(),
+            report_generation: entry.report_generation,
             report_sync_pending: entry.report_sync_pending,
             report_apply_pending: entry.report_apply_pending,
             data_was_attached: entry.data_was_attached,
             #[cfg(feature = "testkit")]
             testkit_legacy_db_fallback: entry.testkit_legacy_db_fallback,
-            snapshot_synced: entry.legacy_go_snapshot_synced,
-            snapshot_queued: entry.legacy_go_snapshot_queued,
+            snapshot_synced: entry.legacy_go_snapshot_synced_generation
+                == Some(entry.report_generation),
+            snapshot_queued: entry.legacy_go_snapshot_queued_generation
+                == Some(entry.report_generation),
             status_allowed: entry.legacy_go_status_allowed,
             availability,
         }
@@ -2489,6 +2763,16 @@ impl Registry {
     }
 
     pub(crate) fn revoke(&self, machine_id: Uuid, connection_id: Uuid) {
+        self.revoke_inner(machine_id, connection_id);
+    }
+
+    pub(crate) async fn revoke_serialized(&self, machine_id: Uuid, connection_id: Uuid) {
+        let gate = self.authority_gate(machine_id);
+        let _guard = gate.lock().await;
+        self.revoke_inner(machine_id, connection_id);
+    }
+
+    fn revoke_inner(&self, machine_id: Uuid, connection_id: Uuid) {
         let mut entries = self.entries.lock().expect("session registry lock");
         if !entries
             .get(&machine_id)
@@ -2528,6 +2812,17 @@ impl Registry {
             let _ = self.changes.send((entry.info.machine_id, availability));
         }
         availability
+    }
+
+    pub(crate) async fn register_serialized(
+        &self,
+        machine_id: Uuid,
+        connection_id: Uuid,
+        credential: Vec<u8>,
+    ) -> Option<(ControlLease, mpsc::Receiver<ControlDown>)> {
+        let gate = self.authority_gate(machine_id);
+        let _guard = gate.lock().await;
+        self.register(machine_id, connection_id, credential)
     }
 
     pub(crate) fn register(
@@ -2582,10 +2877,14 @@ impl Registry {
             data_was_attached: false,
             #[cfg(feature = "testkit")]
             testkit_legacy_db_fallback: false,
-            legacy_go_snapshot_synced: false,
-            legacy_go_snapshot_queued: false,
+            report_generation: 0,
+            legacy_go_snapshot_synced_generation: None,
+            legacy_go_snapshot_queued_generation: None,
             legacy_go_status_allowed: false,
-            authority_gate: Arc::new(tokio::sync::Mutex::new(())),
+            snapshot_next_seq: 0,
+            snapshot_latest_seq: HashMap::new(),
+            snapshot_meta: HashMap::new(),
+            snapshot_retries: BTreeMap::new(),
         };
         self.refresh(&mut entry);
         entries.insert(machine_id, entry);

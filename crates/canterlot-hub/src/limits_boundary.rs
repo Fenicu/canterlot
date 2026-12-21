@@ -122,12 +122,13 @@ pub(crate) async fn push_confirmed_opencode_snapshot(
     if !legacy_go_snapshot_ready(&channel, account) {
         return Ok(());
     }
+    let generation = channel.report_generation;
     let stored = limits::stored_provider(pool, "opencode", account).await?;
     let Some(fresh) = registry.legacy_control_channel_for_connection(machine_id, connection_id)
     else {
         return Ok(());
     };
-    if !legacy_go_snapshot_ready(&fresh, account) {
+    if fresh.report_generation != generation || !legacy_go_snapshot_ready(&fresh, account) {
         return Ok(());
     }
     let message = snapshot_message(
@@ -139,8 +140,25 @@ pub(crate) async fn push_confirmed_opencode_snapshot(
     if message.encoded_len() > MAX_MESSAGE_BYTES {
         return Ok(());
     }
-    if fresh.sender.try_send(message).is_ok() {
-        registry.mark_legacy_go_snapshot_queued(machine_id, connection_id, account);
+    match registry.try_enqueue_snapshot(
+        machine_id,
+        connection_id,
+        generation,
+        "opencode",
+        account,
+        message,
+    ) {
+        crate::session::SnapshotEnqueue::Sent => {}
+        crate::session::SnapshotEnqueue::Full => {
+            registry.note_snapshot_retry(
+                machine_id,
+                connection_id,
+                generation,
+                "opencode",
+                account,
+            );
+        }
+        crate::session::SnapshotEnqueue::Stale => {}
     }
     Ok(())
 }
@@ -189,6 +207,15 @@ pub(crate) async fn push_limits_snapshot(
         {
             continue;
         }
+        let Some(fresh) = registry.legacy_control_channel_for_connection(machine, connection_id)
+        else {
+            continue;
+        };
+        if fresh.report_generation != channel.report_generation
+            || legacy_go_awaiting_status(&fresh, provider)
+        {
+            continue;
+        }
         let message = snapshot_message(
             provider,
             account,
@@ -198,14 +225,23 @@ pub(crate) async fn push_limits_snapshot(
         if message.encoded_len() > MAX_MESSAGE_BYTES {
             return Err(sqlx::Error::InvalidArgument("limits snapshot bound".into()));
         }
-        match channel.sender.try_send(message) {
-            Ok(()) => {
-                sent += 1;
-                if provider == "opencode" {
-                    registry.mark_legacy_go_snapshot_queued(machine, connection_id, account);
-                }
-            }
-            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+        match registry.try_enqueue_snapshot(
+            machine,
+            connection_id,
+            channel.report_generation,
+            provider,
+            account,
+            message,
+        ) {
+            crate::session::SnapshotEnqueue::Sent => sent += 1,
+            crate::session::SnapshotEnqueue::Full => {
+                registry.note_snapshot_retry(
+                    machine,
+                    connection_id,
+                    channel.report_generation,
+                    provider,
+                    account,
+                );
                 tracing::debug!(
                     kind = "limits_snapshot_dropped",
                     provider,
@@ -213,7 +249,7 @@ pub(crate) async fn push_limits_snapshot(
                     "control queue full; replaceable limits snapshot dropped"
                 );
             }
-            Err(_) => {}
+            crate::session::SnapshotEnqueue::Stale => {}
         }
     }
     Ok(sent)
@@ -231,14 +267,25 @@ pub(crate) async fn push_machine_snapshot(
         return Ok(());
     };
     let connection_id = channel.connection_id;
+    let generation = channel.report_generation;
     let mut pairs: BTreeSet<(String, String)> = scopes.iter().cloned().collect();
     let mut messages = Vec::new();
     while let Some((provider, account)) = pairs.pop_first() {
+        let Some(before) = registry.legacy_control_channel_for_connection(machine, connection_id)
+        else {
+            return Ok(());
+        };
+        if before.report_generation != generation {
+            return Ok(());
+        }
         let stored = limits::stored_provider(pool, &provider, &account).await?;
         let Some(fresh) = registry.legacy_control_channel_for_connection(machine, connection_id)
         else {
             return Ok(());
         };
+        if fresh.report_generation != generation {
+            return Ok(());
+        }
         if legacy_go_awaiting_status(&fresh, &provider) {
             continue;
         }
@@ -269,8 +316,92 @@ pub(crate) async fn push_machine_snapshot(
         messages.push(message);
     }
     registry
-        .finish_report_scope_update_and_send(machine, connection_id, &scopes, messages)
+        .finish_report_scope_update_and_send(machine, connection_id, generation, &scopes, messages)
         .await;
+    Ok(())
+}
+
+/// Повторная выдача потерянного под давлением снимка: только для той же пары и
+/// поколения отчёта, с ограниченной попыткой на один проход задачи.
+pub(crate) async fn push_retry_snapshots(
+    pool: &PgPool,
+    registry: &Registry,
+    machine: Uuid,
+    connection_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    let Some((generation, pairs)) = registry.take_snapshot_retry_targets(machine, connection_id)
+    else {
+        return Ok(());
+    };
+    for (provider, account) in pairs {
+        let Some(channel) = registry.legacy_control_channel_for_connection(machine, connection_id)
+        else {
+            break;
+        };
+        if channel.report_generation != generation {
+            break;
+        }
+        if channel.report_apply_pending || channel.report_sync_pending {
+            registry.note_snapshot_retry(machine, connection_id, generation, &provider, &account);
+            continue;
+        }
+        if legacy_go_awaiting_status(&channel, &provider) {
+            continue;
+        }
+        let stored = limits::stored_provider(pool, &provider, &account).await?;
+        let Some(fresh) = registry.legacy_control_channel_for_connection(machine, connection_id)
+        else {
+            break;
+        };
+        if fresh.report_generation != generation {
+            break;
+        }
+        if fresh.report_apply_pending || fresh.report_sync_pending {
+            registry.note_snapshot_retry(machine, connection_id, generation, &provider, &account);
+            continue;
+        }
+        if legacy_go_awaiting_status(&fresh, &provider) {
+            continue;
+        }
+        let mut conn = pool.acquire().await?;
+        if !limits::legacy_limits_address_allowed_inner(
+            &mut conn, machine, &provider, &account, &fresh, false,
+        )
+        .await?
+        {
+            continue;
+        }
+        drop(conn);
+        let message = snapshot_message(
+            &provider,
+            &account,
+            stored.as_ref(),
+            registry.clock_offset(machine),
+        );
+        if message.encoded_len() > MAX_MESSAGE_BYTES {
+            continue;
+        }
+        match registry.try_enqueue_snapshot(
+            machine,
+            connection_id,
+            generation,
+            &provider,
+            &account,
+            message,
+        ) {
+            crate::session::SnapshotEnqueue::Sent => {}
+            crate::session::SnapshotEnqueue::Full => {
+                registry.note_snapshot_retry(
+                    machine,
+                    connection_id,
+                    generation,
+                    &provider,
+                    &account,
+                );
+            }
+            crate::session::SnapshotEnqueue::Stale => {}
+        }
+    }
     Ok(())
 }
 

@@ -3204,6 +3204,15 @@ pub(crate) async fn push_machine_snapshot(
     crate::limits_boundary::push_machine_snapshot(pool, registry, machine).await
 }
 
+pub(crate) async fn push_retry_snapshots(
+    pool: &PgPool,
+    registry: &Registry,
+    machine: Uuid,
+    connection_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    crate::limits_boundary::push_retry_snapshots(pool, registry, machine, connection_id).await
+}
+
 #[derive(Debug, sqlx::FromRow, Serialize, utoipa::ToSchema)]
 pub struct UsageDay {
     pub day: NaiveDate,

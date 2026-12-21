@@ -2165,7 +2165,7 @@ async fn run_machine(context: SenderContext, machine: Uuid, mut wake: mpsc::Rece
         match active {
             Ok(true) => {}
             Ok(false) => {
-                registry.revoke(machine, connection);
+                registry.revoke_serialized(machine, connection).await;
                 break;
             }
             Err(_) => {
