@@ -2378,6 +2378,7 @@ async fn review_round4_cas_loss_never_returns_new_offer_confirmed_run() {
     let slow_router = owner_router(&pool, slow_checker).await;
     let entered = gate.entered.clone();
     let release = gate.release.clone();
+    let slow_offer = first_offer.clone();
     let slow = tokio::spawn(async move {
         let owner = TestClient::in_process(slow_router).as_owner();
         owner
@@ -2385,7 +2386,7 @@ async fn review_round4_cas_loss_never_returns_new_offer_confirmed_run() {
                 axum::http::Method::POST,
                 APPLY,
                 Some("cas-race"),
-                Some(json!({"version": first_offer})),
+                Some(json!({"version": slow_offer})),
             )
             .await
     });
@@ -2485,6 +2486,7 @@ async fn review_round4_cas_loss_same_intent_returns_same_accepted_run() {
     let slow_router = owner_router(&pool, slow_checker).await;
     let entered = gate.entered.clone();
     let release = gate.release.clone();
+    let slow_offer = latest.clone();
     let slow = tokio::spawn(async move {
         let owner = TestClient::in_process(slow_router).as_owner();
         owner
@@ -2492,7 +2494,7 @@ async fn review_round4_cas_loss_same_intent_returns_same_accepted_run() {
                 axum::http::Method::POST,
                 APPLY,
                 Some("cas-same"),
-                Some(json!({"version": latest})),
+                Some(json!({"version": slow_offer})),
             )
             .await
     });
