@@ -3514,3 +3514,183 @@ async fn status_exposes_revision_current_and_previous_operations() {
     assert_eq!(active.run.as_ref().unwrap().id, "run-second");
     assert!(active.run_reservation);
 }
+
+fn write_legacy_reservation(state: &Path, request: &str, run: &str, target: &str) {
+    let entries = json!([{
+        "id": request,
+        "run": run,
+        "target": target,
+        "hub_version": "1.0.0",
+    }]);
+    std::fs::write(
+        state.join("requests.json"),
+        serde_json::to_vec(&entries).unwrap(),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn review_reservation_without_run_record_is_not_reported_as_launched() {
+    let install = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let run_dir = tempfile::tempdir().unwrap();
+    write_install(install.path());
+    let server = ReleaseServer::start("1.1.0", &release_files("1.1.0")).await;
+    let fake = FakeDocker::new();
+    script_stack(&fake, install.path());
+    let serve = ready_serve(
+        &fake,
+        install.path(),
+        state.path(),
+        server.source.clone(),
+        run_dir.path(),
+    )
+    .await;
+    write_legacy_reservation(state.path(), "req-reserved", "run-reserved", "1.1.0");
+    let accepted = serve.apply("1.1.0", "1.0.0", "req-reserved").await.unwrap();
+    assert_eq!(accepted.run_id, "run-reserved");
+    let record = run_record::load(state.path()).unwrap();
+    assert!(
+        record.is_some(),
+        "reservation returned 202 without any run record"
+    );
+    serve.wait_prepared(&accepted.run_id).await;
+    assert_eq!(fake.calls_starting(&["run", "-d"]).len(), 1);
+    assert_eq!(fake.calls_starting(&["pull"]).len(), 1);
+}
+
+#[tokio::test]
+async fn review_failed_binding_write_stops_before_preparation() {
+    use std::os::unix::fs::PermissionsExt;
+    let install = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let run_dir = tempfile::tempdir().unwrap();
+    write_install(install.path());
+    let server = ReleaseServer::start("1.1.0", &release_files("1.1.0")).await;
+    let fake = FakeDocker::new();
+    script_stack(&fake, install.path());
+    let serve = ready_serve(
+        &fake,
+        install.path(),
+        state.path(),
+        server.source.clone(),
+        run_dir.path(),
+    )
+    .await;
+    std::fs::write(state.path().join(".lock"), b"").unwrap();
+    std::fs::set_permissions(state.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+    let result = serve.apply("1.1.0", "1.0.0", "req-write-fault").await;
+    let _ = std::fs::set_permissions(state.path(), std::fs::Permissions::from_mode(0o700));
+    let refusal = result.unwrap_err();
+    assert_eq!(refusal.code, "unavailable", "{refusal:?}");
+    assert_eq!(refusal.detail.as_deref(), Some("request_binding_write"));
+    assert!(!state.path().join("release-1.1.0").exists());
+    assert!(run_record::load(state.path()).unwrap().is_none());
+    assert!(fake.calls_starting(&["run", "-d"]).is_empty());
+    assert!(fake.calls_starting(&["pull"]).is_empty());
+}
+
+#[tokio::test]
+async fn review_concurrent_replay_of_reservation_launches_once() {
+    let install = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let run_dir = tempfile::tempdir().unwrap();
+    write_install(install.path());
+    let server = ReleaseServer::start("1.1.0", &release_files("1.1.0")).await;
+    let fake = FakeDocker::new();
+    script_stack(&fake, install.path());
+    let serve = ready_serve(
+        &fake,
+        install.path(),
+        state.path(),
+        server.source.clone(),
+        run_dir.path(),
+    )
+    .await;
+    write_legacy_reservation(state.path(), "req-concurrent", "run-concurrent", "1.1.0");
+    let (a, b) = tokio::join!(
+        serve.apply("1.1.0", "1.0.0", "req-concurrent"),
+        serve.apply("1.1.0", "1.0.0", "req-concurrent")
+    );
+    let record = run_record::load(state.path()).unwrap();
+    assert!(
+        record.is_some(),
+        "concurrent replay accepted reservation without run: {a:?} / {b:?}"
+    );
+    let run_id = record.unwrap().id;
+    serve.wait_prepared(&run_id).await;
+    assert_eq!(fake.calls_starting(&["run", "-d"]).len(), 1);
+    assert_eq!(fake.calls_starting(&["pull"]).len(), 1);
+    assert!(
+        matches!(a, Ok(ref accepted) if accepted.run_id == run_id)
+            || matches!(b, Ok(ref accepted) if accepted.run_id == run_id)
+    );
+}
+
+#[test]
+fn review_record_rejects_reusing_reserved_run_id_for_other_request() {
+    let dir = tempfile::tempdir().unwrap();
+    record::remember_request_with_intent(dir.path(), "A", "run-X", "1.1.0", "1.0.0").unwrap();
+    let b = record::remember_request_with_intent(dir.path(), "B", "run-X", "1.1.0", "1.0.0");
+    let c = record::remember_request_with_intent(dir.path(), "C", "run-X", "1.1.0", "1.0.0");
+    assert!(b.is_err(), "run id reused by B");
+    assert!(c.is_err(), "run id reused by C");
+    assert_eq!(
+        record::request_run(dir.path(), "A").unwrap().as_deref(),
+        Some("run-X")
+    );
+    assert_eq!(record::request_run(dir.path(), "B").unwrap(), None);
+    assert_eq!(record::request_run(dir.path(), "C").unwrap(), None);
+}
+
+#[tokio::test]
+async fn review_evicted_request_cannot_restart_after_64_runs() {
+    let install = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let run_dir = tempfile::tempdir().unwrap();
+    write_install(install.path());
+    let server = ReleaseServer::start("1.1.0", &release_files("1.1.0")).await;
+    let fake = FakeDocker::new();
+    script_stack(&fake, install.path());
+    let serve = ready_serve(
+        &fake,
+        install.path(),
+        state.path(),
+        server.source.clone(),
+        run_dir.path(),
+    )
+    .await;
+    let accepted = serve
+        .apply_reserved("1.1.0", "1.0.0", "req-evicted", Some("run-evicted"))
+        .await
+        .unwrap();
+    serve.wait_prepared(&accepted.run_id).await;
+    let mut other = RunRecord::new("run-other", "1.1.0", "1.2.0");
+    other.state = RunState::Done;
+    other.outcome = Some("done".into());
+    other.finished_at = Some(other.started_at);
+    run_record::save(state.path(), &other).unwrap();
+    for n in 0..=record::REQUESTS_CAP {
+        record::remember_request(
+            state.path(),
+            &format!("later-{n}"),
+            &format!("run-later-{n}"),
+        )
+        .unwrap();
+    }
+    assert!(
+        record::request_run(state.path(), "req-evicted")
+            .unwrap()
+            .is_none()
+    );
+    let replay = serve
+        .apply_reserved("1.1.0", "1.0.0", "req-evicted", Some("run-evicted"))
+        .await
+        .unwrap();
+    assert_eq!(replay.run_id, "run-evicted");
+    assert_eq!(
+        run_record::load(state.path()).unwrap().unwrap().id,
+        "run-other",
+        "evicted request restarted work over the current record"
+    );
+}

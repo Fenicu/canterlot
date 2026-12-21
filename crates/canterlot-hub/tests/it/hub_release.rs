@@ -1293,3 +1293,520 @@ async fn addressed_request_state_exposes_revision_current_last_and_elapsed_sourc
         "status read sent apply"
     );
 }
+
+async fn insert_legacy_pending(pool: &PgPool, key: &str, version: &str) -> String {
+    let hash = canterlot_hub::idempotency::request_hash(
+        "post_hub_release_apply",
+        &json!({"version": version}),
+    );
+    sqlx::query_scalar(
+        "insert into idempotency_keys(owner_id, key, operation, request_hash, response)
+         select owner_id, $1, 'post_hub_release_apply', $2, jsonb_build_object(
+           'version', $3::text, 'request_id',
+           encode(substr(sha256(uuid_send(owner_id) || convert_to(':' || $1, 'UTF8')), 1, 16), 'hex'))
+         from installation returning response->>'request_id'",
+    )
+    .bind(key)
+    .bind(hash)
+    .bind(version)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn review_legacy_pending_without_link_does_not_resend_or_reserve() {
+    let fake = crate::support::updater::FakeUpdater::start().await;
+    let pool = testkit::db().await;
+    let latest = next_version();
+    set_release(&pool, &latest).await;
+    insert_legacy_pending(&pool, "legacy-missing", &latest).await;
+    let repeated = owner_router(&pool, updater_checker(&pool, fake.socket())).await;
+    let owner = TestClient::in_process(repeated).as_owner();
+    let replay = owner
+        .send(
+            axum::http::Method::POST,
+            APPLY,
+            Some("legacy-missing"),
+            Some(json!({"version": latest})),
+        )
+        .await;
+    assert_eq!(replay.status, 409, "{:?}", replay.body);
+    let code = replay.json::<Value>()["error"]["code"].clone();
+    assert_ne!(code, "idempotency_conflict");
+    assert_ne!(code, "not_latest");
+    assert!(
+        fake.apply_requests().is_empty(),
+        "missing link resent apply"
+    );
+    assert_eq!(fake.run_count(), 0);
+    let stored: Value =
+        sqlx::query_scalar("select response from idempotency_keys where key = 'legacy-missing'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(stored["run_id"].is_null(), "reservation invented: {stored}");
+    assert!(stored.get("reserved_run_id").is_none());
+    assert!(stored["request_id"].as_str().is_some());
+}
+
+#[tokio::test]
+async fn review_lost_reply_without_status_evidence_does_not_resend() {
+    let fake = crate::support::updater::FakeUpdater::start().await;
+    let pool = testkit::db().await;
+    let latest = next_version();
+    set_release(&pool, &latest).await;
+    let router = owner_router(&pool, updater_checker(&pool, fake.socket())).await;
+    let owner = TestClient::in_process(router).as_owner();
+    let body = Some(json!({"version": latest}));
+    fake.drop_response(true);
+    let lost = owner
+        .send(
+            axum::http::Method::POST,
+            APPLY,
+            Some("lost-no-proof"),
+            body.clone(),
+        )
+        .await;
+    assert_eq!(lost.status, 409);
+    assert_eq!(lost.json::<Value>()["error"]["code"], "unavailable");
+    assert_eq!(fake.apply_requests().len(), 1);
+    fake.drop_response(false);
+    let replay = owner
+        .send(axum::http::Method::POST, APPLY, Some("lost-no-proof"), body)
+        .await;
+    assert_eq!(replay.status, 409, "{:?}", replay.body);
+    assert_eq!(replay.json::<Value>()["error"]["code"], "unavailable");
+    assert_eq!(
+        fake.apply_requests().len(),
+        1,
+        "unproven replay resent apply"
+    );
+    assert_eq!(fake.run_count(), 1);
+    let stored: Option<Value> =
+        sqlx::query_scalar("select response from idempotency_keys where key = 'lost-no-proof'")
+            .fetch_optional(&pool)
+            .await
+            .unwrap();
+    assert!(stored.is_some(), "unresolved conflict lost the key");
+}
+
+#[tokio::test]
+async fn review_lost_legacy_reply_reconciled_by_get_before_replay() {
+    let fake = crate::support::updater::FakeUpdater::start().await;
+    let pool = testkit::db().await;
+    let latest = next_version();
+    set_release(&pool, &latest).await;
+    let router = owner_router(&pool, updater_checker(&pool, fake.socket())).await;
+    let owner = TestClient::in_process(router).as_owner();
+    let body = Some(json!({"version": latest}));
+    fake.drop_response(true);
+    let lost = owner
+        .send(
+            axum::http::Method::POST,
+            APPLY,
+            Some("lost-legacy-get"),
+            body.clone(),
+        )
+        .await;
+    assert_eq!(lost.status, 409);
+    let request_id = fake.apply_requests()[0]["request_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fake.drop_response(false);
+    let mut run = crate::support::updater::run("applying", false);
+    run["id"] = json!("run-1");
+    run["from"] = json!(env!("CARGO_PKG_VERSION"));
+    run["target"] = json!(latest);
+    run["request_id"] = json!(request_id);
+    fake.set_status(crate::support::updater::status(run));
+    let fresh = owner_router(&pool, updater_checker(&pool, fake.socket())).await;
+    let fresh = TestClient::in_process(fresh).as_owner();
+    let view = fresh
+        .send(axum::http::Method::GET, "/api/v1/hub-release", None, None)
+        .await;
+    assert_eq!(view.status, 200);
+    let replay = fresh
+        .send(
+            axum::http::Method::POST,
+            APPLY,
+            Some("lost-legacy-get"),
+            body,
+        )
+        .await;
+    assert_eq!(replay.status, 202, "{:?}", replay.body);
+    assert_eq!(replay.json::<Value>()["run_id"], "run-1");
+    assert_eq!(
+        fake.apply_requests().len(),
+        1,
+        "reconciled replay resent apply"
+    );
+    assert_eq!(fake.run_count(), 1);
+}
+
+#[tokio::test]
+async fn review_first_addressed_get_after_lost_reply_is_reconciled() {
+    let fake = crate::support::updater::FakeUpdater::start().await;
+    let pool = testkit::db().await;
+    let latest = next_version();
+    set_release(&pool, &latest).await;
+    let router = owner_router(&pool, updater_checker(&pool, fake.socket())).await;
+    let owner = TestClient::in_process(router).as_owner();
+    fake.drop_response(true);
+    let lost = owner
+        .send(
+            axum::http::Method::POST,
+            APPLY,
+            Some("first-addressed-get"),
+            Some(json!({"version": latest})),
+        )
+        .await;
+    assert_eq!(lost.status, 409);
+    let request_id = fake.apply_requests()[0]["request_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fake.drop_response(false);
+    let mut run = crate::support::updater::run("applying", false);
+    run["id"] = json!("run-1");
+    run["from"] = json!(env!("CARGO_PKG_VERSION"));
+    run["target"] = json!(latest);
+    run["request_id"] = json!(request_id);
+    fake.set_status(crate::support::updater::status(run));
+    let fresh = owner_router(&pool, updater_checker(&pool, fake.socket())).await;
+    let fresh = TestClient::in_process(fresh).as_owner();
+    let before = fake.apply_requests().len();
+    let state = fresh
+        .send(
+            axum::http::Method::GET,
+            &format!("/api/v1/hub-release/requests/{request_id}"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(state.status, 200, "{:?}", state.body);
+    let body = state.json::<Value>();
+    assert_eq!(body["state"], "confirmed", "{body}");
+    assert_eq!(body["run_id"], "run-1", "{body}");
+    assert_eq!(fake.apply_requests().len(), before);
+}
+
+#[tokio::test]
+async fn review_addressed_get_legacy_run_only_does_not_invent_identity() {
+    let fake = crate::support::updater::FakeUpdater::start().await;
+    let pool = testkit::db().await;
+    sqlx::query(
+        "insert into idempotency_keys(owner_id, key, operation, request_hash, response)
+         select owner_id, 'legacy-run-only', 'post_hub_release_apply', $1::bytea,
+                '{\"run_id\":\"legacy-run-1\"}'::jsonb from installation",
+    )
+    .bind(vec![0u8; 32])
+    .execute(&pool)
+    .await
+    .unwrap();
+    let router = owner_router(&pool, updater_checker(&pool, fake.socket())).await;
+    let owner = TestClient::in_process(router).as_owner();
+    let state = owner
+        .send(
+            axum::http::Method::GET,
+            "/api/v1/hub-release/requests/legacy-run-1",
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(state.status, 200, "{:?}", state.body);
+    let body = state.json::<Value>();
+    assert!(body["request_id"].is_null(), "invented request id: {body}");
+    assert!(body["version"].is_null(), "invented version: {body}");
+    assert!(
+        body["elapsed_seconds"].is_null(),
+        "invented elapsed: {body}"
+    );
+    assert_eq!(body["elapsed_source"], "unknown");
+    assert_eq!(body["run_id"], "legacy-run-1");
+}
+
+#[tokio::test]
+async fn review_elapsed_is_unknown_across_restart_and_clock_jumps() {
+    let fake = crate::support::updater::FakeUpdater::start().await;
+    let pool = testkit::db().await;
+    let latest = next_version();
+    set_release(&pool, &latest).await;
+    let router = owner_router(&pool, updater_checker(&pool, fake.socket())).await;
+    let owner = TestClient::in_process(router).as_owner();
+    let accepted = owner
+        .send(
+            axum::http::Method::POST,
+            APPLY,
+            Some("clock-jump"),
+            Some(json!({"version": latest})),
+        )
+        .await;
+    assert_eq!(accepted.status, 202);
+    let request_id = fake.apply_requests()[0]["request_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for created in ["now() - interval '2 hours'", "now() + interval '2 hours'"] {
+        sqlx::query(&format!(
+            "update idempotency_keys set created_at = {created} where key = 'clock-jump'"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let fresh = owner_router(&pool, updater_checker(&pool, fake.socket())).await;
+        let fresh = TestClient::in_process(fresh).as_owner();
+        let state = fresh
+            .send(
+                axum::http::Method::GET,
+                &format!("/api/v1/hub-release/requests/{request_id}"),
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(state.status, 200);
+        let body = state.json::<Value>();
+        assert!(body["elapsed_seconds"].is_null(), "{created}: {body}");
+        assert_eq!(body["elapsed_source"], "unknown", "{created}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn review_elapsed_uses_monotonic_evidence_in_same_process() {
+    let fake = crate::support::updater::FakeUpdater::start().await;
+    let pool = testkit::db().await;
+    let latest = next_version();
+    set_release(&pool, &latest).await;
+    let router = owner_router(&pool, updater_checker(&pool, fake.socket())).await;
+    let owner = TestClient::in_process(router).as_owner();
+    let accepted = owner
+        .send(
+            axum::http::Method::POST,
+            APPLY,
+            Some("monotonic"),
+            Some(json!({"version": latest})),
+        )
+        .await;
+    assert_eq!(accepted.status, 202);
+    let request_id = fake.apply_requests()[0]["request_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    sqlx::query("update idempotency_keys set created_at = now() - interval '3 hours' where key = 'monotonic'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let state = owner
+        .send(
+            axum::http::Method::GET,
+            &format!("/api/v1/hub-release/requests/{request_id}"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(state.status, 200);
+    let body = state.json::<Value>();
+    assert_eq!(body["elapsed_source"], "hub_monotonic", "{body}");
+    assert!(
+        body["elapsed_seconds"]
+            .as_u64()
+            .is_some_and(|seconds| seconds <= 5),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn review_simultaneous_legacy_replays_do_not_invent_different_reservations() {
+    let fake = crate::support::updater::FakeUpdater::start().await;
+    let pool = testkit::db().await;
+    let latest = next_version();
+    set_release(&pool, &latest).await;
+    insert_legacy_pending(&pool, "legacy-concurrent", &latest).await;
+    let router = owner_router(&pool, updater_checker(&pool, fake.socket())).await;
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let (a, b) = tokio::join!(
+        async {
+            let owner = TestClient::in_process(router.clone()).as_owner();
+            barrier.wait().await;
+            owner
+                .send(
+                    axum::http::Method::POST,
+                    APPLY,
+                    Some("legacy-concurrent"),
+                    Some(json!({"version": latest})),
+                )
+                .await
+        },
+        async {
+            let owner = TestClient::in_process(router.clone()).as_owner();
+            barrier.wait().await;
+            owner
+                .send(
+                    axum::http::Method::POST,
+                    APPLY,
+                    Some("legacy-concurrent"),
+                    Some(json!({"version": latest})),
+                )
+                .await
+        }
+    );
+    assert_eq!(a.status, 409, "{:?}", a.body);
+    assert_eq!(b.status, 409, "{:?}", b.body);
+    assert!(fake.apply_requests().is_empty());
+    assert_eq!(fake.run_count(), 0);
+    let stored: Value =
+        sqlx::query_scalar("select response from idempotency_keys where key = 'legacy-concurrent'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(stored["run_id"].is_null(), "{stored}");
+    assert!(stored.get("reserved_run_id").is_none(), "{stored}");
+}
+
+#[tokio::test]
+async fn review_old_hub_does_not_accept_running_refusal_as_started() {
+    let fake = crate::support::updater::FakeUpdater::start().await;
+    let pool = testkit::db().await;
+    let latest = next_version();
+    set_release(&pool, &latest).await;
+    let router = owner_router(&pool, updater_checker(&pool, fake.socket())).await;
+    let owner = TestClient::in_process(router).as_owner();
+    fake.set_apply(409, json!({"code": "running"}));
+    let refused = owner
+        .send(
+            axum::http::Method::POST,
+            APPLY,
+            Some("running-old-hub"),
+            Some(json!({"version": latest})),
+        )
+        .await;
+    assert_eq!(refused.status, 409);
+    assert_eq!(refused.json::<Value>()["error"]["code"], "running");
+    let stored: Value =
+        sqlx::query_scalar("select response from idempotency_keys where key = 'running-old-hub'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let old_hub_would_accept = stored["run_id"].as_str().is_some();
+    assert!(
+        !old_hub_would_accept,
+        "pending reservation looks like legacy success to an old hub: {stored}"
+    );
+}
+
+#[tokio::test]
+async fn review_failed_capability_probe_does_not_dispatch_as_legacy() {
+    let fake = crate::support::updater::FakeUpdater::start().await;
+    let pool = testkit::db().await;
+    let latest = next_version();
+    set_release(&pool, &latest).await;
+    let router = owner_router(&pool, updater_checker(&pool, fake.socket())).await;
+    let owner = TestClient::in_process(router).as_owner();
+    fake.drop_status(true);
+    let refused = owner
+        .send(
+            axum::http::Method::POST,
+            APPLY,
+            Some("probe-failed"),
+            Some(json!({"version": latest})),
+        )
+        .await;
+    assert_eq!(refused.status, 409, "{:?}", refused.body);
+    assert_eq!(refused.json::<Value>()["error"]["code"], "unavailable");
+    assert!(
+        fake.apply_requests().is_empty(),
+        "probe failure was treated as legacy"
+    );
+    assert_eq!(fake.run_count(), 0);
+    let stored: Option<Value> =
+        sqlx::query_scalar("select response from idempotency_keys where key = 'probe-failed'")
+            .fetch_optional(&pool)
+            .await
+            .unwrap();
+    assert!(stored.is_some(), "unknown capability dropped the key");
+}
+
+#[tokio::test]
+async fn review_addressed_a_does_not_inherit_b_revision_or_result() {
+    let fake = crate::support::updater::FakeUpdater::start().await;
+    let pool = testkit::db().await;
+    let latest = next_version();
+    set_release(&pool, &latest).await;
+    let router = owner_router(&pool, updater_checker(&pool, fake.socket())).await;
+    let owner = TestClient::in_process(router).as_owner();
+    let a = owner
+        .send(
+            axum::http::Method::POST,
+            APPLY,
+            Some("op-a"),
+            Some(json!({"version": latest})),
+        )
+        .await;
+    assert_eq!(a.status, 202);
+    let request_a = fake.apply_requests()[0]["request_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut run_a = crate::support::updater::run("done", true);
+    run_a["id"] = json!("run-1");
+    run_a["from"] = json!(env!("CARGO_PKG_VERSION"));
+    run_a["target"] = json!(latest);
+    run_a["request_id"] = json!(request_a);
+    run_a["revision"] = json!(5);
+    fake.set_status(json!({
+        "available": true,
+        "reason": null,
+        "installed_version": latest,
+        "run": run_a,
+        "revision": 5,
+        "current": null,
+        "last": run_a,
+    }));
+    let router_a = owner_router(&pool, updater_checker(&pool, fake.socket())).await;
+    let owner_a = TestClient::in_process(router_a).as_owner();
+    let seen_a = owner_a
+        .send(
+            axum::http::Method::GET,
+            &format!("/api/v1/hub-release/requests/{request_a}"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(seen_a.status, 200);
+    assert_eq!(seen_a.json::<Value>()["revision"], 5);
+
+    let mut run_b = crate::support::updater::run("done", true);
+    run_b["id"] = json!("run-2");
+    run_b["from"] = json!(env!("CARGO_PKG_VERSION"));
+    run_b["target"] = json!(latest);
+    run_b["request_id"] = json!("other-request");
+    run_b["revision"] = json!(9);
+    fake.set_status(json!({
+        "available": true,
+        "reason": null,
+        "installed_version": latest,
+        "run": run_b,
+        "revision": 9,
+        "current": null,
+        "last": run_b,
+    }));
+    let router_a2 = owner_router(&pool, updater_checker(&pool, fake.socket())).await;
+    let owner_a2 = TestClient::in_process(router_a2).as_owner();
+    let later = owner_a2
+        .send(
+            axum::http::Method::GET,
+            &format!("/api/v1/hub-release/requests/{request_a}"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(later.status, 200);
+    let later = later.json::<Value>();
+    assert_eq!(later["revision"], 5, "A inherited B revision: {later}");
+    assert_eq!(
+        later["last"]["id"], "run-1",
+        "A inherited B result: {later}"
+    );
+    assert!(later["current"].is_null(), "A inherited B current: {later}");
+}

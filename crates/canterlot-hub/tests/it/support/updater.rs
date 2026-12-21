@@ -62,6 +62,8 @@ struct State {
     apply: Option<(u16, Value)>,
     /// Записать запрос `/apply` в `runs`, но закрыть соединение без ответа.
     drop_response: bool,
+    /// Оборвать `GET /status` без ответа, оставив `POST /apply` рабочим.
+    drop_status: bool,
     /// Сырой ответ на любой запрос (для проверки разбора тела).
     raw: Option<Vec<u8>>,
     status_requests: usize,
@@ -89,6 +91,7 @@ impl FakeUpdater {
             status: idle_status("0.0.0"),
             apply: None,
             drop_response: false,
+            drop_status: false,
             raw: None,
             status_requests: 0,
             apply_requests: Vec::new(),
@@ -142,6 +145,11 @@ impl FakeUpdater {
     /// Записать заявку и оборвать соединение без ответа: ответ «потерялся».
     pub fn drop_response(&self, drop: bool) {
         self.state.lock().unwrap().drop_response = drop;
+    }
+
+    /// Оборвать только чтение `/status`, чтобы отказ пробы не доказывал старую возможность.
+    pub fn drop_status(&self, drop: bool) {
+        self.state.lock().unwrap().drop_status = drop;
     }
 
     /// Отвечать на всё этими байтами: проверка разбора ответа.
@@ -265,7 +273,9 @@ async fn answer(
                 }
                 _ => (404, json!({"code": "not_found"})),
             };
-            (code, response, state.drop_response, None)
+            let drop =
+                state.drop_response || (state.drop_status && method == "GET" && path == "/status");
+            (code, response, drop, None)
         }
     };
     if let Some(raw) = raw {
