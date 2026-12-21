@@ -13,6 +13,7 @@ use std::{cell::Cell, time::Duration};
 
 use canterlot_hub::{
     config::HubTimers,
+    go_usage::GoUsageSchedulerConfig,
     limits, machines,
     testkit::{self, TestHub, TestHubOptions},
 };
@@ -40,6 +41,13 @@ async fn start(pool: &PgPool) -> TestHub {
                 command_stored_receipt: Duration::from_secs(60),
                 ..Default::default()
             },
+            // Конфигурация нужна для согласования подавления даже без объявленных
+            // источников прямого опроса.
+            go_usage_poll: Some(GoUsageSchedulerConfig {
+                tick: Duration::from_secs(3600),
+                startup_invalidate: false,
+                ..Default::default()
+            }),
             ..Default::default()
         },
     )
