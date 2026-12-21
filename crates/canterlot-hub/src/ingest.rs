@@ -4595,16 +4595,17 @@ impl Ingest {
             wire,
         } = intake;
         let registry = self.registry.clone();
+        let pending_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         if wire
             && let Some(connection_id) = connection_id
             && let Some(registry) = &registry
         {
-            let waited = tokio::time::timeout(
-                std::time::Duration::from_secs(10),
+            match tokio::time::timeout_at(
+                pending_deadline,
                 registry.wait_report_sync(machine_id, connection_id),
             )
-            .await;
-            match waited {
+            .await
+            {
                 Ok(crate::session::ReportSyncWait::Ready) => {}
                 Ok(crate::session::ReportSyncWait::Gone) | Err(_) => return Ok(()),
             }
@@ -4625,6 +4626,7 @@ impl Ingest {
                 has_credentials: bool,
                 gate: Option<tokio::sync::OwnedMutexGuard<()>>,
                 retry: bool,
+                pending: bool,
                 disconnected: bool,
             }
             let outcome: Result<AttemptOutcome, sqlx::Error> = async {
@@ -4633,6 +4635,22 @@ impl Ingest {
                     .bind(machine_id)
                     .fetch_one(&mut *conn)
                     .await?;
+                if wire
+                    && matches!(
+                        live_limits_scope(registry.as_ref(), machine_id, connection_id),
+                        LiveLimitsScope::Scoped(ref scope) if scope.report_sync_pending
+                    )
+                {
+                    return Ok(AttemptOutcome {
+                        changed: BTreeSet::new(),
+                        unmapped: 0,
+                        has_credentials: false,
+                        gate: None,
+                        retry: false,
+                        pending: true,
+                        disconnected: false,
+                    });
+                }
                 if frozen.is_none() {
                     let mut raw = raw.clone();
                     let offered = limits::offerings(&mut *conn, None, Some(machine_id)).await?;
@@ -4698,6 +4716,22 @@ impl Ingest {
 
                 let scope_after_providers =
                     live_limits_scope(registry.as_ref(), machine_id, connection_id);
+                if wire
+                    && matches!(
+                        &scope_after_providers,
+                        LiveLimitsScope::Scoped(scope) if scope.report_sync_pending
+                    )
+                {
+                    return Ok(AttemptOutcome {
+                        changed: BTreeSet::new(),
+                        unmapped: 0,
+                        has_credentials: false,
+                        gate: None,
+                        retry: false,
+                        pending: true,
+                        disconnected: false,
+                    });
+                }
                 let after_providers = revalidate_limits_report(
                     &mut *conn,
                     machine_id,
@@ -4722,6 +4756,22 @@ impl Ingest {
 
                 let scope_after_advisory =
                     live_limits_scope(registry.as_ref(), machine_id, connection_id);
+                if wire
+                    && matches!(
+                        &scope_after_advisory,
+                        LiveLimitsScope::Scoped(scope) if scope.report_sync_pending
+                    )
+                {
+                    return Ok(AttemptOutcome {
+                        changed: BTreeSet::new(),
+                        unmapped: 0,
+                        has_credentials: false,
+                        gate: None,
+                        retry: false,
+                        pending: true,
+                        disconnected: false,
+                    });
+                }
                 let final_report = revalidate_limits_report(
                     &mut *conn,
                     machine_id,
@@ -4893,11 +4943,29 @@ impl Ingest {
                                 has_credentials: false,
                                 gate: None,
                                 retry: false,
+                                pending: false,
                                 disconnected: true,
                             });
                         };
                         let current =
                             live_limits_scope(registry.as_ref(), machine_id, connection_id);
+                        if wire
+                            && matches!(
+                                &current,
+                                LiveLimitsScope::Scoped(scope) if scope.report_sync_pending
+                            )
+                        {
+                            drop(gate);
+                            return Ok(AttemptOutcome {
+                                changed: BTreeSet::new(),
+                                unmapped: 0,
+                                has_credentials: false,
+                                gate: None,
+                                retry: false,
+                                pending: true,
+                                disconnected: false,
+                            });
+                        }
                         let same = matches!(
                             (&scope_after_advisory, &current),
                             (LiveLimitsScope::Scoped(expected), LiveLimitsScope::Scoped(now))
@@ -4911,6 +4979,7 @@ impl Ingest {
                                 has_credentials: false,
                                 gate: None,
                                 retry: true,
+                                pending: false,
                                 disconnected: false,
                             });
                         }
@@ -4924,6 +4993,7 @@ impl Ingest {
                     has_credentials,
                     gate,
                     retry: false,
+                    pending: false,
                     disconnected: false,
                 })
             }
@@ -4940,6 +5010,27 @@ impl Ingest {
                     });
                 }
             };
+            if outcome.pending {
+                let _ = tx.rollback().await;
+                let Some(connection_id) = connection_id else {
+                    return Ok(());
+                };
+                let Some(registry) = &registry else {
+                    return Ok(());
+                };
+                match tokio::time::timeout_at(
+                    pending_deadline,
+                    registry.wait_report_sync(machine_id, connection_id),
+                )
+                .await
+                {
+                    Ok(crate::session::ReportSyncWait::Ready) => {
+                        attempt = attempt.saturating_sub(1);
+                        continue;
+                    }
+                    Ok(crate::session::ReportSyncWait::Gone) | Err(_) => return Ok(()),
+                }
+            }
             if outcome.retry && attempt < 3 {
                 let _ = tx.rollback().await;
                 continue;
