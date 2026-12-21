@@ -103,10 +103,17 @@ fn default_schema() -> u32 {
     SCHEMA
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+fn default_revision() -> u64 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunRecord {
     #[serde(default = "default_schema")]
     pub schema: u32,
+    /// Монотонная ревизия записи прогона: растёт только при изменении видимой записи.
+    #[serde(default = "default_revision")]
+    pub revision: u64,
     pub id: String,
     /// Установленная версия на момент запроса.
     pub from: String,
@@ -140,15 +147,49 @@ pub struct RunRecord {
     /// Цель отказала после точки невозврата: автоматического отката больше не будет.
     #[serde(default)]
     pub sticky_no_restore: bool,
+    /// Запись намерения передать запуск helper до возможного эффекта; потеря записи
+    /// результата после этого не разрешает повторный запуск.
+    #[serde(default)]
+    pub handoff_started: bool,
     pub started_at: DateTime<Utc>,
     #[serde(default)]
     pub finished_at: Option<DateTime<Utc>>,
+    /// Прежний завершённый прогон рядом с текущим, чтобы владелец мог восстановить его после потери локального состояния.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<Box<RunRecord>>,
 }
+
+impl PartialEq for RunRecord {
+    fn eq(&self, other: &Self) -> bool {
+        // Ревизия — служебный учёт хранения, а не часть тождества прогона для сравнения.
+        self.schema == other.schema
+            && self.id == other.id
+            && self.from == other.from
+            && self.target == other.target
+            && self.request_id == other.request_id
+            && self.state == other.state
+            && self.phase == other.phase
+            && self.files_replaced == other.files_replaced
+            && self.repositories == other.repositories
+            && self.helper == other.helper
+            && self.steps == other.steps
+            && self.outcome == other.outcome
+            && self.error_code == other.error_code
+            && self.sticky_no_restore == other.sticky_no_restore
+            && self.handoff_started == other.handoff_started
+            && self.started_at == other.started_at
+            && self.finished_at == other.finished_at
+            && self.previous == other.previous
+    }
+}
+
+impl Eq for RunRecord {}
 
 impl RunRecord {
     pub fn new(id: impl Into<String>, from: impl Into<String>, target: impl Into<String>) -> Self {
         Self {
             schema: SCHEMA,
+            revision: default_revision(),
             id: id.into(),
             from: from.into(),
             target: target.into(),
@@ -162,8 +203,10 @@ impl RunRecord {
             outcome: None,
             error_code: None,
             sticky_no_restore: false,
+            handoff_started: false,
             started_at: Utc::now(),
             finished_at: None,
+            previous: None,
         }
     }
 
@@ -201,9 +244,35 @@ pub fn load(state: &Path) -> Result<Option<RunRecord>, CtlError> {
 }
 
 /// Атомарная замена: временный файл рядом, fsync, rename, fsync каталога.
+/// Ревизия растёт только при изменении самой записи, чтобы повторное чтение могло отличить старый снимок.
 pub fn save(state: &Path, record: &RunRecord) -> Result<(), CtlError> {
     fs::create_dir_all(state)?;
-    let bytes = serde_json::to_vec_pretty(record)?;
+    let stored = match load(state) {
+        Ok(record) => record,
+        Err(err) => {
+            // Повреждённую запись нельзя молча считать прежней: новая ревизия всё равно должна быть выше.
+            eprintln!("updater: previous run record is unreadable: {err}");
+            None
+        }
+    };
+    let mut out = record.clone();
+    match stored {
+        Some(previous) => {
+            let mut probe = out.clone();
+            probe.revision = previous.revision;
+            if probe != previous {
+                out.revision = out.revision.max(previous.revision.saturating_add(1));
+            } else {
+                out.revision = previous.revision;
+            }
+        }
+        None => {
+            if out.revision == 0 {
+                out.revision = default_revision();
+            }
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(&out)?;
     crate::fsx::write_atomic_mode(&run_path(state), &bytes, 0o600)
 }
 
@@ -232,18 +301,31 @@ pub fn append_log(state: &Path, id: &str, text: &str) -> Result<(), CtlError> {
     crate::fsx::write_atomic_mode(&path, &kept, 0o600)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct RequestEntry {
-    id: String,
-    run: String,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestBinding {
+    pub id: String,
+    pub run: String,
+    /// Неизменная цель заявки, сохранённая вместе со связью прогона.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// Версия хаба при первом принятии заявки, хранится как свидетельство.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_version: Option<String>,
+    /// Прогон уже сохранён в `run.json`; одна лишь резервация не даёт 202.
+    #[serde(default)]
+    pub committed: bool,
 }
 
 fn requests_path(state: &Path) -> PathBuf {
     state.join("requests.json")
 }
 
-/// Принятый запрос → прогон. Хранится ограниченный хвост: повторная доставка после
-/// перезапуска не должна начинать второй прогон.
+fn ledger_path(state: &Path) -> PathBuf {
+    state.join("requests_ledger.json")
+}
+
+/// Принятый запрос → прогон из ограниченного кеша совместимости. Устойчивая
+/// идентичность хранится отдельно и не теряется при вытеснении кеша.
 pub fn request_run(state: &Path, request_id: &str) -> Result<Option<String>, CtlError> {
     let entries = load_requests(state)?;
     Ok(entries
@@ -253,14 +335,188 @@ pub fn request_run(state: &Path, request_id: &str) -> Result<Option<String>, Ctl
         .map(|entry| entry.run))
 }
 
+/// Полная связь запроса с прогоном и исходным намерением из устойчивого журнала.
+pub fn request_binding(state: &Path, request_id: &str) -> Result<Option<RequestBinding>, CtlError> {
+    if let Some(entry) = load_ledger(state)?
+        .into_iter()
+        .find(|entry| entry.id == request_id)
+    {
+        return Ok(Some(entry));
+    }
+    Ok(load_requests(state)?
+        .into_iter()
+        .rev()
+        .find(|entry| entry.id == request_id))
+}
+
+/// Связь только из устойчивого журнала (без кеша совместимости).
+pub fn ledger_binding(state: &Path, request_id: &str) -> Result<Option<RequestBinding>, CtlError> {
+    Ok(load_ledger(state)?
+        .into_iter()
+        .find(|entry| entry.id == request_id))
+}
+
+/// Обратная сторона тождества: какой запрос уже владеет номером прогона.
+pub fn request_for_run(state: &Path, run_id: &str) -> Result<Option<RequestBinding>, CtlError> {
+    let mut found: Option<RequestBinding> = None;
+    for entry in load_ledger(state)? {
+        if entry.run != run_id {
+            continue;
+        }
+        if found
+            .as_ref()
+            .is_some_and(|existing| existing.id != entry.id)
+        {
+            return Err(CtlError::Other(format!(
+                "run_request_conflict: run {run_id} is bound to several requests"
+            )));
+        }
+        found = Some(entry);
+    }
+    if found.is_none() {
+        for entry in load_requests(state)? {
+            if entry.run != run_id {
+                continue;
+            }
+            if found
+                .as_ref()
+                .is_some_and(|existing| existing.id != entry.id)
+            {
+                return Err(CtlError::Other(format!(
+                    "run_request_conflict: run {run_id} is bound to several requests"
+                )));
+            }
+            found = Some(entry);
+        }
+    }
+    Ok(found)
+}
+
+fn current_target_for_run(
+    state: &Path,
+    request_id: &str,
+    run_id: &str,
+) -> Option<(String, String)> {
+    load(state)
+        .ok()
+        .flatten()
+        .filter(|record| record.id == run_id && record.request_id.as_deref() == Some(request_id))
+        .map(|record| (record.target, record.from))
+}
+
+/// Совместимый вход для прежних вызовов: сохраняет намерение, если текущая запись
+/// подтверждает тот же прогон. Повтор с тем же идентификатором и другим прогоном — ошибка.
 pub fn remember_request(state: &Path, request_id: &str, run_id: &str) -> Result<(), CtlError> {
+    let derived = current_target_for_run(state, request_id, run_id);
+    remember_request_inner(
+        state,
+        request_id,
+        run_id,
+        derived.as_ref().map(|(target, _)| target.as_str()),
+        derived.as_ref().map(|(_, hub)| hub.as_str()),
+        true,
+    )
+}
+
+/// Сохраняет устойчивую связь запроса, неизменного намерения и выделенного прогона до эффекта.
+pub fn remember_request_with_intent(
+    state: &Path,
+    request_id: &str,
+    run_id: &str,
+    target: &str,
+    hub_version: &str,
+) -> Result<(), CtlError> {
+    remember_request_inner(
+        state,
+        request_id,
+        run_id,
+        Some(target),
+        Some(hub_version),
+        false,
+    )
+}
+
+fn remember_request_inner(
+    state: &Path,
+    request_id: &str,
+    run_id: &str,
+    target: Option<&str>,
+    hub_version: Option<&str>,
+    write_legacy_cache: bool,
+) -> Result<(), CtlError> {
     fs::create_dir_all(state)?;
-    let mut entries = load_requests(state)?;
-    entries.retain(|entry| entry.id != request_id);
-    entries.push(RequestEntry {
-        id: request_id.to_owned(),
-        run: run_id.to_owned(),
+    let mut ledger = load_ledger(state)?;
+    let cache = load_requests(state)?;
+    let mut existing = ledger
+        .iter()
+        .find(|entry| entry.id == request_id)
+        .cloned()
+        .or_else(|| cache.iter().find(|entry| entry.id == request_id).cloned());
+    // Оба направления: другой запрос не может занять уже выделенный номер прогона.
+    for entry in ledger.iter().chain(cache.iter()) {
+        if entry.id != request_id && entry.run == run_id {
+            return Err(CtlError::Other(format!(
+                "run_request_conflict: run {run_id} is already bound to {}",
+                entry.id
+            )));
+        }
+    }
+    if let Some(record) = load(state).ok().flatten()
+        && record.id == run_id
+        && record.request_id.as_deref() != Some(request_id)
+    {
+        return Err(CtlError::Other(format!(
+            "run_request_conflict: current run {run_id} belongs to another request"
+        )));
+    }
+    let current_matches = load(state).ok().flatten().is_some_and(|record| {
+        record.id == run_id && record.request_id.as_deref() == Some(request_id)
     });
+    let entry = if let Some(existing) = existing.as_mut() {
+        if existing.run != run_id {
+            return Err(CtlError::Other(format!(
+                "request_run_conflict: {request_id} is already bound to {}",
+                existing.run
+            )));
+        }
+        if let (Some(old), Some(new)) = (existing.target.as_deref(), target)
+            && old != new
+        {
+            return Err(CtlError::Other(format!(
+                "request_target_conflict: {request_id} was bound to {old}"
+            )));
+        }
+        if existing.target.is_none() {
+            existing.target = target.map(str::to_owned);
+        }
+        if existing.hub_version.is_none() {
+            existing.hub_version = hub_version.map(str::to_owned);
+        }
+        existing.committed |= current_matches;
+        existing.clone()
+    } else {
+        RequestBinding {
+            id: request_id.to_owned(),
+            run: run_id.to_owned(),
+            target: target.map(str::to_owned),
+            hub_version: hub_version.map(str::to_owned),
+            committed: current_matches,
+        }
+    };
+    // Устойчивый журнал без вытеснения: ограниченный кеш ниже не является authority.
+    ledger.retain(|current| current.id != request_id);
+    ledger.push(entry.clone());
+    let ledger_bytes = serde_json::to_vec_pretty(&ledger)?;
+    crate::fsx::write_atomic_mode(&ledger_path(state), &ledger_bytes, 0o600)?;
+
+    if !entry.committed && !write_legacy_cache {
+        // Старый бинарь читает requests.json без новых полей и принял бы одну лишь
+        // резервацию за 202. Она живёт только в durable ledger до записи прогона.
+        return Ok(());
+    }
+    let mut entries = cache;
+    entries.retain(|current| current.id != request_id);
+    entries.push(entry);
     if entries.len() > REQUESTS_CAP {
         let extra = entries.len() - REQUESTS_CAP;
         entries.drain(..extra);
@@ -269,8 +525,35 @@ pub fn remember_request(state: &Path, request_id: &str, run_id: &str) -> Result<
     crate::fsx::write_atomic_mode(&requests_path(state), &bytes, 0o600)
 }
 
-fn load_requests(state: &Path) -> Result<Vec<RequestEntry>, CtlError> {
+/// Убирает только неразрешённую резервацию до появления записи прогона.
+pub fn forget_request(state: &Path, request_id: &str, run_id: &str) -> Result<(), CtlError> {
+    let mut ledger = load_ledger(state)?;
+    let Some(entry) = ledger
+        .iter()
+        .find(|entry| entry.id == request_id && entry.run == run_id)
+    else {
+        return Ok(());
+    };
+    if entry.committed {
+        return Err(CtlError::Other(format!(
+            "request_committed: {request_id} already has run {run_id}"
+        )));
+    }
+    ledger.retain(|entry| !(entry.id == request_id && entry.run == run_id));
+    let bytes = serde_json::to_vec_pretty(&ledger)?;
+    crate::fsx::write_atomic_mode(&ledger_path(state), &bytes, 0o600)
+}
+
+fn load_requests(state: &Path) -> Result<Vec<RequestBinding>, CtlError> {
     match fs::read(requests_path(state)) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn load_ledger(state: &Path) -> Result<Vec<RequestBinding>, CtlError> {
+    match fs::read(ledger_path(state)) {
         Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(err) => Err(err.into()),

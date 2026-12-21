@@ -4,7 +4,11 @@
 //! команду, а сама ничего не скачивает. Обновление — заявка владельца обновлялке в
 //! отдельном контейнере; хаб только передаёт версию и показывает ход.
 
-use axum::{Json, extract::State, http::StatusCode};
+use axum::{
+    Json,
+    extract::{Path, State},
+    http::StatusCode,
+};
 use chrono::Utc;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
@@ -15,7 +19,8 @@ use super::{
     extract::ApiJson,
 };
 use crate::updates::{
-    ApplyBody, ApplyError, ApplyView, ManualError, UpdatesView, updater_client::ClientError,
+    ApplyBody, ApplyError, ApplyStateView, ApplyView, ManualError, UpdatesView,
+    updater_client::ClientError,
 };
 
 pub fn routes() -> OpenApiRouter<AppState> {
@@ -23,6 +28,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(view))
         .routes(routes!(check))
         .routes(routes!(apply))
+        .routes(routes!(request_state))
 }
 
 #[utoipa::path(
@@ -102,6 +108,32 @@ async fn apply(
         }
         Err(ApplyError::Corrupt) => Err(ApiError::new(ErrorCode::Internal)),
         Err(ApplyError::Database(error)) => Err(error.into()),
+    }
+}
+
+#[utoipa::path(
+    get,
+    path="/api/v1/hub-release/requests/{request_id}",
+    tag="updates",
+    params(("request_id"=String,Path,description="Идентификатор заявки или подтверждённый номер хода")),
+    responses(
+        (status=200,description="Адресное состояние заявки: ревизия, текущая и последняя операции, серверная оценка ожидания",body=ApplyStateView),
+        (status=401,description="Требуется вход владельца",body=super::error::ErrorEnvelope),
+        (status=404,description="Заявка не найдена",body=super::error::ErrorEnvelope)
+    )
+)]
+async fn request_state(
+    State(state): State<AppState>,
+    o: Owner,
+    Path(request_id): Path<String>,
+) -> Result<Json<ApplyStateView>, ApiError> {
+    match state
+        .release_check
+        .request_state(o.owner_id, &request_id)
+        .await?
+    {
+        Some(view) => Ok(Json(view)),
+        None => Err(ApiError::new(ErrorCode::NotFound)),
     }
 }
 

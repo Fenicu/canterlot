@@ -41,6 +41,12 @@ pub struct RunView {
     pub from: String,
     /// Целевая версия обновления.
     pub target: String,
+    /// Идентификатор заявки, по которому хаб связал ход со своим ключом.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    /// Ревизия записи хода; растёт при изменении записи.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
     /// Состояние хода; незнакомое значение отдаётся как есть.
     pub state: String,
     /// Контейнер helper, если обновлялка уже его запустила.
@@ -90,6 +96,18 @@ pub struct UpdaterView {
     pub reason: Option<String>,
     /// Запись хода обновления из обновлялки; `null`, пока связи с ней нет.
     pub run: Option<RunView>,
+    /// Ревизия последней записи обновлялки; отсутствует у старой обновлялки.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+    /// Текущая активная операция, если она идёт.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current: Option<RunView>,
+    /// Последняя завершённая операция, сохранённая рядом с текущей.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last: Option<RunView>,
+    /// Время снимка обновлялки по серверу, RFC 3339.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<String>,
 }
 
 /// Ответ `GET /api/v1/hub-release`.
@@ -108,6 +126,35 @@ pub struct UpdatesView {
     /// Сколько сессий идёт: их прервёт остановка стека при обновлении.
     pub running_sessions: u32,
     pub updater: UpdaterView,
+}
+
+/// Адресное состояние заявки обновления по её `request_id` (или подтверждённому `run_id`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct ApplyStateView {
+    /// Идентификатор заявки; `null` у старой записи только с `run_id`.
+    pub request_id: Option<String>,
+    /// Неизменная цель исходной заявки; `null` у старой записи без намерения.
+    pub version: Option<String>,
+    /// Ревизия наблюдённого хода именно этой заявки; чужая ревизия не подставляется.
+    pub revision: Option<u64>,
+    /// Состояние связи: `reserved`, `refused`, `dispatching`, `pending`, `confirmed` или `ambiguous`.
+    pub state: String,
+    /// Подтверждённый номер хода; `null`, пока связь не подтверждена.
+    pub run_id: Option<String>,
+    /// Номер хода, выделенный при регистрации заявки, в том числе до подтверждения.
+    pub reserved_run_id: Option<String>,
+    /// Активный ход именно этой заявки, если он наблюдён.
+    pub current: Option<RunView>,
+    /// Последний завершённый ход именно этой заявки, если он наблюдён.
+    pub last: Option<RunView>,
+    /// Время записи заявки на хабе, RFC 3339.
+    pub requested_at: String,
+    /// Время этого чтения на хабе, RFC 3339.
+    pub observed_at: String,
+    /// Оценка ожидания по монотонной шкале того же процесса; `null`, если интервал неизвестен.
+    pub elapsed_seconds: Option<u64>,
+    /// Источник оценки: `hub_monotonic` или `unknown`.
+    pub elapsed_source: String,
 }
 
 /// Тело `POST /api/v1/hub-release/apply`.

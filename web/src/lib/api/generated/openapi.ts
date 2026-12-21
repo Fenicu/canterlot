@@ -1925,6 +1925,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/hub-release/requests/{request_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get__api_v1_hub_release_requests__request_id_"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/inputs/{id}/cancel": {
         parameters: {
             query?: never;
@@ -3327,6 +3343,37 @@ export interface components {
         ApplyBody: {
             /** @description Целевая версия; должна совпадать с последним известным выпуском. */
             version: string;
+        };
+        /** @description Адресное состояние заявки обновления по её `request_id` (или подтверждённому `run_id`). */
+        ApplyStateView: {
+            current?: components["schemas"]["RunView"] | null;
+            /**
+             * Format: int64
+             * @description Оценка ожидания по монотонной шкале того же процесса; `null`, если интервал неизвестен.
+             */
+            elapsed_seconds?: number | null;
+            /** @description Источник оценки: `hub_monotonic` или `unknown`. */
+            elapsed_source: string;
+            last?: components["schemas"]["RunView"] | null;
+            /** @description Время этого чтения на хабе, RFC 3339. */
+            observed_at: string;
+            /** @description Идентификатор заявки; `null` у старой записи только с `run_id`. */
+            request_id?: string | null;
+            /** @description Время записи заявки на хабе, RFC 3339. */
+            requested_at: string;
+            /** @description Номер хода, выделенный при регистрации заявки, в том числе до подтверждения. */
+            reserved_run_id?: string | null;
+            /**
+             * Format: int64
+             * @description Ревизия наблюдённого хода именно этой заявки; чужая ревизия не подставляется.
+             */
+            revision?: number | null;
+            /** @description Подтверждённый номер хода; `null`, пока связь не подтверждена. */
+            run_id?: string | null;
+            /** @description Состояние связи: `reserved`, `refused`, `dispatching`, `pending`, `confirmed` или `ambiguous`. */
+            state: string;
+            /** @description Неизменная цель исходной заявки; `null` у старой записи без намерения. */
+            version?: string | null;
         };
         /** @description Ответ `POST /api/v1/hub-release/apply`: заведённый ход обновления. */
         ApplyView: {
@@ -7845,6 +7892,13 @@ export interface components {
             id: string;
             /** @description Итог: `done`, `restored` или `failed`. */
             outcome?: string | null;
+            /** @description Идентификатор заявки, по которому хаб связал ход со своим ключом. */
+            request_id?: string | null;
+            /**
+             * Format: int64
+             * @description Ревизия записи хода; растёт при изменении записи.
+             */
+            revision?: number | null;
             /**
              * Format: int32
              * @description Версия схемы записи; у записей без неё — 1.
@@ -8611,8 +8665,17 @@ export interface components {
         /** @description Состояние обновлялки. Пока связи с ней нет, кнопки нет. */
         UpdaterView: {
             available: boolean;
+            current?: components["schemas"]["RunView"] | null;
+            last?: components["schemas"]["RunView"] | null;
+            /** @description Время снимка обновлялки по серверу, RFC 3339. */
+            observed_at?: string | null;
             /** @description Почему кнопки нет; `not_enabled` — обновлялка не включена в `COMPOSE_FILE`. */
             reason?: string | null;
+            /**
+             * Format: int64
+             * @description Ревизия последней записи обновлялки; отсутствует у старой обновлялки.
+             */
+            revision?: number | null;
             run?: components["schemas"]["RunView"] | null;
         };
         /** @description Ответ `GET /api/v1/hub-release`. */
@@ -15573,6 +15636,64 @@ export interface operations {
             };
             /** @description Проверку просили меньше минуты назад или ещё не вышел Retry-After */
             429: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get__api_v1_hub_release_requests__request_id_: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Идентификатор заявки или подтверждённый номер хода */
+                request_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Адресное состояние заявки: ревизия, текущая и последняя операции, серверная оценка ожидания */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApplyStateView"];
+                };
+            };
+            /** @description Требуется вход владельца */
+            401: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Заявка не найдена */
+            404: {
                 headers: {
                     /** @description Часы хаба: целые миллисекунды Unix */
                     "X-Server-Time-Ms"?: number;

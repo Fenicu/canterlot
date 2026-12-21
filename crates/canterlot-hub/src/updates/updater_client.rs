@@ -49,6 +49,12 @@ pub struct Status {
     pub available: bool,
     pub reason: Option<String>,
     pub run: Option<RunView>,
+    pub revision: Option<u64>,
+    pub current: Option<RunView>,
+    pub last: Option<RunView>,
+    pub observed_at: Option<String>,
+    /// Обновлялка принимает выделенный хабом `run_id` в `/apply`.
+    pub run_reservation: bool,
 }
 
 /// Итог `/apply`: запущен новый ход или обновлялка отказала своим кодом.
@@ -90,6 +96,16 @@ struct WireStatus {
     reason: Option<String>,
     #[serde(default)]
     run: Option<RunView>,
+    #[serde(default)]
+    revision: Option<u64>,
+    #[serde(default)]
+    current: Option<RunView>,
+    #[serde(default)]
+    last: Option<RunView>,
+    #[serde(default)]
+    observed_at: Option<String>,
+    #[serde(default)]
+    run_reservation: bool,
 }
 
 #[derive(Deserialize)]
@@ -137,6 +153,11 @@ impl Client {
             available: wire.available,
             reason: wire.reason,
             run: wire.run,
+            revision: wire.revision,
+            current: wire.current,
+            last: wire.last,
+            observed_at: wire.observed_at,
+            run_reservation: wire.run_reservation,
         })
     }
 
@@ -146,11 +167,25 @@ impl Client {
         hub_version: &str,
         request_id: &str,
     ) -> Result<ApplyOutcome, ClientError> {
-        let body = serde_json::json!({
+        self.apply_reserved(version, hub_version, request_id, None)
+            .await
+    }
+
+    pub async fn apply_reserved(
+        &self,
+        version: &str,
+        hub_version: &str,
+        request_id: &str,
+        run_id: Option<&str>,
+    ) -> Result<ApplyOutcome, ClientError> {
+        let mut body = serde_json::json!({
             "version": version,
             "hub_version": hub_version,
             "request_id": request_id,
         });
+        if let Some(run_id) = run_id {
+            body["run_id"] = serde_json::json!(run_id);
+        }
         let (code, body) = self
             .call("POST", "/apply", Some(&body), self.apply_timeout)
             .await?;
@@ -283,6 +318,10 @@ impl Updater {
             available: status.available,
             reason: status.reason,
             run: status.run,
+            revision: status.revision,
+            current: status.current,
+            last: status.last,
+            observed_at: status.observed_at,
         }
     }
 
@@ -294,16 +333,45 @@ impl Updater {
         hub_version: &str,
         request_id: &str,
     ) -> Result<ApplyOutcome, ClientError> {
-        let outcome = self.client.apply(version, hub_version, request_id).await?;
-        if matches!(outcome, ApplyOutcome::Started { .. }) {
-            *self
-                .cache
-                .latest
-                .lock()
-                .unwrap_or_else(|error| error.into_inner()) = None;
+        let result = self.client.apply(version, hub_version, request_id).await;
+        self.after_attempt(&result);
+        result
+    }
+
+    /// Узнаёт у `/status`, понимает ли обновлялка выделенный `run_id`.
+    /// Ошибка пробы — не доказательство старой возможности.
+    pub async fn reservation_capability(&self) -> Result<bool, ClientError> {
+        Ok(self.client.status().await?.run_reservation)
+    }
+
+    /// Передаёт заявку с уже проверенной возможностью: старой стороне незнакомое
+    /// поле `run_id` не отправляется.
+    pub async fn apply_known(
+        &self,
+        version: &str,
+        hub_version: &str,
+        request_id: &str,
+        run_id: Option<&str>,
+    ) -> Result<ApplyOutcome, ClientError> {
+        let result = self
+            .client
+            .apply_reserved(version, hub_version, request_id, run_id)
+            .await;
+        self.after_attempt(&result);
+        result
+    }
+
+    /// После любой попытки отправки тёплый снимок `/status` уже не доказательство:
+    /// даже потерянный ответ требует свежего чтения для сверки.
+    fn after_attempt(&self, result: &Result<ApplyOutcome, ClientError>) {
+        *self
+            .cache
+            .latest
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
+        if matches!(result, Ok(ApplyOutcome::Started { .. })) {
             self.poll();
         }
-        Ok(outcome)
     }
 
     fn fresh(&self) -> Option<Status> {
@@ -325,6 +393,11 @@ impl Updater {
                 available: false,
                 reason: Some(error.reason().to_owned()),
                 run: self.last_run(),
+                revision: None,
+                current: None,
+                last: None,
+                observed_at: None,
+                run_reservation: false,
             },
         }
     }
@@ -377,6 +450,11 @@ impl Updater {
                             .unwrap_or_else(|error| error.into_inner())
                             .as_ref()
                             .and_then(|cached| cached.status.run.clone()),
+                        revision: None,
+                        current: None,
+                        last: None,
+                        observed_at: None,
+                        run_reservation: false,
                     },
                 };
                 let keep = status.available && active(status.run.as_ref());
@@ -432,6 +510,8 @@ mod tests {
             id: "run-1".into(),
             from: "1.0.0".into(),
             target: "1.0.1".into(),
+            request_id: None,
+            revision: None,
             state: state.into(),
             helper: None,
             steps: Vec::new(),
