@@ -4073,6 +4073,9 @@ async fn resolve_limit_account(
         }
         LiveLimitsScope::Rejected => Ok(None),
         LiveLimitsScope::Scoped(scope) => {
+            if scope.allows_legacy_db_fallback() {
+                return crate::limits::fact_account(conn, machine_id, provider, account).await;
+            }
             let Some(resolved) = scope.resolve_report_account(provider, account) else {
                 return Ok(None);
             };
@@ -4328,6 +4331,9 @@ impl Ingest {
                         match &refreshed {
                             LiveLimitsScope::Legacy => Some(account.to_owned()),
                             LiveLimitsScope::Rejected => None,
+                            LiveLimitsScope::Scoped(scope) if scope.allows_legacy_db_fallback() => {
+                                Some(account.to_owned())
+                            }
                             LiveLimitsScope::Scoped(scope) => scope
                                 .resolve_report_account(provider, account)
                                 .filter(|resolved| {

@@ -255,6 +255,9 @@ pub(crate) struct LegacyControlChannel {
 pub(crate) struct LiveConnectionScope {
     pub report_scopes: Option<Vec<(String, String)>>,
     pub report_sync_pending: bool,
+    pub data_was_attached: bool,
+    #[cfg(feature = "testkit")]
+    pub testkit_legacy_db_fallback: bool,
     pub announced_account: Option<String>,
     pub disputed: bool,
     pub suppressed: bool,
@@ -262,6 +265,20 @@ pub(crate) struct LiveConnectionScope {
 }
 
 impl LiveConnectionScope {
+    pub(crate) fn allows_legacy_db_fallback(&self) -> bool {
+        if self.report_scopes.is_some() {
+            return false;
+        }
+        #[cfg(feature = "testkit")]
+        {
+            self.testkit_legacy_db_fallback || !self.data_was_attached
+        }
+        #[cfg(not(feature = "testkit"))]
+        {
+            !self.data_was_attached
+        }
+    }
+
     /// Адрес пары в живом отчёте: только подтверждённый текущим отчётом
     /// соединения и для OpenCode — действующим объявлением без спора.
     pub(crate) fn resolve_report_account(&self, provider: &str, account: &str) -> Option<String> {
@@ -777,6 +794,9 @@ impl Registry {
         LiveConnectionScope {
             report_scopes: entry.report_scopes.clone(),
             report_sync_pending: entry.report_sync_pending,
+            data_was_attached: entry.data_was_attached,
+            #[cfg(feature = "testkit")]
+            testkit_legacy_db_fallback: entry.testkit_legacy_db_fallback,
             announced_account: entry.legacy_go_account.clone(),
             disputed: entry.legacy_go_disputed,
             suppressed: entry.legacy_go_suppressed,
