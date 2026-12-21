@@ -125,6 +125,12 @@ struct Prepared {
     images: Vec<String>,
 }
 
+enum LockedReplay {
+    Accepted(String),
+    Resume { run_id: String },
+    New,
+}
+
 impl Prepared {
     /// Репозитории установки для безопасной чистки старых образов helper-ом.
     fn repositories(&self) -> Vec<String> {
@@ -301,9 +307,9 @@ impl Serve {
         {
             return Err(Refusal::with_detail(codes::UNKNOWN_RELEASE, "bad run_id"));
         }
-        // Идемпотентность важнее всех проверок: повтор доставки того же запроса
-        // возвращает прежний прогон и ничего не запускает.
-        if let Some(run_id) = self.replay_request(request_id, version, hub_version)? {
+        // Быстрый путь только для подтверждённой устойчивой связи; резервация или
+        // запись без прогона сюда не попадают и проверяются под сериализацией.
+        if let Some(run_id) = self.fast_confirmed(request_id, version)? {
             return Ok(ApplyAccepted { run_id });
         }
         let _apply = self
@@ -313,16 +319,29 @@ impl Serve {
         let Some(lock) = lock_state(&self.config.state) else {
             return Err(Refusal::new(codes::RUNNING));
         };
-        // Под блокировкой запись перечитывается: до неё её мог закончить другой процесс,
-        // и проверки должны видеть то, что лежит на диске сейчас.
-        if let Some(run_id) = self.replay_request(request_id, version, hub_version)? {
+        let replay = self.locked_replay(request_id, version, hub_version)?;
+        if let LockedReplay::Accepted(run_id) = replay {
             return Ok(ApplyAccepted { run_id });
         }
+        let resume_run_id = match replay {
+            LockedReplay::Resume { run_id } => Some(run_id),
+            LockedReplay::New => None,
+            LockedReplay::Accepted(_) => unreachable!(),
+        };
         let previous = record::load(&self.config.state)
             .map_err(|_| Refusal::with_detail(codes::UNAVAILABLE, "record_unreadable"))?;
-        if previous
-            .as_ref()
-            .is_some_and(|record| record.state.is_active())
+        let resuming_existing = resume_run_id
+            .as_deref()
+            .and_then(|run_id| {
+                previous.as_ref().filter(|record| {
+                    record.id == run_id && record.request_id.as_deref() == Some(request_id)
+                })
+            })
+            .cloned();
+        if resuming_existing.is_none()
+            && previous
+                .as_ref()
+                .is_some_and(|record| record.state.is_active())
         {
             return Err(Refusal::new(codes::RUNNING));
         }
@@ -340,15 +359,90 @@ impl Serve {
             .ok_or_else(|| {
                 Refusal::with_detail(codes::HALF_UPDATED, "installed version unknown")
             })?;
-        preflight::check_versions(&installed, &hub, &target, previous.as_ref())?;
+        if resuming_existing.is_none() {
+            preflight::check_versions(&installed, &hub, &target, previous.as_ref())?;
+        }
         // Повтор той же цели продолжает прежний прогон: исходная версия и запрет
         // автоматического отката берутся из него, а не из уже заменённых файлов.
-        let retry = previous
+        let retry = if resuming_existing.is_some() {
+            None
+        } else {
+            previous
+                .as_ref()
+                .filter(|_| preflight::is_retry(previous.as_ref(), &target))
+        };
+        let from = resuming_existing
             .as_ref()
-            .filter(|_| preflight::is_retry(previous.as_ref(), &target));
-        let from = retry
             .and_then(|record| Version::parse(&record.from).ok())
+            .or_else(|| retry.and_then(|record| Version::parse(&record.from).ok()))
             .unwrap_or_else(|| installed.clone());
+
+        let run_id = if let Some(resume_run_id) = resume_run_id {
+            if let Some(requested) = requested_run_id
+                && requested != resume_run_id
+            {
+                return Err(Refusal::with_detail(
+                    codes::UNKNOWN_RELEASE,
+                    "run_id_conflict",
+                ));
+            }
+            resume_run_id
+        } else {
+            let run_id = match requested_run_id {
+                Some(run_id) => {
+                    let owner =
+                        record::request_for_run(&self.config.state, run_id).map_err(|_| {
+                            Refusal::with_detail(codes::UNAVAILABLE, "request_binding_unreadable")
+                        })?;
+                    if owner.as_ref().is_some_and(|entry| entry.id != request_id)
+                        || previous.as_ref().is_some_and(|record| {
+                            record.id == run_id && record.request_id.as_deref() != Some(request_id)
+                        })
+                    {
+                        return Err(Refusal::with_detail(
+                            codes::UNKNOWN_RELEASE,
+                            "run_id_conflict",
+                        ));
+                    }
+                    run_id.to_owned()
+                }
+                None => Uuid::now_v7().to_string(),
+            };
+            if let Some(owner) =
+                record::request_for_run(&self.config.state, &run_id).map_err(|_| {
+                    Refusal::with_detail(codes::UNAVAILABLE, "request_binding_unreadable")
+                })?
+                && owner.id != request_id
+            {
+                return Err(Refusal::with_detail(
+                    codes::UNKNOWN_RELEASE,
+                    "run_id_conflict",
+                ));
+            }
+            run_id
+        };
+
+        // Устойчивая резервация сохраняется до подготовки и возможного эффекта.
+        // Уже записанную в журнал резервацию не перезаписываем без нужды.
+        if resuming_existing.is_none() {
+            let ledger = record::ledger_binding(&self.config.state, request_id).map_err(|_| {
+                Refusal::with_detail(codes::UNAVAILABLE, "request_binding_unreadable")
+            })?;
+            let already = ledger.as_ref().is_some_and(|entry| {
+                entry.run == run_id && entry.target.as_deref() == Some(version)
+            });
+            if !already {
+                record::remember_request_with_intent(
+                    &self.config.state,
+                    request_id,
+                    &run_id,
+                    target.as_str(),
+                    hub_version,
+                )
+                .map_err(|_| Refusal::with_detail(codes::UNAVAILABLE, "request_binding_write"))?;
+            }
+        }
+
         let prepared = match tokio::time::timeout(
             self.config.prepare_timeout,
             self.prepare_release(&target, retry.is_some(), &check),
@@ -365,24 +459,33 @@ impl Serve {
             }
         };
 
-        let run_id = match requested_run_id {
-            Some(run_id) => {
-                if previous.as_ref().is_some_and(|record| {
-                    record.id == run_id && record.request_id.as_deref() != Some(request_id)
-                }) || record::request_run(&self.config.state, request_id)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|bound| bound != run_id)
-                {
-                    return Err(Refusal::with_detail(
-                        codes::UNKNOWN_RELEASE,
-                        "run_id_conflict",
-                    ));
-                }
-                run_id.to_owned()
+        if let Some(existing) = resuming_existing {
+            // Прогон уже сохранён, но подтверждение связи/запуск могли прерваться.
+            let committed = record::ledger_binding(&self.config.state, request_id)
+                .map_err(|_| {
+                    Refusal::with_detail(codes::UNAVAILABLE, "request_binding_unreadable")
+                })?
+                .is_some_and(|entry| entry.committed);
+            if !committed {
+                record::remember_request_with_intent(
+                    &self.config.state,
+                    request_id,
+                    &existing.id,
+                    target.as_str(),
+                    hub_version,
+                )
+                .map_err(|_| Refusal::with_detail(codes::UNAVAILABLE, "request_binding_write"))?;
             }
-            None => Uuid::now_v7().to_string(),
-        };
+            let this = self.clone();
+            let target = target.clone();
+            let accepted = existing.id.clone();
+            tokio::spawn(async move {
+                this.finish_prepare(existing.id, target, prepared, lock, check)
+                    .await;
+            });
+            return Ok(ApplyAccepted { run_id: accepted });
+        }
+
         let mut run = RunRecord::new(run_id.clone(), from.as_str(), target.as_str());
         run.request_id = Some(request_id.to_owned());
         run.state = State::Applying;
@@ -397,8 +500,10 @@ impl Serve {
             run.previous = Some(Box::new(last));
         }
         run.step(format!("request accepted: target {target}"));
-        // Связь запроса и неизменного намерения с выделенным прогоном сохраняется до
-        // возможного эффекта. Отказ записи не запускает подготовку helper-а.
+        if record::save(&self.config.state, &run).is_err() {
+            return Err(Refusal::with_detail(codes::UNAVAILABLE, "record_write"));
+        }
+        // Подтверждение связи после устойчивой записи прогона; отказ не запускает helper.
         record::remember_request_with_intent(
             &self.config.state,
             request_id,
@@ -407,10 +512,6 @@ impl Serve {
             hub_version,
         )
         .map_err(|_| Refusal::with_detail(codes::UNAVAILABLE, "request_binding_write"))?;
-        if record::save(&self.config.state, &run).is_err() {
-            let _ = record::forget_request(&self.config.state, request_id, &run_id);
-            return Err(Refusal::with_detail(codes::UNAVAILABLE, "record_write"));
-        }
         let this = self.clone();
         let target = target.clone();
         let accepted = run_id.clone();
@@ -421,18 +522,52 @@ impl Serve {
         Ok(ApplyAccepted { run_id: accepted })
     }
 
-    /// Повтор уже принятого запроса: проверяет неизменность цели и не даёт переназначить
-    /// связь другому прогону или принять старую неполную связь за подтверждение.
-    fn replay_request(
+    /// Неблокирующая проверка подтверждённой связи: только чтение атомарных файлов,
+    /// без ремонта. Активный прогон без helper при свободном замке требует продолжения.
+    fn fast_confirmed(&self, request_id: &str, version: &str) -> Result<Option<String>, Refusal> {
+        let binding = record::request_binding(&self.config.state, request_id)
+            .map_err(|_| Refusal::with_detail(codes::UNAVAILABLE, "request_binding_unreadable"))?;
+        let Some(binding) = binding.filter(|entry| entry.committed) else {
+            return Ok(None);
+        };
+        let Some(target) = binding.target.as_deref() else {
+            return Ok(None);
+        };
+        if target != version {
+            return Err(Refusal::with_detail(
+                codes::UNKNOWN_RELEASE,
+                "request_intent_conflict",
+            ));
+        }
+        let current = record::load(&self.config.state)
+            .map_err(|_| Refusal::with_detail(codes::UNAVAILABLE, "record_unreadable"))?;
+        let needs_resume = current.as_ref().is_some_and(|record| {
+            record.id == binding.run
+                && record.request_id.as_deref() == Some(request_id)
+                && record.state.is_active()
+                && record.helper.is_none()
+        });
+        if needs_resume {
+            if let Some(guard) = lock_state(&self.config.state) {
+                drop(guard);
+                return Ok(None);
+            }
+            // Замок держит идущая подготовка/запуск этого прогона.
+        }
+        Ok(Some(binding.run))
+    }
+
+    /// Повторяет проверки под сериализацией и чинит только доказанные связи.
+    fn locked_replay(
         &self,
         request_id: &str,
         version: &str,
         hub_version: &str,
-    ) -> Result<Option<String>, Refusal> {
+    ) -> Result<LockedReplay, Refusal> {
         let current = record::load(&self.config.state)
             .map_err(|_| Refusal::with_detail(codes::UNAVAILABLE, "record_unreadable"))?;
-        if let Some(binding) = record::request_binding(&self.config.state, request_id)
-            .map_err(|_| Refusal::with_detail(codes::UNAVAILABLE, "requests_unreadable"))?
+        if let Some(mut binding) = record::request_binding(&self.config.state, request_id)
+            .map_err(|_| Refusal::with_detail(codes::UNAVAILABLE, "request_binding_unreadable"))?
         {
             let target = binding.target.clone().or_else(|| {
                 current
@@ -445,15 +580,18 @@ impl Serve {
             match target.as_deref() {
                 Some(target) if target == version => {
                     if binding.target.is_none() {
-                        let _ = record::remember_request_with_intent(
+                        record::remember_request_with_intent(
                             &self.config.state,
                             request_id,
                             &binding.run,
                             version,
                             hub_version,
-                        );
+                        )
+                        .map_err(|_| {
+                            Refusal::with_detail(codes::UNAVAILABLE, "request_binding_write")
+                        })?;
+                        binding.target = Some(version.to_owned());
                     }
-                    return Ok(Some(binding.run));
                 }
                 Some(_) => {
                     return Err(Refusal::with_detail(
@@ -468,6 +606,51 @@ impl Serve {
                     ));
                 }
             }
+            if let Some(owner) =
+                record::request_for_run(&self.config.state, &binding.run).map_err(|_| {
+                    Refusal::with_detail(codes::UNAVAILABLE, "request_binding_unreadable")
+                })?
+                && owner.id != request_id
+            {
+                return Err(Refusal::with_detail(
+                    codes::UNKNOWN_RELEASE,
+                    "run_id_conflict",
+                ));
+            }
+            let current_matches = current.as_ref().filter(|record| {
+                record.id == binding.run
+                    && record.request_id.as_deref() == Some(request_id)
+                    && record.target == version
+            });
+            if binding.committed {
+                if current_matches
+                    .is_some_and(|record| record.state.is_active() && record.helper.is_none())
+                {
+                    return Ok(LockedReplay::Resume {
+                        run_id: binding.run,
+                    });
+                }
+                return Ok(LockedReplay::Accepted(binding.run));
+            }
+            if let Some(record) = current_matches {
+                if record.state.is_active() && record.helper.is_none() {
+                    return Ok(LockedReplay::Resume {
+                        run_id: record.id.clone(),
+                    });
+                }
+                record::remember_request_with_intent(
+                    &self.config.state,
+                    request_id,
+                    &record.id,
+                    version,
+                    hub_version,
+                )
+                .map_err(|_| Refusal::with_detail(codes::UNAVAILABLE, "request_binding_write"))?;
+                return Ok(LockedReplay::Accepted(record.id.clone()));
+            }
+            return Ok(LockedReplay::Resume {
+                run_id: binding.run,
+            });
         }
         if let Some(record) =
             current.filter(|record| record.request_id.as_deref() == Some(request_id))
@@ -486,9 +669,9 @@ impl Serve {
                 hub_version,
             )
             .map_err(|_| Refusal::with_detail(codes::UNAVAILABLE, "request_binding_write"))?;
-            return Ok(Some(record.id));
+            return Ok(LockedReplay::Accepted(record.id));
         }
-        Ok(None)
+        Ok(LockedReplay::New)
     }
 
     /// Синхронная часть: скачивание, проверка, окружение, место, compose config.
