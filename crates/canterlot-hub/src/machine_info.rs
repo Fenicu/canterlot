@@ -296,9 +296,12 @@ pub async fn apply_report_with_origin(
         .any(|capability| capability == crate::session::CAPABILITY_GO_DECLARATIONS_V1);
     let origin_connection_id = origin.connection_id;
     let origin_registry = origin.registry;
+    let published_registry = origin_registry.clone();
     let mut report = report.clone();
     replace_nul(&mut report);
-    let result = crate::db::in_tx::<(Vec<Uuid>, bool), sqlx::Error, _>(pool, move |conn| {
+    let result = crate::db::in_tx::<(Vec<Uuid>, bool, Vec<(String, String)>), sqlx::Error, _>(
+        pool,
+        move |conn| {
         Box::pin(async move {
     crate::conversations::lock_owner(&mut *conn, owner_id).await?;
     machine(&mut *conn, owner_id, machine_id).await?;
@@ -307,7 +310,7 @@ pub async fn apply_report_with_origin(
             .is_some_and(|connection_id| registry.connection_id(machine_id) != Some(connection_id))
     {
         // Старый поток управления не переписывает состояние после принятия нового.
-        return Ok((Vec::new(), false));
+        return Ok((Vec::new(), false, Vec::new()));
     }
     let now = Utc::now();
     let mut previous_declared_accounts: Vec<String> = Vec::new();
@@ -442,6 +445,7 @@ pub async fn apply_report_with_origin(
             (harness.clone(), provider.clone(), account.clone())
         })
         .collect();
+    let report_scopes = crate::limits::report_harness_scope(&report.harnesses, &previous_accounts);
 
     // Пометки потерянного входа до отчёта: по их смене открывается и закрывается эпизод.
     let previous_auth: Vec<(String, sqlx::types::Json<Vec<AuthMark>>)> = sqlx::query_as(
@@ -866,14 +870,17 @@ pub async fn apply_report_with_origin(
     emit(&mut *conn,owner_id,"machine_report_updated",json!({"machine_id":machine_id,"worker_version":report.worker_version,"capabilities":capabilities,"limits_ok":report.max_attachment_bytes==MAX_ATTACHMENT_BYTES&&report.max_attachments_per_input as usize==MAX_ATTACHMENTS_PER_INPUT,"home_dir":(!report.home_dir.is_empty()).then_some(&report.home_dir),"missing_harnesses":missing}),correlation_id).await?;
     let declarations_changed = previous_source_signature != current_source_signature
         || previous_launch_signature != current_launch_signature;
-    if let (Some(registry), Some(connection_id)) = (&origin_registry, origin_connection_id) {
-        let scopes = crate::limits::machine_harness_scope(&mut *conn, machine_id).await?;
-        let _ = registry.set_report_scope(machine_id, connection_id, scopes);
-    }
-    Ok((released, poll_changed || declarations_changed))
+    Ok((
+        released,
+        poll_changed || declarations_changed,
+        report_scopes,
+    ))
         })
     })
     .await?;
+    if let (Some(registry), Some(connection_id)) = (&published_registry, origin_connection_id) {
+        let _ = registry.set_report_scope(machine_id, connection_id, result.2);
+    }
     if result.1 {
         crate::go_usage::notify_poll_demand();
     }

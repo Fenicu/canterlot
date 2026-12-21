@@ -18,7 +18,7 @@ use crate::{
 use canterlot_proto::{
     limits::MAX_MESSAGE_BYTES,
     worker::v1::{
-        ControlDown, LimitDataConfidence, LimitObservation, LimitReached, LimitWindow,
+        ControlDown, HarnessInfo, LimitDataConfidence, LimitObservation, LimitReached, LimitWindow,
         LimitsSnapshot, control_down,
     },
 };
@@ -398,33 +398,51 @@ async fn opencode_legacy_scope(
     .await
 }
 
-/// Пары текущего отчёта машины по строкам её каталога: провайдер харнесса и
-/// подписки его моделей под учётной записью харнесса. Именованные источники сюда
-/// не входят — это отдельная видимость, а не подтверждённый старый адрес.
-pub(crate) async fn machine_harness_scope(
-    conn: &mut PgConnection,
-    machine_id: Uuid,
-) -> Result<Vec<(String, String)>, sqlx::Error> {
-    let rows: Vec<(String, String, String, serde_json::Value)> = sqlx::query_as(
-        "select harness,provider,account,models from machine_harnesses where machine_id=$1",
-    )
-    .bind(machine_id)
-    .fetch_all(conn)
-    .await?;
+/// Живые пары текущего отчёта машины: провайдер каждого харнесса и подписки его
+/// текущих моделей под состоявшейся меткой этого отчёта. Явная допустимая метка
+/// авторитетна; пустая — только однозначная историческая `owner` без прежней
+/// чужой метки у этого харнесса или его провайдеров; негодная не даёт прав.
+/// Сохранённая для показа метка сюда не подставляется.
+fn report_harness_account(
+    harness: &HarnessInfo,
+    offered: &[String],
+    previous: &[(String, String, String)],
+) -> Option<String> {
+    if harness.account.is_empty() {
+        let legacy_is_ambiguous =
+            previous
+                .iter()
+                .any(|(old_harness, old_provider, old_account)| {
+                    old_account != canterlot_proto::limits::OWNER_ACCOUNT
+                        && (old_harness == &harness.harness
+                            || offered.iter().any(|provider| provider == old_provider))
+                });
+        return (!legacy_is_ambiguous).then(|| canterlot_proto::limits::OWNER_ACCOUNT.to_owned());
+    }
+    canterlot_proto::limits::valid_account(&harness.account).then(|| harness.account.clone())
+}
+
+pub(crate) fn report_harness_scope(
+    harnesses: &[HarnessInfo],
+    previous: &[(String, String, String)],
+) -> Vec<(String, String)> {
     let mut out = BTreeSet::new();
-    for (harness, provider, account, models) in rows {
-        let subscriptions = models
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|model| subscription_of(&harness, model["id"].as_str()?))
+    for harness in harnesses {
+        let subscriptions = harness
+            .models
+            .iter()
+            .filter_map(|model| subscription_of(&harness.harness, &model.id))
             .filter(|subscription| !known_provider(subscription.id))
             .map(|subscription| subscription.id.to_owned());
-        for offered in subscriptions.chain([provider]) {
-            out.insert((offered, account.clone()));
+        let offered: Vec<String> = subscriptions.chain([harness.provider.clone()]).collect();
+        let Some(account) = report_harness_account(harness, &offered, previous) else {
+            continue;
+        };
+        for provider in offered {
+            out.insert((provider, account.clone()));
         }
     }
-    Ok(out.into_iter().collect())
+    out.into_iter().collect()
 }
 
 /// То же без предупреждения и без ошибки на негодной метке (`None`): им блокируют строки пар
@@ -2863,13 +2881,15 @@ fn snapshot_message(
 /// `pilot_v1`, живой поток данных, подтверждённая текущим отчётом область,
 /// отсутствие спора и подавления, объявленный адрес OpenCode при согласованной
 /// возможности. Прежний каталог в базе не заменяет текущий отчёт.
-fn legacy_channel_structure_allowed(
+fn legacy_channel_structure_allowed_inner(
     channel: &LegacyControlChannel,
     provider: &str,
     account: &str,
+    allow_pending: bool,
 ) -> bool {
     if !canterlot_proto::limits::valid_account(account)
         || channel.availability != Availability::Available
+        || (!allow_pending && channel.report_sync_pending)
         || !channel
             .capabilities
             .iter()
@@ -2901,17 +2921,26 @@ fn legacy_channel_structure_allowed(
     true
 }
 
+fn legacy_channel_structure_allowed(
+    channel: &LegacyControlChannel,
+    provider: &str,
+    account: &str,
+) -> bool {
+    legacy_channel_structure_allowed_inner(channel, provider, account, false)
+}
+
 /// Единое правило адресата старых снимков и запросов лимитов: текущее соединение,
 /// подтверждённая область отчёта, активный прежний режим пары и для OpenCode
 /// объявленный на этом же соединении адрес, а не общий список видимых пар.
-async fn legacy_limits_address_allowed(
+async fn legacy_limits_address_allowed_inner(
     conn: &mut PgConnection,
     machine_id: Uuid,
     provider: &str,
     account: &str,
     channel: &LegacyControlChannel,
+    allow_pending: bool,
 ) -> Result<bool, sqlx::Error> {
-    if !legacy_channel_structure_allowed(channel, provider, account) {
+    if !legacy_channel_structure_allowed_inner(channel, provider, account, allow_pending) {
         return Ok(false);
     }
     if provider == "opencode" {
@@ -2930,6 +2959,16 @@ async fn legacy_limits_address_allowed(
         }
     }
     Ok(true)
+}
+
+async fn legacy_limits_address_allowed(
+    conn: &mut PgConnection,
+    machine_id: Uuid,
+    provider: &str,
+    account: &str,
+    channel: &LegacyControlChannel,
+) -> Result<bool, sqlx::Error> {
+    legacy_limits_address_allowed_inner(conn, machine_id, provider, account, channel, false).await
 }
 
 pub(crate) async fn legacy_poll_channel(
@@ -3162,7 +3201,8 @@ pub(crate) async fn push_machine_snapshot(
         return Ok(());
     };
     let connection_id = channel.connection_id;
-    let mut pairs: BTreeSet<(String, String)> = scopes.into_iter().collect();
+    let mut pairs: BTreeSet<(String, String)> = scopes.iter().cloned().collect();
+    let mut messages = Vec::new();
     while let Some((provider, account)) = pairs.pop_first() {
         let stored = stored_provider(pool, &provider, &account).await?;
         let Some(fresh) = registry.legacy_control_channel_for_connection(machine, connection_id)
@@ -3170,7 +3210,11 @@ pub(crate) async fn push_machine_snapshot(
             return Ok(());
         };
         let mut conn = pool.acquire().await?;
-        if !legacy_limits_address_allowed(&mut conn, machine, &provider, &account, &fresh).await? {
+        if !legacy_limits_address_allowed_inner(
+            &mut conn, machine, &provider, &account, &fresh, true,
+        )
+        .await?
+        {
             continue;
         }
         drop(conn);
@@ -3189,23 +3233,9 @@ pub(crate) async fn push_machine_snapshot(
             );
             continue;
         }
-        match fresh.sender.try_send(message) {
-            Ok(()) => {
-                if provider == "opencode" {
-                    registry.mark_legacy_go_snapshot_synced(machine, connection_id, &account);
-                }
-            }
-            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                tracing::debug!(
-                    kind = "limits_snapshot_dropped",
-                    provider = %provider,
-                    machine_id = %machine,
-                    "control queue full; replaceable limits snapshot dropped"
-                );
-            }
-            Err(_) => {}
-        }
+        messages.push(message);
     }
+    registry.finish_report_scope_update_and_send(machine, connection_id, &scopes, messages);
     Ok(())
 }
 

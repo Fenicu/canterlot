@@ -243,6 +243,7 @@ pub(crate) struct LegacyControlChannel {
 #[derive(Clone)]
 pub(crate) struct LiveConnectionScope {
     pub report_scopes: Option<Vec<(String, String)>>,
+    pub report_sync_pending: bool,
     pub announced_account: Option<String>,
     pub disputed: bool,
     pub suppressed: bool,
@@ -253,6 +254,9 @@ impl LiveConnectionScope {
     /// Адрес пары в живом отчёте: только подтверждённый текущим отчётом
     /// соединения и для OpenCode — действующим объявлением без спора.
     pub(crate) fn resolve_report_account(&self, provider: &str, account: &str) -> Option<String> {
+        if self.report_sync_pending {
+            return None;
+        }
         let scopes = self.report_scopes.as_ref()?;
         let allowed: std::collections::BTreeSet<&str> = scopes
             .iter()
@@ -635,8 +639,11 @@ impl Registry {
         }) else {
             return false;
         };
+        let changed = entry.report_scopes.as_deref() != Some(scopes.as_slice());
         entry.report_scopes = Some(scopes);
-        entry.report_sync_pending = true;
+        if changed || entry.report_sync_pending {
+            entry.report_sync_pending = true;
+        }
         entry.legacy_go_snapshot_synced = false;
         true
     }
@@ -651,6 +658,63 @@ impl Registry {
         }) {
             entry.report_sync_pending = false;
         }
+    }
+
+    /// Начальные снимки отчёта ставятся в очередь и снимают ожидание атомарно:
+    /// проверка очереди видит уже разрешённую область, а прежний отчёт не может
+    /// очистить ожидание нового отчёта с другим набором.
+    pub(crate) fn finish_report_scope_update_and_send(
+        &self,
+        machine_id: Uuid,
+        connection_id: Uuid,
+        scopes: &[(String, String)],
+        messages: Vec<ControlDown>,
+    ) -> usize {
+        let mut entries = self.entries.lock().expect("session registry lock");
+        let Some(entry) = entries.get_mut(&machine_id).filter(|entry| {
+            entry.info.connection_id == connection_id
+                && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
+                && !entry.cancel.is_cancelled()
+                && entry.report_scopes.as_deref() == Some(scopes)
+        }) else {
+            return 0;
+        };
+        let mut sent = 0;
+        for message in messages {
+            let opencode = match message.msg.as_ref() {
+                Some(control_down::Msg::LimitsSnapshot(snapshot))
+                    if snapshot.provider == "opencode" =>
+                {
+                    Some(snapshot.account.clone())
+                }
+                _ => None,
+            };
+            match entry.commands.try_send(message) {
+                Ok(()) => {
+                    sent += 1;
+                    if opencode.is_some() {
+                        entry.legacy_go_snapshot_synced = true;
+                    }
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Full(returned)) => {
+                    let provider = match returned.msg.as_ref() {
+                        Some(control_down::Msg::LimitsSnapshot(snapshot)) => {
+                            snapshot.provider.as_str()
+                        }
+                        _ => "",
+                    };
+                    tracing::debug!(
+                        kind = "limits_snapshot_dropped",
+                        provider = %provider,
+                        machine_id = %machine_id,
+                        "control queue full; replaceable limits snapshot dropped"
+                    );
+                }
+                Err(_) => {}
+            }
+        }
+        entry.report_sync_pending = false;
+        sent
     }
 
     /// Текущий снимок подтверждённой пары OpenCode поставлен этому соединению.
@@ -677,6 +741,7 @@ impl Registry {
     fn connection_scope(entry: &SessionEntry, capabilities: Vec<String>) -> LiveConnectionScope {
         LiveConnectionScope {
             report_scopes: entry.report_scopes.clone(),
+            report_sync_pending: entry.report_sync_pending,
             announced_account: entry.legacy_go_account.clone(),
             disputed: entry.legacy_go_disputed,
             suppressed: entry.legacy_go_suppressed,
