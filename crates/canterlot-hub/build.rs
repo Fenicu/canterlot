@@ -101,9 +101,7 @@ fn tokenize(source: &str) -> Vec<Token> {
                 }
             }
         }
-        let string_prefix = if ch == 'b' && chars.get(index + 1) == Some(&'"') {
-            Some(1usize)
-        } else if ch == 'c' && chars.get(index + 1) == Some(&'"') {
+        let string_prefix = if (ch == 'b' || ch == 'c') && chars.get(index + 1) == Some(&'"') {
             Some(1usize)
         } else if ch == '"' {
             Some(0usize)

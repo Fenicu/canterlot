@@ -15,9 +15,8 @@ use crate::{
     },
     subscription_registry::{self, subscription_of},
 };
-use canterlot_proto::{
-    limits::MAX_MESSAGE_BYTES,
-    worker::v1::{ControlDown, HarnessInfo, LimitDataConfidence, LimitReached, LimitWindow},
+use canterlot_proto::worker::v1::{
+    ControlDown, HarnessInfo, LimitDataConfidence, LimitReached, LimitWindow,
 };
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};

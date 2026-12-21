@@ -370,10 +370,10 @@ impl IngestLane {
         let limits_ingest = Arc::clone(&ingest);
         let (report_sync, mut report_sync_rx) = mpsc::channel::<()>(1);
         let snapshot_ingest = Arc::clone(&ingest);
-        let snapshot_cancel = stop.clone();
         // Очередь машины — полное состояние: важен только последний снимок.
         let (leases, mut lease_latest) = tokio::sync::watch::channel(None);
         let stop = CancellationToken::new();
+        let snapshot_cancel = stop.clone();
         let cancelled = stop.clone();
         let limits_cancel = stop.clone();
         tokio::spawn(async move {
