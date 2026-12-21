@@ -1020,6 +1020,17 @@ impl Registry {
         }
     }
 
+    #[cfg(feature = "testkit")]
+    pub(crate) fn mark_testkit_legacy_db_fallback(&self, machine_id: Uuid, connection_id: Uuid) {
+        let mut entries = self.entries.lock().expect("session registry lock");
+        if let Some(entry) = entries
+            .get_mut(&machine_id)
+            .filter(|entry| entry.info.connection_id == connection_id)
+        {
+            entry.testkit_legacy_db_fallback = true;
+        }
+    }
+
     /// Тестовый шов: зарегистрировать машину с capabilities без полного handshake.
     #[cfg(feature = "testkit")]
     pub fn connect_for_tests(&self, machine_id: Uuid, capabilities: &[String]) -> TestLease {
@@ -1040,15 +1051,7 @@ impl Registry {
         let (lease, commands) = self
             .register(machine_id, connection, credential.clone())
             .expect("test slot free");
-        {
-            let mut entries = self.entries.lock().expect("session registry lock");
-            if let Some(entry) = entries
-                .get_mut(&machine_id)
-                .filter(|entry| entry.info.connection_id == connection)
-            {
-                entry.testkit_legacy_db_fallback = true;
-            }
-        }
+        self.mark_testkit_legacy_db_fallback(machine_id, connection);
         self.mark_accepted(machine_id, connection, capabilities);
         // Поток данных подключён только при настоящем токене: без него машина `degraded`.
         let data = if credential.is_empty() {
