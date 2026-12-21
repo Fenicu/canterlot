@@ -1203,8 +1203,11 @@ impl WorkerControl for HubGrpc {
                                         if let Some(control_down::Msg::Command(value)) = &command.msg {
                                             state.faults.command(value.clone(), connection_id);
                                         }
+                                        let delivered = meta.is_some().then(|| command.clone());
                                         yield checked(command)?;
-                                        settle_command(&state, machine_id, connection_id, &command, meta, true, false);
+                                        if let Some(delivered) = delivered {
+                                            settle_command(&state, machine_id, connection_id, &delivered, meta, true, false);
+                                        }
                                     } else {
                                         settle_command(&state, machine_id, connection_id, &command, meta, false, false);
                                         tracing::debug!(
@@ -1285,8 +1288,11 @@ impl WorkerControl for HubGrpc {
                                             if let Some(control_down::Msg::Command(value)) = &command.msg {
                                                 state.faults.command(value.clone(), connection_id);
                                             }
+                                            let delivered = meta.is_some().then(|| command.clone());
                                             yield checked(command)?;
-                                            settle_command(&state, machine_id, connection_id, &command, meta, true, false);
+                                            if let Some(delivered) = delivered {
+                                                settle_command(&state, machine_id, connection_id, &delivered, meta, true, false);
+                                            }
                                         } else {
                                             settle_command(&state, machine_id, connection_id, &command, meta, false, false);
                                         }
