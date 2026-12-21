@@ -4,6 +4,8 @@ import {
   OPENAI_BILLING_URL,
   providerApiError,
   providerOf,
+  type GoLimitReset,
+  type GoLimitWindow,
   type ProviderApiError,
   type ProviderId
 } from '#lib/timeline/apiError.js';
@@ -383,8 +385,32 @@ const API_PROVIDER_NAME: Record<ProviderId, string> = {
   opencode: 'OpenCode'
 };
 
+/** Заголовок отказа Pi по лимиту OpenCode Go: окно называется только явно известное. */
+function goLimitTitle(window: GoLimitWindow | null): string {
+  switch (window) {
+    case 'weekly':
+      return 'Недельный лимит OpenCode Go исчерпан';
+    case 'monthly':
+      return 'Месячный лимит OpenCode Go исчерпан';
+    case 'five_hour':
+      return 'Пятичасовой лимит OpenCode Go исчерпан';
+    default:
+      return 'Лимит OpenCode Go исчерпан';
+  }
+}
+
+/** Исторический срок из ответа Pi, без пересчёта по текущему времени. */
+function goResetText(reset: GoLimitReset): string {
+  const parts: string[] = [];
+  if (reset.days) parts.push(`${reset.days} дн`);
+  if (reset.hours) parts.push(`${reset.hours} ч`);
+  if (reset.minutes) parts.push(`${reset.minutes} мин`);
+  return parts.join(' ');
+}
+
 /** Заголовок ошибки API: провайдер и вид отказа, без подробностей текста. */
 function apiErrorTitle(error: ProviderApiError): string {
+  if (error.kind === 'opencode_go_limit') return goLimitTitle(error.goLimit?.window ?? null);
   const name = error.provider ? API_PROVIDER_NAME[error.provider] : 'Провайдер';
   switch (error.kind) {
     case 'account':
@@ -439,6 +465,11 @@ function apiErrorReason(error: ProviderApiError): string {
       return 'Пополните баланс OpenAI API или выберите другую модель. Затем отправьте сообщение снова.';
     case 'balance_depleted':
       return 'Пополните баланс провайдера API или выберите другую модель. Затем отправьте сообщение снова.';
+    case 'opencode_go_limit': {
+      const reset = error.goLimit?.reset;
+      if (reset) return `На момент ответа до сброса оставалось ${goResetText(reset)}.`;
+      return 'Pi сообщил об исчерпании лимита OpenCode Go. Отправьте сообщение снова позже.';
+    }
     case 'rate_limit':
       return 'Провайдер ограничил частоту запросов. Повторите запрос позже.';
     case 'overloaded':
@@ -478,7 +509,12 @@ export function apiErrorView(
     kind: 'api_error',
     icon: 'warning',
     title: apiErrorTitle(error),
-    tone: error.kind === 'rate_limit' || error.kind === 'overloaded' ? 'warning' : 'danger',
+    tone:
+      error.kind === 'rate_limit' ||
+      error.kind === 'overloaded' ||
+      error.kind === 'opencode_go_limit'
+        ? 'warning'
+        : 'danger',
     reason: apiErrorReason(error),
     facts,
     rows: [],
@@ -497,7 +533,7 @@ export function apiErrorView(
               href: OPENAI_BILLING_URL,
               external: true
             }
-          : error.kind === 'balance_depleted'
+          : error.kind === 'balance_depleted' || error.kind === 'opencode_go_limit'
             ? undefined
             : error.href
               ? {

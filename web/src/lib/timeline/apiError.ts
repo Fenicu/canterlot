@@ -6,6 +6,7 @@ export type ProviderId = 'claude' | 'codex' | 'opencode';
  * `account_disabled` — провайдер отключил организацию или аккаунт, `billing` — подписка или
  * оплата приостановлены, `openai_balance` — закончился баланс OpenAI API,
  * `balance_depleted` — закончился баланс API без доказанного провайдера,
+ * `opencode_go_limit` — Pi упёрся в лимит подписки OpenCode Go,
  * `rate_limit` — 429 и упор в квоту, `overloaded` — 529 и явная перегрузка,
  * `server` — прочие 5xx, `api_other` — остальное.
  */
@@ -17,6 +18,7 @@ export type ApiErrorKind =
   | 'openrouter_credits'
   | 'openai_balance'
   | 'balance_depleted'
+  | 'opencode_go_limit'
   | 'rate_limit'
   | 'overloaded'
   | 'server'
@@ -24,6 +26,15 @@ export type ApiErrorKind =
 
 /** Числа из авторитетного сообщения OpenRouter: сколько просили и на сколько хватает кредитов. */
 export type CreditLimits = { requested: number | null; covered: number | null };
+
+/** Явно названное в ответе Pi окно лимита OpenCode Go. */
+export type GoLimitWindow = 'five_hour' | 'weekly' | 'monthly';
+
+/** Явно названная в ответе Pi длительность до сброса; историческая, не живой отсчёт. */
+export type GoLimitReset = { days: number; hours: number; minutes: number };
+
+/** Окно и срок сброса из сообщения Pi; неизвестное остаётся `null`, а не догадкой. */
+export type GoLimit = { window: GoLimitWindow | null; reset: GoLimitReset | null };
 
 /** Разобранная ошибка API провайдера: вид, статус, ссылка действия и исходный текст. */
 export type ProviderApiError = {
@@ -33,6 +44,7 @@ export type ProviderApiError = {
   href: string | null;
   text: string;
   limits?: CreditLimits;
+  goLimit?: GoLimit;
 };
 
 type HarnessRef = { id?: string; provider?: string } | null | undefined;
@@ -425,6 +437,62 @@ function piCreditRefusal(text: string): CreditLimits | null {
   };
 }
 
+const PI_GO_WINDOWS: Record<string, GoLimitWindow> = {
+  weekly: 'weekly',
+  monthly: 'monthly',
+  '5-hour': 'five_hour'
+};
+
+/** Длительность вида `1d 3h`, `2h 42m` или `25m`; иные единицы не толкуются. */
+function goReset(raw: string): GoLimitReset | null {
+  const match = /^(?:(\d+)\s*d)?\s*(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?$/iu.exec(raw.trim());
+  if (!match || (!match[1] && !match[2] && !match[3])) return null;
+  const reset = {
+    days: Number(match[1] ?? 0),
+    hours: Number(match[2] ?? 0),
+    minutes: Number(match[3] ?? 0)
+  };
+  if (![reset.days, reset.hours, reset.minutes].every(Number.isSafeInteger)) return null;
+  if (reset.days + reset.hours + reset.minutes === 0) return null;
+  return reset;
+}
+
+/** Окно и срок берутся только из явной скобки сразу после фразы отказа. */
+function piGoDetails(message: string): GoLimit {
+  const rest = message.trim().slice('OpenCode Go usage limit reached'.length);
+  const clause = /^\s*\(([^)]*)\)/u.exec(rest)?.[1];
+  if (clause === undefined) return { window: null, reset: null };
+  const [head = '', ...tail] = clause.split(',').map((part) => part.trim());
+  const window = PI_GO_WINDOWS[head.toLowerCase()] ?? null;
+  let reset: GoLimitReset | null = null;
+  if (tail.length === 1) {
+    const duration = /^resets in\s+(.+)$/iu.exec(tail[0]!)?.[1];
+    if (duration !== undefined) reset = goReset(duration);
+  }
+  return { window, reset };
+}
+
+/**
+ * Терминальный отказ Pi по лимиту подписки OpenCode Go: только статус 429 и верхние поля
+ * JSON. Вложенная история `previous_errors` не доказывает ни типа, ни срока.
+ */
+function piGoLimit(text: string): GoLimit | null {
+  const prefix = /^Ошибка Pi:\s*429:\s*/u.exec(text);
+  if (!prefix) return null;
+  let envelope: unknown;
+  try {
+    envelope = JSON.parse(text.slice(prefix[0].length).trim());
+  } catch {
+    return null;
+  }
+  if (!isRecord(envelope) || envelope.type !== 'GoUsageLimitError') return null;
+  const message = envelope.message;
+  if (typeof message !== 'string' || !/^OpenCode Go usage limit reached\b/iu.test(message.trim())) {
+    return null;
+  }
+  return piGoDetails(message);
+}
+
 /** Без известного харнесса остаются только безошибочные признаки ошибки API. */
 function genericError(text: string): Found | null {
   const prefixed = /^([45]\d{2}):\s*API Error:/iu.exec(text);
@@ -447,6 +515,11 @@ export function providerApiError(text: string, provider: ProviderId | null = nul
   if (limits) {
     // Ссылку даёт только продукт: адрес из тела ошибки не становится действием.
     return { provider: null, kind: 'openrouter_credits', status: 402, href: null, text, limits };
+  }
+  const goLimit = piGoLimit(trimmed);
+  if (goLimit) {
+    // Ответ Pi сам доказывает подписку и срок; ссылки и продолжения из его текста не берём.
+    return { provider: null, kind: 'opencode_go_limit', status: 429, href: null, text, goLimit };
   }
   const owner = provider ?? providerFromText(trimmed);
   const balance = opencodeBalanceKind(trimmed, owner);
