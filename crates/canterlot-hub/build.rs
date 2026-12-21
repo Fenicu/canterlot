@@ -323,6 +323,15 @@ fn check_limits_boundary() {
                         ));
                     }
                 }
+                if token.text == "command_session"
+                    && !relative.ends_with("src/secrets.rs")
+                    && !relative.ends_with("src/outbox.rs")
+                {
+                    violations.push(format!(
+                        "{relative}:{}: forbidden raw ControlDown dispatch via command_session outside limits_boundary.rs",
+                        token.line
+                    ));
+                }
                 if token.text == "legacy_control_channel"
                     || token.text == "legacy_control_channel_for_connection"
                 {
