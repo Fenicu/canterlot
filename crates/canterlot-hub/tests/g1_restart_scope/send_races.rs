@@ -114,18 +114,15 @@ async fn timed_out_initial_declaration_recovers_status_and_current_snapshot() {
         if s.account == OWNER && !s.suppressed)
     })
     .await;
-    let recovery = peer
-        .fence(&hub, "initial sync after recovered allowing status")
-        .await;
-    let current_snapshot = recovery.iter().any(|frame| {
-        matches!(frame, Down::LimitsSnapshot(s)
-        if s.provider == GO && s.account == OWNER
-        && s.current.iter().any(|w| w.used_permille == 180))
-    });
+    let current_snapshot = timeout(Duration::from_secs(4), peer.receive_until(
+        "initial sync after recovered allowing status", |frame| matches!(frame, Down::LimitsSnapshot(s)
+            if s.provider == GO && s.account == OWNER && s.current.iter().any(|w| w.used_permille == 180)),
+    )).await;
+    peer.fence(&hub, "Control after declaration recovery").await;
     drop((original, peer));
     finish(hub).await;
     assert!(
-        current_snapshot,
+        current_snapshot.is_ok(),
         "notice sent an allowing status without synchronizing current limits"
     );
 }

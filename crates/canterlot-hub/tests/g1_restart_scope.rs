@@ -551,7 +551,9 @@ async fn historical_replay(pool: &PgPool, initial: &str, stamp: &str, named_beta
     let machine = machines::add(pool, owner, "journal-reporter")
         .await
         .unwrap();
-    let mut peer = Peer::connect(&hub, &machine, wire::GO).await;
+    let mut caps = wire::GO.to_vec();
+    caps.push(canterlot_hub::session::CAPABILITY_INSTRUCTIONS_V1);
+    let mut peer = Peer::connect(&hub, &machine, &caps).await;
     peer.announce(initial).await;
     peer.catalog(catalog(&[(GO, initial)])).await;
     assert_catalog(pool, &peer, &[(GO, initial)]).await;
@@ -572,11 +574,19 @@ async fn historical_replay(pool: &PgPool, initial: &str, stamp: &str, named_beta
         .expect("fixture could not start ordinary execution");
     hub.dispatcher.trigger(conversation);
     let start_id = run.command_id.to_string();
-    peer.until("ordinary execution start packet", |d| {
-        matches!(d, Down::Command(c)
-        if c.command_id == start_id && matches!(c.kind, Some(pb::command::Kind::StartExecution(_))))
-    })
-    .await;
+    let delivered = tokio::time::timeout(Duration::from_secs(8),
+        peer.receive_until("ordinary execution start packet", |d| matches!(d, Down::Command(c)
+            if c.command_id == start_id && matches!(c.kind, Some(pb::command::Kind::StartExecution(_))))),
+    ).await;
+    if delivered.is_err() {
+        let state: (String, String, Option<String>) =
+            sqlx::query_as("select kind, delivery_state, last_status from commands where id=$1")
+                .bind(run.command_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        panic!("fixture did not deliver the ordinary start packet: {state:?}");
+    }
     let attempt = peer
         .frames
         .iter()
@@ -611,7 +621,7 @@ async fn historical_replay(pool: &PgPool, initial: &str, stamp: &str, named_beta
     peer.data
         .as_mut()
         .unwrap()
-        .sj(&journal, vec![opened, baseline], 2)
+        .sj(&journal, vec![opened.clone(), baseline], 2)
         .await;
     let expected = (
         GO.to_owned(),
@@ -625,6 +635,9 @@ async fn historical_replay(pool: &PgPool, initial: &str, stamp: &str, named_beta
         std::slice::from_ref(&expected),
         "fixture historical scope was never established"
     );
+
+    peer.fence(&hub, "before changing the historical address")
+        .await;
 
     if named_beta {
         // Состояние уже включённой пары задаётся отдельно от исторического исполнения.
@@ -649,6 +662,23 @@ async fn historical_replay(pool: &PgPool, initial: &str, stamp: &str, named_beta
     let data = peer.data.as_mut().unwrap();
     data.sj(&journal, vec![late.clone()], 3).await;
     data.sj(&journal, vec![late], 3).await;
+    if !named_beta {
+        let foreign = machines::add(pool, owner, "independent-journal-peer")
+            .await
+            .unwrap();
+        let mut foreign_peer = Peer::connect(&hub, &foreign, wire::GO).await;
+        let foreign_data = foreign_peer.data.as_mut().unwrap();
+        let candidate = record(
+            2,
+            Body::LimitObserved(weekly(GO, stamp, 789, at + TimeDelta::seconds(2))),
+        );
+        let denied = foreign_data
+            .submit(&Uuid::now_v7().to_string(), vec![opened, candidate])
+            .await
+            .expect_err("an execution owned by another machine must be rejected");
+        assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+        assert!(readings(pool, foreign.machine_id).await.is_empty());
+    }
     let after = readings(pool, peer.machine).await;
     let frames = peer.fence(&hub, "after historical SJ replay").await;
     drop(peer);

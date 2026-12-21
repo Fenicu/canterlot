@@ -294,8 +294,12 @@ pub struct Data {
 }
 
 impl Data {
-    pub async fn sj(&mut self, journal: &str, records: Vec<pb::JournalRecord>, seq: u64) {
-        within("SJ receipt", async {
+    pub async fn submit(
+        &mut self,
+        journal: &str,
+        records: Vec<pb::JournalRecord>,
+    ) -> Result<Option<pb::DataDown>, tonic::Status> {
+        within("SJ response", async {
             self.tx
                 .send(pb::DataUp {
                     msg: Some(pb::data_up::Msg::SjRecords(pb::JournalRecords {
@@ -305,16 +309,20 @@ impl Data {
                 })
                 .await
                 .unwrap();
-            let frame = self.rx.message().await.unwrap().unwrap();
-            assert_eq!(
-                frame.msg,
-                Some(pb::data_down::Msg::SjAck(pb::JournalRangeAck {
-                    journal_id: journal.into(),
-                    up_to_seq: seq,
-                }))
-            );
-            eprintln!("SJ receipt {journal} up_to={seq}");
+            self.rx.message().await
         })
-        .await;
+        .await
+    }
+
+    pub async fn sj(&mut self, journal: &str, records: Vec<pb::JournalRecord>, seq: u64) {
+        let frame = self.submit(journal, records).await.unwrap().unwrap();
+        assert_eq!(
+            frame.msg,
+            Some(pb::data_down::Msg::SjAck(pb::JournalRangeAck {
+                journal_id: journal.into(),
+                up_to_seq: seq,
+            }))
+        );
+        eprintln!("SJ receipt {journal} up_to={seq}");
     }
 }
