@@ -717,45 +717,19 @@ impl Serve {
     /// Сверяет возможный запуск helper после потери записи результата: находит
     /// живой контейнер по метке прогона либо помечает прогон потерянным, но не запускает второй.
     async fn reconcile_handoff(&self, record: &RunRecord) {
-        if let Some(helper) = self.find_run_helper(&record.id).await {
-            let mut repaired = record.clone();
-            repaired.helper = Some(helper);
-            let _ = record::save(&self.config.state, &repaired);
-            return;
-        }
-        let mut lost = record.clone();
-        lost.state = State::Failed;
-        lost.outcome = Some("failed".into());
-        lost.error_code = Some("helper_lost".into());
-        if may_have_migrated(&lost) {
-            lost.sticky_no_restore = true;
-        }
-        lost.finished_at = Some(Utc::now());
-        lost.step("helper container is not visible after uncertain handoff");
-        let _ = record::save(&self.config.state, &lost);
-    }
-
-    async fn find_run_helper(&self, run_id: &str) -> Option<String> {
         let check = self.check();
-        if !check.available || check.project.is_empty() {
-            return None;
-        }
-        let label = format!("{}={}", crate::updater::HELPER_PROJECT_LABEL, check.project);
-        let ids = self.config.docker.containers_by_label(&label).await.ok()?;
-        for id in ids {
-            if let Ok(Some(container)) = self.config.docker.inspect_state(&id).await
-                && container
-                    .config
-                    .labels
-                    .get(crate::updater::HELPER_RUN_LABEL)
-                    .map(String::as_str)
-                    == Some(run_id)
-                && container.state.running
-            {
-                return Some(container.id);
+        match locate_run_helper(&self.config, &check, record).await {
+            HelperEvidence::Live(helper) => {
+                let mut repaired = record.clone();
+                repaired.helper = Some(helper);
+                let _ = record::save(&self.config.state, &repaired);
             }
+            HelperEvidence::Missing => {
+                let mut lost = record.clone();
+                let _ = mark_helper_lost(&self.config, &mut lost);
+            }
+            HelperEvidence::Unavailable => {}
         }
-        None
     }
 
     /// Синхронная часть: скачивание, проверка, окружение, место, compose config.
@@ -1148,6 +1122,67 @@ fn may_have_migrated(record: &RunRecord) -> bool {
     matches!(record.phase.as_deref(), Some("starting" | "restoring"))
 }
 
+enum HelperEvidence {
+    Live(String),
+    Missing,
+    Unavailable,
+}
+
+/// Сверяет живой helper по известному id или по меткам проекта и прогона. Ошибка
+/// демона — не доказательство отсутствия: неоднозначность не даёт объявлять прогон failed.
+async fn locate_run_helper(
+    config: &Config,
+    check: &SelfCheck,
+    record: &RunRecord,
+) -> HelperEvidence {
+    if let Some(helper) = record.helper.as_deref() {
+        return match config.docker.inspect_state(helper).await {
+            Ok(Some(container)) if container.state.running => {
+                HelperEvidence::Live(helper.to_owned())
+            }
+            Ok(_) => HelperEvidence::Missing,
+            Err(_) => HelperEvidence::Unavailable,
+        };
+    }
+    if check.project.is_empty() {
+        return HelperEvidence::Unavailable;
+    }
+    let label = format!("{}={}", crate::updater::HELPER_PROJECT_LABEL, check.project);
+    let ids = match config.docker.containers_by_label(&label).await {
+        Ok(ids) => ids,
+        Err(_) => return HelperEvidence::Unavailable,
+    };
+    let mut unavailable = false;
+    for id in ids {
+        match config.docker.inspect_state(&id).await {
+            Ok(Some(container)) => {
+                let ours_project = container
+                    .config
+                    .labels
+                    .get(crate::updater::HELPER_PROJECT_LABEL)
+                    .map(String::as_str)
+                    == Some(check.project.as_str());
+                let ours_run = container
+                    .config
+                    .labels
+                    .get(crate::updater::HELPER_RUN_LABEL)
+                    .map(String::as_str)
+                    == Some(record.id.as_str());
+                if ours_project && ours_run && container.state.running {
+                    return HelperEvidence::Live(container.id);
+                }
+            }
+            Ok(None) => {}
+            Err(_) => unavailable = true,
+        }
+    }
+    if unavailable {
+        HelperEvidence::Unavailable
+    } else {
+        HelperEvidence::Missing
+    }
+}
+
 /// Восстановление после перезапуска: незавершённый прогон без живого helper
 /// помечается `helper_lost`, завершённый helper убирается. Ошибка `inspect` —
 /// это не пропажа helper: демон мог быть недоступен, запись не трогаем.
@@ -1165,17 +1200,15 @@ async fn recover(config: &Config, check: &SelfCheck) -> Result<(), CtlError> {
         return Ok(());
     }
     if record.state.is_active() {
-        let alive = match &record.helper {
-            Some(helper) => match config.docker.inspect_state(helper).await {
-                Ok(Some(container)) if container.state.running => return Ok(()),
-                Ok(_) => false,
-                // Демон недоступен или ответ не разобран: не выдаём это за пропажу helper.
-                Err(_) => return Ok(()),
-            },
-            None => false,
-        };
-        if !alive {
-            mark_helper_lost(config, &mut record)?;
+        match locate_run_helper(config, check, &record).await {
+            HelperEvidence::Live(helper) => {
+                if record.helper.as_deref() != Some(helper.as_str()) {
+                    record.helper = Some(helper);
+                    record::save(&config.state, &record)?;
+                }
+            }
+            HelperEvidence::Missing => mark_helper_lost(config, &mut record)?,
+            HelperEvidence::Unavailable => {}
         }
         return Ok(());
     }
@@ -1225,18 +1258,17 @@ impl Serve {
             cleanup_helpers(&self.config, &check).await;
             return;
         }
-        let Some(helper) = record.helper.clone() else {
-            // Запись активна, блокировка свободна и helper не появился: подготовку
-            // никто не ведёт, этот процесс её не начинал. Ждать больше нечего.
-            let _ = mark_helper_lost(&self.config, &mut record);
-            return;
-        };
-        match self.config.docker.inspect_state(&helper).await {
-            Ok(Some(container)) if container.state.running => {}
-            Ok(_) => {
+        match locate_run_helper(&self.config, &check, &record).await {
+            HelperEvidence::Live(helper) => {
+                if record.helper.as_deref() != Some(helper.as_str()) {
+                    record.helper = Some(helper);
+                    let _ = record::save(&self.config.state, &record);
+                }
+            }
+            HelperEvidence::Missing => {
                 let _ = mark_helper_lost(&self.config, &mut record);
             }
-            Err(_) => {}
+            HelperEvidence::Unavailable => {}
         }
     }
 }
