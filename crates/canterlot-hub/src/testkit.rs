@@ -1,4 +1,10 @@
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+
 use sqlx::{PgPool, types::Json};
+use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::model::HoldReason;
@@ -50,6 +56,24 @@ pub fn test_auth_config(http: &crate::config::HttpConfig) -> crate::config::Auth
     auth
 }
 
+type LimitsReportWaiters = HashMap<(Uuid, Option<u64>), oneshot::Sender<Result<(), tonic::Code>>>;
+
+#[derive(Clone, Default)]
+pub(crate) struct LimitsReportCompletions(Arc<Mutex<LimitsReportWaiters>>);
+
+impl LimitsReportCompletions {
+    pub(crate) fn take(
+        &self,
+        connection: Uuid,
+        first_observed_ms: Option<u64>,
+    ) -> Option<oneshot::Sender<Result<(), tonic::Code>>> {
+        self.0
+            .lock()
+            .expect("limits report completion lock")
+            .remove(&(connection, first_observed_ms))
+    }
+}
+
 pub struct TestHub {
     #[cfg(feature = "fault-injection")]
     pub faults: crate::fault_injection::Faults,
@@ -62,6 +86,7 @@ pub struct TestHub {
     pub dispatcher: crate::dispatcher::Dispatcher,
     pub shutdown: tokio::sync::oneshot::Sender<()>,
     pub join: tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
+    limits_report_completions: LimitsReportCompletions,
 }
 
 impl TestHub {
@@ -73,6 +98,27 @@ impl TestHub {
         self.app
             .as_ref()
             .expect("the test hub was started with HTTP")
+    }
+
+    /// Ждёт окончания обработки одного отчёта, даже если его данные не изменили БД.
+    /// Перед отправкой указать время первого наблюдения или `None` для отчёта без наблюдений.
+    pub fn limits_report_completion(
+        &self,
+        connection: Uuid,
+        first_observed_ms: Option<u64>,
+    ) -> oneshot::Receiver<Result<(), tonic::Code>> {
+        let (sender, receiver) = oneshot::channel();
+        let previous = self
+            .limits_report_completions
+            .0
+            .lock()
+            .expect("limits report completion lock")
+            .insert((connection, first_observed_ms), sender);
+        assert!(
+            previous.is_none(),
+            "duplicate limits report completion observer"
+        );
+        receiver
     }
 }
 
@@ -384,6 +430,7 @@ pub async fn spawn_test_hub_with(pool: PgPool, options: TestHubOptions) -> TestH
         ingest.faults = faults.clone();
         ingest
     };
+    let limits_report_completions = ingest.limits_report_completions.clone();
     state.ingest = std::sync::Arc::new(ingest);
     let cert = pki.server_cert_pem.clone();
     let key = pki.server_key_pem.clone();
@@ -540,6 +587,7 @@ pub async fn spawn_test_hub_with(pool: PgPool, options: TestHubOptions) -> TestH
         dispatcher,
         shutdown,
         join,
+        limits_report_completions,
     }
 }
 

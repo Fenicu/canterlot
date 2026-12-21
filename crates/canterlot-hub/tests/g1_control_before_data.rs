@@ -11,7 +11,6 @@ use std::time::Duration;
 use canterlot_hub::{
     config::HubTimers,
     crunch::{self, PollRequest},
-    db,
     go_usage::GoUsageSchedulerConfig,
     limits,
     machines::{self, NewMachine},
@@ -21,14 +20,13 @@ use canterlot_proto::worker::v1::{self as pb, control_down::Msg as Down, control
 use chrono::{DateTime, TimeDelta, Utc};
 use full_wire::{Peer, within};
 use serde_json::Value;
-use sqlx::{PgPool, postgres::PgListener};
+use sqlx::PgPool;
 use wire::Control;
 
 type Pair = (&'static str, &'static str);
 const OLD_CLAUDE: Pair = ("claude", "before");
 const CURRENT_CLAUDE: Pair = ("claude", "after");
 const OWNER_GO: Pair = ("opencode", "owner");
-const REPORT_RECEIPT: &str = "g1_limits_report_committed";
 
 async fn start(pool: &PgPool, pki: Option<TestPki>, negotiate_go: bool) -> TestHub {
     testkit::spawn_test_hub_with(
@@ -191,28 +189,6 @@ impl Stored {
     }
 }
 
-async fn receipt_listener(pool: &PgPool) -> PgListener {
-    // Срок действия синтетический и привязан к машине, без метки пары. NOTIFY
-    // подтверждает фиксацию той же транзакции, которая разобрала показание.
-    sqlx::raw_sql(
-        "create function g1_limits_report_receipt() returns trigger language plpgsql as $$
-         begin
-           perform pg_notify('g1_limits_report_committed', new.machine_id::text);
-           return new;
-         end $$;
-         create trigger g1_limits_report_receipt after insert on provider_credentials
-           for each row execute function g1_limits_report_receipt();",
-    )
-    .execute(pool)
-    .await
-    .unwrap();
-    let mut listener = PgListener::connect_with(&db::listener_pool(pool))
-        .await
-        .unwrap();
-    listener.listen(REPORT_RECEIPT).await.unwrap();
-    listener
-}
-
 struct Fixture {
     hub: TestHub,
     machine: NewMachine,
@@ -295,14 +271,13 @@ impl Fixture {
     async fn pre_report(&mut self, pool: &PgPool) -> Rejection {
         let Self {
             hub,
-            machine,
+            machine: _,
             target,
             publisher,
             now,
             stale,
         } = self;
         let stale = *stale;
-        let mut receipt = receipt_listener(pool).await;
         for (used, seconds) in [(240, 50), (241, 45)] {
             publisher
                 .send(report(vec![weekly(
@@ -321,21 +296,27 @@ impl Fixture {
         target.assert_data(hub, false);
         let before = Stored::read(pool, stale).await;
         assert_eq!(before.used(), 241);
-        target
-            .send(Up::LimitsReport(pb::LimitsReport {
-                observations: vec![weekly(stale, 392, *now - TimeDelta::seconds(39))],
-                credentials: vec![pb::ProviderCredential {
-                    provider: "claude".into(),
-                    observed_machine_ms: millis(*now - TimeDelta::seconds(39)),
-                    expires_at_ms: millis(*now + TimeDelta::days(2)),
-                }],
-                ..Default::default()
-            }))
-            .await;
-        let committed = within("live limits report transaction", receipt.recv())
-            .await
-            .unwrap();
-        assert_eq!(committed.payload(), machine.machine_id.to_string());
+
+        // Пустой отчёт проходит через ту же очередь и завершает обработку без записи.
+        let empty = hub.limits_report_completion(target.connection, None);
+        target.send(report(vec![])).await;
+        assert_eq!(
+            within("empty Control limits report", empty).await.unwrap(),
+            Ok(())
+        );
+        assert_eq!(Stored::read(pool, stale).await, before);
+        eprintln!("empty Control limits report completed without changing {stale:?}");
+
+        let reading = weekly(stale, 392, *now - TimeDelta::seconds(39));
+        let completion =
+            hub.limits_report_completion(target.connection, Some(reading.observed_machine_ms));
+        target.send(report(vec![reading])).await;
+        assert_eq!(
+            within("live Control limits report", completion)
+                .await
+                .unwrap(),
+            Ok(())
+        );
         let after = Stored::read(pool, stale).await;
         let incoming = target
             .fence(hub, "Control after observation before target catalog")

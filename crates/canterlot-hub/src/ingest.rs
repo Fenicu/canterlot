@@ -142,6 +142,8 @@ pub struct Ingest {
     limits: crate::config::LimitsConfig,
     prices: crate::pricing::PriceBook,
     ignored: Arc<AtomicU64>,
+    #[cfg(feature = "testkit")]
+    pub(crate) limits_report_completions: crate::testkit::LimitsReportCompletions,
     #[cfg(feature = "fault-injection")]
     pub faults: crate::fault_injection::Faults,
 }
@@ -172,6 +174,8 @@ impl Ingest {
             limits: Default::default(),
             prices: Default::default(),
             ignored: Arc::new(AtomicU64::new(0)),
+            #[cfg(feature = "testkit")]
+            limits_report_completions: Default::default(),
             #[cfg(feature = "fault-injection")]
             faults: Default::default(),
         }
@@ -4717,8 +4721,22 @@ impl crate::grpc::Ingest for Ingest {
         connection_id: Uuid,
         report: canterlot_proto::worker::v1::LimitsReport,
     ) -> Result<(), tonic::Status> {
-        self.apply_limits_report(machine_id, Some(connection_id), report)
-            .await
+        #[cfg(feature = "testkit")]
+        let completion = self.limits_report_completions.take(
+            connection_id,
+            report
+                .observations
+                .first()
+                .map(|item| item.observed_machine_ms),
+        );
+        let result = self
+            .apply_limits_report(machine_id, Some(connection_id), report)
+            .await;
+        #[cfg(feature = "testkit")]
+        if let Some(completion) = completion {
+            let _ = completion.send(result.as_ref().map(|_| ()).map_err(tonic::Status::code));
+        }
+        result
     }
     async fn cj_records(
         &self,
