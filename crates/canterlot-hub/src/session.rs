@@ -219,6 +219,9 @@ struct SessionEntry {
     report_sync_pending: bool,
     /// Идёт транзакция отчёта: новая область ещё не опубликована.
     report_apply_pending: bool,
+    /// Тестовый сеанс без рукопожатия сверяет область с каталогом в базе.
+    #[cfg(feature = "testkit")]
+    testkit_legacy_db_fallback: bool,
     /// Текущий снимок подтверждённого OpenCode уже поставлен этому соединению.
     legacy_go_snapshot_synced: bool,
 }
@@ -238,6 +241,8 @@ pub(crate) struct LegacyControlChannel {
     pub report_scopes: Option<Vec<(String, String)>>,
     pub report_sync_pending: bool,
     pub report_apply_pending: bool,
+    #[cfg(feature = "testkit")]
+    pub testkit_legacy_db_fallback: bool,
     pub snapshot_synced: bool,
     pub availability: Availability,
 }
@@ -855,6 +860,8 @@ impl Registry {
             report_scopes: entry.report_scopes.clone(),
             report_sync_pending: entry.report_sync_pending,
             report_apply_pending: entry.report_apply_pending,
+            #[cfg(feature = "testkit")]
+            testkit_legacy_db_fallback: entry.testkit_legacy_db_fallback,
             snapshot_synced: entry.legacy_go_snapshot_synced,
             availability,
         }
@@ -1033,6 +1040,15 @@ impl Registry {
         let (lease, commands) = self
             .register(machine_id, connection, credential.clone())
             .expect("test slot free");
+        {
+            let mut entries = self.entries.lock().expect("session registry lock");
+            if let Some(entry) = entries
+                .get_mut(&machine_id)
+                .filter(|entry| entry.info.connection_id == connection)
+            {
+                entry.testkit_legacy_db_fallback = true;
+            }
+        }
         self.mark_accepted(machine_id, connection, capabilities);
         // Поток данных подключён только при настоящем токене: без него машина `degraded`.
         let data = if credential.is_empty() {
@@ -2428,6 +2444,8 @@ impl Registry {
             legacy_go_suppressed: false,
             report_sync_pending: false,
             report_apply_pending: false,
+            #[cfg(feature = "testkit")]
+            testkit_legacy_db_fallback: false,
             legacy_go_snapshot_synced: false,
         };
         self.refresh(&mut entry);

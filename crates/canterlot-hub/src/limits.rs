@@ -2877,6 +2877,18 @@ fn snapshot_message(
         })),
     }
 }
+fn legacy_testkit_db_fallback(channel: &LegacyControlChannel) -> bool {
+    #[cfg(feature = "testkit")]
+    {
+        channel.testkit_legacy_db_fallback && channel.report_scopes.is_none()
+    }
+    #[cfg(not(feature = "testkit"))]
+    {
+        let _ = channel;
+        false
+    }
+}
+
 /// Проверка соединения и действующего режима без обращения к базе: согласованный
 /// `pilot_v1`, живой поток данных, подтверждённая текущим отчётом область,
 /// отсутствие спора и подавления, объявленный адрес OpenCode при согласованной
@@ -2897,11 +2909,12 @@ fn legacy_channel_structure_allowed_inner(
     {
         return false;
     }
-    let scope_allowed = channel.report_scopes.as_ref().is_some_and(|scopes| {
-        scopes.iter().any(|(known_provider, known_account)| {
+    let scope_allowed = match channel.report_scopes.as_ref() {
+        Some(scopes) => scopes.iter().any(|(known_provider, known_account)| {
             known_provider == provider && known_account == account
-        })
-    });
+        }),
+        None => legacy_testkit_db_fallback(channel),
+    };
     if !scope_allowed {
         return false;
     }
@@ -2914,6 +2927,7 @@ fn legacy_channel_structure_allowed_inner(
             .iter()
             .any(|capability| capability == CAPABILITY_GO_LEGACY_SUPPRESSION_V1)
             && channel.announced_account.as_deref() != Some(account)
+            && !(channel.announced_account.is_none() && legacy_testkit_db_fallback(channel))
         {
             return false;
         }
@@ -2943,6 +2957,7 @@ async fn legacy_limits_address_allowed_inner(
     if !legacy_channel_structure_allowed_inner(channel, provider, account, allow_pending) {
         return Ok(false);
     }
+    let legacy_db_scope = legacy_testkit_db_fallback(channel);
     if provider == "opencode" {
         let suppressed_or_named: bool = sqlx::query_scalar(
             "select exists(
@@ -2957,6 +2972,16 @@ async fn legacy_limits_address_allowed_inner(
         if suppressed_or_named {
             return Ok(false);
         }
+        if legacy_db_scope {
+            return opencode_legacy_scope(conn, machine_id, account).await;
+        }
+        return Ok(true);
+    }
+    if legacy_db_scope {
+        return Ok(offerings(conn, None, Some(machine_id))
+            .await?
+            .into_iter()
+            .any(|offering| offering.provider == provider && offering.account == account));
     }
     Ok(true)
 }
@@ -3012,8 +3037,23 @@ pub(crate) async fn legacy_queued_channel_allowed(
     if !legacy_channel_structure_allowed(&channel, provider, account) {
         return false;
     }
+    let legacy_db_scope = legacy_testkit_db_fallback(&channel);
     if provider != "opencode" {
-        return true;
+        if !legacy_db_scope {
+            return true;
+        }
+        let bounded = async {
+            let mut conn = pool.acquire().await?;
+            let allowed = offerings(&mut conn, None, Some(machine_id))
+                .await?
+                .into_iter()
+                .any(|offering| offering.provider == provider && offering.account == account);
+            Ok::<bool, sqlx::Error>(allowed)
+        };
+        return matches!(
+            tokio::time::timeout(std::time::Duration::from_millis(150), bounded).await,
+            Ok(Ok(true))
+        );
     }
     let bounded = async {
         let mut tx = crate::db::begin(pool).await?;
@@ -3030,7 +3070,13 @@ pub(crate) async fn legacy_queued_channel_allowed(
         .bind(account)
         .fetch_one(&mut *tx)
         .await?;
-        Ok::<bool, sqlx::Error>(!suppressed_or_named)
+        if suppressed_or_named {
+            return Ok::<bool, sqlx::Error>(false);
+        }
+        if legacy_db_scope {
+            return opencode_legacy_scope(&mut tx, machine_id, account).await;
+        }
+        Ok(true)
     };
     if !matches!(
         tokio::time::timeout(std::time::Duration::from_millis(150), bounded).await,
