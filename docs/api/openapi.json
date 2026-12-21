@@ -20801,12 +20801,9 @@
         "type": "object",
         "description": "Адресное состояние заявки обновления по её `request_id` (или подтверждённому `run_id`).",
         "required": [
-          "request_id",
-          "version",
           "state",
           "requested_at",
           "observed_at",
-          "elapsed_seconds",
           "elapsed_source"
         ],
         "properties": {
@@ -20814,7 +20811,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/RunView",
-                "description": "Активная операция обновлялки, если она идёт."
+                "description": "Активный ход именно этой заявки, если он наблюдён."
               },
               {
                 "type": "null"
@@ -20822,20 +20819,23 @@
             ]
           },
           "elapsed_seconds": {
-            "type": "integer",
+            "type": [
+              "integer",
+              "null"
+            ],
             "format": "int64",
-            "description": "Нижняя оценка прошедшего времени с регистрации заявки, секунды.",
+            "description": "Оценка ожидания по монотонной шкале того же процесса; `null`, если интервал неизвестен.",
             "minimum": 0
           },
           "elapsed_source": {
             "type": "string",
-            "description": "Источник оценки: `hub_request_registered` или `unknown`."
+            "description": "Источник оценки: `hub_monotonic` или `unknown`."
           },
           "last": {
             "oneOf": [
               {
                 "$ref": "#/components/schemas/RunView",
-                "description": "Последняя завершённая операция обновлялки."
+                "description": "Последний завершённый ход именно этой заявки, если он наблюдён."
               },
               {
                 "type": "null"
@@ -20847,11 +20847,15 @@
             "description": "Время этого чтения на хабе, RFC 3339."
           },
           "request_id": {
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Идентификатор заявки; `null` у старой записи только с `run_id`."
           },
           "requested_at": {
             "type": "string",
-            "description": "Время регистрации заявки на хабе, RFC 3339."
+            "description": "Время записи заявки на хабе, RFC 3339."
           },
           "reserved_run_id": {
             "type": [
@@ -20866,7 +20870,7 @@
               "null"
             ],
             "format": "int64",
-            "description": "Ревизия записи обновлялки для этого хода; `null`, пока ход не наблюдён.",
+            "description": "Ревизия наблюдённого хода именно этой заявки; чужая ревизия не подставляется.",
             "minimum": 0
           },
           "run_id": {
@@ -20878,11 +20882,14 @@
           },
           "state": {
             "type": "string",
-            "description": "Состояние связи: `reserved`, `pending`, `confirmed` или `ambiguous`."
+            "description": "Состояние связи: `reserved`, `refused`, `dispatching`, `pending`, `confirmed` или `ambiguous`."
           },
           "version": {
-            "type": "string",
-            "description": "Неизменная цель исходной заявки."
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Неизменная цель исходной заявки; `null` у старой записи без намерения."
           }
         }
       },

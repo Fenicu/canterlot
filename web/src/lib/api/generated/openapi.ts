@@ -3349,30 +3349,31 @@ export interface components {
             current?: components["schemas"]["RunView"] | null;
             /**
              * Format: int64
-             * @description Нижняя оценка прошедшего времени с регистрации заявки, секунды.
+             * @description Оценка ожидания по монотонной шкале того же процесса; `null`, если интервал неизвестен.
              */
-            elapsed_seconds: number;
-            /** @description Источник оценки: `hub_request_registered` или `unknown`. */
+            elapsed_seconds?: number | null;
+            /** @description Источник оценки: `hub_monotonic` или `unknown`. */
             elapsed_source: string;
             last?: components["schemas"]["RunView"] | null;
             /** @description Время этого чтения на хабе, RFC 3339. */
             observed_at: string;
-            request_id: string;
-            /** @description Время регистрации заявки на хабе, RFC 3339. */
+            /** @description Идентификатор заявки; `null` у старой записи только с `run_id`. */
+            request_id?: string | null;
+            /** @description Время записи заявки на хабе, RFC 3339. */
             requested_at: string;
             /** @description Номер хода, выделенный при регистрации заявки, в том числе до подтверждения. */
             reserved_run_id?: string | null;
             /**
              * Format: int64
-             * @description Ревизия записи обновлялки для этого хода; `null`, пока ход не наблюдён.
+             * @description Ревизия наблюдённого хода именно этой заявки; чужая ревизия не подставляется.
              */
             revision?: number | null;
             /** @description Подтверждённый номер хода; `null`, пока связь не подтверждена. */
             run_id?: string | null;
-            /** @description Состояние связи: `reserved`, `pending`, `confirmed` или `ambiguous`. */
+            /** @description Состояние связи: `reserved`, `refused`, `dispatching`, `pending`, `confirmed` или `ambiguous`. */
             state: string;
-            /** @description Неизменная цель исходной заявки. */
-            version: string;
+            /** @description Неизменная цель исходной заявки; `null` у старой записи без намерения. */
+            version?: string | null;
         };
         /** @description Ответ `POST /api/v1/hub-release/apply`: заведённый ход обновления. */
         ApplyView: {
