@@ -184,7 +184,7 @@ async fn projected_credits(pool: &PgPool, hub: &TestHub, account: &str) -> Optio
     .and_then(|c| c.reset_count)
 }
 
-async fn stored_credits(pool: &PgPool, peer: &Peer) -> (i64, DateTime<Utc>) {
+async fn stored_credits(pool: &PgPool, peer: &Peer) -> (i32, DateTime<Utc>) {
     sqlx::query_as(
         "select reset_count,observed_at from provider_credits where machine_id=$1 and provider=$2",
     )
