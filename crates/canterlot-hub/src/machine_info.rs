@@ -904,7 +904,9 @@ pub async fn apply_report_with_origin(
     })
     .await?;
     if let (Some(registry), Some(connection_id)) = (&published_registry, origin_connection_id) {
-        let _ = registry.set_report_scope(machine_id, connection_id, result.2);
+        let _ = registry
+            .set_report_scope(machine_id, connection_id, result.2)
+            .await;
     }
     drop(apply_guard);
     if result.1 {

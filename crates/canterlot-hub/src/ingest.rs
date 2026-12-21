@@ -4088,6 +4088,137 @@ async fn resolve_limit_account(
     }
 }
 
+type ReportObservation = (crate::limits::Observation, bool);
+type ReportAbsence = (String, String, chrono::DateTime<chrono::Utc>);
+type ReportPlan = (String, String, String, chrono::DateTime<chrono::Utc>);
+type ReportCredential = (
+    String,
+    chrono::DateTime<chrono::Utc>,
+    chrono::DateTime<chrono::Utc>,
+);
+type ReportCredits = (
+    String,
+    canterlot_proto::worker::v1::ProviderCredits,
+    chrono::DateTime<chrono::Utc>,
+);
+
+#[derive(Default)]
+struct RawLimitsReport {
+    observations: Vec<ReportObservation>,
+    absences: Vec<ReportAbsence>,
+    plans: Vec<ReportPlan>,
+    credentials: Vec<ReportCredential>,
+    credits: Vec<ReportCredits>,
+}
+
+#[derive(Default)]
+struct StampedLimitsReport {
+    observations: Vec<ReportObservation>,
+    absences: Vec<ReportAbsence>,
+    plans: Vec<ReportPlan>,
+    credentials: Vec<ReportCredential>,
+    credits: Vec<ReportCredits>,
+    machine_pairs: Vec<(String, String)>,
+}
+
+/// Назначает каждую пару по текущей подтверждённой области соединения. Повторяется
+/// после каждого ожидания блокировки: спорная или снятая пара не должна попасть в
+/// проекцию, а независимые факты того же отчёта остаются.
+async fn stamp_limits_report(
+    conn: &mut PgConnection,
+    machine_id: Uuid,
+    live: &LiveLimitsScope,
+    raw: &RawLimitsReport,
+) -> Result<StampedLimitsReport, sqlx::Error> {
+    use crate::limits;
+    let mut out = StampedLimitsReport::default();
+    for (observation, mapped) in &raw.observations {
+        let Some(account) = resolve_limit_account(
+            &mut *conn,
+            machine_id,
+            &observation.provider,
+            &observation.account,
+            live,
+        )
+        .await?
+        else {
+            continue;
+        };
+        let mut observation = observation.clone();
+        observation.account = account;
+        out.observations.push((observation, *mapped));
+    }
+    for (provider, account, at) in &raw.absences {
+        let Some(account) =
+            resolve_limit_account(&mut *conn, machine_id, provider, account, live).await?
+        else {
+            continue;
+        };
+        out.absences.push((provider.clone(), account, *at));
+    }
+    for (provider, account, name, at) in &raw.plans {
+        let Some(account) =
+            resolve_limit_account(&mut *conn, machine_id, provider, account, live).await?
+        else {
+            continue;
+        };
+        out.plans
+            .push((provider.clone(), account, name.clone(), *at));
+    }
+    let mut metadata_providers = std::collections::BTreeSet::new();
+    for (provider, _, _) in &raw.credentials {
+        if limits::known_provider(provider) {
+            metadata_providers.insert(provider.clone());
+        }
+    }
+    for (provider, _, _) in &raw.credits {
+        if limits::known_provider(provider) {
+            metadata_providers.insert(provider.clone());
+        }
+    }
+    let mut allowed_accounts: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    match live {
+        LiveLimitsScope::Rejected => {}
+        LiveLimitsScope::Legacy => {
+            for provider in metadata_providers {
+                let accounts = limits::machine_accounts(&mut *conn, machine_id, &provider).await?;
+                allowed_accounts.insert(provider, accounts);
+            }
+        }
+        LiveLimitsScope::Scoped(scope) => {
+            for provider in metadata_providers {
+                let accounts = scope.report_accounts(&provider);
+                if !accounts.is_empty() {
+                    allowed_accounts.insert(provider, accounts);
+                }
+            }
+        }
+    }
+    for (provider, expires_at, observed_at) in &raw.credentials {
+        if let Some(accounts) = allowed_accounts.get(provider) {
+            out.credentials
+                .push((provider.clone(), *expires_at, *observed_at));
+            for account in accounts {
+                out.machine_pairs.push((provider.clone(), account.clone()));
+            }
+        }
+    }
+    for (provider, report, observed_at) in &raw.credits {
+        if let Some(accounts) = allowed_accounts.get(provider) {
+            out.credits
+                .push((provider.clone(), report.clone(), *observed_at));
+            for account in accounts {
+                out.machine_pairs.push((provider.clone(), account.clone()));
+            }
+        }
+    }
+    out.machine_pairs.sort();
+    out.machine_pairs.dedup();
+    // Держим импорт Window используемым в этом модуле до переноса ниже.
+    Ok(out)
+}
+
 impl Ingest {
     async fn apply_limits_report(
         &self,
@@ -4096,10 +4227,9 @@ impl Ingest {
         report: canterlot_proto::worker::v1::LimitsReport,
     ) -> Result<(), tonic::Status> {
         use crate::limits::{self, DataConfidence, Observation, ObservationSource, Window};
-        let mut observations = Vec::new();
         let now = chrono::Utc::now();
-        let live_registry = self.registry.clone();
-        let live_scope = live_limits_scope(self.registry.as_ref(), machine_id, connection_id);
+        let registry = self.registry.clone();
+        let mut raw_observations: Vec<ReportObservation> = Vec::new();
         for f in report.observations {
             let Ok(window) = Window::from_proto(f.window) else {
                 continue;
@@ -4117,10 +4247,9 @@ impl Ingest {
                 .registry
                 .as_ref()
                 .and_then(|r| r.to_hub_time(machine_id, f.observed_machine_ms));
-            observations.push((
+            raw_observations.push((
                 Observation {
                     provider: f.provider,
-                    // Метка воркера как пришла; пустую хаб разбирает в транзакции (`fact_account`).
                     account: f.account,
                     window,
                     used_permille: used,
@@ -4135,9 +4264,8 @@ impl Ingest {
                 at.is_some(),
             ));
         }
-        observations.sort_by(|(a, _), (b, _)| a.provider.cmp(&b.provider));
-        // Отсутствие окна принимается только со сверенными часами: без них не понять, не устарел ли отчёт.
-        let absences: Vec<(String, String, chrono::DateTime<chrono::Utc>)> = report
+        raw_observations.sort_by(|(a, _), (b, _)| a.provider.cmp(&b.provider));
+        let raw_absences: Vec<ReportAbsence> = report
             .absent
             .into_iter()
             .filter(|a| a.window == canterlot_proto::worker::v1::LimitWindow::FiveHour as i32)
@@ -4149,12 +4277,7 @@ impl Ingest {
                 Some((a.provider, a.account, at))
             })
             .collect();
-        // Даты конца входа опрос может принести наравне с окнами: тот же отчёт, та же дата.
-        let credentials: Vec<(
-            String,
-            chrono::DateTime<chrono::Utc>,
-            chrono::DateTime<chrono::Utc>,
-        )> = report
+        let raw_credentials: Vec<ReportCredential> = report
             .credentials
             .into_iter()
             .filter_map(|c| {
@@ -4167,9 +4290,7 @@ impl Ingest {
                 Some((c.provider, expires, at))
             })
             .collect();
-        // Названия тарифов: негодные отбрасываются сразу, предлагает ли машина провайдера,
-        // решается в транзакции.
-        let plans: Vec<(String, String, String, chrono::DateTime<chrono::Utc>)> = report
+        let raw_plans: Vec<ReportPlan> = report
             .plans
             .into_iter()
             .filter_map(|p| {
@@ -4182,14 +4303,7 @@ impl Ingest {
                 Some((p.provider, p.account, name, at))
             })
             .collect();
-        let pool = self.pool.clone();
-        let limits = self.limits.clone();
-        // Сбросы лимитов опрос приносит наравне с окнами: тот же отчёт.
-        let credits: Vec<(
-            String,
-            canterlot_proto::worker::v1::ProviderCredits,
-            chrono::DateTime<chrono::Utc>,
-        )> = report
+        let raw_credits: Vec<ReportCredits> = report
             .provider_credits
             .into_iter()
             .filter(|c| limits::known_provider(&c.provider))
@@ -4202,324 +4316,251 @@ impl Ingest {
                 (c.provider.clone(), c, at)
             })
             .collect();
-        let has_credentials = !credentials.is_empty();
-        let outcome = crate::db::in_tx(&pool, move |conn| {
-            Box::pin(async move {
-                let live_scope = &live_scope;
-                let live_refresh = (connection_id.is_some() && live_registry.is_some())
-                    .then_some((&live_registry, connection_id));
-                let owner: Uuid = sqlx::query_scalar("select owner_id from machines where id=$1")
-                    .bind(machine_id)
-                    .fetch_one(&mut *conn)
-                    .await?;
-                // Учётную запись каждого факта называет воркер. Пустая метка — старый воркер:
-                // `owner`, если машина не объявила для провайдера другую, иначе факт отбрасывается.
-                // Подписка без своего харнесса принимается, только пока машина её предлагает
-                // и только по окнам из реестра.
-                let offered = limits::offerings(&mut *conn, None, Some(machine_id)).await?;
-                let accepts = |provider: &str| {
-                    limits::known_provider(provider)
-                        || (limits::has_readings(provider)
-                            && offered.iter().any(|o| o.provider == provider))
-                };
-                let has_window = |provider: &str, window: limits::Window| {
-                    limits::known_provider(provider)
-                        || crate::subscription_registry::by_id(provider)
-                            .is_some_and(|s| s.windows.contains(&window))
-                };
-                let mut stamped = Vec::with_capacity(observations.len());
-                for (mut o, mapped) in observations {
-                    if !accepts(&o.provider)
-                        || !has_window(&o.provider, o.window)
-                        || (!o.account.is_empty()
-                            && !canterlot_proto::limits::valid_account(&o.account))
-                    {
-                        continue;
-                    }
-                    let Some(account) = resolve_limit_account(
-                        &mut *conn,
-                        machine_id,
-                        &o.provider,
-                        &o.account,
-                        live_scope,
-                    )
-                    .await?
-                    else {
-                        continue;
+        let mut raw = RawLimitsReport {
+            observations: raw_observations,
+            absences: raw_absences,
+            plans: raw_plans,
+            credentials: raw_credentials,
+            credits: raw_credits,
+        };
+        let pool = self.pool.clone();
+        let limits_config = self.limits.clone();
+        let mut tx = crate::db::begin(&pool)
+            .await
+            .map_err(|_| tonic::Status::internal("limits_report_database"))?;
+        let outcome: Result<
+            (
+                BTreeSet<(String, String, Window)>,
+                u64,
+                bool,
+                Option<tokio::sync::OwnedMutexGuard<()>>,
+            ),
+            sqlx::Error,
+        > = async {
+            let conn: &mut PgConnection = &mut tx;
+            let owner: Uuid = sqlx::query_scalar("select owner_id from machines where id=$1")
+                .bind(machine_id)
+                .fetch_one(&mut *conn)
+                .await?;
+            let offered = limits::offerings(&mut *conn, None, Some(machine_id)).await?;
+            let accepts = |provider: &str| {
+                limits::known_provider(provider)
+                    || (limits::has_readings(provider)
+                        && offered.iter().any(|o| o.provider == provider))
+            };
+            let has_window = |provider: &str, window: Window| {
+                limits::known_provider(provider)
+                    || crate::subscription_registry::by_id(provider)
+                        .is_some_and(|s| s.windows.contains(&window))
+            };
+            raw.observations.retain(|(o, _)| {
+                accepts(&o.provider)
+                    && has_window(&o.provider, o.window)
+                    && (o.account.is_empty() || canterlot_proto::limits::valid_account(&o.account))
+            });
+            raw.absences.retain(|(provider, account, _)| {
+                accepts(provider)
+                    && has_window(provider, Window::FiveHour)
+                    && (account.is_empty() || canterlot_proto::limits::valid_account(account))
+            });
+            raw.plans.retain(|(provider, account, _, _)| {
+                limits::has_readings(provider)
+                    && offered.iter().any(|o| o.provider == *provider)
+                    && (account.is_empty() || canterlot_proto::limits::valid_account(account))
+            });
+            raw.credentials
+                .retain(|(provider, _, _)| limits::known_provider(provider));
+            raw.credits
+                .retain(|(provider, _, _)| limits::known_provider(provider));
+
+            let initial_scope = live_limits_scope(registry.as_ref(), machine_id, connection_id);
+            let initial = stamp_limits_report(&mut *conn, machine_id, &initial_scope, &raw).await?;
+            let mut providers: BTreeSet<(String, String)> = BTreeSet::new();
+            for (o, _) in &initial.observations {
+                providers.insert((o.provider.clone(), o.account.clone()));
+            }
+            for (provider, account, _) in &initial.absences {
+                providers.insert((provider.clone(), account.clone()));
+            }
+            for (provider, account, _, _) in &initial.plans {
+                providers.insert((provider.clone(), account.clone()));
+            }
+            for (provider, account) in &initial.machine_pairs {
+                providers.insert((provider.clone(), account.clone()));
+            }
+            for (provider, account) in &providers {
+                limits::lock_provider(&mut *conn, provider, account).await?;
+            }
+
+            let scope_after_providers =
+                live_limits_scope(registry.as_ref(), machine_id, connection_id);
+            let after_providers =
+                stamp_limits_report(&mut *conn, machine_id, &scope_after_providers, &raw).await?;
+            let weekly_pairs: BTreeSet<(String, String)> = after_providers
+                .observations
+                .iter()
+                .filter(|(o, _)| o.window == Window::Weekly)
+                .map(|(o, _)| (o.provider.clone(), o.account.clone()))
+                .collect();
+            limits::lock_limit_pair_advisories_in_tx(&mut *conn, owner, &weekly_pairs).await?;
+
+            let scope_after_advisory =
+                live_limits_scope(registry.as_ref(), machine_id, connection_id);
+            let _ =
+                stamp_limits_report(&mut *conn, machine_id, &scope_after_advisory, &raw).await?;
+
+            let gate = match (&registry, connection_id) {
+                (Some(reg), Some(conn_id)) => {
+                    let Some(gate) = reg.lock_authority(machine_id, conn_id).await else {
+                        return Ok((BTreeSet::new(), 0, false, None));
                     };
-                    o.account = account;
-                    stamped.push((o, mapped));
+                    Some(gate)
                 }
-                let mut observations = stamped;
-                let mut stamped_absences = Vec::with_capacity(absences.len());
-                for (provider, account, at) in absences {
-                    if !accepts(&provider)
-                        || !has_window(&provider, limits::Window::FiveHour)
-                        || (!account.is_empty()
-                            && !canterlot_proto::limits::valid_account(&account))
-                    {
-                        continue;
-                    }
-                    let Some(account) = resolve_limit_account(
-                        &mut *conn, machine_id, &provider, &account, live_scope,
-                    )
-                    .await?
-                    else {
-                        continue;
-                    };
-                    stamped_absences.push((provider, account, at));
-                }
-                let mut absences = stamped_absences;
-                // Тариф принимается только за то, что машина предлагает; учётная запись — по тому
-                // же правилу, что у показаний.
-                let mut stamped_plans = Vec::with_capacity(plans.len());
-                for (provider, account, name, at) in plans {
-                    if !limits::has_readings(&provider)
-                        || !offered.iter().any(|o| o.provider == provider)
-                        || (!account.is_empty()
-                            && !canterlot_proto::limits::valid_account(&account))
-                    {
-                        continue;
-                    }
-                    let Some(account) = resolve_limit_account(
-                        &mut *conn, machine_id, &provider, &account, live_scope,
-                    )
-                    .await?
-                    else {
-                        continue;
-                    };
-                    stamped_plans.push((provider, account, name, at));
-                }
-                let mut plans = stamped_plans;
-                // Даты входа и сбросы машины относятся к её собственным учётным записям.
-                let mut machine_pairs: Vec<(String, String)> = Vec::new();
-                for provider in credentials
-                    .iter()
-                    .map(|(provider, _, _)| provider.as_str())
-                    .chain(credits.iter().map(|(provider, _, _)| provider.as_str()))
-                    .filter(|provider| limits::known_provider(provider))
-                    .collect::<BTreeSet<_>>()
+                _ => None,
+            };
+            let final_scope = live_limits_scope(registry.as_ref(), machine_id, connection_id);
+            let final_report =
+                stamp_limits_report(&mut *conn, machine_id, &final_scope, &raw).await?;
+            let mut changed = BTreeSet::new();
+            let mut unmapped = 0_u64;
+            for (o, mapped) in &final_report.observations {
+                if crate::quota_lifecycle::is_named_pair_in_tx(
+                    &mut *conn,
+                    owner,
+                    &o.provider,
+                    &o.account,
+                )
+                .await?
                 {
-                    for account in
-                        limits::machine_accounts(&mut *conn, machine_id, provider).await?
-                    {
-                        machine_pairs.push((provider.to_owned(), account));
-                    }
+                    continue;
                 }
-                let providers: BTreeSet<(&str, &str)> = observations
-                    .iter()
-                    .map(|(o, _)| (o.provider.as_str(), o.account.as_str()))
-                    .chain(
-                        absences
-                            .iter()
-                            .map(|(provider, account, _)| (provider.as_str(), account.as_str())),
-                    )
-                    .chain(
-                        machine_pairs
-                            .iter()
-                            .map(|(provider, account)| (provider.as_str(), account.as_str())),
-                    )
-                    .chain(
-                        plans
-                            .iter()
-                            .map(|(provider, account, _, _)| (provider.as_str(), account.as_str())),
-                    )
-                    .collect();
-                for (provider, account) in providers {
-                    limits::lock_provider(&mut *conn, provider, account).await?;
+                let recorded = limits::record_in_tx_prelocked(
+                    &mut *conn,
+                    owner,
+                    o,
+                    now,
+                    &limits_config,
+                    *mapped,
+                    Uuid::now_v7(),
+                )
+                .await?;
+                if recorded.provider_changed || recorded.refreshed {
+                    changed.insert((o.provider.clone(), o.account.clone(), o.window));
                 }
-                if let Some((registry, Some(connection_id))) = live_refresh {
-                    let refreshed =
-                        live_limits_scope(registry.as_ref(), machine_id, Some(connection_id));
-                    let recheck = |provider: &str, account: &str| -> Option<String> {
-                        match &refreshed {
-                            LiveLimitsScope::Legacy => Some(account.to_owned()),
-                            LiveLimitsScope::Rejected => None,
-                            LiveLimitsScope::Scoped(scope) if scope.allows_legacy_db_fallback() => {
-                                Some(account.to_owned())
-                            }
-                            LiveLimitsScope::Scoped(scope) => scope
-                                .resolve_report_account(provider, account)
-                                .filter(|resolved| {
-                                    canterlot_proto::limits::valid_account(resolved)
-                                }),
-                        }
-                    };
-                    observations = observations
-                        .into_iter()
-                        .filter_map(|(mut o, mapped)| {
-                            o.account = recheck(&o.provider, &o.account)?;
-                            Some((o, mapped))
-                        })
-                        .collect();
-                    absences = absences
-                        .into_iter()
-                        .filter_map(|(provider, account, at)| {
-                            let account = recheck(&provider, &account)?;
-                            Some((provider, account, at))
-                        })
-                        .collect();
-                    plans = plans
-                        .into_iter()
-                        .filter_map(|(provider, account, name, at)| {
-                            let account = recheck(&provider, &account)?;
-                            Some((provider, account, name, at))
-                        })
-                        .collect();
+                if !mapped {
+                    unmapped += 1;
                 }
-                let weekly_pairs: BTreeSet<(String, String)> = observations
-                    .iter()
-                    .filter(|(o, _)| o.window == limits::Window::Weekly)
-                    .map(|(o, _)| (o.provider.clone(), o.account.clone()))
-                    .collect();
-                limits::lock_limit_pair_advisories_in_tx(&mut *conn, owner, &weekly_pairs).await?;
-                let mut changed = BTreeSet::new();
-                let mut unmapped = 0_u64;
-                for (o, mapped) in observations {
-                    if crate::quota_lifecycle::is_named_pair_in_tx(
-                        &mut *conn,
-                        owner,
-                        &o.provider,
-                        &o.account,
-                    )
-                    .await?
-                    {
-                        continue;
-                    }
-                    let recorded = limits::record_in_tx_prelocked(
-                        &mut *conn,
-                        owner,
-                        &o,
-                        now,
-                        &limits,
-                        mapped,
-                        Uuid::now_v7(),
-                    )
-                    .await?;
-                    if recorded.provider_changed || recorded.refreshed {
-                        changed.insert((o.provider, o.account, o.window));
-                    }
-                    if !mapped {
-                        unmapped += 1;
-                    }
-                }
-                for (provider, report, observed_at) in &credits {
-                    if limits::record_credits_in_tx(
-                        &mut *conn,
-                        machine_id,
-                        provider,
-                        report,
-                        *observed_at,
-                        now,
-                    )
-                    .await?
-                    {
-                        // Обновление показа ждёт события лимитов; окно-носитель — недельное.
-                        // Сбросы машины видны в строках её учётных записей этого провайдера.
-                        for (pair_provider, account) in &machine_pairs {
-                            if pair_provider == provider {
-                                changed.insert((
-                                    provider.clone(),
-                                    account.clone(),
-                                    limits::Window::Weekly,
-                                ));
-                            }
+            }
+            for (provider, report, observed_at) in &final_report.credits {
+                if limits::record_credits_in_tx(
+                    &mut *conn,
+                    machine_id,
+                    provider,
+                    report,
+                    *observed_at,
+                    now,
+                )
+                .await?
+                {
+                    for (pair_provider, account) in &final_report.machine_pairs {
+                        if pair_provider == provider {
+                            changed.insert((provider.clone(), account.clone(), Window::Weekly));
                         }
                     }
                 }
-                // Тариф пишется до событий, чтобы они несли новое название. Своего окна у него
-                // нет: о смене сообщают все окна пары, по которым есть данные.
-                for (provider, account, name, observed_at) in &plans {
-                    if crate::quota_lifecycle::is_named_pair_in_tx(
-                        &mut *conn, owner, provider, account,
-                    )
+            }
+            for (provider, account, name, observed_at) in &final_report.plans {
+                if crate::quota_lifecycle::is_named_pair_in_tx(&mut *conn, owner, provider, account)
                     .await?
-                    {
-                        continue;
-                    }
-                    if limits::record_plan_in_tx(
-                        &mut *conn,
-                        provider,
-                        account,
-                        name,
-                        *observed_at,
-                        now,
-                    )
+                {
+                    continue;
+                }
+                if limits::record_plan_in_tx(&mut *conn, provider, account, name, *observed_at, now)
                     .await?
-                    {
-                        for window in [
-                            limits::Window::FiveHour,
-                            limits::Window::Weekly,
-                            limits::Window::Monthly,
-                            limits::Window::WeeklyFable,
-                        ] {
-                            changed.insert((provider.clone(), account.clone(), window));
-                        }
+                {
+                    for window in [
+                        Window::FiveHour,
+                        Window::Weekly,
+                        Window::Monthly,
+                        Window::WeeklyFable,
+                    ] {
+                        changed.insert((provider.clone(), account.clone(), window));
                     }
                 }
-                for (provider, account, window) in &changed {
-                    limits::emit_changed(
-                        &mut *conn,
-                        owner,
-                        provider,
-                        account,
-                        *window,
-                        Uuid::now_v7(),
-                    )
-                    .await?;
-                }
-                for (provider, account, at) in absences {
-                    if crate::quota_lifecycle::is_named_pair_in_tx(
-                        &mut *conn, owner, &provider, &account,
-                    )
+            }
+            for (provider, account, window) in &changed {
+                limits::emit_changed(
+                    &mut *conn,
+                    owner,
+                    provider,
+                    account,
+                    *window,
+                    Uuid::now_v7(),
+                )
+                .await?;
+            }
+            for (provider, account, at) in &final_report.absences {
+                if crate::quota_lifecycle::is_named_pair_in_tx(&mut *conn, owner, provider, account)
                     .await?
-                    {
-                        continue;
-                    }
-                    limits::record_absence_in_tx(
-                        &mut *conn,
-                        owner,
-                        &provider,
-                        &account,
-                        limits::Window::FiveHour,
-                        at,
-                        Uuid::now_v7(),
-                    )
-                    .await?;
+                {
+                    continue;
                 }
-                for (provider, expires_at, observed_at) in &credentials {
-                    if limits::known_provider(provider) {
-                        limits::record_credential_in_tx(
-                            &mut *conn,
-                            machine_id,
-                            provider,
-                            *expires_at,
-                            *observed_at,
-                            now,
-                        )
-                        .await?;
-                    }
-                }
-                if unmapped > 0 {
-                    events::append(
-                        &mut *conn,
-                        NewEvent {
-                            scope: Scope::Conversations { owner_id: owner },
-                            kind: "limit_observation_unmapped",
-                            conversation_id: None,
-                            execution_id: None,
-                            payload: json!({"machine_id":machine_id,"count":unmapped}),
-                            correlation_id: Uuid::now_v7(),
-                        },
-                    )
-                    .await?;
-                }
-                Ok::<_, sqlx::Error>((changed, unmapped))
-            })
-        })
+                limits::record_absence_in_tx(
+                    &mut *conn,
+                    owner,
+                    provider,
+                    account,
+                    Window::FiveHour,
+                    *at,
+                    Uuid::now_v7(),
+                )
+                .await?;
+            }
+            for (provider, expires_at, observed_at) in &final_report.credentials {
+                limits::record_credential_in_tx(
+                    &mut *conn,
+                    machine_id,
+                    provider,
+                    *expires_at,
+                    *observed_at,
+                    now,
+                )
+                .await?;
+            }
+            if unmapped > 0 {
+                events::append(
+                    &mut *conn,
+                    NewEvent {
+                        scope: Scope::Conversations { owner_id: owner },
+                        kind: "limit_observation_unmapped",
+                        conversation_id: None,
+                        execution_id: None,
+                        payload: json!({"machine_id":machine_id,"count":unmapped}),
+                        correlation_id: Uuid::now_v7(),
+                    },
+                )
+                .await?;
+            }
+            let has_credentials = !final_report.credentials.is_empty();
+            Ok((changed, unmapped, has_credentials, gate))
+        }
         .await;
-        let (changed, unmapped) =
-            outcome.map_err(|_| tonic::Status::internal("limits_report_database"))?;
+        let (changed, unmapped, has_credentials, gate) = match outcome {
+            Ok(value) => value,
+            Err(error) => {
+                let _ = tx.rollback().await;
+                return Err(match error {
+                    sqlx::Error::InvalidArgument(_) => {
+                        tonic::Status::invalid_argument("limits_report_invalid")
+                    }
+                    _ => tonic::Status::internal("limits_report_database"),
+                });
+            }
+        };
+        tx.commit()
+            .await
+            .map_err(|_| tonic::Status::internal("limits_report_database"))?;
+        drop(gate);
         crate::scheduler::notify_pool(&self.pool);
         if has_credentials
             && let Err(error) = crate::notify::credential_expiry_sweep(&self.pool).await
@@ -4561,7 +4602,7 @@ impl crate::grpc::Ingest for Ingest {
             })
     }
 
-    async fn machine_report(
+    async fn machine_report_commit(
         &self,
         machine_id: Uuid,
         connection_id: Uuid,
@@ -4598,6 +4639,19 @@ impl crate::grpc::Ingest for Ingest {
                 dispatcher.trigger(id);
             }
         }
+        Ok(())
+    }
+
+    async fn machine_report_snapshot(
+        &self,
+        machine_id: Uuid,
+        connection_id: Uuid,
+    ) -> Result<(), tonic::Status> {
+        let owner: Uuid = sqlx::query_scalar("select owner_id from machines where id=$1")
+            .bind(machine_id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|_| tonic::Status::internal("machine_report_database"))?;
         if let Some(registry) = &self.registry
             && registry
                 .legacy_control_channel_for_connection(machine_id, connection_id)
@@ -4605,7 +4659,9 @@ impl crate::grpc::Ingest for Ingest {
         {
             let pushed =
                 crate::limits::push_machine_snapshot(&self.pool, registry, machine_id).await;
-            registry.finish_report_scope_update(machine_id, connection_id);
+            registry
+                .finish_report_scope_update(machine_id, connection_id)
+                .await;
             crate::bus::EventBus::local().publish(
                 &format!("owner:{owner}:conversations"),
                 "limits_providers_changed",
@@ -4615,6 +4671,24 @@ impl crate::grpc::Ingest for Ingest {
         }
         Ok(())
     }
+
+    async fn machine_report(
+        &self,
+        machine_id: Uuid,
+        connection_id: Uuid,
+        report: canterlot_proto::worker::v1::MachineReport,
+    ) -> Result<(), tonic::Status> {
+        <Self as crate::grpc::Ingest>::machine_report_commit(
+            self,
+            machine_id,
+            connection_id,
+            report,
+        )
+        .await?;
+        <Self as crate::grpc::Ingest>::machine_report_snapshot(self, machine_id, connection_id)
+            .await
+    }
+
     async fn machine_metrics(
         &self,
         machine_id: Uuid,

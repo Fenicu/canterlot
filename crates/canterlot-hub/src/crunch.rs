@@ -7,10 +7,7 @@ use std::{
     time::Duration,
 };
 
-use canterlot_proto::{
-    harness,
-    worker::v1::{ControlDown, LimitReached, PollLimits, control_down},
-};
+use canterlot_proto::{harness, worker::v1::LimitReached};
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -7594,46 +7591,18 @@ pub(crate) async fn request_poll_outcome_with_limits(
             PollRequest::NoMachine
         });
     };
-    let Ok(permit) = channel.sender.try_reserve() else {
-        return Ok(if direct_requested {
-            PollRequest::Sent
-        } else {
-            PollRequest::NoMachine
-        });
-    };
-    let claimed: Option<String> = sqlx::query_scalar("insert into limit_polls(provider,account,last_requested_at) values($1,$4,$2) on conflict(provider,account) do update set last_requested_at=excluded.last_requested_at where limit_polls.last_requested_at <= $3 returning provider")
-        .bind(provider).bind(now).bind(now - delta(min_interval)?).bind(account).fetch_optional(pool).await?;
-    if claimed.is_none() {
-        return Ok(if direct_requested {
-            PollRequest::Sent
-        } else {
-            PollRequest::Throttled
-        });
-    }
-    if !limits::legacy_queued_channel_allowed(
+    crate::limits_boundary::dispatch_poll_limits(
         pool,
         registry,
-        channel.machine_id,
-        channel.connection_id,
+        channel,
         provider,
         account,
+        owner_refresh,
+        min_interval,
+        now,
+        direct_requested,
     )
     .await
-    {
-        return Ok(if direct_requested {
-            PollRequest::Sent
-        } else {
-            PollRequest::NoMachine
-        });
-    }
-    permit.send(ControlDown {
-        msg: Some(control_down::Msg::PollLimits(PollLimits {
-            provider: provider.into(),
-            owner_refresh,
-            account: account.into(),
-        })),
-    });
-    Ok(PollRequest::Sent)
 }
 
 pub(crate) struct OwnerPollTarget<'a> {
@@ -7732,46 +7701,18 @@ pub(crate) async fn request_poll_outcome_for_owner_with_limits(
             PollRequest::NoMachine
         });
     };
-    let Ok(permit) = channel.sender.try_reserve() else {
-        return Ok(if direct_requested {
-            PollRequest::Sent
-        } else {
-            PollRequest::NoMachine
-        });
-    };
-    let claimed: Option<String> = sqlx::query_scalar("insert into limit_polls(provider,account,last_requested_at) values($1,$4,$2) on conflict(provider,account) do update set last_requested_at=excluded.last_requested_at where limit_polls.last_requested_at <= $3 returning provider")
-        .bind(provider).bind(now).bind(now - delta(min_interval)?).bind(account).fetch_optional(pool).await?;
-    if claimed.is_none() {
-        return Ok(if direct_requested {
-            PollRequest::Sent
-        } else {
-            PollRequest::Throttled
-        });
-    }
-    if !limits::legacy_queued_channel_allowed(
+    crate::limits_boundary::dispatch_poll_limits(
         pool,
         registry,
-        channel.machine_id,
-        channel.connection_id,
+        channel,
         provider,
         account,
+        owner_refresh,
+        min_interval,
+        now,
+        direct_requested,
     )
     .await
-    {
-        return Ok(if direct_requested {
-            PollRequest::Sent
-        } else {
-            PollRequest::NoMachine
-        });
-    }
-    permit.send(ControlDown {
-        msg: Some(control_down::Msg::PollLimits(PollLimits {
-            provider: provider.into(),
-            owner_refresh,
-            account: account.into(),
-        })),
-    });
-    Ok(PollRequest::Sent)
 }
 
 pub(crate) async fn clear_resume_in_tx(

@@ -1,0 +1,339 @@
+//! Единая граница старых сообщений лимитов: только этот модуль собирает и
+//! ставит в очередь `LimitsSnapshot` и `PollLimits` после проверки адресата.
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use canterlot_proto::{
+    limits::MAX_MESSAGE_BYTES,
+    worker::v1::{ControlDown, LimitObservation, LimitsSnapshot, PollLimits, control_down},
+};
+use chrono::{DateTime, TimeDelta, Utc};
+use prost::Message;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::{
+    limits::{self, ProviderLimits, Window, legacy_go_awaiting_status, legacy_go_snapshot_ready},
+    session::{LegacyControlChannel, Registry},
+};
+
+/// Описание старого кадра лимитов для финальной проверки перед выдачей.
+pub(crate) struct QuotaFrameInfo {
+    pub provider: String,
+    pub account: String,
+    pub snapshot_ok: bool,
+    pub is_snapshot: bool,
+    pub is_poll: bool,
+}
+
+pub(crate) fn quota_frame_info(command: &ControlDown) -> Option<QuotaFrameInfo> {
+    match command.msg.as_ref() {
+        Some(control_down::Msg::LimitsSnapshot(snapshot)) => Some(QuotaFrameInfo {
+            provider: snapshot.provider.clone(),
+            account: snapshot.account.clone(),
+            snapshot_ok: snapshot
+                .current
+                .iter()
+                .all(|o| o.provider == snapshot.provider && o.account == snapshot.account),
+            is_snapshot: true,
+            is_poll: false,
+        }),
+        Some(control_down::Msg::PollLimits(poll)) => Some(QuotaFrameInfo {
+            provider: poll.provider.clone(),
+            account: poll.account.clone(),
+            snapshot_ok: true,
+            is_snapshot: false,
+            is_poll: true,
+        }),
+        _ => None,
+    }
+}
+
+pub(crate) fn snapshot_provider_account(message: &ControlDown) -> Option<(&str, &str)> {
+    match message.msg.as_ref() {
+        Some(control_down::Msg::LimitsSnapshot(snapshot)) => {
+            Some((snapshot.provider.as_str(), snapshot.account.as_str()))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn legacy_go_snapshot_account(command: &ControlDown) -> Option<&str> {
+    let (provider, account) = snapshot_provider_account(command)?;
+    (provider == "opencode" && !account.is_empty()).then_some(account)
+}
+
+// Время наблюдения уходит в часах машины-получателя: часы хаба минус смещение сеанса.
+fn snapshot_message(
+    provider: &str,
+    account: &str,
+    stored: Option<&ProviderLimits>,
+    offset: Option<chrono::Duration>,
+) -> ControlDown {
+    let mut observations = Vec::new();
+    if let Some(p) = stored {
+        for (window, state) in [
+            (Window::FiveHour, &p.five_hour),
+            (Window::Weekly, &p.weekly),
+            (Window::Monthly, &p.monthly),
+            (Window::WeeklyFable, &p.weekly_fable),
+        ] {
+            if let Some(s) = state {
+                let seen = s.observed_at - offset.unwrap_or_default();
+                observations.push(LimitObservation {
+                    provider: provider.into(),
+                    window: window.proto(),
+                    used_permille: u32::from(s.used_permille),
+                    resets_at_ms: s
+                        .resets_at
+                        .map_or(0, |at| at.timestamp_millis().max(0) as u64),
+                    observed_machine_ms: seen.timestamp_millis().max(0) as u64,
+                    data_confidence: p.data_confidence.proto(),
+                    account: account.into(),
+                });
+            }
+        }
+    }
+    ControlDown {
+        msg: Some(control_down::Msg::LimitsSnapshot(LimitsSnapshot {
+            provider: provider.into(),
+            current: observations,
+            weekly_reserve_active: stored.is_some_and(|p| p.weekly_reserve_active),
+            account: account.into(),
+        })),
+    }
+}
+
+/// Начальная синхронизация OpenCode после подтверждения объявления или
+/// восстановления после таймаута: шлёт текущий снимок пары на то же соединение,
+/// если старый путь разрешён и снимок ещё не был поставлен.
+pub(crate) async fn push_confirmed_opencode_snapshot(
+    pool: &PgPool,
+    registry: &Registry,
+    machine_id: Uuid,
+    connection_id: Uuid,
+    account: &str,
+) -> Result<(), sqlx::Error> {
+    let Some(channel) = registry.legacy_control_channel_for_connection(machine_id, connection_id)
+    else {
+        return Ok(());
+    };
+    if !legacy_go_snapshot_ready(&channel, account) {
+        return Ok(());
+    }
+    let stored = limits::stored_provider(pool, "opencode", account).await?;
+    let Some(fresh) = registry.legacy_control_channel_for_connection(machine_id, connection_id)
+    else {
+        return Ok(());
+    };
+    if !legacy_go_snapshot_ready(&fresh, account) {
+        return Ok(());
+    }
+    let message = snapshot_message(
+        "opencode",
+        account,
+        stored.as_ref(),
+        registry.clock_offset(machine_id),
+    );
+    if message.encoded_len() > MAX_MESSAGE_BYTES {
+        return Ok(());
+    }
+    if fresh.sender.try_send(message).is_ok() {
+        registry.mark_legacy_go_snapshot_queued(machine_id, connection_id, account);
+    }
+    Ok(())
+}
+
+/// Снимок состояния пары уходит только подтверждённым прежним адресатам. Полный
+/// канал не отзывает живое соединение: заменяемый снимок можно потерять, не
+/// выдавая недоставленное за отправленное. Перед самой отправкой адрес и
+/// доступность перепроверяются после ожидания чтения пары.
+pub(crate) async fn push_limits_snapshot(
+    pool: &PgPool,
+    registry: &Registry,
+    provider: &str,
+    account: &str,
+) -> Result<usize, sqlx::Error> {
+    let recipients = {
+        let mut conn = pool.acquire().await?;
+        let machines = limits::offering_machines(&mut conn, provider, account).await?;
+        let mut recipients = Vec::new();
+        for machine in machines {
+            let Some(channel) = registry.legacy_control_channel(machine) else {
+                continue;
+            };
+            if limits::legacy_limits_address_allowed(
+                &mut conn, machine, provider, account, &channel,
+            )
+            .await?
+            {
+                recipients.push((machine, channel.connection_id));
+            }
+        }
+        recipients
+    };
+    let stored = limits::stored_provider(pool, provider, account).await?;
+    let mut sent = 0;
+    let mut conn = pool.acquire().await?;
+    for (machine, connection_id) in recipients {
+        let Some(channel) = registry.legacy_control_channel_for_connection(machine, connection_id)
+        else {
+            continue;
+        };
+        if legacy_go_awaiting_status(&channel, provider)
+            || !limits::legacy_limits_address_allowed(
+                &mut conn, machine, provider, account, &channel,
+            )
+            .await?
+        {
+            continue;
+        }
+        let message = snapshot_message(
+            provider,
+            account,
+            stored.as_ref(),
+            registry.clock_offset(machine),
+        );
+        if message.encoded_len() > MAX_MESSAGE_BYTES {
+            return Err(sqlx::Error::InvalidArgument("limits snapshot bound".into()));
+        }
+        match channel.sender.try_send(message) {
+            Ok(()) => {
+                sent += 1;
+                if provider == "opencode" {
+                    registry.mark_legacy_go_snapshot_queued(machine, connection_id, account);
+                }
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                tracing::debug!(
+                    kind = "limits_snapshot_dropped",
+                    provider,
+                    machine_id = %machine,
+                    "control queue full; replaceable limits snapshot dropped"
+                );
+            }
+            Err(_) => {}
+        }
+    }
+    Ok(sent)
+}
+
+pub(crate) async fn push_machine_snapshot(
+    pool: &PgPool,
+    registry: &Registry,
+    machine: Uuid,
+) -> Result<(), sqlx::Error> {
+    let Some(channel) = registry.legacy_control_channel(machine) else {
+        return Ok(());
+    };
+    let Some(scopes) = channel.report_scopes.clone() else {
+        return Ok(());
+    };
+    let connection_id = channel.connection_id;
+    let mut pairs: BTreeSet<(String, String)> = scopes.iter().cloned().collect();
+    let mut messages = Vec::new();
+    while let Some((provider, account)) = pairs.pop_first() {
+        let stored = limits::stored_provider(pool, &provider, &account).await?;
+        let Some(fresh) = registry.legacy_control_channel_for_connection(machine, connection_id)
+        else {
+            return Ok(());
+        };
+        if legacy_go_awaiting_status(&fresh, &provider) {
+            continue;
+        }
+        let mut conn = pool.acquire().await?;
+        if !limits::legacy_limits_address_allowed_inner(
+            &mut conn, machine, &provider, &account, &fresh, true,
+        )
+        .await?
+        {
+            continue;
+        }
+        drop(conn);
+        let message = snapshot_message(
+            &provider,
+            &account,
+            stored.as_ref(),
+            registry.clock_offset(machine),
+        );
+        if message.encoded_len() > MAX_MESSAGE_BYTES {
+            tracing::debug!(
+                kind = "limits_snapshot_dropped",
+                provider = %provider,
+                machine_id = %machine,
+                "limits snapshot exceeds the message bound"
+            );
+            continue;
+        }
+        messages.push(message);
+    }
+    registry
+        .finish_report_scope_update_and_send(machine, connection_id, &scopes, messages)
+        .await;
+    Ok(())
+}
+
+/// Последний фильтр и отправка старого запроса опроса после резервирования
+/// очереди и захвата интервала частоты.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn dispatch_poll_limits(
+    pool: &PgPool,
+    registry: &Registry,
+    channel: LegacyControlChannel,
+    provider: &str,
+    account: &str,
+    owner_refresh: bool,
+    min_interval: Duration,
+    now: DateTime<Utc>,
+    direct_requested: bool,
+) -> Result<crate::crunch::PollRequest, sqlx::Error> {
+    use crate::crunch::PollRequest;
+    let Ok(permit) = channel.sender.try_reserve() else {
+        return Ok(if direct_requested {
+            PollRequest::Sent
+        } else {
+            PollRequest::NoMachine
+        });
+    };
+    let interval = TimeDelta::from_std(min_interval)
+        .map_err(|_| sqlx::Error::InvalidArgument("duration out of range".into()))?;
+    let claimed: Option<String> = sqlx::query_scalar("insert into limit_polls(provider,account,last_requested_at) values($1,$4,$2) on conflict(provider,account) do update set last_requested_at=excluded.last_requested_at where limit_polls.last_requested_at <= $3 returning provider")
+        .bind(provider)
+        .bind(now)
+        .bind(now - interval)
+        .bind(account)
+        .fetch_optional(pool)
+        .await?;
+    if claimed.is_none() {
+        return Ok(if direct_requested {
+            PollRequest::Sent
+        } else {
+            PollRequest::Throttled
+        });
+    }
+    if !limits::legacy_queued_channel_allowed(
+        pool,
+        registry,
+        channel.machine_id,
+        channel.connection_id,
+        provider,
+        account,
+    )
+    .await
+    {
+        return Ok(if direct_requested {
+            PollRequest::Sent
+        } else {
+            PollRequest::NoMachine
+        });
+    }
+    permit.send(ControlDown {
+        msg: Some(control_down::Msg::PollLimits(PollLimits {
+            provider: provider.into(),
+            owner_refresh,
+            account: account.into(),
+        })),
+    });
+    Ok(PollRequest::Sent)
+}

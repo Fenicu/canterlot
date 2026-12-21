@@ -17,13 +17,9 @@ use crate::{
 };
 use canterlot_proto::{
     limits::MAX_MESSAGE_BYTES,
-    worker::v1::{
-        ControlDown, HarnessInfo, LimitDataConfidence, LimitObservation, LimitReached, LimitWindow,
-        LimitsSnapshot, control_down,
-    },
+    worker::v1::{ControlDown, HarnessInfo, LimitDataConfidence, LimitReached, LimitWindow},
 };
 use chrono::{DateTime, NaiveDate, Utc};
-use prost::Message;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{PgConnection, PgPool, Row};
@@ -70,7 +66,7 @@ impl Window {
             _ => Err(sqlx::Error::InvalidArgument("invalid limit window".into())),
         }
     }
-    fn proto(self) -> i32 {
+    pub(crate) fn proto(self) -> i32 {
         match self {
             Self::FiveHour => LimitWindow::FiveHour as i32,
             Self::Weekly => LimitWindow::Weekly as i32,
@@ -112,13 +108,14 @@ impl DataConfidence {
             Self::Estimated => "estimated",
         }
     }
-    fn proto(self) -> i32 {
+    pub(crate) fn proto(self) -> i32 {
         match self {
             Self::Exact => LimitDataConfidence::Exact as i32,
             Self::Estimated => LimitDataConfidence::Estimated as i32,
         }
     }
 }
+#[derive(Clone)]
 pub struct Observation {
     pub provider: String,
     /// Учётная запись провайдера, которой принадлежит показание; ставит воркер.
@@ -2825,7 +2822,7 @@ pub(crate) async fn emit_offered_changed(
     }
     Ok(())
 }
-async fn stored_provider(
+pub(crate) async fn stored_provider(
     pool: &PgPool,
     provider: &str,
     account: &str,
@@ -2836,46 +2833,6 @@ async fn stored_provider(
             .into_iter()
             .next(),
     )
-}
-// Время наблюдения уходит в часах машины-получателя: часы хаба минус смещение сеанса.
-fn snapshot_message(
-    provider: &str,
-    account: &str,
-    stored: Option<&ProviderLimits>,
-    offset: Option<chrono::Duration>,
-) -> ControlDown {
-    let mut observations = Vec::new();
-    if let Some(p) = stored {
-        for (window, state) in [
-            (Window::FiveHour, &p.five_hour),
-            (Window::Weekly, &p.weekly),
-            (Window::Monthly, &p.monthly),
-            (Window::WeeklyFable, &p.weekly_fable),
-        ] {
-            if let Some(s) = state {
-                let seen = s.observed_at - offset.unwrap_or_default();
-                observations.push(LimitObservation {
-                    provider: provider.into(),
-                    window: window.proto(),
-                    used_permille: u32::from(s.used_permille),
-                    resets_at_ms: s
-                        .resets_at
-                        .map_or(0, |at| at.timestamp_millis().max(0) as u64),
-                    observed_machine_ms: seen.timestamp_millis().max(0) as u64,
-                    data_confidence: p.data_confidence.proto(),
-                    account: account.into(),
-                });
-            }
-        }
-    }
-    ControlDown {
-        msg: Some(control_down::Msg::LimitsSnapshot(LimitsSnapshot {
-            provider: provider.into(),
-            current: observations,
-            weekly_reserve_active: stored.is_some_and(|p| p.weekly_reserve_active),
-            account: account.into(),
-        })),
-    }
 }
 fn legacy_testkit_db_fallback(channel: &LegacyControlChannel) -> bool {
     #[cfg(feature = "testkit")]
@@ -2942,7 +2899,7 @@ fn legacy_channel_structure_allowed_inner(
     true
 }
 
-fn legacy_channel_structure_allowed(
+pub(crate) fn legacy_channel_structure_allowed(
     channel: &LegacyControlChannel,
     provider: &str,
     account: &str,
@@ -2950,10 +2907,38 @@ fn legacy_channel_structure_allowed(
     legacy_channel_structure_allowed_inner(channel, provider, account, false)
 }
 
+/// Согласованный OpenCode ещё не получил разрешающий статус: старые снимки и
+/// опросы нельзя выдавать раньше него.
+pub(crate) fn legacy_go_awaiting_status(channel: &LegacyControlChannel, provider: &str) -> bool {
+    provider == "opencode"
+        && channel
+            .capabilities
+            .iter()
+            .any(|capability| capability == CAPABILITY_GO_LEGACY_SUPPRESSION_V1)
+        && !channel.status_allowed
+}
+
+pub(crate) fn legacy_go_snapshot_account(command: &ControlDown) -> Option<&str> {
+    crate::limits_boundary::legacy_go_snapshot_account(command)
+}
+
+pub(crate) fn legacy_go_snapshot_ready(channel: &LegacyControlChannel, account: &str) -> bool {
+    !channel.report_sync_pending
+        && !channel.snapshot_synced
+        && !channel.snapshot_queued
+        && legacy_channel_structure_allowed(channel, "opencode", account)
+        && !legacy_go_awaiting_status(channel, "opencode")
+        && channel.report_scopes.as_ref().is_some_and(|scopes| {
+            scopes
+                .iter()
+                .any(|(provider, known)| provider == "opencode" && known == account)
+        })
+}
+
 /// Единое правило адресата старых снимков и запросов лимитов: текущее соединение,
 /// подтверждённая область отчёта, активный прежний режим пары и для OpenCode
 /// объявленный на этом же соединении адрес, а не общий список видимых пар.
-async fn legacy_limits_address_allowed_inner(
+pub(crate) async fn legacy_limits_address_allowed_inner(
     conn: &mut PgConnection,
     machine_id: Uuid,
     provider: &str,
@@ -2993,7 +2978,7 @@ async fn legacy_limits_address_allowed_inner(
     Ok(true)
 }
 
-async fn legacy_limits_address_allowed(
+pub(crate) async fn legacy_limits_address_allowed(
     conn: &mut PgConnection,
     machine_id: Uuid,
     provider: &str,
@@ -3113,20 +3098,14 @@ pub(crate) async fn legacy_queued_delivery_state(
     connection_id: Uuid,
     command: &ControlDown,
 ) -> LegacyQueuedState {
-    let (provider, account, snapshot_ok) = match command.msg.as_ref() {
-        Some(control_down::Msg::LimitsSnapshot(snapshot)) => (
-            snapshot.provider.as_str(),
-            snapshot.account.as_str(),
-            snapshot
-                .current
-                .iter()
-                .all(|o| o.provider == snapshot.provider && o.account == snapshot.account),
-        ),
-        Some(control_down::Msg::PollLimits(poll)) => {
-            (poll.provider.as_str(), poll.account.as_str(), true)
-        }
-        _ => return LegacyQueuedState::Deliver,
+    let Some(frame) = crate::limits_boundary::quota_frame_info(command) else {
+        return LegacyQueuedState::Deliver;
     };
+    let (provider, account, snapshot_ok) = (
+        frame.provider.as_str(),
+        frame.account.as_str(),
+        frame.snapshot_ok,
+    );
     let Some(channel) = registry.legacy_control_channel_for_connection(machine_id, connection_id)
     else {
         return LegacyQueuedState::Drop;
@@ -3137,9 +3116,10 @@ pub(crate) async fn legacy_queued_delivery_state(
     if !snapshot_ok || !legacy_channel_structure_allowed(&channel, provider, account) {
         return LegacyQueuedState::Drop;
     }
-    if matches!(command.msg.as_ref(), Some(control_down::Msg::PollLimits(_)))
-        && channel.availability != Availability::Available
-    {
+    if frame.is_snapshot && legacy_go_awaiting_status(&channel, provider) {
+        return LegacyQueuedState::Pending;
+    }
+    if frame.is_poll && channel.availability != Availability::Available {
         return LegacyQueuedState::Drop;
     }
     if provider != "opencode" {
@@ -3177,7 +3157,7 @@ pub(crate) async fn legacy_queued_delivery_state(
     }
     if legacy_channel_structure_allowed(&fresh, provider, account)
         && (provider != "opencode"
-            || !matches!(command.msg.as_ref(), Some(control_down::Msg::PollLimits(_)))
+            || !frame.is_poll
             || fresh.availability == Availability::Available)
     {
         LegacyQueuedState::Deliver
@@ -3196,160 +3176,33 @@ pub(crate) async fn push_confirmed_opencode_snapshot(
     connection_id: Uuid,
     account: &str,
 ) -> Result<(), sqlx::Error> {
-    let ready = |channel: &LegacyControlChannel| {
-        !channel.report_sync_pending
-            && !channel.snapshot_synced
-            && legacy_channel_structure_allowed(channel, "opencode", account)
-            && channel.report_scopes.as_ref().is_some_and(|scopes| {
-                scopes
-                    .iter()
-                    .any(|(provider, known)| provider == "opencode" && known == account)
-            })
-    };
-    let Some(channel) = registry.legacy_control_channel_for_connection(machine_id, connection_id)
-    else {
-        return Ok(());
-    };
-    if !ready(&channel) {
-        return Ok(());
-    }
-    let stored = stored_provider(pool, "opencode", account).await?;
-    let Some(fresh) = registry.legacy_control_channel_for_connection(machine_id, connection_id)
-    else {
-        return Ok(());
-    };
-    if !ready(&fresh) {
-        return Ok(());
-    }
-    let message = snapshot_message(
-        "opencode",
+    crate::limits_boundary::push_confirmed_opencode_snapshot(
+        pool,
+        registry,
+        machine_id,
+        connection_id,
         account,
-        stored.as_ref(),
-        registry.clock_offset(machine_id),
-    );
-    if message.encoded_len() > MAX_MESSAGE_BYTES {
-        return Ok(());
-    }
-    if fresh.sender.try_send(message).is_ok() {
-        registry.mark_legacy_go_snapshot_synced(machine_id, connection_id, account);
-    }
-    Ok(())
+    )
+    .await
 }
 
-/// Снимок состояния пары уходит только подтверждённым прежним адресатам. Полный
-/// канал не отзывает живое соединение: заменяемый снимок можно потерять, не
-/// выдавая недоставленное за отправленное. Перед самой отправкой адрес и
-/// доступность перепроверяются после ожидания чтения пары.
+/// Снимок состояния пары уходит только подтверждённым прежним адресатам через
+/// единую границу старых сообщений лимитов.
 pub async fn push_limits_snapshot(
     pool: &PgPool,
     registry: &Registry,
     provider: &str,
     account: &str,
 ) -> Result<usize, sqlx::Error> {
-    let recipients = {
-        let mut conn = pool.acquire().await?;
-        let machines = offering_machines(&mut conn, provider, account).await?;
-        let mut recipients = Vec::new();
-        for machine in machines {
-            let Some(channel) = registry.legacy_control_channel(machine) else {
-                continue;
-            };
-            if legacy_limits_address_allowed(&mut conn, machine, provider, account, &channel)
-                .await?
-            {
-                recipients.push((machine, channel.connection_id));
-            }
-        }
-        recipients
-    };
-    let stored = stored_provider(pool, provider, account).await?;
-    let mut sent = 0;
-    let mut conn = pool.acquire().await?;
-    for (machine, connection_id) in recipients {
-        let Some(channel) = registry.legacy_control_channel_for_connection(machine, connection_id)
-        else {
-            continue;
-        };
-        if !legacy_limits_address_allowed(&mut conn, machine, provider, account, &channel).await? {
-            continue;
-        }
-        let message = snapshot_message(
-            provider,
-            account,
-            stored.as_ref(),
-            registry.clock_offset(machine),
-        );
-        if message.encoded_len() > MAX_MESSAGE_BYTES {
-            return Err(sqlx::Error::InvalidArgument("limits snapshot bound".into()));
-        }
-        match channel.sender.try_send(message) {
-            Ok(()) => {
-                sent += 1;
-                if provider == "opencode" {
-                    registry.mark_legacy_go_snapshot_synced(machine, connection_id, account);
-                }
-            }
-            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                tracing::debug!(
-                    kind = "limits_snapshot_dropped",
-                    provider,
-                    machine_id = %machine,
-                    "control queue full; replaceable limits snapshot dropped"
-                );
-            }
-            Err(_) => {}
-        }
-    }
-    Ok(sent)
+    crate::limits_boundary::push_limits_snapshot(pool, registry, provider, account).await
 }
+
 pub(crate) async fn push_machine_snapshot(
     pool: &PgPool,
     registry: &Registry,
     machine: Uuid,
 ) -> Result<(), sqlx::Error> {
-    let Some(channel) = registry.legacy_control_channel(machine) else {
-        return Ok(());
-    };
-    let Some(scopes) = channel.report_scopes.clone() else {
-        return Ok(());
-    };
-    let connection_id = channel.connection_id;
-    let mut pairs: BTreeSet<(String, String)> = scopes.iter().cloned().collect();
-    let mut messages = Vec::new();
-    while let Some((provider, account)) = pairs.pop_first() {
-        let stored = stored_provider(pool, &provider, &account).await?;
-        let Some(fresh) = registry.legacy_control_channel_for_connection(machine, connection_id)
-        else {
-            return Ok(());
-        };
-        let mut conn = pool.acquire().await?;
-        if !legacy_limits_address_allowed_inner(
-            &mut conn, machine, &provider, &account, &fresh, true,
-        )
-        .await?
-        {
-            continue;
-        }
-        drop(conn);
-        let message = snapshot_message(
-            &provider,
-            &account,
-            stored.as_ref(),
-            registry.clock_offset(machine),
-        );
-        if message.encoded_len() > MAX_MESSAGE_BYTES {
-            tracing::debug!(
-                kind = "limits_snapshot_dropped",
-                provider = %provider,
-                machine_id = %machine,
-                "limits snapshot exceeds the message bound"
-            );
-            continue;
-        }
-        messages.push(message);
-    }
-    registry.finish_report_scope_update_and_send(machine, connection_id, &scopes, messages);
-    Ok(())
+    crate::limits_boundary::push_machine_snapshot(pool, registry, machine).await
 }
 
 #[derive(Debug, sqlx::FromRow, Serialize, utoipa::ToSchema)]

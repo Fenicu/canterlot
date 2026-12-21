@@ -121,6 +121,24 @@ pub trait Ingest: Send + Sync {
     ) -> Result<(), Status> {
         Ok(())
     }
+    /// Фиксация отчёта машины в порядке очереди CJ, без загрузки начальных снимков.
+    async fn machine_report_commit(
+        &self,
+        machine_id: Uuid,
+        connection_id: Uuid,
+        report: MachineReport,
+    ) -> Result<(), Status> {
+        self.machine_report(machine_id, connection_id, report).await
+    }
+    /// Начальная выдача снимков после зафиксированного отчёта: может ждать базу
+    /// отдельно от приёма CJ и команд.
+    async fn machine_report_snapshot(
+        &self,
+        _machine_id: Uuid,
+        _connection_id: Uuid,
+    ) -> Result<(), Status> {
+        Ok(())
+    }
     async fn machine_metrics(
         &self,
         _machine_id: Uuid,
@@ -333,6 +351,7 @@ struct IngestLane {
     _stop: DropGuard,
     limits: Arc<LimitsSlot>,
     leases: tokio::sync::watch::Sender<Option<LeaseState>>,
+    report_sync: mpsc::Sender<()>,
 }
 
 impl IngestLane {
@@ -349,6 +368,9 @@ impl IngestLane {
         let limits = Arc::new(LimitsSlot::new(wake));
         let worker_limits = Arc::clone(&limits);
         let limits_ingest = Arc::clone(&ingest);
+        let (report_sync, mut report_sync_rx) = mpsc::channel::<()>(1);
+        let snapshot_ingest = Arc::clone(&ingest);
+        let snapshot_cancel = stop.clone();
         // Очередь машины — полное состояние: важен только последний снимок.
         let (leases, mut lease_latest) = tokio::sync::watch::channel(None);
         let stop = CancellationToken::new();
@@ -373,6 +395,33 @@ impl IngestLane {
                     biased;
                     _ = limits_cancel.cancelled() => break,
                     _ = wake_rx.recv() => {}
+                }
+            }
+        });
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = snapshot_cancel.cancelled() => break,
+                    request = report_sync_rx.recv() => {
+                        if request.is_none() {
+                            break;
+                        }
+                    }
+                }
+                while report_sync_rx.try_recv().is_ok() {}
+                let result = tokio::select! {
+                    biased;
+                    _ = snapshot_cancel.cancelled() => break,
+                    result = snapshot_ingest.machine_report_snapshot(machine_id, connection_id) => result,
+                };
+                if let Err(error) = result {
+                    tracing::warn!(
+                        kind = "machine_report_snapshot_failed",
+                        machine_id = %machine_id,
+                        error = ?error.code(),
+                        "machine report snapshot sync failed"
+                    );
                 }
             }
         });
@@ -403,12 +452,20 @@ impl IngestLane {
                         IngestJob::Reconcile(report) => {
                             Some(ingest.reconcile(machine_id, report).await.map(|()| None))
                         }
-                        // Отчёт машины применяется по порядку; сбой закрывает поток, воркер пришлёт отчёт заново.
-                        IngestJob::MachineReport(report) => ingest
-                            .machine_report(machine_id, connection_id, report)
-                            .await
-                            .err()
-                            .map(Err),
+                        // Отчёт машины фиксируется по порядку CJ; загрузка начальных
+                        // снимков идёт отдельной ограниченной задачей и не держит приём.
+                        IngestJob::MachineReport(report) => {
+                            match ingest
+                                .machine_report_commit(machine_id, connection_id, report)
+                                .await
+                            {
+                                Ok(()) => {
+                                    let _ = report_sync.try_send(());
+                                    None
+                                }
+                                Err(error) => Some(Err(error)),
+                            }
+                        }
                         IngestJob::MachineMetrics(metrics) => {
                             volatile(ingest.machine_metrics(machine_id, metrics).await);
                             None
@@ -453,6 +510,7 @@ impl IngestLane {
             _stop: stop.drop_guard(),
             limits,
             leases,
+            report_sync,
         }
     }
 
