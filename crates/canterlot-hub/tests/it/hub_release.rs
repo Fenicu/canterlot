@@ -1186,3 +1186,110 @@ async fn updater_400_is_a_clear_hub_error() {
     assert_eq!(fake.apply_requests().len(), 2);
     assert_eq!(fake.run_count(), 1);
 }
+
+/// Адресное чтение состояния заявки: ревизия, текущая и последняя операции, серверный
+/// источник ожидания. Чтение не посылает apply и не меняет число ходов обновлялки.
+#[tokio::test]
+async fn addressed_request_state_exposes_revision_current_last_and_elapsed_source() {
+    let fake = crate::support::updater::FakeUpdater::start().await;
+    let pool = testkit::db().await;
+    let latest = next_version();
+    set_release(&pool, &latest).await;
+    let router = owner_router(&pool, updater_checker(&pool, fake.socket())).await;
+    let owner = TestClient::in_process(router).as_owner();
+    let accepted = owner
+        .send(
+            axum::http::Method::POST,
+            APPLY,
+            Some("addressed"),
+            Some(json!({"version": latest})),
+        )
+        .await;
+    assert_eq!(accepted.status, 202);
+    let run_id = accepted.json::<Value>()["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let requests = fake.apply_requests();
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0].get("run_id").is_none(),
+        "an old updater without run reservation must not receive the new field"
+    );
+    let request_id = requests[0]["request_id"].as_str().unwrap().to_owned();
+
+    let mut active = crate::support::updater::run("applying", false);
+    active["id"] = json!(run_id);
+    active["request_id"] = json!(request_id);
+    active["revision"] = json!(7);
+    let mut last = crate::support::updater::run("done", true);
+    last["id"] = json!("run-previous");
+    last["request_id"] = json!("older-request");
+    last["revision"] = json!(3);
+    fake.set_status(json!({
+        "available": true,
+        "reason": null,
+        "installed_version": latest,
+        "run": active,
+        "revision": 7,
+        "current": active,
+        "last": last,
+        "observed_at": "2026-12-07T10:00:00.000Z",
+        "run_reservation": true,
+    }));
+
+    // Свежий Checker без кеша: так адресное чтение видит только что выставленный снимок.
+    let router = owner_router(&pool, updater_checker(&pool, fake.socket())).await;
+    let owner = TestClient::in_process(router).as_owner();
+    let before = fake.apply_requests().len();
+    let state = owner
+        .send(
+            axum::http::Method::GET,
+            &format!("/api/v1/hub-release/requests/{request_id}"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(state.status, 200, "{:?}", state.body);
+    let body = state.json::<Value>();
+    assert_eq!(body["request_id"], request_id);
+    assert_eq!(body["version"], latest);
+    assert_eq!(body["state"], "confirmed");
+    assert_eq!(body["run_id"], run_id);
+    assert_eq!(body["revision"], 7);
+    assert_eq!(body["current"]["id"], run_id);
+    assert_eq!(body["last"]["id"], "run-previous");
+    assert_eq!(body["elapsed_source"], "hub_request_registered");
+    assert!(body["elapsed_seconds"].as_u64().is_some());
+    assert!(body["requested_at"].is_string());
+    assert!(body["observed_at"].is_string());
+    assert_eq!(
+        fake.apply_requests().len(),
+        before,
+        "status read sent apply"
+    );
+
+    let by_run = owner
+        .send(
+            axum::http::Method::GET,
+            &format!("/api/v1/hub-release/requests/{run_id}"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(by_run.status, 200);
+    let missing = owner
+        .send(
+            axum::http::Method::GET,
+            "/api/v1/hub-release/requests/unknown-request",
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(missing.status, 404);
+    assert_eq!(
+        fake.apply_requests().len(),
+        before,
+        "status read sent apply"
+    );
+}

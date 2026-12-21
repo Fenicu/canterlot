@@ -3379,3 +3379,138 @@ async fn db_size_probe_failure_is_refused() {
     let detail = refusal.detail.clone().unwrap_or_default();
     assert!(detail.contains("db_size_unknown"), "{detail}");
 }
+
+#[test]
+fn request_binding_rejects_a_different_target_for_the_same_run() {
+    let dir = tempfile::tempdir().unwrap();
+    record::remember_request_with_intent(dir.path(), "req", "run-1", "1.1.0", "1.0.0").unwrap();
+    let refused =
+        record::remember_request_with_intent(dir.path(), "req", "run-1", "1.2.0", "1.0.0");
+    assert!(refused.is_err(), "same request accepted a different target");
+    let binding = record::request_binding(dir.path(), "req")
+        .unwrap()
+        .expect("binding survives conflict");
+    assert_eq!(binding.run, "run-1");
+    assert_eq!(binding.target.as_deref(), Some("1.1.0"));
+}
+
+#[tokio::test]
+async fn reserved_run_id_is_used_and_replayed_without_a_new_handoff() {
+    let install = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let run_dir = tempfile::tempdir().unwrap();
+    write_install(install.path());
+    let server = ReleaseServer::start("1.1.0", &release_files("1.1.0")).await;
+    let fake = FakeDocker::new();
+    script_stack(&fake, install.path());
+    let serve = ready_serve(
+        &fake,
+        install.path(),
+        state.path(),
+        server.source.clone(),
+        run_dir.path(),
+    )
+    .await;
+    let accepted = serve
+        .apply_reserved("1.1.0", "1.0.0", "req-reserved", Some("reserved-run-id"))
+        .await
+        .unwrap();
+    assert_eq!(accepted.run_id, "reserved-run-id");
+    serve.wait_prepared(&accepted.run_id).await;
+    let record = run_record::load(state.path()).unwrap().unwrap();
+    assert_eq!(record.id, "reserved-run-id");
+    let binding = record::request_binding(state.path(), "req-reserved")
+        .unwrap()
+        .unwrap();
+    assert_eq!(binding.run, "reserved-run-id");
+    assert_eq!(binding.target.as_deref(), Some("1.1.0"));
+    let pulls = fake.calls_starting(&["pull"]).len();
+    let helpers = fake.calls_starting(&["run", "-d"]).len();
+
+    let replay = serve
+        .apply_reserved("1.1.0", "1.0.0", "req-reserved", Some("another-run-id"))
+        .await
+        .unwrap();
+    assert_eq!(replay.run_id, "reserved-run-id");
+    let conflict = serve
+        .apply_reserved("1.2.0", "1.0.0", "req-reserved", Some("another-run-id"))
+        .await
+        .unwrap_err();
+    assert_eq!(conflict.code, "unknown_release");
+    assert_eq!(conflict.detail.as_deref(), Some("request_intent_conflict"));
+    assert_eq!(fake.calls_starting(&["pull"]).len(), pulls);
+    assert_eq!(fake.calls_starting(&["run", "-d"]).len(), helpers);
+    assert_eq!(
+        run_record::load(state.path()).unwrap().unwrap().id,
+        "reserved-run-id"
+    );
+}
+
+#[tokio::test]
+async fn failed_binding_storage_does_not_hand_off_to_the_helper() {
+    let install = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let run_dir = tempfile::tempdir().unwrap();
+    write_install(install.path());
+    let server = ReleaseServer::start("1.1.0", &release_files("1.1.0")).await;
+    let fake = FakeDocker::new();
+    script_stack(&fake, install.path());
+    let serve = ready_serve(
+        &fake,
+        install.path(),
+        state.path(),
+        server.source.clone(),
+        run_dir.path(),
+    )
+    .await;
+    // Каталог вместо файла связи делает чтение и запись связи невозможными до эффекта.
+    std::fs::create_dir(state.path().join("requests.json")).unwrap();
+    let refusal = serve
+        .apply("1.1.0", "1.0.0", "req-binding-fault")
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, "unavailable", "{refusal:?}");
+    assert!(run_record::load(state.path()).unwrap().is_none());
+    assert!(fake.calls_starting(&["run", "-d"]).is_empty());
+    assert!(fake.calls_starting(&["pull"]).is_empty());
+}
+
+#[tokio::test]
+async fn status_exposes_revision_current_and_previous_operations() {
+    let install = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let run_dir = tempfile::tempdir().unwrap();
+    write_install(install.path());
+    let mut first = RunRecord::new("run-first", "1.0.0", "1.1.0");
+    first.state = RunState::Done;
+    first.outcome = Some("done".into());
+    first.finished_at = Some(first.started_at);
+    run_record::save(state.path(), &first).unwrap();
+    let fake = FakeDocker::new();
+    let config = serve_config(
+        &fake,
+        install.path(),
+        state.path(),
+        updater_support::release_source("http://127.0.0.1:0"),
+        run_dir.path(),
+    );
+    let serve = Arc::new(Serve::open(config).await.unwrap());
+    let settled = serve.status();
+    assert!(settled.revision >= 1);
+    assert!(settled.available || settled.reason.is_some());
+    assert!(settled.current.is_none());
+    assert_eq!(settled.last.as_ref().unwrap().id, "run-first");
+    assert!(chrono::DateTime::parse_from_rfc3339(&settled.observed_at).is_ok());
+
+    let mut second = RunRecord::new("run-second", "1.1.0", "1.2.0");
+    second.state = RunState::Applying;
+    second.phase = Some("prepared".into());
+    second.previous = Some(Box::new(first.clone()));
+    run_record::save(state.path(), &second).unwrap();
+    let active = serve.status();
+    assert!(active.revision > settled.revision);
+    assert_eq!(active.current.as_ref().unwrap().id, "run-second");
+    assert_eq!(active.last.as_ref().unwrap().id, "run-first");
+    assert_eq!(active.run.as_ref().unwrap().id, "run-second");
+    assert!(active.run_reservation);
+}
