@@ -2880,12 +2880,11 @@ fn snapshot_message(
 fn legacy_testkit_db_fallback(channel: &LegacyControlChannel) -> bool {
     #[cfg(feature = "testkit")]
     {
-        (channel.testkit_legacy_db_fallback || !channel.data_was_attached)
-            && channel.report_scopes.is_none()
+        channel.testkit_legacy_db_fallback && channel.report_scopes.is_none()
     }
     #[cfg(not(feature = "testkit"))]
     {
-        !channel.data_was_attached && channel.report_scopes.is_none()
+        false
     }
 }
 
@@ -3042,7 +3041,9 @@ pub(crate) async fn legacy_queued_channel_allowed(
     else {
         return false;
     };
-    if !legacy_channel_structure_allowed(&channel, provider, account) {
+    if channel.availability != Availability::Available
+        || !legacy_channel_structure_allowed(&channel, provider, account)
+    {
         return false;
     }
     let legacy_db_scope = legacy_testkit_db_fallback(&channel);
@@ -3136,6 +3137,11 @@ pub(crate) async fn legacy_queued_delivery_state(
     if !snapshot_ok || !legacy_channel_structure_allowed(&channel, provider, account) {
         return LegacyQueuedState::Drop;
     }
+    if matches!(command.msg.as_ref(), Some(control_down::Msg::PollLimits(_)))
+        && channel.availability != Availability::Available
+    {
+        return LegacyQueuedState::Drop;
+    }
     if provider != "opencode" {
         return LegacyQueuedState::Deliver;
     }
@@ -3169,7 +3175,11 @@ pub(crate) async fn legacy_queued_delivery_state(
     if fresh.report_apply_pending || fresh.report_sync_pending {
         return LegacyQueuedState::Pending;
     }
-    if legacy_channel_structure_allowed(&fresh, provider, account) {
+    if legacy_channel_structure_allowed(&fresh, provider, account)
+        && (provider != "opencode"
+            || !matches!(command.msg.as_ref(), Some(control_down::Msg::PollLimits(_)))
+            || fresh.availability == Availability::Available)
+    {
         LegacyQueuedState::Deliver
     } else {
         LegacyQueuedState::Drop

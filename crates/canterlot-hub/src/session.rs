@@ -255,7 +255,6 @@ pub(crate) struct LegacyControlChannel {
 pub(crate) struct LiveConnectionScope {
     pub report_scopes: Option<Vec<(String, String)>>,
     pub report_sync_pending: bool,
-    pub data_was_attached: bool,
     #[cfg(feature = "testkit")]
     pub testkit_legacy_db_fallback: bool,
     pub announced_account: Option<String>,
@@ -265,17 +264,16 @@ pub(crate) struct LiveConnectionScope {
 }
 
 impl LiveConnectionScope {
+    /// Явная тестовая подмена без отчёта. В рабочем коде сохранённого каталога
+    /// недостаточно: область лимитов подтверждает только текущее соединение.
     pub(crate) fn allows_legacy_db_fallback(&self) -> bool {
-        if self.report_scopes.is_some() {
-            return false;
-        }
         #[cfg(feature = "testkit")]
         {
-            self.testkit_legacy_db_fallback || !self.data_was_attached
+            self.report_scopes.is_none() && self.testkit_legacy_db_fallback
         }
         #[cfg(not(feature = "testkit"))]
         {
-            !self.data_was_attached
+            false
         }
     }
 
@@ -794,7 +792,6 @@ impl Registry {
         LiveConnectionScope {
             report_scopes: entry.report_scopes.clone(),
             report_sync_pending: entry.report_sync_pending,
-            data_was_attached: entry.data_was_attached,
             #[cfg(feature = "testkit")]
             testkit_legacy_db_fallback: entry.testkit_legacy_db_fallback,
             announced_account: entry.legacy_go_account.clone(),
