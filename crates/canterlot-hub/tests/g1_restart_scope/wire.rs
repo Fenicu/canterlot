@@ -37,13 +37,22 @@ pub struct Peer {
     pub frames: Vec<Down>,
     tx: mpsc::Sender<pb::ControlUp>,
     rx: Streaming<pb::ControlDown>,
-    journal: String,
+    pub journal: String,
     heartbeat: u64,
     pub data: Option<Data>,
 }
 
 impl Peer {
     pub async fn connect(hub: &TestHub, machine: &NewMachine, caps: &[&str]) -> Self {
+        Self::connect_with_journal(hub, machine, caps, Uuid::now_v7().to_string()).await
+    }
+
+    pub async fn connect_with_journal(
+        hub: &TestHub,
+        machine: &NewMachine,
+        caps: &[&str],
+        journal: String,
+    ) -> Self {
         within("both gRPC handshakes", async {
             let channel = Endpoint::from_shared(format!("https://{}", hub.addr))
                 .unwrap()
@@ -57,7 +66,6 @@ impl Peer {
                 .await
                 .unwrap();
             let connection = Uuid::now_v7();
-            let journal = Uuid::now_v7().to_string();
             let hello = pb::Hello {
                 installation_id: hub.installation.installation_id.to_string(),
                 restore_generation: hub.installation.restore_generation.to_string(),
@@ -81,11 +89,12 @@ impl Peer {
                 .await
                 .expect("fixture Control admission")
                 .into_inner();
+            let reply = rx.message().await.unwrap().unwrap().msg;
             let Some(Down::HelloReply(pb::HelloReply {
                 result: Some(pb::hello_reply::Result::Accepted(accepted)),
-            })) = rx.message().await.unwrap().unwrap().msg
+            })) = reply
             else {
-                panic!("fixture Control hello rejected");
+                panic!("fixture Control hello rejected: {reply:?}");
             };
             assert!(
                 caps.iter()

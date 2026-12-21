@@ -241,6 +241,7 @@ async fn restart_path(pool: &PgPool, stale: (&str, &str), caps: &[&str], current
     let initial = first.fence(&hub, "confirmed before restart").await;
     assert!(quota_frames(&initial).contains(&("poll", stale.0, stale.1)));
     let last_connection = first.connection;
+    let journal = first.journal.clone();
     let persisted = catalog_pairs(pool, first.machine).await;
     drop(first);
     finish(hub).await;
@@ -250,7 +251,7 @@ async fn restart_path(pool: &PgPool, stale: (&str, &str), caps: &[&str], current
     assert!(hub.registry.session_info(machine.machine_id).is_none());
     assert_eq!(catalog_pairs(pool, machine.machine_id).await, persisted);
     assert_eq!(readings(pool, machine.machine_id).await.len(), 1);
-    let mut next = Peer::connect(&hub, &machine, caps).await;
+    let mut next = Peer::connect_with_journal(&hub, &machine, caps, journal).await;
     assert_ne!(next.connection, last_connection);
     if caps == wire::GO {
         // Старый Pi-only воркер может по умолчанию объявить owner.
@@ -283,7 +284,11 @@ async fn restart_path(pool: &PgPool, stale: (&str, &str), caps: &[&str], current
     next.catalog(catalog(current)).await;
     assert_catalog(pool, &next, current).await;
     publish(pool, &hub, stale.0, stale.1).await;
-    let fresh = current[0];
+    let fresh = if current == [("pi", OWNER)] {
+        ("kimi", OWNER)
+    } else {
+        current[0]
+    };
     assert_eq!(poll(pool, &hub, fresh.0, fresh.1).await, PollRequest::Sent);
     let confirmed = next.fence(&hub, "confirmed after restart").await;
     assert!(quota_frames(&confirmed).contains(&("poll", fresh.0, fresh.1)));
@@ -317,13 +322,7 @@ async fn restarted_hub_cannot_target_the_old_claude_account_on_a_pilot_peer() {
 #[tokio::test]
 async fn restarted_hub_cannot_target_stale_open_code_when_pi_returns() {
     let pool = testkit::db().await;
-    restart_path(
-        &pool,
-        (GO, OWNER),
-        wire::GO,
-        &[(CLAUDE, OWNER), ("pi", OWNER)],
-    )
-    .await;
+    restart_path(&pool, (GO, OWNER), wire::GO, &[("pi", OWNER)]).await;
 }
 
 #[tokio::test]
@@ -496,6 +495,7 @@ async fn disputed_go_report_before_fresh_catalog_cannot_use_persisted_membership
     assert_catalog(&pool, &first, &[(GO, OWNER)]).await;
     let at = anchor(&pool, &mut first).await;
     seen(&mut first, weekly(GO, OWNER, 212, at)).await;
+    let journal = first.journal.clone();
     drop(first);
     within("previous Control disconnected", async {
         while hub.registry.session_info(machine.machine_id).is_some() {
@@ -503,7 +503,7 @@ async fn disputed_go_report_before_fresh_catalog_cannot_use_persisted_membership
         }
     })
     .await;
-    let mut next = Peer::connect(&hub, &machine, wire::GO).await;
+    let mut next = Peer::connect_with_journal(&hub, &machine, wire::GO, journal).await;
     assert_catalog(&pool, &next, &[(GO, OWNER)]).await;
     next.announce(OWNER).await;
     next.announce(DELTA).await;
@@ -556,6 +556,10 @@ async fn historical_replay(pool: &PgPool, initial: &str, stamp: &str, named_beta
     peer.catalog(catalog(&[(GO, initial)])).await;
     assert_catalog(pool, &peer, &[(GO, initial)]).await;
     let at = anchor(pool, &mut peer).await;
+    peer.send(Up::ReconcileReport(pb::ReconcileReport::default()))
+        .await;
+    peer.cj(vec![], 0).await;
+    assert!(hub.registry.is_reconciled(peer.machine));
     let conversation = testkit::seed_conversation(pool, owner, peer.machine).await;
     sqlx::query("update conversations set harness='opencode', model=$2 where id=$1")
         .bind(conversation)

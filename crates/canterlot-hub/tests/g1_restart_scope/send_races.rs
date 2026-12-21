@@ -16,11 +16,13 @@ async fn ready(pool: &PgPool, hub: &TestHub) -> Peer {
     let mut peer = Peer::connect(hub, &machine, wire::GO).await;
     peer.announce(OWNER).await;
     peer.catalog(catalog(&[(GO, OWNER)])).await;
-    peer.until("allowed old address", |d| {
-        matches!(d, Down::GoLegacySuppression(s)
-        if s.account == OWNER && !s.suppressed)
-    })
-    .await;
+    if !has_allowing_status(&peer.frames) {
+        peer.until("allowed old address", |d| {
+            matches!(d, Down::GoLegacySuppression(s)
+            if s.account == OWNER && !s.suppressed)
+        })
+        .await;
+    }
     let at = anchor(pool, &mut peer).await;
     seen(&mut peer, weekly(GO, OWNER, 180, at)).await;
     peer.fence(hub, "healthy old address").await;
