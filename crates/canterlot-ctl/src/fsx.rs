@@ -95,6 +95,11 @@ pub fn write_atomic_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(), Ctl
     drop(file);
     // rename заменяет саму ссылку, если она там была, и не идёт по ней.
     fs::rename(&tmp, path)?;
+    if take_fail_atomic_sync(path) {
+        return Err(CtlError::Other(
+            "injected atomic parent sync failure".into(),
+        ));
+    }
     fs::File::open(parent)?.sync_all()?;
     Ok(())
 }
@@ -178,6 +183,39 @@ pub enum LinkSwitchError {
 #[cfg(debug_assertions)]
 thread_local! {
     static FAIL_NEXT_LINK_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static FAIL_NEXT_ATOMIC_SYNC: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Тестовый шов: следующая атомарная запись файла с указанным суффиксом имени падает
+/// после переименования, но до синхронизации родительского каталога.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn fail_next_atomic_parent_sync_for(suffix: &str) {
+    FAIL_NEXT_ATOMIC_SYNC.with(|flag| *flag.borrow_mut() = Some(suffix.to_owned()));
+}
+
+#[cfg(debug_assertions)]
+fn take_fail_atomic_sync(path: &Path) -> bool {
+    FAIL_NEXT_ATOMIC_SYNC.with(|flag| {
+        let mut armed = flag.borrow_mut();
+        let matches = armed
+            .as_deref()
+            .is_some_and(|suffix| path.to_string_lossy().ends_with(suffix));
+        if matches {
+            armed.take();
+        }
+        matches
+    })
+}
+
+#[cfg(not(debug_assertions))]
+fn take_fail_atomic_sync(_path: &Path) -> bool {
+    false
 }
 
 /// Тестовый шов: следующая синхронизация каталога после переименования ссылки падает.

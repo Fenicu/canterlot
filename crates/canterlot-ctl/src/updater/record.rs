@@ -111,7 +111,7 @@ fn default_revision() -> u64 {
 pub struct RunRecord {
     #[serde(default = "default_schema")]
     pub schema: u32,
-    /// Monotonic revision of the stored run record; it grows only when the visible record changes.
+    /// Монотонная ревизия записи прогона: растёт только при изменении видимой записи.
     #[serde(default = "default_revision")]
     pub revision: u64,
     pub id: String,
@@ -150,14 +150,14 @@ pub struct RunRecord {
     pub started_at: DateTime<Utc>,
     #[serde(default)]
     pub finished_at: Option<DateTime<Utc>>,
-    /// Previous settled run kept next to the current one so the owner can recover it after losing local state.
+    /// Прежний завершённый прогон рядом с текущим, чтобы владелец мог восстановить его после потери локального состояния.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous: Option<Box<RunRecord>>,
 }
 
 impl PartialEq for RunRecord {
     fn eq(&self, other: &Self) -> bool {
-        // Revision is storage bookkeeping, not part of the run identity compared by callers.
+        // Ревизия — служебный учёт хранения, а не часть тождества прогона для сравнения.
         self.schema == other.schema
             && self.id == other.id
             && self.from == other.from
@@ -299,10 +299,10 @@ pub fn append_log(state: &Path, id: &str, text: &str) -> Result<(), CtlError> {
 pub struct RequestBinding {
     pub id: String,
     pub run: String,
-    /// Immutable requested target stored together with the run binding.
+    /// Неизменная цель заявки, сохранённая вместе со связью прогона.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
-    /// Hub version observed when the request was first accepted, kept as evidence.
+    /// Версия хаба при первом принятии заявки, хранится как свидетельство.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hub_version: Option<String>,
     /// Прогон уже сохранён в `run.json`; одна лишь резервация не даёт 202.

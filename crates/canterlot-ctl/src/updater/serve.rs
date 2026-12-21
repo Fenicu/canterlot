@@ -47,15 +47,15 @@ pub struct StatusView {
     pub reason: Option<String>,
     pub installed_version: String,
     pub run: Option<RunRecord>,
-    /// Revision of the latest stored run; stale address reads can be rejected by comparing it.
+    /// Ревизия последней сохранённой записи прогона для отсева устаревших адресных чтений.
     pub revision: u64,
-    /// Active operation, when a run is currently being applied.
+    /// Активная операция, пока прогон применяется.
     pub current: Option<RunRecord>,
-    /// Previous settled operation preserved when the current run replaced it.
+    /// Прежняя завершённая операция, сохранённая при замене текущим прогоном.
     pub last: Option<RunRecord>,
-    /// Server time of this snapshot, RFC 3339 with milliseconds.
+    /// Серверное время снимка, RFC 3339 с миллисекундами.
     pub observed_at: String,
-    /// The updater understands a hub-reserved `run_id` in `/apply`.
+    /// Обновлялка принимает выделенный хабом `run_id` в `/apply`.
     pub run_reservation: bool,
 }
 
