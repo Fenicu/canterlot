@@ -37,10 +37,34 @@ fn is_snapshot(frame: &Down, provider: &str, account: &str) -> bool {
     matches!(frame, Down::LimitsSnapshot(s) if s.provider == provider && s.account == account)
 }
 
+async fn keep_owner_offerings(pool: &PgPool, hub: &TestHub) {
+    // Уже известные владельцу пары не вызывают чтение статуса внутри
+    // транзакции отчёта. Отдельная машина оставляет каталог и отключается.
+    let mut standby = connect(pool, hub, wire::PILOT).await;
+    standby
+        .catalog(catalog("test-standby", &[(CLAUDE, FIRST), (CODEX, SECOND)]))
+        .await;
+    if !standby
+        .frames
+        .iter()
+        .any(|frame| is_snapshot(frame, CODEX, SECOND))
+    {
+        standby
+            .until("standby catalog delivered", |frame| {
+                is_snapshot(frame, CODEX, SECOND)
+            })
+            .await;
+    }
+    let sender = hub.registry.command_sender(standby.machine).unwrap();
+    drop(standby);
+    within("standby Control retired", sender.closed()).await;
+}
+
 #[tokio::test]
 async fn older_load_cannot_open_new_catalog_while_its_snapshot_is_blocked() {
     let pool = testkit::db().await;
     let hub = start(&pool).await;
+    keep_owner_offerings(&pool, &hub).await;
     let mut peer = connect(&pool, &hub, wire::PILOT).await;
     seed(&pool, &hub, &peer, CODEX, SECOND, 417).await;
 
@@ -98,6 +122,7 @@ async fn older_load_cannot_open_new_catalog_while_its_snapshot_is_blocked() {
 async fn returning_to_the_same_label_only_hands_off_its_current_snapshot() {
     let pool = testkit::db().await;
     let hub = start(&pool).await;
+    keep_owner_offerings(&pool, &hub).await;
     let mut peer = connect(&pool, &hub, wire::PILOT).await;
     seed(&pool, &hub, &peer, CLAUDE, FIRST, 243).await;
     peer.catalog(catalog("test-baseline", &[(CLAUDE, FIRST)]))
@@ -113,7 +138,7 @@ async fn returning_to_the_same_label_only_hands_off_its_current_snapshot() {
     let holder = backend(&mut lock).await;
     peer.catalog(catalog("test-a", &[(CLAUDE, FIRST)])).await;
     blocked(&pool, holder, STATUS_READ).await;
-    peer.catalog(catalog("test-b", &[(CLAUDE, SECOND)])).await;
+    peer.catalog(catalog("test-b", &[(CODEX, SECOND)])).await;
     peer.catalog(catalog("test-a-returned", &[(CLAUDE, FIRST)]))
         .await;
 

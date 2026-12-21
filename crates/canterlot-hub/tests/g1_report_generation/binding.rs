@@ -327,6 +327,7 @@ async fn final_write_wait_does_not_stall_contradiction_or_heartbeat() {
     )
     .await;
     let at = clock(&pool, &mut peer).await;
+    legacy_pair(&pool, &hub, &peer, CLAUDE, OWNER, at).await;
     legacy_pair(&pool, &hub, &peer, GO, FIRST, at).await;
     peer.announce(FIRST).await;
     peer.pulse(millis(at + TimeDelta::minutes(2))).await;
@@ -396,7 +397,7 @@ async fn final_write_wait_does_not_stall_contradiction_or_heartbeat() {
 }
 
 #[tokio::test]
-async fn replacement_retires_the_parked_writer_and_accepts_a_new_sample() {
+async fn disconnected_writer_retires_before_a_fresh_connection_accepts_samples() {
     let pool = testkit::db().await;
     let hub = start(&pool).await;
     let machine = machines::add(&pool, hub.installation.owner_id, "synthetic-reconnect")
@@ -431,22 +432,23 @@ async fn replacement_retires_the_parked_writer_and_accepts_a_new_sample() {
     .await;
     blocked(&pool, holder, "%from provider_status order by provider%").await;
     let outgoing = hub.registry.command_sender(old.machine).unwrap();
-
-    let mut replacement =
-        Peer::connect_with_journal(&hub, &machine, wire::PILOT, old.journal.clone()).await;
-    assert_ne!(replacement.connection, old.connection);
-    assert_eq!(
-        hub.registry.connection_id(old.machine),
-        Some(replacement.connection)
-    );
-    within("replaced Control receiver retired", outgoing.closed()).await;
-    let cancelled = within("replaced report task retired", completion).await;
+    let old_connection = old.connection;
+    let journal = old.journal.clone();
+    // Новый Hello разрешён после ухода прежнего получателя.
+    drop(old);
+    within("disconnected Control receiver retired", outgoing.closed()).await;
+    let cancelled = within("disconnected report task retired", completion).await;
     assert!(
         cancelled.is_err(),
         "old report completed while the lock was still held: {cancelled:?}"
     );
+    let mut replacement = Peer::connect_with_journal(&hub, &machine, wire::PILOT, journal).await;
+    assert_ne!(replacement.connection, old_connection);
+    assert_eq!(
+        hub.registry.connection_id(machine.machine_id),
+        Some(replacement.connection)
+    );
     lock.rollback().await.unwrap();
-    drop(old);
 
     replacement
         .catalog(catalog("test-replacement", &[(CLAUDE, OWNER)]))
