@@ -18,6 +18,7 @@ use canterlot_proto::worker::v1::{
 };
 use chrono::{TimeDelta, Utc};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -50,16 +51,25 @@ async fn report_catalog(
     account: &str,
     pi_models: &[&str],
 ) {
-    let report = MachineReport {
+    machine_info::apply_report(
+        pool,
+        owner,
+        machine,
+        &catalog_report(account, pi_models),
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+}
+
+fn catalog_report(account: &str, pi_models: &[&str]) -> MachineReport {
+    MachineReport {
         harnesses: vec![
             harness("claude_code", "claude", "", &["opus"]),
             harness("pi", "pi", account, pi_models),
         ],
         ..Default::default()
-    };
-    machine_info::apply_report(pool, owner, machine, &report, Uuid::now_v7())
-        .await
-        .unwrap();
+    }
 }
 
 async fn second_machine(pool: &PgPool, owner: Uuid) -> Uuid {
@@ -302,8 +312,22 @@ async fn report_routing_and_alarm_use_the_machine_account(pool: PgPool) {
 /// Показание из отчёта машины: хранится и публикуется, только если машина предлагает Kimi.
 async fn a_report_is_accepted_only_from_a_machine_that_offers_kimi(pool: PgPool) {
     let hub = testkit::spawn_test_hub(pool.clone(), HubTimers::default()).await;
-    for (model, expected) in [(KIMI, 1_i64), ("mock/gemma", 0)] {
-        let seed = ingest_support::wire_seed(&pool).await;
+    let owner = hub.installation.owner_id;
+    for (account, model, expected) in [("d-pi", KIMI, 1_i64), ("e-pi", "mock/gemma", 0)] {
+        let machine = second_machine(&pool, owner).await;
+        // Общий клиент использует строку UUID машины как тестовый токен.
+        sqlx::query("insert into machine_credentials (machine_id, token_sha256) values ($1, $2)")
+            .bind(machine)
+            .bind(Sha256::digest(machine.to_string().as_bytes()).as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let seed = testkit::Seed {
+            owner_id: owner,
+            machine_id: machine,
+            conversation_id: testkit::seed_conversation(&pool, owner, machine).await,
+        };
+        let events_before = kimi_events(&pool, owner).await;
         let client = ingest_support::connect_with(
             &hub,
             &seed,
@@ -312,8 +336,16 @@ async fn a_report_is_accepted_only_from_a_machine_that_offers_kimi(pool: PgPool)
             Utc::now().timestamp_millis() as u64,
         )
         .await;
-        // После подключения: приветствие машины не должно затереть каталог теста.
-        report_catalog(&pool, seed.owner_id, seed.machine_id, "d-pi", &[model]).await;
+        client
+            .tx
+            .send(ControlUp {
+                msg: Some(control_up::Msg::MachineReport(catalog_report(
+                    account,
+                    &[model],
+                ))),
+            })
+            .await
+            .unwrap();
         let observation = |provider: &str, window: LimitWindow, account: &str| LimitObservation {
             provider: provider.into(),
             window: window as i32,
@@ -328,9 +360,9 @@ async fn a_report_is_accepted_only_from_a_machine_that_offers_kimi(pool: PgPool)
             .send(ControlUp {
                 msg: Some(control_up::Msg::LimitsReport(LimitsReport {
                     observations: vec![
-                        observation("kimi", LimitWindow::FiveHour, "d-pi"),
+                        observation("kimi", LimitWindow::FiveHour, account),
                         // Недельного окна у Kimi нет: такое показание не хранится.
-                        observation("kimi", LimitWindow::Weekly, "d-pi"),
+                        observation("kimi", LimitWindow::Weekly, account),
                         observation("claude", LimitWindow::Weekly, "owner"),
                     ],
                     ..Default::default()
@@ -339,7 +371,6 @@ async fn a_report_is_accepted_only_from_a_machine_that_offers_kimi(pool: PgPool)
             .await
             .unwrap();
         // Показание Claude того же отчёта — сигнал, что отчёт разобран.
-        let machine = seed.machine_id;
         tokio::time::timeout(std::time::Duration::from_secs(20), async {
             loop {
                 let seen: i64 = sqlx::query_scalar(
@@ -365,7 +396,11 @@ async fn a_report_is_accepted_only_from_a_machine_that_offers_kimi(pool: PgPool)
         .await
         .unwrap();
         assert_eq!(stored.len() as i64, expected, "{model}: {stored:?}");
-        assert_eq!(kimi_events(&pool, seed.owner_id).await, expected, "{model}");
+        assert_eq!(
+            kimi_events(&pool, owner).await - events_before,
+            expected,
+            "{model}"
+        );
     }
     hub.shutdown.send(()).unwrap();
     hub.join.await.unwrap().unwrap();
