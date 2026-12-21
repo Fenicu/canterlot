@@ -1303,32 +1303,6 @@ async fn replayed_stale_observation_never_lowers_the_stored_reading() -> TestRes
     );
     Ok(())
 }
-async fn installed_wire_seed(pool: &PgPool, hub: &testkit::TestHub) -> testkit::Seed {
-    use sha2::{Digest, Sha256};
-
-    let owner_id = hub.installation.owner_id;
-    let machine_id = Uuid::now_v7();
-    sqlx::query("insert into machines (id, owner_id, name) values ($1, $2, 'synthetic')")
-        .bind(machine_id)
-        .bind(owner_id)
-        .execute(pool)
-        .await
-        .unwrap();
-    // Строка UUID машины служит тестовым токеном клиента управляющего потока.
-    sqlx::query("insert into machine_credentials (machine_id, token_sha256) values ($1, $2)")
-        .bind(machine_id)
-        .bind(Sha256::digest(machine_id.to_string().as_bytes()).as_slice())
-        .execute(pool)
-        .await
-        .unwrap();
-    let conversation_id = testkit::seed_conversation(pool, owner_id, machine_id).await;
-    testkit::Seed {
-        owner_id,
-        machine_id,
-        conversation_id,
-    }
-}
-
 #[tokio::test]
 async fn observation_time_is_machine_time_converted_with_the_session_offset() -> TestResult {
     let pool = canterlot_hub::testkit::db().await;
@@ -1337,7 +1311,7 @@ async fn observation_time_is_machine_time_converted_with_the_session_offset() ->
         let s = installed_wire_seed(&pool, &hub).await;
         let sent_at = Utc::now();
         let machine_ms = sent_at.timestamp_millis() + skew;
-        let c = connect(&hub, &s, Uuid::now_v7(), true, machine_ms as u64).await;
+        let mut c = connect(&hub, &s, Uuid::now_v7(), true, machine_ms as u64).await;
         let connected = (Utc::now() - sent_at).num_milliseconds();
         let offset = hub.registry.clock_offset(s.machine_id).unwrap();
         // Смещение = приём на хабе - время машины: к -skew добавляется только время самого соединения.
@@ -1350,6 +1324,7 @@ async fn observation_time_is_machine_time_converted_with_the_session_offset() ->
             .registry
             .to_hub_time(s.machine_id, machine_ms as u64)
             .unwrap();
+        c.confirm_catalog(report()).await;
         c.tx.send(ControlUp {
             msg: Some(control_up::Msg::LimitsReport(LimitsReport {
                 observations: vec![observation(if skew < 0 { 960 } else { 970 }, machine_ms)],
@@ -1388,17 +1363,11 @@ async fn observation_time_is_machine_time_converted_with_the_session_offset() ->
 #[tokio::test]
 async fn limits_changed_of_a_batch_is_appended_once_at_the_end() -> TestResult {
     let pool = canterlot_hub::testkit::db().await;
-    let mut r = Run::new(&pool).await;
-    testkit::offer_provider(&pool, r.seed.machine_id, "claude").await;
     let hub = testkit::spawn_test_hub(pool.clone(), HubTimers::default()).await;
-    use sha2::{Digest, Sha256};
-    let credential = Sha256::digest(r.seed.machine_id.to_string().as_bytes()).to_vec();
-    sqlx::query("update machine_credentials set token_sha256=$2 where machine_id=$1")
-        .bind(r.seed.machine_id)
-        .bind(&credential)
-        .execute(&pool)
-        .await?;
-    let _client = connect(
+    let seed = installed_wire_seed(&pool, &hub).await;
+    let credential = wire_credential(seed.machine_id);
+    let mut r = Run::with_seed(&pool, seed, &credential).await;
+    let mut client = connect(
         &hub,
         &r.seed,
         Uuid::now_v7(),
@@ -1406,6 +1375,7 @@ async fn limits_changed_of_a_batch_is_appended_once_at_the_end() -> TestResult {
         Utc::now().timestamp_millis() as u64,
     )
     .await;
+    client.confirm_catalog(report()).await;
     r.ingest = Ingest::new(pool.clone()).with_registry(hub.registry.clone());
     let now = Utc::now().timestamp_millis();
     let batch = r.batch(vec![
@@ -1466,7 +1436,7 @@ async fn limits_report_from_poll_is_stored_with_poll_source() -> TestResult {
     let pool = canterlot_hub::testkit::db().await;
     let hub = testkit::spawn_test_hub(pool.clone(), HubTimers::default()).await;
     let s = installed_wire_seed(&pool, &hub).await;
-    let c = connect(
+    let mut c = connect(
         &hub,
         &s,
         Uuid::now_v7(),
@@ -1474,6 +1444,7 @@ async fn limits_report_from_poll_is_stored_with_poll_source() -> TestResult {
         Utc::now().timestamp_millis() as u64,
     )
     .await;
+    c.confirm_catalog(report()).await;
     c.tx.send(ControlUp {
         msg: Some(control_up::Msg::LimitsReport(LimitsReport {
             observations: vec![observation(920, Utc::now().timestamp_millis())],
@@ -1801,14 +1772,11 @@ async fn a_limits_report_without_labels_from_a_machine_with_another_account_is_d
     let hub = testkit::spawn_test_hub(pool.clone(), HubTimers::default()).await;
     let s = installed_wire_seed(&pool, &hub).await;
     let now_ms = Utc::now().timestamp_millis() as u64;
-    let c = connect(&hub, &s, Uuid::now_v7(), true, now_ms).await;
+    let mut c = connect(&hub, &s, Uuid::now_v7(), true, now_ms).await;
     // Отчёт текущего потока подтверждает другой адрес Claude.
     let mut catalog = report();
     catalog.harnesses[0].account = "b-acct".into();
-    c.tx.send(ControlUp {
-        msg: Some(control_up::Msg::MachineReport(catalog)),
-    })
-    .await?;
+    c.confirm_catalog(catalog).await;
     let observation = |used: u32, account: &str| LimitObservation {
         provider: "claude".into(),
         window: LimitWindow::Weekly as i32,
@@ -1864,6 +1832,19 @@ async fn reported_absence_of_the_five_hour_window_reaches_the_state_and_the_work
     let now_ms = Utc::now().timestamp_millis() as u64;
     let mut c = connect(&hub, &s, Uuid::now_v7(), true, now_ms).await;
     c.tx.send(ControlUp {
+        msg: Some(control_up::Msg::MachineReport(report())),
+    })
+    .await?;
+    // Первый снимок подтверждает применённый каталог и оба окна до отчёта об отсутствии.
+    let initial = tokio::time::timeout(WAIT, c.stream.message())
+        .await??
+        .unwrap();
+    let Some(control_down::Msg::LimitsSnapshot(initial)) = initial.msg else {
+        panic!("initial snapshot");
+    };
+    assert_eq!(initial.provider, "claude");
+    assert_eq!(initial.current.len(), 2);
+    c.tx.send(ControlUp {
         msg: Some(control_up::Msg::LimitsReport(LimitsReport {
             observations: Vec::new(),
             absent: vec![canterlot_proto::worker::v1::LimitAbsence {
@@ -1906,8 +1887,8 @@ async fn reported_absence_of_the_five_hour_window_reaches_the_state_and_the_work
 async fn start_execution_carries_pilot_v1_only_when_the_sending_session_negotiated_it() -> TestResult
 {
     let pool = canterlot_hub::testkit::db().await;
-    let s = wire_seed(&pool).await;
     let hub = testkit::spawn_test_hub(pool.clone(), HubTimers::default()).await;
+    let s = installed_wire_seed(&pool, &hub).await;
     // Снимок «Как у владельца»: проверяется только pilot_v1, instructions_v1 не нужен.
     sqlx::query("update conversations set instruction_profile='owner' where id=$1")
         .bind(s.conversation_id)
@@ -2344,7 +2325,7 @@ async fn absent_tool_name_and_summary_are_null_in_storage_and_events() -> TestRe
 async fn zero_machine_time_has_no_hub_time() -> TestResult {
     let pool = canterlot_hub::testkit::db().await;
     let hub = testkit::spawn_test_hub(pool.clone(), HubTimers::default()).await;
-    let s = wire_seed(&pool).await;
+    let s = installed_wire_seed(&pool, &hub).await;
     let _c = connect(&hub, &s, Uuid::now_v7(), true, 5000).await;
     assert!(hub.registry.to_hub_time(s.machine_id, 0).is_none());
     assert!(hub.registry.to_hub_time(s.machine_id, 5000).is_some());

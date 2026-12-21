@@ -18,7 +18,6 @@ use canterlot_proto::worker::v1::{
 };
 use chrono::{TimeDelta, Utc};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -314,21 +313,10 @@ async fn a_report_is_accepted_only_from_a_machine_that_offers_kimi(pool: PgPool)
     let hub = testkit::spawn_test_hub(pool.clone(), HubTimers::default()).await;
     let owner = hub.installation.owner_id;
     for (account, model, expected) in [("d-pi", KIMI, 1_i64), ("e-pi", "mock/gemma", 0)] {
-        let machine = second_machine(&pool, owner).await;
-        // Общий клиент использует строку UUID машины как тестовый токен.
-        sqlx::query("insert into machine_credentials (machine_id, token_sha256) values ($1, $2)")
-            .bind(machine)
-            .bind(Sha256::digest(machine.to_string().as_bytes()).as_slice())
-            .execute(&pool)
-            .await
-            .unwrap();
-        let seed = testkit::Seed {
-            owner_id: owner,
-            machine_id: machine,
-            conversation_id: testkit::seed_conversation(&pool, owner, machine).await,
-        };
+        let seed = ingest_support::installed_wire_seed(&pool, &hub).await;
+        let machine = seed.machine_id;
         let events_before = kimi_events(&pool, owner).await;
-        let client = ingest_support::connect_with(
+        let mut client = ingest_support::connect_with(
             &hub,
             &seed,
             Uuid::now_v7(),
@@ -337,15 +325,8 @@ async fn a_report_is_accepted_only_from_a_machine_that_offers_kimi(pool: PgPool)
         )
         .await;
         client
-            .tx
-            .send(ControlUp {
-                msg: Some(control_up::Msg::MachineReport(catalog_report(
-                    account,
-                    &[model],
-                ))),
-            })
-            .await
-            .unwrap();
+            .confirm_catalog(catalog_report(account, &[model]))
+            .await;
         let observation = |provider: &str, window: LimitWindow, account: &str| LimitObservation {
             provider: provider.into(),
             window: window as i32,

@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use crate::support::task3::{Client, connect_with, wire_seed};
+use crate::support::task3::{Client, connect_with, installed_wire_seed};
 use canterlot_hub::{config::HubTimers, testkit};
 use canterlot_proto::worker::v1::{
     ControlUp, Heartbeat, NamedGoCommandOutcome, NamedGoCommandOutcomeKind, control_up,
@@ -318,7 +318,7 @@ async fn collision_outcome_records_safe_conflict_and_ignores_stale_foreign_and_m
         },
     )
     .await;
-    let seed = wire_seed(&pool).await;
+    let seed = installed_wire_seed(&pool, &hub).await;
     let mut named = prepare_named_state(&pool, &seed).await?;
     let restore = hub.installation.restore_generation;
     let journal = Uuid::now_v7();

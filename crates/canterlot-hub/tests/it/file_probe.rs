@@ -177,7 +177,8 @@ struct Fx {
 
 impl Fx {
     async fn new(pool: PgPool) -> Fx {
-        let seed = wire_seed(&pool).await;
+        let hub = testkit::spawn_test_hub(pool.clone(), Default::default()).await;
+        let seed = installed_wire_seed(&pool, &hub).await;
         sqlx::query("update machines set availability='available' where id=$1")
             .bind(seed.machine_id)
             .execute(&pool)
@@ -200,7 +201,6 @@ impl Fx {
                 .await
                 .unwrap();
         }
-        let hub = testkit::spawn_test_hub(pool.clone(), Default::default()).await;
         Fx {
             pool,
             hub,
