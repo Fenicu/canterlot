@@ -108,7 +108,7 @@ async fn legacy_suppression_if_changed(
     let sticky = channel.suppressed || *sent == Some(true);
     let suppressed = named || sticky;
     if suppressed {
-        if *sent == Some(true) {
+        if *sent == Some(true) || channel.report_sync_pending {
             return Ok(None);
         }
         *sent = Some(true);
