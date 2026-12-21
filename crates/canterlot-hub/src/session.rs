@@ -348,6 +348,15 @@ pub(crate) struct LiveConnectionScope {
 }
 
 impl LiveConnectionScope {
+    /// Заморозка точных привязок на входе отчёта: уже подтверждённая область
+    /// видна сразу, даже если начальные снимки ещё не разосланы. Финальное
+    /// решение всё равно перепроверяет живой флаг синхронизации.
+    pub(crate) fn without_sync_pending(&self) -> Self {
+        let mut scope = self.clone();
+        scope.report_sync_pending = false;
+        scope
+    }
+
     /// Явная тестовая подмена без отчёта. В рабочем коде сохранённого каталога
     /// недостаточно: область лимитов подтверждает только текущее соединение.
     pub(crate) fn allows_legacy_db_fallback(&self) -> bool {

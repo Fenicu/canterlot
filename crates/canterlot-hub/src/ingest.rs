@@ -4471,7 +4471,12 @@ impl Ingest {
                     raw.credits
                         .retain(|(provider, _, _)| limits::known_provider(provider));
                     let initial_scope =
-                        live_limits_scope(registry.as_ref(), machine_id, connection_id);
+                        match live_limits_scope(registry.as_ref(), machine_id, connection_id) {
+                            LiveLimitsScope::Scoped(scope) => {
+                                LiveLimitsScope::Scoped(scope.without_sync_pending())
+                            }
+                            other => other,
+                        };
                     frozen = Some(
                         stamp_limits_report(&mut *conn, machine_id, &initial_scope, &raw).await?,
                     );
