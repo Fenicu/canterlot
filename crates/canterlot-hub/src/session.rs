@@ -256,6 +256,30 @@ pub(crate) enum SnapshotEnqueue {
 }
 
 impl SessionEntry {
+    fn legacy_scope_matches(&self, account: &str) -> bool {
+        self.report_scopes.as_ref().is_some_and(|scopes| {
+            scopes
+                .iter()
+                .any(|(provider, known)| provider == "opencode" && known == account)
+        })
+    }
+
+    fn entry_scope_contains(&self, provider: &str, account: &str) -> bool {
+        let explicit = self.report_scopes.as_ref().is_some_and(|scopes| {
+            scopes.iter().any(|(known_provider, known_account)| {
+                known_provider == provider && known_account == account
+            })
+        });
+        #[cfg(feature = "testkit")]
+        {
+            explicit || (self.report_scopes.is_none() && self.testkit_legacy_db_fallback)
+        }
+        #[cfg(not(feature = "testkit"))]
+        {
+            explicit
+        }
+    }
+
     fn enqueue_snapshot_meta(&mut self, generation: u64, provider: &str, account: &str) {
         self.snapshot_next_seq = self.snapshot_next_seq.saturating_add(1);
         let seq = self.snapshot_next_seq;
@@ -265,17 +289,15 @@ impl SessionEntry {
             .entry(pair)
             .or_default()
             .push_back(QuotaFrameMeta { generation, seq });
-        if provider == "opencode" && Self::legacy_scope_matches(self, account) {
+        if provider == "opencode" && self.legacy_scope_matches(account) {
             self.legacy_go_snapshot_queued_generation = Some(generation);
         }
     }
 
     fn note_snapshot_retry(&mut self, generation: u64, provider: &str, account: &str) {
-        if self.report_generation == generation
-            && Self::entry_scope_contains(self, provider, account)
-        {
+        if self.report_generation == generation && self.entry_scope_contains(provider, account) {
             if provider == "opencode"
-                && Self::legacy_scope_matches(self, account)
+                && self.legacy_scope_matches(account)
                 && self.legacy_go_snapshot_queued_generation == Some(generation)
             {
                 self.legacy_go_snapshot_queued_generation = None;
@@ -312,7 +334,7 @@ pub(crate) struct LegacyControlChannel {
 }
 
 /// Снимок текущего соединения для проверки живого отчёта о лимитах.
-#[derive(Clone, Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LiveConnectionScope {
     pub report_scopes: Option<Vec<(String, String)>>,
     pub report_generation: u64,
@@ -868,30 +890,6 @@ impl Registry {
         sent
     }
 
-    fn legacy_scope_matches(entry: &SessionEntry, account: &str) -> bool {
-        entry.report_scopes.as_ref().is_some_and(|scopes| {
-            scopes
-                .iter()
-                .any(|(provider, known)| provider == "opencode" && known == account)
-        })
-    }
-
-    fn entry_scope_contains(entry: &SessionEntry, provider: &str, account: &str) -> bool {
-        let explicit = entry.report_scopes.as_ref().is_some_and(|scopes| {
-            scopes.iter().any(|(known_provider, known_account)| {
-                known_provider == provider && known_account == account
-            })
-        });
-        #[cfg(feature = "testkit")]
-        {
-            explicit || (entry.report_scopes.is_none() && entry.testkit_legacy_db_fallback)
-        }
-        #[cfg(not(feature = "testkit"))]
-        {
-            explicit
-        }
-    }
-
     /// Ставит снимок в очередь с новым порядковым номером в пределах своего
     /// поколения. Полный канал не считается доставкой.
     pub(crate) fn try_enqueue_snapshot(
@@ -912,7 +910,7 @@ impl Registry {
             return SnapshotEnqueue::Stale;
         };
         if entry.report_generation != expected_generation
-            || !Self::entry_scope_contains(entry, provider, account)
+            || !entry.entry_scope_contains(provider, account)
         {
             return SnapshotEnqueue::Stale;
         }
@@ -973,7 +971,7 @@ impl Registry {
             return false;
         };
         if meta.generation != entry.report_generation
-            || !Self::entry_scope_contains(entry, provider, account)
+            || !entry.entry_scope_contains(provider, account)
         {
             return false;
         }
@@ -1003,7 +1001,7 @@ impl Registry {
             return;
         };
         if meta.generation != entry.report_generation
-            || !Self::entry_scope_contains(entry, provider, account)
+            || !entry.entry_scope_contains(provider, account)
         {
             return;
         }
@@ -1012,7 +1010,7 @@ impl Registry {
         if is_snapshot && latest {
             entry.snapshot_retries.remove(&pair);
         }
-        if is_snapshot && provider == "opencode" && Self::legacy_scope_matches(entry, account) {
+        if is_snapshot && provider == "opencode" && entry.legacy_scope_matches(account) {
             entry.legacy_go_snapshot_synced_generation = Some(meta.generation);
             if latest {
                 entry.legacy_go_snapshot_queued_generation = None;
@@ -1047,13 +1045,13 @@ impl Registry {
         let latest = entry.snapshot_latest_seq.get(&pair) == Some(&meta.seq);
         if is_snapshot && latest {
             if provider == "opencode"
-                && Self::legacy_scope_matches(entry, account)
+                && entry.legacy_scope_matches(account)
                 && entry.legacy_go_snapshot_queued_generation == Some(meta.generation)
             {
                 entry.legacy_go_snapshot_queued_generation = None;
             }
             if allow_retry
-                && Self::entry_scope_contains(entry, provider, account)
+                && entry.entry_scope_contains(provider, account)
                 && !(provider == "opencode"
                     && (entry.legacy_go_disputed || entry.legacy_go_suppressed))
             {
@@ -1103,9 +1101,7 @@ impl Registry {
         }
         let mut pairs = Vec::new();
         for ((provider, account), retry_generation) in std::mem::take(&mut entry.snapshot_retries) {
-            if retry_generation == generation
-                && Self::entry_scope_contains(entry, &provider, &account)
-            {
+            if retry_generation == generation && entry.entry_scope_contains(&provider, &account) {
                 pairs.push((provider, account));
             }
         }
