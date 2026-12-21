@@ -635,9 +635,13 @@ pub fn claude_histories_reply(
 
 /// Историческая пустая метка старого хаба значит `owner` только у машины, чья
 /// локальная запись провайдера действительно `owner`. Чужая метка не становится
-/// своим адресом и не выбирается по умолчанию.
+/// своим адресом и не выбирается по умолчанию; без раздела OpenCode старого
+/// адреса нет вовсе.
 fn legacy_address_matches(config: &WorkerConfig, provider: &str, account: &str) -> Option<String> {
-    let local = config.account_for_provider(provider);
+    let local = match provider {
+        "opencode" => config.opencode.as_ref().map(|cfg| cfg.account.as_str())?,
+        _ => config.account_for_provider(provider),
+    };
     if account.is_empty() {
         (local == canterlot_proto::limits::OWNER_ACCOUNT).then(|| local.to_owned())
     } else {
@@ -3409,12 +3413,15 @@ impl Worker {
         } else {
             crate::machine::limits::LegacyOpencodeGate::disabled()
         });
-        let legacy_opencode_account = self.config.account_for_provider("opencode").to_owned();
-        let mut legacy_go_account_outbound = go_suppression_enabled.then(|| ControlUp {
-            msg: Some(control_up::Msg::GoLegacyAccount(GoLegacyAccount {
-                account: legacy_opencode_account.clone(),
-            })),
-        });
+        let legacy_opencode_account = self.config.opencode.as_ref().map(|cfg| cfg.account.clone());
+        let mut legacy_go_account_outbound = legacy_opencode_account
+            .as_ref()
+            .filter(|_| go_suppression_enabled)
+            .map(|account| ControlUp {
+                msg: Some(control_up::Msg::GoLegacyAccount(GoLegacyAccount {
+                    account: account.clone(),
+                })),
+            });
         #[cfg(feature = "test-seams")]
         let legacy_go_status_watch = self.legacy_go_status_watch.clone();
         #[cfg(test)]
@@ -3994,7 +4001,8 @@ impl Worker {
                         Some(control_down::Msg::GoLegacySuppression(status)) => {
                             if go_suppression_enabled {
                                 let valid = canterlot_proto::limits::valid_go_legacy_suppression(&status)
-                                    && status.account == legacy_opencode_account;
+                                    && legacy_opencode_account.as_deref()
+                                        == Some(status.account.as_str());
                                 legacy_go_gate.apply_status(valid, valid && status.suppressed);
                                 if valid && status.suppressed {
                                     // Окончательное подавление новой версии: прежняя
