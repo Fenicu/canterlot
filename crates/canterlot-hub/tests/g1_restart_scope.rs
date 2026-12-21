@@ -653,7 +653,8 @@ async fn historical_replay(pool: &PgPool, initial: &str, stamp: &str, named_beta
         .await
         .unwrap();
     }
-    peer.catalog(catalog(&[(GO, "beta")])).await;
+    peer.send(Up::MachineReport(catalog(&[(GO, "beta")]))).await;
+    peer.cj(vec![], 1).await;
     assert_catalog(pool, &peer, &[(GO, "beta")]).await;
     let late = record(
         3,
@@ -676,6 +677,7 @@ async fn historical_replay(pool: &PgPool, initial: &str, stamp: &str, named_beta
             .submit(&Uuid::now_v7().to_string(), vec![opened, candidate])
             .await
             .expect_err("an execution owned by another machine must be rejected");
+        eprintln!("foreign execution SJ rejected: {}", denied.code());
         assert_eq!(denied.code(), tonic::Code::PermissionDenied);
         assert!(readings(pool, foreign.machine_id).await.is_empty());
     }
