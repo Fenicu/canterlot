@@ -338,27 +338,24 @@ impl Updater {
         Ok(outcome)
     }
 
-    /// Передаёт заявку с выделенным `run_id`, если обновлялка умеет его принимать;
-    /// старая сторона получает прежнее тело без незнакомого поля.
-    pub async fn apply_with_reservation(
+    /// Узнаёт у `/status`, понимает ли обновлялка выделенный `run_id`.
+    /// Ошибка пробы — не доказательство старой возможности.
+    pub async fn reservation_capability(&self) -> Result<bool, ClientError> {
+        Ok(self.client.status().await?.run_reservation)
+    }
+
+    /// Передаёт заявку с уже проверенной возможностью: старой стороне незнакомое
+    /// поле `run_id` не отправляется.
+    pub async fn apply_known(
         &self,
         version: &str,
         hub_version: &str,
         request_id: &str,
-        reserved_run_id: &str,
+        run_id: Option<&str>,
     ) -> Result<ApplyOutcome, ClientError> {
-        let supports = match self.client.status().await {
-            Ok(status) => status.run_reservation,
-            Err(_) => false,
-        };
         let outcome = self
             .client
-            .apply_reserved(
-                version,
-                hub_version,
-                request_id,
-                supports.then_some(reserved_run_id),
-            )
+            .apply_reserved(version, hub_version, request_id, run_id)
             .await?;
         self.after_apply(&outcome);
         Ok(outcome)

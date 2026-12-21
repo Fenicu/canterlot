@@ -1006,8 +1006,8 @@ async fn owner_id(pool: &PgPool) -> uuid::Uuid {
         .unwrap()
 }
 
-/// Потерянный ответ обновлялки: заявка с тем же ключом повторяется с тем же
-/// `request_id` и получает тот же ход, второго хода нет.
+/// Потерянный ответ подтверждается наблюдённым ходом с тем же `request_id`, целью и
+/// номером: повтор возвращает исходный ход без второго POST и второго запуска.
 #[tokio::test]
 async fn replay_after_lost_response_returns_same_run_id() {
     let fake = crate::support::updater::FakeUpdater::start().await;
@@ -1033,23 +1033,29 @@ async fn replay_after_lost_response_returns_same_run_id() {
     assert_eq!(request_id.len(), 32);
 
     fake.drop_response(false);
+    let mut run = crate::support::updater::run("applying", false);
+    run["id"] = json!("run-1");
+    run["from"] = json!(env!("CARGO_PKG_VERSION"));
+    run["target"] = json!(latest);
+    run["request_id"] = json!(request_id);
+    fake.set_status(crate::support::updater::status(run));
     let replay = owner
         .send(axum::http::Method::POST, APPLY, Some("lost"), body)
         .await;
-    assert_eq!(replay.status, 202);
-    let run_id = replay.json::<Value>()["run_id"].clone();
+    assert_eq!(replay.status, 202, "{:?}", replay.body);
+    assert_eq!(replay.json::<Value>()["run_id"], "run-1");
     let requests = fake.apply_requests();
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), 1, "reconciled replay resent apply");
     assert_eq!(
-        requests[1]["request_id"].as_str(),
+        requests[0]["request_id"].as_str(),
         Some(request_id.as_str())
     );
     assert_eq!(fake.run_count(), 1, "one updater run for one request_id");
-    assert!(run_id.as_str().is_some_and(|id| id.starts_with("run-")));
 }
 
-/// Перезапуск хаба между отправкой заявки и записью ответа: на диске остаётся
-/// заявка, повтор несёт тот же `request_id` и получает прежний ход.
+/// Перезапуск хаба оставил старую неполную запись без фазы: подтверждённый статус
+/// обновлялки с тем же `request_id`, целью и номером восстанавливает связь без
+/// повторной отправки `apply` и без второго запуска.
 #[tokio::test]
 async fn hub_restart_before_storing_response_replays_same_request_id() {
     let fake = crate::support::updater::FakeUpdater::start().await;
@@ -1075,7 +1081,7 @@ async fn hub_restart_before_storing_response_replays_same_request_id() {
         .expect("apply carries a request_id")
         .to_owned();
 
-    // Ответ обновлялки не успел лечь в ключ: осталась только заявка.
+    // Ответ обновлялки не успел лечь в ключ: осталась только старая неполная заявка.
     let pending = json!({"request_id": request_id, "version": latest});
     sqlx::query("update idempotency_keys set response=$3 where owner_id=$1 and key=$2")
         .bind(owner_id(&pool).await)
@@ -1084,6 +1090,12 @@ async fn hub_restart_before_storing_response_replays_same_request_id() {
         .execute(&pool)
         .await
         .unwrap();
+    let mut run = crate::support::updater::run("applying", false);
+    run["id"] = run_id.clone();
+    run["from"] = json!(env!("CARGO_PKG_VERSION"));
+    run["target"] = json!(latest);
+    run["request_id"] = json!(request_id);
+    fake.set_status(crate::support::updater::status(run));
 
     // Новый процесс хаба: новый Checker и роутер, но те же база и сокет.
     let router = owner_router(&pool, updater_checker(&pool, fake.socket())).await;
@@ -1091,12 +1103,12 @@ async fn hub_restart_before_storing_response_replays_same_request_id() {
     let replay = owner
         .send(axum::http::Method::POST, APPLY, Some("restart"), body)
         .await;
-    assert_eq!(replay.status, 202);
+    assert_eq!(replay.status, 202, "{:?}", replay.body);
     assert_eq!(replay.json::<Value>()["run_id"], run_id);
     let requests = fake.apply_requests();
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), 1, "reconciled restart resent apply");
     assert_eq!(
-        requests[1]["request_id"].as_str(),
+        requests[0]["request_id"].as_str(),
         Some(request_id.as_str())
     );
     assert_eq!(fake.run_count(), 1, "restart does not start a second run");
@@ -1220,6 +1232,8 @@ async fn addressed_request_state_exposes_revision_current_last_and_elapsed_sourc
 
     let mut active = crate::support::updater::run("applying", false);
     active["id"] = json!(run_id);
+    active["from"] = json!(env!("CARGO_PKG_VERSION"));
+    active["target"] = json!(latest);
     active["request_id"] = json!(request_id);
     active["revision"] = json!(7);
     let mut last = crate::support::updater::run("done", true);
@@ -1258,9 +1272,12 @@ async fn addressed_request_state_exposes_revision_current_last_and_elapsed_sourc
     assert_eq!(body["run_id"], run_id);
     assert_eq!(body["revision"], 7);
     assert_eq!(body["current"]["id"], run_id);
-    assert_eq!(body["last"]["id"], "run-previous");
-    assert_eq!(body["elapsed_source"], "hub_request_registered");
-    assert!(body["elapsed_seconds"].as_u64().is_some());
+    assert!(
+        body["last"].is_null(),
+        "operation-scoped state must not inherit another run: {body}"
+    );
+    assert_eq!(body["elapsed_source"], "unknown");
+    assert!(body["elapsed_seconds"].is_null());
     assert!(body["requested_at"].is_string());
     assert!(body["observed_at"].is_string());
     assert_eq!(

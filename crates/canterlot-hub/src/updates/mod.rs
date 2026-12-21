@@ -131,28 +131,29 @@ pub struct UpdatesView {
 /// Адресное состояние заявки обновления по её `request_id` (или подтверждённому `run_id`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct ApplyStateView {
-    pub request_id: String,
-    /// Неизменная цель исходной заявки.
-    pub version: String,
-    /// Ревизия записи обновлялки для этого хода; `null`, пока ход не наблюдён.
+    /// Идентификатор заявки; `null` у старой записи только с `run_id`.
+    pub request_id: Option<String>,
+    /// Неизменная цель исходной заявки; `null` у старой записи без намерения.
+    pub version: Option<String>,
+    /// Ревизия наблюдённого хода именно этой заявки; чужая ревизия не подставляется.
     pub revision: Option<u64>,
-    /// Состояние связи: `reserved`, `pending`, `confirmed` или `ambiguous`.
+    /// Состояние связи: `reserved`, `refused`, `dispatching`, `pending`, `confirmed` или `ambiguous`.
     pub state: String,
     /// Подтверждённый номер хода; `null`, пока связь не подтверждена.
     pub run_id: Option<String>,
     /// Номер хода, выделенный при регистрации заявки, в том числе до подтверждения.
     pub reserved_run_id: Option<String>,
-    /// Активная операция обновлялки, если она идёт.
+    /// Активный ход именно этой заявки, если он наблюдён.
     pub current: Option<RunView>,
-    /// Последняя завершённая операция обновлялки.
+    /// Последний завершённый ход именно этой заявки, если он наблюдён.
     pub last: Option<RunView>,
-    /// Время регистрации заявки на хабе, RFC 3339.
+    /// Время записи заявки на хабе, RFC 3339.
     pub requested_at: String,
     /// Время этого чтения на хабе, RFC 3339.
     pub observed_at: String,
-    /// Нижняя оценка прошедшего времени с регистрации заявки, секунды.
-    pub elapsed_seconds: u64,
-    /// Источник оценки: `hub_request_registered` или `unknown`.
+    /// Оценка ожидания по монотонной шкале того же процесса; `null`, если интервал неизвестен.
+    pub elapsed_seconds: Option<u64>,
+    /// Источник оценки: `hub_monotonic` или `unknown`.
     pub elapsed_source: String,
 }
 
