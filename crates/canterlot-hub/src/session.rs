@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     mem::DropGuard,
     sync::{
         Arc, Mutex,
@@ -215,6 +215,10 @@ struct SessionEntry {
     /// Окончательное подавление прежнего опроса OpenCode на этом соединении
     /// необратимо до переподключения.
     legacy_go_suppressed: bool,
+    /// Идёт применение отчёта: начальный снимок ещё не разослан.
+    report_sync_pending: bool,
+    /// Текущий снимок подтверждённого OpenCode уже поставлен этому соединению.
+    legacy_go_snapshot_synced: bool,
 }
 
 /// Согласованные возможности, объявленный прежний адрес и отправитель одного
@@ -223,14 +227,15 @@ struct SessionEntry {
 #[derive(Clone)]
 pub(crate) struct LegacyControlChannel {
     pub sender: mpsc::Sender<ControlDown>,
+    pub machine_id: Uuid,
+    pub connection_id: Uuid,
     pub capabilities: Vec<String>,
     pub announced_account: Option<String>,
     pub suppressed: bool,
     pub disputed: bool,
     pub report_scopes: Option<Vec<(String, String)>>,
-    /// До первого отчёта на этом процессе — совместимость старого пилота:
-    /// область берётся из прежнего каталога машины.
-    pub legacy_db_fallback: bool,
+    pub report_sync_pending: bool,
+    pub snapshot_synced: bool,
     pub availability: Availability,
 }
 
@@ -263,16 +268,17 @@ impl LiveConnectionScope {
                 if self.disputed || self.suppressed {
                     return None;
                 }
-                if let Some(announced) = &self.announced_account {
-                    if !allowed.contains(announced.as_str()) {
-                        return None;
-                    }
-                    if account.is_empty() {
-                        return (announced == canterlot_proto::limits::OWNER_ACCOUNT)
-                            .then(|| announced.clone());
-                    }
-                    return (account == announced.as_str()).then(|| account.to_owned());
+                let Some(announced) = &self.announced_account else {
+                    return None;
+                };
+                if !allowed.contains(announced.as_str()) {
+                    return None;
                 }
+                if account.is_empty() {
+                    return (announced == canterlot_proto::limits::OWNER_ACCOUNT)
+                        .then(|| announced.clone());
+                }
+                return (account == announced.as_str()).then(|| account.to_owned());
             }
         }
         if account.is_empty() {
@@ -443,8 +449,6 @@ pub struct Registry {
     opencode_catalog: OpenCodeWaiters,
     /// Настроенный шов прав и цены именованных профилей Go; по умолчанию закрыт.
     named_authority: Arc<dyn crate::go_named::NamedAuthority>,
-    /// Машины, чей отчёт уже подтверждал область на соединении этого процесса.
-    confirmed_reports: Arc<Mutex<HashSet<Uuid>>>,
 }
 
 /// Снимает ожидание и на сроке, и при обрыве HTTP-запроса.
@@ -529,7 +533,6 @@ impl Registry {
             mcp_config: Arc::default(),
             opencode_catalog: Arc::default(),
             named_authority: Arc::new(crate::go_named::ClosedNamedAuthority),
-            confirmed_reports: Arc::default(),
         }
     }
 
@@ -633,12 +636,42 @@ impl Registry {
             return false;
         };
         entry.report_scopes = Some(scopes);
-        drop(entries);
-        self.confirmed_reports
-            .lock()
-            .expect("confirmed report lock")
-            .insert(machine_id);
+        entry.report_sync_pending = true;
+        entry.legacy_go_snapshot_synced = false;
         true
+    }
+
+    /// Отчёт разослал начальные снимки; дальнейшая синхронизация идёт по уведомлениям.
+    pub(crate) fn finish_report_scope_update(&self, machine_id: Uuid, connection_id: Uuid) {
+        let mut entries = self.entries.lock().expect("session registry lock");
+        if let Some(entry) = entries.get_mut(&machine_id).filter(|entry| {
+            entry.info.connection_id == connection_id
+                && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
+                && !entry.cancel.is_cancelled()
+        }) {
+            entry.report_sync_pending = false;
+        }
+    }
+
+    /// Текущий снимок подтверждённой пары OpenCode поставлен этому соединению.
+    pub(crate) fn mark_legacy_go_snapshot_synced(
+        &self,
+        machine_id: Uuid,
+        connection_id: Uuid,
+        account: &str,
+    ) {
+        let mut entries = self.entries.lock().expect("session registry lock");
+        if let Some(entry) = entries.get_mut(&machine_id).filter(|entry| {
+            entry.info.connection_id == connection_id
+                && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
+                && !entry.cancel.is_cancelled()
+        }) && entry.report_scopes.as_ref().is_some_and(|scopes| {
+            scopes
+                .iter()
+                .any(|(provider, known)| provider == "opencode" && known == account)
+        }) {
+            entry.legacy_go_snapshot_synced = true;
+        }
     }
 
     fn connection_scope(entry: &SessionEntry, capabilities: Vec<String>) -> LiveConnectionScope {
@@ -682,6 +715,7 @@ impl Registry {
                 && !entry.cancel.is_cancelled()
         }) {
             entry.legacy_go_account = Some(account.to_owned());
+            entry.legacy_go_snapshot_synced = false;
         }
     }
 
@@ -696,6 +730,7 @@ impl Registry {
         }) {
             entry.legacy_go_disputed = true;
             entry.legacy_go_account = None;
+            entry.legacy_go_snapshot_synced = false;
         }
     }
 
@@ -717,20 +752,17 @@ impl Registry {
         entry: &mut SessionEntry,
         availability: Availability,
     ) -> LegacyControlChannel {
-        let legacy_db_fallback = entry.report_scopes.is_none()
-            && !self
-                .confirmed_reports
-                .lock()
-                .expect("confirmed report lock")
-                .contains(&entry.info.machine_id);
         LegacyControlChannel {
             sender: entry.commands.clone(),
+            machine_id: entry.info.machine_id,
+            connection_id: entry.info.connection_id,
             capabilities: entry.capabilities.clone(),
             announced_account: entry.legacy_go_account.clone(),
             suppressed: entry.legacy_go_suppressed,
             disputed: entry.legacy_go_disputed,
             report_scopes: entry.report_scopes.clone(),
-            legacy_db_fallback,
+            report_sync_pending: entry.report_sync_pending,
+            snapshot_synced: entry.legacy_go_snapshot_synced,
             availability,
         }
     }
@@ -2301,6 +2333,8 @@ impl Registry {
             legacy_go_account: None,
             legacy_go_disputed: false,
             legacy_go_suppressed: false,
+            report_sync_pending: false,
+            legacy_go_snapshot_synced: false,
         };
         self.refresh(&mut entry);
         entries.insert(machine_id, entry);

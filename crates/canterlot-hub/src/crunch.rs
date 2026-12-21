@@ -7610,6 +7610,22 @@ pub(crate) async fn request_poll_outcome_with_limits(
             PollRequest::Throttled
         });
     }
+    if !limits::legacy_queued_channel_allowed(
+        pool,
+        registry,
+        channel.machine_id,
+        channel.connection_id,
+        provider,
+        account,
+    )
+    .await
+    {
+        return Ok(if direct_requested {
+            PollRequest::Sent
+        } else {
+            PollRequest::NoMachine
+        });
+    }
     permit.send(ControlDown {
         msg: Some(control_down::Msg::PollLimits(PollLimits {
             provider: provider.into(),
@@ -7730,6 +7746,22 @@ pub(crate) async fn request_poll_outcome_for_owner_with_limits(
             PollRequest::Sent
         } else {
             PollRequest::Throttled
+        });
+    }
+    if !limits::legacy_queued_channel_allowed(
+        pool,
+        registry,
+        channel.machine_id,
+        channel.connection_id,
+        provider,
+        account,
+    )
+    .await
+    {
+        return Ok(if direct_requested {
+            PollRequest::Sent
+        } else {
+            PollRequest::NoMachine
         });
     }
     permit.send(ControlDown {
