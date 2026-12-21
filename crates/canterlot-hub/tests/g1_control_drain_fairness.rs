@@ -1,6 +1,6 @@
 //! Давление отложенной старой выдачи не должно задерживать управление и квитанции.
 
-#[path = "g1_restart_scope/wire.rs"]
+#[path = "g1_restart_scope/wire_common.rs"]
 mod wire;
 
 use std::time::Duration;
