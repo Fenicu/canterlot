@@ -432,6 +432,11 @@ impl Checker {
             .await
         {
             Ok(ApplyOutcome::Started { run_id }) => {
+                if capability && run_id != reserved_run_id {
+                    // Обновлялка обещала использовать выделенный номер, но вернула чужой:
+                    // не подтверждаем его и оставляем возможную отправку для сверки.
+                    return Err(ApplyError::Updater(ClientError::Unavailable));
+                }
                 let mut confirmed = dispatching.clone();
                 confirmed["run_id"] = serde_json::json!(run_id);
                 confirmed["confirmed"] = serde_json::json!(true);
@@ -454,19 +459,23 @@ impl Checker {
                 Ok(ApplyView { run_id })
             }
             Ok(ApplyOutcome::Refused { code, detail }) => {
-                if code == "running" {
-                    // Отказ «уже идёт» доказанно ничего не запустил; заявка остаётся
-                    // неотправленной для повтора с тем же request_id/run_id.
+                if code == "running" || code == "prepare_timeout" {
+                    // Доказанный отказ до эффекта: «уже идёт» или подготовка не уложилась.
+                    // Заявка остаётся неотправленной для повтора с тем же request_id/run_id.
                     let mut refused = dispatching.clone();
                     refused["phase"] = serde_json::json!("refused");
-                    refused["refusal"] = serde_json::json!("running");
+                    refused["refusal"] = serde_json::json!(code);
                     refused["confirmed"] = serde_json::json!(false);
                     let _ = self
                         .cas_response(owner_id, key, &dispatching, &refused)
                         .await?;
-                } else {
+                } else if definitive_pre_effect_refusal(&code, detail.as_deref()) {
+                    // Явный прежний отказ подготовки/проверки ничего не начал: ключ
+                    // освобождается условно, как и раньше.
                     let _ = self.delete_response(owner_id, key, &dispatching).await?;
                 }
+                // Неопределённый или конфликтующий 409 оставляет точную связь и фазу
+                // возможной отправки: без сверки повтор не шлёт POST.
                 Err(ApplyError::Refused { code, detail })
             }
             Err(error) => {
@@ -1147,6 +1156,36 @@ fn notes(text: &str) -> String {
         end -= 1;
     }
     text[..end].trim_end().to_owned()
+}
+
+fn definitive_pre_effect_refusal(code: &str, detail: Option<&str>) -> bool {
+    if detail.is_some_and(|detail| {
+        matches!(
+            detail,
+            "request_link_requires_reconciliation"
+                | "request_binding_write"
+                | "request_binding_unreadable"
+                | "record_write"
+                | "record_unreadable"
+                | "run_id_conflict"
+                | "request_intent_conflict"
+                | "bad request_id"
+                | "bad run_id"
+        )
+    }) {
+        return false;
+    }
+    matches!(
+        code,
+        "half_updated"
+            | "downgrade_refused"
+            | "unknown_release"
+            | "no_restore"
+            | "environment_mismatch"
+            | "low_disk"
+            | "verify_failed"
+            | "file_dropped"
+    )
 }
 
 fn pending_response(request_id: &str, version: &str, reserved_run_id: &str) -> serde_json::Value {

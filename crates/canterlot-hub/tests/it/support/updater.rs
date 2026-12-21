@@ -262,8 +262,13 @@ async fn answer(
                         let run_id = match state.runs.get(&request_id) {
                             Some(run_id) => run_id.clone(),
                             None => {
-                                state.next_run += 1;
-                                let run_id = format!("run-{}", state.next_run);
+                                let run_id = request["run_id"]
+                                    .as_str()
+                                    .map(str::to_owned)
+                                    .unwrap_or_else(|| {
+                                        state.next_run += 1;
+                                        format!("run-{}", state.next_run)
+                                    });
                                 state.runs.insert(request_id, run_id.clone());
                                 run_id
                             }

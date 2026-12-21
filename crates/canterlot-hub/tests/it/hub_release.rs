@@ -2150,7 +2150,7 @@ async fn review_round3_prepare_timeout_refusal_reuses_reserved_identity() {
         .send(axum::http::Method::POST, APPLY, Some("timeout-retry"), body)
         .await;
     assert_eq!(replay.status, 202, "{:?}", replay.body);
-    assert_eq!(replay.json::<Value>()["run_id"], "run-1");
+    assert_eq!(replay.json::<Value>()["run_id"], first_run);
     let requests = fake.apply_requests();
     assert_eq!(requests.len(), 2);
     assert_eq!(
