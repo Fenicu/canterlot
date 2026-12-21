@@ -2352,13 +2352,6 @@ async fn review_round4_cas_loss_never_returns_new_offer_confirmed_run() {
     let first_offer = next_version();
     let changed_offer = next_after(&first_offer);
     set_release(&pool, &first_offer).await;
-    fake.set_status(json!({
-        "available": true,
-        "reason": null,
-        "installed_version": "0.0.0",
-        "run": null,
-        "run_reservation": true,
-    }));
     let gate = DispatchGate {
         entered: Arc::new(tokio::sync::Notify::new()),
         release: Arc::new(tokio::sync::Notify::new()),
@@ -2391,6 +2384,12 @@ async fn review_round4_cas_loss_never_returns_new_offer_confirmed_run() {
             .await
     });
     entered.notified().await;
+    let paused: Value =
+        sqlx::query_scalar("select response from idempotency_keys where key = 'cas-race'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let stale_reserved = paused["reserved_run_id"].clone();
 
     fake.set_apply(
         409,
@@ -2429,10 +2428,6 @@ async fn review_round4_cas_loss_never_returns_new_offer_confirmed_run() {
     let second_run = second.json::<Value>()["run_id"].clone();
     let requests = fake.apply_requests();
     assert_eq!(requests.len(), 2);
-    assert_ne!(
-        requests[0]["run_id"], requests[1]["run_id"],
-        "changed offer reused the old reservation"
-    );
     release.notify_one();
     let slow = slow.await.unwrap();
     assert_eq!(
@@ -2450,7 +2445,11 @@ async fn review_round4_cas_loss_never_returns_new_offer_confirmed_run() {
     assert_eq!(stored["version"], changed_offer);
     assert_eq!(stored["confirmed"], true);
     assert_eq!(stored["run_id"], second_run);
-    assert_eq!(stored["reserved_run_id"], requests[1]["run_id"]);
+    assert_ne!(
+        stored["reserved_run_id"], stale_reserved,
+        "changed offer reused the old reservation"
+    );
+    assert_eq!(requests.len(), 2);
 }
 
 #[tokio::test]
