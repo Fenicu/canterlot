@@ -96,6 +96,15 @@ async fn legacy_suppression_if_changed(
             return Ok(None);
         }
     };
+    let Some(channel) = state
+        .registry
+        .legacy_control_channel_for_connection(machine_id, connection_id)
+    else {
+        return Ok(None);
+    };
+    if channel.disputed {
+        return Ok(None);
+    }
     let sticky = channel.suppressed || *sent == Some(true);
     let suppressed = named || sticky;
     if suppressed {
@@ -115,11 +124,14 @@ async fn legacy_suppression_if_changed(
             )),
         }));
     }
-    let scope_confirmed = channel.report_scopes.as_ref().is_some_and(|scopes| {
-        scopes
-            .iter()
-            .any(|(provider, known)| provider == "opencode" && known == account)
-    });
+    let scope_confirmed = channel.availability == crate::session::Availability::Available
+        && !channel.report_sync_pending
+        && channel.announced_account.as_deref() == Some(account)
+        && channel.report_scopes.as_ref().is_some_and(|scopes| {
+            scopes
+                .iter()
+                .any(|(provider, known)| provider == "opencode" && known == account)
+        });
     if !scope_confirmed {
         return Ok(None);
     }
@@ -137,6 +149,46 @@ async fn legacy_suppression_if_changed(
     }))
 }
 
+async fn legacy_resync_snapshot(
+    state: &HubGrpc,
+    machine_id: Uuid,
+    connection_id: Uuid,
+    account: Option<&str>,
+    sent: Option<bool>,
+) {
+    if sent != Some(false) {
+        return;
+    }
+    let Some(account) = account else {
+        return;
+    };
+    match tokio::time::timeout(
+        std::time::Duration::from_millis(250),
+        crate::limits::push_confirmed_opencode_snapshot(
+            &state.pool,
+            &state.registry,
+            machine_id,
+            connection_id,
+            account,
+        ),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::warn!(
+            kind = "legacy_snapshot_resync_failed",
+            error = %crate::dberr::describe(&error),
+            machine_id = %machine_id,
+            "legacy OpenCode snapshot resync failed"
+        ),
+        Err(_) => tracing::warn!(
+            kind = "legacy_snapshot_resync_timeout",
+            machine_id = %machine_id,
+            "legacy OpenCode snapshot resync timed out"
+        ),
+    }
+}
+
 async fn legacy_suppression_notice(
     notices: &mut Option<tokio::sync::broadcast::Receiver<std::sync::Arc<crate::bus::Notice>>>,
     scope: &str,
@@ -144,16 +196,30 @@ async fn legacy_suppression_notice(
     let Some(notices) = notices.as_mut() else {
         return std::future::pending().await;
     };
+    let relevant = |notice: &crate::bus::Notice| {
+        notice.scope == "*"
+            || (notice.scope == scope
+                && matches!(
+                    notice.kind.as_str(),
+                    "limits_pair_invalidated" | "limits_providers_changed"
+                ))
+    };
     loop {
         match notices.recv().await {
             Ok(notice) => {
-                if notice.scope == "*"
-                    || (notice.scope == scope
-                        && matches!(
-                            notice.kind.as_str(),
-                            "limits_pair_invalidated" | "limits_providers_changed"
-                        ))
-                {
+                let mut matched = relevant(&notice);
+                loop {
+                    match notices.try_recv() {
+                        Ok(queued) => matched |= relevant(&queued),
+                        Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+                        Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
+                            matched = true;
+                            break;
+                        }
+                        Err(tokio::sync::broadcast::error::TryRecvError::Closed) => break,
+                    }
+                }
+                if matched {
                     return Next::GoSync;
                 }
             }
@@ -452,10 +518,10 @@ impl WorkerControl for HubGrpc {
                     _ = state.shutdown.cancelled() => break,
                     _ = lease.cancel.cancelled() => break,
                     fault = fault_signal(&mut failures) => fault,
-                    notice = legacy_suppression_notice(&mut go_suppression_notices, &go_suppression_scope) => notice,
                     ack = lane.next_ack() => Next::Ack(ack),
                     next = inbound.message() => Next::Inbound(next),
                     command = commands.recv() => Next::Command(command),
+                    notice = legacy_suppression_notice(&mut go_suppression_notices, &go_suppression_scope) => notice,
                     _ = runners_tick.tick(), if runners_enabled || opencode_enabled || go_suppression_enabled => Next::Periodic,
                 };
                 match next {
@@ -480,6 +546,14 @@ impl WorkerControl for HubGrpc {
                                     "legacy Go suppression status load failed"
                                 ),
                             }
+                            legacy_resync_snapshot(
+                                &state,
+                                machine_id,
+                                connection_id,
+                                go_suppression_account.as_deref(),
+                                go_suppression_sent,
+                            )
+                            .await;
                         }
                     }
                     Next::Periodic => {
@@ -521,6 +595,14 @@ impl WorkerControl for HubGrpc {
                                     "legacy Go suppression status load failed"
                                 ),
                             }
+                            legacy_resync_snapshot(
+                                &state,
+                                machine_id,
+                                connection_id,
+                                go_suppression_account.as_deref(),
+                                go_suppression_sent,
+                            )
+                            .await;
                         }
                     }
                     Next::Ack(ack) => {
@@ -790,38 +872,6 @@ impl WorkerControl for HubGrpc {
                                             .await
                                             {
                                                 Ok(Some(status)) => {
-                                                    let allowed = matches!(
-                                                        &status.msg,
-                                                        Some(control_down::Msg::GoLegacySuppression(value))
-                                                            if !value.suppressed
-                                                    );
-                                                    if allowed && first {
-                                                        match tokio::time::timeout(
-                                                            std::time::Duration::from_millis(250),
-                                                            crate::limits::push_confirmed_opencode_snapshot(
-                                                                &state.pool,
-                                                                &state.registry,
-                                                                machine_id,
-                                                                connection_id,
-                                                                &announcement.account,
-                                                            ),
-                                                        )
-                                                        .await
-                                                        {
-                                                            Ok(Ok(())) => {}
-                                                            Ok(Err(error)) => tracing::warn!(
-                                                                kind = "legacy_snapshot_resync_failed",
-                                                                error = %crate::dberr::describe(&error),
-                                                                machine_id = %machine_id,
-                                                                "legacy OpenCode snapshot resync failed"
-                                                            ),
-                                                            Err(_) => tracing::warn!(
-                                                                kind = "legacy_snapshot_resync_timeout",
-                                                                machine_id = %machine_id,
-                                                                "legacy OpenCode snapshot resync timed out"
-                                                            ),
-                                                        }
-                                                    }
                                                     yield checked(status)?;
                                                 }
                                                 Ok(None) => {}
@@ -832,6 +882,14 @@ impl WorkerControl for HubGrpc {
                                                     "legacy Go suppression status load failed"
                                                 ),
                                             }
+                                            legacy_resync_snapshot(
+                                                &state,
+                                                machine_id,
+                                                connection_id,
+                                                go_suppression_account.as_deref(),
+                                                go_suppression_sent,
+                                            )
+                                            .await;
                                         }
                                     }
                                 } else {
