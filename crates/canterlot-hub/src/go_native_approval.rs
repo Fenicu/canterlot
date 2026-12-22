@@ -737,7 +737,7 @@ pub async fn confirm(
     .bind(preview.binding.account_revision)
     .bind(preview.binding.pair_generation)
     .bind(floor)
-    .execute(&mut tx)
+    .execute(&mut *tx)
     .await?;
     tx.commit().await?;
     Ok(Outcome::Applied(ApprovalReceipt {
@@ -851,7 +851,7 @@ pub async fn disable(
     .bind(&binding.harness)
     .bind(&binding.profile_name)
     .bind(now)
-    .execute(&mut tx)
+    .execute(&mut *tx)
     .await?;
     if changed.rows_affected() != 1 {
         return Ok(false);
