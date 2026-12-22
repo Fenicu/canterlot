@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
+    sync::watch,
     time::{Instant as TokioInstant, timeout},
 };
 use uuid::Uuid;
@@ -29,12 +30,13 @@ use crate::{
     adapter::{
         cli_version::{CliVersion, DEFAULT_PROBE_DEADLINE},
         opencode::{
+            auth,
             catalog::NO_VARIANT,
             go_profile::{self, GoProfileBinding},
             go_warmup::{GoOpenCodeError, GoOpenCodeLease, OpenCodeIdentity, admit_with_warmup},
             http::{Http, HttpError},
             mcp,
-            process::parse_ready,
+            process::{LaunchError, ServerProcess, parse_ready},
             version::{self, LayerPolicy},
         },
     },
@@ -556,6 +558,126 @@ async fn run_server_flow(
     drop(proc);
     if !proven_exit {
         return Err(OpenCodeCatalogError::Uncertain);
+    }
+    result
+}
+
+async fn wait_cancel(cancel: &mut watch::Receiver<bool>) {
+    loop {
+        if *cancel.borrow_and_update() {
+            return;
+        }
+        if cancel.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+fn native_opencode_env(
+    parent: &[(OsString, OsString)],
+    root: &Path,
+    tmp: &Path,
+) -> Vec<(OsString, OsString)> {
+    let mut env = Vec::new();
+    for (name, value) in parent {
+        if value.is_empty() {
+            continue;
+        }
+        let key = name.to_string_lossy();
+        if matches!(
+            key.as_ref(),
+            "PATH" | "USER" | "LOGNAME" | "LANG" | "LANGUAGE" | "TERM" | "TZ" | "CARGO_BUILD_JOBS"
+        ) || key.starts_with("LC_")
+        {
+            env.push((name.clone(), value.clone()));
+        }
+    }
+    let config_home = root.join(".config");
+    let data_home = root.join(".local/share");
+    let state_home = root.join(".local/state");
+    let cache_home = root.join(".cache");
+    env.extend([
+        ("HOME".into(), root.as_os_str().to_owned()),
+        ("XDG_CONFIG_HOME".into(), config_home.into_os_string()),
+        ("XDG_DATA_HOME".into(), data_home.into_os_string()),
+        ("XDG_STATE_HOME".into(), state_home.into_os_string()),
+        ("XDG_CACHE_HOME".into(), cache_home.into_os_string()),
+        ("TMPDIR".into(), tmp.as_os_str().to_owned()),
+        ("OPENCODE_DISABLE_AUTOUPDATE".into(), "1".into()),
+        ("OPENCODE_DISABLE_PROJECT_CONFIG".into(), "1".into()),
+    ]);
+    env
+}
+
+fn prepare_native_dirs(work_dir: &Path) -> Result<(PathBuf, PathBuf), OpenCodeCatalogError> {
+    let cwd = work_dir.join("cwd");
+    let tmp = work_dir.join("tmp");
+    let exec_dir = work_dir.join("exec");
+    for dir in [&cwd, &tmp, &exec_dir] {
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder
+            .create(dir)
+            .map_err(|_| OpenCodeCatalogError::Uncertain)?;
+    }
+    Ok((cwd, tmp))
+}
+
+/// Проба нативного подготовленного профиля OpenCode: только настроенный
+/// корень, чистое окружение без управляемого ключа и без конфигурации из
+/// окружения. Готовность требует положительных подключений и каталога Go в
+/// одном и том же процессе профиля.
+pub(crate) async fn probe_prepared_models(
+    cfg: &OpenCodeConfig,
+    root: &Path,
+    work_dir: &Path,
+    mut cancel: watch::Receiver<bool>,
+) -> Result<Vec<GoLaunchModel>, OpenCodeCatalogError> {
+    let (cwd, tmp) = prepare_native_dirs(work_dir)?;
+    let parent: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+    let mut env = native_opencode_env(&parent, root, &tmp);
+    let password = format!("opencode-native-{}", Uuid::now_v7());
+    env.push(("OPENCODE_PASSWORD".into(), password.clone().into()));
+    let mut proc = match ServerProcess::spawn_probe(&cfg.executable, &cwd, &env).await {
+        Ok(proc) => proc,
+        Err(LaunchError::Spawn(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(OpenCodeCatalogError::Missing);
+        }
+        Err(_) => return Err(OpenCodeCatalogError::Uncertain),
+    };
+    let result = tokio::select! {
+        res = async {
+            let base = proc
+                .ready_url(READY_WAIT)
+                .await
+                .map_err(|_| OpenCodeCatalogError::Uncertain)?;
+            let http = Http::new(base, password)
+                .await
+                .map_err(|_| OpenCodeCatalogError::Uncertain)?;
+            let integration = http
+                .get("/api/integration/opencode", REQUEST_WAIT)
+                .await
+                .map_err(|_| OpenCodeCatalogError::Uncertain)?;
+            match auth::connection_evidence(&integration) {
+                auth::ConnectionEvidence::Positive => {}
+                auth::ConnectionEvidence::Empty => return Err(OpenCodeCatalogError::Missing),
+                auth::ConnectionEvidence::NeedsAuth => return Err(OpenCodeCatalogError::Stale),
+                auth::ConnectionEvidence::Ambiguous => {
+                    return Err(OpenCodeCatalogError::Uncertain);
+                }
+            }
+            let models = fetch_go_models(&http, TokioInstant::now() + MODEL_DEADLINE).await?;
+            if models.is_empty() {
+                return Err(OpenCodeCatalogError::Uncertain);
+            }
+            Ok(models)
+        } => res,
+        _ = wait_cancel(&mut cancel) => Err(OpenCodeCatalogError::Uncertain),
+    };
+    proc.close_stdin();
+    if timeout(STOP_GRACE, proc.wait()).await.is_err() {
+        proc.signal(rustix::process::Signal::KILL);
+        let _ = timeout(KILL_WAIT, proc.wait()).await;
     }
     result
 }

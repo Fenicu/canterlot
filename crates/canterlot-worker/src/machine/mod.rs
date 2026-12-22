@@ -7,11 +7,13 @@ use crate::{
     },
 };
 use canterlot_proto::{
-    limits::{MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS_PER_INPUT},
+    limits::{MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS_PER_INPUT, MAX_MESSAGE_BYTES},
     worker::v1::{
-        CatalogEntry as ProtoCatalogEntry, HarnessInfo, MachineReport, MissingCli, ModelInfo,
+        CatalogEntry as ProtoCatalogEntry, ControlUp, HarnessInfo, MachineReport, MissingCli,
+        ModelInfo, control_up,
     },
 };
+use prost::Message as _;
 use std::{
     collections::BTreeMap,
     fs::DirBuilder,
@@ -26,6 +28,7 @@ pub mod cli_versions;
 pub mod codexbar;
 pub mod go_catalog;
 pub mod go_discovery;
+pub mod go_native;
 pub mod go_poll;
 pub mod go_usage;
 pub mod hotspots;
@@ -53,10 +56,18 @@ pub fn now_ms() -> u64 {
 /// Новые поля версий уходят только хабу, объявившему `cli_versions_v1`.
 /// Старый хаб получает прежнюю форму отчёта: пустые строки в добавленных полях.
 pub fn gated_report(mut report: MachineReport, capabilities: &[String]) -> MachineReport {
-    if !capabilities.iter().any(|capability| {
+    let go_v1 = capabilities.iter().any(|capability| {
         capability == canterlot_proto::go_declarations::CAPABILITY_GO_DECLARATIONS_V1
-    }) {
+    });
+    if !go_v1 {
         report.go_declarations = None;
+    }
+    if !(go_v1
+        && capabilities.iter().any(|capability| {
+            capability == canterlot_proto::go_native_catalog::CAPABILITY_GO_NATIVE_CATALOG_V1
+        }))
+    {
+        report.go_native_catalog = None;
     }
     // Ёмкость задач на месте видна только хабу, который их принимает.
     if !capabilities
@@ -101,6 +112,24 @@ pub fn gated_report(mut report: MachineReport, capabilities: &[String]) -> Machi
         if !catalog {
             harness.catalog.clear();
         }
+    }
+    report
+}
+
+/// Полный `ControlUp` с отчётом машины обязан помещаться в предел протокола.
+/// Нативный каталог не урезается: при нехватке места поле опускается целиком,
+/// а обычные поля отчёта остаются без изменений.
+pub fn fit_report_budget(mut report: MachineReport) -> MachineReport {
+    let total = ControlUp {
+        msg: Some(control_up::Msg::MachineReport(report.clone())),
+    }
+    .encoded_len();
+    if report.go_native_catalog.is_some() && total > MAX_MESSAGE_BYTES {
+        tracing::warn!(
+            kind = "go_native_catalog_over_protocol_limit",
+            "native Go catalog omitted from machine report: complete ControlUp exceeds protocol limit"
+        );
+        report.go_native_catalog = None;
     }
     report
 }
@@ -232,6 +261,7 @@ pub fn build_report_with_extras(
         jobs_max_running: config.jobs.max_running(),
         missing_clis: missing_clis(config, catalog),
         go_declarations: None,
+        go_native_catalog: None,
     }
 }
 
@@ -366,5 +396,123 @@ mod cli_versions_gate_tests {
         let report = gated_report(report(), &["cli_versions_v1".into()]);
         assert!(report.harnesses[0].catalog.is_empty());
         assert_eq!(report.harnesses[0].installed_version, "0.164.0");
+    }
+}
+
+#[cfg(test)]
+mod go_native_report_tests {
+    use super::*;
+    use canterlot_proto::worker::v1::{
+        GoCatalogState, GoLaunchModel, GoNativeCatalog, GoNativeCatalogEntry,
+    };
+
+    fn native_catalog() -> GoNativeCatalog {
+        GoNativeCatalog {
+            schema_version: canterlot_proto::go_native_catalog::SCHEMA_VERSION,
+            entries: vec![GoNativeCatalogEntry {
+                profile_name: "main".into(),
+                harness: "opencode".into(),
+                native_profile_id: "00000000-0000-0000-0000-000000000050".into(),
+                native_revision: "00000000-0000-0000-0000-000000000060".into(),
+                usage_source: "go-main".into(),
+                catalog_state: GoCatalogState::Ready as i32,
+                models: vec![GoLaunchModel {
+                    model: "opencode-go/model".into(),
+                    efforts: vec!["default".into()],
+                    default_effort: "default".into(),
+                }],
+            }],
+        }
+    }
+
+    #[test]
+    fn native_catalog_requires_native_and_declarations_capabilities() {
+        let report = MachineReport {
+            go_declarations: Some(canterlot_proto::go_declarations::empty_declarations()),
+            go_native_catalog: Some(native_catalog()),
+            ..Default::default()
+        };
+        let gated = gated_report(
+            report.clone(),
+            &[canterlot_proto::go_native_catalog::CAPABILITY_GO_NATIVE_CATALOG_V1.into()],
+        );
+        assert!(gated.go_native_catalog.is_none());
+        assert!(gated.go_declarations.is_none());
+
+        let gated = gated_report(
+            report.clone(),
+            &[canterlot_proto::go_declarations::CAPABILITY_GO_DECLARATIONS_V1.into()],
+        );
+        assert!(gated.go_native_catalog.is_none());
+        assert!(gated.go_declarations.is_some());
+
+        let gated = gated_report(
+            report,
+            &[
+                canterlot_proto::go_native_catalog::CAPABILITY_GO_NATIVE_CATALOG_V1.into(),
+                canterlot_proto::go_declarations::CAPABILITY_GO_DECLARATIONS_V1.into(),
+            ],
+        );
+        assert!(gated.go_native_catalog.is_some());
+        assert!(gated.go_declarations.is_some());
+    }
+
+    #[test]
+    fn oversized_native_catalog_is_omitted_without_losing_ordinary_report() {
+        let mut entries = Vec::new();
+        for index in 0..24 {
+            let efforts = (0..16)
+                .map(|effort| format!("effort-{effort}-{}", "x".repeat(48)))
+                .collect::<Vec<_>>();
+            let models = (0..64)
+                .map(|model| GoLaunchModel {
+                    model: format!("opencode-go/m{index}-{model}-{}", "y".repeat(160)),
+                    efforts: efforts.clone(),
+                    default_effort: efforts[0].clone(),
+                })
+                .collect::<Vec<_>>();
+            entries.push(GoNativeCatalogEntry {
+                profile_name: format!("profile-{index}"),
+                harness: "opencode".into(),
+                native_profile_id: format!("00000000-0000-0000-0000-{:012}", index + 100),
+                native_revision: format!("00000000-0000-0000-0000-{:012}", index + 200),
+                usage_source: format!("source-{index}"),
+                catalog_state: GoCatalogState::Ready as i32,
+                models,
+            });
+        }
+        let catalog = GoNativeCatalog {
+            schema_version: canterlot_proto::go_native_catalog::SCHEMA_VERSION,
+            entries,
+        };
+        assert!(canterlot_proto::go_native_catalog::valid_native_catalog(
+            &catalog
+        ));
+        let report = MachineReport {
+            worker_version: "1.80.0".into(),
+            os: "linux".into(),
+            containment: "process_group".into(),
+            go_native_catalog: Some(catalog),
+            ..Default::default()
+        };
+        assert!(
+            ControlUp {
+                msg: Some(control_up::Msg::MachineReport(report.clone())),
+            }
+            .encoded_len()
+                > MAX_MESSAGE_BYTES
+        );
+        let fitted = fit_report_budget(report);
+        assert!(fitted.go_native_catalog.is_none());
+        assert_eq!(fitted.worker_version, "1.80.0");
+        assert_eq!(fitted.os, "linux");
+        assert_eq!(fitted.containment, "process_group");
+        assert!(
+            ControlUp {
+                msg: Some(control_up::Msg::MachineReport(fitted)),
+            }
+            .encoded_len()
+                <= MAX_MESSAGE_BYTES
+        );
     }
 }

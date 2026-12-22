@@ -48,6 +48,7 @@ use crate::{
 mod catalog;
 mod data;
 mod go_catalog;
+mod go_native;
 mod go_poll;
 
 /// Код выхода, когда хранилище снова доступно для записи: служба должна
@@ -105,6 +106,9 @@ pub const CAPABILITY_GOALS_V1: &str = canterlot_proto::goals::CAPABILITY_GOALS_V
 /// Воркер объявляет и присылает полный снимок именованных профилей Go.
 pub const CAPABILITY_GO_DECLARATIONS_V1: &str =
     canterlot_proto::go_declarations::CAPABILITY_GO_DECLARATIONS_V1;
+/// Воркер объявляет отдельный нативный каталог подготовленных локальных профилей.
+pub const CAPABILITY_GO_NATIVE_CATALOG_V1: &str =
+    canterlot_proto::go_native_catalog::CAPABILITY_GO_NATIVE_CATALOG_V1;
 
 /// Воркер сообщает канонические корни работы и канонический рабочий каталог запуска.
 pub const CAPABILITY_MEMORY_SCOPE_V1: &str = "memory_scope_v1";
@@ -530,6 +534,9 @@ fn advertised_capabilities_with(
     }
     if release.go_declarations() {
         capabilities.push(CAPABILITY_GO_DECLARATIONS_V1.to_owned());
+        if !config.go_profiles.is_empty() {
+            capabilities.push(CAPABILITY_GO_NATIVE_CATALOG_V1.to_owned());
+        }
     }
     if release.go_execution() && go_execution_active {
         capabilities.push(CAPABILITY_GO_EXECUTION_V1.to_owned());
@@ -1130,6 +1137,8 @@ pub struct Worker {
     login: std::sync::Arc<crate::adapter::opencode::login::Login>,
     catalog_retry_delays: Option<Vec<Duration>>,
     catalog_tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// Фоновая задача нативного каталога текущего согласованного соединения.
+    native_catalog_task: Option<tokio::task::JoinHandle<()>>,
     /// Уборка файлов секретов: живёт столько же, сколько менеджер исполнений.
     sweeper: Option<tokio::task::JoinHandle<()>>,
     lease: Option<crate::lease::server::LeaseServer>,
@@ -1449,6 +1458,7 @@ impl Worker {
             login: crate::adapter::opencode::login::Login::new(),
             catalog_retry_delays: None,
             catalog_tasks: Vec::new(),
+            native_catalog_task: None,
             sweeper: None,
             lease: None,
             hub_link: Default::default(),
@@ -1647,6 +1657,9 @@ impl Worker {
             task.abort();
         }
         for task in tasks {
+            let _ = task.await;
+        }
+        if let Some(task) = self.native_catalog_task.take() {
             let _ = task.await;
         }
         // Зависший сбор метрик не должен держать ни переподключение, ни остановку:
@@ -2745,6 +2758,9 @@ impl Worker {
         boot_id: &str,
         live_since: &mut Option<Instant>,
     ) -> Result<(), WorkerError> {
+        if let Some(task) = self.native_catalog_task.take() {
+            let _ = task.await;
+        }
         self.prepare_named_go().await;
         if let Some(manager) = self.manager.as_ref() {
             manager.set_hub_go_execution(false);
@@ -3014,6 +3030,41 @@ impl Worker {
             .as_ref()
             .unwrap()
             .set_hub_go_execution(named_go_enabled);
+        let native_enabled = self.release.go_declarations()
+            && !self.config.go_profiles.is_empty()
+            && hello
+                .optional_capabilities
+                .iter()
+                .any(|cap| cap == CAPABILITY_GO_NATIVE_CATALOG_V1)
+            && accepted
+                .capabilities
+                .iter()
+                .any(|cap| cap == CAPABILITY_GO_NATIVE_CATALOG_V1)
+            && accepted
+                .capabilities
+                .iter()
+                .any(|cap| cap == CAPABILITY_GO_DECLARATIONS_V1);
+        let mut _native_catalog_guard = None;
+        if native_enabled {
+            let prober: std::sync::Arc<dyn go_native::NativeCatalogProber> =
+                std::sync::Arc::new(go_native::RealNativeCatalogProber);
+            match go_native::start_native_catalog(
+                self.config.clone(),
+                self.catalogs.clone(),
+                prober,
+            )
+            .await
+            {
+                Some((guard, task)) => {
+                    self.native_catalog_task = Some(task);
+                    _native_catalog_guard = Some(guard);
+                }
+                None => tracing::warn!(
+                    kind = "go_native_catalog_over_capacity",
+                    "native Go profile catalog exceeds bounds; withholding snapshot"
+                ),
+            }
+        }
         let named_go_authorization = self.named_go_authorization;
         let hub_records = data::HubRecords::from_capabilities(&accepted.capabilities);
         // Последнее рукопожатие решает и тогда, когда к выключению связи с хабом уже нет:

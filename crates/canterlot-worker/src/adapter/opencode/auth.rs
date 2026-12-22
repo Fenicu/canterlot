@@ -61,6 +61,56 @@ pub fn needs_auth(reply: &Value) -> bool {
     })
 }
 
+/// Положительное свидетельство подключения OpenCode для нативного каталога:
+/// непустой список подключений без `needs_auth` и без спорных записей.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectionEvidence {
+    Positive,
+    Empty,
+    NeedsAuth,
+    Ambiguous,
+}
+
+/// Разбор `GET /api/integration/opencode` для готовности нативного профиля.
+/// Пустой список, потерянный вход и повреждённая форма никогда не дают
+/// положительного свидетельства; здоровое подключение без поля `status`
+/// допустимо, как и у существующего разбора входа.
+pub fn connection_evidence(reply: &Value) -> ConnectionEvidence {
+    let Some(list) = connections(reply) else {
+        return ConnectionEvidence::Ambiguous;
+    };
+    if list.is_empty() {
+        return ConnectionEvidence::Empty;
+    }
+    let mut positive = false;
+    for connection in list {
+        let Some(object) = connection.as_object() else {
+            return ConnectionEvidence::Ambiguous;
+        };
+        match object.get("status") {
+            None => positive = true,
+            Some(status) => {
+                let Some(status_object) = status.as_object() else {
+                    return ConnectionEvidence::Ambiguous;
+                };
+                let Some(kind) = status_object.get("status").and_then(Value::as_str) else {
+                    return ConnectionEvidence::Ambiguous;
+                };
+                match kind {
+                    "connected" => positive = true,
+                    "needs_auth" => return ConnectionEvidence::NeedsAuth,
+                    _ => return ConnectionEvidence::Ambiguous,
+                }
+            }
+        }
+    }
+    if positive {
+        ConnectionEvidence::Positive
+    } else {
+        ConnectionEvidence::Ambiguous
+    }
+}
+
 /// Пометки провайдеров каталога по ответу интеграции `opencode`.
 pub fn marks(reply: &Value) -> Vec<AuthMark> {
     let mut marks: BTreeMap<&str, String> = BTreeMap::new();
@@ -232,6 +282,45 @@ mod tests {
              "status": {"status": "needs_auth", "message": "SSO", "url": "https://console.example/sso"}}
         ]));
         assert_eq!(marks(&reply)[0].reason, SSO_REQUIRED);
+    }
+
+    #[test]
+    fn native_connection_evidence_requires_positive_nonempty_healthy_connections() {
+        let healthy = integration(json!([
+            {"type": "credential", "id": "cred", "label": "OpenCode", "method": "oauth",
+             "status": {"status": "connected"}}
+        ]));
+        assert_eq!(connection_evidence(&healthy), ConnectionEvidence::Positive);
+        let legacy_healthy = integration(json!([
+            {"type": "credential", "id": "cred", "label": "OpenCode", "method": "oauth"}
+        ]));
+        assert_eq!(
+            connection_evidence(&legacy_healthy),
+            ConnectionEvidence::Positive
+        );
+        assert_eq!(
+            connection_evidence(&integration(json!([]))),
+            ConnectionEvidence::Empty
+        );
+        assert_eq!(
+            connection_evidence(&integration(json!([
+                {"label": "OpenCode", "status": {"status": "needs_auth"}}
+            ]))),
+            ConnectionEvidence::NeedsAuth
+        );
+        for ambiguous in [
+            json!({"data": {"id": "opencode"}}),
+            json!({"data": {"connections": "bad"}}),
+            integration(json!(["not-an-object"])),
+            integration(json!([{"label": "OpenCode", "status": "bad"}])),
+            integration(json!([{"label": "OpenCode", "status": {"status": "pending"}}])),
+        ] {
+            assert_eq!(
+                connection_evidence(&ambiguous),
+                ConnectionEvidence::Ambiguous,
+                "{ambiguous}"
+            );
+        }
     }
 
     #[test]

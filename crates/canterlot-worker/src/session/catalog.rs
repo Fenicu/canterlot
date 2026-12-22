@@ -6,13 +6,16 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
 use canterlot_proto::worker::v1::{
-    MachineReport, OpenCodeCatalogOverview, OpenCodeModelFilter, OpenCodeProviderInfo,
-    OpenCodeProviderPatterns, RequestOpenCodeCatalog,
+    GoNativeCatalog, MachineReport, OpenCodeCatalogOverview, OpenCodeModelFilter,
+    OpenCodeProviderInfo, OpenCodeProviderPatterns, RequestOpenCodeCatalog,
 };
 use tokio::sync::watch;
 
@@ -480,6 +483,9 @@ pub(super) struct Catalogs {
     opencode_login: Mutex<bool>,
     /// Последний полный снимок объявлений именованных профилей Go.
     go_declarations: Mutex<Option<canterlot_proto::worker::v1::GoDeclarations>>,
+    /// Снимок нативного каталога только для текущей эпохи соединения.
+    go_native_catalog: Mutex<Option<(u64, GoNativeCatalog)>>,
+    go_native_epoch: AtomicU64,
 }
 
 impl Catalogs {
@@ -496,6 +502,8 @@ impl Catalogs {
             opencode_auth: Mutex::new(opencode::auth::Retained::default()),
             opencode_login: Mutex::new(false),
             go_declarations: Mutex::new(None),
+            go_native_catalog: Mutex::new(None),
+            go_native_epoch: AtomicU64::new(0),
         }
     }
 
@@ -516,6 +524,105 @@ impl Catalogs {
             }
         };
         if changed {
+            self.emit(config);
+        }
+    }
+
+    /// Начать снимок нативного каталога для нового соединения и вернуть его
+    /// эпоху. Предыдущая готовность не переносится: вызывающий передаёт свежий
+    /// полный снимок, а старые эпохи больше не могут публиковать.
+    pub(super) fn begin_native_catalog(
+        &self,
+        config: &WorkerConfig,
+        snapshot: GoNativeCatalog,
+    ) -> u64 {
+        let snapshot = if canterlot_proto::go_native_catalog::valid_native_catalog(&snapshot) {
+            snapshot
+        } else {
+            canterlot_proto::go_native_catalog::empty_native_catalog()
+        };
+        let epoch = self
+            .go_native_epoch
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
+        *self
+            .go_native_catalog
+            .lock()
+            .expect("go native catalog lock") = Some((epoch, snapshot));
+        self.emit(config);
+        epoch
+    }
+
+    /// Обновить одну запись текущей эпохи доказательством пробы. Поздний ответ
+    /// прошлого соединения и испорченный снимок не публикуются.
+    pub(super) fn update_native_catalog_entry(
+        &self,
+        config: &WorkerConfig,
+        epoch: u64,
+        profile_name: &str,
+        evidence: &crate::machine::go_discovery::CatalogEvidence,
+    ) -> bool {
+        let changed = {
+            let mut slot = self
+                .go_native_catalog
+                .lock()
+                .expect("go native catalog lock");
+            let Some((active, catalog)) = slot.as_mut() else {
+                return false;
+            };
+            if *active != epoch {
+                return false;
+            }
+            crate::machine::go_native::set_entry_evidence(catalog, profile_name, evidence)
+                && canterlot_proto::go_native_catalog::valid_native_catalog(catalog)
+        };
+        if changed {
+            self.emit(config);
+        }
+        changed
+    }
+
+    /// Отозвать готовность записи текущей эпохи при заметной смене метаданных.
+    pub(super) fn invalidate_native_catalog_entry(
+        &self,
+        config: &WorkerConfig,
+        epoch: u64,
+        profile_name: &str,
+    ) -> bool {
+        let changed = {
+            let mut slot = self
+                .go_native_catalog
+                .lock()
+                .expect("go native catalog lock");
+            let Some((active, catalog)) = slot.as_mut() else {
+                return false;
+            };
+            if *active != epoch {
+                return false;
+            }
+            crate::machine::go_native::invalidate_entry(catalog, profile_name)
+        };
+        if changed {
+            self.emit(config);
+        }
+        changed
+    }
+
+    /// Снять снимок при разрыве, отказе возможности или смене соединения.
+    pub(super) fn end_native_catalog(&self, config: &WorkerConfig, epoch: u64) {
+        let ended = {
+            let mut slot = self
+                .go_native_catalog
+                .lock()
+                .expect("go native catalog lock");
+            if slot.as_ref().is_some_and(|(active, _)| *active == epoch) {
+                *slot = None;
+                true
+            } else {
+                false
+            }
+        };
+        if ended {
             self.emit(config);
         }
     }
@@ -963,6 +1070,13 @@ impl Catalogs {
             .lock()
             .expect("go declarations lock")
             .clone();
+        report.go_native_catalog = self
+            .go_native_catalog
+            .lock()
+            .expect("go native catalog lock")
+            .as_ref()
+            .map(|(_, catalog)| catalog.clone());
+        let report = crate::machine::fit_report_budget(report);
         self.report.send_replace(Arc::new(report));
     }
 }
@@ -2727,6 +2841,88 @@ executable = "/opt/codex"
             &[crate::session::CAPABILITY_OPENCODE_LOGIN_V1.to_owned()],
         );
         assert_eq!(auth_marks(&gated).len(), 1);
+    }
+
+    #[test]
+    fn native_catalog_is_epoch_fenced_replaced_explicitly_and_cleared_on_end() {
+        let root = tempfile::TempDir::new().unwrap();
+        let config = test_config(root.path());
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let catalogs = Arc::new(Catalogs::new());
+        let mut reports = catalogs.subscribe();
+        reports.borrow_and_update();
+        let entry = canterlot_proto::worker::v1::GoNativeCatalogEntry {
+            profile_name: "main".into(),
+            harness: "opencode".into(),
+            native_profile_id: "00000000-0000-0000-0000-000000000050".into(),
+            native_revision: "00000000-0000-0000-0000-000000000060".into(),
+            usage_source: "go-main".into(),
+            catalog_state: canterlot_proto::worker::v1::GoCatalogState::Uncertain as i32,
+            models: Vec::new(),
+        };
+        let initial = canterlot_proto::worker::v1::GoNativeCatalog {
+            schema_version: canterlot_proto::go_native_catalog::SCHEMA_VERSION,
+            entries: vec![entry],
+        };
+        let first = catalogs.begin_native_catalog(&config, initial.clone());
+        assert_eq!(
+            reports.borrow_and_update().go_native_catalog.as_ref(),
+            Some(&initial)
+        );
+
+        let ready = crate::machine::go_discovery::CatalogEvidence::Ready(vec![
+            canterlot_proto::worker::v1::GoLaunchModel {
+                model: "opencode-go/model".into(),
+                efforts: vec!["default".into()],
+                default_effort: "default".into(),
+            },
+        ]);
+        assert!(catalogs.update_native_catalog_entry(&config, first, "main", &ready));
+        let updated = reports
+            .borrow_and_update()
+            .go_native_catalog
+            .clone()
+            .unwrap();
+        assert_eq!(
+            updated.entries[0].catalog_state,
+            canterlot_proto::worker::v1::GoCatalogState::Ready as i32
+        );
+        assert_eq!(updated.entries[0].models.len(), 1);
+
+        // Поздний ответ прошлой эпохи не меняет снимок и не шлёт отчёт.
+        reports.borrow_and_update();
+        assert!(!catalogs.update_native_catalog_entry(&config, first + 1, "main", &ready));
+        assert!(reports.has_changed().is_err() || !reports.has_changed().unwrap());
+
+        assert!(catalogs.invalidate_native_catalog_entry(&config, first, "main"));
+        let stale = reports
+            .borrow_and_update()
+            .go_native_catalog
+            .clone()
+            .unwrap();
+        assert_eq!(
+            stale.entries[0].catalog_state,
+            canterlot_proto::worker::v1::GoCatalogState::Stale as i32
+        );
+        assert!(stale.entries[0].models.is_empty());
+
+        // Явный пустой снимок заменяет прежние записи, а не означает отсутствие поля.
+        let second = catalogs.begin_native_catalog(
+            &config,
+            canterlot_proto::go_native_catalog::empty_native_catalog(),
+        );
+        assert_ne!(second, first);
+        let report = reports.borrow_and_update().clone();
+        let empty = report
+            .go_native_catalog
+            .clone()
+            .expect("explicit empty snapshot");
+        assert!(empty.entries.is_empty());
+        assert!(!catalogs.update_native_catalog_entry(&config, first, "main", &ready));
+        catalogs.end_native_catalog(&config, first);
+        assert!(reports.borrow().go_native_catalog.is_some());
+        catalogs.end_native_catalog(&config, second);
+        assert!(reports.borrow().go_native_catalog.is_none());
     }
 
     /// Здоровое подключение без моделей убирает список только на третьей пробе подряд,

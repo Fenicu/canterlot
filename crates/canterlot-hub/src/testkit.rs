@@ -1098,6 +1098,7 @@ pub async fn seed_catalog(pool: &PgPool, machine_id: Uuid) {
         missing_clis: vec![],
 
         go_declarations: None,
+        go_native_catalog: None,
     };
     crate::machine_info::apply_report(pool, owner, machine_id, &report, Uuid::now_v7())
         .await

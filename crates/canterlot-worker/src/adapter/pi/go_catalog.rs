@@ -10,7 +10,7 @@ use std::{
     ffi::OsString,
     fs,
     future::Future,
-    os::unix::fs::DirBuilderExt as _,
+    os::unix::fs::{DirBuilderExt as _, MetadataExt as _},
     path::{Path, PathBuf},
     pin::Pin,
     process::Stdio,
@@ -25,6 +25,7 @@ use serde_json::Value;
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
+    sync::watch,
     time::{Instant, timeout},
 };
 use uuid::Uuid;
@@ -598,6 +599,202 @@ pub async fn probe_named_models(
     };
     drop(projection);
     result
+}
+
+async fn wait_cancel(cancel: &mut watch::Receiver<bool>) {
+    loop {
+        if *cancel.borrow_and_update() {
+            return;
+        }
+        if cancel.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+fn native_pi_env(
+    parent: &[(OsString, OsString)],
+    root: &Path,
+    agent_dir: &Path,
+    tmp: &Path,
+) -> Vec<(OsString, OsString)> {
+    let mut env = Vec::new();
+    for (name, value) in parent {
+        if value.is_empty() {
+            continue;
+        }
+        let key = name.to_string_lossy();
+        if matches!(
+            key.as_ref(),
+            "PATH" | "USER" | "LOGNAME" | "LANG" | "LANGUAGE" | "TERM" | "TZ" | "CARGO_BUILD_JOBS"
+        ) || key.starts_with("LC_")
+        {
+            env.push((name.clone(), value.clone()));
+        }
+    }
+    let config_home = root.join(".config");
+    let data_home = root.join(".local/share");
+    let state_home = root.join(".local/state");
+    let cache_home = root.join(".cache");
+    env.extend([
+        ("HOME".into(), root.as_os_str().to_owned()),
+        ("XDG_CONFIG_HOME".into(), config_home.into_os_string()),
+        ("XDG_DATA_HOME".into(), data_home.into_os_string()),
+        ("XDG_STATE_HOME".into(), state_home.into_os_string()),
+        ("XDG_CACHE_HOME".into(), cache_home.into_os_string()),
+        ("TMPDIR".into(), tmp.as_os_str().to_owned()),
+        (
+            "PI_CODING_AGENT_DIR".into(),
+            agent_dir.as_os_str().to_owned(),
+        ),
+        ("PI_OFFLINE".into(), "1".into()),
+    ]);
+    env
+}
+
+struct NativeDirs {
+    cwd: PathBuf,
+    tmp: PathBuf,
+    exec: PathBuf,
+    sessions: PathBuf,
+}
+
+fn prepare_native_dirs(work_dir: &Path) -> Result<NativeDirs, PiCatalogError> {
+    let cwd = work_dir.join("cwd");
+    let tmp = work_dir.join("tmp");
+    let exec = work_dir.join("exec");
+    let sessions = work_dir.join("sessions");
+    for dir in [&cwd, &tmp, &exec, &sessions] {
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder.create(dir).map_err(|_| PiCatalogError::Uncertain)?;
+    }
+    Ok(NativeDirs {
+        cwd,
+        tmp,
+        exec,
+        sessions,
+    })
+}
+
+fn check_native_agent_dir(root: &Path, agent_dir: &Path) -> Result<(), PiCatalogError> {
+    match fs::symlink_metadata(agent_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink()
+                || !meta.is_dir()
+                || meta.uid() != rustix::process::geteuid().as_raw()
+            {
+                return Err(PiCatalogError::Uncertain);
+            }
+            let canonical = fs::canonicalize(agent_dir).map_err(|_| PiCatalogError::Uncertain)?;
+            if canonical != agent_dir || !canonical.starts_with(root) {
+                return Err(PiCatalogError::Uncertain);
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(PiCatalogError::Uncertain),
+    }
+    Ok(())
+}
+
+/// Проба нативного подготовленного профиля Pi: только изолированный каталог
+/// агента под `pi_home`, без управляемой проекции и ключа опроса. Модели и их
+/// уровни усилий проверяются существующим разбором RPC; пустой список входа
+/// не выбирает ни одной модели.
+pub(crate) async fn probe_prepared_models(
+    cfg: &PiConfig,
+    root: &Path,
+    work_dir: &Path,
+    mut cancel: watch::Receiver<bool>,
+) -> Result<Vec<GoLaunchModel>, PiCatalogError> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    let env = |name: &str| std::env::var_os(name);
+    let install = resolve(cfg, &home, &env).map_err(|error| match error {
+        crate::adapter::pi::PiInstallError::NotFound(_) => PiCatalogError::Missing,
+        _ => PiCatalogError::Uncertain,
+    })?;
+    if install.version != PI_CATALOG_VERSION {
+        return Err(PiCatalogError::Uncertain);
+    }
+    let agent_dir = root.join(".pi/agent");
+    check_native_agent_dir(root, &agent_dir)?;
+    let dirs = prepare_native_dirs(work_dir)?;
+    let assets = write_assets(&dirs.exec).map_err(|_| PiCatalogError::Uncertain)?;
+    let args: Vec<OsString> = vec![
+        "--agent-dir".into(),
+        agent_dir.as_os_str().to_owned(),
+        "--session-dir".into(),
+        dirs.sessions.as_os_str().to_owned(),
+        "--no-session".into(),
+        "--no-mcp".into(),
+        "--no-approve".into(),
+        "--no-context-files".into(),
+    ];
+    let parent: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+    let clean = native_pi_env(&parent, root, &agent_dir, &dirs.tmp);
+    let mut command: Command = launch_command(&install, &assets, &args);
+    command
+        .env_clear()
+        .envs(clean.iter().map(|(key, value)| (key, value)))
+        .env("CANTERLOT_PI_PACKAGE_DIR", &install.package_dir)
+        .env("CANTERLOT_PI_CONTROL", &assets.control)
+        .env("PI_OFFLINE", "1")
+        .current_dir(&dirs.cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .process_group(0);
+    let child = command.spawn().map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            PiCatalogError::Missing
+        } else {
+            PiCatalogError::Uncertain
+        }
+    })?;
+    let pid = child.id().ok_or(PiCatalogError::Uncertain)?;
+    let ticks = match start_ticks(pid) {
+        Ok(ticks) if ticks != 0 => ticks,
+        _ => {
+            let mut proc = ProbeProcess {
+                child: Some(child),
+                stdout: None,
+                stdin: None,
+                member: None,
+            };
+            let _ = proc.stop().await;
+            return Err(PiCatalogError::Uncertain);
+        }
+    };
+    let member = Member {
+        pid,
+        start_ticks: ticks,
+    };
+    let mut proc = ProbeProcess {
+        child: Some(child),
+        stdout: None,
+        stdin: None,
+        member: Some(member),
+    };
+    let (inp, outp) = {
+        let child = proc.child.as_mut().expect("child present");
+        (child.stdin.take(), child.stdout.take())
+    };
+    proc.stdin = inp;
+    proc.stdout = outp.map(BufReader::new);
+    let result = tokio::select! {
+        res = probe_rpc(&mut proc) => res,
+        _ = wait_cancel(&mut cancel) => Err(PiCatalogError::Uncertain),
+    };
+    let proven_exit = proc.stop().await;
+    drop(proc);
+    if proven_exit {
+        result
+    } else {
+        Err(PiCatalogError::Uncertain)
+    }
 }
 
 #[cfg(test)]

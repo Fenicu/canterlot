@@ -730,7 +730,7 @@ impl NativeGoProfileConfig {
         }
     }
 
-    fn root(&self) -> Option<&Path> {
+    pub(crate) fn root_path(&self) -> Option<&Path> {
         match (&self.opencode_home, &self.pi_home) {
             (Some(root), None) | (None, Some(root)) => Some(root),
             _ => None,
@@ -775,7 +775,7 @@ fn validate_go_profiles(config: &WorkerConfig) -> Result<(), ()> {
         {
             return Err(());
         }
-        let Some(root) = profile.root() else {
+        let Some(root) = profile.root_path() else {
             return Err(());
         };
         if !valid_go_root(root) {
