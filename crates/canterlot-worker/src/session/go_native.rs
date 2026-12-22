@@ -418,6 +418,10 @@ impl ConnectionAlive {
         }
     }
 
+    /// Проверка отставки и необратимый rename идут под одним замком: отставка
+    /// до fence доказуемо отменяет замену, а уже допущенный rename в том же
+    /// локальном каталоге предполагается коротким — его завершения могут
+    /// дождаться отставка и переподключение, глобальный замок не вводится.
     fn commit_staged(
         &self,
         epoch_live: impl FnOnce() -> bool,
@@ -845,7 +849,7 @@ async fn probe_cycle(
     let pre_root = profile.root.clone();
     let pre_harness = profile.harness.clone();
     let pre_anchor = anchor.clone();
-    let expected = profile.root_dev.zip(profile.root_ino);
+    let expected = profile.root_identity;
     let prep = tokio::task::spawn_blocking(move || {
         #[cfg(test)]
         if let Some(hook) = pre_runtime.root_observation_hook.clone() {
@@ -1071,7 +1075,7 @@ async fn run_probe_loop(
             let harness = profile.harness.clone();
             let root = profile.root.clone();
             let anchor = anchor.clone();
-            let expected = profile.root_dev.zip(profile.root_ino);
+            let expected = profile.root_identity;
             let check = run_root_blocking(
                 &shared,
                 &profile.profile_name,

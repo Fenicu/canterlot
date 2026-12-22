@@ -57,8 +57,7 @@ pub struct NativeProfile {
     pub revision: String,
     pub usage_source: String,
     pub native_profile_id: String,
-    pub root_dev: Option<u64>,
-    pub root_ino: Option<u64>,
+    pub root_identity: Option<(u64, u64)>,
     pub usable: bool,
 }
 
@@ -452,7 +451,7 @@ pub fn profile_root_valid(profile: &NativeProfile) -> bool {
     if !profile.usable {
         return false;
     }
-    let (Some(dev), Some(ino)) = (profile.root_dev, profile.root_ino) else {
+    let Some((dev, ino)) = profile.root_identity else {
         return false;
     };
     let Some(parent) = profile.root.parent() else {
@@ -550,7 +549,7 @@ pub fn validate_profiles(profiles: &[NativeProfile]) -> BTreeSet<String> {
         if lexical.contains(&profile.profile_name) || !profile.usable {
             continue;
         }
-        let (Some(dev), Some(ino)) = (profile.root_dev, profile.root_ino) else {
+        let Some((dev, ino)) = profile.root_identity else {
             continue;
         };
         let policy = check_root_policy(&profile.harness, &profile.root, &anchor, Some((dev, ino)));
@@ -574,9 +573,18 @@ pub fn validate_profiles(profiles: &[NativeProfile]) -> BTreeSet<String> {
         .collect()
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone)]
 struct StoredProfile {
+    profile_name: String,
+    harness: String,
+    native_profile_id: String,
+    root: PathBuf,
+    root_identity: Option<(u64, u64)>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredProfileWire {
     profile_name: String,
     harness: String,
     native_profile_id: String,
@@ -585,6 +593,54 @@ struct StoredProfile {
     root_dev: Option<u64>,
     #[serde(default)]
     root_ino: Option<u64>,
+}
+
+impl Serialize for StoredProfile {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct as _;
+        let mut state = serializer.serialize_struct("StoredProfile", 6)?;
+        state.serialize_field("profile_name", &self.profile_name)?;
+        state.serialize_field("harness", &self.harness)?;
+        state.serialize_field("native_profile_id", &self.native_profile_id)?;
+        state.serialize_field("root", &self.root)?;
+        let (root_dev, root_ino) = match self.root_identity {
+            Some((dev, ino)) => (Some(dev), Some(ino)),
+            None => (None, None),
+        };
+        state.serialize_field("root_dev", &root_dev)?;
+        state.serialize_field("root_ino", &root_ino)?;
+        state.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for StoredProfile {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = StoredProfileWire::deserialize(deserializer)?;
+        // Пара dev/ino либо присутствует целиком, либо официально неизвестна
+        // целиком; половинка — повреждённый ввод, а не повод восстановить поле.
+        let root_identity = match (wire.root_dev, wire.root_ino) {
+            (Some(dev), Some(ino)) => Some((dev, ino)),
+            (None, None) => None,
+            _ => {
+                return Err(<D::Error as serde::de::Error>::custom(
+                    "partial root identity",
+                ));
+            }
+        };
+        Ok(Self {
+            profile_name: wire.profile_name,
+            harness: wire.harness,
+            native_profile_id: wire.native_profile_id,
+            root: wire.root,
+            root_identity,
+        })
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -690,20 +746,12 @@ fn merge_record(
     let same_binding = existing.is_some_and(|record| {
         record.harness == harness
             && record.root == root
-            && match (record.root_dev, record.root_ino, binding) {
-                (Some(dev), Some(ino), Some((found_dev, found_ino))) => {
-                    dev == found_dev && ino == found_ino
-                }
-                (Some(_), Some(_), None) => true,
-                (None, None, _) => true,
-                _ => false,
+            && match (record.root_identity, binding) {
+                (Some(known), Some(found)) => known == found,
+                (Some(_), None) => true,
+                (None, _) => true,
             }
     });
-    let existing_binding = if same_binding {
-        existing.map(|record| (record.root_dev, record.root_ino))
-    } else {
-        None
-    };
     let native_profile_id = if same_binding {
         existing
             .map(|record| record.native_profile_id.clone())
@@ -711,20 +759,17 @@ fn merge_record(
     } else {
         Uuid::new_v4().to_string()
     };
-    let (root_dev, root_ino) = match binding {
-        Some((dev, ino)) => (Some(dev), Some(ino)),
-        None => match existing_binding {
-            Some((Some(dev), Some(ino))) => (Some(dev), Some(ino)),
-            _ => (None, None),
-        },
+    let root_identity = match binding {
+        Some(found) => Some(found),
+        None if same_binding => existing.and_then(|record| record.root_identity),
+        None => None,
     };
     StoredProfile {
         profile_name: profile_name.to_owned(),
         harness: harness.to_owned(),
         native_profile_id,
         root: root.to_path_buf(),
-        root_dev,
-        root_ino,
+        root_identity,
     }
 }
 
@@ -735,8 +780,7 @@ fn record_changed(old: Option<&StoredProfile>, new: &StoredProfile) -> bool {
                 || old.harness != new.harness
                 || old.native_profile_id != new.native_profile_id
                 || old.root != new.root
-                || old.root_dev != new.root_dev
-                || old.root_ino != new.root_ino
+                || old.root_identity != new.root_identity
         }
         None => true,
     }
@@ -824,8 +868,7 @@ pub fn merge_profile_identity(
         revision: input.revision.to_owned(),
         usage_source: input.usage_source.to_owned(),
         native_profile_id: record.native_profile_id,
-        root_dev: record.root_dev,
-        root_ino: record.root_ino,
+        root_identity: record.root_identity,
         usable: input.binding.is_some(),
     }))
 }
@@ -909,8 +952,7 @@ pub fn reconcile_profiles_guarded(
             revision: cfg.revision.clone(),
             usage_source: cfg.usage_source.clone(),
             native_profile_id: record.native_profile_id,
-            root_dev: record.root_dev,
-            root_ino: record.root_ino,
+            root_identity: record.root_identity,
             usable: policy_valid && !lexical.contains(name),
         });
     }
