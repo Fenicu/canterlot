@@ -3,7 +3,10 @@
 //! Здесь нет секретов и путей из команд: проверяется только неизменяемая привязка
 //! против реальной закреплённой версии локального реестра.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
 
 use canterlot_proto::worker::v1::{Command, GoExecutionBinding, command};
 
@@ -45,9 +48,13 @@ pub(crate) fn data_dir_from_exec_dir(exec_dir: &Path) -> Result<PathBuf, &'stati
 pub(crate) fn verify_registry_binding(
     data_dir: &Path,
     binding: &GoExecutionBinding,
+    usage_only: &BTreeSet<String>,
 ) -> Result<(), &'static str> {
     if !canterlot_proto::limits::valid_go_binding(binding) {
         return Err("go_profile_binding_invalid");
+    }
+    if usage_only.contains(&binding.account) {
+        return Err("unsupported_command");
     }
     let profiles = GoProfiles::new(data_dir);
     let lease = profiles

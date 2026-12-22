@@ -639,6 +639,7 @@ impl ProtocolHub {
             opencode: None,
             pi: None,
             legacy_ignored: None,
+            go_profiles: Default::default(),
         };
         let store = WorkerStore::open(&config.data_dir).unwrap();
         seed_npm_cache(&config.data_dir, "0.0.0");

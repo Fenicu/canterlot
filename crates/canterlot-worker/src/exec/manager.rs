@@ -2060,6 +2060,7 @@ impl Actor {
             .as_ref()
             .map(|delegation| delegation.names.clone())
             .unwrap_or_else(|| self.shared.config.delegate_mcp_servers.clone());
+        let usage_only_go_sources = self.shared.usage_only_sources();
         let prepared = tokio::task::spawn_blocking(move || {
             let spec = supervisor_spec_toml(&SupervisorSpecParams {
                 execution_id: id,
@@ -2074,6 +2075,7 @@ impl Actor {
                 opencode: adapters.opencode,
                 pi: adapters.pi,
                 delegate_mcp_servers: &delegate_mcp_servers,
+                usage_only_go_sources: usage_only_go_sources.as_ref(),
             })?;
             let prepared = spawn::prepare(&data_dir, id, runtime_dir.as_deref(), &spec)?;
             fs::File::open(prepared.dir.join("spec.toml"))?.sync_all()?;
@@ -3197,6 +3199,11 @@ impl Actor {
                 // возможности оставляет её в хранилище и ничего не меняет.
                 return Ok(());
             }
+            if let Some(binding) = crate::go_execution::command_binding(&command)
+                && self.shared.is_usage_only_source(&binding.account)
+            {
+                return reject(&self.shared, &command, "unsupported_command").await;
+            }
         }
         if self.link.is_none()
             && !self.finished
@@ -3608,6 +3615,9 @@ impl Actor {
             let Some(binding) = crate::go_execution::command_binding(&command).cloned() else {
                 return reject(&self.shared, &command, "unsupported_command").await;
             };
+            if self.shared.is_usage_only_source(&binding.account) {
+                return reject(&self.shared, &command, "unsupported_command").await;
+            }
             let already_handed = Uuid::parse_str(&cid_text)
                 .ok()
                 .is_some_and(|id| self.handed.contains(&(id, attempt)));
@@ -3616,8 +3626,13 @@ impl Actor {
                     return reject(&self.shared, &command, CAPABILITY_MISSING).await;
                 }
                 let data_dir = self.shared.data_dir().await?.clone();
+                let usage_only = self.shared.usage_only_sources();
                 let checked = tokio::task::spawn_blocking(move || {
-                    crate::go_execution::verify_registry_binding(&data_dir, &binding)
+                    crate::go_execution::verify_registry_binding(
+                        &data_dir,
+                        &binding,
+                        usage_only.as_ref(),
+                    )
                 })
                 .await
                 .map_err(|_| ExecError::Shutdown)?;
@@ -7349,6 +7364,107 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(after, last_seq);
+        }
+        manager.shutdown().await;
+        thread.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn usage_only_source_rejects_named_go_commands_before_any_key_lookup() {
+        use canterlot_proto::release::ReleaseGates;
+        use canterlot_proto::worker::v1::{
+            GoExecutionBinding, GoInput, GoPricing, GoStart, GoSteer, StartExecution,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("store");
+        let store = WorkerStore::open(&data_dir).unwrap();
+        let thread = StoreThread::new(store);
+        let (relay, _rx) = mpsc::channel(1);
+        let manager = ExecutionManager::new_with_runtime_dir(
+            ExecutionConfig::default(),
+            thread.client(),
+            relay,
+            Some(root.path().join("runtime")),
+        );
+        manager.set_release_gates(ReleaseGates::tests_with_go_execution());
+        manager.set_hub_go_execution(true);
+        manager.set_usage_only_sources(std::collections::BTreeSet::from(["alpha".to_owned()]));
+        let binding = GoExecutionBinding {
+            account: "alpha".into(),
+            profile_id: "00000000-0000-0000-0000-000000000005".into(),
+            binding_revision: "00000000-0000-0000-0000-000000000006".into(),
+            harness: "pi".into(),
+            model: "opencode-go/fixture".into(),
+            pricing: GoPricing::Paid as i32,
+        };
+        let execution = Uuid::now_v7();
+        let start = GoStart {
+            binding: Some(binding.clone()),
+            start: Some(StartExecution {
+                conversation_id: Uuid::now_v7().to_string(),
+                harness: "pi".into(),
+                model: "opencode-go/fixture".into(),
+                ..Default::default()
+            }),
+        };
+        for kind in [
+            Kind::GoStart(start),
+            Kind::GoInput(GoInput {
+                binding: Some(binding.clone()),
+                input: Some(canterlot_proto::worker::v1::DeliverInput {
+                    conversation_id: Uuid::now_v7().to_string(),
+                    ..Default::default()
+                }),
+            }),
+            Kind::GoSteer(GoSteer {
+                binding: Some(binding.clone()),
+                steer: Some(canterlot_proto::worker::v1::SteerInput {
+                    conversation_id: Uuid::now_v7().to_string(),
+                    ..Default::default()
+                }),
+            }),
+        ] {
+            let command = Command {
+                command_id: Uuid::now_v7().to_string(),
+                dispatch_attempt: 1,
+                execution_id: execution.to_string(),
+                execution_generation: 1,
+                kind: Some(kind),
+            };
+            manager
+                .handle(command.clone(), crate::store::Accept::Stored { cj_seq: 0 })
+                .await
+                .unwrap();
+            assert!(
+                !manager
+                    .shared
+                    .actors
+                    .lock()
+                    .expect("actors lock")
+                    .contains_key(&execution),
+                "usage-only source must not reach an execution actor"
+            );
+            let command_id = command.command_id.clone();
+            let rejected = thread
+                .client()
+                .call(move |slot| {
+                    let store = open(slot)?;
+                    Ok(store.cj_records_from(1, usize::MAX)?.iter().any(|record| {
+                        matches!(
+                            record.body.as_ref().and_then(|b| b.body.as_ref()),
+                            Some(Body::CommandRejected(fact))
+                                if fact.command_id == command_id
+                                    && fact.dispatch_attempt == 1
+                                    && fact.reason == "unsupported_command"
+                        )
+                    }))
+                })
+                .await
+                .unwrap();
+            assert!(
+                rejected,
+                "usage-only source must reject named command before key lookup"
+            );
         }
         manager.shutdown().await;
         thread.close().await.unwrap();

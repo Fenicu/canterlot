@@ -150,6 +150,17 @@ pub fn declarations_from_status(
     status: &PublicStatus,
     discovery: &dyn GoCatalogDiscovery,
 ) -> Result<GoDeclarations, GoDiscoveryError> {
+    declarations_from_status_excluding(status, discovery, &BTreeSet::new())
+}
+
+/// Тот же снимок, но учётные записи, назначенные секциями `[go_profiles.*]`
+/// только для опроса, объявляются только источниками: без каталога запуска и
+/// без обращения к исполнителю проб.
+pub fn declarations_from_status_excluding(
+    status: &PublicStatus,
+    discovery: &dyn GoCatalogDiscovery,
+    usage_only: &BTreeSet<String>,
+) -> Result<GoDeclarations, GoDiscoveryError> {
     let mut profiles: Vec<&PublicProfile> = status
         .profiles
         .iter()
@@ -161,6 +172,7 @@ pub fn declarations_from_status(
     }
     let launched_count: usize = profiles
         .iter()
+        .filter(|profile| !usage_only.contains(&profile.account))
         .map(|profile| allowed_harnesses(profile).len())
         .sum();
     if launched_count > MAX_DECLARED_LAUNCHES {
@@ -180,15 +192,17 @@ pub fn declarations_from_status(
         };
         let mut evidence: BTreeMap<String, CatalogEvidence> = BTreeMap::new();
         let mut contradictory: BTreeSet<String> = BTreeSet::new();
-        for entry in discovery.evidence(&descriptor) {
-            if !allowed.contains(entry.harness.as_str()) {
-                continue;
-            }
-            if evidence
-                .insert(entry.harness.clone(), entry.evidence)
-                .is_some()
-            {
-                contradictory.insert(entry.harness);
+        if !usage_only.contains(&profile.account) {
+            for entry in discovery.evidence(&descriptor) {
+                if !allowed.contains(entry.harness.as_str()) {
+                    continue;
+                }
+                if evidence
+                    .insert(entry.harness.clone(), entry.evidence)
+                    .is_some()
+                {
+                    contradictory.insert(entry.harness);
+                }
             }
         }
         sources.push(GoSourceDeclaration {
@@ -197,6 +211,9 @@ pub fn declarations_from_status(
             binding_revision: profile.binding_revision.clone(),
             source_state: source_state(&profile.source_state) as i32,
         });
+        if usage_only.contains(&profile.account) {
+            continue;
+        }
         for harness in harnesses {
             // Доказательство другого харнесса не синтезируется в разрешённый запуск;
             // спор или порча одного харнесса не заражают здоровых соседей.

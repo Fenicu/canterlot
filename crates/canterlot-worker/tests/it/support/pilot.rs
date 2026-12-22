@@ -577,6 +577,7 @@ impl Pilot {
             secrets,
             memory: Default::default(),
             jobs: Default::default(),
+            go_profiles: Default::default(),
         };
         let api = TestClient::over_socket(hub.http_addr()).await.as_owner();
         let mut pilot = Self {

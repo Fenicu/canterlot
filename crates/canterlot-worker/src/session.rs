@@ -1621,7 +1621,8 @@ impl Worker {
         });
         let pipeline = std::sync::Arc::new(
             crate::machine::go_catalog::GoCatalogPipeline::new(prober)
-                .with_schedule(schedule.clone()),
+                .with_schedule(schedule.clone())
+                .with_usage_only_sources(self.config.usage_only_sources()),
         );
         let profiles = crate::go_profiles::GoProfiles::new(self.config.data_dir.clone());
         go_catalog::initial_publish(&profiles, &self.config, &self.catalogs, &pipeline).await;
@@ -1685,13 +1686,15 @@ impl Worker {
             let legacy_source = self.go_catalog_source.clone();
             #[cfg(feature = "test-seams")]
             if let Some(source) = legacy_source {
-                use crate::machine::go_discovery::{GoDiscoveryError, declarations_from_status};
+                use crate::machine::go_discovery::{
+                    GoDiscoveryError, declarations_from_status_excluding,
+                };
                 let profiles = crate::go_profiles::GoProfiles::new(self.config.data_dir.clone());
+                let usage_only = self.config.usage_only_sources();
                 let declarations = tokio::task::spawn_blocking(move || {
-                    profiles
-                        .status()
-                        .ok()
-                        .map(|status| declarations_from_status(&status, source.as_ref()))
+                    profiles.status_nonblocking().ok().map(|status| {
+                        declarations_from_status_excluding(&status, source.as_ref(), &usage_only)
+                    })
                 })
                 .await;
                 match declarations {
@@ -1822,6 +1825,7 @@ impl Worker {
             self.config.attachments.clone(),
             runtime_dir.clone(),
         );
+        manager.set_usage_only_sources(self.config.usage_only_sources());
         if runtime_allowed {
             let mut lease = crate::lease::server::ServerConfig::new(
                 runtime_dir.as_deref(),

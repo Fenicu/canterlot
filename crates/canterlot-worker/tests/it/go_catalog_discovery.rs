@@ -1025,6 +1025,7 @@ mod worker_flow {
             runners: Default::default(),
             shutdown_inhibit: false,
             container: Default::default(),
+            go_profiles: Default::default(),
         };
         let schedule = GoCatalogSchedule {
             watch_interval: Duration::from_millis(20),
@@ -1325,6 +1326,7 @@ mod worker_flow {
             runners: Default::default(),
             shutdown_inhibit: false,
             container: Default::default(),
+            go_profiles: Default::default(),
         };
         let schedule = GoCatalogSchedule {
             watch_interval: Duration::from_millis(20),
@@ -1542,6 +1544,7 @@ mod worker_flow {
             runners: Default::default(),
             shutdown_inhibit: false,
             container: Default::default(),
+            go_profiles: Default::default(),
         };
         let schedule = GoCatalogSchedule {
             watch_interval: Duration::from_millis(20),

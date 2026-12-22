@@ -317,6 +317,7 @@ async fn start_worker_with_discovery(
         runners: Default::default(),
         shutdown_inhibit: false,
         container: Default::default(),
+        go_profiles: Default::default(),
     };
     let route = Arc::new(
         CodexBarLimitsSource::new(Some(codexbar), Duration::from_secs(900), None)

@@ -5,6 +5,7 @@
 
 use canterlot_worker::config::{self, ConfigErrorCategory, WorkerConfig};
 use canterlot_worker::exec::{SupervisorSpecParams, supervisor_spec_toml};
+use std::collections::BTreeSet;
 use std::path::Path;
 use uuid::Uuid;
 
@@ -160,6 +161,7 @@ fn session_limit_facts_of_the_supervisor_carry_the_account_of_the_spec() {
             opencode: Some(opencode),
             pi: None,
             delegate_mcp_servers: &[],
+            usage_only_go_sources: &BTreeSet::new(),
         })
         .unwrap()
     };
@@ -192,6 +194,7 @@ fn pi_limit_account_matches_config_for_pi_and_kimi_and_legacy_spec_defaults_to_o
             opencode: None,
             pi,
             delegate_mcp_servers: &[],
+            usage_only_go_sources: &BTreeSet::new(),
         })
         .unwrap()
     };
@@ -228,6 +231,7 @@ fn spec_for_the_supervisor_is_unchanged_for_owner_and_carries_other_accounts() {
             opencode: Some(opencode),
             pi: None,
             delegate_mcp_servers: &[],
+            usage_only_go_sources: &BTreeSet::new(),
         })
         .unwrap()
     };

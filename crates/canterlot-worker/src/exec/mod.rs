@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     io,
     path::{Path, PathBuf},
     sync::{
@@ -212,6 +212,9 @@ pub struct SupervisorSpecParams<'a> {
     pub opencode: Option<OpenCodeConfig>,
     pub pi: Option<crate::config::PiConfig>,
     pub delegate_mcp_servers: &'a [String],
+    /// Учётные записи только для опроса: именованные запуски и ввод по ним
+    /// отклоняются сопровождением до открытия ключа.
+    pub usage_only_go_sources: &'a BTreeSet<String>,
 }
 
 /// Собирает spec.toml ровно тем путём, что и воркер при запуске сопровождения:
@@ -238,6 +241,18 @@ pub fn supervisor_spec_toml(params: &SupervisorSpecParams<'_>) -> Result<String,
         pi: params.pi.clone(),
     };
     manager::insert_spec_tables(&mut spec, &adapters, params.delegate_mcp_servers)?;
+    if !params.usage_only_go_sources.is_empty() {
+        let table = spec.as_table_mut().ok_or(ExecError::Verify("spec"))?;
+        let sources: Vec<&str> = params
+            .usage_only_go_sources
+            .iter()
+            .map(String::as_str)
+            .collect();
+        table.insert(
+            "usage_only_go_sources".into(),
+            toml::Value::try_from(sources).map_err(|_| ExecError::Verify("spec"))?,
+        );
+    }
     toml::to_string(&spec).map_err(|_| ExecError::Verify("spec"))
 }
 
@@ -536,6 +551,9 @@ pub(crate) struct Shared {
     pub go_execution: AtomicBool,
     /// Возможность именованного исполнения согласована текущим соединением с хабом.
     pub hub_go_execution: AtomicBool,
+    /// Учётные записи, назначенные секциями `[go_profiles.*]` только для опроса.
+    /// Именованный запуск и ввод по ним отклоняются до открытия ключа.
+    pub usage_only_go_sources: Mutex<Arc<BTreeSet<String>>>,
 }
 
 /// Сроки уборки сборки в рабочих копиях (`[machine].idle_cache_hours`,
@@ -696,6 +714,22 @@ impl Shared {
                 members,
             },
         );
+    }
+
+    pub(crate) fn usage_only_sources(&self) -> Arc<BTreeSet<String>> {
+        Arc::clone(
+            &self
+                .usage_only_go_sources
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
+    pub(crate) fn is_usage_only_source(&self, account: &str) -> bool {
+        self.usage_only_go_sources
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(account)
     }
 
     pub(crate) async fn data_dir(&self) -> Result<&PathBuf, ExecError> {
@@ -1187,6 +1221,16 @@ impl ExecutionManager {
         let _ = self.shared.secrets.set(config);
     }
 
+    /// Учётные записи, назначенные только для опроса: их именованные запуски и
+    /// ввод отклоняются до любой проверки или открытия локального ключа.
+    pub(crate) fn set_usage_only_sources(&self, sources: BTreeSet<String>) {
+        *self
+            .shared
+            .usage_only_go_sources
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::new(sources);
+    }
+
     /// Включает задачи на месте: факты идут в журнал управления, журнал попытки — на хаб
     /// через канал загрузки. Возможность на соединении включается отдельно.
     pub fn set_jobs(&self, runtime: crate::jobs::JobsRuntime) {
@@ -1335,6 +1379,7 @@ impl ExecutionManager {
                 issuance: Arc::new(tokio::sync::RwLock::new(())),
                 go_execution: AtomicBool::new(false),
                 hub_go_execution: AtomicBool::new(false),
+                usage_only_go_sources: Mutex::new(Arc::new(BTreeSet::new())),
             }),
             shutdown,
         }
@@ -1366,9 +1411,11 @@ impl ExecutionManager {
         authorization: NamedGoLocalOptInAuthorized,
     ) -> Result<NamedGoLocalOptIn, ExecError> {
         let data_dir = self.shared.data_dir().await?.clone();
+        let usage_only = self.shared.usage_only_sources();
         let _closed = self.shared.issuance.clone().write_owned().await;
         let profile = tokio::task::spawn_blocking(move || {
-            crate::go_profiles::GoProfiles::new(data_dir).verified_local_profile_nonblocking()
+            crate::go_profiles::GoProfiles::new(data_dir)
+                .verified_local_profile_nonblocking(usage_only.as_ref())
         })
         .await
         .map_err(|_| ExecError::Shutdown)?;
@@ -2056,6 +2103,15 @@ impl ExecutionManager {
             }
             Accept::Collision => return Ok(NamedGoOutcome::Collision),
         };
+        if crate::go_execution::named_kind(&command).is_some()
+            && let Some(binding) = crate::go_execution::command_binding(&command)
+            && self.shared.is_usage_only_source(&binding.account)
+        {
+            manager::reject(&self.shared, &command, "unsupported_command").await?;
+            return Ok(NamedGoOutcome::Rejected {
+                reason: "unsupported_command",
+            });
+        }
         self.route(command).await?;
         Ok(if named {
             outcome
@@ -2080,6 +2136,12 @@ impl ExecutionManager {
             // Без согласования с текущим хабом сохранённая команда остаётся
             // непогашенной: её доиграет сеанс с подходящим хабом.
             return Ok(());
+        }
+        if crate::go_execution::named_kind(&command).is_some()
+            && let Some(binding) = crate::go_execution::command_binding(&command)
+            && self.shared.is_usage_only_source(&binding.account)
+        {
+            return manager::reject(&self.shared, &command, "unsupported_command").await;
         }
         if let Kind::GoStart(go) = kind {
             if !self.shared.go_execution.load(Ordering::SeqCst) {
@@ -2329,6 +2391,9 @@ impl ExecutionManager {
         {
             return manager::reject(shared, &command, "unsupported_command").await;
         }
+        if shared.is_usage_only_source(&binding.account) {
+            return manager::reject(shared, &command, "unsupported_command").await;
+        }
         let (Ok(id), Ok(conversation_id)) = (
             Uuid::parse_str(&command.execution_id),
             Uuid::parse_str(&start.conversation_id),
@@ -2372,11 +2437,18 @@ impl ExecutionManager {
         };
         let data_dir = shared.data_dir().await?.clone();
         let verify_binding = binding.clone();
-        let verified = tokio::task::spawn_blocking(move || {
-            crate::go_execution::verify_registry_binding(&data_dir, &verify_binding)
-        })
-        .await
-        .map_err(|_| ExecError::Shutdown)?;
+        let verified = {
+            let usage_only = shared.usage_only_sources();
+            tokio::task::spawn_blocking(move || {
+                crate::go_execution::verify_registry_binding(
+                    &data_dir,
+                    &verify_binding,
+                    usage_only.as_ref(),
+                )
+            })
+            .await
+            .map_err(|_| ExecError::Shutdown)?
+        };
         if let Err(reason) = verified {
             return manager::reject(shared, &command, reason).await;
         }

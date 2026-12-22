@@ -495,6 +495,7 @@ async fn worker_registry_declarations_travel_negotiated_path_to_hub_postgres() {
         runners: Default::default(),
         shutdown_inhibit: false,
         container: Default::default(),
+        go_profiles: Default::default(),
     };
     let worker = Worker::new(config, store)
         .with_runtime_dir(data_dir.join("runtime"))

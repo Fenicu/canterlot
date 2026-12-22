@@ -10,6 +10,7 @@ use canterlot_worker::{
     config::{ClaudeCodeConfig, CodexConfig, OpenCodeConfig, SupervisorTimers},
     exec::{SupervisorSpecParams, supervisor_spec_toml},
 };
+use std::collections::BTreeSet;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -60,6 +61,7 @@ fn matches_a_fixture(
         pi: None,
         opencode,
         delegate_mcp_servers,
+        usage_only_go_sources: &BTreeSet::new(),
     })
     .unwrap();
     let spec_path = root.path().join("spec.toml");

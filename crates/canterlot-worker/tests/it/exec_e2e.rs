@@ -444,6 +444,7 @@ impl Fixture {
             runners: Default::default(),
             shutdown_inhibit: false,
             container: Default::default(),
+            go_profiles: Default::default(),
         };
         let owner = hub.installation.owner_id;
         let conversation = testkit::seed_conversation(pool, owner, machine.machine_id).await;

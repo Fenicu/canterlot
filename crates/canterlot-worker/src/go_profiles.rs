@@ -956,16 +956,22 @@ impl GoProfiles {
     }
 
     pub fn status(&self) -> Result<PublicStatus, GoProfileError> {
-        self.status_mode(FlockMode::Blocking)
+        self.status_mode(FlockMode::Blocking, false)
     }
 
     /// Неблокирующий снимок для фонового обновления объявлений: занятый замок
-    /// реестра или профиля не должен задерживать пульт и отчёт машины.
+    /// реестра или профиля не должен задерживать пульт и отчёт машины. Проверка
+    /// источника здесь только по метаданным: открытие и чтение ключа остаются
+    /// в проверенной аренде и фактическом опросе.
     pub(crate) fn status_nonblocking(&self) -> Result<PublicStatus, GoProfileError> {
-        self.status_mode(FlockMode::NonBlocking)
+        self.status_mode(FlockMode::NonBlocking, true)
     }
 
-    fn status_mode(&self, mode: FlockMode) -> Result<PublicStatus, GoProfileError> {
+    fn status_mode(
+        &self,
+        mode: FlockMode,
+        metadata_only: bool,
+    ) -> Result<PublicStatus, GoProfileError> {
         let Some(registry) = self.open_registry(false)? else {
             return Ok(PublicStatus {
                 profiles: Vec::new(),
@@ -981,6 +987,9 @@ impl GoProfiles {
         for record in manifest.profiles.values() {
             let state = match &profiles_fd {
                 Some(profiles_fd) => match open_source_dir(profiles_fd, &record.profile_id) {
+                    Ok(profile_fd) if metadata_only => {
+                        inspect_source_metadata_in_profile(&profile_fd, record)
+                    }
                     Ok(profile_fd) => inspect_source_in_profile(&profile_fd, record, false).0,
                     Err(state) => state,
                 },
@@ -989,6 +998,17 @@ impl GoProfiles {
             profiles.push(record.to_public(state));
         }
         Ok(PublicStatus { profiles })
+    }
+
+    /// Имена учётных записей реестра без осмотра каталогов и открытия ключей.
+    /// Нужны проверке конфигурации: привязка должна указывать на существующую
+    /// локальную запись, а не создавать её по одному имени.
+    pub(crate) fn existing_accounts_metadata(&self) -> Result<BTreeSet<String>, GoProfileError> {
+        let Some(registry) = self.open_registry(false)? else {
+            return Ok(BTreeSet::new());
+        };
+        let manifest = registry.load_snapshot()?;
+        Ok(manifest.profiles.keys().cloned().collect())
     }
 
     /// Текущая проверенная версия под разделяемой арендой профиля.
@@ -1023,21 +1043,25 @@ impl GoProfiles {
     }
 
     /// Один действующий профиль под удерживаемой разделяемой арендой, если реестр
-    /// существует и содержит хотя бы одну проверенную запись с подтверждениями.
-    /// Только чтение и неблокирующие замки: пустой или отсутствующий реестр даёт
-    /// `Ok(None)`, занятый, повреждённый или непроверенный — ошибку. Реестр не создаётся.
+    /// существует и содержит хотя бы одну проверенную запись с подтверждениями,
+    /// не назначенную только для опроса. Только чтение и неблокирующие замки:
+    /// пустой, отсутствующий или полностью исключённый реестр даёт `Ok(None)`,
+    /// занятый, повреждённый или непроверенный — ошибку. Реестр не создаётся.
     pub(crate) fn verified_local_profile_nonblocking(
         &self,
+        usage_only: &BTreeSet<String>,
     ) -> Result<Option<VerifiedGoProfile>, GoProfileError> {
         let Some(registry) = self.open_registry(false)? else {
             return Ok(None);
         };
         let manifest = registry.load_snapshot_mode(FlockMode::NonBlocking)?;
-        if manifest.profiles.is_empty() {
-            return Ok(None);
-        }
         let mut last_error = None;
+        let mut found = false;
         for (account, record) in &manifest.profiles {
+            if usage_only.contains(account) {
+                continue;
+            }
+            found = true;
             match self.acquire_pinned_nonblocking(
                 account,
                 &record.profile_id,
@@ -1046,6 +1070,9 @@ impl GoProfiles {
                 Ok(profile) => return Ok(Some(profile)),
                 Err(error) => last_error = Some(error),
             }
+        }
+        if !found {
+            return Ok(None);
         }
         Err(last_error.unwrap_or(GoProfileError::NotFound))
     }
@@ -1300,7 +1327,7 @@ fn valid_harnesses_stored(harnesses: &[String]) -> bool {
         .all(|harness| harness == "pi" || harness == "opencode")
 }
 
-fn canonical_uuid(value: &str) -> bool {
+pub(crate) fn canonical_uuid(value: &str) -> bool {
     match Uuid::parse_str(value) {
         Ok(uuid) => !uuid.is_nil() && uuid.hyphenated().to_string() == value,
         Err(_) => false,
@@ -1386,6 +1413,25 @@ fn inspect_source_in_profile(
         &record.key_sha256,
         keep_file,
     )
+}
+
+/// Проверка источника для объявлений и фонового обнаружения: только метаданные
+/// каталога и файла, без открытия и чтения ключа. Полная сверка содержимого
+/// остаётся в проверенной аренде и каждом фактическом опросе.
+fn inspect_source_metadata_in_profile(profile_fd: &OwnedFd, record: &StoredProfile) -> SourceState {
+    let keys_fd = match open_source_dir(profile_fd, KEYS_DIR) {
+        Ok(fd) => fd,
+        Err(state) => return state,
+    };
+    let name = format!("{}.key", record.binding_revision);
+    match statat(&keys_fd, &name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => match validate_key_stat(&stat) {
+            Ok(()) => SourceState::Ok,
+            Err(state) => state,
+        },
+        Err(Errno::NOENT) => SourceState::Missing,
+        Err(_) => SourceState::Overpermissive,
+    }
 }
 
 fn inspect_key_file(

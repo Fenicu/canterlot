@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     fs, io,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
@@ -78,6 +79,10 @@ pub struct SupervisorSpec {
     /// `[execution].delegate_mcp_servers` воркера: серверы владельца для делегата.
     #[serde(default)]
     pub delegate_mcp_servers: Vec<String>,
+    /// Учётные записи, назначенные секциями `[go_profiles.*]` только для опроса:
+    /// именованный запуск и ввод по ним отклоняются до открытия ключа.
+    #[serde(default)]
+    pub usage_only_go_sources: BTreeSet<String>,
 }
 
 impl SupervisorSpec {

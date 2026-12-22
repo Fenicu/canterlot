@@ -79,6 +79,7 @@ async fn fixture(
         runners: Default::default(),
         shutdown_inhibit: false,
         container: Default::default(),
+        go_profiles: Default::default(),
     };
     (directory, secrets_guard, config, store)
 }

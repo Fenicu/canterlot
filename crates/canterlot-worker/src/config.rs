@@ -1,8 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -39,6 +39,11 @@ pub struct WorkerConfig {
     pub opencode: Option<OpenCodeConfig>,
     #[serde(default)]
     pub pi: Option<PiConfig>,
+    /// Подготовленные локальные окружения харнессов и назначенные им источники
+    /// опроса. Наличие секции не включает нативный запуск: указанный
+    /// `usage_source` остаётся управляемым профилем только для опроса.
+    #[serde(default)]
+    pub go_profiles: BTreeMap<String, NativeGoProfileConfig>,
     /// Устаревший раздел: принимается и игнорируется для старых worker.toml.
     #[serde(rename = "antigravity", default)]
     pub legacy_ignored: Option<toml::Value>,
@@ -197,6 +202,21 @@ impl Default for JobsConfig {
 }
 
 impl WorkerConfig {
+    /// Учётные записи, назначенные секциями `[go_profiles.*]` только для опроса.
+    pub fn usage_only_sources(&self) -> BTreeSet<String> {
+        self.go_profiles
+            .values()
+            .map(|profile| profile.usage_source.clone())
+            .collect()
+    }
+
+    /// Имя управляемого профиля назначено источником только для опроса.
+    pub fn is_usage_only_source(&self, account: &str) -> bool {
+        self.go_profiles
+            .values()
+            .any(|profile| profile.usage_source == account)
+    }
+
     /// Путь сокета из `hub_dial`; `None`, если ключа нет.
     pub fn hub_dial_path(&self) -> Result<Option<PathBuf>, ConfigErrorCategory> {
         let Some(dial) = &self.hub_dial else {
@@ -434,6 +454,8 @@ pub enum ConfigErrorCategory {
     },
     /// `[jobs].env_file` не абсолютный путь.
     JobsEnvFile,
+    /// `[go_profiles.*]` содержит негодную или неоднозначную привязку.
+    GoProfiles,
     /// Проценты `MemTotal` для подcgroup агентов вне 1..=100 или `high` выше `max`.
     AgentsMemoryLimits {
         high: u8,
@@ -531,6 +553,11 @@ impl fmt::Display for ConfigError {
             ConfigErrorCategory::JobsEnvFile => write!(
                 f,
                 "{}: jobs.env_file must be an absolute path",
+                self.path.display()
+            ),
+            ConfigErrorCategory::GoProfiles => write!(
+                f,
+                "{}: go_profiles section must name an existing usage source, a canonical revision and one absolute isolated harness root per profile",
                 self.path.display()
             ),
             ConfigErrorCategory::AgentsMemoryLimits { high, max } => write!(
@@ -676,7 +703,93 @@ pub fn load(path: &Path) -> Result<WorkerConfig, ConfigError> {
                 )
             })?;
     }
+    validate_go_profiles(&config)
+        .map_err(|()| ConfigError::new(path, ConfigErrorCategory::GoProfiles))?;
     Ok(config)
+}
+
+/// Одна секция `[go_profiles.<name>]`: подготовленный корень одного харнесса,
+/// явная локальная ревизия и существующая учётная запись только для опроса.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeGoProfileConfig {
+    #[serde(default)]
+    pub opencode_home: Option<PathBuf>,
+    #[serde(default)]
+    pub pi_home: Option<PathBuf>,
+    pub revision: String,
+    pub usage_source: String,
+}
+
+impl NativeGoProfileConfig {
+    pub fn harness(&self) -> Option<&'static str> {
+        match (&self.opencode_home, &self.pi_home) {
+            (Some(_), None) => Some("opencode"),
+            (None, Some(_)) => Some("pi"),
+            _ => None,
+        }
+    }
+
+    fn root(&self) -> Option<&Path> {
+        match (&self.opencode_home, &self.pi_home) {
+            (Some(root), None) | (None, Some(root)) => Some(root),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Debug for NativeGoProfileConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Пути и содержимое локальных корней не попадают в диагностику.
+        f.debug_struct("NativeGoProfileConfig")
+            .field("harness", &self.harness())
+            .field("usage_source", &self.usage_source)
+            .finish_non_exhaustive()
+    }
+}
+
+fn valid_go_root(root: &Path) -> bool {
+    root.is_absolute()
+        && root.file_name().is_some()
+        && !root
+            .components()
+            .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
+}
+
+fn validate_go_profiles(config: &WorkerConfig) -> Result<(), ()> {
+    if config.go_profiles.is_empty() {
+        return Ok(());
+    }
+    let mut usage_sources = BTreeSet::new();
+    let mut roots = BTreeSet::new();
+    for (name, profile) in &config.go_profiles {
+        if !canterlot_proto::limits::valid_account(name)
+            || !canterlot_proto::limits::valid_account(&profile.usage_source)
+            || !crate::go_profiles::canonical_uuid(&profile.revision)
+        {
+            return Err(());
+        }
+        let Some(root) = profile.root() else {
+            return Err(());
+        };
+        if !valid_go_root(root) {
+            return Err(());
+        }
+        if !usage_sources.insert(profile.usage_source.as_str()) || !roots.insert(root.to_path_buf())
+        {
+            return Err(());
+        }
+    }
+    let existing = crate::go_profiles::GoProfiles::new(config.data_dir.clone())
+        .existing_accounts_metadata()
+        .map_err(|_| ())?;
+    if usage_sources
+        .iter()
+        .any(|source| !existing.contains(*source))
+    {
+        return Err(());
+    }
+    Ok(())
 }
 
 /// Имя сервера MCP владельца для делегата: непустое, `[A-Za-z0-9_-]`, не `canterlot`.
@@ -1309,6 +1422,98 @@ data_dir = "/tmp/store"
             assert!(
                 toml::from_str::<WorkerConfig>(&text).is_err(),
                 "[runners].{key} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn go_profiles_require_existing_source_isolated_root_and_canonical_revision() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let data_dir = root.path().join("store");
+        std::fs::create_dir(&data_dir).unwrap();
+        std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let profiles = crate::go_profiles::GoProfiles::new(&data_dir);
+        for account in ["main", "secondary"] {
+            profiles
+                .create(
+                    account,
+                    &["pi".to_owned(), "opencode".to_owned()],
+                    true,
+                    true,
+                    format!("synthetic-config-key-for-{account}").as_bytes(),
+                )
+                .unwrap();
+        }
+        let base = format!(
+            r#"
+hub_url = "https://localhost:1"
+ca_cert = "{root}/ca.pem"
+token_file = "{root}/token"
+machine_id = "00000000-0000-0000-0000-000000000001"
+installation_id = "00000000-0000-0000-0000-000000000002"
+restore_generation = "00000000-0000-0000-0000-000000000003"
+data_dir = "{data}"
+"#,
+            root = root.path().display(),
+            data = data_dir.display(),
+        );
+        let path = root.path().join("worker.toml");
+        let load_with = |extra: &str| {
+            std::fs::write(&path, format!("{base}\n{extra}")).unwrap();
+            load(&path)
+        };
+        let valid = format!(
+            r#"
+[go_profiles.main]
+opencode_home = "{root}/main"
+revision = "00000000-0000-0000-0000-000000000011"
+usage_source = "main"
+
+[go_profiles.secondary]
+pi_home = "{root}/secondary"
+revision = "00000000-0000-0000-0000-000000000012"
+usage_source = "secondary"
+"#,
+            root = root.path().display()
+        );
+        let config = load_with(&valid).unwrap();
+        assert_eq!(
+            config.usage_only_sources(),
+            BTreeSet::from(["main".to_owned(), "secondary".to_owned()])
+        );
+        assert!(config.is_usage_only_source("main"));
+        assert!(config.is_usage_only_source("secondary"));
+        assert!(!config.is_usage_only_source("other"));
+        assert_eq!(config.go_profiles["main"].harness(), Some("opencode"));
+        assert_eq!(config.go_profiles["secondary"].harness(), Some("pi"));
+        let debug = format!("{:?}", config.go_profiles["main"]);
+        assert!(!debug.contains(&root.path().display().to_string()));
+        assert!(!debug.contains("00000000-0000-0000-0000-000000000011"));
+
+        let rejected = [
+            format!("[go_profiles.main]\nopencode_home = \"{root}/main\"\nrevision = \"00000000-0000-0000-0000-000000000011\"\nusage_source = \"main\"\nreader_home = \"/srv/reader\"\n", root = root.path().display()),
+            format!("[go_profiles.main]\nopencode_home = \"{root}/main\"\npi_home = \"{root}/other\"\nrevision = \"00000000-0000-0000-0000-000000000011\"\nusage_source = \"main\"\n", root = root.path().display()),
+            "[go_profiles.main]\nrevision = \"00000000-0000-0000-0000-000000000011\"\nusage_source = \"main\"\n".to_owned(),
+            "[go_profiles.main]\nopencode_home = \"relative/root\"\nrevision = \"00000000-0000-0000-0000-000000000011\"\nusage_source = \"main\"\n".to_owned(),
+            format!("[go_profiles.main]\nopencode_home = \"{root}/main/../other\"\nrevision = \"00000000-0000-0000-0000-000000000011\"\nusage_source = \"main\"\n", root = root.path().display()),
+            format!("[go_profiles.main]\nopencode_home = \"{root}/main\"\nrevision = \"not-a-uuid\"\nusage_source = \"main\"\n", root = root.path().display()),
+            format!("[go_profiles.main]\nopencode_home = \"{root}/main\"\nrevision = \"00000000-0000-0000-0000-000000000000\"\nusage_source = \"main\"\n", root = root.path().display()),
+            format!("[go_profiles.main]\nopencode_home = \"{root}/main\"\nrevision = \"00000000-0000-0000-0000-000000000011\"\nusage_source = \"ghost\"\n", root = root.path().display()),
+            format!("[go_profiles.main]\nopencode_home = \"{root}/main\"\nrevision = \"00000000-0000-0000-0000-000000000011\"\nusage_source = \"main\"\n[go_profiles.secondary]\npi_home = \"{root}/secondary\"\nrevision = \"00000000-0000-0000-0000-000000000012\"\nusage_source = \"main\"\n", root = root.path().display()),
+            format!("[go_profiles.main]\nopencode_home = \"{root}/shared\"\nrevision = \"00000000-0000-0000-0000-000000000011\"\nusage_source = \"main\"\n[go_profiles.secondary]\npi_home = \"{root}/shared\"\nrevision = \"00000000-0000-0000-0000-000000000012\"\nusage_source = \"secondary\"\n", root = root.path().display()),
+            format!("[go_profiles.Main]\nopencode_home = \"{root}/main\"\nrevision = \"00000000-0000-0000-0000-000000000011\"\nusage_source = \"main\"\n", root = root.path().display()),
+            format!("[go_profiles.main]\nopencode_home = \"{root}/main\"\nrevision = \"00000000-0000-0000-0000-000000000011\"\nusage_source = \"Bad\"\n", root = root.path().display()),
+        ];
+        for extra in rejected {
+            let error = load_with(&extra).unwrap_err();
+            assert!(
+                matches!(
+                    error.category,
+                    ConfigErrorCategory::GoProfiles | ConfigErrorCategory::Parse
+                ),
+                "unexpected config error for {extra}: {error:?}"
             );
         }
     }

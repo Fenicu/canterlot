@@ -76,9 +76,19 @@ struct CacheEntry {
 /// Желаемые ключи проб для текущего снимка реестра: только исправные
 /// источники и разрешённые харнессы без синтеза лишних запусков.
 pub fn desired_requests(status: &PublicStatus) -> BTreeSet<GoCatalogProbeRequest> {
+    desired_requests_excluding(status, &BTreeSet::new())
+}
+
+fn desired_requests_excluding(
+    status: &PublicStatus,
+    usage_only: &BTreeSet<String>,
+) -> BTreeSet<GoCatalogProbeRequest> {
     let mut desired = BTreeSet::new();
     for profile in &status.profiles {
-        if profile.source_state != "ok" || !valid_profile_shape(profile) {
+        if profile.source_state != "ok"
+            || !valid_profile_shape(profile)
+            || usage_only.contains(&profile.account)
+        {
             continue;
         }
         for harness in allowed_harnesses(profile) {
@@ -104,6 +114,7 @@ pub struct GoCatalogPipeline {
     state: Arc<Mutex<CacheState>>,
     prober: Arc<dyn GoCatalogProber>,
     schedule: GoCatalogSchedule,
+    usage_only: BTreeSet<String>,
 }
 
 impl GoCatalogPipeline {
@@ -118,7 +129,13 @@ impl GoCatalogPipeline {
                 probe_timeout: Duration::from_secs(120),
                 max_concurrency: 2,
             },
+            usage_only: BTreeSet::new(),
         }
+    }
+
+    pub fn with_usage_only_sources(mut self, usage_only: BTreeSet<String>) -> Self {
+        self.usage_only = usage_only;
+        self
     }
 
     pub fn with_schedule(mut self, schedule: GoCatalogSchedule) -> Self {
@@ -133,13 +150,14 @@ impl GoCatalogPipeline {
     pub fn discovery(&self) -> Arc<dyn GoCatalogDiscovery> {
         Arc::new(CachedGoCatalogDiscovery {
             state: Arc::clone(&self.state),
+            usage_only: self.usage_only.clone(),
         })
     }
 
     /// Сверить желаемый набор с текущим снимком реестра: устаревшие ревизии
     /// и удалённые профили теряют доказательства немедленно.
     pub fn reconcile(&self, status: &PublicStatus) -> bool {
-        let desired = desired_requests(status);
+        let desired = desired_requests_excluding(status, &self.usage_only);
         let mut state = self.state.lock().expect("go catalog cache lock");
         let desired_changed = state.desired != desired;
         let before_entries = state.entries.len();
@@ -299,6 +317,7 @@ impl GoCatalogPipeline {
 
 struct CachedGoCatalogDiscovery {
     state: Arc<Mutex<CacheState>>,
+    usage_only: BTreeSet<String>,
 }
 
 impl GoCatalogDiscovery for CachedGoCatalogDiscovery {
@@ -307,33 +326,34 @@ impl GoCatalogDiscovery for CachedGoCatalogDiscovery {
             .harnesses
             .iter()
             .map(|harness| {
-                let evidence = if profile.source_state != "ok" {
-                    CatalogEvidence::Stale
-                } else {
-                    let request = GoCatalogProbeRequest {
-                        account: profile.account.clone(),
-                        profile_id: profile.profile_id.clone(),
-                        binding_revision: profile.binding_revision.clone(),
-                        harness: harness.clone(),
-                    };
-                    let state = self.state.lock().expect("go catalog cache lock");
-                    if state.desired.contains(&request) {
-                        state
-                            .entries
-                            .get(&request)
-                            .map_or(CatalogEvidence::Stale, |entry| {
-                                if matches!(entry.evidence, CatalogEvidence::Ready(_))
-                                    && Instant::now() >= entry.valid_until
-                                {
-                                    CatalogEvidence::Stale
-                                } else {
-                                    entry.evidence.clone()
-                                }
-                            })
-                    } else {
+                let evidence =
+                    if profile.source_state != "ok" || self.usage_only.contains(&profile.account) {
                         CatalogEvidence::Stale
-                    }
-                };
+                    } else {
+                        let request = GoCatalogProbeRequest {
+                            account: profile.account.clone(),
+                            profile_id: profile.profile_id.clone(),
+                            binding_revision: profile.binding_revision.clone(),
+                            harness: harness.clone(),
+                        };
+                        let state = self.state.lock().expect("go catalog cache lock");
+                        if state.desired.contains(&request) {
+                            state
+                                .entries
+                                .get(&request)
+                                .map_or(CatalogEvidence::Stale, |entry| {
+                                    if matches!(entry.evidence, CatalogEvidence::Ready(_))
+                                        && Instant::now() >= entry.valid_until
+                                    {
+                                        CatalogEvidence::Stale
+                                    } else {
+                                        entry.evidence.clone()
+                                    }
+                                })
+                        } else {
+                            CatalogEvidence::Stale
+                        }
+                    };
                 HarnessCatalogEvidence {
                     harness: harness.clone(),
                     evidence,

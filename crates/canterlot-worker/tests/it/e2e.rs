@@ -154,6 +154,7 @@ impl Fixture {
             runners: Default::default(),
             shutdown_inhibit: false,
             container: Default::default(),
+            go_profiles: Default::default(),
         };
         let mut fixture = Self {
             pool: pool.clone(),

@@ -2762,10 +2762,14 @@ impl Supervisor {
         &self,
         binding: &canterlot_proto::worker::v1::GoExecutionBinding,
     ) -> Result<(), &'static str> {
+        if self.spec.usage_only_go_sources.contains(&binding.account) {
+            return Err("unsupported_command");
+        }
         let data_dir = crate::go_execution::data_dir_from_exec_dir(&self.exec_dir)?;
         let binding = binding.clone();
+        let usage_only = self.spec.usage_only_go_sources.clone();
         tokio::task::spawn_blocking(move || {
-            crate::go_execution::verify_registry_binding(&data_dir, &binding)
+            crate::go_execution::verify_registry_binding(&data_dir, &binding, &usage_only)
         })
         .await
         .map_err(|_| "go_profile_state_invalid")?
@@ -6371,6 +6375,7 @@ mod tests {
                 opencode: None,
                 pi: None,
                 delegate_mcp_servers: Vec::new(),
+                usage_only_go_sources: BTreeSet::new(),
             },
             exec_dir: dir.path().to_owned(),
             secret: Vec::new(),
@@ -11360,6 +11365,31 @@ mod tests {
             state.lock().unwrap().transmit_calls.is_empty(),
             "smuggled bound commands never reach the adapter"
         );
+    }
+
+    #[tokio::test]
+    async fn usage_only_binding_is_rejected_before_registry_lookup() {
+        use canterlot_proto::worker::v1::{GoExecutionBinding, GoPricing};
+        let (_dir, mut supervisor, state) = test_supervisor();
+        supervisor.release = ReleaseGates::tests_with_go_execution();
+        supervisor
+            .spec
+            .usage_only_go_sources
+            .insert("go-primary".into());
+        let binding = GoExecutionBinding {
+            account: "go-primary".into(),
+            profile_id: "00000000-0000-0000-0000-000000000005".into(),
+            binding_revision: "00000000-0000-0000-0000-000000000006".into(),
+            harness: "pi".into(),
+            model: "opencode-go/deepseek-v4.1-flash".into(),
+            pricing: GoPricing::Paid as i32,
+        };
+        assert_eq!(
+            supervisor.recheck_go_binding(&binding).await,
+            Err("unsupported_command"),
+            "usage-only source must not reach the registry or open a key"
+        );
+        assert!(state.lock().unwrap().transmit_calls.is_empty());
     }
 
     fn named_switch_supervisor() -> (

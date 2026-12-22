@@ -32,7 +32,8 @@ use crate::{
             GoCatalogPipeline, GoCatalogProbeRequest, GoCatalogProber, GoCatalogSchedule,
         },
         go_discovery::{
-            CatalogEvidence, GoCatalogDiscovery, GoDiscoveryError, declarations_from_status,
+            CatalogEvidence, GoCatalogDiscovery, GoDiscoveryError,
+            declarations_from_status_excluding,
         },
     },
     session::catalog::Catalogs,
@@ -97,6 +98,9 @@ impl GoCatalogProber for RealGoCatalogProber {
         request: GoCatalogProbeRequest,
     ) -> Pin<Box<dyn Future<Output = CatalogEvidence> + Send + 'a>> {
         Box::pin(async move {
+            if self.config.is_usage_only_source(&request.account) {
+                return CatalogEvidence::Unsupported;
+            }
             let profiles = GoProfiles::new(self.config.data_dir.clone());
             match request.harness.as_str() {
                 "pi" => {
@@ -163,17 +167,20 @@ fn publish_snapshot(
     status: Option<&PublicStatus>,
     discovery: &Arc<dyn GoCatalogDiscovery>,
 ) {
+    let usage_only = config.usage_only_sources();
     let declarations = match status {
-        Some(status) => match declarations_from_status(status, discovery.as_ref()) {
-            Ok(declarations) => Some(declarations),
-            Err(GoDiscoveryError::OverCapacity) => {
-                tracing::warn!(
-                    kind = "go_declarations_over_capacity",
-                    "Go profile declarations exceed hub bounds; withholding snapshot"
-                );
-                None
+        Some(status) => {
+            match declarations_from_status_excluding(status, discovery.as_ref(), &usage_only) {
+                Ok(declarations) => Some(declarations),
+                Err(GoDiscoveryError::OverCapacity) => {
+                    tracing::warn!(
+                        kind = "go_declarations_over_capacity",
+                        "Go profile declarations exceed hub bounds; withholding snapshot"
+                    );
+                    None
+                }
             }
-        },
+        }
         None => None,
     };
     catalogs.set_go_declarations(config, declarations);
