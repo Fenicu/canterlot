@@ -348,7 +348,13 @@ pub async fn apply_report_with_origin(
         None
     };
     let result = crate::db::in_tx::<
-        (Vec<Uuid>, bool, Vec<(String, String)>, Option<Uuid>),
+        (
+            Vec<Uuid>,
+            bool,
+            Vec<(String, String)>,
+            Option<Uuid>,
+            Vec<crate::session::EffectiveNativeSource>,
+        ),
         sqlx::Error,
         _,
     >(pool, move |conn| {
@@ -360,7 +366,7 @@ pub async fn apply_report_with_origin(
             .is_some_and(|connection_id| registry.connection_id(machine_id) != Some(connection_id))
     {
         // Старый поток управления не переписывает состояние после принятия нового.
-        return Ok((Vec::new(), false, Vec::new(), None));
+        return Ok((Vec::new(), false, Vec::new(), None, Vec::new()));
     }
     let now = Utc::now();
     let mut previous_declared_accounts: Vec<String> = Vec::new();
@@ -416,8 +422,9 @@ pub async fn apply_report_with_origin(
         now,
     )
     .await?;
-    let current_source_signature: Vec<(String, Uuid, Uuid, String, i64)> = sqlx::query_as(
-        "select s.account, s.profile_id, s.binding_revision, s.source_state, s.account_revision
+    let current_source_rows: Vec<(String, Uuid, Uuid, String, i64, Uuid, Uuid)> = sqlx::query_as(
+        "select s.account, s.profile_id, s.binding_revision, s.source_state, s.account_revision,
+                s.connection_id, s.restore_generation
            from go_profile_sources s join machines m on m.id=s.machine_id
           where m.owner_id=$1 and s.machine_id=$2 order by s.account",
     )
@@ -425,6 +432,43 @@ pub async fn apply_report_with_origin(
     .bind(machine_id)
     .fetch_all(&mut *conn)
     .await?;
+    let current_source_signature: Vec<(String, Uuid, Uuid, String, i64)> = current_source_rows
+        .iter()
+        .map(
+            |(account, profile, revision, state, account_revision, _, _)| {
+                (
+                    account.clone(),
+                    *profile,
+                    *revision,
+                    state.clone(),
+                    *account_revision,
+                )
+            },
+        )
+        .collect();
+    // Действующие источники этого же отчёта запоминаются вместе с нативным
+    // снимком: разрешение в чужой REPEATABLE READ транзакции не смешает эпохи.
+    let effective_sources: Vec<crate::session::EffectiveNativeSource> =
+        match (origin_connection_id, restore_generation) {
+            (Some(connection_id), Some(restore_generation)) => current_source_rows
+                .iter()
+                .filter(|(_, _, _, _, _, connection, restore)| {
+                    *connection == connection_id && *restore == restore_generation
+                })
+                .filter_map(
+                    |(account, profile, revision, state, account_revision, _, _)| {
+                        Some(crate::session::EffectiveNativeSource {
+                            account: account.clone(),
+                            profile_id: *profile,
+                            binding_revision: *revision,
+                            source_state: crate::go_declarations::SourceState::parse(state)?,
+                            account_revision: *account_revision,
+                        })
+                    },
+                )
+                .collect(),
+            _ => Vec::new(),
+        };
     let current_launch_signature: Vec<(String, String, Uuid, Uuid, String, i64)> = sqlx::query_as(
         "select l.harness, l.account, l.profile_id, l.binding_revision,
                 l.catalog_state, l.catalog_generation
@@ -925,6 +969,7 @@ pub async fn apply_report_with_origin(
         poll_changed || declarations_changed,
         report_scopes,
         restore_generation,
+        effective_sources,
     ))
         })
     })
@@ -940,6 +985,7 @@ pub async fn apply_report_with_origin(
                     owner_id,
                     restore_generation: result.3,
                     native_catalog,
+                    effective_sources: result.4,
                 },
             )
             .await;

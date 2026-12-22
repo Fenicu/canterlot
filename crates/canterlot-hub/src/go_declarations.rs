@@ -39,7 +39,7 @@ impl SourceState {
         }
     }
 
-    fn parse(value: &str) -> Option<Self> {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
         match value {
             "ready" => Some(Self::Ready),
             "missing" => Some(Self::Missing),
@@ -1011,6 +1011,24 @@ pub async fn resolve_native_candidate_in_tx(
     if source.source_state != SourceState::Ready {
         return Ok(None);
     }
+    // Транзакция вызывающего могла начаться до последнего отчёта: источник в
+    // её SQL-снимке обязан совпасть с действующей записью того же отчёта,
+    // включая ревизию аккаунта (поворот A→B→A не проходит по старым меткам).
+    let Some(effective_source) = before
+        .sources
+        .iter()
+        .find(|known| known.account == entry.usage_source)
+    else {
+        return Ok(None);
+    };
+    if effective_source.source_state != SourceState::Ready
+        || effective_source.account != source.account
+        || effective_source.profile_id != source.profile_id
+        || effective_source.binding_revision != source.binding_revision
+        || effective_source.account_revision != source.account_revision
+    {
+        return Ok(None);
+    }
     if !current_owner_and_restore_in_tx(&mut *conn, owner_id, machine_id, restore_generation)
         .await?
     {
@@ -1021,7 +1039,7 @@ pub async fn resolve_native_candidate_in_tx(
     else {
         return Ok(None);
     };
-    if after.report_generation != before.report_generation {
+    if after.report_generation != before.report_generation || after.sources != before.sources {
         return Ok(None);
     }
     let Some(after_entry) = after

@@ -266,12 +266,23 @@ struct SessionEntry {
     native_catalog: Option<NativeCatalogSnapshot>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EffectiveNativeSource {
+    pub account: String,
+    pub profile_id: Uuid,
+    pub binding_revision: Uuid,
+    pub source_state: crate::go_declarations::SourceState,
+    pub account_revision: i64,
+}
+
+/// Снимок и действующие источники v1 зафиксированы одним отчётом.
 #[derive(Clone)]
 struct NativeCatalogSnapshot {
     owner_id: Uuid,
     restore_generation: Uuid,
     report_generation: u64,
     catalog: GoNativeCatalog,
+    sources: Vec<EffectiveNativeSource>,
 }
 
 /// Снимок живого нативного каталога с поколением зафиксированного отчёта.
@@ -279,14 +290,16 @@ struct NativeCatalogSnapshot {
 pub(crate) struct NativeCatalogRead {
     pub report_generation: u64,
     pub catalog: GoNativeCatalog,
+    pub sources: Vec<EffectiveNativeSource>,
 }
 
-/// Данные публикации области отчёта: владелец, поколение восстановления и
-/// проверенный необязательный нативный каталог.
+/// Данные публикации области отчёта: владелец, поколение восстановления,
+/// проверенный необязательный нативный каталог и действующие источники v1.
 pub(crate) struct ReportScopePublication {
     pub owner_id: Uuid,
     pub restore_generation: Option<Uuid>,
     pub native_catalog: Option<GoNativeCatalog>,
+    pub effective_sources: Vec<EffectiveNativeSource>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -973,6 +986,7 @@ impl Registry {
                     restore_generation,
                     report_generation: generation,
                     catalog,
+                    sources: publication.effective_sources,
                 })
             }
             _ => None,
@@ -1018,6 +1032,7 @@ impl Registry {
         Some(NativeCatalogRead {
             report_generation: snapshot.report_generation,
             catalog: snapshot.catalog.clone(),
+            sources: snapshot.sources.clone(),
         })
     }
 
@@ -5023,6 +5038,7 @@ mod tests {
                     owner_id: owner,
                     restore_generation: Some(restore),
                     native_catalog: catalog,
+                    effective_sources: Vec::new(),
                 },
             )
             .await?;
@@ -5060,6 +5076,7 @@ mod tests {
                     owner_id: owner,
                     restore_generation: Some(restore),
                     native_catalog: Some(first.clone()),
+                    effective_sources: Vec::new(),
                 },
             )
             .await
@@ -5175,6 +5192,7 @@ mod tests {
                         owner_id: owner,
                         restore_generation: None,
                         native_catalog: Some(first.clone()),
+                        effective_sources: Vec::new(),
                     },
                 )
                 .await
@@ -5248,6 +5266,7 @@ mod tests {
                         owner_id: owner,
                         restore_generation: Some(restore),
                         native_catalog: Some(first.clone()),
+                        effective_sources: Vec::new(),
                     },
                 )
                 .await
@@ -5264,6 +5283,7 @@ mod tests {
                     owner_id: owner,
                     restore_generation: Some(restore),
                     native_catalog: Some(second.clone()),
+                    effective_sources: Vec::new(),
                 },
             )
             .await
@@ -5288,6 +5308,7 @@ mod tests {
                         owner_id: owner,
                         restore_generation: Some(restore),
                         native_catalog: Some(first.clone()),
+                        effective_sources: Vec::new(),
                     },
                 )
                 .await
@@ -5310,6 +5331,7 @@ mod tests {
                     owner_id: owner,
                     restore_generation: Some(restore),
                     native_catalog: Some(first.clone()),
+                    effective_sources: Vec::new(),
                 },
             )
             .await
@@ -5339,6 +5361,7 @@ mod tests {
                         owner_id: owner,
                         restore_generation: Some(restore),
                         native_catalog: Some(first.clone()),
+                        effective_sources: Vec::new(),
                     },
                 )
                 .await
@@ -5365,6 +5388,7 @@ mod tests {
                         owner_id: owner,
                         restore_generation: Some(restore),
                         native_catalog: Some(first.clone()),
+                        effective_sources: Vec::new(),
                     },
                 )
                 .await
@@ -5391,6 +5415,7 @@ mod tests {
                         owner_id: owner,
                         restore_generation: Some(restore),
                         native_catalog: Some(first.clone()),
+                        effective_sources: Vec::new(),
                     },
                 )
                 .await
@@ -5426,6 +5451,7 @@ mod tests {
                     owner_id: owner,
                     restore_generation: Some(restore),
                     native_catalog: Some(first.clone()),
+                    effective_sources: Vec::new(),
                 },
             )
             .await
