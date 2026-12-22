@@ -33,6 +33,7 @@ fn snapshot_report(
     );
     native.native_revision = native_revision.to_string();
     let catalog = pb::GoNativeCatalog {
+        pending_profiles: Vec::new(),
         schema_version: SCHEMA_VERSION,
         entries: vec![native],
     };

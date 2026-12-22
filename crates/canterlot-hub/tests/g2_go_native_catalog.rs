@@ -70,6 +70,7 @@ fn catalog() -> pb::GoNativeCatalog {
         )
         .collect();
     pb::GoNativeCatalog {
+        pending_profiles: Vec::new(),
         schema_version: SCHEMA_VERSION,
         entries,
     }

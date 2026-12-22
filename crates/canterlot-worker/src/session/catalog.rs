@@ -3084,6 +3084,7 @@ executable = "/opt/codex"
             models: Vec::new(),
         };
         let initial = canterlot_proto::worker::v1::GoNativeCatalog {
+            pending_profiles: Vec::new(),
             schema_version: canterlot_proto::go_native_catalog::SCHEMA_VERSION,
             entries: vec![entry],
         };
@@ -3166,6 +3167,7 @@ executable = "/opt/codex"
         let mut reports = catalogs.subscribe();
         reports.borrow_and_update();
         let ready = canterlot_proto::worker::v1::GoNativeCatalog {
+            pending_profiles: Vec::new(),
             schema_version: canterlot_proto::go_native_catalog::SCHEMA_VERSION,
             entries: vec![canterlot_proto::worker::v1::GoNativeCatalogEntry {
                 profile_name: "main".into(),

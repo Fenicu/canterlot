@@ -76,17 +76,26 @@ pub fn valid_entry(entry: &GoNativeCatalogEntry) -> bool {
 /// локальных личностей и ссылок на источник. Свежесть и права запуска
 /// проверяет потребитель по собственным согласованным данным.
 pub fn valid_native_catalog(catalog: &GoNativeCatalog) -> bool {
-    if catalog.schema_version != SCHEMA_VERSION || catalog.entries.len() > MAX_ENTRIES {
+    if catalog.schema_version != SCHEMA_VERSION
+        || catalog.entries.len() > MAX_ENTRIES
+        || catalog.entries.len() + catalog.pending_profiles.len() > MAX_ENTRIES
+    {
         return false;
     }
     let mut names = BTreeSet::new();
     let mut identities = BTreeSet::new();
     let mut sources = BTreeSet::new();
-    catalog.entries.iter().all(|entry| {
+    if !catalog.entries.iter().all(|entry| {
         valid_entry(entry)
             && names.insert(entry.profile_name.as_str())
             && identities.insert(entry.native_profile_id.as_str())
             && sources.insert(entry.usage_source.as_str())
+    }) {
+        return false;
+    }
+    let mut pending = BTreeSet::new();
+    catalog.pending_profiles.iter().all(|name| {
+        valid_account(name) && !names.contains(name.as_str()) && pending.insert(name.as_str())
     })
 }
 
@@ -95,5 +104,6 @@ pub fn empty_native_catalog() -> GoNativeCatalog {
     GoNativeCatalog {
         schema_version: SCHEMA_VERSION,
         entries: Vec::new(),
+        pending_profiles: Vec::new(),
     }
 }

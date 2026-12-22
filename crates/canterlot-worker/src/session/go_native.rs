@@ -781,6 +781,7 @@ fn update_row(
         return false;
     };
     let mut one = GoNativeCatalog {
+        pending_profiles: Vec::new(),
         schema_version: SCHEMA_VERSION,
         entries: vec![row],
     };
@@ -793,6 +794,7 @@ fn update_row(
 
 fn publish_rows(shared: &Shared, rows: &BTreeMap<String, GoNativeCatalogEntry>) {
     let snapshot = GoNativeCatalog {
+        pending_profiles: Vec::new(),
         schema_version: SCHEMA_VERSION,
         entries: rows.values().cloned().collect(),
     };
@@ -1760,6 +1762,7 @@ usage_source = "main"
 
         // Прежняя готовая запись должна исчезнуть сразу при новой эпохе.
         let old_ready = canterlot_proto::worker::v1::GoNativeCatalog {
+            pending_profiles: Vec::new(),
             schema_version: canterlot_proto::go_native_catalog::SCHEMA_VERSION,
             entries: vec![canterlot_proto::worker::v1::GoNativeCatalogEntry {
                 profile_name: "main".into(),

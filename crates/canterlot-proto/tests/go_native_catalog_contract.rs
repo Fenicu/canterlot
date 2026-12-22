@@ -47,6 +47,16 @@ struct WireCatalog {
     schema_version: u32,
     #[prost(message, repeated, tag = "2")]
     entries: Vec<WireEntry>,
+    #[prost(string, repeated, tag = "3")]
+    pending_profiles: Vec<String>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct OldWireCatalog {
+    #[prost(uint32, tag = "1")]
+    schema_version: u32,
+    #[prost(message, repeated, tag = "2")]
+    entries: Vec<WireEntry>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -87,6 +97,7 @@ fn entry(name: &str, id: &str, revision: &str, source: &str) -> GoNativeCatalogE
 
 fn fixture() -> GoNativeCatalog {
     GoNativeCatalog {
+        pending_profiles: Vec::new(),
         schema_version: SCHEMA_VERSION,
         entries: vec![
             entry("main", PROFILE_ID_A, REV_A, "go-primary"),
@@ -98,6 +109,7 @@ fn fixture() -> GoNativeCatalog {
 fn wire_fixture() -> WireCatalog {
     WireCatalog {
         schema_version: SCHEMA_VERSION,
+        pending_profiles: Vec::new(),
         entries: fixture()
             .entries
             .into_iter()
@@ -260,4 +272,105 @@ fn validation_rejects_malformed_duplicate_and_unready_evidence() {
         over.entries.push(entry(&name, &id, &rev, &source));
     }
     assert!(!valid_native_catalog(&over));
+}
+
+#[test]
+fn pending_profiles_are_bounded_unique_valid_names_disjoint_from_entries() {
+    let base = fixture();
+    let mut ok = base.clone();
+    ok.pending_profiles = vec!["pending-one".into(), "pending-two".into()];
+    assert!(valid_native_catalog(&ok));
+
+    let mut duplicate = ok.clone();
+    duplicate.pending_profiles = vec!["pending-one".into(), "pending-one".into()];
+    assert!(!valid_native_catalog(&duplicate));
+
+    let mut overlap = ok.clone();
+    overlap.pending_profiles = vec!["main".into()];
+    assert!(!valid_native_catalog(&overlap));
+
+    for bad in [
+        "",
+        "UPPER",
+        "with space",
+        "with_underscore",
+        &"x".repeat(41),
+    ] {
+        let mut invalid = base.clone();
+        invalid.pending_profiles = vec![bad.into()];
+        assert!(!valid_native_catalog(&invalid), "{bad:?}");
+    }
+
+    let mut combined = empty_native_catalog();
+    for index in 0..MAX_ENTRIES - 1 {
+        let id = format!("00000000-0000-0000-0000-{:012}", index + 100);
+        let rev = format!("00000000-0000-0000-0000-{:012}", index + 200);
+        let name = format!("profile-{index}");
+        let source = format!("source-{index}");
+        combined.entries.push(entry(&name, &id, &rev, &source));
+    }
+    combined.pending_profiles = vec!["pending-one".into()];
+    assert!(valid_native_catalog(&combined));
+    combined.pending_profiles.push("pending-two".into());
+    assert!(!valid_native_catalog(&combined));
+
+    let mut empty_with_pending = empty_native_catalog();
+    empty_with_pending.pending_profiles = vec!["main".into()];
+    assert!(valid_native_catalog(&empty_with_pending));
+}
+
+#[test]
+fn pending_profiles_wire_tag_three_is_additive_and_old_reader_ignores_it() {
+    let mut catalog = fixture();
+    catalog.pending_profiles = vec!["pending-main".into(), "pending-pi".into()];
+    let report = MachineReport {
+        worker_version: "test".into(),
+        go_native_catalog: Some(catalog.clone()),
+        ..Default::default()
+    };
+    let bytes = report.encode_to_vec();
+    let expected = WireCatalog {
+        schema_version: SCHEMA_VERSION,
+        entries: wire_fixture().entries,
+        pending_profiles: vec!["pending-main".into(), "pending-pi".into()],
+    };
+    assert_eq!(
+        ControlUp {
+            msg: Some(control_up::Msg::MachineReport(report.clone()))
+        }
+        .msg
+        .unwrap()
+        .encode_to_vec(),
+        WireMachineReport {
+            worker_version: "test".into(),
+            go_native_catalog: Some(expected.clone())
+        }
+        .encode_to_vec()
+    );
+    let wire_report = WireMachineReport::decode(bytes.as_slice()).unwrap();
+    assert_eq!(
+        wire_report,
+        WireMachineReport {
+            worker_version: "test".into(),
+            go_native_catalog: Some(expected)
+        }
+    );
+    let old = OldWireCatalog::decode(
+        report
+            .go_native_catalog
+            .as_ref()
+            .unwrap()
+            .encode_to_vec()
+            .as_slice(),
+    )
+    .unwrap();
+    assert_eq!(old.schema_version, SCHEMA_VERSION);
+    assert_eq!(old.entries.len(), 2);
+    let old_only = OldWireCatalog {
+        schema_version: SCHEMA_VERSION,
+        entries: old.entries,
+    };
+    let decoded = GoNativeCatalog::decode(old_only.encode_to_vec().as_slice()).unwrap();
+    assert!(decoded.pending_profiles.is_empty());
+    assert!(valid_native_catalog(&catalog));
 }

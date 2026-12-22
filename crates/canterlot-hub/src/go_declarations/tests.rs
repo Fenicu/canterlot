@@ -1178,6 +1178,7 @@ async fn concurrent_replacement_reads_one_complete_launch_snapshot_for_single_an
 
 fn native_test_catalog(profile_name: &str, source: &str) -> GoNativeCatalog {
     GoNativeCatalog {
+        pending_profiles: Vec::new(),
         schema_version: canterlot_proto::go_native_catalog::SCHEMA_VERSION,
         entries: vec![GoNativeCatalogEntry {
             profile_name: profile_name.into(),

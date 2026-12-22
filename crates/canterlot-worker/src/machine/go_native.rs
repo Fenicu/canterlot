@@ -1032,6 +1032,7 @@ pub fn initial_catalog(profiles: &[NativeProfile]) -> Option<GoNativeCatalog> {
         })
         .collect();
     let catalog = GoNativeCatalog {
+        pending_profiles: Vec::new(),
         schema_version: SCHEMA_VERSION,
         entries,
     };

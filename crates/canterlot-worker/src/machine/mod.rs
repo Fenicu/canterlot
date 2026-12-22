@@ -408,6 +408,7 @@ mod go_native_report_tests {
 
     fn native_catalog() -> GoNativeCatalog {
         GoNativeCatalog {
+            pending_profiles: Vec::new(),
             schema_version: canterlot_proto::go_native_catalog::SCHEMA_VERSION,
             entries: vec![GoNativeCatalogEntry {
                 profile_name: "main".into(),
@@ -482,6 +483,7 @@ mod go_native_report_tests {
             });
         }
         let catalog = GoNativeCatalog {
+            pending_profiles: Vec::new(),
             schema_version: canterlot_proto::go_native_catalog::SCHEMA_VERSION,
             entries,
         };

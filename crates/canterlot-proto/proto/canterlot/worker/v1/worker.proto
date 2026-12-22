@@ -1702,6 +1702,10 @@ message GoLaunchModel {
 message GoNativeCatalog {
   uint32 schema_version = 1;
   repeated GoNativeCatalogEntry entries = 2;
+  // Имена настроенных профилей, чья первая строка ещё не разрешена на этом
+  // соединении. Не заменяют записи и не дают закреплений; пусто у старого
+  // воркера и в полном/явно пустом снимке.
+  repeated string pending_profiles = 3;
 }
 
 // Один подготовленный локальный профиль: публичное имя секции, харнесс,

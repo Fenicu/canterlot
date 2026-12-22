@@ -92,6 +92,7 @@ fn entry(
 
 fn catalog() -> pb::GoNativeCatalog {
     pb::GoNativeCatalog {
+        pending_profiles: Vec::new(),
         schema_version: SCHEMA_VERSION,
         entries: vec![
             entry(
@@ -116,6 +117,7 @@ fn catalog() -> pb::GoNativeCatalog {
 
 fn replacement() -> pb::GoNativeCatalog {
     pb::GoNativeCatalog {
+        pending_profiles: Vec::new(),
         schema_version: SCHEMA_VERSION,
         entries: vec![entry(
             "native-main",
@@ -147,6 +149,7 @@ fn declarations() -> pb::GoDeclarations {
 
 fn resolution_catalog() -> pb::GoNativeCatalog {
     pb::GoNativeCatalog {
+        pending_profiles: Vec::new(),
         schema_version: SCHEMA_VERSION,
         entries: vec![
             entry(
