@@ -134,3 +134,6 @@ async fn native_only_evidence_cannot_reconstitute_v1_authority() {
 
 #[path = "owner_approval.rs"]
 mod owner_approval;
+
+#[path = "owner_approval_extra.rs"]
+mod owner_approval_extra;

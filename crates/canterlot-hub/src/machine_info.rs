@@ -347,6 +347,7 @@ pub async fn apply_report_with_origin(
     } else {
         None
     };
+    let native_catalog_in_tx = native_catalog.clone();
     let result = crate::db::in_tx::<
         (
             Vec<Uuid>,
@@ -414,14 +415,6 @@ pub async fn apply_report_with_origin(
         )
         .await?;
     }
-    let poll_changed = crate::go_usage::reconcile_declared_sources_in_tx(
-        &mut *conn,
-        owner_id,
-        machine_id,
-        &previous_declared_accounts,
-        now,
-    )
-    .await?;
     let current_source_rows: Vec<(String, Uuid, Uuid, String, i64, Uuid, Uuid)> = sqlx::query_as(
         "select s.account, s.profile_id, s.binding_revision, s.source_state, s.account_revision,
                 s.connection_id, s.restore_generation
@@ -469,6 +462,27 @@ pub async fn apply_report_with_origin(
                 .collect(),
             _ => Vec::new(),
         };
+    if origin_connection_id.is_some() && restore_generation.is_some() {
+        // Поколения одобрения запираются до пар опроса: тот же порядок, что у
+        // подтверждения владельцем и отключения пары.
+        crate::go_native_approval::reconcile_pairs_in_tx(
+            &mut *conn,
+            owner_id,
+            machine_id,
+            native_catalog_in_tx.as_ref(),
+            &effective_sources,
+            now,
+        )
+        .await?;
+    }
+    let poll_changed = crate::go_usage::reconcile_declared_sources_in_tx(
+        &mut *conn,
+        owner_id,
+        machine_id,
+        &previous_declared_accounts,
+        now,
+    )
+    .await?;
     let current_launch_signature: Vec<(String, String, Uuid, Uuid, String, i64)> = sqlx::query_as(
         "select l.harness, l.account, l.profile_id, l.binding_revision,
                 l.catalog_state, l.catalog_generation
