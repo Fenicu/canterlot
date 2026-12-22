@@ -9,7 +9,7 @@ use std::{
     collections::BTreeSet,
     ffi::OsString,
     fs,
-    os::unix::fs::DirBuilderExt as _,
+    os::unix::fs::{DirBuilderExt as _, MetadataExt as _},
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -623,6 +623,49 @@ fn prepare_native_dirs(work_dir: &Path) -> Result<(PathBuf, PathBuf), OpenCodeCa
     Ok((cwd, tmp))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DatabaseObservation {
+    present: bool,
+    dev: u64,
+    ino: u64,
+}
+
+fn observe_database_sync(root: &Path) -> Result<DatabaseObservation, OpenCodeCatalogError> {
+    let path = root.join(".local/share/opencode").join("opencode.db");
+    match fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(OpenCodeCatalogError::Stale);
+            }
+            Ok(DatabaseObservation {
+                present: true,
+                dev: meta.dev(),
+                ino: meta.ino(),
+            })
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(DatabaseObservation {
+            present: false,
+            dev: 0,
+            ino: 0,
+        }),
+        Err(_) => Err(OpenCodeCatalogError::Uncertain),
+    }
+}
+
+async fn observe_database(root: PathBuf) -> Result<DatabaseObservation, OpenCodeCatalogError> {
+    tokio::task::spawn_blocking(move || observe_database_sync(&root))
+        .await
+        .map_err(|_| OpenCodeCatalogError::Uncertain)?
+}
+
+fn database_witness_suffix(observation: DatabaseObservation) -> String {
+    if observation.present {
+        format!("db:{}:{}", observation.dev, observation.ino)
+    } else {
+        "db:absent".into()
+    }
+}
+
 pub(crate) struct PreparedOpenCodeCatalog {
     pub models: Vec<GoLaunchModel>,
     pub connection_witness: String,
@@ -638,11 +681,16 @@ pub(crate) async fn probe_prepared_models(
     work_dir: &Path,
     mut cancel: watch::Receiver<bool>,
 ) -> Result<PreparedOpenCodeCatalog, OpenCodeCatalogError> {
-    let (cwd, tmp) = prepare_native_dirs(work_dir)?;
+    let work_root = work_dir.to_path_buf();
+    let (cwd, tmp) = tokio::task::spawn_blocking(move || prepare_native_dirs(&work_root))
+        .await
+        .map_err(|_| OpenCodeCatalogError::Uncertain)??;
     let parent: Vec<(OsString, OsString)> = std::env::vars_os().collect();
     let mut env = native_opencode_env(&parent, root, &tmp);
     let password = format!("opencode-native-{}", Uuid::now_v7());
     env.push(("OPENCODE_PASSWORD".into(), password.clone().into()));
+    let root_path = root.to_path_buf();
+    let before_database = observe_database(root_path.clone()).await?;
     let mut proc = match ServerProcess::spawn_probe(&cfg.executable, &cwd, &env).await {
         Ok(proc) => proc,
         Err(LaunchError::Spawn(error)) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -677,10 +725,11 @@ pub(crate) async fn probe_prepared_models(
             if models.is_empty() {
                 return Err(OpenCodeCatalogError::Uncertain);
             }
-            Ok(PreparedOpenCodeCatalog {
-                models,
-                connection_witness,
-            })
+            let observed = observe_database(root_path.clone()).await?;
+            if observed != before_database {
+                return Err(OpenCodeCatalogError::Stale);
+            }
+            Ok((models, connection_witness))
         } => res,
         _ = wait_cancel(&mut cancel) => Err(OpenCodeCatalogError::Uncertain),
     };
@@ -689,7 +738,23 @@ pub(crate) async fn probe_prepared_models(
         proc.signal(rustix::process::Signal::KILL);
         let _ = timeout(KILL_WAIT, proc.wait()).await;
     }
-    result
+    let final_database = observe_database(root_path)
+        .await
+        .map_err(|_| OpenCodeCatalogError::Stale)?;
+    let (models, connection_witness) = match result {
+        Ok(values) if final_database == before_database => values,
+        Ok(_) => return Err(OpenCodeCatalogError::Stale),
+        Err(error) => return Err(error),
+    };
+    let witness = format!(
+        "{}:{}",
+        connection_witness,
+        database_witness_suffix(final_database)
+    );
+    Ok(PreparedOpenCodeCatalog {
+        models,
+        connection_witness: witness,
+    })
 }
 
 #[cfg(test)]
@@ -813,5 +878,53 @@ mod tests {
                 Err(OpenCodeCatalogError::Uncertain)
             );
         }
+    }
+    #[test]
+    fn primary_database_observation_tracks_presence_and_inode_only() {
+        let root = tempfile::tempdir().unwrap();
+        assert_eq!(
+            observe_database_sync(root.path()).unwrap(),
+            DatabaseObservation {
+                present: false,
+                dev: 0,
+                ino: 0
+            }
+        );
+        let dir = root.path().join(".local/share/opencode");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .unwrap();
+        let database = dir.join("opencode.db");
+        fs::File::create(&database).unwrap();
+        let first = observe_database_sync(root.path()).unwrap();
+        assert!(first.present);
+        fs::write(&database, b"ordinary same-inode write").unwrap();
+        assert_eq!(observe_database_sync(root.path()).unwrap(), first);
+        let replacement = dir.join("opencode.db.replace");
+        fs::File::create(&replacement).unwrap();
+        fs::rename(&replacement, &database).unwrap();
+        let replaced = observe_database_sync(root.path()).unwrap();
+        assert!(replaced.present);
+        assert_ne!(replaced, first);
+        assert_ne!(
+            database_witness_suffix(first),
+            database_witness_suffix(replaced)
+        );
+        assert_ne!(
+            database_witness_suffix(first),
+            database_witness_suffix(DatabaseObservation {
+                present: false,
+                dev: 0,
+                ino: 0
+            })
+        );
+        fs::remove_file(&database).unwrap();
+        std::os::unix::fs::symlink(&replacement, &database).unwrap();
+        assert_eq!(
+            observe_database_sync(root.path()),
+            Err(OpenCodeCatalogError::Stale)
+        );
     }
 }

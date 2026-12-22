@@ -73,20 +73,66 @@ pub enum ConnectionEvidence {
 }
 
 /// Разбор `GET /api/integration/opencode` для готовности нативного профиля.
-/// Пустой список, потерянный вход и повреждённая форма никогда не дают
-/// положительного свидетельства; здоровое подключение без поля `status`
-/// допустимо, как и у существующего разбора входа.
-fn connection_identity_present(object: &serde_json::Map<String, Value>) -> bool {
-    [
+/// Принимается только одно недвусмысленное положительное подключение в одной
+/// из двух известных форм: статус-less credential с типом, непустыми id и
+/// label и поддерживаемым способом входа либо подключение с явным
+/// `status.status == "connected"` (метка либо полные метаданные credential).
+/// Пустой список — намеренный выход; потеря входа — отдельное состояние.
+/// Малейшая неоднозначность, противоречие или неизвестная форма закрывают пробу.
+fn connection_known_fields_valid(object: &serde_json::Map<String, Value>) -> bool {
+    if let Some(kind) = object.get("type")
+        && kind.as_str() != Some("credential")
+    {
+        return false;
+    }
+    if let Some(method) = object.get("method")
+        && !matches!(method.as_str(), Some("oauth" | "key"))
+    {
+        return false;
+    }
+    for key in [
         "type", "id", "label", "method", "name", "provider", "account",
-    ]
-    .iter()
-    .any(|key| {
-        object
-            .get(*key)
-            .and_then(Value::as_str)
-            .is_some_and(|value| !value.trim().is_empty())
-    })
+    ] {
+        match object.get(key) {
+            None => {}
+            Some(Value::String(value)) if !value.trim().is_empty() => {}
+            Some(_) => return false,
+        }
+    }
+    true
+}
+
+fn nonblank_field(object: &serde_json::Map<String, Value>, key: &str) -> bool {
+    object
+        .get(key)
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.trim().is_empty())
+}
+
+fn explicit_connected_positive(object: &serde_json::Map<String, Value>) -> bool {
+    if !connection_known_fields_valid(object) {
+        return false;
+    }
+    let complete_credential = object.get("type").and_then(Value::as_str) == Some("credential")
+        && nonblank_field(object, "id")
+        && matches!(
+            object.get("method").and_then(Value::as_str),
+            Some("oauth" | "key")
+        );
+    nonblank_field(object, "label") || complete_credential
+}
+
+fn statusless_credential_positive(object: &serde_json::Map<String, Value>) -> bool {
+    if !connection_known_fields_valid(object) {
+        return false;
+    }
+    object.get("type").and_then(Value::as_str) == Some("credential")
+        && nonblank_field(object, "id")
+        && nonblank_field(object, "label")
+        && matches!(
+            object.get("method").and_then(Value::as_str),
+            Some("oauth" | "key")
+        )
 }
 
 fn normalized_connection_witness(connection: &Value) -> Option<Value> {
@@ -136,35 +182,41 @@ pub fn connection_evidence(reply: &Value) -> ConnectionEvidence {
     if list.is_empty() {
         return ConnectionEvidence::Empty;
     }
-    let mut positive = false;
-    for connection in list {
-        let Some(object) = connection.as_object() else {
-            return ConnectionEvidence::Ambiguous;
+    if list.len() != 1 {
+        return ConnectionEvidence::Ambiguous;
+    }
+    let Some(object) = list[0].as_object() else {
+        return ConnectionEvidence::Ambiguous;
+    };
+    let Some(status) = object.get("status") else {
+        return if statusless_credential_positive(object) {
+            ConnectionEvidence::Positive
+        } else {
+            ConnectionEvidence::Ambiguous
         };
-        if !connection_identity_present(object) {
-            return ConnectionEvidence::Ambiguous;
-        }
-        match object.get("status") {
-            None => positive = true,
-            Some(status) => {
-                let Some(status_object) = status.as_object() else {
-                    return ConnectionEvidence::Ambiguous;
-                };
-                let Some(kind) = status_object.get("status").and_then(Value::as_str) else {
-                    return ConnectionEvidence::Ambiguous;
-                };
-                match kind {
-                    "connected" => positive = true,
-                    "needs_auth" => return ConnectionEvidence::NeedsAuth,
-                    _ => return ConnectionEvidence::Ambiguous,
-                }
+    };
+    let Some(status_object) = status.as_object() else {
+        return ConnectionEvidence::Ambiguous;
+    };
+    let Some(kind) = status_object.get("status").and_then(Value::as_str) else {
+        return ConnectionEvidence::Ambiguous;
+    };
+    match kind {
+        "connected" => {
+            if explicit_connected_positive(object) {
+                ConnectionEvidence::Positive
+            } else {
+                ConnectionEvidence::Ambiguous
             }
         }
-    }
-    if positive {
-        ConnectionEvidence::Positive
-    } else {
-        ConnectionEvidence::Ambiguous
+        "needs_auth" => {
+            if connection_known_fields_valid(object) {
+                ConnectionEvidence::NeedsAuth
+            } else {
+                ConnectionEvidence::Ambiguous
+            }
+        }
+        _ => ConnectionEvidence::Ambiguous,
     }
 }
 
@@ -461,5 +513,85 @@ mod tests {
         request_reprobe(&cfg, root.path()).unwrap();
         let second = std::fs::read_to_string(reprobe_path(&cfg, root.path())).unwrap();
         assert_ne!(first, second);
+    }
+    #[test]
+    fn native_connection_evidence_accepts_only_unambiguous_known_positive_shapes() {
+        let label_only = integration(json!([
+            {"label": "OpenCode", "status": {"status": "connected"}}
+        ]));
+        assert_eq!(
+            connection_evidence(&label_only),
+            ConnectionEvidence::Positive
+        );
+        let complete_connected = integration(json!([
+            {"type": "credential", "id": "cred", "label": "OpenCode", "method": "key",
+             "status": {"status": "connected"}}
+        ]));
+        assert_eq!(
+            connection_evidence(&complete_connected),
+            ConnectionEvidence::Positive
+        );
+        let legacy = integration(json!([
+            {"type": "credential", "id": "cred", "label": "OpenCode", "method": "oauth"}
+        ]));
+        assert_eq!(connection_evidence(&legacy), ConnectionEvidence::Positive);
+        let renamed = integration(json!([
+            {"type": "credential", "id": "cred", "label": "Other", "method": "oauth"}
+        ]));
+        assert_ne!(connection_witness(&legacy), connection_witness(&renamed));
+
+        for rejected in [
+            integration(json!([{"type": "unknown"}])),
+            integration(json!([{"type": "unknown", "id": "x", "label": "L", "method": "oauth"}])),
+            integration(json!([{"type": "env", "name": "TOKEN"}])),
+            integration(
+                json!([{"label": "L", "status": {"status": "connected"}, "type": "unknown"}]),
+            ),
+            integration(
+                json!([{"type": "credential", "id": "cred", "label": "L", "method": "password"}]),
+            ),
+            integration(json!([{"type": "credential", "id": "cred", "label": "L"}])),
+            integration(json!([{"type": "credential", "id": "", "label": "L", "method": "oauth"}])),
+            integration(
+                json!([{"type": "credential", "id": "id", "label": " ", "method": "oauth"}]),
+            ),
+            integration(json!([
+                {"label": "A", "status": {"status": "connected"}},
+                {"label": "B", "status": {"status": "connected"}}
+            ])),
+            integration(json!([
+                {"label": "A", "status": {"status": "connected"}},
+                {"label": "B", "status": {"status": "needs_auth"}}
+            ])),
+            integration(json!([{"label": "A", "status": {"status": "connected"}, "provider": 7}])),
+            integration(
+                json!([{"label": "A", "status": {"status": "connected"}, "status": "bad"}]),
+            ),
+            integration(json!([
+                {"type": "credential", "id": "id", "label": "L", "method": "oauth",
+                 "status": {"status": "connected", "status": "pending"}}
+            ])),
+            integration(json!([
+                {"type": "credential", "id": "id", "label": "L", "method": "oauth",
+                 "status": {"status": "connected", "status": 1}}
+            ])),
+        ] {
+            assert_eq!(
+                connection_evidence(&rejected),
+                ConnectionEvidence::Ambiguous,
+                "{rejected}"
+            );
+            assert_eq!(connection_witness(&rejected), None);
+        }
+    }
+
+    #[test]
+    fn needs_auth_stays_a_distinct_nonpositive_evidence() {
+        let reply = integration(json!([
+            {"type": "credential", "id": "cred", "label": "OpenCode", "method": "oauth",
+             "status": {"status": "needs_auth"}}
+        ]));
+        assert_eq!(connection_evidence(&reply), ConnectionEvidence::NeedsAuth);
+        assert_eq!(connection_witness(&reply), None);
     }
 }
