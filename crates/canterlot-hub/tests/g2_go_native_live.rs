@@ -835,3 +835,6 @@ async fn retired_control_report_does_not_publish_native_snapshot() {
     );
     assert_eq!(load(&pool, &hub, owner, id, retired, restore).await, None);
 }
+
+#[path = "g2_go_native_live/repeatable_read.rs"]
+mod repeatable_read;
