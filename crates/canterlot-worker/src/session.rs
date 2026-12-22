@@ -1107,6 +1107,8 @@ pub struct Worker {
     probe: crate::fault_injection::SessionProbe,
     #[cfg(test)]
     command_gate: Option<std::sync::Arc<tokio::sync::Notify>>,
+    #[cfg(test)]
+    pub(super) machine_send_gate: Option<std::sync::Arc<MachineSendGate>>,
     /// Выпускные рубильники: в бою всегда [`ReleaseGates::RELEASE`].
     release: ReleaseGates,
     config: WorkerConfig,
@@ -1209,6 +1211,55 @@ impl Pending {
     fn reset(&mut self, after: Duration) {
         self.retried = false;
         self.deadline = Some(Instant::now() + after);
+    }
+}
+
+#[cfg(test)]
+pub(super) struct MachineSendGate {
+    entered: tokio::sync::watch::Sender<bool>,
+    notified: std::sync::atomic::AtomicBool,
+    permit: tokio::sync::Semaphore,
+    armed: std::sync::atomic::AtomicBool,
+    done: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(test)]
+impl MachineSendGate {
+    pub(super) fn new() -> Self {
+        Self {
+            entered: tokio::sync::watch::channel(false).0,
+            notified: std::sync::atomic::AtomicBool::new(false),
+            permit: tokio::sync::Semaphore::new(0),
+            armed: std::sync::atomic::AtomicBool::new(false),
+            done: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    pub(super) fn watch_entered(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.entered.subscribe()
+    }
+
+    pub(super) fn arm(&self) {
+        self.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(super) async fn wait(&self) {
+        use std::sync::atomic::Ordering;
+        if self.done.load(Ordering::SeqCst) || !self.armed.load(Ordering::SeqCst) {
+            return;
+        }
+        if !self.notified.swap(true, Ordering::SeqCst) {
+            self.entered.send_replace(true);
+        }
+        if !self.done.load(Ordering::SeqCst) {
+            let _ = self.permit.acquire().await;
+        }
+    }
+
+    pub(super) fn release(&self) {
+        use std::sync::atomic::Ordering;
+        self.done.store(true, Ordering::SeqCst);
+        self.permit.add_permits(1);
     }
 }
 
@@ -1471,6 +1522,8 @@ impl Worker {
             probe: Default::default(),
             #[cfg(test)]
             command_gate: None,
+            #[cfg(test)]
+            machine_send_gate: None,
             release: ReleaseGates::RELEASE,
             config,
             store: StoreThread::new(store),
@@ -3058,9 +3111,21 @@ impl Worker {
                 .iter()
                 .any(|cap| cap == CAPABILITY_GO_DECLARATIONS_V1);
         let mut _native_catalog_guard = None;
+        let mut native_epoch = None;
         if native_enabled {
-            let prober: std::sync::Arc<dyn go_native::NativeCatalogProber> =
-                std::sync::Arc::new(go_native::RealNativeCatalogProber);
+            let prober: std::sync::Arc<dyn go_native::NativeCatalogProber> = {
+                #[cfg(test)]
+                {
+                    self.native_catalog_runtime
+                        .prober_override
+                        .clone()
+                        .unwrap_or_else(|| std::sync::Arc::new(go_native::RealNativeCatalogProber))
+                }
+                #[cfg(not(test))]
+                {
+                    std::sync::Arc::new(go_native::RealNativeCatalogProber)
+                }
+            };
             let (guard, task) = go_native::start_native_catalog(
                 std::sync::Arc::clone(&self.native_catalog_runtime),
                 self.config.clone(),
@@ -3068,6 +3133,7 @@ impl Worker {
                 prober,
             );
             self.native_catalog_tasks.push(task);
+            native_epoch = Some(guard.epoch());
             _native_catalog_guard = Some(guard);
         }
         let named_go_authorization = self.named_go_authorization;
@@ -3313,19 +3379,12 @@ impl Worker {
         let mut report_created = false;
         let mut reconciled = false;
         let mut catalog_updates = self.catalogs.subscribe();
-        let initial_report = catalog_updates.borrow_and_update().clone();
-        let mut machine_outbound = if pilot && self.catalogs.native_report_deliverable() {
-            Some(ControlUp {
-                msg: Some(control_up::Msg::MachineReport(
-                    crate::machine::gated_report(
-                        initial_report.as_ref().clone(),
-                        &accepted.capabilities,
-                    ),
-                )),
-            })
-        } else {
-            None
-        };
+        let _ = catalog_updates.borrow_and_update();
+        let mut machine_dirty = pilot;
+        #[cfg(test)]
+        let _ = &machine_dirty;
+        #[cfg(test)]
+        let machine_send_gate = self.machine_send_gate.clone();
         // Полное состояние очереди при подключении и при каждом изменении.
         let mut lease_updates = self
             .lease
@@ -4001,7 +4060,7 @@ impl Worker {
             });
             let can_send = heartbeat_outbound.is_some()
                 || legacy_go_account_outbound.is_some()
-                || machine_outbound.is_some()
+                || machine_dirty
                 || limits_outbound.is_some()
                 || go_poll_lane.has_ready()
                 || suggest_outbound.is_some()
@@ -4025,21 +4084,20 @@ impl Worker {
                 || !named_go_outcomes.is_empty()
                 || range_outbound.is_some()
                 || (ready_batch.is_some() && pending_batches.len() < 8);
+            #[cfg(test)]
+            let wait_gate = if machine_dirty {
+                machine_send_gate.clone()
+            } else {
+                None
+            };
             tokio::select! {
                 () = cj_grown.notified() => {
                     dirty = true;
                 }
-                changed = catalog_updates.changed(), if pilot && machine_outbound.is_none() => {
+                changed = catalog_updates.changed(), if pilot => {
                     changed.map_err(|_| WorkerError::Transport)?;
-                    let report = catalog_updates.borrow_and_update().clone();
-                    if self.catalogs.native_report_deliverable() {
-                        machine_outbound = Some(ControlUp {
-                            msg: Some(control_up::Msg::MachineReport(crate::machine::gated_report(
-                                report.as_ref().clone(),
-                                &accepted.capabilities,
-                            ))),
-                        });
-                    }
+                    let _ = catalog_updates.borrow_and_update();
+                    machine_dirty = true;
                 }
                 message = inbound.message(), if commands.len() < 32 && polls.len()<8 => {
                     let message = message.map_err(status_error)?.ok_or(WorkerError::Transport)?;
@@ -4426,30 +4484,38 @@ impl Worker {
                 progress = go_poll_lane.wait_progress(), if go_poll_lane.needs_poll() => {
                     let _ = progress;
                 }
-                permit = tx.reserve(), if can_send => {
+                permit = async {
+                    #[cfg(test)]
+                    if let Some(gate) = wait_gate.as_ref() {
+                        gate.wait().await;
+                    }
+                    tx.reserve().await
+                }, if can_send => {
                     let permit = permit.map_err(|_| WorkerError::Transport)?;
-                    let mut message = if let Some(message) = heartbeat_outbound.take() { message }
-                    else if let Some(message)=legacy_go_account_outbound.take() {message}
-                    else if let Some(message)=named_go_outcomes.pop_front() {message}
-                    else if let Some(message)=machine_outbound.take() {message}
-                    else if let Some(message)=go_poll::take_named_or_legacy(&mut go_poll_lane, &mut limits_outbound, &mut go_poll_take_limits) {message}
-                    else if let Some(message)=suggest_outbound.take() {message}
-                    else if let Some(message)=histories_outbound.take() {message}
-                    else if let Some(message)=owner_outbound.take() {message}
-                    else if let Some(message)=owner_write_outbound.pop_front() {message}
-                    else if let Some(message)=project_outbound.pop_front() {message}
-                    else if let Some(message)=mcp_outbound.take() {message}
-                    else if let Some(message)=opencode_outbound.pop_front() {message}
-                    else if let Some(message)=login_outbound.pop_front() {message}
-                    else if let Some(message)=mcp_config_outbound.take() {message}
-                    else if let Some(message)=probe_outbound.pop_front() {message}
-                    else if let Some(message)=precheck_outbound.pop_front() {message}
-                    else if let Some(message)=pop_catalog_outbound(&mut catalog_outbound, &|binding| manager.session_catalog_binding_current(binding)) {message}
-                    else if let Some(message)=lease_outbound.take() {message}
-                    else if let Some(message)=jobs_outbound.take() {message}
-                    else if let Some(message)=chunk_outbound.pop_front() {message}
-                    else if let Some(message)=runners_outbound.take() {message}
-                    else if let Some(message)=watch_outbound.take() {message}
+                    let mut machine_lane = false;
+                    let selected: Option<ControlUp>;
+                    if let Some(message) = heartbeat_outbound.take() {selected=Some(message);}
+                    else if let Some(message)=legacy_go_account_outbound.take() {selected=Some(message);}
+                    else if let Some(message)=named_go_outcomes.pop_front() {selected=Some(message);}
+                    else if machine_dirty { machine_dirty = false; machine_lane=true; selected=None; }
+                    else if let Some(message)=go_poll::take_named_or_legacy(&mut go_poll_lane, &mut limits_outbound, &mut go_poll_take_limits) {selected=Some(message);}
+                    else if let Some(message)=suggest_outbound.take() {selected=Some(message);}
+                    else if let Some(message)=histories_outbound.take() {selected=Some(message);}
+                    else if let Some(message)=owner_outbound.take() {selected=Some(message);}
+                    else if let Some(message)=owner_write_outbound.pop_front() {selected=Some(message);}
+                    else if let Some(message)=project_outbound.pop_front() {selected=Some(message);}
+                    else if let Some(message)=mcp_outbound.take() {selected=Some(message);}
+                    else if let Some(message)=opencode_outbound.pop_front() {selected=Some(message);}
+                    else if let Some(message)=login_outbound.pop_front() {selected=Some(message);}
+                    else if let Some(message)=mcp_config_outbound.take() {selected=Some(message);}
+                    else if let Some(message)=probe_outbound.pop_front() {selected=Some(message);}
+                    else if let Some(message)=precheck_outbound.pop_front() {selected=Some(message);}
+                    else if let Some(message)=pop_catalog_outbound(&mut catalog_outbound, &|binding| manager.session_catalog_binding_current(binding)) {selected=Some(message);}
+                    else if let Some(message)=lease_outbound.take() {selected=Some(message);}
+                    else if let Some(message)=jobs_outbound.take() {selected=Some(message);}
+                    else if let Some(message)=chunk_outbound.pop_front() {selected=Some(message);}
+                    else if let Some(message)=runners_outbound.take() {selected=Some(message);}
+                    else if let Some(message)=watch_outbound.take() {selected=Some(message);}
                     else if let Some(message) = report_outbound.take() {
                         manager.on_hub_session(data::session_committed(&hello, &accepted,self.manager.as_ref().unwrap())?);
                         activate_data.send_replace(true);
@@ -4458,9 +4524,9 @@ impl Worker {
                             *live_since = Some(Instant::now());
                             transition(&session_state, SessionState::Live);
                         }
-                        message
+                        selected=Some(message)
                     }
-                    else if let Some(message) = range_outbound.take() { message }
+                    else if let Some(message) = range_outbound.take() { selected=Some(message) }
                     else {
                         // Живой кадр каталога мог истечь, пока ждали permit:
                         // тогда отправлять нечего, цикл продолжается.
@@ -4470,8 +4536,17 @@ impl Worker {
                         pending_batches.push_back(pending);
                         next_seq = last + 1;
                         dirty = true;
-                        message
+                        selected=Some(message)
                     };
+                    if machine_lane {
+                        self.catalogs.send_machine_report(
+                            &accepted.capabilities,
+                            native_epoch,
+                            |message| permit.send(message),
+                        )?;
+                        continue;
+                    }
+                    let mut message = selected.expect("selected outbound message");
                     if message.encoded_len() > MAX_MESSAGE_BYTES { return Err(WorkerError::Protocol); }
                     if let Some(control_up::Msg::Heartbeat(heartbeat))=&mut message.msg {heartbeat.machine_time_ms=crate::machine::now_ms();}
                     permit.send(message);

@@ -13,10 +13,12 @@ use std::{
     time::Duration,
 };
 
+use canterlot_proto::limits::MAX_MESSAGE_BYTES;
 use canterlot_proto::worker::v1::{
-    GoNativeCatalog, MachineReport, OpenCodeCatalogOverview, OpenCodeModelFilter,
-    OpenCodeProviderInfo, OpenCodeProviderPatterns, RequestOpenCodeCatalog,
+    ControlUp, GoNativeCatalog, MachineReport, OpenCodeCatalogOverview, OpenCodeModelFilter,
+    OpenCodeProviderInfo, OpenCodeProviderPatterns, RequestOpenCodeCatalog, control_up,
 };
+use prost::Message as _;
 use tokio::sync::watch;
 
 use crate::{
@@ -484,8 +486,11 @@ pub(super) struct Catalogs {
     /// Последний полный снимок объявлений именованных профилей Go.
     go_declarations: Mutex<Option<canterlot_proto::worker::v1::GoDeclarations>>,
     /// Снимок нативного каталога только для текущей эпохи соединения.
-    go_native_catalog: Mutex<Option<(u64, GoNativeCatalog)>>,
+    go_native_catalog: Mutex<Option<(u64, Option<GoNativeCatalog>)>>,
     go_native_epoch: AtomicU64,
+    /// Последний обычный отчёт без нативного поля: снимок для отправки
+    /// собирается под замком в момент выдачи слота отправки.
+    last_ordinary: Mutex<Arc<MachineReport>>,
     /// Сериализует окончательную проверку актуальности снимка и запись
     /// отчёта в watch; блокировки состояния и ФС под ним не удерживаются.
     report_lock: Mutex<()>,
@@ -494,8 +499,6 @@ pub(super) struct Catalogs {
     report_generation: AtomicU64,
     /// Растёт при каждом изменении нативного снимка (эпоха, запись, снятие).
     go_native_revision: AtomicU64,
-    /// Первичная фоновая сверка эпохи ещё не дала первый полный снимок.
-    go_native_pending: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     report_gate: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -516,10 +519,10 @@ impl Catalogs {
             go_declarations: Mutex::new(None),
             go_native_catalog: Mutex::new(None),
             go_native_epoch: AtomicU64::new(0),
+            last_ordinary: Mutex::new(Arc::new(MachineReport::default())),
             report_lock: Mutex::new(()),
             report_generation: AtomicU64::new(0),
             go_native_revision: AtomicU64::new(0),
-            go_native_pending: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             report_gate: Mutex::new(None),
         }
@@ -546,12 +549,41 @@ impl Catalogs {
         }
     }
 
-    /// Начать снимок нативного каталога для нового соединения и вернуть его
-    /// эпоху. Предыдущая готовность не переносится: вызывающий передаёт свежий
-    /// полный снимок, а старые эпохи больше не могут публиковать.
+    /// Начать нативное наблюдение нового согласованного соединения: поле
+    /// отсутствует до первой устойчивой публикации, прежняя эпоха перестаёт
+    /// быть текущей.
+    pub(super) fn begin_native_view(&self, _config: &WorkerConfig) -> u64 {
+        let epoch = self
+            .go_native_epoch
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
+        let _publication = self.report_lock.lock().expect("report publication lock");
+        let had_visible = {
+            let mut slot = self
+                .go_native_catalog
+                .lock()
+                .expect("go native catalog lock");
+            let had = slot
+                .as_ref()
+                .is_some_and(|(_, snapshot)| snapshot.is_some());
+            *slot = Some((epoch, None));
+            if had {
+                self.go_native_revision.fetch_add(1, Ordering::SeqCst);
+            }
+            had
+        };
+        if had_visible {
+            self.publish_combined_locked(None);
+        }
+        epoch
+    }
+
+    /// Начать снимок нативного каталога для нового соединения с явным снимком.
+    /// Старые эпохи больше не могут публиковать.
+    #[cfg(test)]
     pub(super) fn begin_native_catalog(
         &self,
-        config: &WorkerConfig,
+        _config: &WorkerConfig,
         snapshot: GoNativeCatalog,
     ) -> u64 {
         let snapshot = if canterlot_proto::go_native_catalog::valid_native_catalog(&snapshot) {
@@ -563,17 +595,16 @@ impl Catalogs {
             .go_native_epoch
             .fetch_add(1, Ordering::SeqCst)
             .wrapping_add(1);
+        let _publication = self.report_lock.lock().expect("report publication lock");
         {
             let mut slot = self
                 .go_native_catalog
                 .lock()
                 .expect("go native catalog lock");
-            *slot = Some((epoch, snapshot));
-            self.go_native_pending
-                .store(true, std::sync::atomic::Ordering::SeqCst);
+            *slot = Some((epoch, Some(snapshot.clone())));
             self.go_native_revision.fetch_add(1, Ordering::SeqCst);
         }
-        self.emit(config);
+        self.publish_combined_locked(Some(snapshot));
         epoch
     }
 
@@ -581,52 +612,40 @@ impl Catalogs {
     /// Устаревшее завершение фоновой сверки не может вернуть прежние записи.
     pub(super) fn publish_native_catalog(
         &self,
-        config: &WorkerConfig,
+        _config: &WorkerConfig,
         epoch: u64,
         snapshot: GoNativeCatalog,
     ) -> bool {
         if !canterlot_proto::go_native_catalog::valid_native_catalog(&snapshot) {
             return false;
         }
+        let _publication = self.report_lock.lock().expect("report publication lock");
         let changed = {
             let mut slot = self
                 .go_native_catalog
                 .lock()
                 .expect("go native catalog lock");
-            let Some((active, catalog)) = slot.as_mut() else {
+            let Some((active, current)) = slot.as_mut() else {
                 return false;
             };
             if *active != epoch {
                 return false;
             }
-            let was_pending = self
-                .go_native_pending
-                .swap(false, std::sync::atomic::Ordering::SeqCst);
-            if *catalog == snapshot {
-                was_pending
-            } else {
-                *catalog = snapshot;
+            let changed = current.as_ref() != Some(&snapshot);
+            if changed {
+                *current = Some(snapshot.clone());
                 self.go_native_revision.fetch_add(1, Ordering::SeqCst);
-                true
             }
+            changed
         };
         if changed {
-            self.emit(config);
+            self.publish_combined_locked(Some(snapshot));
         }
         true
     }
 
-    /// Можно ли уже отправлять `MachineReport` с нативным снимком этой эпохи:
-    /// до первой полной сверки старый снимок не публикуется, а управляющий
-    /// цикл продолжает обслуживать пульс и команды.
-    pub(super) fn native_report_deliverable(&self) -> bool {
-        !self
-            .go_native_pending
-            .load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    /// Жива ли ещё эпоха нативного каталога: проверка для фонового блокирующего
-    /// завершения перед публикацией и записью устойчивых личностей.
+    /// Жива ли ещё эпоха нативного каталога. Проверка используется фоновыми
+    /// завершениями перед записью личностей и публикацией.
     pub(super) fn native_epoch_active(&self, epoch: u64) -> bool {
         self.go_native_catalog
             .lock()
@@ -636,25 +655,36 @@ impl Catalogs {
     }
 
     #[cfg(test)]
+    pub(super) fn active_native_epoch(&self) -> Option<u64> {
+        self.go_native_catalog
+            .lock()
+            .expect("go native catalog lock")
+            .as_ref()
+            .map(|(epoch, _)| *epoch)
+    }
+
+    #[cfg(test)]
     pub(super) fn set_report_gate(&self, gate: impl FnOnce() + Send + 'static) {
         *self.report_gate.lock().expect("report gate lock") = Some(Box::new(gate));
     }
 
     /// Обновить одну запись текущей эпохи доказательством пробы. Поздний ответ
     /// прошлого соединения и испорченный снимок не публикуются.
+    #[cfg(test)]
     pub(super) fn update_native_catalog_entry(
         &self,
-        config: &WorkerConfig,
+        _config: &WorkerConfig,
         epoch: u64,
         profile_name: &str,
         evidence: &crate::machine::go_discovery::CatalogEvidence,
     ) -> bool {
-        let changed = {
+        let _publication = self.report_lock.lock().expect("report publication lock");
+        let published = {
             let mut slot = self
                 .go_native_catalog
                 .lock()
                 .expect("go native catalog lock");
-            let Some((active, catalog)) = slot.as_mut() else {
+            let Some((active, Some(catalog))) = slot.as_mut() else {
                 return false;
             };
             if *active != epoch {
@@ -665,65 +695,131 @@ impl Catalogs {
                     && canterlot_proto::go_native_catalog::valid_native_catalog(catalog);
             if changed {
                 self.go_native_revision.fetch_add(1, Ordering::SeqCst);
+                Some(catalog.clone())
+            } else {
+                None
             }
-            changed
         };
-        if changed {
-            self.emit(config);
+        if let Some(catalog) = published {
+            self.publish_combined_locked(Some(catalog));
+            true
+        } else {
+            false
         }
-        changed
     }
 
     /// Отозвать готовность записи текущей эпохи при заметной смене метаданных.
+    #[cfg(test)]
     pub(super) fn invalidate_native_catalog_entry(
         &self,
-        config: &WorkerConfig,
+        _config: &WorkerConfig,
         epoch: u64,
         profile_name: &str,
     ) -> bool {
-        let changed = {
+        let _publication = self.report_lock.lock().expect("report publication lock");
+        let published = {
             let mut slot = self
                 .go_native_catalog
                 .lock()
                 .expect("go native catalog lock");
-            let Some((active, catalog)) = slot.as_mut() else {
+            let Some((active, Some(catalog))) = slot.as_mut() else {
                 return false;
             };
             if *active != epoch {
                 return false;
             }
-            let changed = crate::machine::go_native::invalidate_entry(catalog, profile_name);
-            if changed {
+            if crate::machine::go_native::invalidate_entry(catalog, profile_name) {
                 self.go_native_revision.fetch_add(1, Ordering::SeqCst);
+                Some(catalog.clone())
+            } else {
+                None
             }
-            changed
         };
-        if changed {
-            self.emit(config);
+        if let Some(catalog) = published {
+            self.publish_combined_locked(Some(catalog));
+            true
+        } else {
+            false
         }
-        changed
     }
 
     /// Снять снимок при разрыве, отказе возможности или смене соединения.
-    pub(super) fn end_native_catalog(&self, config: &WorkerConfig, epoch: u64) {
-        let ended = {
+    pub(super) fn end_native_catalog(&self, _config: &WorkerConfig, epoch: u64) {
+        let _publication = self.report_lock.lock().expect("report publication lock");
+        let had_visible = {
             let mut slot = self
                 .go_native_catalog
                 .lock()
                 .expect("go native catalog lock");
             if slot.as_ref().is_some_and(|(active, _)| *active == epoch) {
+                let visible = slot
+                    .as_ref()
+                    .is_some_and(|(_, snapshot)| snapshot.is_some());
                 *slot = None;
-                self.go_native_pending
-                    .store(false, std::sync::atomic::Ordering::SeqCst);
-                self.go_native_revision.fetch_add(1, Ordering::SeqCst);
-                true
+                if visible {
+                    self.go_native_revision.fetch_add(1, Ordering::SeqCst);
+                }
+                visible
             } else {
                 false
             }
         };
-        if ended {
-            self.emit(config);
+        if had_visible {
+            self.publish_combined_locked(None);
         }
+    }
+
+    /// Собрать `MachineReport` из последнего обычного отчёта и текущего
+    /// нативного снимка под замком публикации и синхронно передать его в
+    /// выданный слот отправки. Ни ожиданий, ни файловой работы под замком нет.
+    pub(super) fn send_machine_report(
+        &self,
+        capabilities: &[String],
+        connection_epoch: Option<u64>,
+        send: impl FnOnce(ControlUp),
+    ) -> Result<(), super::WorkerError> {
+        let _publication = self.report_lock.lock().expect("report publication lock");
+        let native = match connection_epoch {
+            Some(epoch) => {
+                let slot = self
+                    .go_native_catalog
+                    .lock()
+                    .expect("go native catalog lock");
+                slot.as_ref().and_then(|(active, snapshot)| {
+                    (*active == epoch).then(|| snapshot.clone()).flatten()
+                })
+            }
+            None => None,
+        };
+        let ordinary = self
+            .last_ordinary
+            .lock()
+            .expect("ordinary report lock")
+            .clone();
+        let mut report = ordinary.as_ref().clone();
+        report.go_native_catalog = native;
+        let report = crate::machine::gated_report(report, capabilities);
+        let report = crate::machine::fit_report_budget(report);
+        let message = ControlUp {
+            msg: Some(control_up::Msg::MachineReport(report)),
+        };
+        if message.encoded_len() > MAX_MESSAGE_BYTES {
+            return Err(super::WorkerError::Protocol);
+        }
+        send(message);
+        Ok(())
+    }
+
+    fn publish_combined_locked(&self, native: Option<GoNativeCatalog>) {
+        let ordinary = self
+            .last_ordinary
+            .lock()
+            .expect("ordinary report lock")
+            .clone();
+        let mut report = ordinary.as_ref().clone();
+        report.go_native_catalog = native;
+        let report = crate::machine::fit_report_budget(report);
+        self.report.send_replace(Arc::new(report));
     }
 
     /// Задержанные списки с прошлого запуска: до первой пробы они уже должны быть.
@@ -1144,13 +1240,11 @@ impl Catalogs {
         true
     }
 
-    /// Собрать полный снимок вне замка публикации: построение отчёта может
-    /// читать файловую систему, поэтому оно не должно держать общий замок.
-    /// Порядок замков: state → go_declarations → go_native_catalog; они не
-    /// вложены и удерживаются только для чтения снимков.
-    fn prepare_report(&self, config: &WorkerConfig) -> (MachineReport, u64) {
+    /// Собрать обычный отчёт вне замка состояния и публикации: копия
+    /// состояния берётся под замком, файловая работа идёт уже без него.
+    fn prepare_report(&self, config: &WorkerConfig) -> MachineReport {
         let filter = self.opencode_filter(config);
-        let report = {
+        let state = {
             let state = self.state.lock().expect("catalog lock");
             // Под той же блокировкой, что и отчёт: вердикт запуска не расходится с отчётом хабу.
             self.codex_sandbox.send_replace(
@@ -1160,30 +1254,23 @@ impl Catalogs {
                     .map(|catalog| catalog.sandbox_unavailable)
                     .unwrap_or_default(),
             );
-            crate::machine::build_report_with_extras(
-                config,
-                &state.harnesses(config, &filter),
-                &state.versions(config),
-                &state.catalogs,
-            )
+            state.clone()
         };
-        let mut report = report;
+        let harnesses = state.harnesses(config, &filter);
+        let versions = state.versions(config);
+        let mut report = crate::machine::build_report_with_extras(
+            config,
+            &harnesses,
+            &versions,
+            &state.catalogs,
+        );
         report.go_declarations = self
             .go_declarations
             .lock()
             .expect("go declarations lock")
             .clone();
-        let (go_native_catalog, native_revision) = {
-            let slot = self
-                .go_native_catalog
-                .lock()
-                .expect("go native catalog lock");
-            let revision = self.go_native_revision.load(Ordering::SeqCst);
-            (slot.as_ref().map(|(_, catalog)| catalog.clone()), revision)
-        };
-        report.go_native_catalog = go_native_catalog;
-        let report = crate::machine::fit_report_budget(report);
-        (report, native_revision)
+        report.go_native_catalog = None;
+        crate::machine::fit_report_budget(report)
     }
 
     fn emit(&self, config: &WorkerConfig) {
@@ -1191,7 +1278,7 @@ impl Catalogs {
             .report_generation
             .fetch_add(1, Ordering::SeqCst)
             .wrapping_add(1);
-        let (report, native_revision) = self.prepare_report(config);
+        let report = self.prepare_report(config);
         #[cfg(test)]
         {
             let gate = self.report_gate.lock().expect("report gate lock").take();
@@ -1200,14 +1287,20 @@ impl Catalogs {
             }
         }
         let _publication = self.report_lock.lock().expect("report publication lock");
-        if self.report_generation.load(Ordering::SeqCst) != generation
-            || self.go_native_revision.load(Ordering::SeqCst) != native_revision
-        {
-            // Пока отчёт готовился, прошла более новая публикация или изменился
-            // нативный снимок: его владелец опубликует актуальное состояние сам.
+        if self.report_generation.load(Ordering::SeqCst) != generation {
+            // Пока отчёт готовился, прошла более новая обычная публикация:
+            // его владелец опубликует актуальное состояние сам.
             return;
         }
-        self.report.send_replace(Arc::new(report));
+        *self.last_ordinary.lock().expect("ordinary report lock") = Arc::new(report);
+        let native = {
+            let slot = self
+                .go_native_catalog
+                .lock()
+                .expect("go native catalog lock");
+            slot.as_ref().and_then(|(_, snapshot)| snapshot.clone())
+        };
+        self.publish_combined_locked(native);
     }
 }
 

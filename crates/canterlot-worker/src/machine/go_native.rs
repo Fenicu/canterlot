@@ -8,11 +8,13 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
     fmt,
     fs::{self, OpenOptions},
     io,
+    os::fd::OwnedFd,
     os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     time::Duration,
 };
 
@@ -22,7 +24,13 @@ use canterlot_proto::go_native_catalog::{
 use canterlot_proto::worker::v1::{
     GoCatalogState, GoLaunchModel, GoNativeCatalog, GoNativeCatalogEntry,
 };
-use rustix::fs::{FlockOperation, flock};
+use rustix::{
+    fs::{
+        AtFlags, FileType, FlockOperation, Mode, OFlags, StatxFlags, flock, fstat, open, openat,
+        statx,
+    },
+    io::Errno,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -38,8 +46,6 @@ pub const WORK_DIR: &str = "go-native-work";
 pub const PI_PROBE_DIR: &str = ".canterlot-go-probes";
 /// Как часто проверяются метаданные входа и моделей без чтения содержимого.
 pub const METADATA_WATCH_INTERVAL: Duration = Duration::from_secs(2);
-/// Верхняя граница числа непосредственных записей корня в наблюдении метаданных.
-const MAX_WATCH_CHILDREN: usize = 128;
 const STORE_VERSION: u32 = 1;
 
 /// Один подготовленный профиль после сверки с локальным устойчивым состоянием.
@@ -68,103 +74,366 @@ impl fmt::Debug for NativeProfile {
     }
 }
 
+/// Итог проверки настроенного корня и его фиксированных путей.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct RootBinding {
+pub struct RootPolicy {
+    pub binding: Option<(u64, u64)>,
+    pub valid: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NodeKind {
+    Directory,
+    File,
+    Symlink,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NodeMeta {
+    kind: NodeKind,
+    uid: u32,
+    mode: u32,
     dev: u64,
     ino: u64,
+    nlink: u64,
+    mnt_id: Option<u64>,
 }
+
+trait PolicyFs {
+    type Dir;
+
+    fn root(&self) -> Result<(Self::Dir, NodeMeta), ()>;
+    fn open_dir(&self, parent: &Self::Dir, name: &str)
+    -> Result<Option<(Self::Dir, NodeMeta)>, ()>;
+    fn lookup(&self, parent: &Self::Dir, name: &str) -> Result<Option<NodeMeta>, ()>;
+}
+
+struct RealPolicyFs;
 
 fn current_uid() -> u32 {
     rustix::process::geteuid().as_raw()
 }
 
-/// Проверка реального изолированного корня: каталог, не ссылка, владелец —
-/// текущий пользователь, без доступа группы и остальных, без символьного
-/// алиаса в пути. Возвращает устойчивую локальную примету замены корня.
-fn inspect_root(root: &Path) -> Option<RootBinding> {
-    let meta = fs::symlink_metadata(root).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != current_uid() {
-        return None;
-    }
-    if meta.mode() & 0o077 != 0 {
-        return None;
-    }
-    let canonical = fs::canonicalize(root).ok()?;
-    if canonical != root {
-        return None;
-    }
-    Some(RootBinding {
-        dev: meta.dev(),
-        ino: meta.ino(),
+fn meta_of_fd(fd: &OwnedFd) -> Result<NodeMeta, ()> {
+    let stat = fstat(fd).map_err(|_| ())?;
+    let kind = match FileType::from_raw_mode(stat.st_mode) {
+        FileType::Directory => NodeKind::Directory,
+        FileType::RegularFile => NodeKind::File,
+        FileType::Symlink => NodeKind::Symlink,
+        _ => NodeKind::Other,
+    };
+    let mnt_id = statx(fd, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)
+        .ok()
+        .and_then(|value| {
+            (value.stx_mask & StatxFlags::MNT_ID.bits() != 0).then_some(value.stx_mnt_id)
+        });
+    Ok(NodeMeta {
+        kind,
+        uid: stat.st_uid,
+        mode: stat.st_mode & 0o7777,
+        dev: stat.st_dev,
+        ino: stat.st_ino,
+        nlink: stat.st_nlink,
+        mnt_id,
     })
 }
 
-fn safe_nested_path(root: &Path, relative: &str, expect_dir: bool) -> bool {
-    let mut current = root.to_path_buf();
-    let components: Vec<_> = Path::new(relative).components().collect();
-    if components.is_empty() {
-        return false;
+fn valid_component(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\0')
+}
+
+impl PolicyFs for RealPolicyFs {
+    type Dir = OwnedFd;
+
+    fn root(&self) -> Result<(Self::Dir, NodeMeta), ()> {
+        let fd = open(
+            "/",
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|_| ())?;
+        let meta = meta_of_fd(&fd)?;
+        Ok((fd, meta))
     }
-    for (index, component) in components.iter().enumerate() {
-        current.push(component.as_os_str());
-        let meta = match fs::symlink_metadata(&current) {
-            Ok(meta) => meta,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return true,
-            Err(_) => return false,
-        };
-        if meta.file_type().is_symlink() || meta.uid() != current_uid() {
-            return false;
+
+    fn open_dir(
+        &self,
+        parent: &Self::Dir,
+        name: &str,
+    ) -> Result<Option<(Self::Dir, NodeMeta)>, ()> {
+        if !valid_component(name) {
+            return Err(());
         }
-        let want_dir = index + 1 < components.len() || expect_dir;
-        if want_dir {
-            if !meta.is_dir() {
-                return false;
+        match openat(
+            parent,
+            name,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => {
+                let meta = meta_of_fd(&fd)?;
+                Ok(Some((fd, meta)))
             }
-        } else if !meta.is_file() {
-            return false;
-        }
-        if fs::canonicalize(&current).ok().as_deref() != Some(current.as_path()) {
-            return false;
+            Err(Errno::NOENT) => Ok(None),
+            Err(_) => Err(()),
         }
     }
-    true
+
+    fn lookup(&self, parent: &Self::Dir, name: &str) -> Result<Option<NodeMeta>, ()> {
+        if !valid_component(name) {
+            return Err(());
+        }
+        match openat(
+            parent,
+            name,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => Ok(Some(meta_of_fd(&fd)?)),
+            Err(Errno::NOENT) => Ok(None),
+            Err(_) => Err(()),
+        }
+    }
+}
+
+fn normal_components(path: &Path) -> Option<Vec<String>> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut components = path.components();
+    if components.next() != Some(Component::RootDir) {
+        return None;
+    }
+    let mut names = Vec::new();
+    for component in components {
+        let Component::Normal(name) = component else {
+            return None;
+        };
+        let name = name.to_str()?;
+        if !valid_component(name) {
+            return None;
+        }
+        names.push(name.to_owned());
+    }
+    Some(names)
+}
+
+fn harness_paths(harness: &str) -> Option<(&'static [&'static str], &'static [&'static str])> {
+    match harness {
+        "opencode" => Some((
+            &[
+                ".config",
+                ".local",
+                ".local/share",
+                ".local/state",
+                ".local/share/opencode",
+                ".cache",
+            ],
+            &[
+                ".config/opencode/opencode.json",
+                ".config/opencode/opencode.jsonc",
+                ".local/share/opencode/auth.json",
+                ".local/share/opencode/opencode.db",
+                ".local/share/opencode/opencode.db-wal",
+                ".local/share/opencode/opencode.db-shm",
+            ],
+        )),
+        "pi" => Some((
+            &[".pi", ".pi/agent", PI_PROBE_DIR],
+            &[
+                ".pi/agent/auth.json",
+                ".pi/agent/models.json",
+                ".pi/agent/settings.json",
+                ".pi/agent/trust.json",
+            ],
+        )),
+        _ => None,
+    }
+}
+
+fn check_dir_path<F: PolicyFs>(
+    fs: &F,
+    parent: &F::Dir,
+    components: &[&str],
+    uid: u32,
+    anchor_mnt: u64,
+) -> Result<bool, ()> {
+    let Some((name, rest)) = components.split_first() else {
+        return Ok(true);
+    };
+    let Some((child, meta)) = fs.open_dir(parent, name)? else {
+        // Отсутствующий необязательный путь допустим.
+        return Ok(true);
+    };
+    if meta.kind != NodeKind::Directory || meta.uid != uid || meta.mnt_id != Some(anchor_mnt) {
+        return Ok(false);
+    }
+    if rest.is_empty() {
+        Ok(true)
+    } else {
+        check_dir_path(fs, &child, rest, uid, anchor_mnt)
+    }
+}
+
+fn check_file_path<F: PolicyFs>(
+    fs: &F,
+    parent: &F::Dir,
+    components: &[&str],
+    uid: u32,
+    anchor_mnt: u64,
+) -> Result<bool, ()> {
+    let Some((name, rest)) = components.split_first() else {
+        return Ok(true);
+    };
+    if rest.is_empty() {
+        let Some(meta) = fs.lookup(parent, name)? else {
+            return Ok(true);
+        };
+        return Ok(meta.kind == NodeKind::File
+            && meta.uid == uid
+            && meta.nlink == 1
+            && meta.mnt_id == Some(anchor_mnt));
+    }
+    let Some((child, meta)) = fs.open_dir(parent, name)? else {
+        return Ok(true);
+    };
+    if meta.kind != NodeKind::Directory || meta.uid != uid || meta.mnt_id != Some(anchor_mnt) {
+        return Ok(false);
+    }
+    check_file_path(fs, &child, rest, uid, anchor_mnt)
+}
+
+fn check_policy_with<F: PolicyFs>(
+    fs: &F,
+    harness: &str,
+    root: &Path,
+    anchor: &Path,
+    expected: Option<(u64, u64)>,
+    require_root_private: bool,
+) -> RootPolicy {
+    let invalid = RootPolicy {
+        binding: None,
+        valid: false,
+    };
+    let Some((root_dirs, fixed_files)) = harness_paths(harness) else {
+        return invalid;
+    };
+    let Some(anchor_parts) = normal_components(anchor) else {
+        return invalid;
+    };
+    if normal_components(root).is_none() {
+        return invalid;
+    }
+    let Ok((mut current, mut meta)) = fs.root() else {
+        return invalid;
+    };
+    if meta.kind != NodeKind::Directory || meta.mnt_id.is_none() {
+        return invalid;
+    }
+    for name in &anchor_parts {
+        let Ok(Some((child, child_meta))) = fs.open_dir(&current, name) else {
+            return invalid;
+        };
+        if child_meta.kind != NodeKind::Directory {
+            return invalid;
+        }
+        meta = child_meta;
+        current = child;
+    }
+    let Some(anchor_mnt) = meta.mnt_id else {
+        return invalid;
+    };
+    let Ok(relative) = root.strip_prefix(anchor) else {
+        return invalid;
+    };
+    let mut relative_parts = Vec::new();
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return invalid;
+        };
+        let Some(name) = name.to_str() else {
+            return invalid;
+        };
+        if !valid_component(name) {
+            return invalid;
+        }
+        relative_parts.push(name.to_owned());
+    }
+    if relative_parts.is_empty() {
+        return invalid;
+    }
+    let uid = current_uid();
+    for name in &relative_parts {
+        let Ok(Some((child, child_meta))) = fs.open_dir(&current, name) else {
+            return invalid;
+        };
+        if child_meta.kind != NodeKind::Directory
+            || child_meta.uid != uid
+            || child_meta.mnt_id != Some(anchor_mnt)
+        {
+            return invalid;
+        }
+        meta = child_meta;
+        current = child;
+    }
+    if meta.kind != NodeKind::Directory
+        || meta.uid != uid
+        || (require_root_private && meta.mode & 0o077 != 0)
+    {
+        return invalid;
+    }
+    // Проверка ожидаемой устойчивой приметы корня: подмена каталога по тому
+    // же пути даёт другую пару dev/inode и делает текущую пробу недоступной.
+    let binding = (meta.dev, meta.ino);
+    let matches_expected = expected.is_none_or(|expected| expected == binding);
+    let mut valid = matches_expected;
+    for relative in root_dirs {
+        if !valid {
+            break;
+        }
+        let parts: Vec<&str> = relative.split('/').collect();
+        match check_dir_path(fs, &current, &parts, uid, anchor_mnt) {
+            Ok(ok) => valid &= ok,
+            Err(()) => valid = false,
+        }
+    }
+    for relative in fixed_files {
+        if !valid {
+            break;
+        }
+        let parts: Vec<&str> = relative.split('/').collect();
+        match check_file_path(fs, &current, &parts, uid, anchor_mnt) {
+            Ok(ok) => valid &= ok,
+            Err(()) => valid = false,
+        }
+    }
+    RootPolicy {
+        binding: Some(binding),
+        valid,
+    }
+}
+
+/// Проверка настроенного корня: приватный каталог текущего пользователя без
+/// ссылок, пересечений точек монтирования вниз от общего предка и опасных
+/// фиксированных файлов входа/моделей.
+pub fn check_root_policy(
+    harness: &str,
+    root: &Path,
+    anchor: &Path,
+    expected: Option<(u64, u64)>,
+) -> RootPolicy {
+    check_policy_with(&RealPolicyFs, harness, root, anchor, expected, true)
 }
 
 /// Политика вложенных путей, которые получают XDG-корни и вход харнесса:
-/// существующие компоненты обязаны принадлежать воркеру, не быть ссылками и
-/// не выходить из выбранного корня. Отсутствующие пути не создаются.
+/// существующие компоненты обязаны принадлежать воркеру, не быть ссылками,
+/// не выходить из выбранного корня и иметь одну точку монтирования с корнем.
 pub fn validate_nested_paths(harness: &str, root: &Path) -> bool {
-    let dirs: &[&str] = match harness {
-        "opencode" => &[
-            ".config",
-            ".local",
-            ".local/share",
-            ".local/state",
-            ".local/share/opencode",
-            ".cache",
-        ],
-        "pi" => &[".pi", ".pi/agent", PI_PROBE_DIR],
-        _ => return false,
+    let Some(parent) = root.parent() else {
+        return false;
     };
-    let files: &[&str] = match harness {
-        "opencode" => &[
-            ".config/opencode/opencode.json",
-            ".config/opencode/opencode.jsonc",
-            ".local/share/opencode/auth.json",
-            ".local/share/opencode/opencode.db",
-            ".local/share/opencode/opencode.db-wal",
-            ".local/share/opencode/opencode.db-shm",
-        ],
-        "pi" => &[
-            ".pi/agent/auth.json",
-            ".pi/agent/models.json",
-            ".pi/agent/settings.json",
-            ".pi/agent/trust.json",
-        ],
-        _ => return false,
-    };
-    dirs.iter().all(|path| safe_nested_path(root, path, true))
-        && files.iter().all(|path| safe_nested_path(root, path, false))
+    check_policy_with(&RealPolicyFs, harness, root, parent, None, false).valid
 }
 
 /// Проверка одного профиля без контекста соседей: владелец, права, отсутствие
@@ -176,33 +445,113 @@ pub fn profile_root_valid(profile: &NativeProfile) -> bool {
     let (Some(dev), Some(ino)) = (profile.root_dev, profile.root_ino) else {
         return false;
     };
-    matches!(
-        inspect_root(&profile.root),
-        Some(binding) if binding.dev == dev && binding.ino == ino
-    ) && validate_nested_paths(&profile.harness, &profile.root)
+    let Some(parent) = profile.root.parent() else {
+        return false;
+    };
+    check_policy_with(
+        &RealPolicyFs,
+        &profile.harness,
+        &profile.root,
+        parent,
+        Some((dev, ino)),
+        true,
+    )
+    .valid
+}
+
+fn lexical_pairs_conflict(left: &Path, right: &Path) -> bool {
+    left == right || left.starts_with(right) || right.starts_with(left)
+}
+
+/// Лексические дубли и предки среди настроенных корней. Проверяется до
+/// любого обращения к файловой системе.
+pub fn lexical_root_conflicts(roots: &[(String, PathBuf)]) -> BTreeSet<String> {
+    let mut conflicts = BTreeSet::new();
+    for (index, (name, root)) in roots.iter().enumerate() {
+        for (other_name, other_root) in roots.iter().skip(index + 1) {
+            if lexical_pairs_conflict(root, other_root) {
+                conflicts.insert(name.clone());
+                conflicts.insert(other_name.clone());
+            }
+        }
+    }
+    conflicts
+}
+
+/// Общий лексический предок корней: для одного корня — его родитель,
+/// иначе самый глубокий общий нормальный префикс. Симлинки не раскрываются.
+pub fn common_root_anchor(roots: &[PathBuf]) -> Option<PathBuf> {
+    let mut paths: Vec<Vec<String>> = roots
+        .iter()
+        .map(|root| normal_components(root))
+        .collect::<Option<_>>()?;
+    if paths.is_empty() {
+        return None;
+    }
+    if paths.len() == 1 {
+        let path = &paths[0];
+        let mut parent: Vec<String> = path.clone();
+        parent.pop()?;
+        let mut anchor = PathBuf::from("/");
+        for part in parent {
+            anchor.push(part);
+        }
+        return Some(anchor);
+    }
+    let first = paths.remove(0);
+    let mut common = first;
+    for parts in paths {
+        let mut shared = Vec::new();
+        for (left, right) in common.iter().zip(parts.iter()) {
+            if left != right {
+                break;
+            }
+            shared.push(left.clone());
+        }
+        if shared.is_empty() {
+            return Some(PathBuf::from("/"));
+        }
+        common = shared;
+    }
+    let mut anchor = PathBuf::from("/");
+    for part in common {
+        anchor.push(part);
+    }
+    Some(anchor)
 }
 
 /// Имена профилей, чьи корни сейчас действительно изолированы и не совпадают
 /// и не вложены друг в друга, включая совпадение dev/ino (bind alias).
 pub fn validate_profiles(profiles: &[NativeProfile]) -> BTreeSet<String> {
-    let mut valid = Vec::new();
+    let roots: Vec<(String, PathBuf)> = profiles
+        .iter()
+        .map(|profile| (profile.profile_name.clone(), profile.root.clone()))
+        .collect();
+    let lexical = lexical_root_conflicts(&roots);
+    let all_roots: Vec<PathBuf> = profiles
+        .iter()
+        .map(|profile| profile.root.clone())
+        .collect();
+    let Some(anchor) = common_root_anchor(&all_roots) else {
+        return BTreeSet::new();
+    };
+    let mut valid: Vec<(String, (u64, u64))> = Vec::new();
     for profile in profiles {
-        if !profile_root_valid(profile) {
+        if lexical.contains(&profile.profile_name) || !profile.usable {
             continue;
         }
-        let Some(binding) = inspect_root(&profile.root) else {
+        let (Some(dev), Some(ino)) = (profile.root_dev, profile.root_ino) else {
             continue;
         };
-        valid.push((profile.profile_name.clone(), profile.root.clone(), binding));
+        let policy = check_root_policy(&profile.harness, &profile.root, &anchor, Some((dev, ino)));
+        if policy.valid && policy.binding == Some((dev, ino)) {
+            valid.push((profile.profile_name.clone(), (dev, ino)));
+        }
     }
     let mut conflicts = BTreeSet::new();
-    for (index, (name, root, binding)) in valid.iter().enumerate() {
-        for (other_name, other_root, other_binding) in valid.iter().skip(index + 1) {
-            if root == other_root
-                || root.starts_with(other_root)
-                || other_root.starts_with(root)
-                || (binding.dev == other_binding.dev && binding.ino == other_binding.ino)
-            {
+    for (index, (name, binding)) in valid.iter().enumerate() {
+        for (other_name, other_binding) in valid.iter().skip(index + 1) {
+            if binding == other_binding {
                 conflicts.insert(name.clone());
                 conflicts.insert(other_name.clone());
             }
@@ -210,7 +559,7 @@ pub fn validate_profiles(profiles: &[NativeProfile]) -> BTreeSet<String> {
     }
     valid
         .into_iter()
-        .map(|(name, _, _)| name)
+        .map(|(name, _)| name)
         .filter(|name| !conflicts.contains(name))
         .collect()
 }
@@ -270,6 +619,130 @@ fn store_profiles(data_dir: &Path, store: &StoredStore) -> io::Result<()> {
     crate::jobs::state::write_atomic(&path, &bytes)
 }
 
+fn merge_record(
+    existing: Option<&StoredProfile>,
+    profile_name: &str,
+    harness: &str,
+    root: &Path,
+    binding: Option<(u64, u64)>,
+) -> StoredProfile {
+    let existing = existing.filter(|record| stored_profile_valid(record));
+    let same_binding = existing.is_some_and(|record| {
+        record.harness == harness
+            && record.root == root
+            && match (record.root_dev, record.root_ino, binding) {
+                (Some(dev), Some(ino), Some((found_dev, found_ino))) => {
+                    dev == found_dev && ino == found_ino
+                }
+                (Some(_), Some(_), None) => true,
+                (None, None, _) => true,
+                _ => false,
+            }
+    });
+    let existing_binding = if same_binding {
+        existing.map(|record| (record.root_dev, record.root_ino))
+    } else {
+        None
+    };
+    let native_profile_id = if same_binding {
+        existing
+            .map(|record| record.native_profile_id.clone())
+            .unwrap_or_else(|| Uuid::new_v4().to_string())
+    } else {
+        Uuid::new_v4().to_string()
+    };
+    let (root_dev, root_ino) = match binding {
+        Some((dev, ino)) => (Some(dev), Some(ino)),
+        None => match existing_binding {
+            Some((Some(dev), Some(ino))) => (Some(dev), Some(ino)),
+            _ => (None, None),
+        },
+    };
+    StoredProfile {
+        profile_name: profile_name.to_owned(),
+        harness: harness.to_owned(),
+        native_profile_id,
+        root: root.to_path_buf(),
+        root_dev,
+        root_ino,
+    }
+}
+
+fn record_changed(old: Option<&StoredProfile>, new: &StoredProfile) -> bool {
+    match old {
+        Some(old) => {
+            old.profile_name != new.profile_name
+                || old.harness != new.harness
+                || old.native_profile_id != new.native_profile_id
+                || old.root != new.root
+                || old.root_dev != new.root_dev
+                || old.root_ino != new.root_ino
+        }
+        None => true,
+    }
+}
+
+/// Наблюдённая привязка одного профиля для слияния в локальное хранилище.
+pub struct ProfileIdentityInput<'a> {
+    pub data_dir: &'a Path,
+    pub profile_name: &'a str,
+    pub harness: &'a str,
+    pub root: &'a Path,
+    pub revision: &'a str,
+    pub usage_source: &'a str,
+    pub binding: Option<(u64, u64)>,
+}
+
+/// Хранилище личностей недоступно для записи.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IdentityStoreError;
+
+/// Слить одну наблюдённую привязку профиля в сериализованное локальное
+/// хранилище, сохранив записи соседних профилей. Вызывающий держит внешний
+/// сериализующий замок хранилища; запись не выполняется для устаревшего
+/// соединения.
+pub fn merge_profile_identity(
+    input: &ProfileIdentityInput<'_>,
+    live: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<NativeProfile>, IdentityStoreError> {
+    if !live() {
+        return Ok(None);
+    }
+    let (mut stored, _) = load_store(input.data_dir);
+    let record = merge_record(
+        stored.profiles.get(input.profile_name),
+        input.profile_name,
+        input.harness,
+        input.root,
+        input.binding,
+    );
+    let changed = record_changed(stored.profiles.get(input.profile_name), &record);
+    stored.version = STORE_VERSION;
+    stored
+        .profiles
+        .insert(input.profile_name.to_owned(), record.clone());
+    if changed {
+        if !live() {
+            return Ok(None);
+        }
+        store_profiles(input.data_dir, &stored).map_err(|_| IdentityStoreError)?;
+        if !live() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(NativeProfile {
+        profile_name: record.profile_name,
+        harness: record.harness,
+        root: record.root,
+        revision: input.revision.to_owned(),
+        usage_source: input.usage_source.to_owned(),
+        native_profile_id: record.native_profile_id,
+        root_dev: record.root_dev,
+        root_ino: record.root_ino,
+        usable: input.binding.is_some(),
+    }))
+}
+
 /// Сверить секции `[go_profiles.*]` с устойчивыми личностями профилей.
 ///
 /// Личность привязана к имени секции, харнессу и реальному корню (путь и
@@ -292,7 +765,20 @@ pub fn reconcile_profiles_guarded(
         return Vec::new();
     }
     let data_dir = &config.data_dir;
-    let (mut stored, mut changed) = load_store(data_dir);
+    let (mut stored, _) = load_store(data_dir);
+    let roots: Vec<(String, PathBuf)> = config
+        .go_profiles
+        .iter()
+        .filter_map(|(name, cfg)| {
+            let harness = cfg.harness()?;
+            let root = cfg.root_path()?;
+            let _ = harness;
+            Some((name.clone(), root.to_path_buf()))
+        })
+        .collect();
+    let lexical = lexical_root_conflicts(&roots);
+    let all_roots: Vec<PathBuf> = roots.iter().map(|(_, root)| root.clone()).collect();
+    let anchor = common_root_anchor(&all_roots);
     let mut next = BTreeMap::new();
     let mut profiles = Vec::new();
     for (name, cfg) in &config.go_profiles {
@@ -302,75 +788,38 @@ pub fn reconcile_profiles_guarded(
         let Some(root) = cfg.root_path() else {
             continue;
         };
-        let binding = inspect_root(root);
+        let (binding, policy_valid) = if lexical.contains(name) {
+            (None, false)
+        } else {
+            match &anchor {
+                Some(anchor) => {
+                    let policy = check_root_policy(harness, root, anchor, None);
+                    (policy.binding, policy.valid)
+                }
+                None => (None, false),
+            }
+        };
         let existing = stored
             .profiles
             .get(name)
             .filter(|record| stored_profile_valid(record));
-        let same_binding = existing.is_some_and(|record| {
-            record.harness == harness
-                && record.root == root
-                && match (record.root_dev, record.root_ino, binding) {
-                    (Some(dev), Some(ino), Some(found)) => dev == found.dev && ino == found.ino,
-                    (Some(_), Some(_), None) => true,
-                    (None, None, _) => true,
-                    _ => false,
-                }
-        });
-        let existing_binding = if same_binding {
-            existing.map(|record| (record.root_dev, record.root_ino))
-        } else {
-            None
-        };
-        let native_profile_id = if same_binding {
-            existing
-                .map(|record| record.native_profile_id.clone())
-                .unwrap_or_else(|| Uuid::new_v4().to_string())
-        } else {
-            Uuid::new_v4().to_string()
-        };
-        let (root_dev, root_ino) = match binding {
-            Some(found) => (Some(found.dev), Some(found.ino)),
-            None => match existing_binding {
-                Some((Some(dev), Some(ino))) => (Some(dev), Some(ino)),
-                _ => (None, None),
-            },
-        };
-        let record = StoredProfile {
-            profile_name: name.clone(),
-            harness: harness.to_owned(),
-            native_profile_id: native_profile_id.clone(),
-            root: root.to_path_buf(),
-            root_dev,
-            root_ino,
-        };
-        let record_changed = match stored.profiles.get(name) {
-            Some(old) => {
-                old.profile_name != record.profile_name
-                    || old.harness != record.harness
-                    || old.native_profile_id != record.native_profile_id
-                    || old.root != record.root
-                    || old.root_dev != record.root_dev
-                    || old.root_ino != record.root_ino
-            }
-            None => true,
-        };
-        changed |= record_changed;
-        next.insert(name.clone(), record);
+        let record = merge_record(existing, name, harness, root, binding);
+        next.insert(name.clone(), record.clone());
         profiles.push(NativeProfile {
             profile_name: name.clone(),
             harness: harness.to_owned(),
             root: root.to_path_buf(),
             revision: cfg.revision.clone(),
             usage_source: cfg.usage_source.clone(),
-            native_profile_id,
-            root_dev,
-            root_ino,
-            usable: binding.is_some(),
+            native_profile_id: record.native_profile_id,
+            root_dev: record.root_dev,
+            root_ino: record.root_ino,
+            usable: policy_valid && !lexical.contains(name),
         });
     }
-    if stored.profiles.len() != next.len() {
-        changed = true;
+    let mut changed = stored.profiles.len() != next.len();
+    for (name, record) in &next {
+        changed |= record_changed(stored.profiles.get(name), record);
     }
     stored.version = STORE_VERSION;
     stored.profiles = next;
@@ -479,14 +928,15 @@ struct EvidenceStat {
     kind: u8,
     dev: u64,
     ino: u64,
+    nlink: u64,
     size: u64,
     mtime: i64,
     mtime_nsec: i64,
     mode: u32,
 }
 
-/// Заметная локальная примета входа и моделей: только метаданные файлов и
-/// каталогов, без чтения содержимого и без выхода за пределы корня.
+/// Заметная локальная примета входа и моделей: только метаданные фиксированных
+/// файлов и корня, без чтения содержимого и без обхода чужих каталогов.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct LoginEvidence {
     entries: Vec<EvidenceStat>,
@@ -511,6 +961,7 @@ fn push_stat(entries: &mut Vec<EvidenceStat>, path: &Path) {
         kind,
         dev: meta.dev(),
         ino: meta.ino(),
+        nlink: meta.nlink(),
         size: if directory { 0 } else { meta.size() },
         mtime: if directory { 0 } else { meta.mtime() },
         mtime_nsec: if directory { 0 } else { meta.mtime_nsec() },
@@ -518,25 +969,8 @@ fn push_stat(entries: &mut Vec<EvidenceStat>, path: &Path) {
     });
 }
 
-/// Снимок метаданных выбранного корня: сам корень, ограниченный список его
-/// непосредственных записей и известные файлы входа и моделей харнесса.
-/// Содержимое не читается; символьные ссылки не раскрываются.
-pub fn login_evidence(harness: &str, root: &Path) -> LoginEvidence {
-    let mut entries = Vec::new();
-    push_stat(&mut entries, root);
-    if let Ok(read) = fs::read_dir(root) {
-        let mut names: Vec<_> = read
-            .filter_map(Result::ok)
-            .map(|entry| entry.file_name())
-            .collect();
-        names.retain(|name| name != PI_PROBE_DIR);
-        names.sort();
-        names.truncate(MAX_WATCH_CHILDREN);
-        for name in names {
-            push_stat(&mut entries, &root.join(name));
-        }
-    }
-    let known: &[&str] = match harness {
+fn known_evidence_paths(harness: &str) -> &'static [&'static str] {
+    match harness {
         "opencode" => &[
             ".config",
             ".config/opencode",
@@ -562,8 +996,16 @@ pub fn login_evidence(harness: &str, root: &Path) -> LoginEvidence {
             ".pi/agent/trust.json",
         ],
         _ => &[],
-    };
-    for relative in known {
+    }
+}
+
+/// Снимок метаданных выбранного корня: сам корень и известные фиксированные
+/// файлы входа и моделей харнесса. Содержимое не читается; ссылки не
+/// раскрываются, а каталог корня не перечисляется.
+pub fn login_evidence(harness: &str, root: &Path) -> LoginEvidence {
+    let mut entries = Vec::new();
+    push_stat(&mut entries, root);
+    for relative in known_evidence_paths(harness) {
         push_stat(&mut entries, &root.join(relative));
     }
     LoginEvidence { entries }
@@ -571,8 +1013,20 @@ pub fn login_evidence(harness: &str, root: &Path) -> LoginEvidence {
 
 fn is_probe_volatile_path(path: &Path) -> bool {
     path.file_name()
-        .and_then(|name| name.to_str())
+        .and_then(OsStr::to_str)
         .is_some_and(|name| matches!(name, "opencode.db" | "opencode.db-wal" | "opencode.db-shm"))
+}
+
+fn is_sidecar_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| matches!(name, "opencode.db-wal" | "opencode.db-shm"))
+}
+
+fn is_primary_database_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| name == "opencode.db")
 }
 
 impl LoginEvidence {
@@ -581,12 +1035,31 @@ impl LoginEvidence {
             .retain(|entry| !is_probe_volatile_path(&entry.path));
         self
     }
+
+    fn without_volatile_size_time(mut self) -> Self {
+        self.entries.retain(|entry| !is_sidecar_path(&entry.path));
+        for entry in &mut self.entries {
+            if is_primary_database_path(&entry.path) {
+                entry.size = 0;
+                entry.mtime = 0;
+                entry.mtime_nsec = 0;
+            }
+        }
+        self
+    }
 }
 
 /// Метаданные без файлов SQLite, которые обычная проба OpenCode может менять
 /// сама: сравнение до и после пробы не должно давать ложную инвалидацию.
 pub fn stable_login_evidence(harness: &str, root: &Path) -> LoginEvidence {
     login_evidence(harness, root).without_probe_volatile()
+}
+
+/// Метаданные для фонового наблюдения: обычные записи WAL/SHM и изменение
+/// размера/времени основного файла SQLite не отзывают готовность, но его
+/// появление, исчезновение или замена inode замечаются.
+pub fn idle_login_evidence(harness: &str, root: &Path) -> LoginEvidence {
+    login_evidence(harness, root).without_volatile_size_time()
 }
 
 /// Отдельный неблокирующий замок одного подготовленного профиля.
@@ -656,6 +1129,10 @@ pub fn acquire_profile_lease(
         Err(_) => None,
     }
 }
+
+#[cfg(test)]
+#[path = "go_native_policy_test.rs"]
+mod policy_tests;
 
 #[cfg(test)]
 mod tests {

@@ -767,7 +767,7 @@ fn validate_go_profiles(config: &WorkerConfig) -> Result<(), ()> {
         return Ok(());
     }
     let mut usage_sources = BTreeSet::new();
-    let mut roots = BTreeSet::new();
+    let mut roots: Vec<&Path> = Vec::new();
     for (name, profile) in &config.go_profiles {
         if !canterlot_proto::limits::valid_account(name)
             || !canterlot_proto::limits::valid_account(&profile.usage_source)
@@ -781,10 +781,16 @@ fn validate_go_profiles(config: &WorkerConfig) -> Result<(), ()> {
         if !valid_go_root(root) {
             return Err(());
         }
-        if !usage_sources.insert(profile.usage_source.as_str()) || !roots.insert(root.to_path_buf())
+        if roots
+            .iter()
+            .any(|other| *other == root || root.starts_with(other) || other.starts_with(root))
         {
             return Err(());
         }
+        if !usage_sources.insert(profile.usage_source.as_str()) {
+            return Err(());
+        }
+        roots.push(root);
     }
     Ok(())
 }
@@ -1534,6 +1540,7 @@ usage_source = "ghost"
             format!("[go_profiles.main]\nopencode_home = \"{root}/main\"\nrevision = \"00000000-0000-0000-0000-000000000000\"\nusage_source = \"main\"\n", root = root.path().display()),
             format!("[go_profiles.main]\nopencode_home = \"{root}/main\"\nrevision = \"00000000-0000-0000-0000-000000000011\"\nusage_source = \"main\"\n[go_profiles.secondary]\npi_home = \"{root}/secondary\"\nrevision = \"00000000-0000-0000-0000-000000000012\"\nusage_source = \"main\"\n", root = root.path().display()),
             format!("[go_profiles.main]\nopencode_home = \"{root}/shared\"\nrevision = \"00000000-0000-0000-0000-000000000011\"\nusage_source = \"main\"\n[go_profiles.secondary]\npi_home = \"{root}/shared\"\nrevision = \"00000000-0000-0000-0000-000000000012\"\nusage_source = \"secondary\"\n", root = root.path().display()),
+            format!("[go_profiles.main]\nopencode_home = \"{root}/main\"\nrevision = \"00000000-0000-0000-0000-000000000011\"\nusage_source = \"main\"\n[go_profiles.secondary]\npi_home = \"{root}/main/child\"\nrevision = \"00000000-0000-0000-0000-000000000012\"\nusage_source = \"secondary\"\n", root = root.path().display()),
             format!("[go_profiles.Main]\nopencode_home = \"{root}/main\"\nrevision = \"00000000-0000-0000-0000-000000000011\"\nusage_source = \"main\"\n", root = root.path().display()),
             format!("[go_profiles.main]\nopencode_home = \"{root}/main\"\nrevision = \"00000000-0000-0000-0000-000000000011\"\nusage_source = \"Bad\"\n", root = root.path().display()),
         ];

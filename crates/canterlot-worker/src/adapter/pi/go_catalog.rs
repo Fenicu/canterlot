@@ -766,6 +766,7 @@ fn prepare_native_agent(root: &Path) -> Result<(PreparedProbeAgent, PathBuf), Pi
                 if meta.file_type().is_symlink()
                     || !meta.is_file()
                     || meta.uid() != euid
+                    || meta.nlink() != 1
                     || fs::canonicalize(&source).ok().as_deref() != Some(source.as_path())
                     || !source.starts_with(root)
                 {
@@ -802,82 +803,98 @@ pub(crate) async fn probe_prepared_models(
     if install.version != PI_CATALOG_VERSION {
         return Err(PiCatalogError::Uncertain);
     }
-    let (_probe_agent, agent_dir) = prepare_native_agent(root)?;
-    let dirs = prepare_native_dirs(work_dir)?;
-    let assets = write_assets(&dirs.exec).map_err(|_| PiCatalogError::Uncertain)?;
-    let args: Vec<OsString> = vec![
-        "--agent-dir".into(),
-        agent_dir.as_os_str().to_owned(),
-        "--session-dir".into(),
-        dirs.sessions.as_os_str().to_owned(),
-        "--no-session".into(),
-        "--no-mcp".into(),
-        "--no-approve".into(),
-        "--no-context-files".into(),
-    ];
-    let parent: Vec<(OsString, OsString)> = std::env::vars_os().collect();
-    let clean = native_pi_env(&parent, root, &agent_dir, &dirs.tmp);
-    let mut command: Command = launch_command(&install, &assets, &args);
-    command
-        .env_clear()
-        .envs(clean.iter().map(|(key, value)| (key, value)))
-        .env("CANTERLOT_PI_PACKAGE_DIR", &install.package_dir)
-        .env("CANTERLOT_PI_CONTROL", &assets.control)
-        .env("PI_OFFLINE", "1")
-        .current_dir(&dirs.cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .process_group(0);
-    let child = command.spawn().map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            PiCatalogError::Missing
+    let prepare_root = root.to_path_buf();
+    let prepare_work = work_dir.to_path_buf();
+    let prepared = tokio::task::spawn_blocking(move || {
+        let (probe_agent, agent_dir) = prepare_native_agent(&prepare_root)?;
+        let dirs = prepare_native_dirs(&prepare_work)?;
+        let assets = write_assets(&dirs.exec).map_err(|_| PiCatalogError::Uncertain)?;
+        Ok::<_, PiCatalogError>((probe_agent, agent_dir, dirs, assets))
+    })
+    .await
+    .map_err(|_| PiCatalogError::Uncertain)?;
+    let (probe_agent, agent_dir, dirs, assets) = prepared?;
+    let run = async {
+        let args: Vec<OsString> = vec![
+            "--agent-dir".into(),
+            agent_dir.as_os_str().to_owned(),
+            "--session-dir".into(),
+            dirs.sessions.as_os_str().to_owned(),
+            "--no-session".into(),
+            "--no-mcp".into(),
+            "--no-approve".into(),
+            "--no-context-files".into(),
+        ];
+        let parent: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+        let clean = native_pi_env(&parent, root, &agent_dir, &dirs.tmp);
+        let mut command: Command = launch_command(&install, &assets, &args);
+        command
+            .env_clear()
+            .envs(clean.iter().map(|(key, value)| (key, value)))
+            .env("CANTERLOT_PI_PACKAGE_DIR", &install.package_dir)
+            .env("CANTERLOT_PI_CONTROL", &assets.control)
+            .env("PI_OFFLINE", "1")
+            .current_dir(&dirs.cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .process_group(0);
+        let child = command.spawn().map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                PiCatalogError::Missing
+            } else {
+                PiCatalogError::Uncertain
+            }
+        })?;
+        let pid = child.id().ok_or(PiCatalogError::Uncertain)?;
+        let ticks = match start_ticks(pid) {
+            Ok(ticks) if ticks != 0 => ticks,
+            _ => {
+                let mut proc = ProbeProcess {
+                    child: Some(child),
+                    stdout: None,
+                    stdin: None,
+                    member: None,
+                };
+                let _ = proc.stop().await;
+                return Err(PiCatalogError::Uncertain);
+            }
+        };
+        let member = Member {
+            pid,
+            start_ticks: ticks,
+        };
+        let mut proc = ProbeProcess {
+            child: Some(child),
+            stdout: None,
+            stdin: None,
+            member: Some(member),
+        };
+        let (inp, outp) = {
+            let child = proc.child.as_mut().expect("child present");
+            (child.stdin.take(), child.stdout.take())
+        };
+        proc.stdin = inp;
+        proc.stdout = outp.map(BufReader::new);
+        let result = tokio::select! {
+            res = probe_rpc(&mut proc) => res,
+            _ = wait_cancel(&mut cancel) => Err(PiCatalogError::Uncertain),
+        };
+        let proven_exit = proc.stop().await;
+        drop(proc);
+        if proven_exit {
+            result
         } else {
-            PiCatalogError::Uncertain
+            Err(PiCatalogError::Uncertain)
         }
-    })?;
-    let pid = child.id().ok_or(PiCatalogError::Uncertain)?;
-    let ticks = match start_ticks(pid) {
-        Ok(ticks) if ticks != 0 => ticks,
-        _ => {
-            let mut proc = ProbeProcess {
-                child: Some(child),
-                stdout: None,
-                stdin: None,
-                member: None,
-            };
-            let _ = proc.stop().await;
-            return Err(PiCatalogError::Uncertain);
-        }
-    };
-    let member = Member {
-        pid,
-        start_ticks: ticks,
-    };
-    let mut proc = ProbeProcess {
-        child: Some(child),
-        stdout: None,
-        stdin: None,
-        member: Some(member),
-    };
-    let (inp, outp) = {
-        let child = proc.child.as_mut().expect("child present");
-        (child.stdin.take(), child.stdout.take())
-    };
-    proc.stdin = inp;
-    proc.stdout = outp.map(BufReader::new);
-    let result = tokio::select! {
-        res = probe_rpc(&mut proc) => res,
-        _ = wait_cancel(&mut cancel) => Err(PiCatalogError::Uncertain),
-    };
-    let proven_exit = proc.stop().await;
-    drop(proc);
-    if proven_exit {
-        result
-    } else {
-        Err(PiCatalogError::Uncertain)
     }
+    .await;
+    let cleanup = tokio::task::spawn_blocking(move || drop(probe_agent)).await;
+    if cleanup.is_err() {
+        return Err(PiCatalogError::Uncertain);
+    }
+    run
 }
 
 #[cfg(test)]
