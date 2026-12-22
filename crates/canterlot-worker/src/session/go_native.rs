@@ -76,6 +76,8 @@ pub trait NativeCatalogProber: Send + Sync {
 /// одновременно на каталог данных, даже после серии переподключений.
 pub(super) struct NativeCatalogRuntime {
     reconcile_permit: Arc<Semaphore>,
+    #[cfg(test)]
+    reconcile_override: Option<ReconcileProfiles>,
     accepted_witnesses: std::sync::Mutex<std::collections::BTreeMap<(String, String), String>>,
 }
 
@@ -83,6 +85,8 @@ impl NativeCatalogRuntime {
     pub(super) fn new() -> Self {
         Self {
             reconcile_permit: Arc::new(Semaphore::new(1)),
+            #[cfg(test)]
+            reconcile_override: None,
             accepted_witnesses: std::sync::Mutex::new(std::collections::BTreeMap::new()),
         }
     }
@@ -467,14 +471,10 @@ pub(super) fn start_native_catalog(
     prober: Arc<dyn NativeCatalogProber>,
 ) -> (NativeCatalogGuard, tokio::task::JoinHandle<()>) {
     let schedule = ProfileSchedule::from_config(&config);
-    start_native_catalog_inner(
-        runtime,
-        config,
-        catalogs,
-        prober,
-        schedule,
-        Arc::new(reconcile_with_guard),
-    )
+    let reconcile: ReconcileProfiles = Arc::new(reconcile_with_guard);
+    #[cfg(test)]
+    let reconcile = runtime.reconcile_override.clone().unwrap_or(reconcile);
+    start_native_catalog_inner(runtime, config, catalogs, prober, schedule, reconcile)
 }
 
 fn start_native_catalog_inner(
@@ -657,6 +657,10 @@ async fn run_coordinator(co: Coordinator, mut cancel: watch::Receiver<bool>) {
 }
 
 #[cfg(test)]
+#[path = "go_native_control_test.rs"]
+mod control_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::machine::go_native::reconcile_profiles;
@@ -675,7 +679,7 @@ mod tests {
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
-    fn config_for(data_dir: &Path, root: &Path) -> WorkerConfig {
+    pub(super) fn config_for(data_dir: &Path, root: &Path) -> WorkerConfig {
         let mut config: WorkerConfig = toml::from_str(&format!(
             r#"
 hub_url = "https://hub.example.invalid"
@@ -828,7 +832,7 @@ usage_source = "main"
         }
     }
 
-    fn marker_profile(id: &str) -> NativeProfile {
+    pub(super) fn marker_profile(id: &str) -> NativeProfile {
         NativeProfile {
             profile_name: "main".into(),
             harness: "opencode".into(),

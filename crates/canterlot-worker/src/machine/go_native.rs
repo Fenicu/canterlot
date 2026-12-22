@@ -917,6 +917,28 @@ data_dir = "{}"
     }
 
     #[test]
+    fn nested_pi_path_rejects_multiply_linked_login_metadata() {
+        let root = tempfile::tempdir().unwrap();
+        let agent = root.path().join(".pi/agent");
+        fs::create_dir_all(&agent).unwrap();
+        let login = agent.join("auth.json");
+        fs::File::create(&login).unwrap();
+        assert_eq!(fs::symlink_metadata(&login).unwrap().nlink(), 1);
+        assert!(
+            validate_nested_paths("pi", root.path()),
+            "single-link control"
+        );
+
+        // Оба имени указывают на пустой файл стенда. Проверяем только метаданные.
+        fs::hard_link(&login, agent.join("fixture-alias")).unwrap();
+        assert_eq!(fs::symlink_metadata(&login).unwrap().nlink(), 2);
+        assert!(
+            !validate_nested_paths("pi", root.path()),
+            "Pi accepted multiply linked login metadata"
+        );
+    }
+
+    #[test]
     fn metadata_evidence_detects_changes_without_reading_contents() {
         let base = tempfile::tempdir().unwrap();
         private_dir(base.path());
