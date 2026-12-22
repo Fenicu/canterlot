@@ -771,10 +771,9 @@ pub fn merge_profile_identity(
     if !live() {
         return Ok(None);
     }
-    let mut stored = match load_store(input.data_dir).map_err(|_| IdentityStoreError)? {
-        Some(store) => store,
-        None => StoredStore::default(),
-    };
+    let mut stored = load_store(input.data_dir)
+        .map_err(|_| IdentityStoreError)?
+        .unwrap_or_default();
     let record = merge_record(
         stored.profiles.get(input.profile_name),
         input.profile_name,
@@ -1153,12 +1152,17 @@ fn known_evidence_paths(harness: &str) -> &'static [&'static str] {
     }
 }
 
+/// Ошибка наблюдения основного файла SQLite OpenCode: каталог или файл
+/// недоступен либо подменён ссылкой/другим типом.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrimaryDatabaseError;
+
 /// Наблюдение основного файла SQLite OpenCode без чтения содержимого:
 /// только наличие, тип и dev/inode. Обычные записи и WAL/SHM не влияют.
 pub fn observe_primary_database(
     harness: &str,
     root: &Path,
-) -> Result<Option<PrimaryDatabaseIdentity>, ()> {
+) -> Result<Option<PrimaryDatabaseIdentity>, PrimaryDatabaseError> {
     if harness != "opencode" {
         return Ok(None);
     }
@@ -1166,7 +1170,7 @@ pub fn observe_primary_database(
     match fs::symlink_metadata(&path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(());
+                return Err(PrimaryDatabaseError);
             }
             Ok(Some(PrimaryDatabaseIdentity::Present {
                 dev: meta.dev(),
@@ -1176,7 +1180,7 @@ pub fn observe_primary_database(
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             Ok(Some(PrimaryDatabaseIdentity::Absent))
         }
-        Err(_) => Err(()),
+        Err(_) => Err(PrimaryDatabaseError),
     }
 }
 

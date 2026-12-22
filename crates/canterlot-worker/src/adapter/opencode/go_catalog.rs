@@ -1087,9 +1087,8 @@ mod tests {
             .expect("post-model observation entered its gate")
             .unwrap();
         cancel.send(true).unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(
-            !task.is_finished(),
+            timeout(Duration::from_millis(50), &mut task).await.is_err(),
             "teardown started before the post-model observation completed"
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);

@@ -909,9 +909,7 @@ async fn probe_cycle(
     .await
     .ok()
     .flatten();
-    let Some((after_stable, after_idle)) = post else {
-        return None;
-    };
+    let (after_stable, after_idle) = post?;
     let late_drain = drain_watch(&watch).await;
     let event_changed = drain.relevant() || late_drain.relevant();
     let stable = !event_changed && before_stable == after_stable;
@@ -1088,7 +1086,7 @@ async fn run_probe_loop(
                     let database = match harness.as_str() {
                         "opencode" => match go_native::observe_primary_database(&harness, &root) {
                             Ok(database) => database,
-                            Err(()) => return IdleCheck { evidence: None },
+                            Err(_) => return IdleCheck { evidence: None },
                         },
                         _ => None,
                     };
