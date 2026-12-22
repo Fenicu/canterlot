@@ -701,6 +701,17 @@ class Context:
 # --- общий стенд ---
 
 
+def wait_first_report(stack, timeout=120):
+    """Дождаться зафиксированного первого отчёта машины.
+
+    До отчёта карточка уже available, но worker_version пуста, а харнессов нет.
+    worker_version и строки харнессов пишутся одной транзакцией отчёта, поэтому
+    непустая worker_version доказывает, что первый снимок уже сохранён.
+    """
+    wait_for("the worker's first machine report",
+             lambda: stack.machine().get("worker_version"), timeout, 2)
+
+
 def main_stack(ctx):
     def start():
         stack = ctx.new_stack("main")
@@ -712,6 +723,7 @@ def main_stack(ctx):
         check(stack.signed_in_with_init_link == 200,
               f"sign-in with the init link: HTTP {stack.signed_in_with_init_link}")
         stack.wait_worker()
+        wait_first_report(stack)
         stack.initial_versions = stack.installed_versions()
         stack.configure_clis()
 
@@ -1114,11 +1126,13 @@ def offline_first_start(ctx):
     if stack.dictation:
         wait_for("speech healthy", lambda: stack.inspect("speech", "{{.State.Health.Status}}") == "healthy", 180, 3)
     stack.wait_worker(900)
+    wait_first_report(stack)
     logs = stack.logs("worker")
     for name in d.HARNESS_OF:
         check(f"{name} is not installed; restart the worker to retry" in logs, f"no retry hint for {name}")
-    shown = {h["id"]: h.get("installed_version") for h in stack.machine()["harnesses"]}
-    missing = {h["id"]: h.get("error") for h in stack.machine().get("missing_harnesses", [])}
+    machine = stack.machine()
+    shown = {h["id"]: h.get("installed_version") for h in machine["harnesses"]}
+    missing = {h["id"]: h.get("error") for h in machine.get("missing_harnesses", [])}
     check(not any(shown.values()), f"CLIs installed without a registry: {shown}")
     failed = logs.count("install failed")
     time.sleep(45)

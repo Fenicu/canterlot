@@ -107,6 +107,270 @@ def fake_docker(state):
     return run
 
 
+class FakeApi:
+    """Ответы API, нужные первому старту, без сети и Caddy."""
+
+    def __init__(self, port):
+        self.port = port
+
+    def raw(self, method, path, body=None, headers=None, timeout=60):
+        if method == "GET" and path == "/":
+            return 200, "", {
+                "content-type": "text/html; charset=utf-8",
+                "content-security-policy": f"ws://localhost:{self.port}",
+            }
+        raise AssertionError(f"unexpected API request: {method} {path}")
+
+    def call(self, method, path, body=None):
+        if method == "GET" and path == "/api/v1/config":
+            return {"deployment": "compose", "version": "1.79.0"}
+        raise AssertionError(f"unexpected API call: {method} {path}")
+
+    def sign_in(self, link):
+        return 200
+
+
+class FakeStack:
+    """Снимок карточки машины: available до первого отчёта, без docker и сети."""
+
+    def __init__(self, *, offline=False):
+        self.offline = offline
+        self.dictation = False
+        self.port = 8080
+        self.extra_env = {}
+        self.api = FakeApi(self.port)
+        self.init_link = None
+        self.initial_versions = None
+        self.wait_worker_calls = []
+        self.configure_calls = 0
+        self.up_calls = []
+        self.after_configure = None
+        self.machine_snapshot = {
+            "id": "00000000-0000-0000-0000-000000000001",
+            "name": "compose",
+            "availability": "unavailable",
+            "worker_version": None,
+            "harnesses": [],
+            "missing_harnesses": [],
+        }
+
+    def publish(self, *, worker_version, harnesses, missing_harnesses):
+        self.machine_snapshot.update({
+            "worker_version": worker_version,
+            "harnesses": harnesses,
+            "missing_harnesses": missing_harnesses,
+        })
+
+    def machine(self):
+        return self.machine_snapshot
+
+    def installed_versions(self):
+        return {h["id"]: h.get("installed_version") for h in self.machine()["harnesses"]}
+
+    def up(self, *services, timeout=None):
+        self.up_calls.append((services, timeout))
+        if services == ("worker",):
+            # Сеть вернулась: пересоздание воркера поднимает CLI и обновляет отчёт.
+            self.publish(worker_version="1.79.0",
+                         harnesses=harness_rows(checks.PINS),
+                         missing_harnesses=[])
+            self.machine_snapshot["availability"] = "available"
+
+    def wait_hub(self):
+        pass
+
+    def wait_worker(self, timeout=900):
+        self.wait_worker_calls.append(timeout)
+        self.machine_snapshot["availability"] = "available"
+
+    def read_init_link(self):
+        self.init_link = "http://example.invalid/#token"
+        return [self.init_link]
+
+    def configure_clis(self):
+        self.configure_calls += 1
+        if self.after_configure is not None:
+            self.after_configure()
+
+    def sign_in(self):
+        pass
+
+    def write_env(self):
+        pass
+
+    def logs(self, service):
+        if service == "init":
+            return "state=Fresh\n"
+        if service == "worker":
+            lines = [f"{name} is not installed; restart the worker to retry"
+                     for name in checks.d.HARNESS_OF]
+            lines += ["install failed"] * len(checks.d.HARNESS_OF)
+            return "\n".join(lines) + "\n"
+        return ""
+
+    def inspect(self, service, template):
+        if service == "worker":
+            return "0 running"
+        raise AssertionError(service)
+
+    def containers(self):
+        return {name: {"State": "exited", "ExitCode": 0}
+                for name in ("secrets", "init", "worker-init")}
+
+    def sql(self, query):
+        if "select count(*) from installation" in query:
+            return [["1", "1", "1", "1"]]
+        raise AssertionError(query)
+
+    def scalar(self, query):
+        if "from _sqlx_migrations" in query:
+            return str(checks.SCHEMA)
+        raise AssertionError(query)
+
+
+class FakeContext:
+    def __init__(self, stack):
+        self.fake_stack = stack
+        self.stacks = {}
+
+    def new_stack(self, name, **kwargs):
+        self.stacks[name] = self.fake_stack
+        return self.fake_stack
+
+    def stack(self, name, factory):
+        if name not in self.stacks:
+            factory()
+        return self.stacks[name]
+
+
+def harness_rows(versions):
+    return [{"id": harness, "installed_version": version}
+            for harness, version in versions.items()]
+
+
+def missing_rows(harnesses, error="install failed"):
+    return [{"id": harness, "error": error} for harness in harnesses]
+
+
+def controlled_wait(on_pending=None):
+    """Заменяет ожидание на ограниченный перебор проб без времени и повторов."""
+    calls = []
+
+    def wait(what, probe, timeout, interval=1.0):
+        record = {"what": what, "timeout": timeout, "interval": interval, "values": []}
+        calls.append(record)
+        for _ in range(4):
+            value = probe()
+            record["values"].append(value)
+            if value:
+                return value
+            if on_pending is not None:
+                on_pending()
+        raise checks.Failure(f"controlled timeout waiting for {what}")
+
+    return wait, calls
+
+
+class FirstStartReport(unittest.TestCase):
+    """Первый старт читает снимок только после зафиксированного отчёта машины."""
+
+    def test_online_first_start_waits_for_the_first_report(self):
+        stack = FakeStack()
+        ctx = FakeContext(stack)
+
+        def publish():
+            stack.publish(worker_version="1.79.0",
+                          harnesses=harness_rows(checks.PINS), missing_harnesses=[])
+
+        wait, calls = controlled_wait(publish)
+        with mock.patch.object(checks, "wait_for", new=wait):
+            result = checks.fresh_bootstrap(ctx)
+        self.assertEqual(result["clis"], checks.PINS)
+        self.assertEqual(stack.initial_versions, checks.PINS)
+        self.assertEqual(stack.configure_calls, 1)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["values"], [None, "1.79.0"])
+        self.assertGreater(calls[0]["timeout"], 0)
+        self.assertGreater(calls[0]["interval"], 0)
+
+    def test_offline_first_start_waits_for_the_first_report(self):
+        stack = FakeStack(offline=True)
+        ctx = FakeContext(stack)
+
+        def publish():
+            stack.publish(worker_version="1.79.0", harnesses=[],
+                          missing_harnesses=missing_rows(checks.PINS))
+
+        wait, calls = controlled_wait(publish)
+        with mock.patch.object(checks, "wait_for", new=wait), \
+                mock.patch.object(checks.time, "sleep", return_value=None):
+            checks.offline_first_start(ctx)
+        self.assertEqual(stack.wait_worker_calls, [900])
+        self.assertEqual(len(calls), 3)
+        report_wait = [call for call in calls if call["values"] and call["values"][0] is None]
+        self.assertEqual(len(report_wait), 1)
+        self.assertEqual(report_wait[0]["values"], [None, "1.79.0"])
+        self.assertGreater(report_wait[0]["timeout"], 0)
+        self.assertGreater(report_wait[0]["interval"], 0)
+        self.assertEqual([call["values"] for call in calls if call is not report_wait[0]],
+                         [[True], [True]])
+        self.assertEqual(stack.up_calls[-1], (("worker",), 600))
+        self.assertEqual(stack.installed_versions(), checks.PINS)
+
+    def test_online_observes_bad_initial_report_and_keeps_it(self):
+        bad_reports = {
+            "incorrect": harness_rows({h: "0.0.0" for h in checks.PINS}),
+            "absent": [],
+            "incomplete": harness_rows({h: v for h, v in checks.PINS.items() if h != "pi"}),
+        }
+        for label, rows in bad_reports.items():
+            with self.subTest(label):
+                stack = FakeStack()
+                stack.after_configure = lambda s=stack: s.publish(
+                    worker_version="1.79.0",
+                    harnesses=harness_rows(checks.PINS), missing_harnesses=[])
+                ctx = FakeContext(stack)
+
+                def publish(r=rows, s=stack):
+                    s.publish(worker_version="1.79.0", harnesses=r, missing_harnesses=[])
+
+                wait, calls = controlled_wait(publish)
+                with mock.patch.object(checks, "wait_for", new=wait):
+                    with self.assertRaises(checks.Failure) as raised:
+                        checks.fresh_bootstrap(ctx)
+                self.assertIn("installed CLIs", str(raised.exception))
+                self.assertNotEqual(stack.initial_versions, checks.PINS)
+                self.assertEqual(stack.configure_calls, 1)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0]["values"], [None, "1.79.0"])
+
+    def test_offline_observes_bad_initial_report_and_keeps_it(self):
+        bad_reports = {
+            "absent": [],
+            "incomplete": missing_rows([h for h in checks.PINS if h != "pi"]),
+            "incorrect": missing_rows(list(checks.d.HARNESS_OF)),
+        }
+        for label, missing in bad_reports.items():
+            with self.subTest(label):
+                stack = FakeStack(offline=True)
+                ctx = FakeContext(stack)
+
+                def publish(rows=missing, s=stack):
+                    s.publish(worker_version="1.79.0", harnesses=[], missing_harnesses=rows)
+
+                wait, calls = controlled_wait(publish)
+                with mock.patch.object(checks, "wait_for", new=wait), \
+                        mock.patch.object(checks.time, "sleep", return_value=None):
+                    with self.assertRaises(checks.Failure) as raised:
+                        checks.offline_first_start(ctx)
+                self.assertIn("offline listed", str(raised.exception))
+                report_wait = [call for call in calls if call["values"] and call["values"][0] is None]
+                self.assertEqual(len(report_wait), 1)
+                self.assertEqual(report_wait[0]["values"], [None, "1.79.0"])
+                self.assertEqual(len(calls), 3)
+                self.assertEqual(stack.installed_versions(), checks.PINS)
+
+
 class Grouping(unittest.TestCase):
     def test_groups_keep_the_list_order_and_one_stack_per_group(self):
         selected = list(checks.CASES)
