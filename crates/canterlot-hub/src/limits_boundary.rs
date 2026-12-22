@@ -181,6 +181,10 @@ pub(crate) async fn push_limits_snapshot(
             let Some(channel) = registry.legacy_control_channel(machine) else {
                 continue;
             };
+            #[cfg(feature = "testkit")]
+            registry
+                .testkit_pause_at_limits_snapshot_decision(machine, provider, account)
+                .await;
             if channel.report_sync_pending {
                 registry.mark_report_pair_dirty(
                     machine,

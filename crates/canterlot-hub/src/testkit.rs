@@ -92,7 +92,11 @@ impl LimitsReportCompletions {
 }
 
 #[cfg(feature = "testkit")]
-type LimitsSnapshotPauseMap = Arc<Mutex<HashMap<(String, String), Arc<LimitsSnapshotPauseSlot>>>>;
+type LimitsSnapshotPauseKey = (Option<Uuid>, String, String);
+
+#[cfg(feature = "testkit")]
+type LimitsSnapshotPauseMap =
+    Arc<Mutex<HashMap<LimitsSnapshotPauseKey, Arc<LimitsSnapshotPauseSlot>>>>;
 
 #[cfg(feature = "testkit")]
 #[derive(Default)]
@@ -135,14 +139,11 @@ impl LimitsSnapshotPauseSlot {
 /// Одноразовая пауза публикации снимка лимитов в `limits_boundary` для
 /// точной пары (`provider`, `account`) и конкретного реестра.
 ///
-/// Создаётся через [`Registry::testkit_pause_limits_snapshot`]. Публикация
-/// выбирает получателей и читает сохранённое состояние, затем входит в паузу
-/// до повторной проверки каналов и захвата нового соединения. Пауза
-/// расходуется один раз; последующие публикации той же пары идут сразу.
+/// Пауза расходуется один раз и снимается при удалении наблюдателя.
 #[cfg(feature = "testkit")]
 pub struct LimitsSnapshotPause {
     pauses: LimitsSnapshotPauses,
-    key: (String, String),
+    key: LimitsSnapshotPauseKey,
     slot: Arc<LimitsSnapshotPauseSlot>,
 }
 
@@ -195,8 +196,8 @@ pub(crate) struct LimitsSnapshotPauses(LimitsSnapshotPauseMap);
 
 #[cfg(feature = "testkit")]
 impl LimitsSnapshotPauses {
-    fn arm(&self, provider: &str, account: &str) -> LimitsSnapshotPause {
-        let key = (provider.to_owned(), account.to_owned());
+    fn arm(&self, machine: Option<Uuid>, provider: &str, account: &str) -> LimitsSnapshotPause {
+        let key = (machine, provider.to_owned(), account.to_owned());
         let slot = Arc::new(LimitsSnapshotPauseSlot::default());
         let previous = self
             .0
@@ -214,14 +215,19 @@ impl LimitsSnapshotPauses {
         }
     }
 
-    fn take(&self, provider: &str, account: &str) -> Option<Arc<LimitsSnapshotPauseSlot>> {
+    fn take(
+        &self,
+        machine: Option<Uuid>,
+        provider: &str,
+        account: &str,
+    ) -> Option<Arc<LimitsSnapshotPauseSlot>> {
         self.0
             .lock()
             .expect("limits snapshot pauses lock")
-            .remove(&(provider.to_owned(), account.to_owned()))
+            .remove(&(machine, provider.to_owned(), account.to_owned()))
     }
 
-    fn remove(&self, key: &(String, String), slot: &Arc<LimitsSnapshotPauseSlot>) {
+    fn remove(&self, key: &LimitsSnapshotPauseKey, slot: &Arc<LimitsSnapshotPauseSlot>) {
         let mut pauses = self.0.lock().expect("limits snapshot pauses lock");
         if pauses
             .get(key)
@@ -241,7 +247,7 @@ impl crate::session::Registry {
         provider: &str,
         account: &str,
     ) -> LimitsSnapshotPause {
-        self.limits_snapshot_pauses.arm(provider, account)
+        self.limits_snapshot_pauses.arm(None, provider, account)
     }
 
     /// Точка входа реальной публикации: забирает паузу ровно один раз.
@@ -250,10 +256,44 @@ impl crate::session::Registry {
         provider: &str,
         account: &str,
     ) {
-        let Some(slot) = self.limits_snapshot_pauses.take(provider, account) else {
-            return;
-        };
-        slot.enter().await;
+        if let Some(slot) = self.limits_snapshot_pauses.take(None, provider, account) {
+            slot.enter().await;
+        }
+    }
+
+    /// Одноразовая пауза перед выбором пути публикации для машины и пары.
+    pub fn testkit_pause_limits_snapshot_decision(
+        &self,
+        machine: Uuid,
+        provider: &str,
+        account: &str,
+    ) -> LimitsSnapshotPause {
+        self.limits_snapshot_pauses
+            .arm(Some(machine), provider, account)
+    }
+
+    pub(crate) async fn testkit_pause_at_limits_snapshot_decision(
+        &self,
+        machine: Uuid,
+        provider: &str,
+        account: &str,
+    ) {
+        if let Some(slot) = self
+            .limits_snapshot_pauses
+            .take(Some(machine), provider, account)
+        {
+            slot.enter().await;
+        }
+    }
+
+    /// Поколение и ожидание синхронизации на одном живом соединении.
+    pub fn testkit_report_sync_state(
+        &self,
+        machine: Uuid,
+        connection: Uuid,
+    ) -> Option<(u64, bool)> {
+        let scope = self.live_connection_scope(machine, connection)?;
+        Some((scope.report_generation, scope.report_sync_pending))
     }
 }
 
