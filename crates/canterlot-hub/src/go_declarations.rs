@@ -9,10 +9,12 @@ use std::collections::BTreeMap;
 
 use canterlot_proto::go_declarations::valid_declarations;
 use canterlot_proto::limits::valid_account;
-use canterlot_proto::worker::v1::{GoDeclarations, GoSourceState};
+use canterlot_proto::worker::v1::{GoCatalogState, GoDeclarations, GoNativeCatalog, GoSourceState};
 use chrono::{DateTime, Utc};
 use sqlx::PgConnection;
 use uuid::Uuid;
+
+use crate::session::Registry;
 
 /// Закрытое состояние источника для опроса: только `ready` пускает опрос.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -888,6 +890,181 @@ pub async fn load_source_in_tx(
             })
         },
     ))
+}
+
+/// Описательный кандидат запуска: нативные и v1-источник закрепления раздельно.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeCatalogCandidate {
+    pub profile_name: String,
+    pub harness: String,
+    pub native_profile_id: Uuid,
+    pub native_revision: Uuid,
+    pub usage_source: String,
+    pub source_profile_id: Uuid,
+    pub source_binding_revision: Uuid,
+    pub account_revision: i64,
+    pub models: Vec<GoLaunchModel>,
+}
+
+async fn current_owner_and_restore_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    machine_id: Uuid,
+    restore_generation: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let owner: Option<Uuid> = sqlx::query_scalar("select owner_id from machines where id=$1")
+        .bind(machine_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    if owner != Some(owner_id) {
+        return Ok(false);
+    }
+    let current = load_installation_restore_generation_in_tx(&mut *conn).await?;
+    Ok(current == Some(restore_generation))
+}
+
+/// Прочитать проверенный типизированный снимок нативного каталога ровно для
+/// живого согласованного управляющего соединения и текущих владельца и
+/// поколения восстановления. Явный пустой снимок остаётся `Some(empty)`;
+/// отсутствие, негодность, несогласованность или ожидание отчёта — `None`.
+pub async fn load_current_native_catalog_in_tx(
+    conn: &mut PgConnection,
+    registry: &Registry,
+    owner_id: Uuid,
+    machine_id: Uuid,
+    connection_id: Uuid,
+    restore_generation: Uuid,
+) -> Result<Option<GoNativeCatalog>, sqlx::Error> {
+    let Some(before) =
+        registry.native_catalog_snapshot(owner_id, machine_id, connection_id, restore_generation)
+    else {
+        return Ok(None);
+    };
+    if !current_owner_and_restore_in_tx(&mut *conn, owner_id, machine_id, restore_generation)
+        .await?
+    {
+        return Ok(None);
+    }
+    let Some(after) =
+        registry.native_catalog_snapshot(owner_id, machine_id, connection_id, restore_generation)
+    else {
+        return Ok(None);
+    };
+    if after.report_generation != before.report_generation
+        || !canterlot_proto::go_native_catalog::valid_native_catalog(&after.catalog)
+    {
+        return Ok(None);
+    }
+    Ok(Some(after.catalog))
+}
+
+/// Разрешить один профиль нативного снимка в описательного кандидата: только
+/// при готовности и нативного профиля, и его источника v1 из того же живого
+/// отчёта. Идентификаторы и ревизии native и source возвращаются раздельно, без
+/// подмены равенства v1, прав запуска или оплаты.
+pub async fn resolve_native_candidate_in_tx(
+    conn: &mut PgConnection,
+    registry: &Registry,
+    owner_id: Uuid,
+    machine_id: Uuid,
+    connection_id: Uuid,
+    restore_generation: Uuid,
+    profile_name: &str,
+) -> Result<Option<NativeCatalogCandidate>, sqlx::Error> {
+    let Some(before) =
+        registry.native_catalog_snapshot(owner_id, machine_id, connection_id, restore_generation)
+    else {
+        return Ok(None);
+    };
+    if !canterlot_proto::go_native_catalog::valid_native_catalog(&before.catalog) {
+        return Ok(None);
+    }
+    let Some(entry) = before
+        .catalog
+        .entries
+        .iter()
+        .find(|entry| entry.profile_name == profile_name)
+        .cloned()
+    else {
+        return Ok(None);
+    };
+    if GoCatalogState::try_from(entry.catalog_state).ok() != Some(GoCatalogState::Ready) {
+        return Ok(None);
+    }
+    if !current_owner_and_restore_in_tx(&mut *conn, owner_id, machine_id, restore_generation)
+        .await?
+    {
+        return Ok(None);
+    }
+    let Some(source) = load_source_in_tx(
+        &mut *conn,
+        owner_id,
+        machine_id,
+        connection_id,
+        restore_generation,
+        &entry.usage_source,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    if source.source_state != SourceState::Ready {
+        return Ok(None);
+    }
+    if !current_owner_and_restore_in_tx(&mut *conn, owner_id, machine_id, restore_generation)
+        .await?
+    {
+        return Ok(None);
+    }
+    let Some(after) =
+        registry.native_catalog_snapshot(owner_id, machine_id, connection_id, restore_generation)
+    else {
+        return Ok(None);
+    };
+    if after.report_generation != before.report_generation {
+        return Ok(None);
+    }
+    let Some(after_entry) = after
+        .catalog
+        .entries
+        .iter()
+        .find(|entry| entry.profile_name == profile_name)
+    else {
+        return Ok(None);
+    };
+    if after_entry != &entry {
+        return Ok(None);
+    }
+    if !canterlot_proto::go_declarations::canonical_uuid(&entry.native_profile_id)
+        || !canterlot_proto::go_declarations::canonical_uuid(&entry.native_revision)
+    {
+        return Ok(None);
+    }
+    let (Ok(native_profile_id), Ok(native_revision)) = (
+        Uuid::parse_str(&entry.native_profile_id),
+        Uuid::parse_str(&entry.native_revision),
+    ) else {
+        return Ok(None);
+    };
+    Ok(Some(NativeCatalogCandidate {
+        profile_name: entry.profile_name,
+        harness: entry.harness,
+        native_profile_id,
+        native_revision,
+        usage_source: entry.usage_source,
+        source_profile_id: source.profile_id,
+        source_binding_revision: source.binding_revision,
+        account_revision: source.account_revision,
+        models: entry
+            .models
+            .iter()
+            .map(|model| GoLaunchModel {
+                model: model.model.clone(),
+                efforts: model.efforts.clone(),
+                default_effort: model.default_effort.clone(),
+            })
+            .collect(),
+    }))
 }
 
 #[derive(sqlx::FromRow)]

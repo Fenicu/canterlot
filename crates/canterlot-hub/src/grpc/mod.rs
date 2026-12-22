@@ -97,6 +97,7 @@ pub const KNOWN_OPTIONAL_CAPABILITIES: &[&str] = &[
     crate::session::CAPABILITY_JOURNAL_SEAL_V1,
     crate::session::CAPABILITY_GOALS_V1,
     crate::session::CAPABILITY_GO_DECLARATIONS_V1,
+    crate::session::CAPABILITY_GO_NATIVE_CATALOG_V1,
     crate::memory::CAPABILITY_MEMORY_SCOPE_V1,
     crate::session::CAPABILITY_MCP_SERVERS_V1,
     crate::session::CAPABILITY_MCP_CONFIG_V1,
@@ -981,6 +982,13 @@ impl HubGrpc {
             })
             .map(|capability| (*capability).to_owned())
             .collect();
+        if !capabilities
+            .iter()
+            .any(|capability| capability == crate::session::CAPABILITY_GO_DECLARATIONS_V1)
+        {
+            capabilities
+                .retain(|capability| capability != crate::session::CAPABILITY_GO_NATIVE_CATALOG_V1);
+        }
         if self.go_usage_poll.is_some() {
             for capability in [
                 crate::session::CAPABILITY_GO_USAGE_POLL_V1,

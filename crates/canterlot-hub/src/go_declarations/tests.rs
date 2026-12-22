@@ -1,8 +1,8 @@
 use super::*;
 use canterlot_proto::go_declarations::{SCHEMA_VERSION, valid_declarations};
 use canterlot_proto::worker::v1::{
-    GoCatalogState, GoDeclarations, GoLaunchDeclaration,
-    GoSourceDeclaration as ProtoSourceDeclaration, GoSourceState,
+    GoCatalogState, GoDeclarations, GoLaunchDeclaration, GoLaunchModel, GoNativeCatalog,
+    GoNativeCatalogEntry, GoSourceDeclaration as ProtoSourceDeclaration, GoSourceState,
 };
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
@@ -1173,5 +1173,406 @@ async fn concurrent_replacement_reads_one_complete_launch_snapshot_for_single_an
         assert_eq!(old_set.models, vec![MODEL_PAID]);
         concurrent_replacement_case(&pool, plural, &old_set).await?;
     }
+    Ok(())
+}
+
+fn native_test_catalog(profile_name: &str, source: &str) -> GoNativeCatalog {
+    GoNativeCatalog {
+        schema_version: canterlot_proto::go_native_catalog::SCHEMA_VERSION,
+        entries: vec![GoNativeCatalogEntry {
+            profile_name: profile_name.into(),
+            harness: "pi".into(),
+            native_profile_id: Uuid::from_u128(0x4500_0000_0000_7000_8000_0000_0000_0060)
+                .to_string(),
+            native_revision: Uuid::from_u128(0x4500_0000_0000_7000_8000_0000_0000_0061).to_string(),
+            usage_source: source.into(),
+            catalog_state: GoCatalogState::Ready as i32,
+            models: vec![GoLaunchModel {
+                model: MODEL_PAID.into(),
+                efforts: vec!["medium".into(), "high".into()],
+                default_effort: "medium".into(),
+            }],
+        }],
+    }
+}
+
+async fn finish_native_scope_sync(
+    registry: &crate::session::Registry,
+    machine: Uuid,
+    connection: Uuid,
+) -> u64 {
+    let scope = registry
+        .live_connection_scope(machine, connection)
+        .expect("live scope");
+    assert!(scope.report_sync_pending);
+    let generation = scope.report_generation;
+    let scopes = scope.report_scopes.clone().unwrap_or_default();
+    let finished = registry
+        .finish_report_scope_update_and_send(machine, connection, generation, &scopes, Vec::new())
+        .await;
+    assert!(matches!(finished, crate::session::SnapshotFinish::Sent(0)));
+    generation
+}
+
+#[tokio::test]
+async fn native_reader_and_resolution_require_same_live_committed_report() -> TestResult {
+    let pool = crate::testkit::db().await;
+    seed(&pool).await?;
+    let registry = crate::session::Registry::new(Default::default());
+    let capabilities = vec![
+        "pilot_v1".to_owned(),
+        crate::session::CAPABILITY_GO_DECLARATIONS_V1.to_owned(),
+        crate::session::CAPABILITY_GO_NATIVE_CATALOG_V1.to_owned(),
+    ];
+    let (_lease, _commands) = registry.register(MACHINE_A, CONN_A, Vec::new()).unwrap();
+    registry.mark_accepted(MACHINE_A, CONN_A, &capabilities);
+    let origin = crate::machine_info::ReportOrigin {
+        connection_id: Some(CONN_A),
+        registry: Some(registry.clone()),
+    };
+    let native = native_test_catalog("native-main", "go-primary");
+    assert!(canterlot_proto::go_native_catalog::valid_native_catalog(
+        &native
+    ));
+    let mut report = report_with(Some(snapshot(false)));
+    report.go_native_catalog = Some(native.clone());
+    crate::machine_info::apply_report_with_origin(
+        &pool,
+        OWNER,
+        MACHINE_A,
+        &report,
+        &capabilities,
+        Uuid::now_v7(),
+        origin.clone(),
+    )
+    .await?;
+
+    let mut conn = pool.acquire().await?;
+    assert!(
+        load_current_native_catalog_in_tx(&mut conn, &registry, OWNER, MACHINE_A, CONN_A, RESTORE)
+            .await?
+            .is_none(),
+        "evidence must stay hidden while report sync is pending"
+    );
+    assert!(
+        resolve_native_candidate_in_tx(
+            &mut conn,
+            &registry,
+            OWNER,
+            MACHINE_A,
+            CONN_A,
+            RESTORE,
+            "native-main",
+        )
+        .await?
+        .is_none()
+    );
+    drop(conn);
+
+    let generation = finish_native_scope_sync(&registry, MACHINE_A, CONN_A).await;
+    let mut conn = pool.acquire().await?;
+    assert_eq!(
+        load_current_native_catalog_in_tx(&mut conn, &registry, OWNER, MACHINE_A, CONN_A, RESTORE)
+            .await?,
+        Some(native.clone())
+    );
+    let candidate = resolve_native_candidate_in_tx(
+        &mut conn,
+        &registry,
+        OWNER,
+        MACHINE_A,
+        CONN_A,
+        RESTORE,
+        "native-main",
+    )
+    .await?
+    .expect("ready candidate");
+    assert_eq!(
+        candidate.native_profile_id,
+        Uuid::from_u128(0x4500_0000_0000_7000_8000_0000_0000_0060)
+    );
+    assert_eq!(
+        candidate.native_revision,
+        Uuid::from_u128(0x4500_0000_0000_7000_8000_0000_0000_0061)
+    );
+    assert_eq!(candidate.source_profile_id, PROFILE_A);
+    assert_eq!(candidate.source_binding_revision, REVISION_A);
+    assert!(candidate.account_revision > 0);
+    assert_eq!(candidate.harness, "pi");
+    assert_eq!(candidate.usage_source, "go-primary");
+    assert_eq!(candidate.models.len(), 1);
+    assert_eq!(candidate.models[0].model, MODEL_PAID);
+    drop(conn);
+
+    let pending = registry
+        .begin_report_apply(MACHINE_A, CONN_A)
+        .expect("live apply token");
+    let mut conn = pool.acquire().await?;
+    assert!(
+        load_current_native_catalog_in_tx(&mut conn, &registry, OWNER, MACHINE_A, CONN_A, RESTORE)
+            .await?
+            .is_none(),
+        "evidence must stay hidden while report apply is pending"
+    );
+    assert!(
+        resolve_native_candidate_in_tx(
+            &mut conn,
+            &registry,
+            OWNER,
+            MACHINE_A,
+            CONN_A,
+            RESTORE,
+            "native-main",
+        )
+        .await?
+        .is_none()
+    );
+    drop(conn);
+    registry.finish_report_apply(MACHINE_A, CONN_A, pending);
+    let mut conn = pool.acquire().await?;
+    assert_eq!(
+        load_current_native_catalog_in_tx(&mut conn, &registry, OWNER, MACHINE_A, CONN_A, RESTORE)
+            .await?,
+        Some(native.clone()),
+        "an aborted newer apply must not erase the committed snapshot"
+    );
+    drop(conn);
+
+    // Новый отчёт с прежними метками поднимает поколение и снова скрывает
+    // доказательства до окончания синхронизации.
+    crate::machine_info::apply_report_with_origin(
+        &pool,
+        OWNER,
+        MACHINE_A,
+        &report,
+        &capabilities,
+        Uuid::now_v7(),
+        origin.clone(),
+    )
+    .await?;
+    let mut conn = pool.acquire().await?;
+    assert!(
+        load_current_native_catalog_in_tx(&mut conn, &registry, OWNER, MACHINE_A, CONN_A, RESTORE)
+            .await?
+            .is_none()
+    );
+    drop(conn);
+    let next_generation = finish_native_scope_sync(&registry, MACHINE_A, CONN_A).await;
+    assert_eq!(next_generation, generation + 1);
+    let mut conn = pool.acquire().await?;
+    assert_eq!(
+        load_current_native_catalog_in_tx(&mut conn, &registry, OWNER, MACHINE_A, CONN_A, RESTORE)
+            .await?,
+        Some(native.clone())
+    );
+    assert!(
+        resolve_native_candidate_in_tx(
+            &mut conn,
+            &registry,
+            OWNER,
+            MACHINE_A,
+            CONN_A,
+            RESTORE,
+            "native-main",
+        )
+        .await?
+        .is_some()
+    );
+    drop(conn);
+
+    let empty = canterlot_proto::go_native_catalog::empty_native_catalog();
+    let mut empty_report = report_with(Some(snapshot(false)));
+    empty_report.go_native_catalog = Some(empty.clone());
+    crate::machine_info::apply_report_with_origin(
+        &pool,
+        OWNER,
+        MACHINE_A,
+        &empty_report,
+        &capabilities,
+        Uuid::now_v7(),
+        origin.clone(),
+    )
+    .await?;
+    finish_native_scope_sync(&registry, MACHINE_A, CONN_A).await;
+    let mut conn = pool.acquire().await?;
+    assert_eq!(
+        load_current_native_catalog_in_tx(&mut conn, &registry, OWNER, MACHINE_A, CONN_A, RESTORE)
+            .await?,
+        Some(empty)
+    );
+    assert!(
+        resolve_native_candidate_in_tx(
+            &mut conn,
+            &registry,
+            OWNER,
+            MACHINE_A,
+            CONN_A,
+            RESTORE,
+            "native-main",
+        )
+        .await?
+        .is_none()
+    );
+    drop(conn);
+
+    // Смена поколения восстановления и владельца должна проверяться по базе.
+    crate::machine_info::apply_report_with_origin(
+        &pool,
+        OWNER,
+        MACHINE_A,
+        &report,
+        &capabilities,
+        Uuid::now_v7(),
+        origin.clone(),
+    )
+    .await?;
+    finish_native_scope_sync(&registry, MACHINE_A, CONN_A).await;
+    sqlx::query("update installation set restore_generation=$1")
+        .bind(RESTORE_2)
+        .execute(&pool)
+        .await?;
+    let mut conn = pool.acquire().await?;
+    assert!(
+        load_current_native_catalog_in_tx(&mut conn, &registry, OWNER, MACHINE_A, CONN_A, RESTORE)
+            .await?
+            .is_none()
+    );
+    assert!(
+        load_current_native_catalog_in_tx(
+            &mut conn, &registry, OWNER, MACHINE_A, CONN_A, RESTORE_2
+        )
+        .await?
+        .is_none()
+    );
+    drop(conn);
+    crate::machine_info::apply_report_with_origin(
+        &pool,
+        OWNER,
+        MACHINE_A,
+        &report,
+        &capabilities,
+        Uuid::now_v7(),
+        origin.clone(),
+    )
+    .await?;
+    finish_native_scope_sync(&registry, MACHINE_A, CONN_A).await;
+    let mut conn = pool.acquire().await?;
+    assert_eq!(
+        load_current_native_catalog_in_tx(
+            &mut conn, &registry, OWNER, MACHINE_A, CONN_A, RESTORE_2
+        )
+        .await?,
+        Some(native.clone())
+    );
+    sqlx::query("update machines set owner_id=$2 where id=$1")
+        .bind(MACHINE_A)
+        .bind(OTHER_OWNER)
+        .execute(&pool)
+        .await?;
+    assert!(
+        load_current_native_catalog_in_tx(
+            &mut conn, &registry, OWNER, MACHINE_A, CONN_A, RESTORE_2
+        )
+        .await?
+        .is_none()
+    );
+    assert!(
+        load_current_native_catalog_in_tx(
+            &mut conn,
+            &registry,
+            OTHER_OWNER,
+            MACHINE_A,
+            CONN_A,
+            RESTORE_2
+        )
+        .await?
+        .is_none()
+    );
+    drop(conn);
+
+    // Замена соединения убирает прежние доказательства и не пускает отчёт
+    // старого соединения в новый слот.
+    registry.revoke(MACHINE_A, CONN_A);
+    assert!(
+        load_current_native_catalog_in_tx(
+            &mut *pool.acquire().await?,
+            &registry,
+            OTHER_OWNER,
+            MACHINE_A,
+            CONN_A,
+            RESTORE_2
+        )
+        .await?
+        .is_none()
+    );
+    let (_new_lease, _new_commands) = registry.register(MACHINE_A, CONN_B, Vec::new()).unwrap();
+    registry.mark_accepted(MACHINE_A, CONN_B, &capabilities);
+    assert!(
+        load_current_native_catalog_in_tx(
+            &mut *pool.acquire().await?,
+            &registry,
+            OTHER_OWNER,
+            MACHINE_A,
+            CONN_B,
+            RESTORE_2
+        )
+        .await?
+        .is_none()
+    );
+    let stale_origin = crate::machine_info::ReportOrigin {
+        connection_id: Some(CONN_A),
+        registry: Some(registry.clone()),
+    };
+    let released = crate::machine_info::apply_report_with_origin(
+        &pool,
+        OTHER_OWNER,
+        MACHINE_A,
+        &report,
+        &capabilities,
+        Uuid::now_v7(),
+        stale_origin,
+    )
+    .await?;
+    assert!(released.is_empty());
+    assert!(
+        load_current_native_catalog_in_tx(
+            &mut *pool.acquire().await?,
+            &registry,
+            OTHER_OWNER,
+            MACHINE_A,
+            CONN_B,
+            RESTORE_2
+        )
+        .await?
+        .is_none()
+    );
+    let fresh_origin = crate::machine_info::ReportOrigin {
+        connection_id: Some(CONN_B),
+        registry: Some(registry.clone()),
+    };
+    crate::machine_info::apply_report_with_origin(
+        &pool,
+        OTHER_OWNER,
+        MACHINE_A,
+        &report,
+        &capabilities,
+        Uuid::now_v7(),
+        fresh_origin,
+    )
+    .await?;
+    finish_native_scope_sync(&registry, MACHINE_A, CONN_B).await;
+    let mut conn = pool.acquire().await?;
+    assert_eq!(
+        load_current_native_catalog_in_tx(
+            &mut conn,
+            &registry,
+            OTHER_OWNER,
+            MACHINE_A,
+            CONN_B,
+            RESTORE_2
+        )
+        .await?,
+        Some(native)
+    );
     Ok(())
 }

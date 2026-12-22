@@ -257,12 +257,13 @@ struct ReportApplyGuard {
     registry: Registry,
     machine_id: Uuid,
     connection_id: Uuid,
+    token: u64,
 }
 
 impl Drop for ReportApplyGuard {
     fn drop(&mut self) {
         self.registry
-            .finish_report_apply(self.machine_id, self.connection_id);
+            .finish_report_apply(self.machine_id, self.connection_id, self.token);
     }
 }
 
@@ -307,26 +308,50 @@ pub async fn apply_report_with_origin(
     let go_declarations_supported = capabilities
         .iter()
         .any(|capability| capability == crate::session::CAPABILITY_GO_DECLARATIONS_V1);
+    let go_native_catalog_supported = go_declarations_supported
+        && capabilities
+            .iter()
+            .any(|capability| capability == crate::session::CAPABILITY_GO_NATIVE_CATALOG_V1);
     let origin_connection_id = origin.connection_id;
     let origin_registry = origin.registry;
     let published_registry = origin_registry.clone();
-    let apply_guard =
-        published_registry
-            .as_ref()
-            .zip(origin_connection_id)
-            .map(|(registry, connection_id)| {
-                registry.begin_report_apply(machine_id, connection_id);
-                ReportApplyGuard {
-                    registry: registry.clone(),
-                    machine_id,
-                    connection_id,
-                }
-            });
+    let apply_token = published_registry
+        .as_ref()
+        .zip(origin_connection_id)
+        .and_then(|(registry, connection_id)| {
+            registry.begin_report_apply(machine_id, connection_id)
+        });
+    let apply_guard = match (
+        published_registry.as_ref(),
+        origin_connection_id,
+        apply_token,
+    ) {
+        (Some(registry), Some(connection_id), Some(token)) => Some(ReportApplyGuard {
+            registry: registry.clone(),
+            machine_id,
+            connection_id,
+            token,
+        }),
+        _ => None,
+    };
     let mut report = report.clone();
     replace_nul(&mut report);
-    let result = crate::db::in_tx::<(Vec<Uuid>, bool, Vec<(String, String)>), sqlx::Error, _>(
-        pool,
-        move |conn| {
+    // Негодное необязательное поле не мешает обычному отчёту и v1; без
+    // согласования обеих возможностей доказательство не публикуется вовсе.
+    let native_catalog = if go_native_catalog_supported {
+        report
+            .go_native_catalog
+            .as_ref()
+            .filter(|catalog| canterlot_proto::go_native_catalog::valid_native_catalog(catalog))
+            .cloned()
+    } else {
+        None
+    };
+    let result = crate::db::in_tx::<
+        (Vec<Uuid>, bool, Vec<(String, String)>, Option<Uuid>),
+        sqlx::Error,
+        _,
+    >(pool, move |conn| {
         Box::pin(async move {
     crate::conversations::lock_owner(&mut *conn, owner_id).await?;
     machine(&mut *conn, owner_id, machine_id).await?;
@@ -335,15 +360,15 @@ pub async fn apply_report_with_origin(
             .is_some_and(|connection_id| registry.connection_id(machine_id) != Some(connection_id))
     {
         // Старый поток управления не переписывает состояние после принятия нового.
-        return Ok((Vec::new(), false, Vec::new()));
+        return Ok((Vec::new(), false, Vec::new(), None));
     }
     let now = Utc::now();
     let mut previous_declared_accounts: Vec<String> = Vec::new();
     let mut previous_source_signature: Vec<(String, Uuid, Uuid, String, i64)> = Vec::new();
     let mut previous_launch_signature: Vec<(String, String, Uuid, Uuid, String, i64)> = Vec::new();
-    if let Some(restore_generation) =
-        crate::go_declarations::load_installation_restore_generation_in_tx(&mut *conn).await?
-    {
+    let restore_generation =
+        crate::go_declarations::load_installation_restore_generation_in_tx(&mut *conn).await?;
+    if let Some(restore_generation) = restore_generation {
         previous_declared_accounts = sqlx::query_scalar(
             "select s.account from go_profile_sources s join machines m on m.id=s.machine_id
               where m.owner_id=$1 and s.machine_id=$2 order by s.account",
@@ -899,13 +924,24 @@ pub async fn apply_report_with_origin(
         released,
         poll_changed || declarations_changed,
         report_scopes,
+        restore_generation,
     ))
         })
     })
     .await?;
     if let (Some(registry), Some(connection_id)) = (&published_registry, origin_connection_id) {
         let _ = registry
-            .set_report_scope(machine_id, connection_id, result.2)
+            .set_report_scope(
+                machine_id,
+                connection_id,
+                apply_token,
+                result.2,
+                crate::session::ReportScopePublication {
+                    owner_id,
+                    restore_generation: result.3,
+                    native_catalog,
+                },
+            )
             .await;
     }
     drop(apply_guard);

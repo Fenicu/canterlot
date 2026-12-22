@@ -14,11 +14,12 @@ use canterlot_proto::{
         MAX_WORKDIR_SUGGESTIONS, valid_session_catalog_name,
     },
     worker::v1::{
-        CancelOpenCodeLogin, ClaudeHistories, ClaudeHistory, ControlDown, ListClaudeHistories,
-        McpConfigRequest, McpConfigResult, McpServersOverview, OpenCodeCatalogOverview,
-        OpenCodeModelFilter, ProbePath, ReadOwnerInstructions, RequestMcpServers,
-        RequestOpenCodeCatalog, RequestOpenCodeLogin, RequestSessionCatalog, SessionCatalogReply,
-        SessionCatalogStatus, SuggestWorkdirs, WorkdirSuggestions, control_down,
+        CancelOpenCodeLogin, ClaudeHistories, ClaudeHistory, ControlDown, GoNativeCatalog,
+        ListClaudeHistories, McpConfigRequest, McpConfigResult, McpServersOverview,
+        OpenCodeCatalogOverview, OpenCodeModelFilter, ProbePath, ReadOwnerInstructions,
+        RequestMcpServers, RequestOpenCodeCatalog, RequestOpenCodeLogin, RequestSessionCatalog,
+        SessionCatalogReply, SessionCatalogStatus, SuggestWorkdirs, WorkdirSuggestions,
+        control_down,
     },
 };
 use chrono::{DateTime, Utc};
@@ -68,6 +69,9 @@ pub const CAPABILITY_GOALS_V1: &str = canterlot_proto::goals::CAPABILITY_GOALS_V
 /// Отчёт машины несёт объявления именованных профилей Go.
 pub const CAPABILITY_GO_DECLARATIONS_V1: &str =
     canterlot_proto::go_declarations::CAPABILITY_GO_DECLARATIONS_V1;
+/// Отчёт машины несёт нативный каталог подготовленных локальных профилей Go.
+pub const CAPABILITY_GO_NATIVE_CATALOG_V1: &str =
+    canterlot_proto::go_native_catalog::CAPABILITY_GO_NATIVE_CATALOG_V1;
 
 pub const CAPABILITY_EXEC_V1: &str = "exec_v1";
 pub const CAPABILITY_WORKDIR_SUGGEST_V1: &str = "workdir_suggest_v1";
@@ -252,6 +256,37 @@ struct SessionEntry {
     report_dirty_next: u64,
     /// Пары, изменённые во время текущей синхронизации, с номером изменения.
     report_dirty_pairs: BTreeMap<(String, String), u64>,
+    /// Очередная попытка применения отчёта в этом живом соединении.
+    report_apply_next: u64,
+    /// Применения отчёта, ещё не завершившиеся (включая отменённые и устаревшие).
+    report_apply_active: BTreeSet<u64>,
+    /// Токен последнего отчёта, опубликовавшего область лимитов.
+    report_scope_apply_token: u64,
+    /// Последний живой снимок нативного каталога Go ровно для этого соединения.
+    native_catalog: Option<NativeCatalogSnapshot>,
+}
+
+#[derive(Clone)]
+struct NativeCatalogSnapshot {
+    owner_id: Uuid,
+    restore_generation: Uuid,
+    report_generation: u64,
+    catalog: GoNativeCatalog,
+}
+
+/// Снимок живого нативного каталога с поколением зафиксированного отчёта.
+#[derive(Clone)]
+pub(crate) struct NativeCatalogRead {
+    pub report_generation: u64,
+    pub catalog: GoNativeCatalog,
+}
+
+/// Данные публикации области отчёта: владелец, поколение восстановления и
+/// проверенный необязательный нативный каталог.
+pub(crate) struct ReportScopePublication {
+    pub owner_id: Uuid,
+    pub restore_generation: Option<Uuid>,
+    pub native_catalog: Option<GoNativeCatalog>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -852,55 +887,138 @@ impl Registry {
     }
 
     /// Отчёт начал транзакцию: область ещё не подтверждена фиксацией.
-    pub(crate) fn begin_report_apply(&self, machine_id: Uuid, connection_id: Uuid) {
-        let mut entries = self.entries.lock().expect("session registry lock");
-        if let Some(entry) = entries.get_mut(&machine_id).filter(|entry| {
-            entry.info.connection_id == connection_id
-                && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
-                && !entry.cancel.is_cancelled()
-        }) {
-            entry.report_apply_pending = true;
-        }
-    }
-
-    pub(crate) fn finish_report_apply(&self, machine_id: Uuid, connection_id: Uuid) {
-        let mut entries = self.entries.lock().expect("session registry lock");
-        if let Some(entry) = entries.get_mut(&machine_id).filter(|entry| {
-            entry.info.connection_id == connection_id
-                && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
-                && !entry.cancel.is_cancelled()
-        }) {
-            entry.report_apply_pending = false;
-        }
-    }
-
-    /// Запоминает подтверждённую текущим отчётом область ровно на этом соединении.
-    /// Смена отчёта заменяет набор целиком; чужое соединение его не переписывает.
-    pub(crate) async fn set_report_scope(
-        &self,
-        machine_id: Uuid,
-        connection_id: Uuid,
-        scopes: Vec<(String, String)>,
-    ) -> Option<u64> {
-        let _gate = self.lock_authority(machine_id, connection_id).await?;
+    pub(crate) fn begin_report_apply(&self, machine_id: Uuid, connection_id: Uuid) -> Option<u64> {
         let mut entries = self.entries.lock().expect("session registry lock");
         let entry = entries.get_mut(&machine_id).filter(|entry| {
             entry.info.connection_id == connection_id
                 && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
                 && !entry.cancel.is_cancelled()
         })?;
+        entry.report_apply_next = entry.report_apply_next.saturating_add(1);
+        let token = entry.report_apply_next;
+        entry.report_apply_active.insert(token);
+        entry.report_apply_pending = true;
+        Some(token)
+    }
+
+    pub(crate) fn finish_report_apply(&self, machine_id: Uuid, connection_id: Uuid, token: u64) {
+        let mut entries = self.entries.lock().expect("session registry lock");
+        if let Some(entry) = entries.get_mut(&machine_id).filter(|entry| {
+            entry.info.connection_id == connection_id
+                && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
+                && !entry.cancel.is_cancelled()
+        }) {
+            entry.report_apply_active.remove(&token);
+            entry.report_apply_pending = !entry.report_apply_active.is_empty();
+        }
+    }
+
+    fn native_catalog_negotiated(entry: &SessionEntry) -> bool {
+        entry
+            .capabilities
+            .iter()
+            .any(|capability| capability == CAPABILITY_GO_NATIVE_CATALOG_V1)
+            && entry
+                .capabilities
+                .iter()
+                .any(|capability| capability == CAPABILITY_GO_DECLARATIONS_V1)
+    }
+
+    /// Запоминает подтверждённую текущим отчётом область ровно на этом соединении.
+    /// Смена отчёта заменяет набор целиком; чужое соединение его не переписывает.
+    /// Публикация нативного каталога входит в то же обновление и не живёт отдельно.
+    pub(crate) async fn set_report_scope(
+        &self,
+        machine_id: Uuid,
+        connection_id: Uuid,
+        apply_token: Option<u64>,
+        scopes: Vec<(String, String)>,
+        publication: ReportScopePublication,
+    ) -> Option<u64> {
+        let _gate = self.lock_authority(machine_id, connection_id).await?;
+        let token = apply_token?;
+        let mut entries = self.entries.lock().expect("session registry lock");
+        let entry = entries.get_mut(&machine_id).filter(|entry| {
+            entry.info.connection_id == connection_id
+                && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
+                && !entry.cancel.is_cancelled()
+        })?;
+        if !entry.report_apply_active.contains(&token)
+            || token <= entry.report_scope_apply_token
+            || entry
+                .report_apply_active
+                .iter()
+                .next_back()
+                .is_some_and(|latest| *latest > token)
+        {
+            return None;
+        }
+        entry.report_apply_active.remove(&token);
+        entry.report_scope_apply_token = token;
+        entry.report_apply_pending = !entry.report_apply_active.is_empty();
         entry.report_generation = entry.report_generation.saturating_add(1);
         let generation = entry.report_generation;
         entry.report_scopes = Some(scopes);
-        entry.report_apply_pending = false;
         entry.report_sync_pending = true;
         entry.report_dirty_pairs.clear();
         entry.legacy_go_snapshot_synced_generation = None;
         entry.legacy_go_snapshot_queued_generation = None;
+        entry.native_catalog = match (publication.restore_generation, publication.native_catalog) {
+            (Some(restore_generation), Some(catalog))
+                if Self::native_catalog_negotiated(entry)
+                    && canterlot_proto::go_native_catalog::valid_native_catalog(&catalog) =>
+            {
+                Some(NativeCatalogSnapshot {
+                    owner_id: publication.owner_id,
+                    restore_generation,
+                    report_generation: generation,
+                    catalog,
+                })
+            }
+            _ => None,
+        };
         entry
             .report_sync_watch
             .send_modify(|value| *value = value.wrapping_add(1));
         Some(generation)
+    }
+
+    /// Текущий проверенный снимок нативного каталога для точной живой области.
+    /// Замок реестра удерживается только на время чтения и не пересекает ожидание базы.
+    pub(crate) fn native_catalog_snapshot(
+        &self,
+        owner_id: Uuid,
+        machine_id: Uuid,
+        connection_id: Uuid,
+        restore_generation: Uuid,
+    ) -> Option<NativeCatalogRead> {
+        let mut entries = self.entries.lock().expect("session registry lock");
+        let entry = entries.get_mut(&machine_id)?;
+        if entry.info.connection_id != connection_id
+            || entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
+            || entry.cancel.is_cancelled()
+            || entry.report_apply_pending
+            || entry.report_sync_pending
+            || entry.report_scopes.is_none()
+            || !Self::native_catalog_negotiated(entry)
+        {
+            return None;
+        }
+        if self.refresh(entry) == Availability::Unavailable {
+            return None;
+        }
+        let snapshot = entry.native_catalog.as_ref()?;
+        if snapshot.owner_id != owner_id
+            || snapshot.restore_generation != restore_generation
+            || snapshot.report_generation != entry.report_generation
+            || !canterlot_proto::go_native_catalog::valid_native_catalog(&snapshot.catalog)
+        {
+            return None;
+        }
+        Some(NativeCatalogRead {
+            report_generation: snapshot.report_generation,
+            catalog: snapshot.catalog.clone(),
+        })
     }
 
     /// Ожидает окончания синхронизации текущего отчёта. Смена поколения будит
@@ -3250,6 +3368,10 @@ impl Registry {
             poll_meta: HashMap::new(),
             report_dirty_next: 0,
             report_dirty_pairs: BTreeMap::new(),
+            report_apply_next: 0,
+            report_apply_active: BTreeSet::new(),
+            report_scope_apply_token: 0,
+            native_catalog: None,
         };
         self.refresh(&mut entry);
         entries.insert(machine_id, entry);
@@ -4854,5 +4976,469 @@ mod tests {
         let outcome = waiting.await.expect("catalog task runs");
         assert_eq!(outcome, Err(SessionCatalogFailure::NoAnswer));
         assert!(registry.session_catalogs.lock().unwrap().is_empty());
+    }
+
+    fn native_catalog(model: &str) -> canterlot_proto::worker::v1::GoNativeCatalog {
+        canterlot_proto::worker::v1::GoNativeCatalog {
+            schema_version: canterlot_proto::go_native_catalog::SCHEMA_VERSION,
+            entries: vec![canterlot_proto::worker::v1::GoNativeCatalogEntry {
+                profile_name: "native-main".into(),
+                harness: "opencode".into(),
+                native_profile_id: Uuid::from_u128(30).to_string(),
+                native_revision: Uuid::from_u128(40).to_string(),
+                usage_source: "usage-main".into(),
+                catalog_state: canterlot_proto::worker::v1::GoCatalogState::Ready as i32,
+                models: vec![canterlot_proto::worker::v1::GoLaunchModel {
+                    model: model.into(),
+                    efforts: vec!["medium".into(), "high".into()],
+                    default_effort: "medium".into(),
+                }],
+            }],
+        }
+    }
+
+    fn native_caps() -> Vec<String> {
+        vec![
+            CAPABILITY_GO_DECLARATIONS_V1.to_owned(),
+            CAPABILITY_GO_NATIVE_CATALOG_V1.to_owned(),
+        ]
+    }
+
+    async fn publish_native(
+        registry: &Registry,
+        machine: Uuid,
+        connection: Uuid,
+        owner: Uuid,
+        restore: Uuid,
+        catalog: Option<canterlot_proto::worker::v1::GoNativeCatalog>,
+    ) -> Option<u64> {
+        let token = registry.begin_report_apply(machine, connection)?;
+        let generation = registry
+            .set_report_scope(
+                machine,
+                connection,
+                Some(token),
+                Vec::new(),
+                ReportScopePublication {
+                    owner_id: owner,
+                    restore_generation: Some(restore),
+                    native_catalog: catalog,
+                },
+            )
+            .await?;
+        let finished = registry
+            .finish_report_scope_update_and_send(machine, connection, generation, &[], Vec::new())
+            .await;
+        assert!(matches!(finished, SnapshotFinish::Sent(0)));
+        Some(generation)
+    }
+
+    #[tokio::test]
+    async fn native_catalog_evidence_is_scoped_pending_and_replaced() {
+        let registry = Registry::new(HubTimers::default());
+        let machine = Uuid::now_v7();
+        let connection = Uuid::now_v7();
+        let owner = Uuid::now_v7();
+        let restore = Uuid::now_v7();
+        let (_lease, _commands) = registry.register(machine, connection, vec![]).unwrap();
+        registry.mark_accepted(machine, connection, &native_caps());
+        assert!(
+            registry
+                .native_catalog_snapshot(owner, machine, connection, restore)
+                .is_none()
+        );
+
+        let first = native_catalog("opencode-go/deepseek-v4.1-flash");
+        let token = registry.begin_report_apply(machine, connection).unwrap();
+        let generation = registry
+            .set_report_scope(
+                machine,
+                connection,
+                Some(token),
+                Vec::new(),
+                ReportScopePublication {
+                    owner_id: owner,
+                    restore_generation: Some(restore),
+                    native_catalog: Some(first.clone()),
+                },
+            )
+            .await
+            .expect("report scope");
+        assert!(
+            registry
+                .native_catalog_snapshot(owner, machine, connection, restore)
+                .is_none(),
+            "evidence is hidden while report sync is pending"
+        );
+        let finished = registry
+            .finish_report_scope_update_and_send(machine, connection, generation, &[], Vec::new())
+            .await;
+        assert!(matches!(finished, SnapshotFinish::Sent(0)));
+        let read = registry
+            .native_catalog_snapshot(owner, machine, connection, restore)
+            .unwrap();
+        assert_eq!(read.report_generation, generation);
+        assert_eq!(read.catalog, first);
+
+        for (other_owner, other_machine, other_connection, other_restore) in [
+            (Uuid::now_v7(), machine, connection, restore),
+            (owner, Uuid::now_v7(), connection, restore),
+            (owner, machine, Uuid::now_v7(), restore),
+            (owner, machine, connection, Uuid::now_v7()),
+        ] {
+            assert!(
+                registry
+                    .native_catalog_snapshot(
+                        other_owner,
+                        other_machine,
+                        other_connection,
+                        other_restore
+                    )
+                    .is_none()
+            );
+        }
+        registry.mark_accepted(
+            machine,
+            connection,
+            &[CAPABILITY_GO_DECLARATIONS_V1.to_owned()],
+        );
+        assert!(
+            registry
+                .native_catalog_snapshot(owner, machine, connection, restore)
+                .is_none()
+        );
+        registry.mark_accepted(machine, connection, &native_caps());
+
+        let empty = canterlot_proto::go_native_catalog::empty_native_catalog();
+        let next = publish_native(
+            &registry,
+            machine,
+            connection,
+            owner,
+            restore,
+            Some(empty.clone()),
+        )
+        .await
+        .expect("explicit empty replaces");
+        assert_eq!(next, generation + 1);
+        let read = registry
+            .native_catalog_snapshot(owner, machine, connection, restore)
+            .unwrap();
+        assert_eq!(read.catalog, empty);
+
+        assert!(
+            publish_native(&registry, machine, connection, owner, restore, None)
+                .await
+                .is_some()
+        );
+        assert!(
+            registry
+                .native_catalog_snapshot(owner, machine, connection, restore)
+                .is_none()
+        );
+
+        let invalid = {
+            let mut invalid = first.clone();
+            invalid.entries.push(invalid.entries[0].clone());
+            assert!(!canterlot_proto::go_native_catalog::valid_native_catalog(
+                &invalid
+            ));
+            invalid
+        };
+        assert!(
+            publish_native(
+                &registry,
+                machine,
+                connection,
+                owner,
+                restore,
+                Some(invalid)
+            )
+            .await
+            .is_some()
+        );
+        assert!(
+            registry
+                .native_catalog_snapshot(owner, machine, connection, restore)
+                .is_none()
+        );
+
+        let token = registry.begin_report_apply(machine, connection).unwrap();
+        assert!(
+            registry
+                .set_report_scope(
+                    machine,
+                    connection,
+                    Some(token),
+                    Vec::new(),
+                    ReportScopePublication {
+                        owner_id: owner,
+                        restore_generation: None,
+                        native_catalog: Some(first.clone()),
+                    },
+                )
+                .await
+                .is_some()
+        );
+        let scope = registry.live_connection_scope(machine, connection).unwrap();
+        let finished = registry
+            .finish_report_scope_update_and_send(
+                machine,
+                connection,
+                scope.report_generation,
+                &[],
+                Vec::new(),
+            )
+            .await;
+        assert!(matches!(finished, SnapshotFinish::Sent(0)));
+        assert!(
+            registry
+                .native_catalog_snapshot(owner, machine, connection, restore)
+                .is_none()
+        );
+
+        publish_native(
+            &registry,
+            machine,
+            connection,
+            owner,
+            restore,
+            Some(first.clone()),
+        )
+        .await
+        .expect("restore evidence");
+        let pending = registry.begin_report_apply(machine, connection).unwrap();
+        assert!(
+            registry
+                .native_catalog_snapshot(owner, machine, connection, restore)
+                .is_none(),
+            "evidence is hidden while a report apply is pending"
+        );
+        registry.finish_report_apply(machine, connection, pending);
+        assert_eq!(
+            registry
+                .native_catalog_snapshot(owner, machine, connection, restore)
+                .map(|read| read.catalog),
+            Some(first)
+        );
+    }
+
+    #[tokio::test]
+    async fn native_catalog_publication_rejects_stale_cancelled_and_returned_work() {
+        let registry = Registry::new(HubTimers::default());
+        let machine = Uuid::now_v7();
+        let connection = Uuid::now_v7();
+        let owner = Uuid::now_v7();
+        let restore = Uuid::now_v7();
+        let (lease, _commands) = registry.register(machine, connection, vec![]).unwrap();
+        registry.mark_accepted(machine, connection, &native_caps());
+        let first = native_catalog("opencode-go/deepseek-v4.1-flash");
+        let second = native_catalog("opencode-go/subq-savant-1.4-free");
+
+        let older = registry.begin_report_apply(machine, connection).unwrap();
+        let newer = registry.begin_report_apply(machine, connection).unwrap();
+        assert!(
+            registry
+                .set_report_scope(
+                    machine,
+                    connection,
+                    Some(older),
+                    Vec::new(),
+                    ReportScopePublication {
+                        owner_id: owner,
+                        restore_generation: Some(restore),
+                        native_catalog: Some(first.clone()),
+                    },
+                )
+                .await
+                .is_none(),
+            "older completion cannot publish while a newer report is active"
+        );
+        let generation = registry
+            .set_report_scope(
+                machine,
+                connection,
+                Some(newer),
+                Vec::new(),
+                ReportScopePublication {
+                    owner_id: owner,
+                    restore_generation: Some(restore),
+                    native_catalog: Some(second.clone()),
+                },
+            )
+            .await
+            .expect("newer completion publishes");
+        let finished = registry
+            .finish_report_scope_update_and_send(machine, connection, generation, &[], Vec::new())
+            .await;
+        assert!(matches!(finished, SnapshotFinish::Sent(0)));
+        registry.finish_report_apply(machine, connection, older);
+        let read = registry
+            .native_catalog_snapshot(owner, machine, connection, restore)
+            .unwrap();
+        assert_eq!(read.catalog, second);
+        assert!(
+            registry
+                .set_report_scope(
+                    machine,
+                    connection,
+                    Some(older),
+                    Vec::new(),
+                    ReportScopePublication {
+                        owner_id: owner,
+                        restore_generation: Some(restore),
+                        native_catalog: Some(first.clone()),
+                    },
+                )
+                .await
+                .is_none()
+        );
+        let read = registry
+            .native_catalog_snapshot(owner, machine, connection, restore)
+            .unwrap();
+        assert_eq!(read.catalog, second);
+        assert_eq!(read.report_generation, generation);
+
+        let previous = registry.begin_report_apply(machine, connection).unwrap();
+        let generation = registry
+            .set_report_scope(
+                machine,
+                connection,
+                Some(previous),
+                Vec::new(),
+                ReportScopePublication {
+                    owner_id: owner,
+                    restore_generation: Some(restore),
+                    native_catalog: Some(first.clone()),
+                },
+            )
+            .await
+            .expect("replacement publishes");
+        let finished = registry
+            .finish_report_scope_update_and_send(machine, connection, generation, &[], Vec::new())
+            .await;
+        assert!(matches!(finished, SnapshotFinish::Sent(0)));
+        let _ = publish_native(
+            &registry,
+            machine,
+            connection,
+            owner,
+            restore,
+            Some(second.clone()),
+        )
+        .await
+        .expect("newer replacement");
+        assert!(
+            registry
+                .set_report_scope(
+                    machine,
+                    connection,
+                    Some(previous),
+                    Vec::new(),
+                    ReportScopePublication {
+                        owner_id: owner,
+                        restore_generation: Some(restore),
+                        native_catalog: Some(first.clone()),
+                    },
+                )
+                .await
+                .is_none(),
+            "an already completed older report cannot erase newer evidence"
+        );
+        assert_eq!(
+            registry
+                .native_catalog_snapshot(owner, machine, connection, restore)
+                .map(|read| read.catalog),
+            Some(second.clone())
+        );
+
+        let rolled_back = registry.begin_report_apply(machine, connection).unwrap();
+        registry.finish_report_apply(machine, connection, rolled_back);
+        assert!(
+            registry
+                .set_report_scope(
+                    machine,
+                    connection,
+                    Some(rolled_back),
+                    Vec::new(),
+                    ReportScopePublication {
+                        owner_id: owner,
+                        restore_generation: Some(restore),
+                        native_catalog: Some(first.clone()),
+                    },
+                )
+                .await
+                .is_none(),
+            "a rolled-back apply cannot publish later"
+        );
+        assert_eq!(
+            registry
+                .native_catalog_snapshot(owner, machine, connection, restore)
+                .map(|read| read.catalog),
+            Some(second)
+        );
+
+        let cancelled = registry.begin_report_apply(machine, connection).unwrap();
+        drop(lease);
+        assert!(
+            registry
+                .set_report_scope(
+                    machine,
+                    connection,
+                    Some(cancelled),
+                    Vec::new(),
+                    ReportScopePublication {
+                        owner_id: owner,
+                        restore_generation: Some(restore),
+                        native_catalog: Some(first.clone()),
+                    },
+                )
+                .await
+                .is_none()
+        );
+        assert!(
+            registry
+                .native_catalog_snapshot(owner, machine, connection, restore)
+                .is_none()
+        );
+
+        let replacement = Uuid::now_v7();
+        let (_replacement_lease, _replacement_commands) =
+            registry.register(machine, replacement, vec![]).unwrap();
+        registry.mark_accepted(
+            machine,
+            replacement,
+            &[CAPABILITY_GO_DECLARATIONS_V1.to_owned()],
+        );
+        assert!(
+            registry
+                .native_catalog_snapshot(owner, machine, replacement, restore)
+                .is_none()
+        );
+        let token = registry.begin_report_apply(machine, replacement).unwrap();
+        let generation = registry
+            .set_report_scope(
+                machine,
+                replacement,
+                Some(token),
+                Vec::new(),
+                ReportScopePublication {
+                    owner_id: owner,
+                    restore_generation: Some(restore),
+                    native_catalog: Some(first.clone()),
+                },
+            )
+            .await
+            .expect("scope still updates without native negotiation");
+        let finished = registry
+            .finish_report_scope_update_and_send(machine, replacement, generation, &[], Vec::new())
+            .await;
+        assert!(matches!(finished, SnapshotFinish::Sent(0)));
+        assert!(
+            registry
+                .native_catalog_snapshot(owner, machine, replacement, restore)
+                .is_none(),
+            "unnegotiated native snapshot is not evidence"
+        );
     }
 }
