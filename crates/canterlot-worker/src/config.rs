@@ -752,8 +752,8 @@ fn valid_go_root(root: &Path) -> bool {
     if !root.is_absolute() || root.file_name().is_none() {
         return false;
     }
-    // `Path::components` drops internal `.` segments, so the raw absolute path
-    // is checked segment by segment to reject `.` and `..` explicitly.
+    // `Path::components` отбрасывает внутренние сегменты `.`, поэтому сырой
+    // абсолютный путь проверяется посегментно, чтобы явно отклонить `.` и `..`.
     let bytes = root.as_os_str().as_encoded_bytes();
     let mut parts = bytes.split(|&byte| byte == b'/');
     if parts.next() != Some(b"".as_slice()) {
