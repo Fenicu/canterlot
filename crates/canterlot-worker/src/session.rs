@@ -1137,8 +1137,11 @@ pub struct Worker {
     login: std::sync::Arc<crate::adapter::opencode::login::Login>,
     catalog_retry_delays: Option<Vec<Duration>>,
     catalog_tasks: Vec<tokio::task::JoinHandle<()>>,
-    /// Фоновая задача нативного каталога текущего согласованного соединения.
-    native_catalog_task: Option<tokio::task::JoinHandle<()>>,
+    /// Общий на каталог данных предел блокирующих сверок нативного каталога.
+    native_catalog_runtime: std::sync::Arc<go_native::NativeCatalogRuntime>,
+    /// Фоновые задачи нативного каталога: старые перерабатываются без
+    /// ожидания блокирующей сверки на пути нового соединения.
+    native_catalog_tasks: Vec<tokio::task::JoinHandle<()>>,
     /// Уборка файлов секретов: живёт столько же, сколько менеджер исполнений.
     sweeper: Option<tokio::task::JoinHandle<()>>,
     lease: Option<crate::lease::server::LeaseServer>,
@@ -1458,7 +1461,8 @@ impl Worker {
             login: crate::adapter::opencode::login::Login::new(),
             catalog_retry_delays: None,
             catalog_tasks: Vec::new(),
-            native_catalog_task: None,
+            native_catalog_runtime: std::sync::Arc::new(go_native::NativeCatalogRuntime::new()),
+            native_catalog_tasks: Vec::new(),
             sweeper: None,
             lease: None,
             hub_link: Default::default(),
@@ -1659,7 +1663,8 @@ impl Worker {
         for task in tasks {
             let _ = task.await;
         }
-        if let Some(task) = self.native_catalog_task.take() {
+        let native_tasks = std::mem::take(&mut self.native_catalog_tasks);
+        for task in native_tasks {
             let _ = task.await;
         }
         // Зависший сбор метрик не должен держать ни переподключение, ни остановку:
@@ -2758,8 +2763,16 @@ impl Worker {
         boot_id: &str,
         live_since: &mut Option<Instant>,
     ) -> Result<(), WorkerError> {
-        if let Some(task) = self.native_catalog_task.take() {
-            let _ = task.await;
+        // Перерабатываем только уже завершённые задачи: живая блокирующая
+        // сверка в фоне не должна задерживать следующее соединение.
+        let mut index = 0;
+        while index < self.native_catalog_tasks.len() {
+            if self.native_catalog_tasks[index].is_finished() {
+                let task = self.native_catalog_tasks.swap_remove(index);
+                let _ = task.await;
+            } else {
+                index += 1;
+            }
         }
         self.prepare_named_go().await;
         if let Some(manager) = self.manager.as_ref() {
@@ -3048,22 +3061,14 @@ impl Worker {
         if native_enabled {
             let prober: std::sync::Arc<dyn go_native::NativeCatalogProber> =
                 std::sync::Arc::new(go_native::RealNativeCatalogProber);
-            match go_native::start_native_catalog(
+            let (guard, task) = go_native::start_native_catalog(
+                std::sync::Arc::clone(&self.native_catalog_runtime),
                 self.config.clone(),
                 self.catalogs.clone(),
                 prober,
-            )
-            .await
-            {
-                Some((guard, task)) => {
-                    self.native_catalog_task = Some(task);
-                    _native_catalog_guard = Some(guard);
-                }
-                None => tracing::warn!(
-                    kind = "go_native_catalog_over_capacity",
-                    "native Go profile catalog exceeds bounds; withholding snapshot"
-                ),
-            }
+            );
+            self.native_catalog_tasks.push(task);
+            _native_catalog_guard = Some(guard);
         }
         let named_go_authorization = self.named_go_authorization;
         let hub_records = data::HubRecords::from_capabilities(&accepted.capabilities);

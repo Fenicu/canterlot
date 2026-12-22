@@ -158,6 +158,19 @@ fn store_profiles(data_dir: &Path, store: &StoredStore) -> io::Result<()> {
 /// Повреждённый или недоступный для записи файл личностей не даёт выдавать
 /// временные идентификаторы: снимок остаётся пустым и все профили недоступны.
 pub fn reconcile_profiles(config: &WorkerConfig) -> Vec<NativeProfile> {
+    reconcile_profiles_guarded(config, &|| true)
+}
+
+/// То же, но с проверкой живости соединения перед тяжёлой работой и перед
+/// записью устойчивых личностей. Устаревшее завершение после отключения или
+/// смены эпохи не должно перезаписывать файл личностей и возвращать снимок.
+pub fn reconcile_profiles_guarded(
+    config: &WorkerConfig,
+    live: &(dyn Fn() -> bool + Sync),
+) -> Vec<NativeProfile> {
+    if !live() {
+        return Vec::new();
+    }
     let data_dir = &config.data_dir;
     let (mut stored, mut changed) = load_store(data_dir);
     let mut next = BTreeMap::new();
@@ -266,11 +279,19 @@ pub fn reconcile_profiles(config: &WorkerConfig) -> Vec<NativeProfile> {
         }
     }
 
-    if changed && store_profiles(data_dir, &stored).is_err() {
-        tracing::warn!(
-            kind = "go_native_profiles_store_failed",
-            "cannot persist local native profile identities; withholding native catalog"
-        );
+    if changed {
+        if !live() {
+            return Vec::new();
+        }
+        if store_profiles(data_dir, &stored).is_err() {
+            tracing::warn!(
+                kind = "go_native_profiles_store_failed",
+                "cannot persist local native profile identities; withholding native catalog"
+            );
+            return Vec::new();
+        }
+    }
+    if !live() {
         return Vec::new();
     }
     profiles.sort_by(|a, b| a.profile_name.cmp(&b.profile_name));
@@ -770,6 +791,49 @@ data_dir = "{}"
         let empty = canterlot_proto::go_native_catalog::empty_native_catalog();
         assert!(valid_native_catalog(&empty));
         assert!(empty.entries.is_empty());
+    }
+
+    #[test]
+    fn stale_reconcile_guard_skips_persisted_identity_write_and_result() {
+        let base = tempfile::tempdir().unwrap();
+        private_dir(base.path());
+        let data = base.path().join("data");
+        private_dir(&data);
+        let roots = base.path().join("roots");
+        private_dir(&roots);
+        let config = config_with(&roots, &data, &[("main", "opencode", "main", "go-main")]);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_for_thread = std::sync::Arc::clone(&calls);
+        let handle = std::thread::spawn(move || {
+            let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+            let release_rx = std::sync::Mutex::new(Some(release_rx));
+            let live = move || {
+                let call = calls_for_thread.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if call == 1 {
+                    if let Some(tx) = entered_tx.lock().unwrap().take() {
+                        tx.send(()).unwrap();
+                    }
+                    if let Some(rx) = release_rx.lock().unwrap().take() {
+                        rx.recv().unwrap();
+                    }
+                    false
+                } else {
+                    true
+                }
+            };
+            reconcile_profiles_guarded(&config, &live)
+        });
+        entered_rx.recv().unwrap();
+        release_tx.send(()).unwrap();
+        let profiles = handle.join().unwrap();
+        assert!(profiles.is_empty());
+        assert!(
+            !data.join(STORE_FILE).exists(),
+            "stale completion must not persist identities"
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[test]
