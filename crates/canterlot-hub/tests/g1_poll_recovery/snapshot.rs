@@ -2,6 +2,9 @@ use super::*;
 use sqlx::postgres::PgPoolOptions;
 use tracing_subscriber::prelude::*;
 
+#[path = "publication_decision.rs"]
+mod publication_decision;
+
 const SEED: u32 = 210;
 const NEW: u32 = 535;
 const OTHER: u32 = 740;
