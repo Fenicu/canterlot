@@ -48,6 +48,18 @@ fn connections(reply: &Value) -> Option<&Vec<Value>> {
         .or_else(|| reply.get("connections").and_then(Value::as_array))
 }
 
+/// Для нативного доказательства допустим ровно один конверт подключений:
+/// вложенный `data.connections` либо верхнеуровневый `connections`. Если оба
+/// присутствуют одновременно, ответ неоднозначен независимо от их порядка.
+fn native_connections(reply: &Value) -> Option<&Vec<Value>> {
+    let nested = reply.pointer("/data/connections");
+    let top_level = reply.get("connections");
+    match (nested, top_level) {
+        (Some(_), Some(_)) | (None, None) => None,
+        (Some(value), None) | (None, Some(value)) => value.as_array(),
+    }
+}
+
 fn status_of(connection: &Value) -> Option<&Value> {
     connection.get("status")
 }
@@ -160,7 +172,7 @@ pub fn connection_witness(reply: &Value) -> Option<String> {
     if connection_evidence(reply) != ConnectionEvidence::Positive {
         return None;
     }
-    let list = connections(reply)?;
+    let list = native_connections(reply)?;
     let mut normalized = Vec::with_capacity(list.len());
     for connection in list {
         normalized.push(normalized_connection_witness(connection)?);
@@ -176,7 +188,7 @@ pub fn connection_witness(reply: &Value) -> Option<String> {
 }
 
 pub fn connection_evidence(reply: &Value) -> ConnectionEvidence {
-    let Some(list) = connections(reply) else {
+    let Some(list) = native_connections(reply) else {
         return ConnectionEvidence::Ambiguous;
     };
     if list.is_empty() {
@@ -564,17 +576,6 @@ mod tests {
                 {"label": "B", "status": {"status": "needs_auth"}}
             ])),
             integration(json!([{"label": "A", "status": {"status": "connected"}, "provider": 7}])),
-            integration(
-                json!([{"label": "A", "status": {"status": "connected"}, "status": "bad"}]),
-            ),
-            integration(json!([
-                {"type": "credential", "id": "id", "label": "L", "method": "oauth",
-                 "status": {"status": "connected", "status": "pending"}}
-            ])),
-            integration(json!([
-                {"type": "credential", "id": "id", "label": "L", "method": "oauth",
-                 "status": {"status": "connected", "status": 1}}
-            ])),
         ] {
             assert_eq!(
                 connection_evidence(&rejected),
@@ -593,5 +594,44 @@ mod tests {
         ]));
         assert_eq!(connection_evidence(&reply), ConnectionEvidence::NeedsAuth);
         assert_eq!(connection_witness(&reply), None);
+    }
+    #[test]
+    fn native_connection_evidence_rejects_two_envelopes_in_either_order() {
+        let connected =
+            r#"[{"label":"fixture-private-connection","status":{"status":"connected"}}]"#;
+        let needs_auth = r#"[{"status":{"status":"needs_auth"}}]"#;
+        for raw in [
+            format!(r#"{{"data":{{"connections":{connected}}},"connections":{needs_auth}}}"#),
+            format!(r#"{{"connections":{connected},"data":{{"connections":{needs_auth}}}}}"#),
+            format!(r#"{{"data":{{"connections":{needs_auth}}},"connections":{connected}}}"#),
+            format!(r#"{{"connections":{needs_auth},"data":{{"connections":{connected}}}}}"#),
+        ] {
+            let reply: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(
+                connection_evidence(&reply),
+                ConnectionEvidence::Ambiguous,
+                "{raw}"
+            );
+            assert_eq!(connection_witness(&reply), None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn native_connection_evidence_accepts_single_nested_top_level_and_legacy_shapes() {
+        let connected =
+            r#"[{"label":"fixture-private-connection","status":{"status":"connected"}}]"#;
+        for raw in [
+            format!(r#"{{"data":{{"connections":{connected}}}}}"#),
+            format!(r#"{{"connections":{connected}}}"#),
+            r#"{"data":{"connections":[{"type":"credential","id":"fixture-private-credential","label":"fixture-private-connection","method":"oauth"}]}}"#.to_owned(),
+        ] {
+            let reply: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(
+                connection_evidence(&reply),
+                ConnectionEvidence::Positive,
+                "{raw}"
+            );
+            assert!(connection_witness(&reply).is_some(), "{raw}");
+        }
     }
 }

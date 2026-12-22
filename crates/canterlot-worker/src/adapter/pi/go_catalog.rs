@@ -492,7 +492,15 @@ pub async fn probe_named_models(
         .map(PathBuf::from)
         .unwrap_or_default();
     let env = |name: &str| std::env::var_os(name);
-    let install = resolve(cfg, &home, &env).map_err(|error| match error {
+    let resolve_cfg = cfg.clone();
+    let resolve_home = home.clone();
+    let install = tokio::task::spawn_blocking(move || {
+        let env = |name: &str| std::env::var_os(name);
+        resolve(&resolve_cfg, &resolve_home, &env)
+    })
+    .await
+    .map_err(|_| PiCatalogError::Uncertain)?
+    .map_err(|error| match error {
         crate::adapter::pi::PiInstallError::NotFound(_) => PiCatalogError::Missing,
         _ => PiCatalogError::Uncertain,
     })?;
@@ -611,6 +619,13 @@ async fn wait_cancel(cancel: &mut watch::Receiver<bool>) {
             return;
         }
     }
+}
+
+fn cancel_requested(cancel: &mut watch::Receiver<bool>) -> bool {
+    if *cancel.borrow_and_update() {
+        return true;
+    }
+    cancel.has_changed().is_err()
 }
 
 fn native_pi_env(
@@ -792,15 +807,28 @@ pub(crate) async fn probe_prepared_models(
     work_dir: &Path,
     mut cancel: watch::Receiver<bool>,
 ) -> Result<Vec<GoLaunchModel>, PiCatalogError> {
+    if cancel_requested(&mut cancel) {
+        return Err(PiCatalogError::Uncertain);
+    }
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_default();
-    let env = |name: &str| std::env::var_os(name);
-    let install = resolve(cfg, &home, &env).map_err(|error| match error {
+    let resolve_cfg = cfg.clone();
+    let resolve_home = home.clone();
+    let install = tokio::task::spawn_blocking(move || {
+        let env = |name: &str| std::env::var_os(name);
+        resolve(&resolve_cfg, &resolve_home, &env)
+    })
+    .await
+    .map_err(|_| PiCatalogError::Uncertain)?
+    .map_err(|error| match error {
         crate::adapter::pi::PiInstallError::NotFound(_) => PiCatalogError::Missing,
         _ => PiCatalogError::Uncertain,
     })?;
     if install.version != PI_CATALOG_VERSION {
+        return Err(PiCatalogError::Uncertain);
+    }
+    if cancel_requested(&mut cancel) {
         return Err(PiCatalogError::Uncertain);
     }
     let prepare_root = root.to_path_buf();
@@ -814,7 +842,14 @@ pub(crate) async fn probe_prepared_models(
     .await
     .map_err(|_| PiCatalogError::Uncertain)?;
     let (probe_agent, agent_dir, dirs, assets) = prepared?;
+    if cancel_requested(&mut cancel) {
+        let _ = tokio::task::spawn_blocking(move || drop(probe_agent)).await;
+        return Err(PiCatalogError::Uncertain);
+    }
     let run = async {
+        if cancel_requested(&mut cancel) {
+            return Err(PiCatalogError::Uncertain);
+        }
         let args: Vec<OsString> = vec![
             "--agent-dir".into(),
             agent_dir.as_os_str().to_owned(),
@@ -840,6 +875,9 @@ pub(crate) async fn probe_prepared_models(
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .process_group(0);
+        if cancel_requested(&mut cancel) {
+            return Err(PiCatalogError::Uncertain);
+        }
         let child = command.spawn().map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
                 PiCatalogError::Missing
@@ -1294,5 +1332,38 @@ mod tests {
         );
         assert_eq!(rpc.calls.len(), 1);
         assert_eq!(rpc.calls[0].1, "get_available_models");
+    }
+    #[tokio::test]
+    async fn closed_cancel_before_probe_does_not_spawn_cli() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("root");
+        let work = base.path().join("work");
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&work).unwrap();
+        let marker = base.path().join("spawned-marker");
+        let script = base.path().join("pi");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho spawned > \"{}\"\nexit 0\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let cfg = PiConfig {
+            executable: script,
+            ..Default::default()
+        };
+        let (cancel, receiver) = watch::channel(false);
+        drop(cancel);
+        let result = probe_prepared_models(&cfg, &root, &work, receiver).await;
+        assert_eq!(result, Err(PiCatalogError::Uncertain));
+        assert!(
+            !marker.exists(),
+            "closed/canceled Pi probe spawned CLI after cancellation"
+        );
     }
 }

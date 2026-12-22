@@ -12,7 +12,13 @@ use canterlot_proto::{
         control_down, control_up, record_body,
     },
 };
-use std::sync::{Mutex, atomic::AtomicUsize};
+use std::{
+    io::Write as _,
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 use tokio::{sync::oneshot, time::timeout};
 use uuid::Uuid;
 
@@ -119,27 +125,40 @@ async fn pending_native_store_preserves_live_and_reconnected_control_reports() {
     let (completed_tx, completed_rx) = oneshot::channel();
     let once = Mutex::new(Some((entered_tx, release_rx, completed_tx)));
     let attempts = Arc::new(AtomicUsize::new(0));
-    let reconcile: ReconcileProfiles = {
+    let stage_hook: go_native::IdentityStageHook = {
         let attempts = Arc::clone(&attempts);
-        Arc::new(move |config, live| {
-            attempts.fetch_add(1, Ordering::SeqCst);
-            let held = once.lock().unwrap().take();
-            if let Some((entered, release, completed)) = held {
-                let _ = entered.send(());
-                if release.blocking_recv().is_err() {
-                    return Vec::new();
+        Arc::new(
+            move |staged: &std::path::Path, live: &(dyn Fn() -> bool + Sync)| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                let held = once.lock().unwrap().take();
+                if let Some((entered, release, completed)) = held {
+                    // Подставляем опоздавшую личность прямо в подготовленный
+                    // временный файл: если старый rename случится после
+                    // отставки эпохи, LATE_ID окажется на диске.
+                    let mut value: serde_json::Value =
+                        serde_json::from_slice(&std::fs::read(staged).unwrap()).unwrap();
+                    value["profiles"]["main"]["native_profile_id"] =
+                        serde_json::Value::String(LATE_ID.into());
+                    let bytes = serde_json::to_vec(&value).unwrap();
+                    let mut file = std::fs::OpenOptions::new()
+                        .write(true)
+                        .truncate(true)
+                        .open(staged)
+                        .unwrap();
+                    file.write_all(&bytes).unwrap();
+                    file.sync_all().unwrap();
+                    let _ = entered.send(());
+                    if release.blocking_recv().is_err() {
+                        return;
+                    }
+                    let _ = completed.send(live());
                 }
-                let _ = completed.send(live());
-                // Возвращаем опоздавший результат даже после отмены соединения.
-                vec![super::tests::marker_profile(LATE_ID)]
-            } else {
-                reconcile_with_guard(config, live)
-            }
-        })
+            },
+        )
     };
     let mut worker = Worker::new(config.clone(), store);
     worker.native_catalog_runtime = Arc::new(NativeCatalogRuntime {
-        reconcile_override: Some(reconcile),
+        identity_stage_hook: Some(stage_hook),
         ..NativeCatalogRuntime::new()
     });
     let catalogs = worker.catalogs.clone();
@@ -171,6 +190,15 @@ async fn pending_native_store_preserves_live_and_reconnected_control_reports() {
     assert_ne!(hello.connection_id, next.connection_id);
     let reconnected = pending_progress(&mut hub, &roots).await;
     let attempts_before_release = attempts.load(Ordering::SeqCst);
+    let store_file = config.data_dir.join(go_native::STORE_FILE);
+    if store_file.exists() {
+        assert!(
+            !std::fs::read_to_string(&store_file)
+                .unwrap_or_default()
+                .contains(LATE_ID),
+            "held staged identity landed on disk before release"
+        );
+    }
 
     release_tx.send(()).unwrap();
     let old_still_live = timeout(OBSERVE, completed_rx).await.unwrap().unwrap();
@@ -208,6 +236,11 @@ async fn pending_native_store_preserves_live_and_reconnected_control_reports() {
     assert!(
         recovered.is_ok(),
         "new epoch never published its current identity"
+    );
+    let on_disk = std::fs::read_to_string(&store_file).expect("committed identity store");
+    assert!(
+        !on_disk.contains(LATE_ID),
+        "retired staged identity was committed to disk"
     );
 
     println!(

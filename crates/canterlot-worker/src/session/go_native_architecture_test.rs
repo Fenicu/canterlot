@@ -41,6 +41,7 @@ impl NativeCatalogProber for ReadyProber {
                     default_effort: "default".into(),
                 }]),
                 connection_witness: Some("witness-1".into()),
+                database: None,
             }
         })
     }
@@ -108,6 +109,7 @@ impl NativeCatalogProber for GatedSecondProber {
                     default_effort: "default".into(),
                 }]),
                 connection_witness: None,
+                database: None,
             }
         })
     }
@@ -145,7 +147,6 @@ async fn direct_child_attribute_change_invalidates_and_reprobes_via_inotify() {
         catalogs.clone(),
         prober.clone(),
         schedule,
-        None,
     );
     wait_report(&mut reports, "initial Ready", |report| {
         state_of(report, "main") == Some(GoCatalogState::Ready)
@@ -250,7 +251,6 @@ async fn held_idle_check_timeout_withdraws_only_its_ready_across_reconnect_and_d
         catalogs.clone(),
         prober.clone(),
         schedule.clone(),
-        None,
     );
     let initial = wait_report(&mut reports, "both initial Ready", |report| {
         state_of(report, "main") == Some(GoCatalogState::Ready)
@@ -338,7 +338,6 @@ async fn held_idle_check_timeout_withdraws_only_its_ready_across_reconnect_and_d
         catalogs.clone(),
         prober.clone(),
         schedule,
-        None,
     );
     let reconnected = wait_report(&mut reports, "sibling ready after reconnect", |report| {
         report.go_declarations.is_some()
@@ -537,6 +536,619 @@ async fn machine_send_backpressure_recomposes_latest_native_invalidation_at_actu
     timeout(Duration::from_secs(3), join)
         .await
         .expect("worker shutdown")
+        .unwrap()
+        .unwrap();
+}
+
+fn create_primary_database(root: &Path) -> PathBuf {
+    let dir = root.join(".local/share/opencode");
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true).mode(0o700);
+    builder.create(&dir).unwrap();
+    let database = dir.join("opencode.db");
+    fs::File::create(&database).unwrap();
+    database
+}
+
+struct TypedOnceProber {
+    database: go_native::PrimaryDatabaseIdentity,
+    witness: Option<String>,
+    calls: AtomicUsize,
+}
+
+impl NativeCatalogProber for TypedOnceProber {
+    fn probe(
+        &self,
+        _profile: NativeProfile,
+        _config: WorkerConfig,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Pin<Box<dyn Future<Output = NativeProbeOutcome> + Send + 'static>> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        let database = self.database;
+        let witness = self.witness.clone();
+        Box::pin(async move {
+            if call > 0 {
+                wait_cancel(&mut cancel).await;
+                return NativeProbeOutcome::evidence(CatalogEvidence::Uncertain);
+            }
+            NativeProbeOutcome {
+                evidence: CatalogEvidence::Ready(vec![GoLaunchModel {
+                    model: "opencode-go/fixture".into(),
+                    efforts: vec!["default".into()],
+                    default_effort: "default".into(),
+                }]),
+                connection_witness: witness,
+                database: Some(database),
+            }
+        })
+    }
+}
+
+struct CountingReadyProber {
+    calls: AtomicUsize,
+    second: Arc<Notify>,
+}
+
+impl NativeCatalogProber for CountingReadyProber {
+    fn probe(
+        &self,
+        _profile: NativeProfile,
+        _config: WorkerConfig,
+        _cancel: watch::Receiver<bool>,
+    ) -> Pin<Box<dyn Future<Output = NativeProbeOutcome> + Send + 'static>> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        let second = Arc::clone(&self.second);
+        Box::pin(async move {
+            if call > 0 {
+                second.notify_one();
+            }
+            NativeProbeOutcome {
+                evidence: CatalogEvidence::Ready(vec![GoLaunchModel {
+                    model: "opencode-go/fixture".into(),
+                    efforts: vec!["default".into()],
+                    default_effort: "default".into(),
+                }]),
+                connection_witness: None,
+                database: None,
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn primary_database_typed_handoff_derives_idle_baseline_and_revokes_replacement() {
+    let base = tempfile::tempdir().unwrap();
+    private_dir(base.path());
+    let data = base.path().join("data");
+    let root = base.path().join("root");
+    private_dir(&data);
+    private_dir(&root);
+    let _ = create_primary_database(&root);
+    let config = super::tests::config_for(&data, &root);
+    let schedule = ProfileSchedule {
+        watch_interval: Duration::from_millis(20),
+        refresh_interval: Duration::from_secs(60),
+        retry_interval: Duration::from_secs(60),
+    };
+    let prober = Arc::new(TypedOnceProber {
+        database: go_native::PrimaryDatabaseIdentity::Present { dev: 999, ino: 999 },
+        witness: Some("witness-typed".into()),
+        calls: AtomicUsize::new(0),
+    });
+    let runtime = Arc::new(NativeCatalogRuntime::new());
+    let catalogs = Arc::new(Catalogs::new());
+    let mut reports = catalogs.subscribe();
+    let _ = reports.borrow_and_update();
+    let (guard, task) = start_native_catalog_mode(runtime, config, catalogs, prober, schedule);
+    wait_report(&mut reports, "initial typed database Ready", |report| {
+        state_of(report, "main") == Some(GoCatalogState::Ready)
+    })
+    .await;
+    wait_report(
+        &mut reports,
+        "actual database replacement revokes Ready",
+        |report| state_of(report, "main") == Some(GoCatalogState::Stale),
+    )
+    .await;
+    drop(guard);
+    timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn retained_live_baseline_change_on_refresh_revokes_pi_before_new_ready() {
+    let base = tempfile::tempdir().unwrap();
+    private_dir(base.path());
+    let data = base.path().join("data");
+    let root = base.path().join("root");
+    private_dir(&data);
+    private_dir(&root);
+    let agent = root.join(".pi/agent");
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true).mode(0o700);
+    builder.create(&agent).unwrap();
+    let auth = agent.join("auth.json");
+    fs::write(&auth, "synthetic-a").unwrap();
+    fs::set_permissions(&auth, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut config = super::tests::config_for(&data, &root);
+    config.go_profiles.clear();
+    config.go_profiles.insert(
+        "pi-native".into(),
+        NativeGoProfileConfig {
+            opencode_home: None,
+            pi_home: Some(root.clone()),
+            revision: "00000000-0000-0000-0000-000000000022".into(),
+            usage_source: "secondary".into(),
+        },
+    );
+    let schedule = ProfileSchedule {
+        watch_interval: Duration::from_secs(60),
+        refresh_interval: Duration::from_millis(20),
+        retry_interval: Duration::from_secs(60),
+    };
+    let prober = Arc::new(CountingReadyProber {
+        calls: AtomicUsize::new(0),
+        second: Arc::new(Notify::new()),
+    });
+    let runtime = Arc::new(NativeCatalogRuntime::new());
+    let catalogs = Arc::new(Catalogs::new());
+    let mut reports = catalogs.subscribe();
+    let _ = reports.borrow_and_update();
+    let (guard, task) =
+        start_native_catalog_mode(runtime, config, catalogs, prober.clone(), schedule);
+    wait_report(&mut reports, "initial Pi Ready", |report| {
+        state_of(report, "pi-native") == Some(GoCatalogState::Ready)
+    })
+    .await;
+    fs::write(&auth, "synthetic-b-changed").unwrap();
+    timeout(Duration::from_secs(3), prober.second.notified())
+        .await
+        .expect("scheduled refresh probe ran");
+    wait_report(
+        &mut reports,
+        "refresh baseline revokes Pi Ready",
+        |report| state_of(report, "pi-native") == Some(GoCatalogState::Stale),
+    )
+    .await;
+    drop(guard);
+    timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn invalid_policy_short_circuits_evidence_reads_on_prep_post_and_idle() {
+    // Prep: root is a symlink, policy rejects before any evidence read.
+    let base = tempfile::tempdir().unwrap();
+    private_dir(base.path());
+    let data = base.path().join("data");
+    private_dir(&data);
+    let target = base.path().join("target");
+    private_dir(&target);
+    let root = base.path().join("root");
+    std::os::unix::fs::symlink(&target, &root).unwrap();
+    let config = super::tests::config_for(&data, &root);
+    let schedule = ProfileSchedule {
+        watch_interval: Duration::from_secs(60),
+        refresh_interval: Duration::from_secs(60),
+        retry_interval: Duration::from_secs(60),
+    };
+    let prober = Arc::new(CountingReadyProber {
+        calls: AtomicUsize::new(0),
+        second: Arc::new(Notify::new()),
+    });
+    let runtime = Arc::new(NativeCatalogRuntime::new());
+    let catalogs = Arc::new(Catalogs::new());
+    let mut reports = catalogs.subscribe();
+    let _ = reports.borrow_and_update();
+    go_native::reset_evidence_reads();
+    let (guard, task) = start_native_catalog_mode(
+        runtime.clone(),
+        config.clone(),
+        catalogs.clone(),
+        prober.clone(),
+        schedule.clone(),
+    );
+    wait_report(&mut reports, "invalid root reported nonready", |report| {
+        state_of(report, "main") == Some(GoCatalogState::Uncertain)
+    })
+    .await;
+    assert_eq!(
+        go_native::evidence_reads(),
+        0,
+        "prep policy rejection read evidence"
+    );
+    assert_eq!(prober.calls.load(Ordering::SeqCst), 0);
+    drop(guard);
+    timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Post: root is replaced during the probe; post policy check rejects first.
+    let base = tempfile::tempdir().unwrap();
+    private_dir(base.path());
+    let data = base.path().join("data");
+    private_dir(&data);
+    let root = base.path().join("root");
+    private_dir(&root);
+    let target = base.path().join("target");
+    private_dir(&target);
+    let displaced = base.path().join("displaced");
+    let config = super::tests::config_for(&data, &root);
+    struct ReplacingProber {
+        root: PathBuf,
+        target: PathBuf,
+        displaced: PathBuf,
+    }
+    impl NativeCatalogProber for ReplacingProber {
+        fn probe(
+            &self,
+            _profile: NativeProfile,
+            _config: WorkerConfig,
+            _cancel: watch::Receiver<bool>,
+        ) -> Pin<Box<dyn Future<Output = NativeProbeOutcome> + Send + 'static>> {
+            let root = self.root.clone();
+            let target = self.target.clone();
+            let displaced = self.displaced.clone();
+            Box::pin(async move {
+                go_native::reset_evidence_reads();
+                fs::rename(&root, &displaced).unwrap();
+                std::os::unix::fs::symlink(&target, &root).unwrap();
+                NativeProbeOutcome {
+                    evidence: CatalogEvidence::Ready(vec![GoLaunchModel {
+                        model: "opencode-go/fixture".into(),
+                        efforts: vec!["default".into()],
+                        default_effort: "default".into(),
+                    }]),
+                    connection_witness: Some("witness-post".into()),
+                    database: Some(go_native::PrimaryDatabaseIdentity::Absent),
+                }
+            })
+        }
+    }
+    let runtime = Arc::new(NativeCatalogRuntime::new());
+    let catalogs = Arc::new(Catalogs::new());
+    let mut reports = catalogs.subscribe();
+    let _ = reports.borrow_and_update();
+    let (guard, task) = start_native_catalog_mode(
+        runtime,
+        config,
+        catalogs,
+        Arc::new(ReplacingProber {
+            root: root.clone(),
+            target,
+            displaced,
+        }),
+        schedule.clone(),
+    );
+    wait_report(
+        &mut reports,
+        "post policy rejection reported Stale",
+        |report| state_of(report, "main") == Some(GoCatalogState::Stale),
+    )
+    .await;
+    assert_eq!(
+        go_native::evidence_reads(),
+        0,
+        "post policy rejection read evidence"
+    );
+    drop(guard);
+    timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Idle: nested fixed directory is replaced without a direct-child event;
+    // the idle policy check rejects before any evidence read.
+    let base = tempfile::tempdir().unwrap();
+    private_dir(base.path());
+    let data = base.path().join("data");
+    private_dir(&data);
+    let root = base.path().join("root");
+    private_dir(&root);
+    let nested = root.join(".local/share/opencode");
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true).mode(0o700);
+    builder.create(&nested).unwrap();
+    let outside = base.path().join("outside");
+    private_dir(&outside);
+    let config = super::tests::config_for(&data, &root);
+    let runtime = Arc::new(NativeCatalogRuntime::new());
+    let catalogs = Arc::new(Catalogs::new());
+    let mut reports = catalogs.subscribe();
+    let _ = reports.borrow_and_update();
+    let (guard, task) = start_native_catalog_mode(
+        runtime,
+        config,
+        catalogs,
+        Arc::new(CountingReadyProber {
+            calls: AtomicUsize::new(0),
+            second: Arc::new(Notify::new()),
+        }),
+        ProfileSchedule {
+            watch_interval: Duration::from_millis(20),
+            refresh_interval: Duration::from_secs(60),
+            retry_interval: Duration::from_secs(60),
+        },
+    );
+    wait_report(
+        &mut reports,
+        "initial Ready before idle policy failure",
+        |report| state_of(report, "main") == Some(GoCatalogState::Ready),
+    )
+    .await;
+    fs::remove_dir(&nested).unwrap();
+    std::os::unix::fs::symlink(&outside, &nested).unwrap();
+    go_native::reset_evidence_reads();
+    wait_report(
+        &mut reports,
+        "idle policy rejection reported Stale",
+        |report| state_of(report, "main") == Some(GoCatalogState::Stale),
+    )
+    .await;
+    assert_eq!(
+        go_native::evidence_reads(),
+        0,
+        "idle policy rejection read evidence"
+    );
+    drop(guard);
+    timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_witness_commit_is_fenced_by_connection_retirement() {
+    let base = tempfile::tempdir().unwrap();
+    private_dir(base.path());
+    let data = base.path().join("data");
+    let root = base.path().join("root");
+    private_dir(&data);
+    private_dir(&root);
+    let config = super::tests::config_for(&data, &root);
+    let schedule = ProfileSchedule {
+        watch_interval: Duration::from_secs(60),
+        refresh_interval: Duration::from_secs(60),
+        retry_interval: Duration::from_secs(60),
+    };
+    let prober = Arc::new(TypedOnceProber {
+        database: go_native::PrimaryDatabaseIdentity::Absent,
+        witness: Some("late-witness".into()),
+        calls: AtomicUsize::new(0),
+    });
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let entered_tx = Mutex::new(Some(entered_tx));
+    let release_rx = Mutex::new(Some(release_rx));
+    let mut runtime = NativeCatalogRuntime::new();
+    runtime.witness_commit_hook = Some(Arc::new(move || {
+        if let Some(tx) = entered_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        if let Some(rx) = release_rx.lock().unwrap().take() {
+            let _ = rx.recv();
+        }
+    }));
+    let runtime = Arc::new(runtime);
+    let catalogs = Arc::new(Catalogs::new());
+    let mut reports = catalogs.subscribe();
+    let _ = reports.borrow_and_update();
+    let (guard, task) =
+        start_native_catalog_mode(runtime.clone(), config, catalogs, prober, schedule);
+    timeout(Duration::from_secs(3), entered_rx)
+        .await
+        .expect("witness commit reached its hook")
+        .unwrap();
+    drop(guard);
+    release_tx.send(()).unwrap();
+    timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        runtime.accepted_witnesses.lock().unwrap().is_empty(),
+        "late witness committed after epoch retirement"
+    );
+    assert!(reports.borrow().go_native_catalog.is_none());
+}
+
+#[tokio::test]
+async fn canceled_preparation_holds_root_slot_and_never_invokes_prober() {
+    let base = tempfile::tempdir().unwrap();
+    private_dir(base.path());
+    let data = base.path().join("data");
+    let root = base.path().join("root");
+    private_dir(&data);
+    private_dir(&root);
+    let config = super::tests::config_for(&data, &root);
+    let schedule = ProfileSchedule {
+        watch_interval: Duration::from_secs(60),
+        refresh_interval: Duration::from_secs(60),
+        retry_interval: Duration::from_secs(60),
+    };
+    let prober = Arc::new(CountingReadyProber {
+        calls: AtomicUsize::new(0),
+        second: Arc::new(Notify::new()),
+    });
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let (done_tx, done_rx) = oneshot::channel();
+    let entered_tx = Mutex::new(Some(entered_tx));
+    let release_rx = Mutex::new(Some(release_rx));
+    let done_tx = Mutex::new(Some(done_tx));
+    let active = Arc::new(AtomicUsize::new(0));
+    let active_hook = Arc::clone(&active);
+    let mut runtime = NativeCatalogRuntime::new();
+    runtime.root_observation_hook = Some(Arc::new(move |_profile, _root, kind| {
+        if kind != RootObservationKind::Validate {
+            return;
+        }
+        let held = entered_tx.lock().unwrap().take();
+        if let Some(tx) = held {
+            active_hook.fetch_add(1, Ordering::SeqCst);
+            let _ = tx.send(());
+            if let Some(rx) = release_rx.lock().unwrap().take() {
+                let _ = rx.blocking_recv();
+            }
+            active_hook.fetch_sub(1, Ordering::SeqCst);
+            if let Some(done) = done_tx.lock().unwrap().take() {
+                let _ = done.send(());
+            }
+        }
+    }));
+    let runtime = Arc::new(runtime);
+    let catalogs = Arc::new(Catalogs::new());
+    let (guard, task) =
+        start_native_catalog_mode(runtime.clone(), config, catalogs, prober.clone(), schedule);
+    timeout(Duration::from_secs(3), entered_rx)
+        .await
+        .expect("preparation reached its gate")
+        .unwrap();
+    assert_eq!(active.load(Ordering::SeqCst), 1);
+    drop(guard);
+    timeout(Duration::from_secs(2), task)
+        .await
+        .expect("coordinator exits while preparation is held")
+        .unwrap();
+    assert_eq!(active.load(Ordering::SeqCst), 1);
+    release_tx.send(()).unwrap();
+    timeout(Duration::from_secs(2), done_rx)
+        .await
+        .expect("preparation completed")
+        .unwrap();
+    assert_eq!(active.load(Ordering::SeqCst), 0);
+    let slot = runtime.root_slot(&root);
+    timeout(Duration::from_secs(2), async {
+        let _permit = slot.acquire().await.unwrap();
+    })
+    .await
+    .expect("root slot released after preparation cleanup");
+    assert_eq!(
+        prober.calls.load(Ordering::SeqCst),
+        0,
+        "prober spawned after cancel/closed channel"
+    );
+}
+
+struct SequencedWitnessProber {
+    witnesses: Vec<Option<String>>,
+    calls: AtomicUsize,
+}
+
+impl NativeCatalogProber for SequencedWitnessProber {
+    fn probe(
+        &self,
+        _profile: NativeProfile,
+        _config: WorkerConfig,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Pin<Box<dyn Future<Output = NativeProbeOutcome> + Send + 'static>> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        let witness = self.witnesses.get(call).cloned();
+        Box::pin(async move {
+            let Some(witness) = witness else {
+                wait_cancel(&mut cancel).await;
+                return NativeProbeOutcome::evidence(CatalogEvidence::Uncertain);
+            };
+            NativeProbeOutcome {
+                evidence: CatalogEvidence::Ready(vec![GoLaunchModel {
+                    model: "opencode-go/fixture".into(),
+                    efforts: vec!["default".into()],
+                    default_effort: "default".into(),
+                }]),
+                connection_witness: witness,
+                database: Some(go_native::PrimaryDatabaseIdentity::Absent),
+            }
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn late_witness_does_not_replace_reconnected_distinct_witness() {
+    let base = tempfile::tempdir().unwrap();
+    private_dir(base.path());
+    let data = base.path().join("data");
+    let root = base.path().join("root");
+    private_dir(&data);
+    private_dir(&root);
+    let config = super::tests::config_for(&data, &root);
+    let schedule = ProfileSchedule {
+        watch_interval: Duration::from_secs(60),
+        refresh_interval: Duration::from_secs(60),
+        retry_interval: Duration::from_secs(60),
+    };
+    let prober = Arc::new(SequencedWitnessProber {
+        witnesses: vec![Some("old-witness".into()), Some("new-witness".into())],
+        calls: AtomicUsize::new(0),
+    });
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let held = Mutex::new(Some((entered_tx, release_rx)));
+    let mut runtime = NativeCatalogRuntime::new();
+    runtime.witness_commit_hook = Some(Arc::new(move || {
+        let held = held.lock().unwrap().take();
+        if let Some((tx, rx)) = held {
+            let _ = tx.send(());
+            let _ = rx.recv();
+        }
+    }));
+    let runtime = Arc::new(runtime);
+    let catalogs = Arc::new(Catalogs::new());
+    let mut reports = catalogs.subscribe();
+    let _ = reports.borrow_and_update();
+    let (guard1, task1) = start_native_catalog_mode(
+        runtime.clone(),
+        config.clone(),
+        catalogs.clone(),
+        prober.clone(),
+        schedule.clone(),
+    );
+    timeout(Duration::from_secs(3), entered_rx)
+        .await
+        .expect("old witness commit entered its gate")
+        .unwrap();
+    drop(guard1);
+    let (guard2, task2) = start_native_catalog_mode(
+        runtime.clone(),
+        config.clone(),
+        catalogs.clone(),
+        prober.clone(),
+        schedule.clone(),
+    );
+    wait_report(
+        &mut reports,
+        "new epoch Ready with distinct witness",
+        |report| state_of(report, "main") == Some(GoCatalogState::Ready),
+    )
+    .await;
+    {
+        let accepted = runtime.accepted_witnesses.lock().unwrap();
+        assert!(
+            accepted.values().any(|witness| witness == "new-witness"),
+            "new epoch witness was not recorded"
+        );
+        assert!(
+            !accepted.values().any(|witness| witness == "old-witness"),
+            "late old witness was recorded"
+        );
+    }
+    release_tx.send(()).unwrap();
+    timeout(Duration::from_secs(2), task1)
+        .await
+        .expect("old coordinator exits after late witness release")
+        .unwrap();
+    assert_eq!(
+        state_of(&reports.borrow_and_update(), "main"),
+        Some(GoCatalogState::Ready),
+        "late old witness changed the new epoch report"
+    );
+    drop(guard2);
+    timeout(Duration::from_secs(2), task2)
+        .await
         .unwrap()
         .unwrap();
 }

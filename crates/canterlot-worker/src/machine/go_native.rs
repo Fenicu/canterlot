@@ -11,7 +11,7 @@ use std::{
     ffi::OsStr,
     fmt,
     fs::{self, OpenOptions},
-    io,
+    io::{self, Write as _},
     os::fd::OwnedFd,
     os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _},
     path::{Component, Path, PathBuf},
@@ -72,6 +72,14 @@ impl fmt::Debug for NativeProfile {
             .field("usable", &self.usable)
             .finish_non_exhaustive()
     }
+}
+
+/// Типизированная примета основного файла SQLite OpenCode: наличие и
+/// устойчивая пара dev/inode; размер, время и WAL/SHM сюда не входят.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrimaryDatabaseIdentity {
+    Absent,
+    Present { dev: u64, ino: u64 },
 }
 
 /// Итог проверки настроенного корня и его фиксированных путей.
@@ -224,6 +232,7 @@ fn harness_paths(harness: &str) -> Option<(&'static [&'static str], &'static [&'
         "opencode" => Some((
             &[
                 ".config",
+                ".config/opencode",
                 ".local",
                 ".local/share",
                 ".local/state",
@@ -231,6 +240,7 @@ fn harness_paths(harness: &str) -> Option<(&'static [&'static str], &'static [&'
                 ".cache",
             ],
             &[
+                ".config/opencode/auth.json",
                 ".config/opencode/opencode.json",
                 ".config/opencode/opencode.jsonc",
                 ".local/share/opencode/auth.json",
@@ -591,33 +601,83 @@ fn stored_profile_valid(record: &StoredProfile) -> bool {
         && record.root.is_absolute()
 }
 
-fn load_store(data_dir: &Path) -> (StoredStore, bool) {
+/// Загрузить хранилище личностей без частичного восстановления: отсутствие
+/// файла — штатное первое создание, а любой нечитаемый, неизвестный или
+/// частично неверный файл должен оставаться нетронутым и закрывать каталог.
+fn load_store(data_dir: &Path) -> Result<Option<StoredStore>, IdentityStoreError> {
     let path = data_dir.join(STORE_FILE);
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return (StoredStore::default(), false);
-        }
-        Err(_) => return (StoredStore::default(), true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(IdentityStoreError),
     };
-    match serde_json::from_slice::<StoredStore>(&bytes) {
-        Ok(mut store) if store.version == STORE_VERSION => {
-            let before = store.profiles.len();
-            store
-                .profiles
-                .retain(|_, record| stored_profile_valid(record));
-            let damaged = before != store.profiles.len();
-            (store, damaged)
-        }
-        _ => (StoredStore::default(), true),
+    let store = serde_json::from_slice::<StoredStore>(&bytes).map_err(|_| IdentityStoreError)?;
+    if store.version != STORE_VERSION {
+        return Err(IdentityStoreError);
+    }
+    if store
+        .profiles
+        .iter()
+        .any(|(name, record)| record.profile_name != *name || !stored_profile_valid(record))
+    {
+        return Err(IdentityStoreError);
+    }
+    Ok(Some(store))
+}
+
+fn store_paths(data_dir: &Path) -> (PathBuf, PathBuf) {
+    let target = data_dir.join(STORE_FILE);
+    let staged = data_dir.join(format!(".{STORE_FILE}.tmp"));
+    (staged, target)
+}
+
+/// Подготовить и синхронизировать временный файл хранилища, не заменяя
+/// текущий файл. Атомарная замена выполняется отдельно под fence эпохи.
+fn stage_profiles(data_dir: &Path, store: &StoredStore) -> io::Result<(PathBuf, PathBuf)> {
+    let (staged, target) = store_paths(data_dir);
+    let bytes = serde_json::to_vec(store).map_err(io::Error::other)?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&staged)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    Ok((staged, target))
+}
+
+fn sync_store_parent(target: &Path) {
+    if let Some(parent) = target.parent() {
+        // Синхронизация каталога не фатальна и не удерживается под fence.
+        let _ = fs::File::open(parent).and_then(|dir| dir.sync_all());
     }
 }
 
-fn store_profiles(data_dir: &Path, store: &StoredStore) -> io::Result<()> {
-    let path = data_dir.join(STORE_FILE);
-    let bytes = serde_json::to_vec(store).map_err(io::Error::other)?;
-    crate::jobs::state::write_atomic(&path, &bytes)
+/// Атомарный fence замены файла личностей: проверка живости эпохи и rename
+/// выполняются под одним замком, чтобы отставка эпохи не пропустила старую
+/// замену. Подготовка и sync временного файла под этот замок не входят.
+pub trait IdentityCommitFence: Sync {
+    /// `Ok(true)` — rename уже начат/выполнен; `Ok(false)` — эпоха отозвана
+    /// до начала необратимой замены.
+    fn commit_staged(&self, staged: &Path, target: &Path) -> io::Result<bool>;
 }
+
+struct LiveCommitFence<'a>(&'a (dyn Fn() -> bool + Sync));
+
+impl IdentityCommitFence for LiveCommitFence<'_> {
+    fn commit_staged(&self, staged: &Path, target: &Path) -> io::Result<bool> {
+        if !(self.0)() {
+            return Ok(false);
+        }
+        fs::rename(staged, target)?;
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+pub type IdentityStageHook =
+    std::sync::Arc<dyn Fn(&Path, &(dyn Fn() -> bool + Sync)) + Send + Sync>;
 
 fn merge_record(
     existing: Option<&StoredProfile>,
@@ -691,6 +751,8 @@ pub struct ProfileIdentityInput<'a> {
     pub revision: &'a str,
     pub usage_source: &'a str,
     pub binding: Option<(u64, u64)>,
+    #[cfg(test)]
+    pub stage_hook: Option<IdentityStageHook>,
 }
 
 /// Хранилище личностей недоступно для записи.
@@ -703,12 +765,16 @@ pub struct IdentityStoreError;
 /// соединения.
 pub fn merge_profile_identity(
     input: &ProfileIdentityInput<'_>,
+    fence: &dyn IdentityCommitFence,
     live: &(dyn Fn() -> bool + Sync),
 ) -> Result<Option<NativeProfile>, IdentityStoreError> {
     if !live() {
         return Ok(None);
     }
-    let (mut stored, _) = load_store(input.data_dir);
+    let mut stored = match load_store(input.data_dir).map_err(|_| IdentityStoreError)? {
+        Some(store) => store,
+        None => StoredStore::default(),
+    };
     let record = merge_record(
         stored.profiles.get(input.profile_name),
         input.profile_name,
@@ -725,9 +791,31 @@ pub fn merge_profile_identity(
         if !live() {
             return Ok(None);
         }
-        store_profiles(input.data_dir, &stored).map_err(|_| IdentityStoreError)?;
+        let (staged, target) =
+            stage_profiles(input.data_dir, &stored).map_err(|_| IdentityStoreError)?;
+        #[cfg(test)]
+        if let Some(hook) = input.stage_hook.as_ref() {
+            hook(&staged, live);
+        }
         if !live() {
+            let _ = fs::remove_file(&staged);
             return Ok(None);
+        }
+        match fence.commit_staged(&staged, &target) {
+            Ok(true) => {
+                sync_store_parent(&target);
+                if !live() {
+                    return Ok(None);
+                }
+            }
+            Ok(false) => {
+                let _ = fs::remove_file(&staged);
+                return Ok(None);
+            }
+            Err(_) => {
+                let _ = fs::remove_file(&staged);
+                return Err(IdentityStoreError);
+            }
         }
     }
     Ok(Some(NativeProfile {
@@ -765,7 +853,17 @@ pub fn reconcile_profiles_guarded(
         return Vec::new();
     }
     let data_dir = &config.data_dir;
-    let (mut stored, _) = load_store(data_dir);
+    let mut stored = match load_store(data_dir) {
+        Ok(Some(store)) => store,
+        Ok(None) => StoredStore::default(),
+        Err(_) => {
+            tracing::warn!(
+                kind = "go_native_profiles_store_failed",
+                "cannot read local native profile identities; withholding native catalog"
+            );
+            return Vec::new();
+        }
+    };
     let roots: Vec<(String, PathBuf)> = config
         .go_profiles
         .iter()
@@ -837,11 +935,33 @@ pub fn reconcile_profiles_guarded(
         if !live() {
             return Vec::new();
         }
-        if store_profiles(data_dir, &stored).is_err() {
-            tracing::warn!(
-                kind = "go_native_profiles_store_failed",
-                "cannot persist local native profile identities; withholding native catalog"
-            );
+        let staged = match stage_profiles(data_dir, &stored) {
+            Ok(paths) => paths,
+            Err(_) => {
+                tracing::warn!(
+                    kind = "go_native_profiles_store_failed",
+                    "cannot persist local native profile identities; withholding native catalog"
+                );
+                return Vec::new();
+            }
+        };
+        let fence = LiveCommitFence(live);
+        match fence.commit_staged(&staged.0, &staged.1) {
+            Ok(true) => sync_store_parent(&staged.1),
+            Ok(false) => {
+                let _ = fs::remove_file(&staged.0);
+                return Vec::new();
+            }
+            Err(_) => {
+                let _ = fs::remove_file(&staged.0);
+                tracing::warn!(
+                    kind = "go_native_profiles_store_failed",
+                    "cannot persist local native profile identities; withholding native catalog"
+                );
+                return Vec::new();
+            }
+        }
+        if !live() {
             return Vec::new();
         }
     }
@@ -942,6 +1062,40 @@ pub struct LoginEvidence {
     entries: Vec<EvidenceStat>,
 }
 
+#[cfg(test)]
+mod evidence_reads {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static READS: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) fn reset() {
+        READS.store(0, Ordering::SeqCst);
+    }
+
+    pub(super) fn count() -> usize {
+        READS.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn note() {
+        READS.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+pub fn reset_evidence_reads() {
+    evidence_reads::reset();
+}
+
+#[cfg(test)]
+pub fn evidence_reads() -> usize {
+    evidence_reads::count()
+}
+
+fn note_evidence_read() {
+    #[cfg(test)]
+    evidence_reads::note();
+}
+
 fn push_stat(entries: &mut Vec<EvidenceStat>, path: &Path) {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return;
@@ -999,10 +1153,38 @@ fn known_evidence_paths(harness: &str) -> &'static [&'static str] {
     }
 }
 
+/// Наблюдение основного файла SQLite OpenCode без чтения содержимого:
+/// только наличие, тип и dev/inode. Обычные записи и WAL/SHM не влияют.
+pub fn observe_primary_database(
+    harness: &str,
+    root: &Path,
+) -> Result<Option<PrimaryDatabaseIdentity>, ()> {
+    if harness != "opencode" {
+        return Ok(None);
+    }
+    let path = root.join(".local/share/opencode/opencode.db");
+    match fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(());
+            }
+            Ok(Some(PrimaryDatabaseIdentity::Present {
+                dev: meta.dev(),
+                ino: meta.ino(),
+            }))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Ok(Some(PrimaryDatabaseIdentity::Absent))
+        }
+        Err(_) => Err(()),
+    }
+}
+
 /// Снимок метаданных выбранного корня: сам корень и известные фиксированные
 /// файлы входа и моделей харнесса. Содержимое не читается; ссылки не
 /// раскрываются, а каталог корня не перечисляется.
 pub fn login_evidence(harness: &str, root: &Path) -> LoginEvidence {
+    note_evidence_read();
     let mut entries = Vec::new();
     push_stat(&mut entries, root);
     for relative in known_evidence_paths(harness) {
@@ -1011,28 +1193,62 @@ pub fn login_evidence(harness: &str, root: &Path) -> LoginEvidence {
     LoginEvidence { entries }
 }
 
-fn is_probe_volatile_path(path: &Path) -> bool {
+fn is_database_related_path(path: &Path) -> bool {
     path.file_name()
         .and_then(OsStr::to_str)
         .is_some_and(|name| matches!(name, "opencode.db" | "opencode.db-wal" | "opencode.db-shm"))
 }
 
-fn is_sidecar_path(path: &Path) -> bool {
-    path.file_name()
-        .and_then(OsStr::to_str)
-        .is_some_and(|name| matches!(name, "opencode.db-wal" | "opencode.db-shm"))
+fn push_database_identity(
+    entries: &mut Vec<EvidenceStat>,
+    root: &Path,
+    identity: PrimaryDatabaseIdentity,
+) {
+    if let PrimaryDatabaseIdentity::Present { dev, ino } = identity {
+        entries.push(EvidenceStat {
+            path: root.join(".local/share/opencode/opencode.db"),
+            kind: 1,
+            dev,
+            ino,
+            nlink: 0,
+            size: 0,
+            mtime: 0,
+            mtime_nsec: 0,
+            mode: 0,
+        });
+    }
 }
 
-fn is_primary_database_path(path: &Path) -> bool {
-    path.file_name()
-        .and_then(OsStr::to_str)
-        .is_some_and(|name| name == "opencode.db")
+/// Один снимок метаданных с подстановкой типизированной приметы основного
+/// файла SQLite: фиксированные пути читаются один раз, без отдельного
+/// повторного наблюдения базы для стабильности и фона.
+pub fn login_evidence_with_database(
+    harness: &str,
+    root: &Path,
+    database: Option<PrimaryDatabaseIdentity>,
+) -> LoginEvidence {
+    note_evidence_read();
+    let mut entries = Vec::new();
+    push_stat(&mut entries, root);
+    let typed_database =
+        (harness == "opencode").then(|| database.unwrap_or(PrimaryDatabaseIdentity::Absent));
+    for relative in known_evidence_paths(harness) {
+        let path = root.join(relative);
+        if typed_database.is_some() && is_database_related_path(&path) {
+            continue;
+        }
+        push_stat(&mut entries, &path);
+    }
+    if let Some(identity) = typed_database {
+        push_database_identity(&mut entries, root, identity);
+    }
+    LoginEvidence { entries }
 }
 
 impl LoginEvidence {
     fn without_probe_volatile(mut self) -> Self {
         self.entries
-            .retain(|entry| !is_probe_volatile_path(&entry.path));
+            .retain(|entry| !is_database_related_path(&entry.path));
         self
     }
 
@@ -1049,17 +1265,35 @@ impl LoginEvidence {
     }
 }
 
+fn is_sidecar_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| matches!(name, "opencode.db-wal" | "opencode.db-shm"))
+}
+
+fn is_primary_database_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| name == "opencode.db")
+}
+
 /// Метаданные без файлов SQLite, которые обычная проба OpenCode может менять
 /// сама: сравнение до и после пробы не должно давать ложную инвалидацию.
 pub fn stable_login_evidence(harness: &str, root: &Path) -> LoginEvidence {
     login_evidence(harness, root).without_probe_volatile()
 }
 
-/// Метаданные для фонового наблюдения: обычные записи WAL/SHM и изменение
-/// размера/времени основного файла SQLite не отзывают готовность, но его
-/// появление, исчезновение или замена inode замечаются.
-pub fn idle_login_evidence(harness: &str, root: &Path) -> LoginEvidence {
-    login_evidence(harness, root).without_volatile_size_time()
+/// Один пост-снимок: стабильная часть и фоновая примета выводятся из одного
+/// чтения фиксированных путей с переданной типизированной приметой базы.
+pub fn evidence_with_database(
+    harness: &str,
+    root: &Path,
+    database: Option<PrimaryDatabaseIdentity>,
+) -> (LoginEvidence, LoginEvidence) {
+    let raw = login_evidence_with_database(harness, root, database);
+    let stable = raw.clone().without_probe_volatile();
+    let idle = raw.without_volatile_size_time();
+    (stable, idle)
 }
 
 /// Отдельный неблокирующий замок одного подготовленного профиля.

@@ -43,6 +43,7 @@ use crate::{
     config::OpenCodeConfig,
     containment::{Member, signal_member, start_ticks},
     go_profiles::{GoProfileError, GoProfiles},
+    machine::go_native::PrimaryDatabaseIdentity,
 };
 
 const GO_PREFIX: &str = "opencode-go/";
@@ -573,6 +574,13 @@ async fn wait_cancel(cancel: &mut watch::Receiver<bool>) {
     }
 }
 
+fn cancel_requested(cancel: &mut watch::Receiver<bool>) -> bool {
+    if *cancel.borrow_and_update() {
+        return true;
+    }
+    cancel.has_changed().is_err()
+}
+
 fn native_opencode_env(
     parent: &[(OsString, OsString)],
     root: &Path,
@@ -652,10 +660,27 @@ fn observe_database_sync(root: &Path) -> Result<DatabaseObservation, OpenCodeCat
     }
 }
 
+#[cfg(test)]
+type DatabaseObservationHook = std::sync::Arc<dyn Fn(&Path) + Send + Sync>;
+#[cfg(test)]
+static DATABASE_OBSERVATION_HOOK: std::sync::Mutex<Option<DatabaseObservationHook>> =
+    std::sync::Mutex::new(None);
+
 async fn observe_database(root: PathBuf) -> Result<DatabaseObservation, OpenCodeCatalogError> {
-    tokio::task::spawn_blocking(move || observe_database_sync(&root))
-        .await
-        .map_err(|_| OpenCodeCatalogError::Uncertain)?
+    #[cfg(test)]
+    let hook = DATABASE_OBSERVATION_HOOK
+        .lock()
+        .expect("observation hook lock")
+        .clone();
+    tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        if let Some(hook) = hook {
+            hook(&root);
+        }
+        observe_database_sync(&root)
+    })
+    .await
+    .map_err(|_| OpenCodeCatalogError::Uncertain)?
 }
 
 fn database_witness_suffix(observation: DatabaseObservation) -> String {
@@ -669,6 +694,7 @@ fn database_witness_suffix(observation: DatabaseObservation) -> String {
 pub(crate) struct PreparedOpenCodeCatalog {
     pub models: Vec<GoLaunchModel>,
     pub connection_witness: String,
+    pub database: PrimaryDatabaseIdentity,
 }
 
 /// Проба нативного подготовленного профиля OpenCode: только настроенный
@@ -681,16 +707,25 @@ pub(crate) async fn probe_prepared_models(
     work_dir: &Path,
     mut cancel: watch::Receiver<bool>,
 ) -> Result<PreparedOpenCodeCatalog, OpenCodeCatalogError> {
+    if cancel_requested(&mut cancel) {
+        return Err(OpenCodeCatalogError::Uncertain);
+    }
     let work_root = work_dir.to_path_buf();
     let (cwd, tmp) = tokio::task::spawn_blocking(move || prepare_native_dirs(&work_root))
         .await
         .map_err(|_| OpenCodeCatalogError::Uncertain)??;
+    if cancel_requested(&mut cancel) {
+        return Err(OpenCodeCatalogError::Uncertain);
+    }
     let parent: Vec<(OsString, OsString)> = std::env::vars_os().collect();
     let mut env = native_opencode_env(&parent, root, &tmp);
     let password = format!("opencode-native-{}", Uuid::now_v7());
     env.push(("OPENCODE_PASSWORD".into(), password.clone().into()));
     let root_path = root.to_path_buf();
     let before_database = observe_database(root_path.clone()).await?;
+    if cancel_requested(&mut cancel) {
+        return Err(OpenCodeCatalogError::Uncertain);
+    }
     let mut proc = match ServerProcess::spawn_probe(&cfg.executable, &cwd, &env).await {
         Ok(proc) => proc,
         Err(LaunchError::Spawn(error)) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -698,7 +733,7 @@ pub(crate) async fn probe_prepared_models(
         }
         Err(_) => return Err(OpenCodeCatalogError::Uncertain),
     };
-    let result = tokio::select! {
+    let mut result = tokio::select! {
         res = async {
             let base = proc
                 .ready_url(READY_WAIT)
@@ -725,25 +760,48 @@ pub(crate) async fn probe_prepared_models(
             if models.is_empty() {
                 return Err(OpenCodeCatalogError::Uncertain);
             }
-            let observed = observe_database(root_path.clone()).await?;
-            if observed != before_database {
-                return Err(OpenCodeCatalogError::Stale);
-            }
             Ok((models, connection_witness))
         } => res,
         _ = wait_cancel(&mut cancel) => Err(OpenCodeCatalogError::Uncertain),
     };
+    if result.is_ok() {
+        // Наблюдение базы после чтения моделей всегда доводится до конца:
+        // отмена не бросает уже запущенную блокирующую задачу.
+        match observe_database(root_path.clone()).await {
+            Ok(observed) if observed == before_database => {}
+            Ok(_) => result = Err(OpenCodeCatalogError::Stale),
+            Err(error) => result = Err(error),
+        }
+        if cancel_requested(&mut cancel) {
+            result = Err(OpenCodeCatalogError::Uncertain);
+        }
+    }
     proc.close_stdin();
     if timeout(STOP_GRACE, proc.wait()).await.is_err() {
         proc.signal(rustix::process::Signal::KILL);
         let _ = timeout(KILL_WAIT, proc.wait()).await;
     }
-    let final_database = observe_database(root_path)
-        .await
-        .map_err(|_| OpenCodeCatalogError::Stale)?;
-    let (models, connection_witness) = match result {
-        Ok(values) if final_database == before_database => values,
-        Ok(_) => return Err(OpenCodeCatalogError::Stale),
+    let final_database = if result.is_ok() {
+        match observe_database(root_path).await {
+            Ok(observed) => Some(observed),
+            Err(_) => return Err(OpenCodeCatalogError::Stale),
+        }
+    } else {
+        None
+    };
+    if result.is_ok() && cancel_requested(&mut cancel) {
+        return Err(OpenCodeCatalogError::Uncertain);
+    }
+    let (models, connection_witness, final_database) = match result {
+        Ok((models, connection_witness)) => {
+            let Some(final_database) = final_database else {
+                return Err(OpenCodeCatalogError::Stale);
+            };
+            if final_database != before_database {
+                return Err(OpenCodeCatalogError::Stale);
+            }
+            (models, connection_witness, final_database)
+        }
         Err(error) => return Err(error),
     };
     let witness = format!(
@@ -751,9 +809,18 @@ pub(crate) async fn probe_prepared_models(
         connection_witness,
         database_witness_suffix(final_database)
     );
+    let database = if final_database.present {
+        PrimaryDatabaseIdentity::Present {
+            dev: final_database.dev,
+            ino: final_database.ino,
+        }
+    } else {
+        PrimaryDatabaseIdentity::Absent
+    };
     Ok(PreparedOpenCodeCatalog {
         models,
         connection_witness: witness,
+        database,
     })
 }
 
@@ -925,6 +992,117 @@ mod tests {
         assert_eq!(
             observe_database_sync(root.path()),
             Err(OpenCodeCatalogError::Stale)
+        );
+    }
+    #[tokio::test]
+    async fn closed_cancel_before_probe_does_not_spawn_cli() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("root");
+        let work = base.path().join("work");
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&work).unwrap();
+        let marker = base.path().join("spawned-marker");
+        let script = base.path().join("opencode");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho spawned > \"{}\"\nexit 0\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let cfg = OpenCodeConfig {
+            executable: script,
+            ..Default::default()
+        };
+        let (cancel, receiver) = watch::channel(false);
+        drop(cancel);
+        let result = probe_prepared_models(&cfg, &root, &work, receiver).await;
+        assert_eq!(result.err(), Some(OpenCodeCatalogError::Uncertain));
+        assert!(
+            !marker.exists(),
+            "closed/canceled probe spawned CLI after cancellation"
+        );
+    }
+    #[tokio::test]
+    async fn canceled_post_model_database_observation_joins_before_teardown() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        struct HookGuard;
+        impl Drop for HookGuard {
+            fn drop(&mut self) {
+                *DATABASE_OBSERVATION_HOOK.lock().unwrap() = None;
+            }
+        }
+
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("root");
+        let work = base.path().join("work");
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&work).unwrap();
+        let bin = root.join("bin");
+        fs::DirBuilder::new().mode(0o700).create(&bin).unwrap();
+        fs::write(root.join("store-path"), "").unwrap();
+        fs::write(root.join("fixture-login"), "ready-main").unwrap();
+        fs::write(root.join("calls.jsonl"), "").unwrap();
+        let script = bin.join("opencode");
+        fs::write(
+            &script,
+            include_str!("../../../tests/go_native_catalog/cli.py"),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let calls_hook = Arc::clone(&calls);
+        let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+        let release_rx = std::sync::Mutex::new(release_rx);
+        *DATABASE_OBSERVATION_HOOK.lock().unwrap() = Some(Arc::new(move |_| {
+            if calls_hook.fetch_add(1, Ordering::SeqCst) + 1 == 2 {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = release_rx.lock().unwrap().recv();
+            }
+        }));
+        let _guard = HookGuard;
+
+        let (cancel, receiver) = watch::channel(false);
+        let cfg = OpenCodeConfig {
+            executable: script,
+            ..Default::default()
+        };
+        let task =
+            tokio::spawn(async move { probe_prepared_models(&cfg, &root, &work, receiver).await });
+        timeout(Duration::from_secs(10), entered_rx)
+            .await
+            .expect("post-model observation entered its gate")
+            .unwrap();
+        cancel.send(true).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !task.is_finished(),
+            "teardown started before the post-model observation completed"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        release_tx.send(()).unwrap();
+        let result = timeout(Duration::from_secs(10), task)
+            .await
+            .expect("probe finished after observation release")
+            .unwrap();
+        assert_eq!(result.err(), Some(OpenCodeCatalogError::Uncertain));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "cancellation started another observation instead of joining the first"
         );
     }
 }

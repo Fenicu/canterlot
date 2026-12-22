@@ -17,10 +17,7 @@ use std::{
     os::unix::fs::{DirBuilderExt as _, MetadataExt as _},
     path::{Path, PathBuf},
     pin::Pin,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::Duration,
 };
 
@@ -43,8 +40,8 @@ use crate::{
         go_discovery::CatalogEvidence,
         go_native::{
             self, METADATA_WATCH_INTERVAL, NativeProfile, PI_PROBE_DIR, RootPolicy, WORK_DIR,
-            acquire_profile_lease, common_root_anchor, idle_login_evidence, initial_catalog,
-            lexical_root_conflicts, set_entry_evidence, stable_login_evidence,
+            acquire_profile_lease, common_root_anchor, initial_catalog, lexical_root_conflicts,
+            set_entry_evidence, stable_login_evidence,
         },
     },
     session::catalog::Catalogs,
@@ -62,6 +59,7 @@ const WATCH_BATCH: usize = 4096;
 pub struct NativeProbeOutcome {
     pub evidence: CatalogEvidence,
     pub connection_witness: Option<String>,
+    pub database: Option<go_native::PrimaryDatabaseIdentity>,
 }
 
 impl NativeProbeOutcome {
@@ -69,6 +67,7 @@ impl NativeProbeOutcome {
         Self {
             evidence,
             connection_witness: None,
+            database: None,
         }
     }
 }
@@ -105,11 +104,13 @@ pub(super) struct NativeCatalogRuntime {
     root_slots: std::sync::Mutex<BTreeMap<PathBuf, Arc<Semaphore>>>,
     store_lock: Arc<tokio::sync::Mutex<()>>,
     #[cfg(test)]
-    pub(super) reconcile_override: Option<ReconcileProfiles>,
-    #[cfg(test)]
     pub(super) prober_override: Option<Arc<dyn NativeCatalogProber>>,
     #[cfg(test)]
     pub(super) root_observation_hook: Option<RootObservationHook>,
+    #[cfg(test)]
+    pub(super) identity_stage_hook: Option<go_native::IdentityStageHook>,
+    #[cfg(test)]
+    pub(super) witness_commit_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     pub(super) operation_timeout: Option<Duration>,
     accepted_witnesses: std::sync::Mutex<BTreeMap<(String, String), String>>,
@@ -121,11 +122,13 @@ impl NativeCatalogRuntime {
             root_slots: std::sync::Mutex::new(BTreeMap::new()),
             store_lock: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(test)]
-            reconcile_override: None,
-            #[cfg(test)]
             prober_override: None,
             #[cfg(test)]
             root_observation_hook: None,
+            #[cfg(test)]
+            identity_stage_hook: None,
+            #[cfg(test)]
+            witness_commit_hook: None,
             #[cfg(test)]
             operation_timeout: None,
             accepted_witnesses: std::sync::Mutex::new(BTreeMap::new()),
@@ -160,19 +163,6 @@ impl NativeCatalogRuntime {
     }
 }
 
-type ReconcileProfiles = Arc<
-    dyn Fn(WorkerConfig, Arc<dyn Fn() -> bool + Send + Sync>) -> Vec<NativeProfile> + Send + Sync,
->;
-
-#[cfg(test)]
-fn reconcile_with_guard(
-    config: WorkerConfig,
-    live: Arc<dyn Fn() -> bool + Send + Sync>,
-) -> Vec<NativeProfile> {
-    let check = || live();
-    go_native::reconcile_profiles_guarded(&config, &check)
-}
-
 /// Штатный исполнитель: настоящие адаптеры OpenCode и Pi в изолированных
 /// каталогах подготовленного профиля, без управляемого ключа и проекции.
 pub struct RealNativeCatalogProber;
@@ -187,6 +177,7 @@ fn opencode_outcome(
         Ok(prepared) => NativeProbeOutcome {
             evidence: CatalogEvidence::Ready(prepared.models),
             connection_witness: Some(prepared.connection_witness),
+            database: Some(prepared.database),
         },
         Err(error) => {
             tracing::debug!(
@@ -297,6 +288,7 @@ impl NativeCatalogProber for RealNativeCatalogProber {
         cancel: watch::Receiver<bool>,
     ) -> Pin<Box<dyn Future<Output = NativeProbeOutcome> + Send + 'static>> {
         Box::pin(async move {
+            let mut cancel_after = cancel.clone();
             let pre_profile = profile.clone();
             let pre_config = config.clone();
             let prepared = tokio::task::spawn_blocking(move || {
@@ -323,6 +315,10 @@ impl NativeCatalogProber for RealNativeCatalogProber {
                 Ok(prepared) => prepared,
                 Err(outcome) => return outcome,
             };
+            if cancel_requested(&mut cancel_after) {
+                let _ = tokio::task::spawn_blocking(move || drop((lease, work))).await;
+                return NativeProbeOutcome::evidence(CatalogEvidence::Uncertain);
+            }
             let outcome = match profile.harness.as_str() {
                 "opencode" => match &config.opencode {
                     Some(cfg) => opencode_outcome(
@@ -391,23 +387,73 @@ impl ProfileSchedule {
 }
 
 struct ConnectionAlive {
-    live: AtomicBool,
+    retired: std::sync::Mutex<bool>,
 }
 
 impl ConnectionAlive {
     fn new() -> Self {
         Self {
-            live: AtomicBool::new(true),
+            retired: std::sync::Mutex::new(false),
         }
     }
 
     fn live(&self) -> bool {
-        self.live.load(Ordering::SeqCst)
+        !*self.retired.lock().expect("connection fence")
     }
 
     fn stop(&self) {
-        self.live.store(false, Ordering::SeqCst);
+        *self.retired.lock().expect("connection fence") = true;
     }
+
+    fn with_live<R>(
+        &self,
+        epoch_live: impl FnOnce() -> bool,
+        work: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let retired = self.retired.lock().expect("connection fence");
+        if *retired || !epoch_live() {
+            None
+        } else {
+            Some(work())
+        }
+    }
+
+    fn commit_staged(
+        &self,
+        epoch_live: impl FnOnce() -> bool,
+        staged: &Path,
+        target: &Path,
+    ) -> io::Result<bool> {
+        let retired = self.retired.lock().expect("connection fence");
+        if *retired || !epoch_live() {
+            return Ok(false);
+        }
+        fs::rename(staged, target)?;
+        Ok(true)
+    }
+}
+
+struct EpochCommitFence<'a> {
+    alive: &'a ConnectionAlive,
+    catalogs: &'a Catalogs,
+    epoch: u64,
+}
+
+impl go_native::IdentityCommitFence for EpochCommitFence<'_> {
+    fn commit_staged(&self, staged: &Path, target: &Path) -> io::Result<bool> {
+        self.alive.commit_staged(
+            || self.catalogs.native_epoch_active(self.epoch),
+            staged,
+            target,
+        )
+    }
+}
+
+fn cancel_requested(cancel: &mut watch::Receiver<bool>) -> bool {
+    if *cancel.borrow_and_update() {
+        return true;
+    }
+    cancel.has_changed().is_err()
 }
 
 struct ProfileSpec {
@@ -431,6 +477,11 @@ struct Shared {
 impl Shared {
     fn live(&self) -> bool {
         self.alive.live() && self.catalogs.native_epoch_active(self.epoch)
+    }
+
+    fn with_live<R>(&self, work: impl FnOnce() -> R) -> Option<R> {
+        self.alive
+            .with_live(|| self.catalogs.native_epoch_active(self.epoch), work)
     }
 
     fn observation_timeout(&self) -> Duration {
@@ -757,25 +808,25 @@ enum CoordinatorEvent {
     },
 }
 
-struct ProbePrep {
-    valid: bool,
-    watch: Option<OwnedFd>,
-    before_stable: go_native::LoginEvidence,
+enum ProbePrep {
+    Invalid,
+    Ready {
+        watch: OwnedFd,
+        before_stable: go_native::LoginEvidence,
+    },
 }
 
 struct ProbeCycle {
-    valid_after: bool,
     evidence: CatalogEvidence,
     witness: Option<String>,
     stable: bool,
     retry_soon: bool,
-    watch: AsyncFd<OwnedFd>,
-    idle_baseline: go_native::LoginEvidence,
+    watch: Option<AsyncFd<OwnedFd>>,
+    idle_baseline: Option<go_native::LoginEvidence>,
 }
 
 struct IdleCheck {
-    valid: bool,
-    evidence: go_native::LoginEvidence,
+    evidence: Option<go_native::LoginEvidence>,
 }
 
 async fn probe_cycle(
@@ -788,6 +839,7 @@ async fn probe_cycle(
     permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Option<ProbeCycle> {
     let _permit = permit;
+    let mut cancel_after = cancel.clone();
     let pre_runtime = shared.runtime.clone();
     let pre_name = profile.profile_name.clone();
     let pre_root = profile.root.clone();
@@ -804,34 +856,28 @@ async fn probe_cycle(
         let policy: RootPolicy =
             go_native::check_root_policy(&pre_harness, &pre_root, &pre_anchor, expected);
         if !policy.valid {
-            return ProbePrep {
-                valid: false,
-                watch: None,
-                before_stable: stable_login_evidence(&pre_harness, &pre_root),
-            };
+            return ProbePrep::Invalid;
         }
         let Some(fd) = arm_root_watch(&pre_root) else {
-            return ProbePrep {
-                valid: false,
-                watch: None,
-                before_stable: stable_login_evidence(&pre_harness, &pre_root),
-            };
+            return ProbePrep::Invalid;
         };
         let before_stable = stable_login_evidence(&pre_harness, &pre_root);
-        ProbePrep {
-            valid: true,
-            watch: Some(fd),
+        ProbePrep::Ready {
+            watch: fd,
             before_stable,
         }
     })
     .await
     .ok()?;
-    if !prep.valid {
-        return None;
-    }
-    let fd = prep.watch?;
+    let (fd, before_stable) = match prep {
+        ProbePrep::Invalid => return None,
+        ProbePrep::Ready {
+            watch,
+            before_stable,
+        } => (watch, before_stable),
+    };
     let watch = register_watch(fd).ok()?;
-    if *cancel.borrow() {
+    if cancel_requested(&mut cancel_after) {
         return None;
     }
     let outcome = prober.probe(profile.clone(), config, cancel).await;
@@ -839,33 +885,47 @@ async fn probe_cycle(
     let post_root = profile.root.clone();
     let post_harness = profile.harness.clone();
     let post_anchor = anchor.clone();
+    let database = if profile.harness == "opencode" {
+        Some(
+            outcome
+                .database
+                .unwrap_or(go_native::PrimaryDatabaseIdentity::Absent),
+        )
+    } else {
+        None
+    };
     let post = tokio::task::spawn_blocking(move || {
         let policy =
             go_native::check_root_policy(&post_harness, &post_root, &post_anchor, expected);
-        let after_stable = stable_login_evidence(&post_harness, &post_root);
-        let after_idle = idle_login_evidence(&post_harness, &post_root);
-        (policy.valid, after_stable, after_idle)
+        if !policy.valid {
+            return None;
+        }
+        Some(go_native::evidence_with_database(
+            &post_harness,
+            &post_root,
+            database,
+        ))
     })
     .await
-    .unwrap_or_else(|_| {
-        (
-            false,
-            stable_login_evidence(&profile.harness, &profile.root),
-            idle_login_evidence(&profile.harness, &profile.root),
-        )
-    });
+    .ok()
+    .flatten();
+    let Some((after_stable, after_idle)) = post else {
+        return None;
+    };
     let late_drain = drain_watch(&watch).await;
     let event_changed = drain.relevant() || late_drain.relevant();
-    let stable = post.0 && !event_changed && prep.before_stable == post.1;
-    let retry_soon = event_changed || prep.before_stable != post.1;
+    let stable = !event_changed && before_stable == after_stable;
+    let retry_soon = event_changed || before_stable != after_stable;
+    if cancel_requested(&mut cancel_after) {
+        return None;
+    }
     Some(ProbeCycle {
-        valid_after: post.0,
         evidence: outcome.evidence,
         witness: outcome.connection_witness,
         stable,
         retry_soon,
-        watch,
-        idle_baseline: post.2,
+        watch: Some(watch),
+        idle_baseline: Some(after_idle),
     })
 }
 
@@ -962,7 +1022,13 @@ async fn run_probe_loop(
                     continue;
                 }
             };
-            let ready = matches!(&cycle.evidence, CatalogEvidence::Ready(_)) && cycle.stable;
+            let baseline_changed = baseline
+                .as_ref()
+                .zip(cycle.idle_baseline.as_ref())
+                .is_some_and(|(previous, current)| previous != current);
+            let stable = cycle.stable && !baseline_changed;
+            let retry_soon = cycle.retry_soon || baseline_changed;
+            let ready = matches!(&cycle.evidence, CatalogEvidence::Ready(_)) && stable;
             let witness_changed = ready
                 && cycle.witness.as_ref().is_some_and(|observed| {
                     shared
@@ -970,22 +1036,18 @@ async fn run_probe_loop(
                         .accepted_witness(&profile)
                         .is_some_and(|accepted| accepted != *observed)
                 });
-            let valid_after = cycle.valid_after;
-            let retry_soon = cycle.retry_soon;
-            watch = Some(cycle.watch);
-            baseline = Some(cycle.idle_baseline);
+            watch = cycle.watch;
+            baseline = cycle.idle_baseline;
             let _ = events
                 .send(CoordinatorEvent::Evidence {
                     profile_name: profile.profile_name.clone(),
                     attempt,
                     evidence: cycle.evidence,
                     witness: cycle.witness,
-                    stable: cycle.stable,
+                    stable,
                 })
                 .await;
-            let delay = if !valid_after {
-                shared.schedule.watch_interval
-            } else if ready && !witness_changed {
+            let delay = if ready && !witness_changed {
                 shared.schedule.refresh_interval
             } else if retry_soon {
                 CHECK_GAP_RETRY
@@ -1020,16 +1082,26 @@ async fn run_probe_loop(
                 Some(decision.clone()),
                 move || {
                     let policy = go_native::check_root_policy(&harness, &root, &anchor, expected);
+                    if !policy.valid {
+                        return IdleCheck { evidence: None };
+                    }
+                    let database = match harness.as_str() {
+                        "opencode" => match go_native::observe_primary_database(&harness, &root) {
+                            Ok(database) => database,
+                            Err(()) => return IdleCheck { evidence: None },
+                        },
+                        _ => None,
+                    };
+                    let (_, idle) = go_native::evidence_with_database(&harness, &root, database);
                     IdleCheck {
-                        valid: policy.valid,
-                        evidence: idle_login_evidence(&harness, &root),
+                        evidence: Some(idle),
                     }
                 },
             )
             .await;
             match check {
                 RootBlocking::Done(check) => {
-                    if !check.valid || baseline.as_ref() != Some(&check.evidence) {
+                    if check.evidence.is_none() || baseline.as_ref() != check.evidence.as_ref() {
                         let _ = events
                             .send(CoordinatorEvent::Invalidate {
                                 profile_name: profile.profile_name.clone(),
@@ -1131,11 +1203,21 @@ async fn run_profile_identity(
     let root = spec.root.clone();
     let revision = spec.revision.clone();
     let usage_source = spec.usage_source.clone();
+    let alive = shared.alive.clone();
+    let catalogs = shared.catalogs.clone();
+    let epoch = shared.epoch;
+    #[cfg(test)]
+    let stage_hook = shared.runtime.identity_stage_hook.clone();
     let merged = tokio::task::spawn_blocking(move || {
         let _guard = guard;
         if !live() {
             return Ok(None);
         }
+        let fence = EpochCommitFence {
+            alive: &alive,
+            catalogs: &catalogs,
+            epoch,
+        };
         let input = go_native::ProfileIdentityInput {
             data_dir: &data_dir,
             profile_name: &name,
@@ -1144,8 +1226,10 @@ async fn run_profile_identity(
             revision: &revision,
             usage_source: &usage_source,
             binding,
+            #[cfg(test)]
+            stage_hook,
         };
-        go_native::merge_profile_identity(&input, &|| live())
+        go_native::merge_profile_identity(&input, &fence, &|| live())
     })
     .await
     .unwrap_or(Err(go_native::IdentityStoreError));
@@ -1262,101 +1346,113 @@ async fn run_observer_coordinator(shared: Arc<Shared>, mut cancel: watch::Receiv
                 }
                 match event {
                     CoordinatorEvent::Resolved { profile, policy_valid, binding } => {
-                        let name = profile.profile_name.clone();
-                        let mut changed = false;
-                        if let Some(row) = new_row(&profile, None) {
-                            rows.insert(name.clone(), row);
-                            changed = true;
-                        }
-                        profiles.insert(name.clone(), profile.clone());
-                        if policy_valid && let Some(binding) = binding {
-                            let group = claims.entry(binding).or_default();
-                            group.insert(name.clone());
-                            if group.len() > 1 {
-                                let members: Vec<String> = group.iter().cloned().collect();
-                                for member in members {
-                                    conflicted.insert(member.clone());
-                                    if let Some(tx) = decisions.get(&member) {
-                                        tx.send_replace(ProfileDecision::Stop);
+                        let _ = shared.with_live(|| {
+                            let name = profile.profile_name.clone();
+                            let mut changed = false;
+                            if let Some(row) = new_row(&profile, None) {
+                                rows.insert(name.clone(), row);
+                                changed = true;
+                            }
+                            profiles.insert(name.clone(), profile.clone());
+                            if policy_valid && let Some(binding) = binding {
+                                let group = claims.entry(binding).or_default();
+                                group.insert(name.clone());
+                                if group.len() > 1 {
+                                    let members: Vec<String> = group.iter().cloned().collect();
+                                    for member in members {
+                                        conflicted.insert(member.clone());
+                                        if let Some(tx) = decisions.get(&member) {
+                                            tx.send_replace(ProfileDecision::Stop);
+                                        }
+                                        changed |= update_row(
+                                            &mut rows,
+                                            &member,
+                                            &CatalogEvidence::Stale,
+                                        );
                                     }
-                                    changed |= update_row(
-                                        &mut rows,
-                                        &member,
-                                        &CatalogEvidence::Stale,
-                                    );
                                 }
                             }
-                        }
-                        if policy_valid && !conflicted.contains(&name) && binding.is_some() {
-                            if let Some(tx) = decisions.get(&name) {
-                                tx.send_replace(ProfileDecision::Proceed);
+                            if policy_valid && !conflicted.contains(&name) && binding.is_some() {
+                                if let Some(tx) = decisions.get(&name) {
+                                    tx.send_replace(ProfileDecision::Proceed);
+                                }
+                            } else if let Some(tx) = decisions.get(&name) {
+                                tx.send_replace(ProfileDecision::Stop);
                             }
-                        } else if let Some(tx) = decisions.get(&name) {
-                            tx.send_replace(ProfileDecision::Stop);
-                        }
-                        if changed {
-                            publish_rows(&shared, &rows);
-                        }
+                            if changed {
+                                publish_rows(&shared, &rows);
+                            }
+                        });
                     }
                     CoordinatorEvent::StoreFailed => {
                         tracing::warn!(
                             kind = "go_native_profiles_store_failed",
                             "cannot persist local native profile identities; withholding native catalog"
                         );
+                        let _ = shared.with_live(|| {
+                            shared.catalogs.publish_native_catalog(
+                                &shared.config,
+                                shared.epoch,
+                                empty_native_catalog(),
+                            );
+                        });
                         shared.alive.stop();
-                        shared.catalogs.publish_native_catalog(
-                            &shared.config,
-                            shared.epoch,
-                            empty_native_catalog(),
-                        );
                         break;
                     }
                     CoordinatorEvent::Evidence { profile_name, attempt, evidence, witness, stable } => {
-                        let Some(profile) = profiles.get(&profile_name).cloned() else { continue; };
-                        let last = attempts.entry(profile_name.clone()).or_insert(0);
-                        if attempt < *last {
-                            continue;
+                        #[cfg(test)]
+                        if let Some(hook) = shared.runtime.witness_commit_hook.clone() {
+                            hook();
                         }
-                        *last = attempt;
-                        if conflicted.contains(&profile_name) {
-                            continue;
-                        }
-                        let effective = if matches!(evidence, CatalogEvidence::Ready(_)) {
-                            if !stable {
-                                CatalogEvidence::Stale
-                            } else if let Some(observed) = witness.as_ref() {
-                                match shared.runtime.accepted_witness(&profile) {
-                                    Some(accepted) if accepted != *observed => CatalogEvidence::Stale,
-                                    None => {
-                                        if shared.live() {
-                                            shared.runtime.remember_witness(&profile, observed);
+                        let _ = shared.with_live(|| {
+                            let Some(profile) = profiles.get(&profile_name).cloned() else { return; };
+                            let last = attempts.entry(profile_name.clone()).or_insert(0);
+                            if attempt < *last {
+                                return;
+                            }
+                            *last = attempt;
+                            if conflicted.contains(&profile_name) {
+                                return;
+                            }
+                            let effective = if matches!(evidence, CatalogEvidence::Ready(_)) {
+                                if !stable {
+                                    CatalogEvidence::Stale
+                                } else if let Some(observed) = witness.as_ref() {
+                                    match shared.runtime.accepted_witness(&profile) {
+                                        Some(accepted) if accepted != *observed => {
+                                            CatalogEvidence::Stale
                                         }
-                                        evidence
+                                        None => {
+                                            shared.runtime.remember_witness(&profile, observed);
+                                            evidence
+                                        }
+                                        Some(_) => evidence,
                                     }
-                                    Some(_) => evidence,
+                                } else {
+                                    evidence
                                 }
                             } else {
                                 evidence
+                            };
+                            if update_row(&mut rows, &profile_name, &effective) {
+                                publish_rows(&shared, &rows);
                             }
-                        } else {
-                            evidence
-                        };
-                        if update_row(&mut rows, &profile_name, &effective) {
-                            publish_rows(&shared, &rows);
-                        }
+                        });
                     }
                     CoordinatorEvent::Invalidate { profile_name, attempt } => {
-                        let last = attempts.entry(profile_name.clone()).or_insert(0);
-                        if attempt < *last {
-                            continue;
-                        }
-                        *last = attempt;
-                        if conflicted.contains(&profile_name) {
-                            continue;
-                        }
-                        if update_row(&mut rows, &profile_name, &CatalogEvidence::Stale) {
-                            publish_rows(&shared, &rows);
-                        }
+                        let _ = shared.with_live(|| {
+                            let last = attempts.entry(profile_name.clone()).or_insert(0);
+                            if attempt < *last {
+                                return;
+                            }
+                            *last = attempt;
+                            if conflicted.contains(&profile_name) {
+                                return;
+                            }
+                            if update_row(&mut rows, &profile_name, &CatalogEvidence::Stale) {
+                                publish_rows(&shared, &rows);
+                            }
+                        });
                     }
                 }
             }
@@ -1368,153 +1464,8 @@ async fn run_observer_coordinator(shared: Arc<Shared>, mut cancel: watch::Receiv
     tasks.abort_all();
 }
 
-async fn run_legacy_coordinator(
-    shared: Arc<Shared>,
-    mut cancel: watch::Receiver<bool>,
-    reconcile: ReconcileProfiles,
-) {
-    let store_guard = tokio::select! {
-        _ = wait_cancel(&mut cancel) => return,
-        guard = shared.runtime.store_lock.clone().lock_owned() => guard,
-    };
-    let live = shared.live_check();
-    let config = shared.config.clone();
-    let live_for_reconcile = live.clone();
-    let blocking = tokio::task::spawn_blocking(move || {
-        let _store_guard = store_guard;
-        reconcile(config, live_for_reconcile)
-    });
-    let profiles = tokio::select! {
-        _ = wait_cancel(&mut cancel) => return,
-        result = blocking => result.unwrap_or_default(),
-    };
-    if !shared.live() {
-        return;
-    }
-    if profiles.len() > MAX_ENTRIES {
-        tracing::warn!(
-            kind = "go_native_catalog_over_capacity",
-            "native Go profile catalog exceeds bounds; withholding snapshot"
-        );
-        shared.catalogs.publish_native_catalog(
-            &shared.config,
-            shared.epoch,
-            empty_native_catalog(),
-        );
-        return;
-    }
-    let snapshot = initial_catalog(&profiles).unwrap_or_else(empty_native_catalog);
-    let mut rows: BTreeMap<String, GoNativeCatalogEntry> = snapshot
-        .entries
-        .iter()
-        .cloned()
-        .map(|entry| (entry.profile_name.clone(), entry))
-        .collect();
-    shared
-        .catalogs
-        .publish_native_catalog(&shared.config, shared.epoch, snapshot);
-    if profiles.is_empty() {
-        return;
-    }
-    let mut roots = Vec::new();
-    for profile in profiles.iter().filter(|profile| profile.usable) {
-        roots.push(profile.root.clone());
-    }
-    let anchor = common_root_anchor(&roots).unwrap_or_else(|| {
-        profiles
-            .first()
-            .and_then(|profile| profile.root.parent().map(Path::to_path_buf))
-            .unwrap_or_else(|| PathBuf::from("/"))
-    });
-    let (events_tx, mut events_rx) = mpsc::channel::<CoordinatorEvent>(128);
-    let mut tasks = JoinSet::new();
-    let mut profile_map: BTreeMap<String, NativeProfile> = BTreeMap::new();
-    let mut decisions: BTreeMap<String, watch::Sender<ProfileDecision>> = BTreeMap::new();
-    let mut attempts: BTreeMap<String, u64> = BTreeMap::new();
-    for profile in profiles.into_iter().filter(|profile| profile.usable) {
-        let name = profile.profile_name.clone();
-        let (decision_tx, decision_rx) = watch::channel(ProfileDecision::Proceed);
-        decisions.insert(name.clone(), decision_tx);
-        profile_map.insert(name, profile.clone());
-        let shared_for_task = shared.clone();
-        let events = events_tx.clone();
-        let anchor = anchor.clone();
-        tasks.spawn(async move {
-            run_probe_loop(shared_for_task, profile, anchor, decision_rx, events).await;
-        });
-    }
-    drop(events_tx);
-    let mut events_open = true;
-    loop {
-        tokio::select! {
-            _ = wait_cancel(&mut cancel) => break,
-            event = events_rx.recv(), if events_open => {
-                let Some(event) = event else { events_open = false; continue; };
-                if !shared.live() {
-                    continue;
-                }
-                match event {
-                    CoordinatorEvent::Evidence { profile_name, attempt, evidence, witness, stable } => {
-                        let Some(profile) = profile_map.get(&profile_name).cloned() else { continue; };
-                        let last = attempts.entry(profile_name.clone()).or_insert(0);
-                        if attempt < *last {
-                            continue;
-                        }
-                        *last = attempt;
-                        let effective = if matches!(evidence, CatalogEvidence::Ready(_)) {
-                            if !stable {
-                                CatalogEvidence::Stale
-                            } else if let Some(observed) = witness.as_ref() {
-                                match shared.runtime.accepted_witness(&profile) {
-                                    Some(accepted) if accepted != *observed => CatalogEvidence::Stale,
-                                    None => {
-                                        if shared.live() {
-                                            shared.runtime.remember_witness(&profile, observed);
-                                        }
-                                        evidence
-                                    }
-                                    Some(_) => evidence,
-                                }
-                            } else {
-                                evidence
-                            }
-                        } else {
-                            evidence
-                        };
-                        if update_row(&mut rows, &profile_name, &effective) {
-                            publish_rows(&shared, &rows);
-                        }
-                    }
-                    CoordinatorEvent::Invalidate { profile_name, attempt } => {
-                        let last = attempts.entry(profile_name.clone()).or_insert(0);
-                        if attempt < *last {
-                            continue;
-                        }
-                        *last = attempt;
-                        if update_row(&mut rows, &profile_name, &CatalogEvidence::Stale) {
-                            publish_rows(&shared, &rows);
-                        }
-                    }
-                    CoordinatorEvent::Resolved { .. } | CoordinatorEvent::StoreFailed => {}
-                }
-            }
-            joined = tasks.join_next(), if !tasks.is_empty() => {
-                let _ = joined;
-            }
-        }
-    }
-    tasks.abort_all();
-}
-
-async fn run_coordinator(
-    shared: Arc<Shared>,
-    cancel: watch::Receiver<bool>,
-    legacy: Option<ReconcileProfiles>,
-) {
-    match legacy {
-        Some(reconcile) => run_legacy_coordinator(shared, cancel, reconcile).await,
-        None => run_observer_coordinator(shared, cancel).await,
-    }
+async fn run_coordinator(shared: Arc<Shared>, cancel: watch::Receiver<bool>) {
+    run_observer_coordinator(shared, cancel).await;
 }
 
 /// Запустить нативный каталог для текущего согласованного соединения: поле
@@ -1527,23 +1478,7 @@ pub(super) fn start_native_catalog(
     prober: Arc<dyn NativeCatalogProber>,
 ) -> (NativeCatalogGuard, tokio::task::JoinHandle<()>) {
     let schedule = ProfileSchedule::from_config(&config);
-    #[cfg(test)]
-    if let Some(reconcile) = runtime.reconcile_override.clone() {
-        return start_native_catalog_inner(runtime, config, catalogs, prober, schedule, reconcile);
-    }
-    start_native_catalog_mode(runtime, config, catalogs, prober, schedule, None)
-}
-
-#[cfg(test)]
-fn start_native_catalog_inner(
-    runtime: Arc<NativeCatalogRuntime>,
-    config: WorkerConfig,
-    catalogs: Arc<Catalogs>,
-    prober: Arc<dyn NativeCatalogProber>,
-    schedule: ProfileSchedule,
-    reconcile: ReconcileProfiles,
-) -> (NativeCatalogGuard, tokio::task::JoinHandle<()>) {
-    start_native_catalog_mode(runtime, config, catalogs, prober, schedule, Some(reconcile))
+    start_native_catalog_mode(runtime, config, catalogs, prober, schedule)
 }
 
 fn start_native_catalog_mode(
@@ -1552,7 +1487,6 @@ fn start_native_catalog_mode(
     catalogs: Arc<Catalogs>,
     prober: Arc<dyn NativeCatalogProber>,
     schedule: ProfileSchedule,
-    legacy: Option<ReconcileProfiles>,
 ) -> (NativeCatalogGuard, tokio::task::JoinHandle<()>) {
     let (cancel, cancel_rx) = watch::channel(false);
     let alive = Arc::new(ConnectionAlive::new());
@@ -1573,7 +1507,7 @@ fn start_native_catalog_mode(
         epoch,
         alive,
     });
-    let task = tokio::spawn(run_coordinator(shared, cancel_rx, legacy));
+    let task = tokio::spawn(run_coordinator(shared, cancel_rx));
     (guard, task)
 }
 
@@ -1612,7 +1546,6 @@ mod architecture_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::machine::go_native::reconcile_profiles;
     use std::{
         os::unix::fs::PermissionsExt as _,
         sync::{
@@ -1693,8 +1626,6 @@ usage_source = "main"
         let login = root.join("fixture-login");
         fs::write(&login, "synthetic").unwrap();
         let config = config_for(&data, &root);
-        let profiles = reconcile_profiles(&config);
-        assert_eq!(profiles.len(), 1);
         let prober = Arc::new(FirstReadyThenBlocked {
             calls: AtomicUsize::new(0),
             second_started: Arc::new(Notify::new()),
@@ -1708,13 +1639,12 @@ usage_source = "main"
             retry_interval: Duration::from_secs(60),
         };
         let runtime = Arc::new(NativeCatalogRuntime::new());
-        let (_guard, task) = start_native_catalog_inner(
+        let (_guard, task) = start_native_catalog_mode(
             runtime,
             config.clone(),
             catalogs.clone(),
             prober.clone(),
             schedule,
-            Arc::new(reconcile_with_guard),
         );
 
         let ready = tokio::time::timeout(Duration::from_secs(5), async {
@@ -1795,6 +1725,14 @@ usage_source = "main"
         }
     }
 
+    fn staged_identity(staged: &Path) -> String {
+        let value: serde_json::Value = serde_json::from_slice(&fs::read(staged).unwrap()).unwrap();
+        value["profiles"]["main"]["native_profile_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
     #[tokio::test]
     async fn held_reconcile_keeps_epoch_control_and_reconnect_usable_without_stale_publication() {
         let base = tempfile::tempdir().unwrap();
@@ -1831,42 +1769,39 @@ usage_source = "main"
             "old ready snapshot visible before reconnect"
         );
 
-        let runtime = Arc::new(NativeCatalogRuntime::new());
-        let (entered1_tx, entered1_rx) = oneshot::channel();
+        let (entered1_tx, entered1_rx) = oneshot::channel::<String>();
         let (release1_tx, release1_rx) = oneshot::channel();
-        let (entered2_tx, entered2_rx) = oneshot::channel();
+        let (completed1_tx, completed1_rx) = oneshot::channel();
+        let (entered2_tx, entered2_rx) = oneshot::channel::<String>();
         let (release2_tx, release2_rx) = oneshot::channel();
-        let entered1_tx = Mutex::new(Some(entered1_tx));
-        let entered2_tx = Mutex::new(Some(entered2_tx));
-        let release1_rx = Mutex::new(Some(release1_rx));
-        let release2_rx = Mutex::new(Some(release2_rx));
+        let first = Mutex::new(Some((entered1_tx, release1_rx, completed1_tx)));
+        let second = Mutex::new(Some((entered2_tx, release2_rx)));
         let calls = Arc::new(AtomicUsize::new(0));
-        let live_checks: Arc<Mutex<Vec<LiveCheck>>> = Arc::new(Mutex::new(Vec::new()));
-        let reconcile: ReconcileProfiles = {
+        let hook: go_native::IdentityStageHook = {
             let calls = Arc::clone(&calls);
-            let live_checks = Arc::clone(&live_checks);
-            Arc::new(move |_config, live| {
+            Arc::new(move |staged: &Path, live: &(dyn Fn() -> bool + Sync)| {
                 let call = calls.fetch_add(1, Ordering::SeqCst) + 1;
-                live_checks.lock().unwrap().push(Arc::clone(&live));
                 if call == 1 {
-                    if let Some(tx) = entered1_tx.lock().unwrap().take() {
-                        let _ = tx.send(());
+                    let id = staged_identity(staged);
+                    if let Some((entered, release, completed)) = first.lock().unwrap().take() {
+                        let _ = entered.send(id);
+                        if release.blocking_recv().is_err() {
+                            return;
+                        }
+                        let _ = completed.send(live());
                     }
-                    if let Some(rx) = release1_rx.lock().unwrap().take() {
-                        let _ = rx.blocking_recv();
+                } else if call == 2 {
+                    let id = staged_identity(staged);
+                    if let Some((entered, release)) = second.lock().unwrap().take() {
+                        let _ = entered.send(id);
+                        let _ = release.blocking_recv();
                     }
-                    vec![marker_profile("00000000-0000-0000-0000-000000000051")]
-                } else {
-                    if let Some(tx) = entered2_tx.lock().unwrap().take() {
-                        let _ = tx.send(());
-                    }
-                    if let Some(rx) = release2_rx.lock().unwrap().take() {
-                        let _ = rx.blocking_recv();
-                    }
-                    vec![marker_profile("00000000-0000-0000-0000-000000000052")]
                 }
             })
         };
+        let mut runtime = NativeCatalogRuntime::new();
+        runtime.identity_stage_hook = Some(hook);
+        let runtime = Arc::new(runtime);
         let prober: Arc<dyn NativeCatalogProber> = Arc::new(PendingProber);
         let schedule = ProfileSchedule {
             watch_interval: Duration::from_millis(10),
@@ -1874,13 +1809,12 @@ usage_source = "main"
             retry_interval: Duration::from_secs(60),
         };
 
-        let (guard1, task1) = start_native_catalog_inner(
+        let (guard1, task1) = start_native_catalog_mode(
             runtime.clone(),
             config.clone(),
             catalogs.clone(),
             prober.clone(),
             schedule.clone(),
-            reconcile.clone(),
         );
         let immediate = reports.borrow_and_update().clone();
         assert!(
@@ -1889,10 +1823,10 @@ usage_source = "main"
         );
         assert!(!catalogs.native_epoch_active(old_epoch));
         assert!(catalogs.native_epoch_active(old_epoch + 1));
-        entered1_rx.await.expect("blocking reconcile started");
+        let old_id = entered1_rx.await.expect("blocking staged write started");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        // Пока сверка заблокирована, обычная публикация и управляющий прогресс идут.
+        // Пока хранилище заблокировано, обычная публикация и управляющий прогресс идут.
         catalogs.set_go_declarations(
             &config,
             Some(canterlot_proto::go_declarations::empty_declarations()),
@@ -1908,23 +1842,22 @@ usage_source = "main"
         drop(guard1);
         tokio::time::timeout(Duration::from_secs(2), task1)
             .await
-            .expect("canceled coordinator exits while reconcile is held")
+            .expect("canceled coordinator exits while store is held")
             .expect("coordinator task join");
         assert!(
-            !live_checks.lock().unwrap()[0](),
-            "live guard flips false on disconnect/end"
+            !catalogs.native_epoch_active(old_epoch + 1),
+            "old epoch ends on disconnect"
         );
         assert!(reports.borrow_and_update().go_native_catalog.is_none());
 
         // Новое согласованное соединение тоже не ждёт старую блокировку:
-        // его эпоха и пустой снимок выданы сразу, второй blocking-проход не начат.
-        let (guard2, task2) = start_native_catalog_inner(
+        // его эпоха и отсутствие снимка выданы сразу, второй blocking-проход не начат.
+        let (guard2, task2) = start_native_catalog_mode(
             runtime.clone(),
             config.clone(),
             catalogs.clone(),
             prober.clone(),
             schedule.clone(),
-            reconcile.clone(),
         );
         let new_epoch_report = reports.borrow_and_update().clone();
         assert!(
@@ -1934,29 +1867,34 @@ usage_source = "main"
         assert_eq!(
             calls.load(Ordering::SeqCst),
             1,
-            "one outstanding blocking reconcile per store across reconnects"
+            "one outstanding blocking store merge per store across reconnects"
         );
 
-        // Отпускаем устаревшую сверку: её результат не публикуется и не
-        // возвращает старую запись, а разрешение освобождается для новой эпохи.
+        // Отпускаем устаревшую запись: она не заменяет файл и не публикуется,
+        // а разрешение освобождается для новой эпохи.
         release1_tx.send(()).unwrap();
-        entered2_rx
+        let live_id = entered2_rx
             .await
-            .expect("second reconcile starts after stale permit release");
+            .expect("second store merge starts after stale permit release");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         let while_second_held = reports.borrow_and_update().clone();
         assert!(
             while_second_held.go_native_catalog.is_none(),
             "stale completion must not publish profiles into the new epoch"
         );
+        assert!(
+            !config.data_dir.join(go_native::STORE_FILE).exists(),
+            "stale staged identity must not be committed before the live epoch"
+        );
         release2_tx.send(()).unwrap();
         let published = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 let report = reports.borrow_and_update().clone();
                 if let Some(catalog) = &report.go_native_catalog
-                    && catalog.entries.iter().any(|entry| {
-                        entry.native_profile_id == "00000000-0000-0000-0000-000000000052"
-                    })
+                    && catalog
+                        .entries
+                        .iter()
+                        .any(|entry| entry.native_profile_id == live_id)
                 {
                     return catalog.clone();
                 }
@@ -1966,9 +1904,19 @@ usage_source = "main"
         .await
         .expect("live epoch publishes its own reconciliation");
         assert_eq!(published.entries.len(), 1);
-        assert_ne!(
-            published.entries[0].native_profile_id,
-            "00000000-0000-0000-0000-000000000051"
+        assert_ne!(published.entries[0].native_profile_id, old_id);
+        let on_disk = fs::read_to_string(config.data_dir.join(go_native::STORE_FILE)).unwrap();
+        assert!(
+            on_disk.contains(&live_id),
+            "live identity was not committed"
+        );
+        assert!(!on_disk.contains(&old_id), "stale identity reached disk");
+        assert!(
+            !timeout(Duration::from_secs(2), completed1_rx)
+                .await
+                .unwrap()
+                .unwrap(),
+            "old staged merge lost its live epoch"
         );
 
         drop(guard2);
@@ -1996,6 +1944,7 @@ usage_source = "main"
                         default_effort: "default".into(),
                     }]),
                     connection_witness: Some(if call == 0 { "a" } else { "b" }.into()),
+                    database: None,
                 }
             })
         }
@@ -2010,8 +1959,6 @@ usage_source = "main"
         let root = base.path().join("root");
         private_dir(&root);
         let config = config_for(&data, &root);
-        let profiles = Arc::new(reconcile_profiles(&config));
-        assert_eq!(profiles.len(), 1);
         let catalogs = Arc::new(Catalogs::new());
         let mut reports = catalogs.subscribe();
         reports.borrow_and_update();
@@ -2023,16 +1970,12 @@ usage_source = "main"
             refresh_interval: Duration::from_millis(10),
             retry_interval: Duration::from_millis(10),
         };
-        let profiles_for_reconcile = Arc::clone(&profiles);
-        let reconcile: ReconcileProfiles =
-            Arc::new(move |_config, _live| (*profiles_for_reconcile).clone());
-        let (guard, task) = start_native_catalog_inner(
+        let (guard, task) = start_native_catalog_mode(
             Arc::new(NativeCatalogRuntime::new()),
             config.clone(),
             catalogs.clone(),
             prober,
             schedule,
-            reconcile,
         );
         let ready = tokio::time::timeout(Duration::from_secs(2), async {
             loop {

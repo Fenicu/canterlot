@@ -1,5 +1,5 @@
 use super::*;
-use std::sync::Mutex;
+use std::{os::unix::fs::PermissionsExt as _, sync::Mutex};
 
 #[derive(Clone)]
 struct FakeDir {
@@ -221,4 +221,81 @@ fn common_anchor_is_the_parent_for_one_root_and_the_shared_prefix_otherwise() {
         common_root_anchor(&[PathBuf::from("/srv/a"), PathBuf::from("/mnt/b")]),
         Some(PathBuf::from("/"))
     );
+}
+#[test]
+fn observed_fixed_paths_are_all_policy_checked() {
+    for harness in ["opencode", "pi"] {
+        let (dirs, files) = harness_paths(harness).expect("known harness");
+        let checked: BTreeSet<&str> = dirs.iter().chain(files.iter()).copied().collect();
+        for observed in known_evidence_paths(harness) {
+            assert!(
+                checked.contains(observed),
+                "{harness} observes fixed path {observed} without policy check"
+            );
+        }
+    }
+}
+
+struct FixedFence(bool);
+
+impl IdentityCommitFence for FixedFence {
+    fn commit_staged(&self, staged: &Path, target: &Path) -> io::Result<bool> {
+        if !self.0 {
+            return Ok(false);
+        }
+        fs::rename(staged, target)?;
+        Ok(true)
+    }
+}
+
+#[test]
+fn identity_merge_stages_then_fences_atomic_commit() {
+    let base = tempfile::tempdir().unwrap();
+    let data = base.path().join("data");
+    fs::create_dir(&data).unwrap();
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
+    let root = base.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let seen_ref = std::sync::Arc::clone(&seen);
+    let data_for_hook = data.clone();
+    let hook: IdentityStageHook = std::sync::Arc::new(move |staged, _live| {
+        seen_ref.lock().unwrap().push((
+            staged.exists(),
+            data_for_hook.join(STORE_FILE).exists(),
+            staged.to_path_buf(),
+        ));
+    });
+    let input = ProfileIdentityInput {
+        data_dir: &data,
+        profile_name: "main",
+        harness: "opencode",
+        root: &root,
+        revision: "00000000-0000-0000-0000-000000000011",
+        usage_source: "main",
+        binding: Some((1, 2)),
+        stage_hook: Some(hook.clone()),
+    };
+    let live = || true;
+    assert_eq!(
+        merge_profile_identity(&input, &FixedFence(false), &live),
+        Ok(None)
+    );
+    assert!(!data.join(STORE_FILE).exists());
+    let observations = seen.lock().unwrap().clone();
+    assert_eq!(observations.len(), 1);
+    assert!(
+        observations[0].0,
+        "staged file exists during held preparation"
+    );
+    assert!(!observations[0].1, "target is still absent before fence");
+    assert!(
+        !observations[0].2.exists(),
+        "rejected staged write is removed"
+    );
+    let committed = merge_profile_identity(&input, &FixedFence(true), &live).unwrap();
+    assert!(committed.is_some());
+    assert!(data.join(STORE_FILE).is_file());
+    assert_eq!(seen.lock().unwrap().len(), 2);
 }
