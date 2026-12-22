@@ -654,8 +654,8 @@ pub async fn confirm(
         return Ok(Outcome::Rejected);
     }
     let mut tx = pool.begin().await?;
-    crate::conversations::lock_owner(&mut *tx, owner).await?;
-    if let Some(existing) = load_approval_by_request(&mut *tx, request_id).await? {
+    crate::conversations::lock_owner(&mut tx, owner).await?;
+    if let Some(existing) = load_approval_by_request(&mut tx, request_id).await? {
         if existing.matches_binding(&preview.binding) {
             let receipt = existing.receipt()?;
             tx.commit().await?;
@@ -663,11 +663,11 @@ pub async fn confirm(
         }
         return Ok(Outcome::Rejected);
     }
-    if !lock_machine_in_tx(&mut *tx, owner, preview.binding.machine).await? {
+    if !lock_machine_in_tx(&mut tx, owner, preview.binding.machine).await? {
         return Ok(Outcome::Rejected);
     }
     let Some(row) = load_generation(
-        &mut *tx,
+        &mut tx,
         owner,
         preview.binding.machine,
         &preview.binding.harness,
@@ -683,7 +683,7 @@ pub async fn confirm(
     }
     let scope = preview.binding.scope();
     let Some(candidate) =
-        resolve_live_candidate(&mut *tx, registry, scope, &preview.binding.profile_name).await?
+        resolve_live_candidate(&mut tx, registry, scope, &preview.binding.profile_name).await?
     else {
         return Ok(Outcome::Rejected);
     };
@@ -694,22 +694,19 @@ pub async fn confirm(
         return Ok(Outcome::Rejected);
     }
 
-    crate::go_usage::lock_poll_pair_in_tx(&mut *tx, owner, &preview.binding.usage_source).await?;
-    let attempt_floor = match crate::go_usage::load_poll_state_in_tx(
-        &mut *tx,
-        owner,
-        &preview.binding.usage_source,
-    )
-    .await?
-    {
-        Some(state) => state.latest_attempt,
-        None => 0,
-    };
+    crate::go_usage::lock_poll_pair_in_tx(&mut tx, owner, &preview.binding.usage_source).await?;
+    let attempt_floor =
+        match crate::go_usage::load_poll_state_in_tx(&mut tx, owner, &preview.binding.usage_source)
+            .await?
+        {
+            Some(state) => state.latest_attempt,
+            None => 0,
+        };
     let floor = i64::try_from(attempt_floor)
         .map_err(|_| sqlx::Error::Protocol("poll attempt out of range".to_owned()))?;
-    let now = transaction_now_in_tx(&mut *tx).await?;
+    let now = transaction_now_in_tx(&mut tx).await?;
     revoke_active_approvals(
-        &mut *tx,
+        &mut tx,
         owner,
         preview.binding.machine,
         &preview.binding.harness,
@@ -740,7 +737,7 @@ pub async fn confirm(
     .bind(preview.binding.account_revision)
     .bind(preview.binding.pair_generation)
     .bind(floor)
-    .execute(&mut *tx)
+    .execute(&mut tx)
     .await?;
     tx.commit().await?;
     Ok(Outcome::Applied(ApprovalReceipt {
@@ -812,18 +809,18 @@ pub async fn disable(
         return Ok(false);
     }
     let mut tx = pool.begin().await?;
-    crate::conversations::lock_owner(&mut *tx, scope.owner).await?;
-    if !lock_machine_in_tx(&mut *tx, scope.owner, scope.machine).await? {
+    crate::conversations::lock_owner(&mut tx, scope.owner).await?;
+    if !lock_machine_in_tx(&mut tx, scope.owner, scope.machine).await? {
         return Ok(false);
     }
-    let Some(candidate) = resolve_live_candidate(&mut *tx, registry, scope, profile).await? else {
+    let Some(candidate) = resolve_live_candidate(&mut tx, registry, scope, profile).await? else {
         return Ok(false);
     };
     if candidate.profile_name != profile {
         return Ok(false);
     }
     let Some(row) = load_generation(
-        &mut *tx,
+        &mut tx,
         scope.owner,
         scope.machine,
         &candidate.harness,
@@ -843,7 +840,7 @@ pub async fn disable(
     if !row.matches_binding(&binding) {
         return Ok(false);
     }
-    let now = transaction_now_in_tx(&mut *tx).await?;
+    let now = transaction_now_in_tx(&mut tx).await?;
     let changed = sqlx::query(
         "update go_native_pair_generations
             set generation=generation+1, updated_at=$5
@@ -854,13 +851,13 @@ pub async fn disable(
     .bind(&binding.harness)
     .bind(&binding.profile_name)
     .bind(now)
-    .execute(&mut *tx)
+    .execute(&mut tx)
     .await?;
     if changed.rows_affected() != 1 {
         return Ok(false);
     }
     revoke_active_approvals(
-        &mut *tx,
+        &mut tx,
         scope.owner,
         scope.machine,
         &binding.harness,
