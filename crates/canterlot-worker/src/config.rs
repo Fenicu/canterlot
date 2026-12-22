@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -557,7 +557,7 @@ impl fmt::Display for ConfigError {
             ),
             ConfigErrorCategory::GoProfiles => write!(
                 f,
-                "{}: go_profiles section must name an existing usage source, a canonical revision and one absolute isolated harness root per profile",
+                "{}: go_profiles section must have a valid profile name, a canonical revision, one absolute isolated harness root without . or .., and a distinct valid usage source per profile",
                 self.path.display()
             ),
             ConfigErrorCategory::AgentsMemoryLimits { high, max } => write!(
@@ -749,11 +749,17 @@ impl fmt::Debug for NativeGoProfileConfig {
 }
 
 fn valid_go_root(root: &Path) -> bool {
-    root.is_absolute()
-        && root.file_name().is_some()
-        && !root
-            .components()
-            .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
+    if !root.is_absolute() || root.file_name().is_none() {
+        return false;
+    }
+    // `Path::components` drops internal `.` segments, so the raw absolute path
+    // is checked segment by segment to reject `.` and `..` explicitly.
+    let bytes = root.as_os_str().as_encoded_bytes();
+    let mut parts = bytes.split(|&byte| byte == b'/');
+    if parts.next() != Some(b"".as_slice()) {
+        return false;
+    }
+    parts.all(|part| !part.is_empty() && part != b"." && part != b".." && !part.contains(&0))
 }
 
 fn validate_go_profiles(config: &WorkerConfig) -> Result<(), ()> {
@@ -779,15 +785,6 @@ fn validate_go_profiles(config: &WorkerConfig) -> Result<(), ()> {
         {
             return Err(());
         }
-    }
-    let existing = crate::go_profiles::GoProfiles::new(config.data_dir.clone())
-        .existing_accounts_metadata()
-        .map_err(|_| ())?;
-    if usage_sources
-        .iter()
-        .any(|source| !existing.contains(*source))
-    {
-        return Err(());
     }
     Ok(())
 }
@@ -1427,7 +1424,7 @@ data_dir = "/tmp/store"
     }
 
     #[test]
-    fn go_profiles_require_existing_source_isolated_root_and_canonical_revision() {
+    fn go_profiles_validate_structure_without_registry_readiness() {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1492,15 +1489,49 @@ usage_source = "secondary"
         assert!(!debug.contains(&root.path().display().to_string()));
         assert!(!debug.contains("00000000-0000-0000-0000-000000000011"));
 
+        // Отсутствующая запись реестра — динамическое состояние, а не ошибка TOML:
+        // секция резервирует исключение из запуска, но сама запись не создаётся.
+        let missing = format!(
+            r#"
+[go_profiles.main]
+opencode_home = "{root}/main"
+revision = "00000000-0000-0000-0000-000000000011"
+usage_source = "main"
+
+[go_profiles.secondary]
+pi_home = "{root}/secondary"
+revision = "00000000-0000-0000-0000-000000000012"
+usage_source = "ghost"
+"#,
+            root = root.path().display()
+        );
+        let config = load_with(&missing).unwrap();
+        assert_eq!(
+            config.usage_only_sources(),
+            BTreeSet::from(["main".to_owned(), "ghost".to_owned()])
+        );
+        assert!(config.is_usage_only_source("ghost"));
+        let accounts: BTreeSet<String> = profiles
+            .status()
+            .unwrap()
+            .profiles
+            .into_iter()
+            .map(|profile| profile.account)
+            .collect();
+        assert_eq!(
+            accounts,
+            BTreeSet::from(["main".to_owned(), "secondary".to_owned()])
+        );
+
         let rejected = [
             format!("[go_profiles.main]\nopencode_home = \"{root}/main\"\nrevision = \"00000000-0000-0000-0000-000000000011\"\nusage_source = \"main\"\nreader_home = \"/srv/reader\"\n", root = root.path().display()),
             format!("[go_profiles.main]\nopencode_home = \"{root}/main\"\npi_home = \"{root}/other\"\nrevision = \"00000000-0000-0000-0000-000000000011\"\nusage_source = \"main\"\n", root = root.path().display()),
             "[go_profiles.main]\nrevision = \"00000000-0000-0000-0000-000000000011\"\nusage_source = \"main\"\n".to_owned(),
             "[go_profiles.main]\nopencode_home = \"relative/root\"\nrevision = \"00000000-0000-0000-0000-000000000011\"\nusage_source = \"main\"\n".to_owned(),
             format!("[go_profiles.main]\nopencode_home = \"{root}/main/../other\"\nrevision = \"00000000-0000-0000-0000-000000000011\"\nusage_source = \"main\"\n", root = root.path().display()),
+            format!("[go_profiles.main]\nopencode_home = \"{root}/main/./nested\"\nrevision = \"00000000-0000-0000-0000-000000000011\"\nusage_source = \"main\"\n", root = root.path().display()),
             format!("[go_profiles.main]\nopencode_home = \"{root}/main\"\nrevision = \"not-a-uuid\"\nusage_source = \"main\"\n", root = root.path().display()),
             format!("[go_profiles.main]\nopencode_home = \"{root}/main\"\nrevision = \"00000000-0000-0000-0000-000000000000\"\nusage_source = \"main\"\n", root = root.path().display()),
-            format!("[go_profiles.main]\nopencode_home = \"{root}/main\"\nrevision = \"00000000-0000-0000-0000-000000000011\"\nusage_source = \"ghost\"\n", root = root.path().display()),
             format!("[go_profiles.main]\nopencode_home = \"{root}/main\"\nrevision = \"00000000-0000-0000-0000-000000000011\"\nusage_source = \"main\"\n[go_profiles.secondary]\npi_home = \"{root}/secondary\"\nrevision = \"00000000-0000-0000-0000-000000000012\"\nusage_source = \"main\"\n", root = root.path().display()),
             format!("[go_profiles.main]\nopencode_home = \"{root}/shared\"\nrevision = \"00000000-0000-0000-0000-000000000011\"\nusage_source = \"main\"\n[go_profiles.secondary]\npi_home = \"{root}/shared\"\nrevision = \"00000000-0000-0000-0000-000000000012\"\nusage_source = \"secondary\"\n", root = root.path().display()),
             format!("[go_profiles.Main]\nopencode_home = \"{root}/main\"\nrevision = \"00000000-0000-0000-0000-000000000011\"\nusage_source = \"main\"\n", root = root.path().display()),
@@ -1516,6 +1547,55 @@ usage_source = "secondary"
                 "unexpected config error for {extra}: {error:?}"
             );
         }
+
+        // Недоступный или повреждённый реестр не мешает структурному чтению
+        // конфигурации; динамические проверки источника по-прежнему закрыты.
+        let unavailable = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(unavailable.path(), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        let unavailable_data = unavailable.path().join("store");
+        std::fs::create_dir(&unavailable_data).unwrap();
+        std::fs::set_permissions(&unavailable_data, std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        let unavailable_path = unavailable.path().join("worker.toml");
+        std::fs::write(
+            &unavailable_path,
+            format!(
+                "{base}\n[go_profiles.main]\nopencode_home = \"{root}/main\"\nrevision = \"00000000-0000-0000-0000-000000000011\"\nusage_source = \"main\"\n",
+                base = base.replace(
+                    &data_dir.display().to_string(),
+                    &unavailable_data.display().to_string()
+                ),
+                root = unavailable.path().display(),
+            ),
+        )
+        .unwrap();
+        let config = load(&unavailable_path).unwrap();
+        assert_eq!(
+            config.usage_only_sources(),
+            BTreeSet::from(["main".to_owned()])
+        );
+        let unavailable_profiles = crate::go_profiles::GoProfiles::new(&unavailable_data);
+        assert!(unavailable_profiles.status().unwrap().profiles.is_empty());
+        assert!(!unavailable_data.join("go-profiles").exists());
+
+        let corrupt_registry = unavailable_data.join("go-profiles");
+        std::fs::create_dir(&corrupt_registry).unwrap();
+        std::fs::set_permissions(&corrupt_registry, std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        let manifest = corrupt_registry.join("manifest.json");
+        std::fs::write(&manifest, b"{not-valid-json").unwrap();
+        std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let config = load(&unavailable_path).unwrap();
+        assert_eq!(
+            config.usage_only_sources(),
+            BTreeSet::from(["main".to_owned()])
+        );
+        let error = match unavailable_profiles.status() {
+            Err(error) => error,
+            Ok(_) => panic!("corrupt registry must fail closed"),
+        };
+        assert_eq!(error.code(), "go_profile_state_invalid");
     }
 
     #[test]
