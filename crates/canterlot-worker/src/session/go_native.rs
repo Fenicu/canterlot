@@ -95,6 +95,8 @@ enum ProfileDecision {
 pub(super) enum RootObservationKind {
     Validate,
     Idle,
+    #[cfg(test)]
+    Post,
 }
 
 #[cfg(test)]
@@ -341,6 +343,10 @@ impl NativeCatalogProber for RealNativeCatalogProber {
                 },
                 _ => NativeProbeOutcome::evidence(CatalogEvidence::Unsupported),
             };
+            if cancel_requested(&mut cancel_after) {
+                let _ = tokio::task::spawn_blocking(move || drop((lease, work))).await;
+                return NativeProbeOutcome::evidence(CatalogEvidence::Uncertain);
+            }
             let check_profile = profile.clone();
             let ready = matches!(&outcome.evidence, CatalogEvidence::Ready(_));
             let root_valid = tokio::task::spawn_blocking(move || {
@@ -350,6 +356,9 @@ impl NativeCatalogProber for RealNativeCatalogProber {
             })
             .await
             .unwrap_or(false);
+            if cancel_requested(&mut cancel_after) {
+                return NativeProbeOutcome::evidence(CatalogEvidence::Uncertain);
+            }
             if ready && !root_valid {
                 return NativeProbeOutcome::evidence(CatalogEvidence::Stale);
             }
@@ -885,7 +894,17 @@ async fn probe_cycle(
         return None;
     }
     let outcome = prober.probe(profile.clone(), config, cancel).await;
+    if cancel_requested(&mut cancel_after) {
+        return None;
+    }
     let drain = drain_watch(&watch).await;
+    if cancel_requested(&mut cancel_after) {
+        return None;
+    }
+    #[cfg(test)]
+    let post_runtime = shared.runtime.clone();
+    #[cfg(test)]
+    let post_name = profile.profile_name.clone();
     let post_root = profile.root.clone();
     let post_harness = profile.harness.clone();
     let post_anchor = anchor.clone();
@@ -899,6 +918,10 @@ async fn probe_cycle(
         None
     };
     let post = tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        if let Some(hook) = post_runtime.root_observation_hook.clone() {
+            hook(&post_name, &post_root, RootObservationKind::Post);
+        }
         let policy =
             go_native::check_root_policy(&post_harness, &post_root, &post_anchor, expected);
         if !policy.valid {
@@ -914,6 +937,9 @@ async fn probe_cycle(
     .ok()
     .flatten();
     let (after_stable, after_idle) = post?;
+    if cancel_requested(&mut cancel_after) {
+        return None;
+    }
     let late_drain = drain_watch(&watch).await;
     let event_changed = drain.relevant() || late_drain.relevant();
     let stable = !event_changed && before_stable == after_stable;
@@ -1997,5 +2023,222 @@ usage_source = "main"
         assert!(stale.entries[0].models.is_empty());
         drop(guard);
         let _ = task.await;
+    }
+
+    struct CallerPostProber {
+        gate: bool,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+        calls: AtomicUsize,
+    }
+
+    impl NativeCatalogProber for CallerPostProber {
+        fn probe(
+            &self,
+            _profile: NativeProfile,
+            _config: WorkerConfig,
+            _cancel: watch::Receiver<bool>,
+        ) -> Pin<Box<dyn Future<Output = NativeProbeOutcome> + Send + 'static>> {
+            let gate = self.gate;
+            let entered = Arc::clone(&self.entered);
+            let release = Arc::clone(&self.release);
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                assert_eq!(call, 0, "probe ran more than once");
+                if gate {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                NativeProbeOutcome {
+                    evidence: CatalogEvidence::Ready(vec![GoLaunchModel {
+                        model: "opencode-go/fixture".into(),
+                        efforts: vec!["default".into()],
+                        default_effort: "default".into(),
+                    }]),
+                    connection_witness: Some("caller-post".into()),
+                    database: Some(go_native::PrimaryDatabaseIdentity::Absent),
+                }
+            })
+        }
+    }
+
+    fn profile_for(root: &Path) -> NativeProfile {
+        let metadata = fs::metadata(root).unwrap();
+        NativeProfile {
+            profile_name: "main".into(),
+            harness: "opencode".into(),
+            root: root.to_path_buf(),
+            revision: "00000000-0000-0000-0000-000000000011".into(),
+            usage_source: "main".into(),
+            native_profile_id: uuid::Uuid::now_v7().to_string(),
+            root_identity: Some((metadata.dev(), metadata.ino())),
+            usable: true,
+        }
+    }
+
+    fn test_schedule() -> ProfileSchedule {
+        ProfileSchedule {
+            watch_interval: Duration::from_secs(60),
+            refresh_interval: Duration::from_secs(60),
+            retry_interval: Duration::from_secs(60),
+        }
+    }
+
+    #[tokio::test]
+    async fn caller_post_probe_root_reads_skip_after_closed_and_canceled() {
+        for closed in [false, true] {
+            let base = tempfile::tempdir().unwrap();
+            private_dir(base.path());
+            let data = base.path().join("data");
+            private_dir(&data);
+            let root = base.path().join("root");
+            private_dir(&root);
+            let config = config_for(&data, &root);
+            let post_calls = Arc::new(AtomicUsize::new(0));
+            let post_hook = Arc::clone(&post_calls);
+            let mut runtime = NativeCatalogRuntime::new();
+            runtime.root_observation_hook = Some(Arc::new(move |_profile, _root, kind| {
+                if kind == RootObservationKind::Post {
+                    post_hook.fetch_add(1, Ordering::SeqCst);
+                }
+            }));
+            let runtime = Arc::new(runtime);
+            let prober = Arc::new(CallerPostProber {
+                gate: true,
+                entered: Arc::new(Notify::new()),
+                release: Arc::new(Notify::new()),
+                calls: AtomicUsize::new(0),
+            });
+            let shared = Arc::new(Shared {
+                runtime: runtime.clone(),
+                config: config.clone(),
+                catalogs: Arc::new(Catalogs::new()),
+                prober: prober.clone(),
+                schedule: test_schedule(),
+                epoch: 0,
+                alive: Arc::new(ConnectionAlive::new()),
+            });
+            let profile = profile_for(&root);
+            let anchor = root.parent().unwrap().to_path_buf();
+            let permit = runtime.root_slot(&root).acquire_owned().await.unwrap();
+            let (cancel, receiver) = watch::channel(false);
+            let sender = Mutex::new(Some(cancel));
+            let task_prober = prober.clone();
+            let task = tokio::spawn(async move {
+                probe_cycle(
+                    &shared,
+                    profile,
+                    anchor,
+                    task_prober,
+                    config,
+                    receiver,
+                    permit,
+                )
+                .await
+            });
+            timeout(Duration::from_secs(5), prober.entered.notified())
+                .await
+                .expect("prober entered");
+            if closed {
+                *sender.lock().unwrap() = None;
+            } else {
+                sender.lock().unwrap().as_ref().unwrap().send(true).unwrap();
+            }
+            prober.release.notify_one();
+            let result = timeout(Duration::from_secs(5), task)
+                .await
+                .expect("probe_cycle finished after prober release")
+                .unwrap();
+            assert!(result.is_none());
+            assert_eq!(
+                post_calls.load(Ordering::SeqCst),
+                0,
+                "post-probe root read started after cancellation (closed={closed})"
+            );
+            let permit = timeout(
+                Duration::from_secs(2),
+                runtime.root_slot(&root).acquire_owned(),
+            )
+            .await
+            .expect("root slot released after cancellation")
+            .unwrap();
+            drop(permit);
+        }
+    }
+
+    #[tokio::test]
+    async fn canceled_post_probe_root_read_holds_slot_until_blocking_work_returns() {
+        let base = tempfile::tempdir().unwrap();
+        private_dir(base.path());
+        let data = base.path().join("data");
+        private_dir(&data);
+        let root = base.path().join("root");
+        private_dir(&root);
+        let config = config_for(&data, &root);
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let entered_tx = Mutex::new(Some(entered_tx));
+        let release_rx = Mutex::new(Some(release_rx));
+        let post_calls = Arc::new(AtomicUsize::new(0));
+        let post_hook = Arc::clone(&post_calls);
+        let mut runtime = NativeCatalogRuntime::new();
+        runtime.root_observation_hook = Some(Arc::new(move |_profile, _root, kind| {
+            if kind != RootObservationKind::Post {
+                return;
+            }
+            post_hook.fetch_add(1, Ordering::SeqCst);
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = release_rx.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+        }));
+        let runtime = Arc::new(runtime);
+        let prober = Arc::new(CallerPostProber {
+            gate: false,
+            entered: Arc::new(Notify::new()),
+            release: Arc::new(Notify::new()),
+            calls: AtomicUsize::new(0),
+        });
+        let shared = Arc::new(Shared {
+            runtime: runtime.clone(),
+            config: config.clone(),
+            catalogs: Arc::new(Catalogs::new()),
+            prober: prober.clone(),
+            schedule: test_schedule(),
+            epoch: 0,
+            alive: Arc::new(ConnectionAlive::new()),
+        });
+        let profile = profile_for(&root);
+        let anchor = root.parent().unwrap().to_path_buf();
+        let permit = runtime.root_slot(&root).acquire_owned().await.unwrap();
+        let (cancel, receiver) = watch::channel(false);
+        let mut task = tokio::spawn(async move {
+            probe_cycle(&shared, profile, anchor, prober, config, receiver, permit).await
+        });
+        timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("post-probe root read entered its gate")
+            .unwrap();
+        cancel.send(true).unwrap();
+        assert!(
+            timeout(Duration::from_millis(50), &mut task).await.is_err(),
+            "probe_cycle returned before joining the blocking post read"
+        );
+        assert_eq!(post_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            runtime.root_slot(&root).try_acquire().is_err(),
+            "root slot released while the blocking post read was still held"
+        );
+        release_tx.send(()).unwrap();
+        let result = timeout(Duration::from_secs(5), task)
+            .await
+            .expect("probe_cycle finished after post read release")
+            .unwrap();
+        assert!(result.is_none());
+        assert_eq!(post_calls.load(Ordering::SeqCst), 1);
+        let permit = runtime.root_slot(&root).try_acquire_owned().unwrap();
+        drop(permit);
     }
 }

@@ -492,6 +492,28 @@ impl ServerProcess {
         Ok(Self::owning(child, pid, member.start_ticks))
     }
 
+    /// Одна фактическая попытка запуска короткой пробы: без повторов, чтобы
+    /// нативный каталог сам вернулся в обычный планировщик при занятом файле.
+    fn spawn_probe_child(
+        executable: &Path,
+        workdir: &Path,
+        env: &[(OsString, OsString)],
+    ) -> std::io::Result<Child> {
+        let mut cmd = command(None, executable, workdir, env);
+        cmd.process_group(0);
+        let result = cmd.spawn();
+        #[cfg(test)]
+        let _ = PROBE_SPAWN_ATTEMPT_HOOK.try_with(|hook| hook(&result));
+        result
+    }
+
+    fn owning_probe(child: Child) -> Result<Self, LaunchError> {
+        let pid = child
+            .id()
+            .ok_or(LaunchError::Spawn(std::io::Error::other("no pid")))?;
+        Ok(Self::owning(child, pid, 0))
+    }
+
     /// Короткий запуск в процессе воркера для чтения каталога: сдерживание принадлежит
     /// супервизорам исполнений, здесь хватает своей группы процессов.
     pub async fn spawn_probe(
@@ -500,21 +522,24 @@ impl ServerProcess {
         env: &[(OsString, OsString)],
     ) -> Result<Self, LaunchError> {
         let child = spawn_with_retry_io(|| {
-            let mut cmd = command(None, executable, workdir, env);
-            cmd.process_group(0);
-            async move {
-                let result = cmd.spawn();
-                #[cfg(test)]
-                let _ = PROBE_SPAWN_ATTEMPT_HOOK.try_with(|hook| hook(&result));
-                result
-            }
+            let result = Self::spawn_probe_child(executable, workdir, env);
+            async move { result }
         })
         .await
         .map_err(LaunchError::Spawn)?;
-        let pid = child
-            .id()
-            .ok_or(LaunchError::Spawn(std::io::Error::other("no pid")))?;
-        Ok(Self::owning(child, pid, 0))
+        Self::owning_probe(child)
+    }
+
+    /// Одиночная попытка для одноразовой нативной пробы каталога: занятый
+    /// исполняемый файл не повторяется внутри пробы, его повторит планировщик.
+    pub(crate) fn spawn_probe_once(
+        executable: &Path,
+        workdir: &Path,
+        env: &[(OsString, OsString)],
+    ) -> Result<Self, LaunchError> {
+        let child =
+            Self::spawn_probe_child(executable, workdir, env).map_err(LaunchError::Spawn)?;
+        Self::owning_probe(child)
     }
 
     fn owning(mut child: Child, pid: u32, start_ticks: u64) -> Self {

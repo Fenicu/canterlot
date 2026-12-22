@@ -726,7 +726,7 @@ pub(crate) async fn probe_prepared_models(
     if cancel_requested(&mut cancel) {
         return Err(OpenCodeCatalogError::Uncertain);
     }
-    let mut proc = match ServerProcess::spawn_probe(&cfg.executable, &cwd, &env).await {
+    let mut proc = match ServerProcess::spawn_probe_once(&cfg.executable, &cwd, &env) {
         Ok(proc) => proc,
         Err(LaunchError::Spawn(error)) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err(OpenCodeCatalogError::Missing);
@@ -764,27 +764,47 @@ pub(crate) async fn probe_prepared_models(
         } => res,
         _ = wait_cancel(&mut cancel) => Err(OpenCodeCatalogError::Uncertain),
     };
-    if result.is_ok() {
-        // Наблюдение базы после чтения моделей всегда доводится до конца:
-        // отмена не бросает уже запущенную блокирующую задачу.
-        match observe_database(root_path.clone()).await {
+    // stdin закрывается сразу после моделей или отмены. Завершение ребёнка и
+    // удерживаемое пост-наблюдение принадлежат независимым ветвям, но обе
+    // дожидаются конца: слот профиля держится до возврата блокировки.
+    proc.close_stdin();
+    let run_post = result.is_ok() && !cancel_requested(&mut cancel);
+    let post_root = root_path.clone();
+    let post = async move {
+        if !run_post {
+            return None;
+        }
+        Some(observe_database(post_root).await)
+    };
+    let teardown = async {
+        if timeout(STOP_GRACE, proc.wait()).await.is_err() {
+            proc.signal(rustix::process::Signal::KILL);
+            let _ = timeout(KILL_WAIT, proc.wait()).await;
+        }
+    };
+    let (post_result, ()) = tokio::join!(post, teardown);
+    if let Some(observed) = post_result {
+        match observed {
             Ok(observed) if observed == before_database => {}
             Ok(_) => result = Err(OpenCodeCatalogError::Stale),
             Err(error) => result = Err(error),
         }
-        if cancel_requested(&mut cancel) {
-            result = Err(OpenCodeCatalogError::Uncertain);
-        }
     }
-    proc.close_stdin();
-    if timeout(STOP_GRACE, proc.wait()).await.is_err() {
-        proc.signal(rustix::process::Signal::KILL);
-        let _ = timeout(KILL_WAIT, proc.wait()).await;
+    if cancel_requested(&mut cancel) {
+        result = Err(OpenCodeCatalogError::Uncertain);
     }
     let final_database = if result.is_ok() {
-        match observe_database(root_path).await {
-            Ok(observed) => Some(observed),
-            Err(_) => return Err(OpenCodeCatalogError::Stale),
+        if cancel_requested(&mut cancel) {
+            result = Err(OpenCodeCatalogError::Uncertain);
+            None
+        } else {
+            match observe_database(root_path).await {
+                Ok(observed) => Some(observed),
+                Err(_) => {
+                    result = Err(OpenCodeCatalogError::Stale);
+                    None
+                }
+            }
         }
     } else {
         None
@@ -835,7 +855,7 @@ mod tests {
             atomic::{AtomicUsize, Ordering},
         },
     };
-    use tokio::{io::unix::AsyncFd, sync::oneshot};
+    use tokio::{io::unix::AsyncFd, net::UnixDatagram, sync::oneshot};
 
     fn row(id: &str) -> Value {
         json!({
@@ -1265,5 +1285,207 @@ mod tests {
     #[tokio::test]
     async fn post_model_database_observation_joins_while_child_exits() {
         check_post_model_database_observation(false).await;
+    }
+
+    fn trigger_cancel(sender: &Mutex<Option<watch::Sender<bool>>>, closed: bool) {
+        if closed {
+            *sender.lock().unwrap() = None;
+        } else {
+            sender.lock().unwrap().as_ref().unwrap().send(true).unwrap();
+        }
+    }
+
+    fn cli_with_eof_signal() -> String {
+        let cli = include_str!("../../../tests/go_native_catalog/cli.py");
+        let eof = "                break\n            server.handle_request()";
+        assert_eq!(cli.matches(eof).count(), 1);
+        cli.replace(
+            eof,
+            concat!(
+                "                if sys.stdin in readable:\n",
+                "                    signal_socket = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)\n",
+                "                    signal_socket.sendto(b\"eof\", str(home / \"stdin-eof.sock\"))\n",
+                "                    signal_socket.close()\n",
+                "                    select.select([], [], [])\n",
+                "                break\n",
+                "            server.handle_request()"
+            ),
+        )
+    }
+
+    #[tokio::test]
+    async fn canceled_during_pre_spawn_database_observation_does_not_attempt_spawn() {
+        let fixture = ProbeFixture::new(MARKER_CLI);
+        let (cancel, receiver) = watch::channel(false);
+        let cancel = Mutex::new(Some(cancel));
+        let result = fixture
+            .probe(
+                receiver,
+                NativeProbeTestHooks {
+                    database: Some(Arc::new(move || {
+                        if let Some(cancel) = cancel.lock().unwrap().take() {
+                            cancel.send(true).unwrap();
+                        }
+                    })),
+                    spawn_attempt: Some(Box::new(|_| panic!("canceled probe attempted spawn"))),
+                },
+            )
+            .await;
+        assert_eq!(result.err(), Some(OpenCodeCatalogError::Uncertain));
+        assert!(fixture.work.join("cwd").is_dir());
+        assert!(!fixture.root.join("spawned-marker").exists());
+    }
+
+    async fn check_cancel_before_final_database(closed: bool) {
+        let fixture = ProbeFixture::new(&cli_with_eof_signal());
+        let root = fixture.root.clone();
+        let socket_path = root.join("stdin-eof.sock");
+        let socket = UnixDatagram::bind(&socket_path).unwrap();
+        fs::write(fixture.root.join("store-path"), "").unwrap();
+        fs::write(fixture.root.join("fixture-login"), "ready-main").unwrap();
+        fs::write(fixture.root.join("calls.jsonl"), "").unwrap();
+        let database_dir = fixture.root.join(".local/share/opencode");
+        fs::create_dir_all(&database_dir).unwrap();
+        fs::write(database_dir.join("opencode.db"), "synthetic DB identity").unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let calls_hook = Arc::clone(&calls);
+        let entered_tx = Mutex::new(Some(entered_tx));
+        let release_rx = Mutex::new(Some(release_rx));
+        let database = Arc::new(move || {
+            if calls_hook.fetch_add(1, Ordering::SeqCst) + 1 == 2 {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_rx.lock().unwrap().take() {
+                    let _ = rx.recv();
+                }
+            }
+        });
+        let pid_slot = Arc::new(Mutex::new(None));
+        let pid_hook = Arc::clone(&pid_slot);
+        let spawn_attempt: Box<ProbeSpawnAttemptHook> =
+            Box::new(move |result: &std::io::Result<Child>| {
+                *pid_hook.lock().unwrap() = result.as_ref().ok().and_then(|child| child.id());
+            });
+        let hooks = NativeProbeTestHooks {
+            database: Some(database),
+            spawn_attempt: Some(spawn_attempt),
+        };
+        let (cancel, receiver) = watch::channel(false);
+        let cancel = Mutex::new(Some(cancel));
+        let task = tokio::spawn(async move { fixture.probe(receiver, hooks).await });
+        timeout(Duration::from_secs(10), entered_rx)
+            .await
+            .expect("post-model observation entered")
+            .unwrap();
+        let mut signal = [0u8; 16];
+        let count = timeout(Duration::from_secs(10), socket.recv(&mut signal))
+            .await
+            .expect("child observed stdin EOF")
+            .unwrap();
+        assert_eq!(&signal[..count], b"eof");
+        trigger_cancel(&cancel, closed);
+        release_tx.send(()).unwrap();
+        let result = timeout(Duration::from_secs(10), task)
+            .await
+            .expect("probe finished after releasing metadata")
+            .unwrap();
+        assert_eq!(result.err(), Some(OpenCodeCatalogError::Uncertain));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "final database metadata started after cancellation (closed={closed})"
+        );
+        let pid = pid_slot.lock().unwrap().expect("spawn observed");
+        let pid = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
+        assert!(
+            matches!(
+                rustix::process::test_kill_process(pid),
+                Err(rustix::io::Errno::SRCH)
+            ),
+            "child was not reaped after forced cleanup (closed={closed})"
+        );
+    }
+
+    #[tokio::test]
+    async fn closed_before_final_database_metadata_skips_final_observation_and_reaps_child() {
+        check_cancel_before_final_database(true).await;
+    }
+
+    #[tokio::test]
+    async fn canceled_before_final_database_metadata_skips_final_observation_and_reaps_child() {
+        check_cancel_before_final_database(false).await;
+    }
+
+    #[tokio::test]
+    async fn canceled_final_database_observation_joins_after_child_teardown() {
+        use rustix::process::{Pid, test_kill_process};
+
+        let fixture = ProbeFixture::new(include_str!("../../../tests/go_native_catalog/cli.py"));
+        fs::write(fixture.root.join("store-path"), "").unwrap();
+        fs::write(fixture.root.join("fixture-login"), "ready-main").unwrap();
+        fs::write(fixture.root.join("calls.jsonl"), "").unwrap();
+        let database_dir = fixture.root.join(".local/share/opencode");
+        fs::create_dir_all(&database_dir).unwrap();
+        fs::write(database_dir.join("opencode.db"), "synthetic DB identity").unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let calls_hook = Arc::clone(&calls);
+        let entered_tx = Mutex::new(Some(entered_tx));
+        let release_rx = Mutex::new(Some(release_rx));
+        let database = Arc::new(move || {
+            if calls_hook.fetch_add(1, Ordering::SeqCst) + 1 == 3 {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_rx.lock().unwrap().take() {
+                    let _ = rx.recv();
+                }
+            }
+        });
+        let pid_slot = Arc::new(Mutex::new(None));
+        let pid_hook = Arc::clone(&pid_slot);
+        let spawn_attempt: Box<ProbeSpawnAttemptHook> =
+            Box::new(move |result: &std::io::Result<Child>| {
+                *pid_hook.lock().unwrap() = result.as_ref().ok().and_then(|child| child.id());
+            });
+        let hooks = NativeProbeTestHooks {
+            database: Some(database),
+            spawn_attempt: Some(spawn_attempt),
+        };
+        let (cancel, receiver) = watch::channel(false);
+        let mut task = tokio::spawn(async move { fixture.probe(receiver, hooks).await });
+        timeout(Duration::from_secs(10), entered_rx)
+            .await
+            .expect("final observation entered")
+            .unwrap();
+        let pid = pid_slot.lock().unwrap().expect("spawn observed");
+        let pid = Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
+        assert!(
+            matches!(test_kill_process(pid), Err(rustix::io::Errno::SRCH)),
+            "final metadata began before child teardown finished"
+        );
+        cancel.send(true).unwrap();
+        assert!(
+            timeout(Duration::from_millis(50), &mut task).await.is_err(),
+            "probe returned before joining the final blocking observation"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        release_tx.send(()).unwrap();
+        let result = timeout(Duration::from_secs(10), task)
+            .await
+            .expect("probe finished after final observation release")
+            .unwrap();
+        assert_eq!(result.err(), Some(OpenCodeCatalogError::Uncertain));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            3,
+            "cancellation started another observation"
+        );
     }
 }
