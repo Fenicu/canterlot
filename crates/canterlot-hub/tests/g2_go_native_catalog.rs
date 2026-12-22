@@ -114,6 +114,10 @@ struct Peer {
 
 impl Peer {
     async fn connect(hub: &TestHub, machine: &NewMachine, offers: &[&str]) -> Self {
+        Self::open(hub, machine, offers, Uuid::now_v7().to_string()).await
+    }
+
+    async fn open(hub: &TestHub, machine: &NewMachine, offers: &[&str], journal: String) -> Self {
         timeout(WAIT, async {
             let channel = Endpoint::from_shared(format!("https://{}", hub.addr))
                 .unwrap()
@@ -127,7 +131,6 @@ impl Peer {
                 .await
                 .unwrap();
             let connection = Uuid::now_v7();
-            let journal = Uuid::now_v7().to_string();
             let (tx, rx) = mpsc::channel(8);
             tx.send(pb::ControlUp {
                 msg: Some(Up::Hello(pb::Hello {
@@ -155,11 +158,15 @@ impl Peer {
                 .await
                 .unwrap()
                 .into_inner();
-            let Some(Down::HelloReply(pb::HelloReply {
-                result: Some(pb::hello_reply::Result::Accepted(hello)),
-            })) = down.message().await.unwrap().unwrap().msg
-            else {
-                panic!("fixture Control hello rejected");
+            let Some(Down::HelloReply(reply)) = down.message().await.unwrap().unwrap().msg else {
+                panic!("fixture Control hello reply missing");
+            };
+            let hello = match reply.result {
+                Some(pb::hello_reply::Result::Accepted(hello)) => hello,
+                Some(pb::hello_reply::Result::Rejected(rejection)) => {
+                    panic!("fixture Control hello rejected: {:?}", rejection.reason())
+                }
+                None => panic!("fixture Control hello reply empty"),
             };
             Self {
                 connection,
@@ -171,6 +178,17 @@ impl Peer {
         })
         .await
         .expect("Control hello receipt")
+    }
+
+    async fn reconnect(mut self, hub: &TestHub, machine: &NewMachine, offers: &[&str]) -> Self {
+        drop(self.tx);
+        timeout(WAIT, async {
+            while self.down.message().await.unwrap().is_some() {}
+        })
+        .await
+        .expect("retired Control stream ended");
+        assert_eq!(hub.registry.connection_id(machine.machine_id), None);
+        Self::open(hub, machine, offers, self.journal).await
     }
 
     async fn commit(&mut self, report: pb::MachineReport) {
@@ -316,9 +334,10 @@ async fn missing_offer_and_legacy_reconnect_do_not_inherit_v1_evidence() {
     v1.commit(report("v1-only", Some(catalog()))).await;
     assert_report(&pool, &hub, id, &v1, "v1-only", &source_pins()).await;
 
-    let mut legacy = Peer::connect(&hub, &machine, &[PILOT]).await;
+    let retired_control = v1.connection;
+    let mut legacy = v1.reconnect(&hub, &machine, &[PILOT]).await;
     assert_eq!(legacy.accepted, [PILOT]);
-    assert_ne!(legacy.connection, v1.connection);
+    assert_ne!(legacy.connection, retired_control);
     assert!(
         visible_sources(&pool, owner, id, legacy.connection, restore)
             .await
@@ -333,17 +352,17 @@ async fn missing_offer_and_legacy_reconnect_do_not_inherit_v1_evidence() {
     // Имитируем уже переданный на применение отчёт вытесненного потока.
     Ingest::new(pool.clone())
         .with_registry(hub.registry.clone())
-        .machine_report_commit(id, v1.connection, report("retired", Some(catalog())))
+        .machine_report_commit(id, retired_control, report("retired", Some(catalog())))
         .await
         .unwrap();
     assert_report(&pool, &hub, id, &legacy, "legacy", &[]).await;
     assert!(
-        visible_sources(&pool, owner, id, v1.connection, restore)
+        visible_sources(&pool, owner, id, retired_control, restore)
             .await
             .is_empty()
     );
 
-    let mut native_only = Peer::connect(&hub, &machine, &[PILOT, NATIVE]).await;
+    let mut native_only = legacy.reconnect(&hub, &machine, &[PILOT, NATIVE]).await;
     assert_eq!(native_only.accepted, [PILOT]);
     native_only
         .commit(report("native-only", Some(catalog())))
