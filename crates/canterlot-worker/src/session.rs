@@ -1692,7 +1692,7 @@ impl Worker {
                 let profiles = crate::go_profiles::GoProfiles::new(self.config.data_dir.clone());
                 let usage_only = self.config.usage_only_sources();
                 let declarations = tokio::task::spawn_blocking(move || {
-                    profiles.status_nonblocking().ok().map(|status| {
+                    profiles.status_nonblocking(&usage_only).ok().map(|status| {
                         declarations_from_status_excluding(&status, source.as_ref(), &usage_only)
                     })
                 })

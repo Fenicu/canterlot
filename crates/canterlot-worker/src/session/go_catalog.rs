@@ -153,8 +153,11 @@ impl GoCatalogProber for RealGoCatalogProber {
     }
 }
 
-async fn load_status_nonblocking(profiles: GoProfiles) -> Result<PublicStatus, ()> {
-    let task = tokio::task::spawn_blocking(move || profiles.status_nonblocking());
+async fn load_status_nonblocking(
+    profiles: GoProfiles,
+    usage_only: BTreeSet<String>,
+) -> Result<PublicStatus, ()> {
+    let task = tokio::task::spawn_blocking(move || profiles.status_nonblocking(&usage_only));
     match tokio::time::timeout(STATUS_WAIT, task).await {
         Ok(Ok(Ok(status))) => Ok(status),
         _ => Err(()),
@@ -195,7 +198,8 @@ pub(super) async fn initial_publish(
     pipeline: &Arc<GoCatalogPipeline>,
 ) {
     let discovery = pipeline.discovery();
-    match load_status_nonblocking(profiles.clone()).await {
+    let usage_only = config.usage_only_sources();
+    match load_status_nonblocking(profiles.clone(), usage_only).await {
         Ok(status) => {
             let _ = pipeline.reconcile(&status);
             publish_snapshot(config, catalogs, Some(&status), &discovery);
@@ -352,6 +356,7 @@ pub(super) async fn run_refresh_loop(
 ) {
     let watch_interval = schedule.watch_interval.max(Duration::from_millis(10));
     let max_concurrency = schedule.max_concurrency.max(1);
+    let usage_only = config.usage_only_sources();
     let mut tasks = ProbeTasks::new();
     let mut had_status = false;
     let mut force = false;
@@ -363,7 +368,7 @@ pub(super) async fn run_refresh_loop(
         if Instant::now() >= next_watch {
             let loaded = tokio::select! {
                 _ = super::stopped(&mut shutdown) => return,
-                result = load_status_nonblocking(profiles.clone()) => result,
+                result = load_status_nonblocking(profiles.clone(), usage_only.clone()) => result,
             };
             match loaded {
                 Ok(status) => {
@@ -431,7 +436,7 @@ pub(super) async fn run_refresh_loop(
         // устаревшая или удалённая ревизия не должна попасть в снимок.
         let loaded = tokio::select! {
             _ = super::stopped(&mut shutdown) => return,
-            result = load_status_nonblocking(profiles.clone()) => result,
+            result = load_status_nonblocking(profiles.clone(), usage_only.clone()) => result,
         };
         match loaded {
             Ok(status) => {

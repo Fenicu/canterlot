@@ -956,21 +956,34 @@ impl GoProfiles {
     }
 
     pub fn status(&self) -> Result<PublicStatus, GoProfileError> {
-        self.status_mode(FlockMode::Blocking, false)
+        self.status_mode(FlockMode::Blocking, &BTreeSet::new())
+    }
+
+    /// Статус с учётом секций `[go_profiles.*]`: назначенные только для опроса
+    /// источники проверяются по метаданным без открытия ключа, остальные
+    /// сохраняют полную проверку содержимого.
+    pub(crate) fn status_with_usage_only(
+        &self,
+        usage_only: &BTreeSet<String>,
+    ) -> Result<PublicStatus, GoProfileError> {
+        self.status_mode(FlockMode::Blocking, usage_only)
     }
 
     /// Неблокирующий снимок для фонового обновления объявлений: занятый замок
-    /// реестра или профиля не должен задерживать пульт и отчёт машины. Проверка
-    /// источника здесь только по метаданным: открытие и чтение ключа остаются
-    /// в проверенной аренде и фактическом опросе.
-    pub(crate) fn status_nonblocking(&self) -> Result<PublicStatus, GoProfileError> {
-        self.status_mode(FlockMode::NonBlocking, true)
+    /// реестра или профиля не должен задерживать пульт и отчёт машины.
+    /// Метаданные используются только для назначенных usage-only источников;
+    /// полная проверка содержимого остаётся для остальных.
+    pub(crate) fn status_nonblocking(
+        &self,
+        usage_only: &BTreeSet<String>,
+    ) -> Result<PublicStatus, GoProfileError> {
+        self.status_mode(FlockMode::NonBlocking, usage_only)
     }
 
     fn status_mode(
         &self,
         mode: FlockMode,
-        metadata_only: bool,
+        usage_only: &BTreeSet<String>,
     ) -> Result<PublicStatus, GoProfileError> {
         let Some(registry) = self.open_registry(false)? else {
             return Ok(PublicStatus {
@@ -987,10 +1000,7 @@ impl GoProfiles {
         for record in manifest.profiles.values() {
             let state = match &profiles_fd {
                 Some(profiles_fd) => match open_source_dir(profiles_fd, &record.profile_id) {
-                    Ok(profile_fd) if metadata_only => {
-                        inspect_source_metadata_in_profile(&profile_fd, record)
-                    }
-                    Ok(profile_fd) => inspect_source_in_profile(&profile_fd, record, false).0,
+                    Ok(profile_fd) => inspect_source_selective(&profile_fd, record, usage_only),
                     Err(state) => state,
                 },
                 None => SourceState::Missing,
@@ -998,17 +1008,6 @@ impl GoProfiles {
             profiles.push(record.to_public(state));
         }
         Ok(PublicStatus { profiles })
-    }
-
-    /// Имена учётных записей реестра без осмотра каталогов и открытия ключей.
-    /// Нужны проверке конфигурации: привязка должна указывать на существующую
-    /// локальную запись, а не создавать её по одному имени.
-    pub(crate) fn existing_accounts_metadata(&self) -> Result<BTreeSet<String>, GoProfileError> {
-        let Some(registry) = self.open_registry(false)? else {
-            return Ok(BTreeSet::new());
-        };
-        let manifest = registry.load_snapshot()?;
-        Ok(manifest.profiles.keys().cloned().collect())
     }
 
     /// Текущая проверенная версия под разделяемой арендой профиля.
@@ -1415,6 +1414,20 @@ fn inspect_source_in_profile(
     )
 }
 
+/// Единая выборочная проверка статуса: только назначенные usage-only источники
+/// не открывают ключ при обнаружении и статусе; остальные проверяются полностью.
+fn inspect_source_selective(
+    profile_fd: &OwnedFd,
+    record: &StoredProfile,
+    usage_only: &BTreeSet<String>,
+) -> SourceState {
+    if usage_only.contains(&record.account) {
+        inspect_source_metadata_in_profile(profile_fd, record)
+    } else {
+        inspect_source_in_profile(profile_fd, record, false).0
+    }
+}
+
 /// Проверка источника для объявлений и фонового обнаружения: только метаданные
 /// каталога и файла, без открытия и чтения ключа. Полная сверка содержимого
 /// остаётся в проверенной аренде и каждом фактическом опросе.
@@ -1730,7 +1743,8 @@ fn run_cli_inner(command: CliCommand) -> Result<String, GoProfileError> {
         }
         CliCommand::Status { config, json } => {
             let worker = config::load(&config).map_err(|_| GoProfileError::ConfigInvalid)?;
-            let status = GoProfiles::new(worker.data_dir).status()?;
+            let usage_only = worker.usage_only_sources();
+            let status = GoProfiles::new(worker.data_dir).status_with_usage_only(&usage_only)?;
             if json {
                 serde_json::to_string(&status).map_err(|_| GoProfileError::StateInvalid)
             } else {
