@@ -2,6 +2,8 @@ def snapshot_connections(connections):
     mode = read(home / "fixture-connections").strip()
     if mode == "ambiguous":
         return [{}], mode
+    if mode == "unknown":
+        return [{"type": "unknown"}], mode
     if mode == "legacy":
         return [{
             "type": "credential", "id": "fixture-private-credential",

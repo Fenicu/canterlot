@@ -5,6 +5,8 @@
 #[path = "go_native_profiles/rig.rs"]
 #[allow(dead_code)]
 mod frozen;
+#[path = "go_native_snapshot/independent.rs"]
+mod independent;
 #[path = "go_native_catalog/rig.rs"]
 #[allow(dead_code)]
 mod rig;
