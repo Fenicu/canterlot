@@ -248,6 +248,8 @@ enum StoreFault {
     Unreadable,
     MalformedJson,
     InvalidEntry,
+    MissingRootDevice,
+    MissingRootInode,
 }
 
 impl StoreFault {
@@ -276,8 +278,24 @@ impl StoreFault {
                 fs::write(path, &bytes).unwrap();
                 bytes
             }
+            Self::MissingRootDevice => omit_binding_fields(path, original, &["root_dev"]),
+            Self::MissingRootInode => omit_binding_fields(path, original, &["root_ino"]),
         }
     }
+}
+
+fn omit_binding_fields(path: &Path, original: &[u8], fields: &[&str]) -> Vec<u8> {
+    let mut store: Value = serde_json::from_slice(original).unwrap();
+    let main = store["profiles"]["main"].as_object_mut().unwrap();
+    for field in ["root_dev", "root_ino"] {
+        assert!(main[field].is_u64(), "initial binding must be complete");
+    }
+    for field in fields {
+        main.remove(*field).unwrap();
+    }
+    let bytes = serde_json::to_vec(&store).unwrap();
+    fs::write(path, &bytes).unwrap();
+    bytes
 }
 
 async fn check_store_fault(fault: StoreFault) {
@@ -305,6 +323,7 @@ async fn check_store_fault(fault: StoreFault) {
 
     let mut ever_ready = [false; 2];
     let mut empty = false;
+    let mut ever_entries = false;
     // После пустого снимка проверяем и отчёты до следующего heartbeat в том же потоке.
     worker
         .receive(
@@ -319,6 +338,7 @@ async fn check_store_fault(fault: StoreFault) {
                                     *seen |= current;
                                 }
                                 empty |= catalog.entries.is_empty();
+                                ever_entries |= !catalog.entries.is_empty();
                                 if observed == [true, true] {
                                     return Some(());
                                 }
@@ -367,6 +387,10 @@ async fn check_store_fault(fault: StoreFault) {
             && sibling_preserved,
         "{fault:?} must publish an explicit empty catalog without changing the store or publishing any Ready profile (same file={same_file}, same mode={same_mode})"
     );
+    assert!(
+        !ever_entries,
+        "{fault:?} published profiles from a damaged store"
+    );
 }
 
 #[tokio::test]
@@ -382,4 +406,67 @@ async fn malformed_identity_store_preserves_both_bindings() {
 #[tokio::test]
 async fn partially_invalid_identity_store_preserves_the_valid_sibling() {
     check_store_fault(StoreFault::InvalidEntry).await;
+}
+
+#[tokio::test]
+async fn identity_store_with_only_root_inode_is_withheld() {
+    check_store_fault(StoreFault::MissingRootDevice).await;
+}
+
+#[tokio::test]
+async fn identity_store_with_only_root_device_is_withheld() {
+    check_store_fault(StoreFault::MissingRootInode).await;
+}
+
+#[tokio::test]
+async fn identity_store_binds_paired_unknown_and_rotates_replaced_root() {
+    let rig = Rig::new("ready-main", true);
+    let mut worker = rig.start(true).await;
+    let first = hello(&mut worker, None).await;
+    let path = identity_path(&rig);
+    assert_eq!(fs::read(&path).unwrap_err().kind(), io::ErrorKind::NotFound);
+    worker.accept(&first, true).await;
+    let initial = both_ready(&mut worker).await;
+    let ids = identity_ids(&initial);
+    assert_ne!(ids[0], ids[1]);
+    let original = fs::read(&path).unwrap();
+
+    worker.disconnect().await;
+    let unknown = hello(&mut worker, Some(&first)).await;
+    omit_binding_fields(&path, &original, &["root_dev", "root_ino"]);
+    worker.accept(&unknown, true).await;
+    let rebound = both_ready(&mut worker).await;
+    assert_eq!(identity_ids(&rebound), ids);
+    let bound: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let root = rig.native_root("opencode");
+    let root_metadata = fs::metadata(&root).unwrap();
+    assert_eq!(bound["profiles"]["main"]["root_dev"], root_metadata.dev());
+    assert_eq!(bound["profiles"]["main"]["root_ino"], root_metadata.ino());
+
+    worker.disconnect().await;
+    let rotated = hello(&mut worker, Some(&unknown)).await;
+    fs::rename(&root, root.with_file_name("previous-main")).unwrap();
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(root.join("fixture-login"), "ready-main").unwrap();
+    let replacement = fs::metadata(&root).unwrap();
+    assert_ne!(replacement.ino(), root_metadata.ino());
+
+    worker.accept(&rotated, true).await;
+    let ready_again = both_ready(&mut worker).await;
+    let rotated_ids = identity_ids(&ready_again);
+    let updated: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    worker.stop().await;
+    assert_ne!(rotated_ids[0], ids[0]);
+    assert_eq!(rotated_ids[1], ids[1]);
+    assert_eq!(
+        updated["profiles"]["main"]["native_profile_id"],
+        rotated_ids[0]
+    );
+    assert_eq!(updated["profiles"]["main"]["root_dev"], replacement.dev());
+    assert_eq!(updated["profiles"]["main"]["root_ino"], replacement.ino());
+    assert_eq!(
+        updated["profiles"]["pi-native"],
+        bound["profiles"]["pi-native"]
+    );
 }
