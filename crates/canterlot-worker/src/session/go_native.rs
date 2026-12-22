@@ -543,12 +543,11 @@ usage_source = "main"
         let ready = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let report = reports.borrow_and_update().clone();
-                if let Some(catalog) = &report.go_native_catalog {
-                    if catalog.entries[0].catalog_state
+                if let Some(catalog) = &report.go_native_catalog
+                    && catalog.entries[0].catalog_state
                         == canterlot_proto::worker::v1::GoCatalogState::Ready as i32
-                    {
-                        return catalog.clone();
-                    }
+                {
+                    return catalog.clone();
                 }
                 reports.changed().await.unwrap();
             }
@@ -567,12 +566,11 @@ usage_source = "main"
         let invalidated = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let report = reports.borrow_and_update().clone();
-                if let Some(catalog) = &report.go_native_catalog {
-                    if catalog.entries[0].catalog_state
+                if let Some(catalog) = &report.go_native_catalog
+                    && catalog.entries[0].catalog_state
                         == canterlot_proto::worker::v1::GoCatalogState::Stale as i32
-                    {
-                        return catalog.clone();
-                    }
+                {
+                    return catalog.clone();
                 }
                 reports.changed().await.unwrap();
             }
