@@ -1439,7 +1439,11 @@ fn inspect_source_metadata_in_profile(profile_fd: &OwnedFd, record: &StoredProfi
     let name = format!("{}.key", record.binding_revision);
     match statat(&keys_fd, &name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(stat) => match validate_key_stat(&stat) {
-            Ok(()) => SourceState::Ok,
+            // Без открытия ключа метаданные должны давать тот же исход, что и
+            // опрос непривилегированным воркером: без права чтения владельцем
+            // прочитать ключ нельзя.
+            Ok(()) if (stat.st_mode & 0o400) != 0 => SourceState::Ok,
+            Ok(()) => SourceState::Changed,
             Err(state) => state,
         },
         Err(Errno::NOENT) => SourceState::Missing,

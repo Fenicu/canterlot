@@ -286,6 +286,47 @@ usage_source = "usage"
     );
 }
 
+#[test]
+fn cli_status_requires_owner_read_on_designated_usage_only_key_without_open() {
+    let env = CliEnv::new();
+    let profiles = env.profiles();
+    create_profile(&profiles, "legacy", "opencode", LEGACY_KEY);
+    create_profile(&profiles, "usage", "pi", USAGE_KEY);
+    let legacy_key = key_file(&profiles, "legacy");
+    let usage_key = key_file(&profiles, "usage");
+    set_mode(&legacy_key, 0o600);
+    set_mode(&usage_key, 0o600);
+    let usage_watch = KeyWatch::new(&usage_key);
+    env.write_config(&format!(
+        r#"
+[go_profiles.usage]
+pi_home = "{root}/usage"
+revision = "00000000-0000-0000-0000-000000000012"
+usage_source = "usage"
+"#,
+        root = env.root.path().display()
+    ));
+    for (mode, expected) in [(0o200, "changed"), (0o400, "ok"), (0o600, "ok")] {
+        set_mode(&usage_key, mode);
+        let rows = env.status();
+        assert_eq!(
+            row(&rows, "usage")["source_state"],
+            expected,
+            "designated usage-only status for key mode {mode:o} must match nonroot poll"
+        );
+        assert_eq!(
+            row(&rows, "legacy")["source_state"],
+            "ok",
+            "ordinary profile status must stay unchanged"
+        );
+        assert_eq!(
+            usage_watch.opens(),
+            0,
+            "designated usage-only key must not open for status in mode {mode:o}"
+        );
+    }
+}
+
 struct WatchedSource {
     key_path: PathBuf,
     watch: KeyWatch,
@@ -373,4 +414,63 @@ async fn worker_discovery_legacy_alone_detects_equal_size_replacement() {
         "legacy source alone must detect equal-size changed bytes in discovery"
     );
     worker.stop().await;
+}
+
+#[tokio::test]
+async fn worker_discovery_requires_owner_read_on_designated_usage_only_key_without_open() {
+    for (mode, expected) in [
+        (0o200, GoSourceState::Changed as i32),
+        (0o400, GoSourceState::Ready as i32),
+        (0o600, GoSourceState::Ready as i32),
+    ] {
+        let rig = rig::Rig::new();
+        let root = rig.root_marker().to_owned();
+        let sections = format!(
+            r#"
+[go_profiles.secondary]
+pi_home = "{root}/secondary"
+revision = "00000000-0000-0000-0000-000000000012"
+usage_source = "secondary"
+"#
+        );
+        let mut worker = rig
+            .start(&sections, |data_dir| {
+                let profiles = GoProfiles::new(data_dir);
+                let main = WatchedSource::new(&profiles, "main", "opencode", LEGACY_KEY);
+                let secondary = WatchedSource::new(&profiles, "secondary", "pi", USAGE_KEY);
+                set_mode(&secondary.key_path, mode);
+                (main, secondary)
+            })
+            .await;
+        let declarations = worker.initial_declarations().await;
+        let main = rig::source(&declarations, "main");
+        assert_eq!(
+            main.source_state,
+            GoSourceState::Ready as i32,
+            "ordinary legacy source must stay ready for designated key mode {mode:o}"
+        );
+        let secondary = rig::source(&declarations, "secondary");
+        assert_eq!(
+            secondary.source_state, expected,
+            "designated usage-only discovery for key mode {mode:o} must match nonroot poll"
+        );
+        assert!(
+            !declarations
+                .launches
+                .iter()
+                .any(|launch| launch.account == "secondary"),
+            "designated usage-only source must not supply a launch"
+        );
+        assert_eq!(
+            worker.seeded.1.watch.opens(),
+            0,
+            "designated usage-only key must not open during discovery in mode {mode:o}"
+        );
+        worker.stop().await;
+        assert_eq!(
+            worker.seeded.1.watch.opens(),
+            0,
+            "designated usage-only key must not open through shutdown in mode {mode:o}"
+        );
+    }
 }
