@@ -41,6 +41,10 @@ const ORIGINAL: &str = "opencode-go/opencode-fixture";
 const REPLACEMENT: &str = "opencode-go/replacement-fixture";
 
 fn fixture(pi_login: bool) -> Rig {
+    fixture_with(pi_login, |cli| cli)
+}
+
+fn fixture_with(pi_login: bool, adapt: impl FnOnce(String) -> String) -> Rig {
     let rig = Rig::new("ready-main", pi_login);
     let root = rig.native_root("opencode");
     let cli = include_str!("go_native_catalog/cli.py");
@@ -61,10 +65,40 @@ fn fixture(pi_login: bool) -> Rig {
         )
         .replace(model, "\"id\": snapshot_model()")
         .replace(spawn, "    snapshot_probe_gate()\n    record(\"spawn\")");
+    let cli = adapt(cli);
     for binary in ["node", "opencode"] {
         fs::write(root.parent().unwrap().join("bin").join(binary), &cli).unwrap();
     }
     rig
+}
+
+fn fixture_with_settings_and_connections() -> Rig {
+    fixture_with(true, |cli| {
+        let switch = "if args == [\"--version\"]:";
+        let connection = "record(self.path, connections=len(connections))";
+        let rpc =
+            "record(kind, provider=request.get(\"provider\"), model=request.get(\"modelId\"))";
+        for marker in [switch, connection, rpc] {
+            assert_eq!(cli.matches(marker).count(), 1);
+        }
+        cli.replace(
+            switch,
+            &format!(
+                "{}\n\n{switch}",
+                include_str!("go_native_snapshot/settings_and_connections.py")
+            ),
+        )
+        .replace(
+            connection,
+            "connections, connection_case = snapshot_connections(connections)\n                \
+             record(self.path, connections=len(connections), connection_case=connection_case)",
+        )
+        .replace(
+            rpc,
+            "record(kind, provider=request.get(\"provider\"), model=request.get(\"modelId\"),\n               \
+             **snapshot_settings_write(kind, request))",
+        )
+    })
 }
 
 fn state(entry: &GoNativeCatalogEntry) -> GoCatalogState {
@@ -496,4 +530,160 @@ async fn unavailable_identity_store_sends_explicit_empty_snapshot() {
         "failed persistence must send an explicit empty replacement"
     );
     finish(&mut worker, &rig).await;
+}
+
+async fn observe_native<T>(
+    worker: &mut Worker,
+    mut observe: impl FnMut(&GoNativeCatalog) -> Option<T>,
+) -> Option<T> {
+    timeout(
+        Duration::from_secs(8),
+        worker.receive("bounded native catalog observation", |event| {
+            let Observed::Control(up) = event else {
+                return None;
+            };
+            let Some(control_up::Msg::MachineReport(report)) = up.msg else {
+                return None;
+            };
+            report.go_native_catalog.as_ref().and_then(&mut observe)
+        }),
+    )
+    .await
+    .ok()
+}
+
+#[tokio::test]
+async fn pi_selection_writes_only_probe_settings_and_catalog_stays_ready() {
+    let rig = fixture_with_settings_and_connections();
+    let home = rig.native_root("pi");
+    fs::write(home.with_file_name("exercise-pi-settings"), "").unwrap();
+    let settings = home.join(".pi/agent/settings.json");
+    let original = br#"{"defaultProvider":"opencode-go","defaultModel":"initial-fixture","defaultThinkingLevel":"low"}"#;
+    fs::write(&settings, original).unwrap();
+
+    let mut worker = rig.start(true).await;
+    connect(&mut worker, None, true).await;
+    rig.calls_when(|calls| {
+        rig.native_calls(calls)
+            .iter()
+            .any(|call| call["op"] == "set_model" && call.get("settings_prepared").is_some())
+    })
+    .await
+    .expect("Pi completed the modeled settings write");
+
+    let mut oc_ready = false;
+    let mut pi_stale = false;
+    let pi_ready = observe_native(&mut worker, |catalog| {
+        let oc = entry(catalog, "main");
+        if state(oc) == GoCatalogState::Ready {
+            assert_main_ready(oc, ORIGINAL);
+            oc_ready = true;
+        }
+        let pi = entry(catalog, "pi-native");
+        pi_stale |= state(pi) == GoCatalogState::Stale;
+        if state(pi) == GoCatalogState::Ready {
+            assert_pi_ready(pi);
+            return oc_ready.then_some(());
+        }
+        None
+    })
+    .await
+    .is_some();
+    worker.stop().await;
+
+    let calls = rig.read_calls();
+    rig.assert_no_prompts(&calls);
+    let writes: Vec<_> = rig
+        .native_calls(&calls)
+        .into_iter()
+        .filter(|call| call["op"] == "set_model" && call.get("settings_prepared").is_some())
+        .collect();
+    let first_write = writes.first().expect("recorded Pi settings write");
+    assert_eq!(worker.seeded.each_ref().map(|seed| seed.opens()), [0, 0]);
+    assert!(
+        oc_ready,
+        "OpenCode sibling did not establish the control catalog"
+    );
+    let prepared_changed = fs::read(settings).unwrap() != original;
+    let touched_prepared = writes.iter().any(|call| call["settings_prepared"] == true);
+    println!(
+        "Pi set_model wrote synthetic settings (previous model {}); prepared_changed={prepared_changed}, touched_prepared={touched_prepared}, pi_stale={pi_stale}, pi_ready={pi_ready}",
+        first_write["settings_previous"]
+    );
+    assert!(
+        pi_ready && !prepared_changed && !touched_prepared,
+        "Pi catalog probe must preserve prepared settings and still publish Ready"
+    );
+}
+
+#[tokio::test]
+async fn opencode_empty_connection_object_cannot_substitute_for_legacy_credential() {
+    let rig = fixture_with_settings_and_connections();
+    let mode = rig.native_root("opencode").join("fixture-connections");
+    fs::write(&mode, "legacy").unwrap();
+
+    let mut worker = rig.start(true).await;
+    let first = connect(&mut worker, None, true).await;
+    both_ready(&mut worker, &rig, ORIGINAL).await;
+    assert!(
+        rig.native_calls(&rig.read_calls()).iter().any(|call| {
+            call["op"] == "/api/integration/opencode" && call["connection_case"] == "legacy"
+        }),
+        "statusless legacy credential control did not reach the native receiver"
+    );
+
+    worker.disconnect().await;
+    let next = worker.hello().await;
+    assert_ne!(next.connection_id, first.connection_id);
+    fs::write(mode, "ambiguous").unwrap();
+    worker.accept(&next, true).await;
+    let calls = rig
+        .calls_when(|calls| {
+            rig.native_calls(calls).iter().any(|call| {
+                call["op"] == "/api/integration/opencode" && call["connection_case"] == "ambiguous"
+            })
+        })
+        .await
+        .expect("OpenCode receiver returned connections:[{}]");
+    let pid = rig
+        .native_calls(&calls)
+        .into_iter()
+        .find(|call| {
+            call["op"] == "/api/integration/opencode" && call["connection_case"] == "ambiguous"
+        })
+        .unwrap()["pid"]
+        .clone();
+
+    let mut pi_ready = false;
+    let mut oc_ready = false;
+    let _ = observe_native(&mut worker, |catalog| {
+        let pi = entry(catalog, "pi-native");
+        if state(pi) == GoCatalogState::Ready {
+            assert_pi_ready(pi);
+            pi_ready = true;
+        }
+        let oc = entry(catalog, "main");
+        if state(oc) == GoCatalogState::Ready {
+            assert_main_ready(oc, ORIGINAL);
+            oc_ready = true;
+            return pi_ready.then_some(());
+        }
+        assert!(oc.models.is_empty());
+        None
+    })
+    .await;
+    finish(&mut worker, &rig).await;
+
+    let got_models = rig
+        .native_calls(&rig.read_calls())
+        .iter()
+        .any(|call| call["pid"] == pid && call["op"] == "/api/model");
+    println!(
+        "OpenCode returned connections:[{{}}]; same receiver queried for models={got_models}, oc_ready={oc_ready}, pi_ready={pi_ready}"
+    );
+    assert!(pi_ready, "Pi sibling did not establish the control catalog");
+    assert!(
+        !oc_ready,
+        "OpenCode published Ready after receiving connections:[{{}}]"
+    );
 }
