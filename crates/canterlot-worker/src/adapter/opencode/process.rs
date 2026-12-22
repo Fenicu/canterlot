@@ -423,6 +423,14 @@ pub fn clear_after_spawn_fault_hook() {
 
 pub(crate) const MAX_READY_LINE: u64 = 64 * 1024;
 
+#[cfg(test)]
+pub(super) type ProbeSpawnAttemptHook = dyn Fn(&std::io::Result<Child>) + Send + Sync;
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static PROBE_SPAWN_ATTEMPT_HOOK: Box<ProbeSpawnAttemptHook>;
+}
+
 fn command(
     group: Option<&dyn Containment>,
     executable: &Path,
@@ -494,7 +502,12 @@ impl ServerProcess {
         let child = spawn_with_retry_io(|| {
             let mut cmd = command(None, executable, workdir, env);
             cmd.process_group(0);
-            async move { cmd.spawn() }
+            async move {
+                let result = cmd.spawn();
+                #[cfg(test)]
+                let _ = PROBE_SPAWN_ATTEMPT_HOOK.try_with(|hook| hook(&result));
+                result
+            }
         })
         .await
         .map_err(LaunchError::Spawn)?;

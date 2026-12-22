@@ -661,21 +661,21 @@ fn observe_database_sync(root: &Path) -> Result<DatabaseObservation, OpenCodeCat
 }
 
 #[cfg(test)]
-type DatabaseObservationHook = std::sync::Arc<dyn Fn(&Path) + Send + Sync>;
+type DatabaseObservationHook = std::sync::Arc<dyn Fn() + Send + Sync>;
 #[cfg(test)]
-static DATABASE_OBSERVATION_HOOK: std::sync::Mutex<Option<DatabaseObservationHook>> =
-    std::sync::Mutex::new(None);
+tokio::task_local! {
+    static DATABASE_OBSERVATION_HOOK: DatabaseObservationHook;
+}
 
 async fn observe_database(root: PathBuf) -> Result<DatabaseObservation, OpenCodeCatalogError> {
     #[cfg(test)]
     let hook = DATABASE_OBSERVATION_HOOK
-        .lock()
-        .expect("observation hook lock")
-        .clone();
+        .try_with(std::sync::Arc::clone)
+        .ok();
     tokio::task::spawn_blocking(move || {
         #[cfg(test)]
         if let Some(hook) = hook {
-            hook(&root);
+            hook();
         }
         observe_database_sync(&root)
     })
@@ -826,7 +826,16 @@ pub(crate) async fn probe_prepared_models(
 
 #[cfg(test)]
 mod tests {
+    use super::super::process::{PROBE_SPAWN_ATTEMPT_HOOK, ProbeSpawnAttemptHook};
     use super::*;
+    use std::{
+        os::unix::fs::PermissionsExt as _,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+    use tokio::{io::unix::AsyncFd, sync::oneshot};
 
     fn row(id: &str) -> Value {
         json!({
@@ -994,114 +1003,265 @@ mod tests {
             Err(OpenCodeCatalogError::Stale)
         );
     }
-    #[tokio::test]
-    async fn closed_cancel_before_probe_does_not_spawn_cli() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let base = tempfile::tempdir().unwrap();
-        let root = base.path().join("root");
-        let work = base.path().join("work");
-        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
-        fs::DirBuilder::new().mode(0o700).create(&work).unwrap();
-        let marker = base.path().join("spawned-marker");
-        let script = base.path().join("opencode");
-        fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\necho spawned > \"{}\"\nexit 0\n",
-                marker.display()
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
-        let cfg = OpenCodeConfig {
-            executable: script,
-            ..Default::default()
-        };
-        let (cancel, receiver) = watch::channel(false);
-        drop(cancel);
-        let result = probe_prepared_models(&cfg, &root, &work, receiver).await;
-        assert_eq!(result.err(), Some(OpenCodeCatalogError::Uncertain));
-        assert!(
-            !marker.exists(),
-            "closed/canceled probe spawned CLI after cancellation"
-        );
+    struct ProbeFixture {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        work: PathBuf,
+        cfg: OpenCodeConfig,
     }
-    #[tokio::test]
-    async fn canceled_post_model_database_observation_joins_before_teardown() {
-        use std::os::unix::fs::PermissionsExt as _;
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        };
 
-        struct HookGuard;
-        impl Drop for HookGuard {
-            fn drop(&mut self) {
-                *DATABASE_OBSERVATION_HOOK.lock().unwrap() = None;
+    #[derive(Default)]
+    struct NativeProbeTestHooks {
+        database: Option<DatabaseObservationHook>,
+        spawn_attempt: Option<Box<ProbeSpawnAttemptHook>>,
+    }
+
+    impl ProbeFixture {
+        fn new(body: &str) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("root");
+            let work = dir.path().join("work");
+            let bin = root.join("bin");
+            for path in [&root, &work, &bin] {
+                fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+            }
+            let executable = bin.join("opencode");
+            fs::write(&executable, body).unwrap();
+            fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+            let cfg = OpenCodeConfig {
+                executable,
+                ..Default::default()
+            };
+            Self {
+                _dir: dir,
+                root,
+                work,
+                cfg,
             }
         }
 
-        let base = tempfile::tempdir().unwrap();
-        let root = base.path().join("root");
-        let work = base.path().join("work");
-        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
-        fs::DirBuilder::new().mode(0o700).create(&work).unwrap();
-        let bin = root.join("bin");
-        fs::DirBuilder::new().mode(0o700).create(&bin).unwrap();
-        fs::write(root.join("store-path"), "").unwrap();
-        fs::write(root.join("fixture-login"), "ready-main").unwrap();
-        fs::write(root.join("calls.jsonl"), "").unwrap();
-        let script = bin.join("opencode");
-        fs::write(
-            &script,
-            include_str!("../../../tests/go_native_catalog/cli.py"),
-        )
-        .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        async fn probe(
+            &self,
+            receiver: watch::Receiver<bool>,
+            hooks: NativeProbeTestHooks,
+        ) -> Result<PreparedOpenCodeCatalog, OpenCodeCatalogError> {
+            let probe = async {
+                let probe = probe_prepared_models(&self.cfg, &self.root, &self.work, receiver);
+                match hooks.spawn_attempt {
+                    Some(hook) => PROBE_SPAWN_ATTEMPT_HOOK.scope(hook, probe).await,
+                    None => probe.await,
+                }
+            };
+            match hooks.database {
+                Some(hook) => DATABASE_OBSERVATION_HOOK.scope(hook, probe).await,
+                None => probe.await,
+            }
+        }
+    }
+
+    const MARKER_CLI: &str = "#!/bin/sh\necho spawned > \"$HOME/spawned-marker\"\nexit 0\n";
+
+    #[tokio::test]
+    async fn closed_cancel_before_probe_does_not_spawn_cli() {
+        let fixture = ProbeFixture::new(MARKER_CLI);
+        let (cancel, receiver) = watch::channel(false);
+        drop(cancel);
+        let result = fixture
+            .probe(receiver, NativeProbeTestHooks::default())
+            .await;
+        assert_eq!(result.err(), Some(OpenCodeCatalogError::Uncertain));
+        assert!(
+            !fixture.root.join("spawned-marker").exists(),
+            "closed/canceled probe spawned CLI after cancellation"
+        );
+    }
+
+    #[tokio::test]
+    async fn closed_cancel_during_pre_spawn_database_observation_does_not_attempt_spawn() {
+        let fixture = ProbeFixture::new(MARKER_CLI);
+        let (cancel, receiver) = watch::channel(false);
+        let cancel = Mutex::new(Some(cancel));
+        let result = fixture
+            .probe(
+                receiver,
+                NativeProbeTestHooks {
+                    database: Some(Arc::new(move || {
+                        drop(cancel.lock().unwrap().take().unwrap())
+                    })),
+                    spawn_attempt: Some(Box::new(|_| panic!("closed probe attempted spawn"))),
+                },
+            )
+            .await;
+        assert_eq!(result.err(), Some(OpenCodeCatalogError::Uncertain));
+        assert!(fixture.work.join("cwd").is_dir());
+        assert!(!fixture.root.join("spawned-marker").exists());
+    }
+
+    async fn check_busy_executable(cancel_after_error: bool) {
+        let fixture = ProbeFixture::new(MARKER_CLI);
+        let executable_writer = fs::OpenOptions::new()
+            .write(true)
+            .open(&fixture.cfg.executable)
+            .unwrap();
+        let writer = Mutex::new(Some(executable_writer));
+        let (cancel, receiver) = watch::channel(false);
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let observed_attempts = attempts.clone();
+        let attempt_hook: Box<ProbeSpawnAttemptHook> = Box::new(move |result| {
+            let error = result.as_ref().err().map(std::io::Error::kind);
+            observed_attempts.lock().unwrap().push(error);
+            if let Some(writer) = writer.lock().unwrap().take() {
+                assert_eq!(error, Some(std::io::ErrorKind::ExecutableFileBusy));
+                if cancel_after_error {
+                    cancel.send(true).unwrap();
+                }
+                // Держим файл открытым на запись ровно до ошибки первого запуска.
+                drop(writer);
+            }
+        });
+        let result = fixture
+            .probe(
+                receiver,
+                NativeProbeTestHooks {
+                    spawn_attempt: Some(attempt_hook),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert_eq!(result.err(), Some(OpenCodeCatalogError::Uncertain));
+        let attempts = attempts.lock().unwrap();
+        let spawned = fixture.root.join("spawned-marker").exists();
+        println!(
+            "cancel after ETXTBSY={cancel_after_error}, attempts={attempts:?}, CLI ran={spawned}"
+        );
+        assert_eq!(
+            attempts.as_slice(),
+            [Some(std::io::ErrorKind::ExecutableFileBusy)],
+            "native probe must spend at most one spawn attempt"
+        );
+        assert!(!spawned, "native probe started the CLI after ETXTBSY");
+    }
+
+    #[tokio::test]
+    async fn busy_executable_is_attempted_once_per_native_probe() {
+        check_busy_executable(false).await;
+    }
+
+    #[tokio::test]
+    async fn busy_executable_is_never_retried_after_native_probe_cancellation() {
+        check_busy_executable(true).await;
+    }
+
+    async fn check_post_model_database_observation(cancel_while_held: bool) {
+        use rustix::process::{Pid, PidfdFlags, pidfd_open};
+
+        let cli = include_str!("../../../tests/go_native_catalog/cli.py");
+        let eof = "                break\n            server.handle_request()";
+        assert_eq!(cli.matches(eof).count(), 1);
+        let fixture = ProbeFixture::new(&cli.replace(
+            eof,
+            concat!(
+                "                if sys.stdin in readable:\n",
+                "                    record(\"native-test-stdin-eof\")\n",
+                "                break\n",
+                "            server.handle_request()",
+            ),
+        ));
+        fs::write(fixture.root.join("store-path"), "").unwrap();
+        fs::write(fixture.root.join("fixture-login"), "ready-main").unwrap();
+        let calls_path = fixture.root.join("calls.jsonl");
+        fs::write(&calls_path, "").unwrap();
+        let database_dir = fixture.root.join(".local/share/opencode");
+        fs::create_dir_all(&database_dir).unwrap();
+        let database_file = database_dir.join("opencode.db");
+        fs::write(&database_file, "synthetic DB identity").unwrap();
+        let metadata = fs::metadata(database_file).unwrap();
+        let expected_database = PrimaryDatabaseIdentity::Present {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        };
 
         let calls = Arc::new(AtomicUsize::new(0));
-        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (entered_tx, entered_rx) = oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let calls_hook = Arc::clone(&calls);
-        let entered_tx = std::sync::Mutex::new(Some(entered_tx));
-        let release_rx = std::sync::Mutex::new(release_rx);
-        *DATABASE_OBSERVATION_HOOK.lock().unwrap() = Some(Arc::new(move |_| {
+        let entered_tx = Mutex::new(Some(entered_tx));
+        let release_rx = Mutex::new(release_rx);
+        let database = Arc::new(move || {
             if calls_hook.fetch_add(1, Ordering::SeqCst) + 1 == 2 {
                 if let Some(tx) = entered_tx.lock().unwrap().take() {
                     let _ = tx.send(());
                 }
                 let _ = release_rx.lock().unwrap().recv();
             }
-        }));
-        let _guard = HookGuard;
+        });
 
-        let (cancel, receiver) = watch::channel(false);
-        let cfg = OpenCodeConfig {
-            executable: script,
-            ..Default::default()
+        let (child_tx, child_rx) = oneshot::channel();
+        let child_tx = Mutex::new(Some(child_tx));
+        let spawn_attempt = Box::new(move |result: &std::io::Result<Child>| {
+            let pid = result.as_ref().unwrap().id().unwrap();
+            let pid = Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
+            let fd = pidfd_open(pid, PidfdFlags::empty()).unwrap();
+            child_tx.lock().unwrap().take().unwrap().send(fd).unwrap();
+        });
+        let hooks = NativeProbeTestHooks {
+            database: Some(database),
+            spawn_attempt: Some(spawn_attempt),
         };
-        let mut task =
-            tokio::spawn(async move { probe_prepared_models(&cfg, &root, &work, receiver).await });
+        let (cancel, receiver) = watch::channel(false);
+        let mut task = tokio::spawn(async move { fixture.probe(receiver, hooks).await });
         timeout(Duration::from_secs(10), entered_rx)
             .await
             .expect("post-model observation entered its gate")
             .unwrap();
-        cancel.send(true).unwrap();
-        assert!(
-            timeout(Duration::from_millis(50), &mut task).await.is_err(),
-            "teardown started before the post-model observation completed"
-        );
+        let child_exit = AsyncFd::new(child_rx.await.unwrap()).unwrap();
+        if cancel_while_held {
+            cancel.send(true).unwrap();
+            assert!(
+                timeout(Duration::from_millis(50), &mut task).await.is_err(),
+                "probe returned before joining the blocking observation"
+            );
+        }
+        let exited_while_held = timeout(Duration::from_secs(5), child_exit.readable())
+            .await
+            .is_ok_and(|ready| ready.is_ok());
+        assert!(!task.is_finished(), "probe must own the held observation");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let eof_while_held = fs::read_to_string(calls_path)
+            .unwrap()
+            .contains("\"op\": \"native-test-stdin-eof\"");
         release_tx.send(()).unwrap();
         let result = timeout(Duration::from_secs(10), task)
             .await
             .expect("probe finished after observation release")
             .unwrap();
-        assert_eq!(result.err(), Some(OpenCodeCatalogError::Uncertain));
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            2,
-            "cancellation started another observation instead of joining the first"
+        if cancel_while_held {
+            assert_eq!(result.err(), Some(OpenCodeCatalogError::Uncertain));
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                2,
+                "cancellation started another observation instead of joining the first"
+            );
+        } else {
+            let prepared = result.expect("stable DB with joined teardown must remain Ready");
+            assert_eq!(prepared.models.len(), 1);
+            assert_eq!(prepared.models[0].model, "opencode-go/opencode-fixture");
+            assert_eq!(prepared.database, expected_database);
+            assert_eq!(calls.load(Ordering::SeqCst), 3);
+        }
+        assert!(
+            eof_while_held && exited_while_held,
+            "expected stdin EOF and CLI exit while post-model metadata was held (canceled={cancel_while_held}, EOF={eof_while_held}, exit={exited_while_held})"
         );
+    }
+
+    #[tokio::test]
+    async fn canceled_post_model_database_observation_joins_while_child_exits() {
+        check_post_model_database_observation(true).await;
+    }
+
+    #[tokio::test]
+    async fn post_model_database_observation_joins_while_child_exits() {
+        check_post_model_database_observation(false).await;
     }
 }
