@@ -1080,7 +1080,7 @@ mod tests {
             executable: script,
             ..Default::default()
         };
-        let task =
+        let mut task =
             tokio::spawn(async move { probe_prepared_models(&cfg, &root, &work, receiver).await });
         timeout(Duration::from_secs(10), entered_rx)
             .await
