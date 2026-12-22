@@ -155,6 +155,10 @@ pub trait Ingest: Send + Sync {
     ) -> bool {
         false
     }
+    /// Ожидает ли живое соединение завершения начальной синхронизации отчёта.
+    fn machine_report_snapshot_pending(&self, _machine_id: Uuid, _connection_id: Uuid) -> bool {
+        false
+    }
     async fn machine_metrics(
         &self,
         _machine_id: Uuid,
@@ -432,7 +436,10 @@ impl IngestLane {
         tokio::spawn(async move {
             let mut retry_tick = tokio::time::interval(std::time::Duration::from_millis(100));
             retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut next_sync_retry: Option<tokio::time::Instant> = None;
+            let mut sync_backoff = std::time::Duration::from_millis(100);
             loop {
+                let retry_at = next_sync_retry;
                 tokio::select! {
                     biased;
                     _ = snapshot_cancel.cancelled() => break,
@@ -440,7 +447,15 @@ impl IngestLane {
                         if request.is_none() {
                             break;
                         }
+                        while report_sync_rx.try_recv().is_ok() {}
+                        sync_backoff = std::time::Duration::from_millis(100);
                     }
+                    _ = async move {
+                        match retry_at {
+                            Some(at) => tokio::time::sleep_until(at).await,
+                            None => std::future::pending().await,
+                        }
+                    } => {}
                     _ = retry_tick.tick() => {
                         if snapshot_ingest.machine_report_snapshot_retry_pending(machine_id, connection_id) {
                             let result = tokio::select! {
@@ -460,19 +475,33 @@ impl IngestLane {
                         continue;
                     }
                 }
-                while report_sync_rx.try_recv().is_ok() {}
                 let result = tokio::select! {
                     biased;
                     _ = snapshot_cancel.cancelled() => break,
                     result = snapshot_ingest.machine_report_snapshot(machine_id, connection_id) => result,
                 };
-                if let Err(error) = result {
-                    tracing::warn!(
-                        kind = "machine_report_snapshot_failed",
-                        machine_id = %machine_id,
-                        error = ?error.code(),
-                        "machine report snapshot sync failed"
-                    );
+                match result {
+                    Ok(()) => {
+                        next_sync_retry = None;
+                        sync_backoff = std::time::Duration::from_millis(100);
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            kind = "machine_report_snapshot_failed",
+                            machine_id = %machine_id,
+                            error = ?error.code(),
+                            "machine report snapshot sync failed"
+                        );
+                        if snapshot_ingest
+                            .machine_report_snapshot_pending(machine_id, connection_id)
+                        {
+                            next_sync_retry = Some(tokio::time::Instant::now() + sync_backoff);
+                            sync_backoff =
+                                (sync_backoff * 2).min(std::time::Duration::from_secs(2));
+                        } else {
+                            next_sync_retry = None;
+                        }
+                    }
                 }
             }
         });

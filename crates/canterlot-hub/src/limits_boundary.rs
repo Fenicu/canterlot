@@ -181,6 +181,15 @@ pub(crate) async fn push_limits_snapshot(
             let Some(channel) = registry.legacy_control_channel(machine) else {
                 continue;
             };
+            if channel.report_sync_pending {
+                registry.mark_report_pair_dirty(
+                    machine,
+                    channel.connection_id,
+                    channel.report_generation,
+                    provider,
+                    account,
+                );
+            }
             if limits::legacy_limits_address_allowed(
                 &mut conn, machine, provider, account, &channel,
             )
@@ -273,66 +282,120 @@ pub(crate) async fn push_machine_snapshot(
     };
     let connection_id = channel.connection_id;
     let generation = channel.report_generation;
-    let mut pairs: BTreeSet<(String, String)> = scopes.iter().cloned().collect();
-    let mut messages = Vec::new();
-    while let Some((provider, account)) = pairs.pop_first() {
-        let Some(before) = registry.legacy_control_channel_for_connection(machine, connection_id)
-        else {
-            return Ok(());
-        };
-        if before.report_generation != generation {
-            return Ok(());
-        }
-        let Some(meta) = registry.reserve_snapshot_order(
-            machine,
-            connection_id,
-            generation,
-            &provider,
-            &account,
-        ) else {
-            return Ok(());
-        };
-        let stored = limits::stored_provider(pool, &provider, &account).await?;
-        let Some(fresh) = registry.legacy_control_channel_for_connection(machine, connection_id)
-        else {
-            return Ok(());
-        };
-        if fresh.report_generation != generation {
-            return Ok(());
-        }
-        if legacy_go_awaiting_status(&fresh, &provider) {
-            continue;
-        }
-        let mut conn = pool.acquire().await?;
-        if !limits::legacy_limits_address_allowed_inner(
-            &mut conn, machine, &provider, &account, &fresh, true,
-        )
-        .await?
-        {
-            continue;
-        }
-        drop(conn);
-        let message = snapshot_message(
-            &provider,
-            &account,
-            stored.as_ref(),
-            registry.clock_offset(machine),
-        );
-        if message.encoded_len() > MAX_MESSAGE_BYTES {
-            tracing::debug!(
-                kind = "limits_snapshot_dropped",
-                provider = %provider,
-                machine_id = %machine,
-                "limits snapshot exceeds the message bound"
+    let mut attempts = 0_u32;
+    loop {
+        attempts = attempts.saturating_add(1);
+        let mut pairs: BTreeSet<(String, String)> = scopes.iter().cloned().collect();
+        let mut messages = Vec::new();
+        let mut reload = false;
+        while let Some((provider, account)) = pairs.pop_first() {
+            let Some(before) =
+                registry.legacy_control_channel_for_connection(machine, connection_id)
+            else {
+                return Ok(());
+            };
+            if before.report_generation != generation {
+                return Ok(());
+            }
+            let Some(revision) = registry.report_pair_dirty_revision(
+                machine,
+                connection_id,
+                generation,
+                &provider,
+                &account,
+            ) else {
+                return Ok(());
+            };
+            let Some(meta) = registry.reserve_snapshot_order(
+                machine,
+                connection_id,
+                generation,
+                &provider,
+                &account,
+            ) else {
+                return Ok(());
+            };
+            let stored = limits::stored_provider(pool, &provider, &account).await?;
+            let Some(fresh) =
+                registry.legacy_control_channel_for_connection(machine, connection_id)
+            else {
+                return Ok(());
+            };
+            if fresh.report_generation != generation {
+                return Ok(());
+            }
+            if legacy_go_awaiting_status(&fresh, &provider) {
+                continue;
+            }
+            let mut conn = pool.acquire().await?;
+            if !limits::legacy_limits_address_allowed_inner(
+                &mut conn, machine, &provider, &account, &fresh, true,
+            )
+            .await?
+            {
+                continue;
+            }
+            drop(conn);
+            let message = snapshot_message(
+                &provider,
+                &account,
+                stored.as_ref(),
+                registry.clock_offset(machine),
             );
+            if message.encoded_len() > MAX_MESSAGE_BYTES {
+                tracing::debug!(
+                    kind = "limits_snapshot_dropped",
+                    provider = %provider,
+                    machine_id = %machine,
+                    "limits snapshot exceeds the message bound"
+                );
+                continue;
+            }
+            match registry.commit_report_pair_load(
+                machine,
+                connection_id,
+                generation,
+                &provider,
+                &account,
+                revision,
+            ) {
+                crate::session::SnapshotLoad::Current => messages.push((meta, message)),
+                crate::session::SnapshotLoad::Dirty => {
+                    reload = true;
+                    break;
+                }
+                crate::session::SnapshotLoad::Stale => return Ok(()),
+            }
+        }
+        if reload {
+            if attempts >= 16 {
+                return Err(sqlx::Error::Protocol(
+                    "limits snapshot reload still dirty".into(),
+                ));
+            }
             continue;
         }
-        messages.push((meta, message));
+        match registry
+            .finish_report_scope_update_and_send(
+                machine,
+                connection_id,
+                generation,
+                &scopes,
+                messages,
+            )
+            .await
+        {
+            crate::session::SnapshotFinish::Sent(_) => return Ok(()),
+            crate::session::SnapshotFinish::Stale => return Ok(()),
+            crate::session::SnapshotFinish::Dirty(_) => {
+                if attempts >= 16 {
+                    return Err(sqlx::Error::Protocol(
+                        "limits snapshot reload still dirty".into(),
+                    ));
+                }
+            }
+        }
     }
-    registry
-        .finish_report_scope_update_and_send(machine, connection_id, generation, &scopes, messages)
-        .await;
-    Ok(())
 }
 
 /// Повторная выдача потерянного под давлением снимка: только для той же пары и

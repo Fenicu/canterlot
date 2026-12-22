@@ -4595,19 +4595,13 @@ impl Ingest {
             wire,
         } = intake;
         let registry = self.registry.clone();
-        let pending_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         if wire
             && let Some(connection_id) = connection_id
             && let Some(registry) = &registry
         {
-            match tokio::time::timeout_at(
-                pending_deadline,
-                registry.wait_report_sync(machine_id, connection_id),
-            )
-            .await
-            {
-                Ok(crate::session::ReportSyncWait::Ready) => {}
-                Ok(crate::session::ReportSyncWait::Gone) | Err(_) => return Ok(()),
+            match registry.wait_report_sync(machine_id, connection_id).await {
+                crate::session::ReportSyncWait::Ready => {}
+                crate::session::ReportSyncWait::Gone => return Ok(()),
             }
         }
         let now = chrono::Utc::now();
@@ -5018,17 +5012,12 @@ impl Ingest {
                 let Some(registry) = &registry else {
                     return Ok(());
                 };
-                match tokio::time::timeout_at(
-                    pending_deadline,
-                    registry.wait_report_sync(machine_id, connection_id),
-                )
-                .await
-                {
-                    Ok(crate::session::ReportSyncWait::Ready) => {
+                match registry.wait_report_sync(machine_id, connection_id).await {
+                    crate::session::ReportSyncWait::Ready => {
                         attempt = attempt.saturating_sub(1);
                         continue;
                     }
-                    Ok(crate::session::ReportSyncWait::Gone) | Err(_) => return Ok(()),
+                    crate::session::ReportSyncWait::Gone => return Ok(()),
                 }
             }
             if outcome.retry && attempt < 3 {
@@ -5210,6 +5199,12 @@ impl crate::grpc::Ingest for Ingest {
         self.registry
             .as_ref()
             .is_some_and(|registry| registry.has_snapshot_retries(machine_id, connection_id))
+    }
+
+    fn machine_report_snapshot_pending(&self, machine_id: Uuid, connection_id: Uuid) -> bool {
+        self.registry
+            .as_ref()
+            .is_some_and(|registry| registry.report_sync_pending(machine_id, connection_id))
     }
 
     async fn machine_report(

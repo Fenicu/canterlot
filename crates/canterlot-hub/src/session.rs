@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     mem::DropGuard,
     sync::{
         Arc, Mutex,
@@ -248,6 +248,10 @@ struct SessionEntry {
     poll_latest_seq: HashMap<(String, String), u64>,
     /// Метаданные поколения и порядка для кадров опроса, ждущих выдачи.
     poll_meta: HashMap<(String, String), VecDeque<QuotaFrameMeta>>,
+    /// Счётчик изменений пар во время начальной синхронизации отчёта.
+    report_dirty_next: u64,
+    /// Пары, изменённые во время текущей синхронизации, с номером изменения.
+    report_dirty_pairs: BTreeMap<(String, String), u64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -279,6 +283,20 @@ pub(crate) enum SnapshotEnqueue {
 pub(crate) enum ReportSyncWait {
     Ready,
     Gone,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SnapshotFinish {
+    Sent(usize),
+    Dirty(Vec<(String, String)>),
+    Stale,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SnapshotLoad {
+    Current,
+    Dirty,
+    Stale,
 }
 
 impl SessionEntry {
@@ -869,6 +887,7 @@ impl Registry {
         entry.report_scopes = Some(scopes);
         entry.report_apply_pending = false;
         entry.report_sync_pending = true;
+        entry.report_dirty_pairs.clear();
         entry.legacy_go_snapshot_synced_generation = None;
         entry.legacy_go_snapshot_queued_generation = None;
         entry
@@ -916,9 +935,9 @@ impl Registry {
         generation: u64,
         scopes: &[(String, String)],
         messages: Vec<(QuotaFrameMeta, ControlDown)>,
-    ) -> usize {
+    ) -> SnapshotFinish {
         let Some(_gate) = self.lock_authority(machine_id, connection_id).await else {
-            return 0;
+            return SnapshotFinish::Stale;
         };
         let mut entries = self.entries.lock().expect("session registry lock");
         let Some(entry) = entries.get_mut(&machine_id).filter(|entry| {
@@ -928,8 +947,24 @@ impl Registry {
                 && entry.report_generation == generation
                 && entry.report_scopes.as_deref() == Some(scopes)
         }) else {
-            return 0;
+            return SnapshotFinish::Stale;
         };
+        let message_pairs: BTreeSet<(String, String)> = messages
+            .iter()
+            .filter_map(|(_, message)| {
+                crate::limits_boundary::snapshot_provider_account(message)
+                    .map(|(provider, account)| (provider.to_owned(), account.to_owned()))
+            })
+            .collect();
+        let dirty: Vec<(String, String)> = entry
+            .report_dirty_pairs
+            .keys()
+            .filter(|pair| message_pairs.contains(*pair))
+            .cloned()
+            .collect();
+        if !dirty.is_empty() {
+            return SnapshotFinish::Dirty(dirty);
+        }
         let mut sent = 0;
         for (meta, message) in messages {
             let Some((provider, account)) =
@@ -965,10 +1000,113 @@ impl Registry {
             }
         }
         entry.report_sync_pending = false;
+        entry.report_dirty_pairs.clear();
         entry
             .report_sync_watch
             .send_modify(|value| *value = value.wrapping_add(1));
-        sent
+        SnapshotFinish::Sent(sent)
+    }
+
+    /// Идёт ли ещё начальная или повторная синхронизация этого живого соединения.
+    pub(crate) fn report_sync_pending(&self, machine_id: Uuid, connection_id: Uuid) -> bool {
+        let entries = self.entries.lock().expect("session registry lock");
+        entries.get(&machine_id).is_some_and(|entry| {
+            entry.info.connection_id == connection_id
+                && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
+                && !entry.cancel.is_cancelled()
+                && entry.report_sync_pending
+        })
+    }
+
+    /// Отмечает пару изменённой во время синхронизации этого поколения. Возвращает
+    /// истину только для живого ожидающего соединения, чья область держит пару.
+    pub(crate) fn mark_report_pair_dirty(
+        &self,
+        machine_id: Uuid,
+        connection_id: Uuid,
+        expected_generation: u64,
+        provider: &str,
+        account: &str,
+    ) -> bool {
+        let mut entries = self.entries.lock().expect("session registry lock");
+        let Some(entry) = entries.get_mut(&machine_id).filter(|entry| {
+            entry.info.connection_id == connection_id
+                && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
+                && !entry.cancel.is_cancelled()
+        }) else {
+            return false;
+        };
+        if entry.report_generation != expected_generation
+            || !entry.report_sync_pending
+            || !entry.entry_scope_contains(provider, account)
+        {
+            return false;
+        }
+        entry.report_dirty_next = entry.report_dirty_next.saturating_add(1);
+        let revision = entry.report_dirty_next;
+        entry
+            .report_dirty_pairs
+            .insert((provider.to_owned(), account.to_owned()), revision);
+        true
+    }
+
+    /// Текущий номер изменения пары до её чтения для синхронизации.
+    pub(crate) fn report_pair_dirty_revision(
+        &self,
+        machine_id: Uuid,
+        connection_id: Uuid,
+        generation: u64,
+        provider: &str,
+        account: &str,
+    ) -> Option<u64> {
+        let entries = self.entries.lock().expect("session registry lock");
+        let entry = entries.get(&machine_id).filter(|entry| {
+            entry.info.connection_id == connection_id
+                && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
+                && !entry.cancel.is_cancelled()
+        })?;
+        if entry.report_generation != generation || !entry.entry_scope_contains(provider, account) {
+            return None;
+        }
+        Some(
+            entry
+                .report_dirty_pairs
+                .get(&(provider.to_owned(), account.to_owned()))
+                .copied()
+                .unwrap_or(0),
+        )
+    }
+
+    /// Подтверждает, что прочитанная пара не была изменена во время чтения.
+    pub(crate) fn commit_report_pair_load(
+        &self,
+        machine_id: Uuid,
+        connection_id: Uuid,
+        generation: u64,
+        provider: &str,
+        account: &str,
+        revision: u64,
+    ) -> SnapshotLoad {
+        let mut entries = self.entries.lock().expect("session registry lock");
+        let Some(entry) = entries.get_mut(&machine_id).filter(|entry| {
+            entry.info.connection_id == connection_id
+                && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
+                && !entry.cancel.is_cancelled()
+        }) else {
+            return SnapshotLoad::Stale;
+        };
+        if entry.report_generation != generation || !entry.entry_scope_contains(provider, account) {
+            return SnapshotLoad::Stale;
+        }
+        let pair = (provider.to_owned(), account.to_owned());
+        let current = entry.report_dirty_pairs.get(&pair).copied().unwrap_or(0);
+        if current != revision {
+            return SnapshotLoad::Dirty;
+        }
+        if current != 0 {
+            entry.report_dirty_pairs.remove(&pair);
+        }
+        SnapshotLoad::Current
     }
 
     /// Занимает порядковый номер снимка до чтения данных: старый загрузчик не
@@ -1059,9 +1197,6 @@ impl Registry {
         }
         entry.poll_next_seq = entry.poll_next_seq.saturating_add(1);
         let seq = entry.poll_next_seq;
-        entry
-            .poll_latest_seq
-            .insert((provider.to_owned(), account.to_owned()), seq);
         Some(QuotaFrameMeta {
             generation: expected_generation,
             seq,
@@ -1088,10 +1223,12 @@ impl Registry {
         };
         meta.generation == entry.report_generation
             && entry.entry_scope_contains(provider, account)
-            && entry
-                .poll_latest_seq
-                .get(&(provider.to_owned(), account.to_owned()))
-                == Some(&meta.seq)
+            && meta.seq
+                > entry
+                    .poll_latest_seq
+                    .get(&(provider.to_owned(), account.to_owned()))
+                    .copied()
+                    .unwrap_or(0)
     }
 
     /// Передаёт заранее зарезервированный кадр опроса и его метаданные под одним
@@ -1116,12 +1253,14 @@ impl Registry {
             return false;
         };
         let pair = (provider.to_owned(), account.to_owned());
+        let latest = entry.poll_latest_seq.get(&pair).copied().unwrap_or(0);
         if meta.generation != entry.report_generation
             || !entry.entry_scope_contains(provider, account)
-            || entry.poll_latest_seq.get(&pair) != Some(&meta.seq)
+            || meta.seq <= latest
         {
             return false;
         }
+        entry.poll_latest_seq.insert(pair.clone(), meta.seq);
         entry.poll_meta.entry(pair).or_default().push_back(meta);
         permit.send(command);
         true
@@ -3100,6 +3239,8 @@ impl Registry {
             poll_next_seq: 0,
             poll_latest_seq: HashMap::new(),
             poll_meta: HashMap::new(),
+            report_dirty_next: 0,
+            report_dirty_pairs: BTreeMap::new(),
         };
         self.refresh(&mut entry);
         entries.insert(machine_id, entry);
