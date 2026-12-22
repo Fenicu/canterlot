@@ -838,3 +838,6 @@ async fn retired_control_report_does_not_publish_native_snapshot() {
 
 #[path = "g2_go_native_live/repeatable_read.rs"]
 mod repeatable_read;
+
+#[path = "g2_go_native_live/owner_binding.rs"]
+mod owner_binding;
