@@ -1214,6 +1214,8 @@ mod tests {
             .await
             .expect("post-model observation entered its gate")
             .unwrap();
+        // AsyncFd владеет pidfd до закрытия, а register требует unsafe.
+        #[expect(deprecated)]
         let child_exit = AsyncFd::new(child_rx.await.unwrap()).unwrap();
         if cancel_while_held {
             cancel.send(true).unwrap();
