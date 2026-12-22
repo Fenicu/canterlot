@@ -217,6 +217,7 @@ pub fn report() -> MachineReport {
         missing_clis: vec![],
 
         go_declarations: None,
+        go_native_catalog: None,
     }
 }
 pub fn metrics(ms: u64) -> MachineMetrics {
