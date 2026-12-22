@@ -1691,8 +1691,6 @@ usage_source = "main"
         assert!(reports.borrow().go_native_catalog.is_none());
     }
 
-    type LiveCheck = Arc<dyn Fn() -> bool + Send + Sync>;
-
     struct PendingProber;
 
     impl NativeCatalogProber for PendingProber {
@@ -1706,20 +1704,6 @@ usage_source = "main"
                 wait_cancel(&mut cancel).await;
                 NativeProbeOutcome::evidence(CatalogEvidence::Uncertain)
             })
-        }
-    }
-
-    pub(super) fn marker_profile(id: &str) -> NativeProfile {
-        NativeProfile {
-            profile_name: "main".into(),
-            harness: "opencode".into(),
-            root: PathBuf::from("/srv/marker-profile"),
-            revision: "00000000-0000-0000-0000-000000000011".into(),
-            usage_source: "main".into(),
-            native_profile_id: id.into(),
-            root_dev: None,
-            root_ino: None,
-            usable: true,
         }
     }
 
