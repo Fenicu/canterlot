@@ -27,12 +27,13 @@ use canterlot_proto::{
         MachineReport, control_up,
     },
 };
+use canterlot_worker::go_profiles::PublicProfile;
 use prost::Message as _;
 use rig::{REVISIONS, Rig, Worker};
 use support::Observed;
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
-    net::UnixListener,
+    net::{UnixListener, UnixStream},
     time::timeout,
 };
 
@@ -133,7 +134,7 @@ fn assert_pi_ready(entry: &GoNativeCatalogEntry) {
     ready(entry, "opencode-go/pi-fixture", &["high", "low"], "low");
 }
 
-fn assert_v1(report: &MachineReport, worker: &Worker) {
+fn assert_v1(report: &MachineReport, sources: &[PublicProfile; 2]) {
     let v1 = report.go_declarations.as_ref().expect("v1 declarations");
     assert!(valid_declarations(v1));
     assert!(
@@ -141,7 +142,7 @@ fn assert_v1(report: &MachineReport, worker: &Worker) {
         "usage-only source became a v1 launch"
     );
     assert_eq!(v1.sources.len(), 2);
-    for local in worker.seeded.iter().map(|seed| &seed.profile) {
+    for local in sources {
         let row = v1
             .sources
             .iter()
@@ -153,18 +154,17 @@ fn assert_v1(report: &MachineReport, worker: &Worker) {
     }
 }
 
-fn snapshot<'a>(report: &'a MachineReport, worker: &Worker, rig: &Rig) -> &'a GoNativeCatalog {
-    assert_v1(report, worker);
-    let catalog = report
-        .go_native_catalog
-        .as_ref()
-        .expect("native MachineReport field 15");
-    assert_eq!(catalog.schema_version, 1);
-    assert!(valid_native_catalog(catalog), "{catalog:?}");
-    let bytes = catalog.encode_to_vec();
+fn snapshot<'a>(
+    report: &'a MachineReport,
+    sources: &[PublicProfile; 2],
+    rig: &Rig,
+) -> Option<&'a GoNativeCatalog> {
+    assert_v1(report, sources);
+    let bytes = report.encode_to_vec();
     let roots = [rig.native_root("opencode"), rig.native_root("pi")];
     for marker in roots.iter().map(|path| path.to_str().unwrap()).chain([
         "fixture-private-connection",
+        "fixture-private-credential",
         "fixture-usage-marker-",
         "fixture-inherited-",
         "ready-main",
@@ -178,29 +178,35 @@ fn snapshot<'a>(report: &'a MachineReport, worker: &Worker, rig: &Rig) -> &'a Go
             "native catalog leaked {marker}"
         );
     }
-    catalog
-}
-
-fn assert_bindings(catalog: &GoNativeCatalog, worker: &Worker) {
-    assert_eq!(catalog.entries.len(), 2);
-    for (name, harness, usage_source, revision) in [
-        ("main", "opencode", "main", REVISIONS[0]),
-        ("pi-native", "pi", "secondary", REVISIONS[1]),
-    ] {
-        let row = entry(catalog, name);
+    let catalog = report.go_native_catalog.as_ref()?;
+    assert_eq!(catalog.schema_version, 1);
+    assert!(valid_native_catalog(catalog), "{catalog:?}");
+    for row in &catalog.entries {
+        let (harness, usage_source, revision) = match row.profile_name.as_str() {
+            "main" => ("opencode", "main", REVISIONS[0]),
+            "pi-native" => ("pi", "secondary", REVISIONS[1]),
+            name => panic!("unexpected native profile {name}"),
+        };
         assert_eq!(row.harness, harness);
         assert_eq!(row.usage_source, usage_source);
         assert_eq!(row.native_revision, revision);
         assert!(canonical_uuid(&row.native_profile_id));
-        for source in worker.seeded.iter().map(|seed| &seed.profile) {
+        for source in sources {
             assert_ne!(row.native_profile_id, source.profile_id);
             assert_ne!(row.native_revision, source.binding_revision);
         }
     }
-    assert_ne!(
-        entry(catalog, "main").native_profile_id,
-        entry(catalog, "pi-native").native_profile_id
-    );
+    if catalog.entries.len() == 2 {
+        assert_ne!(
+            entry(catalog, "main").native_profile_id,
+            entry(catalog, "pi-native").native_profile_id
+        );
+    }
+    Some(catalog)
+}
+
+fn source_pins(worker: &Worker) -> [PublicProfile; 2] {
+    worker.seeded.each_ref().map(|seed| seed.profile.clone())
 }
 
 async fn connect(worker: &mut Worker, previous: Option<&Hello>, native: bool) -> Hello {
@@ -220,22 +226,36 @@ async fn connect(worker: &mut Worker, previous: Option<&Hello>, native: bool) ->
 }
 
 async fn both_ready(worker: &mut Worker, rig: &Rig, main_model: &str) -> GoNativeCatalog {
-    let report = worker
-        .report(|report| {
-            report.go_native_catalog.as_ref().is_some_and(|catalog| {
-                catalog.entries.len() == 2
-                    && catalog
-                        .entries
-                        .iter()
-                        .all(|row| state(row) == GoCatalogState::Ready)
-            })
-        })
-        .await;
-    let catalog = snapshot(&report, worker, rig);
-    assert_bindings(catalog, worker);
-    assert_main_ready(entry(catalog, "main"), main_model);
-    assert_pi_ready(entry(catalog, "pi-native"));
-    catalog.clone()
+    wait_both_ready(worker, rig, main_model, |_| {}).await
+}
+
+async fn wait_both_ready(
+    worker: &mut Worker,
+    rig: &Rig,
+    main_model: &str,
+    check_row: impl Fn(&GoNativeCatalogEntry),
+) -> GoNativeCatalog {
+    observe_native(worker, rig, |catalog| {
+        let catalog = catalog?;
+        for row in &catalog.entries {
+            check_row(row);
+            if state(row) == GoCatalogState::Ready {
+                if row.profile_name == "main" {
+                    assert_main_ready(row, main_model);
+                } else {
+                    assert_pi_ready(row);
+                }
+            }
+        }
+        (catalog.entries.len() == 2
+            && catalog
+                .entries
+                .iter()
+                .all(|row| state(row) == GoCatalogState::Ready))
+        .then(|| catalog.clone())
+    })
+    .await
+    .expect("both Ready profiles in a single native snapshot")
 }
 
 async fn finish(worker: &mut Worker, rig: &Rig) {
@@ -255,12 +275,19 @@ async fn finish(worker: &mut Worker, rig: &Rig) {
     assert_eq!(worker.seeded.each_ref().map(|seed| seed.opens()), [0, 0]);
 }
 
-async fn observe_until_heartbeat(worker: &mut Worker, observe: impl Fn(&MachineReport)) {
+async fn observe_until_heartbeat(
+    worker: &mut Worker,
+    rig: &Rig,
+    observe: impl Fn(Option<&GoNativeCatalog>),
+) {
+    let sources = source_pins(worker);
     worker
         .receive("control heartbeat", |event| {
             if let Observed::Control(up) = event {
                 match up.msg {
-                    Some(control_up::Msg::MachineReport(report)) => observe(&report),
+                    Some(control_up::Msg::MachineReport(report)) => {
+                        observe(snapshot(&report, &sources, rig));
+                    }
                     Some(control_up::Msg::Heartbeat(_)) => return Some(()),
                     _ => {}
                 }
@@ -270,8 +297,8 @@ async fn observe_until_heartbeat(worker: &mut Worker, observe: impl Fn(&MachineR
         .await;
 }
 
-fn assert_pi_unready(report: &MachineReport) {
-    if let Some(pi) = report.go_native_catalog.as_ref().and_then(|catalog| {
+fn assert_pi_unready(catalog: Option<&GoNativeCatalog>) {
+    if let Some(pi) = catalog.and_then(|catalog| {
         catalog
             .entries
             .iter()
@@ -294,21 +321,22 @@ async fn missing_pi_login_has_no_models_and_open_code_stays_ready() {
     })
     .await
     .expect("Pi receiver was asked for models without a login");
-    let report = worker
-        .report(|report| {
-            assert_pi_unready(report);
-            report.go_native_catalog.as_ref().is_some_and(|catalog| {
-                catalog
-                    .entries
-                    .iter()
-                    .any(|row| row.harness == "opencode" && state(row) == GoCatalogState::Ready)
-            })
-        })
-        .await;
-    let catalog = snapshot(&report, &worker, &rig);
-    assert_bindings(catalog, &worker);
-    assert_main_ready(entry(catalog, "main"), ORIGINAL);
-    observe_until_heartbeat(&mut worker, assert_pi_unready).await;
+    observe_native(&mut worker, &rig, |catalog| {
+        assert_pi_unready(catalog);
+        let catalog = catalog?;
+        let main = catalog
+            .entries
+            .iter()
+            .find(|row| row.profile_name == "main")?;
+        if state(main) == GoCatalogState::Ready {
+            assert_main_ready(main, ORIGINAL);
+            return (catalog.entries.len() == 2).then_some(());
+        }
+        None
+    })
+    .await
+    .expect("Ready OpenCode and unavailable Pi in one snapshot");
+    observe_until_heartbeat(&mut worker, &rig, assert_pi_unready).await;
     finish(&mut worker, &rig).await;
     assert!(
         rig.native_calls(&rig.read_calls())
@@ -340,24 +368,40 @@ async fn observable_login_change_to_empty_connections_revokes_only_open_code() {
     })
     .await
     .expect("OpenCode receiver observed the changed login");
-    let report = worker
-        .report(|report| {
-            report.go_native_catalog.as_ref().is_some_and(|catalog| {
-                catalog
-                    .entries
-                    .iter()
-                    .any(|row| row.harness == "opencode" && state(row) == GoCatalogState::Missing)
-            })
-        })
-        .await;
-    let catalog = snapshot(&report, &worker, &rig);
-    assert_bindings(catalog, &worker);
-    assert!(entry(catalog, "main").models.is_empty());
-    assert_eq!(
-        entry(catalog, "main").native_profile_id,
-        entry(&initial, "main").native_profile_id
-    );
-    assert_eq!(entry(catalog, "pi-native"), entry(&initial, "pi-native"));
+    let mut withdrawn = false;
+    observe_native(&mut worker, &rig, |catalog| {
+        let Some(catalog) = catalog else {
+            withdrawn = true;
+            return None;
+        };
+        let mut missing = false;
+        let mut sibling_ready = false;
+        let mut main_seen = false;
+        for row in &catalog.entries {
+            if row.profile_name == "main" {
+                main_seen = true;
+                assert_eq!(
+                    row.native_profile_id,
+                    entry(&initial, "main").native_profile_id
+                );
+                if state(row) == GoCatalogState::Ready {
+                    assert!(!withdrawn, "OpenCode returned Ready after withdrawal");
+                    assert_main_ready(row, ORIGINAL);
+                } else {
+                    withdrawn = true;
+                    assert!(row.models.is_empty());
+                    missing = state(row) == GoCatalogState::Missing;
+                }
+            } else {
+                assert_eq!(row, entry(&initial, "pi-native"));
+                sibling_ready = true;
+            }
+        }
+        withdrawn |= !main_seen;
+        (missing && sibling_ready).then_some(())
+    })
+    .await
+    .expect("Missing OpenCode and unaffected Ready Pi in one snapshot");
     finish(&mut worker, &rig).await;
 }
 
@@ -379,8 +423,8 @@ fn replace_root(root: &Path) {
     );
 }
 
-async fn release_reconnect_probes(gate: UnixListener, path: PathBuf) {
-    timeout(Duration::from_secs(10), async {
+async fn hold_reconnect_probes(gate: UnixListener) -> Vec<(u8, UnixStream)> {
+    timeout(Duration::from_secs(8), async {
         let mut probes = Vec::new();
         for _ in 0..2 {
             let (mut probe, _) = gate.accept().await.unwrap();
@@ -389,13 +433,10 @@ async fn release_reconnect_probes(gate: UnixListener, path: PathBuf) {
         }
         probes.sort_by_key(|(harness, _)| *harness);
         assert_eq!([probes[0].0, probes[1].0], *b"OP");
-        fs::remove_file(path).unwrap();
-        for (_, mut probe) in probes {
-            probe.write_all(b"!").await.unwrap();
-        }
+        probes
     })
     .await
-    .expect("both fresh native probes reached their gate");
+    .expect("both fresh native probes reached their gate")
 }
 
 #[tokio::test]
@@ -410,84 +451,98 @@ async fn replacement_root_never_inherits_ready_identity_across_live_stream_and_r
     replace_root(&root);
     let mut withheld = false;
     let mut fresh_live_identity = false;
-    let reused_identity = timeout(
-        Duration::from_secs(8),
-        worker.receive("replacement native evidence", |event| {
-            let Observed::Control(up) = event else {
-                return None;
-            };
-            let Some(control_up::Msg::MachineReport(report)) = up.msg else {
-                return None;
-            };
-            let Some(catalog) = report.go_native_catalog else {
-                withheld = true;
-                return None;
-            };
-            assert!(valid_native_catalog(&catalog));
-            if catalog.entries.is_empty() {
-                withheld = true;
-                return None;
+    let reused_identity = observe_native(&mut worker, &rig, |catalog| {
+        let Some(catalog) = catalog else {
+            withheld = true;
+            return None;
+        };
+        let mut main_seen = false;
+        for row in &catalog.entries {
+            if row.profile_name == "pi-native" {
+                assert_eq!(row, entry(&initial, "pi-native"));
+                continue;
             }
-            assert_eq!(entry(&catalog, "pi-native"), entry(&initial, "pi-native"));
-            let Some(main) = catalog
-                .entries
-                .iter()
-                .find(|row| row.profile_name == "main")
-            else {
+            main_seen = true;
+            if state(row) != GoCatalogState::Ready {
                 withheld = true;
-                return None;
-            };
-            withheld |= state(main) != GoCatalogState::Ready;
-            if main.models.iter().any(|model| model.model == REPLACEMENT) {
-                assert_main_ready(main, REPLACEMENT);
-                if &main.native_profile_id == original_id {
+                continue;
+            }
+            if row.models.iter().any(|model| model.model == REPLACEMENT) {
+                assert_main_ready(row, REPLACEMENT);
+                if &row.native_profile_id == original_id {
                     return Some(());
                 }
                 fresh_live_identity = true;
+            } else {
+                assert!(
+                    !withheld && !fresh_live_identity,
+                    "stale Ready after withdrawal"
+                );
+                assert_eq!(row, entry(&initial, "main"));
             }
-            None
-        }),
-    )
-    .await
-    .ok();
+        }
+        withheld |= !main_seen;
+        None
+    })
+    .await;
 
     worker.disconnect().await;
     let old = connect(&mut worker, Some(&first), false).await;
-    let old_report = worker.report(|_| true).await;
-    assert_v1(&old_report, &worker);
-    assert!(old_report.go_native_catalog.is_none());
+    let sources = source_pins(&worker);
+    worker
+        .report(|report| {
+            assert!(snapshot(report, &sources, &rig).is_none());
+            true
+        })
+        .await;
     let call_boundary = rig.native_calls(&rig.read_calls()).len();
-    observe_until_heartbeat(&mut worker, |report| {
-        assert!(report.go_native_catalog.is_none())
-    })
-    .await;
+    observe_until_heartbeat(&mut worker, &rig, |catalog| assert!(catalog.is_none())).await;
     assert_eq!(rig.native_calls(&rig.read_calls()).len(), call_boundary);
 
     let gate_path = root.with_file_name("snapshot-gate.sock");
     let gate = UnixListener::bind(&gate_path).unwrap();
     worker.disconnect().await;
     connect(&mut worker, Some(&old), true).await;
-    let report = worker.report(|_| true).await;
-    let fresh = snapshot(&report, &worker, &rig);
-    assert_bindings(fresh, &worker);
-    assert!(
-        fresh
-            .entries
-            .iter()
-            .all(|row| state(row) != GoCatalogState::Ready && row.models.is_empty()),
-        "first snapshot carried stale readiness while fresh probes were gated: {fresh:?}"
-    );
-    assert_ne!(&entry(fresh, "main").native_profile_id, original_id);
-    assert_eq!(
-        entry(fresh, "pi-native").native_profile_id,
-        entry(&initial, "pi-native").native_profile_id
-    );
-    release_reconnect_probes(gate, gate_path).await;
-    let recovered = both_ready(&mut worker, &rig, REPLACEMENT).await;
-    assert_eq!(
-        entry(&recovered, "main").native_profile_id,
-        entry(fresh, "main").native_profile_id
-    );
+    let probes = hold_reconnect_probes(gate).await;
+    let fresh = observe_native(&mut worker, &rig, |catalog| {
+        let catalog = catalog?;
+        for row in &catalog.entries {
+            assert!(
+                state(row) != GoCatalogState::Ready && row.models.is_empty(),
+                "reconnect carried stale readiness while fresh probes were gated: {row:?}"
+            );
+            if row.profile_name == "main" {
+                assert_ne!(&row.native_profile_id, original_id);
+            } else {
+                assert_eq!(
+                    row.native_profile_id,
+                    entry(&initial, "pi-native").native_profile_id
+                );
+            }
+        }
+        (catalog.entries.len() == 2).then(|| catalog.clone())
+    })
+    .await
+    .expect("both persisted nonready identities in one snapshot before gate release");
+    let store: serde_json::Value =
+        serde_json::from_slice(&fs::read(identity_store(&rig)).unwrap()).unwrap();
+    for row in &fresh.entries {
+        assert_eq!(
+            store["profiles"][&row.profile_name]["native_profile_id"],
+            row.native_profile_id
+        );
+    }
+    fs::remove_file(gate_path).unwrap();
+    for (_, mut probe) in probes {
+        probe.write_all(b"!").await.unwrap();
+    }
+    wait_both_ready(&mut worker, &rig, REPLACEMENT, |row| {
+        assert_eq!(
+            row.native_profile_id,
+            entry(&fresh, &row.profile_name).native_profile_id
+        );
+    })
+    .await;
     finish(&mut worker, &rig).await;
 
     println!(
@@ -506,6 +561,12 @@ async fn replacement_root_never_inherits_ready_identity_across_live_stream_and_r
     }
 }
 
+fn identity_store(rig: &Rig) -> PathBuf {
+    let paths =
+        fs::read_to_string(rig.native_root("opencode").with_file_name("store-path")).unwrap();
+    Path::new(paths.lines().next().unwrap()).join("go-native-profiles.json")
+}
+
 #[tokio::test]
 async fn unavailable_identity_store_sends_explicit_empty_snapshot() {
     let rig = fixture(true);
@@ -516,26 +577,30 @@ async fn unavailable_identity_store_sends_explicit_empty_snapshot() {
     let next = worker.hello().await;
     assert_ne!(next.connection_id, first.connection_id);
 
-    let root = rig.native_root("opencode");
-    let paths = fs::read_to_string(root.with_file_name("store-path")).unwrap();
-    let store = Path::new(paths.lines().next().unwrap()).join("go-native-profiles.json");
+    let store = identity_store(&rig);
     // Каталог на месте файла срывает сохранение личностей без изменения конфигурации.
     fs::rename(&store, store.with_extension("saved")).unwrap();
     fs::create_dir(&store).unwrap();
     worker.accept(&next, true).await;
-    let report = worker.report(|_| true).await;
-    let catalog = snapshot(&report, &worker, &rig);
-    assert!(
-        catalog.entries.is_empty(),
-        "failed persistence must send an explicit empty replacement"
-    );
+    observe_native(&mut worker, &rig, |catalog| {
+        let catalog = catalog?;
+        assert!(
+            catalog.entries.is_empty(),
+            "failed persistence must send an explicit empty replacement"
+        );
+        Some(())
+    })
+    .await
+    .expect("explicit empty snapshot after identity store failure");
     finish(&mut worker, &rig).await;
 }
 
 async fn observe_native<T>(
     worker: &mut Worker,
-    mut observe: impl FnMut(&GoNativeCatalog) -> Option<T>,
+    rig: &Rig,
+    mut observe: impl FnMut(Option<&GoNativeCatalog>) -> Option<T>,
 ) -> Option<T> {
+    let sources = source_pins(worker);
     timeout(
         Duration::from_secs(8),
         worker.receive("bounded native catalog observation", |event| {
@@ -545,7 +610,7 @@ async fn observe_native<T>(
             let Some(control_up::Msg::MachineReport(report)) = up.msg else {
                 return None;
             };
-            report.go_native_catalog.as_ref().and_then(&mut observe)
+            observe(snapshot(&report, &sources, rig))
         }),
     )
     .await
@@ -573,19 +638,23 @@ async fn pi_selection_writes_only_probe_settings_and_catalog_stays_ready() {
 
     let mut oc_ready = false;
     let mut pi_stale = false;
-    let pi_ready = observe_native(&mut worker, |catalog| {
-        let oc = entry(catalog, "main");
-        if state(oc) == GoCatalogState::Ready {
-            assert_main_ready(oc, ORIGINAL);
-            oc_ready = true;
+    let pi_ready = observe_native(&mut worker, &rig, |catalog| {
+        let catalog = catalog?;
+        let mut ready_count = 0;
+        for row in &catalog.entries {
+            let ready = state(row) == GoCatalogState::Ready;
+            if row.profile_name == "main" && ready {
+                assert_main_ready(row, ORIGINAL);
+                oc_ready = true;
+            } else if row.profile_name == "pi-native" {
+                pi_stale |= state(row) == GoCatalogState::Stale;
+                if ready {
+                    assert_pi_ready(row);
+                }
+            }
+            ready_count += usize::from(ready);
         }
-        let pi = entry(catalog, "pi-native");
-        pi_stale |= state(pi) == GoCatalogState::Stale;
-        if state(pi) == GoCatalogState::Ready {
-            assert_pi_ready(pi);
-            return oc_ready.then_some(());
-        }
-        None
+        (ready_count == 2).then_some(())
     })
     .await
     .is_some();
@@ -656,20 +725,22 @@ async fn opencode_empty_connection_object_cannot_substitute_for_legacy_credentia
 
     let mut pi_ready = false;
     let mut oc_ready = false;
-    let _ = observe_native(&mut worker, |catalog| {
-        let pi = entry(catalog, "pi-native");
-        if state(pi) == GoCatalogState::Ready {
-            assert_pi_ready(pi);
-            pi_ready = true;
+    let _ = observe_native(&mut worker, &rig, |catalog| {
+        let catalog = catalog?;
+        for row in &catalog.entries {
+            if row.profile_name == "pi-native" && state(row) == GoCatalogState::Ready {
+                assert_pi_ready(row);
+                pi_ready = true;
+            } else if row.profile_name == "main" {
+                if state(row) == GoCatalogState::Ready {
+                    assert_main_ready(row, ORIGINAL);
+                    oc_ready = true;
+                } else {
+                    assert!(row.models.is_empty());
+                }
+            }
         }
-        let oc = entry(catalog, "main");
-        if state(oc) == GoCatalogState::Ready {
-            assert_main_ready(oc, ORIGINAL);
-            oc_ready = true;
-            return pi_ready.then_some(());
-        }
-        assert!(oc.models.is_empty());
-        None
+        (oc_ready && pi_ready).then_some(())
     })
     .await;
     finish(&mut worker, &rig).await;
