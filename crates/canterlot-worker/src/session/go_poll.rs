@@ -5,7 +5,7 @@
 //! набор слотов.
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     future::{Future, poll_fn},
     pin::Pin,
     sync::Arc,
@@ -30,6 +30,9 @@ use crate::{
 /// Предел одновременно занятых слотов: работающие опросы, готовые ответы и
 /// ответы, ожидающие разрешения отправки.
 pub(super) const MAX_NAMED_GO_POLL_RESERVATIONS: usize = 4;
+/// Предел числа аккаунтов, для которых соединение помнит последнюю завершённую
+/// попытку. Номер попытки в паре монотонен, поэтому достаточно одного порога.
+const MAX_SETTLED_GO_POLL_ACCOUNTS: usize = 64;
 
 pub(super) type NamedGoPollFuture = Pin<Box<dyn Future<Output = GoPollReply> + Send>>;
 pub(super) type NamedGoPollStart = Arc<dyn Fn(GoPollRequest) -> NamedGoPollFuture + Send + Sync>;
@@ -120,6 +123,10 @@ pub(super) struct NamedGoPollLane {
     starter: NamedGoPollStart,
     active: Vec<ActivePoll>,
     ready: VecDeque<ReadyReply>,
+    /// Наибольшая завершённая попытка каждого аккаунта на этом соединении.
+    /// Хаб нумерует попытки пары строго по возрастанию и не повторяет номера,
+    /// поэтому завершённый номер не должен снова запускать разрешение профиля.
+    settled: BTreeMap<String, u64>,
 }
 
 impl NamedGoPollLane {
@@ -146,6 +153,7 @@ impl NamedGoPollLane {
             starter,
             active: Vec::new(),
             ready: VecDeque::new(),
+            settled: BTreeMap::new(),
         }
     }
 
@@ -176,6 +184,13 @@ impl NamedGoPollLane {
         };
         if self.active.iter().any(|poll| poll.key == key)
             || self.ready.iter().any(|ready| ready.key == key)
+        {
+            return SubmitOutcome::DuplicateDropped;
+        }
+        if self
+            .settled
+            .get(&key.account)
+            .is_some_and(|&latest| key.attempt <= latest)
         {
             return SubmitOutcome::DuplicateDropped;
         }
@@ -235,6 +250,7 @@ impl NamedGoPollLane {
                 Poll::Ready(reply) => {
                     completed = true;
                     let active = self.active.remove(index);
+                    self.record_settled(&active.key);
                     if let Some(result) = reply_to_result(reply) {
                         self.ready.push_back(ReadyReply {
                             key: active.key,
@@ -252,6 +268,19 @@ impl NamedGoPollLane {
 
     pub(super) fn take_reply(&mut self) -> Option<ControlUp> {
         self.ready.pop_front().map(|ready| ready.reply)
+    }
+
+    fn record_settled(&mut self, key: &AttemptKey) {
+        if let Some(latest) = self.settled.get_mut(&key.account) {
+            *latest = (*latest).max(key.attempt);
+            return;
+        }
+        if self.settled.len() >= MAX_SETTLED_GO_POLL_ACCOUNTS
+            && let Some(oldest) = self.settled.keys().next().cloned()
+        {
+            self.settled.remove(&oldest);
+        }
+        self.settled.insert(key.account.clone(), key.attempt);
     }
 }
 
@@ -1457,6 +1486,126 @@ mod tests {
             !lane.needs_poll(),
             "no active futures remain after both replies"
         );
+    }
+
+    #[tokio::test]
+    async fn settled_attempt_replay_is_dropped_and_does_not_steal_next_attempt() {
+        let (starter, mut calls) = test_starter();
+        let mut lane = NamedGoPollLane::new(
+            connection_id(),
+            restore_generation(),
+            true,
+            Arc::clone(&starter),
+        );
+        let original = request_for(ACCOUNT, ATTEMPT);
+        assert!(
+            lane.submit(original.clone()) == SubmitOutcome::Started,
+            "first attempt must start"
+        );
+        let call = drive_until_call(&mut lane, &mut calls).await;
+        send_failure(
+            call,
+            PollFailure::Profile(GoProfileError::SourceOverpermissive),
+        );
+        wait_ready(&mut lane).await;
+        let result = take_result(&mut lane);
+        assert_correlation(&result, &original);
+        assert_eq!(
+            result.failure.as_ref().map(|failure| failure.code()),
+            Some(GoUsagePollFailureCode::SourceOverpermissive)
+        );
+
+        assert!(
+            lane.submit(original.clone()) == SubmitOutcome::DuplicateDropped,
+            "settled attempt replay must be dropped instead of entering resolution again"
+        );
+        assert_eq!(
+            starter.started.load(Ordering::SeqCst),
+            1,
+            "settled replay must not start poller work"
+        );
+        assert!(
+            calls.try_recv().is_err(),
+            "settled replay must not reach the exchange"
+        );
+        assert!(
+            lane.take_reply().is_none(),
+            "settled replay must not enqueue another answer"
+        );
+
+        let next = request_for(ACCOUNT, ATTEMPT + 1);
+        assert!(
+            lane.submit(next.clone()) == SubmitOutcome::Started,
+            "fresh attempt must not be displaced by the settled replay"
+        );
+        let call = drive_until_call(&mut lane, &mut calls).await;
+        assert_eq!(
+            call.request,
+            worker_request_for(&next),
+            "fresh attempt must reach the exchange under its own pins"
+        );
+        send_failure(call, PollFailure::Profile(GoProfileError::RevisionStale));
+        wait_ready(&mut lane).await;
+        let result = take_result(&mut lane);
+        assert_correlation(&result, &next);
+        assert_eq!(
+            result.failure.as_ref().map(|failure| failure.code()),
+            Some(GoUsagePollFailureCode::RevisionStale)
+        );
+    }
+
+    #[tokio::test]
+    async fn busy_dropped_attempt_is_not_settled_and_new_connection_starts_same_attempt() {
+        let (starter, mut calls) = test_starter();
+        let mut lane = NamedGoPollLane::new(
+            connection_id(),
+            restore_generation(),
+            true,
+            Arc::clone(&starter),
+        );
+        let mut active_calls = Vec::new();
+        for index in 0..MAX_NAMED_GO_POLL_RESERVATIONS {
+            let request = request_for(&format!("busy-{index}"), index as u64 + 1);
+            assert!(lane.submit(request) == SubmitOutcome::Started);
+            active_calls.push(drive_until_call(&mut lane, &mut calls).await);
+        }
+        let late = request_for("busy-late", 9);
+        assert!(
+            lane.submit(late.clone()) == SubmitOutcome::BusyDropped,
+            "capacity must reject the later attempt"
+        );
+        for call in active_calls {
+            send_success(call, utc("2026-12-17T12:00:00Z"), simple_usage());
+        }
+        wait_ready(&mut lane).await;
+        for _ in 0..MAX_NAMED_GO_POLL_RESERVATIONS {
+            let _ = take_result(&mut lane);
+        }
+        assert!(
+            lane.submit(late.clone()) == SubmitOutcome::Started,
+            "busy-dropped attempt must not be recorded as settled"
+        );
+        let call = drive_until_call(&mut lane, &mut calls).await;
+        assert_eq!(call.request, worker_request_for(&late));
+        send_success(call, utc("2026-12-17T12:00:00Z"), simple_usage());
+        wait_ready(&mut lane).await;
+        let result = take_result(&mut lane);
+        assert_correlation(&result, &late);
+
+        let mut fresh = NamedGoPollLane::new(
+            Uuid::parse_str(FRESH_CONNECTION_ID).expect("fresh connection UUID"),
+            restore_generation(),
+            true,
+            Arc::clone(&starter),
+        );
+        let mut replayed = late.clone();
+        replayed.connection_id = FRESH_CONNECTION_ID.into();
+        assert!(
+            fresh.submit(replayed.clone()) == SubmitOutcome::Started,
+            "settled state must stay scoped to the connection"
+        );
+        let call = drive_until_call(&mut fresh, &mut calls).await;
+        assert_eq!(call.request, worker_request_for(&replayed));
     }
 
     #[tokio::test]
