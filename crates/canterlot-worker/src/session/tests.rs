@@ -1129,6 +1129,7 @@ fn versioned_reader_floor_preserves_generation_mismatch_and_rewrites() {
 
 mod go_poll_lane_tests {
     use super::support;
+    use crate::config::{OpenCodeConfig, WorkerConfig};
     use crate::go_profiles::GoProfiles;
     use crate::machine::go_poll::{
         GoPollOutcome, GoPollReply, GoPollRequest, GoUsagePoller, PollFailure,
@@ -1275,6 +1276,16 @@ mod go_poll_lane_tests {
 
     struct FixedLimitsSource;
 
+    fn with_legacy_opencode_owner(mut config: WorkerConfig) -> WorkerConfig {
+        config.opencode = Some(OpenCodeConfig {
+            executable: config.data_dir.join("fixture-opencode"),
+            owner_config: Some(config.data_dir.join("fixture-opencode-config")),
+            account: canterlot_proto::limits::OWNER_ACCOUNT.into(),
+            ..Default::default()
+        });
+        config
+    }
+
     #[async_trait::async_trait]
     impl crate::machine::limits::LimitsSource for FixedLimitsSource {
         async fn poll(&self, provider: &str) -> Vec<LimitObservation> {
@@ -1315,14 +1326,17 @@ mod go_poll_lane_tests {
         }
     }
 
-    async fn start_worker_with_lane(start: NamedGoPollStart) -> RunningWorker {
+    async fn start_worker_with_lane(
+        start: NamedGoPollStart,
+        configure: fn(WorkerConfig) -> WorkerConfig,
+    ) -> RunningWorker {
         let (hub, store) = support::ProtocolHub::start(support::Behavior {
             capabilities: vec!["pilot_v1".into(), "go_usage_poll_v1".into()],
             ..Default::default()
         })
         .await;
-        let mut worker =
-            Worker::new(hub.config.clone(), store).with_limits_source(Arc::new(FixedLimitsSource));
+        let mut worker = Worker::new(configure(hub.config.clone()), store)
+            .with_limits_source(Arc::new(FixedLimitsSource));
         worker.go_poll_test_start = Some(start);
         let worker = worker
             .with_release_gates(canterlot_proto::release::ReleaseGates::tests_with_go_usage_poll());
@@ -1385,17 +1399,29 @@ mod go_poll_lane_tests {
         Arc<AtomicUsize>,
         Arc<AtomicUsize>,
     ) {
+        start_gated_worker_with_config(std::convert::identity).await
+    }
+
+    async fn start_gated_worker_with_config(
+        configure: fn(WorkerConfig) -> WorkerConfig,
+    ) -> (
+        RunningWorker,
+        mpsc::UnboundedReceiver<GatedCall>,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+    ) {
         let (calls_tx, calls_rx) = mpsc::unbounded_channel();
         let started = Arc::new(AtomicUsize::new(0));
         let cancelled = Arc::new(AtomicUsize::new(0));
         let start = gated_start(calls_tx, Arc::clone(&started), Arc::clone(&cancelled));
-        let worker = start_worker_with_lane(start).await;
+        let worker = start_worker_with_lane(start, configure).await;
         (worker, calls_rx, started, cancelled)
     }
 
     #[tokio::test]
     async fn go_poll_lane_worker_sends_ordinary_limits_and_named_results_simultaneously() {
-        let (mut worker, mut calls, _started, _cancelled) = start_gated_worker().await;
+        let (mut worker, mut calls, _started, _cancelled) =
+            start_gated_worker_with_config(with_legacy_opencode_owner).await;
         let hello = next_control_hello(&mut worker.hub).await;
         let request = request_for_hello(ACCOUNT, ATTEMPT, &hello);
         assert!(
@@ -1463,7 +1489,8 @@ mod go_poll_lane_tests {
 
     #[tokio::test]
     async fn go_poll_lane_worker_named_backpressure_keeps_heartbeats_and_limits_responsive() {
-        let (mut worker, mut calls, started, _cancelled) = start_gated_worker().await;
+        let (mut worker, mut calls, started, _cancelled) =
+            start_gated_worker_with_config(with_legacy_opencode_owner).await;
         let hello = next_control_hello(&mut worker.hub).await;
         let requests: Vec<_> = (0..=RESERVATIONS)
             .map(|index| request_for_hello(&format!("slot-{index}"), index as u64 + 1, &hello))
@@ -1634,7 +1661,8 @@ mod go_poll_lane_tests {
             factory_calls.fetch_add(1, Ordering::SeqCst);
             GoUsagePoller::new(GoProfiles::new(data_dir.clone())).map(Arc::new)
         });
-        let worker = Worker::new_with_go_poll_factory(hub.config.clone(), store, factory)
+        let config = with_legacy_opencode_owner(hub.config.clone());
+        let worker = Worker::new_with_go_poll_factory(config, store, factory)
             .with_limits_source(Arc::new(FixedLimitsSource));
         assert_eq!(
             calls.load(Ordering::SeqCst),

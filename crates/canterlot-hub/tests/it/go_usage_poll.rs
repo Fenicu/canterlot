@@ -19,9 +19,10 @@ use canterlot_proto::{
     limits::MAX_MESSAGE_BYTES,
     worker::v1::{
         ControlDown, ControlUp, GoLegacyAccount, GoUsagePoll, GoUsagePollResult,
-        GoUsagePollSuccess, GoUsagePollWindow, GoUsageWindowStatus, Heartbeat, Hello, HelloReply,
-        LimitDataConfidence, LimitObservation, LimitWindow, LimitsReport, StreamKind, control_down,
-        control_up, hello_reply, worker_control_client::WorkerControlClient,
+        GoUsagePollSuccess, GoUsagePollWindow, GoUsageWindowStatus, HarnessInfo, Heartbeat, Hello,
+        HelloReply, LimitDataConfidence, LimitObservation, LimitWindow, LimitsReport,
+        MachineReport, ModelInfo, StreamKind, control_down, control_up, hello_reply,
+        worker_control_client::WorkerControlClient,
     },
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -398,6 +399,33 @@ async fn real_control_stream_publishes_parallel_pairs_and_keeps_legacy_limits_re
     assert_eq!(pair_a.attempt, 1);
     assert_eq!(pair_b.attempt, 1);
 
+    // Снимок текущего Control подтверждает адрес обычного отчёта до блокировки пары A.
+    worker
+        .send(control_up::Msg::MachineReport(MachineReport {
+            worker_version: "test".into(),
+            allowed_roots: vec!["/tmp".into()],
+            harnesses: vec![HarnessInfo {
+                harness: "claude".into(),
+                provider: "claude".into(),
+                account: "owner".into(),
+                title: "Synthetic Claude".into(),
+                models: vec![ModelInfo {
+                    id: "synthetic".into(),
+                    title: "Synthetic model".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }))
+        .await;
+    let control_down::Msg::LimitsSnapshot(initial) = worker.next().await else {
+        panic!("initial Claude snapshot");
+    };
+    assert_eq!(initial.provider, "claude");
+    assert_eq!(initial.account, "owner");
+    assert!(initial.current.is_empty());
+
     // Медленная блокировка пары A не мешает отчёту обычных лимитов, heartbeat и паре B.
     let mut blocker = canterlot_hub::db::begin(&pool).await?;
     sqlx::query(
@@ -762,6 +790,36 @@ async fn real_control_stream_negotiates_legacy_suppression_and_reconciles_status
             .any(|cap| cap == CAPABILITY_GO_LEGACY_SUPPRESSION_V1)
     );
     assert!(caps.iter().any(|cap| cap == CAPABILITY_GO_USAGE_POLL_V1));
+    // Разрешение старого опроса требует отчёта о том же адресе на этом соединении.
+    worker
+        .send(control_up::Msg::MachineReport(MachineReport {
+            worker_version: "1.78.1".into(),
+            harnesses: vec![HarnessInfo {
+                harness: "opencode".into(),
+                provider: "opencode".into(),
+                title: "OpenCode".into(),
+                account: "account-a".into(),
+                models: vec![ModelInfo {
+                    id: "opencode-go/deepseek-v4.1-flash".into(),
+                    title: "Synthetic model".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }))
+        .await;
+    wait_until("current report confirms account-a", || async {
+        sqlx::query_scalar(
+            "select exists(select 1 from machine_harnesses
+             where machine_id=$1 and provider='opencode' and account='account-a')",
+        )
+        .bind(machine.machine_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read reported legacy scope")
+    })
+    .await;
     announce_legacy_account(&worker, "account-a").await;
     assert_eq!(
         next_legacy_status(&mut worker).await,
@@ -868,6 +926,38 @@ async fn legacy_suppression_event_notice_wakes_control_sync_without_periodic_tic
         caps.iter()
             .any(|cap| cap == CAPABILITY_GO_LEGACY_SUPPRESSION_V1)
     );
+    let bus = canterlot_hub::bus::EventBus::local();
+    let scope = format!("owner:{owner}:conversations");
+    let mut notices = bus.subscribe();
+    worker
+        .send(control_up::Msg::MachineReport(MachineReport {
+            worker_version: "1.78.1".into(),
+            harnesses: vec![HarnessInfo {
+                harness: "opencode".into(),
+                provider: "opencode".into(),
+                title: "OpenCode".into(),
+                account: "account-a".into(),
+                models: vec![ModelInfo {
+                    id: "opencode-go/deepseek-v4.1-flash".into(),
+                    title: "Synthetic model".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }))
+        .await;
+    // Уведомление отчёта должно дойти до подписки до объявления адреса.
+    timeout(WAIT, async {
+        loop {
+            let notice = notices.recv().await.expect("report notice transport");
+            if notice.scope == scope && notice.kind == "limits_providers_changed" {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("current report confirms account-a");
     announce_legacy_account(&worker, "account-a").await;
     assert_eq!(
         next_legacy_status(&mut worker).await,
@@ -875,11 +965,7 @@ async fn legacy_suppression_event_notice_wakes_control_sync_without_periodic_tic
     );
 
     insert_named_lifecycle(&pool, owner, "account-a", machine.machine_id).await?;
-    canterlot_hub::bus::EventBus::local().publish(
-        &format!("owner:{owner}:conversations"),
-        "limits_pair_invalidated",
-        0,
-    );
+    bus.publish(&scope, "limits_pair_invalidated", 0);
     assert_eq!(
         next_legacy_status(&mut worker).await,
         ("account-a".to_owned(), true),

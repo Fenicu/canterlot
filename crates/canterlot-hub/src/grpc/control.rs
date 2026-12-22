@@ -49,12 +49,14 @@ async fn opencode_setting_if_changed(
 
 /// Авторитетный статус одной локальной учётной записи `opencode`, объявленной
 /// воркером для этого соединения. Владелец берётся из машины соединения, а не из
-/// сообщения; ответ адресный и ограничен одной строкой lifecycle. Первый ответ
-/// уходит даже при `false`, чтобы воркер вышел из ожидания. Подтверждённое
-/// именованное состояние уже не открывается в том же соединении.
+/// сообщения; ответ адресный и ограничен одной строкой lifecycle. Подавление
+/// одностороннее до переподключения; разрешение `false` ждёт подтверждённую
+/// область OpenCode на этом соединении и не спорит с объявлением.
 async fn legacy_suppression_if_changed(
     state: &HubGrpc,
     owner_id: Uuid,
+    machine_id: Uuid,
+    connection_id: Uuid,
     account: Option<&str>,
     sent: &mut Option<bool>,
 ) -> Result<Option<ControlDown>, sqlx::Error> {
@@ -62,28 +64,129 @@ async fn legacy_suppression_if_changed(
     else {
         return Ok(None);
     };
-    let named: bool = sqlx::query_scalar(
-        "select exists(
-           select 1 from quota_pair_lifecycle
-            where owner_id=$1 and provider='opencode' and account=$2 and mode='named')",
-    )
-    .bind(owner_id)
-    .bind(account)
-    .fetch_one(&state.pool)
-    .await?;
-    let suppressed = named || *sent == Some(true);
-    if *sent == Some(suppressed) {
+    let Some(channel) = state
+        .registry
+        .legacy_control_channel_for_connection(machine_id, connection_id)
+    else {
+        return Ok(None);
+    };
+    if channel.disputed {
         return Ok(None);
     }
-    *sent = Some(suppressed);
+    let named: bool = match tokio::time::timeout(
+        std::time::Duration::from_millis(250),
+        sqlx::query_scalar(
+            "select exists(
+               select 1 from quota_pair_lifecycle
+                where owner_id=$1 and provider='opencode' and account=$2 and mode='named')",
+        )
+        .bind(owner_id)
+        .bind(account)
+        .fetch_one(&state.pool),
+    )
+    .await
+    {
+        Ok(result) => result?,
+        Err(_) => {
+            tracing::warn!(
+                kind = "go_legacy_suppression_timeout",
+                machine_id = %machine_id,
+                "legacy Go suppression database check timed out"
+            );
+            return Ok(None);
+        }
+    };
+    let Some(channel) = state
+        .registry
+        .legacy_control_channel_for_connection(machine_id, connection_id)
+    else {
+        return Ok(None);
+    };
+    if channel.disputed {
+        return Ok(None);
+    }
+    let sticky = channel.suppressed || *sent == Some(true);
+    let suppressed = named || sticky;
+    if suppressed {
+        if *sent == Some(true) || channel.report_sync_pending {
+            return Ok(None);
+        }
+        *sent = Some(true);
+        state
+            .registry
+            .mark_legacy_go_suppressed(machine_id, connection_id)
+            .await;
+        return Ok(Some(ControlDown {
+            msg: Some(control_down::Msg::GoLegacySuppression(
+                GoLegacySuppression {
+                    account: account.to_owned(),
+                    suppressed: true,
+                },
+            )),
+        }));
+    }
+    let scope_confirmed = !channel.report_sync_pending
+        && channel.announced_account.as_deref() == Some(account)
+        && channel.report_scopes.as_ref().is_some_and(|scopes| {
+            scopes
+                .iter()
+                .any(|(provider, known)| provider == "opencode" && known == account)
+        });
+    if !scope_confirmed {
+        return Ok(None);
+    }
+    if *sent == Some(false) {
+        return Ok(None);
+    }
+    *sent = Some(false);
     Ok(Some(ControlDown {
         msg: Some(control_down::Msg::GoLegacySuppression(
             GoLegacySuppression {
                 account: account.to_owned(),
-                suppressed,
+                suppressed: false,
             },
         )),
     }))
+}
+
+async fn legacy_resync_snapshot(
+    state: &HubGrpc,
+    machine_id: Uuid,
+    connection_id: Uuid,
+    account: Option<&str>,
+    sent: Option<bool>,
+) {
+    if sent != Some(false) {
+        return;
+    }
+    let Some(account) = account else {
+        return;
+    };
+    match tokio::time::timeout(
+        std::time::Duration::from_millis(250),
+        crate::limits::push_confirmed_opencode_snapshot(
+            &state.pool,
+            &state.registry,
+            machine_id,
+            connection_id,
+            account,
+        ),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::warn!(
+            kind = "legacy_snapshot_resync_failed",
+            error = %crate::dberr::describe(&error),
+            machine_id = %machine_id,
+            "legacy OpenCode snapshot resync failed"
+        ),
+        Err(_) => tracing::warn!(
+            kind = "legacy_snapshot_resync_timeout",
+            machine_id = %machine_id,
+            "legacy OpenCode snapshot resync timed out"
+        ),
+    }
 }
 
 async fn legacy_suppression_notice(
@@ -93,20 +196,40 @@ async fn legacy_suppression_notice(
     let Some(notices) = notices.as_mut() else {
         return std::future::pending().await;
     };
+    let relevant = |notice: &crate::bus::Notice| {
+        let invalidated = notice.scope == "*"
+            || (notice.scope == scope && notice.kind == "limits_pair_invalidated");
+        let matched =
+            invalidated || (notice.scope == scope && notice.kind == "limits_providers_changed");
+        (matched, invalidated)
+    };
     loop {
         match notices.recv().await {
             Ok(notice) => {
-                if notice.scope == "*"
-                    || (notice.scope == scope
-                        && matches!(
-                            notice.kind.as_str(),
-                            "limits_pair_invalidated" | "limits_providers_changed"
-                        ))
-                {
-                    return Next::GoSync;
+                let (mut matched, mut invalidated) = relevant(&notice);
+                loop {
+                    match notices.try_recv() {
+                        Ok(queued) => {
+                            let (queued_matched, queued_invalidated) = relevant(&queued);
+                            matched |= queued_matched;
+                            invalidated |= queued_invalidated;
+                        }
+                        Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+                        Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
+                            matched = true;
+                            invalidated = true;
+                            break;
+                        }
+                        Err(tokio::sync::broadcast::error::TryRecvError::Closed) => break,
+                    }
+                }
+                if matched {
+                    return Next::GoSync { invalidated };
                 }
             }
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => return Next::GoSync,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                return Next::GoSync { invalidated: true };
+            }
             Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                 return std::future::pending().await;
             }
@@ -125,6 +248,134 @@ fn negotiated_runners(state: &HubGrpc, machine_id: Uuid, connection_id: Uuid) ->
         })
 }
 
+const MAX_DEFERRED_LEGACY: usize = 64;
+const FAST_BUDGET: u32 = 4;
+const FAST_ACK: u8 = 1;
+const FAST_INBOUND: u8 = 2;
+const FAST_NOTICE: u8 = 4;
+const FAST_COMMAND: u8 = 8;
+
+struct DeferredLegacy {
+    command: ControlDown,
+    meta: Option<crate::session::QuotaFrameMeta>,
+}
+
+fn go_snapshot_retry_condition(
+    state: &HubGrpc,
+    machine_id: Uuid,
+    connection_id: Uuid,
+    sent: Option<bool>,
+    account: Option<&str>,
+) -> bool {
+    sent == Some(false)
+        && account.is_some_and(|account| {
+            state
+                .registry
+                .legacy_control_channel_for_connection(machine_id, connection_id)
+                .is_some_and(|channel| crate::limits::legacy_go_snapshot_ready(&channel, account))
+        })
+}
+
+fn take_quota_meta(
+    state: &HubGrpc,
+    machine_id: Uuid,
+    connection_id: Uuid,
+    command: &ControlDown,
+) -> Option<crate::session::QuotaFrameMeta> {
+    let frame = crate::limits_boundary::quota_frame_info(command)?;
+    if frame.is_snapshot {
+        state.registry.take_snapshot_meta(
+            machine_id,
+            connection_id,
+            &frame.provider,
+            &frame.account,
+        )
+    } else if frame.is_poll {
+        state
+            .registry
+            .take_poll_meta(machine_id, connection_id, &frame.provider, &frame.account)
+    } else {
+        None
+    }
+}
+
+fn command_meta_current(
+    state: &HubGrpc,
+    machine_id: Uuid,
+    connection_id: Uuid,
+    command: &ControlDown,
+    meta: Option<crate::session::QuotaFrameMeta>,
+) -> bool {
+    let Some(meta) = meta else {
+        return true;
+    };
+    let Some(frame) = crate::limits_boundary::quota_frame_info(command) else {
+        return true;
+    };
+    state.registry.frame_meta_current(
+        machine_id,
+        connection_id,
+        &frame.provider,
+        &frame.account,
+        frame.is_snapshot,
+        meta,
+    )
+}
+
+async fn settle_command(
+    state: &HubGrpc,
+    machine_id: Uuid,
+    connection_id: Uuid,
+    command: &ControlDown,
+    meta: Option<crate::session::QuotaFrameMeta>,
+    delivered: bool,
+    allow_retry: bool,
+) {
+    let Some(meta) = meta else {
+        return;
+    };
+    let Some(frame) = crate::limits_boundary::quota_frame_info(command) else {
+        return;
+    };
+    if delivered {
+        state.registry.settle_frame_delivered(
+            machine_id,
+            connection_id,
+            &frame.provider,
+            &frame.account,
+            frame.is_snapshot,
+            meta,
+        );
+    } else {
+        if frame.is_poll
+            && let Some(claimed_at) = meta.poll_claim
+            && let Err(error) = crate::limits::release_poll_claim(
+                &state.pool,
+                &frame.provider,
+                &frame.account,
+                claimed_at,
+            )
+            .await
+        {
+            tracing::warn!(
+                kind = "poll_claim_release_failed",
+                error = %crate::dberr::describe(&error),
+                machine_id = %machine_id,
+                "dropped poll reservation release failed"
+            );
+        }
+        state.registry.settle_frame_dropped(
+            machine_id,
+            connection_id,
+            &frame.provider,
+            &frame.account,
+            frame.is_snapshot,
+            meta,
+            allow_retry,
+        );
+    }
+}
+
 // Команды растут с аддитивными полями; ожидание живёт на стеке один шаг.
 #[allow(clippy::large_enum_variant)]
 enum Next {
@@ -134,7 +385,15 @@ enum Next {
     /// Пора сверить то, что хаб шлёт по изменению: раннеры несущей и настройку OpenCode.
     Periodic,
     /// Уведомление о смене подтверждённых именованных пар: обновить статус подавления.
-    GoSync,
+    GoSync {
+        invalidated: bool,
+    },
+    /// Ограниченный повтор несостоявшейся начальной выдачи OpenCode.
+    GoRetry,
+    /// Один шаг отложенной старой выдачи без монополии управляющего цикла.
+    DrainDeferred,
+    /// Конец раунда быстрых источников: вернуть им очередь без ожидания.
+    ResetRound,
     #[cfg(feature = "fault-injection")]
     Fault(tonic::Code),
 }
@@ -389,44 +648,168 @@ impl WorkerControl for HubGrpc {
             );
             let mut go_suppression_account: Option<String> = None;
             let mut go_suppression_sent: Option<bool> = None;
+            let mut go_suppression_disputed = false;
             let go_suppression_scope = format!("owner:{owner_id}:conversations");
             let mut go_suppression_notices = go_suppression_enabled
                 .then(|| crate::bus::EventBus::local().subscribe());
-            let mut runners_tick = tokio::time::interval(state.timers.dispatch_sweep);
-            runners_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let periodic_enabled =
+                runners_enabled || opencode_enabled || go_suppression_enabled;
+            let mut next_periodic = tokio::time::Instant::now();
+            let mut next_go_retry = tokio::time::Instant::now();
+            let mut next_deferred = tokio::time::Instant::now();
+            let mut served_fast: u8 = 0;
+            let mut fast_turns: u32 = 0;
+            let mut service_due = true;
+            let mut service_turn: u8 = 0;
+            let mut deferred_legacy: std::collections::VecDeque<DeferredLegacy> =
+                std::collections::VecDeque::new();
             loop {
+                let now = tokio::time::Instant::now();
+                let go_retry_cond = go_suppression_enabled
+                    && go_snapshot_retry_condition(
+                        &state,
+                        machine_id,
+                        connection_id,
+                        go_suppression_sent,
+                        go_suppression_account.as_deref(),
+                    );
+                let mut service_kind: Option<u8> = None;
+                if service_due {
+                    let candidates = [
+                        !deferred_legacy.is_empty(),
+                        periodic_enabled && now >= next_periodic,
+                        go_retry_cond && now >= next_go_retry,
+                    ];
+                    for offset in 0..3u8 {
+                        let kind = (service_turn + offset) % 3;
+                        if candidates[kind as usize] {
+                            service_kind = Some(kind);
+                            break;
+                        }
+                    }
+                }
+                let force_service = service_kind.is_some();
                 let next = tokio::select! {
                     biased;
                     _ = state.shutdown.cancelled() => break,
                     _ = lease.cancel.cancelled() => break,
                     fault = fault_signal(&mut failures) => fault,
-                    notice = legacy_suppression_notice(&mut go_suppression_notices, &go_suppression_scope) => notice,
-                    ack = lane.next_ack() => Next::Ack(ack),
-                    next = inbound.message() => Next::Inbound(next),
-                    command = commands.recv() => Next::Command(command),
-                    _ = runners_tick.tick(), if runners_enabled || opencode_enabled || go_suppression_enabled => Next::Periodic,
+                    _ = std::future::ready(()), if service_kind == Some(0) => Next::DrainDeferred,
+                    _ = std::future::ready(()), if service_kind == Some(1) => Next::Periodic,
+                    _ = std::future::ready(()), if service_kind == Some(2) => Next::GoRetry,
+                    ack = lane.next_ack(), if served_fast & FAST_ACK == 0 => Next::Ack(ack),
+                    next = inbound.message(), if served_fast & FAST_INBOUND == 0 => Next::Inbound(next),
+                    notice = legacy_suppression_notice(&mut go_suppression_notices, &go_suppression_scope), if served_fast & FAST_NOTICE == 0 => notice,
+                    command = commands.recv(), if served_fast & FAST_COMMAND == 0 => Next::Command(command),
+                    _ = tokio::time::sleep_until(next_deferred), if !force_service && !deferred_legacy.is_empty() => Next::DrainDeferred,
+                    _ = tokio::time::sleep_until(next_periodic), if !force_service && periodic_enabled => Next::Periodic,
+                    _ = tokio::time::sleep_until(next_go_retry), if !force_service && go_retry_cond => Next::GoRetry,
+                    _ = tokio::task::yield_now(), if served_fast != 0 => Next::ResetRound,
                 };
+                match &next {
+                    Next::Ack(_) => {
+                        served_fast |= FAST_ACK;
+                        fast_turns = fast_turns.saturating_add(1);
+                    }
+                    Next::Inbound(_) => {
+                        served_fast |= FAST_INBOUND;
+                        fast_turns = fast_turns.saturating_add(1);
+                    }
+                    Next::GoSync { .. } => {
+                        served_fast |= FAST_NOTICE;
+                        fast_turns = fast_turns.saturating_add(1);
+                    }
+                    Next::Command(_) => {
+                        served_fast |= FAST_COMMAND;
+                        fast_turns = fast_turns.saturating_add(1);
+                    }
+                    Next::ResetRound => served_fast = 0,
+                    Next::DrainDeferred => {
+                        service_due = false;
+                        fast_turns = 0;
+                        served_fast = 0;
+                        service_turn = 1;
+                    }
+                    Next::Periodic => {
+                        service_due = false;
+                        fast_turns = 0;
+                        served_fast = 0;
+                        service_turn = 2;
+                    }
+                    Next::GoRetry => {
+                        service_due = false;
+                        fast_turns = 0;
+                        served_fast = 0;
+                        service_turn = 0;
+                    }
+                    #[cfg(feature = "fault-injection")]
+                    Next::Fault(_) => {}
+                }
+                if fast_turns >= FAST_BUDGET {
+                    fast_turns = 0;
+                    service_due = true;
+                }
                 match next {
-                    Next::GoSync => {
+                    Next::ResetRound => {}
+                    Next::GoSync { invalidated } => {
                         if go_suppression_enabled {
-                            match legacy_suppression_if_changed(
-                                &state,
-                                owner_id,
-                                go_suppression_account.as_deref(),
-                                &mut go_suppression_sent,
-                            )
-                            .await
-                            {
-                                Ok(Some(status)) => yield checked(status)?,
-                                Ok(None) => {}
-                                Err(error) => tracing::warn!(
-                                    kind = "go_legacy_suppression_database",
-                                    error = %crate::dberr::describe(&error),
-                                    machine_id = %machine_id,
-                                    "legacy Go suppression status load failed"
-                                ),
+                            if invalidated || go_suppression_sent != Some(false) {
+                                match legacy_suppression_if_changed(
+                                    &state,
+                                    owner_id,
+                                    machine_id,
+                                    connection_id,
+                                    go_suppression_account.as_deref(),
+                                    &mut go_suppression_sent,
+                                )
+                                .await
+                                {
+                                    Ok(Some(status)) => {
+                                        let allows = matches!(
+                                            status.msg.as_ref(),
+                                            Some(control_down::Msg::GoLegacySuppression(s))
+                                                if !s.suppressed
+                                        );
+                                        yield checked(status)?;
+                                        if allows {
+                                            state.registry.mark_legacy_go_status_allowed(
+                                                machine_id,
+                                                connection_id,
+                                            );
+                                        }
+                                    }
+                                    Ok(None) => {}
+                                    Err(error) => tracing::warn!(
+                                        kind = "go_legacy_suppression_database",
+                                        error = %crate::dberr::describe(&error),
+                                        machine_id = %machine_id,
+                                        "legacy Go suppression status load failed"
+                                    ),
+                                }
                             }
+                            legacy_resync_snapshot(
+                                &state,
+                                machine_id,
+                                connection_id,
+                                go_suppression_account.as_deref(),
+                                go_suppression_sent,
+                            )
+                            .await;
                         }
+                    }
+                    Next::GoRetry => {
+                        if go_suppression_enabled {
+                            legacy_resync_snapshot(
+                                &state,
+                                machine_id,
+                                connection_id,
+                                go_suppression_account.as_deref(),
+                                go_suppression_sent,
+                            )
+                            .await;
+                        }
+                        next_go_retry =
+                            tokio::time::Instant::now() + std::time::Duration::from_millis(100);
                     }
                     Next::Periodic => {
                         if runners_enabled {
@@ -451,12 +834,27 @@ impl WorkerControl for HubGrpc {
                             match legacy_suppression_if_changed(
                                 &state,
                                 owner_id,
+                                machine_id,
+                                connection_id,
                                 go_suppression_account.as_deref(),
                                 &mut go_suppression_sent,
                             )
                             .await
                             {
-                                Ok(Some(status)) => yield checked(status)?,
+                                Ok(Some(status)) => {
+                                    let allows = matches!(
+                                        status.msg.as_ref(),
+                                        Some(control_down::Msg::GoLegacySuppression(s))
+                                            if !s.suppressed
+                                    );
+                                    yield checked(status)?;
+                                    if allows {
+                                        state.registry.mark_legacy_go_status_allowed(
+                                            machine_id,
+                                            connection_id,
+                                        );
+                                    }
+                                }
                                 Ok(None) => {}
                                 Err(error) => tracing::warn!(
                                     kind = "go_legacy_suppression_database",
@@ -465,11 +863,29 @@ impl WorkerControl for HubGrpc {
                                     "legacy Go suppression status load failed"
                                 ),
                             }
+                            legacy_resync_snapshot(
+                                &state,
+                                machine_id,
+                                connection_id,
+                                go_suppression_account.as_deref(),
+                                go_suppression_sent,
+                            )
+                            .await;
                         }
+                        next_periodic = tokio::time::Instant::now() + state.timers.dispatch_sweep;
                     }
                     Next::Ack(ack) => {
                         let Some(ack) = ack else { break; };
-                        let Some(ack) = ack.map_err(|error| session_log.error(state.revoked_by_ingest(machine_id, connection_id, error)))? else {
+                        let ack = match ack {
+                            Ok(ack) => ack,
+                            Err(error) => {
+                                let error = state
+                                    .revoked_by_ingest(machine_id, connection_id, error)
+                                    .await;
+                                Err(session_log.error(error))?
+                            }
+                        };
+                        let Some(ack) = ack else {
                             state.registry.mark_reconciled(machine_id, connection_id);
                             continue;
                         };
@@ -496,7 +912,14 @@ impl WorkerControl for HubGrpc {
                             }
                             Some(control_up::Msg::LimitsReport(report)) => {
                                 if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_PILOT_V1){Err(session_log.error(Status::invalid_argument("capability_missing")))?;}
-                                lane.submit_limits(report);
+                                let intake = crate::ingest::capture_limits_intake(
+                                    Some(&state.registry),
+                                    machine_id,
+                                    Some(connection_id),
+                                    report,
+                                    true,
+                                );
+                                lane.submit_limits(intake);
                             }
                             Some(control_up::Msg::LeaseState(lease_state)) => {
                                 if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_RESOURCE_LEASE_V1){Err(session_log.error(Status::invalid_argument("capability_missing")))?;}
@@ -694,36 +1117,75 @@ impl WorkerControl for HubGrpc {
                                     Err(session_log.error(Status::invalid_argument("capability_missing")))?;
                                 }
                                 if canterlot_proto::limits::valid_account(&announcement.account) {
-                                    match &go_suppression_account {
-                                        None => go_suppression_account = Some(announcement.account.clone()),
-                                        Some(first) if *first != announcement.account => {
-                                            tracing::warn!(
-                                                kind = "go_legacy_account_ignored",
-                                                machine_id = %machine_id,
-                                                "repeated legacy Go account announcement differs; keeping first"
-                                            );
-                                        }
-                                        Some(_) => {}
-                                    }
-                                    if go_suppression_account.as_deref()
-                                        == Some(announcement.account.as_str())
-                                    {
-                                        match legacy_suppression_if_changed(
-                                            &state,
-                                            owner_id,
-                                            go_suppression_account.as_deref(),
-                                            &mut go_suppression_sent,
-                                        )
-                                        .await
+                                    if go_suppression_disputed {
+                                        // После спора новые объявления не открывают старый путь.
+                                    } else {
+                                        let first = go_suppression_account.is_none();
+                                        if let Some(first) = &go_suppression_account
+                                            && *first != announcement.account
                                         {
-                                            Ok(Some(status)) => yield checked(status)?,
-                                            Ok(None) => {}
-                                            Err(error) => tracing::warn!(
-                                                kind = "go_legacy_suppression_database",
-                                                error = %crate::dberr::describe(&error),
+                                            go_suppression_disputed = true;
+                                            state.registry.dispute_legacy_go_account(
+                                                machine_id,
+                                                connection_id,
+                                            ).await;
+                                            tracing::warn!(
+                                                kind = "go_legacy_account_disputed",
                                                 machine_id = %machine_id,
-                                                "legacy Go suppression status load failed"
-                                            ),
+                                                "conflicting legacy Go account announcement closes the disputed scope"
+                                            );
+                                        } else if first {
+                                            go_suppression_account = Some(announcement.account.clone());
+                                            state.registry.set_legacy_go_account(
+                                                machine_id,
+                                                connection_id,
+                                                &announcement.account,
+                                            ).await;
+                                        }
+                                        if !go_suppression_disputed
+                                            && go_suppression_account.as_deref()
+                                                == Some(announcement.account.as_str())
+                                        {
+                                            match legacy_suppression_if_changed(
+                                                &state,
+                                                owner_id,
+                                                machine_id,
+                                                connection_id,
+                                                go_suppression_account.as_deref(),
+                                                &mut go_suppression_sent,
+                                            )
+                                            .await
+                                            {
+                                                Ok(Some(status)) => {
+                                                    let allows = matches!(
+                                                        status.msg.as_ref(),
+                                                        Some(control_down::Msg::GoLegacySuppression(s))
+                                                            if !s.suppressed
+                                                    );
+                                                    yield checked(status)?;
+                                                    if allows {
+                                                        state.registry.mark_legacy_go_status_allowed(
+                                                            machine_id,
+                                                            connection_id,
+                                                        );
+                                                    }
+                                                }
+                                                Ok(None) => {}
+                                                Err(error) => tracing::warn!(
+                                                    kind = "go_legacy_suppression_database",
+                                                    error = %crate::dberr::describe(&error),
+                                                    machine_id = %machine_id,
+                                                    "legacy Go suppression status load failed"
+                                                ),
+                                            }
+                                            legacy_resync_snapshot(
+                                                &state,
+                                                machine_id,
+                                                connection_id,
+                                                go_suppression_account.as_deref(),
+                                                go_suppression_sent,
+                                            )
+                                            .await;
                                         }
                                     }
                                 } else {
@@ -748,11 +1210,151 @@ impl WorkerControl for HubGrpc {
                                 _ = lease.cancel.cancelled() => break,
                                 _ = state.faults.pause(crate::fault_injection::Point::BeforeCommandSend) => {},
                             }
-                            if let Some(control_down::Msg::Command(value)) = &command.msg {
-                                state.faults.command(value.clone(), connection_id);
+                        }
+                        let meta = take_quota_meta(&state, machine_id, connection_id, &command);
+                        if !command_meta_current(&state, machine_id, connection_id, &command, meta) {
+                            settle_command(&state, machine_id, connection_id, &command, meta, false, false).await;
+                            tracing::debug!(
+                                kind = "legacy_limits_message_dropped",
+                                reason = "stale_generation",
+                                machine_id = %machine_id,
+                                connection_id = %connection_id,
+                                "queued legacy limits snapshot superseded by another report generation"
+                            );
+                        } else {
+                            match crate::limits::legacy_queued_delivery_state(
+                                &state.pool,
+                                &state.registry,
+                                machine_id,
+                                connection_id,
+                                &command,
+                            )
+                            .await
+                            {
+                                crate::limits::LegacyQueuedState::Deliver => {
+                                    if command_meta_current(
+                                        &state,
+                                        machine_id,
+                                        connection_id,
+                                        &command,
+                                        meta,
+                                    ) {
+                                        #[cfg(feature = "fault-injection")]
+                                        if let Some(control_down::Msg::Command(value)) = &command.msg {
+                                            state.faults.command(value.clone(), connection_id);
+                                        }
+                                        let delivered = meta.is_some().then(|| command.clone());
+                                        yield checked(command)?;
+                                        if let Some(delivered) = delivered {
+                                            settle_command(&state, machine_id, connection_id, &delivered, meta, true, false).await;
+                                        }
+                                    } else {
+                                        settle_command(&state, machine_id, connection_id, &command, meta, false, false).await;
+                                        tracing::debug!(
+                                            kind = "legacy_limits_message_dropped",
+                                            reason = "stale_generation",
+                                            machine_id = %machine_id,
+                                            connection_id = %connection_id,
+                                            "queued legacy limits snapshot superseded before handoff"
+                                        );
+                                    }
+                                }
+                                crate::limits::LegacyQueuedState::Pending => {
+                                    if deferred_legacy.len() < MAX_DEFERRED_LEGACY {
+                                        deferred_legacy.push_back(DeferredLegacy { command, meta });
+                                    } else {
+                                        settle_command(&state, machine_id, connection_id, &command, meta, false, true).await;
+                                        tracing::debug!(
+                                            kind = "legacy_limits_message_dropped",
+                                            reason = "pending_backlog",
+                                            machine_id = %machine_id,
+                                            connection_id = %connection_id,
+                                            "queued legacy limits message dropped while report sync backlog is full"
+                                        );
+                                    }
+                                }
+                                crate::limits::LegacyQueuedState::Drop => {
+                                    settle_command(&state, machine_id, connection_id, &command, meta, false, true).await;
+                                    tracing::debug!(
+                                        kind = "legacy_limits_message_dropped",
+                                        reason = "address",
+                                        machine_id = %machine_id,
+                                        connection_id = %connection_id,
+                                        "queued legacy limits message is no longer addressable"
+                                    );
+                                }
                             }
                         }
-                        yield checked(command)?;
+                    }
+                    Next::DrainDeferred => {
+                        if let Some(DeferredLegacy { command, meta }) = deferred_legacy.pop_front() {
+                            #[cfg(feature = "fault-injection")]
+                            {
+                                tokio::select! {
+                                    biased;
+                                    _ = state.shutdown.cancelled() => break,
+                                    _ = lease.cancel.cancelled() => break,
+                                    _ = state.faults.pause(crate::fault_injection::Point::BeforeCommandSend) => {}
+                                }
+                            }
+                            if !command_meta_current(&state, machine_id, connection_id, &command, meta) {
+                                settle_command(&state, machine_id, connection_id, &command, meta, false, false).await;
+                                tracing::debug!(
+                                    kind = "legacy_limits_message_dropped",
+                                    reason = "stale_generation",
+                                    machine_id = %machine_id,
+                                    connection_id = %connection_id,
+                                    "deferred legacy limits snapshot superseded by another report generation"
+                                );
+                            } else {
+                                match crate::limits::legacy_queued_delivery_state(
+                                    &state.pool,
+                                    &state.registry,
+                                    machine_id,
+                                    connection_id,
+                                    &command,
+                                )
+                                .await
+                                {
+                                    crate::limits::LegacyQueuedState::Deliver => {
+                                        if command_meta_current(
+                                            &state,
+                                            machine_id,
+                                            connection_id,
+                                            &command,
+                                            meta,
+                                        ) {
+                                            #[cfg(feature = "fault-injection")]
+                                            if let Some(control_down::Msg::Command(value)) = &command.msg {
+                                                state.faults.command(value.clone(), connection_id);
+                                            }
+                                            let delivered = meta.is_some().then(|| command.clone());
+                                            yield checked(command)?;
+                                            if let Some(delivered) = delivered {
+                                                settle_command(&state, machine_id, connection_id, &delivered, meta, true, false).await;
+                                            }
+                                        } else {
+                                            settle_command(&state, machine_id, connection_id, &command, meta, false, false).await;
+                                        }
+                                    }
+                                    crate::limits::LegacyQueuedState::Pending => {
+                                        deferred_legacy.push_back(DeferredLegacy { command, meta });
+                                    }
+                                    crate::limits::LegacyQueuedState::Drop => {
+                                        settle_command(&state, machine_id, connection_id, &command, meta, false, true).await;
+                                        tracing::debug!(
+                                            kind = "legacy_limits_message_dropped",
+                                            reason = "address",
+                                            machine_id = %machine_id,
+                                            connection_id = %connection_id,
+                                            "queued legacy limits message is no longer addressable"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        next_deferred =
+                            tokio::time::Instant::now() + std::time::Duration::from_millis(10);
                     }
                     #[cfg(feature = "fault-injection")]
                     Next::Fault(code) => Err(session_log.error(Status::new(code, "injected transport failure")))?,

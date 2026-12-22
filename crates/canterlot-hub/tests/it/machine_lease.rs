@@ -683,8 +683,8 @@ async fn long_hold_hides_a_holder_of_another_domain() -> TestResult {
 #[tokio::test]
 async fn lease_state_travels_the_control_stream_only_with_the_capability() -> TestResult {
     let pool = canterlot_hub::testkit::db().await;
-    let s = wire_seed(&pool).await;
     let hub = testkit::spawn_test_hub(pool.clone(), HubTimers::default()).await;
+    let s = installed_wire_seed(&pool, &hub).await;
     let c = connect_with(
         &hub,
         &s,
@@ -713,7 +713,7 @@ async fn lease_state_travels_the_control_stream_only_with_the_capability() -> Te
     .await;
     drop(c);
 
-    let other = wire_seed(&pool).await;
+    let other = installed_wire_seed(&pool, &hub).await;
     let mut c = connect_with(&hub, &other, Uuid::now_v7(), &["pilot_v1"], ms(Utc::now())).await;
     c.tx.send(ControlUp {
         msg: Some(control_up::Msg::LeaseState(state(vec![], vec![], ms(now)))),

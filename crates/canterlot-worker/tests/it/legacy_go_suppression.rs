@@ -190,12 +190,76 @@ struct WorkerFixture {
     machine_id: Uuid,
 }
 
-async fn start_worker(
+struct LegacyDiscovery {
+    claude: PathBuf,
+    opencode: PathBuf,
+    owner_config: PathBuf,
+}
+
+impl LegacyDiscovery {
+    fn new(root: &Path) -> Self {
+        let claude = crate::fake_exec::write_executable(
+            &root.join("claude-discovery"),
+            "#!/bin/sh\n[ \"$1\" = --version ] || exit 2\necho '2.1.332 (Claude Code)'\n",
+            0o700,
+        );
+        let opencode = crate::fake_exec::write_executable(
+            &root.join("opencode-discovery"),
+            r#"#!/usr/bin/python3
+import json
+import selectors
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+if sys.argv[1:] == ["--version"]:
+    print("opencode v2.1.4")
+    sys.exit(0)
+if sys.argv[1:] != ["serve", "--stdio", "--port", "0"]:
+    sys.exit(2)
+
+class Catalog(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path != "/api/model":
+            self.send_error(404)
+            return
+        body = json.dumps({"data": [{
+            "id": "legacy-fixture", "providerID": "opencode-go", "name": "Legacy Fixture"
+        }]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+with HTTPServer(("127.0.0.1", 0), Catalog) as server, selectors.DefaultSelector() as ready:
+    ready.register(server, selectors.EVENT_READ)
+    ready.register(sys.stdin, selectors.EVENT_READ)
+    print(json.dumps({"url": f"http://127.0.0.1:{server.server_port}"}), flush=True)
+    while True:
+        for event, _ in ready.select():
+            if event.fileobj is sys.stdin:
+                sys.exit(0)
+            server.handle_request()
+"#,
+            0o700,
+        );
+        let owner_config = root.join("opencode-owner-config");
+        fs::create_dir(&owner_config).unwrap();
+        Self {
+            claude,
+            opencode,
+            owner_config,
+        }
+    }
+}
+
+async fn start_worker_with_discovery(
     hub: &TestHub,
     fixture: WorkerFixture,
     account: &str,
     codexbar: PathBuf,
     clock: Arc<Mutex<Instant>>,
+    discovery: &LegacyDiscovery,
 ) -> (
     Running,
     watch::Receiver<SessionState>,
@@ -218,7 +282,7 @@ async fn start_worker(
         machine: Default::default(),
         attachments: Default::default(),
         claude_code: Some(canterlot_worker::config::ClaudeCodeConfig {
-            executable: PathBuf::from("/bin/false"),
+            executable: discovery.claude.clone(),
             account: account.into(),
             ..Default::default()
         }),
@@ -242,7 +306,8 @@ async fn start_worker(
         },
         execution: Default::default(),
         opencode: Some(canterlot_worker::config::OpenCodeConfig {
-            executable: PathBuf::from("/bin/false"),
+            executable: discovery.opencode.clone(),
+            owner_config: Some(discovery.owner_config.clone()),
             account: account.into(),
             ..Default::default()
         }),
@@ -288,6 +353,63 @@ async fn start_worker(
         state,
         status_rx,
     )
+}
+
+async fn wait_legacy_discovery(hub: &TestHub, pool: &PgPool, machine: Uuid, account: &str) -> Uuid {
+    let connection = hub
+        .registry
+        .connection_id(machine)
+        .expect("live connection");
+    timeout(Duration::from_secs(15), async {
+        loop {
+            assert_eq!(hub.registry.connection_id(machine), Some(connection));
+            let reported: bool = sqlx::query_scalar(
+                "select
+                    exists(select 1 from machine_harnesses
+                           where machine_id=$1 and provider='opencode' and account=$2
+                             and models @> '[{\"id\":\"opencode-go/legacy-fixture\"}]'::jsonb)
+                    and exists(select 1 from machine_harnesses
+                               where machine_id=$1 and provider='claude' and account=$2)",
+            )
+            .bind(machine)
+            .bind(account)
+            .fetch_one(pool)
+            .await
+            .expect("legacy discovery query");
+            if reported {
+                break;
+            }
+            yield_now().await;
+        }
+    })
+    .await
+    .expect("worker must report matching OpenCode and Claude on its current connection");
+    assert_eq!(hub.registry.connection_id(machine), Some(connection));
+    eprintln!(
+        "delivery fixture: machine={machine} connection={connection} account={account} discovered"
+    );
+    connection
+}
+
+async fn request_legacy_poll(hub: &TestHub, pool: &PgPool, provider: &str, account: &str) {
+    use canterlot_hub::crunch::{PollRequest, request_poll_outcome};
+
+    let outcome = request_poll_outcome(
+        pool,
+        &hub.registry,
+        provider,
+        account,
+        Duration::ZERO,
+        true,
+        db_now(pool).await,
+    )
+    .await
+    .expect("hub legacy poll request");
+    assert_eq!(
+        outcome,
+        PollRequest::Sent,
+        "hub must select the discovered legacy scope"
+    );
 }
 
 async fn stop_worker(running: Running) {
@@ -352,6 +474,7 @@ async fn connected_worker_stops_after_committed_named_transition_and_stays_bound
     let owner = hub.installation.owner_id;
     let root = TempDir::new().unwrap();
     let (codexbar, log) = spy_script(root.path());
+    let discovery = LegacyDiscovery::new(root.path());
     let ca_cert = root.path().join("ca.pem");
     fs::write(&ca_cert, &hub.pki.ca_pem).unwrap();
 
@@ -370,16 +493,18 @@ async fn connected_worker_stops_after_committed_named_transition_and_stays_bound
         ca_cert: ca_cert.clone(),
         machine_id: machine_a.machine_id,
     };
-    let (worker_a, _state_a, mut status_a) = start_worker(
+    let (worker_a, _state_a, mut status_a) = start_worker_with_discovery(
         &hub,
         fixture_a,
         "legacy-a",
         codexbar.clone(),
         Arc::clone(&clock_a),
+        &discovery,
     )
     .await;
+    let connection_a = wait_legacy_discovery(&hub, &pool, machine_a.machine_id, "legacy-a").await;
     wait_status(&mut status_a, false).await;
-    send_poll(&hub, machine_a.machine_id, "opencode", "legacy-a");
+    request_legacy_poll(&hub, &pool, "opencode", "legacy-a").await;
     wait_provider_count(&log, "opencodego", 1).await;
 
     // >32 подтверждённых чужих пар владельца не должны превращаться в огромный
@@ -401,7 +526,7 @@ async fn connected_worker_stops_after_committed_named_transition_and_stays_bound
         .await
         .expect("commit unrelated named pairs");
     advance_clock(&clock_a);
-    send_poll(&hub, machine_a.machine_id, "opencode", "legacy-a");
+    request_legacy_poll(&hub, &pool, "opencode", "legacy-a").await;
     wait_provider_count(&log, "opencodego", 2).await;
 
     // Откат подтверждения A (вместе с событием) не должен оставить подавление.
@@ -416,7 +541,7 @@ async fn connected_worker_stops_after_committed_named_transition_and_stays_bound
         .expect("uncommitted invalidation");
     rolled_back.rollback().await.expect("rollback confirmation");
     advance_clock(&clock_a);
-    send_poll(&hub, machine_a.machine_id, "opencode", "legacy-a");
+    request_legacy_poll(&hub, &pool, "opencode", "legacy-a").await;
     wait_provider_count(&log, "opencodego", 3).await;
 
     // Подтверждение A и настоящее postcommit-уведомление в одной транзакции.
@@ -433,6 +558,7 @@ async fn connected_worker_stops_after_committed_named_transition_and_stays_bound
     wait_status(&mut status_a, true).await;
     advance_clock(&clock_a);
 
+    // Устаревший запрос уже в очереди хаба. Следом идёт контрольный опрос того же потока.
     send_poll(&hub, machine_a.machine_id, "opencode", "legacy-a");
     send_poll(&hub, machine_a.machine_id, "claude", "legacy-a");
     wait_provider_count(&log, "claude", 1).await;
@@ -454,8 +580,16 @@ async fn connected_worker_stops_after_committed_named_transition_and_stays_bound
         ca_cert,
         machine_id: machine_b.machine_id,
     };
-    let (worker_b, _state_b, mut status_b) =
-        start_worker(&hub, fixture_b, "legacy-a", codexbar, Arc::clone(&clock_b)).await;
+    let (worker_b, _state_b, mut status_b) = start_worker_with_discovery(
+        &hub,
+        fixture_b,
+        "legacy-a",
+        codexbar,
+        Arc::clone(&clock_b),
+        &discovery,
+    )
+    .await;
+    let connection_b = wait_legacy_discovery(&hub, &pool, machine_b.machine_id, "legacy-a").await;
     wait_status(&mut status_b, true).await;
     send_poll(&hub, machine_b.machine_id, "opencode", "legacy-a");
     send_poll(&hub, machine_b.machine_id, "claude", "legacy-a");
@@ -465,11 +599,22 @@ async fn connected_worker_stops_after_committed_named_transition_and_stays_bound
         3,
         "every relevant connected worker with converted legacy account A must stop CodexBar"
     );
+    assert_eq!(
+        hub.registry.connection_id(machine_a.machine_id),
+        Some(connection_a)
+    );
+    assert_eq!(
+        hub.registry.connection_id(machine_b.machine_id),
+        Some(connection_b)
+    );
 
     stop_worker(worker_b).await;
     wait_connection_gone(&hub, machine_b.machine_id).await;
     stop_worker(worker_a).await;
     wait_connection_gone(&hub, machine_a.machine_id).await;
+    assert_eq!(provider_count(&log, "opencodego"), 3);
+    assert_eq!(provider_count(&log, "claude"), 2);
+    eprintln!("legacy CodexBar totals: opencodego=3 claude=2");
 
     // Без локальных профилей воркер не создаёт реестр и безопасно принимает статус.
     for machine_id in [machine_a.machine_id, machine_b.machine_id] {
@@ -535,25 +680,6 @@ fn transition_declarations(account: &str) -> GoDeclarations {
             }],
         }],
     }
-}
-
-async fn wait_machine_report(pool: &PgPool, machine: Uuid) {
-    timeout(Duration::from_secs(15), async {
-        loop {
-            let done: bool =
-                sqlx::query_scalar("select reported_at is not null from machines where id=$1")
-                    .bind(machine)
-                    .fetch_one(pool)
-                    .await
-                    .expect("machine report query");
-            if done {
-                break;
-            }
-            yield_now().await;
-        }
-    })
-    .await
-    .expect("machine report must be applied before synthetic harness row");
 }
 
 async fn apply_transition_declarations(pool: &PgPool, owner: Uuid, machine: Uuid, account: &str) {
@@ -743,10 +869,12 @@ async fn http_conversion_confirm_publishes_evidence_and_suppresses_connected_wor
     let owner = hub.installation.owner_id;
     let root = TempDir::new().unwrap();
     let (codexbar_a, log_a) = spy_script(root.path());
+    let discovery_a = LegacyDiscovery::new(root.path());
     let ca_cert = root.path().join("ca.pem");
     fs::write(&ca_cert, &hub.pki.ca_pem).unwrap();
     let root_b = TempDir::new().unwrap();
     let (codexbar_b, log_b) = spy_script(root_b.path());
+    let discovery_b = LegacyDiscovery::new(root_b.path());
 
     let machine_b = machines::add(&pool, owner, "legacy-b-http-worker")
         .await
@@ -759,14 +887,16 @@ async fn http_conversion_confirm_publishes_evidence_and_suppresses_connected_wor
         ca_cert: ca_cert.clone(),
         machine_id: machine_b.machine_id,
     };
-    let (worker_b, _state_b, mut status_b) = start_worker(
+    let (worker_b, _state_b, mut status_b) = start_worker_with_discovery(
         &hub,
         fixture_b,
         "legacy-b",
         codexbar_b,
         Arc::clone(&clock_b),
+        &discovery_b,
     )
     .await;
+    let connection_b = wait_legacy_discovery(&hub, &pool, machine_b.machine_id, "legacy-b").await;
     wait_status(&mut status_b, false).await;
 
     let machine_a = machines::add(&pool, owner, "legacy-a-http-worker")
@@ -780,28 +910,31 @@ async fn http_conversion_confirm_publishes_evidence_and_suppresses_connected_wor
         ca_cert,
         machine_id: machine_a.machine_id,
     };
-    let (worker_a, _state_a, mut status_a) = start_worker(
+    let (worker_a, _state_a, mut status_a) = start_worker_with_discovery(
         &hub,
         fixture_a,
         "legacy-a",
         codexbar_a,
         Arc::clone(&clock_a),
+        &discovery_a,
     )
     .await;
+    let connection_a = wait_legacy_discovery(&hub, &pool, machine_a.machine_id, "legacy-a").await;
     wait_status(&mut status_a, false).await;
-    wait_machine_report(&pool, machine_a.machine_id).await;
-    sqlx::query(
-        "insert into machine_harnesses(machine_id,harness,provider,title,account,models)
-         values($1,'opencode','opencode','OpenCode','legacy-a','[]')
-         on conflict (machine_id,harness)
-         do update set provider=excluded.provider, account=excluded.account",
-    )
-    .bind(machine_a.machine_id)
-    .execute(&pool)
-    .await
-    .unwrap();
 
-    send_poll(&hub, machine_a.machine_id, "opencode", "legacy-a");
+    // Первое обнаружение пары уже публикует событие. Проверяем последующие события перевода.
+    let scope = format!("owner:{owner}:conversations");
+    let discovery_seq: i64 =
+        sqlx::query_scalar("select coalesce(max(scope_seq), 0) from events where scope=$1")
+            .bind(&scope)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let invalidations = "select count(*) from events
+      where scope=$1 and scope_seq>$2 and kind='limits_pair_invalidated'
+        and payload->>'account'='legacy-a'";
+
+    request_legacy_poll(&hub, &pool, "opencode", "legacy-a").await;
     wait_provider_count(&log_a, "opencodego", 1).await;
 
     apply_transition_declarations(&pool, owner, machine_a.machine_id, "legacy-a").await;
@@ -836,7 +969,7 @@ async fn http_conversion_confirm_publishes_evidence_and_suppresses_connected_wor
 
     // Пока идёт пробный опрос, старый A ещё разрешён.
     advance_clock(&clock_a);
-    send_poll(&hub, machine_a.machine_id, "opencode", "legacy-a");
+    request_legacy_poll(&hub, &pool, "opencode", "legacy-a").await;
     wait_provider_count(&log_a, "opencodego", 2).await;
 
     // Устаревшее подтверждение из-за сдвинутого снимка отклоняется без перехода.
@@ -871,18 +1004,17 @@ async fn http_conversion_confirm_publishes_evidence_and_suppresses_connected_wor
     .await
     .unwrap();
     assert_eq!(lifecycle_before, 0);
-    let invalidations_before: i64 = sqlx::query_scalar(
-        "select count(*) from events
-          where kind='limits_pair_invalidated' and payload->>'account'='legacy-a'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let invalidations_before: i64 = sqlx::query_scalar(invalidations)
+        .bind(&scope)
+        .bind(discovery_seq)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     assert_eq!(invalidations_before, 0);
 
     // После неудачного подтверждения старый A всё ещё разрешён.
     advance_clock(&clock_a);
-    send_poll(&hub, machine_a.machine_id, "opencode", "legacy-a");
+    request_legacy_poll(&hub, &pool, "opencode", "legacy-a").await;
     wait_provider_count(&log_a, "opencodego", 3).await;
     sqlx::query(
         "update go_usage_snapshots
@@ -907,10 +1039,11 @@ async fn http_conversion_confirm_publishes_evidence_and_suppresses_connected_wor
         "account": "legacy-a",
         "expected": preview2_json["expected"],
     });
-    let connection_before = hub
-        .registry
-        .connection_id(machine_a.machine_id)
-        .expect("worker A connection before confirmation");
+    assert_eq!(
+        hub.registry.connection_id(machine_a.machine_id),
+        Some(connection_a),
+        "worker A must keep the discovered connection through the stale confirmation"
+    );
     let confirmed = client
         .send(
             Method::POST,
@@ -964,13 +1097,12 @@ async fn http_conversion_confirm_publishes_evidence_and_suppresses_connected_wor
     .await
     .unwrap();
     assert_eq!(projection, (Some(200), Some(300), Some(400)));
-    let invalidations_after: i64 = sqlx::query_scalar(
-        "select count(*) from events
-          where kind='limits_pair_invalidated' and payload->>'account'='legacy-a'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let invalidations_after: i64 = sqlx::query_scalar(invalidations)
+        .bind(&scope)
+        .bind(discovery_seq)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     assert!(
         invalidations_after > invalidations_before,
         "successful confirmation must publish real postcommit invalidation"
@@ -980,12 +1112,12 @@ async fn http_conversion_confirm_publishes_evidence_and_suppresses_connected_wor
     wait_status(&mut status_a, true).await;
     assert_eq!(
         hub.registry.connection_id(machine_a.machine_id),
-        Some(connection_before),
+        Some(connection_a),
         "transition must not reconnect worker A"
     );
     advance_clock(&clock_a);
     send_poll(&hub, machine_a.machine_id, "opencode", "legacy-a");
-    send_poll(&hub, machine_a.machine_id, "claude", "legacy-a");
+    request_legacy_poll(&hub, &pool, "claude", "legacy-a").await;
     wait_provider_count(&log_a, "claude", 1).await;
     assert_eq!(
         provider_count(&log_a, "opencodego"),
@@ -999,8 +1131,19 @@ async fn http_conversion_confirm_publishes_evidence_and_suppresses_connected_wor
         assert_eq!(current, Some(false), "unrelated worker B stays allowing");
     }
     advance_clock(&clock_b);
-    send_poll(&hub, machine_b.machine_id, "opencode", "legacy-b");
+    request_legacy_poll(&hub, &pool, "opencode", "legacy-b").await;
     wait_provider_count(&log_b, "opencodego", 1).await;
+
+    assert_eq!(
+        hub.registry.connection_id(machine_b.machine_id),
+        Some(connection_b),
+        "worker B must keep the discovered connection through the sibling conversion"
+    );
+    assert_eq!(
+        hub.registry.connection_id(machine_a.machine_id),
+        Some(connection_a),
+        "worker A must keep the discovered connection through the stale frame challenge"
+    );
 
     stop_worker(worker_b).await;
     wait_connection_gone(&hub, machine_b.machine_id).await;

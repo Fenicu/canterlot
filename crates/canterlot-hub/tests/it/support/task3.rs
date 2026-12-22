@@ -26,6 +26,11 @@ pub struct Run {
 impl Run {
     pub async fn new(pool: &PgPool) -> Self {
         let seed = testkit::seed(pool).await;
+        let credential = seed.credential_digest();
+        Self::with_seed(pool, seed, &credential).await
+    }
+
+    pub async fn with_seed(pool: &PgPool, seed: Seed, credential: &[u8]) -> Self {
         let execution =
             executions::start(pool, seed.owner_id, seed.conversation_id, Uuid::now_v7())
                 .await
@@ -42,12 +47,12 @@ impl Run {
             ingest: Ingest::new(pool.clone()),
             seq: 0,
         };
-        r.send(vec![Body::JournalOpened(JournalOpened {
+        let opened = Body::JournalOpened(JournalOpened {
             execution_id: r.execution.execution_id.to_string(),
             generation: r.execution.generation as u64,
             supervisor_protocol_version: 1,
-        })])
-        .await;
+        });
+        r.send_with_credential(credential, vec![opened]).await;
         r
     }
     pub fn reference(&self) -> ExecutionRef {
@@ -58,15 +63,14 @@ impl Run {
         }
     }
     pub async fn send(&mut self, bodies: Vec<Body>) {
+        let credential = self.seed.credential_digest();
+        self.send_with_credential(&credential, bodies).await;
+    }
+    async fn send_with_credential(&mut self, credential: &[u8], bodies: Vec<Body>) {
         let batch = self.batch(bodies);
         assert_eq!(
             self.ingest
-                .apply_batch(
-                    self.seed.machine_id,
-                    &self.seed.credential_digest(),
-                    JournalKind::Sj,
-                    &batch
-                )
+                .apply_batch(self.seed.machine_id, credential, JournalKind::Sj, &batch)
                 .await
                 .unwrap(),
             IngestOutcome::Committed {
@@ -238,6 +242,45 @@ pub struct Client {
     pub tx: tokio::sync::mpsc::Sender<ControlUp>,
     pub stream: tonic::Streaming<ControlDown>,
     pub connection: Uuid,
+    cj_journal_id: Uuid,
+}
+impl Client {
+    pub async fn confirm_catalog(&mut self, report: MachineReport) {
+        let journal_id = self.cj_journal_id.to_string();
+        self.tx
+            .send(ControlUp {
+                msg: Some(control_up::Msg::MachineReport(report)),
+            })
+            .await
+            .unwrap();
+        // Квитанция CJ следует за применением отчёта в той же очереди.
+        self.tx
+            .send(ControlUp {
+                msg: Some(control_up::Msg::CjRecords(JournalRecords {
+                    journal_id: journal_id.clone(),
+                    records: vec![],
+                })),
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let message = self
+                    .stream
+                    .message()
+                    .await
+                    .expect("catalog fence transport")
+                    .expect("control stream still open");
+                if matches!(message.msg, Some(control_down::Msg::CjAck(ack))
+                    if ack.journal_id == journal_id && ack.up_to_seq == 0)
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("current catalog is applied before the CJ acknowledgement");
+    }
 }
 pub async fn connect(
     hub: &testkit::TestHub,
@@ -332,18 +375,37 @@ pub async fn connect_with_epoch(
         tx,
         stream,
         connection,
+        cj_journal_id: journal,
     }
 }
-pub async fn wire_seed(pool: &PgPool) -> Seed {
+
+pub fn wire_credential(machine_id: Uuid) -> Vec<u8> {
     use sha2::{Digest, Sha256};
-    let s = testkit::seed(pool).await;
-    sqlx::query("update machine_credentials set token_sha256 = $2 where machine_id = $1")
-        .bind(s.machine_id)
-        .bind(Sha256::digest(s.machine_id.to_string().as_bytes()).to_vec())
+    Sha256::digest(machine_id.to_string().as_bytes()).to_vec()
+}
+
+pub async fn installed_wire_seed(pool: &PgPool, hub: &testkit::TestHub) -> Seed {
+    let owner_id = hub.installation.owner_id;
+    let machine_id = Uuid::now_v7();
+    sqlx::query("insert into machines (id, owner_id, name) values ($1, $2, 'synthetic')")
+        .bind(machine_id)
+        .bind(owner_id)
         .execute(pool)
         .await
         .unwrap();
-    s
+    // Строка UUID машины служит тестовым токеном клиента управляющего потока.
+    sqlx::query("insert into machine_credentials (machine_id, token_sha256) values ($1, $2)")
+        .bind(machine_id)
+        .bind(wire_credential(machine_id))
+        .execute(pool)
+        .await
+        .unwrap();
+    let conversation_id = testkit::seed_conversation(pool, owner_id, machine_id).await;
+    Seed {
+        owner_id,
+        machine_id,
+        conversation_id,
+    }
 }
 pub async fn barrier(c: &mut Client) {
     c.tx.send(ControlUp {

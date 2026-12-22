@@ -7,10 +7,7 @@ use std::{
     time::Duration,
 };
 
-use canterlot_proto::{
-    harness,
-    worker::v1::{ControlDown, LimitReached, PollLimits, control_down},
-};
+use canterlot_proto::{harness, worker::v1::LimitReached};
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -37,7 +34,7 @@ use crate::{
         wake_recheck_in_tx,
     },
     scheduler::ClaimedJob,
-    session::{Availability, CAPABILITY_PILOT_V1, Registry},
+    session::Registry,
     subscription_registry,
 };
 
@@ -7585,13 +7582,8 @@ pub(crate) async fn request_poll_outcome_with_limits(
     }
     let machines =
         limits::offering_machines(&mut *pool.acquire().await?, provider, account).await?;
-    let Some(sender) = machines
-        .into_iter()
-        .filter(|m| {
-            registry.has_capability(*m, CAPABILITY_PILOT_V1)
-                && registry.availability(*m) == Availability::Available
-        })
-        .find_map(|m| registry.command_sender(m))
+    let Some(channel) =
+        limits::legacy_poll_channel(pool, registry, provider, account, machines).await?
     else {
         return Ok(if direct_requested {
             PollRequest::Sent
@@ -7599,30 +7591,18 @@ pub(crate) async fn request_poll_outcome_with_limits(
             PollRequest::NoMachine
         });
     };
-    let Ok(permit) = sender.try_reserve() else {
-        return Ok(if direct_requested {
-            PollRequest::Sent
-        } else {
-            PollRequest::NoMachine
-        });
-    };
-    let claimed: Option<String> = sqlx::query_scalar("insert into limit_polls(provider,account,last_requested_at) values($1,$4,$2) on conflict(provider,account) do update set last_requested_at=excluded.last_requested_at where limit_polls.last_requested_at <= $3 returning provider")
-        .bind(provider).bind(now).bind(now - delta(min_interval)?).bind(account).fetch_optional(pool).await?;
-    if claimed.is_none() {
-        return Ok(if direct_requested {
-            PollRequest::Sent
-        } else {
-            PollRequest::Throttled
-        });
-    }
-    permit.send(ControlDown {
-        msg: Some(control_down::Msg::PollLimits(PollLimits {
-            provider: provider.into(),
-            owner_refresh,
-            account: account.into(),
-        })),
-    });
-    Ok(PollRequest::Sent)
+    crate::limits_boundary::dispatch_poll_limits(
+        pool,
+        registry,
+        channel,
+        provider,
+        account,
+        owner_refresh,
+        min_interval,
+        now,
+        direct_requested,
+    )
+    .await
 }
 
 pub(crate) struct OwnerPollTarget<'a> {
@@ -7712,13 +7692,8 @@ pub(crate) async fn request_poll_outcome_for_owner_with_limits(
         .filter(|offering| offering.provider == provider && offering.account == account)
         .map(|offering| offering.machine_id)
         .collect();
-    let Some(sender) = machines
-        .into_iter()
-        .filter(|m| {
-            registry.has_capability(*m, CAPABILITY_PILOT_V1)
-                && registry.availability(*m) == Availability::Available
-        })
-        .find_map(|m| registry.command_sender(m))
+    let Some(channel) =
+        limits::legacy_poll_channel(pool, registry, provider, account, machines).await?
     else {
         return Ok(if direct_requested {
             PollRequest::Sent
@@ -7726,30 +7701,18 @@ pub(crate) async fn request_poll_outcome_for_owner_with_limits(
             PollRequest::NoMachine
         });
     };
-    let Ok(permit) = sender.try_reserve() else {
-        return Ok(if direct_requested {
-            PollRequest::Sent
-        } else {
-            PollRequest::NoMachine
-        });
-    };
-    let claimed: Option<String> = sqlx::query_scalar("insert into limit_polls(provider,account,last_requested_at) values($1,$4,$2) on conflict(provider,account) do update set last_requested_at=excluded.last_requested_at where limit_polls.last_requested_at <= $3 returning provider")
-        .bind(provider).bind(now).bind(now - delta(min_interval)?).bind(account).fetch_optional(pool).await?;
-    if claimed.is_none() {
-        return Ok(if direct_requested {
-            PollRequest::Sent
-        } else {
-            PollRequest::Throttled
-        });
-    }
-    permit.send(ControlDown {
-        msg: Some(control_down::Msg::PollLimits(PollLimits {
-            provider: provider.into(),
-            owner_refresh,
-            account: account.into(),
-        })),
-    });
-    Ok(PollRequest::Sent)
+    crate::limits_boundary::dispatch_poll_limits(
+        pool,
+        registry,
+        channel,
+        provider,
+        account,
+        owner_refresh,
+        min_interval,
+        now,
+        direct_requested,
+    )
+    .await
 }
 
 pub(crate) async fn clear_resume_in_tx(

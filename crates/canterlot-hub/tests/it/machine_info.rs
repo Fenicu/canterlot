@@ -8,8 +8,8 @@ type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 #[tokio::test]
 async fn report_and_metrics_reach_the_hub_over_the_control_stream() -> TestResult {
     let pool = canterlot_hub::testkit::db().await;
-    let s = wire_seed(&pool).await;
     let hub = testkit::spawn_test_hub(pool.clone(), HubTimers::default()).await;
+    let s = installed_wire_seed(&pool, &hub).await;
     let c = connect(
         &hub,
         &s,
@@ -40,8 +40,8 @@ async fn report_and_metrics_reach_the_hub_over_the_control_stream() -> TestResul
 #[tokio::test]
 async fn machine_row_keeps_the_negotiated_capabilities() -> TestResult {
     let pool = canterlot_hub::testkit::db().await;
-    let s = wire_seed(&pool).await;
     let hub = testkit::spawn_test_hub(pool.clone(), HubTimers::default()).await;
+    let s = installed_wire_seed(&pool, &hub).await;
     let client = connect_with(
         &hub,
         &s,
