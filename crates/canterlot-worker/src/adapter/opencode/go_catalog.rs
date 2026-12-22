@@ -623,16 +623,21 @@ fn prepare_native_dirs(work_dir: &Path) -> Result<(PathBuf, PathBuf), OpenCodeCa
     Ok((cwd, tmp))
 }
 
+pub(crate) struct PreparedOpenCodeCatalog {
+    pub models: Vec<GoLaunchModel>,
+    pub connection_witness: String,
+}
+
 /// Проба нативного подготовленного профиля OpenCode: только настроенный
 /// корень, чистое окружение без управляемого ключа и без конфигурации из
 /// окружения. Готовность требует положительных подключений и каталога Go в
-/// одном и том же процессе профиля.
+/// одном и том же процессе профиля; примета подключений остаётся внутренней.
 pub(crate) async fn probe_prepared_models(
     cfg: &OpenCodeConfig,
     root: &Path,
     work_dir: &Path,
     mut cancel: watch::Receiver<bool>,
-) -> Result<Vec<GoLaunchModel>, OpenCodeCatalogError> {
+) -> Result<PreparedOpenCodeCatalog, OpenCodeCatalogError> {
     let (cwd, tmp) = prepare_native_dirs(work_dir)?;
     let parent: Vec<(OsString, OsString)> = std::env::vars_os().collect();
     let mut env = native_opencode_env(&parent, root, &tmp);
@@ -666,11 +671,16 @@ pub(crate) async fn probe_prepared_models(
                     return Err(OpenCodeCatalogError::Uncertain);
                 }
             }
+            let connection_witness = auth::connection_witness(&integration)
+                .ok_or(OpenCodeCatalogError::Uncertain)?;
             let models = fetch_go_models(&http, TokioInstant::now() + MODEL_DEADLINE).await?;
             if models.is_empty() {
                 return Err(OpenCodeCatalogError::Uncertain);
             }
-            Ok(models)
+            Ok(PreparedOpenCodeCatalog {
+                models,
+                connection_witness,
+            })
         } => res,
         _ = wait_cancel(&mut cancel) => Err(OpenCodeCatalogError::Uncertain),
     };

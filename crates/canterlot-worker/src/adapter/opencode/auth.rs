@@ -12,6 +12,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::{
     adapter::opencode::{catalog::ModelEntry, process::DataLayout},
@@ -75,6 +76,59 @@ pub enum ConnectionEvidence {
 /// Пустой список, потерянный вход и повреждённая форма никогда не дают
 /// положительного свидетельства; здоровое подключение без поля `status`
 /// допустимо, как и у существующего разбора входа.
+fn connection_identity_present(object: &serde_json::Map<String, Value>) -> bool {
+    [
+        "type", "id", "label", "method", "name", "provider", "account",
+    ]
+    .iter()
+    .any(|key| {
+        object
+            .get(*key)
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty())
+    })
+}
+
+fn normalized_connection_witness(connection: &Value) -> Option<Value> {
+    let object = connection.as_object()?;
+    let mut map = serde_json::Map::new();
+    for key in [
+        "type", "id", "label", "method", "name", "provider", "account",
+    ] {
+        if let Some(value) = object.get(key).filter(|value| !value.is_null()) {
+            map.insert(key.to_owned(), value.clone());
+        }
+    }
+    if let Some(status) = object.get("status").and_then(Value::as_object)
+        && let Some(kind) = status.get("status")
+    {
+        map.insert("status".to_owned(), kind.clone());
+    }
+    Some(Value::Object(map))
+}
+
+/// Внутренняя примета положительного свидетельства подключений: позволяет
+/// заметить смену подключения при тех же моделях, не выводя метки и поля
+/// подключений на провод и не выдавая их за публичный идентификатор профиля.
+pub fn connection_witness(reply: &Value) -> Option<String> {
+    if connection_evidence(reply) != ConnectionEvidence::Positive {
+        return None;
+    }
+    let list = connections(reply)?;
+    let mut normalized = Vec::with_capacity(list.len());
+    for connection in list {
+        normalized.push(normalized_connection_witness(connection)?);
+    }
+    let bytes = serde_json::to_vec(&normalized).ok()?;
+    let digest = Sha256::digest(&bytes);
+    let mut text = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(text, "{byte:02x}");
+    }
+    Some(text)
+}
+
 pub fn connection_evidence(reply: &Value) -> ConnectionEvidence {
     let Some(list) = connections(reply) else {
         return ConnectionEvidence::Ambiguous;
@@ -87,6 +141,9 @@ pub fn connection_evidence(reply: &Value) -> ConnectionEvidence {
         let Some(object) = connection.as_object() else {
             return ConnectionEvidence::Ambiguous;
         };
+        if !connection_identity_present(object) {
+            return ConnectionEvidence::Ambiguous;
+        }
         match object.get("status") {
             None => positive = true,
             Some(status) => {
@@ -311,6 +368,8 @@ mod tests {
         for ambiguous in [
             json!({"data": {"id": "opencode"}}),
             json!({"data": {"connections": "bad"}}),
+            integration(json!([{}])),
+            integration(json!([{"status": {"status": "connected"}}])),
             integration(json!(["not-an-object"])),
             integration(json!([{"label": "OpenCode", "status": "bad"}])),
             integration(json!([{"label": "OpenCode", "status": {"status": "pending"}}])),
@@ -320,7 +379,18 @@ mod tests {
                 ConnectionEvidence::Ambiguous,
                 "{ambiguous}"
             );
+            assert_eq!(connection_witness(&ambiguous), None);
         }
+        let other = integration(json!([
+            {"type": "credential", "id": "other", "label": "Other", "method": "oauth"}
+        ]));
+        assert_eq!(connection_evidence(&other), ConnectionEvidence::Positive);
+        assert_ne!(
+            connection_witness(&healthy),
+            connection_witness(&other),
+            "changed connection evidence must alter the internal witness"
+        );
+        assert!(connection_witness(&healthy).is_some());
     }
 
     #[test]

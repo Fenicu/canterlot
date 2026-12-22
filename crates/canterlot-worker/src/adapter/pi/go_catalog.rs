@@ -35,6 +35,7 @@ use crate::{
     config::PiConfig,
     containment::{Member, signal_member, start_ticks},
     go_profiles::{GoProfileError, GoProfiles},
+    machine::go_native::{PI_PROBE_DIR, validate_nested_paths},
 };
 
 /// Проверенный выпуск Pi для именованного каталога Go.
@@ -677,24 +678,107 @@ fn prepare_native_dirs(work_dir: &Path) -> Result<NativeDirs, PiCatalogError> {
     })
 }
 
-fn check_native_agent_dir(root: &Path, agent_dir: &Path) -> Result<(), PiCatalogError> {
-    match fs::symlink_metadata(agent_dir) {
+struct PreparedProbeAgent {
+    dir: PathBuf,
+    base: PathBuf,
+}
+
+impl Drop for PreparedProbeAgent {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+        let _ = fs::remove_dir(&self.base);
+    }
+}
+
+fn private_dir_ok(path: &Path, euid: u32) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            !meta.file_type().is_symlink()
+                && meta.is_dir()
+                && meta.uid() == euid
+                && meta.mode() & 0o077 == 0
+                && fs::canonicalize(path).ok().as_deref() == Some(path)
+        }
+        Err(_) => false,
+    }
+}
+
+fn prepare_native_agent(root: &Path) -> Result<(PreparedProbeAgent, PathBuf), PiCatalogError> {
+    if !validate_nested_paths("pi", root) {
+        return Err(PiCatalogError::Stale);
+    }
+    let euid = rustix::process::geteuid().as_raw();
+    let prepared = root.join(".pi/agent");
+    match fs::symlink_metadata(&prepared) {
         Ok(meta) => {
             if meta.file_type().is_symlink()
                 || !meta.is_dir()
-                || meta.uid() != rustix::process::geteuid().as_raw()
+                || meta.uid() != euid
+                || fs::canonicalize(&prepared).ok().as_deref() != Some(prepared.as_path())
             {
-                return Err(PiCatalogError::Uncertain);
-            }
-            let canonical = fs::canonicalize(agent_dir).map_err(|_| PiCatalogError::Uncertain)?;
-            if canonical != agent_dir || !canonical.starts_with(root) {
-                return Err(PiCatalogError::Uncertain);
+                return Err(PiCatalogError::Stale);
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => return Err(PiCatalogError::Uncertain),
     }
-    Ok(())
+    let base = root.join(PI_PROBE_DIR);
+    match fs::symlink_metadata(&base) {
+        Ok(_) => {
+            if !private_dir_ok(&base, euid) {
+                return Err(PiCatalogError::Stale);
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o700);
+            match builder.create(&base) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(_) => return Err(PiCatalogError::Uncertain),
+            }
+            if !private_dir_ok(&base, euid) {
+                return Err(PiCatalogError::Stale);
+            }
+        }
+        Err(_) => return Err(PiCatalogError::Uncertain),
+    }
+    let probe = base.join(format!("p-{}", Uuid::now_v7().simple()));
+    let mut builder = fs::DirBuilder::new();
+    builder.mode(0o700);
+    builder
+        .create(&probe)
+        .map_err(|_| PiCatalogError::Uncertain)?;
+    let guard = PreparedProbeAgent {
+        dir: probe.clone(),
+        base,
+    };
+    let agent = probe.join("agent");
+    let mut builder = fs::DirBuilder::new();
+    builder.mode(0o700);
+    builder
+        .create(&agent)
+        .map_err(|_| PiCatalogError::Uncertain)?;
+    for name in ["auth.json", "models.json"] {
+        let source = prepared.join(name);
+        match fs::symlink_metadata(&source) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink()
+                    || !meta.is_file()
+                    || meta.uid() != euid
+                    || fs::canonicalize(&source).ok().as_deref() != Some(source.as_path())
+                    || !source.starts_with(root)
+                {
+                    return Err(PiCatalogError::Stale);
+                }
+                std::os::unix::fs::symlink(&source, agent.join(name))
+                    .map_err(|_| PiCatalogError::Uncertain)?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(PiCatalogError::Uncertain),
+        }
+    }
+    Ok((guard, agent))
 }
 
 /// Проба нативного подготовленного профиля Pi: только изолированный каталог
@@ -718,8 +802,7 @@ pub(crate) async fn probe_prepared_models(
     if install.version != PI_CATALOG_VERSION {
         return Err(PiCatalogError::Uncertain);
     }
-    let agent_dir = root.join(".pi/agent");
-    check_native_agent_dir(root, &agent_dir)?;
+    let (_probe_agent, agent_dir) = prepare_native_agent(root)?;
     let dirs = prepare_native_dirs(work_dir)?;
     let assets = write_assets(&dirs.exec).map_err(|_| PiCatalogError::Uncertain)?;
     let args: Vec<OsString> = vec![
@@ -1125,6 +1208,51 @@ mod tests {
             Err(PiCatalogError::Uncertain)
         );
         assert!(rpc.calls.is_empty());
+    }
+
+    #[test]
+    fn native_probe_agent_is_disposable_and_never_links_prepared_settings() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("pi-home");
+        let prepared = root.join(".pi/agent");
+        fs::create_dir_all(&prepared).unwrap();
+        for dir in [
+            base.path(),
+            root.as_path(),
+            root.join(".pi").as_path(),
+            prepared.as_path(),
+        ] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let auth = prepared.join("auth.json");
+        fs::write(&auth, b"{\"opencode-go\":{\"key\":\"synthetic\"}}").unwrap();
+        fs::set_permissions(&auth, fs::Permissions::from_mode(0o600)).unwrap();
+        let settings = prepared.join("settings.json");
+        fs::write(&settings, b"{\"defaultModel\":\"prepared\"}").unwrap();
+        fs::set_permissions(&settings, fs::Permissions::from_mode(0o600)).unwrap();
+        let (guard, agent) = prepare_native_agent(&root).expect("disposable probe agent");
+        assert!(agent.starts_with(&root));
+        let linked = fs::read_link(agent.join("auth.json")).unwrap();
+        assert_eq!(linked, auth);
+        assert!(!agent.join("settings.json").exists());
+        fs::write(agent.join("settings.json"), b"{\"defaultModel\":\"probe\"}").unwrap();
+        assert_eq!(
+            fs::read(&settings).unwrap(),
+            b"{\"defaultModel\":\"prepared\"}"
+        );
+        drop(guard);
+        assert!(!agent.exists());
+        assert!(!root.join(PI_PROBE_DIR).exists());
+
+        let outside = base.path().join("outside-auth.json");
+        fs::write(&outside, b"{}").unwrap();
+        fs::remove_file(&auth).unwrap();
+        std::os::unix::fs::symlink(&outside, &auth).unwrap();
+        assert!(matches!(
+            prepare_native_agent(&root),
+            Err(PiCatalogError::Stale)
+        ));
     }
 
     #[tokio::test]

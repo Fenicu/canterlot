@@ -34,6 +34,8 @@ pub const STORE_FILE: &str = "go-native-profiles.json";
 pub const LEASES_DIR: &str = "go-native-leases";
 /// Каталог отдельных рабочих и временных каталогов проб.
 pub const WORK_DIR: &str = "go-native-work";
+/// Служебный каталог одноразовых агентских каталогов Pi внутри выбранного корня.
+pub const PI_PROBE_DIR: &str = ".canterlot-go-probes";
 /// Как часто проверяются метаданные входа и моделей без чтения содержимого.
 pub const METADATA_WATCH_INTERVAL: Duration = Duration::from_secs(2);
 /// Верхняя граница числа непосредственных записей корня в наблюдении метаданных.
@@ -49,6 +51,8 @@ pub struct NativeProfile {
     pub revision: String,
     pub usage_source: String,
     pub native_profile_id: String,
+    pub root_dev: Option<u64>,
+    pub root_ino: Option<u64>,
     pub usable: bool,
 }
 
@@ -93,6 +97,122 @@ fn inspect_root(root: &Path) -> Option<RootBinding> {
         dev: meta.dev(),
         ino: meta.ino(),
     })
+}
+
+fn safe_nested_path(root: &Path, relative: &str, expect_dir: bool) -> bool {
+    let mut current = root.to_path_buf();
+    let components: Vec<_> = Path::new(relative).components().collect();
+    if components.is_empty() {
+        return false;
+    }
+    for (index, component) in components.iter().enumerate() {
+        current.push(component.as_os_str());
+        let meta = match fs::symlink_metadata(&current) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return true,
+            Err(_) => return false,
+        };
+        if meta.file_type().is_symlink() || meta.uid() != current_uid() {
+            return false;
+        }
+        let want_dir = index + 1 < components.len() || expect_dir;
+        if want_dir {
+            if !meta.is_dir() {
+                return false;
+            }
+        } else if !meta.is_file() {
+            return false;
+        }
+        if fs::canonicalize(&current).ok().as_deref() != Some(current.as_path()) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Политика вложенных путей, которые получают XDG-корни и вход харнесса:
+/// существующие компоненты обязаны принадлежать воркеру, не быть ссылками и
+/// не выходить из выбранного корня. Отсутствующие пути не создаются.
+pub fn validate_nested_paths(harness: &str, root: &Path) -> bool {
+    let dirs: &[&str] = match harness {
+        "opencode" => &[
+            ".config",
+            ".local",
+            ".local/share",
+            ".local/state",
+            ".local/share/opencode",
+            ".cache",
+        ],
+        "pi" => &[".pi", ".pi/agent", PI_PROBE_DIR],
+        _ => return false,
+    };
+    let files: &[&str] = match harness {
+        "opencode" => &[
+            ".config/opencode/opencode.json",
+            ".config/opencode/opencode.jsonc",
+            ".local/share/opencode/auth.json",
+            ".local/share/opencode/opencode.db",
+            ".local/share/opencode/opencode.db-wal",
+            ".local/share/opencode/opencode.db-shm",
+        ],
+        "pi" => &[
+            ".pi/agent/auth.json",
+            ".pi/agent/models.json",
+            ".pi/agent/settings.json",
+            ".pi/agent/trust.json",
+        ],
+        _ => return false,
+    };
+    dirs.iter().all(|path| safe_nested_path(root, path, true))
+        && files.iter().all(|path| safe_nested_path(root, path, false))
+}
+
+/// Проверка одного профиля без контекста соседей: владелец, права, отсутствие
+/// ссылок, совпадение сохранённой личности корня и политика вложенных путей.
+pub fn profile_root_valid(profile: &NativeProfile) -> bool {
+    if !profile.usable {
+        return false;
+    }
+    let (Some(dev), Some(ino)) = (profile.root_dev, profile.root_ino) else {
+        return false;
+    };
+    matches!(
+        inspect_root(&profile.root),
+        Some(binding) if binding.dev == dev && binding.ino == ino
+    ) && validate_nested_paths(&profile.harness, &profile.root)
+}
+
+/// Имена профилей, чьи корни сейчас действительно изолированы и не совпадают
+/// и не вложены друг в друга, включая совпадение dev/ino (bind alias).
+pub fn validate_profiles(profiles: &[NativeProfile]) -> BTreeSet<String> {
+    let mut valid = Vec::new();
+    for profile in profiles {
+        if !profile_root_valid(profile) {
+            continue;
+        }
+        let Some(binding) = inspect_root(&profile.root) else {
+            continue;
+        };
+        valid.push((profile.profile_name.clone(), profile.root.clone(), binding));
+    }
+    let mut conflicts = BTreeSet::new();
+    for (index, (name, root, binding)) in valid.iter().enumerate() {
+        for (other_name, other_root, other_binding) in valid.iter().skip(index + 1) {
+            if root == other_root
+                || root.starts_with(other_root)
+                || other_root.starts_with(root)
+                || (binding.dev == other_binding.dev && binding.ino == other_binding.ino)
+            {
+                conflicts.insert(name.clone());
+                conflicts.insert(other_name.clone());
+            }
+        }
+    }
+    valid
+        .into_iter()
+        .map(|(name, _, _)| name)
+        .filter(|name| !conflicts.contains(name))
+        .collect()
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -244,6 +364,8 @@ pub fn reconcile_profiles_guarded(
             revision: cfg.revision.clone(),
             usage_source: cfg.usage_source.clone(),
             native_profile_id,
+            root_dev,
+            root_ino,
             usable: binding.is_some(),
         });
     }
@@ -253,28 +375,11 @@ pub fn reconcile_profiles_guarded(
     stored.version = STORE_VERSION;
     stored.profiles = next;
 
-    // Конфликт алиасов и вложенных корней делает недоступными только
-    // затронутые профили; здоровый сосед продолжает работать.
-    let mut conflicts = BTreeSet::new();
-    for (index, left) in profiles.iter().enumerate() {
-        if !left.usable {
-            continue;
-        }
-        for right in profiles.iter().skip(index + 1) {
-            if !right.usable {
-                continue;
-            }
-            if left.root == right.root
-                || left.root.starts_with(&right.root)
-                || right.root.starts_with(&left.root)
-            {
-                conflicts.insert(left.profile_name.clone());
-                conflicts.insert(right.profile_name.clone());
-            }
-        }
-    }
+    // Права, ссылки, вложенные пути и конфликты личностей корней делают
+    // недоступными только затронутые профили; здоровый сосед продолжает работать.
+    let valid = validate_profiles(&profiles);
     for profile in &mut profiles {
-        if conflicts.contains(&profile.profile_name) {
+        if !valid.contains(&profile.profile_name) {
             profile.usable = false;
         }
     }
@@ -400,14 +505,15 @@ fn push_stat(entries: &mut Vec<EvidenceStat>, path: &Path) {
     } else {
         0
     };
+    let directory = kind == 2;
     entries.push(EvidenceStat {
         path: path.to_path_buf(),
         kind,
         dev: meta.dev(),
         ino: meta.ino(),
-        size: meta.size(),
-        mtime: meta.mtime(),
-        mtime_nsec: meta.mtime_nsec(),
+        size: if directory { 0 } else { meta.size() },
+        mtime: if directory { 0 } else { meta.mtime() },
+        mtime_nsec: if directory { 0 } else { meta.mtime_nsec() },
         mode: meta.mode(),
     });
 }
@@ -423,6 +529,7 @@ pub fn login_evidence(harness: &str, root: &Path) -> LoginEvidence {
             .filter_map(Result::ok)
             .map(|entry| entry.file_name())
             .collect();
+        names.retain(|name| name != PI_PROBE_DIR);
         names.sort();
         names.truncate(MAX_WATCH_CHILDREN);
         for name in names {
@@ -431,12 +538,24 @@ pub fn login_evidence(harness: &str, root: &Path) -> LoginEvidence {
     }
     let known: &[&str] = match harness {
         "opencode" => &[
+            ".config",
+            ".config/opencode",
+            ".local",
+            ".local/share",
+            ".local/share/opencode",
+            ".local/state",
+            ".cache",
             ".local/share/opencode/auth.json",
+            ".local/share/opencode/opencode.db",
+            ".local/share/opencode/opencode.db-wal",
+            ".local/share/opencode/opencode.db-shm",
             ".config/opencode/auth.json",
             ".config/opencode/opencode.json",
             ".config/opencode/opencode.jsonc",
         ],
         "pi" => &[
+            ".pi",
+            ".pi/agent",
             ".pi/agent/auth.json",
             ".pi/agent/models.json",
             ".pi/agent/settings.json",
@@ -448,6 +567,26 @@ pub fn login_evidence(harness: &str, root: &Path) -> LoginEvidence {
         push_stat(&mut entries, &root.join(relative));
     }
     LoginEvidence { entries }
+}
+
+fn is_probe_volatile_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| matches!(name, "opencode.db" | "opencode.db-wal" | "opencode.db-shm"))
+}
+
+impl LoginEvidence {
+    fn without_probe_volatile(mut self) -> Self {
+        self.entries
+            .retain(|entry| !is_probe_volatile_path(&entry.path));
+        self
+    }
+}
+
+/// Метаданные без файлов SQLite, которые обычная проба OpenCode может менять
+/// сама: сравнение до и после пробы не должно давать ложную инвалидацию.
+pub fn stable_login_evidence(harness: &str, root: &Path) -> LoginEvidence {
+    login_evidence(harness, root).without_probe_volatile()
 }
 
 /// Отдельный неблокирующий замок одного подготовленного профиля.
@@ -713,6 +852,68 @@ data_dir = "{}"
                 .usable
         );
         assert!(!roots.join("pi").exists());
+    }
+
+    #[test]
+    fn directory_validation_rejects_duplicates_permissions_nested_links_and_replacement() {
+        let base = tempfile::tempdir().unwrap();
+        private_dir(base.path());
+        let data = base.path().join("data");
+        private_dir(&data);
+        let roots = base.path().join("roots");
+        private_dir(&roots);
+        let config = config_with(
+            &roots,
+            &data,
+            &[
+                ("main", "opencode", "main", "go-main"),
+                ("pi-native", "pi", "pi", "go-pi"),
+            ],
+        );
+        let profiles = reconcile_profiles(&config);
+        assert_eq!(validate_profiles(&profiles).len(), 2);
+
+        let mut duplicate = profiles[0].clone();
+        duplicate.profile_name = "copy".into();
+        assert!(
+            validate_profiles(&[profiles[0].clone(), duplicate]).is_empty(),
+            "duplicate root identity must invalidate both profiles"
+        );
+
+        let main_root = roots.join("main");
+        fs::set_permissions(&main_root, fs::Permissions::from_mode(0o755)).unwrap();
+        let checked = validate_profiles(&profiles);
+        assert!(!checked.contains("main"));
+        assert!(checked.contains("pi-native"));
+        fs::set_permissions(&main_root, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(validate_profiles(&profiles).len(), 2);
+
+        let outside = base.path().join("outside");
+        private_dir(&outside);
+        let nested = main_root.join(".local/share/opencode");
+        private_dir(&nested);
+        let link = nested.join("auth.json");
+        std::os::unix::fs::symlink(outside.join("auth.json"), &link).unwrap();
+        assert!(!validate_nested_paths("opencode", &main_root));
+        assert!(!validate_profiles(&profiles).contains("main"));
+        assert!(validate_profiles(&profiles).contains("pi-native"));
+        fs::remove_file(&link).unwrap();
+        assert!(validate_nested_paths("opencode", &main_root));
+
+        let pi_root = roots.join("pi");
+        private_dir(&pi_root.join(".pi/agent"));
+        let pi_auth = pi_root.join(".pi/agent/auth.json");
+        std::os::unix::fs::symlink(outside.join("auth.json"), &pi_auth).unwrap();
+        assert!(!validate_nested_paths("pi", &pi_root));
+        assert!(!validate_profiles(&profiles).contains("pi-native"));
+        fs::remove_file(&pi_auth).unwrap();
+
+        let displaced = roots.join("main-displaced");
+        fs::rename(&main_root, &displaced).unwrap();
+        private_dir(&main_root);
+        let replaced = validate_profiles(&profiles);
+        assert!(!replaced.contains("main"));
+        assert!(replaced.contains("pi-native"));
     }
 
     #[test]

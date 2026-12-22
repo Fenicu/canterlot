@@ -33,7 +33,8 @@ use crate::{
         go_discovery::CatalogEvidence,
         go_native::{
             self, METADATA_WATCH_INTERVAL, NativeProfile, WORK_DIR, acquire_profile_lease,
-            initial_catalog, login_evidence,
+            initial_catalog, login_evidence, profile_root_valid, stable_login_evidence,
+            validate_profiles,
         },
     },
     session::catalog::Catalogs,
@@ -43,6 +44,23 @@ const MAX_CONCURRENT_PROBES: usize = 2;
 const UNREADY_RETRY: Duration = Duration::from_secs(15);
 const CHECK_GAP_RETRY: Duration = Duration::from_secs(1);
 
+/// Итог одной пробы: типизированное доказательство каталога и внутренняя
+/// примета подключений OpenCode (на провод не передаётся).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeProbeOutcome {
+    pub evidence: CatalogEvidence,
+    pub connection_witness: Option<String>,
+}
+
+impl NativeProbeOutcome {
+    fn evidence(evidence: CatalogEvidence) -> Self {
+        Self {
+            evidence,
+            connection_witness: None,
+        }
+    }
+}
+
 /// Доверенный исполнитель одной пробы подготовленного профиля. Возвращает
 /// только типизированное доказательство каталога, без путей и сырых ошибок.
 pub trait NativeCatalogProber: Send + Sync {
@@ -51,20 +69,40 @@ pub trait NativeCatalogProber: Send + Sync {
         profile: NativeProfile,
         config: WorkerConfig,
         cancel: watch::Receiver<bool>,
-    ) -> Pin<Box<dyn Future<Output = CatalogEvidence> + Send + 'static>>;
+    ) -> Pin<Box<dyn Future<Output = NativeProbeOutcome> + Send + 'static>>;
 }
 
 /// Общий на воркер предел блокирующих сверок личностей: не больше одной
 /// одновременно на каталог данных, даже после серии переподключений.
 pub(super) struct NativeCatalogRuntime {
     reconcile_permit: Arc<Semaphore>,
+    accepted_witnesses: std::sync::Mutex<std::collections::BTreeMap<(String, String), String>>,
 }
 
 impl NativeCatalogRuntime {
     pub(super) fn new() -> Self {
         Self {
             reconcile_permit: Arc::new(Semaphore::new(1)),
+            accepted_witnesses: std::sync::Mutex::new(std::collections::BTreeMap::new()),
         }
+    }
+
+    fn accepted_witness(&self, profile: &NativeProfile) -> Option<String> {
+        self.accepted_witnesses
+            .lock()
+            .expect("witness map lock")
+            .get(&(profile.native_profile_id.clone(), profile.revision.clone()))
+            .cloned()
+    }
+
+    fn remember_witness(&self, profile: &NativeProfile, witness: &str) {
+        self.accepted_witnesses
+            .lock()
+            .expect("witness map lock")
+            .insert(
+                (profile.native_profile_id.clone(), profile.revision.clone()),
+                witness.to_owned(),
+            );
     }
 }
 
@@ -84,22 +122,28 @@ fn reconcile_with_guard(
 /// каталогах подготовленного профиля, без управляемого ключа и проекции.
 pub struct RealNativeCatalogProber;
 
-fn opencode_evidence(
-    result: Result<Vec<GoLaunchModel>, opencode_catalog::OpenCodeCatalogError>,
-) -> CatalogEvidence {
+fn opencode_outcome(
+    result: Result<
+        opencode_catalog::PreparedOpenCodeCatalog,
+        opencode_catalog::OpenCodeCatalogError,
+    >,
+) -> NativeProbeOutcome {
     match result {
-        Ok(models) => CatalogEvidence::Ready(models),
+        Ok(prepared) => NativeProbeOutcome {
+            evidence: CatalogEvidence::Ready(prepared.models),
+            connection_witness: Some(prepared.connection_witness),
+        },
         Err(error) => {
             tracing::debug!(
                 kind = error.code(),
                 harness = "opencode",
                 "native Go catalog probe did not prove a catalog"
             );
-            match error {
+            NativeProbeOutcome::evidence(match error {
                 opencode_catalog::OpenCodeCatalogError::Missing => CatalogEvidence::Missing,
                 opencode_catalog::OpenCodeCatalogError::Stale => CatalogEvidence::Stale,
                 opencode_catalog::OpenCodeCatalogError::Uncertain => CatalogEvidence::Uncertain,
-            }
+            })
         }
     }
 }
@@ -196,22 +240,22 @@ impl NativeCatalogProber for RealNativeCatalogProber {
         profile: NativeProfile,
         config: WorkerConfig,
         cancel: watch::Receiver<bool>,
-    ) -> Pin<Box<dyn Future<Output = CatalogEvidence> + Send + 'static>> {
+    ) -> Pin<Box<dyn Future<Output = NativeProbeOutcome> + Send + 'static>> {
         Box::pin(async move {
-            if !profile.usable {
-                return CatalogEvidence::Uncertain;
+            if !profile_root_valid(&profile) {
+                return NativeProbeOutcome::evidence(CatalogEvidence::Stale);
             }
             let Some(_lease) = acquire_profile_lease(&config.data_dir, &profile.native_profile_id)
             else {
-                return CatalogEvidence::Uncertain;
+                return NativeProbeOutcome::evidence(CatalogEvidence::Uncertain);
             };
             let Ok(work) = PrivateProbeWork::create(&config.data_dir, &profile.native_profile_id)
             else {
-                return CatalogEvidence::Uncertain;
+                return NativeProbeOutcome::evidence(CatalogEvidence::Uncertain);
             };
-            match profile.harness.as_str() {
+            let outcome = match profile.harness.as_str() {
                 "opencode" => match &config.opencode {
-                    Some(cfg) => opencode_evidence(
+                    Some(cfg) => opencode_outcome(
                         opencode_catalog::probe_prepared_models(
                             cfg,
                             &profile.root,
@@ -220,17 +264,23 @@ impl NativeCatalogProber for RealNativeCatalogProber {
                         )
                         .await,
                     ),
-                    None => CatalogEvidence::Missing,
+                    None => NativeProbeOutcome::evidence(CatalogEvidence::Missing),
                 },
                 "pi" => match &config.pi {
-                    Some(cfg) => pi_evidence(
+                    Some(cfg) => NativeProbeOutcome::evidence(pi_evidence(
                         pi_catalog::probe_prepared_models(cfg, &profile.root, &work.path, cancel)
                             .await,
-                    ),
-                    None => CatalogEvidence::Missing,
+                    )),
+                    None => NativeProbeOutcome::evidence(CatalogEvidence::Missing),
                 },
-                _ => CatalogEvidence::Unsupported,
+                _ => NativeProbeOutcome::evidence(CatalogEvidence::Unsupported),
+            };
+            if matches!(outcome.evidence, CatalogEvidence::Ready(_))
+                && !profile_root_valid(&profile)
+            {
+                return NativeProbeOutcome::evidence(CatalogEvidence::Stale);
             }
+            outcome
         })
     }
 }
@@ -273,22 +323,48 @@ impl ProfileSchedule {
     }
 }
 
-async fn run_profile(
-    profile: NativeProfile,
+struct ProfileShared {
+    all_profiles: Arc<Vec<NativeProfile>>,
+    runtime: Arc<NativeCatalogRuntime>,
     config: WorkerConfig,
     prober: Arc<dyn NativeCatalogProber>,
     semaphore: Arc<Semaphore>,
     updates: mpsc::UnboundedSender<ProfileUpdate>,
-    mut cancel: watch::Receiver<bool>,
     schedule: ProfileSchedule,
+}
+
+async fn run_profile(
+    profile: NativeProfile,
+    shared: Arc<ProfileShared>,
+    mut cancel: watch::Receiver<bool>,
 ) {
+    let ProfileShared {
+        all_profiles,
+        runtime,
+        config,
+        prober,
+        semaphore,
+        updates,
+        schedule,
+    } = shared.as_ref();
     let profile_name = profile.profile_name.clone();
     let root = profile.root.clone();
     let harness = profile.harness.clone();
+    let mut accepted_witness = runtime.accepted_witness(&profile);
     let mut next_probe = Instant::now();
     loop {
         if *cancel.borrow() {
             return;
+        }
+        if !validate_profiles(all_profiles.as_slice()).contains(&profile_name) {
+            let _ = updates.send(ProfileUpdate::Invalidate {
+                profile_name: profile_name.clone(),
+            });
+            tokio::select! {
+                _ = wait_cancel(&mut cancel) => return,
+                _ = sleep_until(Instant::now() + schedule.watch_interval) => {}
+            }
+            continue;
         }
         tokio::select! {
             _ = wait_cancel(&mut cancel) => return,
@@ -301,27 +377,51 @@ async fn run_profile(
                 Err(_) => return,
             }
         };
-        let before = login_evidence(&harness, &root);
-        let evidence = prober
+        if !validate_profiles(all_profiles.as_slice()).contains(&profile_name) {
+            drop(permit);
+            let _ = updates.send(ProfileUpdate::Invalidate {
+                profile_name: profile_name.clone(),
+            });
+            next_probe = Instant::now() + schedule.watch_interval;
+            continue;
+        }
+        let before_stable = stable_login_evidence(&harness, &root);
+        let outcome = prober
             .probe(profile.clone(), config.clone(), cancel.clone())
             .await;
         drop(permit);
         if *cancel.borrow() {
             return;
         }
-        let after = login_evidence(&harness, &root);
-        let changed_during_probe = before != after;
-        let evidence = if changed_during_probe {
-            CatalogEvidence::Stale
-        } else {
-            evidence
-        };
-        let ready = matches!(evidence, CatalogEvidence::Ready(_));
+        let after_full = login_evidence(&harness, &root);
+        let after_stable = stable_login_evidence(&harness, &root);
+        let root_valid_after = validate_profiles(all_profiles.as_slice()).contains(&profile_name);
+        let stable_changed = before_stable != after_stable;
+        let mut evidence = outcome.evidence;
+        let witness = outcome.connection_witness;
+        let mut ready = matches!(evidence, CatalogEvidence::Ready(_));
+        if ready && let Some(observed) = witness.as_ref() {
+            match accepted_witness.as_ref() {
+                Some(accepted) if accepted != observed => {
+                    ready = false;
+                    evidence = CatalogEvidence::Stale;
+                }
+                None => {
+                    runtime.remember_witness(&profile, observed);
+                    accepted_witness = Some(observed.clone());
+                }
+                Some(_) => {}
+            }
+        }
+        if ready && (!root_valid_after || stable_changed) {
+            ready = false;
+            evidence = CatalogEvidence::Stale;
+        }
         let _ = updates.send(ProfileUpdate::Evidence {
             profile_name: profile_name.clone(),
             evidence,
         });
-        let delay = if changed_during_probe {
+        let delay = if !ready && stable_changed {
             CHECK_GAP_RETRY
         } else if ready {
             schedule.refresh_interval
@@ -329,7 +429,7 @@ async fn run_profile(
             schedule.retry_interval
         };
         next_probe = Instant::now() + delay;
-        let fingerprint = after;
+        let fingerprint = after_full;
         loop {
             let now = Instant::now();
             if now >= next_probe {
@@ -491,6 +591,11 @@ async fn run_coordinator(co: Coordinator, mut cancel: watch::Receiver<bool>) {
             kind = "go_native_catalog_over_capacity",
             "native Go profile catalog exceeds bounds; withholding snapshot"
         );
+        let _ = catalogs.publish_native_catalog(
+            &config,
+            epoch,
+            canterlot_proto::go_native_catalog::empty_native_catalog(),
+        );
         return;
     };
     if !catalogs.publish_native_catalog(&config, epoch, initial) {
@@ -499,26 +604,25 @@ async fn run_coordinator(co: Coordinator, mut cancel: watch::Receiver<bool>) {
     if *cancel.borrow() {
         return;
     }
+    let profiles = Arc::new(profiles);
     let (updates, mut updates_rx) = mpsc::unbounded_channel();
     let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_PROBES));
+    let shared = Arc::new(ProfileShared {
+        all_profiles: Arc::clone(&profiles),
+        runtime: Arc::clone(&runtime),
+        config: config.clone(),
+        prober: Arc::clone(&prober),
+        semaphore: Arc::clone(&semaphore),
+        updates: updates.clone(),
+        schedule: ProfileSchedule {
+            watch_interval: schedule.watch_interval,
+            refresh_interval: schedule.refresh_interval,
+            retry_interval: schedule.retry_interval,
+        },
+    });
     let mut tasks = JoinSet::new();
-    for profile in profiles {
-        if !profile.usable {
-            continue;
-        }
-        tasks.spawn(run_profile(
-            profile,
-            config.clone(),
-            Arc::clone(&prober),
-            Arc::clone(&semaphore),
-            updates.clone(),
-            cancel.clone(),
-            ProfileSchedule {
-                watch_interval: schedule.watch_interval,
-                refresh_interval: schedule.refresh_interval,
-                retry_interval: schedule.retry_interval,
-            },
-        ));
+    for profile in profiles.iter().filter(|profile| profile.usable).cloned() {
+        tasks.spawn(run_profile(profile, Arc::clone(&shared), cancel.clone()));
     }
     drop(updates);
     let mut canceled = cancel.clone();
@@ -529,7 +633,14 @@ async fn run_coordinator(co: Coordinator, mut cancel: watch::Receiver<bool>) {
             update = updates_rx.recv(), if updates_open => {
                 match update {
                     Some(ProfileUpdate::Evidence { profile_name, evidence }) => {
-                        catalogs.update_native_catalog_entry(&config, epoch, &profile_name, &evidence);
+                        let effective = if matches!(evidence, CatalogEvidence::Ready(_))
+                            && !validate_profiles(&profiles).contains(&profile_name)
+                        {
+                            CatalogEvidence::Stale
+                        } else {
+                            evidence
+                        };
+                        catalogs.update_native_catalog_entry(&config, epoch, &profile_name, &effective);
                     }
                     Some(ProfileUpdate::Invalidate { profile_name }) => {
                         catalogs.invalidate_native_catalog_entry(&config, epoch, &profile_name);
@@ -599,20 +710,20 @@ usage_source = "main"
             _profile: NativeProfile,
             _config: WorkerConfig,
             mut cancel: watch::Receiver<bool>,
-        ) -> Pin<Box<dyn Future<Output = CatalogEvidence> + Send + 'static>> {
+        ) -> Pin<Box<dyn Future<Output = NativeProbeOutcome> + Send + 'static>> {
             let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
             let second_started = Arc::clone(&self.second_started);
             Box::pin(async move {
                 if call == 1 {
-                    CatalogEvidence::Ready(vec![GoLaunchModel {
+                    NativeProbeOutcome::evidence(CatalogEvidence::Ready(vec![GoLaunchModel {
                         model: "opencode-go/fixture".into(),
                         efforts: vec!["default".into()],
                         default_effort: "default".into(),
-                    }])
+                    }]))
                 } else {
                     second_started.notify_one();
                     wait_cancel(&mut cancel).await;
-                    CatalogEvidence::Uncertain
+                    NativeProbeOutcome::evidence(CatalogEvidence::Uncertain)
                 }
             })
         }
@@ -709,10 +820,10 @@ usage_source = "main"
             _profile: NativeProfile,
             _config: WorkerConfig,
             mut cancel: watch::Receiver<bool>,
-        ) -> Pin<Box<dyn Future<Output = CatalogEvidence> + Send + 'static>> {
+        ) -> Pin<Box<dyn Future<Output = NativeProbeOutcome> + Send + 'static>> {
             Box::pin(async move {
                 wait_cancel(&mut cancel).await;
-                CatalogEvidence::Uncertain
+                NativeProbeOutcome::evidence(CatalogEvidence::Uncertain)
             })
         }
     }
@@ -725,6 +836,8 @@ usage_source = "main"
             revision: "00000000-0000-0000-0000-000000000011".into(),
             usage_source: "main".into(),
             native_profile_id: id.into(),
+            root_dev: None,
+            root_ino: None,
             usable: true,
         }
     }
@@ -920,5 +1033,99 @@ usage_source = "main"
         drop(guard2);
         let _ = task2.await;
         assert!(reports.borrow().go_native_catalog.is_none());
+    }
+
+    struct ChangingWitnessProber {
+        calls: AtomicUsize,
+    }
+
+    impl NativeCatalogProber for ChangingWitnessProber {
+        fn probe(
+            &self,
+            _profile: NativeProfile,
+            _config: WorkerConfig,
+            _cancel: watch::Receiver<bool>,
+        ) -> Pin<Box<dyn Future<Output = NativeProbeOutcome> + Send + 'static>> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                NativeProbeOutcome {
+                    evidence: CatalogEvidence::Ready(vec![GoLaunchModel {
+                        model: "opencode-go/fixture".into(),
+                        efforts: vec!["default".into()],
+                        default_effort: "default".into(),
+                    }]),
+                    connection_witness: Some(if call == 0 { "a" } else { "b" }.into()),
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn changed_opencode_connection_witness_revokes_ready_without_revision_change() {
+        let base = tempfile::tempdir().unwrap();
+        private_dir(base.path());
+        let data = base.path().join("data");
+        private_dir(&data);
+        let root = base.path().join("root");
+        private_dir(&root);
+        let config = config_for(&data, &root);
+        let profiles = Arc::new(reconcile_profiles(&config));
+        assert_eq!(profiles.len(), 1);
+        let catalogs = Arc::new(Catalogs::new());
+        let mut reports = catalogs.subscribe();
+        reports.borrow_and_update();
+        let prober = Arc::new(ChangingWitnessProber {
+            calls: AtomicUsize::new(0),
+        });
+        let schedule = ProfileSchedule {
+            watch_interval: Duration::from_millis(10),
+            refresh_interval: Duration::from_millis(10),
+            retry_interval: Duration::from_millis(10),
+        };
+        let profiles_for_reconcile = Arc::clone(&profiles);
+        let reconcile: ReconcileProfiles =
+            Arc::new(move |_config, _live| (*profiles_for_reconcile).clone());
+        let (guard, task) = start_native_catalog_inner(
+            Arc::new(NativeCatalogRuntime::new()),
+            config.clone(),
+            catalogs.clone(),
+            prober,
+            schedule,
+            reconcile,
+        );
+        let ready = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let report = reports.borrow_and_update().clone();
+                if let Some(catalog) = &report.go_native_catalog
+                    && let Some(entry) = catalog.entries.first()
+                    && entry.catalog_state
+                        == canterlot_proto::worker::v1::GoCatalogState::Ready as i32
+                {
+                    return catalog.clone();
+                }
+                reports.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("first witness publishes Ready");
+        assert_eq!(ready.entries[0].models.len(), 1);
+        let stale = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let report = reports.borrow_and_update().clone();
+                if let Some(catalog) = &report.go_native_catalog
+                    && let Some(entry) = catalog.entries.first()
+                    && entry.catalog_state
+                        == canterlot_proto::worker::v1::GoCatalogState::Stale as i32
+                {
+                    return catalog.clone();
+                }
+                reports.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("changed connection witness revokes Ready");
+        assert!(stale.entries[0].models.is_empty());
+        drop(guard);
+        let _ = task.await;
     }
 }

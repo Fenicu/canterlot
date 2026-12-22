@@ -494,6 +494,8 @@ pub(super) struct Catalogs {
     report_generation: AtomicU64,
     /// Растёт при каждом изменении нативного снимка (эпоха, запись, снятие).
     go_native_revision: AtomicU64,
+    /// Первичная фоновая сверка эпохи ещё не дала первый полный снимок.
+    go_native_pending: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     report_gate: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -517,6 +519,7 @@ impl Catalogs {
             report_lock: Mutex::new(()),
             report_generation: AtomicU64::new(0),
             go_native_revision: AtomicU64::new(0),
+            go_native_pending: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             report_gate: Mutex::new(None),
         }
@@ -566,6 +569,8 @@ impl Catalogs {
                 .lock()
                 .expect("go native catalog lock");
             *slot = Some((epoch, snapshot));
+            self.go_native_pending
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             self.go_native_revision.fetch_add(1, Ordering::SeqCst);
         }
         self.emit(config);
@@ -594,8 +599,11 @@ impl Catalogs {
             if *active != epoch {
                 return false;
             }
+            let was_pending = self
+                .go_native_pending
+                .swap(false, std::sync::atomic::Ordering::SeqCst);
             if *catalog == snapshot {
-                false
+                was_pending
             } else {
                 *catalog = snapshot;
                 self.go_native_revision.fetch_add(1, Ordering::SeqCst);
@@ -606,6 +614,15 @@ impl Catalogs {
             self.emit(config);
         }
         true
+    }
+
+    /// Можно ли уже отправлять `MachineReport` с нативным снимком этой эпохи:
+    /// до первой полной сверки старый снимок не публикуется, а управляющий
+    /// цикл продолжает обслуживать пульс и команды.
+    pub(super) fn native_report_deliverable(&self) -> bool {
+        !self
+            .go_native_pending
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Жива ли ещё эпоха нативного каталога: проверка для фонового блокирующего
@@ -696,6 +713,8 @@ impl Catalogs {
                 .expect("go native catalog lock");
             if slot.as_ref().is_some_and(|(active, _)| *active == epoch) {
                 *slot = None;
+                self.go_native_pending
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
                 self.go_native_revision.fetch_add(1, Ordering::SeqCst);
                 true
             } else {

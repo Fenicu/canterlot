@@ -3314,7 +3314,7 @@ impl Worker {
         let mut reconciled = false;
         let mut catalog_updates = self.catalogs.subscribe();
         let initial_report = catalog_updates.borrow_and_update().clone();
-        let mut machine_outbound = if pilot {
+        let mut machine_outbound = if pilot && self.catalogs.native_report_deliverable() {
             Some(ControlUp {
                 msg: Some(control_up::Msg::MachineReport(
                     crate::machine::gated_report(
@@ -4032,12 +4032,14 @@ impl Worker {
                 changed = catalog_updates.changed(), if pilot && machine_outbound.is_none() => {
                     changed.map_err(|_| WorkerError::Transport)?;
                     let report = catalog_updates.borrow_and_update().clone();
-                    machine_outbound = Some(ControlUp {
-                        msg: Some(control_up::Msg::MachineReport(crate::machine::gated_report(
-                            report.as_ref().clone(),
-                            &accepted.capabilities,
-                        ))),
-                    });
+                    if self.catalogs.native_report_deliverable() {
+                        machine_outbound = Some(ControlUp {
+                            msg: Some(control_up::Msg::MachineReport(crate::machine::gated_report(
+                                report.as_ref().clone(),
+                                &accepted.capabilities,
+                            ))),
+                        });
+                    }
                 }
                 message = inbound.message(), if commands.len() < 32 && polls.len()<8 => {
                     let message = message.map_err(status_error)?.ok_or(WorkerError::Transport)?;
