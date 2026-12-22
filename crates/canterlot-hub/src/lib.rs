@@ -61,6 +61,7 @@ pub mod limit_display;
 pub mod limit_settings;
 pub mod limit_sources;
 pub mod limits;
+mod limits_boundary;
 pub mod limits_exemption;
 pub mod limits_forecast;
 pub mod machine_info;

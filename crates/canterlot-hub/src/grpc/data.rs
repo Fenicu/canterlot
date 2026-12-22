@@ -91,7 +91,7 @@ impl WorkerData for HubGrpc {
             };
             if !crate::machines::credential_active(&mut *state.pool.acquire().await.map_err(|_| Status::internal("database"))?, machine_id, &authenticated.credential)
                 .await.map_err(|_| Status::internal("database"))? {
-                state.registry.revoke(machine_id, connection_id);
+                state.registry.revoke_serialized(machine_id, connection_id).await;
                 Err(session_log.error(Status::unauthenticated("credential_revoked")))?;
             }
             state.registry.observe_clock(machine_id,hello.machine_time_ms,chrono::Utc::now());
@@ -118,7 +118,16 @@ impl WorkerData for HubGrpc {
                 let message = match next {
                     Ok(ack) => {
                         let Some(ack) = ack else { break; };
-                        let Some(ack) = ack.map_err(|error| session_log.error(state.revoked_by_ingest(machine_id, connection_id, error)))? else { continue; };
+                        let ack = match ack {
+                            Ok(ack) => ack,
+                            Err(error) => {
+                                let error = state
+                                    .revoked_by_ingest(machine_id, connection_id, error)
+                                    .await;
+                                Err(session_log.error(error))?
+                            }
+                        };
+                        let Some(ack) = ack else { continue; };
                         #[cfg(feature = "fault-injection")]
                         if state.faults.ack(&state.pool, machine_id, &ack).await { continue; }
                         yield checked(DataDown { msg: Some(data_down::Msg::SjAck(ack)) })?;

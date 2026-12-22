@@ -2,7 +2,7 @@
 //! через согласованную возможность в одноразовую PostgreSQL и читается обратно
 //! точным запросом источника и запусков.
 
-use crate::support::task3::{connect_with, wire_seed};
+use crate::support::task3::{connect_with, installed_wire_seed};
 use canterlot_hub::{config::HubTimers, go_declarations, testkit};
 use canterlot_proto::go_declarations::{SCHEMA_VERSION, empty_declarations};
 use canterlot_proto::worker::v1::{
@@ -105,7 +105,7 @@ async fn wait_declarations(pool: &PgPool, machine: Uuid) -> TestResult {
 async fn negotiated_machine_report_persists_exact_go_declarations() -> TestResult {
     let pool = testkit::db().await;
     let hub = testkit::spawn_test_hub(pool.clone(), HubTimers::default()).await;
-    let seed = wire_seed(&pool).await;
+    let seed = installed_wire_seed(&pool, &hub).await;
     let client = connect_with(
         &hub,
         &seed,

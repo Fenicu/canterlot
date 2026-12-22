@@ -84,6 +84,15 @@ filter = 'package(canterlot-worker) & binary(it) & test(/^(attachments|claude_co
 test-group = "heavy-e2e"
 slow-timeout = { period = "30s", terminate-after = 8 }
 
+# Полные хабы G1 поднимают в каждом процессе собственный TestHub. Замер на 32 потоках
+# показал до 23 клиентских соединений PostgreSQL на один такой клон при max_connections=640:
+# резервируем по два слота потока на эти бинарники, чтобы одновременно тяжёлых клонов было
+# не больше 16 (около 368 соединений) с запасом для остальных тестов; общий предел потоков
+# и все сроки не меняются.
+[[profile.default.overrides]]
+filter = 'package(canterlot-hub) & (binary(g1_report_generation) | binary(g1_go_recipients) | binary(g1_live_reports) | binary(g1_live_scope) | binary(g1_machine_report_authority) | binary(g1_restart_scope) | binary(g1_control_before_data) | binary(g1_startup_delivery) | binary(g1_control_drain_fairness))'
+threads-required = 2
+
 # Карантин нестабильных тестов. Повтор разрешён только здесь: каждая запись с причиной и строкой
 # в .superpowers/carry/flaky-tests.md. Повтор виден в выводе как TRY n и итоговый FLAKY, молча
 # ничего не перезапускается. Запись помечается строкой с причиной (слово в верхнем регистре, см. выше), её показывает

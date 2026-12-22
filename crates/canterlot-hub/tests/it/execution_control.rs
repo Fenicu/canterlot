@@ -26,6 +26,8 @@ use tonic::{
 };
 use uuid::Uuid;
 
+use crate::support::task3::installed_wire_seed;
+
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
 async fn start(pool: &PgPool, seed: &Seed, state: ExecutionState) -> StartedExecution {
@@ -444,9 +446,6 @@ async fn reconcile_does_not_create_unknown_executions() -> TestResult {
 #[tokio::test]
 async fn dispatch_waits_for_reconciliation() -> TestResult {
     let pool = canterlot_hub::testkit::db().await;
-    let seed = testkit::seed(&pool).await;
-    let run = start(&pool, &seed, ExecutionState::Running).await;
-    let head = input(&pool, &seed).await;
     let hub = testkit::spawn_test_hub(
         pool.clone(),
         HubTimers {
@@ -455,6 +454,9 @@ async fn dispatch_waits_for_reconciliation() -> TestResult {
         },
     )
     .await;
+    let seed = installed_wire_seed(&pool, &hub).await;
+    let run = start(&pool, &seed, ExecutionState::Running).await;
+    let head = input(&pool, &seed).await;
     let endpoint = Endpoint::from_shared(format!("https://{}", hub.addr))?.tls_config(
         ClientTlsConfig::new()
             .ca_certificate(Certificate::from_pem(&hub.pki.ca_pem))
@@ -554,8 +556,8 @@ async fn dispatch_waits_for_reconciliation() -> TestResult {
 #[tokio::test]
 async fn hello_records_alarms_v1_and_drops_unknown_optional_capabilities() -> TestResult {
     let pool = canterlot_hub::testkit::db().await;
-    let seed = testkit::seed(&pool).await;
     let hub = testkit::spawn_test_hub(pool.clone(), HubTimers::default()).await;
+    let seed = installed_wire_seed(&pool, &hub).await;
     let endpoint = Endpoint::from_shared(format!("https://{}", hub.addr))?.tls_config(
         ClientTlsConfig::new()
             .ca_certificate(Certificate::from_pem(&hub.pki.ca_pem))

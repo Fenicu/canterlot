@@ -597,6 +597,7 @@ dependencies = [
  "sha2 0.11.1",
  "sqlx",
  "subtle",
+ "syn 2.0.119",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

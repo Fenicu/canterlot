@@ -121,6 +121,44 @@ pub trait Ingest: Send + Sync {
     ) -> Result<(), Status> {
         Ok(())
     }
+    /// Фиксация отчёта машины в порядке очереди CJ, без загрузки начальных снимков.
+    async fn machine_report_commit(
+        &self,
+        machine_id: Uuid,
+        connection_id: Uuid,
+        report: MachineReport,
+    ) -> Result<(), Status> {
+        self.machine_report(machine_id, connection_id, report).await
+    }
+    /// Начальная выдача снимков после зафиксированного отчёта: может ждать базу
+    /// отдельно от приёма CJ и команд.
+    async fn machine_report_snapshot(
+        &self,
+        _machine_id: Uuid,
+        _connection_id: Uuid,
+    ) -> Result<(), Status> {
+        Ok(())
+    }
+    /// Повтор потерянного под давлением снимка без выбора и без нового опроса.
+    async fn machine_report_snapshot_retry(
+        &self,
+        _machine_id: Uuid,
+        _connection_id: Uuid,
+    ) -> Result<(), Status> {
+        Ok(())
+    }
+    /// Есть ли для этой пары машина-соединение потерянный снимок к повтору.
+    fn machine_report_snapshot_retry_pending(
+        &self,
+        _machine_id: Uuid,
+        _connection_id: Uuid,
+    ) -> bool {
+        false
+    }
+    /// Ожидает ли живое соединение завершения начальной синхронизации отчёта.
+    fn machine_report_snapshot_pending(&self, _machine_id: Uuid, _connection_id: Uuid) -> bool {
+        false
+    }
     async fn machine_metrics(
         &self,
         _machine_id: Uuid,
@@ -130,6 +168,25 @@ pub trait Ingest: Send + Sync {
     }
     async fn limits_report(&self, _machine_id: Uuid, _report: LimitsReport) -> Result<(), Status> {
         Ok(())
+    }
+    async fn limits_report_on_connection(
+        &self,
+        machine_id: Uuid,
+        _connection_id: Uuid,
+        report: LimitsReport,
+    ) -> Result<(), Status> {
+        self.limits_report(machine_id, report).await
+    }
+    /// Применяет отчёт, уже замороженный на управляющем входе до очереди.
+    async fn limits_report_intake_on_connection(
+        &self,
+        machine_id: Uuid,
+        connection_id: Uuid,
+        intake: crate::ingest::LimitsIntake,
+    ) -> Result<(), Status> {
+        let report = intake.report;
+        self.limits_report_on_connection(machine_id, connection_id, report)
+            .await
     }
     async fn machine_watch(&self, _machine_id: Uuid, _watch: MachineWatch) -> Result<(), Status> {
         Ok(())
@@ -198,6 +255,7 @@ pub struct HubGrpc {
 }
 
 const INGEST_BACKLOG: usize = 32;
+const LIMITS_BACKLOG: usize = 32;
 
 #[derive(Clone, Copy)]
 enum LaneKind {
@@ -210,7 +268,6 @@ enum IngestJob {
     Reconcile(ReconcileReport),
     MachineReport(MachineReport),
     MachineMetrics(MachineMetrics),
-    LimitsReport(LimitsReport),
     MachineWatch(MachineWatch),
     LeaseState(LeaseState),
     JobsReport(JobsReport),
@@ -224,13 +281,111 @@ fn volatile(result: Result<(), Status>) {
     }
 }
 
+type LimitsReportKey = Vec<(String, String, String, i32)>;
+
+fn limits_report_key(report: &LimitsReport) -> LimitsReportKey {
+    let mut keys = std::collections::BTreeSet::new();
+    for observation in &report.observations {
+        keys.insert((
+            "observation".to_owned(),
+            observation.provider.clone(),
+            observation.account.clone(),
+            observation.window,
+        ));
+    }
+    for absence in &report.absent {
+        keys.insert((
+            "absent".to_owned(),
+            absence.provider.clone(),
+            absence.account.clone(),
+            absence.window,
+        ));
+    }
+    for plan in &report.plans {
+        keys.insert((
+            "plan".to_owned(),
+            plan.provider.clone(),
+            plan.account.clone(),
+            0,
+        ));
+    }
+    for credential in &report.credentials {
+        keys.insert((
+            "credential".to_owned(),
+            credential.provider.clone(),
+            String::new(),
+            0,
+        ));
+    }
+    for credits in &report.provider_credits {
+        keys.insert((
+            "credits".to_owned(),
+            credits.provider.clone(),
+            String::new(),
+            0,
+        ));
+    }
+    keys.into_iter().collect()
+}
+
+/// Ограниченная очередь отчётов о лимитах: заменяется только отчёт с тем же
+/// набором пар, независимые провайдеры не перезаписывают друг друга.
+struct LimitsSlot {
+    pending: std::sync::Mutex<
+        std::collections::VecDeque<(LimitsReportKey, crate::ingest::LimitsIntake)>,
+    >,
+    wake: mpsc::Sender<()>,
+}
+
+impl LimitsSlot {
+    fn new(wake: mpsc::Sender<()>) -> Self {
+        Self {
+            pending: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            wake,
+        }
+    }
+
+    fn submit(&self, intake: crate::ingest::LimitsIntake) {
+        let key = limits_report_key(&intake.report);
+        {
+            let mut pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((_, existing)) = pending
+                .iter_mut()
+                .find(|(known, existing)| *known == key && existing.binding_compatible(&intake))
+            {
+                *existing = intake;
+            } else if pending.len() < LIMITS_BACKLOG {
+                pending.push_back((key, intake));
+            } else {
+                tracing::warn!(
+                    kind = "limits_backlog_full",
+                    "control lane limits backlog is full; replaceable report dropped"
+                );
+                return;
+            }
+        }
+        let _ = self.wake.try_send(());
+    }
+
+    fn pop(&self) -> Option<crate::ingest::LimitsIntake> {
+        self.pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pop_front()
+            .map(|(_, intake)| intake)
+    }
+}
+
 /// Приём журнала потока в отдельной задаче: подтверждения уходят строго по порядку,
 /// а цикл потока продолжает обслуживать heartbeat и команды.
 struct IngestLane {
     batches: mpsc::Sender<IngestJob>,
     acks: mpsc::Receiver<Result<Option<JournalRangeAck>, Status>>,
     _stop: DropGuard,
-    limits: tokio::sync::watch::Sender<Option<LimitsReport>>,
+    limits: Arc<LimitsSlot>,
     leases: tokio::sync::watch::Sender<Option<LeaseState>>,
 }
 
@@ -244,19 +399,123 @@ impl IngestLane {
     ) -> Self {
         let (batches, mut queue) = mpsc::channel::<IngestJob>(INGEST_BACKLOG);
         let (reply, acks) = mpsc::channel(INGEST_BACKLOG);
-        let (limits, mut latest) = tokio::sync::watch::channel(None);
+        let (wake, mut wake_rx) = mpsc::channel::<()>(1);
+        let limits = Arc::new(LimitsSlot::new(wake));
+        let worker_limits = Arc::clone(&limits);
+        let limits_ingest = Arc::clone(&ingest);
+        let (report_sync, mut report_sync_rx) = mpsc::channel::<()>(1);
+        let snapshot_ingest = Arc::clone(&ingest);
         // Очередь машины — полное состояние: важен только последний снимок.
         let (leases, mut lease_latest) = tokio::sync::watch::channel(None);
         let stop = CancellationToken::new();
+        let snapshot_cancel = stop.clone();
         let cancelled = stop.clone();
+        let limits_cancel = stop.clone();
         tokio::spawn(async move {
-            while let Some(job) = tokio::select! {
-                biased;
-                _ = cancelled.cancelled() => None,
-                records = queue.recv() => records,
-                changed=latest.changed()=>if changed.is_ok(){latest.borrow_and_update().clone().map(IngestJob::LimitsReport)}else{None},
-                changed=lease_latest.changed()=>if changed.is_ok(){lease_latest.borrow_and_update().clone().map(IngestJob::LeaseState)}else{None},
-            } {
+            loop {
+                if let Some(intake) = worker_limits.pop() {
+                    let applied = limits_ingest.limits_report_intake_on_connection(
+                        machine_id,
+                        connection_id,
+                        intake,
+                    );
+                    tokio::select! {
+                        biased;
+                        _ = limits_cancel.cancelled() => break,
+                        _ = applied => {}
+                    }
+                    continue;
+                }
+                tokio::select! {
+                    biased;
+                    _ = limits_cancel.cancelled() => break,
+                    _ = wake_rx.recv() => {}
+                }
+            }
+        });
+        tokio::spawn(async move {
+            let mut retry_tick = tokio::time::interval(std::time::Duration::from_millis(100));
+            retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut next_sync_retry: Option<tokio::time::Instant> = None;
+            let mut sync_backoff = std::time::Duration::from_millis(100);
+            loop {
+                let retry_at = next_sync_retry;
+                tokio::select! {
+                    biased;
+                    _ = snapshot_cancel.cancelled() => break,
+                    request = report_sync_rx.recv() => {
+                        if request.is_none() {
+                            break;
+                        }
+                        while report_sync_rx.try_recv().is_ok() {}
+                        sync_backoff = std::time::Duration::from_millis(100);
+                    }
+                    _ = async move {
+                        match retry_at {
+                            Some(at) => tokio::time::sleep_until(at).await,
+                            None => std::future::pending().await,
+                        }
+                    } => {}
+                    _ = retry_tick.tick() => {
+                        if snapshot_ingest.machine_report_snapshot_retry_pending(machine_id, connection_id) {
+                            let result = tokio::select! {
+                                biased;
+                                _ = snapshot_cancel.cancelled() => break,
+                                result = snapshot_ingest.machine_report_snapshot_retry(machine_id, connection_id) => result,
+                            };
+                            if let Err(error) = result {
+                                tracing::warn!(
+                                    kind = "machine_report_snapshot_retry_failed",
+                                    machine_id = %machine_id,
+                                    error = ?error.code(),
+                                    "machine report snapshot retry failed"
+                                );
+                            }
+                        }
+                        continue;
+                    }
+                }
+                let result = tokio::select! {
+                    biased;
+                    _ = snapshot_cancel.cancelled() => break,
+                    result = snapshot_ingest.machine_report_snapshot(machine_id, connection_id) => result,
+                };
+                match result {
+                    Ok(()) => {
+                        next_sync_retry = None;
+                        sync_backoff = std::time::Duration::from_millis(100);
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            kind = "machine_report_snapshot_failed",
+                            machine_id = %machine_id,
+                            error = ?error.code(),
+                            "machine report snapshot sync failed"
+                        );
+                        if snapshot_ingest
+                            .machine_report_snapshot_pending(machine_id, connection_id)
+                        {
+                            next_sync_retry = Some(tokio::time::Instant::now() + sync_backoff);
+                            sync_backoff =
+                                (sync_backoff * 2).min(std::time::Duration::from_secs(2));
+                        } else {
+                            next_sync_retry = None;
+                        }
+                    }
+                }
+            }
+        });
+        tokio::spawn(async move {
+            loop {
+                let job = tokio::select! {
+                    biased;
+                    _ = cancelled.cancelled() => None,
+                    records = queue.recv() => records,
+                    changed = lease_latest.changed() => if changed.is_ok() { lease_latest.borrow_and_update().clone().map(IngestJob::LeaseState) } else { None },
+                };
+                let Some(job) = job else {
+                    break;
+                };
                 let applied = async {
                     match job {
                         IngestJob::Records(records) => Some(
@@ -273,18 +532,22 @@ impl IngestLane {
                         IngestJob::Reconcile(report) => {
                             Some(ingest.reconcile(machine_id, report).await.map(|()| None))
                         }
-                        // Отчёт машины применяется по порядку; сбой закрывает поток, воркер пришлёт отчёт заново.
-                        IngestJob::MachineReport(report) => ingest
-                            .machine_report(machine_id, connection_id, report)
-                            .await
-                            .err()
-                            .map(Err),
+                        // Отчёт машины фиксируется по порядку CJ; загрузка начальных
+                        // снимков идёт отдельной ограниченной задачей и не держит приём.
+                        IngestJob::MachineReport(report) => {
+                            match ingest
+                                .machine_report_commit(machine_id, connection_id, report)
+                                .await
+                            {
+                                Ok(()) => {
+                                    let _ = report_sync.try_send(());
+                                    None
+                                }
+                                Err(error) => Some(Err(error)),
+                            }
+                        }
                         IngestJob::MachineMetrics(metrics) => {
                             volatile(ingest.machine_metrics(machine_id, metrics).await);
-                            None
-                        }
-                        IngestJob::LimitsReport(report) => {
-                            volatile(ingest.limits_report(machine_id, report).await);
                             None
                         }
                         IngestJob::MachineWatch(watch) => {
@@ -368,8 +631,8 @@ impl IngestLane {
     fn submit_watch(&self, watch: MachineWatch) {
         let _ = self.batches.try_send(IngestJob::MachineWatch(watch));
     }
-    fn submit_limits(&self, report: LimitsReport) {
-        self.limits.send_replace(Some(report));
+    fn submit_limits(&self, intake: crate::ingest::LimitsIntake) {
+        self.limits.submit(intake);
     }
 
     async fn next_ack(&mut self) -> Option<Result<Option<JournalRangeAck>, Status>> {
@@ -530,10 +793,17 @@ impl HubGrpc {
 
     /// Приём заметил отзыв раньше слушателя: сессия помечается отозванной до закрытия потока,
     /// иначе парный поток закончится без `Unauthenticated`.
-    fn revoked_by_ingest(&self, machine_id: Uuid, connection_id: Uuid, status: Status) -> Status {
+    async fn revoked_by_ingest(
+        &self,
+        machine_id: Uuid,
+        connection_id: Uuid,
+        status: Status,
+    ) -> Status {
         if status.code() == tonic::Code::Unauthenticated && status.message() == "credential_revoked"
         {
-            self.registry.revoke(machine_id, connection_id);
+            self.registry
+                .revoke_serialized(machine_id, connection_id)
+                .await;
         }
         status
     }
@@ -621,7 +891,8 @@ impl HubGrpc {
         }
         let Some(session) = self
             .registry
-            .register(machine_id, connection_id, credential)
+            .register_serialized(machine_id, connection_id, credential)
+            .await
         else {
             let _ = tx.rollback().await;
             return Ok(Err(rejection(RejectReason::IdentityInUse)));

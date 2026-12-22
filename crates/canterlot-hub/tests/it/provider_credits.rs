@@ -42,10 +42,9 @@ fn resets(count: u32, expires: &[DateTime<Utc>]) -> ProviderCredits {
 #[tokio::test]
 async fn a_limits_report_reaches_the_stored_credits() -> TestResult {
     let pool = canterlot_hub::testkit::db().await;
-    let seed = ingest_support::wire_seed(&pool).await;
-    testkit::offer_provider(&pool, seed.machine_id, "codex").await;
     let hub = testkit::spawn_test_hub(pool.clone(), HubTimers::default()).await;
-    let client = ingest_support::connect_with(
+    let seed = ingest_support::installed_wire_seed(&pool, &hub).await;
+    let mut client = ingest_support::connect_with(
         &hub,
         &seed,
         Uuid::now_v7(),
@@ -53,6 +52,10 @@ async fn a_limits_report_reaches_the_stored_credits() -> TestResult {
         Utc::now().timestamp_millis() as u64,
     )
     .await;
+    let mut catalog = ingest_support::report();
+    catalog.harnesses[0].harness = "codex".into();
+    catalog.harnesses[0].provider = "codex".into();
+    client.confirm_catalog(catalog).await;
     let expires = at(Duration::days(5));
     client
         .tx

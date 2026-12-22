@@ -578,15 +578,6 @@ pub(crate) async fn record_transport_reply(
     }
     if published {
         crate::scheduler::notify_pool(pool);
-        if let Err(error) =
-            crate::limits::push_limits_snapshot(pool, registry, "opencode", &result.account).await
-        {
-            tracing::warn!(
-                kind = "limits_snapshot_push_failed",
-                reason = %crate::dberr::describe(&error),
-                "poll limits snapshot push failed"
-            );
-        }
     }
     Ok(())
 }
