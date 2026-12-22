@@ -999,6 +999,7 @@ fn pilot_records_roundtrip() {
         }],
 
         go_declarations: None,
+        go_native_catalog: None,
     };
     let metrics = MachineMetrics {
         machine_time_ms: 123456,

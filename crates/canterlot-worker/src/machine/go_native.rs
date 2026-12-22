@@ -185,7 +185,7 @@ pub fn reconcile_profiles(config: &WorkerConfig) -> Vec<NativeProfile> {
                 }
         });
         let existing_binding = if same_binding {
-            existing.and_then(|record| Some((record.root_dev, record.root_ino)))
+            existing.map(|record| (record.root_dev, record.root_ino))
         } else {
             None
         };

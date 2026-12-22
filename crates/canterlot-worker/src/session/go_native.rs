@@ -540,8 +540,7 @@ usage_source = "main"
         .await
         .expect("native catalog start");
 
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let ready = tokio::time::timeout_at(deadline, async {
+        let ready = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let report = reports.borrow_and_update().clone();
                 if let Some(catalog) = &report.go_native_catalog {
@@ -565,7 +564,7 @@ usage_source = "main"
         tokio::time::timeout(Duration::from_secs(5), prober.second_started.notified())
             .await
             .expect("metadata change triggered second probe");
-        let invalidated = tokio::time::timeout_at(deadline, async {
+        let invalidated = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let report = reports.borrow_and_update().clone();
                 if let Some(catalog) = &report.go_native_catalog {

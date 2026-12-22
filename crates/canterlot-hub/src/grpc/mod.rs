@@ -263,6 +263,9 @@ enum LaneKind {
     Sj,
 }
 
+// Добавочное поле 15 увеличило MachineReport до порога lint'а; вариант остаётся
+// тем же значением без бокса, чтобы не менять маршрутизацию очереди приёма.
+#[allow(clippy::large_enum_variant)]
 enum IngestJob {
     Records(JournalRecords),
     Reconcile(ReconcileReport),
