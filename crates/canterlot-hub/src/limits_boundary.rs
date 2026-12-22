@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::{
     limits::{self, ProviderLimits, Window, legacy_go_awaiting_status, legacy_go_snapshot_ready},
-    session::{LegacyControlChannel, Registry},
+    session::{LegacyControlChannel, LimitsSnapshotDecision, Registry},
 };
 
 /// Описание старого кадра лимитов для финальной проверки перед выдачей.
@@ -178,22 +178,14 @@ pub(crate) async fn push_limits_snapshot(
         let machines = limits::offering_machines(&mut conn, provider, account).await?;
         let mut recipients = Vec::new();
         for machine in machines {
-            let Some(channel) = registry.legacy_control_channel(machine) else {
-                continue;
-            };
             #[cfg(feature = "testkit")]
             registry
                 .testkit_pause_at_limits_snapshot_decision(machine, provider, account)
                 .await;
-            if channel.report_sync_pending {
-                registry.mark_report_pair_dirty(
-                    machine,
-                    channel.connection_id,
-                    channel.report_generation,
-                    provider,
-                    account,
-                );
-            }
+            let channel = match registry.decide_limits_snapshot(machine, provider, account) {
+                LimitsSnapshotDecision::Publish(channel) => channel,
+                LimitsSnapshotDecision::Deferred | LimitsSnapshotDecision::Skip => continue,
+            };
             if limits::legacy_limits_address_allowed(
                 &mut conn, machine, provider, account, &channel,
             )

@@ -299,6 +299,13 @@ pub(crate) enum SnapshotLoad {
     Stale,
 }
 
+#[derive(Clone)]
+pub(crate) enum LimitsSnapshotDecision {
+    Publish(LegacyControlChannel),
+    Deferred,
+    Skip,
+}
+
 impl SessionEntry {
     fn legacy_scope_matches(&self, account: &str) -> bool {
         self.report_scopes.as_ref().is_some_and(|scopes| {
@@ -1018,36 +1025,38 @@ impl Registry {
         })
     }
 
-    /// Отмечает пару изменённой во время синхронизации этого поколения. Возвращает
-    /// истину только для живого ожидающего соединения, чья область держит пару.
-    pub(crate) fn mark_report_pair_dirty(
+    /// Единое решение о публикации старого снимка по паре для машины: под
+    /// замком реестра обновляет доступность и смотрит текущую запись. Пока
+    /// идёт синхронизация, пара получает новый номер изменения и отправка
+    /// откладывается до перечитывания; после неё возвращается живой канал.
+    pub(crate) fn decide_limits_snapshot(
         &self,
         machine_id: Uuid,
-        connection_id: Uuid,
-        expected_generation: u64,
         provider: &str,
         account: &str,
-    ) -> bool {
+    ) -> LimitsSnapshotDecision {
         let mut entries = self.entries.lock().expect("session registry lock");
-        let Some(entry) = entries.get_mut(&machine_id).filter(|entry| {
-            entry.info.connection_id == connection_id
-                && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
-                && !entry.cancel.is_cancelled()
-        }) else {
-            return false;
+        let Some(entry) = entries.get_mut(&machine_id) else {
+            return LimitsSnapshotDecision::Skip;
         };
-        if entry.report_generation != expected_generation
-            || !entry.report_sync_pending
+        if entry.revoked.load(std::sync::atomic::Ordering::SeqCst) || entry.cancel.is_cancelled() {
+            return LimitsSnapshotDecision::Skip;
+        }
+        let availability = self.refresh(entry);
+        if availability == Availability::Unavailable
             || !entry.entry_scope_contains(provider, account)
         {
-            return false;
+            return LimitsSnapshotDecision::Skip;
         }
-        entry.report_dirty_next = entry.report_dirty_next.saturating_add(1);
-        let revision = entry.report_dirty_next;
-        entry
-            .report_dirty_pairs
-            .insert((provider.to_owned(), account.to_owned()), revision);
-        true
+        if entry.report_sync_pending {
+            entry.report_dirty_next = entry.report_dirty_next.saturating_add(1);
+            let revision = entry.report_dirty_next;
+            entry
+                .report_dirty_pairs
+                .insert((provider.to_owned(), account.to_owned()), revision);
+            return LimitsSnapshotDecision::Deferred;
+        }
+        LimitsSnapshotDecision::Publish(self.legacy_channel(entry, availability))
     }
 
     /// Текущий номер изменения пары до её чтения для синхронизации.
