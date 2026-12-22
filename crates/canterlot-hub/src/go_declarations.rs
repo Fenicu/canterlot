@@ -951,6 +951,7 @@ pub async fn load_current_native_catalog_in_tx(
         return Ok(None);
     };
     if after.report_generation != before.report_generation
+        || after.incarnation != before.incarnation
         || !canterlot_proto::go_native_catalog::valid_native_catalog(&after.catalog)
     {
         return Ok(None);
@@ -960,8 +961,10 @@ pub async fn load_current_native_catalog_in_tx(
 
 /// Разрешить один профиль нативного снимка в описательного кандидата: только
 /// при готовности и нативного профиля, и его источника v1 из того же живого
-/// отчёта. Идентификаторы и ревизии native и source возвращаются раздельно, без
-/// подмены равенства v1, прав запуска или оплаты.
+/// отчёта. Возвращает также регистрационный ключ серверного воплощения
+/// соединения, чтобы предпросмотр не путал повторно присланный UUID с прежним
+/// соединением. Идентификаторы и ревизии native и source раздельны, без подмены
+/// равенства v1, прав запуска или оплаты.
 pub async fn resolve_native_candidate_in_tx(
     conn: &mut PgConnection,
     registry: &Registry,
@@ -971,6 +974,30 @@ pub async fn resolve_native_candidate_in_tx(
     restore_generation: Uuid,
     profile_name: &str,
 ) -> Result<Option<NativeCatalogCandidate>, sqlx::Error> {
+    Ok(resolve_native_candidate_with_incarnation_in_tx(
+        conn,
+        registry,
+        owner_id,
+        machine_id,
+        connection_id,
+        restore_generation,
+        profile_name,
+    )
+    .await?
+    .map(|(candidate, _)| candidate))
+}
+
+/// То же разрешение с точным серверным воплощением соединения (регистрационным
+/// ключом реестра), согласованным с обоими снимками вокруг SQL-проверок.
+pub(crate) async fn resolve_native_candidate_with_incarnation_in_tx(
+    conn: &mut PgConnection,
+    registry: &Registry,
+    owner_id: Uuid,
+    machine_id: Uuid,
+    connection_id: Uuid,
+    restore_generation: Uuid,
+    profile_name: &str,
+) -> Result<Option<(NativeCatalogCandidate, Uuid)>, sqlx::Error> {
     let Some(before) =
         registry.native_catalog_snapshot(owner_id, machine_id, connection_id, restore_generation)
     else {
@@ -1039,7 +1066,10 @@ pub async fn resolve_native_candidate_in_tx(
     else {
         return Ok(None);
     };
-    if after.report_generation != before.report_generation || after.sources != before.sources {
+    if after.report_generation != before.report_generation
+        || after.incarnation != before.incarnation
+        || after.sources != before.sources
+    {
         return Ok(None);
     }
     let Some(after_entry) = after
@@ -1064,25 +1094,28 @@ pub async fn resolve_native_candidate_in_tx(
     ) else {
         return Ok(None);
     };
-    Ok(Some(NativeCatalogCandidate {
-        profile_name: entry.profile_name,
-        harness: entry.harness,
-        native_profile_id,
-        native_revision,
-        usage_source: entry.usage_source,
-        source_profile_id: source.profile_id,
-        source_binding_revision: source.binding_revision,
-        account_revision: source.account_revision,
-        models: entry
-            .models
-            .iter()
-            .map(|model| GoLaunchModel {
-                model: model.model.clone(),
-                efforts: model.efforts.clone(),
-                default_effort: model.default_effort.clone(),
-            })
-            .collect(),
-    }))
+    Ok(Some((
+        NativeCatalogCandidate {
+            profile_name: entry.profile_name,
+            harness: entry.harness,
+            native_profile_id,
+            native_revision,
+            usage_source: entry.usage_source,
+            source_profile_id: source.profile_id,
+            source_binding_revision: source.binding_revision,
+            account_revision: source.account_revision,
+            models: entry
+                .models
+                .iter()
+                .map(|model| GoLaunchModel {
+                    model: model.model.clone(),
+                    efforts: model.efforts.clone(),
+                    default_effort: model.default_effort.clone(),
+                })
+                .collect(),
+        },
+        before.incarnation,
+    )))
 }
 
 #[derive(sqlx::FromRow)]

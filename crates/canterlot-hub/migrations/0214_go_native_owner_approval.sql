@@ -2,54 +2,40 @@
 -- явные решения владельца. Таблицы только добавляются: объявления v1, история,
 -- снимки опроса и старые ключи не переписываются, автоматического одобрения нет.
 
--- Строка помнит последнее действующее состояние пары, наблюдённое в
--- зафиксированном отчёте машины. Поколение растёт только при явной смене
--- личности или отключении владельцем; одинаковый отчёт его не двигает.
+-- Строка помнит последнюю известную личность пары и её состояние: готова,
+-- ожидает доказательств или отозвана. Поколение растёт только при смене
+-- личности, явной инвалидации, отключении владельцем или смене восстановления;
+-- одинаковый отчёт и временное отсутствие доказательств его не двигают.
 create table go_native_pair_generations (
   owner_id uuid not null references owners(id) on delete cascade,
   machine_id uuid not null references machines(id) on delete cascade,
   harness text not null check (harness in ('pi', 'opencode')),
   profile_name text not null check (profile_name ~ '^[a-z0-9-]{1,40}$'),
   generation bigint not null default 1 check (generation > 0),
-  effective boolean not null default false,
-  native_profile_id uuid,
-  native_revision uuid,
-  usage_source text check (
-    usage_source is null or usage_source ~ '^[a-z0-9-]{1,40}$'
-  ),
-  source_profile_id uuid,
-  source_binding_revision uuid,
-  account_revision bigint check (account_revision is null or account_revision > 0),
+  state text not null check (state in ('ready', 'uncertain', 'invalid')),
+  restore_generation uuid not null,
+  native_profile_id uuid not null,
+  native_revision uuid not null,
+  usage_source text not null check (usage_source ~ '^[a-z0-9-]{1,40}$'),
+  source_profile_id uuid not null,
+  source_binding_revision uuid not null,
+  account_revision bigint not null check (account_revision > 0),
   updated_at timestamptz not null default clock_timestamp(),
-  primary key (owner_id, machine_id, harness, profile_name),
-  check (
-    (effective
-      and native_profile_id is not null
-      and native_revision is not null
-      and usage_source is not null
-      and source_profile_id is not null
-      and source_binding_revision is not null
-      and account_revision is not null)
-    or
-    (not effective
-      and native_profile_id is null
-      and native_revision is null
-      and usage_source is null
-      and source_profile_id is null
-      and source_binding_revision is null
-      and account_revision is null)
-  )
+  primary key (owner_id, machine_id, harness, profile_name)
 );
 
 -- Одно явное решение владельца и его необратимая квитанция для точного повтора.
--- `attempt_floor` — последняя начатая попытка опроса на момент решения, включая
--- ещё не получившую ответ. Повтор доставки не двигает эту границу; отозванная
--- строка остаётся только историей и не даёт допуска.
+-- Решение хранит закрепления пары и поколение независимо от управляющего
+-- соединения; `control_id` и `control_incarnation` нужны только для точного
+-- повтора исходного запроса предпросмотра. `attempt_floor` — последняя начатая
+-- попытка опроса на момент решения, включая ещё не получившую ответ; повторная
+-- доставка не двигает границу, а отозванная строка остаётся историей без допуска.
 create table go_native_owner_approvals (
   request_id uuid primary key,
   owner_id uuid not null references owners(id) on delete cascade,
   machine_id uuid not null references machines(id) on delete cascade,
   control_id uuid not null,
+  control_incarnation uuid not null,
   restore_generation uuid not null,
   harness text not null check (harness in ('pi', 'opencode')),
   profile_name text not null check (profile_name ~ '^[a-z0-9-]{1,40}$'),

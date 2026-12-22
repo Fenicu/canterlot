@@ -462,13 +462,16 @@ pub async fn apply_report_with_origin(
                 .collect(),
             _ => Vec::new(),
         };
-    if origin_connection_id.is_some() && restore_generation.is_some() {
+    if origin_connection_id.is_some()
+        && let Some(restore_generation) = restore_generation
+    {
         // Поколения одобрения запираются до пар опроса: тот же порядок, что у
         // подтверждения владельцем и отключения пары.
         crate::go_native_approval::reconcile_pairs_in_tx(
             &mut *conn,
             owner_id,
             machine_id,
+            restore_generation,
             native_catalog_in_tx.as_ref(),
             &effective_sources,
             now,

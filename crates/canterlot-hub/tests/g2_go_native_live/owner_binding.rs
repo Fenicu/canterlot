@@ -140,3 +140,6 @@ mod owner_approval_extra;
 
 #[path = "owner_approval_continuity.rs"]
 mod owner_approval_continuity;
+
+#[path = "owner_approval_pending.rs"]
+mod owner_approval_pending;

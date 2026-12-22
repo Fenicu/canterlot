@@ -1,10 +1,11 @@
 //! Внутренняя граница явного решения владельца для нативного профиля Go.
 //!
 //! Модуль только называет проверенную пару «нативный профиль — источник опроса»
-//! и хранит решение владельца. Он не запускает профиль, не опрашивает провайдера,
-//! не меняет права, тарификацию, старый канал и расписание. Допуск здесь — лишь
-//! `Unapproved` или `AwaitingFreshPoll`: успешность будущих опросов и свежесть
-//! проверяет следующий шаг.
+//! и хранит согласие владельца независимо от управляющего соединения. Он не
+//! запускает профиль, не опрашивает провайдера, не меняет права, тарификацию,
+//! старый канал и расписание. Допуск здесь — лишь `Unapproved` или
+//! `AwaitingFreshPoll`: успешность будущих опросов и свежесть проверяет
+//! следующий шаг.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -28,22 +29,42 @@ pub struct Scope {
     pub restore: Uuid,
 }
 
-/// Точные закрепления решения владельца. Планарная структура держит все поля
-/// непрозрачного предпросмотра и одновременно служит сравнением для повтора.
+/// Последняя известная личность пары: нативный профиль, его ревизия и точные
+/// закрепления независимого источника опроса.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct PairBinding {
-    owner: Uuid,
-    machine: Uuid,
-    control: Uuid,
-    restore: Uuid,
-    harness: String,
-    profile_name: String,
+struct IdentityPins {
     native_profile_id: Uuid,
     native_revision: Uuid,
     usage_source: String,
     source_profile_id: Uuid,
     source_binding_revision: Uuid,
     account_revision: i64,
+}
+
+impl IdentityPins {
+    fn matches_candidate(&self, candidate: &NativeCatalogCandidate) -> bool {
+        self.native_profile_id == candidate.native_profile_id
+            && self.native_revision == candidate.native_revision
+            && self.usage_source == candidate.usage_source
+            && self.source_profile_id == candidate.source_profile_id
+            && self.source_binding_revision == candidate.source_binding_revision
+            && self.account_revision == candidate.account_revision
+    }
+}
+
+/// Точные закрепления предпросмотра и решения. Воплощение регистрационного
+/// ключа серверного соединения входит в предпросмотр и точный повтор запроса,
+/// но не в живое согласие: оно переживает обычное переподключение.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PairBinding {
+    owner: Uuid,
+    machine: Uuid,
+    control: Uuid,
+    control_incarnation: Uuid,
+    restore: Uuid,
+    harness: String,
+    profile_name: String,
+    pins: IdentityPins,
     pair_generation: i64,
 }
 
@@ -59,14 +80,15 @@ impl PairBinding {
 
     fn validate(&self) -> bool {
         valid_scope(self.scope())
+            && !self.control_incarnation.is_nil()
             && matches!(self.harness.as_str(), "pi" | "opencode")
             && valid_account(&self.profile_name)
-            && valid_account(&self.usage_source)
-            && !self.native_profile_id.is_nil()
-            && !self.native_revision.is_nil()
-            && !self.source_profile_id.is_nil()
-            && !self.source_binding_revision.is_nil()
-            && self.account_revision > 0
+            && valid_account(&self.pins.usage_source)
+            && !self.pins.native_profile_id.is_nil()
+            && !self.pins.native_revision.is_nil()
+            && !self.pins.source_profile_id.is_nil()
+            && !self.pins.source_binding_revision.is_nil()
+            && self.pins.account_revision > 0
             && self.pair_generation > 0
     }
 }
@@ -109,8 +131,13 @@ pub enum ApprovalError {
     Db(#[from] sqlx::Error),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct EffectivePins {
+#[derive(Clone, Debug, sqlx::FromRow)]
+struct GenerationRow {
+    harness: String,
+    profile_name: String,
+    generation: i64,
+    state: String,
+    restore_generation: Uuid,
     native_profile_id: Uuid,
     native_revision: Uuid,
     usage_source: String,
@@ -119,52 +146,37 @@ struct EffectivePins {
     account_revision: i64,
 }
 
-#[derive(Clone, Debug, sqlx::FromRow)]
-struct GenerationRow {
-    generation: i64,
-    effective: bool,
-    native_profile_id: Option<Uuid>,
-    native_revision: Option<Uuid>,
-    usage_source: Option<String>,
-    source_profile_id: Option<Uuid>,
-    source_binding_revision: Option<Uuid>,
-    account_revision: Option<i64>,
-}
-
 impl GenerationRow {
+    fn pins(&self) -> IdentityPins {
+        IdentityPins {
+            native_profile_id: self.native_profile_id,
+            native_revision: self.native_revision,
+            usage_source: self.usage_source.clone(),
+            source_profile_id: self.source_profile_id,
+            source_binding_revision: self.source_binding_revision,
+            account_revision: self.account_revision,
+        }
+    }
+
+    fn matches_pins(&self, pins: &IdentityPins) -> bool {
+        self.native_profile_id == pins.native_profile_id
+            && self.native_revision == pins.native_revision
+            && self.usage_source == pins.usage_source
+            && self.source_profile_id == pins.source_profile_id
+            && self.source_binding_revision == pins.source_binding_revision
+            && self.account_revision == pins.account_revision
+    }
+
     fn matches_candidate(&self, candidate: &NativeCatalogCandidate) -> bool {
-        self.effective
-            && self.native_profile_id == Some(candidate.native_profile_id)
-            && self.native_revision == Some(candidate.native_revision)
-            && self.usage_source.as_deref() == Some(candidate.usage_source.as_str())
-            && self.source_profile_id == Some(candidate.source_profile_id)
-            && self.source_binding_revision == Some(candidate.source_binding_revision)
-            && self.account_revision == Some(candidate.account_revision)
+        self.state == "ready" && self.pins().matches_candidate(candidate)
     }
 
     fn matches_binding(&self, binding: &PairBinding) -> bool {
-        self.effective
-            && self.native_profile_id == Some(binding.native_profile_id)
-            && self.native_revision == Some(binding.native_revision)
-            && self.usage_source.as_deref() == Some(binding.usage_source.as_str())
-            && self.source_profile_id == Some(binding.source_profile_id)
-            && self.source_binding_revision == Some(binding.source_binding_revision)
-            && self.account_revision == Some(binding.account_revision)
-    }
-
-    fn matches_pins(&self, pins: Option<&EffectivePins>) -> bool {
-        match pins {
-            None => !self.effective,
-            Some(pins) => {
-                self.effective
-                    && self.native_profile_id == Some(pins.native_profile_id)
-                    && self.native_revision == Some(pins.native_revision)
-                    && self.usage_source.as_deref() == Some(pins.usage_source.as_str())
-                    && self.source_profile_id == Some(pins.source_profile_id)
-                    && self.source_binding_revision == Some(pins.source_binding_revision)
-                    && self.account_revision == Some(pins.account_revision)
-            }
-        }
+        self.state == "ready"
+            && self.restore_generation == binding.restore
+            && self.harness == binding.harness
+            && self.profile_name == binding.profile_name
+            && self.matches_pins(&binding.pins)
     }
 }
 
@@ -174,6 +186,7 @@ struct ApprovalRow {
     owner_id: Uuid,
     machine_id: Uuid,
     control_id: Uuid,
+    control_incarnation: Uuid,
     restore_generation: Uuid,
     harness: String,
     profile_name: String,
@@ -188,19 +201,36 @@ struct ApprovalRow {
 }
 
 impl ApprovalRow {
+    fn pins(&self) -> IdentityPins {
+        IdentityPins {
+            native_profile_id: self.native_profile_id,
+            native_revision: self.native_revision,
+            usage_source: self.usage_source.clone(),
+            source_profile_id: self.source_profile_id,
+            source_binding_revision: self.source_binding_revision,
+            account_revision: self.account_revision,
+        }
+    }
+
     fn matches_binding(&self, binding: &PairBinding) -> bool {
         self.owner_id == binding.owner
             && self.machine_id == binding.machine
             && self.control_id == binding.control
+            && self.control_incarnation == binding.control_incarnation
             && self.restore_generation == binding.restore
             && self.harness == binding.harness
             && self.profile_name == binding.profile_name
-            && self.native_profile_id == binding.native_profile_id
-            && self.native_revision == binding.native_revision
-            && self.usage_source == binding.usage_source
-            && self.source_profile_id == binding.source_profile_id
-            && self.source_binding_revision == binding.source_binding_revision
-            && self.account_revision == binding.account_revision
+            && self.pins() == binding.pins
+            && self.pair_generation == binding.pair_generation
+    }
+
+    fn matches_live_binding(&self, binding: &PairBinding) -> bool {
+        self.owner_id == binding.owner
+            && self.machine_id == binding.machine
+            && self.restore_generation == binding.restore
+            && self.harness == binding.harness
+            && self.profile_name == binding.profile_name
+            && self.pins() == binding.pins
             && self.pair_generation == binding.pair_generation
     }
 
@@ -214,6 +244,12 @@ impl ApprovalRow {
     }
 }
 
+enum DesiredEntry {
+    Ready(IdentityPins),
+    Uncertain(IdentityPins),
+    Invalid,
+}
+
 fn valid_scope(scope: Scope) -> bool {
     !scope.owner.is_nil()
         && !scope.machine.is_nil()
@@ -223,6 +259,7 @@ fn valid_scope(scope: Scope) -> bool {
 
 fn binding_from_candidate(
     scope: Scope,
+    control_incarnation: Uuid,
     candidate: &NativeCatalogCandidate,
     pair_generation: i64,
 ) -> Option<PairBinding> {
@@ -230,30 +267,33 @@ fn binding_from_candidate(
         owner: scope.owner,
         machine: scope.machine,
         control: scope.control,
+        control_incarnation,
         restore: scope.restore,
         harness: candidate.harness.clone(),
         profile_name: candidate.profile_name.clone(),
-        native_profile_id: candidate.native_profile_id,
-        native_revision: candidate.native_revision,
-        usage_source: candidate.usage_source.clone(),
-        source_profile_id: candidate.source_profile_id,
-        source_binding_revision: candidate.source_binding_revision,
-        account_revision: candidate.account_revision,
+        pins: IdentityPins {
+            native_profile_id: candidate.native_profile_id,
+            native_revision: candidate.native_revision,
+            usage_source: candidate.usage_source.clone(),
+            source_profile_id: candidate.source_profile_id,
+            source_binding_revision: candidate.source_binding_revision,
+            account_revision: candidate.account_revision,
+        },
         pair_generation,
     };
     binding.validate().then_some(binding)
 }
 
-async fn resolve_live_candidate(
+async fn resolve_live_candidate_with_incarnation(
     conn: &mut PgConnection,
     registry: &Registry,
     scope: Scope,
     profile: &str,
-) -> Result<Option<NativeCatalogCandidate>, sqlx::Error> {
+) -> Result<Option<(NativeCatalogCandidate, Uuid)>, sqlx::Error> {
     if !valid_scope(scope) || !valid_account(profile) {
         return Ok(None);
     }
-    go_declarations::resolve_native_candidate_in_tx(
+    go_declarations::resolve_native_candidate_with_incarnation_in_tx(
         conn,
         registry,
         scope.owner,
@@ -265,6 +305,35 @@ async fn resolve_live_candidate(
     .await
 }
 
+async fn validate_live_preview(
+    conn: &mut PgConnection,
+    registry: &Registry,
+    binding: &PairBinding,
+) -> Result<bool, sqlx::Error> {
+    let Some((candidate, incarnation)) = resolve_live_candidate_with_incarnation(
+        conn,
+        registry,
+        binding.scope(),
+        &binding.profile_name,
+    )
+    .await?
+    else {
+        return Ok(false);
+    };
+    Ok(binding_from_candidate(
+        binding.scope(),
+        incarnation,
+        &candidate,
+        binding.pair_generation,
+    )
+    .is_some_and(|live| live == *binding))
+}
+
+fn generation_columns() -> &'static str {
+    "harness, profile_name, generation, state, restore_generation, native_profile_id,
+     native_revision, usage_source, source_profile_id, source_binding_revision, account_revision"
+}
+
 async fn load_generation(
     conn: &mut PgConnection,
     owner_id: Uuid,
@@ -273,36 +342,115 @@ async fn load_generation(
     profile_name: &str,
     for_update: bool,
 ) -> Result<Option<GenerationRow>, sqlx::Error> {
-    if for_update {
-        sqlx::query_as::<_, GenerationRow>(
-            "select generation, effective, native_profile_id, native_revision,
-                    usage_source, source_profile_id, source_binding_revision,
-                    account_revision
-               from go_native_pair_generations
-              where owner_id=$1 and machine_id=$2 and harness=$3 and profile_name=$4
-              for update",
+    let columns = generation_columns();
+    let sql = if for_update {
+        format!(
+            "select {columns} from go_native_pair_generations
+              where owner_id=$1 and machine_id=$2 and harness=$3 and profile_name=$4 for update"
         )
-        .bind(owner_id)
-        .bind(machine_id)
-        .bind(harness)
-        .bind(profile_name)
-        .fetch_optional(&mut *conn)
-        .await
     } else {
-        sqlx::query_as::<_, GenerationRow>(
-            "select generation, effective, native_profile_id, native_revision,
-                    usage_source, source_profile_id, source_binding_revision,
-                    account_revision
-               from go_native_pair_generations
-              where owner_id=$1 and machine_id=$2 and harness=$3 and profile_name=$4",
+        format!(
+            "select {columns} from go_native_pair_generations
+              where owner_id=$1 and machine_id=$2 and harness=$3 and profile_name=$4"
         )
+    };
+    sqlx::query_as::<_, GenerationRow>(sqlx::AssertSqlSafe(sql))
         .bind(owner_id)
         .bind(machine_id)
         .bind(harness)
         .bind(profile_name)
         .fetch_optional(&mut *conn)
         .await
-    }
+}
+
+async fn load_generations_for_update(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    machine_id: Uuid,
+) -> Result<BTreeMap<(String, String), GenerationRow>, sqlx::Error> {
+    let columns = generation_columns();
+    let sql = format!(
+        "select {columns} from go_native_pair_generations
+          where owner_id=$1 and machine_id=$2 order by harness, profile_name for update"
+    );
+    let rows = sqlx::query_as::<_, GenerationRow>(sqlx::AssertSqlSafe(sql))
+        .bind(owner_id)
+        .bind(machine_id)
+        .fetch_all(&mut *conn)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| ((row.harness.clone(), row.profile_name.clone()), row))
+        .collect())
+}
+
+async fn insert_generation(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    machine_id: Uuid,
+    key: &(String, String),
+    row: &GenerationRow,
+    now: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "insert into go_native_pair_generations
+           (owner_id, machine_id, harness, profile_name, generation, state,
+            restore_generation, native_profile_id, native_revision, usage_source,
+            source_profile_id, source_binding_revision, account_revision, updated_at)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+    )
+    .bind(owner_id)
+    .bind(machine_id)
+    .bind(&key.0)
+    .bind(&key.1)
+    .bind(row.generation)
+    .bind(&row.state)
+    .bind(row.restore_generation)
+    .bind(row.native_profile_id)
+    .bind(row.native_revision)
+    .bind(&row.usage_source)
+    .bind(row.source_profile_id)
+    .bind(row.source_binding_revision)
+    .bind(row.account_revision)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+async fn update_generation(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    machine_id: Uuid,
+    key: &(String, String),
+    row: &GenerationRow,
+    now: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "update go_native_pair_generations
+            set generation=$5, state=$6, restore_generation=$7,
+                native_profile_id=$8, native_revision=$9, usage_source=$10,
+                source_profile_id=$11, source_binding_revision=$12,
+                account_revision=$13, updated_at=$14
+          where owner_id=$1 and machine_id=$2 and harness=$3 and profile_name=$4",
+    )
+    .bind(owner_id)
+    .bind(machine_id)
+    .bind(&key.0)
+    .bind(&key.1)
+    .bind(row.generation)
+    .bind(&row.state)
+    .bind(row.restore_generation)
+    .bind(row.native_profile_id)
+    .bind(row.native_revision)
+    .bind(&row.usage_source)
+    .bind(row.source_profile_id)
+    .bind(row.source_binding_revision)
+    .bind(row.account_revision)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
 }
 
 async fn load_approval_by_request(
@@ -310,10 +458,10 @@ async fn load_approval_by_request(
     request_id: Uuid,
 ) -> Result<Option<ApprovalRow>, sqlx::Error> {
     sqlx::query_as::<_, ApprovalRow>(
-        "select request_id, owner_id, machine_id, control_id, restore_generation,
-                harness, profile_name, native_profile_id, native_revision, usage_source,
-                source_profile_id, source_binding_revision, account_revision,
-                pair_generation, attempt_floor
+        "select request_id, owner_id, machine_id, control_id, control_incarnation,
+                restore_generation, harness, profile_name, native_profile_id,
+                native_revision, usage_source, source_profile_id,
+                source_binding_revision, account_revision, pair_generation, attempt_floor
            from go_native_owner_approvals
           where request_id=$1",
     )
@@ -330,10 +478,10 @@ async fn load_active_approval(
     profile_name: &str,
 ) -> Result<Option<ApprovalRow>, sqlx::Error> {
     sqlx::query_as::<_, ApprovalRow>(
-        "select request_id, owner_id, machine_id, control_id, restore_generation,
-                harness, profile_name, native_profile_id, native_revision, usage_source,
-                source_profile_id, source_binding_revision, account_revision,
-                pair_generation, attempt_floor
+        "select request_id, owner_id, machine_id, control_id, control_incarnation,
+                restore_generation, harness, profile_name, native_profile_id,
+                native_revision, usage_source, source_profile_id,
+                source_binding_revision, account_revision, pair_generation, attempt_floor
            from go_native_owner_approvals
           where owner_id=$1 and machine_id=$2 and harness=$3 and profile_name=$4
             and state='active'",
@@ -390,14 +538,11 @@ async fn transaction_now_in_tx(conn: &mut PgConnection) -> Result<DateTime<Utc>,
         .await
 }
 
-fn effective_pins(
+fn pins_from_entry(
     entry: &GoNativeCatalogEntry,
-    sources: &[EffectiveNativeSource],
-) -> Option<EffectivePins> {
-    if GoCatalogState::try_from(entry.catalog_state).ok() != Some(GoCatalogState::Ready)
-        || !canonical_uuid(&entry.native_profile_id)
-        || !canonical_uuid(&entry.native_revision)
-    {
+    sources: &BTreeMap<&str, &EffectiveNativeSource>,
+) -> Option<IdentityPins> {
+    if !canonical_uuid(&entry.native_profile_id) || !canonical_uuid(&entry.native_revision) {
         return None;
     }
     let native_profile_id = Uuid::parse_str(&entry.native_profile_id).ok()?;
@@ -405,17 +550,14 @@ fn effective_pins(
     if native_profile_id.is_nil() || native_revision.is_nil() {
         return None;
     }
-    let source = sources
-        .iter()
-        .find(|source| source.account == entry.usage_source)?;
-    if source.source_state != SourceState::Ready
-        || source.profile_id.is_nil()
+    let source = sources.get(entry.usage_source.as_str())?;
+    if source.profile_id.is_nil()
         || source.binding_revision.is_nil()
         || source.account_revision <= 0
     {
         return None;
     }
-    Some(EffectivePins {
+    Some(IdentityPins {
         native_profile_id,
         native_revision,
         usage_source: entry.usage_source.clone(),
@@ -425,126 +567,186 @@ fn effective_pins(
     })
 }
 
-/// Наблюдать действующие личности всех пар машины в зафиксированном отчёте.
-/// Явно изменившаяся или исчезнувшая пара сразу получает новое поколение и
-/// теряет активные решения; одинаковый отчёт не двигает поколение. Временное
-/// отсутствие необязательного поля лишь скрывает живые доказательства: строка
-/// становится недействующей без нового поколения, а возврат другой/той же пары
-/// затем меняет подпись и отзывает прежние решения.
+fn desired_entry(
+    entry: &GoNativeCatalogEntry,
+    sources: &BTreeMap<&str, &EffectiveNativeSource>,
+) -> DesiredEntry {
+    let state = GoCatalogState::try_from(entry.catalog_state).ok();
+    let Some(pins) = pins_from_entry(entry, sources) else {
+        return DesiredEntry::Invalid;
+    };
+    let source_ready = sources
+        .get(pins.usage_source.as_str())
+        .is_some_and(|source| source.source_state == SourceState::Ready);
+    if !source_ready {
+        return DesiredEntry::Invalid;
+    }
+    match state {
+        Some(GoCatalogState::Ready) => DesiredEntry::Ready(pins),
+        Some(GoCatalogState::Uncertain) => DesiredEntry::Uncertain(pins),
+        _ => DesiredEntry::Invalid,
+    }
+}
+
+fn source_matches_row(
+    row: &GenerationRow,
+    sources: &BTreeMap<&str, &EffectiveNativeSource>,
+) -> bool {
+    sources
+        .get(row.usage_source.as_str())
+        .is_some_and(|source| {
+            source.source_state == SourceState::Ready
+                && source.profile_id == row.source_profile_id
+                && source.binding_revision == row.source_binding_revision
+                && source.account_revision == row.account_revision
+        })
+}
+
+/// Наблюдать отчёт в транзакции его фиксации и обновить поколения/отзывы.
+///
+/// Явный снимок — полная замена: имена из `pending_profiles` лишь подвешивают
+/// прежнее согласие (без нового поколения), остальные отсутствующие записи
+/// отзываются. Отсутствие необязательного поля при неизменных v1-источниках
+/// подвешивает пару; несовпадение/пропажа источника, явная пустая замена,
+/// Stale/Missing/Unsupported и смена личности отзывают её. Временное состояние
+/// `Uncertain` с теми же закреплениями подвешивает пару. `disable` лишь двигает
+/// поколение отзыва, поэтому тот же отчёт не оживляет запрет.
 pub(crate) async fn reconcile_pairs_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
     machine_id: Uuid,
+    restore_generation: Uuid,
     native_catalog: Option<&GoNativeCatalog>,
     effective_sources: &[EffectiveNativeSource],
     now: DateTime<Utc>,
 ) -> Result<(), sqlx::Error> {
-    if owner_id.is_nil() || machine_id.is_nil() {
+    if owner_id.is_nil() || machine_id.is_nil() || restore_generation.is_nil() {
         return Ok(());
     }
     let native_catalog = native_catalog
         .filter(|catalog| canterlot_proto::go_native_catalog::valid_native_catalog(catalog));
-    let explicit = native_catalog.is_some();
-    let mut entries: BTreeMap<(String, String), Option<EffectivePins>> = BTreeMap::new();
+    let mut sources: BTreeMap<&str, &EffectiveNativeSource> = BTreeMap::new();
+    for source in effective_sources {
+        sources.insert(source.account.as_str(), source);
+    }
+    let mut existing = load_generations_for_update(&mut *conn, owner_id, machine_id).await?;
+
     if let Some(catalog) = native_catalog {
+        let pending_names: BTreeSet<&str> = catalog
+            .pending_profiles
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let mut desired: BTreeMap<(String, String), DesiredEntry> = BTreeMap::new();
         for entry in &catalog.entries {
-            entries.insert(
+            desired.insert(
                 (entry.harness.clone(), entry.profile_name.clone()),
-                effective_pins(entry, effective_sources),
+                desired_entry(entry, &sources),
             );
         }
-    }
-    let existing_rows: Vec<(String, String)> = sqlx::query_as(
-        "select harness, profile_name
-           from go_native_pair_generations
-          where owner_id=$1 and machine_id=$2
-          order by harness, profile_name",
-    )
-    .bind(owner_id)
-    .bind(machine_id)
-    .fetch_all(&mut *conn)
-    .await?;
-    let existing_keys: BTreeSet<(String, String)> = existing_rows.into_iter().collect();
-    let mut keys = existing_keys.clone();
-    keys.extend(entries.keys().cloned());
-    for key in keys {
-        let (harness, profile_name) = key;
-        let existing = if existing_keys.contains(&(harness.clone(), profile_name.clone())) {
-            load_generation(
-                &mut *conn,
-                owner_id,
-                machine_id,
-                &harness,
-                &profile_name,
-                true,
-            )
-            .await?
-        } else {
-            None
-        };
-        let catalog_entry = entries.get(&(harness.clone(), profile_name.clone()));
-        let pins = catalog_entry.and_then(|pins| pins.as_ref());
-        if let Some(row) = existing {
-            if row.matches_pins(pins) {
-                continue;
+        let mut keys: BTreeSet<(String, String)> = existing.keys().cloned().collect();
+        keys.extend(desired.keys().cloned());
+        for key in keys {
+            let (harness, profile_name) = key.clone();
+            let mut row = existing.remove(&key);
+            let existed = row.is_some();
+            let mut changed = false;
+            let mut revoke = false;
+            let mut inserted = false;
+            if let Some(current) = row.as_mut()
+                && current.restore_generation != restore_generation
+            {
+                current.generation += 1;
+                current.state = "invalid".to_owned();
+                current.restore_generation = restore_generation;
+                changed = true;
+                revoke = true;
             }
-            if !explicit {
-                sqlx::query(
-                    "update go_native_pair_generations
-                        set effective=false, native_profile_id=null,
-                            native_revision=null, usage_source=null,
-                            source_profile_id=null, source_binding_revision=null,
-                            account_revision=null, updated_at=$5
-                      where owner_id=$1 and machine_id=$2 and harness=$3 and profile_name=$4",
-                )
-                .bind(owner_id)
-                .bind(machine_id)
-                .bind(&harness)
-                .bind(&profile_name)
-                .bind(now)
-                .execute(&mut *conn)
-                .await?;
-            } else {
-                let (
-                    native_profile_id,
-                    native_revision,
-                    usage_source,
-                    source_profile_id,
-                    source_binding_revision,
-                    account_revision,
-                ) = match pins {
-                    Some(pins) => (
-                        Some(pins.native_profile_id),
-                        Some(pins.native_revision),
-                        Some(pins.usage_source.as_str()),
-                        Some(pins.source_profile_id),
-                        Some(pins.source_binding_revision),
-                        Some(pins.account_revision),
-                    ),
-                    None => (None, None, None, None, None, None),
-                };
-                sqlx::query(
-                    "update go_native_pair_generations
-                        set generation=generation+1, effective=$5,
-                            native_profile_id=$6, native_revision=$7, usage_source=$8,
-                            source_profile_id=$9, source_binding_revision=$10,
-                            account_revision=$11, updated_at=$12
-                      where owner_id=$1 and machine_id=$2 and harness=$3 and profile_name=$4",
-                )
-                .bind(owner_id)
-                .bind(machine_id)
-                .bind(&harness)
-                .bind(&profile_name)
-                .bind(pins.is_some())
-                .bind(native_profile_id)
-                .bind(native_revision)
-                .bind(usage_source)
-                .bind(source_profile_id)
-                .bind(source_binding_revision)
-                .bind(account_revision)
-                .bind(now)
-                .execute(&mut *conn)
-                .await?;
+            if let Some(entry) = desired.get(&key) {
+                match entry {
+                    DesiredEntry::Ready(pins) | DesiredEntry::Uncertain(pins) => {
+                        let target_state = match entry {
+                            DesiredEntry::Ready(_) => "ready",
+                            DesiredEntry::Uncertain(_) => "uncertain",
+                            DesiredEntry::Invalid => unreachable!(),
+                        };
+                        match row.as_mut() {
+                            None => {
+                                row = Some(GenerationRow {
+                                    harness: harness.clone(),
+                                    profile_name: profile_name.clone(),
+                                    generation: 1,
+                                    state: target_state.to_owned(),
+                                    restore_generation,
+                                    native_profile_id: pins.native_profile_id,
+                                    native_revision: pins.native_revision,
+                                    usage_source: pins.usage_source.clone(),
+                                    source_profile_id: pins.source_profile_id,
+                                    source_binding_revision: pins.source_binding_revision,
+                                    account_revision: pins.account_revision,
+                                });
+                                inserted = true;
+                            }
+                            Some(current) => {
+                                if !current.matches_pins(pins) {
+                                    current.generation += 1;
+                                    current.restore_generation = restore_generation;
+                                    current.native_profile_id = pins.native_profile_id;
+                                    current.native_revision = pins.native_revision;
+                                    current.usage_source = pins.usage_source.clone();
+                                    current.source_profile_id = pins.source_profile_id;
+                                    current.source_binding_revision = pins.source_binding_revision;
+                                    current.account_revision = pins.account_revision;
+                                    current.state = target_state.to_owned();
+                                    changed = true;
+                                    revoke = true;
+                                } else {
+                                    if current.restore_generation != restore_generation {
+                                        current.restore_generation = restore_generation;
+                                        changed = true;
+                                    }
+                                    if current.state != target_state {
+                                        current.state = target_state.to_owned();
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    DesiredEntry::Invalid => {
+                        if let Some(current) = row.as_mut()
+                            && current.state != "invalid"
+                        {
+                            current.generation += 1;
+                            current.state = "invalid".to_owned();
+                            changed = true;
+                            revoke = true;
+                        }
+                    }
+                }
+            } else if pending_names.contains(profile_name.as_str()) {
+                if let Some(current) = row.as_mut()
+                    && current.state == "ready"
+                {
+                    current.state = "uncertain".to_owned();
+                    changed = true;
+                }
+            } else if let Some(current) = row.as_mut()
+                && current.state != "invalid"
+            {
+                current.generation += 1;
+                current.state = "invalid".to_owned();
+                changed = true;
+                revoke = true;
+            }
+            if let Some(current) = row.as_ref() {
+                if inserted {
+                    insert_generation(&mut *conn, owner_id, machine_id, &key, current, now).await?;
+                } else if existed && changed {
+                    update_generation(&mut *conn, owner_id, machine_id, &key, current, now).await?;
+                }
+            }
+            if revoke {
                 revoke_active_approvals(
                     &mut *conn,
                     owner_id,
@@ -555,46 +757,38 @@ pub(crate) async fn reconcile_pairs_in_tx(
                 )
                 .await?;
             }
-        } else if catalog_entry.is_some() {
-            let (
-                native_profile_id,
-                native_revision,
-                usage_source,
-                source_profile_id,
-                source_binding_revision,
-                account_revision,
-            ) = match pins {
-                Some(pins) => (
-                    Some(pins.native_profile_id),
-                    Some(pins.native_revision),
-                    Some(pins.usage_source.as_str()),
-                    Some(pins.source_profile_id),
-                    Some(pins.source_binding_revision),
-                    Some(pins.account_revision),
-                ),
-                None => (None, None, None, None, None, None),
-            };
-            sqlx::query(
-                "insert into go_native_pair_generations
-                   (owner_id, machine_id, harness, profile_name, generation, effective,
-                    native_profile_id, native_revision, usage_source, source_profile_id,
-                    source_binding_revision, account_revision, updated_at)
-                 values ($1, $2, $3, $4, 1, $5, $6, $7, $8, $9, $10, $11, $12)",
-            )
-            .bind(owner_id)
-            .bind(machine_id)
-            .bind(&harness)
-            .bind(&profile_name)
-            .bind(pins.is_some())
-            .bind(native_profile_id)
-            .bind(native_revision)
-            .bind(usage_source)
-            .bind(source_profile_id)
-            .bind(source_binding_revision)
-            .bind(account_revision)
-            .bind(now)
-            .execute(&mut *conn)
-            .await?;
+        }
+    } else {
+        for (key, mut row) in existing {
+            let mut changed = false;
+            let mut revoke = false;
+            if row.restore_generation != restore_generation {
+                row.generation += 1;
+                row.state = "invalid".to_owned();
+                row.restore_generation = restore_generation;
+                changed = true;
+                revoke = true;
+            }
+            if row.state != "invalid" {
+                if source_matches_row(&row, &sources) {
+                    if row.state != "uncertain" {
+                        row.state = "uncertain".to_owned();
+                        changed = true;
+                    }
+                } else {
+                    row.generation += 1;
+                    row.state = "invalid".to_owned();
+                    changed = true;
+                    revoke = true;
+                }
+            }
+            if changed {
+                update_generation(&mut *conn, owner_id, machine_id, &key, &row, now).await?;
+            }
+            if revoke {
+                revoke_active_approvals(&mut *conn, owner_id, machine_id, &key.0, &key.1, now)
+                    .await?;
+            }
         }
     }
     Ok(())
@@ -611,7 +805,9 @@ pub async fn preview(
         return Ok(None);
     }
     let mut conn = pool.acquire().await?;
-    let Some(candidate) = resolve_live_candidate(&mut conn, registry, scope, profile).await? else {
+    let Some((candidate, incarnation)) =
+        resolve_live_candidate_with_incarnation(&mut conn, registry, scope, profile).await?
+    else {
         return Ok(None);
     };
     if candidate.profile_name != profile {
@@ -629,10 +825,11 @@ pub async fn preview(
     else {
         return Ok(None);
     };
-    if !row.matches_candidate(&candidate) {
+    if !row.matches_candidate(&candidate) || row.restore_generation != scope.restore {
         return Ok(None);
     }
-    let Some(binding) = binding_from_candidate(scope, &candidate, row.generation) else {
+    let Some(binding) = binding_from_candidate(scope, incarnation, &candidate, row.generation)
+    else {
         return Ok(None);
     };
     Ok(Some(Preview { binding }))
@@ -653,7 +850,7 @@ pub async fn confirm(
     {
         return Ok(Outcome::Rejected);
     }
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin(pool).await?;
     crate::conversations::lock_owner(&mut tx, owner).await?;
     if let Some(existing) = load_approval_by_request(&mut tx, request_id).await? {
         if existing.matches_binding(&preview.binding) {
@@ -681,16 +878,7 @@ pub async fn confirm(
     if row.generation != preview.binding.pair_generation || !row.matches_binding(&preview.binding) {
         return Ok(Outcome::Rejected);
     }
-    let scope = preview.binding.scope();
-    let Some(candidate) =
-        resolve_live_candidate(&mut tx, registry, scope, &preview.binding.profile_name).await?
-    else {
-        return Ok(Outcome::Rejected);
-    };
-    let Some(live_binding) = binding_from_candidate(scope, &candidate, row.generation) else {
-        return Ok(Outcome::Rejected);
-    };
-    if live_binding != preview.binding {
+    if !validate_live_preview(&mut tx, registry, &preview.binding).await? {
         return Ok(Outcome::Rejected);
     }
 
@@ -702,6 +890,26 @@ pub async fn confirm(
             Some(state) => state.latest_attempt,
             None => 0,
         };
+    // После ожидания замка пары и чтения попытки заново сверяем живое
+    // воплощение, поколение и все закрепления до первого изменения состояния.
+    let Some(row_after) = load_generation(
+        &mut tx,
+        owner,
+        preview.binding.machine,
+        &preview.binding.harness,
+        &preview.binding.profile_name,
+        true,
+    )
+    .await?
+    else {
+        return Ok(Outcome::Rejected);
+    };
+    if row_after.generation != preview.binding.pair_generation
+        || !row_after.matches_binding(&preview.binding)
+        || !validate_live_preview(&mut tx, registry, &preview.binding).await?
+    {
+        return Ok(Outcome::Rejected);
+    }
     let floor = i64::try_from(attempt_floor)
         .map_err(|_| sqlx::Error::Protocol("poll attempt out of range".to_owned()))?;
     let now = transaction_now_in_tx(&mut tx).await?;
@@ -716,25 +924,26 @@ pub async fn confirm(
     .await?;
     sqlx::query(
         "insert into go_native_owner_approvals
-           (request_id, owner_id, machine_id, control_id, restore_generation,
-            harness, profile_name, native_profile_id, native_revision, usage_source,
-            source_profile_id, source_binding_revision, account_revision,
+           (request_id, owner_id, machine_id, control_id, control_incarnation,
+            restore_generation, harness, profile_name, native_profile_id, native_revision,
+            usage_source, source_profile_id, source_binding_revision, account_revision,
             pair_generation, attempt_floor, state)
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'active')",
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, 'active')",
     )
     .bind(request_id)
     .bind(owner)
     .bind(preview.binding.machine)
     .bind(preview.binding.control)
+    .bind(preview.binding.control_incarnation)
     .bind(preview.binding.restore)
     .bind(&preview.binding.harness)
     .bind(&preview.binding.profile_name)
-    .bind(preview.binding.native_profile_id)
-    .bind(preview.binding.native_revision)
-    .bind(&preview.binding.usage_source)
-    .bind(preview.binding.source_profile_id)
-    .bind(preview.binding.source_binding_revision)
-    .bind(preview.binding.account_revision)
+    .bind(preview.binding.pins.native_profile_id)
+    .bind(preview.binding.pins.native_revision)
+    .bind(&preview.binding.pins.usage_source)
+    .bind(preview.binding.pins.source_profile_id)
+    .bind(preview.binding.pins.source_binding_revision)
+    .bind(preview.binding.pins.account_revision)
     .bind(preview.binding.pair_generation)
     .bind(floor)
     .execute(&mut *tx)
@@ -757,7 +966,9 @@ pub async fn eligibility(
         return Ok(Eligibility::Unapproved);
     }
     let mut conn = pool.acquire().await?;
-    let Some(candidate) = resolve_live_candidate(&mut conn, registry, scope, profile).await? else {
+    let Some((candidate, incarnation)) =
+        resolve_live_candidate_with_incarnation(&mut conn, registry, scope, profile).await?
+    else {
         return Ok(Eligibility::Unapproved);
     };
     if candidate.profile_name != profile {
@@ -775,10 +986,11 @@ pub async fn eligibility(
     else {
         return Ok(Eligibility::Unapproved);
     };
-    if !row.matches_candidate(&candidate) {
+    if !row.matches_candidate(&candidate) || row.restore_generation != scope.restore {
         return Ok(Eligibility::Unapproved);
     }
-    let Some(binding) = binding_from_candidate(scope, &candidate, row.generation) else {
+    let Some(binding) = binding_from_candidate(scope, incarnation, &candidate, row.generation)
+    else {
         return Ok(Eligibility::Unapproved);
     };
     let Some(approval) = load_active_approval(
@@ -792,7 +1004,7 @@ pub async fn eligibility(
     else {
         return Ok(Eligibility::Unapproved);
     };
-    if !approval.matches_binding(&binding) {
+    if !approval.matches_live_binding(&binding) {
         return Ok(Eligibility::Unapproved);
     }
     Ok(Eligibility::AwaitingFreshPoll(approval.receipt()?))
@@ -808,12 +1020,14 @@ pub async fn disable(
     if !valid_scope(scope) || !valid_account(profile) {
         return Ok(false);
     }
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin(pool).await?;
     crate::conversations::lock_owner(&mut tx, scope.owner).await?;
     if !lock_machine_in_tx(&mut tx, scope.owner, scope.machine).await? {
         return Ok(false);
     }
-    let Some(candidate) = resolve_live_candidate(&mut tx, registry, scope, profile).await? else {
+    let Some((candidate, _)) =
+        resolve_live_candidate_with_incarnation(&mut tx, registry, scope, profile).await?
+    else {
         return Ok(false);
     };
     if candidate.profile_name != profile {
@@ -831,13 +1045,7 @@ pub async fn disable(
     else {
         return Ok(false);
     };
-    if !row.matches_candidate(&candidate) {
-        return Ok(false);
-    }
-    let Some(binding) = binding_from_candidate(scope, &candidate, row.generation) else {
-        return Ok(false);
-    };
-    if !row.matches_binding(&binding) {
+    if !row.matches_candidate(&candidate) || row.restore_generation != scope.restore {
         return Ok(false);
     }
     let now = transaction_now_in_tx(&mut tx).await?;
@@ -848,8 +1056,8 @@ pub async fn disable(
     )
     .bind(scope.owner)
     .bind(scope.machine)
-    .bind(&binding.harness)
-    .bind(&binding.profile_name)
+    .bind(&candidate.harness)
+    .bind(&candidate.profile_name)
     .bind(now)
     .execute(&mut *tx)
     .await?;
@@ -860,8 +1068,8 @@ pub async fn disable(
         &mut tx,
         scope.owner,
         scope.machine,
-        &binding.harness,
-        &binding.profile_name,
+        &candidate.harness,
+        &candidate.profile_name,
         now,
     )
     .await?;

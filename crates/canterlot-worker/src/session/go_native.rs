@@ -792,12 +792,28 @@ fn update_row(
     changed
 }
 
-fn publish_rows(shared: &Shared, rows: &BTreeMap<String, GoNativeCatalogEntry>) {
-    let snapshot = GoNativeCatalog {
-        pending_profiles: Vec::new(),
+fn catalog_with_pending(
+    configured: &BTreeSet<String>,
+    rows: &BTreeMap<String, GoNativeCatalogEntry>,
+) -> GoNativeCatalog {
+    let pending_profiles = configured
+        .iter()
+        .filter(|name| !rows.contains_key(name.as_str()))
+        .cloned()
+        .collect();
+    GoNativeCatalog {
         schema_version: SCHEMA_VERSION,
         entries: rows.values().cloned().collect(),
-    };
+        pending_profiles,
+    }
+}
+
+fn publish_rows(
+    shared: &Shared,
+    configured: &BTreeSet<String>,
+    rows: &BTreeMap<String, GoNativeCatalogEntry>,
+) {
+    let snapshot = catalog_with_pending(configured, rows);
     shared
         .catalogs
         .publish_native_catalog(&shared.config, shared.epoch, snapshot);
@@ -1337,6 +1353,7 @@ async fn run_observer_coordinator(shared: Arc<Shared>, mut cancel: watch::Receiv
         );
         return;
     };
+    let configured: BTreeSet<String> = specs.iter().map(|spec| spec.name.clone()).collect();
     let (events_tx, mut events_rx) = mpsc::channel::<CoordinatorEvent>(128);
     let mut tasks = JoinSet::new();
     let mut rows: BTreeMap<String, GoNativeCatalogEntry> = BTreeMap::new();
@@ -1410,7 +1427,7 @@ async fn run_observer_coordinator(shared: Arc<Shared>, mut cancel: watch::Receiv
                                 tx.send_replace(ProfileDecision::Stop);
                             }
                             if changed {
-                                publish_rows(&shared, &rows);
+                                publish_rows(&shared, &configured, &rows);
                             }
                         });
                     }
@@ -1465,7 +1482,7 @@ async fn run_observer_coordinator(shared: Arc<Shared>, mut cancel: watch::Receiv
                                 evidence
                             };
                             if update_row(&mut rows, &profile_name, &effective) {
-                                publish_rows(&shared, &rows);
+                                publish_rows(&shared, &configured, &rows);
                             }
                         });
                     }
@@ -1480,7 +1497,7 @@ async fn run_observer_coordinator(shared: Arc<Shared>, mut cancel: watch::Receiv
                                 return;
                             }
                             if update_row(&mut rows, &profile_name, &CatalogEvidence::Stale) {
-                                publish_rows(&shared, &rows);
+                                publish_rows(&shared, &configured, &rows);
                             }
                         });
                     }
@@ -1613,6 +1630,105 @@ usage_source = "main"
         .unwrap();
         config.machine.catalog_refresh_interval = Duration::from_secs(60);
         config
+    }
+
+    #[tokio::test]
+    async fn publish_rows_marks_only_unresolved_configured_profiles_and_empty_has_no_pending() {
+        let base = tempfile::tempdir().unwrap();
+        private_dir(base.path());
+        let data = base.path().join("data");
+        private_dir(&data);
+        let root = base.path().join("root");
+        private_dir(&root);
+        let root2 = base.path().join("root2");
+        private_dir(&root2);
+        let mut config = config_for(&data, &root);
+        config.go_profiles.insert(
+            "secondary".into(),
+            crate::config::NativeGoProfileConfig {
+                opencode_home: None,
+                pi_home: Some(root2),
+                revision: "00000000-0000-0000-0000-000000000012".into(),
+                usage_source: "secondary".into(),
+            },
+        );
+        let catalogs = Arc::new(Catalogs::new());
+        let mut reports = catalogs.subscribe();
+        let epoch = catalogs.begin_native_view(&config);
+        reports.borrow_and_update();
+        let shared = Shared {
+            runtime: Arc::new(NativeCatalogRuntime::new()),
+            config,
+            catalogs,
+            prober: Arc::new(RealNativeCatalogProber),
+            schedule: ProfileSchedule {
+                watch_interval: Duration::from_secs(60),
+                refresh_interval: Duration::from_secs(60),
+                retry_interval: Duration::from_secs(60),
+            },
+            epoch,
+            alive: Arc::new(ConnectionAlive::new()),
+        };
+        let configured: BTreeSet<String> = ["main".to_owned(), "secondary".to_owned()]
+            .into_iter()
+            .collect();
+        let row = |name: &str, id: &str, revision: &str, source: &str| GoNativeCatalogEntry {
+            profile_name: name.into(),
+            harness: "opencode".into(),
+            native_profile_id: id.into(),
+            native_revision: revision.into(),
+            usage_source: source.into(),
+            catalog_state: canterlot_proto::worker::v1::GoCatalogState::Uncertain as i32,
+            models: Vec::new(),
+        };
+        let main = row(
+            "main",
+            "00000000-0000-0000-0000-000000000050",
+            "00000000-0000-0000-0000-000000000060",
+            "main",
+        );
+        let secondary = row(
+            "secondary",
+            "00000000-0000-0000-0000-000000000051",
+            "00000000-0000-0000-0000-000000000061",
+            "secondary",
+        );
+        let mut rows = BTreeMap::new();
+        rows.insert("main".to_owned(), main.clone());
+        publish_rows(&shared, &configured, &rows);
+        let first = reports.borrow_and_update().clone();
+        let catalog = first
+            .go_native_catalog
+            .as_ref()
+            .expect("partial startup snapshot");
+        assert_eq!(catalog.entries, vec![main.clone()]);
+        assert_eq!(catalog.pending_profiles, vec!["secondary".to_owned()]);
+        assert!(canterlot_proto::go_native_catalog::valid_native_catalog(
+            catalog
+        ));
+
+        rows.insert("secondary".to_owned(), secondary.clone());
+        publish_rows(&shared, &configured, &rows);
+        let second = reports.borrow_and_update().clone();
+        let catalog = second
+            .go_native_catalog
+            .as_ref()
+            .expect("resolved snapshot");
+        assert_eq!(catalog.entries.len(), 2);
+        assert!(catalog.pending_profiles.is_empty());
+
+        assert!(shared.catalogs.publish_native_catalog(
+            &shared.config,
+            shared.epoch,
+            empty_native_catalog()
+        ));
+        let empty = reports.borrow_and_update().clone();
+        let catalog = empty.go_native_catalog.as_ref().expect("explicit empty");
+        assert!(catalog.entries.is_empty());
+        assert!(
+            catalog.pending_profiles.is_empty(),
+            "explicit empty/store failure has no pending names"
+        );
     }
 
     struct FirstReadyThenBlocked {

@@ -289,6 +289,7 @@ struct NativeCatalogSnapshot {
 #[derive(Clone)]
 pub(crate) struct NativeCatalogRead {
     pub report_generation: u64,
+    pub incarnation: Uuid,
     pub catalog: GoNativeCatalog,
     pub sources: Vec<EffectiveNativeSource>,
 }
@@ -1031,6 +1032,7 @@ impl Registry {
         }
         Some(NativeCatalogRead {
             report_generation: snapshot.report_generation,
+            incarnation: entry.key,
             catalog: snapshot.catalog.clone(),
             sources: snapshot.sources.clone(),
         })
@@ -4995,6 +4997,7 @@ mod tests {
 
     fn native_catalog(model: &str) -> canterlot_proto::worker::v1::GoNativeCatalog {
         canterlot_proto::worker::v1::GoNativeCatalog {
+            pending_profiles: Vec::new(),
             schema_version: canterlot_proto::go_native_catalog::SCHEMA_VERSION,
             entries: vec![canterlot_proto::worker::v1::GoNativeCatalogEntry {
                 profile_name: "native-main".into(),
