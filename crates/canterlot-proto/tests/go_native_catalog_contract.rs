@@ -335,12 +335,7 @@ fn pending_profiles_wire_tag_three_is_additive_and_old_reader_ignores_it() {
         pending_profiles: vec!["pending-main".into(), "pending-pi".into()],
     };
     assert_eq!(
-        ControlUp {
-            msg: Some(control_up::Msg::MachineReport(report.clone()))
-        }
-        .msg
-        .unwrap()
-        .encode_to_vec(),
+        bytes,
         WireMachineReport {
             worker_version: "test".into(),
             go_native_catalog: Some(expected.clone())
