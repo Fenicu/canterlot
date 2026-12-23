@@ -99,6 +99,7 @@ fn seed_managed(data: &Path, generation: Uuid) -> (WorkerStore, Command) {
     .unwrap();
     fs::write(data.join(".bound-reader-floor.toml"), b"version = 3\n").unwrap();
     let mut store = WorkerStore::open(data).unwrap();
+    store.ensure_bound_reader_floor().unwrap();
     let command = managed_input();
     let result = store
         .accept_named_command_authorized(&command, NamedGoAdmissionAuthorized::for_test())
@@ -161,6 +162,7 @@ fn managed_receipt_survives_native_higher_attempt(negotiated: bool) {
         "native result {result:?}; journal equality in CJ/inbox/receipts order"
     );
     let mut reopened = reopened.unwrap();
+    reopened.ensure_bound_reader_floor().unwrap();
     assert_eq!(
         reopened
             .accept_named_command_authorized(&managed, NamedGoAdmissionAuthorized::for_test())
