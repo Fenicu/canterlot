@@ -3338,3 +3338,5 @@ mod native_go_protocol_tests {
             .expect("worker result");
     }
 }
+
+mod native_go_receipt_tests;
