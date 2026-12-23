@@ -16,6 +16,8 @@ use crate::{
     },
 };
 
+mod native_execution_pins;
+
 const MAIN_NAME: &str = "source-pi";
 const PI_NAME: &str = "source-opencode";
 const LEGACY_NAME: &str = "legacy-only";
