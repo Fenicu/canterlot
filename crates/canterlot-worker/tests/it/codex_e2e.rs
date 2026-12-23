@@ -7634,6 +7634,7 @@ async fn compaction_turn_without_its_item_is_a_failure() {
 }
 
 /// Сценарий двойника для убийств ветки в сопровождении: рукопожатие с форком и один ход.
+#[cfg(feature = "synthetic-adapter")]
 pub(crate) fn branch_supervisor_evidence(child: &str, turn: &str) -> Vec<String> {
     let mut lines = fork_handshake(child);
     lines.extend(turn_exchange(10, child, turn));
