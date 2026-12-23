@@ -882,14 +882,18 @@ pub async fn confirm(
         return Ok(Outcome::Rejected);
     }
 
-    crate::go_usage::lock_poll_pair_in_tx(&mut tx, owner, &preview.binding.usage_source).await?;
-    let attempt_floor =
-        match crate::go_usage::load_poll_state_in_tx(&mut tx, owner, &preview.binding.usage_source)
-            .await?
-        {
-            Some(state) => state.latest_attempt,
-            None => 0,
-        };
+    crate::go_usage::lock_poll_pair_in_tx(&mut tx, owner, &preview.binding.pins.usage_source)
+        .await?;
+    let attempt_floor = match crate::go_usage::load_poll_state_in_tx(
+        &mut tx,
+        owner,
+        &preview.binding.pins.usage_source,
+    )
+    .await?
+    {
+        Some(state) => state.latest_attempt,
+        None => 0,
+    };
     // После ожидания замка пары и чтения попытки заново сверяем живое
     // воплощение, поколение и все закрепления до первого изменения состояния.
     let Some(row_after) = load_generation(
