@@ -1648,7 +1648,7 @@ usage_source = "main"
             crate::config::NativeGoProfileConfig {
                 opencode_home: None,
                 pi_home: Some(root2),
-                revision: "00000000-0000-0000-0000-000000000012".into(),
+                revision: uuid::Uuid::now_v7().to_string(),
                 usage_source: "secondary".into(),
             },
         );
@@ -1681,18 +1681,12 @@ usage_source = "main"
             catalog_state: canterlot_proto::worker::v1::GoCatalogState::Uncertain as i32,
             models: Vec::new(),
         };
-        let main = row(
-            "main",
-            "00000000-0000-0000-0000-000000000050",
-            "00000000-0000-0000-0000-000000000060",
-            "main",
-        );
-        let secondary = row(
-            "secondary",
-            "00000000-0000-0000-0000-000000000051",
-            "00000000-0000-0000-0000-000000000061",
-            "secondary",
-        );
+        let main_id = uuid::Uuid::now_v7().to_string();
+        let main_rev = uuid::Uuid::now_v7().to_string();
+        let secondary_id = uuid::Uuid::now_v7().to_string();
+        let secondary_rev = uuid::Uuid::now_v7().to_string();
+        let main = row("main", &main_id, &main_rev, "main");
+        let secondary = row("secondary", &secondary_id, &secondary_rev, "secondary");
         let mut rows = BTreeMap::new();
         rows.insert("main".to_owned(), main.clone());
         publish_rows(&shared, &configured, &rows);
