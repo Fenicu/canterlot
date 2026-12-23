@@ -681,6 +681,41 @@ fn load_store(data_dir: &Path) -> Result<Option<StoredStore>, IdentityStoreError
     Ok(Some(store))
 }
 
+/// Прочитанная устойчивая личность профиля без путей в диагностике: только
+/// существующая запись хранилища, без создания, исправления и ротации.
+pub(crate) struct PersistedNativeIdentity {
+    pub(crate) profile_name: String,
+    pub(crate) harness: String,
+    pub(crate) root: PathBuf,
+    pub(crate) root_identity: (u64, u64),
+    pub(crate) native_profile_id: String,
+}
+
+/// Только чтение существующей личности подготовленного профиля. Отсутствие
+/// файла, записи или приметы корня и любое повреждение дают ошибку: файл
+/// личностей при этом не создаётся, не исправляется и не ротируется.
+pub(crate) fn read_persisted_native_identity(
+    data_dir: &Path,
+    profile_name: &str,
+) -> Result<PersistedNativeIdentity, IdentityStoreError> {
+    if !canterlot_proto::limits::valid_account(profile_name) {
+        return Err(IdentityStoreError);
+    }
+    let stored = load_store(data_dir)?.ok_or(IdentityStoreError)?;
+    let record = stored
+        .profiles
+        .get(profile_name)
+        .ok_or(IdentityStoreError)?;
+    let root_identity = record.root_identity.ok_or(IdentityStoreError)?;
+    Ok(PersistedNativeIdentity {
+        profile_name: record.profile_name.clone(),
+        harness: record.harness.clone(),
+        root: record.root.clone(),
+        root_identity,
+        native_profile_id: record.native_profile_id.clone(),
+    })
+}
+
 fn store_paths(data_dir: &Path) -> (PathBuf, PathBuf) {
     let target = data_dir.join(STORE_FILE);
     let staged = data_dir.join(format!(".{STORE_FILE}.tmp"));
@@ -1382,11 +1417,9 @@ fn leases_dir(data_dir: &Path) -> Option<PathBuf> {
     Some(dir)
 }
 
-/// Взять неблокирующий исключительный замок профиля; занятый замок — `None`.
-pub fn acquire_profile_lease(
-    data_dir: &Path,
-    native_profile_id: &str,
-) -> Option<NativeProfileLease> {
+/// Открыть замок одного профиля в приватном каталоге аренды: без ссылки,
+/// только обычный приватный файл владельца с единственной ссылкой.
+fn open_profile_lock_file(data_dir: &Path, native_profile_id: &str) -> Option<(PathBuf, fs::File)> {
     if !canterlot_proto::go_declarations::canonical_uuid(native_profile_id) {
         return None;
     }
@@ -1402,13 +1435,81 @@ pub fn acquire_profile_lease(
         .open(&path)
         .ok()?;
     let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.uid() != current_uid() || meta.mode() & 0o077 != 0 {
+    if !meta.is_file()
+        || meta.uid() != current_uid()
+        || meta.mode() & 0o077 != 0
+        || meta.nlink() != 1
+    {
         return None;
     }
+    Some((path, file))
+}
+
+/// Имя пути всё ещё указывает на тот же открытый файл после взятия замка.
+/// Замок живёт на открытом inode; подмена пути другим файлом до сверки
+/// отклоняется. Удаление и пересоздание файла другим процессом с теми же
+/// правами остаётся вне области защиты и запрещено для владельца каталога.
+fn profile_lock_path_current(path: &Path, file: &fs::File) -> bool {
+    let Ok(opened) = file.metadata() else {
+        return false;
+    };
+    let Ok(named) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    named.file_type().is_file()
+        && named.dev() == opened.dev()
+        && named.ino() == opened.ino()
+        && named.nlink() == 1
+}
+
+/// Взять неблокирующий исключительный замок профиля для каталога; занятый
+/// замок — `None`. Исполнение удерживает разделяемый замок того же файла,
+/// поэтому исключительный замок каталога конфликтует со всеми исполнениями.
+pub fn acquire_profile_lease(
+    data_dir: &Path,
+    native_profile_id: &str,
+) -> Option<NativeProfileLease> {
+    let (path, file) = open_profile_lock_file(data_dir, native_profile_id)?;
     match flock(&file, FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => Some(NativeProfileLease { _file: file }),
-        Err(_) => None,
+        Ok(()) if profile_lock_path_current(&path, &file) => {
+            Some(NativeProfileLease { _file: file })
+        }
+        _ => None,
     }
+}
+
+/// Причина отказа разделяемого замка исполнения подготовленного профиля.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExecutionProfileLeaseError {
+    Busy,
+    Unavailable,
+}
+
+/// Разделяемый неблокирующий замок исполнения того же файла профиля. Несколько
+/// исполнений одного профиля сосуществуют, исключительный замок каталога их
+/// исключает, а соседние профили независимы. Замок освобождается при удалении.
+pub(crate) struct NativeProfileExecutionLease {
+    _file: fs::File,
+}
+
+/// Взять разделяемый неблокирующий замок исполнения профиля. Ожидания нет:
+/// занятый каталогом или повреждённый замок дают немедленный безопасный отказ.
+/// Замок привязан к открытому inode, а путь после взятия сверяется по dev/ino.
+pub(crate) fn acquire_profile_execution_lease(
+    data_dir: &Path,
+    native_profile_id: &str,
+) -> Result<NativeProfileExecutionLease, ExecutionProfileLeaseError> {
+    let (path, file) = open_profile_lock_file(data_dir, native_profile_id)
+        .ok_or(ExecutionProfileLeaseError::Unavailable)?;
+    match flock(&file, FlockOperation::NonBlockingLockShared) {
+        Ok(()) => {}
+        Err(Errno::WOULDBLOCK) => return Err(ExecutionProfileLeaseError::Busy),
+        Err(_) => return Err(ExecutionProfileLeaseError::Unavailable),
+    }
+    if !profile_lock_path_current(&path, &file) {
+        return Err(ExecutionProfileLeaseError::Unavailable);
+    }
+    Ok(NativeProfileExecutionLease { _file: file })
 }
 
 #[cfg(test)]

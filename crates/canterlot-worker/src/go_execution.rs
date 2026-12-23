@@ -14,7 +14,11 @@ use canterlot_proto::worker::v1::{Command, GoExecutionBinding, GoNativeExecution
 use crate::{
     config::WorkerConfig,
     go_profiles::{GoProfileError, GoProfiles},
-    machine::go_native::NativeProfile,
+    machine::go_native::{
+        ExecutionProfileLeaseError, NativeProfile, NativeProfileExecutionLease,
+        acquire_profile_execution_lease, check_root_policy, common_root_anchor,
+        lexical_root_conflicts, read_persisted_native_identity,
+    },
 };
 
 /// Совпадающая именованная команда без обращения к старому пути запуска/ввода.
@@ -174,45 +178,191 @@ pub(crate) fn valid_go_steer_effective(
 }
 
 /// Безопасный короткий отказ локальной границы нативного исполнения.
+/// Варианты не несут путей, секретов, сырых ошибок и диагностики входа.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LocalNativeBindingError {
-    Unavailable,
-}
-
-impl LocalNativeBindingError {
-    pub(crate) fn code(self) -> &'static str {
-        match self {
-            Self::Unavailable => "local_native_binding_unavailable",
-        }
-    }
+    InvalidBinding,
+    MachineMismatch,
+    RestoreMismatch,
+    ConfigMismatch,
+    IdentityUnavailable,
+    IdentityMismatch,
+    RootInvalid,
+    SourceUnavailable,
+    SourceChanged,
+    SourceRejected,
+    Busy,
+    LockUnavailable,
 }
 
 impl fmt::Display for LocalNativeBindingError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.code())
+        f.write_str(match self {
+            Self::InvalidBinding => "local_native_binding_invalid",
+            Self::MachineMismatch => "local_native_machine_mismatch",
+            Self::RestoreMismatch => "local_native_restore_mismatch",
+            Self::ConfigMismatch => "local_native_config_mismatch",
+            Self::IdentityUnavailable => "local_native_identity_unavailable",
+            Self::IdentityMismatch => "local_native_identity_mismatch",
+            Self::RootInvalid => "local_native_root_invalid",
+            Self::SourceUnavailable => "local_native_source_unavailable",
+            Self::SourceChanged => "local_native_source_changed",
+            Self::SourceRejected => "local_native_source_rejected",
+            Self::Busy => "local_native_busy",
+            Self::LockUnavailable => "local_native_lock_unavailable",
+        })
     }
 }
 
 impl std::error::Error for LocalNativeBindingError {}
 
-/// Закрытый шов локального исполнения нативного профиля (пока всегда отказ).
-pub(crate) struct LocalNativeExecutionProfile {
-    _profile: NativeProfile,
+fn map_source_error(error: GoProfileError) -> LocalNativeBindingError {
+    match error {
+        GoProfileError::RotationBusy => LocalNativeBindingError::Busy,
+        GoProfileError::SourceMissing | GoProfileError::NotFound => {
+            LocalNativeBindingError::SourceUnavailable
+        }
+        GoProfileError::RevisionStale | GoProfileError::SourceChanged => {
+            LocalNativeBindingError::SourceChanged
+        }
+        _ => LocalNativeBindingError::SourceRejected,
+    }
 }
 
+/// Полная локальная сверка закрепления без открытия ключа и без записи:
+/// структура, машина и поколение восстановления, действующая секция профиля
+/// с точными харнессом, ревизией и источником, существующая запись личности с
+/// тем же именем/харнессом/корнем/идентификатором и приметой корня, политика
+/// корня и метаданные точной тройки источника в текущем реестре.
+fn validate_local_binding(
+    config: &WorkerConfig,
+    binding: &GoNativeExecutionBinding,
+) -> Result<NativeProfile, LocalNativeBindingError> {
+    if !canterlot_proto::go_native_execution::valid_binding(binding) {
+        return Err(LocalNativeBindingError::InvalidBinding);
+    }
+    if binding.target_machine_id != config.machine_id.to_string() {
+        return Err(LocalNativeBindingError::MachineMismatch);
+    }
+    if binding.restore_generation != config.restore_generation.to_string() {
+        return Err(LocalNativeBindingError::RestoreMismatch);
+    }
+    let configured = config
+        .go_profiles
+        .get(&binding.profile_name)
+        .ok_or(LocalNativeBindingError::ConfigMismatch)?;
+    let root = configured
+        .root_path()
+        .ok_or(LocalNativeBindingError::ConfigMismatch)?;
+    if configured.harness() != Some(binding.harness.as_str())
+        || configured.revision != binding.native_revision
+        || configured.usage_source != binding.usage_source
+    {
+        return Err(LocalNativeBindingError::ConfigMismatch);
+    }
+    let roots: Vec<(String, PathBuf)> = config
+        .go_profiles
+        .iter()
+        .filter_map(|(name, cfg)| {
+            cfg.harness()?;
+            let root = cfg.root_path()?;
+            Some((name.clone(), root.to_path_buf()))
+        })
+        .collect();
+    if lexical_root_conflicts(&roots).contains(&binding.profile_name) {
+        return Err(LocalNativeBindingError::RootInvalid);
+    }
+    let all_roots: Vec<PathBuf> = roots.into_iter().map(|(_, root)| root).collect();
+    let anchor = common_root_anchor(&all_roots).ok_or(LocalNativeBindingError::RootInvalid)?;
+    let identity = read_persisted_native_identity(&config.data_dir, &binding.profile_name)
+        .map_err(|_| LocalNativeBindingError::IdentityUnavailable)?;
+    if identity.profile_name != binding.profile_name
+        || identity.harness != binding.harness
+        || identity.native_profile_id != binding.native_profile_id
+        || identity.root != root
+    {
+        return Err(LocalNativeBindingError::IdentityMismatch);
+    }
+    let policy = check_root_policy(
+        &binding.harness,
+        &identity.root,
+        &anchor,
+        Some(identity.root_identity),
+    );
+    if !policy.valid || policy.binding != Some(identity.root_identity) {
+        return Err(LocalNativeBindingError::RootInvalid);
+    }
+    GoProfiles::new(&config.data_dir)
+        .verify_pinned_source_metadata_nonblocking(
+            &binding.usage_source,
+            &binding.source_profile_id,
+            &binding.source_binding_revision,
+        )
+        .map_err(map_source_error)?;
+    Ok(NativeProfile {
+        profile_name: binding.profile_name.clone(),
+        harness: binding.harness.clone(),
+        root: identity.root,
+        revision: binding.native_revision.clone(),
+        usage_source: binding.usage_source.clone(),
+        native_profile_id: binding.native_profile_id.clone(),
+        root_identity: Some(identity.root_identity),
+        usable: true,
+    })
+}
+
+/// Удерживаемый локальный профиль исполнения: сохранённые локальные закрепления
+/// и разделяемый замок профиля. Замок освобождается при удалении значения.
+// Точка входа для будущего сопровождения: в этом срезе вызовов в рантайме нет.
+#[allow(dead_code)]
+pub(crate) struct LocalNativeExecutionProfile {
+    profile: NativeProfile,
+    binding: GoNativeExecutionBinding,
+    _guard: NativeProfileExecutionLease,
+}
+
+// Точка входа для будущего сопровождения: в этом срезе вызовов в рантайме нет.
+#[allow(dead_code)]
 impl LocalNativeExecutionProfile {
     pub(crate) fn profile(&self) -> &NativeProfile {
-        &self._profile
+        &self.profile
     }
 
-    pub(crate) fn revalidate(&self, _config: &WorkerConfig) -> Result<(), LocalNativeBindingError> {
-        Err(LocalNativeBindingError::Unavailable)
+    /// Повторная сверка удержанных закреплений и действующего состояния на
+    /// месте, без повторного взятия собственного замка исполнения.
+    pub(crate) fn revalidate(&self, config: &WorkerConfig) -> Result<(), LocalNativeBindingError> {
+        let profile = validate_local_binding(config, &self.binding)?;
+        if profile != self.profile {
+            return Err(LocalNativeBindingError::IdentityMismatch);
+        }
+        Ok(())
     }
 }
 
+/// Взять локальную границу исполнения подготовленного нативного профиля.
+/// Сверка повторяется после неблокирующего взятия разделяемого замка; отказ
+/// любой проверки освобождает замок и закрывает попытку без создания или
+/// исправления личностей, без открытия ключа и без запуска CLI.
+// Функция синхронная: будущие асинхронные вызовы обязаны уходить в блокирующий
+// пул (spawn_blocking), а не выполняться прямо на исполнителе.
+#[allow(dead_code)]
 pub(crate) fn acquire_local_native_execution_profile(
-    _config: &WorkerConfig,
-    _binding: &GoNativeExecutionBinding,
+    config: &WorkerConfig,
+    binding: &GoNativeExecutionBinding,
 ) -> Result<LocalNativeExecutionProfile, LocalNativeBindingError> {
-    Err(LocalNativeBindingError::Unavailable)
+    let expected = validate_local_binding(config, binding)?;
+    let guard = acquire_profile_execution_lease(&config.data_dir, &binding.native_profile_id)
+        .map_err(|error| match error {
+            ExecutionProfileLeaseError::Busy => LocalNativeBindingError::Busy,
+            ExecutionProfileLeaseError::Unavailable => LocalNativeBindingError::LockUnavailable,
+        })?;
+    let profile = validate_local_binding(config, binding)?;
+    if profile != expected {
+        return Err(LocalNativeBindingError::IdentityMismatch);
+    }
+    Ok(LocalNativeExecutionProfile {
+        profile,
+        binding: binding.clone(),
+        _guard: guard,
+    })
 }

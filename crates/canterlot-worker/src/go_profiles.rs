@@ -1041,6 +1041,44 @@ impl GoProfiles {
         )
     }
 
+    /// Неблокирующая сверка точной закреплённой записи источника только по
+    /// метаданным. Ключ не открывается и не читается; реестр только читается,
+    /// не создаётся и не исправляется. Общий замок реестра удерживается лишь
+    /// на короткий снимок и проверку метаданных, поэтому ротация и опрос
+    /// продолжают работу после возврата.
+    pub(crate) fn verify_pinned_source_metadata_nonblocking(
+        &self,
+        account: &str,
+        profile_id: &str,
+        binding_revision: &str,
+    ) -> Result<(), GoProfileError> {
+        validate_account(account)?;
+        if !canonical_uuid(profile_id) || !canonical_uuid(binding_revision) {
+            return Err(GoProfileError::StateInvalid);
+        }
+        let Some(registry) = self.open_registry(false)? else {
+            return Err(GoProfileError::SourceMissing);
+        };
+        let _shared = registry.lock_shared_mode(FlockMode::NonBlocking)?;
+        let manifest = registry.load_manifest_locked()?;
+        let record = manifest
+            .profiles
+            .get(account)
+            .ok_or(GoProfileError::NotFound)?;
+        if record.profile_id != profile_id || record.binding_revision != binding_revision {
+            return Err(GoProfileError::RevisionStale);
+        }
+        let profiles_fd = registry
+            .open_profiles(false)?
+            .ok_or(GoProfileError::SourceMissing)?;
+        let profile_fd =
+            open_source_dir(&profiles_fd, &record.profile_id).map_err(SourceState::error)?;
+        match inspect_source_metadata_in_profile(&profile_fd, record) {
+            SourceState::Ok => Ok(()),
+            state => Err(state.error()),
+        }
+    }
+
     /// Один действующий профиль под удерживаемой разделяемой арендой, если реестр
     /// существует и содержит хотя бы одну проверенную запись с подтверждениями,
     /// не назначенную только для опроса. Только чтение и неблокирующие замки:
