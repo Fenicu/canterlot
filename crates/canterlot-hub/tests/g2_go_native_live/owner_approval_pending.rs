@@ -233,7 +233,10 @@ async fn malformed_pending_overlap_is_ignored_without_revoking_consent() {
     assert!(!canterlot_proto::go_native_catalog::valid_native_catalog(
         &malformed
     ));
-    publish_raw(&hub, &machine, &mut peer, "malformed-pending", malformed).await;
+    let mut raw = report("malformed-pending", Some(declarations()), None);
+    raw.go_native_catalog = Some(malformed);
+    peer.commit(raw).await;
+    wait_synced(&hub, machine.machine_id, peer.connection).await;
     assert_eq!(
         load(
             &pool,
