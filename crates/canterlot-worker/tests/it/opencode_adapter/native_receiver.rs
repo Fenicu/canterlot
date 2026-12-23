@@ -65,4 +65,7 @@ async fn ordinary_and_managed_receivers_keep_their_own_execution_layouts() {
 }
 
 #[cfg(feature = "test-seams")]
-mod prepared;
+mod prepared {
+    include!("native_receiver/prepared/mod.rs");
+    mod continuation;
+}
