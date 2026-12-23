@@ -2,19 +2,63 @@
 //!
 //! Режим хранит точную привязку и конфигурацию на всё время жизни дочернего
 //! процесса, но не удерживает замок профиля на простое: локальная сверка
-//! берётся заново перед каждым действием.
+//! берётся заново перед каждым действием. Подготовленный вход используется
+//! только по своим метаданным; содержимое файлов входа не читается и не
+//! копируется, ключ источника опроса не открывается.
 
-use crate::config::WorkerConfig;
-use canterlot_proto::worker::v1::GoNativeExecutionBinding;
-use std::{ffi::OsString, sync::Arc};
+use std::{
+    ffi::OsString,
+    fs,
+    io::{self, Write as _},
+    os::unix::fs::{
+        DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _, symlink,
+    },
+    path::{Component, Path, PathBuf},
+    sync::Arc,
+};
 
+use canterlot_proto::worker::v1::{GoLaunchModel, GoNativeExecutionBinding};
+use rustix::{
+    fs::{FileType, Mode, OFlags, fstat, openat},
+    io::Errno,
+};
+use uuid::Uuid;
+
+use super::{
+    assets::{PiAssets, write_assets},
+    context::{self, Prepared},
+    go_catalog,
+    mcp::{self, McpPlan, McpReport},
+    process::ExecLayout,
+};
+use crate::{
+    adapter::StartSpec,
+    config::WorkerConfig,
+    go_execution::{LocalNativeBindingError, acquire_local_native_execution_profile},
+    machine::{
+        go_native::{
+            LoginEvidence, NativeProfileLease, acquire_profile_lease, stable_login_evidence,
+            validate_nested_paths,
+        },
+        nofollow,
+    },
+};
+
+/// Точные локальные закрепления, снятые на коротком участке запуска.
+pub(crate) struct NativePin {
+    pub(crate) root: PathBuf,
+    pub(crate) baseline: LoginEvidence,
+}
+
+/// Состояние нативного режима: неизменяемые закрепления и последний
+/// подтверждённый каталог моделей. Замки здесь не хранятся.
 pub(crate) struct NativeGoMode {
-    #[allow(dead_code)]
     config: Arc<WorkerConfig>,
-    #[allow(dead_code)]
     binding: GoNativeExecutionBinding,
-    #[allow(dead_code)]
     inherited_env: Option<Vec<(OsString, OsString)>>,
+    root: Option<PathBuf>,
+    login_baseline: Option<LoginEvidence>,
+    models: Vec<GoLaunchModel>,
 }
 
 impl NativeGoMode {
@@ -23,10 +67,483 @@ impl NativeGoMode {
             config,
             binding,
             inherited_env: None,
+            root: None,
+            login_baseline: None,
+            models: Vec::new(),
         }
     }
 
     pub(crate) fn set_inherited_env(&mut self, env: Vec<(OsString, OsString)>) {
         self.inherited_env = Some(env);
     }
+
+    pub(crate) fn parent_env(&self) -> Vec<(OsString, OsString)> {
+        self.inherited_env
+            .clone()
+            .unwrap_or_else(|| std::env::vars_os().collect())
+    }
+
+    pub(crate) fn config(&self) -> Arc<WorkerConfig> {
+        self.config.clone()
+    }
+
+    pub(crate) fn binding(&self) -> GoNativeExecutionBinding {
+        self.binding.clone()
+    }
+
+    pub(crate) fn root(&self) -> Option<PathBuf> {
+        self.root.clone()
+    }
+
+    pub(crate) fn login_baseline(&self) -> Option<LoginEvidence> {
+        self.login_baseline.clone()
+    }
+
+    pub(crate) fn commit_session(
+        &mut self,
+        root: PathBuf,
+        baseline: LoginEvidence,
+        models: Vec<GoLaunchModel>,
+    ) {
+        self.root = Some(root);
+        self.login_baseline = Some(baseline);
+        self.models = models;
+    }
+
+    pub(crate) fn allows_model(&self, model: &str) -> bool {
+        self.models.iter().any(|entry| entry.model == model)
+    }
+
+    pub(crate) fn allows_effort(&self, model: &str, effort: &str) -> bool {
+        effort.is_empty()
+            || self
+                .models
+                .iter()
+                .find(|entry| entry.model == model)
+                .is_some_and(|entry| entry.efforts.iter().any(|known| known == effort))
+    }
+}
+
+fn binding_error(error: LocalNativeBindingError) -> &'static str {
+    match error {
+        LocalNativeBindingError::InvalidBinding => "local_native_binding_invalid",
+        LocalNativeBindingError::MachineMismatch => "local_native_machine_mismatch",
+        LocalNativeBindingError::RestoreMismatch => "local_native_restore_mismatch",
+        LocalNativeBindingError::ConfigMismatch => "local_native_config_mismatch",
+        LocalNativeBindingError::IdentityUnavailable => "local_native_identity_unavailable",
+        LocalNativeBindingError::IdentityMismatch => "local_native_identity_mismatch",
+        LocalNativeBindingError::RootInvalid => "local_native_root_invalid",
+        LocalNativeBindingError::SourceUnavailable => "local_native_source_unavailable",
+        LocalNativeBindingError::SourceChanged => "local_native_source_changed",
+        LocalNativeBindingError::SourceRejected => "local_native_source_rejected",
+        LocalNativeBindingError::Busy => "local_native_busy",
+        LocalNativeBindingError::LockUnavailable => "local_native_lock_unavailable",
+    }
+}
+
+/// Короткая сверка закреплений и снимок метаданных входа до любых действий.
+pub(crate) fn validate_native_pin(
+    config: &WorkerConfig,
+    binding: &GoNativeExecutionBinding,
+) -> Result<NativePin, &'static str> {
+    let profile = acquire_local_native_execution_profile(config, binding).map_err(binding_error)?;
+    profile.revalidate(config).map_err(binding_error)?;
+    let root = profile.profile().root.clone();
+    let baseline = stable_login_evidence("pi", &root);
+    Ok(NativePin { root, baseline })
+}
+
+/// Повторная сверка с текущим локальным состоянием и наблюдённым входом.
+pub(crate) fn revalidate_native_pin(
+    config: &WorkerConfig,
+    binding: &GoNativeExecutionBinding,
+    root: &Path,
+    baseline: &LoginEvidence,
+) -> Result<(), &'static str> {
+    let profile = acquire_local_native_execution_profile(config, binding).map_err(binding_error)?;
+    profile.revalidate(config).map_err(binding_error)?;
+    if profile.profile().root != root {
+        return Err("go_native_pi_identity_mismatch");
+    }
+    if !login_ready(root) {
+        return Err("go_native_pi_login_missing");
+    }
+    if stable_login_evidence("pi", root) != *baseline {
+        return Err("go_native_pi_login_changed");
+    }
+    Ok(())
+}
+
+pub(crate) async fn validate_pin_off_executor(
+    config: Arc<WorkerConfig>,
+    binding: GoNativeExecutionBinding,
+) -> Result<NativePin, &'static str> {
+    tokio::task::spawn_blocking(move || validate_native_pin(&config, &binding))
+        .await
+        .map_err(|_| "go_native_pi_blocking_failed")?
+}
+
+pub(crate) async fn revalidate_pin_off_executor(
+    config: Arc<WorkerConfig>,
+    binding: GoNativeExecutionBinding,
+    root: PathBuf,
+    baseline: LoginEvidence,
+) -> Result<(), &'static str> {
+    tokio::task::spawn_blocking(move || revalidate_native_pin(&config, &binding, &root, &baseline))
+        .await
+        .map_err(|_| "go_native_pi_blocking_failed")?
+}
+
+pub(crate) async fn acquire_catalog_lease(
+    config: Arc<WorkerConfig>,
+    binding: GoNativeExecutionBinding,
+) -> Result<NativeProfileLease, &'static str> {
+    tokio::task::spawn_blocking(move || {
+        acquire_profile_lease(&config.data_dir, &binding.native_profile_id)
+            .ok_or("go_native_pi_catalog_busy")
+    })
+    .await
+    .map_err(|_| "go_native_pi_blocking_failed")?
+}
+
+/// Рабочий каталог одной пробы; удаляется только целиком и только свой.
+pub(crate) struct ProbeWork {
+    pub(crate) path: PathBuf,
+}
+
+impl Drop for ProbeWork {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+pub(crate) fn create_probe_work(
+    data_dir: &Path,
+    profile_id: &str,
+) -> Result<PathBuf, &'static str> {
+    if !canonical_uuid(profile_id) {
+        return Err("go_native_pi_probe_invalid");
+    }
+    let base = data_dir.join("pi-native-probe");
+    ensure_dir_under(data_dir, &base)?;
+    let profile = base.join(profile_id);
+    ensure_dir_under(data_dir, &profile)?;
+    let work = profile.join(Uuid::now_v7().simple().to_string());
+    create_private_dir(&work)?;
+    Ok(work)
+}
+
+pub(crate) fn native_exec_env(
+    parent: &[(OsString, OsString)],
+    root: &Path,
+    agent_dir: &Path,
+    tmp: &Path,
+) -> Vec<(OsString, OsString)> {
+    go_catalog::native_pi_env(parent, root, agent_dir, tmp)
+}
+
+pub(crate) fn native_session_base(data_dir: &Path, profile_id: &str) -> PathBuf {
+    data_dir
+        .join("pi-native-sessions")
+        .join(format!("native-{profile_id}"))
+}
+
+pub(crate) fn native_execution_session_root(
+    data_dir: &Path,
+    profile_id: &str,
+    execution_id: Uuid,
+) -> Result<PathBuf, &'static str> {
+    if !canonical_uuid(profile_id) || execution_id.is_nil() {
+        return Err("go_native_pi_session_invalid");
+    }
+    let base = native_session_base(data_dir, profile_id);
+    ensure_dir_under(data_dir, &base)?;
+    let root = base.join(execution_id.to_string());
+    ensure_dir_under(data_dir, &root)?;
+    Ok(root)
+}
+
+/// Продолжение разрешено только файлу под базой своего нативного профиля.
+pub(crate) fn native_resume_allowed(session: &Path, data_dir: &Path, profile_id: &str) -> bool {
+    validate_resume_path(session, data_dir, profile_id).is_ok_and(|allowed| allowed)
+}
+
+fn validate_resume_path(
+    session: &Path,
+    data_dir: &Path,
+    profile_id: &str,
+) -> Result<bool, &'static str> {
+    if !canonical_uuid(profile_id) {
+        return Err("go_native_pi_session_mismatch");
+    }
+    let base = native_session_base(data_dir, profile_id);
+    if !safe_absolute(session) || !safe_absolute(&base) || !session.starts_with(&base) {
+        return Err("go_native_pi_session_mismatch");
+    }
+    let relative = session
+        .strip_prefix(&base)
+        .map_err(|_| "go_native_pi_session_mismatch")?;
+    let mut parts = relative.components();
+    if parts.next().is_none()
+        || parts
+            .clone()
+            .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return Err("go_native_pi_session_mismatch");
+    }
+    let _base_fd = nofollow::open_dir(&base).map_err(|_| "go_native_pi_session_mismatch")?;
+    let parent = session.parent().ok_or("go_native_pi_session_mismatch")?;
+    let parent_path_fd = nofollow::open_dir(parent).map_err(|_| "go_native_pi_session_mismatch")?;
+    let parent_fd = openat(
+        &parent_path_fd,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| "go_native_pi_session_mismatch")?;
+    let name = session
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("go_native_pi_session_mismatch")?;
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+        return Err("go_native_pi_session_mismatch");
+    }
+    let file = match nofollow::open_file(&parent_fd, name) {
+        Ok(file) => file,
+        Err(Errno::NOENT) => return Ok(false),
+        Err(_) => return Err("go_native_pi_session_mismatch"),
+    };
+    let stat = fstat(&file).map_err(|_| "go_native_pi_session_mismatch")?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
+        || stat.st_uid != current_uid()
+        || stat.st_nlink != 1
+    {
+        return Err("go_native_pi_session_mismatch");
+    }
+    Ok(true)
+}
+
+/// Готовый к запуску изолированный каталог исполнения нативного профиля.
+pub(crate) struct PreparedExecution {
+    pub(crate) layout: ExecLayout,
+    pub(crate) assets: PiAssets,
+    pub(crate) prepared: Prepared,
+    pub(crate) mcp: McpReport,
+    pub(crate) session_root: PathBuf,
+}
+
+pub(crate) fn prepare_execution(
+    data_dir: &Path,
+    profile_id: &str,
+    execution_id: Uuid,
+    prepared_root: &Path,
+    spec: &StartSpec,
+    mcp_plan: McpPlan,
+) -> Result<PreparedExecution, &'static str> {
+    let root = execution_root(data_dir, profile_id, execution_id)?;
+    let mut layout = ExecLayout::new(root.clone(), spec.workdir.clone());
+    layout.agent_dir = root.join("pi-agent");
+    reset_private_dir(&root, &layout.tmp)?;
+    prepare_execution_agent(prepared_root, &layout.agent_dir)?;
+    let assets = write_assets(&root).map_err(|_| "exec_dir_failed")?;
+    let report =
+        mcp::write_canterlot_only(&layout.agent_dir, &mcp_plan).map_err(|_| "agent_dir_failed")?;
+    let session_root = native_execution_session_root(data_dir, profile_id, execution_id)?;
+    let dil_hint = crate::adapter::dil_guidance::eligible(spec);
+    let inline_revision = crate::adapter::inline_next_guidance::revision(spec);
+    let prepared = context::prepare(
+        &root,
+        &spec.workdir,
+        prepared_root,
+        &spec.instructions,
+        dil_hint,
+        inline_revision,
+    )
+    .map_err(|_| "exec_dir_failed")?;
+    Ok(PreparedExecution {
+        layout,
+        assets,
+        prepared,
+        mcp: report,
+        session_root,
+    })
+}
+
+pub(crate) fn execution_root(
+    data_dir: &Path,
+    profile_id: &str,
+    execution_id: Uuid,
+) -> Result<PathBuf, &'static str> {
+    if !canonical_uuid(profile_id) || execution_id.is_nil() {
+        return Err("go_native_pi_execution_invalid");
+    }
+    let root = data_dir
+        .join("pi-native")
+        .join(profile_id)
+        .join(execution_id.to_string());
+    ensure_dir_under(data_dir, &root)?;
+    Ok(root)
+}
+
+fn prepare_execution_agent(prepared_root: &Path, agent_dir: &Path) -> Result<(), &'static str> {
+    if !validate_nested_paths("pi", prepared_root) {
+        return Err("go_native_pi_root_invalid");
+    }
+    let parent = agent_dir.parent().ok_or("go_native_pi_agent_failed")?;
+    reset_private_dir(parent, agent_dir)?;
+    let source_agent = prepared_root.join(".pi/agent");
+    let meta = fs::symlink_metadata(&source_agent).map_err(|_| "go_native_pi_login_missing")?;
+    let uid = current_uid();
+    if meta.file_type().is_symlink()
+        || !meta.is_dir()
+        || meta.uid() != uid
+        || fs::canonicalize(&source_agent).ok().as_deref() != Some(source_agent.as_path())
+    {
+        return Err("go_native_pi_login_invalid");
+    }
+    for name in ["auth.json", "models.json"] {
+        let source = source_agent.join(name);
+        match fs::symlink_metadata(&source) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink()
+                    || !meta.is_file()
+                    || meta.uid() != uid
+                    || meta.nlink() != 1
+                    || fs::canonicalize(&source).ok().as_deref() != Some(source.as_path())
+                    || !source.starts_with(prepared_root)
+                {
+                    return Err("go_native_pi_login_invalid");
+                }
+                symlink(&source, agent_dir.join(name)).map_err(|_| "go_native_pi_agent_failed")?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if name == "auth.json" {
+                    return Err("go_native_pi_login_missing");
+                }
+            }
+            Err(_) => return Err("go_native_pi_login_invalid"),
+        }
+    }
+    // Свои настройки пусты: умолчания и конфиг владельца не наследуются, а
+    // подготовленный settings.json не изменяется.
+    write_private(&agent_dir.join("settings.json"), b"{}")
+        .map_err(|_| "go_native_pi_agent_failed")?;
+    Ok(())
+}
+
+fn login_ready(root: &Path) -> bool {
+    let path = root.join(".pi/agent/auth.json");
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return false;
+    };
+    !meta.file_type().is_symlink()
+        && meta.is_file()
+        && meta.uid() == current_uid()
+        && meta.nlink() == 1
+        && meta.len() > 0
+        && fs::canonicalize(&path).ok().as_deref() == Some(path.as_path())
+        && path.starts_with(root)
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(bytes)?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+}
+
+fn safe_absolute(path: &Path) -> bool {
+    path.is_absolute()
+        && !path
+            .components()
+            .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
+}
+
+fn canonical_uuid(value: &str) -> bool {
+    match Uuid::parse_str(value) {
+        Ok(uuid) => !uuid.is_nil() && uuid.hyphenated().to_string() == value,
+        Err(_) => false,
+    }
+}
+
+fn current_uid() -> u32 {
+    rustix::process::geteuid().as_raw()
+}
+
+fn private_dir_meta(meta: &fs::Metadata) -> bool {
+    !meta.file_type().is_symlink()
+        && meta.is_dir()
+        && meta.uid() == current_uid()
+        && meta.mode() & 0o077 == 0
+}
+
+fn ensure_dir_under(base: &Path, path: &Path) -> Result<(), &'static str> {
+    let base_meta = fs::symlink_metadata(base).map_err(|_| "go_native_pi_dir_invalid")?;
+    if base_meta.file_type().is_symlink() || !base_meta.is_dir() || base_meta.uid() != current_uid()
+    {
+        return Err("go_native_pi_dir_invalid");
+    }
+    let relative = path
+        .strip_prefix(base)
+        .map_err(|_| "go_native_pi_dir_invalid")?;
+    let mut current = base.to_path_buf();
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return Err("go_native_pi_dir_invalid");
+        };
+        current.push(name);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if !private_dir_meta(&meta) {
+                    return Err("go_native_pi_dir_invalid");
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                create_private_dir(&current)?;
+            }
+            Err(_) => return Err("go_native_pi_dir_invalid"),
+        }
+    }
+    Ok(())
+}
+
+fn create_private_dir(path: &Path) -> Result<(), &'static str> {
+    let mut builder = fs::DirBuilder::new();
+    builder.mode(0o700);
+    match builder.create(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(_) => return Err("go_native_pi_dir_invalid"),
+    }
+    let meta = fs::symlink_metadata(path).map_err(|_| "go_native_pi_dir_invalid")?;
+    if !private_dir_meta(&meta) {
+        return Err("go_native_pi_dir_invalid");
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        .map_err(|_| "go_native_pi_dir_invalid")?;
+    Ok(())
+}
+
+fn reset_private_dir(parent: &Path, path: &Path) -> Result<(), &'static str> {
+    let parent_meta = fs::symlink_metadata(parent).map_err(|_| "go_native_pi_dir_invalid")?;
+    if !private_dir_meta(&parent_meta) {
+        return Err("go_native_pi_dir_invalid");
+    }
+    if path.parent() != Some(parent) {
+        return Err("go_native_pi_dir_invalid");
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !private_dir_meta(&meta) {
+                return Err("go_native_pi_dir_invalid");
+            }
+            fs::remove_dir_all(path).map_err(|_| "go_native_pi_dir_invalid")?;
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return Err("go_native_pi_dir_invalid"),
+    }
+    create_private_dir(path)
 }

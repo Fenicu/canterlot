@@ -1210,15 +1210,418 @@ impl PiAdapter {
         }
     }
 
+    /// Нативный запуск подготовленного профиля Pi: изоляция каталога агента,
+    /// среде и сессий без управляемой проекции, ключа опроса и обычного входа.
+    /// Любой отказ закрывает попытку; перехода на соседний режим нет.
+    async fn spawn_native_process(
+        &mut self,
+        spec: &StartSpec,
+        group: &dyn Containment,
+    ) -> Result<Started, AdapterError> {
+        if self.go_profile.is_some() {
+            return Err(AdapterError::StartFailed("go_native_pi_conflict"));
+        }
+        if spec.fork.is_some() {
+            return Err(AdapterError::StartFailed("go_native_pi_fork_unsupported"));
+        }
+        if !self.extra_args.is_empty() {
+            return Err(AdapterError::StartFailed(
+                "go_native_pi_extra_args_unsupported",
+            ));
+        }
+        let Some(mode) = self.native_go.as_ref() else {
+            return Err(AdapterError::StartFailed("go_native_pi_unavailable"));
+        };
+        let config = mode.config();
+        let binding = mode.binding();
+        let parent_env = mode.parent_env();
+        if spec.model != binding.model {
+            return Err(AdapterError::StartFailed(go_profile::MODEL_DISALLOWED));
+        }
+        let data_root = self.data_root();
+        // Владение файлом продолжения проверяется до пробы и любых записей.
+        if let Some(native) = &spec.native_conversation_id
+            && !native_go::native_resume_allowed(
+                Path::new(native),
+                &data_root,
+                &binding.native_profile_id,
+            )
+        {
+            return Err(AdapterError::StartFailed(go_profile::SESSION_MISMATCH));
+        }
+        if let Some(native) = &spec.native_conversation_id {
+            check_resume(Path::new(native))
+                .map_err(|_| AdapterError::StartFailed("native_session_missing"))?;
+        }
+        let pin = native_go::validate_pin_off_executor(config.clone(), binding.clone())
+            .await
+            .map_err(AdapterError::StartFailed)?;
+        let root = pin.root;
+        let baseline = pin.baseline;
+
+        let lease = native_go::acquire_catalog_lease(config.clone(), binding.clone())
+            .await
+            .map_err(AdapterError::StartFailed)?;
+        let probe_work = {
+            let data = data_root.clone();
+            let profile_id = binding.native_profile_id.clone();
+            tokio::task::spawn_blocking(move || native_go::create_probe_work(&data, &profile_id))
+                .await
+                .map_err(|_| AdapterError::StartFailed("go_native_pi_blocking_failed"))?
+                .map_err(AdapterError::StartFailed)?
+        };
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let probe_result = go_catalog::probe_prepared_models_with_env(
+            &self.cfg,
+            &root,
+            &probe_work,
+            cancel_rx,
+            Some(parent_env.clone()),
+        )
+        .await;
+        drop(cancel_tx);
+        let _ = tokio::task::spawn_blocking(move || {
+            drop(native_go::ProbeWork { path: probe_work });
+        })
+        .await;
+        drop(lease);
+        let models = probe_result.map_err(|error| AdapterError::StartFailed(error.code()))?;
+        native_go::revalidate_pin_off_executor(
+            config.clone(),
+            binding.clone(),
+            root.clone(),
+            baseline.clone(),
+        )
+        .await
+        .map_err(AdapterError::StartFailed)?;
+        let Some(declared) = models.iter().find(|model| model.model == spec.model) else {
+            return Err(AdapterError::StartFailed(go_profile::MODEL_DISALLOWED));
+        };
+        if !spec.effort.is_empty() && !declared.efforts.iter().any(|effort| effort == &spec.effort)
+        {
+            return Err(AdapterError::StartFailed("settings_not_applied"));
+        }
+
+        let resolve_cfg = self.cfg.clone();
+        let resolve_root = root.clone();
+        let resolve_parent = parent_env.clone();
+        let install = tokio::task::spawn_blocking(move || {
+            let filtered = go_catalog::native_parent_env(&resolve_parent);
+            let env = |name: &str| go_catalog::lookup_env(&filtered, name);
+            resolve(&resolve_cfg, &resolve_root, &env)
+        })
+        .await
+        .map_err(|_| AdapterError::StartFailed("go_native_pi_blocking_failed"))?
+        .map_err(|error| AdapterError::StartFailed(failure::start_code(&error)))?;
+
+        let started_at = Instant::now();
+        let isolated = spec.isolate_mcp;
+        let owner_trust =
+            spec.instructions.mode == crate::adapter::InstructionMode::Owner && !isolated;
+        let dil_hint = crate::adapter::dil_guidance::eligible(spec);
+        let inline_revision = crate::adapter::inline_next_guidance::revision(spec);
+        let exec_root = {
+            let data = data_root.clone();
+            let profile_id = binding.native_profile_id.clone();
+            let execution_id = spec.execution_id;
+            tokio::task::spawn_blocking(move || {
+                native_go::execution_root(&data, &profile_id, execution_id)
+            })
+            .await
+            .map_err(|_| AdapterError::StartFailed("go_native_pi_blocking_failed"))?
+            .map_err(AdapterError::StartFailed)?
+        };
+        let broker = match Broker::bind_with(
+            &exec_root,
+            ToolSet::for_side(None, ToolSet::LimitsOnly),
+            "pi",
+        )
+        .await
+        {
+            Ok(broker) => broker,
+            Err(_) => return Err(AdapterError::StartFailed("mcp_broker_failed")),
+        };
+        let relay = self
+            .relay_executable
+            .clone()
+            .unwrap_or_else(|| std::env::current_exe().unwrap_or_default());
+        let mcp_plan = mcp::McpPlan {
+            relay,
+            exec_dir: exec_root,
+            secret: broker.relay_secret().to_owned(),
+            isolate: true,
+            delegate: Vec::new(),
+        };
+        self.broker = Some(broker);
+        let prepare_spec = spec.clone();
+        let prep_data = data_root.clone();
+        let prep_profile = binding.native_profile_id.clone();
+        let prep_root = root.clone();
+        let prepared = match tokio::task::spawn_blocking(move || {
+            native_go::prepare_execution(
+                &prep_data,
+                &prep_profile,
+                prepare_spec.execution_id,
+                &prep_root,
+                &prepare_spec,
+                mcp_plan,
+            )
+        })
+        .await
+        {
+            Ok(Ok(prepared)) => prepared,
+            Ok(Err(code)) => {
+                self.cleanup_native_start().await;
+                return Err(AdapterError::StartFailed(code));
+            }
+            Err(_) => {
+                self.cleanup_native_start().await;
+                return Err(AdapterError::StartFailed("go_native_pi_blocking_failed"));
+            }
+        };
+        let native_go::PreparedExecution {
+            layout,
+            assets,
+            prepared: context_prepared,
+            mcp: mcp_report,
+            session_root,
+        } = prepared;
+        let prompt_path = context_prepared.path;
+        let problems = context_prepared.problems;
+        let inline_installed = if context_prepared.inline_included {
+            inline_revision
+        } else {
+            0
+        };
+        self.assets = Some(assets.clone());
+        for problem in problems {
+            tracing::info!(
+                kind = problem.kind,
+                path = %problem.relative,
+                "Pi context file skipped or truncated"
+            );
+            self.events.push_back(AdapterEvent::Diagnostic {
+                kind: problem.kind,
+                event_type: problem.kind.into(),
+                required: false,
+                field_names: vec![problem.relative],
+            });
+        }
+        if mcp_report.invalid_owner {
+            self.diagnostic("mcp_config_invalid", false);
+        }
+        self.isolated = isolated;
+        self.mcp_allowed = mcp_report
+            .servers
+            .iter()
+            .map(|name| mcp::namespace(name))
+            .collect();
+        self.mcp_known = mcp::known_servers(&mcp_report.servers);
+        self.mcp_runtime = None;
+        self.mcp_namespaces = None;
+        self.mcp_published = None;
+        self.free_tools = Self::free_tools(isolated);
+        let prepared_agent_dir = root.join(".pi/agent");
+        self.protected_paths = vec![
+            Self::canonical(&layout.agent_dir),
+            Self::canonical(&prepared_agent_dir),
+        ];
+        let generation = match self.write_control(self.mode) {
+            Ok(generation) => generation,
+            Err(_) => {
+                self.cleanup_native_start().await;
+                return Err(AdapterError::StartFailed("exec_dir_failed"));
+            }
+        };
+        self.control_generation = generation;
+        let nonce = self.control_nonce();
+        self.gate = self.gate.next_process(nonce.clone(), self.mode, generation);
+        let mut args: Vec<OsString> = vec![
+            OsString::from("--agent-dir"),
+            layout.agent_dir.clone().into_os_string(),
+            OsString::from("--session-dir"),
+            session_root.clone().into_os_string(),
+            OsString::from("-e"),
+            assets.first_gate.clone().into_os_string(),
+        ];
+        if !owner_trust {
+            args.push(OsString::from("--no-approve"));
+        }
+        if spec.instructions.mode != crate::adapter::InstructionMode::Owner {
+            args.push(OsString::from("--no-context-files"));
+            if let Some(path) = &prompt_path {
+                args.push(OsString::from("--append-system-prompt"));
+                args.push(path.clone().into_os_string());
+            }
+        } else if (dil_hint || inline_revision > 0)
+            && let Some(path) = &prompt_path
+        {
+            args.push(OsString::from("--append-system-prompt"));
+            args.push(path.clone().into_os_string());
+        }
+        if let Some(native) = &spec.native_conversation_id {
+            args.push(OsString::from("--session"));
+            args.push(native.clone().into());
+        }
+        let exec_env =
+            native_go::native_exec_env(&parent_env, &root, &layout.agent_dir, &layout.tmp);
+        let proc = match PiProcess::spawn_contained_clean(
+            &install, &assets, args, &layout, group, exec_env,
+        )
+        .await
+        {
+            Ok(proc) => proc,
+            Err(error) => {
+                self.cleanup_native_start().await;
+                return Err(AdapterError::StartFailed(failure::process_start_code(
+                    &error,
+                )));
+            }
+        };
+        let pid = proc.pid;
+        let start_ticks = proc.start_ticks;
+        self.proc = Some(proc);
+        let service_nonce = nonce.clone();
+        let foreign = self.foreign_seen.clone();
+        let aborting = self.aborting.clone();
+        if let Some(proc) = self.proc.as_mut() {
+            proc.channel()
+                .set_frame_service(Some(Box::new(move |frame| {
+                    let cancel = match gate::classify(frame, &service_nonce) {
+                        UiFrame::ForeignDialog { ui_id, .. } => {
+                            foreign.store(true, Ordering::Relaxed);
+                            Some(ui_id)
+                        }
+                        UiFrame::Confirm { ui_id, .. } if aborting.load(Ordering::Relaxed) => {
+                            Some(ui_id)
+                        }
+                        UiFrame::QuestionDialog { ui_id } if aborting.load(Ordering::Relaxed) => {
+                            Some(ui_id)
+                        }
+                        _ => None,
+                    };
+                    cancel.map(|ui_id| {
+                        json!({
+                            "type": "extension_ui_response",
+                            "id": ui_id,
+                            "cancelled": true,
+                        })
+                    })
+                })));
+        }
+        let outcome: Result<Started, AdapterError> = async {
+            let state = self
+                .get_state()
+                .await
+                .map_err(|_| AdapterError::StartFailed("pi_not_ready"))?;
+            self.handshake(&nonce).await?;
+            self.wait_relay(started_at, &nonce, true).await?;
+            let state = self.apply_start_settings(spec, state).await?;
+            let state = if state.get("sessionFile").is_none() {
+                self.get_state()
+                    .await
+                    .map_err(|_| AdapterError::StartFailed("pi_not_ready"))?
+            } else {
+                state
+            };
+            if !spec.model.is_empty() && Self::state_model(&state) != spec.model {
+                return Err(AdapterError::StartFailed("settings_not_applied"));
+            }
+            let session =
+                Self::session_of(&state).ok_or(AdapterError::StartFailed("pi_no_session_file"))?;
+            let data_root = self.data_root();
+            if !native_go::native_resume_allowed(
+                Path::new(&session),
+                &data_root,
+                &binding.native_profile_id,
+            ) {
+                return Err(AdapterError::StartFailed(go_profile::SESSION_MISMATCH));
+            }
+            match &spec.native_conversation_id {
+                Some(requested) => {
+                    if session != *requested {
+                        return Err(AdapterError::StartFailed(go_profile::SESSION_MISMATCH));
+                    }
+                    check_resume(Path::new(&session))
+                        .map_err(|_| AdapterError::StartFailed("native_session_missing"))?;
+                }
+                None => {
+                    if !Path::new(&session).starts_with(&session_root) {
+                        return Err(AdapterError::StartFailed(go_profile::SESSION_MISMATCH));
+                    }
+                }
+            }
+            native_go::revalidate_pin_off_executor(
+                config.clone(),
+                binding.clone(),
+                root.clone(),
+                baseline.clone(),
+            )
+            .await
+            .map_err(AdapterError::StartFailed)?;
+            let mut translator = Translator::new(&session, Uuid::now_v7(), &self.model);
+            translator.set_mode(self.mode);
+            self.translator = Some(translator);
+            let catalog_version = (install.version == catalog::live::CATALOG_VERSION_TRIPLE)
+                .then(|| catalog::live::CATALOG_VERSION_LABEL.to_owned());
+            self.live_catalog.note_started(catalog::live::CatalogStart {
+                execution_id: spec.execution_id,
+                generation: spec.generation,
+                session: session.clone(),
+                workdir: layout.workdir.clone(),
+                pid,
+                start_ticks,
+                version: catalog_version,
+                primary: true,
+            });
+            self.spec = Some(spec.clone());
+            self.inline_installed = inline_installed;
+            if let Some(mode) = self.native_go.as_mut() {
+                mode.commit_session(root.clone(), baseline.clone(), models.clone());
+            }
+            Ok(Started {
+                native_conversation_id: session,
+                cli_pid: pid,
+                cli_start_ticks: start_ticks,
+                fresh_fork: false,
+            })
+        }
+        .await;
+        if outcome.is_err() {
+            self.cleanup_native_start().await;
+        }
+        outcome
+    }
+
+    async fn cleanup_native_start(&mut self) {
+        self.clear_late_prompt();
+        self.clear_manual_compact();
+        self.clear_settled_runtime();
+        self.live_catalog.reset_process();
+        self.open_compaction = None;
+        self.compacting = false;
+        if let Some(proc) = self.proc.take() {
+            let _ = proc.close(CloseMode::Force, self.stop_grace).await;
+        }
+        if let Some(mut broker) = self.broker.take() {
+            broker.shutdown().await;
+        }
+        self.assets = None;
+        self.translator = None;
+        self.go_projection = None;
+        self.pending_frames.clear();
+        self.runtime_seq = 0;
+        self.reset_mcp_observation();
+        self.exited = false;
+    }
+
     async fn spawn_process(
         &mut self,
         spec: &StartSpec,
         group: &dyn Containment,
     ) -> Result<Started, AdapterError> {
-        // Заглушка RED: нативный режим явно отказывает до реализации; обычные
-        // и именованные пути ниже не затрагиваются.
         if self.native_go.is_some() {
-            return Err(AdapterError::StartFailed("go_native_pi_unavailable"));
+            return self.spawn_native_process(spec, group).await;
         }
         let named_binding = self.go_profile.clone();
         if let Some(binding) = &named_binding
@@ -1928,6 +2331,38 @@ impl PiAdapter {
         }
     }
 
+    fn is_named_go(&self) -> bool {
+        self.go_profile.is_some() || self.native_go.is_some()
+    }
+
+    fn model_allowed(&self, model: &str) -> bool {
+        if let Some(binding) = &self.go_profile {
+            return binding.allows_model(model);
+        }
+        if let Some(native) = &self.native_go {
+            return native.allows_model(model);
+        }
+        true
+    }
+
+    fn native_effort_allowed(&self, model: &str, effort: &str) -> bool {
+        self.native_go
+            .as_ref()
+            .is_none_or(|native| native.allows_effort(model, effort))
+    }
+
+    async fn check_native_go(&self) -> Result<(), &'static str> {
+        let Some(native) = &self.native_go else {
+            return Ok(());
+        };
+        let (Some(root), Some(baseline)) = (native.root(), native.login_baseline()) else {
+            return Err("go_native_pi_not_started");
+        };
+        let config = native.config();
+        let binding = native.binding();
+        native_go::revalidate_pin_off_executor(config, binding, root, baseline).await
+    }
+
     fn named_state_matches(state: &Value, model: &str, effort: &str) -> bool {
         Self::state_model(state) == model
             && (effort.is_empty()
@@ -2077,7 +2512,7 @@ impl PiAdapter {
         change: Option<&SettingsChange>,
         group: &dyn Containment,
     ) -> Result<(), &'static str> {
-        if self.go_profile.is_some() {
+        if self.is_named_go() {
             self.apply_named_settings(change, group).await
         } else {
             self.apply_settings_inner(change, group).await
@@ -2095,11 +2530,21 @@ impl PiAdapter {
         if self.go_switch_unusable {
             return Err("settings_not_applied");
         }
-        if let Some(binding) = &self.go_profile
-            && let Some(model) = change.model.as_deref()
-            && !binding.allows_model(model)
+        if self.native_go.is_some() {
+            self.check_native_go().await?;
+        }
+        if let Some(model) = change.model.as_deref()
+            && !self.model_allowed(model)
         {
             return Err(go_profile::MODEL_DISALLOWED);
+        }
+        if self.native_go.is_some()
+            && let Some(effort) = change.effort.as_deref().filter(|effort| !effort.is_empty())
+        {
+            let model = change.model.as_deref().unwrap_or(&self.model);
+            if !self.native_effort_allowed(model, effort) {
+                return Err("settings_not_applied");
+            }
         }
         if let Some(mode) = change.permission_mode.as_deref() {
             let parsed = RunMode::parse(mode).ok_or("settings_not_applied")?;
@@ -2378,7 +2823,7 @@ impl PiAdapter {
         if let Err(reason) = self.apply_settings(input.settings.as_ref(), group).await {
             return TransmitOutcome::Rejected(reason.into());
         }
-        let named_go = self.go_profile.is_some();
+        let named_go = self.is_named_go();
         let body = match input::prompt_frame(input, self.attach_images()) {
             Ok(body) => body,
             Err(reason) => {
@@ -4200,14 +4645,21 @@ impl Adapter for PiAdapter {
     }
 
     fn authorize_go_switch(&mut self, model: &str) -> Result<(), &'static str> {
-        match self.go_profile.as_mut() {
-            Some(binding) => binding.allow_model(model),
-            None => Err(go_profile::MODEL_DISALLOWED),
+        if let Some(binding) = self.go_profile.as_mut() {
+            return binding.allow_model(model);
         }
+        if self
+            .native_go
+            .as_ref()
+            .is_some_and(|native| native.allows_model(model))
+        {
+            return Ok(());
+        }
+        Err(go_profile::MODEL_DISALLOWED)
     }
 
     fn validate_transmission(&self, input: &Transmission) -> Result<(), &'static str> {
-        if let Some(binding) = &self.go_profile {
+        if self.is_named_go() {
             if self.go_switch_unusable {
                 return Err("settings_not_applied");
             }
@@ -4215,9 +4667,25 @@ impl Adapter for PiAdapter {
                 .settings
                 .as_ref()
                 .and_then(|change| change.model.as_deref())
-                && !binding.allows_model(model)
+                && !self.model_allowed(model)
             {
                 return Err(go_profile::MODEL_DISALLOWED);
+            }
+            if self.native_go.is_some() {
+                let model = input
+                    .settings
+                    .as_ref()
+                    .and_then(|change| change.model.as_deref())
+                    .unwrap_or(&self.model);
+                if let Some(effort) = input
+                    .settings
+                    .as_ref()
+                    .and_then(|change| change.effort.as_deref())
+                    .filter(|effort| !effort.is_empty())
+                    && !self.native_effort_allowed(model, effort)
+                {
+                    return Err("settings_not_applied");
+                }
             }
             let moved = input.settings.as_ref().is_some_and(|change| {
                 change
@@ -4265,8 +4733,13 @@ impl Adapter for PiAdapter {
         if self.proc.is_none() || self.exited {
             return TransmitOutcome::Undetermined;
         }
-        if self.go_profile.is_some() && self.go_switch_unusable {
+        if self.is_named_go() && self.go_switch_unusable {
             return TransmitOutcome::Rejected("settings_not_applied".into());
+        }
+        if self.native_go.is_some()
+            && let Err(reason) = self.check_native_go().await
+        {
+            return TransmitOutcome::Rejected(reason.into());
         }
         // Начало хода делает снимок каталога чужим ещё до первого кадра Pi.
         self.invalidate_live_catalog();
@@ -4281,7 +4754,7 @@ impl Adapter for PiAdapter {
         if self.proc.is_none() || self.exited {
             return DecisionOutcome::NotApplied("request_not_pending".into());
         }
-        if self.go_profile.is_some() && self.go_switch_unusable {
+        if self.is_named_go() && self.go_switch_unusable {
             return DecisionOutcome::NotApplied("settings_not_applied".into());
         }
         let allowed = match decision {
@@ -4395,8 +4868,13 @@ impl Adapter for PiAdapter {
         if self.proc.is_none() || self.exited {
             return SteerOutcome::Undetermined;
         }
-        if self.go_profile.is_some() && self.go_switch_unusable {
+        if self.is_named_go() && self.go_switch_unusable {
             return SteerOutcome::Rejected("settings_not_applied".into());
+        }
+        if self.native_go.is_some()
+            && let Err(reason) = self.check_native_go().await
+        {
+            return SteerOutcome::Rejected(reason.into());
         }
         // Вливание в ход несовместимо со снимком каталога по построению.
         self.invalidate_live_catalog();
@@ -4474,6 +4952,9 @@ impl Adapter for PiAdapter {
     /// ввод во время сжатия, поэтому `NotApplicable` для хода и уже идущего сжатия.
     async fn compact(&mut self, command: Uuid) -> CompactOutcome {
         if self.proc.is_none() || self.exited {
+            return CompactOutcome::Failed;
+        }
+        if self.native_go.is_some() && self.check_native_go().await.is_err() {
             return CompactOutcome::Failed;
         }
         if self.running

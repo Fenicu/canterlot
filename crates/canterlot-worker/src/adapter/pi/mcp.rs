@@ -239,25 +239,26 @@ fn delegate_server(mut config: Value) -> Value {
     config
 }
 
+fn canterlot_server(plan: &McpPlan) -> Value {
+    json!({
+        "command": plan.relay.to_string_lossy(),
+        "args": [
+            "mcp-relay",
+            "--socket",
+            plan.exec_dir.join("mcp.sock").to_string_lossy(),
+        ],
+        "env": {RELAY_SECRET_ENV: plan.secret},
+        "exposure": "direct",
+    })
+}
+
 /// Собрать серверы: наш всегда первый, дальше владельца по правилам изоляции.
 fn servers(owner: &Path, plan: &McpPlan) -> (Map<String, Value>, Option<bool>, McpReport) {
     let mut report = McpReport::default();
     let (owner, invalid) = read_owner(&owner.join("mcp.json"));
     report.invalid_owner = invalid;
     let mut out = Map::new();
-    out.insert(
-        SERVER_NAME.to_owned(),
-        json!({
-            "command": plan.relay.to_string_lossy(),
-            "args": [
-                "mcp-relay",
-                "--socket",
-                plan.exec_dir.join("mcp.sock").to_string_lossy(),
-            ],
-            "env": {RELAY_SECRET_ENV: plan.secret},
-            "exposure": "direct",
-        }),
-    );
+    out.insert(SERVER_NAME.to_owned(), canterlot_server(plan));
     let taken: HashSet<String> = owner.servers.keys().cloned().collect();
     for (name, config) in owner.servers {
         if plan.isolate && !plan.delegate.contains(&name) {
@@ -318,6 +319,21 @@ pub fn write(owner: &Path, agent_dir: &Path, plan: &McpPlan) -> io::Result<McpRe
     let text = serde_json::to_vec(&Value::Object(config)).map_err(io::Error::other)?;
     write_private(&agent_dir.join("mcp.json"), &text)?;
     Ok(report)
+}
+
+/// Записать `mcp.json` только с сервером canterlot, не читая конфигурацию
+/// владельца: нативное исполнение не наследует чужой конфиг MCP.
+pub fn write_canterlot_only(agent_dir: &Path, plan: &McpPlan) -> io::Result<McpReport> {
+    let mut servers = Map::new();
+    servers.insert(SERVER_NAME.to_owned(), canterlot_server(plan));
+    let mut config = Map::new();
+    config.insert("mcpServers".to_owned(), Value::Object(servers));
+    let text = serde_json::to_vec(&Value::Object(config)).map_err(io::Error::other)?;
+    write_private(&agent_dir.join("mcp.json"), &text)?;
+    Ok(McpReport {
+        servers: vec![SERVER_NAME.to_owned()],
+        ..Default::default()
+    })
 }
 
 #[cfg(test)]

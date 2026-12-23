@@ -628,26 +628,47 @@ fn cancel_requested(cancel: &mut watch::Receiver<bool>) -> bool {
     cancel.has_changed().is_err()
 }
 
-fn native_pi_env(
+/// Разрешённые родительские переменные нативного процесса до добавления
+/// собственных путей профиля. Синтетическое окружение теста проходит здесь же.
+pub(crate) fn native_parent_env(parent: &[(OsString, OsString)]) -> Vec<(OsString, OsString)> {
+    parent
+        .iter()
+        .filter(|(name, value)| {
+            if value.is_empty() {
+                return false;
+            }
+            let key = name.to_string_lossy();
+            matches!(
+                key.as_ref(),
+                "PATH"
+                    | "USER"
+                    | "LOGNAME"
+                    | "LANG"
+                    | "LANGUAGE"
+                    | "TERM"
+                    | "TZ"
+                    | "CARGO_BUILD_JOBS"
+            ) || key.starts_with("LC_")
+        })
+        .cloned()
+        .collect()
+}
+
+pub(crate) fn lookup_env(entries: &[(OsString, OsString)], name: &str) -> Option<OsString> {
+    entries
+        .iter()
+        .rev()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.clone())
+}
+
+pub(crate) fn native_pi_env(
     parent: &[(OsString, OsString)],
     root: &Path,
     agent_dir: &Path,
     tmp: &Path,
 ) -> Vec<(OsString, OsString)> {
-    let mut env = Vec::new();
-    for (name, value) in parent {
-        if value.is_empty() {
-            continue;
-        }
-        let key = name.to_string_lossy();
-        if matches!(
-            key.as_ref(),
-            "PATH" | "USER" | "LOGNAME" | "LANG" | "LANGUAGE" | "TERM" | "TZ" | "CARGO_BUILD_JOBS"
-        ) || key.starts_with("LC_")
-        {
-            env.push((name.clone(), value.clone()));
-        }
-    }
+    let mut env = native_parent_env(parent);
     let config_home = root.join(".config");
     let data_home = root.join(".local/share");
     let state_home = root.join(".local/state");
@@ -805,18 +826,41 @@ pub(crate) async fn probe_prepared_models(
     cfg: &PiConfig,
     root: &Path,
     work_dir: &Path,
+    cancel: watch::Receiver<bool>,
+) -> Result<Vec<GoLaunchModel>, PiCatalogError> {
+    probe_prepared_models_with_env(cfg, root, work_dir, cancel, None).await
+}
+
+/// Проба с явным родительским окружением: синтетические переменные теста
+/// подаются в ту же фильтрацию, что и окружение настоящего воркера.
+pub(crate) async fn probe_prepared_models_with_env(
+    cfg: &PiConfig,
+    root: &Path,
+    work_dir: &Path,
     mut cancel: watch::Receiver<bool>,
+    parent_env: Option<Vec<(OsString, OsString)>>,
 ) -> Result<Vec<GoLaunchModel>, PiCatalogError> {
     if cancel_requested(&mut cancel) {
         return Err(PiCatalogError::Uncertain);
     }
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default();
+    let synthetic = parent_env.is_some();
+    let raw_parent: Vec<(OsString, OsString)> =
+        parent_env.unwrap_or_else(|| std::env::vars_os().collect());
+    let resolve_env = if synthetic {
+        native_parent_env(&raw_parent)
+    } else {
+        raw_parent.clone()
+    };
+    let resolve_home = if synthetic {
+        root.to_path_buf()
+    } else {
+        lookup_env(&raw_parent, "HOME")
+            .map(PathBuf::from)
+            .unwrap_or_default()
+    };
     let resolve_cfg = cfg.clone();
-    let resolve_home = home.clone();
     let install = tokio::task::spawn_blocking(move || {
-        let env = |name: &str| std::env::var_os(name);
+        let env = |name: &str| lookup_env(&resolve_env, name);
         resolve(&resolve_cfg, &resolve_home, &env)
     })
     .await
@@ -860,8 +904,7 @@ pub(crate) async fn probe_prepared_models(
             "--no-approve".into(),
             "--no-context-files".into(),
         ];
-        let parent: Vec<(OsString, OsString)> = std::env::vars_os().collect();
-        let clean = native_pi_env(&parent, root, &agent_dir, &dirs.tmp);
+        let clean = native_pi_env(&raw_parent, root, &agent_dir, &dirs.tmp);
         let mut command: Command = launch_command(&install, &assets, &args);
         command
             .env_clear()
