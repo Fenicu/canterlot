@@ -5332,3 +5332,5 @@ async fn live_catalog_is_unavailable_on_unverified_version() {
 
 #[path = "pi_adapter/go_profile.rs"]
 mod go_profile;
+
+mod native_receiver;
