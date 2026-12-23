@@ -1774,6 +1774,44 @@ impl WorkerStore {
             })
     }
 
+    /// Нативная команда Go не получает положительной квитанции inbox в этом срезе:
+    /// без согласованной возможности отказ `capability_missing`, с ней — явное
+    /// `unsupported_command`, пока нет получателя и отправки. Запись только в CJ,
+    /// без inbox и `CommandStored`.
+    pub fn accept_native_command(
+        &mut self,
+        cmd: &Command,
+        capability_negotiated: bool,
+    ) -> Result<Accept, StoreError> {
+        self.ensure_open()?;
+        if !canterlot_proto::go_native_execution::is_native_command(cmd) {
+            return self.accept_command_with_pilot(cmd, false);
+        }
+        if !canonical_non_nil_uuid(&cmd.command_id) {
+            tracing::warn!(error_kind = "invalid_command_id", "command dropped");
+            return Ok(Accept::DroppedInvalidId);
+        }
+        let command_id = cmd.command_id.clone();
+        if let Some(entry) = self.index.get(&command_id)
+            && cmd.dispatch_attempt <= entry.attempt
+        {
+            return Ok(if cmd.dispatch_attempt == entry.attempt {
+                Accept::Duplicate
+            } else {
+                Accept::Stale
+            });
+        }
+        if self.forgotten.contains_key(&command_id) {
+            return Ok(Accept::Collision);
+        }
+        let reason = if capability_negotiated {
+            "unsupported_command"
+        } else {
+            "capability_missing"
+        };
+        self.reject_command(cmd, command_id, reason)
+    }
+
     pub fn accept_command_with_pilot(
         &mut self,
         cmd: &Command,
@@ -1785,6 +1823,12 @@ impl WorkerStore {
             return Ok(Accept::DroppedInvalidId);
         };
         let command_id = id.to_string();
+        if canterlot_proto::go_native_execution::is_native_command(cmd) {
+            if self.index.contains_key(&command_id) || self.forgotten.contains_key(&command_id) {
+                return Ok(Accept::Collision);
+            }
+            return self.reject_command(cmd, command_id, "unsupported_command");
+        }
         let named_go = matches!(
             cmd.kind,
             Some(command::Kind::GoStart(_) | command::Kind::GoInput(_) | command::Kind::GoSteer(_))
@@ -2062,6 +2106,10 @@ impl WorkerStore {
                 command::Kind::GoStart(_)
                 | command::Kind::GoInput(_)
                 | command::Kind::GoSteer(_)
+                | command::Kind::GoNativeStart(_)
+                | command::Kind::GoNativeInput(_)
+                | command::Kind::GoNativeSteer(_)
+                | command::Kind::GoNativeCompact(_)
                 | command::Kind::GuardedStart(_)
                 | command::Kind::GuardedInput(_),
             ) => canonical_non_nil_uuid(&cmd.execution_id).then(|| cmd.execution_id.clone()),

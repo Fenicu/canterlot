@@ -13,6 +13,8 @@ pub const GO_DECLARATIONS_RELEASED: bool = true;
 pub const GO_EXECUTION_RELEASED: bool = true;
 /// Согласование прямого опроса и подавление старого канала Go включены в выпуске.
 pub const GO_USAGE_POLL_RELEASED: bool = true;
+/// Нативные команды Go выключены в выпуске: сначала только контракт и проверка.
+pub const GO_NATIVE_EXECUTION_RELEASED: bool = false;
 
 /// Набор рубильников, с которым работает выпускной код.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,6 +23,7 @@ pub struct ReleaseGates {
     go_declarations: bool,
     go_execution: bool,
     go_usage_poll: bool,
+    go_native_execution: bool,
 }
 
 impl ReleaseGates {
@@ -30,6 +33,7 @@ impl ReleaseGates {
         go_declarations: GO_DECLARATIONS_RELEASED,
         go_execution: GO_EXECUTION_RELEASED,
         go_usage_poll: GO_USAGE_POLL_RELEASED,
+        go_native_execution: GO_NATIVE_EXECUTION_RELEASED,
     };
 
     pub const fn project_skills_catalog(self) -> bool {
@@ -52,6 +56,12 @@ impl ReleaseGates {
         self.go_usage_poll
     }
 
+    /// Нативные команды Go требуют отдельного рубильника; прежние возможности
+    /// Go его не открывают и сами по себе права запуска не дают.
+    pub const fn go_native_execution(self) -> bool {
+        self.go_native_execution
+    }
+
     /// Совместный хаб-рубильник прямого опроса именованных пар: объявления и
     /// опрос должны быть открыты вместе, частичная настройка не открывает.
     pub const fn go_direct_poll(self) -> bool {
@@ -66,6 +76,7 @@ impl ReleaseGates {
             go_declarations: false,
             go_execution: false,
             go_usage_poll: false,
+            go_native_execution: false,
         }
     }
 
@@ -77,6 +88,7 @@ impl ReleaseGates {
             go_declarations: false,
             go_execution: false,
             go_usage_poll: false,
+            go_native_execution: false,
         }
     }
 
@@ -88,6 +100,7 @@ impl ReleaseGates {
             go_declarations: true,
             go_execution: false,
             go_usage_poll: false,
+            go_native_execution: false,
         }
     }
 
@@ -99,6 +112,7 @@ impl ReleaseGates {
             go_declarations: false,
             go_execution: true,
             go_usage_poll: false,
+            go_native_execution: false,
         }
     }
 
@@ -110,6 +124,7 @@ impl ReleaseGates {
             go_declarations: false,
             go_execution: false,
             go_usage_poll: true,
+            go_native_execution: false,
         }
     }
 
@@ -121,6 +136,20 @@ impl ReleaseGates {
             go_declarations: true,
             go_execution: false,
             go_usage_poll: true,
+            go_native_execution: false,
+        }
+    }
+
+    /// Тестовый шов только нативной возможности для отрицательных проверок:
+    /// прежние рубильники Go остаются закрытыми.
+    #[cfg(feature = "test-seams")]
+    pub const fn tests_with_go_native_execution() -> Self {
+        Self {
+            project_skills_catalog: false,
+            go_declarations: false,
+            go_execution: false,
+            go_usage_poll: false,
+            go_native_execution: true,
         }
     }
 }
@@ -141,11 +170,13 @@ mod tests {
         assert!(ReleaseGates::RELEASE.go_declarations());
         assert!(ReleaseGates::RELEASE.go_execution());
         assert!(ReleaseGates::RELEASE.go_usage_poll());
+        assert!(!ReleaseGates::RELEASE.go_native_execution());
         assert!(ReleaseGates::RELEASE.go_direct_poll());
         assert!(!ReleaseGates::default().project_skills_catalog());
         assert!(ReleaseGates::default().go_declarations());
         assert!(ReleaseGates::default().go_execution());
         assert!(ReleaseGates::default().go_usage_poll());
+        assert!(!ReleaseGates::default().go_native_execution());
         assert!(ReleaseGates::default().go_direct_poll());
     }
 
@@ -194,6 +225,7 @@ mod tests {
         assert!(!off.go_declarations());
         assert!(!off.go_execution());
         assert!(!off.go_usage_poll());
+        assert!(!off.go_native_execution());
         assert!(!off.go_direct_poll());
         assert!(!ReleaseGates::RELEASE.project_skills_catalog());
         assert!(ReleaseGates::RELEASE.go_declarations());
@@ -216,5 +248,28 @@ mod tests {
         assert!(ReleaseGates::tests_with_go_declarations().go_declarations());
         assert!(!ReleaseGates::tests_with_go_declarations().project_skills_catalog());
         assert!(ReleaseGates::RELEASE.go_declarations());
+    }
+
+    #[cfg(feature = "test-seams")]
+    #[test]
+    fn native_execution_release_gate_is_independent_and_default_off() {
+        for gates in [
+            ReleaseGates::RELEASE,
+            ReleaseGates::default(),
+            ReleaseGates::tests_with_go_off(),
+            ReleaseGates::tests_with_go_declarations(),
+            ReleaseGates::tests_with_go_execution(),
+            ReleaseGates::tests_with_go_usage_poll(),
+            ReleaseGates::tests_with_go_declarations_and_usage_poll(),
+            ReleaseGates::tests_with_project_skills_catalog(),
+        ] {
+            assert!(!gates.go_native_execution());
+        }
+        let native = ReleaseGates::tests_with_go_native_execution();
+        assert!(native.go_native_execution());
+        assert!(!native.go_declarations());
+        assert!(!native.go_execution());
+        assert!(!native.go_usage_poll());
+        assert!(!native.project_skills_catalog());
     }
 }

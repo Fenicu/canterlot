@@ -3069,3 +3069,272 @@ fn named_go_outcome_is_validated_before_enqueue() {
         .is_none()
     );
 }
+
+mod native_go_protocol_tests {
+    use super::support;
+    use crate::session::{SessionState, Worker};
+    use crate::store::WorkerStore;
+    use canterlot_proto::go_native_execution::CAPABILITY_GO_NATIVE_EXECUTION_V1;
+    use canterlot_proto::release::ReleaseGates;
+    use canterlot_proto::worker::v1::{
+        Command, ControlDown, GoNativeExecutionBinding, GoNativeStart, GoPricing, StartExecution,
+        command, control_down, control_up, record_body,
+    };
+    use std::fs;
+    use std::path::Path;
+    use std::time::Duration;
+    use tokio::sync::watch;
+    use uuid::Uuid;
+
+    const CAP: &str = CAPABILITY_GO_NATIVE_EXECUTION_V1;
+    const ATTEMPT: u32 = 3;
+
+    fn id(slot: u8) -> String {
+        format!("00000000-0000-0000-0000-{slot:012x}")
+    }
+
+    fn native_command() -> Command {
+        let binding = GoNativeExecutionBinding {
+            profile_name: "open-launch".into(),
+            harness: "opencode".into(),
+            native_profile_id: id(0x20),
+            native_revision: id(0x21),
+            usage_source: "reader-open".into(),
+            source_profile_id: id(0x22),
+            source_binding_revision: id(0x23),
+            account_revision: 0x24,
+            pair_generation: 0x25,
+            approval_request_id: id(0x26),
+            restore_generation: id(0x10),
+            target_machine_id: id(0x11),
+            model: "opencode-go/mock-paid".into(),
+            pricing: GoPricing::Paid as i32,
+        };
+        Command {
+            command_id: id(0x01),
+            dispatch_attempt: ATTEMPT,
+            execution_id: id(0x02),
+            execution_generation: 4,
+            kind: Some(command::Kind::GoNativeStart(GoNativeStart {
+                binding: Some(binding.clone()),
+                start: Some(StartExecution {
+                    conversation_id: id(0x03),
+                    harness: "opencode".into(),
+                    native_conversation_id: id(0x12),
+                    model: "opencode-go/mock-paid".into(),
+                    effort: "high".into(),
+                    ..Default::default()
+                }),
+            })),
+        }
+    }
+
+    async fn wait_live(state: &mut watch::Receiver<SessionState>) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while *state.borrow_and_update() != SessionState::Live {
+                state.changed().await.expect("session state channel");
+            }
+        })
+        .await
+        .expect("worker must become live");
+    }
+
+    async fn next_hello(hub: &mut support::ProtocolHub) -> canterlot_proto::worker::v1::Hello {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let support::Observed::Hello(hello, _) = hub.event().await
+                    && hello.stream_kind == canterlot_proto::worker::v1::StreamKind::Control as i32
+                {
+                    return hello;
+                }
+            }
+        })
+        .await
+        .expect("control hello event")
+    }
+
+    async fn rejection(
+        hub: &mut support::ProtocolHub,
+        command_id: &str,
+        attempt: u32,
+    ) -> (bool, String) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut stored = false;
+            loop {
+                if let support::Observed::Control(message) = hub.event().await
+                    && let Some(control_up::Msg::CjRecords(batch)) = message.msg
+                {
+                    for record in batch.records {
+                        match record.body.as_ref().and_then(|body| body.body.as_ref()) {
+                            Some(record_body::Body::CommandStored(fact))
+                                if fact.command_id == command_id =>
+                            {
+                                stored = true;
+                            }
+                            Some(record_body::Body::CommandRejected(fact))
+                                if fact.command_id == command_id
+                                    && fact.dispatch_attempt == attempt =>
+                            {
+                                return (stored, fact.reason.clone());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("command rejection fact")
+    }
+
+    fn copy_dir_all(from: &Path, to: &Path) {
+        fs::create_dir_all(to).unwrap();
+        fs::set_permissions(to, fs::metadata(from).unwrap().permissions()).unwrap();
+        for entry in fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_name() == "runtime" {
+                continue;
+            }
+            let target = to.join(entry.file_name());
+            let file_type = entry.file_type().unwrap();
+            if file_type.is_dir() {
+                copy_dir_all(&entry.path(), &target);
+            } else if file_type.is_file() {
+                fs::copy(entry.path(), &target).unwrap();
+                fs::set_permissions(&target, entry.metadata().unwrap().permissions()).unwrap();
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn released_worker_hides_native_and_old_caps_do_not_enable_it() {
+        let (mut hub, store) = support::ProtocolHub::start(support::Behavior {
+            capabilities: vec![
+                "go_execution_v1".into(),
+                "go_native_catalog_v1".into(),
+                "compact_v1".into(),
+                "steer_v1".into(),
+            ],
+            ..Default::default()
+        })
+        .await;
+        let data_dir = hub.config.data_dir.clone();
+        let worker = Worker::new(hub.config.clone(), store);
+        let mut state = worker.state();
+        let (stop, shutdown) = watch::channel(false);
+        let join = tokio::spawn(worker.run(shutdown));
+        wait_live(&mut state).await;
+        let hello = next_hello(&mut hub).await;
+        assert!(
+            !hello.optional_capabilities.iter().any(|cap| cap == CAP),
+            "released worker must not advertise {CAP}"
+        );
+        let command = native_command();
+        let command_id = command.command_id.clone();
+        hub.send(ControlDown {
+            msg: Some(control_down::Msg::Command(command)),
+        })
+        .await;
+        let (stored, reason) = rejection(&mut hub, &command_id, ATTEMPT).await;
+        assert!(!stored, "no positive inbox acknowledgement");
+        assert_eq!(reason, "capability_missing");
+        stop.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(10), join)
+            .await
+            .expect("worker stop")
+            .expect("worker task")
+            .expect("worker result");
+        let store = WorkerStore::open(&data_dir).unwrap();
+        assert!(store.inbox_command(&command_id, ATTEMPT).unwrap().is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn negotiated_native_worker_still_refuses_before_inbox_and_fresh_link_requires_it() {
+        let release = ReleaseGates::tests_with_go_native_execution();
+        let (mut hub, store) = support::ProtocolHub::start(support::Behavior {
+            capabilities: vec![CAP.into()],
+            ..Default::default()
+        })
+        .await;
+        let data_dir = hub.config.data_dir.clone();
+        let worker = Worker::new(hub.config.clone(), store).with_release_gates(release);
+        let mut state = worker.state();
+        let (stop, shutdown) = watch::channel(false);
+        let join = tokio::spawn(worker.run(shutdown));
+        wait_live(&mut state).await;
+        let hello = next_hello(&mut hub).await;
+        assert!(hello.optional_capabilities.iter().any(|cap| cap == CAP));
+        let command = native_command();
+        let command_id = command.command_id.clone();
+        hub.send(ControlDown {
+            msg: Some(control_down::Msg::Command(command)),
+        })
+        .await;
+        let (stored, reason) = rejection(&mut hub, &command_id, ATTEMPT).await;
+        assert!(!stored);
+        assert_eq!(
+            reason, "unsupported_command",
+            "negotiation alone confers no dispatch authority"
+        );
+        stop.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(10), join)
+            .await
+            .expect("worker stop")
+            .expect("worker task")
+            .expect("worker result");
+        let store = WorkerStore::open(&data_dir).unwrap();
+        assert!(store.inbox_command(&command_id, ATTEMPT).unwrap().is_none());
+        drop(store);
+
+        // Тот же профиль на новом соединении без нативной возможности: прежнее
+        // согласование не запоминается и не заменяется старыми возможностями Go.
+        let generation = Uuid::now_v7();
+        let (mut downgraded, new_store) = support::ProtocolHub::start(support::Behavior {
+            generation,
+            capabilities: vec![
+                "go_execution_v1".into(),
+                "go_native_catalog_v1".into(),
+                "compact_v1".into(),
+                "steer_v1".into(),
+            ],
+            ..Default::default()
+        })
+        .await;
+        let new_data = downgraded.config.data_dir.clone();
+        drop(new_store);
+        fs::remove_dir_all(&new_data).unwrap();
+        copy_dir_all(&data_dir, &new_data);
+        fs::write(
+            new_data.join("hub.toml"),
+            format!("restore_generation = {{ version = 3, uuid = \"{generation}\" }}\n"),
+        )
+        .unwrap();
+        fs::write(new_data.join(".bound-reader-floor.toml"), b"version = 3\n").unwrap();
+        let store = WorkerStore::open(&new_data).unwrap();
+        let worker = Worker::new(downgraded.config.clone(), store).with_release_gates(release);
+        let mut state = worker.state();
+        let (stop, shutdown) = watch::channel(false);
+        let join = tokio::spawn(worker.run(shutdown));
+        wait_live(&mut state).await;
+        let hello = next_hello(&mut downgraded).await;
+        assert!(hello.optional_capabilities.iter().any(|cap| cap == CAP));
+        let mut command = native_command();
+        command.command_id = id(0x31);
+        command.dispatch_attempt = 1;
+        let command_id = command.command_id.clone();
+        downgraded
+            .send(ControlDown {
+                msg: Some(control_down::Msg::Command(command)),
+            })
+            .await;
+        let (stored, reason) = rejection(&mut downgraded, &command_id, 1).await;
+        assert!(!stored);
+        assert_eq!(reason, "capability_missing");
+        stop.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(10), join)
+            .await
+            .expect("worker stop")
+            .expect("worker task")
+            .expect("worker result");
+    }
+}

@@ -98,6 +98,7 @@ pub const KNOWN_OPTIONAL_CAPABILITIES: &[&str] = &[
     crate::session::CAPABILITY_GOALS_V1,
     crate::session::CAPABILITY_GO_DECLARATIONS_V1,
     crate::session::CAPABILITY_GO_NATIVE_CATALOG_V1,
+    crate::session::CAPABILITY_GO_NATIVE_EXECUTION_V1,
     crate::memory::CAPABILITY_MEMORY_SCOPE_V1,
     crate::session::CAPABILITY_MCP_SERVERS_V1,
     crate::session::CAPABILITY_MCP_CONFIG_V1,
@@ -252,6 +253,9 @@ pub struct HubGrpc {
     /// Явное включение возможности именованного опроса Go; `serve` передаёт
     /// планировщик выпускного рубильника, голый конструктор оставляет `None`.
     pub(crate) go_usage_poll: Option<crate::go_usage::GoUsageSchedulerConfig>,
+    /// Нативная возможность Go: по умолчанию выключена и не открывается
+    /// выпускным кодом этого среза.
+    pub(crate) go_native_execution: bool,
     shutdown: CancellationToken,
 }
 
@@ -721,6 +725,7 @@ impl HubGrpc {
             #[cfg(feature = "fault-injection")]
             faults: Default::default(),
             go_usage_poll: None,
+            go_native_execution: false,
             shutdown: CancellationToken::new(),
         }
     }
@@ -732,6 +737,15 @@ impl HubGrpc {
         config: Option<crate::go_usage::GoUsageSchedulerConfig>,
     ) -> Self {
         self.go_usage_poll = config;
+        self
+    }
+
+    /// Тестовый шов согласования нативной возможности: выпускной код его не
+    /// вызывает, поэтому положительного объявления у выпускного хаба нет.
+    #[cfg(any(test, feature = "testkit"))]
+    #[doc(hidden)]
+    pub fn with_test_go_native_execution(mut self, enabled: bool) -> Self {
+        self.go_native_execution = enabled;
         self
     }
 
@@ -975,10 +989,18 @@ impl HubGrpc {
         let mut capabilities: Vec<String> = KNOWN_OPTIONAL_CAPABILITIES
             .iter()
             .filter(|known| {
-                hello
+                let offered = hello
                     .optional_capabilities
                     .iter()
-                    .any(|capability| capability == **known)
+                    .any(|capability| capability == **known);
+                if **known == crate::session::CAPABILITY_GO_NATIVE_EXECUTION_V1 {
+                    canterlot_proto::go_native_execution::hub_accepts_offer(
+                        self.go_native_execution,
+                        offered,
+                    )
+                } else {
+                    offered
+                }
             })
             .map(|capability| (*capability).to_owned())
             .collect();
@@ -1190,5 +1212,79 @@ pub(crate) async fn serve_test_with_goaway(
                 _ = &mut shutdown => { cancel.cancel(); serving.await }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::installation::Installation;
+    use crate::session::{
+        CAPABILITY_GO_EXECUTION_V1, CAPABILITY_GO_NATIVE_CATALOG_V1,
+        CAPABILITY_GO_NATIVE_EXECUTION_V1, Registry,
+    };
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+
+    fn grpc(native_supported: bool) -> HubGrpc {
+        let options = PgConnectOptions::new()
+            .host("127.0.0.1")
+            .port(1)
+            .database("native_protocol_test")
+            .username("test")
+            .password("test");
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_lazy_with(options);
+        let timers = HubTimers::default();
+        HubGrpc::new(
+            pool,
+            Registry::new(timers.clone()),
+            Installation {
+                installation_id: Uuid::now_v7(),
+                restore_generation: Uuid::now_v7(),
+                owner_id: Uuid::now_v7(),
+            },
+            timers,
+        )
+        .with_test_go_native_execution(native_supported)
+    }
+
+    fn offer(capabilities: &[&str]) -> Hello {
+        Hello {
+            optional_capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn hub_native_capability_is_default_off_and_not_implied_by_prior_go_caps() {
+        assert!(KNOWN_OPTIONAL_CAPABILITIES.contains(&CAPABILITY_GO_NATIVE_EXECUTION_V1));
+        let default = grpc(false);
+        assert!(
+            !default
+                .accepted_capabilities(&offer(&[CAPABILITY_GO_NATIVE_EXECUTION_V1]))
+                .iter()
+                .any(|capability| capability == CAPABILITY_GO_NATIVE_EXECUTION_V1)
+        );
+        let old = grpc(true).accepted_capabilities(&offer(&[
+            CAPABILITY_GO_EXECUTION_V1,
+            CAPABILITY_GO_NATIVE_CATALOG_V1,
+            "compact_v1",
+            "steer_v1",
+        ]));
+        assert!(
+            !old.iter()
+                .any(|capability| capability == CAPABILITY_GO_NATIVE_EXECUTION_V1)
+        );
+        let accepted = grpc(true).accepted_capabilities(&offer(&[
+            CAPABILITY_GO_EXECUTION_V1,
+            CAPABILITY_GO_NATIVE_CATALOG_V1,
+            CAPABILITY_GO_NATIVE_EXECUTION_V1,
+        ]));
+        assert!(
+            accepted
+                .iter()
+                .any(|capability| capability == CAPABILITY_GO_NATIVE_EXECUTION_V1)
+        );
     }
 }

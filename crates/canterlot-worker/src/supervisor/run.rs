@@ -9,9 +9,10 @@ use std::{
 use canterlot_proto::{
     goals::{GoalAction, GoalState},
     limits::{
-        BLOCK_FINAL_INLINE_MAX_BYTES, IPC_CAP_GO_EXECUTION_V1, IPC_CAP_SESSION_CATALOG_CODEX_V1,
-        IPC_CAP_SESSION_CATALOG_OPENCODE_V1, IPC_CAP_SESSION_CATALOG_PI_V1, IPC_PROTOCOL_VERSION,
-        MAX_SESSION_CATALOG_ENTRIES, MAX_SESSION_CATALOG_REPLY_BYTES, valid_session_catalog_name,
+        BLOCK_FINAL_INLINE_MAX_BYTES, IPC_CAP_GO_EXECUTION_V1, IPC_CAP_GO_NATIVE_EXECUTION_V1,
+        IPC_CAP_SESSION_CATALOG_CODEX_V1, IPC_CAP_SESSION_CATALOG_OPENCODE_V1,
+        IPC_CAP_SESSION_CATALOG_PI_V1, IPC_PROTOCOL_VERSION, MAX_SESSION_CATALOG_ENTRIES,
+        MAX_SESSION_CATALOG_REPLY_BYTES, valid_session_catalog_name,
     },
     release::ReleaseGates,
     requests::DecisionPayload,
@@ -420,6 +421,7 @@ fn attached_ipc_capabilities(release: ReleaseGates) -> Vec<String> {
                     && **capability != IPC_CAP_SESSION_CATALOG_PI_V1
                     && **capability != IPC_CAP_SESSION_CATALOG_OPENCODE_V1))
                 && (release.go_execution() || **capability != IPC_CAP_GO_EXECUTION_V1)
+                && (release.go_native_execution() || **capability != IPC_CAP_GO_NATIVE_EXECUTION_V1)
         })
         .map(|capability| (*capability).to_owned())
         .collect()
@@ -1527,6 +1529,9 @@ impl Supervisor {
                 }
                 down::Msg::Deliver(_)
                 | down::Msg::GoDeliver(_)
+                | down::Msg::GoNativeStart(_)
+                | down::Msg::GoNativeDeliver(_)
+                | down::Msg::GoNativeCompact(_)
                 | down::Msg::ShipFrom(_)
                 | down::Msg::SjAck(_)
                 | down::Msg::DeliverDecision(_)
@@ -1626,6 +1631,21 @@ impl Supervisor {
                     self.on_go_deliver(go).await?;
                 }
             }
+            // Нативные конверты Go в этом срезе не исполняются: без запуска,
+            // журнала и передачи. Доставка получает явный отрицательный ответ.
+            down::Msg::GoNativeStart(_) | down::Msg::GoNativeCompact(_) => {
+                tracing::debug!(kind = "go_native_unsupported", "native Go IPC refused");
+            }
+            down::Msg::GoNativeDeliver(go) => {
+                tracing::debug!(kind = "go_native_unsupported", "native Go IPC refused");
+                if let Some(command) = go.deliver.and_then(|deliver| deliver.command) {
+                    self.send(up::Msg::DeliverAck(DeliverAck {
+                        command_id: command.command_id,
+                        dispatch_attempt: command.dispatch_attempt,
+                        result: "invalid".into(),
+                    }));
+                }
+            }
             down::Msg::RequestSessionCatalog(request) => self.on_session_catalog(id, request),
         }
         Ok(())
@@ -1660,6 +1680,15 @@ impl Supervisor {
                 }));
             }
             down::Msg::GoDeliver(go) => {
+                if let Some(command) = go.deliver.and_then(|deliver| deliver.command) {
+                    self.send(up::Msg::DeliverAck(DeliverAck {
+                        command_id: command.command_id,
+                        dispatch_attempt: command.dispatch_attempt,
+                        result: "execution_stopped".into(),
+                    }));
+                }
+            }
+            down::Msg::GoNativeDeliver(go) => {
                 if let Some(command) = go.deliver.and_then(|deliver| deliver.command) {
                     self.send(up::Msg::DeliverAck(DeliverAck {
                         command_id: command.command_id,
@@ -3238,6 +3267,10 @@ impl Supervisor {
                 canterlot_proto::worker::v1::command::Kind::GoStart(_)
                     | canterlot_proto::worker::v1::command::Kind::GoInput(_)
                     | canterlot_proto::worker::v1::command::Kind::GoSteer(_)
+                    | canterlot_proto::worker::v1::command::Kind::GoNativeStart(_)
+                    | canterlot_proto::worker::v1::command::Kind::GoNativeInput(_)
+                    | canterlot_proto::worker::v1::command::Kind::GoNativeSteer(_)
+                    | canterlot_proto::worker::v1::command::Kind::GoNativeCompact(_)
             )
         ) {
             return self.send(ack(command.command_id, command.dispatch_attempt, "invalid"));
@@ -11705,5 +11738,212 @@ mod tests {
         assert!(!crate::go_execution::valid_go_steer_effective(
             &free, &free, None, true
         ));
+    }
+
+    #[test]
+    fn native_ipc_capability_is_default_off_and_needs_the_supervisor_offer() {
+        for release in [
+            ReleaseGates::RELEASE,
+            ReleaseGates::default(),
+            ReleaseGates::tests_with_go_off(),
+            ReleaseGates::tests_with_go_execution(),
+            ReleaseGates::tests_with_go_declarations(),
+            ReleaseGates::tests_with_go_usage_poll(),
+        ] {
+            assert!(
+                !attached_ipc_capabilities(release)
+                    .iter()
+                    .any(|capability| capability == IPC_CAP_GO_NATIVE_EXECUTION_V1)
+            );
+        }
+        let native = attached_ipc_capabilities(ReleaseGates::tests_with_go_native_execution());
+        assert!(
+            native
+                .iter()
+                .any(|capability| capability == IPC_CAP_GO_NATIVE_EXECUTION_V1)
+        );
+        assert!(
+            !native
+                .iter()
+                .any(|capability| capability == IPC_CAP_GO_EXECUTION_V1)
+        );
+    }
+
+    #[tokio::test]
+    async fn supervisor_native_attached_offer_follows_the_current_release_gate() {
+        use canterlot_proto::worker::ipc;
+        let (_dir, mut supervisor, _state) = test_supervisor();
+        let (tx, mut rx) = mpsc::channel(16);
+        supervisor.conns.insert(
+            0,
+            Conn {
+                tx,
+                attached: false,
+            },
+        );
+        // Меняем рубильник между подключениями: прежнее объявление не запоминается.
+        supervisor.release = ReleaseGates::tests_with_go_native_execution();
+        supervisor
+            .on_control(Control::Message(
+                0,
+                ControlToSupervisor {
+                    msg: Some(down::Msg::Attach(ipc::Attach {
+                        protocol_version: canterlot_proto::limits::IPC_PROTOCOL_VERSION,
+                        secret: Vec::new(),
+                        execution_id: supervisor.spec.execution_id.to_string(),
+                        generation: supervisor.spec.generation,
+                    })),
+                },
+            ))
+            .await
+            .unwrap();
+        let Some(up::Msg::Attached(attached)) = rx.recv().await.unwrap().msg else {
+            panic!("expected attached");
+        };
+        assert!(
+            attached
+                .ipc_capabilities
+                .iter()
+                .any(|capability| capability == IPC_CAP_GO_NATIVE_EXECUTION_V1)
+        );
+        supervisor.on_control(Control::Closed(0)).await.unwrap();
+        supervisor.release = ReleaseGates::RELEASE;
+        let (tx, mut rx) = mpsc::channel(16);
+        supervisor.conns.insert(
+            1,
+            Conn {
+                tx,
+                attached: false,
+            },
+        );
+        supervisor
+            .on_control(Control::Message(
+                1,
+                ControlToSupervisor {
+                    msg: Some(down::Msg::Attach(ipc::Attach {
+                        protocol_version: canterlot_proto::limits::IPC_PROTOCOL_VERSION,
+                        secret: Vec::new(),
+                        execution_id: supervisor.spec.execution_id.to_string(),
+                        generation: supervisor.spec.generation,
+                    })),
+                },
+            ))
+            .await
+            .unwrap();
+        let Some(up::Msg::Attached(attached)) = rx.recv().await.unwrap().msg else {
+            panic!("expected attached");
+        };
+        assert!(
+            !attached
+                .ipc_capabilities
+                .iter()
+                .any(|capability| capability == IPC_CAP_GO_NATIVE_EXECUTION_V1)
+        );
+    }
+
+    #[tokio::test]
+    async fn native_go_ipc_arms_are_refused_without_effects_or_positive_ack() {
+        use canterlot_proto::worker::ipc::{self, control_to_supervisor::Msg as Down};
+        use canterlot_proto::worker::v1::{
+            Command, CompactSession, GoNativeCompact, GoNativeExecutionBinding, GoNativeInput,
+            GoNativeStart, GoPricing, StartExecution, command,
+        };
+        let (_dir, mut supervisor, state) = test_supervisor();
+        supervisor.release = ReleaseGates::tests_with_go_native_execution();
+        let (tx, mut rx) = mpsc::channel(16);
+        supervisor.conns.insert(0, Conn { tx, attached: true });
+        supervisor.attached = Some(0);
+        let next = supervisor.sj.next_seq();
+        let id = |slot: u8| format!("00000000-0000-0000-0000-{slot:012x}");
+        let binding = GoNativeExecutionBinding {
+            profile_name: "open-launch".into(),
+            harness: "opencode".into(),
+            native_profile_id: id(0x20),
+            native_revision: id(0x21),
+            usage_source: "reader-open".into(),
+            source_profile_id: id(0x22),
+            source_binding_revision: id(0x23),
+            account_revision: 0x24,
+            pair_generation: 0x25,
+            approval_request_id: id(0x26),
+            restore_generation: id(0x10),
+            target_machine_id: id(0x11),
+            model: "opencode-go/mock-paid".into(),
+            pricing: GoPricing::Paid as i32,
+        };
+        let command = |kind: command::Kind| Command {
+            command_id: id(0x01),
+            dispatch_attempt: 3,
+            execution_id: supervisor.spec.execution_id.to_string(),
+            execution_generation: supervisor.spec.generation,
+            kind: Some(kind),
+        };
+        let start_command = command(command::Kind::GoNativeStart(GoNativeStart {
+            binding: Some(binding.clone()),
+            start: Some(StartExecution {
+                conversation_id: supervisor.spec.conversation_id.to_string(),
+                harness: "opencode".into(),
+                model: binding.model.clone(),
+                ..Default::default()
+            }),
+        }));
+        let input_command = command(command::Kind::GoNativeInput(GoNativeInput {
+            binding: Some(binding.clone()),
+            input: Some(canterlot_proto::worker::v1::DeliverInput {
+                conversation_id: supervisor.spec.conversation_id.to_string(),
+                ..Default::default()
+            }),
+        }));
+        let compact_command = Command {
+            command_id: id(0x09),
+            dispatch_attempt: 3,
+            execution_id: supervisor.spec.execution_id.to_string(),
+            execution_generation: supervisor.spec.generation,
+            kind: Some(command::Kind::GoNativeCompact(GoNativeCompact {
+                binding: Some(binding.clone()),
+                compact: Some(CompactSession {}),
+            })),
+        };
+        for message in [
+            Down::GoNativeStart(ipc::GoNativeStart {
+                binding: Some(binding.clone()),
+                start: Some(ipc::StartCli::default()),
+                command: Some(start_command),
+            }),
+            Down::GoNativeDeliver(ipc::GoNativeDeliver {
+                binding: Some(binding.clone()),
+                deliver: Some(ipc::Deliver {
+                    command: Some(input_command),
+                    files: Vec::new(),
+                }),
+            }),
+            Down::GoNativeCompact(ipc::GoNativeCompact {
+                binding: Some(binding),
+                compact: Some(ipc::CompactRequest {
+                    command_id: id(0x09),
+                    dispatch_attempt: 3,
+                }),
+                command: Some(compact_command),
+            }),
+        ] {
+            supervisor
+                .on_control(Control::Message(
+                    0,
+                    ControlToSupervisor { msg: Some(message) },
+                ))
+                .await
+                .unwrap();
+        }
+        assert_eq!(supervisor.sj.next_seq(), next, "no journal records");
+        assert!(supervisor.inputs.is_empty(), "no queued input");
+        assert!(!supervisor.start_attempted, "no CLI start");
+        assert_eq!(state.lock().unwrap().compact_calls, 0);
+        assert!(state.lock().unwrap().transmit_calls.is_empty());
+        let Some(up::Msg::DeliverAck(ack)) = rx.recv().await.unwrap().msg else {
+            panic!("expected negative deliver acknowledgment");
+        };
+        assert_eq!(ack.command_id, id(0x01));
+        assert_eq!(ack.result, "invalid");
+        assert!(rx.try_recv().is_err(), "no other ack");
     }
 }

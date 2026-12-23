@@ -8,10 +8,10 @@ use std::{
 
 use canterlot_proto::{
     limits::{
-        IPC_CAP_COMPACT, IPC_CAP_GO_EXECUTION_V1, IPC_CAP_GOALS, IPC_CAP_GUARDED_INTERRUPT,
-        IPC_CAP_SESSION_CATALOG_CODEX_V1, IPC_CAP_SESSION_CATALOG_OPENCODE_V1,
-        IPC_CAP_SESSION_CATALOG_PI_V1, IPC_CAP_SHUTDOWN_STOP, IPC_CAP_STEER, IPC_MAX_MESSAGE_BYTES,
-        IPC_PROTOCOL_VERSION,
+        IPC_CAP_COMPACT, IPC_CAP_GO_EXECUTION_V1, IPC_CAP_GO_NATIVE_EXECUTION_V1, IPC_CAP_GOALS,
+        IPC_CAP_GUARDED_INTERRUPT, IPC_CAP_SESSION_CATALOG_CODEX_V1,
+        IPC_CAP_SESSION_CATALOG_OPENCODE_V1, IPC_CAP_SESSION_CATALOG_PI_V1, IPC_CAP_SHUTDOWN_STOP,
+        IPC_CAP_STEER, IPC_MAX_MESSAGE_BYTES, IPC_PROTOCOL_VERSION,
     },
     worker::{
         ipc::{
@@ -1539,7 +1539,11 @@ pub(super) async fn answer_without_execution(
             | Kind::GuardedInput(_)
             | Kind::GoStart(_)
             | Kind::GoInput(_)
-            | Kind::GoSteer(_),
+            | Kind::GoSteer(_)
+            | Kind::GoNativeStart(_)
+            | Kind::GoNativeInput(_)
+            | Kind::GoNativeSteer(_)
+            | Kind::GoNativeCompact(_),
         ) => reject_invalid(shared, command).await,
         _ => shared.cj(vec![], terminal_self(command)).await,
     }
@@ -3187,6 +3191,17 @@ impl Actor {
                 return Err(io::Error::other("injected actor failure").into());
             }
         }
+        if canterlot_proto::go_native_execution::is_native_command(&command) {
+            let reason = if !self.shared.go_native_execution.load(Ordering::SeqCst)
+                || !self.shared.hub_go_native_execution.load(Ordering::SeqCst)
+                || !self.ipc_caps.contains(IPC_CAP_GO_NATIVE_EXECUTION_V1)
+            {
+                "capability_missing"
+            } else {
+                "unsupported_command"
+            };
+            return reject(&self.shared, &command, reason).await;
+        }
         if matches!(
             command.kind,
             Some(Kind::GoStart(_) | Kind::GoInput(_) | Kind::GoSteer(_))
@@ -3513,11 +3528,16 @@ impl Actor {
                 }
                 Ok(())
             }
-            // Защищённые команды пока не поддерживаются: отказ без запуска,
-            // передачи или молчаливого успеха.
-            Some(Kind::GuardedStart(_) | Kind::GuardedInput(_)) => {
-                reject_invalid(&self.shared, &command).await
-            }
+            // Защищённые и нативные команды пока не поддерживаются: отказ без
+            // запуска, передачи или молчаливого успеха.
+            Some(
+                Kind::GuardedStart(_)
+                | Kind::GuardedInput(_)
+                | Kind::GoNativeStart(_)
+                | Kind::GoNativeInput(_)
+                | Kind::GoNativeSteer(_)
+                | Kind::GoNativeCompact(_),
+            ) => reject_invalid(&self.shared, &command).await,
             None => Ok(()),
         }
     }
@@ -7835,6 +7855,190 @@ mod tests {
             resumed > after,
             "negotiated recovery must resume the pending named command"
         );
+        manager.shutdown().await;
+        thread.close().await.unwrap();
+    }
+
+    fn native_route_command(command_id: &str, execution: Uuid, attempt: u32) -> Command {
+        use canterlot_proto::worker::v1::{GoNativeExecutionBinding, GoPricing, StartExecution};
+        let id = |slot: u8| format!("00000000-0000-0000-0000-{slot:012x}");
+        Command {
+            command_id: command_id.into(),
+            dispatch_attempt: attempt,
+            execution_id: execution.to_string(),
+            execution_generation: 1,
+            kind: Some(Kind::GoNativeStart(
+                canterlot_proto::worker::v1::GoNativeStart {
+                    binding: Some(GoNativeExecutionBinding {
+                        profile_name: "open-launch".into(),
+                        harness: "opencode".into(),
+                        native_profile_id: id(0x20),
+                        native_revision: id(0x21),
+                        usage_source: "reader-open".into(),
+                        source_profile_id: id(0x22),
+                        source_binding_revision: id(0x23),
+                        account_revision: 0x24,
+                        pair_generation: 0x25,
+                        approval_request_id: id(0x26),
+                        restore_generation: id(0x10),
+                        target_machine_id: id(0x11),
+                        model: "opencode-go/mock-paid".into(),
+                        pricing: GoPricing::Paid as i32,
+                    }),
+                    start: Some(StartExecution {
+                        conversation_id: id(0x03),
+                        harness: "opencode".into(),
+                        model: "opencode-go/mock-paid".into(),
+                        ..Default::default()
+                    }),
+                },
+            )),
+        }
+    }
+
+    #[tokio::test]
+    async fn go_native_commands_are_refused_by_route_and_actor_without_ipc_effects() {
+        use canterlot_proto::release::ReleaseGates;
+        use canterlot_proto::worker::v1::CommandRejected;
+        use canterlot_proto::worker::v1::record_body::Body;
+        let root = tempfile::tempdir().unwrap();
+        let store = WorkerStore::open(&root.path().join("store")).unwrap();
+        let thread = StoreThread::new(store);
+        let (relay, _rx) = mpsc::channel(1);
+        let manager = ExecutionManager::new_with_runtime_dir(
+            ExecutionConfig::default(),
+            thread.client(),
+            relay,
+            Some(root.path().join("runtime")),
+        );
+        let execution = Uuid::now_v7();
+        let id = |slot: u8| format!("00000000-0000-0000-0000-{slot:012x}");
+        for (index, (release, hub, expected)) in [
+            (ReleaseGates::RELEASE, false, "capability_missing"),
+            (
+                ReleaseGates::tests_with_go_native_execution(),
+                false,
+                "capability_missing",
+            ),
+            (
+                ReleaseGates::tests_with_go_native_execution(),
+                true,
+                "unsupported_command",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            manager.set_release_gates(release);
+            manager.set_hub_go_native_execution(hub);
+            let command = native_route_command(&id(0x61 + index as u8), execution, 1);
+            let command_id = command.command_id.clone();
+            manager
+                .handle(command.clone(), crate::store::Accept::Stored { cj_seq: 0 })
+                .await
+                .unwrap();
+            assert!(
+                !manager
+                    .shared
+                    .actors
+                    .lock()
+                    .expect("actors lock")
+                    .contains_key(&execution),
+                "no actor is created for a native command"
+            );
+            let (reason, last_seq) = thread
+                .client()
+                .call(move |slot| {
+                    let store = open(slot)?;
+                    let reason =
+                        store.cj_records_from(1, usize::MAX)?.iter().find_map(
+                            |record| match record.body.as_ref().and_then(|b| b.body.as_ref()) {
+                                Some(Body::CommandRejected(CommandRejected {
+                                    command_id: found,
+                                    dispatch_attempt,
+                                    reason,
+                                })) if found == &command_id && *dispatch_attempt == 1 => {
+                                    Some(reason.clone())
+                                }
+                                _ => None,
+                            },
+                        );
+                    Ok((reason, store.cj_cursor()?.last_seq))
+                })
+                .await
+                .unwrap();
+            assert_eq!(reason.as_deref(), Some(expected));
+            // Повтор уже погашенной команды не создаёт нового факта.
+            manager
+                .handle(command, crate::store::Accept::Collision)
+                .await
+                .unwrap();
+            let after = thread
+                .client()
+                .call(move |slot| Ok(open(slot)?.cj_cursor()?.last_seq))
+                .await
+                .unwrap();
+            assert_eq!(after, last_seq);
+        }
+
+        // Тот же нативный отказ на акторе: отдельно проверяет согласование
+        // сопровождения, не полагаясь на маршрут.
+        manager.set_release_gates(ReleaseGates::tests_with_go_native_execution());
+        manager.set_hub_go_native_execution(true);
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let actor_id = Uuid::now_v7();
+        let mut actor = Actor::new(manager.shared.clone(), actor_id, 1, receiver);
+        drop(sender);
+        let command = native_route_command(&id(0x52), actor_id, 1);
+        let command_id = command.command_id.clone();
+        actor.on_command(command).await.unwrap();
+        let reason = thread
+            .client()
+            .call(move |slot| {
+                let store = open(slot)?;
+                Ok(store
+                    .cj_records_from(1, usize::MAX)?
+                    .iter()
+                    .find_map(
+                        |record| match record.body.as_ref().and_then(|b| b.body.as_ref()) {
+                            Some(Body::CommandRejected(CommandRejected {
+                                command_id: found,
+                                reason,
+                                ..
+                            })) if found == &command_id => Some(reason.clone()),
+                            _ => None,
+                        },
+                    ))
+            })
+            .await
+            .unwrap();
+        assert_eq!(reason.as_deref(), Some("capability_missing"));
+        actor.ipc_caps.insert(IPC_CAP_GO_NATIVE_EXECUTION_V1.into());
+        let command = native_route_command(&id(0x53), actor_id, 1);
+        let command_id = command.command_id.clone();
+        actor.on_command(command).await.unwrap();
+        let reason = thread
+            .client()
+            .call(move |slot| {
+                let store = open(slot)?;
+                Ok(store
+                    .cj_records_from(1, usize::MAX)?
+                    .iter()
+                    .find_map(
+                        |record| match record.body.as_ref().and_then(|b| b.body.as_ref()) {
+                            Some(Body::CommandRejected(CommandRejected {
+                                command_id: found,
+                                reason,
+                                ..
+                            })) if found == &command_id => Some(reason.clone()),
+                            _ => None,
+                        },
+                    ))
+            })
+            .await
+            .unwrap();
+        assert_eq!(reason.as_deref(), Some("unsupported_command"));
+        drop(actor);
         manager.shutdown().await;
         thread.close().await.unwrap();
     }

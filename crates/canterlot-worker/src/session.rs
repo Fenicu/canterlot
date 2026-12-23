@@ -109,6 +109,10 @@ pub const CAPABILITY_GO_DECLARATIONS_V1: &str =
 /// Воркер объявляет отдельный нативный каталог подготовленных локальных профилей.
 pub const CAPABILITY_GO_NATIVE_CATALOG_V1: &str =
     canterlot_proto::go_native_catalog::CAPABILITY_GO_NATIVE_CATALOG_V1;
+/// Воркер принимает нативные команды Go; отдельная возможность, по умолчанию
+/// выключенная и не выводимая из прежних возможностей Go.
+pub const CAPABILITY_GO_NATIVE_EXECUTION_V1: &str =
+    canterlot_proto::go_native_execution::CAPABILITY_GO_NATIVE_EXECUTION_V1;
 
 /// Воркер сообщает канонические корни работы и канонический рабочий каталог запуска.
 pub const CAPABILITY_MEMORY_SCOPE_V1: &str = "memory_scope_v1";
@@ -540,6 +544,9 @@ fn advertised_capabilities_with(
     }
     if release.go_execution() && go_execution_active {
         capabilities.push(CAPABILITY_GO_EXECUTION_V1.to_owned());
+    }
+    if release.go_native_execution() {
+        capabilities.push(CAPABILITY_GO_NATIVE_EXECUTION_V1.to_owned());
     }
     if release.go_usage_poll() {
         capabilities.push(CAPABILITY_GO_USAGE_POLL_V1.to_owned());
@@ -3096,6 +3103,18 @@ impl Worker {
             .as_ref()
             .unwrap()
             .set_hub_go_execution(named_go_enabled);
+        let native_go_enabled = canterlot_proto::go_native_execution::hub_worker_capability(
+            self.release,
+            hello
+                .optional_capabilities
+                .iter()
+                .any(|cap| cap == CAPABILITY_GO_NATIVE_EXECUTION_V1),
+            &accepted.capabilities,
+        );
+        self.manager
+            .as_ref()
+            .unwrap()
+            .set_hub_go_native_execution(native_go_enabled);
         let native_enabled = self.release.go_declarations()
             && !self.config.go_profiles.is_empty()
             && hello
@@ -4038,15 +4057,18 @@ impl Worker {
                 {
                     operation = Some(Box::pin(self.store.call(move |slot| {
                         let store = store_mut(slot)?;
-                        let accept = if crate::go_execution::named_kind(&command).is_some() {
-                            match named_go_authorization {
-                                Some(authorization) if named_go_enabled => store
-                                    .accept_named_command_authorized(&command, authorization)?,
-                                _ => store.accept_command_with_pilot(&command, pilot)?,
-                            }
-                        } else {
-                            store.accept_command_with_pilot(&command, pilot)?
-                        };
+                        let accept =
+                            if canterlot_proto::go_native_execution::is_native_command(&command) {
+                                store.accept_native_command(&command, native_go_enabled)?
+                            } else if crate::go_execution::named_kind(&command).is_some() {
+                                match named_go_authorization {
+                                    Some(authorization) if named_go_enabled => store
+                                        .accept_named_command_authorized(&command, authorization)?,
+                                    _ => store.accept_command_with_pilot(&command, pilot)?,
+                                }
+                            } else {
+                                store.accept_command_with_pilot(&command, pilot)?
+                            };
                         Ok(StoreReply::Command(Box::new(command), accept))
                     })));
                 }

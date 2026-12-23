@@ -551,6 +551,10 @@ pub(crate) struct Shared {
     pub go_execution: AtomicBool,
     /// Возможность именованного исполнения согласована текущим соединением с хабом.
     pub hub_go_execution: AtomicBool,
+    /// Нативные команды Go открыты отдельным выпускным рубильником (сейчас выкл.).
+    pub go_native_execution: AtomicBool,
+    /// Нативная возможность согласована текущим соединением с хабом отдельно.
+    pub hub_go_native_execution: AtomicBool,
     /// Учётные записи, назначенные секциями `[go_profiles.*]` только для опроса.
     /// Именованный запуск и ввод по ним отклоняются до открытия ключа.
     pub usage_only_go_sources: Mutex<Arc<BTreeSet<String>>>,
@@ -1379,6 +1383,8 @@ impl ExecutionManager {
                 issuance: Arc::new(tokio::sync::RwLock::new(())),
                 go_execution: AtomicBool::new(false),
                 hub_go_execution: AtomicBool::new(false),
+                go_native_execution: AtomicBool::new(false),
+                hub_go_native_execution: AtomicBool::new(false),
                 usage_only_go_sources: Mutex::new(Arc::new(BTreeSet::new())),
             }),
             shutdown,
@@ -1392,6 +1398,9 @@ impl ExecutionManager {
         self.shared
             .go_execution
             .store(gates.go_execution(), Ordering::SeqCst);
+        self.shared
+            .go_native_execution
+            .store(gates.go_native_execution(), Ordering::SeqCst);
     }
 
     /// Согласование именованного Go текущим соединением с хабом: без него ни
@@ -1399,6 +1408,14 @@ impl ExecutionManager {
     pub fn set_hub_go_execution(&self, enabled: bool) {
         self.shared
             .hub_go_execution
+            .store(enabled, Ordering::SeqCst);
+    }
+
+    /// Согласование нативной возможности текущим соединением с хабом; без него
+    /// получатель отказывает до inbox, а прежние возможности его не заменяют.
+    pub fn set_hub_go_native_execution(&self, enabled: bool) {
+        self.shared
+            .hub_go_native_execution
             .store(enabled, Ordering::SeqCst);
     }
 
@@ -2124,6 +2141,18 @@ impl ExecutionManager {
         let Some(kind) = &command.kind else {
             return Ok(());
         };
+        // Нативные команды Go в этом срезе не исполняются и не отправляются
+        // сопровождению: только явный отказ до актора и IPC.
+        if canterlot_proto::go_native_execution::is_native_command(&command) {
+            let reason = if !self.shared.go_native_execution.load(Ordering::SeqCst)
+                || !self.shared.hub_go_native_execution.load(Ordering::SeqCst)
+            {
+                "capability_missing"
+            } else {
+                "unsupported_command"
+            };
+            return manager::reject(&self.shared, &command, reason).await;
+        }
         // Защищённые команды сейчас не поддерживаются: сохранённую
         // или повторную копию нельзя пустить прежним путём запуска или ввода.
         if matches!(kind, Kind::GuardedStart(_) | Kind::GuardedInput(_)) {

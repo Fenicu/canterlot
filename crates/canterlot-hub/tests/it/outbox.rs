@@ -658,6 +658,10 @@ fn to_proto_maps_all_command_variants_and_rejects_unknown_kinds() {
             command::Kind::GoStart(_) | command::Kind::GoInput(_) | command::Kind::GoSteer(_) => {
                 panic!("unexpected named go command")
             }
+            command::Kind::GoNativeStart(_)
+            | command::Kind::GoNativeInput(_)
+            | command::Kind::GoNativeSteer(_)
+            | command::Kind::GoNativeCompact(_) => panic!("unexpected native go command"),
         }
     }
     assert!(matches!(

@@ -36,6 +36,11 @@ message ControlToSupervisor {
     // игнорирует конверты без запуска, передачи и положительного подтверждения.
     GoStart go_start = 22;
     GoDeliver go_deliver = 23;
+    // Нативные конверты Go для будущего запуска. Сейчас только аддитивный
+    // контракт: сопровождение отклоняет их без запуска, журнала и передачи.
+    GoNativeStart go_native_start = 24;
+    GoNativeDeliver go_native_deliver = 25;
+    GoNativeCompact go_native_compact = 26;
   }
 }
 
@@ -67,6 +72,29 @@ message GoStart {
 message GoDeliver {
   canterlot.worker.v1.GoExecutionBinding binding = 1;
   Deliver deliver = 2;
+}
+
+// Нативный запуск Go: привязка, проекция CLI и исходная команда с той же
+// привязкой, идентификатором, попыткой и поколением исполнения.
+message GoNativeStart {
+  canterlot.worker.v1.GoNativeExecutionBinding binding = 1;
+  StartCli start = 2;
+  canterlot.worker.v1.Command command = 3;
+}
+
+// Нативная доставка Go: исходная команда ввода или вливания лежит в
+// Deliver.command и обязана нести ту же привязку.
+message GoNativeDeliver {
+  canterlot.worker.v1.GoNativeExecutionBinding binding = 1;
+  Deliver deliver = 2;
+}
+
+// Нативное сжатие Go: исходная команда с той же привязкой, а команда и
+// попытка совпадают с CompactRequest.
+message GoNativeCompact {
+  canterlot.worker.v1.GoNativeExecutionBinding binding = 1;
+  CompactRequest compact = 2;
+  canterlot.worker.v1.Command command = 3;
 }
 
 message SupervisorToControl {

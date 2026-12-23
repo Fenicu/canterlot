@@ -47,6 +47,7 @@ pub fn retry_category(raw: &str) -> &'static str {
 
 pub mod go_declarations;
 pub mod go_native_catalog;
+pub mod go_native_execution;
 pub mod goals;
 pub mod harness;
 pub mod limits;

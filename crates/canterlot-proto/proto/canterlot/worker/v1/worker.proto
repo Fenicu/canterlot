@@ -650,6 +650,13 @@ message Command {
     GoStart go_start = 36;
     GoInput go_input = 37;
     GoSteer go_steer = 38;
+    // Нативные команды Go для будущего запуска подготовленного входа. Пока
+    // только аддитивный контракт и структурная проверка: положительной
+    // отправки нет, получатель отказывает до inbox и побочных действий.
+    GoNativeStart go_native_start = 39;
+    GoNativeInput go_native_input = 40;
+    GoNativeSteer go_native_steer = 41;
+    GoNativeCompact go_native_compact = 42;
   }
 }
 
@@ -712,6 +719,53 @@ message GoInput {
 message GoSteer {
   GoExecutionBinding binding = 1;
   SteerInput steer = 2;
+}
+
+// Неизменяемая привязка нативной операции Go к единственной машине и паре
+// подготовленного входа и источника опроса. Путей, окружения и секретов нет.
+message GoNativeExecutionBinding {
+  string profile_name = 1;
+  string harness = 2;
+  string native_profile_id = 3;
+  string native_revision = 4;
+  // Учётная запись источника опроса, а не имя входа провайдера.
+  string usage_source = 5;
+  string source_profile_id = 6;
+  string source_binding_revision = 7;
+  int64 account_revision = 8;
+  int64 pair_generation = 9;
+  // Идентификатор точной квитанции одобрения владельца.
+  string approval_request_id = 10;
+  string restore_generation = 11;
+  string target_machine_id = 12;
+  // Действующая модель этой операции.
+  string model = 13;
+  GoPricing pricing = 14;
+}
+
+// Нативный запуск Go. Сейчас не поддерживается: только контракт и проверка.
+message GoNativeStart {
+  GoNativeExecutionBinding binding = 1;
+  StartExecution start = 2;
+}
+
+// Нативный ввод Go. Сейчас не поддерживается: только контракт и проверка.
+message GoNativeInput {
+  GoNativeExecutionBinding binding = 1;
+  DeliverInput input = 2;
+}
+
+// Нативное вливание Go. Сейчас не поддерживается: только контракт и проверка.
+message GoNativeSteer {
+  GoNativeExecutionBinding binding = 1;
+  SteerInput steer = 2;
+}
+
+// Нативное сжатие Go: пустое тело CompactSession присутствует явно.
+// Сейчас не поддерживается: только контракт и проверка.
+message GoNativeCompact {
+  GoNativeExecutionBinding binding = 1;
+  CompactSession compact = 2;
 }
 
 // Что убрать на машине у окончательно удалённого разговора. Записи тредов Codex

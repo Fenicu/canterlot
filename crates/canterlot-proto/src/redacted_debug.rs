@@ -90,6 +90,10 @@ impl fmt::Debug for command::Kind {
             Self::GoStart(input) => f.debug_tuple("GoStart").field(input).finish(),
             Self::GoInput(input) => f.debug_tuple("GoInput").field(input).finish(),
             Self::GoSteer(input) => f.debug_tuple("GoSteer").field(input).finish(),
+            Self::GoNativeStart(input) => f.debug_tuple("GoNativeStart").field(input).finish(),
+            Self::GoNativeInput(input) => f.debug_tuple("GoNativeInput").field(input).finish(),
+            Self::GoNativeSteer(input) => f.debug_tuple("GoNativeSteer").field(input).finish(),
+            Self::GoNativeCompact(input) => f.debug_tuple("GoNativeCompact").field(input).finish(),
         }
     }
 }
@@ -341,6 +345,146 @@ impl fmt::Debug for crate::worker::ipc::GuardedInput {
     }
 }
 
+impl fmt::Debug for crate::worker::v1::GoNativeExecutionBinding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GoNativeExecutionBinding")
+            .field("profile_name_bytes", &self.profile_name.len())
+            .field("harness_bytes", &self.harness.len())
+            .field("native_profile_id_bytes", &self.native_profile_id.len())
+            .field("native_revision_bytes", &self.native_revision.len())
+            .field("usage_source_bytes", &self.usage_source.len())
+            .field("source_profile_id_bytes", &self.source_profile_id.len())
+            .field(
+                "source_binding_revision_bytes",
+                &self.source_binding_revision.len(),
+            )
+            .field("account_revision", &self.account_revision)
+            .field("pair_generation", &self.pair_generation)
+            .field("approval_request_id_bytes", &self.approval_request_id.len())
+            .field("restore_generation_bytes", &self.restore_generation.len())
+            .field("target_machine_id_bytes", &self.target_machine_id.len())
+            .field("model_bytes", &self.model.len())
+            .field("pricing", &self.pricing)
+            .finish()
+    }
+}
+
+impl fmt::Debug for crate::worker::v1::GoNativeStart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use prost::Message;
+        f.debug_struct("GoNativeStart")
+            .field("binding", &self.binding)
+            .field("start_present", &self.start.is_some())
+            .field(
+                "start_bytes",
+                &self.start.as_ref().map(Message::encoded_len).unwrap_or(0),
+            )
+            .field(
+                "workdir_bytes",
+                &self.start.as_ref().map_or(0, |start| start.workdir.len()),
+            )
+            .field(
+                "instructions_text_bytes",
+                &self
+                    .start
+                    .as_ref()
+                    .and_then(|start| start.instructions.as_ref())
+                    .map_or(0, |instructions| instructions.text.len()),
+            )
+            .finish()
+    }
+}
+
+impl fmt::Debug for crate::worker::v1::GoNativeInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use crate::worker::v1::content_block;
+        use prost::Message;
+        let text_bytes: usize = self
+            .input
+            .as_ref()
+            .map(|input| {
+                input
+                    .content
+                    .iter()
+                    .map(|block| match &block.block {
+                        Some(content_block::Block::Text(text)) => text.text.len(),
+                        Some(content_block::Block::Attachment(_)) | None => 0,
+                    })
+                    .sum()
+            })
+            .unwrap_or(0);
+        f.debug_struct("GoNativeInput")
+            .field("binding", &self.binding)
+            .field("input_present", &self.input.is_some())
+            .field(
+                "input_bytes",
+                &self.input.as_ref().map(Message::encoded_len).unwrap_or(0),
+            )
+            .field("text_bytes", &text_bytes)
+            .field(
+                "settings_present",
+                &self
+                    .input
+                    .as_ref()
+                    .is_some_and(|input| input.settings.is_some()),
+            )
+            .finish()
+    }
+}
+
+impl fmt::Debug for crate::worker::v1::GoNativeSteer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use crate::worker::v1::content_block;
+        use prost::Message;
+        let text_bytes: usize = self
+            .steer
+            .as_ref()
+            .map(|steer| {
+                steer
+                    .content
+                    .iter()
+                    .map(|block| match &block.block {
+                        Some(content_block::Block::Text(text)) => text.text.len(),
+                        Some(content_block::Block::Attachment(_)) | None => 0,
+                    })
+                    .sum()
+            })
+            .unwrap_or(0);
+        f.debug_struct("GoNativeSteer")
+            .field("binding", &self.binding)
+            .field("steer_present", &self.steer.is_some())
+            .field(
+                "steer_bytes",
+                &self.steer.as_ref().map(Message::encoded_len).unwrap_or(0),
+            )
+            .field("text_bytes", &text_bytes)
+            .field(
+                "settings_present",
+                &self
+                    .steer
+                    .as_ref()
+                    .is_some_and(|steer| steer.settings.is_some()),
+            )
+            .field(
+                "expected_running_command_id_bytes",
+                &self
+                    .steer
+                    .as_ref()
+                    .map_or(0, |steer| steer.expected_running_command_id.len()),
+            )
+            .finish()
+    }
+}
+
+impl fmt::Debug for crate::worker::v1::GoNativeCompact {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GoNativeCompact")
+            .field("binding", &self.binding)
+            .field("compact_present", &self.compact.is_some())
+            .finish()
+    }
+}
+
 impl fmt::Debug for crate::worker::ipc::GoStart {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         use prost::Message;
@@ -369,6 +513,67 @@ impl fmt::Debug for crate::worker::ipc::GoDeliver {
         f.debug_struct("GoDeliver")
             .field("binding", &self.binding)
             .field("deliver", &self.deliver)
+            .finish()
+    }
+}
+
+impl fmt::Debug for crate::worker::ipc::GoNativeStart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use prost::Message;
+        f.debug_struct("GoNativeStart")
+            .field("binding", &self.binding)
+            .field("start_present", &self.start.is_some())
+            .field(
+                "start_bytes",
+                &self.start.as_ref().map(Message::encoded_len).unwrap_or(0),
+            )
+            .field(
+                "start_workdir_bytes",
+                &self.start.as_ref().map_or(0, |start| start.workdir.len()),
+            )
+            .field("command_present", &self.command.is_some())
+            .field(
+                "command_bytes",
+                &self.command.as_ref().map(Message::encoded_len).unwrap_or(0),
+            )
+            .finish()
+    }
+}
+
+impl fmt::Debug for crate::worker::ipc::GoNativeDeliver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GoNativeDeliver")
+            .field("binding", &self.binding)
+            .field("deliver", &self.deliver)
+            .finish()
+    }
+}
+
+impl fmt::Debug for crate::worker::ipc::GoNativeCompact {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use prost::Message;
+        f.debug_struct("GoNativeCompact")
+            .field("binding", &self.binding)
+            .field("compact_present", &self.compact.is_some())
+            .field(
+                "compact_command_id_bytes",
+                &self
+                    .compact
+                    .as_ref()
+                    .map_or(0, |compact| compact.command_id.len()),
+            )
+            .field(
+                "compact_dispatch_attempt",
+                &self
+                    .compact
+                    .as_ref()
+                    .map_or(0, |compact| compact.dispatch_attempt),
+            )
+            .field("command_present", &self.command.is_some())
+            .field(
+                "command_bytes",
+                &self.command.as_ref().map(Message::encoded_len).unwrap_or(0),
+            )
             .finish()
     }
 }
@@ -701,6 +906,34 @@ impl fmt::Debug for crate::worker::ipc::Deliver {
                 })
                 .unwrap_or(0),
             Some(command::Kind::GoSteer(go)) => go
+                .steer
+                .as_ref()
+                .map(|steer| {
+                    steer
+                        .content
+                        .iter()
+                        .map(|block| match &block.block {
+                            Some(content_block::Block::Text(text)) => text.text.len(),
+                            Some(content_block::Block::Attachment(_)) | None => 0,
+                        })
+                        .sum()
+                })
+                .unwrap_or(0),
+            Some(command::Kind::GoNativeInput(go)) => go
+                .input
+                .as_ref()
+                .map(|input| {
+                    input
+                        .content
+                        .iter()
+                        .map(|block| match &block.block {
+                            Some(content_block::Block::Text(text)) => text.text.len(),
+                            Some(content_block::Block::Attachment(_)) | None => 0,
+                        })
+                        .sum()
+                })
+                .unwrap_or(0),
+            Some(command::Kind::GoNativeSteer(go)) => go
                 .steer
                 .as_ref()
                 .map(|steer| {

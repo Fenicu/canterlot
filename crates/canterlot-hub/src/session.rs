@@ -112,6 +112,10 @@ pub const CAPABILITY_GO_LEGACY_SUPPRESSION_V1: &str = "go_legacy_suppression_v1"
 /// Именованные команды Go (`GoStart`/`GoInput`/`GoSteer`) на соединении.
 /// Старый воркер без неё никогда не получает именованный вид или его обычную подмену.
 pub const CAPABILITY_GO_EXECUTION_V1: &str = "go_execution_v1";
+/// Нативные команды Go на соединении; отдельная возможность, по умолчанию
+/// выключенная и не выводимая из прежних возможностей Go.
+pub const CAPABILITY_GO_NATIVE_EXECUTION_V1: &str =
+    canterlot_proto::go_native_execution::CAPABILITY_GO_NATIVE_EXECUTION_V1;
 
 /// Возможность каталога сессии ровно для этого харнесса; прочие не поддержаны.
 pub fn session_catalog_capability(harness: &str) -> Option<&'static str> {
