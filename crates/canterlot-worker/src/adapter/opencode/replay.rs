@@ -87,6 +87,9 @@ pub struct Reply {
     /// Ответ ждёт, пока соберутся все запросы с этим ключом: так проверяется, что они идут
     /// разом, без замера времени. Последовательные запросы здесь встанут.
     pub gather: Option<Gather>,
+    /// Заголовок `Location` для проверки перенаправлений.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
     /// При наличии сокета ответ ждёт, пока тест закроет принятое соединение.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub release_socket: Option<PathBuf>,
@@ -107,6 +110,7 @@ impl Default for Reply {
             raw: None,
             stall_ms: 0,
             gather: None,
+            location: None,
             release_socket: None,
         }
     }
@@ -589,16 +593,26 @@ fn reason(status: u16) -> &'static str {
         404 => "Not Found",
         409 => "Conflict",
         500 => "Internal Server Error",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
         _ => "Unknown",
     }
 }
 
-async fn write_reply<W>(writer: &mut W, status: u16, body: &[u8]) -> std::io::Result<()>
+async fn write_reply<W>(
+    writer: &mut W,
+    status: u16,
+    body: &[u8],
+    location: Option<&str>,
+) -> std::io::Result<()>
 where
     W: tokio::io::AsyncWrite + Unpin,
 {
+    let location = location
+        .map(|value| format!("location: {value}\r\n"))
+        .unwrap_or_default();
     let head = format!(
-        "HTTP/1.1 {status} {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+        "HTTP/1.1 {status} {}\r\ncontent-type: application/json\r\n{location}content-length: {}\r\n\r\n",
         reason(status),
         body.len()
     );
@@ -805,14 +819,14 @@ async fn serve_connection(shared: Arc<Shared>, stream: TcpStream) {
             "authorized": ok,
         }));
         if !api {
-            if write_reply(&mut writer, 200, b"{}").await.is_err() {
+            if write_reply(&mut writer, 200, b"{}", None).await.is_err() {
                 return;
             }
             continue;
         }
         if !ok {
             let body = br#"{"_tag":"UnauthorizedError"}"#;
-            if write_reply(&mut writer, 401, body).await.is_err() {
+            if write_reply(&mut writer, 401, body, None).await.is_err() {
                 return;
             }
             continue;
@@ -826,7 +840,7 @@ async fn serve_connection(shared: Arc<Shared>, stream: TcpStream) {
             };
             if refused {
                 shared.state.lock().unwrap().subscriptions += 1;
-                let _ = write_reply(&mut writer, 500, b"{}").await;
+                let _ = write_reply(&mut writer, 500, b"{}", None).await;
                 return;
             }
             let _ = serve_events(&shared, &mut writer).await;
@@ -850,7 +864,8 @@ async fn serve_connection(shared: Arc<Shared>, stream: TcpStream) {
             shared.wake.notify_one();
             tokio::time::sleep(Duration::from_millis(reply.stall_ms)).await;
         }
-        let written = write_reply(&mut writer, reply.status, &bytes).await;
+        let written =
+            write_reply(&mut writer, reply.status, &bytes, reply.location.as_deref()).await;
         if stepped {
             shared.wake.notify_one();
         }
