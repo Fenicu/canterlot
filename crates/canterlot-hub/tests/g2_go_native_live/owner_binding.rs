@@ -143,3 +143,6 @@ mod owner_approval_continuity;
 
 #[path = "owner_approval_pending.rs"]
 mod owner_approval_pending;
+
+#[path = "owner_approval_freshness.rs"]
+mod owner_approval_freshness;
