@@ -1625,17 +1625,18 @@ pub(crate) fn delegate_mcp_names(names: &[String]) -> Vec<String> {
 }
 
 pub fn known_harness(profile: &str) -> bool {
-    if HARNESSES.contains(&profile) {
-        return true;
-    }
     #[cfg(feature = "synthetic-adapter")]
-    if matches!(
-        profile,
-        "synthetic" | "synthetic-exit-on-interrupt" | "synthetic-codex" | "synthetic-pi"
-    ) {
-        return true;
+    {
+        HARNESSES.contains(&profile)
+            || matches!(
+                profile,
+                "synthetic" | "synthetic-exit-on-interrupt" | "synthetic-codex" | "synthetic-pi"
+            )
     }
-    false
+    #[cfg(not(feature = "synthetic-adapter"))]
+    {
+        HARNESSES.contains(&profile)
+    }
 }
 
 /// Создаёт адаптер именованного исполнения Go только из проверенной
