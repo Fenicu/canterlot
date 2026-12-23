@@ -179,3 +179,164 @@ async fn rotated_source_rejects_pending_allow_but_accepts_deny() {
         local.assert_no_key_opens();
     }
 }
+
+fn install_settings_barrier(bench: &Bench, socket: &Path) {
+    let root = bench._root.path();
+    let inner = root.join("node-inner");
+    let replay = root.join("node-replay");
+    fs::rename(&replay, &inner).unwrap();
+    let helper = root.join("settings-barrier.py");
+    fs::write(&helper, include_str!("settings_barrier.py")).unwrap();
+    fs::write(
+        &replay,
+        format!(
+            "#!/bin/sh\nexec /usr/bin/python3 '{}' '{}' '{}' \"$@\"\n",
+            helper.display(),
+            inner.display(),
+            socket.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&replay, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+}
+
+fn log_frames_at(path: &Path) -> Vec<Value> {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect()
+}
+
+fn settings_input(bench: &Bench, text: &str) -> Transmission {
+    let mut input = bench.input(text);
+    input.settings = Some(SettingsChange {
+        effort: Some("high".into()),
+        ..SettingsChange::default()
+    });
+    input
+}
+
+async fn hold_settings_reply(
+    listener: tokio::net::UnixListener,
+    log: &Path,
+    mark: usize,
+    text: &str,
+    change_source: impl FnOnce(),
+) {
+    let (mut stream, _) = listener.accept().await.unwrap();
+    let mut line = String::new();
+    {
+        let mut reader = BufReader::new(&mut stream);
+        reader.read_line(&mut line).await.unwrap();
+    }
+    let receipt: Value = serde_json::from_str(&line).unwrap();
+    let rpc_id = receipt["rpc_id"]
+        .as_str()
+        .expect("settings barrier receipt must name the held RPC id")
+        .to_owned();
+    assert_eq!(receipt["command"], "get_state");
+    let frames = log_frames_at(log);
+    assert!(
+        prompt_position(frames.get(mark..).unwrap_or(&[]), text).is_none(),
+        "prompt reached the child before the held settings reply was released"
+    );
+    change_source();
+    stream
+        .write_all(format!("{rpc_id}\n").as_bytes())
+        .await
+        .unwrap();
+    stream.flush().await.unwrap();
+}
+
+#[tokio::test]
+async fn settings_reply_race_revalidates_source_before_prompt() {
+    let (mut bench, local, _) = fixture();
+    configure(&mut bench, &local, local.pins[TARGET].clone());
+    let socket = bench._root.path().join("settings-barrier.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    install_settings_barrier(&bench, &socket);
+    let started = bench.start_ok().await;
+    let mark = bench.log_frames().len();
+    let input = settings_input(&bench, "Settings race prompt");
+    let text = input.text.clone();
+    let log = bench.log.clone();
+    let (outcome, ()) = tokio::join!(
+        bench.adapter.transmit(&input, &bench.group),
+        hold_settings_reply(listener, &log, mark, &text, || local.rotate_source(TARGET))
+    );
+    assert!(
+        matches!(outcome, TransmitOutcome::Rejected(_)),
+        "{outcome:?}"
+    );
+    bench.close().await;
+    assert_gone(&started);
+    assert!(prompt_position(&bench.log_frames()[mark..], &input.text).is_none());
+    local.assert_no_key_opens();
+}
+
+#[tokio::test]
+async fn settings_reply_race_revalidates_login_before_prompt() {
+    let (mut bench, local, _) = fixture();
+    configure(&mut bench, &local, local.pins[TARGET].clone());
+    let socket = bench._root.path().join("settings-barrier-auth.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    install_settings_barrier(&bench, &socket);
+    let started = bench.start_ok().await;
+    let mark = bench.log_frames().len();
+    let input = settings_input(&bench, "Settings auth race prompt");
+    let text = input.text.clone();
+    let log = bench.log.clone();
+    let login = local.roots[TARGET].join(".pi/agent/auth.json");
+    let (outcome, ()) = tokio::join!(
+        bench.adapter.transmit(&input, &bench.group),
+        hold_settings_reply(listener, &log, mark, &text, || {
+            fs::rename(&login, login.with_extension("old")).unwrap();
+            seed_agent(login.parent().unwrap(), "other-pi");
+        })
+    );
+    assert!(
+        matches!(outcome, TransmitOutcome::Rejected(_)),
+        "{outcome:?}"
+    );
+    bench.close().await;
+    assert_gone(&started);
+    assert!(prompt_position(&bench.log_frames()[mark..], &input.text).is_none());
+    local.assert_no_key_opens();
+}
+
+#[tokio::test]
+async fn settings_reply_control_accepts_and_sends_one_prompt() {
+    let (mut bench, local, _) = fixture();
+    configure(&mut bench, &local, local.pins[TARGET].clone());
+    let socket = bench._root.path().join("settings-barrier-control.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    install_settings_barrier(&bench, &socket);
+    let started = bench.start_ok().await;
+    let mark = bench.log_frames().len();
+    let input = settings_input(&bench, "Settings control prompt");
+    let text = input.text.clone();
+    let log = bench.log.clone();
+    let (outcome, ()) = tokio::join!(
+        bench.adapter.transmit(&input, &bench.group),
+        hold_settings_reply(listener, &log, mark, &text, || {})
+    );
+    assert!(
+        matches!(outcome, TransmitOutcome::Accepted(_)),
+        "{outcome:?}"
+    );
+    let frames = bench.log_frames();
+    let prompts = frames[mark..]
+        .iter()
+        .filter(|frame| {
+            frame.get("type").and_then(Value::as_str) == Some("prompt")
+                && frame.get("message").and_then(Value::as_str) == Some(text.as_str())
+        })
+        .count();
+    assert_eq!(prompts, 1, "unrotated control must send one prompt");
+    let (end, _) = bench.until_finished().await;
+    assert_eq!(end, RunEnd::Completed);
+    bench.close().await;
+    assert_gone(&started);
+    local.assert_no_key_opens();
+}
