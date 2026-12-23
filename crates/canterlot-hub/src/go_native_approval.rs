@@ -1,11 +1,11 @@
 //! Внутренняя граница явного решения владельца для нативного профиля Go.
 //!
-//! Модуль только называет проверенную пару «нативный профиль — источник опроса»
-//! и хранит согласие владельца независимо от управляющего соединения. Он не
+//! Модуль называет проверенную пару «нативный профиль — источник опроса» и
+//! хранит согласие владельца независимо от управляющего соединения. Он не
 //! запускает профиль, не опрашивает провайдера, не меняет права, тарификацию,
-//! старый канал и расписание. Допуск здесь — лишь `Unapproved` или
-//! `AwaitingFreshPoll`: успешность будущих опросов и свежесть проверяет
-//! следующий шаг.
+//! старый канал и расписание. `Fresh` здесь подтверждает только допустимый
+//! свежий замер точной одобренной пары и никогда не является разрешением на
+//! оплату или активацию.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -115,8 +115,8 @@ pub enum Outcome {
     Rejected,
 }
 
-/// Допуск пары для последующих этапов. `Fresh` зарезервирован для #285 и в этой
-/// границе не возвращается.
+/// Допуск пары для последующих этапов. `Fresh` означает лишь текущее
+/// допустимое показание точной одобренной пары; это не допуск на оплату.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Eligibility {
     Unapproved,
@@ -974,19 +974,36 @@ pub async fn confirm(
     }))
 }
 
-/// Прочитать текущий допуск пары без побочных действий.
-pub async fn eligibility(
-    pool: &PgPool,
+fn snapshot_matches_binding(
+    current: &crate::quota_lifecycle::CurrentGoSnapshot,
+    scope: Scope,
+    binding: &PairBinding,
+) -> bool {
+    let Some(source) = current.state.source else {
+        return false;
+    };
+    let snapshot = &current.snapshot;
+    snapshot.owner_id == scope.owner
+        && snapshot.pair.account == binding.pins.usage_source
+        && snapshot.pair.subscription == crate::quota_lifecycle::GO_SUBSCRIPTION
+        && snapshot.machine_id == scope.machine
+        && snapshot.profile_id == binding.pins.source_profile_id
+        && snapshot.binding_revision == binding.pins.source_binding_revision
+        && snapshot.restore_generation == scope.restore
+        && source.machine_id == scope.machine
+        && source.profile_id == binding.pins.source_profile_id
+        && source.binding_revision == binding.pins.source_binding_revision
+}
+
+async fn eligibility_in_tx(
+    conn: &mut PgConnection,
     registry: &Registry,
     scope: Scope,
     profile: &str,
+    limits: &crate::config::LimitsConfig,
 ) -> Result<Eligibility, ApprovalError> {
-    if !valid_scope(scope) || !valid_account(profile) {
-        return Ok(Eligibility::Unapproved);
-    }
-    let mut conn = pool.acquire().await?;
     let Some((candidate, incarnation)) =
-        resolve_live_candidate_with_incarnation(&mut conn, registry, scope, profile).await?
+        resolve_live_candidate_with_incarnation(&mut *conn, registry, scope, profile).await?
     else {
         return Ok(Eligibility::Unapproved);
     };
@@ -994,7 +1011,7 @@ pub async fn eligibility(
         return Ok(Eligibility::Unapproved);
     }
     let Some(row) = load_generation(
-        &mut conn,
+        &mut *conn,
         scope.owner,
         scope.machine,
         &candidate.harness,
@@ -1013,7 +1030,7 @@ pub async fn eligibility(
         return Ok(Eligibility::Unapproved);
     };
     let Some(approval) = load_active_approval(
-        &mut conn,
+        &mut *conn,
         scope.owner,
         scope.machine,
         &binding.harness,
@@ -1026,7 +1043,64 @@ pub async fn eligibility(
     if !approval.matches_live_binding(&binding) {
         return Ok(Eligibility::Unapproved);
     }
-    Ok(Eligibility::AwaitingFreshPoll(approval.receipt()?))
+    let receipt = approval.receipt()?;
+    let now = transaction_now_in_tx(&mut *conn).await?;
+    let snapshot = crate::quota_lifecycle::current_go_snapshot_in_tx(
+        &mut *conn,
+        scope.owner,
+        &binding.pins.usage_source,
+        now,
+        crate::quota_lifecycle::snapshot_max_age(limits),
+    )
+    .await?;
+    // Повторная сверка живого доказательства в том же снимке базы не даёт
+    // смешать старые SQL-закрепления с новым отчётом или отзывом.
+    if !validate_live_preview(&mut *conn, registry, &binding).await? {
+        return Ok(Eligibility::Unapproved);
+    }
+    let fresh = match snapshot {
+        Ok(current) => {
+            current.snapshot.attempt > receipt.attempt_floor
+                && snapshot_matches_binding(&current, scope, &binding)
+        }
+        Err(_) => false,
+    };
+    Ok(if fresh {
+        Eligibility::Fresh(receipt)
+    } else {
+        Eligibility::AwaitingFreshPoll(receipt)
+    })
+}
+
+/// Прочитать текущий допуск пары без побочных действий.
+pub async fn eligibility(
+    pool: &PgPool,
+    registry: &Registry,
+    scope: Scope,
+    profile: &str,
+) -> Result<Eligibility, ApprovalError> {
+    let limits = crate::config::LimitsConfig::default();
+    eligibility_with_limits(pool, registry, scope, profile, &limits).await
+}
+
+/// Прочитать допуск с явными ограничениями свежести. Возраст замера ограничен
+/// меньшим из `stale_after` и пяти минут; чтение идёт одним согласованным
+/// снимком без блокировок и побочных действий.
+pub async fn eligibility_with_limits(
+    pool: &PgPool,
+    registry: &Registry,
+    scope: Scope,
+    profile: &str,
+    limits: &crate::config::LimitsConfig,
+) -> Result<Eligibility, ApprovalError> {
+    if !valid_scope(scope) || !valid_account(profile) {
+        return Ok(Eligibility::Unapproved);
+    }
+    let mut tx =
+        crate::db::begin_with(pool, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await?;
+    let result = eligibility_in_tx(&mut tx, registry, scope, profile, limits).await?;
+    tx.commit().await?;
+    Ok(result)
 }
 
 /// Отозвать решения и устаревшие предпросмотры затронутой живой пары.

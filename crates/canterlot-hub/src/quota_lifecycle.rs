@@ -252,7 +252,7 @@ pub(crate) async fn current_go_snapshot_in_tx(
     Ok(Ok(CurrentGoSnapshot { snapshot, state }))
 }
 
-fn snapshot_max_age(limits: &crate::config::LimitsConfig) -> StdDuration {
+pub(crate) fn snapshot_max_age(limits: &crate::config::LimitsConfig) -> StdDuration {
     limits.stale_after.min(StdDuration::from_secs(5 * 60))
 }
 
