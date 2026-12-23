@@ -311,6 +311,7 @@ impl GoUsagePoller {
 
 #[cfg(test)]
 mod tests {
+    mod local_execution_controls;
     use super::*;
     use crate::go_profiles::{GoProfileError, GoProfiles, PublicProfile};
     use crate::machine::go_usage::{GoUsage, UsageError, WindowStatus, WindowUsage};
