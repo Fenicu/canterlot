@@ -401,10 +401,17 @@ pub(crate) fn execution_root(
     if !canonical_uuid(profile_id) || execution_id.is_nil() {
         return Err("go_native_pi_execution_invalid");
     }
+    // Короткий хвост случайных битов UUID оставляет путь unix-сокета MCP
+    // внутри SUN_LEN даже при глубоком каталоге данных.
+    let profile_uuid = Uuid::parse_str(profile_id).map_err(|_| "go_native_pi_execution_invalid")?;
+    let short = |uuid: Uuid| {
+        let simple = uuid.simple().to_string();
+        simple[simple.len() - 16..].to_owned()
+    };
     let root = data_dir
         .join("pi-native")
-        .join(profile_id)
-        .join(execution_id.to_string());
+        .join(short(profile_uuid))
+        .join(short(execution_id));
     ensure_dir_under(data_dir, &root)?;
     Ok(root)
 }
