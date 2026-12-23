@@ -168,6 +168,11 @@ message ControlUp {
     // отвечает её авторитетным статусом из `quota_pair_lifecycle`; само имя не
     // даёт прав. Непостоянное сообщение: повторяется на новом соединении.
     GoLegacyAccount go_legacy_account = 31;
+    // Только при согласованной возможности `go_native_execution_v1`:
+    // типизированный исход нативной команды Go. Непостоянное сообщение: в
+    // журнал не пишется и после переподключения не повторяется. Сейчас
+    // выключено: получатель отказывает такому сообщению без обработки.
+    NativeGoCommandOutcome native_go_command_outcome = 32;
   }
 }
 
@@ -197,6 +202,29 @@ message NamedGoCommandOutcome {
   string restore_generation = 3;
   string connection_id = 4;
   NamedGoCommandOutcomeKind kind = 5;
+  // Закрытый короткий код причины только для REJECTED; иначе пусто.
+  string reason = 6;
+}
+
+// Исход обработки нативной команды Go на воркере. Отдельный тип и отдельный
+// поток от именованных исходов: приватные данные и содержимое команды сюда не
+// входят, а причины отказа ограничены закрытым списком.
+enum NativeGoCommandOutcomeKind {
+  NATIVE_GO_COMMAND_OUTCOME_KIND_UNSPECIFIED = 0;
+  NATIVE_GO_COMMAND_OUTCOME_KIND_ADMITTED = 1;
+  NATIVE_GO_COMMAND_OUTCOME_KIND_DUPLICATE = 2;
+  NATIVE_GO_COMMAND_OUTCOME_KIND_STALE = 3;
+  NATIVE_GO_COMMAND_OUTCOME_KIND_REJECTED = 4;
+  NATIVE_GO_COMMAND_OUTCOME_KIND_COLLISION = 5;
+  NATIVE_GO_COMMAND_OUTCOME_KIND_DROPPED_INVALID_ID = 6;
+}
+
+message NativeGoCommandOutcome {
+  string command_id = 1;
+  uint32 dispatch_attempt = 2;
+  string restore_generation = 3;
+  string connection_id = 4;
+  NativeGoCommandOutcomeKind kind = 5;
   // Закрытый короткий код причины только для REJECTED; иначе пусто.
   string reason = 6;
 }

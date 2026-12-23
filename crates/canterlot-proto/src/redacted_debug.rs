@@ -188,6 +188,19 @@ impl fmt::Debug for crate::worker::v1::NamedGoCommandOutcome {
     }
 }
 
+impl fmt::Debug for crate::worker::v1::NativeGoCommandOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NativeGoCommandOutcome")
+            .field("command_id_bytes", &self.command_id.len())
+            .field("dispatch_attempt", &self.dispatch_attempt)
+            .field("restore_generation_bytes", &self.restore_generation.len())
+            .field("connection_id_bytes", &self.connection_id.len())
+            .field("kind", &self.kind)
+            .field("reason_bytes", &self.reason.len())
+            .finish()
+    }
+}
+
 impl fmt::Debug for crate::worker::v1::GoExecutionBinding {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GoExecutionBinding")
