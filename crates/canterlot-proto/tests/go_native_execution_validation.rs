@@ -60,7 +60,7 @@ fn start(binding: &GoNativeExecutionBinding) -> StartExecution {
     StartExecution {
         conversation_id: CONVERSATION.into(),
         harness: binding.harness.clone(),
-        native_conversation_id: id(0x12),
+        native_conversation_id: String::new(),
         model: binding.model.clone(),
         effort: "high".into(),
         ..Default::default()
