@@ -915,9 +915,7 @@ async fn shell_journal_stays_out_of_prepared_root_and_next_prompt_succeeds() {
 }
 
 // T9: правка auth.json на месте и symlink STAMP на старте закрывают создание сессии.
-async fn startup_blocked_by(
-    change: impl FnOnce(&Local, &Path),
-) -> (Result<Started, AdapterError>, Local) {
+async fn startup_blocked_by(change: impl FnOnce(&Local, &Path)) -> Result<Started, AdapterError> {
     let (mut bench, local, _) = fixture();
     seed_primary(&local);
     let gate = bench.fake.dir.path().join("startup-info.sock");
@@ -944,12 +942,12 @@ async fn startup_blocked_by(
     assert_eq!(count_post_ending(&requests, "/api/session"), 0);
     bench.fake.wait_gone().await;
     local.assert_no_key_opens();
-    (result, local)
+    result
 }
 
 #[tokio::test]
 async fn startup_in_place_auth_change_blocks_session_create() {
-    let (result, local) = startup_blocked_by(|local, root| {
+    let result = startup_blocked_by(|local, root| {
         let auth = root.join(".local/share/opencode/auth.json");
         let before = fs::metadata(&auth).unwrap();
         {
@@ -969,12 +967,11 @@ async fn startup_in_place_auth_change_blocks_session_create() {
         ),
         "{result:?}"
     );
-    local.assert_no_key_opens();
 }
 
 #[tokio::test]
 async fn startup_stamp_symlink_blocks_session_create() {
-    let (result, local) = startup_blocked_by(|local, root| {
+    let result = startup_blocked_by(|local, root| {
         let stamp = root.join(STAMP);
         let source = local.roots[TARGET].join("stamp-copy");
         let bytes = fs::read(&stamp).unwrap();
@@ -997,7 +994,6 @@ async fn startup_stamp_symlink_blocks_session_create() {
         ),
         "{result:?}"
     );
-    local.assert_no_key_opens();
 }
 
 // T10: обычный и управляемый режимы сохраняют повтор POST /prompt на замке базы.
