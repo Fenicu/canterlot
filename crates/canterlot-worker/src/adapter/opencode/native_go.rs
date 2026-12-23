@@ -29,10 +29,13 @@ use crate::{
         LocalNativeBindingError, LocalNativeExecutionProfile,
         acquire_local_native_execution_profile,
     },
-    machine::go_native::{LoginEvidence, stable_login_evidence},
+    machine::go_native::{
+        LoginEvidence, PrimaryDatabaseIdentity, evidence_with_database, observe_primary_database,
+    },
 };
 
 pub(super) const LOGIN_MISSING: &str = "native_go_login_missing";
+pub(super) const LOGIN_INVALID: &str = "native_go_login_invalid";
 pub(super) const LOGIN_CHANGED: &str = "native_go_login_changed";
 pub(super) const CONNECTIONS_UNAVAILABLE: &str = "native_go_connections_unavailable";
 pub(super) const CONNECTIONS_CHANGED: &str = "native_go_connections_changed";
@@ -44,25 +47,64 @@ pub(super) const UNAVAILABLE: &str = "native_go_unavailable";
 const SESSION_STORE_DIR: &str = "go-native-opencode-sessions";
 static TMP_GENERATION: AtomicU64 = AtomicU64::new(0);
 
-/// Снимок положительного входа и подключений, снятый при запуске.
+/// Наблюдённые локальные опоры входа: здоровый legacy-файл и/или типизированная
+/// примета основной базы SQLite (наличие и dev/inode), без чтения содержимого.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct NativeLoginState {
+    legacy_auth: bool,
+    database: PrimaryDatabaseIdentity,
+}
+
+impl NativeLoginState {
+    fn usable(self) -> bool {
+        self.legacy_auth || matches!(self.database, PrimaryDatabaseIdentity::Present { .. })
+    }
+}
+
+/// Снимок входа и подключений, снятый при запуске и действиях.
 #[derive(Clone)]
 pub(super) struct NativeLoginBaseline {
+    state: NativeLoginState,
     stamp: Option<Vec<u8>>,
     evidence: LoginEvidence,
     connection_witness: Option<String>,
 }
 
 impl NativeLoginBaseline {
-    pub(super) fn stamp(&self) -> Option<Vec<u8>> {
-        self.stamp.clone()
+    pub(super) fn same_login(&self, other: &Self) -> bool {
+        self.state == other.state && self.stamp == other.stamp && self.evidence == other.evidence
     }
 
-    pub(super) fn evidence(&self) -> LoginEvidence {
-        self.evidence.clone()
+    pub(super) fn confirm_compatible(&self, current: &Self) -> bool {
+        if self.connection_witness.is_some() {
+            self.same_login(current)
+        } else {
+            launch_compatible(self, current)
+        }
     }
 
     pub(super) fn connection_witness(&self) -> Option<&str> {
         self.connection_witness.as_deref()
+    }
+}
+
+/// Совместимость снимка до запуска с состоянием после запуска: метка и legacy
+/// не меняются, существующая база не подменяется; при здоровом legacy запуск
+/// OpenCode может впервые создать SQLite-базу.
+fn launch_compatible(previous: &NativeLoginBaseline, current: &NativeLoginBaseline) -> bool {
+    if previous.stamp != current.stamp || previous.state.legacy_auth != current.state.legacy_auth {
+        return false;
+    }
+    match (previous.state.database, current.state.database) {
+        (
+            PrimaryDatabaseIdentity::Present { dev: d1, ino: i1 },
+            PrimaryDatabaseIdentity::Present { dev: d2, ino: i2 },
+        ) => d1 == d2 && i1 == i2,
+        (PrimaryDatabaseIdentity::Absent, PrimaryDatabaseIdentity::Absent) => true,
+        (PrimaryDatabaseIdentity::Absent, PrimaryDatabaseIdentity::Present { .. }) => {
+            previous.state.legacy_auth
+        }
+        _ => false,
     }
 }
 
@@ -123,18 +165,9 @@ impl NativeGoProfile {
         self.invalidated
     }
 
-    pub(super) fn set_start_context(
-        &mut self,
-        root: PathBuf,
-        stamp: Option<Vec<u8>>,
-        evidence: LoginEvidence,
-    ) {
+    pub(super) fn set_start_context(&mut self, root: PathBuf, baseline: NativeLoginBaseline) {
         self.root = Some(root);
-        self.baseline = Some(NativeLoginBaseline {
-            stamp,
-            evidence,
-            connection_witness: None,
-        });
+        self.baseline = Some(baseline);
         self.invalidated = None;
     }
 
@@ -193,53 +226,83 @@ pub(super) async fn acquire_binding(
     .map_err(|_| "local_native_lock_unavailable")?
 }
 
-fn require_auth_file(root: &Path) -> Result<(), &'static str> {
+fn legacy_auth_present(root: &Path) -> Result<bool, &'static str> {
     let auth = root.join(".local/share/opencode/auth.json");
     match fs::symlink_metadata(&auth) {
-        Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() && meta.len() > 0 => Ok(()),
-        _ => Err(LOGIN_MISSING),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Ok(meta) => {
+            let uid = rustix::process::geteuid().as_raw();
+            if meta.file_type().is_symlink()
+                || !meta.is_file()
+                || meta.len() == 0
+                || meta.uid() != uid
+                || meta.nlink() != 1
+            {
+                return Err(LOGIN_INVALID);
+            }
+            Ok(true)
+        }
+        Err(_) => Err(LOGIN_INVALID),
     }
 }
 
-fn snapshot_login_sync(root: &Path) -> Result<(Option<Vec<u8>>, LoginEvidence), &'static str> {
-    require_auth_file(root)?;
-    let stamp = fs::read(root.join(STAMP)).ok();
-    let evidence = stable_login_evidence("opencode", root);
-    Ok((stamp, evidence))
+fn primary_database_identity(root: &Path) -> Result<PrimaryDatabaseIdentity, &'static str> {
+    match observe_primary_database("opencode", root).map_err(|_| LOGIN_INVALID)? {
+        Some(identity) => Ok(identity),
+        None => Err(LOGIN_INVALID),
+    }
 }
 
-/// Снять начальный снимок входа из подготовленного корня, не читая сам файл входа.
-pub(super) async fn snapshot_login(
-    root: PathBuf,
-) -> Result<(Option<Vec<u8>>, LoginEvidence), &'static str> {
-    tokio::task::spawn_blocking(move || snapshot_login_sync(&root))
+fn observe_login_sync(
+    root: &Path,
+) -> Result<(NativeLoginState, Option<Vec<u8>>, LoginEvidence), &'static str> {
+    let legacy_auth = legacy_auth_present(root)?;
+    let database = primary_database_identity(root)?;
+    let state = NativeLoginState {
+        legacy_auth,
+        database,
+    };
+    if !state.usable() {
+        return Err(LOGIN_MISSING);
+    }
+    let stamp = fs::read(root.join(STAMP)).ok();
+    // Типизированная примета основной базы остаётся в стабильной части;
+    // WAL/SHM и размер/время самой базы не участвуют.
+    let (_, evidence) = evidence_with_database("opencode", root, Some(database));
+    Ok((state, stamp, evidence))
+}
+
+fn inspect_login_sync(root: &Path) -> Result<NativeLoginBaseline, &'static str> {
+    let (state, stamp, evidence) = observe_login_sync(root)?;
+    Ok(NativeLoginBaseline {
+        state,
+        stamp,
+        evidence,
+        connection_witness: None,
+    })
+}
+
+/// Снять начальный снимок входа из подготовленного корня, не читая вход и базу.
+pub(super) async fn snapshot_login(root: PathBuf) -> Result<NativeLoginBaseline, &'static str> {
+    tokio::task::spawn_blocking(move || inspect_login_sync(&root))
         .await
         .map_err(|_| LOGIN_MISSING)?
 }
 
-fn verify_login_sync(
-    root: &Path,
-    stamp: Option<&[u8]>,
-    evidence: &LoginEvidence,
-) -> Result<(), &'static str> {
-    require_auth_file(root)?;
-    let current = fs::read(root.join(STAMP)).ok();
-    if current.as_deref() != stamp {
-        return Err(LOGIN_CHANGED);
-    }
-    if stable_login_evidence("opencode", root) != *evidence {
+fn verify_login_sync(root: &Path, baseline: &NativeLoginBaseline) -> Result<(), &'static str> {
+    let current = inspect_login_sync(root)?;
+    if !baseline.same_login(&current) {
         return Err(LOGIN_CHANGED);
     }
     Ok(())
 }
 
-/// Повторно сверить вход и его наблюдаемые метаданные с исходным снимком.
+/// Повторно сверить вход, его метаданные и типизированную примету базы с исходным снимком.
 pub(super) async fn verify_login(
     root: PathBuf,
-    stamp: Option<Vec<u8>>,
-    evidence: LoginEvidence,
+    baseline: NativeLoginBaseline,
 ) -> Result<(), &'static str> {
-    tokio::task::spawn_blocking(move || verify_login_sync(&root, stamp.as_deref(), &evidence))
+    tokio::task::spawn_blocking(move || verify_login_sync(&root, &baseline))
         .await
         .map_err(|_| LOGIN_CHANGED)?
 }

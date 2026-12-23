@@ -1304,6 +1304,19 @@ impl OpenCodeAdapter {
         .await
     }
 
+    async fn native_model_ready(&self, model: &str) -> Result<(), &'static str> {
+        let http = self.http.clone().ok_or(go_profile::MODEL_NOT_IN_CATALOG)?;
+        let models = http
+            .get("/api/model", REQUEST_WAIT)
+            .await
+            .map_err(|_| go_profile::MODEL_NOT_IN_CATALOG)?;
+        if go_models_ready(&models, model) {
+            Ok(())
+        } else {
+            Err(go_profile::MODEL_NOT_IN_CATALOG)
+        }
+    }
+
     async fn native_start_preflight(
         &mut self,
         spec: &StartSpec,
@@ -1339,17 +1352,21 @@ impl OpenCodeAdapter {
                 return Err(AdapterError::StartFailed(native_go::RESUME_OWNER_MISMATCH));
             }
         }
-        if let Some(baseline) = existing_baseline {
-            native_go::verify_login(root, baseline.stamp(), baseline.evidence())
-                .await
-                .map_err(AdapterError::StartFailed)?;
-        } else {
-            let (stamp, evidence) = native_go::snapshot_login(root.clone())
-                .await
-                .map_err(AdapterError::StartFailed)?;
-            if let Some(native) = self.native_go.as_mut() {
-                native.set_start_context(root, stamp, evidence);
+        match existing_baseline {
+            None => {
+                let snapshot = native_go::snapshot_login(root.clone())
+                    .await
+                    .map_err(AdapterError::StartFailed)?;
+                if let Some(native) = self.native_go.as_mut() {
+                    native.set_start_context(root, snapshot);
+                }
             }
+            Some(baseline) if baseline.connection_witness().is_some() => {
+                native_go::verify_login(root, baseline)
+                    .await
+                    .map_err(AdapterError::StartFailed)?;
+            }
+            Some(_) => {}
         }
         Ok(lease)
     }
@@ -1383,9 +1400,17 @@ impl OpenCodeAdapter {
             return Err(AdapterError::StartFailed("local_native_identity_mismatch"));
         }
         drop(lease);
-        native_go::verify_login(root, baseline.stamp(), baseline.evidence())
+        let current = native_go::snapshot_login(root.clone())
             .await
             .map_err(AdapterError::StartFailed)?;
+        if !baseline.confirm_compatible(&current) {
+            return Err(AdapterError::StartFailed(native_go::LOGIN_CHANGED));
+        }
+        if baseline.connection_witness().is_none()
+            && let Some(native) = self.native_go.as_mut()
+        {
+            native.set_start_context(root.clone(), current);
+        }
         let http = self.http.clone().ok_or(AdapterError::StartFailed(
             native_go::CONNECTIONS_UNAVAILABLE,
         ))?;
@@ -1406,6 +1431,15 @@ impl OpenCodeAdapter {
             .ok_or(AdapterError::StartFailed(native_go::UNAVAILABLE))?
             .set_connection_witness(witness)
             .map_err(AdapterError::StartFailed)?;
+        let model = self
+            .native_go
+            .as_ref()
+            .ok_or(AdapterError::StartFailed(native_go::UNAVAILABLE))?
+            .model()
+            .to_owned();
+        self.native_model_ready(&model)
+            .await
+            .map_err(AdapterError::StartFailed)?;
         if let Some(session) = spec.native_conversation_id.as_deref() {
             let owned = native_go::owns_session(config, binding, session.to_owned())
                 .await
@@ -1420,7 +1454,7 @@ impl OpenCodeAdapter {
     async fn native_effect_guard(
         &mut self,
     ) -> Result<Option<crate::go_execution::LocalNativeExecutionProfile>, &'static str> {
-        let (config, binding, root, baseline) = match self.native_go.as_ref() {
+        let (config, binding, root, baseline, model) = match self.native_go.as_ref() {
             Some(native) => {
                 if let Some(reason) = native.invalidation() {
                     return Err(reason);
@@ -1430,6 +1464,7 @@ impl OpenCodeAdapter {
                     native.binding_clone(),
                     native.root_path()?.to_path_buf(),
                     native.baseline().ok_or(native_go::LOGIN_MISSING)?.clone(),
+                    native.model().to_owned(),
                 )
             }
             None => return Ok(None),
@@ -1440,7 +1475,7 @@ impl OpenCodeAdapter {
             if lease.profile().root != root {
                 return Err("local_native_identity_mismatch");
             }
-            native_go::verify_login(root, baseline.stamp(), baseline.evidence()).await?;
+            native_go::verify_login(root, baseline.clone()).await?;
             let http = http.ok_or(native_go::CONNECTIONS_UNAVAILABLE)?;
             let integration = http
                 .get("/api/integration/opencode", REQUEST_WAIT)
@@ -1457,6 +1492,13 @@ impl OpenCodeAdapter {
                 }
                 Some(_) => {}
                 None => return Err(native_go::CONNECTIONS_UNAVAILABLE),
+            }
+            let models = http
+                .get("/api/model", REQUEST_WAIT)
+                .await
+                .map_err(|_| go_profile::MODEL_NOT_IN_CATALOG)?;
+            if !go_models_ready(&models, &model) {
+                return Err(go_profile::MODEL_NOT_IN_CATALOG);
             }
             Ok(lease)
         }
@@ -3302,6 +3344,7 @@ impl OpenCodeAdapter {
         let command = self.delivery.active.or(self.delivery.adopted);
         // Отказ общей базы — не конец хода: история цела, тот же `continue` продолжит работу.
         if let (RunOutcome::Failed(failure), Some(command)) = (&outcome, command)
+            && self.native_go.is_none()
             && self.db_resumes < self.db_lock_delays.len()
             && failure::is_transient_db_lock(failure)
         {
@@ -4821,6 +4864,21 @@ impl Adapter for OpenCodeAdapter {
         decision: &DecisionPayload,
     ) -> DecisionOutcome {
         self.invalidate_live_catalog();
+        let safe_denial = matches!(
+            decision,
+            DecisionPayload::Permission {
+                behavior: PermissionBehavior::Deny,
+                ..
+            }
+        );
+        let _native_guard = if self.native_go.is_some() && !safe_denial {
+            match self.native_effect_guard().await {
+                Ok(guard) => guard,
+                Err(reason) => return DecisionOutcome::NotApplied(reason.into()),
+            }
+        } else {
+            None
+        };
         let reply = match self.requests.answer(request_id, decision) {
             Ok(reply) => reply,
             Err(reason) => return DecisionOutcome::NotApplied(reason.into()),
