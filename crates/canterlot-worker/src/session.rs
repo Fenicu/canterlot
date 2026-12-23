@@ -3592,8 +3592,9 @@ impl Worker {
         let mut operation: Option<StoreFuture> = None;
         type ExecutionFuture<'a> = Pin<
             Box<
-                dyn Future<Output = Result<Option<(NamedGoOutcome, String, u32)>, WorkerError>>
-                    + Send
+                dyn Future<
+                        Output = Result<Option<(NamedGoOutcome, String, u32, bool)>, WorkerError>,
+                    > + Send
                     + 'a,
             >,
         >;
@@ -4457,6 +4458,7 @@ impl Worker {
                                 let gate = self.command_gate.clone();
                                 let command_id = command.command_id.clone();
                                 let dispatch_attempt = command.dispatch_attempt;
+                                let named_managed = crate::go_execution::named_kind(&command).is_some();
                                 execution_operation = Some(Box::pin(async move {
                                     #[cfg(test)]
                                     if let Some(gate) = gate {
@@ -4466,7 +4468,7 @@ impl Worker {
                                         .handle_with_outcome(*command, accept)
                                         .await
                                         .map_err(|_| WorkerError::Execution)?;
-                                    Ok(Some((outcome, command_id, dispatch_attempt)))
+                                    Ok(Some((outcome, command_id, dispatch_attempt, named_managed)))
                                 }));
                             }
                         },
@@ -4483,8 +4485,9 @@ impl Worker {
                 }
                 result = async { execution_operation.as_mut().unwrap().await }, if execution_operation.is_some() => {
                     execution_operation = None;
-                    if let Some((outcome, command_id, dispatch_attempt)) = result?
+                    if let Some((outcome, command_id, dispatch_attempt, named_managed)) = result?
                         && named_go_enabled
+                        && named_managed
                     {
                         if let Some(message) = named_go_outcome_message(
                             outcome,

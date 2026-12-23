@@ -7,12 +7,14 @@
 
 use crate::go_declarations::{canonical_uuid, valid_launch_model};
 use crate::limits::{
-    MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_NAME_BYTES, MAX_ATTACHMENTS_PER_INPUT,
-    MAX_INPUT_TEXT_BYTES, MAX_PRESET_TEXT_BYTES, MAX_WORKDIR_BYTES, check_deliver_input,
-    check_ipc_message, valid_account,
+    IPC_MAX_MESSAGE_BYTES, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_NAME_BYTES,
+    MAX_ATTACHMENTS_PER_INPUT, MAX_INPUT_TEXT_BYTES, MAX_PRESET_TEXT_BYTES, MAX_WORKDIR_BYTES,
+    check_deliver_input, check_ipc_message, valid_account,
 };
 use crate::release::ReleaseGates;
 use crate::worker::ipc;
+use prost::Message;
+
 use crate::worker::v1::{
     AttachmentRef, Command, ContentBlock, GoNativeCompact, GoNativeExecutionBinding, GoNativeInput,
     GoNativeStart, GoNativeSteer, GoPricing, SettingsOverride, command, content_block,
@@ -86,12 +88,91 @@ pub fn is_native_command(command: &Command) -> bool {
     )
 }
 
+/// Нормализованное имя вложения — уже базовое имя без разделителей пути:
+/// оно не должно скрывать обход каталога или длинную приставку до слэша.
 fn valid_attachment_name(raw: &str) -> bool {
-    if raw.chars().any(char::is_control) {
+    !raw.is_empty()
+        && raw.len() <= MAX_ATTACHMENT_NAME_BYTES
+        && raw != "."
+        && raw != ".."
+        && !raw
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '/' | '\\'))
+}
+
+fn valid_opencode_session_id(native: &str) -> bool {
+    native.strip_prefix("ses_").is_some_and(|rest| {
+        !rest.is_empty()
+            && rest.len() <= 200
+            && rest
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    })
+}
+
+/// Нативный ID Pi — абсолютный путь файла сессии вида
+/// `<время>_<id>.jsonl`, без обхода каталога и управляющих символов. Файл
+/// здесь не открывается: проверка только структурная.
+fn valid_pi_session_path(native: &str) -> bool {
+    if native.is_empty()
+        || native.len() > MAX_WORKDIR_BYTES
+        || !native.starts_with('/')
+        || native.contains('\0')
+        || native.contains('\\')
+        || native.chars().any(char::is_control)
+    {
         return false;
     }
-    let last = raw.rsplit(['/', '\\']).next().unwrap_or_default();
-    !last.is_empty() && last != "." && last != ".." && last.len() <= MAX_ATTACHMENT_NAME_BYTES
+    let mut last = None;
+    for part in native[1..].split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            return false;
+        }
+        last = Some(part);
+    }
+    let Some(name) = last else {
+        return false;
+    };
+    if name.len() > MAX_ATTACHMENT_NAME_BYTES {
+        return false;
+    }
+    let Some(stem) = name.strip_suffix(".jsonl") else {
+        return false;
+    };
+    let Some((_, id)) = stem.rsplit_once('_') else {
+        return false;
+    };
+    !id.is_empty()
+}
+
+fn valid_native_resume_id(harness: &str, native: &str) -> bool {
+    match harness {
+        "opencode" => valid_opencode_session_id(native),
+        "pi" => valid_pi_session_path(native),
+        _ => false,
+    }
+}
+
+fn varint_len(mut value: u64) -> usize {
+    let mut len = 1;
+    while value >= 0x80 {
+        value >>= 7;
+        len += 1;
+    }
+    len
+}
+
+/// Длина внешнего `ControlToSupervisor` с одним length-delimited полем:
+/// ключ oneof-варианта, длина вложенного сообщения и само сообщение. Нужна,
+/// чтобы предел IPC считался по точному кадру без клонирования большого тела.
+fn outer_ipc_len<M: Message>(tag: u32, value: &M) -> usize {
+    let inner = value.encoded_len();
+    let key = (u64::from(tag) << 3) | 2;
+    varint_len(key) + varint_len(inner as u64) + inner
+}
+
+fn outer_ipc_fits<M: Message>(tag: u32, value: &M) -> bool {
+    outer_ipc_len(tag, value) <= IPC_MAX_MESSAGE_BYTES
 }
 
 /// Тип без параметров, нормализованный в нижний регистр, из символов токена RFC 6838.
@@ -183,7 +264,8 @@ pub fn valid_start(value: &GoNativeStart) -> bool {
         && start.model == binding.model
         && canonical_uuid(&start.conversation_id)
         && (start.native_conversation_id.is_empty()
-            || canonical_uuid(&start.native_conversation_id))
+            || valid_native_resume_id(&binding.harness, &start.native_conversation_id))
+        && start.worktree.is_none()
         && start.workdir.len() <= MAX_WORKDIR_BYTES
         && !start.workdir.contains('\0')
         && start
@@ -338,7 +420,7 @@ fn start_cli_projection_matches(
 /// исходной команде, целая команда и проекция `StartCli` без расхождений со
 /// StartExecution, предел всего IPC-конверта.
 pub fn valid_ipc_start(value: &ipc::GoNativeStart) -> bool {
-    if check_ipc_message(value).is_err() {
+    if check_ipc_message(value).is_err() || !outer_ipc_fits(24, value) {
         return false;
     }
     let (Some(binding), Some(cli), Some(command)) = (&value.binding, &value.start, &value.command)
@@ -363,7 +445,7 @@ pub fn valid_ipc_start(value: &ipc::GoNativeStart) -> bool {
 /// Конверт доставки: исходная команда ввода или вливания с той же привязкой,
 /// допустимые локальные файлы ровно для вложенных вложений и общий предел IPC.
 pub fn valid_ipc_deliver(value: &ipc::GoNativeDeliver) -> bool {
-    if check_ipc_message(value).is_err() {
+    if check_ipc_message(value).is_err() || !outer_ipc_fits(25, value) {
         return false;
     }
     let (Some(binding), Some(deliver)) = (&value.binding, &value.deliver) else {
@@ -400,7 +482,7 @@ pub fn valid_ipc_deliver(value: &ipc::GoNativeDeliver) -> bool {
 /// Конверт сжатия: исходная команда с той же привязкой, команда и попытка
 /// совпадают с CompactRequest, весь конверт укладывается в предел IPC.
 pub fn valid_ipc_compact(value: &ipc::GoNativeCompact) -> bool {
-    if check_ipc_message(value).is_err() {
+    if check_ipc_message(value).is_err() || !outer_ipc_fits(26, value) {
         return false;
     }
     let (Some(binding), Some(compact), Some(command)) =
@@ -428,4 +510,57 @@ pub fn valid_ipc_compact(value: &ipc::GoNativeCompact) -> bool {
 /// `check_deliver_input`, без отдельного пути в рантайме.
 pub fn command_within_limits(command: &Command) -> bool {
     check_deliver_input(command).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::worker::ipc::{self, ControlToSupervisor, control_to_supervisor};
+
+    #[test]
+    fn outer_ipc_len_matches_wrapped_control_to_supervisor_encoding() {
+        let start = ipc::GoNativeStart {
+            binding: Some(GoNativeExecutionBinding {
+                profile_name: "demo-native".into(),
+                harness: "opencode".into(),
+                model: "opencode-go/demo".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let deliver = ipc::GoNativeDeliver {
+            binding: start.binding.clone(),
+            ..Default::default()
+        };
+        let compact = ipc::GoNativeCompact {
+            binding: start.binding.clone(),
+            ..Default::default()
+        };
+        let cases: [(u32, usize, ControlToSupervisor); 3] = [
+            (
+                24,
+                outer_ipc_len(24, &start),
+                ControlToSupervisor {
+                    msg: Some(control_to_supervisor::Msg::GoNativeStart(start)),
+                },
+            ),
+            (
+                25,
+                outer_ipc_len(25, &deliver),
+                ControlToSupervisor {
+                    msg: Some(control_to_supervisor::Msg::GoNativeDeliver(deliver)),
+                },
+            ),
+            (
+                26,
+                outer_ipc_len(26, &compact),
+                ControlToSupervisor {
+                    msg: Some(control_to_supervisor::Msg::GoNativeCompact(compact)),
+                },
+            ),
+        ];
+        for (tag, expected, wrapped) in cases {
+            assert_eq!(expected, wrapped.encoded_len(), "tag {tag}");
+        }
+    }
 }

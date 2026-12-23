@@ -2078,7 +2078,13 @@ impl ExecutionManager {
         accept: Accept,
     ) -> Result<NamedGoOutcome, ExecError> {
         let named = crate::go_execution::named_kind(&command).is_some();
+        let native = canterlot_proto::go_native_execution::is_native_command(&command);
         let _route = self.shared.route_lock.lock().await;
+        // Нативная команда не проходит повторный маршрут и не терминализирует
+        // чужую запись по уже существующей квитанции/коллизии.
+        if native && !matches!(&accept, Accept::Stored { .. } | Accept::Redelivered { .. }) {
+            return Ok(NamedGoOutcome::NotNamed);
+        }
         let outcome = match accept {
             Accept::Stored { .. } | Accept::Redelivered { .. } => NamedGoOutcome::Admitted,
             Accept::Duplicate => {
@@ -2118,7 +2124,13 @@ impl ExecutionManager {
                     NamedGoOutcome::NotNamed
                 });
             }
-            Accept::Collision => return Ok(NamedGoOutcome::Collision),
+            Accept::Collision => {
+                return Ok(if named {
+                    NamedGoOutcome::Collision
+                } else {
+                    NamedGoOutcome::NotNamed
+                });
+            }
         };
         if crate::go_execution::named_kind(&command).is_some()
             && let Some(binding) = crate::go_execution::command_binding(&command)

@@ -1774,10 +1774,34 @@ impl WorkerStore {
             })
     }
 
+    /// Общий отказ нативной команде Go: известный ID любого вида, попытки и
+    /// забытости не получает новой записи, а свежий ID — только отрицательный
+    /// факт CJ без inbox, `CommandStored` и побочных действий.
+    fn refuse_native_command(
+        &mut self,
+        cmd: &Command,
+        capability_negotiated: bool,
+    ) -> Result<Accept, StoreError> {
+        if !canonical_non_nil_uuid(&cmd.command_id) {
+            tracing::warn!(error_kind = "invalid_command_id", "command dropped");
+            return Ok(Accept::DroppedInvalidId);
+        }
+        let command_id = cmd.command_id.clone();
+        if self.index.contains_key(&command_id) || self.forgotten.contains_key(&command_id) {
+            return Ok(Accept::Collision);
+        }
+        let reason = if capability_negotiated {
+            "unsupported_command"
+        } else {
+            "capability_missing"
+        };
+        self.reject_command(cmd, command_id, reason)
+    }
+
     /// Нативная команда Go не получает положительной квитанции inbox в этом срезе:
     /// без согласованной возможности отказ `capability_missing`, с ней — явное
     /// `unsupported_command`, пока нет получателя и отправки. Запись только в CJ,
-    /// без inbox и `CommandStored`.
+    /// без inbox и `CommandStored`; известный ID остаётся нетронутым.
     pub fn accept_native_command(
         &mut self,
         cmd: &Command,
@@ -1787,29 +1811,7 @@ impl WorkerStore {
         if !canterlot_proto::go_native_execution::is_native_command(cmd) {
             return self.accept_command_with_pilot(cmd, false);
         }
-        if !canonical_non_nil_uuid(&cmd.command_id) {
-            tracing::warn!(error_kind = "invalid_command_id", "command dropped");
-            return Ok(Accept::DroppedInvalidId);
-        }
-        let command_id = cmd.command_id.clone();
-        if let Some(entry) = self.index.get(&command_id)
-            && cmd.dispatch_attempt <= entry.attempt
-        {
-            return Ok(if cmd.dispatch_attempt == entry.attempt {
-                Accept::Duplicate
-            } else {
-                Accept::Stale
-            });
-        }
-        if self.forgotten.contains_key(&command_id) {
-            return Ok(Accept::Collision);
-        }
-        let reason = if capability_negotiated {
-            "unsupported_command"
-        } else {
-            "capability_missing"
-        };
-        self.reject_command(cmd, command_id, reason)
+        self.refuse_native_command(cmd, capability_negotiated)
     }
 
     pub fn accept_command_with_pilot(
@@ -1824,10 +1826,7 @@ impl WorkerStore {
         };
         let command_id = id.to_string();
         if canterlot_proto::go_native_execution::is_native_command(cmd) {
-            if self.index.contains_key(&command_id) || self.forgotten.contains_key(&command_id) {
-                return Ok(Accept::Collision);
-            }
-            return self.reject_command(cmd, command_id, "unsupported_command");
+            return self.refuse_native_command(cmd, true);
         }
         let named_go = matches!(
             cmd.kind,
@@ -1930,6 +1929,9 @@ impl WorkerStore {
     ) -> Result<Accept, StoreError> {
         authorization.consume();
         self.ensure_open()?;
+        if canterlot_proto::go_native_execution::is_native_command(cmd) {
+            return self.refuse_native_command(cmd, true);
+        }
         let _lock = self.lock_data_dir()?;
         self.check_named_admission_ready()?;
         let result = self.accept_named_command_authorized_inner(cmd);
