@@ -122,7 +122,7 @@ async fn rotated_source_rejects_pending_question_but_can_stop() {
 #[tokio::test]
 async fn rotated_source_rejects_pending_allow_but_accepts_deny() {
     for granting in [false, true] {
-        let runtime = "fixture-runtime";
+        let runtime = "runtime-test";
         let dialog = "fixture-dialog";
         let ui = format!("ui-{dialog}");
         let script = format!(
