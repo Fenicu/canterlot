@@ -602,6 +602,31 @@ fn source_matches_row(
         })
 }
 
+/// Единое правило для недоступного нативного доказательства: явное ожидание
+/// профиля (`pending_profiles`) и отсутствие необязательного поля каталога
+/// приостанавливают пару только при живом готовом v1-источнике с прежними
+/// закреплениями. Иначе потеря или смена источника сразу отзывает пару, даже
+/// если она уже ждала; повтор того же перехода идемпотентен.
+fn apply_unavailable_observation(
+    row: &mut GenerationRow,
+    sources: &BTreeMap<&str, &EffectiveNativeSource>,
+) -> (bool, bool) {
+    if source_matches_row(row, sources) {
+        if row.state == "ready" {
+            row.state = "uncertain".to_owned();
+            (true, false)
+        } else {
+            (false, false)
+        }
+    } else if row.state != "invalid" {
+        row.generation += 1;
+        row.state = "invalid".to_owned();
+        (true, true)
+    } else {
+        (false, false)
+    }
+}
+
 /// Наблюдать отчёт в транзакции его фиксации и обновить поколения/отзывы.
 ///
 /// Явный снимок — полная замена: имена из `pending_profiles` лишь подвешивают
@@ -725,11 +750,11 @@ pub(crate) async fn reconcile_pairs_in_tx(
                     }
                 }
             } else if pending_names.contains(profile_name.as_str()) {
-                if let Some(current) = row.as_mut()
-                    && current.state == "ready"
-                {
-                    current.state = "uncertain".to_owned();
-                    changed = true;
+                if let Some(current) = row.as_mut() {
+                    let (row_changed, row_revoke) =
+                        apply_unavailable_observation(current, &sources);
+                    changed |= row_changed;
+                    revoke |= row_revoke;
                 }
             } else if let Some(current) = row.as_mut()
                 && current.state != "invalid"
@@ -769,19 +794,9 @@ pub(crate) async fn reconcile_pairs_in_tx(
                 changed = true;
                 revoke = true;
             }
-            if row.state != "invalid" {
-                if source_matches_row(&row, &sources) {
-                    if row.state != "uncertain" {
-                        row.state = "uncertain".to_owned();
-                        changed = true;
-                    }
-                } else {
-                    row.generation += 1;
-                    row.state = "invalid".to_owned();
-                    changed = true;
-                    revoke = true;
-                }
-            }
+            let (row_changed, row_revoke) = apply_unavailable_observation(&mut row, &sources);
+            changed |= row_changed;
+            revoke |= row_revoke;
             if changed {
                 update_generation(&mut *conn, owner_id, machine_id, &key, &row, now).await?;
             }
