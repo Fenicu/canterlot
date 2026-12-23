@@ -16,6 +16,7 @@ use crate::{
     },
 };
 
+mod local_execution_boundary;
 mod native_execution_pins;
 
 const MAIN_NAME: &str = "source-pi";

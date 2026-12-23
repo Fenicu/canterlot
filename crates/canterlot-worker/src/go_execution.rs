@@ -5,12 +5,17 @@
 
 use std::{
     collections::BTreeSet,
+    fmt,
     path::{Path, PathBuf},
 };
 
-use canterlot_proto::worker::v1::{Command, GoExecutionBinding, command};
+use canterlot_proto::worker::v1::{Command, GoExecutionBinding, GoNativeExecutionBinding, command};
 
-use crate::go_profiles::{GoProfileError, GoProfiles};
+use crate::{
+    config::WorkerConfig,
+    go_profiles::{GoProfileError, GoProfiles},
+    machine::go_native::NativeProfile,
+};
 
 /// Совпадающая именованная команда без обращения к старому пути запуска/ввода.
 pub(crate) fn named_kind(command: &Command) -> Option<NamedCommandKind> {
@@ -166,4 +171,48 @@ pub(crate) fn valid_go_steer_effective(
         return false;
     }
     settings_model.is_none_or(str::is_empty)
+}
+
+/// Безопасный короткий отказ локальной границы нативного исполнения.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LocalNativeBindingError {
+    Unavailable,
+}
+
+impl LocalNativeBindingError {
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::Unavailable => "local_native_binding_unavailable",
+        }
+    }
+}
+
+impl fmt::Display for LocalNativeBindingError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.code())
+    }
+}
+
+impl std::error::Error for LocalNativeBindingError {}
+
+/// Закрытый шов локального исполнения нативного профиля (пока всегда отказ).
+pub(crate) struct LocalNativeExecutionProfile {
+    _profile: NativeProfile,
+}
+
+impl LocalNativeExecutionProfile {
+    pub(crate) fn profile(&self) -> &NativeProfile {
+        &self._profile
+    }
+
+    pub(crate) fn revalidate(&self, _config: &WorkerConfig) -> Result<(), LocalNativeBindingError> {
+        Err(LocalNativeBindingError::Unavailable)
+    }
+}
+
+pub(crate) fn acquire_local_native_execution_profile(
+    _config: &WorkerConfig,
+    _binding: &GoNativeExecutionBinding,
+) -> Result<LocalNativeExecutionProfile, LocalNativeBindingError> {
+    Err(LocalNativeBindingError::Unavailable)
 }
