@@ -4,7 +4,7 @@
 use std::{
     ffi::OsString,
     fs::{self, DirBuilder, OpenOptions},
-    io::{self, Write as _},
+    io::{self, Read as _, Write as _},
     os::unix::fs::{
         DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
     },
@@ -13,15 +13,21 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 use canterlot_proto::worker::v1::GoNativeExecutionBinding;
 use rustix::fs::OFlags;
+use serde_json::Value;
 
 use crate::{
     adapter::opencode::{
+        auth,
         auth_cli::STAMP,
+        go_models_ready, go_profile,
+        http::{Http, HttpError},
         process::{self, DataLayout, LayoutError},
+        requests::Reply,
     },
     adapter::{InstructionMode, InstructionSpec},
     config::{OpenCodeConfig, WorkerConfig},
@@ -45,7 +51,33 @@ pub(super) const LAYOUT_FAILED: &str = "native_go_layout_failed";
 pub(super) const UNAVAILABLE: &str = "native_go_unavailable";
 
 const SESSION_STORE_DIR: &str = "go-native-opencode-sessions";
+const SHELL_JOURNAL_DIR: &str = "go-native-opencode-shells";
+const MAX_STAMP_BYTES: usize = 4096;
 static TMP_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Причина отказа нативной операции: разделяет временную занятость замка
+/// каталога и необратимую инвалидацию профиля до пересоздания адаптера.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct NativeRefusal {
+    pub(super) reason: &'static str,
+    pub(super) sticky: bool,
+}
+
+impl NativeRefusal {
+    pub(super) const fn sticky(reason: &'static str) -> Self {
+        Self {
+            reason,
+            sticky: true,
+        }
+    }
+
+    pub(super) const fn transient(reason: &'static str) -> Self {
+        Self {
+            reason,
+            sticky: false,
+        }
+    }
+}
 
 /// Наблюдённые локальные опоры входа: здоровый legacy-файл и/или типизированная
 /// примета основной базы SQLite (наличие и dev/inode), без чтения содержимого.
@@ -66,13 +98,17 @@ impl NativeLoginState {
 pub(super) struct NativeLoginBaseline {
     state: NativeLoginState,
     stamp: Option<Vec<u8>>,
+    stable: LoginEvidence,
     evidence: LoginEvidence,
     connection_witness: Option<String>,
 }
 
 impl NativeLoginBaseline {
     pub(super) fn same_login(&self, other: &Self) -> bool {
-        self.state == other.state && self.stamp == other.stamp && self.evidence == other.evidence
+        self.state == other.state
+            && self.stamp == other.stamp
+            && self.stable == other.stable
+            && self.evidence == other.evidence
     }
 
     pub(super) fn confirm_compatible(&self, current: &Self) -> bool {
@@ -86,13 +122,21 @@ impl NativeLoginBaseline {
     pub(super) fn connection_witness(&self) -> Option<&str> {
         self.connection_witness.as_deref()
     }
+
+    fn with_witness(mut self, witness: String) -> Self {
+        self.connection_witness = Some(witness);
+        self
+    }
 }
 
-/// Совместимость снимка до запуска с состоянием после запуска: метка и legacy
-/// не меняются, существующая база не подменяется; при здоровом legacy запуск
-/// OpenCode может впервые создать SQLite-базу.
+/// Совместимость снимка до запуска с состоянием после запуска: метка, legacy
+/// и все небазовые метаданные (`stable`) не меняются, существующая база не
+/// подменяется; при здоровом legacy запуск OpenCode может впервые создать SQLite-базу.
 fn launch_compatible(previous: &NativeLoginBaseline, current: &NativeLoginBaseline) -> bool {
-    if previous.stamp != current.stamp || previous.state.legacy_auth != current.state.legacy_auth {
+    if previous.stamp != current.stamp
+        || previous.state.legacy_auth != current.state.legacy_auth
+        || previous.stable != current.stable
+    {
         return false;
     }
     match (previous.state.database, current.state.database) {
@@ -106,6 +150,67 @@ fn launch_compatible(previous: &NativeLoginBaseline, current: &NativeLoginBaseli
         }
         _ => false,
     }
+}
+
+/// Неподделываемое свидетельство того, что асинхронные проверки сервера
+/// (`/api/integration/opencode` и `/api/model`) прошли до финальной локальной
+/// сверки и выдачи одноразового допуска мутации.
+pub(super) struct VerifiedServerState {
+    connection_witness: String,
+}
+
+/// Короткоживущий одноразовый допуск на одну HTTP-мутацию нативного профиля.
+/// Удерживает разделяемый `flock` только на время этой отправки и освобождает
+/// его сразу по завершении или отмене. Не реализует `Clone`/`Copy`, поэтому
+/// повторный запрос по тому же допуску невозможен на уровне типов.
+pub(super) struct NativeMutationPermit {
+    _lease: LocalNativeExecutionProfile,
+}
+
+impl NativeMutationPermit {
+    pub(super) async fn post_once(
+        self,
+        http: &Http,
+        path: &str,
+        body: &Value,
+        limit: Duration,
+    ) -> Result<Value, HttpError> {
+        http.post_direct(path, body, limit).await
+    }
+
+    pub(super) async fn patch_once(
+        self,
+        http: &Http,
+        path: &str,
+        body: &Value,
+        limit: Duration,
+    ) -> Result<Value, HttpError> {
+        http.patch_direct(path, body, limit).await
+    }
+
+    pub(super) async fn delete_once(
+        self,
+        http: &Http,
+        path: &str,
+        limit: Duration,
+    ) -> Result<Value, HttpError> {
+        http.delete_direct(path, &[], limit).await
+    }
+
+    pub(super) async fn send_reply_once(self, http: &Http, reply: &Reply) -> Result<(), HttpError> {
+        reply.send_direct(http).await
+    }
+}
+
+/// Владеемый снимок закреплений для одного цикла проверки вне заимствования адаптера.
+#[derive(Clone)]
+pub(super) struct MutationCheckContext {
+    pub(super) config: Arc<WorkerConfig>,
+    pub(super) binding: GoNativeExecutionBinding,
+    pub(super) root: PathBuf,
+    pub(super) baseline: NativeLoginBaseline,
+    pub(super) model: String,
+    pub(super) resume_session: Option<String>,
 }
 
 pub(super) struct NativeGoProfile {
@@ -171,20 +276,27 @@ impl NativeGoProfile {
         self.invalidated = None;
     }
 
-    pub(super) fn set_connection_witness(&mut self, witness: String) -> Result<(), &'static str> {
-        let baseline = self.baseline.as_mut().ok_or(LOGIN_MISSING)?;
-        match &baseline.connection_witness {
-            Some(current) if current != &witness => Err(CONNECTIONS_CHANGED),
-            Some(_) => Ok(()),
-            None => {
-                baseline.connection_witness = Some(witness);
-                Ok(())
-            }
-        }
+    pub(super) fn commit_confirmed_baseline(&mut self, baseline: NativeLoginBaseline) {
+        self.baseline = Some(baseline);
     }
 
     pub(super) fn invalidate(&mut self, reason: &'static str) {
         self.invalidated = Some(reason);
+    }
+
+    /// Путь журнала сирот для нативного профиля: хранится в рабочем каталоге
+    /// воркера, а не в подготовленном корне входа (чтобы не менять его `nlink`).
+    pub(super) fn orphan_journal_path(&self, session: &str) -> Option<PathBuf> {
+        if !super::valid_session_id(session) || !canonical_uuid(&self.binding.native_profile_id) {
+            return None;
+        }
+        Some(
+            self.config
+                .data_dir
+                .join(SHELL_JOURNAL_DIR)
+                .join(&self.binding.native_profile_id)
+                .join(format!("{session}.json")),
+        )
     }
 
     /// Родительское окружение: настоящее для продукта и синтетическое из шва
@@ -214,6 +326,15 @@ fn binding_error(error: LocalNativeBindingError) -> &'static str {
     }
 }
 
+fn binding_refusal(error: LocalNativeBindingError) -> NativeRefusal {
+    let reason = binding_error(error);
+    if matches!(error, LocalNativeBindingError::Busy) {
+        NativeRefusal::transient(reason)
+    } else {
+        NativeRefusal::sticky(reason)
+    }
+}
+
 /// Взять и сверить точное локальное закрепление вне исполнителя.
 pub(super) async fn acquire_binding(
     config: Arc<WorkerConfig>,
@@ -224,6 +345,46 @@ pub(super) async fn acquire_binding(
     })
     .await
     .map_err(|_| "local_native_lock_unavailable")?
+}
+
+fn observe_stamp_sync(root: &Path) -> Result<Option<Vec<u8>>, &'static str> {
+    let path = root.join(STAMP);
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(LOGIN_INVALID),
+    };
+    let uid = rustix::process::geteuid().as_raw();
+    if meta.file_type().is_symlink()
+        || !meta.is_file()
+        || meta.uid() != uid
+        || meta.nlink() != 1
+        || meta.len() > MAX_STAMP_BYTES as u64
+    {
+        return Err(LOGIN_INVALID);
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(OFlags::NOFOLLOW.bits() as i32)
+        .open(&path)
+        .map_err(|_| LOGIN_INVALID)?;
+    let opened = file.metadata().map_err(|_| LOGIN_INVALID)?;
+    if !opened.is_file()
+        || opened.uid() != uid
+        || opened.nlink() != 1
+        || opened.dev() != meta.dev()
+        || opened.ino() != meta.ino()
+    {
+        return Err(LOGIN_INVALID);
+    }
+    let mut bytes = Vec::new();
+    file.take((MAX_STAMP_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| LOGIN_INVALID)?;
+    if bytes.len() > MAX_STAMP_BYTES {
+        return Err(LOGIN_INVALID);
+    }
+    Ok(Some(bytes))
 }
 
 fn legacy_auth_present(root: &Path) -> Result<bool, &'static str> {
@@ -255,7 +416,15 @@ fn primary_database_identity(root: &Path) -> Result<PrimaryDatabaseIdentity, &'s
 
 fn observe_login_sync(
     root: &Path,
-) -> Result<(NativeLoginState, Option<Vec<u8>>, LoginEvidence), &'static str> {
+) -> Result<
+    (
+        NativeLoginState,
+        Option<Vec<u8>>,
+        LoginEvidence,
+        LoginEvidence,
+    ),
+    &'static str,
+> {
     let legacy_auth = legacy_auth_present(root)?;
     let database = primary_database_identity(root)?;
     let state = NativeLoginState {
@@ -265,18 +434,19 @@ fn observe_login_sync(
     if !state.usable() {
         return Err(LOGIN_MISSING);
     }
-    let stamp = fs::read(root.join(STAMP)).ok();
-    // Типизированная примета основной базы остаётся в стабильной части;
-    // WAL/SHM и размер/время самой базы не участвуют.
-    let (_, evidence) = evidence_with_database("opencode", root, Some(database));
-    Ok((state, stamp, evidence))
+    let stamp = observe_stamp_sync(root)?;
+    // Стабильная часть сохраняет все небазовые метаданные для сверки запуска;
+    // полная примета добавляет только наличие и dev/ino основной базы SQLite.
+    let (stable, evidence) = evidence_with_database("opencode", root, Some(database));
+    Ok((state, stamp, stable, evidence))
 }
 
 fn inspect_login_sync(root: &Path) -> Result<NativeLoginBaseline, &'static str> {
-    let (state, stamp, evidence) = observe_login_sync(root)?;
+    let (state, stamp, stable, evidence) = observe_login_sync(root)?;
     Ok(NativeLoginBaseline {
         state,
         stamp,
+        stable,
         evidence,
         connection_witness: None,
     })
@@ -305,6 +475,103 @@ pub(super) async fn verify_login(
     tokio::task::spawn_blocking(move || verify_login_sync(&root, &baseline))
         .await
         .map_err(|_| LOGIN_CHANGED)?
+}
+
+fn check_local_with_lease_sync(
+    ctx: &MutationCheckContext,
+    precheck_observed: Option<&NativeLoginBaseline>,
+) -> Result<(LocalNativeExecutionProfile, NativeLoginBaseline), NativeRefusal> {
+    let lease = acquire_local_native_execution_profile(&ctx.config, &ctx.binding)
+        .map_err(binding_refusal)?;
+    if lease.profile().root != ctx.root {
+        return Err(NativeRefusal::sticky("local_native_identity_mismatch"));
+    }
+    let current = inspect_login_sync(&ctx.root).map_err(NativeRefusal::sticky)?;
+    if !ctx.baseline.confirm_compatible(&current) {
+        return Err(NativeRefusal::sticky(LOGIN_CHANGED));
+    }
+    if let Some(observed) = precheck_observed
+        && !observed.confirm_compatible(&current)
+    {
+        return Err(NativeRefusal::sticky(LOGIN_CHANGED));
+    }
+    if let Some(session) = ctx.resume_session.as_deref() {
+        let owned =
+            owns_session_sync(&ctx.config, &ctx.binding, session).map_err(NativeRefusal::sticky)?;
+        if !owned {
+            return Err(NativeRefusal::sticky(RESUME_OWNER_MISMATCH));
+        }
+    }
+    Ok((lease, current))
+}
+
+/// Шаг 1 границы мутации: быстрая локальная проверка до HTTP-запросов.
+/// Разделяемый замок берётся и сразу освобождается внутри `spawn_blocking`.
+pub(super) async fn precheck_local(
+    ctx: MutationCheckContext,
+) -> Result<NativeLoginBaseline, NativeRefusal> {
+    tokio::task::spawn_blocking(move || {
+        let (_lease, observed) = check_local_with_lease_sync(&ctx, None)?;
+        Ok(observed)
+    })
+    .await
+    .map_err(|_| NativeRefusal::sticky("local_native_lock_unavailable"))?
+}
+
+/// Шаг 2 границы мутации: асинхронная проверка подключений и каталога моделей
+/// без удержания разделяемого замка профиля.
+pub(super) async fn verify_server_state(
+    http: &Http,
+    model: &str,
+    expected_witness: Option<&str>,
+    wait: Duration,
+) -> Result<VerifiedServerState, NativeRefusal> {
+    let integration = http
+        .get("/api/integration/opencode", wait)
+        .await
+        .map_err(|_| NativeRefusal::sticky(CONNECTIONS_UNAVAILABLE))?;
+    if auth::connection_evidence(&integration) != auth::ConnectionEvidence::Positive {
+        return Err(NativeRefusal::sticky(CONNECTIONS_UNAVAILABLE));
+    }
+    let witness = auth::connection_witness(&integration)
+        .ok_or_else(|| NativeRefusal::sticky(CONNECTIONS_UNAVAILABLE))?;
+    if let Some(expected) = expected_witness
+        && expected != witness
+    {
+        return Err(NativeRefusal::sticky(CONNECTIONS_CHANGED));
+    }
+    let models = http
+        .get("/api/model", wait)
+        .await
+        .map_err(|_| NativeRefusal::sticky(go_profile::MODEL_NOT_IN_CATALOG))?;
+    if !go_models_ready(&models, model) {
+        return Err(NativeRefusal::sticky(go_profile::MODEL_NOT_IN_CATALOG));
+    }
+    Ok(VerifiedServerState {
+        connection_witness: witness,
+    })
+}
+
+/// Шаг 3 границы мутации: финальная синхронная локальная перепроверка под
+/// свежевзятым разделяемым замком после всех асинхронных ожиданий.
+pub(super) async fn finalize_mutation_permit(
+    ctx: MutationCheckContext,
+    precheck_observed: NativeLoginBaseline,
+    verified: VerifiedServerState,
+) -> Result<(NativeMutationPermit, NativeLoginBaseline), NativeRefusal> {
+    tokio::task::spawn_blocking(move || {
+        let (lease, current) = check_local_with_lease_sync(&ctx, Some(&precheck_observed))?;
+        let confirmed = current.with_witness(verified.connection_witness);
+        Ok((NativeMutationPermit { _lease: lease }, confirmed))
+    })
+    .await
+    .map_err(|_| NativeRefusal::sticky("local_native_lock_unavailable"))?
+}
+
+/// Локальная сверка без выдачи допуска мутации (для быстрого отказа до
+/// перезапуска сервера или проверки в конце возобновления).
+pub(super) async fn verify_local_only(ctx: MutationCheckContext) -> Result<(), NativeRefusal> {
+    precheck_local(ctx).await.map(drop)
 }
 
 fn fresh_tmp_dir(exec_dir: &Path) -> Result<PathBuf, &'static str> {

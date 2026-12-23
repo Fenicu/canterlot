@@ -1304,28 +1304,59 @@ impl OpenCodeAdapter {
         .await
     }
 
-    async fn native_model_ready(&self, model: &str) -> Result<(), &'static str> {
-        let http = self.http.clone().ok_or(go_profile::MODEL_NOT_IN_CATALOG)?;
-        let models = http
-            .get("/api/model", REQUEST_WAIT)
-            .await
-            .map_err(|_| go_profile::MODEL_NOT_IN_CATALOG)?;
-        if go_models_ready(&models, model) {
-            Ok(())
-        } else {
-            Err(go_profile::MODEL_NOT_IN_CATALOG)
-        }
+    fn native_invalidated(&self) -> Option<&'static str> {
+        self.native_go
+            .as_ref()
+            .and_then(|native| native.invalidation())
     }
 
-    async fn native_start_preflight(
-        &mut self,
-        spec: &StartSpec,
-    ) -> Result<crate::go_execution::LocalNativeExecutionProfile, AdapterError> {
+    fn apply_native_refusal(&mut self, refusal: native_go::NativeRefusal) -> &'static str {
+        if refusal.sticky
+            && let Some(native) = self.native_go.as_mut()
+        {
+            native.invalidate(refusal.reason);
+        }
+        refusal.reason
+    }
+
+    fn native_check_context(
+        &self,
+        resume_session: Option<&str>,
+    ) -> Result<native_go::MutationCheckContext, native_go::NativeRefusal> {
+        let native = self
+            .native_go
+            .as_ref()
+            .ok_or_else(|| native_go::NativeRefusal::sticky(native_go::UNAVAILABLE))?;
+        if let Some(reason) = native.invalidation() {
+            return Err(native_go::NativeRefusal::sticky(reason));
+        }
+        let root = native
+            .root_path()
+            .map_err(native_go::NativeRefusal::sticky)?
+            .to_path_buf();
+        let baseline = native
+            .baseline()
+            .ok_or_else(|| native_go::NativeRefusal::sticky(native_go::LOGIN_MISSING))?
+            .clone();
+        Ok(native_go::MutationCheckContext {
+            config: native.config(),
+            binding: native.binding_clone(),
+            root,
+            baseline,
+            model: native.model().to_owned(),
+            resume_session: resume_session.map(str::to_owned),
+        })
+    }
+
+    async fn native_start_preflight(&mut self, spec: &StartSpec) -> Result<(), AdapterError> {
         let lease = self
             .native_acquire()
             .await
             .map_err(AdapterError::StartFailed)?;
         let root = lease.profile().root.clone();
+        // Разделяемый замок не держится через длинный запуск (`--version`, `wait_mcp`):
+        // каждая последующая мутация берёт свой короткий допуск непосредственно перед HTTP.
+        drop(lease);
         let (config, binding, expected_root, existing_baseline) = {
             let native = self
                 .native_go
@@ -1366,151 +1397,70 @@ impl OpenCodeAdapter {
                     .await
                     .map_err(AdapterError::StartFailed)?;
             }
-            Some(_) => {}
-        }
-        Ok(lease)
-    }
-
-    async fn native_confirm_before_mutation(
-        &mut self,
-        spec: &StartSpec,
-    ) -> Result<(), AdapterError> {
-        let (config, binding, root, baseline) = {
-            let native = self
-                .native_go
-                .as_ref()
-                .ok_or(AdapterError::StartFailed(native_go::UNAVAILABLE))?;
-            (
-                native.config(),
-                native.binding_clone(),
-                native
-                    .root_path()
-                    .map_err(AdapterError::StartFailed)?
-                    .to_path_buf(),
-                native
-                    .baseline()
-                    .ok_or(AdapterError::StartFailed(native_go::LOGIN_MISSING))?
-                    .clone(),
-            )
-        };
-        let lease = native_go::acquire_binding(config.clone(), binding.clone())
-            .await
-            .map_err(AdapterError::StartFailed)?;
-        if lease.profile().root != root {
-            return Err(AdapterError::StartFailed("local_native_identity_mismatch"));
-        }
-        drop(lease);
-        let current = native_go::snapshot_login(root.clone())
-            .await
-            .map_err(AdapterError::StartFailed)?;
-        if !baseline.confirm_compatible(&current) {
-            return Err(AdapterError::StartFailed(native_go::LOGIN_CHANGED));
-        }
-        if baseline.connection_witness().is_none()
-            && let Some(native) = self.native_go.as_mut()
-        {
-            native.set_start_context(root.clone(), current);
-        }
-        let http = self.http.clone().ok_or(AdapterError::StartFailed(
-            native_go::CONNECTIONS_UNAVAILABLE,
-        ))?;
-        let integration = http
-            .get("/api/integration/opencode", REQUEST_WAIT)
-            .await
-            .map_err(|_| AdapterError::StartFailed(native_go::CONNECTIONS_UNAVAILABLE))?;
-        if auth::connection_evidence(&integration) != auth::ConnectionEvidence::Positive {
-            return Err(AdapterError::StartFailed(
-                native_go::CONNECTIONS_UNAVAILABLE,
-            ));
-        }
-        let witness = auth::connection_witness(&integration).ok_or(AdapterError::StartFailed(
-            native_go::CONNECTIONS_UNAVAILABLE,
-        ))?;
-        self.native_go
-            .as_mut()
-            .ok_or(AdapterError::StartFailed(native_go::UNAVAILABLE))?
-            .set_connection_witness(witness)
-            .map_err(AdapterError::StartFailed)?;
-        let model = self
-            .native_go
-            .as_ref()
-            .ok_or(AdapterError::StartFailed(native_go::UNAVAILABLE))?
-            .model()
-            .to_owned();
-        self.native_model_ready(&model)
-            .await
-            .map_err(AdapterError::StartFailed)?;
-        if let Some(session) = spec.native_conversation_id.as_deref() {
-            let owned = native_go::owns_session(config, binding, session.to_owned())
-                .await
-                .map_err(AdapterError::StartFailed)?;
-            if !owned {
-                return Err(AdapterError::StartFailed(native_go::RESUME_OWNER_MISMATCH));
+            Some(_) => {
+                return Err(AdapterError::StartFailed(native_go::LOGIN_INVALID));
             }
         }
         Ok(())
     }
 
-    async fn native_effect_guard(
+    /// Единая двухфазная граница нативной мутации: быстрая локальная проверка ->
+    /// асинхронные проверки сервера без удержания замка -> финальная синхронная
+    /// локальная перепроверка под свежевзятым разделяемым замком -> одноразовый
+    /// допуск `NativeMutationPermit` непосредственно перед одиночным HTTP-вызовом.
+    async fn native_authorize_mutation(
         &mut self,
-    ) -> Result<Option<crate::go_execution::LocalNativeExecutionProfile>, &'static str> {
-        let (config, binding, root, baseline, model) = match self.native_go.as_ref() {
-            Some(native) => {
-                if let Some(reason) = native.invalidation() {
-                    return Err(reason);
-                }
-                (
-                    native.config(),
-                    native.binding_clone(),
-                    native.root_path()?.to_path_buf(),
-                    native.baseline().ok_or(native_go::LOGIN_MISSING)?.clone(),
-                    native.model().to_owned(),
-                )
-            }
-            None => return Ok(None),
+        resume_session: Option<&str>,
+    ) -> Result<native_go::NativeMutationPermit, &'static str> {
+        let ctx = match self.native_check_context(resume_session) {
+            Ok(ctx) => ctx,
+            Err(refusal) => return Err(self.apply_native_refusal(refusal)),
         };
-        let http = self.http.clone();
-        let result = async {
-            let lease = native_go::acquire_binding(config.clone(), binding.clone()).await?;
-            if lease.profile().root != root {
-                return Err("local_native_identity_mismatch");
+        let http = match self.http.clone() {
+            Some(http) => http,
+            None => {
+                return Err(self.apply_native_refusal(native_go::NativeRefusal::sticky(
+                    native_go::CONNECTIONS_UNAVAILABLE,
+                )));
             }
-            native_go::verify_login(root, baseline.clone()).await?;
-            let http = http.ok_or(native_go::CONNECTIONS_UNAVAILABLE)?;
-            let integration = http
-                .get("/api/integration/opencode", REQUEST_WAIT)
-                .await
-                .map_err(|_| native_go::CONNECTIONS_UNAVAILABLE)?;
-            if auth::connection_evidence(&integration) != auth::ConnectionEvidence::Positive {
-                return Err(native_go::CONNECTIONS_UNAVAILABLE);
-            }
-            let witness =
-                auth::connection_witness(&integration).ok_or(native_go::CONNECTIONS_UNAVAILABLE)?;
-            match baseline.connection_witness() {
-                Some(expected) if expected != witness => {
-                    return Err(native_go::CONNECTIONS_CHANGED);
-                }
-                Some(_) => {}
-                None => return Err(native_go::CONNECTIONS_UNAVAILABLE),
-            }
-            let models = http
-                .get("/api/model", REQUEST_WAIT)
-                .await
-                .map_err(|_| go_profile::MODEL_NOT_IN_CATALOG)?;
-            if !go_models_ready(&models, &model) {
-                return Err(go_profile::MODEL_NOT_IN_CATALOG);
-            }
-            Ok(lease)
+        };
+        let precheck = match native_go::precheck_local(ctx.clone()).await {
+            Ok(observed) => observed,
+            Err(refusal) => return Err(self.apply_native_refusal(refusal)),
+        };
+        let verified = match native_go::verify_server_state(
+            &http,
+            &ctx.model,
+            ctx.baseline.connection_witness(),
+            REQUEST_WAIT,
+        )
+        .await
+        {
+            Ok(verified) => verified,
+            Err(refusal) => return Err(self.apply_native_refusal(refusal)),
+        };
+        let (permit, confirmed) =
+            match native_go::finalize_mutation_permit(ctx, precheck, verified).await {
+                Ok(pair) => pair,
+                Err(refusal) => return Err(self.apply_native_refusal(refusal)),
+            };
+        if let Some(native) = self.native_go.as_mut() {
+            native.commit_confirmed_baseline(confirmed);
         }
-        .await;
-        match result {
-            Ok(lease) => Ok(Some(lease)),
-            Err(reason) => {
-                if let Some(native) = self.native_go.as_mut() {
-                    native.invalidate(reason);
-                }
-                Err(reason)
-            }
+        Ok(permit)
+    }
+
+    async fn native_precheck_only(
+        &mut self,
+        resume_session: Option<&str>,
+    ) -> Result<(), &'static str> {
+        let ctx = match self.native_check_context(resume_session) {
+            Ok(ctx) => ctx,
+            Err(refusal) => return Err(self.apply_native_refusal(refusal)),
+        };
+        match native_go::verify_local_only(ctx).await {
+            Ok(()) => Ok(()),
+            Err(refusal) => Err(self.apply_native_refusal(refusal)),
         }
     }
 
@@ -2041,15 +1991,27 @@ impl OpenCodeAdapter {
         if let Some(rules) = self.mode.ruleset() {
             body["permissions"] = rules;
         }
-        let created = input::post_with_lock_retry(
-            self.http()?,
-            "/api/session",
-            &body,
-            REQUEST_WAIT,
-            &self.db_lock_delays,
-        )
-        .await
-        .map_err(|_| AdapterError::StartFailed("session_create_failed"))?;
+        let created = if self.native_go.is_some() {
+            let permit = self
+                .native_authorize_mutation(None)
+                .await
+                .map_err(AdapterError::StartFailed)?;
+            let http = self.http()?.clone();
+            permit
+                .post_once(&http, "/api/session", &body, REQUEST_WAIT)
+                .await
+                .map_err(|_| AdapterError::StartFailed("session_create_failed"))?
+        } else {
+            input::post_with_lock_retry(
+                self.http()?,
+                "/api/session",
+                &body,
+                REQUEST_WAIT,
+                &self.db_lock_delays,
+            )
+            .await
+            .map_err(|_| AdapterError::StartFailed("session_create_failed"))?
+        };
         if created.pointer("/data/id").and_then(Value::as_str) != Some(id.as_str()) {
             return Err(AdapterError::StartFailed("session_create_failed"));
         }
@@ -2100,16 +2062,40 @@ impl OpenCodeAdapter {
         }
         let rules = self.session_rules();
         let body = json!({"permissions": rules});
-        self.http()?
-            .patch(&path, &body, REQUEST_WAIT)
-            .await
-            .map_err(|_| failed())?;
-        if let Some(model) = model_ref(&spec.model, &spec.effort) {
-            let body = json!({"model": model});
-            self.http()?
-                .post(&format!("{path}/model"), &body, REQUEST_WAIT)
+        if self.native_go.is_some() {
+            let permit = self
+                .native_authorize_mutation(Some(native))
+                .await
+                .map_err(AdapterError::StartFailed)?;
+            let http = self.http()?.clone();
+            permit
+                .patch_once(&http, &path, &body, REQUEST_WAIT)
                 .await
                 .map_err(|_| failed())?;
+        } else {
+            self.http()?
+                .patch(&path, &body, REQUEST_WAIT)
+                .await
+                .map_err(|_| failed())?;
+        }
+        if let Some(model) = model_ref(&spec.model, &spec.effort) {
+            let body = json!({"model": model});
+            if self.native_go.is_some() {
+                let permit = self
+                    .native_authorize_mutation(Some(native))
+                    .await
+                    .map_err(AdapterError::StartFailed)?;
+                let http = self.http()?.clone();
+                permit
+                    .post_once(&http, &format!("{path}/model"), &body, REQUEST_WAIT)
+                    .await
+                    .map_err(|_| failed())?;
+            } else {
+                self.http()?
+                    .post(&format!("{path}/model"), &body, REQUEST_WAIT)
+                    .await
+                    .map_err(|_| failed())?;
+            }
         }
         // Управляемая копия форка наследует права родителя: до первого ввода проверяем,
         // что сервер действительно применил правила, а не только ответил 204.
@@ -2127,6 +2113,9 @@ impl OpenCodeAdapter {
         spec: &StartSpec,
         parent: &str,
     ) -> Result<String, AdapterError> {
+        if self.native_go.is_some() {
+            return Err(AdapterError::StartFailed(go_profile::FORK_UNSUPPORTED));
+        }
         let failed = || AdapterError::ForkFailed;
         if !valid_session_id(parent) {
             return Err(failed());
@@ -2490,9 +2479,6 @@ impl OpenCodeAdapter {
         if matches!(self.version, Some(CliVersion::UntestedNewer(_))) {
             self.check_schema().await?;
         }
-        if self.native_go.is_some() {
-            self.native_confirm_before_mutation(spec).await?;
-        }
         let (session, fresh_fork) = match (&spec.native_conversation_id, spec.fork.as_ref()) {
             // Своя запись пропала, а родитель известен: перефорк вместо отказа. Любой
             // другой отказ (связь, вход, тело, правила) перефорк не разрешает.
@@ -2580,10 +2566,22 @@ impl OpenCodeAdapter {
         };
         let reference = model_ref(model, &variant).ok_or(go_profile::MODEL_DISALLOWED)?;
         let path = format!("/api/session/{}/model", self.session);
+        let body = json!({"model": reference});
+        if self.native_go.is_some() {
+            let session = self.session.clone();
+            let permit = self.native_authorize_mutation(Some(&session)).await?;
+            let http = self.http().map_err(|_| go_profile::CONFIG_FAILED)?.clone();
+            permit
+                .post_once(&http, &path, &body, REQUEST_WAIT)
+                .await
+                .map_err(|_| go_profile::CONFIG_FAILED)?;
+        } else {
+            let http = self.http().map_err(|_| go_profile::CONFIG_FAILED)?;
+            http.post(&path, &body, REQUEST_WAIT)
+                .await
+                .map_err(|_| go_profile::CONFIG_FAILED)?;
+        }
         let http = self.http().map_err(|_| go_profile::CONFIG_FAILED)?;
-        http.post(&path, &json!({"model": reference}), REQUEST_WAIT)
-            .await
-            .map_err(|_| go_profile::CONFIG_FAILED)?;
         let stored = http
             .get(&format!("/api/session/{}", self.session), REQUEST_WAIT)
             .await
@@ -2635,11 +2633,9 @@ impl OpenCodeAdapter {
             self.build_go_config(binding, &spec.model)
                 .map_err(AdapterError::StartFailed)?;
         }
-        let _native_guard = if self.native_go.is_some() {
-            Some(self.native_start_preflight(spec).await?)
-        } else {
-            None
-        };
+        if self.native_go.is_some() {
+            self.native_start_preflight(spec).await?;
+        }
         let mut env = if self.native_go.is_some() {
             self.native_environment()
                 .await
@@ -2866,13 +2862,10 @@ impl OpenCodeAdapter {
         if validate_start_ids(&next_spec).is_err() {
             return Err(go_profile::CONFIG_FAILED);
         }
-        let _native_guard = if self.native_go.is_some() {
-            self.native_effect_guard()
-                .await
-                .map_err(|_| go_profile::CONFIG_FAILED)?
-        } else {
-            None
-        };
+        if self.native_go.is_some() {
+            let session = self.session.clone();
+            self.native_precheck_only(Some(&session)).await?;
+        }
         // Новый каталог и конфигурация готовятся до остановки старого процесса.
         let (env, password) = self
             .launch_env(target_instructions, false, target_model)
@@ -2888,16 +2881,18 @@ impl OpenCodeAdapter {
         }
         self.http = None;
         self.mode = target_mode;
-        if self
-            .launch(&next_spec, &env, password, group)
-            .await
-            .is_err()
-        {
+        if let Err(error) = self.launch(&next_spec, &env, password, group).await {
             let _ = self.stop_server(false).await;
             self.http = None;
             self.stream = None;
             self.mode = old_mode;
-            return Err(go_profile::CONFIG_FAILED);
+            if let Some(reason) = self.native_invalidated() {
+                return Err(reason);
+            }
+            return Err(match error {
+                AdapterError::StartFailed(reason) if self.native_go.is_some() => reason,
+                _ => go_profile::CONFIG_FAILED,
+            });
         }
         self.refresh_model_catalog(target_model).await;
         if target_mode != old_mode {
@@ -2912,10 +2907,14 @@ impl OpenCodeAdapter {
                     return Err(go_profile::CONFIG_FAILED);
                 }
             };
-            if self.apply_mode(&http, target_mode).await.is_err() {
+            if let Err(err) = self.apply_mode(&http, target_mode).await {
                 self.fail_closed_go_rules().await;
                 self.mode = old_mode;
-                return Err(go_profile::CONFIG_FAILED);
+                return Err(if self.native_go.is_some() {
+                    err
+                } else {
+                    go_profile::CONFIG_FAILED
+                });
             }
         }
         self.model = target_model.to_owned();
@@ -2962,18 +2961,22 @@ impl OpenCodeAdapter {
             } else {
                 INSTRUCTIONS_FAILED
             };
-            if self
+            if let Err(launch_err) = self
                 .launch_go_process(&target_model, &target_effort, wanted, target_mode, group)
                 .await
-                .is_err()
             {
+                let effective_reason = if self.native_go.is_some() {
+                    launch_err
+                } else {
+                    reason
+                };
                 if self.exited {
                     self.model = previous_model;
                     self.effort = previous_effort;
                     self.mode = previous_mode;
                     self.applied = previous_applied;
                     self.instructions = previous_instructions;
-                    return Err(reason);
+                    return Err(effective_reason);
                 }
                 if self.http.is_some() {
                     // Подготовка не тронула работающий процесс.
@@ -2984,7 +2987,17 @@ impl OpenCodeAdapter {
                     self.instructions = previous_instructions;
                     self.rules_dirty = previous_rules_dirty;
                     self.model_dirty = previous_model_dirty;
-                    return Err(reason);
+                    return Err(effective_reason);
+                }
+                if self.native_invalidated().is_some() {
+                    // После инвалидации нативного профиля откат перезапуском запрещён.
+                    self.fail_closed_go_rules().await;
+                    self.model = previous_model;
+                    self.effort = previous_effort;
+                    self.mode = previous_mode;
+                    self.applied = previous_applied;
+                    self.instructions = previous_instructions;
+                    return Err(effective_reason);
                 }
                 if self
                     .launch_go_process(
@@ -3012,7 +3025,7 @@ impl OpenCodeAdapter {
                     self.applied = previous_applied;
                     self.instructions = previous_instructions;
                 }
-                return Err(reason);
+                return Err(effective_reason);
             }
             return Ok(());
         }
@@ -3034,15 +3047,21 @@ impl OpenCodeAdapter {
                 self.instructions = previous_instructions;
                 return Err("settings_unavailable");
             };
-            if self.apply_mode(&http, target_mode).await.is_err() {
-                self.fail_closed_go_rules().await;
+            if let Err(mode_err) = self.apply_mode(&http, target_mode).await {
+                if self.native_go.is_none() || self.native_invalidated().is_some() {
+                    self.fail_closed_go_rules().await;
+                }
                 self.model = previous_model;
                 self.effort = previous_effort;
                 self.mode = previous_mode;
                 self.applied = previous_applied;
                 self.instructions = previous_instructions;
                 self.model_dirty = previous_model_dirty;
-                return Err("settings_unavailable");
+                return Err(if self.native_go.is_some() {
+                    mode_err
+                } else {
+                    "settings_unavailable"
+                });
             }
         }
         Ok(())
@@ -3434,6 +3453,9 @@ impl OpenCodeAdapter {
     // Замок общей базы: тихая метка в ленте и `continue` тем же вводом через паузу.
     // Ход не закрывается, поэтому расход и блоки остаются за прежней командой.
     fn schedule_db_resume(&mut self, command: Uuid, failure: RunFailure) {
+        if self.native_go.is_some() {
+            return;
+        }
         // Продолжение тем же вводом — второй ход: доказательство первого не собирается.
         self.clear_settled();
         let attempt = self.db_resumes + 1;
@@ -3724,9 +3746,12 @@ impl OpenCodeAdapter {
         }
     }
 
-    fn orphan_journal(&self, session: &str) -> PathBuf {
+    fn orphan_journal(&self, session: &str) -> Option<PathBuf> {
+        if let Some(native) = self.native_go.as_ref() {
+            return native.orphan_journal_path(session);
+        }
         let layout = self.layout();
-        orphans::journal_path(layout.root(), session)
+        Some(orphans::journal_path(layout.root(), session))
     }
 
     fn journal_shells(&mut self) {
@@ -3739,7 +3764,9 @@ impl OpenCodeAdapter {
             .chain([self.session.clone()])
             .collect();
         while self.shell_journal.try_join_next().is_some() {}
-        let path = self.orphan_journal(&self.session);
+        let Some(path) = self.orphan_journal(&self.session) else {
+            return;
+        };
         let journal = self
             .orphan_journal
             .get_or_insert_with(|| orphans::Journal::new(path));
@@ -3750,7 +3777,9 @@ impl OpenCodeAdapter {
     // Запись осталась только после падения и сервера, и супервизора: дерево процессов уже не
     // поможет, снимать некому, кроме следующего запуска.
     async fn sweep_orphans(&mut self, session: &str) {
-        let path = self.orphan_journal(session);
+        let Some(path) = self.orphan_journal(session) else {
+            return;
+        };
         let swept = tokio::task::spawn_blocking(move || orphans::sweep(&path)).await;
         if matches!(swept, Ok(Ok(count)) if count > 0) {
             self.diagnostic("opencode_orphans_stopped", false);
@@ -3942,9 +3971,38 @@ impl OpenCodeAdapter {
         // Субагент продолжает старого потомка по `sessionID`, а копию правил тот получил при
         // создании: без этого он обошёл бы режим возобновления.
         let rules = json!({"permissions": self.mode.session_rules()});
-        patch_children(self.http()?, &snapshot.children, &rules)
-            .await
-            .map_err(|_| AdapterError::StartFailed("resume_failed"))?;
+        if self.native_go.is_some() {
+            let session = self.session.clone();
+            if snapshot.children.is_empty() && snapshot.inbox.is_empty() {
+                self.native_precheck_only(Some(&session))
+                    .await
+                    .map_err(AdapterError::StartFailed)?;
+            } else {
+                let http = self.http()?.clone();
+                for child in &snapshot.children {
+                    let permit = self
+                        .native_authorize_mutation(Some(&session))
+                        .await
+                        .map_err(AdapterError::StartFailed)?;
+                    match permit
+                        .patch_once(
+                            &http,
+                            &format!("/api/session/{child}"),
+                            &rules,
+                            REQUEST_WAIT,
+                        )
+                        .await
+                    {
+                        Ok(_) | Err(HttpError::Status { status: 404, .. }) => {}
+                        Err(_) => return Err(AdapterError::StartFailed("resume_failed")),
+                    }
+                }
+            }
+        } else {
+            patch_children(self.http()?, &snapshot.children, &rules)
+                .await
+                .map_err(|_| AdapterError::StartFailed("resume_failed"))?;
+        }
         if snapshot.truncated {
             self.diagnostic("history_unreadable", false);
         }
@@ -3959,10 +4017,23 @@ impl OpenCodeAdapter {
         }
         for id in &snapshot.inbox {
             let path = format!("/api/session/{}/inbox/{id}", self.session);
-            self.http()?
-                .delete(&path, &[], REQUEST_WAIT)
-                .await
-                .map_err(|_| AdapterError::StartFailed("resume_failed"))?;
+            if self.native_go.is_some() {
+                let session = self.session.clone();
+                let permit = self
+                    .native_authorize_mutation(Some(&session))
+                    .await
+                    .map_err(AdapterError::StartFailed)?;
+                let http = self.http()?.clone();
+                permit
+                    .delete_once(&http, &path, REQUEST_WAIT)
+                    .await
+                    .map_err(|_| AdapterError::StartFailed("resume_failed"))?;
+            } else {
+                self.http()?
+                    .delete(&path, &[], REQUEST_WAIT)
+                    .await
+                    .map_err(|_| AdapterError::StartFailed("resume_failed"))?;
+            }
         }
         if !snapshot.inbox.is_empty() {
             self.resume_notice(STALE_INPUT_NOTICE.to_owned());
@@ -4081,12 +4152,30 @@ impl OpenCodeAdapter {
             .flat_map(|translator| translator.children().map(str::to_owned))
             .collect();
         let path = format!("/api/session/{}", self.session);
-        http.patch(&path, &body, REQUEST_WAIT)
-            .await
-            .map_err(|_| "settings_unavailable")?;
-        patch_children(http, &children, &body)
-            .await
-            .map_err(|_| "settings_unavailable")?;
+        if self.native_go.is_some() {
+            let permit = self.native_authorize_mutation(None).await?;
+            permit
+                .patch_once(http, &path, &body, REQUEST_WAIT)
+                .await
+                .map_err(|_| "settings_unavailable")?;
+            for child in &children {
+                let permit = self.native_authorize_mutation(None).await?;
+                match permit
+                    .patch_once(http, &format!("/api/session/{child}"), &body, REQUEST_WAIT)
+                    .await
+                {
+                    Ok(_) | Err(HttpError::Status { status: 404, .. }) => {}
+                    Err(_) => return Err("settings_unavailable"),
+                }
+            }
+        } else {
+            http.patch(&path, &body, REQUEST_WAIT)
+                .await
+                .map_err(|_| "settings_unavailable")?;
+            patch_children(http, &children, &body)
+                .await
+                .map_err(|_| "settings_unavailable")?;
+        }
         self.mode = wanted;
         self.rules_dirty = false;
         Ok(())
@@ -4275,16 +4364,17 @@ impl OpenCodeAdapter {
         // равен готовности каталога.
         if !self.go_dispatch_ready(&model) {
             if self.named_go() && (self.model != previous.model || self.effort != previous.effort) {
-                if self
-                    .launch_go_process(
-                        &previous.model,
-                        &previous.effort,
-                        &previous_applied,
-                        previous.mode,
-                        group,
-                    )
-                    .await
-                    .is_ok()
+                if self.native_invalidated().is_none()
+                    && self
+                        .launch_go_process(
+                            &previous.model,
+                            &previous.effort,
+                            &previous_applied,
+                            previous.mode,
+                            group,
+                        )
+                        .await
+                        .is_ok()
                 {
                     self.model = previous.model.clone();
                     self.effort = previous.effort.clone();
@@ -4319,6 +4409,31 @@ impl OpenCodeAdapter {
                 self.settled_pending = None;
             }
         }
+        let path = format!("/api/session/{}/prompt", self.session);
+        let native_permit = if self.native_go.is_some() {
+            match self.native_authorize_mutation(None).await {
+                Ok(permit) => Some(permit),
+                Err(reason) => {
+                    self.settled_pending = None;
+                    let changed = self.model != previous.model
+                        || self.effort != previous.effort
+                        || self.mode != previous.mode
+                        || !self.applied.same_effect(&previous_applied);
+                    if changed {
+                        self.fail_closed_go_rules().await;
+                        self.model = previous.model;
+                        self.effort = previous.effort;
+                        self.mode = previous.mode;
+                        self.applied = previous_applied;
+                        self.instructions = previous.instructions;
+                    }
+                    self.exit_note = note_owed;
+                    return TransmitOutcome::Rejected(reason.into());
+                }
+            }
+        } else {
+            None
+        };
         // Супервизор не узнал о запуске без ввода раньше ввода: сервер сольёт их в один период.
         let adopted = self.delivery.adopted.take();
         self.delivery.active = Some(command);
@@ -4332,18 +4447,23 @@ impl OpenCodeAdapter {
         for item in opened {
             self.on_translated(item);
         }
-        let path = format!("/api/session/{}/prompt", self.session);
-        // Семантика транспорта обычная всегда: повтор только на замке базы, с тем
-        // же телом. Число повторов возвращается именно захвату — фактический
-        // повтор делает исход составным, и доказательство на такой ход не собирается.
-        let posted = input::post_with_lock_retry_counted(
-            &http,
-            &path,
-            &body,
-            self.deadline,
-            &self.db_lock_delays,
-        )
-        .await;
+        // Нативный режим отправляет ровно один запрос по одноразовому допуску без
+        // скрытых повторов; обычный и управляемый сохраняют прежний повтор на замке базы.
+        let posted = if let Some(permit) = native_permit {
+            permit
+                .post_once(&http, &path, &body, self.deadline)
+                .await
+                .map(|reply| (reply, 0usize))
+        } else {
+            input::post_with_lock_retry_counted(
+                &http,
+                &path,
+                &body,
+                self.deadline,
+                &self.db_lock_delays,
+            )
+            .await
+        };
         match posted {
             Ok((reply, retries)) if input::accepted_id(&reply) == Some(id.as_str()) => {
                 if retries > 0 {
@@ -4374,7 +4494,16 @@ impl OpenCodeAdapter {
                         || self.effort != previous.effort
                         || self.mode != previous.mode
                         || !self.applied.same_effect(&previous_applied);
-                    if changed {
+                    if self.native_invalidated().is_some() {
+                        if changed {
+                            self.fail_closed_go_rules().await;
+                        }
+                        self.model = previous.model;
+                        self.effort = previous.effort;
+                        self.mode = previous.mode;
+                        self.applied = previous_applied;
+                        self.instructions = previous.instructions;
+                    } else if changed {
                         if self
                             .launch_go_process(
                                 &previous.model,
@@ -4831,10 +4960,9 @@ impl Adapter for OpenCodeAdapter {
         if self.exited || self.exit.is_some() || (self.stream.is_none() && self.resync.is_none()) {
             return TransmitOutcome::Undetermined;
         }
-        let _native_guard = match self.native_effect_guard().await {
-            Ok(guard) => guard,
-            Err(reason) => return TransmitOutcome::Rejected(reason.into()),
-        };
+        if let Some(reason) = self.native_invalidated() {
+            return TransmitOutcome::Rejected(reason.into());
+        }
         // Ход упал на входе, а вход с тех пор сменился (из приложения или терминала):
         // один перезапуск процесса, чтобы новый ввод пошёл на свежие учётные данные.
         if self.native_go.is_none() && self.login_relaunch {
@@ -4871,9 +4999,12 @@ impl Adapter for OpenCodeAdapter {
                 ..
             }
         );
-        let _native_guard = if self.native_go.is_some() && !safe_denial {
-            match self.native_effect_guard().await {
-                Ok(guard) => guard,
+        let native_permit = if self.native_go.is_some() && !safe_denial {
+            if let Err(reason) = self.requests.can_answer(request_id, decision) {
+                return DecisionOutcome::NotApplied(reason.into());
+            }
+            match self.native_authorize_mutation(None).await {
+                Ok(permit) => Some(permit),
                 Err(reason) => return DecisionOutcome::NotApplied(reason.into()),
             }
         } else {
@@ -4886,7 +5017,12 @@ impl Adapter for OpenCodeAdapter {
         let Some(http) = self.http.clone() else {
             return DecisionOutcome::Undetermined;
         };
-        match reply.send(&http).await {
+        let sent = if let Some(permit) = native_permit {
+            permit.send_reply_once(&http, &reply).await
+        } else {
+            reply.send(&http).await
+        };
+        match sent {
             Ok(()) => {
                 if !self.requests.has_open() {
                     let running = matches!(
@@ -4972,18 +5108,26 @@ impl Adapter for OpenCodeAdapter {
             Ok(body) => body,
             Err(reason) => return SteerOutcome::Rejected(reason.into()),
         };
-        let _native_guard = match self.native_effect_guard().await {
-            Ok(guard) => guard,
-            Err(reason) => return SteerOutcome::Rejected(reason.into()),
+        let native_permit = if self.native_go.is_some() {
+            match self.native_authorize_mutation(None).await {
+                Ok(permit) => Some(permit),
+                Err(reason) => return SteerOutcome::Rejected(reason.into()),
+            }
+        } else {
+            None
         };
         let Some(http) = self.http.clone() else {
             return SteerOutcome::Undetermined;
         };
         let id = input::message_id(command);
         let path = format!("/api/session/{}/prompt", self.session);
-        match input::post_with_lock_retry(&http, &path, &body, self.deadline, &self.db_lock_delays)
-            .await
-        {
+        let posted = if let Some(permit) = native_permit {
+            permit.post_once(&http, &path, &body, self.deadline).await
+        } else {
+            input::post_with_lock_retry(&http, &path, &body, self.deadline, &self.db_lock_delays)
+                .await
+        };
+        match posted {
             Ok(reply) if input::accepted_id(&reply) == Some(id.as_str()) => {
                 SteerOutcome::Accepted(Proof {
                     command_id: command,
@@ -5051,9 +5195,13 @@ impl Adapter for OpenCodeAdapter {
         if self.turn_running() || self.compaction.is_some() {
             return CompactOutcome::NotApplicable;
         }
-        let _native_guard = match self.native_effect_guard().await {
-            Ok(guard) => guard,
-            Err(_) => return CompactOutcome::Failed,
+        let native_permit = if self.native_go.is_some() {
+            match self.native_authorize_mutation(None).await {
+                Ok(permit) => Some(permit),
+                Err(_) => return CompactOutcome::Failed,
+            }
+        } else {
+            None
         };
         let Some(http) = self.http.clone() else {
             return CompactOutcome::NotApplicable;
@@ -5061,7 +5209,12 @@ impl Adapter for OpenCodeAdapter {
         let id = input::message_id(command);
         let path = format!("/api/session/{}/compact", self.session);
         let body = json!({"id": id, "delivery": "queue"});
-        match http.post(&path, &body, REQUEST_WAIT).await {
+        let posted = if let Some(permit) = native_permit {
+            permit.post_once(&http, &path, &body, REQUEST_WAIT).await
+        } else {
+            http.post(&path, &body, REQUEST_WAIT).await
+        };
+        match posted {
             Ok(reply) if input::accepted_id(&reply) == Some(id.as_str()) => {
                 self.compaction = Some(id);
                 CompactOutcome::Accepted
