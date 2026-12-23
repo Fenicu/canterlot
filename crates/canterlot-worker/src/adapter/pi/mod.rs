@@ -2351,16 +2351,11 @@ impl PiAdapter {
             .is_none_or(|native| native.allows_effort(model, effort))
     }
 
-    async fn check_native_go(&self) -> Result<(), &'static str> {
+    fn native_go_gate(&self) -> Result<Option<native_go::NativeGate>, &'static str> {
         let Some(native) = &self.native_go else {
-            return Ok(());
+            return Ok(None);
         };
-        let (Some(root), Some(baseline)) = (native.root(), native.login_baseline()) else {
-            return Err("go_native_pi_not_started");
-        };
-        let config = native.config();
-        let binding = native.binding();
-        native_go::revalidate_pin_off_executor(config, binding, root, baseline).await
+        native.gate().map(Some).ok_or("go_native_pi_not_started")
     }
 
     fn named_state_matches(state: &Value, model: &str, effort: &str) -> bool {
@@ -2530,8 +2525,8 @@ impl PiAdapter {
         if self.go_switch_unusable {
             return Err("settings_not_applied");
         }
-        if self.native_go.is_some() {
-            self.check_native_go().await?;
+        if let Some(gate) = self.native_go_gate()? {
+            gate.revalidate().await?;
         }
         if let Some(model) = change.model.as_deref()
             && !self.model_allowed(model)
@@ -4736,10 +4731,14 @@ impl Adapter for PiAdapter {
         if self.is_named_go() && self.go_switch_unusable {
             return TransmitOutcome::Rejected("settings_not_applied".into());
         }
-        if self.native_go.is_some()
-            && let Err(reason) = self.check_native_go().await
-        {
-            return TransmitOutcome::Rejected(reason.into());
+        match self.native_go_gate() {
+            Ok(Some(gate)) => {
+                if let Err(reason) = gate.revalidate().await {
+                    return TransmitOutcome::Rejected(reason.into());
+                }
+            }
+            Ok(None) => {}
+            Err(reason) => return TransmitOutcome::Rejected(reason.into()),
         }
         // Начало хода делает снимок каталога чужим ещё до первого кадра Pi.
         self.invalidate_live_catalog();
@@ -4871,10 +4870,14 @@ impl Adapter for PiAdapter {
         if self.is_named_go() && self.go_switch_unusable {
             return SteerOutcome::Rejected("settings_not_applied".into());
         }
-        if self.native_go.is_some()
-            && let Err(reason) = self.check_native_go().await
-        {
-            return SteerOutcome::Rejected(reason.into());
+        match self.native_go_gate() {
+            Ok(Some(gate)) => {
+                if let Err(reason) = gate.revalidate().await {
+                    return SteerOutcome::Rejected(reason.into());
+                }
+            }
+            Ok(None) => {}
+            Err(reason) => return SteerOutcome::Rejected(reason.into()),
         }
         // Вливание в ход несовместимо со снимком каталога по построению.
         self.invalidate_live_catalog();
@@ -4954,8 +4957,14 @@ impl Adapter for PiAdapter {
         if self.proc.is_none() || self.exited {
             return CompactOutcome::Failed;
         }
-        if self.native_go.is_some() && self.check_native_go().await.is_err() {
-            return CompactOutcome::Failed;
+        match self.native_go_gate() {
+            Ok(Some(gate)) => {
+                if gate.revalidate().await.is_err() {
+                    return CompactOutcome::Failed;
+                }
+            }
+            Ok(None) => {}
+            Err(_) => return CompactOutcome::Failed,
         }
         if self.running
             || self.compacting

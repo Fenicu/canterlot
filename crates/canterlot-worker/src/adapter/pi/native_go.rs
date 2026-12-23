@@ -122,6 +122,30 @@ impl NativeGoMode {
                 .find(|entry| entry.model == model)
                 .is_some_and(|entry| entry.efforts.iter().any(|known| known == effort))
     }
+
+    pub(crate) fn gate(&self) -> Option<NativeGate> {
+        Some(NativeGate {
+            config: self.config(),
+            binding: self.binding(),
+            root: self.root()?,
+            baseline: self.login_baseline()?,
+        })
+    }
+}
+
+/// Собственные значения для короткой сверки без заимствования адаптера
+/// через `.await`: будущее остаётся `Send` на многопоточном исполнителе.
+pub(crate) struct NativeGate {
+    config: Arc<WorkerConfig>,
+    binding: GoNativeExecutionBinding,
+    root: PathBuf,
+    baseline: LoginEvidence,
+}
+
+impl NativeGate {
+    pub(crate) async fn revalidate(self) -> Result<(), &'static str> {
+        revalidate_pin_off_executor(self.config, self.binding, self.root, self.baseline).await
+    }
 }
 
 fn binding_error(error: LocalNativeBindingError) -> &'static str {
