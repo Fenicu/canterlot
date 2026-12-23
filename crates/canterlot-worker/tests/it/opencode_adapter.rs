@@ -10713,3 +10713,5 @@ async fn fork_fails_without_mutating_anything_when_the_child_id_is_missing() {
     );
     bench.fake.wait_gone().await;
 }
+
+mod native_receiver;
