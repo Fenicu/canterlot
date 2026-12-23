@@ -340,7 +340,10 @@ async fn forgotten_managed_collision_does_not_emit_managed_outcome_for_native_fr
     let mut fresh = native_input(1);
     fresh.command_id = id(15);
     managed.dispatch_attempt = native.dispatch_attempt + 1;
-    let worker = Worker::new(hub.config.clone(), store);
+    let mut worker = Worker::new(hub.config.clone(), store);
+    // У тестового хаба нет локального профиля. Воспроизводим допуск уже
+    // подтверждённого хранилища, чтобы согласовать прежний именованный канал.
+    worker.named_go_authorization = Some(NamedGoAdmissionAuthorized::for_test());
     let mut state = worker.state();
     let (stop, shutdown) = watch::channel(false);
     let join = tokio::spawn(worker.run(shutdown));
@@ -352,6 +355,26 @@ async fn forgotten_managed_collision_does_not_emit_managed_outcome_for_native_fr
     .await
     .expect("worker live");
 
+    let hello = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Observed::Hello(hello, _) = hub.event().await
+                && hello.stream_kind == canterlot_proto::worker::v1::StreamKind::Control as i32
+            {
+                break hello;
+            }
+        }
+    })
+    .await
+    .expect("control hello");
+    for capability in ["exec_v1", "go_execution_v1"] {
+        assert!(
+            hello
+                .optional_capabilities
+                .iter()
+                .any(|cap| cap == capability)
+        );
+    }
+
     for command in [native, fresh.clone(), managed.clone()] {
         hub.send(ControlDown {
             msg: Some(control_down::Msg::Command(command)),
@@ -360,11 +383,11 @@ async fn forgotten_managed_collision_does_not_emit_managed_outcome_for_native_fr
     }
     // Последующий именованный конфликт проходит через ту же очередь исходов.
     // Он доказывает обработку предыдущей команды даже при отсутствии её ответа.
-    let (outcomes, stored, rejected) = tokio::time::timeout(Duration::from_secs(10), async {
-        let mut outcomes = Vec::new();
-        let mut managed_marker = false;
-        let mut stored = false;
-        let mut rejected = false;
+    let mut outcomes = Vec::new();
+    let mut managed_marker = false;
+    let mut stored = false;
+    let mut rejected = false;
+    let observed = tokio::time::timeout(Duration::from_secs(10), async {
         while !managed_marker || !rejected {
             let Observed::Control(message) = hub.event().await else {
                 continue;
@@ -397,10 +420,8 @@ async fn forgotten_managed_collision_does_not_emit_managed_outcome_for_native_fr
                 _ => {}
             }
         }
-        (outcomes, stored, rejected)
     })
-    .await
-    .expect("fresh native refusal and subsequent managed collision");
+    .await;
     stop.send_replace(true);
     tokio::time::timeout(Duration::from_secs(10), join)
         .await
@@ -408,6 +429,10 @@ async fn forgotten_managed_collision_does_not_emit_managed_outcome_for_native_fr
         .unwrap()
         .unwrap();
 
+    assert!(
+        observed.is_ok(),
+        "fresh native refusal={rejected}, managed control collision={managed_marker}, outcomes={outcomes:?}"
+    );
     let reopened = WorkerStore::open(&data).unwrap();
     assert!(!stored && rejected);
     assert!(
