@@ -72,3 +72,6 @@ async fn ordinary_receiver_keeps_its_agent_across_prompt_and_resume() {
         assert!(prompt_position(slice, "Say hi").is_some());
     }
 }
+
+#[cfg(feature = "test-seams")]
+mod prepared;

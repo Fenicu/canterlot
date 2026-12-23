@@ -17,6 +17,7 @@ pub mod go_profile;
 pub mod input;
 pub mod install;
 pub mod mcp;
+mod native_go;
 pub mod process;
 #[cfg(feature = "synthetic-adapter")]
 pub mod replay;
@@ -230,6 +231,8 @@ pub struct PiAdapter {
     spec: Option<StartSpec>,
     /// Явная привязка именованного профиля Go; без неё путь адаптера прежний.
     go_profile: Option<go_profile::GoProfileBinding>,
+    /// Нативный подготовленный профиль Go: отдельный режим без проекции и ключа опроса.
+    native_go: Option<native_go::NativeGoMode>,
     /// Ревизия согласия, с которой текущий процесс действительно получил инструкцию.
     inline_installed: u64,
     mode: RunMode,
@@ -343,6 +346,7 @@ impl PiAdapter {
             events: VecDeque::new(),
             spec: None,
             go_profile: None,
+            native_go: None,
             inline_installed: 0,
             mode: RunMode::Owner,
             model: String::new(),
@@ -511,6 +515,34 @@ impl PiAdapter {
     pub fn with_go_profile(mut self, binding: go_profile::GoProfileBinding) -> Self {
         self.go_profile = Some(binding);
         self
+    }
+
+    /// Явное включение нативного подготовленного профиля Go. Точка входа
+    /// будущего сопровождения: в этом срезе вызовов в рантайме нет.
+    #[allow(dead_code)]
+    pub(crate) fn with_native_go_profile(
+        mut self,
+        config: Arc<crate::config::WorkerConfig>,
+        binding: canterlot_proto::worker::v1::GoNativeExecutionBinding,
+    ) -> Self {
+        self.native_go = Some(native_go::NativeGoMode::new(config, binding));
+        self
+    }
+
+    /// Тестовый шов: синтетическое родительское окружение подаётся до
+    /// настоящей фильтрации окружения нативного дочернего процесса.
+    #[cfg(feature = "test-seams")]
+    pub fn with_native_go_profile_for_test(
+        self,
+        config: Arc<crate::config::WorkerConfig>,
+        binding: canterlot_proto::worker::v1::GoNativeExecutionBinding,
+        inherited_env: Vec<(OsString, OsString)>,
+    ) -> Self {
+        let mut adapter = self.with_native_go_profile(config, binding);
+        if let Some(mode) = adapter.native_go.as_mut() {
+            mode.set_inherited_env(inherited_env);
+        }
+        adapter
     }
 
     pub fn with_relay_executable(mut self, executable: PathBuf) -> Self {
@@ -1183,6 +1215,11 @@ impl PiAdapter {
         spec: &StartSpec,
         group: &dyn Containment,
     ) -> Result<Started, AdapterError> {
+        // Заглушка RED: нативный режим явно отказывает до реализации; обычные
+        // и именованные пути ниже не затрагиваются.
+        if self.native_go.is_some() {
+            return Err(AdapterError::StartFailed("go_native_pi_unavailable"));
+        }
         let named_binding = self.go_profile.clone();
         if let Some(binding) = &named_binding
             && !binding.allows_model(&spec.model)
