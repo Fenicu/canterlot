@@ -24,6 +24,14 @@ fn native_script(mut script: Script) -> Script {
     script.version = "opencode v2.6.3".into();
     script.set_route(
         "GET",
+        "/api/info",
+        vec![Reply {
+            body: Some(json!({"version": "2.6.3", "pid": "$PID"})),
+            ..Default::default()
+        }],
+    );
+    script.set_route(
+        "GET",
         "/api/integration/opencode",
         vec![Reply {
             body: Some(connections(true)),
