@@ -356,3 +356,301 @@ async fn restore_change_revokes_consent_and_retires_previews() {
     );
     let _ = pi;
 }
+
+async fn start_pi_attempt(pool: &PgPool, current: Scope) -> u64 {
+    use canterlot_hub::go_usage::{self, AuthenticatedConnection, PollStart, PollStartRequest};
+    use chrono::{DateTime, TimeDelta, Utc};
+
+    let mut tx = pool.begin().await.unwrap();
+    let now: DateTime<Utc> = sqlx::query_scalar("select transaction_timestamp()")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    go_usage::request_poll_in_tx(&mut tx, current.owner, "usage-pi", now)
+        .await
+        .unwrap();
+    let request = PollStartRequest {
+        owner_id: current.owner,
+        account: "usage-pi".into(),
+        connection: AuthenticatedConnection {
+            machine_id: current.machine,
+            connection_id: current.control,
+        },
+        restore_generation: current.restore,
+        reply_deadline: now + TimeDelta::minutes(1),
+    };
+    let PollStart::Started(poll) = go_usage::start_poll_in_tx(&mut tx, &request, now)
+        .await
+        .unwrap()
+    else {
+        panic!("Pi needs a nonzero attempt floor");
+    };
+    tx.commit().await.unwrap();
+    poll.request.attempt
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PairObservation {
+    generation: i64,
+    pair_state: String,
+    receipt_state: String,
+    floor: i64,
+    eligibility: Eligibility,
+}
+
+impl PairObservation {
+    fn with_pair_state(&self, pair_state: &str, eligibility: Eligibility) -> Self {
+        Self {
+            generation: self.generation,
+            pair_state: pair_state.into(),
+            receipt_state: self.receipt_state.clone(),
+            floor: self.floor,
+            eligibility,
+        }
+    }
+}
+
+async fn observe_pair(
+    pool: &PgPool,
+    hub: &TestHub,
+    current: Scope,
+    profile: &str,
+    receipt: &approval::ApprovalReceipt,
+) -> PairObservation {
+    let (generation, pair_state, receipt_state, floor) = sqlx::query_as(
+        "select g.generation, g.state, a.state, a.attempt_floor
+           from go_native_pair_generations g
+           join go_native_owner_approvals a using (owner_id, machine_id, harness, profile_name)
+          where g.owner_id=$1 and g.machine_id=$2 and g.profile_name=$3 and a.request_id=$4",
+    )
+    .bind(current.owner)
+    .bind(current.machine)
+    .bind(profile)
+    .bind(receipt.request_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    PairObservation {
+        generation,
+        pair_state,
+        receipt_state,
+        floor,
+        eligibility: approval::eligibility(pool, &hub.registry, current, profile)
+            .await
+            .unwrap(),
+    }
+}
+
+async fn main_source(
+    pool: &PgPool,
+    current: Scope,
+) -> (go_declarations::SourceState, Uuid, Uuid, i64) {
+    let mut conn = pool.acquire().await.unwrap();
+    let source = go_declarations::load_source_in_tx(
+        &mut conn,
+        current.owner,
+        current.machine,
+        current.control,
+        current.restore,
+        "usage-main",
+    )
+    .await
+    .unwrap()
+    .expect("main v1 source must be persisted");
+    (
+        source.source_state,
+        source.profile_id,
+        source.binding_revision,
+        source.account_revision,
+    )
+}
+
+async fn source_state_lifecycle(
+    pool: PgPool,
+    unavailable: Option<pb::GoNativeCatalog>,
+    changed: bool,
+    already_pending: bool,
+) {
+    use go_declarations::SourceState;
+
+    let (hub, machine) = start(&pool).await;
+    let mut peer = Peer::connect(&hub, &machine, &[PILOT, V1, NATIVE]).await;
+    let current = scope(&hub, &machine, &peer);
+    let ready = report("full-ready", Some(declarations()), Some(catalog()));
+    publish(&hub, &machine, &mut peer, ready.clone()).await;
+    let pi_attempt = start_pi_attempt(&pool, current).await;
+    let (_, main) = approve(&pool, &hub, &machine, &peer, "native-main").await;
+    let (_, pi) = approve(&pool, &hub, &machine, &peer, "native-pi").await;
+    let unused = approval::preview(&pool, &hub.registry, current, "native-main")
+        .await
+        .unwrap()
+        .expect("independent preview before any unavailable native evidence");
+
+    let observe_main = || observe_pair(&pool, &hub, current, "native-main", &main);
+    let observe_pi = || observe_pair(&pool, &hub, current, "native-pi", &pi);
+    let main_before = observe_main().await;
+    let pi_before = observe_pi().await;
+    let source_before = main_source(&pool, current).await;
+    let healthy_pending = if already_pending {
+        publish_raw(
+            &hub,
+            &machine,
+            &mut peer,
+            "healthy-pending",
+            partial(&["native-pi"], &["native-main"]),
+        )
+        .await;
+        Some((main_source(&pool, current).await, observe_main().await))
+    } else {
+        None
+    };
+
+    let mut v1 = declarations();
+    if changed {
+        v1.sources[0].source_state = pb::GoSourceState::Changed as i32;
+    }
+    publish(
+        &hub,
+        &machine,
+        &mut peer,
+        report("native-unavailable", Some(v1), unavailable.clone()),
+    )
+    .await;
+    let during_catalog = load(
+        &pool,
+        &hub,
+        current.owner,
+        current.machine,
+        current.control,
+        current.restore,
+    )
+    .await;
+    let source_during = main_source(&pool, current).await;
+    let main_during = observe_main().await;
+    let pi_during = observe_pi().await;
+
+    publish(&hub, &machine, &mut peer, ready).await;
+    let source_restored = main_source(&pool, current).await;
+    let main_restored = observe_main().await;
+    let pi_restored = observe_pi().await;
+
+    // Снимки выше фиксируют переходы до того, как подтверждение меняет решения.
+    let old_confirmation = if changed {
+        let outcome =
+            approval::confirm(&pool, &hub.registry, current.owner, &unused, Uuid::now_v7())
+                .await
+                .unwrap();
+        let (_, fresh) = approve(&pool, &hub, &machine, &peer, "native-main").await;
+        assert_eq!(
+            approval::eligibility(&pool, &hub.registry, current, "native-main")
+                .await
+                .unwrap(),
+            Eligibility::AwaitingFreshPoll(fresh)
+        );
+        assert_eq!(observe_pi().await, pi_before);
+        Some(outcome)
+    } else {
+        None
+    };
+
+    let (_, profile_id, binding_revision, account_revision) = source_before;
+    assert_eq!(source_before.0, SourceState::Ready);
+    assert_eq!(during_catalog, unavailable);
+    assert_eq!(source_restored, source_before);
+    assert_eq!(
+        source_during,
+        (
+            if changed {
+                SourceState::Changed
+            } else {
+                SourceState::Ready
+            },
+            profile_id,
+            binding_revision,
+            account_revision,
+        ),
+        "the report only changes the v1 source state"
+    );
+
+    let main_suspended = main_before.with_pair_state("uncertain", Eligibility::Unapproved);
+    if let Some((source, pair)) = healthy_pending {
+        assert_eq!(source, source_before);
+        assert_eq!(pair, main_suspended);
+    }
+    assert!(pi_attempt > 0);
+    assert_eq!(pi.attempt_floor, pi_attempt);
+    assert_eq!(pi_restored, pi_before);
+    let pi_expected = if unavailable.is_some() {
+        pi_before
+    } else {
+        pi_before.with_pair_state("uncertain", Eligibility::Unapproved)
+    };
+    assert_eq!(pi_during, pi_expected, "Pi retains its receipt and floor");
+
+    if changed {
+        let revoked = PairObservation {
+            generation: main_before.generation + 1,
+            receipt_state: "revoked".into(),
+            ..main_before.with_pair_state("invalid", Eligibility::Unapproved)
+        };
+        let restored = revoked.with_pair_state("ready", Eligibility::Unapproved);
+        assert_eq!(
+            (main_during, main_restored, old_confirmation),
+            (revoked, restored, Some(Outcome::Rejected)),
+            "explicit v1 invalidation must revoke immediately and survive identical Ready evidence"
+        );
+    } else {
+        assert_eq!((main_during, main_restored), (main_suspended, main_before));
+    }
+}
+
+#[tokio::test]
+async fn source_state_pending_changed_from_approved() {
+    let pool = testkit::db().await;
+    source_state_lifecycle(
+        pool,
+        Some(partial(&["native-pi"], &["native-main"])),
+        true,
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn source_state_pending_changed_after_healthy_pending() {
+    let pool = testkit::db().await;
+    source_state_lifecycle(
+        pool,
+        Some(partial(&["native-pi"], &["native-main"])),
+        true,
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn source_state_pending_unchanged_suspends() {
+    let pool = testkit::db().await;
+    source_state_lifecycle(
+        pool,
+        Some(partial(&["native-pi"], &["native-main"])),
+        false,
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn source_state_absent_native_changed_revokes() {
+    let pool = testkit::db().await;
+    source_state_lifecycle(pool, None, true, false).await;
+}
+
+#[tokio::test]
+async fn source_state_matching_uncertain_changed_revokes() {
+    let pool = testkit::db().await;
+    let mut uncertain = catalog();
+    uncertain.entries[0].catalog_state = pb::GoCatalogState::Uncertain as i32;
+    uncertain.entries[0].models.clear();
+    source_state_lifecycle(pool, Some(uncertain), true, false).await;
+}
