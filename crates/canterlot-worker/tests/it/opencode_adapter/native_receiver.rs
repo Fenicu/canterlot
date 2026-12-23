@@ -63,3 +63,6 @@ async fn ordinary_and_managed_receivers_keep_their_own_execution_layouts() {
         assert_eq!(serves[0]["managed_projection"], managed);
     }
 }
+
+#[cfg(feature = "test-seams")]
+mod prepared;

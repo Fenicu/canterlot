@@ -15,6 +15,7 @@ pub mod instructions;
 pub mod live_catalog;
 pub mod login;
 pub mod mcp;
+mod native_go;
 pub mod orphans;
 pub mod permissions;
 pub mod process;
@@ -1070,6 +1071,8 @@ pub struct OpenCodeAdapter {
     catalog_timeout: Duration,
     /// Явная привязка именованного профиля Go; `None` — прежний путь адаптера.
     go_profile: Option<go_profile::GoProfileBinding>,
+    /// Точная нативная привязка Go для подготовленного профиля OpenCode.
+    native_go: Option<native_go::NativeGoProfile>,
     /// Точная аренда реестра и удерживаемый допуск прогрева для реестрового пути.
     go_registry: Option<go_warmup::GoRegistryRuntime>,
     /// Durable guard текущего сервера реестрового пути: снимается только по
@@ -1179,6 +1182,7 @@ impl OpenCodeAdapter {
             live_catalog: live_catalog::LiveCatalog::new(),
             catalog_timeout: Duration::from_secs(10),
             go_profile: None,
+            native_go: None,
             go_registry: None,
             go_process_guard: None,
             go_catalog_ready: false,
@@ -1199,12 +1203,56 @@ impl OpenCodeAdapter {
     /// Явно включает именованный профиль OpenCode Go. Привязка не хранится в
     /// `StartSpec.profile` и не меняет поведение адаптера без вызова.
     pub fn with_go_profile(mut self, binding: go_profile::GoProfileBinding) -> Self {
-        if self.go_registry.is_some() {
+        if self.go_registry.is_some() || self.native_go.is_some() {
             self.go_builder_conflict = true;
             return self;
         }
         self.go_profile = Some(binding);
         self.go_profile_config_dir = None;
+        self.login_stamp = None;
+        self.login_reprobe = None;
+        self.login_identity = None;
+        self.login_relaunch = false;
+        self.needs_auth_check = false;
+        self
+    }
+
+    /// Будущий нативный запуск подготовленного профиля OpenCode по точной привязке.
+    /// До реализации режим закрыт и отказывает до запуска процесса.
+    #[allow(dead_code)]
+    pub(crate) fn with_native_go_profile(
+        self,
+        config: std::sync::Arc<crate::config::WorkerConfig>,
+        binding: canterlot_proto::worker::v1::GoNativeExecutionBinding,
+    ) -> Self {
+        self.with_native_go_profile_env(config, binding, None)
+    }
+
+    #[cfg(feature = "test-seams")]
+    pub fn with_native_go_profile_for_test(
+        self,
+        config: std::sync::Arc<crate::config::WorkerConfig>,
+        binding: canterlot_proto::worker::v1::GoNativeExecutionBinding,
+        inherited_env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    ) -> Self {
+        self.with_native_go_profile_env(config, binding, Some(inherited_env))
+    }
+
+    fn with_native_go_profile_env(
+        mut self,
+        config: std::sync::Arc<crate::config::WorkerConfig>,
+        binding: canterlot_proto::worker::v1::GoNativeExecutionBinding,
+        inherited_env: Option<Vec<(std::ffi::OsString, std::ffi::OsString)>>,
+    ) -> Self {
+        if self.go_profile.is_some() || self.go_registry.is_some() || self.native_go.is_some() {
+            self.go_builder_conflict = true;
+            return self;
+        }
+        self.native_go = Some(native_go::NativeGoProfile::new(
+            config,
+            binding,
+            inherited_env,
+        ));
         self.login_stamp = None;
         self.login_reprobe = None;
         self.login_identity = None;
@@ -1270,6 +1318,9 @@ impl OpenCodeAdapter {
             return Err(AdapterError::StartFailed(
                 go_warmup::REGISTRY_ADAPTER_CONFLICT,
             ));
+        }
+        if self.native_go.is_some() {
+            return Err(AdapterError::StartFailed("native_go_unavailable"));
         }
         #[cfg(feature = "opencode-live")]
         if self.go_profile.is_none() && self.go_profile_loopback.is_some() {
