@@ -18,7 +18,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, TcpStream, UnixStream},
     sync::{Notify, mpsc},
 };
 
@@ -87,6 +87,9 @@ pub struct Reply {
     /// Ответ ждёт, пока соберутся все запросы с этим ключом: так проверяется, что они идут
     /// разом, без замера времени. Последовательные запросы здесь встанут.
     pub gather: Option<Gather>,
+    /// При наличии сокета ответ ждёт, пока тест закроет принятое соединение.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_socket: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -104,6 +107,7 @@ impl Default for Reply {
             raw: None,
             stall_ms: 0,
             gather: None,
+            release_socket: None,
         }
     }
 }
@@ -829,6 +833,16 @@ async fn serve_connection(shared: Arc<Shared>, stream: TcpStream) {
             return;
         }
         let (reply, bytes, stepped) = plan_reply(&shared, &request);
+        if let Some(path) = &reply.release_socket
+            && path.exists()
+        {
+            let Ok(mut gate) = UnixStream::connect(path).await else {
+                return;
+            };
+            if !matches!(gate.read(&mut [0]).await, Ok(0)) {
+                return;
+            }
+        }
         if let Some(gather) = &reply.gather {
             gather_with(&shared, gather).await;
         }

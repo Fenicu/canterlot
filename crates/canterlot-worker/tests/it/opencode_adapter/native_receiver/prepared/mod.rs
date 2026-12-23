@@ -6,6 +6,7 @@ use canterlot_worker::adapter::opencode::auth_cli::STAMP;
 use canterlot_worker::containment::start_ticks;
 
 mod local;
+mod mutation_boundary;
 mod regressions;
 use local::Local;
 
