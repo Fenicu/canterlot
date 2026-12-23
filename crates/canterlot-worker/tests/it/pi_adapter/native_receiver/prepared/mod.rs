@@ -3,13 +3,17 @@ use canterlot_proto::worker::v1::GoNativeExecutionBinding;
 use canterlot_worker::containment::start_ticks;
 
 mod local;
+mod regressions;
 use local::Local;
 
 const TARGET: usize = 1;
 const MODEL: &str = "opencode-go/pi-fixture";
 
 fn fixture() -> (Bench, Local, PathBuf) {
-    let bench = Bench::fixture("turn");
+    prepare_fixture(Bench::fixture("turn"), "pi")
+}
+
+fn prepare_fixture(bench: Bench, harness: &str) -> (Bench, Local, PathBuf) {
     let log = observe(&bench);
     let package = bench.cfg.package_dir.as_ref().unwrap();
     fs::write(
@@ -17,7 +21,7 @@ fn fixture() -> (Bench, Local, PathBuf) {
         json!({"name":"@earendil-works/pi-coding-agent","version":"1.10.0"}).to_string(),
     )
     .unwrap();
-    let local = Local::new(bench._root.path(), "pi", MODEL);
+    let local = Local::new(bench._root.path(), harness, MODEL);
     seed_agent(&local.roots[TARGET].join(".pi/agent"), "ready-pi");
     seed_agent(&local.roots[1 - TARGET].join(".pi/agent"), "other-pi");
     seed_agent(bench.cfg.agent_dir.as_deref().unwrap(), "ordinary-pi");
@@ -26,6 +30,11 @@ fn fixture() -> (Bench, Local, PathBuf) {
 }
 
 fn configure(bench: &mut Bench, local: &Local, pin: GoNativeExecutionBinding) {
+    bench.adapter = prepared_adapter(bench, local, pin);
+    bench.spec.model = MODEL.into();
+}
+
+fn prepared_adapter(bench: &Bench, local: &Local, pin: GoNativeExecutionBinding) -> PiAdapter {
     let home = &bench.home;
     let mut decoys: Vec<(OsString, OsString)> = [
         ("HOME", home.clone()),
@@ -47,15 +56,14 @@ fn configure(bench: &mut Bench, local: &Local, pin: GoNativeExecutionBinding) {
             "fixture-inherited-config".into(),
         ),
     ]);
-    bench.adapter = PiAdapter::new(
+    PiAdapter::new(
         bench.cfg.clone(),
         bench.exec.clone(),
         Duration::from_secs(10),
     )
     .with_ready_wait(WAIT)
     .with_data_dir(bench.data.clone())
-    .with_native_go_profile_for_test(local.config.clone(), pin, decoys);
-    bench.spec.model = MODEL.into();
+    .with_native_go_profile_for_test(local.config.clone(), pin, decoys)
 }
 
 fn assert_gone(started: &Started) {
