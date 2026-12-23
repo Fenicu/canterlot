@@ -414,17 +414,14 @@ fn primary_database_identity(root: &Path) -> Result<PrimaryDatabaseIdentity, &'s
     }
 }
 
-fn observe_login_sync(
-    root: &Path,
-) -> Result<
-    (
-        NativeLoginState,
-        Option<Vec<u8>>,
-        LoginEvidence,
-        LoginEvidence,
-    ),
-    &'static str,
-> {
+struct LoginObservation {
+    state: NativeLoginState,
+    stamp: Option<Vec<u8>>,
+    stable: LoginEvidence,
+    evidence: LoginEvidence,
+}
+
+fn observe_login_sync(root: &Path) -> Result<LoginObservation, &'static str> {
     let legacy_auth = legacy_auth_present(root)?;
     let database = primary_database_identity(root)?;
     let state = NativeLoginState {
@@ -438,16 +435,21 @@ fn observe_login_sync(
     // Стабильная часть сохраняет все небазовые метаданные для сверки запуска;
     // полная примета добавляет только наличие и dev/ino основной базы SQLite.
     let (stable, evidence) = evidence_with_database("opencode", root, Some(database));
-    Ok((state, stamp, stable, evidence))
-}
-
-fn inspect_login_sync(root: &Path) -> Result<NativeLoginBaseline, &'static str> {
-    let (state, stamp, stable, evidence) = observe_login_sync(root)?;
-    Ok(NativeLoginBaseline {
+    Ok(LoginObservation {
         state,
         stamp,
         stable,
         evidence,
+    })
+}
+
+fn inspect_login_sync(root: &Path) -> Result<NativeLoginBaseline, &'static str> {
+    let observed = observe_login_sync(root)?;
+    Ok(NativeLoginBaseline {
+        state: observed.state,
+        stamp: observed.stamp,
+        stable: observed.stable,
+        evidence: observed.evidence,
         connection_witness: None,
     })
 }
