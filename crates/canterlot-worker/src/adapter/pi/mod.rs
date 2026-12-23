@@ -1235,6 +1235,9 @@ impl PiAdapter {
         let config = mode.config();
         let binding = mode.binding();
         let parent_env = mode.parent_env();
+        if binding.harness != "pi" {
+            return Err(AdapterError::StartFailed("go_native_pi_harness_mismatch"));
+        }
         if spec.model != binding.model {
             return Err(AdapterError::StartFailed(go_profile::MODEL_DISALLOWED));
         }
@@ -1322,15 +1325,14 @@ impl PiAdapter {
         let inline_revision = crate::adapter::inline_next_guidance::revision(spec);
         let exec_root = {
             let data = data_root.clone();
-            let profile_id = binding.native_profile_id.clone();
-            let execution_id = spec.execution_id;
-            tokio::task::spawn_blocking(move || {
-                native_go::execution_root(&data, &profile_id, execution_id)
-            })
-            .await
-            .map_err(|_| AdapterError::StartFailed("go_native_pi_blocking_failed"))?
-            .map_err(AdapterError::StartFailed)?
+            tokio::task::spawn_blocking(move || native_go::allocate_execution_root(&data))
+                .await
+                .map_err(|_| AdapterError::StartFailed("go_native_pi_blocking_failed"))?
+                .map_err(AdapterError::StartFailed)?
         };
+        if let Some(mode) = self.native_go.as_mut() {
+            mode.set_scratch(exec_root.clone());
+        }
         let broker = match Broker::bind_with(
             &exec_root,
             ToolSet::for_side(None, ToolSet::LimitsOnly),
@@ -1339,7 +1341,10 @@ impl PiAdapter {
         .await
         {
             Ok(broker) => broker,
-            Err(_) => return Err(AdapterError::StartFailed("mcp_broker_failed")),
+            Err(_) => {
+                self.cleanup_native_start().await;
+                return Err(AdapterError::StartFailed("mcp_broker_failed"));
+            }
         };
         let relay = self
             .relay_executable
@@ -1347,7 +1352,7 @@ impl PiAdapter {
             .unwrap_or_else(|| std::env::current_exe().unwrap_or_default());
         let mcp_plan = mcp::McpPlan {
             relay,
-            exec_dir: exec_root,
+            exec_dir: exec_root.clone(),
             secret: broker.relay_secret().to_owned(),
             isolate: true,
             delegate: Vec::new(),
@@ -1357,11 +1362,13 @@ impl PiAdapter {
         let prep_data = data_root.clone();
         let prep_profile = binding.native_profile_id.clone();
         let prep_root = root.clone();
+        let prep_exec_root = exec_root.clone();
         let prepared = match tokio::task::spawn_blocking(move || {
             native_go::prepare_execution(
                 &prep_data,
                 &prep_profile,
                 prepare_spec.execution_id,
+                prep_exec_root,
                 &prep_root,
                 &prepare_spec,
                 mcp_plan,
@@ -1600,9 +1607,13 @@ impl PiAdapter {
         self.live_catalog.reset_process();
         self.open_compaction = None;
         self.compacting = false;
-        if let Some(proc) = self.proc.take() {
-            let _ = proc.close(CloseMode::Force, self.stop_grace).await;
-        }
+        let child_gone = match self.proc.take() {
+            Some(proc) => proc
+                .close(CloseMode::Force, self.stop_grace)
+                .await
+                .is_some(),
+            None => true,
+        };
         if let Some(mut broker) = self.broker.take() {
             broker.shutdown().await;
         }
@@ -1613,6 +1624,17 @@ impl PiAdapter {
         self.runtime_seq = 0;
         self.reset_mcp_observation();
         self.exited = false;
+        self.release_native_scratch(child_gone).await;
+    }
+
+    async fn release_native_scratch(&mut self, child_gone: bool) {
+        if !child_gone {
+            return;
+        }
+        let Some(scratch) = self.native_go.as_mut().and_then(|mode| mode.take_scratch()) else {
+            return;
+        };
+        let _ = tokio::task::spawn_blocking(move || native_go::cleanup_scratch(scratch)).await;
     }
 
     async fn spawn_process(
@@ -2180,9 +2202,13 @@ impl PiAdapter {
         self.open_compaction = None;
         self.compacting = false;
         self.transport_failed = false;
-        if let Some(proc) = self.proc.take() {
-            let _ = proc.close(CloseMode::Graceful, self.stop_grace).await;
-        }
+        let child_gone = match self.proc.take() {
+            Some(proc) => proc
+                .close(CloseMode::Graceful, self.stop_grace)
+                .await
+                .is_some(),
+            None => true,
+        };
         if let Some(mut broker) = self.broker.take() {
             broker.shutdown().await;
         }
@@ -2192,6 +2218,7 @@ impl PiAdapter {
         self.runtime_seq = 0;
         self.reset_mcp_observation();
         self.exited = false;
+        self.release_native_scratch(child_gone).await;
     }
 
     /// Перезапуск между ходами со сменой инструкций: новый процесс продолжает тот
@@ -2837,6 +2864,15 @@ impl PiAdapter {
                 return TransmitOutcome::Rejected(reason.into());
             }
         };
+        match self.native_go_gate() {
+            Ok(Some(gate)) => {
+                if let Err(reason) = gate.revalidate().await {
+                    return TransmitOutcome::Rejected(reason.into());
+                }
+            }
+            Ok(None) => {}
+            Err(reason) => return TransmitOutcome::Rejected(reason.into()),
+        }
         let id = input::proof_id(input.command_id, input.attempt);
         // Имя команды берётся из отправляемого кадра, а не из исходного текста:
         // вложения меняют текст, и именно кадр увидит Pi.
@@ -4537,6 +4573,19 @@ impl PiAdapter {
                     return DecisionOutcome::NotApplied("decision_invalid".into());
                 }
             };
+            match self.native_go_gate() {
+                Ok(Some(gate)) => {
+                    if let Err(reason) = gate.revalidate().await {
+                        self.gate.remove_question(request_id);
+                        return DecisionOutcome::NotApplied(reason.into());
+                    }
+                }
+                Ok(None) => {}
+                Err(reason) => {
+                    self.gate.remove_question(request_id);
+                    return DecisionOutcome::NotApplied(reason.into());
+                }
+            }
             let sent = self.answer_dialog_frame(frame).await;
             self.gate.remove_question(request_id);
             return if sent {
@@ -4559,6 +4608,19 @@ impl PiAdapter {
                 self.gate.remove_question(request_id);
                 return DecisionOutcome::NotApplied("decision_invalid".into());
             };
+            match self.native_go_gate() {
+                Ok(Some(gate)) => {
+                    if let Err(reason) = gate.revalidate().await {
+                        self.gate.remove_question(request_id);
+                        return DecisionOutcome::NotApplied(reason.into());
+                    }
+                }
+                Ok(None) => {}
+                Err(reason) => {
+                    self.gate.remove_question(request_id);
+                    return DecisionOutcome::NotApplied(reason.into());
+                }
+            }
             if !self.answer_question(&ui_id, &value).await {
                 self.gate.remove_question(request_id);
                 return DecisionOutcome::Undetermined;
@@ -4783,6 +4845,21 @@ impl Adapter for PiAdapter {
                 (ui_id, dialog_id)
             }
         };
+        if allowed {
+            match self.native_go_gate() {
+                Ok(Some(gate)) => {
+                    if let Err(reason) = gate.revalidate().await {
+                        self.gate.remove(request_id);
+                        return DecisionOutcome::NotApplied(reason.into());
+                    }
+                }
+                Ok(None) => {}
+                Err(reason) => {
+                    self.gate.remove(request_id);
+                    return DecisionOutcome::NotApplied(reason.into());
+                }
+            }
+        }
         self.gate.mark_answered(request_id, allowed);
         if !self.answer_dialog(&ui_id, Some(allowed)).await {
             self.gate.remove(request_id);
@@ -5363,13 +5440,15 @@ impl Adapter for PiAdapter {
         self.live_catalog.reset_process();
         self.open_compaction = None;
         self.compacting = false;
-        if let Some(proc) = self.proc.take() {
-            proc.close(mode, self.stop_grace).await;
-        }
+        let child_gone = match self.proc.take() {
+            Some(proc) => proc.close(mode, self.stop_grace).await.is_some(),
+            None => true,
+        };
         if let Some(mut broker) = self.broker.take() {
             broker.shutdown().await;
         }
         self.go_projection = None;
+        self.release_native_scratch(child_gone).await;
         self.exited = true;
         Ok(())
     }

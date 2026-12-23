@@ -59,6 +59,7 @@ pub(crate) struct NativeGoMode {
     root: Option<PathBuf>,
     login_baseline: Option<LoginEvidence>,
     models: Vec<GoLaunchModel>,
+    scratch: Option<PathBuf>,
 }
 
 impl NativeGoMode {
@@ -70,7 +71,16 @@ impl NativeGoMode {
             root: None,
             login_baseline: None,
             models: Vec::new(),
+            scratch: None,
         }
+    }
+
+    pub(crate) fn set_scratch(&mut self, path: PathBuf) {
+        self.scratch = Some(path);
+    }
+
+    pub(crate) fn take_scratch(&mut self) -> Option<PathBuf> {
+        self.scratch.take()
     }
 
     pub(crate) fn set_inherited_env(&mut self, env: Vec<(OsString, OsString)>) {
@@ -170,6 +180,9 @@ pub(crate) fn validate_native_pin(
     config: &WorkerConfig,
     binding: &GoNativeExecutionBinding,
 ) -> Result<NativePin, &'static str> {
+    if binding.harness != "pi" {
+        return Err("go_native_pi_harness_mismatch");
+    }
     let profile = acquire_local_native_execution_profile(config, binding).map_err(binding_error)?;
     profile.revalidate(config).map_err(binding_error)?;
     let root = profile.profile().root.clone();
@@ -184,6 +197,9 @@ pub(crate) fn revalidate_native_pin(
     root: &Path,
     baseline: &LoginEvidence,
 ) -> Result<(), &'static str> {
+    if binding.harness != "pi" {
+        return Err("go_native_pi_harness_mismatch");
+    }
     let profile = acquire_local_native_execution_profile(config, binding).map_err(binding_error)?;
     profile.revalidate(config).map_err(binding_error)?;
     if profile.profile().root != root {
@@ -360,14 +376,14 @@ pub(crate) fn prepare_execution(
     data_dir: &Path,
     profile_id: &str,
     execution_id: Uuid,
+    root: PathBuf,
     prepared_root: &Path,
     spec: &StartSpec,
     mcp_plan: McpPlan,
 ) -> Result<PreparedExecution, &'static str> {
-    let root = execution_root(data_dir, profile_id, execution_id)?;
     let mut layout = ExecLayout::new(root.clone(), spec.workdir.clone());
     layout.agent_dir = root.join("pi-agent");
-    reset_private_dir(&root, &layout.tmp)?;
+    create_private_dir(&layout.tmp)?;
     prepare_execution_agent(prepared_root, &layout.agent_dir)?;
     let assets = write_assets(&root).map_err(|_| "exec_dir_failed")?;
     let report =
@@ -393,35 +409,55 @@ pub(crate) fn prepare_execution(
     })
 }
 
-pub(crate) fn execution_root(
-    data_dir: &Path,
-    profile_id: &str,
-    execution_id: Uuid,
-) -> Result<PathBuf, &'static str> {
-    if !canonical_uuid(profile_id) || execution_id.is_nil() {
-        return Err("go_native_pi_execution_invalid");
+/// Уникальный короткий каталог запуска: атомарное создание без повторного
+/// использования живого пути, чтобы чужие файлы и сокет никогда не трогать.
+pub(crate) fn allocate_execution_root(data_dir: &Path) -> Result<PathBuf, &'static str> {
+    let base = data_dir.join("pi-native");
+    ensure_dir_under(data_dir, &base)?;
+    for _ in 0..1024 {
+        let path = base.join(Uuid::new_v4().simple().to_string());
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        match builder.create(&path) {
+            Ok(()) => {
+                let meta = fs::symlink_metadata(&path).map_err(|_| "go_native_pi_dir_invalid")?;
+                if !private_dir_meta(&meta) {
+                    return Err("go_native_pi_dir_invalid");
+                }
+                return Ok(path);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return Err("go_native_pi_dir_invalid"),
+        }
     }
-    // Короткий хвост случайных битов UUID оставляет путь unix-сокета MCP
-    // внутри SUN_LEN даже при глубоком каталоге данных.
-    let profile_uuid = Uuid::parse_str(profile_id).map_err(|_| "go_native_pi_execution_invalid")?;
-    let short = |uuid: Uuid| {
-        let simple = uuid.simple().to_string();
-        simple[simple.len() - 16..].to_owned()
+    Err("go_native_pi_dir_invalid")
+}
+
+/// Убрать только собственный каталог запуска после доказанного выхода CLI.
+pub(crate) fn cleanup_scratch(path: PathBuf) {
+    if !safe_absolute(&path) {
+        return;
+    }
+    let Some(parent) = path.parent() else {
+        return;
     };
-    let root = data_dir
-        .join("pi-native")
-        .join(short(profile_uuid))
-        .join(short(execution_id));
-    ensure_dir_under(data_dir, &root)?;
-    Ok(root)
+    if parent.file_name().and_then(|name| name.to_str()) != Some("pi-native") {
+        return;
+    }
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return;
+    };
+    if !private_dir_meta(&meta) {
+        return;
+    }
+    let _ = fs::remove_dir_all(path);
 }
 
 fn prepare_execution_agent(prepared_root: &Path, agent_dir: &Path) -> Result<(), &'static str> {
     if !validate_nested_paths("pi", prepared_root) {
         return Err("go_native_pi_root_invalid");
     }
-    let parent = agent_dir.parent().ok_or("go_native_pi_agent_failed")?;
-    reset_private_dir(parent, agent_dir)?;
+    create_private_dir(agent_dir)?;
     let source_agent = prepared_root.join(".pi/agent");
     let meta = fs::symlink_metadata(&source_agent).map_err(|_| "go_native_pi_login_missing")?;
     let uid = current_uid();
@@ -544,11 +580,9 @@ fn ensure_dir_under(base: &Path, path: &Path) -> Result<(), &'static str> {
 fn create_private_dir(path: &Path) -> Result<(), &'static str> {
     let mut builder = fs::DirBuilder::new();
     builder.mode(0o700);
-    match builder.create(path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(_) => return Err("go_native_pi_dir_invalid"),
-    }
+    builder
+        .create(path)
+        .map_err(|_| "go_native_pi_dir_invalid")?;
     let meta = fs::symlink_metadata(path).map_err(|_| "go_native_pi_dir_invalid")?;
     if !private_dir_meta(&meta) {
         return Err("go_native_pi_dir_invalid");
@@ -556,25 +590,4 @@ fn create_private_dir(path: &Path) -> Result<(), &'static str> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))
         .map_err(|_| "go_native_pi_dir_invalid")?;
     Ok(())
-}
-
-fn reset_private_dir(parent: &Path, path: &Path) -> Result<(), &'static str> {
-    let parent_meta = fs::symlink_metadata(parent).map_err(|_| "go_native_pi_dir_invalid")?;
-    if !private_dir_meta(&parent_meta) {
-        return Err("go_native_pi_dir_invalid");
-    }
-    if path.parent() != Some(parent) {
-        return Err("go_native_pi_dir_invalid");
-    }
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if !private_dir_meta(&meta) {
-                return Err("go_native_pi_dir_invalid");
-            }
-            fs::remove_dir_all(path).map_err(|_| "go_native_pi_dir_invalid")?;
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(_) => return Err("go_native_pi_dir_invalid"),
-    }
-    create_private_dir(path)
 }
