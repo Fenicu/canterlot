@@ -17,7 +17,8 @@ use prost::Message;
 
 use crate::worker::v1::{
     AttachmentRef, Command, ContentBlock, GoNativeCompact, GoNativeExecutionBinding, GoNativeInput,
-    GoNativeStart, GoNativeSteer, GoPricing, SettingsOverride, command, content_block,
+    GoNativeStart, GoNativeSteer, GoPricing, NativeGoCommandOutcome, NativeGoCommandOutcomeKind,
+    SettingsOverride, command, content_block,
 };
 
 /// Независимая возможность нативных команд Go на обоих каналах.
@@ -86,6 +87,226 @@ pub fn is_native_command(command: &Command) -> bool {
                 | command::Kind::GoNativeCompact(_)
         )
     )
+}
+
+/// Верхняя граница закодированного исхода нативной команды.
+pub const MAX_NATIVE_GO_COMMAND_OUTCOME_BYTES: usize = 512;
+
+/// Закрытый список коротких причин отказа нативной команде Go. Неизвестная
+/// причина сворачивается к общему отказу, чтобы провод и журнал не получили
+/// недоверенную строку; прежние именованные коды входят сюда же, потому что
+/// общие проверки профилей и исполнения их используют.
+pub const NATIVE_GO_REJECTION_REASON_CODES: &[&str] = &[
+    "already_transmitted",
+    "already_terminal",
+    "unsupported_command",
+    "capability_missing",
+    "resource_limit",
+    "generation_mismatch",
+    "stale_generation",
+    "execution_closed",
+    "hub_capability_missing",
+    "harness_unavailable",
+    "workdir_not_allowed",
+    "workdir_not_canonical",
+    "attachment_unavailable",
+    "resume_transcript_missing",
+    "supervisor_start_failed",
+    "fork_failed",
+    "unknown_profile",
+    "local_native_binding_invalid",
+    "local_native_machine_mismatch",
+    "local_native_restore_mismatch",
+    "local_native_config_mismatch",
+    "local_native_identity_unavailable",
+    "local_native_identity_mismatch",
+    "local_native_root_invalid",
+    "local_native_source_unavailable",
+    "local_native_source_changed",
+    "local_native_source_rejected",
+    "local_native_busy",
+    "local_native_lock_unavailable",
+    "go_native_pi_agent_failed",
+    "go_native_pi_blocking_failed",
+    "go_native_pi_catalog_busy",
+    "go_native_pi_conflict",
+    "go_native_pi_dir_invalid",
+    "go_native_pi_extra_args_unsupported",
+    "go_native_pi_fork_unsupported",
+    "go_native_pi_harness_mismatch",
+    "go_native_pi_identity_mismatch",
+    "go_native_pi_login_changed",
+    "go_native_pi_login_invalid",
+    "go_native_pi_login_missing",
+    "go_native_pi_not_started",
+    "go_native_pi_probe_invalid",
+    "go_native_pi_root_invalid",
+    "go_native_pi_session_invalid",
+    "go_native_pi_session_mismatch",
+    "go_native_pi_unavailable",
+    "native_go_agent_failed",
+    "native_go_binding_invalid",
+    "native_go_blocking_failed",
+    "native_go_catalog_busy",
+    "native_go_config_mismatch",
+    "native_go_conflict",
+    "native_go_dir_invalid",
+    "native_go_extra_args_unsupported",
+    "native_go_fork_unsupported",
+    "native_go_harness_mismatch",
+    "native_go_http_failed",
+    "native_go_identity_mismatch",
+    "native_go_login_changed",
+    "native_go_login_invalid",
+    "native_go_login_missing",
+    "native_go_not_started",
+    "native_go_probe_invalid",
+    "native_go_root_invalid",
+    "native_go_session_invalid",
+    "native_go_session_mismatch",
+    "native_go_state_invalid",
+    "native_go_timeout",
+    "native_go_unavailable",
+    "go_profile_account_invalid",
+    "go_profile_harness_invalid",
+    "go_profile_confirmation_required",
+    "go_profile_key_missing",
+    "go_profile_key_too_large",
+    "go_profile_key_invalid",
+    "go_profile_key_interactive",
+    "go_profile_already_exists",
+    "go_profile_source_duplicate",
+    "go_profile_not_found",
+    "go_profile_revision_stale",
+    "go_profile_rotation_busy",
+    "go_profile_commit_uncertain",
+    "go_profile_state_invalid",
+    "go_profile_config_invalid",
+    "go_profile_source_missing",
+    "go_profile_source_changed",
+    "go_profile_source_linked",
+    "go_profile_source_overpermissive",
+    "go_opencode_harness_disabled",
+    "go_opencode_profile_mismatch",
+    "go_opencode_identity_invalid",
+    "go_opencode_state_invalid",
+    "go_opencode_lock_timeout",
+    "go_opencode_warmup_failed",
+    "go_opencode_warmup_aborted",
+    "go_opencode_warmup_crashed",
+    "go_opencode_warmup_identity_changed",
+    "go_opencode_draining",
+    "go_profile_binding_invalid",
+    "go_profile_model_disallowed",
+    "go_profile_model_switch_unsupported",
+    "go_profile_model_not_in_catalog",
+    "go_profile_effort_unsupported",
+    "go_profile_session_mismatch",
+    "go_profile_projection_failed",
+    "go_profile_harness_disabled",
+    "go_profile_private_tmpfs_required",
+    "go_registry_adapter_conflict",
+    "go_profile_config_missing",
+];
+
+pub fn valid_native_rejection_reason(reason: &str) -> bool {
+    NATIVE_GO_REJECTION_REASON_CODES.contains(&reason)
+}
+
+pub fn normalize_native_rejection_reason(reason: &str) -> &'static str {
+    NATIVE_GO_REJECTION_REASON_CODES
+        .iter()
+        .copied()
+        .find(|known| *known == reason)
+        .unwrap_or("unsupported_command")
+}
+
+/// Структурная проверка исхода нативной команды: канонические идентификаторы,
+/// известный вид, причина только у отказа из закрытого списка. Проверка не
+/// даёт прав на оплату или расход.
+pub fn valid_native_go_command_outcome(outcome: &NativeGoCommandOutcome) -> bool {
+    let kind = match NativeGoCommandOutcomeKind::try_from(outcome.kind) {
+        Ok(kind) => kind,
+        Err(_) => return false,
+    };
+    if outcome.encoded_len() > MAX_NATIVE_GO_COMMAND_OUTCOME_BYTES
+        || !canonical_uuid(&outcome.command_id)
+        || !canonical_uuid(&outcome.restore_generation)
+        || !canonical_uuid(&outcome.connection_id)
+        || outcome.dispatch_attempt == 0
+        || i32::try_from(outcome.dispatch_attempt).is_err()
+    {
+        return false;
+    }
+    match kind {
+        NativeGoCommandOutcomeKind::Unspecified => false,
+        NativeGoCommandOutcomeKind::Rejected => valid_native_rejection_reason(&outcome.reason),
+        NativeGoCommandOutcomeKind::Admitted
+        | NativeGoCommandOutcomeKind::Duplicate
+        | NativeGoCommandOutcomeKind::Stale
+        | NativeGoCommandOutcomeKind::Collision
+        | NativeGoCommandOutcomeKind::DroppedInvalidId => outcome.reason.is_empty(),
+    }
+}
+
+/// Неизменяемая личность нативного исполнения: двенадцать полей, включая
+/// квитанцию одобрения. Новая квитанция требует нового запуска; модель и цена
+/// сюда не входят и проверяются отдельными правилами операции.
+pub fn same_native_execution_identity(
+    a: &GoNativeExecutionBinding,
+    b: &GoNativeExecutionBinding,
+) -> bool {
+    valid_binding(a)
+        && valid_binding(b)
+        && a.profile_name == b.profile_name
+        && a.harness == b.harness
+        && a.native_profile_id == b.native_profile_id
+        && a.native_revision == b.native_revision
+        && a.usage_source == b.usage_source
+        && a.source_profile_id == b.source_profile_id
+        && a.source_binding_revision == b.source_binding_revision
+        && a.account_revision == b.account_revision
+        && a.pair_generation == b.pair_generation
+        && a.approval_request_id == b.approval_request_id
+        && a.restore_generation == b.restore_generation
+        && a.target_machine_id == b.target_machine_id
+}
+
+/// Допустимая смена модели или цены нативного ввода внутри того же исполнения:
+/// обе привязки структурно верны, личность совпадает, а смена модели явно и
+/// согласованно названа в настройках ввода.
+pub fn valid_native_input_switch(
+    effective: &GoNativeExecutionBinding,
+    incoming: &GoNativeExecutionBinding,
+    settings_model: Option<&str>,
+) -> bool {
+    if !same_native_execution_identity(effective, incoming) {
+        return false;
+    }
+    let settings_model = settings_model.filter(|model| !model.is_empty());
+    if incoming == effective {
+        return settings_model.is_none_or(|model| model == incoming.model);
+    }
+    if incoming.model != effective.model {
+        settings_model == Some(incoming.model.as_str())
+    } else {
+        settings_model.is_none_or(|model| model == incoming.model)
+    }
+}
+
+/// Нативные вливание и сжатие не меняют ни модель, ни цену, ни настройки:
+/// привязка обязана точно совпадать с действующей по всем четырнадцати полям.
+pub fn valid_native_fixed_operation(
+    effective: &GoNativeExecutionBinding,
+    incoming: &GoNativeExecutionBinding,
+) -> bool {
+    valid_binding(effective) && valid_binding(incoming) && effective == incoming
+}
+
+/// Две привязки владения несовместимы: запись с одновременно именованной и
+/// нативной привязкой отклоняется, а отсутствие обеих остаётся прежним путём.
+pub fn valid_ownership_bindings(ownership: &ipc::Ownership) -> bool {
+    !(ownership.go_binding.is_some() && ownership.go_native_binding.is_some())
 }
 
 /// Нормализованное имя вложения — уже базовое имя без разделителей пути:

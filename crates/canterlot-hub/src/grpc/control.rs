@@ -1112,6 +1112,12 @@ impl WorkerControl for HubGrpc {
                                     }
                                 }
                             }
+                            Some(control_up::Msg::NativeGoCommandOutcome(_)) => {
+                                // Нативная возможность в этом срезе выключена и
+                                // не согласуется: отдельный исход не разбирается
+                                // и не переводится в именованную обработку.
+                                Err(session_log.error(Status::invalid_argument("capability_missing")))?;
+                            }
                             Some(control_up::Msg::GoLegacyAccount(announcement)) => {
                                 if !go_suppression_enabled {
                                     Err(session_log.error(Status::invalid_argument("capability_missing")))?;

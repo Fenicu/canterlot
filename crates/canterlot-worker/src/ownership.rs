@@ -15,6 +15,19 @@ use uuid::Uuid;
 
 use crate::store::{StoreError, open_local_journal, write_private_atomic};
 
+/// Нативная привязка владения этим срезом ещё не поддерживается: старая запись
+/// без обеих привязок остаётся прежним путём, а двойная или нативная запись
+/// закрывает чтение и запись, пока не появится отдельный получатель и барьер.
+fn validate_ownership_supported(record: &Ownership) -> Result<(), StoreError> {
+    if !canterlot_proto::go_native_execution::valid_ownership_bindings(record) {
+        return Err(StoreError::ReaderFloor("conflicting ownership bindings"));
+    }
+    if record.go_native_binding.is_some() {
+        return Err(StoreError::ReaderFloor("native ownership is not supported"));
+    }
+    Ok(())
+}
+
 #[derive(Default, Deserialize, Serialize)]
 struct Snapshot {
     seq: u64,
@@ -45,6 +58,7 @@ impl OwnershipStore {
         let mut latest = HashMap::new();
         for bytes in snapshot.records {
             let record = Ownership::decode(bytes.as_slice())?;
+            validate_ownership_supported(&record)?;
             latest.insert(Uuid::parse_str(&record.execution_id)?, record);
         }
         let mut from_seq = journal.first_seq().max(snapshot.seq.saturating_add(1));
@@ -52,6 +66,7 @@ impl OwnershipStore {
             for record in journal.read_from(from_seq, MAX_MESSAGE_BYTES)? {
                 from_seq = record.seq + 1;
                 let ownership = Ownership::decode(record.payload.as_slice())?;
+                validate_ownership_supported(&ownership)?;
                 latest.insert(Uuid::parse_str(&ownership.execution_id)?, ownership);
             }
         }
@@ -70,6 +85,7 @@ impl OwnershipStore {
             return Err(StoreError::NeedsReopen);
         }
         let result = (|| {
+            validate_ownership_supported(&record)?;
             let id = Uuid::parse_str(&record.execution_id)?;
             self.journal.append(&record.encode_to_vec())?;
             #[cfg(feature = "fault-injection")]
@@ -331,5 +347,129 @@ mod tests {
         store.compact().unwrap();
         assert_eq!(store.latest.len(), 1);
         assert_eq!(store.max_generation(&conversation), 40);
+    }
+
+    fn native_binding() -> canterlot_proto::worker::v1::GoNativeExecutionBinding {
+        use canterlot_proto::worker::v1::GoPricing;
+        canterlot_proto::worker::v1::GoNativeExecutionBinding {
+            profile_name: "open-launch".into(),
+            harness: "opencode".into(),
+            native_profile_id: "00000000-0000-0000-0000-000000000020".into(),
+            native_revision: "00000000-0000-0000-0000-000000000021".into(),
+            usage_source: "reader-open".into(),
+            source_profile_id: "00000000-0000-0000-0000-000000000022".into(),
+            source_binding_revision: "00000000-0000-0000-0000-000000000023".into(),
+            account_revision: 0x24,
+            pair_generation: 0x25,
+            approval_request_id: "00000000-0000-0000-0000-000000000026".into(),
+            restore_generation: "00000000-0000-0000-0000-000000000010".into(),
+            target_machine_id: "00000000-0000-0000-0000-000000000011".into(),
+            model: "opencode-go/mock-paid".into(),
+            pricing: GoPricing::Paid as i32,
+        }
+    }
+
+    fn native_ownership() -> Ownership {
+        Ownership {
+            execution_id: Uuid::now_v7().to_string(),
+            generation: 1,
+            phase: OwnershipPhase::Spawning as i32,
+            exec_dir: "/private/execution".into(),
+            ipc_socket: "/private/execution/ipc.sock".into(),
+            go_native_binding: Some(native_binding()),
+            ..Default::default()
+        }
+    }
+
+    /// Нативная и двойная привязки не пишутся и не читаются как прежнее
+    /// исполнение; старая запись без обеих привязок остаётся обычной.
+    #[test]
+    fn native_and_mixed_ownership_are_rejected_fail_closed() {
+        use canterlot_proto::worker::v1::{GoExecutionBinding, GoPricing};
+
+        let root = tempfile::tempdir().unwrap();
+
+        let path = root.path().join("append-native");
+        let mut store = OwnershipStore::open(&path).unwrap();
+        let no_append = store.journal.last_seq();
+        assert!(matches!(
+            store.append(native_ownership()),
+            Err(StoreError::ReaderFloor("native ownership is not supported"))
+        ));
+        assert_eq!(store.journal.last_seq(), no_append);
+
+        let path = root.path().join("append-mixed");
+        let mut store = OwnershipStore::open(&path).unwrap();
+        let mut mixed = native_ownership();
+        mixed.go_binding = Some(GoExecutionBinding {
+            account: "go-primary".into(),
+            profile_id: "00000000-0000-0000-0000-000000000030".into(),
+            binding_revision: "00000000-0000-0000-0000-000000000031".into(),
+            harness: "opencode".into(),
+            model: "opencode-go/mock-paid".into(),
+            pricing: GoPricing::Paid as i32,
+        });
+        let no_append = store.journal.last_seq();
+        assert!(matches!(
+            store.append(mixed),
+            Err(StoreError::ReaderFloor("conflicting ownership bindings"))
+        ));
+        assert_eq!(store.journal.last_seq(), no_append);
+
+        for (name, record, expected) in [
+            (
+                "snapshot-native",
+                native_ownership(),
+                "native ownership is not supported",
+            ),
+            (
+                "snapshot-mixed",
+                Ownership {
+                    go_binding: Some(GoExecutionBinding {
+                        account: "go-primary".into(),
+                        profile_id: "00000000-0000-0000-0000-000000000030".into(),
+                        binding_revision: "00000000-0000-0000-0000-000000000031".into(),
+                        harness: "opencode".into(),
+                        model: "opencode-go/mock-paid".into(),
+                        pricing: GoPricing::Paid as i32,
+                    }),
+                    ..native_ownership()
+                },
+                "conflicting ownership bindings",
+            ),
+        ] {
+            let path = root.path().join(name);
+            drop(OwnershipStore::open(&path).unwrap());
+            let snapshot = Snapshot {
+                seq: 0,
+                records: vec![record.encode_to_vec()],
+            };
+            std::fs::write(
+                path.join("snapshot.toml"),
+                toml::to_string(&snapshot).unwrap(),
+            )
+            .unwrap();
+            assert!(matches!(
+                OwnershipStore::open(&path),
+                Err(StoreError::ReaderFloor(reason)) if reason == expected
+            ));
+        }
+
+        let path = root.path().join("legacy");
+        let mut store = OwnershipStore::open(&path).unwrap();
+        let legacy = Ownership {
+            execution_id: Uuid::now_v7().to_string(),
+            generation: 1,
+            phase: OwnershipPhase::Spawning as i32,
+            ..Default::default()
+        };
+        store.append(legacy.clone()).unwrap();
+        drop(store);
+        let store = OwnershipStore::open(&path).unwrap();
+        let id = Uuid::parse_str(&legacy.execution_id).unwrap();
+        let stored = store.get(id).unwrap();
+        assert_eq!(stored, &legacy);
+        assert!(stored.go_binding.is_none());
+        assert!(stored.go_native_binding.is_none());
     }
 }
