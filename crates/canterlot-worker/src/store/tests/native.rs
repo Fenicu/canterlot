@@ -51,12 +51,16 @@ fn activated() -> (TempDir, WorkerStore) {
 
 fn activate(store: &mut WorkerStore) {
     store
-        .activate_named_go_local_opt_in(NamedGoLocalOptInAuthorized::for_test())
+        .activate_native_go_local_opt_in(NativeGoLocalOptInAuthorized::for_test())
         .unwrap();
 }
 
 fn admit(store: &mut WorkerStore, cmd: &Command) -> Result<Accept, StoreError> {
-    store.accept_native_command(cmd, true)
+    let authorization = store
+        .activate_native_go_local_opt_in(NativeGoLocalOptInAuthorized::for_test())?
+        .admission()
+        .expect("fixture has a confirmed native floor");
+    store.accept_native_command_authorized(cmd, authorization, true)
 }
 
 #[test]
@@ -73,6 +77,7 @@ fn t11_native_store_recovers_every_append_boundary() {
             "{point:?} never reached the native inbox"
         );
         drop(store);
+        run_prior_reader(dir.path(), true);
         let mut store = WorkerStore::open(dir.path()).unwrap();
         assert_eq!(store.cj.last_seq(), 1);
         assert_eq!(
@@ -163,10 +168,12 @@ fn t14_native_retry_pins_and_terminal_state_are_immutable() {
     ));
     store.mark_terminal(&cmd.command_id, 2).unwrap();
     cmd.dispatch_attempt = 3;
-    assert!(!matches!(
+    assert_eq!(
         admit(&mut store, &cmd).unwrap(),
-        Accept::Redelivered { .. }
-    ));
+        Accept::NativeRetryBlocked {
+            reason: "already_terminal"
+        }
+    );
     drop(store);
     let store = WorkerStore::open(dir.path()).unwrap();
     assert_eq!(store.cj.last_seq(), 2);
@@ -224,4 +231,311 @@ fn t15_native_pending_rejection_is_repaired_once() {
             );
         }
     }
+}
+
+fn run_prior_reader(data: &Path, blocked: bool) {
+    if let Some(reader) = std::env::var_os("CANTERLOT_G2_312_OLD_READER") {
+        let output = std::process::Command::new(reader)
+            .args([
+                "--exact",
+                "g2_312_old_reader::open_synthetic_fixture",
+                "--nocapture",
+            ])
+            .env("CANTERLOT_G2_312_FIXTURE", data)
+            .env(
+                "CANTERLOT_G2_312_EXPECT_BLOCKED",
+                if blocked { "1" } else { "0" },
+            )
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "old reader fixture blocked={blocked}: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        println!(
+            "old reader fixture blocked={blocked}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+}
+
+#[test]
+fn t11_v4_primary_alone_fences_prior_reader_before_any_native_write() {
+    let dir = private_dir();
+    let mut store = WorkerStore::open(dir.path()).unwrap();
+    store
+        .set_restore_generation(Uuid::parse_str(&id(8)).unwrap())
+        .unwrap();
+    store
+        .activate_named_go_local_opt_in(NamedGoLocalOptInAuthorized::for_test())
+        .unwrap();
+    drop(store);
+    run_prior_reader(dir.path(), false);
+
+    let mut store = WorkerStore::open(dir.path()).unwrap();
+    store.fail_floor_witness = true;
+    assert!(matches!(
+        store.activate_native_go_local_opt_in(NativeGoLocalOptInAuthorized::for_test()),
+        Err(StoreError::ReaderFloor("injected witness write failure")),
+    ));
+    assert_eq!(store.inbox.last_seq(), 0);
+    assert_eq!(store.cj.last_seq(), 0);
+    assert_eq!(store.receipts.last_seq(), 0);
+    drop(store);
+    assert_eq!(
+        fs::read(dir.path().join(READER_FLOOR_WITNESS)).unwrap(),
+        b"version = 3\n"
+    );
+    run_prior_reader(dir.path(), true);
+
+    let mut store = WorkerStore::open(dir.path()).unwrap();
+    assert!(matches!(
+        admit(&mut store, &native()).unwrap(),
+        Accept::Stored { .. }
+    ));
+}
+
+#[test]
+fn t12_defers_for_active_ownership_then_retries() {
+    let dir = private_dir();
+    let mut store = WorkerStore::open(dir.path()).unwrap();
+    store
+        .set_restore_generation(Uuid::parse_str(&id(8)).unwrap())
+        .unwrap();
+    store
+        .activate_named_go_local_opt_in(NamedGoLocalOptInAuthorized::for_test())
+        .unwrap();
+    let mut owner = canterlot_proto::worker::ipc::Ownership {
+        execution_id: id(2),
+        conversation_id: id(10),
+        generation: 1,
+        phase: OwnershipPhase::Attached as i32,
+        ..Default::default()
+    };
+    store
+        .ownership_mut()
+        .unwrap()
+        .append(owner.clone())
+        .unwrap();
+    let outcome = store
+        .activate_native_go_local_opt_in(NativeGoLocalOptInAuthorized::for_test())
+        .unwrap();
+    assert_eq!(
+        outcome.outcome,
+        NamedGoLocalOptInOutcome::Deferred(NamedGoLocalOptInDeferral::ActiveOwnership)
+    );
+    assert!(outcome.admission().is_none());
+    assert_eq!(store.hub.floor, ReaderFloorLevel::V3);
+    owner.phase = OwnershipPhase::Released as i32;
+    store.ownership_mut().unwrap().append(owner).unwrap();
+    assert!(
+        store
+            .activate_native_go_local_opt_in(NativeGoLocalOptInAuthorized::for_test())
+            .unwrap()
+            .admission()
+            .is_some()
+    );
+}
+
+#[test]
+fn t14_all_binding_pins_are_compared_before_retry() {
+    let (_dir, mut store) = activated();
+    let mut cmd = native();
+    assert!(matches!(
+        admit(&mut store, &cmd).unwrap(),
+        Accept::Stored { .. }
+    ));
+    let mut mutations: [fn(&mut GoNativeExecutionBinding); 14] = [
+        |binding| binding.profile_name = "demo-alternate".into(),
+        |binding| binding.harness = "pi".into(),
+        |binding| binding.native_profile_id = id(20),
+        |binding| binding.native_revision = id(21),
+        |binding| binding.usage_source = "other-reader".into(),
+        |binding| binding.source_profile_id = id(22),
+        |binding| binding.source_binding_revision = id(23),
+        |binding| binding.account_revision += 1,
+        |binding| binding.pair_generation += 1,
+        |binding| binding.approval_request_id = id(24),
+        |binding| binding.restore_generation = id(25),
+        |binding| binding.target_machine_id = id(26),
+        |binding| binding.model = "opencode-go/other".into(),
+        |binding| binding.pricing = GoPricing::Free as i32,
+    ];
+    let before = (
+        store.cj.last_seq(),
+        store.inbox.last_seq(),
+        store.receipts.last_seq(),
+    );
+    cmd.dispatch_attempt += 1;
+    for mutate in &mut mutations {
+        let mut changed = cmd.clone();
+        let Some(command::Kind::GoNativeInput(input)) = &mut changed.kind else {
+            unreachable!()
+        };
+        mutate(input.binding.as_mut().unwrap());
+        assert!(canterlot_proto::go_native_execution::valid_command(
+            &changed
+        ));
+        assert_eq!(admit(&mut store, &changed).unwrap(), Accept::Collision);
+    }
+    assert_eq!(
+        (
+            store.cj.last_seq(),
+            store.inbox.last_seq(),
+            store.receipts.last_seq()
+        ),
+        before
+    );
+    store.note_transmitted(&cmd.command_id).unwrap();
+    assert_eq!(
+        admit(&mut store, &cmd).unwrap(),
+        Accept::NativeRetryBlocked {
+            reason: "already_transmitted"
+        }
+    );
+}
+
+#[test]
+fn t13_cross_family_collisions_leave_journals_unchanged() {
+    fn family(cmd: &Command, family: usize) -> Command {
+        let mut cmd = cmd.clone();
+        let Some(command::Kind::GoNativeInput(native)) = cmd.kind.take() else {
+            unreachable!();
+        };
+        cmd.kind = Some(match family {
+            0 => command::Kind::DeliverInput(native.input.unwrap()),
+            1 => command::Kind::GoInput(canterlot_proto::worker::v1::GoInput {
+                binding: Some(GoExecutionBinding {
+                    account: "demo-managed".into(),
+                    profile_id: id(27),
+                    binding_revision: id(28),
+                    harness: "opencode".into(),
+                    model: "opencode-go/deepseek-v4.1-flash".into(),
+                    pricing: GoPricing::Paid as i32,
+                }),
+                input: native.input,
+            }),
+            2 => command::Kind::GoNativeInput(native),
+            _ => unreachable!(),
+        });
+        cmd
+    }
+
+    fn send(store: &mut WorkerStore, cmd: &Command, family: usize) -> Accept {
+        match family {
+            0 => store.accept_command(cmd),
+            1 => store.accept_named_command_authorized(cmd, NamedGoAdmissionAuthorized::for_test()),
+            2 => admit(store, cmd),
+            _ => unreachable!(),
+        }
+        .unwrap()
+    }
+
+    fn bytes(data: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut files = Vec::new();
+        for journal in ["cj", "inbox", "receipts"] {
+            for entry in fs::read_dir(data.join(journal)).unwrap() {
+                let path = entry.unwrap().path();
+                files.push((path.clone(), fs::read(path).unwrap()));
+            }
+        }
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        files
+    }
+
+    for seed in 0..3 {
+        for forgotten in [false, true] {
+            let (dir, mut store) = activated();
+            let mut cmd = native();
+            cmd.dispatch_attempt = 2;
+            assert!(matches!(
+                send(&mut store, &family(&cmd, seed), seed),
+                Accept::Stored { .. }
+            ));
+            if forgotten {
+                store.mark_terminal(&cmd.command_id, 2).unwrap();
+                assert_eq!(
+                    store
+                        .forget_receipts(std::slice::from_ref(&cmd.execution_id), &id(29))
+                        .unwrap(),
+                    1
+                );
+            }
+            drop(store);
+            let mut store = WorkerStore::open(dir.path()).unwrap();
+            activate(&mut store);
+            let before = bytes(dir.path());
+            for incoming in (0..3).filter(|incoming| *incoming != seed) {
+                for attempt in 1..=3 {
+                    let mut collision = family(&cmd, incoming);
+                    collision.dispatch_attempt = attempt;
+                    assert_eq!(send(&mut store, &collision, incoming), Accept::Collision);
+                    assert_eq!(bytes(dir.path()), before);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn t11_native_ownership_requires_its_admitted_start_and_preserves_pins() {
+    let (dir, mut store) = activated();
+    let mut start = native();
+    let command::Kind::GoNativeInput(input) = start.kind.take().unwrap() else {
+        unreachable!()
+    };
+    let binding = input.binding.unwrap();
+    start.kind = Some(command::Kind::GoNativeStart(
+        canterlot_proto::worker::v1::GoNativeStart {
+            binding: Some(binding.clone()),
+            start: Some(canterlot_proto::worker::v1::StartExecution {
+                conversation_id: id(10),
+                harness: binding.harness.clone(),
+                model: binding.model.clone(),
+                ..Default::default()
+            }),
+        },
+    ));
+    let authorization = store
+        .activate_native_go_local_opt_in(NativeGoLocalOptInAuthorized::for_test())
+        .unwrap()
+        .admission()
+        .unwrap();
+    let owner = canterlot_proto::worker::ipc::Ownership {
+        execution_id: start.execution_id.clone(),
+        conversation_id: id(10),
+        generation: start.execution_generation,
+        phase: OwnershipPhase::Spawning as i32,
+        go_native_binding: Some(binding),
+        ..Default::default()
+    };
+    assert!(matches!(
+        store.append_native_ownership_authorized(owner.clone(), authorization),
+        Err(StoreError::ReaderFloor(
+            "native ownership lacks an admitted start"
+        ))
+    ));
+    assert!(matches!(
+        admit(&mut store, &start).unwrap(),
+        Accept::Stored { .. }
+    ));
+    store
+        .append_native_ownership_authorized(owner.clone(), authorization)
+        .unwrap();
+    drop(store);
+    let store = WorkerStore::open(dir.path()).unwrap();
+    assert_eq!(
+        store
+            .ownership()
+            .get(Uuid::parse_str(&start.execution_id).unwrap()),
+        Some(&owner)
+    );
+    drop(store);
+    fs::write(dir.path().join(READER_FLOOR_WITNESS), b"version = 3\n").unwrap();
+    assert!(matches!(
+        WorkerStore::open(dir.path()),
+        Err(StoreError::ReaderFloor(_))
+    ));
 }

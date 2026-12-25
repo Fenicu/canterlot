@@ -2124,6 +2124,7 @@ impl ExecutionManager {
                     NamedGoOutcome::NotNamed
                 });
             }
+            Accept::NativeRetryBlocked { .. } => return Ok(NamedGoOutcome::NotNamed),
             Accept::Collision => {
                 return Ok(if named {
                     NamedGoOutcome::Collision

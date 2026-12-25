@@ -15,15 +15,47 @@ use uuid::Uuid;
 
 use crate::store::{StoreError, open_local_journal, write_private_atomic};
 
-/// Нативная привязка владения этим срезом ещё не поддерживается: старая запись
-/// без обеих привязок остаётся прежним путём, а двойная или нативная запись
-/// закрывает чтение и запись, пока не появится отдельный получатель и барьер.
-fn validate_ownership_supported(record: &Ownership) -> Result<(), StoreError> {
+/// Нативное владение нельзя восстановить до подтверждённого барьера.
+fn validate_ownership_supported(
+    record: &Ownership,
+    native_allowed: bool,
+) -> Result<(), StoreError> {
     if !canterlot_proto::go_native_execution::valid_ownership_bindings(record) {
         return Err(StoreError::ReaderFloor("conflicting ownership bindings"));
     }
-    if record.go_native_binding.is_some() {
-        return Err(StoreError::ReaderFloor("native ownership is not supported"));
+    if let Some(binding) = &record.go_native_binding {
+        if !native_allowed {
+            return Err(StoreError::ReaderFloor("native ownership is not supported"));
+        }
+        let canonical_id = |value: &str| {
+            Uuid::parse_str(value).is_ok_and(|id| !id.is_nil() && id.to_string() == value)
+        };
+        if !canterlot_proto::go_native_execution::valid_binding(binding)
+            || !canonical_id(&record.execution_id)
+            || !canonical_id(&record.conversation_id)
+            || record.generation == 0
+            || !matches!(
+                OwnershipPhase::try_from(record.phase),
+                Ok(OwnershipPhase::Spawning | OwnershipPhase::Attached | OwnershipPhase::Released)
+            )
+        {
+            return Err(StoreError::ReaderFloor("invalid native ownership"));
+        }
+    }
+    Ok(())
+}
+
+fn check_native_history(
+    previous: Option<&Ownership>,
+    record: &Ownership,
+) -> Result<(), StoreError> {
+    if let Some(previous) = previous
+        && (previous.go_native_binding.is_some() || record.go_native_binding.is_some())
+        && (previous.go_native_binding != record.go_native_binding
+            || previous.conversation_id != record.conversation_id
+            || previous.generation != record.generation)
+    {
+        return Err(StoreError::ReaderFloor("native ownership identity changed"));
     }
     Ok(())
 }
@@ -44,7 +76,12 @@ pub struct OwnershipStore {
 }
 
 impl OwnershipStore {
+    #[cfg(test)]
     pub(crate) fn open(path: &Path) -> Result<Self, StoreError> {
+        Self::open_with_native(path, false)
+    }
+
+    pub(crate) fn open_with_native(path: &Path, native_allowed: bool) -> Result<Self, StoreError> {
         let journal = open_local_journal(path)?;
         if journal.is_sealed().is_some() {
             return Err(StoreError::LocalSealed("ownership"));
@@ -58,16 +95,20 @@ impl OwnershipStore {
         let mut latest = HashMap::new();
         for bytes in snapshot.records {
             let record = Ownership::decode(bytes.as_slice())?;
-            validate_ownership_supported(&record)?;
-            latest.insert(Uuid::parse_str(&record.execution_id)?, record);
+            validate_ownership_supported(&record, native_allowed)?;
+            let id = Uuid::parse_str(&record.execution_id)?;
+            check_native_history(latest.get(&id), &record)?;
+            latest.insert(id, record);
         }
         let mut from_seq = journal.first_seq().max(snapshot.seq.saturating_add(1));
         while from_seq <= journal.last_seq() {
             for record in journal.read_from(from_seq, MAX_MESSAGE_BYTES)? {
                 from_seq = record.seq + 1;
                 let ownership = Ownership::decode(record.payload.as_slice())?;
-                validate_ownership_supported(&ownership)?;
-                latest.insert(Uuid::parse_str(&ownership.execution_id)?, ownership);
+                validate_ownership_supported(&ownership, native_allowed)?;
+                let id = Uuid::parse_str(&ownership.execution_id)?;
+                check_native_history(latest.get(&id), &ownership)?;
+                latest.insert(id, ownership);
             }
         }
         Ok(Self {
@@ -81,12 +122,37 @@ impl OwnershipStore {
     }
 
     pub fn append(&mut self, record: Ownership) -> Result<(), StoreError> {
+        self.append_inner(record, false)
+    }
+
+    pub(crate) fn append_native(
+        &mut self,
+        record: Ownership,
+        _authorization: crate::store::NativeGoAdmissionAuthorized,
+    ) -> Result<(), StoreError> {
+        self.append_inner(record, true)
+    }
+
+    pub(crate) fn has_native(&self) -> bool {
+        self.latest
+            .values()
+            .any(|record| record.go_native_binding.is_some())
+    }
+
+    pub(crate) fn native_records(&self) -> impl Iterator<Item = &Ownership> {
+        self.latest
+            .values()
+            .filter(|record| record.go_native_binding.is_some())
+    }
+
+    fn append_inner(&mut self, record: Ownership, native_allowed: bool) -> Result<(), StoreError> {
         if self.poisoned {
             return Err(StoreError::NeedsReopen);
         }
         let result = (|| {
-            validate_ownership_supported(&record)?;
+            validate_ownership_supported(&record, native_allowed)?;
             let id = Uuid::parse_str(&record.execution_id)?;
+            check_native_history(self.latest.get(&id), &record)?;
             self.journal.append(&record.encode_to_vec())?;
             #[cfg(feature = "fault-injection")]
             if let Some(probe) = &self.probe {
