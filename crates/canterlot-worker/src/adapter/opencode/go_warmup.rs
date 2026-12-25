@@ -1784,7 +1784,11 @@ impl super::OpenCodeAdapter {
         lease: GoOpenCodeLease,
         allowed_models: Vec<String>,
     ) -> Result<Self, &'static str> {
-        if self.go_profile.is_some() || self.go_registry.is_some() || self.go_builder_conflict {
+        if self.go_profile.is_some()
+            || self.go_registry.is_some()
+            || self.native_go.is_some()
+            || self.go_builder_conflict
+        {
             return Err(REGISTRY_ADAPTER_CONFLICT);
         }
         let binding = super::go_profile::GoProfileBinding::from_registry(

@@ -32,7 +32,8 @@ pub enum HttpError {
 #[derive(Clone)]
 pub struct Http {
     client: Client,
-    /// Отдельный клиент доказательства: без следования перенаправлениям, собирается один раз.
+    /// Отдельный клиент доказательства и одиночных нативных мутаций: без следования
+    /// перенаправлениям, собирается один раз.
     proof_client: Client,
     base: String,
     password: String,
@@ -332,6 +333,53 @@ impl Http {
         self.json(self.request(Method::DELETE, path).query(query), limit)
             .await
             .map(|(value, _)| value)
+    }
+
+    /// Одиночная нативная мутация без следования перенаправлениям: ответ 3xx — ошибка,
+    /// повтор запроса по заголовку `Location` не выполняется.
+    pub async fn post_direct(
+        &self,
+        path: &str,
+        body: &Value,
+        limit: Duration,
+    ) -> Result<Value, HttpError> {
+        self.json(
+            self.request_on(&self.proof_client, Method::POST, path)
+                .json(body),
+            limit,
+        )
+        .await
+        .map(|(value, _)| value)
+    }
+
+    pub async fn patch_direct(
+        &self,
+        path: &str,
+        body: &Value,
+        limit: Duration,
+    ) -> Result<Value, HttpError> {
+        self.json(
+            self.request_on(&self.proof_client, Method::PATCH, path)
+                .json(body),
+            limit,
+        )
+        .await
+        .map(|(value, _)| value)
+    }
+
+    pub async fn delete_direct(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        limit: Duration,
+    ) -> Result<Value, HttpError> {
+        self.json(
+            self.request_on(&self.proof_client, Method::DELETE, path)
+                .query(query),
+            limit,
+        )
+        .await
+        .map(|(value, _)| value)
     }
 
     /// Сырые байты ответа, для сверки схемы.

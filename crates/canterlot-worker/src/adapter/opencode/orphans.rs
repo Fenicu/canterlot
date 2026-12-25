@@ -9,6 +9,8 @@ use serde_json::Value;
 use std::{
     collections::HashSet,
     fs, io,
+    io::Write as _,
+    os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -59,10 +61,20 @@ fn running(list: &Value, owners: &HashSet<String>) -> (Vec<u32>, bool) {
 
 fn write(path: &Path, entries: &[Entry]) -> io::Result<()> {
     if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(dir)?;
     }
     let temporary = path.with_extension("tmp");
-    fs::write(&temporary, serde_json::to_vec(entries)?)?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&temporary)?;
+    file.write_all(&serde_json::to_vec(entries)?)?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    drop(file);
     fs::rename(temporary, path)
 }
 

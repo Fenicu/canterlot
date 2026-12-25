@@ -48,6 +48,17 @@ impl Reply {
                 .map(drop),
         }
     }
+
+    /// Ответ по одноразовому нативному допуску: без следования перенаправлениям.
+    pub async fn send_direct(&self, http: &Http) -> Result<(), HttpError> {
+        match self {
+            Self::Post { path, body } => http.post_direct(path, body, REPLY_WAIT).await.map(drop),
+            Self::Cancel { path, message } => http
+                .delete_direct(path, &[("message", message)], REPLY_WAIT)
+                .await
+                .map(drop),
+        }
+    }
 }
 
 /// Подпись видит владелец, сервер ждёт значение.
@@ -303,6 +314,29 @@ impl Requests {
 
     pub fn has_open(&self) -> bool {
         self.pending.values().any(|pending| !pending.answered)
+    }
+
+    /// Проверка допустимости ответа без пометки `answered`: позволяет выполнить
+    /// асинхронную проверку профиля до фиксации решения, не блокируя последующий отказ.
+    pub fn can_answer(
+        &self,
+        request_id: &str,
+        decision: &DecisionPayload,
+    ) -> Result<(), &'static str> {
+        let pending = self
+            .pending
+            .get(request_id)
+            .filter(|pending| !pending.answered)
+            .ok_or("request_not_pending")?;
+        match (pending.kind, decision) {
+            (RequestKind::Permission, DecisionPayload::Permission { .. }) => Ok(()),
+            (RequestKind::Form, DecisionPayload::Question { .. })
+                if valid_decision("question", &pending.payload, decision) =>
+            {
+                Ok(())
+            }
+            _ => Err("decision_invalid"),
+        }
     }
 
     /// Решение владельца. `answered` ставится до запроса: второго ответа не будет
