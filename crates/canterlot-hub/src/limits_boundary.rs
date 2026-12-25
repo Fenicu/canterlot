@@ -502,6 +502,11 @@ pub(crate) async fn dispatch_poll_limits(
     direct_requested: bool,
 ) -> Result<crate::crunch::PollRequest, sqlx::Error> {
     use crate::crunch::PollRequest;
+    let account = if account.is_empty() {
+        canterlot_proto::limits::OWNER_ACCOUNT
+    } else {
+        account
+    };
     let Ok(permit) = channel.sender.try_reserve() else {
         return Ok(if direct_requested {
             PollRequest::Sent

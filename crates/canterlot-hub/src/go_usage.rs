@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 use crate::quota_identity::QuotaPair;
 
+pub(crate) mod legacy_drain;
 mod scheduler;
 mod state;
 pub use scheduler::{

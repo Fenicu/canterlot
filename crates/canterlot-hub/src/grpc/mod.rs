@@ -1025,6 +1025,18 @@ impl HubGrpc {
                 }
             }
         }
+        if capabilities
+            .iter()
+            .any(|cap| cap == crate::session::CAPABILITY_GO_LEGACY_SUPPRESSION_V1)
+            && hello
+                .optional_capabilities
+                .iter()
+                .any(|cap| cap == canterlot_proto::limits::CAPABILITY_GO_LEGACY_SUPPRESSION_ACK_V1)
+        {
+            capabilities
+                .push(canterlot_proto::limits::CAPABILITY_GO_LEGACY_SUPPRESSION_ACK_V1.into());
+        }
+
         capabilities
     }
 

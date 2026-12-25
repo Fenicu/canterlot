@@ -289,6 +289,10 @@ impl GoUsageScheduler {
             return Ok(None);
         };
         lock_poll_pair_in_tx(tx, candidate.owner_id, &candidate.account).await?;
+        if !super::legacy_drain::cutover_ready_in_tx(tx, candidate).await? {
+            return Ok(None);
+        }
+
         let now = if live_clock {
             sqlx::query_scalar("select clock_timestamp()")
                 .fetch_one(&mut **tx)

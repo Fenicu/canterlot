@@ -985,6 +985,170 @@ async fn named_poll_requires_drain_on_another_machine() -> TestResult {
 }
 
 #[tokio::test]
+async fn named_poll_requires_current_drain_acknowledgment() -> TestResult {
+    use canterlot_proto::{
+        limits::CAPABILITY_GO_LEGACY_SUPPRESSION_ACK_V1,
+        worker::v1::{GoLegacyDrain, GoLegacySuppressionAck},
+    };
+
+    async fn drain(worker: &mut Worker) -> GoLegacyDrain {
+        loop {
+            if let control_down::Msg::GoLegacyDrain(request) = worker.next().await {
+                return request;
+            }
+        }
+    }
+
+    async fn seen(worker: &mut Worker, seq: u64) {
+        worker
+            .send(control_up::Msg::Heartbeat(Heartbeat {
+                seq,
+                ..Default::default()
+            }))
+            .await;
+        loop {
+            if let control_down::Msg::HeartbeatAck(ack) = worker.next().await
+                && ack.seq == seq
+            {
+                return;
+            }
+        }
+    }
+
+    let pool = testkit::db().await;
+    let limits = LimitsConfig::default();
+    let mut scheduler_config = config();
+    scheduler_config.tick = Duration::from_secs(3600);
+    let hub = testkit::spawn_test_hub_with(
+        pool.clone(),
+        TestHubOptions {
+            timers: HubTimers {
+                dispatch_sweep: Duration::from_millis(25),
+                ..HubTimers::default()
+            },
+            limits: limits.clone(),
+            go_usage_poll: Some(scheduler_config.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let owner = hub.installation.owner_id;
+    let machine = machines::add(&pool, owner, "synthetic-legacy-worker").await?;
+    let poller = machines::add(&pool, owner, "synthetic-direct-worker").await?;
+    let caps = [
+        "pilot_v1",
+        CAPABILITY_GO_LEGACY_SUPPRESSION_V1,
+        CAPABILITY_GO_LEGACY_SUPPRESSION_ACK_V1,
+    ];
+    let connection = Uuid::now_v7();
+    let journal = Uuid::now_v7();
+    let (mut legacy, accepted) = connect(&hub, &machine, connection, journal, &caps).await;
+    assert!(
+        accepted
+            .iter()
+            .any(|cap| cap == CAPABILITY_GO_LEGACY_SUPPRESSION_ACK_V1)
+    );
+    legacy
+        .send(control_up::Msg::MachineReport(MachineReport {
+            harnesses: vec![HarnessInfo {
+                harness: "opencode".into(),
+                provider: "opencode".into(),
+                title: "Synthetic OpenCode".into(),
+                account: "owner".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }))
+        .await;
+    announce_legacy_account(&legacy, "owner").await;
+    assert_eq!(
+        next_legacy_status(&mut legacy).await,
+        ("owner".into(), false)
+    );
+
+    let (mut direct, _) = connect(
+        &hub,
+        &poller,
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        &["pilot_v1", CAPABILITY_GO_USAGE_POLL_V1],
+    )
+    .await;
+    insert_named_lifecycle(&pool, owner, "owner", poller.machine_id).await?;
+    let first = drain(&mut legacy).await;
+    assert_eq!(first.account, "owner");
+    assert_eq!(first.connection_id, connection.to_string());
+    drop(legacy);
+    wait_connection_gone(&hub.registry, machine.machine_id).await;
+
+    let scheduler = canterlot_hub::go_usage::GoUsageScheduler::new(
+        pool.clone(),
+        hub.registry.clone(),
+        std::sync::Arc::new(limits),
+        hub.installation.restore_generation,
+        scheduler_config,
+    );
+    let now = Utc::now();
+    designate(&pool, owner, "owner", poller.machine_id, now).await?;
+    scheduler.run_once(now).await?;
+    assert_eq!(outstanding(&pool, "owner").await, None);
+
+    let (mut legacy, _) = connect(&hub, &machine, connection, journal, &caps).await;
+    announce_legacy_account(&legacy, "owner").await;
+    let second = drain(&mut legacy).await;
+    assert_ne!(
+        second.request_id, first.request_id,
+        "a reused wire connection ID must get a new challenge"
+    );
+    let wrong = GoLegacyDrain {
+        account: "sibling".into(),
+        ..second.clone()
+    };
+    legacy
+        .send(control_up::Msg::GoLegacySuppressionAck(
+            GoLegacySuppressionAck {
+                request: Some(wrong),
+            },
+        ))
+        .await;
+    legacy
+        .send(control_up::Msg::GoLegacySuppressionAck(
+            GoLegacySuppressionAck {
+                request: Some(first),
+            },
+        ))
+        .await;
+    seen(&mut legacy, 1).await;
+    scheduler.run_once(now).await?;
+    assert_eq!(outstanding(&pool, "owner").await, None);
+
+    legacy
+        .send(control_up::Msg::GoLegacySuppressionAck(
+            GoLegacySuppressionAck {
+                request: Some(second.clone()),
+            },
+        ))
+        .await;
+    legacy
+        .send(control_up::Msg::GoLegacySuppressionAck(
+            GoLegacySuppressionAck {
+                request: Some(second),
+            },
+        ))
+        .await;
+    seen(&mut legacy, 2).await;
+    scheduler.run_once(now).await?;
+    let poll = direct.poll().await;
+    assert_eq!((poll.account.as_str(), poll.attempt), ("owner", 1));
+
+    drop(legacy);
+    drop(direct);
+    hub.shutdown.send(()).unwrap();
+    hub.join.await??;
+    Ok(())
+}
+
+#[tokio::test]
 async fn legacy_suppression_event_notice_wakes_control_sync_without_periodic_tick() -> TestResult {
     let pool = testkit::db().await;
     let hub = testkit::spawn_test_hub_with(
