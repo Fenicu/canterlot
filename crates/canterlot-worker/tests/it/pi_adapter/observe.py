@@ -55,6 +55,13 @@ record(
     inherited="CANTERLOT_TEST_INHERITED" in env,
 )
 
+barrier = root / "probe.sock"
+if probe and barrier.exists():
+    import socket
+    with socket.socket(socket.AF_UNIX) as channel:
+        channel.connect(str(barrier))
+        assert channel.recv(1) == b"+"
+
 if not probe:
     os.execv(replay, [replay, *args])
 
