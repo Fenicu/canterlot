@@ -134,12 +134,12 @@ impl NativeGoMode {
     }
 
     pub(crate) fn gate(&self) -> Option<NativeGate> {
-        Some(NativeGate {
-            config: self.config(),
-            binding: self.binding(),
-            root: self.root()?,
-            baseline: self.login_baseline()?,
-        })
+        Some(NativeGate::new(
+            self.config(),
+            self.binding(),
+            self.root()?,
+            self.login_baseline()?,
+        ))
     }
 }
 
@@ -153,8 +153,28 @@ pub(crate) struct NativeGate {
 }
 
 impl NativeGate {
-    pub(crate) async fn revalidate(self) -> Result<(), &'static str> {
-        revalidate_pin_off_executor(self.config, self.binding, self.root, self.baseline).await
+    pub(crate) fn new(
+        config: Arc<WorkerConfig>,
+        binding: GoNativeExecutionBinding,
+        root: PathBuf,
+        baseline: LoginEvidence,
+    ) -> Self {
+        Self {
+            config,
+            binding,
+            root,
+            baseline,
+        }
+    }
+
+    pub(crate) async fn revalidate(&self) -> Result<(), &'static str> {
+        revalidate_pin_off_executor(
+            self.config.clone(),
+            self.binding.clone(),
+            self.root.clone(),
+            self.baseline.clone(),
+        )
+        .await
     }
 }
 
@@ -214,16 +234,124 @@ pub(crate) fn revalidate_native_pin(
     Ok(())
 }
 
-pub(crate) async fn validate_pin_off_executor(
-    config: Arc<WorkerConfig>,
-    binding: GoNativeExecutionBinding,
-) -> Result<NativePin, &'static str> {
-    tokio::task::spawn_blocking(move || validate_native_pin(&config, &binding))
-        .await
-        .map_err(|_| "go_native_pi_blocking_failed")?
+// Во время чужой пробы меняется число ссылок на корень из-за временного
+// подкаталога. До получения замка сравниваем сами файлы входа и настроек,
+// а полный снимок фиксируем только на свободном профиле.
+#[derive(PartialEq, Eq)]
+struct PendingLogin(Vec<Option<LoginFile>>);
+
+#[derive(PartialEq, Eq)]
+struct LoginFile {
+    device: u64,
+    inode: u64,
+    len: u64,
+    modified: (i64, i64),
+    mode: u32,
 }
 
-pub(crate) async fn revalidate_pin_off_executor(
+fn pending_login(root: &Path) -> Result<PendingLogin, &'static str> {
+    if !validate_nested_paths("pi", root) || !login_ready(root) {
+        return Err("go_native_pi_login_missing");
+    }
+    let agent = root.join(".pi/agent");
+    let mut files = Vec::new();
+    for name in ["auth.json", "models.json", "settings.json", "trust.json"] {
+        match fs::symlink_metadata(agent.join(name)) {
+            Ok(m) if m.is_file() && m.nlink() == 1 => {
+                files.push(Some(LoginFile {
+                    device: m.dev(),
+                    inode: m.ino(),
+                    len: m.len(),
+                    modified: (m.mtime(), m.mtime_nsec()),
+                    mode: m.mode(),
+                }));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound && name != "auth.json" => {
+                files.push(None)
+            }
+            _ => return Err("go_native_pi_login_invalid"),
+        }
+    }
+    Ok(PendingLogin(files))
+}
+
+// Замок на каталоге разделяет запуски разных процессов до конца настройки
+// дочернего Pi. Иначе следующая проба отберёт замок у завершающей сверки.
+// Замок каталога моделей по-прежнему исключительный и только на время пробы.
+fn try_start(
+    config: &WorkerConfig,
+    binding: &GoNativeExecutionBinding,
+    expected: &PendingLogin,
+) -> Result<(NativePin, fs::File, NativeProfileLease), &'static str> {
+    let pin = validate_native_pin(config, binding)?;
+    let dir = nofollow::open_dir(&pin.root).map_err(|_| "go_native_pi_root_invalid")?;
+    let guard = fs::File::from(
+        openat(
+            &dir,
+            ".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|_| "go_native_pi_root_invalid")?,
+    );
+    match guard.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Err("local_native_busy"),
+        Err(_) => return Err("local_native_lock_unavailable"),
+    }
+    let lease = acquire_profile_lease(&config.data_dir, &binding.native_profile_id)
+        .ok_or("local_native_busy")?;
+    if pending_login(&pin.root)? != *expected
+        || stable_login_evidence("pi", &pin.root) != pin.baseline
+    {
+        return Err("go_native_pi_login_changed");
+    }
+    crate::go_profiles::GoProfiles::new(&config.data_dir)
+        .verify_pinned_source_metadata_nonblocking(
+            &binding.usage_source,
+            &binding.source_profile_id,
+            &binding.source_binding_revision,
+        )
+        .map_err(|_| "local_native_source_rejected")?;
+    Ok((pin, guard, lease))
+}
+
+pub(crate) async fn acquire_start(
+    config: Arc<WorkerConfig>,
+    binding: GoNativeExecutionBinding,
+) -> Result<(NativePin, fs::File, NativeProfileLease), &'static str> {
+    let root = config
+        .go_profiles
+        .get(&binding.profile_name)
+        .and_then(|profile| profile.root_path())
+        .ok_or("local_native_config_mismatch")?
+        .to_owned();
+    let expected = tokio::task::spawn_blocking(move || pending_login(&root).map(Arc::new))
+        .await
+        .map_err(|_| "go_native_pi_blocking_failed")??;
+    // Достаточно для одной полной пробы с остановкой и настройки процесса.
+    tokio::time::timeout(std::time::Duration::from_secs(45), async {
+        loop {
+            let config = config.clone();
+            let binding = binding.clone();
+            let expected = expected.clone();
+            let result =
+                tokio::task::spawn_blocking(move || try_start(&config, &binding, &expected))
+                    .await
+                    .map_err(|_| "go_native_pi_blocking_failed")?;
+            match result {
+                Err("local_native_busy") => {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await
+                }
+                other => return other,
+            }
+        }
+    })
+    .await
+    .map_err(|_| "go_native_pi_catalog_busy")?
+}
+
+async fn revalidate_pin_off_executor(
     config: Arc<WorkerConfig>,
     binding: GoNativeExecutionBinding,
     root: PathBuf,
@@ -232,18 +360,6 @@ pub(crate) async fn revalidate_pin_off_executor(
     tokio::task::spawn_blocking(move || revalidate_native_pin(&config, &binding, &root, &baseline))
         .await
         .map_err(|_| "go_native_pi_blocking_failed")?
-}
-
-pub(crate) async fn acquire_catalog_lease(
-    config: Arc<WorkerConfig>,
-    binding: GoNativeExecutionBinding,
-) -> Result<NativeProfileLease, &'static str> {
-    tokio::task::spawn_blocking(move || {
-        acquire_profile_lease(&config.data_dir, &binding.native_profile_id)
-            .ok_or("go_native_pi_catalog_busy")
-    })
-    .await
-    .map_err(|_| "go_native_pi_blocking_failed")?
 }
 
 /// Рабочий каталог одной пробы; удаляется только целиком и только свой.

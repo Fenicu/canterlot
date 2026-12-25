@@ -2,6 +2,7 @@ use super::*;
 use canterlot_proto::worker::v1::GoNativeExecutionBinding;
 use canterlot_worker::containment::start_ticks;
 
+mod concurrent;
 mod local;
 mod regressions;
 use local::Local;

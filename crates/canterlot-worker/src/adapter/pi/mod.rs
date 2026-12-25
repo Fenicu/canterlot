@@ -907,6 +907,7 @@ impl PiAdapter {
         &mut self,
         spec: &StartSpec,
         mut state: Value,
+        gate: Option<&native_go::NativeGate>,
     ) -> Result<Value, AdapterError> {
         let current = Self::state_model(&state);
         let mut model_moved = false;
@@ -914,6 +915,9 @@ impl PiAdapter {
             let Some((provider, model_id)) = Self::split_model(&spec.model) else {
                 return Err(AdapterError::StartFailed("settings_not_applied"));
             };
+            if let Some(gate) = gate {
+                gate.revalidate().await.map_err(AdapterError::StartFailed)?;
+            }
             self.request(
                 "set_model",
                 json!({"provider": provider, "modelId": model_id}),
@@ -925,6 +929,9 @@ impl PiAdapter {
         if !spec.effort.is_empty()
             && state.get("thinkingLevel").and_then(Value::as_str) != Some(spec.effort.as_str())
         {
+            if let Some(gate) = gate {
+                gate.revalidate().await.map_err(AdapterError::StartFailed)?;
+            }
             self.request("set_thinking_level", json!({"level": spec.effort}))
                 .await
                 .map_err(|_| AdapterError::StartFailed("settings_not_applied"))?;
@@ -1256,15 +1263,12 @@ impl PiAdapter {
             check_resume(Path::new(native))
                 .map_err(|_| AdapterError::StartFailed("native_session_missing"))?;
         }
-        let pin = native_go::validate_pin_off_executor(config.clone(), binding.clone())
+        let (pin, _startup, lease) = native_go::acquire_start(config.clone(), binding.clone())
             .await
             .map_err(AdapterError::StartFailed)?;
         let root = pin.root;
         let baseline = pin.baseline;
 
-        let lease = native_go::acquire_catalog_lease(config.clone(), binding.clone())
-            .await
-            .map_err(AdapterError::StartFailed)?;
         let probe_work = {
             let data = data_root.clone();
             let profile_id = binding.native_profile_id.clone();
@@ -1289,14 +1293,13 @@ impl PiAdapter {
         .await;
         drop(lease);
         let models = probe_result.map_err(|error| AdapterError::StartFailed(error.code()))?;
-        native_go::revalidate_pin_off_executor(
+        let gate = native_go::NativeGate::new(
             config.clone(),
             binding.clone(),
             root.clone(),
             baseline.clone(),
-        )
-        .await
-        .map_err(AdapterError::StartFailed)?;
+        );
+        gate.revalidate().await.map_err(AdapterError::StartFailed)?;
         let Some(declared) = models.iter().find(|model| model.model == spec.model) else {
             return Err(AdapterError::StartFailed(go_profile::MODEL_DISALLOWED));
         };
@@ -1323,6 +1326,7 @@ impl PiAdapter {
             spec.instructions.mode == crate::adapter::InstructionMode::Owner && !isolated;
         let dil_hint = crate::adapter::dil_guidance::eligible(spec);
         let inline_revision = crate::adapter::inline_next_guidance::revision(spec);
+        gate.revalidate().await.map_err(AdapterError::StartFailed)?;
         let exec_root = {
             let data = data_root.clone();
             tokio::task::spawn_blocking(move || native_go::allocate_execution_root(&data))
@@ -1472,6 +1476,10 @@ impl PiAdapter {
         }
         let exec_env =
             native_go::native_exec_env(&parent_env, &root, &layout.agent_dir, &layout.tmp);
+        if let Err(code) = gate.revalidate().await {
+            self.cleanup_native_start().await;
+            return Err(AdapterError::StartFailed(code));
+        }
         let proc = match PiProcess::spawn_contained_clean(
             &install, &assets, args, &layout, group, exec_env,
         )
@@ -1523,7 +1531,7 @@ impl PiAdapter {
                 .map_err(|_| AdapterError::StartFailed("pi_not_ready"))?;
             self.handshake(&nonce).await?;
             self.wait_relay(started_at, &nonce, true).await?;
-            let state = self.apply_start_settings(spec, state).await?;
+            let state = self.apply_start_settings(spec, state, Some(&gate)).await?;
             let state = if state.get("sessionFile").is_none() {
                 self.get_state()
                     .await
@@ -1558,14 +1566,7 @@ impl PiAdapter {
                     }
                 }
             }
-            native_go::revalidate_pin_off_executor(
-                config.clone(),
-                binding.clone(),
-                root.clone(),
-                baseline.clone(),
-            )
-            .await
-            .map_err(AdapterError::StartFailed)?;
+            gate.revalidate().await.map_err(AdapterError::StartFailed)?;
             let mut translator = Translator::new(&session, Uuid::now_v7(), &self.model);
             translator.set_mode(self.mode);
             self.translator = Some(translator);
@@ -2129,7 +2130,7 @@ impl PiAdapter {
         if !self.settled_opt_in {
             self.wait_relay(started_at, &nonce, !side).await?;
         }
-        let state = self.apply_start_settings(spec, state).await?;
+        let state = self.apply_start_settings(spec, state, None).await?;
         let state = if state.get("sessionFile").is_none() {
             self.get_state()
                 .await
