@@ -519,9 +519,7 @@ fn t13_cross_family_collisions_leave_journals_unchanged() {
     }
 }
 
-#[test]
-fn t11_native_ownership_requires_its_admitted_start_and_preserves_pins() {
-    let (dir, mut store) = activated();
+fn native_start_and_owner() -> (Command, canterlot_proto::worker::ipc::Ownership) {
     let mut start = native();
     let command::Kind::GoNativeInput(input) = start.kind.take().unwrap() else {
         unreachable!()
@@ -538,11 +536,6 @@ fn t11_native_ownership_requires_its_admitted_start_and_preserves_pins() {
             }),
         },
     ));
-    let authorization = store
-        .activate_native_go_local_opt_in(NativeGoLocalOptInAuthorized::for_test())
-        .unwrap()
-        .admission()
-        .unwrap();
     let owner = canterlot_proto::worker::ipc::Ownership {
         execution_id: start.execution_id.clone(),
         conversation_id: id(10),
@@ -551,6 +544,18 @@ fn t11_native_ownership_requires_its_admitted_start_and_preserves_pins() {
         go_native_binding: Some(binding),
         ..Default::default()
     };
+    (start, owner)
+}
+
+#[test]
+fn t11_native_ownership_requires_its_admitted_start_and_preserves_pins() {
+    let (dir, mut store) = activated();
+    let (start, owner) = native_start_and_owner();
+    let authorization = store
+        .activate_native_go_local_opt_in(NativeGoLocalOptInAuthorized::for_test())
+        .unwrap()
+        .admission()
+        .unwrap();
     assert!(matches!(
         store.append_native_ownership_authorized(owner.clone(), authorization),
         Err(StoreError::ReaderFloor(
@@ -656,4 +661,276 @@ fn t15_forgotten_post_store_rejection_never_recovers_an_inbox_command() {
     assert_eq!(store.cj.last_seq(), 2);
     assert_eq!(admit(&mut store, &cmd).unwrap(), Accept::Collision);
     assert!(store.command_state(&cmd.command_id).unwrap().is_none());
+}
+
+fn crash_at_first_native_inbox(store: &mut WorkerStore, cmd: &Command) -> u64 {
+    let before = store.inbox.last_seq();
+    store.crash_after = Some(AppendPoint::Inbox);
+    assert!(catch_unwind(AssertUnwindSafe(|| admit(store, cmd))).is_err());
+    assert_eq!(store.inbox.last_seq(), before + 1);
+    assert!(store.command_state(&cmd.command_id).unwrap().is_none());
+    before + 1
+}
+
+fn tear_cj_tail(data: &Path) {
+    let segment = fs::read_dir(data.join("cj"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "log"))
+        .max()
+        .unwrap();
+    let mut file = OpenOptions::new().append(true).open(segment).unwrap();
+    file.write_all(b"torn tail").unwrap();
+    file.sync_all().unwrap();
+}
+
+fn assert_deferred_inbox(store: &WorkerStore, seq: u64, cmd: &Command) {
+    assert!(
+        store.inbox.acked_seq() < seq,
+        "an inbox-only native record was acknowledged before CJ resolution"
+    );
+    let records = store.inbox.read_from(seq, MAX_MESSAGE_BYTES).unwrap();
+    let record = records
+        .first()
+        .expect("deferred inbox record was compacted");
+    assert_eq!(record.seq, seq);
+    assert_eq!(Command::decode(record.payload.as_slice()).unwrap(), *cmd);
+    assert!(
+        store
+            .pilot_marker(&cmd.command_id, cmd.dispatch_attempt)
+            .is_file()
+    );
+    assert!(store.command_state(&cmd.command_id).unwrap().is_none());
+}
+
+#[test]
+fn review_323_torn_cj_resume_preserves_deferred_native_inbox_and_pilot() {
+    let (dir, mut store) = activated();
+    let mut ordinary = native();
+    let Some(command::Kind::GoNativeInput(input)) = ordinary.kind.take() else {
+        unreachable!();
+    };
+    ordinary.command_id = id(30);
+    ordinary.execution_id = id(31);
+    ordinary.kind = Some(command::Kind::DeliverInput(input.input.unwrap()));
+    assert!(matches!(
+        store.accept_command(&ordinary).unwrap(),
+        Accept::Stored { .. }
+    ));
+
+    let cmd = native();
+    let seq = crash_at_first_native_inbox(&mut store, &cmd);
+    drop(store);
+    tear_cj_tail(dir.path());
+
+    for _ in 0..2 {
+        let mut store = WorkerStore::open(dir.path()).unwrap();
+        let pending = store.cj_pending_truncation().unwrap().unwrap();
+        assert_eq!(pending.last_intact_seq, 1);
+        store
+            .mark_terminal(&ordinary.command_id, ordinary.dispatch_attempt)
+            .unwrap();
+        store
+            .forget_receipts(std::slice::from_ref(&ordinary.execution_id), &id(32))
+            .unwrap();
+        store.on_cj_ack(pending.last_intact_seq).unwrap();
+        assert_deferred_inbox(&store, seq, &cmd);
+    }
+
+    let mut store = WorkerStore::open(dir.path()).unwrap();
+    store
+        .resolve_cj_truncation(TruncationDecision::Resume, 1)
+        .unwrap();
+    assert!(store.cj_pending_truncation().unwrap().is_none());
+    assert_eq!(store.cj.last_seq(), 2);
+    assert_eq!(
+        store
+            .inbox_command(&cmd.command_id, cmd.dispatch_attempt)
+            .unwrap(),
+        Some(cmd.clone()),
+    );
+    assert!(
+        store
+            .command_state(&cmd.command_id)
+            .unwrap()
+            .unwrap()
+            .pilot_v1
+    );
+    assert!(
+        !store
+            .pilot_marker(&cmd.command_id, cmd.dispatch_attempt)
+            .exists()
+    );
+    drop(store);
+    let mut store = WorkerStore::open(dir.path()).unwrap();
+    assert_eq!(admit(&mut store, &cmd).unwrap(), Accept::Duplicate);
+    assert_eq!(store.cj.last_seq(), 2);
+}
+
+#[test]
+fn review_323_torn_cj_seal_retains_evidence_and_never_admits_it() {
+    let (dir, mut store) = activated();
+    let cmd = native();
+    let seq = crash_at_first_native_inbox(&mut store, &cmd);
+    drop(store);
+    tear_cj_tail(dir.path());
+
+    let mut store = WorkerStore::open(dir.path()).unwrap();
+    assert!(store.cj_pending_truncation().unwrap().is_some());
+    store
+        .resolve_cj_truncation(TruncationDecision::Seal, 0)
+        .unwrap();
+    assert!(store.cj.is_sealed().is_some());
+    store.mark_terminal(&id(33), 1).unwrap();
+    assert_deferred_inbox(&store, seq, &cmd);
+    assert_eq!(store.cj.last_seq(), 0);
+    assert!(matches!(
+        store.resolve_cj_truncation(TruncationDecision::Resume, 0),
+        Err(StoreError::CjSealed)
+    ));
+    drop(store);
+    assert!(matches!(
+        WorkerStore::open(dir.path()),
+        Err(StoreError::CjSealed)
+    ));
+}
+
+fn set_disk_generation(data: &Path, generation: &str) {
+    fs::write(
+        data.join("hub.toml"),
+        format!("restore_generation = {{ version = 4, uuid = \"{generation}\" }}\n"),
+    )
+    .unwrap();
+}
+
+fn journal_contents(data: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut files = Vec::new();
+    for journal in ["cj", "inbox", "receipts", "ownership"] {
+        for entry in fs::read_dir(data.join(journal)).unwrap() {
+            let path = entry.unwrap().path();
+            files.push((path.clone(), fs::read(path).unwrap()));
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files
+}
+
+fn assert_stale_generation_fenced(data: &Path) {
+    let before = journal_contents(data);
+    set_disk_generation(data, &id(34));
+    let opened = WorkerStore::open(data);
+    let error = opened.as_ref().err().map(ToString::to_string);
+    drop(opened);
+    assert_eq!(
+        journal_contents(data),
+        before,
+        "generation mismatch modified durable evidence before reporting {error:?}"
+    );
+    assert!(
+        error.is_some_and(|error| error.contains("native") && error.contains("restore generation"))
+    );
+    set_disk_generation(data, &id(8));
+}
+
+#[test]
+fn review_323_stale_generation_fences_inbox_only_recovery() {
+    let (dir, mut store) = activated();
+    let cmd = native();
+    crash_at_first_native_inbox(&mut store, &cmd);
+    drop(store);
+    assert_stale_generation_fenced(dir.path());
+    let mut store = WorkerStore::open(dir.path()).unwrap();
+    assert_eq!(store.cj.last_seq(), 1);
+    assert_eq!(admit(&mut store, &cmd).unwrap(), Accept::Duplicate);
+}
+
+#[test]
+fn review_323_stale_generation_fences_a_terminal_native_receipt_without_inbox() {
+    let (dir, mut store) = activated();
+    let cmd = native();
+    assert!(matches!(
+        admit(&mut store, &cmd).unwrap(),
+        Accept::Stored { .. }
+    ));
+    store
+        .mark_terminal(&cmd.command_id, cmd.dispatch_attempt)
+        .unwrap();
+    assert!(store.inbox.first_seq() > store.inbox.last_seq());
+    drop(store);
+    assert_stale_generation_fenced(dir.path());
+    let store = WorkerStore::open(dir.path()).unwrap();
+    assert!(
+        store
+            .command_state(&cmd.command_id)
+            .unwrap()
+            .unwrap()
+            .terminal
+    );
+}
+
+#[test]
+fn review_323_stale_generation_fences_ownership_after_forgetting_its_start() {
+    let (dir, mut store) = activated();
+    let (cmd, owner) = native_start_and_owner();
+    let authorization = store
+        .activate_native_go_local_opt_in(NativeGoLocalOptInAuthorized::for_test())
+        .unwrap()
+        .admission()
+        .unwrap();
+    assert!(matches!(
+        admit(&mut store, &cmd).unwrap(),
+        Accept::Stored { .. }
+    ));
+    store
+        .append_native_ownership_authorized(owner.clone(), authorization)
+        .unwrap();
+    store
+        .mark_terminal(&cmd.command_id, cmd.dispatch_attempt)
+        .unwrap();
+    assert_eq!(
+        store
+            .forget_receipts(std::slice::from_ref(&cmd.execution_id), &id(35))
+            .unwrap(),
+        1
+    );
+    assert!(store.command_state(&cmd.command_id).unwrap().is_none());
+    drop(store);
+    assert_stale_generation_fenced(dir.path());
+    let store = WorkerStore::open(dir.path()).unwrap();
+    assert_eq!(
+        store
+            .ownership()
+            .get(Uuid::parse_str(&cmd.execution_id).unwrap()),
+        Some(&owner)
+    );
+}
+
+#[test]
+fn review_323_live_generation_change_cannot_strand_native_evidence() {
+    let (dir, mut store) = activated();
+    let original = Uuid::parse_str(&id(8)).unwrap();
+    let changed = Uuid::parse_str(&id(34)).unwrap();
+    store.set_restore_generation(changed).unwrap();
+    store.set_restore_generation(original).unwrap();
+
+    let cmd = native();
+    assert!(matches!(
+        admit(&mut store, &cmd).unwrap(),
+        Accept::Stored { .. }
+    ));
+    store
+        .mark_terminal(&cmd.command_id, cmd.dispatch_attempt)
+        .unwrap();
+    let before = fs::read(dir.path().join("hub.toml")).unwrap();
+    assert!(store.set_restore_generation(changed).is_err());
+    assert_eq!(fs::read(dir.path().join("hub.toml")).unwrap(), before);
+    assert_eq!(store.restore_generation().unwrap(), Some(original));
+    assert!(
+        store
+            .command_state(&cmd.command_id)
+            .unwrap()
+            .unwrap()
+            .terminal
+    );
+    store.set_restore_generation(original).unwrap();
 }
