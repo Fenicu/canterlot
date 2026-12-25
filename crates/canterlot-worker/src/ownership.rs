@@ -64,11 +64,20 @@ fn check_native_history(
 ) -> Result<(), StoreError> {
     if let Some(previous) = previous
         && (previous.go_native_binding.is_some() || record.go_native_binding.is_some())
-        && (previous.go_native_binding != record.go_native_binding
-            || previous.conversation_id != record.conversation_id
-            || previous.generation != record.generation)
     {
-        return Err(StoreError::ReaderFloor("native ownership identity changed"));
+        if previous.go_native_binding != record.go_native_binding
+            || previous.conversation_id != record.conversation_id
+            || previous.generation != record.generation
+        {
+            return Err(StoreError::ReaderFloor("native ownership identity changed"));
+        }
+        if previous.phase == OwnershipPhase::Released as i32
+            && record.phase != OwnershipPhase::Released as i32
+        {
+            return Err(StoreError::ReaderFloor(
+                "released native ownership cannot be reopened",
+            ));
+        }
     }
     Ok(())
 }
@@ -146,6 +155,19 @@ impl OwnershipStore {
         record: Ownership,
         _authorization: crate::store::NativeGoAdmissionAuthorized,
     ) -> Result<(), StoreError> {
+        self.append_inner(record, true)
+    }
+
+    pub(crate) fn update_native(&mut self, record: Ownership) -> Result<(), StoreError> {
+        let id = Uuid::parse_str(&record.execution_id)?;
+        if self
+            .get(id)
+            .is_none_or(|previous| previous.go_native_binding.is_none())
+        {
+            return Err(StoreError::ReaderFloor(
+                "native ownership update lacks existing ownership",
+            ));
+        }
         self.append_inner(record, true)
     }
 
@@ -248,6 +270,8 @@ impl OwnershipStore {
             .iter()
             .filter(|(_, record)| {
                 record.phase == OwnershipPhase::Released as i32
+                    // Снимок сохраняет запрет повторного открытия по тому же id.
+                    && record.go_native_binding.is_none()
                     && !record.conversation_id.is_empty()
                     && newest
                         .get(record.conversation_id.as_str())

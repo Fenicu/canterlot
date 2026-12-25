@@ -1001,3 +1001,82 @@ fn g2_313_native_ownership_cannot_resurrect_after_release_and_compaction() {
         ));
     }
 }
+
+#[test]
+fn g2_313_native_attachment_permission_and_closure_survive_reopen() {
+    use canterlot_proto::worker::v1::{
+        AttachmentRef, ContentBlock, InputAcceptanceUnconfirmed, content_block,
+    };
+    let (dir, mut store) = activated();
+    let authorization = store
+        .activate_native_go_local_opt_in(NativeGoLocalOptInAuthorized::for_test())
+        .unwrap()
+        .admission()
+        .unwrap();
+    let mut input = native();
+    let Some(command::Kind::GoNativeInput(go)) = &mut input.kind else {
+        unreachable!()
+    };
+    go.input.as_mut().unwrap().content.push(ContentBlock {
+        block: Some(content_block::Block::Attachment(AttachmentRef {
+            attachment_id: id(31),
+            name: "fixture.txt".into(),
+            mime: "text/plain".into(),
+            size: 1,
+            sha256: "a".repeat(64),
+        })),
+    });
+    let mut no_pilot = input.clone();
+    no_pilot.command_id = id(32);
+    for (command, pilot) in [(&input, true), (&no_pilot, false)] {
+        assert!(matches!(
+            store
+                .accept_native_command_authorized(command, authorization, pilot)
+                .unwrap(),
+            Accept::Stored { .. }
+        ));
+    }
+    drop(store);
+    let mut store = WorkerStore::open(dir.path()).unwrap();
+    assert!(store.attachment_delivery_allowed(&input).unwrap());
+    assert!(!store.attachment_delivery_allowed(&no_pilot).unwrap());
+    let mut stale = input.clone();
+    stale.dispatch_attempt += 1;
+    assert!(!store.attachment_delivery_allowed(&stale).unwrap());
+    store
+        .append_cj_fact(record_body::Body::AcceptanceUnconfirmed(
+            InputAcceptanceUnconfirmed {
+                command_id: input.command_id.clone(),
+                dispatch_attempt: input.dispatch_attempt,
+                reason: "supervisor_died".into(),
+            },
+        ))
+        .unwrap();
+    // Граница между записью исхода в CJ и терминальной квитанцией.
+    assert!(
+        !store
+            .command_state(&input.command_id)
+            .unwrap()
+            .unwrap()
+            .terminal
+    );
+    drop(store);
+    let mut store = WorkerStore::open(dir.path()).unwrap();
+    assert!(
+        store
+            .command_state(&input.command_id)
+            .unwrap()
+            .unwrap()
+            .terminal
+    );
+    assert!(!store.attachment_delivery_allowed(&input).unwrap());
+    assert_eq!(
+        store
+            .accept_native_command_authorized(&stale, authorization, true)
+            .unwrap(),
+        Accept::NativeRetryBlocked {
+            reason: "already_terminal"
+        },
+    );
+    assert_eq!(store.cj.last_seq(), 3);
+}
