@@ -8330,6 +8330,347 @@ mod tests {
         thread.close().await.unwrap();
     }
 
+    fn review_326_attachment() -> ContentBlock {
+        ContentBlock {
+            block: Some(content_block::Block::Attachment(AttachmentRef {
+                attachment_id: Uuid::now_v7().to_string(),
+                name: "fixture.txt".into(),
+                mime: "text/plain".into(),
+                size: 1,
+                sha256: "a".repeat(64),
+                image: false,
+            })),
+        }
+    }
+
+    async fn review_326_replay(manager: &ExecutionManager, actor: &mut Actor, command: &Command) {
+        manager
+            .handle(command.clone(), crate::store::Accept::Duplicate)
+            .await
+            .unwrap();
+        let message = actor
+            .rx
+            .try_recv()
+            .expect("stored command routed to fresh actor");
+        actor.on_msg(message).await.unwrap();
+    }
+
+    async fn review_326_ordinary_attachment(transmitted: bool) {
+        use crate::attachments::{AttachmentSource, ChunkStream};
+        use canterlot_proto::worker::v1::{InputAccepted, InputTransmissionStarted};
+        use std::sync::atomic::AtomicUsize;
+
+        #[derive(Default)]
+        struct MissingAttachment(AtomicUsize);
+
+        #[async_trait::async_trait]
+        impl AttachmentSource for MissingAttachment {
+            async fn open(&self, _id: Uuid, _offset: u64) -> Result<ChunkStream, FetchError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(FetchError::NotFound)
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("store");
+        let mut store = WorkerStore::open(&data).unwrap();
+        let execution = Uuid::now_v7();
+        let input = Command {
+            command_id: Uuid::now_v7().to_string(),
+            dispatch_attempt: 1,
+            execution_id: execution.to_string(),
+            execution_generation: 1,
+            kind: Some(Kind::DeliverInput(DeliverInput {
+                conversation_id: Uuid::now_v7().to_string(),
+                input_id: Uuid::now_v7().to_string(),
+                content: vec![review_326_attachment()],
+                ..Default::default()
+            })),
+        };
+        assert!(matches!(
+            store.accept_command_with_pilot(&input, true).unwrap(),
+            crate::store::Accept::Stored { .. }
+        ));
+        if transmitted {
+            store
+                .append_cj_fact(Body::TransmissionStarted(InputTransmissionStarted {
+                    command_id: input.command_id.clone(),
+                    dispatch_attempt: 1,
+                    ..Default::default()
+                }))
+                .unwrap();
+        }
+        drop(store);
+        let thread = StoreThread::new(WorkerStore::open(&data).unwrap());
+        let (relay, _rx) = mpsc::channel(1);
+        let manager = ExecutionManager::new_with_runtime_dir(
+            ExecutionConfig::default(),
+            thread.client(),
+            relay,
+            Some(root.path().join("runtime")),
+        );
+        let source = Arc::new(MissingAttachment::default());
+        manager.set_attachment_source(Some(source.clone()));
+        let (tx, rx) = mpsc::unbounded_channel();
+        manager.shared.actors.lock().unwrap().insert(execution, tx);
+        let mut actor = Actor::new(manager.shared.clone(), execution, 1, rx);
+        let (actor_end, peer) = tokio::net::UnixStream::pair().unwrap();
+        let (_read, write) = actor_end.into_split();
+        let (_up, up_rx) = mpsc::unbounded_channel();
+        actor.link = Some(Link { write, up_rx });
+        actor.exec_dir = Some(root.path().join("exec"));
+        fs::create_dir(actor.exec_dir.as_ref().unwrap()).unwrap();
+        review_326_replay(&manager, &mut actor, &input).await;
+        if !transmitted {
+            loop {
+                let message = tokio::time::timeout(Duration::from_secs(5), actor.rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let finished = matches!(&message, Msg::FetchFinished { .. });
+                actor.on_msg(message).await.unwrap();
+                if finished {
+                    break;
+                }
+            }
+        }
+        let input_id = input.command_id.clone();
+        let before_outcome = thread.client().call(move |slot| {
+            let store = open(slot)?;
+            Ok((
+                store.command_state(&input_id)?.unwrap().terminal,
+                store.cj_records_from(1, usize::MAX)?.iter().filter(|record|
+                    matches!(record.body.as_ref().and_then(|b| b.body.as_ref()),
+                        Some(Body::CommandRejected(f)) if f.command_id == input_id && f.reason == "attachment_unavailable")
+                ).count(),
+            ))
+        }).await.unwrap();
+        assert_eq!(
+            peer.try_read(&mut [0]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(actor.fetching.is_empty());
+        if transmitted {
+            assert_eq!(source.0.load(Ordering::SeqCst), 0);
+            let journal = Uuid::now_v7();
+            actor.journal_id = Some(journal);
+            actor
+                .on_batch(SjBatch {
+                    journal_id: journal.to_string(),
+                    records: vec![JournalRecord {
+                        seq: 2,
+                        body: Some(RecordBody {
+                            body: Some(Body::InputAccepted(InputAccepted {
+                                command_id: input.command_id.clone(),
+                                dispatch_attempt: 1,
+                                ..Default::default()
+                            })),
+                        }),
+                    }],
+                })
+                .await
+                .unwrap();
+            thread
+                .client()
+                .call(move |slot| {
+                    assert!(
+                        open(slot)?
+                            .command_state(&input.command_id)?
+                            .unwrap()
+                            .terminal
+                    );
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        } else {
+            assert_eq!(source.0.load(Ordering::SeqCst), 1);
+        }
+        drop(actor);
+        manager.shutdown().await;
+        thread.close().await.unwrap();
+        assert_eq!(
+            before_outcome,
+            if transmitted { (false, 0) } else { (true, 1) }
+        );
+    }
+
+    #[tokio::test]
+    async fn review_326_transmitted_ordinary_attachment_waits_for_supervisor_outcome() {
+        review_326_ordinary_attachment(true).await;
+    }
+
+    #[tokio::test]
+    async fn review_326_missing_ordinary_attachment_still_rejects() {
+        review_326_ordinary_attachment(false).await;
+    }
+
+    async fn review_326_managed_cancellation(cancel: bool, torn: bool, newer: bool) {
+        use crate::store::NamedGoLocalOptInAuthorized;
+        use canterlot_proto::worker::v1::{GoInput, GoPricing};
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("store");
+        let mut store = WorkerStore::open(&data).unwrap();
+        store.set_restore_generation(Uuid::now_v7()).unwrap();
+        let release = canterlot_proto::release::ReleaseGates::tests_with_go_execution();
+        let admission = store
+            .activate_named_go_local_opt_in(
+                NamedGoLocalOptInAuthorized::from_release_gate(release).unwrap(),
+            )
+            .unwrap()
+            .admission()
+            .unwrap();
+        let execution = Uuid::now_v7();
+        let mut input = Command {
+            command_id: Uuid::now_v7().to_string(),
+            dispatch_attempt: 1,
+            execution_id: execution.to_string(),
+            execution_generation: 1,
+            kind: Some(Kind::GoInput(GoInput {
+                binding: Some(GoExecutionBinding {
+                    account: "go-primary".into(),
+                    profile_id: Uuid::now_v7().to_string(),
+                    binding_revision: Uuid::now_v7().to_string(),
+                    harness: "opencode".into(),
+                    model: "opencode-go/deepseek-v4.1-flash".into(),
+                    pricing: GoPricing::Paid as i32,
+                }),
+                input: Some(DeliverInput {
+                    conversation_id: Uuid::now_v7().to_string(),
+                    input_id: Uuid::now_v7().to_string(),
+                    content: vec![review_326_attachment()],
+                    ..Default::default()
+                }),
+            })),
+        };
+        assert!(matches!(
+            store
+                .accept_named_command_authorized(&input, admission)
+                .unwrap(),
+            crate::store::Accept::Stored { .. }
+        ));
+        let target = input.command_id.clone();
+        let (kind, outcome) = if cancel {
+            (
+                Kind::CancelInput(CancelInput {
+                    target_command_id: target.clone(),
+                    target_dispatch_attempt: 1,
+                }),
+                Body::CancelWon(InputCancelWon {
+                    command_id: target.clone(),
+                    dispatch_attempt: 1,
+                }),
+            )
+        } else {
+            (
+                Kind::WithdrawInput(WithdrawInput {
+                    target_command_id: target.clone(),
+                    target_dispatch_attempt: 1,
+                }),
+                Body::InputWithdrawn(InputWithdrawn {
+                    command_id: target.clone(),
+                    dispatch_attempt: 1,
+                }),
+            )
+        };
+        let request = Command {
+            command_id: Uuid::now_v7().to_string(),
+            dispatch_attempt: 1,
+            execution_id: execution.to_string(),
+            execution_generation: 1,
+            kind: Some(kind),
+        };
+        let unrelated = Command {
+            command_id: Uuid::now_v7().to_string(),
+            dispatch_attempt: 1,
+            execution_id: execution.to_string(),
+            execution_generation: 1,
+            kind: Some(Kind::StopExecution(Default::default())),
+        };
+        for command in [&request, &unrelated] {
+            assert!(matches!(
+                store.accept_command(command).unwrap(),
+                crate::store::Accept::Stored { .. }
+            ));
+        }
+        if torn {
+            // На этой границе результат уже пережил сбой, а квитанции ещё нет.
+            store.append_cj_fact(outcome.clone()).unwrap();
+        }
+        if newer {
+            input.dispatch_attempt = 2;
+            assert!(matches!(
+                store
+                    .accept_named_command_authorized(&input, admission)
+                    .unwrap(),
+                crate::store::Accept::Redelivered { .. }
+            ));
+        }
+        drop(store);
+        let thread = StoreThread::new(WorkerStore::open(&data).unwrap());
+        let (relay, _rx) = mpsc::channel(1);
+        let manager = ExecutionManager::new_with_runtime_dir(
+            ExecutionConfig::default(),
+            thread.client(),
+            relay,
+            Some(root.path().join("runtime")),
+        );
+        let (tx, rx) = mpsc::unbounded_channel();
+        manager.shared.actors.lock().unwrap().insert(execution, tx);
+        let mut actor = Actor::new(manager.shared.clone(), execution, 1, rx);
+        review_326_replay(&manager, &mut actor, &request).await;
+        let count = thread
+            .client()
+            .call(move |slot| {
+                let store = open(slot)?;
+                assert!(store.command_state(&request.command_id)?.unwrap().terminal);
+                assert!(
+                    !store
+                        .command_state(&unrelated.command_id)?
+                        .unwrap()
+                        .terminal
+                );
+                assert_eq!(store.command_state(&target)?.unwrap().terminal, !newer);
+                Ok(store
+                    .cj_records_from(1, usize::MAX)?
+                    .into_iter()
+                    .filter(|record| {
+                        record.body.as_ref().and_then(|b| b.body.as_ref()) == Some(&outcome)
+                    })
+                    .count())
+            })
+            .await
+            .unwrap();
+        drop(actor);
+        manager.shutdown().await;
+        thread.close().await.unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn review_326_torn_managed_cancel_replays_without_duplicate() {
+        review_326_managed_cancellation(true, true, false).await;
+    }
+
+    #[tokio::test]
+    async fn review_326_torn_managed_withdraw_replays_without_duplicate() {
+        review_326_managed_cancellation(false, true, false).await;
+    }
+
+    #[tokio::test]
+    async fn review_326_first_cancellation_and_withdrawal_still_close_the_target() {
+        for cancel in [true, false] {
+            review_326_managed_cancellation(cancel, false, false).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn review_326_torn_cancellations_do_not_touch_newer_attempts() {
+        for cancel in [true, false] {
+            review_326_managed_cancellation(cancel, true, true).await;
+        }
+    }
+
     #[tokio::test]
     async fn go_native_commands_are_refused_by_route_and_actor_without_ipc_effects() {
         use canterlot_proto::release::ReleaseGates;
