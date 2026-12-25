@@ -1928,9 +1928,7 @@ mod legacy_go_suppression_tests {
 
         async fn poll_report(&self, provider: &str, idle: bool) -> LimitsFetch {
             let _ = self.calls.send((provider.to_owned(), idle));
-            if provider == "claude" {
-                let _guard = self.gate.lock().await;
-            }
+            let _guard = self.gate.lock().await;
             LimitsFetch::default()
         }
 
@@ -2262,6 +2260,53 @@ mod legacy_go_suppression_tests {
             "claude",
             "queued legacy opencode must be dropped when suppression arrives first"
         );
+        stop(worker).await;
+    }
+
+    #[tokio::test]
+    async fn direct_poll_waits_for_legacy_drain() {
+        use canterlot_proto::worker::v1::GoUsagePollFailureCode;
+
+        let (start, _started) = counted_start();
+        let (mut worker, mut calls, gate, mut status) =
+            live_worker_with_start(both_caps(), ReleaseMode::GoUsagePollSeam, Some(start)).await;
+        let hello = next_hello(&mut worker.hub).await;
+        send_status(&worker.hub, "legacy-a", false).await;
+        wait_status(&mut status, false).await;
+
+        let held = gate.lock().await;
+        send_poll(&worker.hub, "opencode", "legacy-a").await;
+        assert_eq!(next_call(&mut calls).await.0, "opencode");
+        send_status(&worker.hub, "legacy-a", true).await;
+        wait_status(&mut status, true).await;
+
+        worker
+            .hub
+            .send(ControlDown {
+                msg: Some(control_down::Msg::GoUsagePoll(GoUsagePoll {
+                    account: "legacy-a".into(),
+                    profile_id: "00000000-0000-4a00-8000-000000000005".into(),
+                    binding_revision: "00000000-0000-4000-8000-000000000006".into(),
+                    attempt: 7,
+                    restore_generation: hello.restore_generation,
+                    connection_id: hello.connection_id,
+                })),
+            })
+            .await;
+        let failure = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let support::Observed::Control(message) = worker.hub.event().await
+                    && let Some(control_up::Msg::GoUsagePollResult(result)) = message.msg
+                    && let Some(failure) = result.failure
+                {
+                    break failure.code;
+                }
+            }
+        })
+        .await
+        .expect("direct poll rejection must arrive while legacy source is still held");
+        assert_eq!(failure, GoUsagePollFailureCode::Busy as i32);
+        drop(held);
         stop(worker).await;
     }
 
