@@ -5162,3 +5162,5 @@ mod named_go_assignment_red {
         }
     }
 }
+
+mod native;
