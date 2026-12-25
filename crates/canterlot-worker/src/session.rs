@@ -816,7 +816,9 @@ impl StoreError {
             Self::Metadata(_) => StoreErrorKind::Metadata,
             Self::EncodeMetadata(_) => StoreErrorKind::EncodeMetadata,
             Self::MetadataUtf8(_) => StoreErrorKind::MetadataUtf8,
-            Self::ReaderFloor(_) | Self::ReaderFloorBlocked => StoreErrorKind::Metadata,
+            Self::ReaderFloor(_)
+            | Self::ReaderFloorBlocked
+            | Self::NativeRestoreGenerationMismatch => StoreErrorKind::Metadata,
         }
     }
 }

@@ -1342,7 +1342,7 @@ mod named_go_assignment_red {
     use crate::store::{
         Accept, CommandState, NamedAssignmentV1, NamedBindingV1, NamedCommandKindV1,
         NamedGoAdmissionAuthorized, NamedGoLocalOptInAuthorized, NamedGoLocalOptInDeferral,
-        NamedGoLocalOptInOutcome, ReaderFloorLevel, ReceiptClass, ReceiptEntry, ReceiptIdentityV1,
+        NamedGoLocalOptInOutcome, ReaderFloorLevel, ReceiptClass, ReceiptEntry, ReceiptIdentity,
         StoreError, WorkerStore, open_journal, receipt_id,
     };
     use canterlot_journal::{Journal, JournalId, JournalOptions, TruncationDecision};
@@ -2986,10 +2986,10 @@ mod named_go_assignment_red {
     fn receipt_for(
         command_id: &str,
         attempt: u32,
-        identity: Option<ReceiptIdentityV1>,
+        identity: Option<ReceiptIdentity>,
     ) -> ReceiptEntry {
         let execution_id = match &identity {
-            Some(ReceiptIdentityV1::Named(assignment)) => Some(assignment.execution_id.clone()),
+            Some(ReceiptIdentity::Named(assignment)) => Some(assignment.execution_id.clone()),
             _ => None,
         };
         ReceiptEntry {
@@ -3080,7 +3080,7 @@ mod named_go_assignment_red {
                         &receipt_for(
                             &command_id,
                             4,
-                            Some(ReceiptIdentityV1::Named(Box::new(changed))),
+                            Some(ReceiptIdentity::Named(Box::new(changed))),
                         ),
                     );
                 }
@@ -3095,7 +3095,7 @@ mod named_go_assignment_red {
                         &receipt_for(
                             &command_id,
                             2,
-                            Some(ReceiptIdentityV1::Named(Box::new(assignment(&execution)))),
+                            Some(ReceiptIdentity::Named(Box::new(assignment(&execution)))),
                         ),
                     );
                 }
@@ -3105,7 +3105,7 @@ mod named_go_assignment_red {
                     let mut entry = receipt_for(
                         &command_id,
                         3,
-                        Some(ReceiptIdentityV1::Named(Box::new(changed))),
+                        Some(ReceiptIdentity::Named(Box::new(changed))),
                     );
                     entry.inbox_seq = Some(1);
                     append_receipt_record(&mut store, &entry);
@@ -3207,7 +3207,7 @@ mod named_go_assignment_red {
             let mut entry = receipt_for(
                 &id(511),
                 1,
-                Some(ReceiptIdentityV1::Named(Box::new(assignment("not-a-uuid")))),
+                Some(ReceiptIdentity::Named(Box::new(assignment("not-a-uuid")))),
             );
             entry.execution_id = Some("not-a-uuid".into());
             entry
@@ -3216,7 +3216,7 @@ mod named_go_assignment_red {
             let mut entry = receipt_for(
                 &id(512),
                 1,
-                Some(ReceiptIdentityV1::Named(Box::new(assignment(&id(513))))),
+                Some(ReceiptIdentity::Named(Box::new(assignment(&id(513))))),
             );
             entry.execution_id = Some(id(514));
             entry
@@ -3226,17 +3226,17 @@ mod named_go_assignment_red {
             receipt_for(
                 &id(515),
                 1,
-                Some(ReceiptIdentityV1::Rejected(NamedCommandKindV1::Input)),
+                Some(ReceiptIdentity::Rejected(NamedCommandKindV1::Input)),
             ),
         ));
         invalid_entries.push(("blocked_not_forgotten", {
-            receipt_for(&id(516), 1, Some(ReceiptIdentityV1::Blocked))
+            receipt_for(&id(516), 1, Some(ReceiptIdentity::Blocked))
         }));
         invalid_entries.push(("untrusted_rejection_reason", {
             let mut entry = receipt_for(
                 &id(517),
                 1,
-                Some(ReceiptIdentityV1::Rejected(NamedCommandKindV1::Input)),
+                Some(ReceiptIdentity::Rejected(NamedCommandKindV1::Input)),
             );
             entry.class = ReceiptClass::Rejected;
             entry.terminal = true;
@@ -4126,7 +4126,7 @@ mod named_go_assignment_red {
         let entry = store.forgotten.get(command_id).expect("blocked tombstone");
         assert!(entry.forgotten);
         assert_eq!(entry.attempt, attempt);
-        assert_eq!(entry.identity, Some(ReceiptIdentityV1::Blocked));
+        assert_eq!(entry.identity, Some(ReceiptIdentity::Blocked));
         let forbidden = minimal_tombstone_forbidden(execution);
         let refs: Vec<&str> = forbidden.iter().map(String::as_str).collect();
         assert_minimal_named_tombstone(store, command_id, &refs);
@@ -5162,3 +5162,5 @@ mod named_go_assignment_red {
         }
     }
 }
+
+mod native;

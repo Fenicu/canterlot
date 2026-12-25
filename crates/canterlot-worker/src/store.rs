@@ -11,8 +11,8 @@ use canterlot_proto::limits::{self, LimitError, MAX_MESSAGE_BYTES};
 use canterlot_proto::release::ReleaseGates;
 use canterlot_proto::worker::ipc::OwnershipPhase;
 use canterlot_proto::worker::v1::{
-    Command, CommandRejected, CommandStored, GoExecutionBinding, JournalCursor, JournalRecord,
-    RecordBody, command, record_body,
+    Command, CommandRejected, CommandStored, GoExecutionBinding, GoNativeExecutionBinding,
+    JournalCursor, JournalRecord, RecordBody, command, record_body,
 };
 use prost::Message;
 use serde::de::{MapAccess, Visitor};
@@ -22,6 +22,9 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::ownership::OwnershipStore;
+
+mod native;
+use native::{NATIVE_IDENTITY_VERSION, NativeAssignment, NativeCommandKind};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Accept {
@@ -34,6 +37,9 @@ pub enum Accept {
     Duplicate,
     Stale,
     DroppedInvalidId,
+    NativeRetryBlocked {
+        reason: &'static str,
+    },
     Rejected {
         cj_seq: u64,
         reason: &'static str,
@@ -124,6 +130,44 @@ impl NamedGoLocalOptIn {
     }
 }
 
+/// Исключительная аренда выдачи должна оставаться закрытой до записи обоих
+/// свидетельств. В этом срезе разрешение создаёт только тестовый шов.
+#[doc(hidden)]
+pub struct NativeGoLocalOptInAuthorized {
+    _issuance: tokio::sync::OwnedRwLockWriteGuard<()>,
+}
+
+impl NativeGoLocalOptInAuthorized {
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self {
+            _issuance: std::sync::Arc::new(tokio::sync::RwLock::new(()))
+                .try_write_owned()
+                .unwrap(),
+        }
+    }
+}
+
+/// Допуск относится к одному журналу и поколению восстановления.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct NativeGoAdmissionAuthorized {
+    journal: JournalId,
+    restore_generation: Uuid,
+}
+
+#[doc(hidden)]
+pub struct NativeGoLocalOptIn {
+    pub outcome: NamedGoLocalOptInOutcome,
+    admission: Option<NativeGoAdmissionAuthorized>,
+}
+
+impl NativeGoLocalOptIn {
+    pub fn admission(&self) -> Option<NativeGoAdmissionAuthorized> {
+        self.admission
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum StoreError {
     #[error("insecure_data_dir")]
@@ -156,6 +200,22 @@ pub enum StoreError {
     ReaderFloor(&'static str),
     #[error("reader floor transition is blocked by a rollback in progress")]
     ReaderFloorBlocked,
+    #[error("native evidence does not match the store restore generation")]
+    NativeRestoreGenerationMismatch,
+}
+
+pub(crate) fn check_native_restore_generation(
+    binding: &GoNativeExecutionBinding,
+    generation: Option<Uuid>,
+) -> Result<(), StoreError> {
+    if Uuid::parse_str(&binding.restore_generation)
+        .ok()
+        .is_some_and(|pinned| Some(pinned) == generation)
+    {
+        Ok(())
+    } else {
+        Err(StoreError::NativeRestoreGenerationMismatch)
+    }
 }
 
 impl StoreError {
@@ -215,13 +275,15 @@ struct NamedAssignmentV1 {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum ReceiptIdentityV1 {
+enum ReceiptIdentity {
     Named(Box<NamedAssignmentV1>),
     Rejected(NamedCommandKindV1),
+    Native(Box<NativeAssignment>),
+    NativeRejected(NativeCommandKind),
     Blocked,
 }
 
-impl ReceiptIdentityV1 {
+impl ReceiptIdentity {
     fn from_assignment(assignment: &NamedAssignmentV1) -> Self {
         Self::Named(Box::new(assignment.clone()))
     }
@@ -241,8 +303,26 @@ impl ReceiptIdentityV1 {
     fn validate(&self) -> Result<(), StoreError> {
         match self {
             Self::Named(assignment) if valid_named_assignment(assignment.as_ref()) => Ok(()),
-            Self::Rejected(_) | Self::Blocked => Ok(()),
+            Self::Rejected(_) | Self::NativeRejected(_) | Self::Blocked => Ok(()),
+            Self::Native(assignment) if assignment.valid() => Ok(()),
+            Self::Native(_) => Err(StoreError::ReaderFloor("invalid native receipt identity")),
             Self::Named(_) => Err(StoreError::ReaderFloor("invalid named receipt identity")),
+        }
+    }
+
+    fn is_native(&self) -> bool {
+        matches!(self, Self::Native(_) | Self::NativeRejected(_))
+    }
+
+    fn is_assignment(&self) -> bool {
+        matches!(self, Self::Named(_) | Self::Native(_))
+    }
+
+    fn valid_rejection_reason(&self, reason: &str) -> bool {
+        if self.is_native() {
+            canterlot_proto::go_native_execution::valid_native_rejection_reason(reason)
+        } else {
+            valid_named_rejection_reason(reason)
         }
     }
 
@@ -251,14 +331,31 @@ impl ReceiptIdentityV1 {
     }
 }
 
-impl Serialize for ReceiptIdentityV1 {
+impl Serialize for ReceiptIdentity {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
         let mut map = serializer.serialize_map(None)?;
-        map.serialize_entry("version", &RECEIPT_IDENTITY_VERSION)?;
+        let version = if self.is_native() {
+            NATIVE_IDENTITY_VERSION
+        } else {
+            i64::from(RECEIPT_IDENTITY_VERSION)
+        };
+        map.serialize_entry("version", &version)?;
         match self {
+            Self::Native(assignment) => {
+                map.serialize_entry("type", "native")?;
+                let fields = toml::Table::try_from(assignment.as_ref())
+                    .map_err(serde::ser::Error::custom)?;
+                for (key, value) in fields {
+                    map.serialize_entry(&key, &value)?;
+                }
+            }
+            Self::NativeRejected(kind) => {
+                map.serialize_entry("type", "native_rejected")?;
+                map.serialize_entry("kind", kind)?;
+            }
             Self::Named(assignment) => {
                 map.serialize_entry("type", "named")?;
                 map.serialize_entry("kind", assignment.kind.name())?;
@@ -290,14 +387,14 @@ impl Serialize for ReceiptIdentityV1 {
     }
 }
 
-impl<'de> Deserialize<'de> for ReceiptIdentityV1 {
+impl<'de> Deserialize<'de> for ReceiptIdentity {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
     {
         struct IdentityVisitor;
         impl<'de> Visitor<'de> for IdentityVisitor {
-            type Value = ReceiptIdentityV1;
+            type Value = ReceiptIdentity;
 
             fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 formatter.write_str("a versioned named receipt identity")
@@ -357,8 +454,11 @@ fn take_identity_integer(
 
 fn parse_receipt_identity_fields(
     mut fields: BTreeMap<String, toml::Value>,
-) -> Result<ReceiptIdentityV1, String> {
+) -> Result<ReceiptIdentity, String> {
     let version = take_identity_integer(&mut fields, "version")?;
+    if version == NATIVE_IDENTITY_VERSION {
+        return native::parse_identity(fields);
+    }
     if version != i64::from(RECEIPT_IDENTITY_VERSION) {
         return Err("unsupported named receipt identity version".into());
     }
@@ -385,7 +485,7 @@ fn parse_receipt_identity_fields(
                 model: take_identity_string(&mut fields, "model")?,
                 pricing,
             };
-            ReceiptIdentityV1::Named(Box::new(NamedAssignmentV1 {
+            ReceiptIdentity::Named(Box::new(NamedAssignmentV1 {
                 kind,
                 execution_id,
                 execution_generation,
@@ -398,9 +498,9 @@ fn parse_receipt_identity_fields(
         "rejected" => {
             let kind = NamedCommandKindV1::parse(&take_identity_string(&mut fields, "kind")?)
                 .ok_or_else(|| "invalid named receipt kind".to_owned())?;
-            ReceiptIdentityV1::Rejected(kind)
+            ReceiptIdentity::Rejected(kind)
         }
-        "blocked" => ReceiptIdentityV1::Blocked,
+        "blocked" => ReceiptIdentity::Blocked,
         _ => return Err("unknown named receipt identity type".into()),
     };
     if !fields.is_empty() {
@@ -464,7 +564,7 @@ struct ReceiptEntry {
     /// Версионированная неизменяемая привязка именованной операции. У прежних
     /// квитанций поля нет; отсутствие само по себе не делает запись именованной.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    identity: Option<ReceiptIdentityV1>,
+    identity: Option<ReceiptIdentity>,
     /// Именованный отказ записан в журнал квитанций до CJ; при сверке
     /// недостающий факт CJ дописывается один раз, а затем флаг снимается.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -608,15 +708,18 @@ fn valid_named_assignment(assignment: &NamedAssignmentV1) -> bool {
 }
 
 fn validate_receipt_entry(entry: &ReceiptEntry) -> Result<(), StoreError> {
-    if entry.pending_rejection {
+    let valid_reason = |reason: &str| {
+        entry
+            .identity
+            .as_ref()
+            .is_some_and(|identity| identity.valid_rejection_reason(reason))
+    };
+    let native_rejected = matches!(entry.identity, Some(ReceiptIdentity::NativeRejected(_)));
+    if entry.pending_rejection || native_rejected {
         if !matches!(entry.class, ReceiptClass::Rejected) || entry.forgotten || !entry.terminal {
             return Err(StoreError::ReaderFloor("invalid pending named rejection"));
         }
-        if !entry
-            .rejection_reason
-            .as_deref()
-            .is_some_and(valid_named_rejection_reason)
-        {
+        if !entry.rejection_reason.as_deref().is_some_and(valid_reason) {
             return Err(StoreError::ReaderFloor("invalid named rejection reason"));
         }
     } else if entry.rejection_reason.is_some() {
@@ -628,10 +731,13 @@ fn validate_receipt_entry(entry: &ReceiptEntry) -> Result<(), StoreError> {
         ));
     }
     if let Some(reason) = &entry.post_store_rejection
-        && (!valid_named_rejection_reason(reason)
+        && (!valid_reason(reason)
             || !entry.terminal
             || !matches!(entry.class, ReceiptClass::Stored)
-            || !matches!(entry.identity, Some(ReceiptIdentityV1::Named(_)))
+            || !entry
+                .identity
+                .as_ref()
+                .is_some_and(ReceiptIdentity::is_assignment)
             || entry.forgotten
             || entry.transmitted)
     {
@@ -645,7 +751,7 @@ fn validate_receipt_entry(entry: &ReceiptEntry) -> Result<(), StoreError> {
             return Err(StoreError::ReaderFloor("invalid named receipt command id"));
         }
         match identity {
-            ReceiptIdentityV1::Named(assignment) => {
+            ReceiptIdentity::Named(assignment) => {
                 if entry.forgotten
                     || entry.execution_id.as_deref() != Some(assignment.execution_id.as_str())
                     || entry.attempt == 0
@@ -657,7 +763,18 @@ fn validate_receipt_entry(entry: &ReceiptEntry) -> Result<(), StoreError> {
                     return Err(StoreError::ReaderFloor("named rejection is not terminal"));
                 }
             }
-            ReceiptIdentityV1::Rejected(_) => {
+            ReceiptIdentity::Native(assignment) => {
+                if entry.forgotten
+                    || entry.class != ReceiptClass::Stored
+                    || entry.execution_id.as_deref() != Some(assignment.execution_id.as_str())
+                    || entry.attempt == 0
+                    || i32::try_from(entry.attempt).is_err()
+                    || entry.inbox_seq.is_none()
+                {
+                    return Err(StoreError::ReaderFloor("invalid native receipt entry"));
+                }
+            }
+            ReceiptIdentity::Rejected(_) | ReceiptIdentity::NativeRejected(_) => {
                 if entry.forgotten
                     || !matches!(entry.class, ReceiptClass::Rejected)
                     || !entry.terminal
@@ -669,7 +786,7 @@ fn validate_receipt_entry(entry: &ReceiptEntry) -> Result<(), StoreError> {
                     return Err(StoreError::ReaderFloor("invalid named rejection receipt"));
                 }
             }
-            ReceiptIdentityV1::Blocked => {
+            ReceiptIdentity::Blocked => {
                 if !entry.forgotten
                     || !matches!(entry.class, ReceiptClass::Stored)
                     || !entry.terminal
@@ -698,7 +815,7 @@ fn validate_receipt_entry(entry: &ReceiptEntry) -> Result<(), StoreError> {
     } else if entry
         .identity
         .as_ref()
-        .is_some_and(ReceiptIdentityV1::is_blocked)
+        .is_some_and(ReceiptIdentity::is_blocked)
     {
         return Err(StoreError::ReaderFloor(
             "blocked tombstone is not forgotten",
@@ -726,9 +843,20 @@ fn validate_receipt_transition(
     if next.attempt < previous.attempt {
         return Err(StoreError::ReaderFloor("named receipt attempt regressed"));
     }
+    if previous_identity.is_native()
+        && next.attempt > previous.attempt
+        && (previous.terminal || previous.transmitted)
+    {
+        return Err(StoreError::ReaderFloor(
+            "closed native receipt attempt advanced",
+        ));
+    }
+    if previous_identity.is_native() && previous.rejection_reason != next.rejection_reason {
+        return Err(StoreError::ReaderFloor("native rejection proof changed"));
+    }
     if matches!(
         previous_identity,
-        ReceiptIdentityV1::Rejected(_) | ReceiptIdentityV1::Blocked
+        ReceiptIdentity::Rejected(_) | ReceiptIdentity::Blocked
     ) && next.attempt != previous.attempt
     {
         return Err(StoreError::ReaderFloor(
@@ -831,6 +959,8 @@ pub enum ReceiptClass {
 const READER_FLOOR_VERSION: u32 = 2;
 /// Версия барьера чтения для именованных данных Go.
 const READER_FLOOR_THREE_VERSION: u32 = 3;
+/// Версия барьера для нативных квитанций и владений Go.
+const READER_FLOOR_FOUR_VERSION: u32 = 4;
 /// Основной барьер от старого читателя; второе свидетельство только доказывает,
 /// что при пропавшем или повреждённом `hub.toml` это не чистый первый запуск.
 const READER_FLOOR_WITNESS: &str = ".bound-reader-floor.toml";
@@ -843,6 +973,7 @@ enum ReaderFloorLevel {
     Legacy,
     V2,
     V3,
+    V4,
 }
 
 impl ReaderFloorLevel {
@@ -850,6 +981,7 @@ impl ReaderFloorLevel {
         match version {
             READER_FLOOR_VERSION => Some(Self::V2),
             READER_FLOOR_THREE_VERSION => Some(Self::V3),
+            READER_FLOOR_FOUR_VERSION => Some(Self::V4),
             _ => None,
         }
     }
@@ -859,6 +991,7 @@ impl ReaderFloorLevel {
             Self::Legacy => None,
             Self::V2 => Some(READER_FLOOR_VERSION),
             Self::V3 => Some(READER_FLOOR_THREE_VERSION),
+            Self::V4 => Some(READER_FLOOR_FOUR_VERSION),
         }
     }
 }
@@ -936,6 +1069,8 @@ pub struct WorkerStore {
     index: HashMap<String, ReceiptEntry>,
     /// Надгробия удалённых квитанций; живут, пока `CJ` или inbox ещё помнят команду.
     forgotten: HashMap<String, ReceiptEntry>,
+    // Пока CJ не сверен, запись inbox без квитанции уже занимает ID команды.
+    deferred_native: HashSet<String>,
     hub: HubState,
     cancelled_starts: HashSet<Uuid>,
     #[cfg(test)]
@@ -1036,13 +1171,22 @@ impl WorkerStore {
                 return Err(StoreError::LocalSealed(name));
             }
         }
-        let ownership = OwnershipStore::open(&data_dir.join("ownership"))?;
+        let disk = load_hub_state(data_dir)?;
+        let native_readable =
+            disk.hub.floor == ReaderFloorLevel::V4 && disk.witness == Some(ReaderFloorLevel::V4);
+        let native_generation = if native_readable {
+            disk.hub.restore_generation
+        } else {
+            None
+        };
+        let ownership =
+            OwnershipStore::open_with_native(&data_dir.join("ownership"), native_generation)?;
         let cancelled_starts = match fs::read_to_string(data_dir.join("cancelled_starts.toml")) {
             Ok(text) => toml::from_str::<CancelledStarts>(&text)?.executions,
             Err(error) if error.kind() == io::ErrorKind::NotFound => HashSet::new(),
             Err(error) => return Err(error.into()),
         };
-        let hub = load_hub_state(data_dir)?.hub;
+        let hub = disk.hub;
         let mut store = Self {
             #[cfg(feature = "fault-injection")]
             probe,
@@ -1065,6 +1209,7 @@ impl WorkerStore {
             ownership,
             index: HashMap::new(),
             forgotten: HashMap::new(),
+            deferred_native: HashSet::new(),
             hub,
             cancelled_starts,
             #[cfg(test)]
@@ -1074,27 +1219,44 @@ impl WorkerStore {
         };
         #[cfg(feature = "fault-injection")]
         store.ownership.set_probe(store.probe.clone());
-        store.reconcile()?;
+        store.reconcile(false)?;
         Ok(store)
     }
 
-    fn reconcile(&mut self) -> Result<(), StoreError> {
+    fn reconcile(&mut self, resume_cj: bool) -> Result<(), StoreError> {
+        let _lock = if self.hub.floor == ReaderFloorLevel::V4 {
+            Some(self.lock_data_dir()?)
+        } else {
+            None
+        };
         let disk = load_hub_state(&self.data_dir)?;
 
         let mut receipt_history: HashMap<String, ReceiptEntry> = HashMap::new();
         let mut receipt_classes: HashMap<(String, u32), ReceiptClass> = HashMap::new();
         let mut post_store_rejections: HashMap<(String, u32), String> = HashMap::new();
         let mut has_named_evidence = false;
+        let mut native_commands = HashSet::new();
+        let mut native_rejections = HashMap::new();
         let mut from_seq = self.receipts.first_seq();
         while from_seq <= self.receipts.last_seq() {
             for record in self.receipts.read_from(from_seq, MAX_MESSAGE_BYTES)? {
                 let entry: ReceiptEntry = toml::from_str(std::str::from_utf8(&record.payload)?)?;
                 validate_receipt_entry(&entry)?;
+                if let Some(ReceiptIdentity::Native(assignment)) = &entry.identity {
+                    assignment.check_restore_generation(disk.hub.restore_generation)?;
+                }
                 if let Some(previous) = receipt_history.get(&entry.command_id) {
                     validate_receipt_transition(previous, &entry)?;
                 }
-                if entry.identity.is_some() {
+                if let Some(identity) = &entry.identity {
                     has_named_evidence = true;
+                    if identity.is_native() {
+                        native_commands.insert(entry.command_id.clone());
+                        if let Some(reason) = &entry.rejection_reason {
+                            native_rejections
+                                .insert((entry.command_id.clone(), entry.attempt), reason.clone());
+                        }
+                    }
                 }
                 receipt_classes.insert((entry.command_id.clone(), entry.attempt), entry.class);
                 if let Some(reason) = &entry.post_store_rejection {
@@ -1125,7 +1287,7 @@ impl WorkerStore {
         let validation_from = self
             .index
             .values()
-            .filter(|entry| self.hub.floor == ReaderFloorLevel::V3 || entry.identity.is_some())
+            .filter(|entry| self.hub.floor >= ReaderFloorLevel::V3 || entry.identity.is_some())
             .filter_map(|entry| entry.inbox_seq)
             .min();
         if let Some(seq) = validation_from {
@@ -1135,12 +1297,17 @@ impl WorkerStore {
         let mut all_inbox = Vec::new();
         let mut inbox_seqs = HashMap::new();
         let mut inbox_executions = HashMap::new();
-        let mut inbox_identities: HashMap<(String, u32), Option<ReceiptIdentityV1>> =
-            HashMap::new();
+        let mut inbox_identities: HashMap<(String, u32), Option<ReceiptIdentity>> = HashMap::new();
         let mut inbox_commands: HashMap<(String, u32), (u64, Command)> = HashMap::new();
-        let mut inbox_by_command: HashMap<String, Vec<(u32, Option<ReceiptIdentityV1>)>> =
+        let mut inbox_by_command: HashMap<String, Vec<(u32, Option<ReceiptIdentity>)>> =
             HashMap::new();
-        let mut from_seq = recovery_from;
+        // Даже уже подтверждённый хвост может содержать доказательство,
+        // противоречащее квитанции или барьеру. Сверяем его до любых починок.
+        let mut from_seq = if self.hub.floor == ReaderFloorLevel::V4 {
+            self.inbox.first_seq()
+        } else {
+            recovery_from
+        };
         while from_seq <= self.inbox.last_seq() {
             for record in self.inbox.read_from(from_seq, MAX_MESSAGE_BYTES)? {
                 from_seq = record.seq + 1;
@@ -1155,7 +1322,14 @@ impl WorkerStore {
                     let Some(assignment) = named_assignment_from_command(&cmd) else {
                         return Err(StoreError::ReaderFloor("invalid named command evidence"));
                     };
-                    Some(ReceiptIdentityV1::from_assignment(&assignment))
+                    Some(ReceiptIdentity::from_assignment(&assignment))
+                } else if let Some(kind) = NativeCommandKind::from_command(&cmd) {
+                    let Some(assignment) = NativeAssignment::from_command(&cmd, kind) else {
+                        return Err(StoreError::ReaderFloor("invalid native command evidence"));
+                    };
+                    assignment.check_restore_generation(disk.hub.restore_generation)?;
+                    native_commands.insert(command_id.clone());
+                    Some(ReceiptIdentity::Native(Box::new(assignment)))
                 } else {
                     None
                 };
@@ -1167,15 +1341,7 @@ impl WorkerStore {
                 }
                 if let Some(previous_identities) = inbox_by_command.get(&command_id) {
                     for (_, previous_identity) in previous_identities {
-                        let consistent = match (previous_identity, &identity) {
-                            (None, None) => true,
-                            (
-                                Some(ReceiptIdentityV1::Named(previous)),
-                                Some(ReceiptIdentityV1::Named(next)),
-                            ) => previous == next,
-                            _ => false,
-                        };
-                        if !consistent {
+                        if previous_identity != &identity {
                             return Err(StoreError::ReaderFloor(
                                 "contradictory inbox command formats",
                             ));
@@ -1210,42 +1376,44 @@ impl WorkerStore {
                         .get(command_id)
                         .and_then(|entry| entry.identity.as_ref())
                 });
-            match receipt_identity {
-                Some(ReceiptIdentityV1::Named(current)) => {
-                    for (_, identity) in entries {
-                        match identity {
-                            Some(ReceiptIdentityV1::Named(incoming)) if incoming == current => {}
-                            _ => {
-                                return Err(StoreError::ReaderFloor(
-                                    "named receipt contradicts inbox evidence",
-                                ));
-                            }
+            for (attempt, identity) in entries {
+                let consistent = match receipt_identity {
+                    Some(ReceiptIdentity::Blocked) => identity
+                        .as_ref()
+                        .is_some_and(ReceiptIdentity::is_assignment),
+                    Some(current) => current.is_assignment() && identity.as_ref() == Some(current),
+                    None => identity.is_none(),
+                };
+                if !consistent {
+                    return Err(StoreError::ReaderFloor(match receipt_identity {
+                        Some(ReceiptIdentity::Blocked) => {
+                            "blocked tombstone contradicts inbox evidence"
                         }
-                    }
+                        Some(_) => "named receipt contradicts inbox evidence",
+                        None => "legacy receipt contradicts named inbox evidence",
+                    }));
                 }
-                Some(ReceiptIdentityV1::Rejected(_)) => {
+                if let Some(entry) = self.index.get(command_id)
+                    && receipt_identity.is_some_and(ReceiptIdentity::is_native)
+                    && *attempt > entry.attempt
+                    && (entry.terminal || entry.transmitted)
+                {
                     return Err(StoreError::ReaderFloor(
-                        "named receipt contradicts inbox evidence",
+                        "closed native receipt contradicts inbox attempt",
                     ));
                 }
-                Some(ReceiptIdentityV1::Blocked) => {
-                    for (_, identity) in entries {
-                        if !matches!(identity, Some(ReceiptIdentityV1::Named(_))) {
-                            return Err(StoreError::ReaderFloor(
-                                "blocked tombstone contradicts inbox evidence",
-                            ));
-                        }
-                    }
-                }
-                None => {
-                    for (_, identity) in entries {
-                        if identity.is_some() {
-                            return Err(StoreError::ReaderFloor(
-                                "legacy receipt contradicts named inbox evidence",
-                            ));
-                        }
-                    }
-                }
+            }
+        }
+
+        for entry in self.index.values().filter(|entry| {
+            matches!(entry.identity, Some(ReceiptIdentity::Native(_))) && !entry.terminal
+        }) {
+            if inbox_seqs.get(&(entry.command_id.clone(), entry.attempt))
+                != entry.inbox_seq.as_ref()
+            {
+                return Err(StoreError::ReaderFloor(
+                    "native receipt lacks its inbox record",
+                ));
             }
         }
 
@@ -1255,6 +1423,7 @@ impl WorkerStore {
         let mut rejected_facts: HashMap<(String, u32), String> = HashMap::new();
         let mut cj_fact_ids = HashSet::new();
         let mut transmitted = HashSet::new();
+        let mut native_transmissions = Vec::new();
         let mut cancelled_starts = Vec::new();
         let mut owner_lost = Vec::new();
         let mut from_seq = self.cj.first_seq();
@@ -1320,34 +1489,51 @@ impl WorkerStore {
                         }
                     }
                     Some(record_body::Body::TransmissionStarted(fact)) => {
-                        transmitted.insert(receipt_id(&fact.command_id));
+                        let command_id = receipt_id(&fact.command_id);
+                        if native_commands.contains(&command_id) {
+                            native_transmissions.push((command_id.clone(), fact.dispatch_attempt));
+                        }
+                        transmitted.insert(command_id);
                     }
                     _ => {}
                 }
             }
         }
 
-        let command_has_named_evidence = |command_id: &str,
-                                          index: &HashMap<String, ReceiptEntry>,
-                                          forgotten: &HashMap<String, ReceiptEntry>,
-                                          inbox_by_command: &HashMap<
-            String,
-            Vec<(u32, Option<ReceiptIdentityV1>)>,
-        >| {
-            let receipt_named = index
+        for (command_id, attempt) in &native_transmissions {
+            if self.forgotten.contains_key(command_id) {
+                continue;
+            }
+            self.check_native_transmission(command_id, *attempt)?;
+            if inbox_by_command
                 .get(command_id)
-                .and_then(|entry| entry.identity.as_ref())
-                .or_else(|| {
-                    forgotten
-                        .get(command_id)
-                        .and_then(|entry| entry.identity.as_ref())
-                })
-                .is_some();
-            let inbox_named = inbox_by_command
-                .get(command_id)
-                .is_some_and(|entries| entries.iter().any(|(_, identity)| identity.is_some()));
-            receipt_named || inbox_named
-        };
+                .is_some_and(|entries| entries.iter().any(|(incoming, _)| incoming > attempt))
+            {
+                return Err(StoreError::ReaderFloor(
+                    "native inbox attempt advanced after transmission",
+                ));
+            }
+        }
+
+        let command_has_named_evidence =
+            |command_id: &str,
+             index: &HashMap<String, ReceiptEntry>,
+             forgotten: &HashMap<String, ReceiptEntry>,
+             inbox_by_command: &HashMap<String, Vec<(u32, Option<ReceiptIdentity>)>>| {
+                let receipt_named = index
+                    .get(command_id)
+                    .and_then(|entry| entry.identity.as_ref())
+                    .or_else(|| {
+                        forgotten
+                            .get(command_id)
+                            .and_then(|entry| entry.identity.as_ref())
+                    })
+                    .is_some();
+                let inbox_named = inbox_by_command
+                    .get(command_id)
+                    .is_some_and(|entries| entries.iter().any(|(_, identity)| identity.is_some()));
+                receipt_named || inbox_named
+            };
 
         for key in &mixed_fact_keys {
             let named =
@@ -1357,7 +1543,11 @@ impl WorkerStore {
             let marked_post_store_rejection = post_store_rejections
                 .get(key)
                 .is_some_and(|reason| rejected_facts.get(key) == Some(reason));
-            if !legacy_stored_receipt && !marked_post_store_rejection {
+            let blocked = self.hub.floor == ReaderFloorLevel::V4
+                && self
+                    .known_identity(&key.0)
+                    .is_some_and(ReceiptIdentity::is_blocked);
+            if !legacy_stored_receipt && !marked_post_store_rejection && !blocked {
                 return Err(StoreError::ReaderFloor(
                     "mixed stored and rejected CJ facts",
                 ));
@@ -1369,9 +1559,24 @@ impl WorkerStore {
                 &self.index,
                 &self.forgotten,
                 &inbox_by_command,
-            ) && !valid_named_rejection_reason(reason)
+            ) && !if native_commands.contains(command_id)
+                || (self.hub.floor == ReaderFloorLevel::V4
+                    && self
+                        .known_identity(command_id)
+                        .is_some_and(ReceiptIdentity::is_blocked))
             {
+                canterlot_proto::go_native_execution::valid_native_rejection_reason(reason)
+            } else {
+                valid_named_rejection_reason(reason)
+            } {
                 return Err(StoreError::ReaderFloor("invalid named rejection reason"));
+            }
+        }
+        for (key, reason) in &native_rejections {
+            if rejected_facts.get(key).is_some_and(|fact| fact != reason) {
+                return Err(StoreError::ReaderFloor(
+                    "native rejection reason contradicts CJ",
+                ));
             }
         }
         for ((command_id, attempt), class) in &fact_classes {
@@ -1397,6 +1602,15 @@ impl WorkerStore {
             {
                 return Err(StoreError::ReaderFloor(
                     "receipt contradicts CJ command fact",
+                ));
+            }
+            if native_commands.contains(command_id)
+                && self.index.get(command_id).is_some_and(|entry| {
+                    *attempt > entry.attempt && (entry.terminal || entry.transmitted)
+                })
+            {
+                return Err(StoreError::ReaderFloor(
+                    "closed native receipt contradicts CJ attempt",
                 ));
             }
             let needs_recovery = self
@@ -1429,7 +1643,11 @@ impl WorkerStore {
             let Some(reason) = entry.rejection_reason.clone() else {
                 return Err(StoreError::ReaderFloor("named rejection reason missing"));
             };
-            if !valid_named_rejection_reason(&reason) {
+            if !entry
+                .identity
+                .as_ref()
+                .is_some_and(|identity| identity.valid_rejection_reason(&reason))
+            {
                 return Err(StoreError::ReaderFloor("invalid named rejection reason"));
             }
             let key = (entry.command_id.clone(), entry.attempt);
@@ -1459,11 +1677,20 @@ impl WorkerStore {
                     "named post-store rejection reason missing",
                 ));
             };
-            if !valid_named_rejection_reason(&reason) {
+            if !entry
+                .identity
+                .as_ref()
+                .is_some_and(|identity| identity.valid_rejection_reason(&reason))
+            {
                 return Err(StoreError::ReaderFloor("invalid named rejection reason"));
             }
             let key = (entry.command_id.clone(), entry.attempt);
-            if fact_classes.get(&key) != Some(&ReceiptClass::Stored) {
+            let native_stored_compacted = entry
+                .identity
+                .as_ref()
+                .is_some_and(ReceiptIdentity::is_native)
+                && self.cj.first_seq() > 1;
+            if fact_classes.get(&key) != Some(&ReceiptClass::Stored) && !native_stored_compacted {
                 return Err(StoreError::ReaderFloor(
                     "named post-store rejection lacks stored CJ",
                 ));
@@ -1478,21 +1705,66 @@ impl WorkerStore {
             pending_post_store_plans.push((entry.clone(), reason));
         }
 
-        if has_named_evidence {
-            if self.hub.floor != ReaderFloorLevel::V3
-                || disk.hub.floor != ReaderFloorLevel::V3
-                || disk.witness != Some(ReaderFloorLevel::V3)
-                || disk.hub.restore_generation != self.hub.restore_generation
+        for owner in self.ownership.native_records() {
+            if let Some(binding) = &owner.go_native_binding {
+                check_native_restore_generation(binding, disk.hub.restore_generation)?;
+            }
+            let mut starts = self
+                .index
+                .values()
+                .filter_map(|entry| match &entry.identity {
+                    Some(ReceiptIdentity::Native(assignment))
+                        if assignment.kind == NativeCommandKind::Start
+                            && assignment.execution_id == owner.execution_id
+                            && entry.post_store_rejection.is_none() =>
+                    {
+                        Some(assignment)
+                    }
+                    _ => None,
+                })
+                .peekable();
+            if starts.peek().is_some()
+                && !starts.any(|assignment| assignment.matches_ownership(owner))
             {
                 return Err(StoreError::ReaderFloor(
-                    "named evidence requires durable floor three",
+                    "native ownership contradicts its start receipt",
                 ));
+            }
+        }
+        let required_floor = if !native_commands.is_empty() || self.ownership.has_native() {
+            Some(ReaderFloorLevel::V4)
+        } else if has_named_evidence {
+            Some(ReaderFloorLevel::V3)
+        } else {
+            None
+        };
+        if let Some(required) = required_floor {
+            if self.hub.floor < required
+                || disk.hub.floor != self.hub.floor
+                || disk.witness.is_none_or(|witness| witness < required)
+                || disk.hub.restore_generation != self.hub.restore_generation
+            {
+                return Err(StoreError::ReaderFloor(match required {
+                    ReaderFloorLevel::V4 => "native evidence requires durable floor four",
+                    _ => "named evidence requires durable floor three",
+                }));
             }
             match fs::symlink_metadata(self.data_dir.join(READER_ROLLBACK_INTENT)) {
                 Ok(_) => return Err(StoreError::ReaderFloorBlocked),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
             }
+        }
+
+        if required_floor == Some(ReaderFloorLevel::V4) {
+            sync_data_dir(&self.data_dir)?;
+            self.hub.floor_witness_synced = Some(ReaderFloorLevel::V4);
+        }
+
+        // Если поколение или другие доказательства разошлись, точка обрыва
+        // остаётся на диске вместе с командами, которые ожидают сверки.
+        if resume_cj {
+            self.cj.resolve_truncation(TruncationDecision::Resume)?;
         }
 
         for id in cancelled_starts {
@@ -1521,7 +1793,13 @@ impl WorkerStore {
                     fact_classes.insert(key, ReceiptClass::Rejected);
                 }
                 entry.pending_rejection = false;
-                entry.rejection_reason = None;
+                if !entry
+                    .identity
+                    .as_ref()
+                    .is_some_and(ReceiptIdentity::is_native)
+                {
+                    entry.rejection_reason = None;
+                }
                 self.append_receipt(entry)?;
             }
             for (mut entry, reason) in pending_post_store_plans {
@@ -1575,7 +1853,7 @@ impl WorkerStore {
                 let terminal = class == ReceiptClass::Rejected;
                 let pilot_v1 = self.pilot_marker(&command_id, attempt).exists();
                 let execution_id = match &identity {
-                    Some(ReceiptIdentityV1::Named(assignment)) => {
+                    Some(ReceiptIdentity::Named(assignment)) => {
                         Some(assignment.execution_id.clone())
                     }
                     _ => self
@@ -1605,20 +1883,32 @@ impl WorkerStore {
 
         let pending: Vec<(u64, Command)> = all_inbox
             .into_iter()
-            .filter(|(seq, _)| *seq >= recovery_from)
+            .filter(|(seq, cmd)| {
+                *seq >= recovery_from || NativeCommandKind::from_command(cmd).is_some()
+            })
             .collect();
+        self.deferred_native.clear();
+        let awaiting_cj = self.cj.truncated_from().is_some();
         for (inbox_seq, cmd) in pending {
-            // Точка обрезки `CJ` ещё не сверена с хабом: запись стала бы новым номером
-            // в потерянном диапазоне. Восстановление повторится после сверки.
-            if self.cj.truncated_from().is_some() {
-                break;
-            }
             let command_id = receipt_id(&cmd.command_id);
             if self.forgotten.contains_key(&command_id) {
                 continue;
             }
             let key = (command_id.clone(), cmd.dispatch_attempt);
             let inbox_identity = inbox_identities.get(&key).cloned().flatten();
+            if awaiting_cj {
+                if inbox_identity
+                    .as_ref()
+                    .is_some_and(ReceiptIdentity::is_native)
+                    && self
+                        .index
+                        .get(&command_id)
+                        .is_none_or(|entry| entry.attempt < cmd.dispatch_attempt)
+                {
+                    self.deferred_native.insert(command_id);
+                }
+                continue;
+            }
             if self
                 .index
                 .get(&command_id)
@@ -1669,6 +1959,11 @@ impl WorkerStore {
         for command_id in transmitted {
             self.record_transmission(&command_id)?;
         }
+        if awaiting_cj {
+            // Отложенный inbox может ещё не иметь квитанции. Вместе с ним
+            // сохраняем маркеры вложений и надгробия до решения по CJ.
+            return Ok(());
+        }
         let inbox_ids: HashSet<String> = inbox_seqs
             .keys()
             .map(|(command_id, _)| command_id.clone())
@@ -1679,7 +1974,7 @@ impl WorkerStore {
             entry
                 .identity
                 .as_ref()
-                .is_some_and(ReceiptIdentityV1::is_blocked)
+                .is_some_and(ReceiptIdentity::is_blocked)
                 || fact_ids.contains(command_id)
                 || inbox_ids.contains(command_id)
         });
@@ -1738,7 +2033,7 @@ impl WorkerStore {
             pilot_v1: false,
             execution_id: None,
             forgotten: true,
-            identity: blocked.then(ReceiptIdentityV1::from_blocked),
+            identity: blocked.then(ReceiptIdentity::from_blocked),
             pending_rejection: false,
             rejection_reason: None,
             post_store_rejection: None,
@@ -1763,7 +2058,7 @@ impl WorkerStore {
         self.accept_command_with_pilot(cmd, false)
     }
 
-    fn known_identity(&self, command_id: &str) -> Option<&ReceiptIdentityV1> {
+    fn known_identity(&self, command_id: &str) -> Option<&ReceiptIdentity> {
         self.index
             .get(command_id)
             .and_then(|entry| entry.identity.as_ref())
@@ -1787,7 +2082,10 @@ impl WorkerStore {
             return Ok(Accept::DroppedInvalidId);
         }
         let command_id = cmd.command_id.clone();
-        if self.index.contains_key(&command_id) || self.forgotten.contains_key(&command_id) {
+        if self.index.contains_key(&command_id)
+            || self.forgotten.contains_key(&command_id)
+            || self.deferred_native.contains(&command_id)
+        {
             return Ok(Accept::Collision);
         }
         let reason = if capability_negotiated {
@@ -1795,6 +2093,25 @@ impl WorkerStore {
         } else {
             "capability_missing"
         };
+        if self.hub.floor == ReaderFloorLevel::V4 {
+            let _lock = self.lock_data_dir()?;
+            self.check_go_admission_ready(ReaderFloorLevel::V4)?;
+            self.check_native_cj_writable()?;
+            let kind = NativeCommandKind::from_command(cmd)
+                .expect("native refusal requires a native command");
+            let result = self.reject_named_command(
+                cmd,
+                command_id,
+                reason,
+                ReceiptIdentity::NativeRejected(kind),
+            );
+            if let Err(error) = &result
+                && !matches!(error, StoreError::Journal(JournalError::Truncated { .. }))
+            {
+                self.poisoned = true;
+            }
+            return result;
+        }
         self.reject_command(cmd, command_id, reason)
     }
 
@@ -1839,8 +2156,10 @@ impl WorkerStore {
         {
             return Ok(Accept::Collision);
         }
-        // Прежний путь тоже не переписывает именованную квитанцию другим назначением.
-        if !named_go && self.known_identity(&command_id).is_some() {
+        // Прежний путь тоже не переписывает закреплённое назначение.
+        if self.deferred_native.contains(&command_id)
+            || (!named_go && self.known_identity(&command_id).is_some())
+        {
             return Ok(Accept::Collision);
         }
         let previous = self.index.get(&command_id);
@@ -1896,12 +2215,15 @@ impl WorkerStore {
         result
     }
 
-    fn check_named_admission_ready(&self) -> Result<(), StoreError> {
-        if self.hub.floor != ReaderFloorLevel::V3
-            || self.hub.floor_witness_synced != Some(ReaderFloorLevel::V3)
+    fn check_go_admission_ready(&self, minimum: ReaderFloorLevel) -> Result<(), StoreError> {
+        if self.hub.floor < minimum
+            || self
+                .hub
+                .floor_witness_synced
+                .is_none_or(|witness| witness < minimum)
         {
             return Err(StoreError::ReaderFloor(
-                "named admission requires confirmed floor three",
+                "Go admission requires a confirmed reader floor",
             ));
         }
         match fs::symlink_metadata(self.data_dir.join(READER_ROLLBACK_INTENT)) {
@@ -1911,12 +2233,148 @@ impl WorkerStore {
         }
         let disk = load_hub_state(&self.data_dir)?;
         self.check_disk_transition(&disk.hub)?;
-        if disk.hub.floor != ReaderFloorLevel::V3 || disk.witness != Some(ReaderFloorLevel::V3) {
+        if disk.hub.floor != self.hub.floor || disk.witness != self.hub.floor_witness_synced {
             return Err(StoreError::ReaderFloor(
-                "named admission requires durable floor three",
+                "Go admission requires a durable reader floor",
             ));
         }
         Ok(())
+    }
+
+    fn check_named_admission_ready(&self) -> Result<(), StoreError> {
+        self.check_go_admission_ready(ReaderFloorLevel::V3)
+            .map_err(|error| match error {
+                StoreError::ReaderFloor("Go admission requires a confirmed reader floor") => {
+                    StoreError::ReaderFloor("named admission requires confirmed floor three")
+                }
+                StoreError::ReaderFloor("Go admission requires a durable reader floor") => {
+                    StoreError::ReaderFloor("named admission requires durable floor three")
+                }
+                other => other,
+            })
+    }
+
+    #[doc(hidden)]
+    pub fn accept_native_command_authorized(
+        &mut self,
+        cmd: &Command,
+        authorization: NativeGoAdmissionAuthorized,
+        pilot_v1: bool,
+    ) -> Result<Accept, StoreError> {
+        self.ensure_open()?;
+        let _lock = self.lock_data_dir()?;
+        self.check_native_admission(authorization)?;
+        self.check_native_cj_writable()?;
+        let result = self.accept_native_command_authorized_inner(cmd, pilot_v1);
+        if let Err(error) = &result
+            && !matches!(error, StoreError::Journal(JournalError::Truncated { .. }))
+        {
+            self.poisoned = true;
+        }
+        #[cfg(feature = "fault-injection")]
+        if result.is_ok() {
+            self.record_snapshot()?;
+        }
+        result
+    }
+
+    fn check_native_cj_writable(&self) -> Result<(), StoreError> {
+        if self.cj.is_sealed().is_some() {
+            return Err(StoreError::CjSealed);
+        }
+        if let Some(last_seq) = self.cj.truncated_from() {
+            return Err(JournalError::Truncated { last_seq }.into());
+        }
+        Ok(())
+    }
+
+    fn check_native_admission(
+        &self,
+        authorization: NativeGoAdmissionAuthorized,
+    ) -> Result<(), StoreError> {
+        if authorization.journal != self.cj.id()
+            || Some(authorization.restore_generation) != self.hub.restore_generation
+        {
+            return Err(StoreError::ReaderFloor(
+                "native authorization belongs to another store",
+            ));
+        }
+        self.check_go_admission_ready(ReaderFloorLevel::V4)
+    }
+
+    fn accept_native_command_authorized_inner(
+        &mut self,
+        cmd: &Command,
+        pilot_v1: bool,
+    ) -> Result<Accept, StoreError> {
+        if !canonical_non_nil_uuid(&cmd.command_id) {
+            return Ok(Accept::DroppedInvalidId);
+        }
+        let Some(kind) = NativeCommandKind::from_command(cmd) else {
+            return Err(StoreError::ReaderFloor(
+                "native admission requires a native command",
+            ));
+        };
+        let command_id = cmd.command_id.clone();
+        let assignment = NativeAssignment::from_command(cmd, kind);
+        let previous = self.index.get(&command_id);
+        if self.forgotten.contains_key(&command_id) {
+            return Ok(Accept::Collision);
+        }
+        if let Some(entry) = previous {
+            if !matches!(
+                (&entry.identity, &assignment),
+                (Some(ReceiptIdentity::Native(existing)), Some(incoming)) if existing.as_ref() == incoming
+            ) {
+                return Ok(Accept::Collision);
+            }
+            if cmd.dispatch_attempt <= entry.attempt {
+                return Ok(if cmd.dispatch_attempt == entry.attempt {
+                    Accept::Duplicate
+                } else {
+                    Accept::Stale
+                });
+            }
+            if entry.transmitted || entry.terminal {
+                return Ok(Accept::NativeRetryBlocked {
+                    reason: if entry.transmitted {
+                        "already_transmitted"
+                    } else {
+                        "already_terminal"
+                    },
+                });
+            }
+        }
+        let redelivered = previous.is_some();
+        let Some(assignment) = assignment else {
+            return self.reject_named_command(
+                cmd,
+                command_id,
+                "unsupported_command",
+                ReceiptIdentity::NativeRejected(kind),
+            );
+        };
+        let binding = assignment
+            .valid_binding()
+            .expect("validated native binding");
+        if Some(Uuid::parse_str(&binding.restore_generation)?) != self.hub.restore_generation {
+            if redelivered {
+                return Ok(Accept::Collision);
+            }
+            return self.reject_named_command(
+                cmd,
+                command_id,
+                "local_native_restore_mismatch",
+                ReceiptIdentity::NativeRejected(kind),
+            );
+        }
+        self.append_command(
+            cmd,
+            command_id,
+            redelivered,
+            pilot_v1,
+            Some(ReceiptIdentity::Native(Box::new(assignment))),
+        )
     }
 
     /// Приватный путь именованного допуска: требует явного разрешения и
@@ -1966,8 +2424,9 @@ impl WorkerStore {
             ));
         };
         let assignment = named_assignment_from_command(cmd);
-        let known =
-            self.index.contains_key(&command_id) || self.forgotten.contains_key(&command_id);
+        let known = self.index.contains_key(&command_id)
+            || self.forgotten.contains_key(&command_id)
+            || self.deferred_native.contains(&command_id);
         if known {
             let existing_identity = self
                 .index
@@ -2005,8 +2464,8 @@ impl WorkerStore {
         }
         let redelivered = previous.is_some();
         let proof = match &assignment {
-            Some(assignment) => ReceiptIdentityV1::from_assignment(assignment),
-            None => ReceiptIdentityV1::rejected(kind),
+            Some(assignment) => ReceiptIdentity::from_assignment(assignment),
+            None => ReceiptIdentity::rejected(kind),
         };
         let size_ok = limits::check_deliver_input(cmd).is_ok();
         let reason = if previous.is_some_and(|entry| entry.transmitted) {
@@ -2028,7 +2487,7 @@ impl WorkerStore {
         cmd: &Command,
         command_id: String,
         reason: &'static str,
-        identity: ReceiptIdentityV1,
+        identity: ReceiptIdentity,
     ) -> Result<Accept, StoreError> {
         let inbox_seq = self
             .index
@@ -2039,7 +2498,7 @@ impl WorkerStore {
             .get(&command_id)
             .is_some_and(|entry| entry.transmitted);
         let execution_id = match &identity {
-            ReceiptIdentityV1::Named(assignment) => Some(assignment.execution_id.clone()),
+            ReceiptIdentity::Named(assignment) => Some(assignment.execution_id.clone()),
             _ => None,
         };
         self.append_receipt(ReceiptEntry {
@@ -2073,7 +2532,13 @@ impl WorkerStore {
             return Err(StoreError::ReaderFloor("named rejection proof disappeared"));
         };
         entry.pending_rejection = false;
-        entry.rejection_reason = None;
+        if !entry
+            .identity
+            .as_ref()
+            .is_some_and(ReceiptIdentity::is_native)
+        {
+            entry.rejection_reason = None;
+        }
         self.append_receipt(entry)?;
         Ok(Accept::Rejected { cj_seq, reason })
     }
@@ -2157,7 +2622,7 @@ impl WorkerStore {
         command_id: String,
         redelivered: bool,
         pilot_v1: bool,
-        identity: Option<ReceiptIdentityV1>,
+        identity: Option<ReceiptIdentity>,
     ) -> Result<Accept, StoreError> {
         let marker = self.pilot_marker(&command_id, cmd.dispatch_attempt);
         if pilot_v1 {
@@ -2308,6 +2773,12 @@ impl WorkerStore {
             {
                 return Ok(seq);
             }
+            if let record_body::Body::TransmissionStarted(fact) = &body {
+                self.check_native_transmission(
+                    &receipt_id(&fact.command_id),
+                    fact.dispatch_attempt,
+                )?;
+            }
             let seq = self.cj.append(
                 &RecordBody {
                     body: Some(body.clone()),
@@ -2343,15 +2814,39 @@ impl WorkerStore {
     ) -> Result<Option<u64>, StoreError> {
         let command_id = receipt_id(&fact.command_id);
         let Some(entry) = self.index.get(&command_id).cloned() else {
+            if self.hub.floor == ReaderFloorLevel::V4
+                && self
+                    .known_identity(&command_id)
+                    .is_some_and(ReceiptIdentity::is_blocked)
+            {
+                return Err(StoreError::ReaderFloor(
+                    "rejection contradicts blocked tombstone",
+                ));
+            }
             return Ok(None);
         };
-        if !matches!(entry.identity, Some(ReceiptIdentityV1::Named(_)))
+        let Some(identity) = &entry.identity else {
+            return Ok(None);
+        };
+        let _lock = if identity.is_native() {
+            if entry.attempt != fact.dispatch_attempt || !identity.is_assignment() {
+                return Err(StoreError::ReaderFloor(
+                    "native rejection contradicts receipt",
+                ));
+            }
+            let lock = self.lock_data_dir()?;
+            self.check_go_admission_ready(ReaderFloorLevel::V4)?;
+            Some(lock)
+        } else {
+            None
+        };
+        if !identity.is_assignment()
             || entry.attempt != fact.dispatch_attempt
             || !matches!(entry.class, ReceiptClass::Stored)
         {
             return Ok(None);
         }
-        if !valid_named_rejection_reason(&fact.reason) {
+        if !identity.valid_rejection_reason(&fact.reason) {
             return Err(StoreError::ReaderFloor("invalid named rejection reason"));
         }
         if let Some(existing) = &entry.post_store_rejection {
@@ -2364,7 +2859,9 @@ impl WorkerStore {
                 return Ok(Some(self.cj.last_seq()));
             }
         }
-        if entry.transmitted {
+        if entry.transmitted
+            || (identity.is_native() && entry.terminal && entry.post_store_rejection.is_none())
+        {
             return Err(StoreError::ReaderFloor(
                 "named post-store rejection after transmission",
             ));
@@ -2391,10 +2888,28 @@ impl WorkerStore {
         Ok(Some(seq))
     }
 
+    fn check_native_transmission(&self, command_id: &str, attempt: u32) -> Result<(), StoreError> {
+        if let Some(entry) = self.index.get(command_id)
+            && entry
+                .identity
+                .as_ref()
+                .is_some_and(ReceiptIdentity::is_native)
+            && (entry.attempt != attempt
+                || entry.class != ReceiptClass::Stored
+                || entry.post_store_rejection.is_some())
+        {
+            return Err(StoreError::ReaderFloor(
+                "transmission contradicts native receipt",
+            ));
+        }
+        Ok(())
+    }
+
     fn record_transmission(&mut self, command_id: &str) -> Result<(), StoreError> {
         if let Some(entry) = self.index.get(command_id)
             && !entry.transmitted
         {
+            self.check_native_transmission(command_id, entry.attempt)?;
             let mut entry = entry.clone();
             entry.transmitted = true;
             self.append_receipt(entry)?;
@@ -2414,6 +2929,7 @@ impl WorkerStore {
                 self.append_receipt(entry)?;
             } else if !self.forgotten.contains_key(&receipt_id(command_id))
                 && !self.index.contains_key(&receipt_id(command_id))
+                && !self.deferred_native.contains(&receipt_id(command_id))
                 && Uuid::parse_str(command_id).is_ok()
             {
                 // Отмена может прийти раньше самого ввода; сохраняем её после compaction CJ.
@@ -2563,6 +3079,11 @@ impl WorkerStore {
     }
 
     fn release_inbox(&mut self) -> Result<(), StoreError> {
+        // Без решения по CJ отсутствие квитанции не доказывает, что inbox
+        // можно удалить. После Seal журнал сохраняется для восстановления.
+        if self.cj.truncated_from().is_some() || self.cj.is_sealed().is_some() {
+            return Ok(());
+        }
         let floor = self
             .index
             .values()
@@ -2575,6 +3096,47 @@ impl WorkerStore {
         self.inbox.compact()?;
         self.append_boundary(AppendBoundary::InboxCompact)?;
         Ok(())
+    }
+
+    /// Первое нативное владение должно ссылаться на принятое назначение
+    /// запуска. Обычный журнал владения не может создать такую запись.
+    #[doc(hidden)]
+    pub fn append_native_ownership_authorized(
+        &mut self,
+        record: canterlot_proto::worker::ipc::Ownership,
+        authorization: NativeGoAdmissionAuthorized,
+    ) -> Result<(), StoreError> {
+        self.ensure_open()?;
+        let _lock = self.lock_data_dir()?;
+        self.check_native_admission(authorization)?;
+        self.check_native_cj_writable()?;
+        let Some(binding) = &record.go_native_binding else {
+            return Err(StoreError::ReaderFloor(
+                "native ownership requires a binding",
+            ));
+        };
+        let id = Uuid::parse_str(&record.execution_id)?;
+        check_native_restore_generation(binding, self.hub.restore_generation)?;
+        let previously_owned = self
+            .ownership
+            .get(id)
+            .is_some_and(|owner| owner.go_native_binding.is_some());
+        if !previously_owned
+            && !self.index.values().any(|entry| {
+                matches!(
+                    &entry.identity,
+                    Some(ReceiptIdentity::Native(assignment))
+                        if assignment.kind == NativeCommandKind::Start
+                        && !entry.terminal
+                        && assignment.matches_ownership(&record)
+                )
+            })
+        {
+            return Err(StoreError::ReaderFloor(
+                "native ownership lacks an admitted start",
+            ));
+        }
+        self.ownership.append_native(record, authorization)
     }
 
     pub fn ownership(&self) -> &OwnershipStore {
@@ -2610,15 +3172,8 @@ impl WorkerStore {
     }
 
     fn retire_owner_lost(&mut self, execution: &str, seq: u64) -> Result<(), StoreError> {
-        if let Some(mut record) = self.ownership.get(Uuid::parse_str(execution)?).cloned()
-            && record.released_reason != "owner_lost_reported"
-            && record.phase != OwnershipPhase::Released as i32
-            && seq > record.reclaimed_cj_seq
-        {
-            record.released_reason = "owner_lost_reported".into();
-            self.ownership.append(record)?;
-        }
-        Ok(())
+        self.ownership
+            .retire_owner_lost(Uuid::parse_str(execution)?, seq)
     }
 
     pub fn ownership_mut(&mut self) -> Result<&mut OwnershipStore, StoreError> {
@@ -2738,13 +3293,20 @@ impl WorkerStore {
         last_intact_seq: u64,
     ) -> Result<(), StoreError> {
         self.ensure_open()?;
-        if self.cj.truncated_from().is_some() {
-            self.cj.resolve_truncation(decision)?;
-        } else if decision == TruncationDecision::Seal {
-            self.cj.seal_above(last_intact_seq)?;
-        }
-        if decision == TruncationDecision::Resume {
-            self.reconcile()?;
+        match decision {
+            TruncationDecision::Resume if self.cj.is_sealed().is_some() => {
+                return Err(StoreError::CjSealed);
+            }
+            TruncationDecision::Resume => {
+                if let Err(error) = self.reconcile(true) {
+                    self.poisoned = true;
+                    return Err(error);
+                }
+            }
+            TruncationDecision::Seal if self.cj.truncated_from().is_some() => {
+                self.cj.resolve_truncation(decision)?;
+            }
+            TruncationDecision::Seal => self.cj.seal_above(last_intact_seq)?,
         }
         Ok(())
     }
@@ -2816,7 +3378,9 @@ impl WorkerStore {
     pub fn set_restore_generation(&mut self, g: Uuid) -> Result<(), StoreError> {
         self.ensure_open()?;
         let result = self.write_restore_generation(g);
-        if result.is_err() {
+        if let Err(error) = &result
+            && !matches!(error, StoreError::NativeRestoreGenerationMismatch)
+        {
             self.poisoned = true;
         }
         result
@@ -2848,11 +3412,41 @@ impl WorkerStore {
         Ok(())
     }
 
+    fn check_native_generation_change(&self, generation: Uuid) -> Result<(), StoreError> {
+        for entry in self.index.values() {
+            if let Some(ReceiptIdentity::Native(assignment)) = &entry.identity {
+                assignment.check_restore_generation(Some(generation))?;
+            }
+        }
+        for owner in self.ownership.native_records() {
+            if let Some(binding) = &owner.go_native_binding {
+                check_native_restore_generation(binding, Some(generation))?;
+            }
+        }
+        // Квитанции может ещё не быть у команды, удерживаемой до сверки CJ.
+        let mut from_seq = self.inbox.first_seq();
+        while from_seq <= self.inbox.last_seq() {
+            for record in self.inbox.read_from(from_seq, MAX_MESSAGE_BYTES)? {
+                from_seq = record.seq + 1;
+                let cmd = Command::decode(record.payload.as_slice())?;
+                if let Some(kind) = NativeCommandKind::from_command(&cmd) {
+                    let assignment = NativeAssignment::from_command(&cmd, kind)
+                        .ok_or(StoreError::ReaderFloor("invalid native command evidence"))?;
+                    assignment.check_restore_generation(Some(generation))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn write_restore_generation(&mut self, g: Uuid) -> Result<(), StoreError> {
         let _lock = self.lock_data_dir()?;
         let disk = load_hub_state(&self.data_dir)?;
         self.check_disk_transition(&disk.hub)?;
         let effective = disk.hub.floor.max(self.hub.floor);
+        if effective == ReaderFloorLevel::V4 && Some(g) != self.hub.restore_generation {
+            self.check_native_generation_change(g)?;
+        }
         if effective == ReaderFloorLevel::Legacy {
             let hub = PlainHubState {
                 restore_generation: Some(g),
@@ -2872,15 +3466,20 @@ impl WorkerStore {
             return Ok(());
         }
         self.write_versioned_hub(g, effective)?;
-        if disk.witness != Some(effective) {
-            self.write_reader_floor_witness(effective)?;
+        let witness = if effective == ReaderFloorLevel::V4 {
+            // Смена поколения сохраняет уже записанный основной барьер, но
+            // не завершает прерванное нативное включение.
+            disk.witness
         } else {
-            self.hub.floor_witness_synced = Some(effective);
-        }
+            if disk.witness != Some(effective) {
+                self.write_reader_floor_witness(effective)?;
+            }
+            Some(effective)
+        };
         self.hub = HubState {
             restore_generation: Some(g),
             floor: effective,
-            floor_witness_synced: Some(effective),
+            floor_witness_synced: witness,
         };
         Ok(())
     }
@@ -2906,15 +3505,52 @@ impl WorkerStore {
     }
 
     fn activate_named_go_local_opt_in_inner(&mut self) -> Result<NamedGoLocalOptIn, StoreError> {
+        let outcome = self.activate_go_reader_floor(ReaderFloorLevel::V3)?;
+        Ok(match outcome {
+            NamedGoLocalOptInOutcome::Activated => NamedGoLocalOptIn {
+                outcome,
+                admission: Some(NamedGoAdmissionAuthorized { _private: () }),
+            },
+            NamedGoLocalOptInOutcome::Deferred(deferral) => NamedGoLocalOptIn::deferred(deferral),
+        })
+    }
+
+    #[doc(hidden)]
+    pub fn activate_native_go_local_opt_in(
+        &mut self,
+        _authorization: NativeGoLocalOptInAuthorized,
+    ) -> Result<NativeGoLocalOptIn, StoreError> {
+        self.ensure_open()?;
+        let result = self.activate_go_reader_floor(ReaderFloorLevel::V4);
+        if result.is_err() {
+            self.poisoned = true;
+        }
+        let outcome = result?;
+        Ok(NativeGoLocalOptIn {
+            outcome,
+            admission: match outcome {
+                NamedGoLocalOptInOutcome::Activated => Some(NativeGoAdmissionAuthorized {
+                    journal: self.cj.id(),
+                    restore_generation: self
+                        .hub
+                        .restore_generation
+                        .expect("floor requires generation"),
+                }),
+                NamedGoLocalOptInOutcome::Deferred(_) => None,
+            },
+        })
+    }
+
+    fn activate_go_reader_floor(
+        &mut self,
+        target: ReaderFloorLevel,
+    ) -> Result<NamedGoLocalOptInOutcome, StoreError> {
         let _lock = self.lock_data_dir()?;
         match fs::symlink_metadata(self.data_dir.join(READER_ROLLBACK_INTENT)) {
             Ok(_) => {
-                return Ok(NamedGoLocalOptIn {
-                    outcome: NamedGoLocalOptInOutcome::Deferred(
-                        NamedGoLocalOptInDeferral::RollbackIntent,
-                    ),
-                    admission: None,
-                });
+                return Ok(NamedGoLocalOptInOutcome::Deferred(
+                    NamedGoLocalOptInDeferral::RollbackIntent,
+                ));
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
@@ -2922,59 +3558,36 @@ impl WorkerStore {
         let disk = load_hub_state(&self.data_dir)?;
         self.check_disk_transition(&disk.hub)?;
         let effective = disk.hub.floor.max(self.hub.floor);
-        if effective < ReaderFloorLevel::V3
+        let completing_native =
+            target == ReaderFloorLevel::V4 && disk.witness != Some(ReaderFloorLevel::V4);
+        if (effective < target || completing_native)
             && let Some(deferral) = self.named_go_activation_blocker()?
         {
-            return Ok(NamedGoLocalOptIn {
-                outcome: NamedGoLocalOptInOutcome::Deferred(deferral),
-                admission: None,
-            });
+            return Ok(NamedGoLocalOptInOutcome::Deferred(deferral));
         }
         let Some(generation) = self.hub.restore_generation else {
             return Err(StoreError::ReaderFloor(
                 "restore generation is not established",
             ));
         };
-        if disk.hub.restore_generation != Some(generation) {
-            return Err(StoreError::ReaderFloor(
-                "restore generation changed on disk",
-            ));
+        let floor = effective.max(target);
+        // Старый читатель обязан увидеть основной барьер даже после обрыва до
+        // второго свидетельства. Нативный допуск появляется только после обоих.
+        if effective < floor {
+            self.write_versioned_hub(generation, floor)?;
         }
-        if effective < ReaderFloorLevel::V3 {
-            self.write_versioned_hub(generation, ReaderFloorLevel::V3)?;
-            self.write_reader_floor_witness(ReaderFloorLevel::V3)?;
-            self.hub = HubState {
-                restore_generation: Some(generation),
-                floor: ReaderFloorLevel::V3,
-                floor_witness_synced: Some(ReaderFloorLevel::V3),
-            };
-        } else if disk.witness != Some(ReaderFloorLevel::V3) {
-            self.write_reader_floor_witness(ReaderFloorLevel::V3)?;
-            self.hub = HubState {
-                restore_generation: Some(generation),
-                floor: ReaderFloorLevel::V3,
-                floor_witness_synced: Some(ReaderFloorLevel::V3),
-            };
+        let witness = target.max(disk.witness.unwrap_or_default());
+        if disk.witness != Some(witness) {
+            self.write_reader_floor_witness(witness)?;
         } else {
-            if self.hub.floor_witness_synced != Some(ReaderFloorLevel::V3) {
-                #[cfg(test)]
-                if self.fail_floor_confirm_sync {
-                    return Err(StoreError::ReaderFloor(
-                        "injected witness sync confirmation failure",
-                    ));
-                }
-                sync_data_dir(&self.data_dir)?;
-            }
-            self.hub = HubState {
-                restore_generation: Some(generation),
-                floor: ReaderFloorLevel::V3,
-                floor_witness_synced: Some(ReaderFloorLevel::V3),
-            };
+            self.confirm_reader_floor_witness(Some(witness))?;
         }
-        Ok(NamedGoLocalOptIn {
-            outcome: NamedGoLocalOptInOutcome::Activated,
-            admission: Some(NamedGoAdmissionAuthorized { _private: () }),
-        })
+        self.hub = HubState {
+            restore_generation: Some(generation),
+            floor,
+            floor_witness_synced: Some(witness),
+        };
+        Ok(NamedGoLocalOptInOutcome::Activated)
     }
 
     /// Живая или неоднозначная работа, которая не даёт поднять общий барьер
@@ -3114,9 +3727,30 @@ impl WorkerStore {
             };
             return Ok(());
         }
-        if disk.witness != Some(effective) {
-            self.write_reader_floor_witness(effective)?;
-        } else if self.hub.floor_witness_synced != Some(effective) {
+        let witness = if effective == ReaderFloorLevel::V4 {
+            self.confirm_reader_floor_witness(disk.witness)?;
+            disk.witness
+        } else {
+            if disk.witness != Some(effective) {
+                self.write_reader_floor_witness(effective)?;
+            } else {
+                self.confirm_reader_floor_witness(Some(effective))?;
+            }
+            Some(effective)
+        };
+        self.hub = HubState {
+            restore_generation: self.hub.restore_generation,
+            floor: effective,
+            floor_witness_synced: witness,
+        };
+        Ok(())
+    }
+
+    fn confirm_reader_floor_witness(
+        &self,
+        witness: Option<ReaderFloorLevel>,
+    ) -> Result<(), StoreError> {
+        if witness.is_some() && self.hub.floor_witness_synced != witness {
             #[cfg(test)]
             if self.fail_floor_confirm_sync {
                 return Err(StoreError::ReaderFloor(
@@ -3125,11 +3759,6 @@ impl WorkerStore {
             }
             sync_data_dir(&self.data_dir)?;
         }
-        self.hub = HubState {
-            restore_generation: self.hub.restore_generation,
-            floor: effective,
-            floor_witness_synced: Some(effective),
-        };
         Ok(())
     }
 
@@ -3531,7 +4160,7 @@ fn load_hub_state(data_dir: &Path) -> Result<LoadedHubState, StoreError> {
             floor: ReaderFloorLevel::Legacy,
             floor_witness_synced: None,
         },
-        (Some((_, ReaderFloorLevel::V2)), Some(ReaderFloorLevel::V3)) => {
+        (Some((_, floor)), Some(witness)) if witness > floor => {
             return Err(StoreError::ReaderFloor(
                 "reader floor witness contradicts lower primary",
             ));
