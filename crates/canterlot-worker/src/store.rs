@@ -11,8 +11,8 @@ use canterlot_proto::limits::{self, LimitError, MAX_MESSAGE_BYTES};
 use canterlot_proto::release::ReleaseGates;
 use canterlot_proto::worker::ipc::OwnershipPhase;
 use canterlot_proto::worker::v1::{
-    Command, CommandRejected, CommandStored, GoExecutionBinding, JournalCursor, JournalRecord,
-    RecordBody, command, record_body,
+    Command, CommandRejected, CommandStored, GoExecutionBinding, GoNativeExecutionBinding,
+    JournalCursor, JournalRecord, RecordBody, command, record_body,
 };
 use prost::Message;
 use serde::de::{MapAccess, Visitor};
@@ -200,6 +200,22 @@ pub enum StoreError {
     ReaderFloor(&'static str),
     #[error("reader floor transition is blocked by a rollback in progress")]
     ReaderFloorBlocked,
+    #[error("native evidence does not match the store restore generation")]
+    NativeRestoreGenerationMismatch,
+}
+
+pub(crate) fn check_native_restore_generation(
+    binding: &GoNativeExecutionBinding,
+    generation: Option<Uuid>,
+) -> Result<(), StoreError> {
+    if Uuid::parse_str(&binding.restore_generation)
+        .ok()
+        .is_some_and(|pinned| Some(pinned) == generation)
+    {
+        Ok(())
+    } else {
+        Err(StoreError::NativeRestoreGenerationMismatch)
+    }
 }
 
 impl StoreError {
@@ -1053,6 +1069,8 @@ pub struct WorkerStore {
     index: HashMap<String, ReceiptEntry>,
     /// Надгробия удалённых квитанций; живут, пока `CJ` или inbox ещё помнят команду.
     forgotten: HashMap<String, ReceiptEntry>,
+    // Пока CJ не сверен, запись inbox без квитанции уже занимает ID команды.
+    deferred_native: HashSet<String>,
     hub: HubState,
     cancelled_starts: HashSet<Uuid>,
     #[cfg(test)]
@@ -1156,8 +1174,13 @@ impl WorkerStore {
         let disk = load_hub_state(data_dir)?;
         let native_readable =
             disk.hub.floor == ReaderFloorLevel::V4 && disk.witness == Some(ReaderFloorLevel::V4);
+        let native_generation = if native_readable {
+            disk.hub.restore_generation
+        } else {
+            None
+        };
         let ownership =
-            OwnershipStore::open_with_native(&data_dir.join("ownership"), native_readable)?;
+            OwnershipStore::open_with_native(&data_dir.join("ownership"), native_generation)?;
         let cancelled_starts = match fs::read_to_string(data_dir.join("cancelled_starts.toml")) {
             Ok(text) => toml::from_str::<CancelledStarts>(&text)?.executions,
             Err(error) if error.kind() == io::ErrorKind::NotFound => HashSet::new(),
@@ -1186,6 +1209,7 @@ impl WorkerStore {
             ownership,
             index: HashMap::new(),
             forgotten: HashMap::new(),
+            deferred_native: HashSet::new(),
             hub,
             cancelled_starts,
             #[cfg(test)]
@@ -1195,11 +1219,11 @@ impl WorkerStore {
         };
         #[cfg(feature = "fault-injection")]
         store.ownership.set_probe(store.probe.clone());
-        store.reconcile()?;
+        store.reconcile(false)?;
         Ok(store)
     }
 
-    fn reconcile(&mut self) -> Result<(), StoreError> {
+    fn reconcile(&mut self, resume_cj: bool) -> Result<(), StoreError> {
         let _lock = if self.hub.floor == ReaderFloorLevel::V4 {
             Some(self.lock_data_dir()?)
         } else {
@@ -1218,6 +1242,9 @@ impl WorkerStore {
             for record in self.receipts.read_from(from_seq, MAX_MESSAGE_BYTES)? {
                 let entry: ReceiptEntry = toml::from_str(std::str::from_utf8(&record.payload)?)?;
                 validate_receipt_entry(&entry)?;
+                if let Some(ReceiptIdentity::Native(assignment)) = &entry.identity {
+                    assignment.check_restore_generation(disk.hub.restore_generation)?;
+                }
                 if let Some(previous) = receipt_history.get(&entry.command_id) {
                     validate_receipt_transition(previous, &entry)?;
                 }
@@ -1300,6 +1327,7 @@ impl WorkerStore {
                     let Some(assignment) = NativeAssignment::from_command(&cmd, kind) else {
                         return Err(StoreError::ReaderFloor("invalid native command evidence"));
                     };
+                    assignment.check_restore_generation(disk.hub.restore_generation)?;
                     native_commands.insert(command_id.clone());
                     Some(ReceiptIdentity::Native(Box::new(assignment)))
                 } else {
@@ -1678,6 +1706,9 @@ impl WorkerStore {
         }
 
         for owner in self.ownership.native_records() {
+            if let Some(binding) = &owner.go_native_binding {
+                check_native_restore_generation(binding, disk.hub.restore_generation)?;
+            }
             let mut starts = self
                 .index
                 .values()
@@ -1728,6 +1759,12 @@ impl WorkerStore {
         if required_floor == Some(ReaderFloorLevel::V4) {
             sync_data_dir(&self.data_dir)?;
             self.hub.floor_witness_synced = Some(ReaderFloorLevel::V4);
+        }
+
+        // Если поколение или другие доказательства разошлись, точка обрыва
+        // остаётся на диске вместе с командами, которые ожидают сверки.
+        if resume_cj {
+            self.cj.resolve_truncation(TruncationDecision::Resume)?;
         }
 
         for id in cancelled_starts {
@@ -1850,18 +1887,28 @@ impl WorkerStore {
                 *seq >= recovery_from || NativeCommandKind::from_command(cmd).is_some()
             })
             .collect();
+        self.deferred_native.clear();
+        let awaiting_cj = self.cj.truncated_from().is_some();
         for (inbox_seq, cmd) in pending {
-            // Точка обрезки `CJ` ещё не сверена с хабом: запись стала бы новым номером
-            // в потерянном диапазоне. Восстановление повторится после сверки.
-            if self.cj.truncated_from().is_some() {
-                break;
-            }
             let command_id = receipt_id(&cmd.command_id);
             if self.forgotten.contains_key(&command_id) {
                 continue;
             }
             let key = (command_id.clone(), cmd.dispatch_attempt);
             let inbox_identity = inbox_identities.get(&key).cloned().flatten();
+            if awaiting_cj {
+                if inbox_identity
+                    .as_ref()
+                    .is_some_and(ReceiptIdentity::is_native)
+                    && self
+                        .index
+                        .get(&command_id)
+                        .is_none_or(|entry| entry.attempt < cmd.dispatch_attempt)
+                {
+                    self.deferred_native.insert(command_id);
+                }
+                continue;
+            }
             if self
                 .index
                 .get(&command_id)
@@ -1911,6 +1958,11 @@ impl WorkerStore {
         }
         for command_id in transmitted {
             self.record_transmission(&command_id)?;
+        }
+        if awaiting_cj {
+            // Отложенный inbox может ещё не иметь квитанции. Вместе с ним
+            // сохраняем маркеры вложений и надгробия до решения по CJ.
+            return Ok(());
         }
         let inbox_ids: HashSet<String> = inbox_seqs
             .keys()
@@ -2030,7 +2082,10 @@ impl WorkerStore {
             return Ok(Accept::DroppedInvalidId);
         }
         let command_id = cmd.command_id.clone();
-        if self.index.contains_key(&command_id) || self.forgotten.contains_key(&command_id) {
+        if self.index.contains_key(&command_id)
+            || self.forgotten.contains_key(&command_id)
+            || self.deferred_native.contains(&command_id)
+        {
             return Ok(Accept::Collision);
         }
         let reason = if capability_negotiated {
@@ -2041,6 +2096,7 @@ impl WorkerStore {
         if self.hub.floor == ReaderFloorLevel::V4 {
             let _lock = self.lock_data_dir()?;
             self.check_go_admission_ready(ReaderFloorLevel::V4)?;
+            self.check_native_cj_writable()?;
             let kind = NativeCommandKind::from_command(cmd)
                 .expect("native refusal requires a native command");
             let result = self.reject_named_command(
@@ -2100,8 +2156,10 @@ impl WorkerStore {
         {
             return Ok(Accept::Collision);
         }
-        // Прежний путь тоже не переписывает именованную квитанцию другим назначением.
-        if !named_go && self.known_identity(&command_id).is_some() {
+        // Прежний путь тоже не переписывает закреплённое назначение.
+        if self.deferred_native.contains(&command_id)
+            || (!named_go && self.known_identity(&command_id).is_some())
+        {
             return Ok(Accept::Collision);
         }
         let previous = self.index.get(&command_id);
@@ -2206,6 +2264,7 @@ impl WorkerStore {
         self.ensure_open()?;
         let _lock = self.lock_data_dir()?;
         self.check_native_admission(authorization)?;
+        self.check_native_cj_writable()?;
         let result = self.accept_native_command_authorized_inner(cmd, pilot_v1);
         if let Err(error) = &result
             && !matches!(error, StoreError::Journal(JournalError::Truncated { .. }))
@@ -2217,6 +2276,16 @@ impl WorkerStore {
             self.record_snapshot()?;
         }
         result
+    }
+
+    fn check_native_cj_writable(&self) -> Result<(), StoreError> {
+        if self.cj.is_sealed().is_some() {
+            return Err(StoreError::CjSealed);
+        }
+        if let Some(last_seq) = self.cj.truncated_from() {
+            return Err(JournalError::Truncated { last_seq }.into());
+        }
+        Ok(())
     }
 
     fn check_native_admission(
@@ -2355,8 +2424,9 @@ impl WorkerStore {
             ));
         };
         let assignment = named_assignment_from_command(cmd);
-        let known =
-            self.index.contains_key(&command_id) || self.forgotten.contains_key(&command_id);
+        let known = self.index.contains_key(&command_id)
+            || self.forgotten.contains_key(&command_id)
+            || self.deferred_native.contains(&command_id);
         if known {
             let existing_identity = self
                 .index
@@ -2859,6 +2929,7 @@ impl WorkerStore {
                 self.append_receipt(entry)?;
             } else if !self.forgotten.contains_key(&receipt_id(command_id))
                 && !self.index.contains_key(&receipt_id(command_id))
+                && !self.deferred_native.contains(&receipt_id(command_id))
                 && Uuid::parse_str(command_id).is_ok()
             {
                 // Отмена может прийти раньше самого ввода; сохраняем её после compaction CJ.
@@ -3008,6 +3079,11 @@ impl WorkerStore {
     }
 
     fn release_inbox(&mut self) -> Result<(), StoreError> {
+        // Без решения по CJ отсутствие квитанции не доказывает, что inbox
+        // можно удалить. После Seal журнал сохраняется для восстановления.
+        if self.cj.truncated_from().is_some() || self.cj.is_sealed().is_some() {
+            return Ok(());
+        }
         let floor = self
             .index
             .values()
@@ -3033,17 +3109,14 @@ impl WorkerStore {
         self.ensure_open()?;
         let _lock = self.lock_data_dir()?;
         self.check_native_admission(authorization)?;
+        self.check_native_cj_writable()?;
         let Some(binding) = &record.go_native_binding else {
             return Err(StoreError::ReaderFloor(
                 "native ownership requires a binding",
             ));
         };
         let id = Uuid::parse_str(&record.execution_id)?;
-        if Some(Uuid::parse_str(&binding.restore_generation)?) != self.hub.restore_generation {
-            return Err(StoreError::ReaderFloor(
-                "native ownership restore generation mismatch",
-            ));
-        }
+        check_native_restore_generation(binding, self.hub.restore_generation)?;
         let previously_owned = self
             .ownership
             .get(id)
@@ -3220,13 +3293,20 @@ impl WorkerStore {
         last_intact_seq: u64,
     ) -> Result<(), StoreError> {
         self.ensure_open()?;
-        if self.cj.truncated_from().is_some() {
-            self.cj.resolve_truncation(decision)?;
-        } else if decision == TruncationDecision::Seal {
-            self.cj.seal_above(last_intact_seq)?;
-        }
-        if decision == TruncationDecision::Resume {
-            self.reconcile()?;
+        match decision {
+            TruncationDecision::Resume if self.cj.is_sealed().is_some() => {
+                return Err(StoreError::CjSealed);
+            }
+            TruncationDecision::Resume => {
+                if let Err(error) = self.reconcile(true) {
+                    self.poisoned = true;
+                    return Err(error);
+                }
+            }
+            TruncationDecision::Seal if self.cj.truncated_from().is_some() => {
+                self.cj.resolve_truncation(decision)?;
+            }
+            TruncationDecision::Seal => self.cj.seal_above(last_intact_seq)?,
         }
         Ok(())
     }
@@ -3298,7 +3378,9 @@ impl WorkerStore {
     pub fn set_restore_generation(&mut self, g: Uuid) -> Result<(), StoreError> {
         self.ensure_open()?;
         let result = self.write_restore_generation(g);
-        if result.is_err() {
+        if let Err(error) = &result
+            && !matches!(error, StoreError::NativeRestoreGenerationMismatch)
+        {
             self.poisoned = true;
         }
         result
@@ -3330,11 +3412,41 @@ impl WorkerStore {
         Ok(())
     }
 
+    fn check_native_generation_change(&self, generation: Uuid) -> Result<(), StoreError> {
+        for entry in self.index.values() {
+            if let Some(ReceiptIdentity::Native(assignment)) = &entry.identity {
+                assignment.check_restore_generation(Some(generation))?;
+            }
+        }
+        for owner in self.ownership.native_records() {
+            if let Some(binding) = &owner.go_native_binding {
+                check_native_restore_generation(binding, Some(generation))?;
+            }
+        }
+        // Квитанции может ещё не быть у команды, удерживаемой до сверки CJ.
+        let mut from_seq = self.inbox.first_seq();
+        while from_seq <= self.inbox.last_seq() {
+            for record in self.inbox.read_from(from_seq, MAX_MESSAGE_BYTES)? {
+                from_seq = record.seq + 1;
+                let cmd = Command::decode(record.payload.as_slice())?;
+                if let Some(kind) = NativeCommandKind::from_command(&cmd) {
+                    let assignment = NativeAssignment::from_command(&cmd, kind)
+                        .ok_or(StoreError::ReaderFloor("invalid native command evidence"))?;
+                    assignment.check_restore_generation(Some(generation))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn write_restore_generation(&mut self, g: Uuid) -> Result<(), StoreError> {
         let _lock = self.lock_data_dir()?;
         let disk = load_hub_state(&self.data_dir)?;
         self.check_disk_transition(&disk.hub)?;
         let effective = disk.hub.floor.max(self.hub.floor);
+        if effective == ReaderFloorLevel::V4 && Some(g) != self.hub.restore_generation {
+            self.check_native_generation_change(g)?;
+        }
         if effective == ReaderFloorLevel::Legacy {
             let hub = PlainHubState {
                 restore_generation: Some(g),

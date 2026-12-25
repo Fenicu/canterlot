@@ -90,6 +90,13 @@ impl NativeAssignment {
             && self.valid_binding() == owner.go_native_binding
     }
 
+    pub fn check_restore_generation(&self, generation: Option<Uuid>) -> Result<(), StoreError> {
+        let binding = self
+            .valid_binding()
+            .ok_or(StoreError::ReaderFloor("invalid native receipt binding"))?;
+        check_native_restore_generation(&binding, generation)
+    }
+
     pub fn valid_binding(&self) -> Option<GoNativeExecutionBinding> {
         let binding = GoNativeExecutionBinding::decode(self.binding.as_slice()).ok()?;
         (go_native_execution::valid_binding(&binding) && binding.encode_to_vec() == self.binding)

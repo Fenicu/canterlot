@@ -13,7 +13,9 @@ use prost::Message;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::store::{StoreError, open_local_journal, write_private_atomic};
+use crate::store::{
+    StoreError, check_native_restore_generation, open_local_journal, write_private_atomic,
+};
 
 /// Нативное владение нельзя восстановить до подтверждённого барьера.
 fn validate_ownership_supported(
@@ -41,6 +43,17 @@ fn validate_ownership_supported(
         {
             return Err(StoreError::ReaderFloor("invalid native ownership"));
         }
+    }
+    Ok(())
+}
+
+fn validate_recovered_ownership(
+    record: &Ownership,
+    generation: Option<Uuid>,
+) -> Result<(), StoreError> {
+    validate_ownership_supported(record, generation.is_some())?;
+    if let Some(binding) = &record.go_native_binding {
+        check_native_restore_generation(binding, generation)?;
     }
     Ok(())
 }
@@ -78,10 +91,13 @@ pub struct OwnershipStore {
 impl OwnershipStore {
     #[cfg(test)]
     pub(crate) fn open(path: &Path) -> Result<Self, StoreError> {
-        Self::open_with_native(path, false)
+        Self::open_with_native(path, None)
     }
 
-    pub(crate) fn open_with_native(path: &Path, native_allowed: bool) -> Result<Self, StoreError> {
+    pub(crate) fn open_with_native(
+        path: &Path,
+        native_generation: Option<Uuid>,
+    ) -> Result<Self, StoreError> {
         let journal = open_local_journal(path)?;
         if journal.is_sealed().is_some() {
             return Err(StoreError::LocalSealed("ownership"));
@@ -95,7 +111,7 @@ impl OwnershipStore {
         let mut latest = HashMap::new();
         for bytes in snapshot.records {
             let record = Ownership::decode(bytes.as_slice())?;
-            validate_ownership_supported(&record, native_allowed)?;
+            validate_recovered_ownership(&record, native_generation)?;
             let id = Uuid::parse_str(&record.execution_id)?;
             check_native_history(latest.get(&id), &record)?;
             latest.insert(id, record);
@@ -105,7 +121,7 @@ impl OwnershipStore {
             for record in journal.read_from(from_seq, MAX_MESSAGE_BYTES)? {
                 from_seq = record.seq + 1;
                 let ownership = Ownership::decode(record.payload.as_slice())?;
-                validate_ownership_supported(&ownership, native_allowed)?;
+                validate_recovered_ownership(&ownership, native_generation)?;
                 let id = Uuid::parse_str(&ownership.execution_id)?;
                 check_native_history(latest.get(&id), &ownership)?;
                 latest.insert(id, ownership);

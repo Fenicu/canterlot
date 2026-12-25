@@ -734,9 +734,35 @@ fn review_323_torn_cj_resume_preserves_deferred_native_inbox_and_pilot() {
             .forget_receipts(std::slice::from_ref(&ordinary.execution_id), &id(32))
             .unwrap();
         store.on_cj_ack(pending.last_intact_seq).unwrap();
+        let mut collision = ordinary.clone();
+        collision.command_id = cmd.command_id.clone();
+        assert_eq!(store.accept_command(&collision).unwrap(), Accept::Collision);
+        assert!(matches!(
+            admit(&mut store, &cmd),
+            Err(StoreError::Journal(JournalError::Truncated { last_seq: 1 }))
+        ));
+        assert!(matches!(
+            store.set_restore_generation(Uuid::parse_str(&id(34)).unwrap()),
+            Err(StoreError::NativeRestoreGenerationMismatch)
+        ));
         assert_deferred_inbox(&store, seq, &cmd);
     }
 
+    let mut store = WorkerStore::open(dir.path()).unwrap();
+    set_disk_generation(dir.path(), &id(34));
+    assert!(matches!(
+        store.resolve_cj_truncation(TruncationDecision::Resume, 1),
+        Err(StoreError::NativeRestoreGenerationMismatch)
+    ));
+    assert_eq!(store.cj.truncated_from(), Some(1));
+    assert_eq!(store.cj.last_seq(), 1);
+    assert!(
+        store
+            .pilot_marker(&cmd.command_id, cmd.dispatch_attempt)
+            .is_file()
+    );
+    drop(store);
+    set_disk_generation(dir.path(), &id(8));
     let mut store = WorkerStore::open(dir.path()).unwrap();
     store
         .resolve_cj_truncation(TruncationDecision::Resume, 1)
@@ -821,9 +847,8 @@ fn assert_stale_generation_fenced(data: &Path) {
     let opened = WorkerStore::open(data);
     let error = opened.as_ref().err().map(ToString::to_string);
     drop(opened);
-    assert_eq!(
-        journal_contents(data),
-        before,
+    assert!(
+        journal_contents(data) == before,
         "generation mismatch modified durable evidence before reporting {error:?}"
     );
     assert!(
