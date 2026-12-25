@@ -1,6 +1,6 @@
 import type { AttachmentRef } from '#lib/stores/inputs.js';
 
-export type AttachmentKind = 'image' | 'video' | 'markdown' | 'word' | 'excel' | 'file';
+export type AttachmentKind = 'image' | 'video' | 'audio' | 'markdown' | 'word' | 'excel' | 'file';
 
 /** Документ Word или таблица Excel: открываются в просмотрщике документов Office. */
 export type OfficeKind = 'word' | 'excel';
@@ -43,6 +43,7 @@ export function attachmentKind(file: Pick<AttachmentRef, 'name' | 'mime' | 'imag
 	const generic = file.mime === '' || file.mime === 'application/octet-stream';
 	if (file.image || IMAGE_MIMES.has(file.mime) || (generic && IMAGE_EXTENSIONS.has(extensionOf(file.name)))) return 'image';
 	if (file.mime.startsWith('video/') || (generic && VIDEO_EXTENSIONS.has(extensionOf(file.name)))) return 'video';
+	if (file.mime === 'audio/wav' || file.mime === 'audio/mpeg') return 'audio';
 	if (MARKDOWN_MIMES.has(file.mime) || MARKDOWN_EXTENSIONS.has(extensionOf(file.name))) return 'markdown';
 	if (WORD_MIMES.has(file.mime) || WORD_EXTENSIONS.has(extensionOf(file.name))) return 'word';
 	if (EXCEL_MIMES.has(file.mime) || EXCEL_EXTENSIONS.has(extensionOf(file.name))) return 'excel';

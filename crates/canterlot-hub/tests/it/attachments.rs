@@ -2969,6 +2969,42 @@ async fn content_serves_video_type_only_with_a_matching_signature() {
         ("a.mp4", "video/mp4", mp4.clone(), "video/mp4"),
         ("b.mov", "video/quicktime", quicktime, "video/quicktime"),
         ("c.webm", "video/webm", webm(300), "video/webm"),
+        (
+            "take.wav",
+            "audio/wav",
+            b"RIFF\x24\0\0\0WAVE".to_vec(),
+            "audio/wav",
+        ),
+        (
+            "tag.mp3",
+            "audio/mpeg",
+            b"ID3\x04\0\0\0\0\0\0".to_vec(),
+            "audio/mpeg",
+        ),
+        (
+            "frame.mp3",
+            "audio/mpeg",
+            vec![0xff, 0xfb, 0x90, 0x64],
+            "audio/mpeg",
+        ),
+        (
+            "wrong.wav",
+            "audio/wav",
+            b"RIFF\x24\0\0\0WEBP".to_vec(),
+            "application/octet-stream",
+        ),
+        (
+            "short.mp3",
+            "audio/mpeg",
+            b"ID3".to_vec(),
+            "application/octet-stream",
+        ),
+        (
+            "aac.mp3",
+            "audio/mpeg",
+            vec![0xff, 0xf1, 0x50, 0x80],
+            "application/octet-stream",
+        ),
         // Подделка под ролик и тип вне списка отдаются потоком байтов.
         (
             "fake.mp4",

@@ -211,10 +211,33 @@ async fn upload_chunk(
 /// Ролики, которые плеер браузера играет прямо из вложения; остальные только скачиваются.
 const VIDEO_MIMES: &[&str] = &["video/mp4", "video/quicktime", "video/webm"];
 
-/// Тип изображения или ролика отдаётся только из списка и при совпадающей сигнатуре файла.
+const AUDIO_MIMES: &[&str] = &["audio/wav", "audio/mpeg"];
+
+fn mp3_signature(head: &[u8]) -> bool {
+    match head {
+        [b'I', b'D', b'3', 2..=4, 0..=254, _, size @ ..] => {
+            size.len() >= 4 && size[..4].iter().all(|byte| *byte < 128)
+        }
+        // MPEG Layer III без ID3. Исключаем зарезервированные значения и заголовки AAC.
+        [0xff, flags, rate, _, ..] => {
+            flags & 0xe6 == 0xe2
+                && flags & 0x18 != 0x08
+                && rate & 0xf0 != 0xf0
+                && rate & 0x0c != 0x0c
+        }
+        _ => false,
+    }
+}
+
+/// Тип медиа отдаётся только из списка и при совпадающей сигнатуре файла.
 /// Без верного типа `<video>` не играет: iOS Safari не берёт поток байтов.
 async fn served_type(mime: &str, file: &mut tokio::fs::File) -> io::Result<&'static str> {
-    let Some(expected) = IMAGE_MIMES.iter().chain(VIDEO_MIMES).find(|m| **m == mime) else {
+    let Some(expected) = IMAGE_MIMES
+        .iter()
+        .chain(VIDEO_MIMES)
+        .chain(AUDIO_MIMES)
+        .find(|m| **m == mime)
+    else {
         return Ok("application/octet-stream");
     };
     let mut head = [0u8; 12];
@@ -233,6 +256,8 @@ async fn served_type(mime: &str, file: &mut tokio::fs::File) -> io::Result<&'sta
         "image/jpeg" => head.starts_with(&[0xff, 0xd8, 0xff]),
         "image/gif" => head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a"),
         "image/webp" => head.len() == 12 && &head[..4] == b"RIFF" && &head[8..] == b"WEBP",
+        "audio/wav" => head.len() == 12 && &head[..4] == b"RIFF" && &head[8..] == b"WAVE",
+        "audio/mpeg" => mp3_signature(head),
         // MP4 и QuickTime начинаются с атома `ftyp` после его длины; WebM — с заголовка EBML.
         "video/mp4" | "video/quicktime" => head.len() >= 8 && &head[4..8] == b"ftyp",
         "video/webm" => head.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]),

@@ -354,10 +354,12 @@ fn extension(name: &str) -> String {
 }
 
 /// Тип по сигнатуре, затем по расширению; неизвестное отдаётся как поток байтов.
-/// Пустой файл не бывает картинкой или видео: он уходит обычным файлом, а не плеером.
+/// Пустой файл не бывает медиафайлом: он уходит обычным файлом, а не плеером.
 pub fn mime_for(name: &str, head: &[u8]) -> String {
     let mime = mime_by_content(name, head);
-    if head.is_empty() && (mime.starts_with("image/") || mime.starts_with("video/")) {
+    if head.is_empty()
+        && (mime.starts_with("image/") || mime.starts_with("video/") || mime.starts_with("audio/"))
+    {
         return "application/octet-stream".into();
     }
     mime
@@ -1309,15 +1311,43 @@ mod tests {
     }
 
     #[test]
+    fn prepared_sound_files_keep_their_types_and_bytes() {
+        let dir = dir();
+        for (name, mime, body) in [
+            ("clip.wav", "audio/wav", b"RIFF\x24\0\0\0WAVE".as_slice()),
+            ("clip.mp3", "audio/mpeg", b"ID3\x04\0\0\0\0\0\0"),
+            ("clip.dat", "application/octet-stream", b"synthetic-state"),
+        ] {
+            let path = dir.path().join(name);
+            fs::write(&path, body).unwrap();
+            let prepared = prepare_tmp(
+                dir.path(),
+                Uuid::now_v7(),
+                &path,
+                String::new(),
+                String::new(),
+            )
+            .unwrap();
+            assert_eq!(prepared.mime, mime);
+            assert_eq!(
+                fs::read(media::media_path(dir.path(), prepared.id)).unwrap(),
+                body
+            );
+        }
+    }
+
+    #[test]
     fn copies_an_empty_file_as_a_plain_zero_byte_file() {
         let dir = dir();
         for (name, mime) in [
             ("empty.txt", "text/plain"),
             (".gitkeep", "application/octet-stream"),
-            // Пустой файл не бывает картинкой или видео, даже по расширению.
+            // Пустой файл не бывает медиафайлом, даже по расширению.
             ("empty.png", "application/octet-stream"),
             ("clip.mp4", "application/octet-stream"),
             ("clip.webm", "application/octet-stream"),
+            ("clip.wav", "application/octet-stream"),
+            ("clip.mp3", "application/octet-stream"),
         ] {
             let path = dir.path().join(name);
             fs::write(&path, b"").unwrap();

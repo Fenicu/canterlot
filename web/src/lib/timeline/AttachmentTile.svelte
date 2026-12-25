@@ -53,6 +53,15 @@
     <span class="glyph" aria-hidden="true">{extension}</span>
     <span class="info"><span class="name">{name}</span>{#if size}<span class="meta">{size}</span>{/if}</span>
   </button>
+{:else if kind === 'audio'}
+  <span class="audio-tile">
+    <span class="document-tile">
+      <span class="info"><span class="name">{name}</span>{#if size}<span class="meta">{size}</span>{/if}</span>
+      <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -->
+      <a class="save" href={url} download={name} aria-label={`Скачать ${name}`}><Icon name="download" /></a>
+    </span>
+    <audio controls preload="none" src={url} aria-label={name}></audio>
+  </span>
 {:else if kind === 'markdown' || office}
   <span class="document-tile">
     <button type="button" class="tile" data-kind={kind} aria-label={`${kind === 'excel' ? 'Открыть таблицу' : 'Открыть документ'} ${name}`} onclick={() => void (office ? openOffice() : openDocument())}>
@@ -84,6 +93,9 @@
   img { display: block; width: 100%; height: 100%; object-fit: cover; }
   .tile { display: flex; align-items: center; gap: var(--s4); min-width: 0; max-width: 100%; min-height: var(--target); padding: var(--s2) var(--s6) var(--s2) var(--s2); border-radius: var(--radius-sm); background: var(--raised); color: inherit; text-align: left; }
   .document-tile { display: flex; align-items: center; gap: var(--s2); min-width: 0; max-width: 100%; }
+  .audio-tile { display: grid; gap: var(--s2); width: 100%; min-width: 0; max-width: 100%; }
+  .audio-tile .info { flex: 1; }
+  audio { width: 100%; min-width: 0; }
   .document-tile .tile { flex: 1 1 auto; }
   .save { display: inline-flex; align-items: center; justify-content: center; flex: none; width: var(--target); height: var(--target); border-radius: var(--radius-round); background: var(--chat-bg); color: var(--secondary); }
   .glyph { display: inline-flex; align-items: center; justify-content: center; flex: none; width: var(--s14); height: var(--s14); border-radius: var(--radius-sm); background: var(--code); color: var(--secondary); font-size: var(--fs-xs); font-weight: var(--weight-semibold); }

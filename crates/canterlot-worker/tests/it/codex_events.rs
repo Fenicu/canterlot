@@ -1455,6 +1455,48 @@ fn async_agent_questions_and_options_join_the_message_text() {
 }
 
 #[test]
+fn sound_events_keep_the_tool_but_not_signed_artifacts() {
+    let mut translator = Translator::new("thread-main", "gpt-6-luna");
+    translator.begin_turn("turn-main", command_id());
+    let private = "https://cdn.example.com/audio.wav?signature=synthetic";
+    let mut params = json!({"threadId":"thread-main", "turnId":"turn-main", "item":{
+        "id":"sound-1","type":"mcpToolCall","server":"codex_apps","tool":"sound_extend_audio",
+        "arguments":{"source_state":private}
+    }});
+    let mut out = translator.feed("item/started", &params);
+    out.extend(translator.feed(
+        "item/mcpToolCall/progress",
+        &json!({
+            "threadId":"thread-main","turnId":"turn-main","itemId":"sound-1","message":private
+        }),
+    ));
+    params["item"]["status"] = json!("completed");
+    params["item"]["result"] = json!({"content":[{"type":"text","text":private}]});
+    out.extend(translator.feed("item/completed", &params));
+    let events = events_of(&out);
+    assert!(events.iter().any(|e| matches!(e, AdapterEvent::BlockStarted {tool_name: Some(name), ..} if name == "codex_apps.sound_extend_audio")));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, AdapterEvent::BlockFinal { .. }))
+            .count(),
+        2
+    );
+    for e in events {
+        match e {
+            AdapterEvent::BlockStarted {
+                summary: Some(s), ..
+            }
+            | AdapterEvent::Phase {
+                summary: Some(s), ..
+            }
+            | AdapterEvent::BlockFinal { text: s, .. } => assert!(!s.contains(private)),
+            _ => {}
+        }
+    }
+}
+
+#[test]
 fn mcp_tool_call_and_output_delta_blocks() {
     let frames = codex::replay("mcp_tool");
     let mut translator = Translator::new("thread-main", "gpt-6-luna");

@@ -30,6 +30,27 @@ describe("timeline/AttachmentTile", () => {
     return { target, onopen };
   }
 
+  it.each(["audio/wav", "audio/mpeg"])("plays %s on demand while keeping the download", (mime) => {
+    const { target } = render(ref({ name: "take", mime, image: false }));
+    const player = target.querySelector("audio")!;
+    expect(player).not.toBeNull();
+    expect(player.controls).toBe(true);
+    expect(player.autoplay).toBe(false);
+    expect(player.preload).toBe("none");
+    expect(player.getAttribute("src")).toBe("/api/v1/attachments/att-1/content");
+    expect(target.querySelector("a[download]")?.getAttribute("href")).toBe(player.getAttribute("src"));
+  });
+
+  it.each([
+    { name: "take.wav", mime: "audio/wav", size: 0 },
+    { name: "take.mp3", mime: "application/octet-stream", size: 128 },
+    { name: "take.dat", mime: "application/octet-stream", size: 256 },
+  ])("keeps $name download-only without a playable MIME and data", (file) => {
+    const { target } = render(ref({ ...file, image: false }));
+    expect(target.querySelector("audio")).toBeNull();
+    expect(target.querySelector("a[download]")).not.toBeNull();
+  });
+
   it("a_small_image_is_a_lazy_thumbnail_from_the_authorised_route_that_opens_on_tap", () => {
     const { target, onopen } = render(ref({}));
     const img = target.querySelector("img")!;

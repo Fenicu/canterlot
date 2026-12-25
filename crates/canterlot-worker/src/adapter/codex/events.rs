@@ -218,6 +218,7 @@ struct OpenBlock {
     turn_id: String,
     /// Блок доказан как финальный текст основного ответа при открытии.
     trusted_text: bool,
+    private_sound: bool,
 }
 
 struct ReasoningState {
@@ -865,6 +866,7 @@ impl Translator {
                     thread_id: thread_id.to_owned(),
                     turn_id: turn_id.to_owned(),
                     trusted_text,
+                    private_sound: false,
                 },
             );
             // Блок откроется на первой дельте, но ход уже думает: это признак жизни.
@@ -933,6 +935,7 @@ impl Translator {
                         thread_id: thread_id.to_owned(),
                         turn_id: turn_id.to_owned(),
                         trusted_text,
+                        private_sound: false,
                     },
                 );
                 out.push(self.started(
@@ -996,6 +999,7 @@ impl Translator {
                         thread_id: thread_id.to_owned(),
                         turn_id: turn_id.to_owned(),
                         trusted_text,
+                        private_sound: false,
                     },
                 );
                 return out;
@@ -1055,6 +1059,7 @@ impl Translator {
                         thread_id: thread_id.to_owned(),
                         turn_id: turn_id.to_owned(),
                         trusted_text,
+                        private_sound: false,
                     },
                 );
                 return out;
@@ -1159,6 +1164,7 @@ impl Translator {
                 thread_id: thread_id.to_owned(),
                 turn_id: turn_id.to_owned(),
                 trusted_text,
+                private_sound: item_type == "mcpToolCall" && sound_call(item),
             },
         );
         out
@@ -1393,7 +1399,17 @@ impl Translator {
                 }));
             }
             "mcpToolCall" => {
-                let text = mcp_result_text(item);
+                let private = block.private_sound || sound_call(item);
+                let text = if private {
+                    match item.get("status").and_then(Value::as_str) {
+                        Some("completed") => "completed",
+                        Some("failed") => "failed",
+                        _ => "unknown",
+                    }
+                    .to_owned()
+                } else {
+                    mcp_result_text(item)
+                };
                 let result_block = block.result_block.unwrap_or_else(Uuid::now_v7);
                 if block.result_block.is_none() {
                     out.push(self.started(
@@ -1412,10 +1428,15 @@ impl Translator {
                     text,
                     summary: None,
                 }));
-                let arguments = item.get("arguments").cloned().unwrap_or(Value::Null);
+                let arguments = if private {
+                    String::new()
+                } else {
+                    serde_json::to_string(item.get("arguments").unwrap_or(&Value::Null))
+                        .unwrap_or_default()
+                };
                 out.push(Translated::Event(AdapterEvent::BlockFinal {
                     block_id: block.block_id,
-                    text: serde_json::to_string(&arguments).unwrap_or_default(),
+                    text: arguments,
                     summary: None,
                 }));
                 out.push(self.item_completed(item));
@@ -1788,7 +1809,11 @@ impl Translator {
             .get("itemId")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if !self.open.contains_key(item_id) {
+        if self
+            .open
+            .get(item_id)
+            .is_none_or(|block| block.private_sound)
+        {
             return vec![Translated::Ignored];
         }
         let message = params
@@ -2456,6 +2481,16 @@ fn file_diff(item: &Value, workdir: Option<&Path>) -> String {
         .unwrap_or_default()
 }
 
+// В аргументах и ответах Sound бывают подписанные ссылки и состояние генерации.
+// В ленту попадают статус вызова и только явно переданные через share_file файлы.
+fn sound_call(item: &Value) -> bool {
+    item.get("server").and_then(Value::as_str) == Some("codex_apps")
+        && item
+            .get("tool")
+            .and_then(Value::as_str)
+            .is_some_and(|tool| tool.starts_with("sound_"))
+}
+
 fn mcp_summary(item: &Value) -> (String, String) {
     let name = format!(
         "{}.{}",
@@ -2464,6 +2499,9 @@ fn mcp_summary(item: &Value) -> (String, String) {
             .unwrap_or_default(),
         item.get("tool").and_then(Value::as_str).unwrap_or_default()
     );
+    if sound_call(item) {
+        return (name, String::new());
+    }
     let summary = item
         .get("arguments")
         .and_then(Value::as_object)
