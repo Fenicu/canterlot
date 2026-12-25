@@ -975,6 +975,11 @@ fn g2_313_native_ownership_cannot_resurrect_after_release_and_compaction() {
             admit(&mut store, &start).unwrap(),
             Accept::Stored { .. }
         ));
+        owner.exec_dir = dir
+            .path()
+            .join("removed-execution")
+            .to_string_lossy()
+            .into_owned();
         owner.phase = OwnershipPhase::Spawning as i32;
         store
             .append_native_ownership_authorized(owner.clone(), authorization)
@@ -987,12 +992,27 @@ fn g2_313_native_ownership_cannot_resurrect_after_release_and_compaction() {
         store
             .append_native_ownership_authorized(owner.clone(), authorization)
             .unwrap();
+        let mut successor_start = start.clone();
+        successor_start.command_id = id(36);
+        successor_start.execution_id = id(37);
+        successor_start.execution_generation += 1;
+        let mut successor = owner.clone();
+        successor.execution_id = successor_start.execution_id.clone();
+        successor.generation = successor_start.execution_generation;
+        successor.phase = OwnershipPhase::Spawning as i32;
+        assert!(matches!(
+            admit(&mut store, &successor_start).unwrap(),
+            Accept::Stored { .. }
+        ));
+        store
+            .append_native_ownership_authorized(successor.clone(), authorization)
+            .unwrap();
         store.ownership_mut().unwrap().compact().unwrap();
         drop(store);
         let mut store = WorkerStore::open(dir.path()).unwrap();
         assert_eq!(
             store.ownership().max_generation(&owner.conversation_id),
-            owner.generation
+            successor.generation
         );
         owner.phase = phase as i32;
         assert!(matches!(
@@ -1024,6 +1044,7 @@ fn g2_313_native_attachment_permission_and_closure_survive_reopen() {
             mime: "text/plain".into(),
             size: 1,
             sha256: "a".repeat(64),
+            image: false,
         })),
     });
     let mut no_pilot = input.clone();

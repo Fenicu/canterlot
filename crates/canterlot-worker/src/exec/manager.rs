@@ -1858,10 +1858,9 @@ impl Actor {
                     .await,
                 Ok(true)
             )
+            && let Err(error) = self.finish_orphan().await
         {
-            if let Err(error) = self.finish_orphan().await {
-                tracing::warn!(execution_id = %id, reason = %error, "could not report lost execution after actor failure");
-            }
+            tracing::warn!(execution_id = %id, reason = %error, "could not report lost execution after actor failure");
         }
         // Наблюдатель занимает место актора в `actors` без промежутка: команда, пришедшая
         // между ними, иначе получила бы итог без исполнителя, и решение владельца терялось.
