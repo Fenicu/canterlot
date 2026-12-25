@@ -170,6 +170,14 @@ impl NamedGoPollLane {
     }
 
     pub(super) fn submit(&mut self, request: GoUsagePoll) -> SubmitOutcome {
+        self.submit_with_conflict(request, false)
+    }
+
+    pub(super) fn reject_legacy_conflict(&mut self, request: GoUsagePoll) -> SubmitOutcome {
+        self.submit_with_conflict(request, true)
+    }
+
+    fn submit_with_conflict(&mut self, request: GoUsagePoll, legacy_active: bool) -> SubmitOutcome {
         if !self.enabled || !valid_go_usage_poll(&request) {
             return SubmitOutcome::Ignored;
         }
@@ -205,6 +213,22 @@ impl NamedGoPollLane {
             restore_generation: self.restore_generation,
             connection_id: self.connection_id,
         };
+        if legacy_active {
+            let reply = GoPollReply {
+                correlation: worker_request,
+                outcome: GoPollOutcome::Failure(PollFailure::Busy),
+            };
+            self.record_settled(&key);
+            if let Some(result) = reply_to_result(reply) {
+                self.ready.push_back(ReadyReply {
+                    key,
+                    reply: ControlUp {
+                        msg: Some(control_up::Msg::GoUsagePollResult(result)),
+                    },
+                });
+            }
+            return SubmitOutcome::BusyDropped;
+        }
         let future = (self.starter)(worker_request);
         self.active.push(ActivePoll { key, future });
         SubmitOutcome::Started

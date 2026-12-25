@@ -399,10 +399,19 @@ impl CodexBarLimitsSource {
             }
             Ok(bytes)
         };
-        let bytes = tokio::time::timeout(RUN_TIMEOUT, run)
+        let result = tokio::time::timeout(RUN_TIMEOUT, run)
             .await
-            .map_err(|_| CodexBarError::Timeout)??;
-        reading_from_output(provider, &bytes, super::now_ms())
+            .map_err(|_| CodexBarError::Timeout)
+            .and_then(|result| result);
+        if provider == OPENCODE_HUB && result.is_err() {
+            // Истечение срока чтения не означает, что старый опрос завершился.
+            // Поток управления ждёт этот результат отдельно от остальных сообщений.
+            drop(stdout);
+            if child.kill().await.is_err() && child.wait().await.is_err() {
+                return std::future::pending().await;
+            }
+        }
+        reading_from_output(provider, &result?, super::now_ms())
     }
 
     async fn fallback(&self, provider: &str, request: Request) -> LimitsFetch {

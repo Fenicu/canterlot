@@ -316,6 +316,15 @@ pub fn valid_go_legacy_suppression(status: &GoLegacySuppression) -> bool {
     valid_account(&status.account)
 }
 
+pub const CAPABILITY_GO_LEGACY_SUPPRESSION_ACK_V1: &str = "go_legacy_suppression_ack_v1";
+
+/// Проверка формы запроса. Принимающая сторона отдельно сверяет сеанс и пару.
+pub fn valid_go_legacy_drain(request: &crate::worker::v1::GoLegacyDrain) -> bool {
+    valid_account(&request.account)
+        && valid_go_pin_uuid(&request.connection_id)
+        && valid_go_pin_uuid(&request.request_id)
+}
+
 /// Пробелы по краям убраны, текст не длиннее `MAX_PROMPT_SUGGESTION_BYTES`; пустой — `None`.
 pub fn bound_prompt_suggestion(text: &str) -> Option<String> {
     // NUL не хранится в тексте PostgreSQL.

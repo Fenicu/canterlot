@@ -2265,49 +2265,152 @@ mod legacy_go_suppression_tests {
 
     #[tokio::test]
     async fn direct_poll_waits_for_legacy_drain() {
-        use canterlot_proto::worker::v1::GoUsagePollFailureCode;
+        use canterlot_proto::{
+            limits::CAPABILITY_GO_LEGACY_SUPPRESSION_ACK_V1,
+            worker::v1::{GoLegacyDrain, GoUsagePollFailureCode},
+        };
 
-        let (start, _started) = counted_start();
+        let (start, mut started) = counted_start();
+        let mut caps = both_caps();
+        caps.push(CAPABILITY_GO_LEGACY_SUPPRESSION_ACK_V1.into());
         let (mut worker, mut calls, gate, mut status) =
-            live_worker_with_start(both_caps(), ReleaseMode::GoUsagePollSeam, Some(start)).await;
+            live_worker_with_start(caps, ReleaseMode::GoUsagePollSeam, Some(start)).await;
         let hello = next_hello(&mut worker.hub).await;
+        assert!(
+            hello
+                .optional_capabilities
+                .iter()
+                .any(|cap| cap == CAPABILITY_GO_LEGACY_SUPPRESSION_ACK_V1)
+        );
         send_status(&worker.hub, "legacy-a", false).await;
         wait_status(&mut status, false).await;
 
         let held = gate.lock().await;
         send_poll(&worker.hub, "opencode", "legacy-a").await;
         assert_eq!(next_call(&mut calls).await.0, "opencode");
-        send_status(&worker.hub, "legacy-a", true).await;
-        wait_status(&mut status, true).await;
-
         worker
             .hub
             .send(ControlDown {
-                msg: Some(control_down::Msg::GoUsagePoll(GoUsagePoll {
+                msg: Some(control_down::Msg::PollLimits(PollLimits {
+                    provider: "opencode".into(),
+                    owner_refresh: true,
                     account: "legacy-a".into(),
-                    profile_id: "00000000-0000-4a00-8000-000000000005".into(),
-                    binding_revision: "00000000-0000-4000-8000-000000000006".into(),
-                    attempt: 7,
-                    restore_generation: hello.restore_generation,
-                    connection_id: hello.connection_id,
                 })),
             })
             .await;
-        let failure = tokio::time::timeout(Duration::from_secs(5), async {
+        let drain = GoLegacyDrain {
+            account: "legacy-a".into(),
+            connection_id: hello.connection_id.clone(),
+            request_id: uuid::Uuid::now_v7().to_string(),
+        };
+        worker
+            .hub
+            .send(ControlDown {
+                msg: Some(control_down::Msg::GoLegacyDrain(drain.clone())),
+            })
+            .await;
+        wait_status(&mut status, true).await;
+
+        let mut poll = GoUsagePoll {
+            account: "legacy-a".into(),
+            profile_id: "00000000-0000-4a00-8000-000000000005".into(),
+            binding_revision: "00000000-0000-4000-8000-000000000006".into(),
+            attempt: 7,
+            restore_generation: hello.restore_generation,
+            connection_id: hello.connection_id,
+        };
+        worker
+            .hub
+            .send(ControlDown {
+                msg: Some(control_down::Msg::GoUsagePoll(poll.clone())),
+            })
+            .await;
+        let busy = next_direct_result(&mut worker.hub).await;
+        assert_poll_reply(&poll, &busy);
+        assert_eq!(
+            busy.failure.expect("busy reply").code,
+            GoUsagePollFailureCode::Busy as i32
+        );
+        assert!(
+            started.try_recv().is_err(),
+            "direct source started before drain"
+        );
+
+        drop(held);
+        let ack = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if let support::Observed::Control(message) = worker.hub.event().await
-                    && let Some(control_up::Msg::GoUsagePollResult(result)) = message.msg
-                    && let Some(failure) = result.failure
+                    && let Some(control_up::Msg::GoLegacySuppressionAck(ack)) = message.msg
                 {
-                    break failure.code;
+                    break ack;
                 }
             }
         })
         .await
-        .expect("direct poll rejection must arrive while legacy source is still held");
-        assert_eq!(failure, GoUsagePollFailureCode::Busy as i32);
-        drop(held);
+        .expect("ACK after legacy source completes");
+        assert_eq!(ack.request, Some(drain));
+        assert!(
+            calls.try_recv().is_err(),
+            "queued legacy refresh survived suppression"
+        );
+
+        worker
+            .hub
+            .send(ControlDown {
+                msg: Some(control_down::Msg::GoUsagePoll(poll.clone())),
+            })
+            .await;
+        poll.attempt += 1;
+        worker
+            .hub
+            .send(ControlDown {
+                msg: Some(control_down::Msg::GoUsagePoll(poll.clone())),
+            })
+            .await;
+        let completed = next_direct_result(&mut worker.hub).await;
+        assert_poll_reply(&poll, &completed);
+        assert_eq!(
+            completed.failure.expect("fake direct result").code,
+            GoUsagePollFailureCode::Unavailable as i32
+        );
+        assert_eq!(started.try_recv(), Ok(()), "one post-drain direct start");
+        assert!(
+            started.try_recv().is_err(),
+            "replayed rejected attempt reached the direct source"
+        );
         stop(worker).await;
+    }
+
+    async fn next_direct_result(
+        hub: &mut support::ProtocolHub,
+    ) -> canterlot_proto::worker::v1::GoUsagePollResult {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let support::Observed::Control(message) = hub.event().await {
+                    match message.msg {
+                        Some(control_up::Msg::GoUsagePollResult(result)) => break result,
+                        Some(control_up::Msg::GoLegacySuppressionAck(_)) => {
+                            panic!("unexpected drain ACK before direct reply")
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        })
+        .await
+        .expect("direct reply must arrive")
+    }
+
+    fn assert_poll_reply(
+        poll: &GoUsagePoll,
+        result: &canterlot_proto::worker::v1::GoUsagePollResult,
+    ) {
+        assert_eq!(result.account, poll.account);
+        assert_eq!(result.profile_id, poll.profile_id);
+        assert_eq!(result.binding_revision, poll.binding_revision);
+        assert_eq!(result.attempt, poll.attempt);
+        assert_eq!(result.restore_generation, poll.restore_generation);
+        assert_eq!(result.connection_id, poll.connection_id);
     }
 
     #[tokio::test]
