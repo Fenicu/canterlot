@@ -890,6 +890,101 @@ async fn real_control_stream_negotiates_legacy_suppression_and_reconciles_status
 }
 
 #[tokio::test]
+async fn named_poll_requires_drain_on_another_machine() -> TestResult {
+    let pool = testkit::db().await;
+    let limits = short_limits();
+    let mut scheduler_config = config();
+    scheduler_config.tick = Duration::from_secs(3600);
+    let hub = testkit::spawn_test_hub_with(
+        pool.clone(),
+        TestHubOptions {
+            timers: HubTimers {
+                dispatch_sweep: Duration::from_millis(25),
+                ..HubTimers::default()
+            },
+            limits: limits.clone(),
+            go_usage_poll: Some(scheduler_config.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let owner = hub.installation.owner_id;
+    let legacy = machines::add(&pool, owner, "synthetic-legacy-worker").await?;
+    let poller = machines::add(&pool, owner, "synthetic-direct-worker").await?;
+    let (mut legacy_worker, _) = connect(
+        &hub,
+        &legacy,
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        &["pilot_v1", CAPABILITY_GO_LEGACY_SUPPRESSION_V1],
+    )
+    .await;
+    legacy_worker
+        .send(control_up::Msg::MachineReport(MachineReport {
+            harnesses: vec![HarnessInfo {
+                harness: "opencode".into(),
+                provider: "opencode".into(),
+                title: "Synthetic OpenCode".into(),
+                account: "owner".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }))
+        .await;
+    announce_legacy_account(&legacy_worker, "owner").await;
+    assert_eq!(
+        next_legacy_status(&mut legacy_worker).await,
+        ("owner".into(), false)
+    );
+
+    let (mut direct_worker, _) = connect(
+        &hub,
+        &poller,
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        &["pilot_v1", CAPABILITY_GO_USAGE_POLL_V1],
+    )
+    .await;
+    insert_named_lifecycle(&pool, owner, "owner", poller.machine_id).await?;
+    assert_eq!(
+        next_legacy_status(&mut legacy_worker).await,
+        ("owner".into(), true)
+    );
+
+    let scheduler = canterlot_hub::go_usage::GoUsageScheduler::new(
+        pool.clone(),
+        hub.registry.clone(),
+        std::sync::Arc::new(limits),
+        hub.installation.restore_generation,
+        scheduler_config,
+    );
+    let now = Utc::now();
+    designate(&pool, owner, "owner", poller.machine_id, now).await?;
+    designate(&pool, owner, "sibling", poller.machine_id, now).await?;
+    scheduler.run_once(now + ChronoDuration::seconds(1)).await?;
+    assert_eq!(
+        outstanding(&pool, "owner").await,
+        None,
+        "a v1 status cannot prove remote drain"
+    );
+    assert_eq!(direct_worker.poll().await.account, "sibling");
+
+    drop(legacy_worker);
+    wait_connection_gone(&hub.registry, legacy.machine_id).await;
+    scheduler.run_once(now + ChronoDuration::seconds(2)).await?;
+    assert_eq!(
+        outstanding(&pool, "owner").await,
+        None,
+        "disconnect cannot prove remote drain"
+    );
+
+    drop(direct_worker);
+    hub.shutdown.send(()).unwrap();
+    hub.join.await??;
+    Ok(())
+}
+
+#[tokio::test]
 async fn legacy_suppression_event_notice_wakes_control_sync_without_periodic_tick() -> TestResult {
     let pool = testkit::db().await;
     let hub = testkit::spawn_test_hub_with(
