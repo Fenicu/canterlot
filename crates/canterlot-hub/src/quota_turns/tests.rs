@@ -76,16 +76,22 @@ fn success_reply(
     }
 }
 
-async fn mark_named(pool: &PgPool, owner: Uuid, account: &str) -> TestResult {
+async fn mark_named(
+    pool: &PgPool,
+    owner: Uuid,
+    polling_machine: Option<Uuid>,
+    account: &str,
+) -> TestResult {
     sqlx::query(
         "insert into quota_pair_lifecycle
-           (owner_id, provider, account, mode, converted_at, confirmation_id, updated_at)
-         values($1,'opencode',$2,'named',$3,$4,$3)",
+           (owner_id, provider, account, mode, converted_at, confirmation_id, polling_machine_id, updated_at)
+         values($1,'opencode',$2,'named',$3,$4,$5,$3)",
     )
     .bind(owner)
     .bind(account)
     .bind(at(0))
     .bind(Uuid::now_v7())
+    .bind(polling_machine)
     .execute(pool)
     .await?;
     Ok(())
@@ -221,7 +227,7 @@ async fn completion_and_poll_serialize_in_both_orders_without_losing_turns() -> 
 
     // Порядок 1: опрос уже начат и держит пару и состояние, завершение ждёт; ход
     // остаётся в ожидающих отражения до следующего снимка.
-    mark_named(&pool, owner, "a").await?;
+    mark_named(&pool, owner, Some(machine), "a").await?;
     set_source_request(&pool, owner, machine, "a").await?;
     let (_conv, turn) = seed_command(&pool, owner, machine, "opencode", "a").await;
     let mut poll_tx = crate::db::begin(&pool).await?;
@@ -373,7 +379,7 @@ async fn completion_and_poll_serialize_in_both_orders_without_losing_turns() -> 
 
     // Порядок 2: завершение первым держит пару и состояние, старт опроса ждёт и
     // получает границу уже с учтённым завершением.
-    mark_named(&pool, owner, "b").await?;
+    mark_named(&pool, owner, Some(machine), "b").await?;
     set_source_request(&pool, owner, machine, "b").await?;
     let (_conv_b, turn_b) = seed_command(&pool, owner, machine, "opencode", "b").await;
     let mut completion_tx = crate::db::begin(&pool).await?;
@@ -475,7 +481,7 @@ async fn ordinary_run_finished_advances_paid_turn_without_quota_facts() -> TestR
     .bind(conversation)
     .execute(&pool)
     .await?;
-    mark_named(&pool, owner, "a").await?;
+    mark_named(&pool, owner, Some(machine), "a").await?;
     let execution = Uuid::now_v7();
     let command = Uuid::now_v7();
     sqlx::query(
@@ -810,7 +816,7 @@ async fn stale_or_foreign_run_finished_does_not_complete_named_turn() -> TestRes
     let seed = crate::testkit::seed(&pool).await;
     let owner = seed.owner_id;
     let machine = seed.machine_id;
-    mark_named(&pool, owner, "a").await?;
+    mark_named(&pool, owner, Some(machine), "a").await?;
     set_source_request(&pool, owner, machine, "a").await?;
     sqlx::query(
         "update go_usage_poll_state
@@ -1118,7 +1124,7 @@ async fn command_model_and_price_switches_within_execution_track_refusals_and_co
         .bind(conversation)
         .execute(&pool)
         .await?;
-    mark_named(&pool, owner, "a").await?;
+    mark_named(&pool, owner, Some(machine), "a").await?;
     set_source_request(&pool, owner, machine, "a").await?;
     sqlx::query(
         "update go_usage_poll_state set pending_refresh=false,next_due_at=null
@@ -1670,6 +1676,48 @@ async fn start_test_poll(
     }
 }
 
+#[tokio::test]
+async fn named_pair_needs_designated_poller_to_start_attempt() -> TestResult {
+    let pool = crate::testkit::db().await;
+    let seed = crate::testkit::seed(&pool).await;
+    let owner = seed.owner_id;
+    let machine = seed.machine_id;
+    mark_named(&pool, owner, None, "a").await?;
+    set_source_request(&pool, owner, machine, "a").await?;
+
+    let mut tx = crate::db::begin(&pool).await?;
+    let request = PollStartRequest {
+        owner_id: owner,
+        account: "a".into(),
+        connection: connection(machine),
+        restore_generation: RESTORE,
+        reply_deadline: at(300),
+    };
+    assert!(matches!(
+        go_usage::start_poll_in_tx(&mut tx, &request, at(0)).await?,
+        PollStart::SourceMissing
+    ));
+    let state = go_usage::load_poll_state_in_tx(&mut tx, owner, "a")
+        .await?
+        .expect("state with pending poll");
+    assert_eq!(state.latest_attempt, 0);
+    assert!(state.outstanding.is_none());
+    assert!(state.pending_refresh);
+    tx.commit().await?;
+
+    sqlx::query(
+        "update quota_pair_lifecycle set polling_machine_id=$1
+          where owner_id=$2 and provider='opencode' and account='a'",
+    )
+    .bind(machine)
+    .bind(owner)
+    .execute(&pool)
+    .await?;
+    let started = start_test_poll(&pool, owner, machine, "a", at(0), at(300)).await?;
+    assert_eq!(started.request.attempt, 1);
+    Ok(())
+}
+
 struct PollReplyTimes {
     percent: u32,
     fetched_at: DateTime<Utc>,
@@ -1796,7 +1844,7 @@ async fn purged_paid_completion_stays_in_workload_until_covering_poll_commits() 
     let seed = crate::testkit::seed(&pool).await;
     let owner = seed.owner_id;
     let machine = seed.machine_id;
-    mark_named(&pool, owner, "a").await?;
+    mark_named(&pool, owner, Some(machine), "a").await?;
     set_source_request(&pool, owner, machine, "a").await?;
     let (conversation, execution, command) =
         seed_paid_conversation_turn(&pool, owner, machine, "a", "private-turn-canary-one").await?;
@@ -1910,8 +1958,8 @@ async fn purged_completions_survive_inflight_poll_and_stay_pair_isolated() -> Te
     let seed = crate::testkit::seed(&pool).await;
     let owner = seed.owner_id;
     let machine = seed.machine_id;
-    mark_named(&pool, owner, "a").await?;
-    mark_named(&pool, owner, "b").await?;
+    mark_named(&pool, owner, Some(machine), "a").await?;
+    mark_named(&pool, owner, Some(machine), "b").await?;
     set_source_request(&pool, owner, machine, "a").await?;
     set_source_request(&pool, owner, machine, "b").await?;
 
@@ -2094,7 +2142,7 @@ async fn legacy_purge_keeps_named_pair_workload_and_creates_no_quota_rows() -> T
     let seed = crate::testkit::seed(&pool).await;
     let owner = seed.owner_id;
     let machine = seed.machine_id;
-    mark_named(&pool, owner, "a").await?;
+    mark_named(&pool, owner, Some(machine), "a").await?;
     set_source_request(&pool, owner, machine, "a").await?;
     let (_named_conversation, _named_execution, named_command) =
         seed_paid_conversation_turn(&pool, owner, machine, "a", "private-turn-canary-named")
