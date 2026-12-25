@@ -1912,7 +1912,7 @@ mod legacy_go_suppression_tests {
     use std::{path::PathBuf, sync::Arc, time::Duration};
     use tokio::sync::{mpsc, watch};
 
-    type Call = (String, bool);
+    type Call = (String, bool, bool);
 
     struct SpySource {
         calls: mpsc::UnboundedSender<Call>,
@@ -1922,18 +1922,20 @@ mod legacy_go_suppression_tests {
     #[async_trait::async_trait]
     impl LimitsSource for SpySource {
         async fn poll(&self, provider: &str) -> Vec<LimitObservation> {
-            let _ = self.calls.send((provider.to_owned(), false));
+            let _ = self.calls.send((provider.to_owned(), false, false));
             Vec::new()
         }
 
         async fn poll_report(&self, provider: &str, idle: bool) -> LimitsFetch {
-            let _ = self.calls.send((provider.to_owned(), idle));
+            let _ = self.calls.send((provider.to_owned(), idle, false));
             let _guard = self.gate.lock().await;
             LimitsFetch::default()
         }
 
         async fn poll_refresh(&self, provider: &str) -> LimitsFetch {
-            self.poll_report(provider, false).await
+            let _ = self.calls.send((provider.to_owned(), false, true));
+            let _guard = self.gate.lock().await;
+            LimitsFetch::default()
         }
     }
 
@@ -2288,16 +2290,20 @@ mod legacy_go_suppression_tests {
         let held = gate.lock().await;
         send_poll(&worker.hub, "opencode", "legacy-a").await;
         assert_eq!(next_call(&mut calls).await.0, "opencode");
+        for _ in 0..8 {
+            send_poll(&worker.hub, "opencode", "legacy-a").await;
+        }
         worker
             .hub
             .send(ControlDown {
                 msg: Some(control_down::Msg::PollLimits(PollLimits {
-                    provider: "opencode".into(),
+                    provider: "claude".into(),
                     owner_refresh: true,
                     account: "legacy-a".into(),
                 })),
             })
             .await;
+        assert_eq!(next_call(&mut calls).await, ("claude".into(), false, true));
         let drain = GoLegacyDrain {
             account: "legacy-a".into(),
             connection_id: hello.connection_id.clone(),

@@ -1166,7 +1166,8 @@ pub struct Worker {
     /// Общий ленивый опросчик именованных профилей Go: живёт дольше одного соединения.
     go_poll_starter: std::sync::Arc<go_poll::SharedNamedGoPollStarter>,
     // Обрыв потока не доказывает, что CodexBar уже закончил опрос.
-    legacy_go_operation: Option<(Uuid, LimitsFuture)>,
+    legacy_go_operation: Option<(bool, LimitsFuture)>,
+    legacy_go_uncertain: bool,
     /// Допуск именованных команд после локального первого включения под барьером.
     named_go_authorization: Option<NamedGoAdmissionAuthorized>,
     #[cfg(test)]
@@ -1195,6 +1196,63 @@ enum PollKind {
     Idle,
     Hub,
     OwnerRefresh,
+}
+
+const LEGACY_GO_IN_FLIGHT: &str = "legacy-go-in-flight";
+
+fn queue_limits_poll(polls: &mut VecDeque<(String, PollKind)>, provider: String, kind: PollKind) {
+    // Один адрес на провайдера. Ручная просьба сохраняет приоритет над тиком.
+    if let Some((_, queued)) = polls.iter_mut().find(|(name, _)| *name == provider) {
+        if matches!(kind, PollKind::OwnerRefresh) || matches!(queued, PollKind::Idle) {
+            *queued = kind;
+        }
+    } else {
+        polls.push_back((provider, kind));
+    }
+}
+
+async fn legacy_go_poll(
+    data_dir: PathBuf,
+    source: std::sync::Arc<dyn crate::machine::limits::LimitsSource>,
+    kind: PollKind,
+) -> crate::machine::limits::LimitsFetch {
+    let path = data_dir.join(LEGACY_GO_IN_FLIGHT);
+    let begin = path.clone();
+    let dir = data_dir.clone();
+    let started = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(begin)?
+            .sync_all()?;
+        fs::File::open(dir)?.sync_all()
+    })
+    .await;
+    if !matches!(started, Ok(Ok(()))) {
+        tracing::error!(
+            kind = "legacy_go_marker_create_failed",
+            "cannot establish legacy Go drain proof"
+        );
+        return std::future::pending().await;
+    }
+    let fetched = match kind {
+        PollKind::Idle => source.poll_report("opencode", true).await,
+        PollKind::Hub => source.poll_report("opencode", false).await,
+        PollKind::OwnerRefresh => source.poll_refresh("opencode").await,
+    };
+    let finished = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        fs::remove_file(path)?;
+        fs::File::open(data_dir)?.sync_all()
+    })
+    .await;
+    if !matches!(finished, Ok(Ok(()))) {
+        tracing::error!(
+            kind = "legacy_go_marker_clear_failed",
+            "cannot establish legacy Go drain proof"
+        );
+        return std::future::pending().await;
+    }
+    fetched
 }
 
 struct Pending {
@@ -1498,6 +1556,11 @@ impl Worker {
             config.execution.allowed_workdir_roots.clone(),
         );
         let runtime_dir = default_runtime_dir(&config.data_dir);
+        let legacy_go_uncertain = config
+            .data_dir
+            .join(LEGACY_GO_IN_FLIGHT)
+            .try_exists()
+            .unwrap_or(true);
         let watchdog = crate::machine::watch::Watchdog::new(
             PathBuf::from(crate::machine::worktree_root(&config.data_dir)),
             config.machine.hotspot_roots(),
@@ -1549,6 +1612,7 @@ impl Worker {
             relay: None,
             go_poll_starter,
             legacy_go_operation: None,
+            legacy_go_uncertain,
             named_go_authorization: None,
             #[cfg(test)]
             go_poll_test_start: None,
@@ -3426,7 +3490,7 @@ impl Worker {
         // Провайдер и источник запроса: `true` — тикер простоя, `false` — запрос хаба.
         let mut polls: VecDeque<(String, PollKind)> = VecDeque::new();
         let mut limits_outbound = None;
-        let mut limits_outbound_opencode = false;
+        let mut legacy_limits_outbound = None;
         // Провайдер текущего опроса: по нему назначается свой повтор после сбоя.
         let mut limits_provider: Option<String> = None;
         let mut limits_operation: Option<LimitsFuture> = None;
@@ -3566,6 +3630,10 @@ impl Worker {
         };
         let mut pending_go_drain = None;
         let legacy_go_operation = &mut self.legacy_go_operation;
+        let legacy_go_uncertain = self.legacy_go_uncertain;
+        if let Some((current, _)) = legacy_go_operation.as_mut() {
+            *current = false;
+        }
         let legacy_opencode_account = self.config.opencode.as_ref().map(|cfg| cfg.account.clone());
         let mut legacy_go_account_outbound = legacy_opencode_account
             .as_ref()
@@ -3635,34 +3703,33 @@ impl Worker {
             .collect();
         loop {
             self.systemd_watchdog.ping();
-            if !legacy_go_gate.allows_legacy("opencode") {
+            if !legacy_go_gate.allows_legacy("opencode") || legacy_go_uncertain {
                 polls.retain(|(provider, _)| provider != "opencode");
-                if limits_outbound_opencode {
-                    limits_outbound = None;
-                }
+                legacy_limits_outbound = None;
             }
             if limits_operation.is_none()
-                && legacy_go_operation.is_none()
                 && limits_outbound.is_none()
-                && let Some(index) = polls
-                    .iter()
-                    .position(|(provider, _)| provider != "opencode" || !go_poll_lane.has_active())
+                && let Some(index) = polls.iter().position(|(provider, _)| {
+                    provider != "opencode"
+                        || (legacy_go_operation.is_none()
+                            && legacy_limits_outbound.is_none()
+                            && !go_poll_lane.has_active())
+                })
                 && let Some((provider, kind)) = polls.remove(index)
             {
                 let source = limits_source.clone();
-                let opencode = provider == "opencode";
-                limits_provider = Some(provider.clone());
-                let future: LimitsFuture = Box::pin(async move {
-                    match kind {
-                        PollKind::Idle => source.poll_report(&provider, true).await,
-                        PollKind::Hub => source.poll_report(&provider, false).await,
-                        PollKind::OwnerRefresh => source.poll_refresh(&provider).await,
-                    }
-                });
-                if opencode {
-                    *legacy_go_operation = Some((connection_id, future));
+                if provider == "opencode" {
+                    let future = legacy_go_poll(self.config.data_dir.clone(), source, kind);
+                    *legacy_go_operation = Some((true, Box::pin(future)));
                 } else {
-                    limits_operation = Some(future);
+                    limits_provider = Some(provider.clone());
+                    limits_operation = Some(Box::pin(async move {
+                        match kind {
+                            PollKind::Idle => source.poll_report(&provider, true).await,
+                            PollKind::Hub => source.poll_report(&provider, false).await,
+                            PollKind::OwnerRefresh => source.poll_refresh(&provider).await,
+                        }
+                    }));
                 }
             }
             if suggest_operation.is_none()
@@ -4105,12 +4172,14 @@ impl Worker {
             prune_catalog_outbound(&mut catalog_outbound, &|binding| {
                 manager.session_catalog_binding_current(binding)
             });
-            let go_drain_ready = pending_go_drain.is_some() && legacy_go_operation.is_none();
+            let go_drain_ready =
+                pending_go_drain.is_some() && !legacy_go_uncertain && legacy_go_operation.is_none();
             let can_send = heartbeat_outbound.is_some()
                 || go_drain_ready
                 || legacy_go_account_outbound.is_some()
                 || machine_dirty
                 || limits_outbound.is_some()
+                || legacy_limits_outbound.is_some()
                 || go_poll_lane.has_ready()
                 || suggest_outbound.is_some()
                 || histories_outbound.is_some()
@@ -4155,17 +4224,20 @@ impl Worker {
                         // отбрасывается без вызова источника и без разрыва связи.
                         Some(control_down::Msg::PollLimits(request)) => {
                             if !pilot { return Err(WorkerError::Protocol); }
-                            if legacy_address_matches(&self.config, &request.provider, &request.account).is_some() {
+                            if (matches!(request.provider.as_str(), "opencode" | "codex" | "claude" | "pi")
+                                || request.provider == crate::machine::limits::KIMI_PROVIDER)
+                                && legacy_address_matches(&self.config, &request.provider, &request.account).is_some()
+                            {
                                 if legacy_go_gate.allows_legacy(&request.provider) {
                                     let kind = if request.owner_refresh { PollKind::OwnerRefresh } else { PollKind::Hub };
-                                    push_bounded(&mut polls, (request.provider, kind), 8);
+                                    queue_limits_poll(&mut polls, request.provider, kind);
                                 }
                             } else {
                                 tracing::debug!(kind = "limits_poll_ignored", reason = "address", provider = %request.provider, "legacy limits poll for another address ignored");
                             }
                         }
                         Some(control_down::Msg::GoUsagePoll(request)) => {
-                            if legacy_go_operation.is_some() {
+                            if legacy_go_operation.is_some() || legacy_go_uncertain {
                                 go_poll_lane.reject_legacy_conflict(request);
                             } else {
                                 go_poll_lane.submit(request);
@@ -4572,7 +4644,7 @@ impl Worker {
                     });}
                     else if let Some(message)=named_go_outcomes.pop_front() {selected=Some(message);}
                     else if machine_dirty { machine_dirty = false; machine_lane=true; selected=None; }
-                    else if let Some(message)=go_poll::take_named_or_legacy(&mut go_poll_lane, &mut limits_outbound, &mut go_poll_take_limits) {selected=Some(message);}
+                    else if let Some(message)=go_poll::take_named_or_legacy(&mut go_poll_lane, &mut limits_outbound, &mut go_poll_take_limits).or_else(|| legacy_limits_outbound.take()) {selected=Some(message);}
                     else if let Some(message)=suggest_outbound.take() {selected=Some(message);}
                     else if let Some(message)=histories_outbound.take() {selected=Some(message);}
                     else if let Some(message)=owner_outbound.take() {selected=Some(message);}
@@ -4646,35 +4718,36 @@ impl Worker {
                 }
                 due = idle_ticker.tick(), if pilot => {
                     for provider in due {
-                        if legacy_go_gate.allows_legacy(&provider)
-                            && polls.len() < 8
-                            && !polls.iter().any(|(queued, _)| *queued == provider)
-                        {
-                            polls.push_back((provider, PollKind::Idle));
+                        if legacy_go_gate.allows_legacy(&provider) {
+                            queue_limits_poll(&mut polls, provider, PollKind::Idle);
                         }
                     }
                 }
-                _ = live_limits.kimi_turn_ended(), if pilot && polls.len() < 8 => {
+                _ = live_limits.kimi_turn_ended(), if pilot => {
                     let provider = crate::machine::limits::KIMI_PROVIDER;
-                    if !polls.iter().any(|(queued, _)| queued == provider) { polls.push_back((provider.into(), PollKind::Hub)); }
+                    queue_limits_poll(&mut polls, provider.into(), PollKind::Hub);
                 }
                 fetched = async {
-                    if let Some((origin, operation)) = legacy_go_operation.as_mut() {
-                        (Some(*origin), operation.await)
-                    } else {
-                        (None, limits_operation.as_mut().unwrap().await)
+                    tokio::select! {
+                        fetched = async { limits_operation.as_mut().unwrap().await },
+                            if limits_operation.is_some() => (None, fetched),
+                        fetched = async {
+                            let (current, operation) = legacy_go_operation.as_mut().unwrap();
+                            (Some(*current), operation.await)
+                        }, if legacy_go_operation.is_some() => fetched,
                     }
                 }, if limits_operation.is_some() || legacy_go_operation.is_some() => {
-                    let (origin, fetched) = fetched;
-                    if origin.is_some() {
+                    let (legacy_current, fetched) = fetched;
+                    let (provider, outbound) = if let Some(current) = legacy_current {
                         *legacy_go_operation = None;
+                        if !current {
+                            continue;
+                        }
+                        ("opencode".to_owned(), &mut legacy_limits_outbound)
                     } else {
                         limits_operation = None;
-                    }
-                    let provider = limits_provider.take().unwrap_or_default();
-                    if origin.is_some_and(|origin| origin != connection_id) {
-                        continue;
-                    }
+                        (limits_provider.take().unwrap_or_default(), &mut limits_outbound)
+                    };
                     if legacy_go_gate.allows_legacy(&provider) {
                         // Временный сбой не ждёт следующего тика: воркер сам назначает ранний повтор.
                         if let Some(delay)=limits_source.retry_in(&provider) { idle_ticker.reschedule(&provider, delay); }
@@ -4692,8 +4765,7 @@ impl Worker {
                             credits.clear();
                         }
                         if !observations.is_empty() || !fetched.absent.is_empty() || !fetched.credentials.is_empty() || !credits.is_empty() || !fetched.plans.is_empty() {
-                            limits_outbound_opencode = provider == "opencode";
-                            limits_outbound = Some(ControlUp { msg: Some(control_up::Msg::LimitsReport(LimitsReport {
+                            *outbound = Some(ControlUp { msg: Some(control_up::Msg::LimitsReport(LimitsReport {
                                 observations, absent: fetched.absent, credentials: fetched.credentials, provider_credits: credits, plans: fetched.plans,
                             })) });
                         }
