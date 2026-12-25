@@ -1388,3 +1388,200 @@ async fn provenance_rechecks_named_polling_machine() -> TestResult {
     ));
     Ok(())
 }
+
+async fn strict_provenance(
+    pool: &PgPool,
+    owner: Uuid,
+    account: &str,
+    attempt: u64,
+) -> TestResultBool {
+    let mut tx = crate::db::begin(pool).await?;
+    lock_poll_pair_in_tx(&mut tx, owner, account).await?;
+    let matches = has_current_named_provenance_in_tx(&mut tx, owner, account, attempt).await?;
+    tx.rollback().await?;
+    Ok(matches)
+}
+
+type TestResultBool = Result<bool, Box<dyn std::error::Error + Send + Sync>>;
+
+#[tokio::test]
+async fn provenance_trial_held_at_activation_then_named_success() -> TestResult {
+    let pool = crate::testkit::db().await;
+    seed(&pool).await?;
+    let account = "provenance";
+    let ctx = connection(MACHINE_A, CONN_A);
+    sqlx::query(
+        "insert into installation(installation_id, restore_generation, owner_id)
+                 values(gen_random_uuid(), $1, $2)",
+    )
+    .bind(RESTORE)
+    .bind(OWNER)
+    .execute(&pool)
+    .await?;
+    sqlx::query("insert into go_account_revisions(machine_id, account, revision) values($1,$2,1)")
+        .bind(MACHINE_A)
+        .bind(account)
+        .execute(&pool)
+        .await?;
+    sqlx::query(
+        "insert into go_profile_sources
+        (machine_id, account, profile_id, binding_revision, source_state,
+         account_revision, connection_id, restore_generation)
+        values($1,$2,$3,$4,'ready',1,$5,$6)",
+    )
+    .bind(MACHINE_A)
+    .bind(account)
+    .bind(PROFILE_A)
+    .bind(REVISION_A)
+    .bind(CONN_A)
+    .bind(RESTORE)
+    .execute(&pool)
+    .await?;
+    set_source(&pool, OWNER, account, source(MACHINE_A), at(0)).await?;
+    request(&pool, OWNER, account, at(0)).await?;
+    let candidate = {
+        let mut conn = pool.acquire().await?;
+        poll_scan_page_in_tx(&mut conn, at(0), None, 1)
+            .await?
+            .remove(0)
+    };
+    let trial = started(start(&pool, &start_request(OWNER, account, ctx, at(30)), at(0)).await?);
+    mark_named(&pool, OWNER, account).await?;
+    let (epoch, floor, activated_at): (Uuid, i64, DateTime<Utc>) = sqlx::query_as(
+        "select activation_epoch, activation_attempt_floor, activation_established_at
+           from quota_pair_lifecycle where owner_id=$1 and account=$2",
+    )
+    .bind(OWNER)
+    .bind(account)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(floor, 1);
+
+    assert!(matches!(
+        record(
+            &pool,
+            trust(OWNER, ctx, at(3), at(300)),
+            &success_reply(&trial)
+        )
+        .await?,
+        RecordedPollReply::Published { .. }
+    ));
+    assert!(!strict_provenance(&pool, OWNER, account, trial.request.attempt).await?);
+    assert_eq!(
+        read_snapshot(&pool, OWNER, account).await?.unwrap().attempt,
+        1
+    );
+
+    let now = activated_at + Duration::seconds(301);
+    let next = start_request(OWNER, account, ctx, now + Duration::seconds(30));
+    let mut tx = crate::db::begin(&pool).await?;
+    assert!(matches!(
+        start_scheduled_poll_in_tx(&mut tx, &next, now, StdDuration::from_secs(300), &candidate)
+            .await?,
+        PollStart::NotDue
+    ));
+    tx.rollback().await?;
+
+    let named = started(start(&pool, &next, now).await?);
+    let fetched = now + Duration::seconds(2);
+    let success = result_with(
+        &named,
+        fetched,
+        wire_window(WindowStatus::Ok, 30, fetched + Duration::hours(4)),
+        wire_window(WindowStatus::Ok, 30, fetched + Duration::days(6)),
+        wire_window(WindowStatus::Ok, 30, fetched + Duration::days(29)),
+    );
+    let received = now + Duration::seconds(3);
+    assert!(matches!(
+        record(
+            &pool,
+            trust(OWNER, ctx, received, now + Duration::seconds(300)),
+            &success
+        )
+        .await?,
+        RecordedPollReply::Published { .. }
+    ));
+    assert!(strict_provenance(&pool, OWNER, account, 2).await?);
+    assert!(!strict_provenance(&pool, OWNER_B, account, 2).await?);
+    assert!(!strict_provenance(&pool, OWNER, "alias", 2).await?);
+
+    let late = failure_reply(&trial, GoUsagePollFailureCode::ServerError, None);
+    assert!(matches!(
+        record(&pool, trust(OWNER, ctx, received, received), &late).await?,
+        RecordedPollReply::Ignored(_)
+    ));
+    assert!(strict_provenance(&pool, OWNER, account, 2).await?);
+
+    sqlx::query("update go_account_revisions set revision=2 where machine_id=$1")
+        .bind(MACHINE_A)
+        .execute(&pool)
+        .await?;
+    assert!(!strict_provenance(&pool, OWNER, account, 2).await?);
+    sqlx::query(
+        "update quota_pair_lifecycle set confirmation_id=gen_random_uuid() where owner_id=$1",
+    )
+    .bind(OWNER)
+    .execute(&pool)
+    .await?;
+    let (new_epoch, new_floor): (Uuid, i64) = sqlx::query_as(
+        "select activation_epoch, activation_attempt_floor from quota_pair_lifecycle where owner_id=$1",
+    )
+    .bind(OWNER)
+    .fetch_one(&pool)
+    .await?;
+    assert_ne!(new_epoch, epoch);
+    assert_eq!(new_floor, 2);
+    assert!(!strict_provenance(&pool, OWNER, account, 2).await?);
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+async fn provenance_migration_seals_legacy_attempts_and_rejects_downgrade(
+    pool: PgPool,
+) -> TestResult {
+    let through = |version| sqlx::migrate::Migrator {
+        migrations: crate::db::MIGRATOR
+            .iter()
+            .filter(|migration| migration.version <= version)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into(),
+        ..sqlx::migrate::Migrator::DEFAULT
+    };
+    let old = through(213);
+    old.run(&pool).await?;
+    seed(&pool).await?;
+    let account = "upgrade";
+    mark_named(&pool, OWNER, account).await?;
+    sqlx::query(
+        "insert into go_usage_poll_state(owner_id, provider, account, latest_attempt)
+                 values($1,'opencode',$2,7)",
+    )
+    .bind(OWNER)
+    .bind(account)
+    .execute(&pool)
+    .await?;
+    through(214).run(&pool).await?;
+    crate::db::MIGRATOR.run(&pool).await?;
+    assert_eq!(
+        crate::db::schema_newer_than(&pool, &old).await?,
+        Some(crate::db::SchemaNewer { from: 215, to: 213 })
+    );
+    assert!(matches!(
+        old.run(&pool).await,
+        Err(sqlx::migrate::MigrateError::VersionMissing(_))
+    ));
+    let (floor, provenance_attempt): (i64, Option<i64>) = sqlx::query_as(
+        "select l.activation_attempt_floor, p.attempt_provenance_attempt
+           from quota_pair_lifecycle l join go_usage_poll_state p using(owner_id, provider, account)
+          where l.owner_id=$1 and l.account=$2",
+    )
+    .bind(OWNER)
+    .bind(account)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!((floor, provenance_attempt), (7, None));
+    mark_named(&pool, OWNER, "legacy-writer").await?;
+    assert!(!strict_provenance(&pool, OWNER, account, 7).await?);
+    Ok(())
+}

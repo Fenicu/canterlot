@@ -152,11 +152,13 @@ pub struct PollCandidate {
 
 /// Кандидат страницы планировщика с машиной выбранного источника; `None` значит,
 /// что источник ещё не назначен и строку нужно пропустить без отмены потребности.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, sqlx::FromRow)]
 pub struct PollScanCandidate {
     pub owner_id: Uuid,
     pub account: String,
     pub source_machine_id: Option<Uuid>,
+    pub(crate) activation_epoch: Option<Uuid>,
+    pub(crate) named: bool,
 }
 
 /// Кандидат на явное истечение срока активной попытки.
@@ -840,14 +842,17 @@ pub async fn poll_scan_page_in_tx(
         Some((owner, account)) => (Some(owner), Some(account)),
         None => (None, None),
     };
-    let rows: Vec<(Uuid, String, Option<Uuid>)> = sqlx::query_as(
-        "select owner_id, account, source_machine_id from go_usage_poll_state
-          where provider=$1 and outstanding_attempt is null
-            and (pending_refresh or (next_due_at is not null and next_due_at <= $2))
+    sqlx::query_as(
+        "select p.owner_id, p.account, p.source_machine_id, l.activation_epoch,
+                coalesce(l.mode = 'named', false) as named
+           from go_usage_poll_state p
+           left join quota_pair_lifecycle l using (owner_id, provider, account)
+          where p.provider=$1 and p.outstanding_attempt is null
+            and (p.pending_refresh or (p.next_due_at is not null and p.next_due_at <= $2))
             and ($4::uuid is null
-                 or owner_id > $4
-                 or (owner_id = $4 and account collate \"C\" > $5))
-          order by owner_id, account collate \"C\"
+                 or p.owner_id > $4
+                 or (p.owner_id = $4 and p.account collate \"C\" > $5))
+          order by p.owner_id, p.account collate \"C\"
           limit $3",
     )
     .bind(PROVIDER)
@@ -856,15 +861,7 @@ pub async fn poll_scan_page_in_tx(
     .bind(after_owner)
     .bind(after_account)
     .fetch_all(&mut *conn)
-    .await?;
-    Ok(rows
-        .into_iter()
-        .map(|(owner_id, account, source_machine_id)| PollScanCandidate {
-            owner_id,
-            account,
-            source_machine_id,
-        })
-        .collect())
+    .await
 }
 
 /// Страница активных попыток, у которых истёк срок ответа. Обычный скан кандидатов
@@ -905,6 +902,72 @@ pub async fn expired_poll_page_in_tx(
         .collect())
 }
 
+#[derive(sqlx::FromRow)]
+struct NamedActivation {
+    polling_machine_id: Option<Uuid>,
+    activation_epoch: Option<Uuid>,
+    confirmation_id: Option<Uuid>,
+}
+
+async fn load_named_activation_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    account: &str,
+) -> Result<Option<NamedActivation>, sqlx::Error> {
+    sqlx::query_as(
+        "select polling_machine_id, activation_epoch, confirmation_id
+           from quota_pair_lifecycle
+          where owner_id=$1 and provider='opencode' and account=$2 and mode='named'",
+    )
+    .bind(owner_id)
+    .bind(account)
+    .fetch_optional(conn)
+    .await
+}
+
+#[derive(sqlx::FromRow)]
+struct PollDeclaration {
+    machine_id: Uuid,
+    profile_id: Uuid,
+    binding_revision: Uuid,
+    source_state: String,
+    restore_generation: Uuid,
+    connection_id: Uuid,
+    account_revision: i64,
+    current_revision: Option<i64>,
+}
+
+impl PollDeclaration {
+    fn matches(&self, source: PollSource, restore_generation: Uuid) -> bool {
+        self.source_state == "ready"
+            && self.machine_id == source.machine_id
+            && self.profile_id == source.profile_id
+            && self.binding_revision == source.binding_revision
+            && self.restore_generation == restore_generation
+    }
+}
+
+async fn load_poll_declarations_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    account: &str,
+) -> Result<Vec<PollDeclaration>, sqlx::Error> {
+    sqlx::query_as(
+        "select s.machine_id, s.profile_id, s.binding_revision, s.source_state,
+                s.restore_generation, s.connection_id, s.account_revision,
+                r.revision as current_revision
+           from go_profile_sources s
+           join machines m on m.id=s.machine_id
+           left join go_account_revisions r on r.machine_id=s.machine_id and r.account=s.account
+          where m.owner_id=$1 and s.account=$2
+          order by s.machine_id",
+    )
+    .bind(owner_id)
+    .bind(account)
+    .fetch_all(conn)
+    .await
+}
+
 /// Начать попытку под замком пары и строки состояния, повторно проверив срок и
 /// отсутствие активной попытки. Живой `completion_seq` атомарно копируется в
 /// неизменяемый cutoff попытки, а потребность, которую поглощает эта попытка,
@@ -914,18 +977,19 @@ pub async fn start_poll_in_tx(
     request: &PollStartRequest,
     now: DateTime<Utc>,
 ) -> Result<PollStart, sqlx::Error> {
-    start_poll_with_policy_in_tx(conn, request, now, None).await
+    start_poll_with_policy_in_tx(conn, request, now, None, None).await
 }
 
 /// Начать попытку с обязательным минимальным интервалом: ручная и послетуровая
 /// потребность обгоняет только периодическую цель, но не пол, backoff и Retry-After.
-pub async fn start_poll_with_floor_in_tx(
+pub(super) async fn start_scheduled_poll_in_tx(
     conn: &mut PgConnection,
     request: &PollStartRequest,
     now: DateTime<Utc>,
     min_interval: StdDuration,
+    candidate: &PollScanCandidate,
 ) -> Result<PollStart, sqlx::Error> {
-    start_poll_with_policy_in_tx(conn, request, now, Some(min_interval)).await
+    start_poll_with_policy_in_tx(conn, request, now, Some(min_interval), Some(candidate)).await
 }
 
 async fn start_poll_with_policy_in_tx(
@@ -933,6 +997,7 @@ async fn start_poll_with_policy_in_tx(
     request: &PollStartRequest,
     now: DateTime<Utc>,
     min_interval: Option<StdDuration>,
+    candidate: Option<&PollScanCandidate>,
 ) -> Result<PollStart, sqlx::Error> {
     validate_key(request.owner_id, &request.account)?;
     if request.connection.machine_id.is_nil()
@@ -958,34 +1023,39 @@ async fn start_poll_with_policy_in_tx(
         return Ok(PollStart::SourceMissing);
     };
     validate_source(source)?;
+    let activation = load_named_activation_in_tx(conn, request.owner_id, &request.account).await?;
+    let epoch = activation
+        .as_ref()
+        .and_then(|activation| activation.activation_epoch);
+    if candidate.is_some_and(|candidate| {
+        candidate.named != activation.is_some() || candidate.activation_epoch != epoch
+    }) {
+        return Ok(PollStart::NotDue);
+    }
+    if activation
+        .as_ref()
+        .is_some_and(|activation| activation.polling_machine_id != Some(source.machine_id))
+    {
+        return Ok(PollStart::SourceMissing);
+    }
+
     // Если у пары есть объявления, опрашивать можно только единственный
     // текущий готовый источник с тем же поколением восстановления.
-    let declarations: Vec<(Uuid, Uuid, Uuid, String, Uuid)> = sqlx::query_as(
-        "select s.machine_id, s.profile_id, s.binding_revision, s.source_state, s.restore_generation
-           from go_profile_sources s
-           join machines m on m.id=s.machine_id
-          where m.owner_id=$1 and s.account=$2
-          order by s.machine_id",
-    )
-    .bind(request.owner_id)
-    .bind(&request.account)
-    .fetch_all(&mut *conn)
-    .await?;
-    if !declarations.is_empty() {
-        let [(machine_id, profile_id, binding_revision, state, restore_generation)] =
-            declarations.as_slice()
-        else {
-            return Ok(PollStart::SourceMissing);
-        };
-        if state != "ready"
-            || *machine_id != source.machine_id
-            || *profile_id != source.profile_id
-            || *binding_revision != source.binding_revision
-            || *restore_generation != request.restore_generation
-        {
-            return Ok(PollStart::SourceMissing);
+    let declarations =
+        load_poll_declarations_in_tx(conn, request.owner_id, &request.account).await?;
+    let source_revision = match declarations.as_slice() {
+        [] => None,
+        [declaration] if declaration.matches(source, request.restore_generation) => {
+            if declaration.current_revision == Some(declaration.account_revision)
+                && declaration.connection_id == request.connection.connection_id
+            {
+                Some(declaration.account_revision)
+            } else {
+                None
+            }
         }
-    }
+        _ => return Ok(PollStart::SourceMissing),
+    };
     if request.connection.machine_id != source.machine_id {
         return Err(sqlx::Error::InvalidArgument(
             "poll connection machine does not match source".into(),
@@ -1042,6 +1112,9 @@ async fn start_poll_with_policy_in_tx(
                 attempt_machine_id=$4, attempt_profile_id=$5, attempt_binding_revision=$6,
                 attempt_connection_id=$7, attempt_restore_generation=$8,
                 attempt_started_at=$9, attempt_reply_deadline=$10, attempt_cutoff=$11,
+                attempt_provenance_attempt=$3, attempt_poll_kind=$13,
+                attempt_activation_epoch=$14, attempt_confirmation_id=$15,
+                attempt_source_revision=$16,
                 pending_refresh=false, next_due_at=null, updated_at=$9
           where owner_id=$1 and provider=$2 and account=$12",
     )
@@ -1057,6 +1130,14 @@ async fn start_poll_with_policy_in_tx(
     .bind(request.reply_deadline)
     .bind(cutoff)
     .bind(&request.account)
+    .bind(if activation.is_some() {
+        "named"
+    } else {
+        "trial"
+    })
+    .bind(epoch)
+    .bind(activation.and_then(|activation| activation.confirmation_id))
+    .bind(source_revision)
     .execute(&mut *conn)
     .await?;
     Ok(PollStart::Started(StartedPoll {
@@ -1490,29 +1571,19 @@ async fn record_reply_locked_in_tx(
     }
     // Объявление источника могло смениться, появиться конфликт или откат
     // поколения восстановления, пока ответ ждал блокировку пары.
-    let declarations: Vec<(Uuid, Uuid, Uuid, String, Uuid)> = sqlx::query_as(
-        "select s.machine_id, s.profile_id, s.binding_revision, s.source_state, s.restore_generation
-           from go_profile_sources s
-           join machines m on m.id=s.machine_id
-          where m.owner_id=$1 and s.account=$2
-          order by s.machine_id",
-    )
-    .bind(trust.owner_id)
-    .bind(&row.account)
-    .fetch_all(&mut *conn)
-    .await?;
+    let activation = load_named_activation_in_tx(conn, trust.owner_id, &row.account).await?;
+    if activation
+        .as_ref()
+        .is_some_and(|activation| activation.polling_machine_id != Some(source.machine_id))
+    {
+        return Ok(RecordedPollReply::Ignored(IgnoreReason::WrongContext));
+    }
+    let declarations = load_poll_declarations_in_tx(conn, trust.owner_id, &row.account).await?;
     if !declarations.is_empty() {
-        let [(machine_id, profile_id, binding_revision, state, restore_generation)] =
-            declarations.as_slice()
-        else {
+        let [declaration] = declarations.as_slice() else {
             return Ok(RecordedPollReply::Ignored(IgnoreReason::WrongContext));
         };
-        if state != "ready"
-            || *machine_id != source.machine_id
-            || *profile_id != source.profile_id
-            || *binding_revision != source.binding_revision
-            || *restore_generation != trust.restore_generation
-        {
+        if !declaration.matches(source, trust.restore_generation) {
             return Ok(RecordedPollReply::Ignored(IgnoreReason::WrongContext));
         }
         let installation_restore: Option<Uuid> =
@@ -1604,11 +1675,17 @@ async fn publish_snapshot_in_tx(
            provider_as_of,
            rolling_status, rolling_percent, rolling_resets_at,
            weekly_status, weekly_percent, weekly_resets_at,
-           monthly_status, monthly_percent, monthly_resets_at
-         ) values(
-           $1, $2, 'opencode', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
-           $15, $16, $17, $18, $19, $20, $21, $22, $23
-         )",
+           monthly_status, monthly_percent, monthly_resets_at,
+           poll_kind, activation_epoch, confirmation_id, source_revision
+         )
+         select $1, $2, 'opencode', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
+           $15, $16, $17, $18, $19, $20, $21, $22, $23,
+           case when attempt_provenance_attempt=$9 then attempt_poll_kind end,
+           case when attempt_provenance_attempt=$9 then attempt_activation_epoch end,
+           case when attempt_provenance_attempt=$9 then attempt_confirmation_id end,
+           case when attempt_provenance_attempt=$9 then attempt_source_revision end
+          from go_usage_poll_state
+         where owner_id=$2 and provider='opencode' and account=$3 and outstanding_attempt=$9",
     )
     .bind(id)
     .bind(owner_id)
@@ -1911,6 +1988,54 @@ pub async fn load_latest_snapshot_in_tx(
             resets_at: row.monthly_resets_at,
         },
     }))
+}
+
+/// Проверить происхождение ровно того успеха, который проверяет вызывающий.
+/// Вызывать под замком пары в той же транзакции, что и проверки окон и допуска.
+pub async fn has_current_named_provenance_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    account: &str,
+    attempt: u64,
+) -> Result<bool, sqlx::Error> {
+    validate_key(owner_id, account)?;
+    let attempt = i64::try_from(attempt).map_err(|_| invalid("invalid snapshot attempt"))?;
+    sqlx::query_scalar(
+        "select exists (
+           select 1
+             from go_usage_snapshots s
+             join go_usage_poll_state p using (owner_id, provider, account)
+             join quota_pair_lifecycle l using (owner_id, provider, account)
+             join go_profile_sources d on d.machine_id=s.source_machine_id and d.account=s.account
+             join machines m on m.id=d.machine_id and m.owner_id=s.owner_id
+             join go_account_revisions r on r.machine_id=d.machine_id and r.account=d.account
+             join installation i on i.restore_generation=s.restore_generation
+            where s.owner_id=$1 and s.provider='opencode' and s.account=$2 and s.attempt=$3
+              and p.last_success_attempt=s.attempt and s.attempt <= p.latest_attempt
+              and (p.last_failure_attempt is null or p.last_failure_attempt < s.attempt)
+              and l.mode='named' and s.poll_kind='named'
+              and l.activation_epoch=s.activation_epoch and l.confirmation_id=s.confirmation_id
+              and s.attempt > l.activation_attempt_floor
+              and s.hub_started_at >= l.activation_established_at
+              and l.polling_machine_id=s.source_machine_id
+              and p.source_machine_id=s.source_machine_id and p.source_profile_id=s.profile_id
+              and p.source_binding_revision=s.binding_revision
+              and d.profile_id=s.profile_id and d.binding_revision=s.binding_revision
+              and d.source_state='ready' and d.restore_generation=s.restore_generation
+              and r.revision=d.account_revision and d.account_revision=s.source_revision
+              and not exists (
+                  select 1 from go_profile_sources other
+                  join machines om on om.id=other.machine_id
+                  where om.owner_id=s.owner_id and other.account=s.account
+                    and other.machine_id<>s.source_machine_id
+              )
+         )",
+    )
+    .bind(owner_id)
+    .bind(account)
+    .bind(attempt)
+    .fetch_one(conn)
+    .await
 }
 
 #[cfg(test)]

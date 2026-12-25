@@ -23,8 +23,8 @@ use crate::session::{CAPABILITY_GO_USAGE_POLL_V1, Registry};
 use super::state::{
     ExpiredPollCandidate, InvalidatedPoll, PollReplyTrust, PollScanCandidate, PollStartRequest,
     RecordedPollReply, expire_poll_attempt_in_tx, invalidate_all_outstanding_in_tx,
-    invalidate_connection_attempts_in_tx, load_poll_state_in_tx, poll_scan_page_in_tx,
-    record_reply_checked_with_limits_in_tx, start_poll_with_floor_in_tx,
+    invalidate_connection_attempts_in_tx, load_poll_state_in_tx, lock_poll_pair_in_tx,
+    poll_scan_page_in_tx, record_reply_checked_with_limits_in_tx, start_scheduled_poll_in_tx,
 };
 use super::{AuthenticatedConnection, PollStart, StartedPoll};
 
@@ -131,6 +131,14 @@ impl GoUsageScheduler {
 
     /// Один ограниченный проход: истечение сроков, затем выдача по сохранённой потребности.
     pub async fn run_once(&self, now: DateTime<Utc>) -> Result<RunReport, sqlx::Error> {
+        self.run_pass(now, false).await
+    }
+
+    async fn run_pass(
+        &self,
+        now: DateTime<Utc>,
+        live_clock: bool,
+    ) -> Result<RunReport, sqlx::Error> {
         let mut report = RunReport::default();
         self.expire_due_attempts(now, &mut report).await?;
         if self.config.candidate_limit <= 0 {
@@ -151,7 +159,7 @@ impl GoUsageScheduler {
                 if self.service_pace_until(now).await?.is_some() {
                     return Ok(report);
                 }
-                match self.dispatch_candidate(&candidate, now).await? {
+                match self.dispatch_candidate(&candidate, now, live_clock).await? {
                     Some((started, permit)) => {
                         permit.send(ControlDown {
                             msg: Some(control_down::Msg::GoUsagePoll(started.to_wire())),
@@ -223,6 +231,7 @@ impl GoUsageScheduler {
         &self,
         candidate: &PollScanCandidate,
         now: DateTime<Utc>,
+        live_clock: bool,
     ) -> Result<Option<(StartedPoll, mpsc::OwnedPermit<ControlDown>)>, sqlx::Error> {
         let Some(machine_id) = candidate.source_machine_id else {
             return Ok(None);
@@ -236,13 +245,7 @@ impl GoUsageScheduler {
         }
         let mut tx = crate::db::begin(&self.pool).await?;
         let outcome = self
-            .dispatch_locked(
-                &mut tx,
-                candidate.owner_id,
-                &candidate.account,
-                machine_id,
-                now,
-            )
+            .dispatch_locked(&mut tx, candidate, machine_id, now, live_clock)
             .await;
         let (started, permit) = match outcome {
             Ok(Some(value)) => value,
@@ -264,10 +267,10 @@ impl GoUsageScheduler {
     async fn dispatch_locked(
         &self,
         tx: &mut Transaction<'_, Postgres>,
-        owner_id: Uuid,
-        account: &str,
+        candidate: &PollScanCandidate,
         machine_id: Uuid,
         now: DateTime<Utc>,
+        live_clock: bool,
     ) -> Result<Option<(StartedPoll, mpsc::OwnedPermit<ControlDown>)>, sqlx::Error> {
         // Машина запирается первой и до неё не берутся пары/состояние: допуск нового
         // потока идёт в том же порядке и не может оставить старую выдачу после инвалидации.
@@ -285,6 +288,14 @@ impl GoUsageScheduler {
         else {
             return Ok(None);
         };
+        lock_poll_pair_in_tx(tx, candidate.owner_id, &candidate.account).await?;
+        let now = if live_clock {
+            sqlx::query_scalar("select clock_timestamp()")
+                .fetch_one(&mut **tx)
+                .await?
+        } else {
+            now
+        };
         let timeout = chrono::Duration::from_std(self.config.reply_timeout)
             .unwrap_or_else(|_| chrono::Duration::seconds(30));
         let reply_deadline = now
@@ -292,8 +303,8 @@ impl GoUsageScheduler {
             .filter(|deadline| *deadline > now)
             .unwrap_or_else(|| now + chrono::Duration::seconds(1));
         let request = PollStartRequest {
-            owner_id,
-            account: account.to_owned(),
+            owner_id: candidate.owner_id,
+            account: candidate.account.clone(),
             connection: AuthenticatedConnection {
                 machine_id,
                 connection_id,
@@ -301,15 +312,20 @@ impl GoUsageScheduler {
             restore_generation: self.restore_generation,
             reply_deadline,
         };
-        let started =
-            match start_poll_with_floor_in_tx(tx, &request, now, configured_floor(&self.limits))
-                .await
-            {
-                Ok(PollStart::Started(started)) => started,
-                Ok(_) => return Ok(None),
-                Err(sqlx::Error::InvalidArgument(_)) => return Ok(None),
-                Err(error) => return Err(error),
-            };
+        let started = match start_scheduled_poll_in_tx(
+            tx,
+            &request,
+            now,
+            configured_floor(&self.limits),
+            candidate,
+        )
+        .await
+        {
+            Ok(PollStart::Started(started)) => started,
+            Ok(_) => return Ok(None),
+            Err(sqlx::Error::InvalidArgument(_)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
         // Пока ждали строку пары, соединение могло отвалиться; замена потока
         // сериализована строкой машины, а обрыв проверяем по реестру ещё раз.
         if self
@@ -369,7 +385,7 @@ impl GoUsageScheduler {
             if *stopped.borrow() {
                 return;
             }
-            if let Err(error) = self.run_once(Utc::now()).await {
+            if let Err(error) = self.run_pass(Utc::now(), true).await {
                 tracing::warn!(
                     kind = "go_usage_scheduler_database",
                     error = %crate::dberr::describe(&error),
