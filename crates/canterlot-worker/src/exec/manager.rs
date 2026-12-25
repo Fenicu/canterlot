@@ -7897,6 +7897,163 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn g2_313_startup_settles_spawning_and_leaves_other_native_starts_for_handshake() {
+        use crate::store::NativeGoLocalOptInAuthorized;
+
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("store");
+        let mut store = WorkerStore::open(&data).unwrap();
+        let execution = Uuid::now_v7();
+        let spawning = native_route_command(&Uuid::now_v7().to_string(), execution, 1);
+        let pending = native_route_command(&Uuid::now_v7().to_string(), Uuid::now_v7(), 1);
+        let Some(Kind::GoNativeStart(start)) = &spawning.kind else {
+            unreachable!()
+        };
+        let binding = start.binding.clone().unwrap();
+        store
+            .set_restore_generation(binding.restore_generation.parse().unwrap())
+            .unwrap();
+        let admission = store
+            .activate_native_go_local_opt_in(NativeGoLocalOptInAuthorized::for_test())
+            .unwrap()
+            .admission()
+            .unwrap();
+        for command in [&spawning, &pending] {
+            assert!(matches!(
+                store
+                    .accept_native_command_authorized(command, admission, false)
+                    .unwrap(),
+                crate::store::Accept::Stored { .. }
+            ));
+        }
+        store
+            .append_native_ownership_authorized(
+                Ownership {
+                    execution_id: spawning.execution_id.clone(),
+                    conversation_id: start.start.as_ref().unwrap().conversation_id.clone(),
+                    generation: 1,
+                    phase: OwnershipPhase::Spawning as i32,
+                    go_native_binding: Some(binding),
+                    ..Default::default()
+                },
+                admission,
+            )
+            .unwrap();
+        drop(store);
+
+        let thread = StoreThread::new(WorkerStore::open(&data).unwrap());
+        let (relay, _rx) = mpsc::channel(1);
+        let manager = ExecutionManager::new_with_runtime_dir(
+            ExecutionConfig::default(),
+            thread.client(),
+            relay,
+            Some(root.path().join("runtime")),
+        );
+        manager.startup_verify().await.unwrap();
+        let observed = thread
+            .client()
+            .call(move |slot| {
+                let store = open(slot)?;
+                Ok((
+                    store.ownership().get(execution).unwrap().phase,
+                    store.command_state(&pending.command_id)?.unwrap().terminal,
+                    store
+                        .cj_records_from(1, usize::MAX)?
+                        .iter()
+                        .filter(|record| {
+                            matches!(record.body.as_ref().and_then(|b| b.body.as_ref()),
+                        Some(Body::CommandRejected(f)) if f.command_id == spawning.command_id
+                            && f.reason == "supervisor_start_failed")
+                        })
+                        .count(),
+                ))
+            })
+            .await
+            .unwrap();
+        manager.shutdown().await;
+        thread.close().await.unwrap();
+        assert_eq!(observed, (OwnershipPhase::Released as i32, false, 1));
+    }
+
+    #[tokio::test]
+    async fn g2_313_fetch_completion_preserves_named_delivery() {
+        use canterlot_proto::worker::v1::GoInput;
+
+        let root = tempfile::tempdir().unwrap();
+        let thread = StoreThread::new(WorkerStore::open(&root.path().join("store")).unwrap());
+        let (relay, _rx) = mpsc::channel(1);
+        let manager = ExecutionManager::new_with_runtime_dir(
+            ExecutionConfig::default(),
+            thread.client(),
+            relay,
+            Some(root.path().join("runtime")),
+        );
+        let execution = Uuid::now_v7();
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let mut actor = Actor::new(manager.shared.clone(), execution, 1, rx);
+        let (actor_end, mut peer) = tokio::net::UnixStream::pair().unwrap();
+        let (_read, write) = actor_end.into_split();
+        let (_up, up_rx) = mpsc::unbounded_channel();
+        actor.link = Some(Link { write, up_rx });
+        actor.ipc_caps.insert(IPC_CAP_GO_EXECUTION_V1.into());
+        let binding = GoExecutionBinding::default();
+        for (named, kind) in [
+            (false, Kind::DeliverInput(DeliverInput::default())),
+            (
+                true,
+                Kind::GoInput(GoInput {
+                    binding: Some(binding.clone()),
+                    input: Some(DeliverInput::default()),
+                }),
+            ),
+        ] {
+            let id = Uuid::now_v7();
+            let command = Command {
+                command_id: id.to_string(),
+                dispatch_attempt: 1,
+                execution_id: execution.to_string(),
+                execution_generation: 1,
+                kind: Some(kind),
+            };
+            actor.fetching.insert(
+                (id, 1),
+                FetchTask {
+                    command: command.clone(),
+                    references: vec![],
+                    cancel: CancellationToken::new(),
+                    shutdown: CancellationToken::new(),
+                    task: tokio::spawn(async {}),
+                },
+            );
+            let file = LocalFile {
+                path: "synthetic.txt".into(),
+                ..Default::default()
+            };
+            actor
+                .on_msg(Msg::FetchFinished {
+                    key: (id, 1),
+                    files: Ok(vec![file.clone()]),
+                })
+                .await
+                .unwrap();
+            let message = read_catalog_down(&mut peer).await;
+            let delivered = match (named, message) {
+                (false, down::Msg::Deliver(deliver)) => deliver,
+                (true, down::Msg::GoDeliver(go)) => {
+                    assert_eq!(go.binding, Some(binding.clone()));
+                    go.deliver.unwrap()
+                }
+                (_, other) => panic!("unexpected delivery envelope: {other:?}"),
+            };
+            assert_eq!(delivered.command, Some(command));
+            assert_eq!(delivered.files, vec![file]);
+        }
+        drop(actor);
+        manager.shutdown().await;
+        thread.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn go_native_commands_are_refused_by_route_and_actor_without_ipc_effects() {
         use canterlot_proto::release::ReleaseGates;
         use canterlot_proto::worker::v1::CommandRejected;

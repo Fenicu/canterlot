@@ -646,6 +646,39 @@ mod tests {
     }
 
     #[test]
+    fn g2_313_lost_go_commands_receive_one_outcome_each() {
+        let commands = [
+            deliver("ordinary"),
+            command("managed", Kind::GoInput(Default::default())),
+            command("native", Kind::GoNativeInput(Default::default())),
+            command("managed-steer", Kind::GoSteer(Default::default())),
+            command("native-steer", Kind::GoNativeSteer(Default::default())),
+            command("compact", Kind::GoNativeCompact(Default::default())),
+            command(
+                "cancel",
+                Kind::CancelInput(CancelInput {
+                    target_command_id: "managed".into(),
+                    target_dispatch_attempt: 1,
+                }),
+            ),
+        ];
+        let sent = HashSet::from(["native".into()]);
+        let facts = close_commands(&commands, &sent, false, "supervisor_died");
+        assert!(
+            matches!(facts.first(), Some(Body::DispatchDeferred(f)) if f.command_id == "ordinary")
+        );
+        assert_eq!(facts.len(), 6);
+        assert!(matches!(&facts[1], Body::CancelWon(f) if f.command_id == "managed"));
+        for (fact, id) in facts[2..5]
+            .iter()
+            .zip(["native", "managed-steer", "native-steer"])
+        {
+            assert!(matches!(fact, Body::AcceptanceUnconfirmed(f) if f.command_id == id));
+        }
+        assert!(matches!(&facts[5], Body::CompactionStatus(f) if f.command_id == "compact"));
+    }
+
+    #[test]
     fn started_transmission_stays_undetermined_and_the_rest_returns_to_the_queue() {
         let commands = [deliver("sent"), deliver("waiting")];
         let sent = HashSet::from(["sent".to_owned()]);

@@ -959,3 +959,45 @@ fn review_323_live_generation_change_cannot_strand_native_evidence() {
     );
     store.set_restore_generation(original).unwrap();
 }
+
+#[test]
+fn g2_313_native_ownership_cannot_resurrect_after_release_and_compaction() {
+    use canterlot_proto::worker::ipc::OwnershipPhase;
+    for phase in [OwnershipPhase::Spawning, OwnershipPhase::Attached] {
+        let (dir, mut store) = activated();
+        let (start, mut owner) = native_start_and_owner();
+        let authorization = store
+            .activate_native_go_local_opt_in(NativeGoLocalOptInAuthorized::for_test())
+            .unwrap()
+            .admission()
+            .unwrap();
+        assert!(matches!(
+            admit(&mut store, &start).unwrap(),
+            Accept::Stored { .. }
+        ));
+        owner.phase = OwnershipPhase::Spawning as i32;
+        store
+            .append_native_ownership_authorized(owner.clone(), authorization)
+            .unwrap();
+        owner.phase = OwnershipPhase::Attached as i32;
+        store
+            .append_native_ownership_authorized(owner.clone(), authorization)
+            .unwrap();
+        owner.phase = OwnershipPhase::Released as i32;
+        store
+            .append_native_ownership_authorized(owner.clone(), authorization)
+            .unwrap();
+        store.ownership_mut().unwrap().compact().unwrap();
+        drop(store);
+        let mut store = WorkerStore::open(dir.path()).unwrap();
+        assert_eq!(
+            store.ownership().max_generation(&owner.conversation_id),
+            owner.generation
+        );
+        owner.phase = phase as i32;
+        assert!(matches!(
+            store.append_native_ownership_authorized(owner, authorization),
+            Err(StoreError::ReaderFloor(_))
+        ));
+    }
+}
