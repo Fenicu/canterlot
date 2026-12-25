@@ -1356,3 +1356,35 @@ async fn hard_failure_is_pair_isolated_and_timeout_alone_is_not_hard() -> TestRe
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn provenance_rechecks_named_polling_machine() -> TestResult {
+    let pool = crate::testkit::db().await;
+    seed(&pool).await?;
+    let account = "provenance";
+    mark_named(&pool, OWNER, account).await?;
+    set_source(&pool, OWNER, account, source(MACHINE_A), at(0)).await?;
+    request(&pool, OWNER, account, at(0)).await?;
+
+    let poll = start_request(OWNER, account, connection(MACHINE_A, CONN_A), at(30));
+    sqlx::query("update quota_pair_lifecycle set polling_machine_id=$1 where owner_id=$2")
+        .bind(MACHINE_B)
+        .bind(OWNER)
+        .execute(&pool)
+        .await?;
+    assert!(matches!(
+        start(&pool, &poll, at(0)).await?,
+        PollStart::SourceMissing
+    ));
+
+    sqlx::query("update quota_pair_lifecycle set polling_machine_id=$1 where owner_id=$2")
+        .bind(MACHINE_A)
+        .bind(OWNER)
+        .execute(&pool)
+        .await?;
+    assert!(matches!(
+        start(&pool, &poll, at(0)).await?,
+        PollStart::Started(_)
+    ));
+    Ok(())
+}
