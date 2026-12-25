@@ -2158,7 +2158,12 @@ impl WorkerStore {
     }
 
     fn check_go_admission_ready(&self, minimum: ReaderFloorLevel) -> Result<(), StoreError> {
-        if self.hub.floor < minimum || self.hub.floor_witness_synced != Some(self.hub.floor) {
+        if self.hub.floor < minimum
+            || self
+                .hub
+                .floor_witness_synced
+                .is_none_or(|witness| witness < minimum)
+        {
             return Err(StoreError::ReaderFloor(
                 "Go admission requires a confirmed reader floor",
             ));
@@ -2170,7 +2175,7 @@ impl WorkerStore {
         }
         let disk = load_hub_state(&self.data_dir)?;
         self.check_disk_transition(&disk.hub)?;
-        if disk.hub.floor != self.hub.floor || disk.witness != Some(disk.hub.floor) {
+        if disk.hub.floor != self.hub.floor || disk.witness != self.hub.floor_witness_synced {
             return Err(StoreError::ReaderFloor(
                 "Go admission requires a durable reader floor",
             ));
@@ -3349,15 +3354,20 @@ impl WorkerStore {
             return Ok(());
         }
         self.write_versioned_hub(g, effective)?;
-        if disk.witness != Some(effective) {
-            self.write_reader_floor_witness(effective)?;
+        let witness = if effective == ReaderFloorLevel::V4 {
+            // Смена поколения сохраняет уже записанный основной барьер, но
+            // не завершает прерванное нативное включение.
+            disk.witness
         } else {
-            self.hub.floor_witness_synced = Some(effective);
-        }
+            if disk.witness != Some(effective) {
+                self.write_reader_floor_witness(effective)?;
+            }
+            Some(effective)
+        };
         self.hub = HubState {
             restore_generation: Some(g),
             floor: effective,
-            floor_witness_synced: Some(effective),
+            floor_witness_synced: witness,
         };
         Ok(())
     }
@@ -3436,7 +3446,9 @@ impl WorkerStore {
         let disk = load_hub_state(&self.data_dir)?;
         self.check_disk_transition(&disk.hub)?;
         let effective = disk.hub.floor.max(self.hub.floor);
-        if effective < target
+        let completing_native =
+            target == ReaderFloorLevel::V4 && disk.witness != Some(ReaderFloorLevel::V4);
+        if (effective < target || completing_native)
             && let Some(deferral) = self.named_go_activation_blocker()?
         {
             return Ok(NamedGoLocalOptInOutcome::Deferred(deferral));
@@ -3452,21 +3464,16 @@ impl WorkerStore {
         if effective < floor {
             self.write_versioned_hub(generation, floor)?;
         }
-        if disk.witness != Some(floor) {
-            self.write_reader_floor_witness(floor)?;
-        } else if self.hub.floor_witness_synced != Some(floor) {
-            #[cfg(test)]
-            if self.fail_floor_confirm_sync {
-                return Err(StoreError::ReaderFloor(
-                    "injected witness sync confirmation failure",
-                ));
-            }
-            sync_data_dir(&self.data_dir)?;
+        let witness = target.max(disk.witness.unwrap_or_default());
+        if disk.witness != Some(witness) {
+            self.write_reader_floor_witness(witness)?;
+        } else {
+            self.confirm_reader_floor_witness(Some(witness))?;
         }
         self.hub = HubState {
             restore_generation: Some(generation),
             floor,
-            floor_witness_synced: Some(floor),
+            floor_witness_synced: Some(witness),
         };
         Ok(NamedGoLocalOptInOutcome::Activated)
     }
@@ -3608,9 +3615,30 @@ impl WorkerStore {
             };
             return Ok(());
         }
-        if disk.witness != Some(effective) {
-            self.write_reader_floor_witness(effective)?;
-        } else if self.hub.floor_witness_synced != Some(effective) {
+        let witness = if effective == ReaderFloorLevel::V4 {
+            self.confirm_reader_floor_witness(disk.witness)?;
+            disk.witness
+        } else {
+            if disk.witness != Some(effective) {
+                self.write_reader_floor_witness(effective)?;
+            } else {
+                self.confirm_reader_floor_witness(Some(effective))?;
+            }
+            Some(effective)
+        };
+        self.hub = HubState {
+            restore_generation: self.hub.restore_generation,
+            floor: effective,
+            floor_witness_synced: witness,
+        };
+        Ok(())
+    }
+
+    fn confirm_reader_floor_witness(
+        &self,
+        witness: Option<ReaderFloorLevel>,
+    ) -> Result<(), StoreError> {
+        if witness.is_some() && self.hub.floor_witness_synced != witness {
             #[cfg(test)]
             if self.fail_floor_confirm_sync {
                 return Err(StoreError::ReaderFloor(
@@ -3619,11 +3647,6 @@ impl WorkerStore {
             }
             sync_data_dir(&self.data_dir)?;
         }
-        self.hub = HubState {
-            restore_generation: self.hub.restore_generation,
-            floor: effective,
-            floor_witness_synced: Some(effective),
-        };
         Ok(())
     }
 

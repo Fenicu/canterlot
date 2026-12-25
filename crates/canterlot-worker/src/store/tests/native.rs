@@ -293,6 +293,44 @@ fn t11_v4_primary_alone_fences_prior_reader_before_any_native_write() {
     run_prior_reader(dir.path(), true);
 
     let mut store = WorkerStore::open(dir.path()).unwrap();
+    let generation = Uuid::parse_str(&id(8)).unwrap();
+    store.set_restore_generation(generation).unwrap();
+    store.ensure_bound_reader_floor().unwrap();
+    assert!(
+        store
+            .activate_named_go_local_opt_in(NamedGoLocalOptInAuthorized::for_test())
+            .unwrap()
+            .admission()
+            .is_some()
+    );
+    assert_eq!(
+        fs::read(dir.path().join(READER_FLOOR_WITNESS)).unwrap(),
+        b"version = 3\n"
+    );
+
+    let mut owner = canterlot_proto::worker::ipc::Ownership {
+        execution_id: id(2),
+        conversation_id: id(10),
+        generation: 1,
+        phase: OwnershipPhase::Attached as i32,
+        ..Default::default()
+    };
+    store
+        .ownership_mut()
+        .unwrap()
+        .append(owner.clone())
+        .unwrap();
+    let retry = store
+        .activate_native_go_local_opt_in(NativeGoLocalOptInAuthorized::for_test())
+        .unwrap();
+    assert_eq!(
+        retry.outcome,
+        NamedGoLocalOptInOutcome::Deferred(NamedGoLocalOptInDeferral::ActiveOwnership)
+    );
+    assert!(retry.admission().is_none());
+    owner.phase = OwnershipPhase::Released as i32;
+    store.ownership_mut().unwrap().append(owner).unwrap();
+
     assert!(matches!(
         admit(&mut store, &native()).unwrap(),
         Accept::Stored { .. }
