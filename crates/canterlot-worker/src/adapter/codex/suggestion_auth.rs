@@ -1,4 +1,4 @@
-// Узкое необходимое условие по метаданным Codex 0.177.4: в момент чтения
+// Узкое необходимое условие по метаданным Codex 0.177.4 и 0.180.0: в момент чтения
 // сервер показал признаки обычного (включённого) объёма на ChatGPT-аккаунте.
 // Это НЕ доказательство отсутствия платной доплаты: бит ordinaryUsageAllowed
 // upstream берёт из текущего снимка лимита, а тождество аккаунта сверяет
@@ -19,8 +19,6 @@
 
 use serde_json::Value;
 
-/// Единственная версия CLI, для которой контракты сверены с поставщиком.
-pub const SUPPORTED_CLI_VERSION: &str = "0.177.4";
 /// Предел возраста чтения лимитов: опрос лимитов воркера идёт раз в 300 с.
 pub const MAX_LIMITS_AGE_MS: u64 = 300_000;
 /// Встроенный поставщик OpenAI: его определение нельзя переопределить в
@@ -134,7 +132,7 @@ fn nonblank(value: &Value) -> Result<Option<&str>, Rejection> {
 }
 
 fn check(input: &Metadata<'_>) -> Result<(), Rejection> {
-    if input.trusted_cli_version != SUPPORTED_CLI_VERSION {
+    if !super::version::supports_session_features(input.trusted_cli_version) {
         return Err(Rejection::WrongCliVersion);
     }
     let limits_age = input
@@ -511,7 +509,7 @@ mod tests {
 
     fn base_fixture() -> Fixture {
         Fixture {
-            trusted_cli_version: SUPPORTED_CLI_VERSION,
+            trusted_cli_version: "0.177.4",
             limits_observed_at_ms: OBSERVED,
             checked_at_ms: OBSERVED + 60_000,
             account_read: account_read(),
@@ -558,6 +556,8 @@ mod tests {
     #[test]
     fn a_documented_ordinary_usage_fixture_is_observed() {
         let mut fixture = base_fixture();
+        observed(&fixture);
+        fixture.trusted_cli_version = "0.180.0";
         // `cliVersion` треда не доказательство: чужая запись в thread не мешает,
         // а отсутствие `model_provider` в слоях конфига — штатный путь
         // (встроенный поставщик применяется при загрузке).

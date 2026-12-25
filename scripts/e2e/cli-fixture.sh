@@ -10,6 +10,7 @@ echo "evidence: $E2E_ROOT"
 case ${2-} in
     2.6.3) digest=ad17f7241abb4b8d564e5fd8e494568262d9dc4690054047b572019dae4f302d ;;
     2.6.5) digest=e28957f7e74e5e4776cfad70361363d436e0b5bbe744f4dc73d8e046604b6662 ;;
+    2.6.7) digest=e92f7128630d206bd32ae5a8e9adfed106b1c97082ffdc591e742ae6a396d34f ;;
     *) echo 'expected an approved OpenCode version' >&2; exit 2 ;;
 esac
 case ${3-} in
@@ -30,7 +31,7 @@ for cli in manifest['clis']:
     print(cli['name'], cli['version'], package['integrity'])
     if cli['name'] == 'opencode':
         native = lock['node_modules/@opencode/cli-linux-x64']
-        if native['version'] != cli['version'] or cli['version'] != '2.6.3':
+        if native['version'] != cli['version'] or cli['version'] != '2.6.7':
             sys.exit('unexpected release pin')
         print('opencode-linux-x64', native['version'], native['integrity'])
 if {cli['name'] for cli in manifest['clis']} != {'claude', 'codex', 'opencode', 'pi'}:

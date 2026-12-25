@@ -25,6 +25,7 @@ pub const VERIFIED_VERSIONS: &[Triple] = &[
     (2, 6, 0),
     (2, 6, 1),
     (2, 6, 3),
+    (2, 6, 7),
 ];
 
 const POLICY: VersionPolicy = VersionPolicy {
@@ -193,6 +194,10 @@ mod tests {
                 LayerPolicy::CrossSession,
             ),
             (
+                CliVersion::Verified("2.6.7".into()),
+                LayerPolicy::CrossSession,
+            ),
+            (
                 CliVersion::UntestedNewer("2.7.0".into()),
                 LayerPolicy::CrossSession,
             ),
@@ -252,6 +257,18 @@ mod tests {
             POLICY.classify("opencode v2.6.3"),
             Ok(CliVersion::Verified("2.6.3".into()))
         );
+    }
+
+    #[test]
+    fn opencode_2_6_7_is_verified_only_for_the_release() {
+        assert_eq!(
+            POLICY.classify("opencode v2.6.7"),
+            Ok(CliVersion::Verified("2.6.7".into()))
+        );
+        assert!(matches!(
+            POLICY.classify("opencode v2.6.7-rc.1"),
+            Ok(CliVersion::UntestedNewer(_))
+        ));
     }
 
     #[test]

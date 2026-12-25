@@ -427,6 +427,11 @@ await expectInvalid("caller-supplied transport and budget", {
   headers: { authorization: `Bearer ${AUTH_CANARY}` },
 });
 await expectInvalid("caller-supplied tools", { tools: [{ name: TOOL_CANARY }] });
+for (const version of ["1.10.0", "1.11.0"]) {
+  const { result } = await run({ request: { version } });
+  assert.equal(result.status, "ok", version);
+}
+await expectInvalid("prerelease", { version: "1.11.0-rc.1" });
 await expectInvalid("unsupported Pi version", { version: "1.9.0" });
 await expectInvalid("missing registry", { modelRegistry: undefined });
 await expectInvalid("registry without streamSimple", { modelRegistry: {} });

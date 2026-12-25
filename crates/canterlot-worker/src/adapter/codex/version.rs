@@ -25,6 +25,7 @@ pub const VERIFIED_VERSIONS: &[(u32, u32, u32)] = &[
     (0, 177, 1),
     (0, 177, 3),
     (0, 177, 4),
+    (0, 180, 0),
 ];
 
 const POLICY: VersionPolicy = VersionPolicy {
@@ -32,6 +33,10 @@ const POLICY: VersionPolicy = VersionPolicy {
     minimum: MIN_SUPPORTED_VERSION,
     verified: VERIFIED_VERSIONS,
 };
+
+pub(super) fn supports_session_features(label: &str) -> bool {
+    matches!(label, "0.177.4" | "0.180.0")
+}
 
 // Разбирает и `codex-cli 0.164.0`, и голое `0.164.0`, и `0.165.0-alpha.2`.
 pub fn parse_version(output: &str) -> Result<(u32, u32, u32), VersionError> {

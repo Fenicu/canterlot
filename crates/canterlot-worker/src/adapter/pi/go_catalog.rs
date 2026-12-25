@@ -38,8 +38,6 @@ use crate::{
     machine::go_native::{PI_PROBE_DIR, validate_nested_paths},
 };
 
-/// Проверенный выпуск Pi для именованного каталога Go.
-pub const PI_CATALOG_VERSION: (u32, u32, u32) = (1, 10, 0);
 const MAX_RPC_LINE: usize = 1024 * 1024;
 const PROBE_DEADLINE: Duration = Duration::from_secs(30);
 const STOP_GRACE: Duration = Duration::from_secs(2);
@@ -467,7 +465,7 @@ fn parse_models_reply(reply: &Value) -> Result<Vec<String>, PiCatalogError> {
     Ok(result.into_iter().collect())
 }
 
-/// Получить полный список Go-моделей профиля у настоящего Pi 1.10.0.
+/// Получить полный список Go-моделей профиля у настоящего Pi.
 /// Возвращает только публичные полные ID моделей; ключ остаётся на tmpfs.
 pub async fn probe_named_models(
     cfg: &PiConfig,
@@ -504,7 +502,7 @@ pub async fn probe_named_models(
         crate::adapter::pi::PiInstallError::NotFound(_) => PiCatalogError::Missing,
         _ => PiCatalogError::Uncertain,
     })?;
-    if install.version != PI_CATALOG_VERSION {
+    if !super::version::supports_catalog(&install.version_label) {
         return Err(PiCatalogError::Uncertain);
     }
     let owner = crate::adapter::pi::owner_agent_dir(cfg, &home, &env);
@@ -869,7 +867,7 @@ pub(crate) async fn probe_prepared_models_with_env(
         crate::adapter::pi::PiInstallError::NotFound(_) => PiCatalogError::Missing,
         _ => PiCatalogError::Uncertain,
     })?;
-    if install.version != PI_CATALOG_VERSION {
+    if !super::version::supports_catalog(&install.version_label) {
         return Err(PiCatalogError::Uncertain);
     }
     if cancel_requested(&mut cancel) {

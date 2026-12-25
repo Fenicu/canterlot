@@ -1396,8 +1396,17 @@ async fn transmit_direct(fake: &mut Fake, text: &str, direct: bool) -> (Uuid, Tr
 
 #[tokio::test]
 async fn codex_multiple_choice_fresh_root_answer_has_completion_proof() {
+    for version in ["0.177.4", "0.180.0"] {
+        check_fresh_root_answer(version).await;
+    }
+}
+
+async fn check_fresh_root_answer(version: &str) {
     let args = mc_args();
     let mut lines = mc_handshake("thread-mc");
+    for line in &mut lines {
+        *line = line.replace("0.177.4", version);
+    }
     lines.extend(turn_exchange(10, "thread-mc", "turn-1"));
     lines.push(mc_started("thread-mc", "turn-1", "call_1", &args));
     lines.push(w_out(mc_request("thread-mc", "turn-1", "call_1", &args)));
@@ -1416,7 +1425,11 @@ async fn codex_multiple_choice_fresh_root_answer_has_completion_proof() {
     ));
     lines.push(turn_end("thread-mc", "turn-1", "completed"));
     let mut fake = with_mc_rollout(Fake::with_home(lines), "thread-mc");
-    mc_version(&fake.dir);
+    std::fs::write(
+        fake.dir.path().join("version"),
+        format!("codex-cli {version}"),
+    )
+    .unwrap();
     let conversation = Uuid::now_v7();
     fake.adapter.set_multiple_choice_scope(conversation, true);
     fake.start().await;
@@ -6160,6 +6173,21 @@ async fn server_error_classes_have_russian_names() {
         error_text(&events).contains("Сервер перегружен (HTTP 503)"),
         "{events:?}"
     );
+}
+
+#[tokio::test]
+async fn gateway_budget_does_not_exhaust_the_subscription() {
+    let events = run_failed_turn(
+        failed_turn(
+            "thread-mini",
+            "turn-1",
+            json!({"codexErrorInfo": "gatewaySpendLimitExceeded", "message": "gateway budget"}),
+        ),
+        "hi",
+    )
+    .await;
+    assert!(error_text(&events).contains("Исчерпан бюджет шлюза Codex"));
+    assert!(!events.iter().any(|e| matches!(e, AdapterEvent::Limit(_))));
 }
 
 #[tokio::test]

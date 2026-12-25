@@ -3,7 +3,7 @@
 use crate::adapter::cli_version::{Triple, VersionError, VersionPolicy};
 
 pub const MIN_SUPPORTED_VERSION: Triple = (1, 7, 0);
-pub const VERIFIED_VERSIONS: &[Triple] = &[(1, 7, 0), (1, 8, 0), (1, 9, 1), (1, 10, 0)];
+pub const VERIFIED_VERSIONS: &[Triple] = &[(1, 7, 0), (1, 8, 0), (1, 9, 1), (1, 10, 0), (1, 11, 0)];
 
 // Версия берётся из `package.json`, а не из вывода `--version`.
 const POLICY: VersionPolicy = VersionPolicy {
@@ -11,6 +11,17 @@ const POLICY: VersionPolicy = VersionPolicy {
     minimum: MIN_SUPPORTED_VERSION,
     verified: VERIFIED_VERSIONS,
 };
+
+pub(super) fn supports_catalog(label: &str) -> bool {
+    matches!(label, "1.10.0" | "1.11.0")
+}
+
+pub(super) fn verified_label(label: &str) -> bool {
+    matches!(
+        POLICY.classify(label),
+        Ok(crate::adapter::cli_version::CliVersion::Verified(_))
+    )
+}
 
 /// Версия пакета и метка для журнала; ниже минимума — отказ.
 pub fn parse_package_version(text: &str) -> Result<(Triple, String), VersionError> {
@@ -24,6 +35,16 @@ pub fn parse_package_version(text: &str) -> Result<(Triple, String), VersionErro
 mod tests {
     use super::*;
     use crate::adapter::cli_version::CliVersion;
+
+    #[test]
+    fn catalog_requires_an_exact_release_label() {
+        for label in ["1.10.0", "1.11.0"] {
+            assert!(supports_catalog(label));
+        }
+        assert!(!supports_catalog("1.11.0-rc.1"));
+        assert!(!verified_label("1.11.0-rc.1"));
+        assert!(!supports_catalog("1.11.1"));
+    }
 
     #[test]
     fn package_versions_follow_the_minimum_policy() {
@@ -63,7 +84,11 @@ mod tests {
         );
         assert_eq!(
             POLICY.classify("1.11.0"),
-            Ok(CliVersion::UntestedNewer("1.11.0".into()))
+            Ok(CliVersion::Verified("1.11.0".into()))
+        );
+        assert_eq!(
+            POLICY.classify("1.11.0-rc.1"),
+            Ok(CliVersion::UntestedNewer("1.11.0-rc.1".into()))
         );
     }
 }

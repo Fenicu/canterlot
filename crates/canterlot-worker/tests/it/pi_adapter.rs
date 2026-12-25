@@ -5179,6 +5179,12 @@ fn catalog_request(bench: &Bench) -> RequestSessionCatalog {
 
 #[tokio::test]
 async fn live_catalog_lists_project_skills_without_prompting() {
+    for version in ["1.10.0", "1.11.0"] {
+        check_live_catalog(version).await;
+    }
+}
+
+async fn check_live_catalog(version: &str) {
     let root = TempDir::new().unwrap();
     let work = root.path().join("work");
     let skill_dir = work.join(".pi/skills/review");
@@ -5208,7 +5214,7 @@ async fn live_catalog_lists_project_skills_without_prompting() {
     // Каталог доказан только для точной версии пакета живого процесса.
     fs::write(
         bench._root.path().join("pi-package/package.json"),
-        json!({"name": "@earendil-works/pi-coding-agent", "version": "1.10.0"}).to_string(),
+        json!({"name": "@earendil-works/pi-coding-agent", "version": version}).to_string(),
     )
     .unwrap();
     bench.adapter = PiAdapter::new(

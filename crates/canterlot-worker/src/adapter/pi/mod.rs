@@ -1569,8 +1569,8 @@ impl PiAdapter {
             let mut translator = Translator::new(&session, Uuid::now_v7(), &self.model);
             translator.set_mode(self.mode);
             self.translator = Some(translator);
-            let catalog_version = (install.version == catalog::live::CATALOG_VERSION_TRIPLE)
-                .then(|| catalog::live::CATALOG_VERSION_LABEL.to_owned());
+            let catalog_version = version::supports_catalog(&install.version_label)
+                .then(|| install.version_label.clone());
             self.live_catalog.note_started(catalog::live::CatalogStart {
                 execution_id: spec.execution_id,
                 generation: spec.generation,
@@ -2164,8 +2164,8 @@ impl PiAdapter {
         self.translator = Some(translator);
         // Живой каталог доказывается только этим процессом: точная версия
         // пакета, первичный запуск и доверенный рабочий каталог из спеки.
-        let catalog_version = (install.version == catalog::live::CATALOG_VERSION_TRIPLE)
-            .then(|| catalog::live::CATALOG_VERSION_LABEL.to_owned());
+        let catalog_version = version::supports_catalog(&install.version_label)
+            .then(|| install.version_label.clone());
         self.live_catalog.note_started(catalog::live::CatalogStart {
             execution_id: spec.execution_id,
             generation: spec.generation,

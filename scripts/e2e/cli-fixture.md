@@ -7,7 +7,7 @@
 ## OpenCode
 
 ```bash
-bash scripts/e2e/cli-fixture-test.sh /srv/fixtures/opencode 2.6.3
+bash scripts/e2e/cli-fixture-test.sh /srv/fixtures/opencode 2.6.7
 bash scripts/e2e/cli-fixture-test.sh /srv/fixtures/other/opencode 2.6.5
 bash scripts/e2e/cli-fixture.sh /srv/fixtures/opencode 2.6.3 long
 ```

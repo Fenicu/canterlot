@@ -11,7 +11,7 @@
 //! Привязка snapshota — токен живого процесса: номер и время старта,
 //! подтверждённые текущим `/proc` (не зомби), счётчик процессов, эпоха
 //! событий, родная сессия, точный физический рабочий каталог, доказанная по
-//! пакету версия 1.10.0, поколение политики и экземпляр рантайма. Любое
+//! пакету версия, поколение политики и экземпляр рантайма. Любое
 //! расхождение к моменту ответа, ход, прерывание,
 //! смена политики, сжатие, замена процесса, переподключение или срок делают
 //! ответ чужим: вместо снимка уходит отказ (`Busy` при временной занятости,
@@ -38,11 +38,6 @@ use std::{
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::Instant;
 use uuid::Uuid;
-
-/// Единственная подтверждённая версия живого процесса для каталога Pi.
-pub const CATALOG_VERSION_TRIPLE: (u32, u32, u32) = (1, 10, 0);
-/// Метка той же версии из `package.json` установленного пакета.
-pub const CATALOG_VERSION_LABEL: &str = "1.10.0";
 
 /// Верхняя граница принимаемого ответа `get_commands` в байтах JSON. Ответ,
 /// не влезающий сюда, проекции не проходит: сериализация обрывается сразу за
@@ -152,7 +147,7 @@ pub struct LiveCatalog {
     start_ticks: u64,
     /// Канонический доверенный рабочий каталог запуска.
     cwd: Option<PathBuf>,
-    /// Доказанная версия пакета ровно 1.10.0; у прочих версий каталога нет.
+    /// Точная версия пакета с проверенным протоколом каталога.
     version: Option<String>,
     /// Запуск — первичный основной чат: не форк, не боковой, не изолированный.
     primary: bool,
@@ -198,7 +193,10 @@ impl LiveCatalog {
     /// Нет точной версии, сессии, идентичности процесса или доверенного
     /// каталога — токена нет.
     pub fn current_token(&self, control_generation: u64, runtime_seq: u64) -> Option<CatalogToken> {
-        if self.version.as_deref() != Some(CATALOG_VERSION_LABEL)
+        if !self
+            .version
+            .as_deref()
+            .is_some_and(super::super::version::supports_catalog)
             || !self.primary
             || self.pid == 0
             || self.start_ticks == 0
@@ -677,7 +675,7 @@ mod tests {
             workdir: workdir.to_path_buf(),
             pid: 4242,
             start_ticks: 99,
-            version: Some(CATALOG_VERSION_LABEL.into()),
+            version: Some("1.10.0".into()),
             primary: true,
         }
     }

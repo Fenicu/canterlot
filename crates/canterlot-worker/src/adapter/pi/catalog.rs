@@ -109,7 +109,7 @@ impl std::error::Error for PiProbeError {}
 
 /// Версия для карточки: проверенный выпуск или более новый без проверки.
 fn cli_version(install: &PiInstall) -> CliVersion {
-    if version::VERIFIED_VERSIONS.contains(&install.version) {
+    if version::verified_label(&install.version_label) {
         CliVersion::Verified(install.version_label.clone())
     } else {
         CliVersion::UntestedNewer(install.version_label.clone())

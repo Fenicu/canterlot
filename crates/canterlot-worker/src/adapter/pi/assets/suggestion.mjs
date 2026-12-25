@@ -332,7 +332,7 @@ function validateRequest(request) {
     lifetimeMs,
     fetch: fetchImpl,
   } = request;
-  if (version !== PI_VERSION) return null;
+  if (version !== PI_VERSION && version !== "1.11.0") return null;
   if (
     !isObject(modelRegistry) ||
     typeof modelRegistry.streamSimple !== "function"

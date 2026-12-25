@@ -854,11 +854,10 @@ impl CodexAdapter {
             ));
         }
         let primary = !self.catalog_was_fork && !self.ephemeral_thread && !self.isolate_mcp;
-        let version_ok = self.catalog_probe_version.as_deref() == Some(catalog::CATALOG_VERSION)
-            && self
-                .effective
-                .as_ref()
-                .is_some_and(|effective| effective.cli_version == catalog::CATALOG_VERSION);
+        let version_ok = self
+            .effective
+            .as_ref()
+            .is_some_and(|effective| self.session_version_matches(&effective.cli_version));
         let alive = self.proc.is_some()
             && !self.eof
             && !self.exited
@@ -2312,7 +2311,10 @@ impl CodexAdapter {
         };
         self.multiple_choice_live_version_verified =
             initialized.as_ref().ok().is_some_and(|result| {
-                multiple_choice::initialize_reports_exact_version(result, "0.177.4")
+                self.catalog_probe_version.as_deref().is_some_and(|label| {
+                    version::supports_session_features(label)
+                        && multiple_choice::initialize_reports_exact_version(result, label)
+                })
             });
         if !self
             .write_request(RpcClient::notification("initialized", json!({})))
@@ -2580,6 +2582,11 @@ impl CodexAdapter {
         )
     }
 
+    fn session_version_matches(&self, label: &str) -> bool {
+        version::supports_session_features(label)
+            && self.catalog_probe_version.as_deref() == Some(label)
+    }
+
     fn multiple_choice_live_version_ok(&self) -> bool {
         self.multiple_choice_version_verified && self.multiple_choice_live_version_verified
     }
@@ -2589,7 +2596,7 @@ impl CodexAdapter {
             && !self.isolate_mcp
             && !self.ephemeral_thread
             && self.multiple_choice_live_version_ok()
-            && effective.cli_version == "0.177.4"
+            && self.session_version_matches(&effective.cli_version)
             && effective.forked_from.is_none()
             && self.multiple_choice_conversation.is_some()
             && self.multiple_choice_store.is_some()
@@ -2659,7 +2666,7 @@ impl CodexAdapter {
             || self.isolate_mcp
             || self.ephemeral_thread
             || !self.multiple_choice_live_version_ok()
-            || effective.cli_version != "0.177.4"
+            || !self.session_version_matches(&effective.cli_version)
             || effective.thread_id != requested
             || effective.forked_from.is_some()
         {
@@ -2700,7 +2707,7 @@ impl CodexAdapter {
             return false;
         };
         if effective.thread_id != registration.thread_id
-            || effective.cli_version != "0.177.4"
+            || !self.session_version_matches(&effective.cli_version)
             || effective.forked_from.is_some()
             || self.multiple_choice_conversation != Some(registration.conversation_id)
         {
@@ -2749,7 +2756,8 @@ impl CodexAdapter {
         self.multiple_choice_active()
             && registration.thread_id == expectation.thread_id
             && self.effective.as_ref().is_some_and(|effective| {
-                effective.thread_id == expectation.thread_id && effective.cli_version == "0.177.4"
+                effective.thread_id == expectation.thread_id
+                    && self.session_version_matches(&effective.cli_version)
             })
             && self.outbox.active().is_some_and(|active| {
                 active.turn_id == expectation.turn_id && active.command_id == expectation.command_id
@@ -2989,7 +2997,7 @@ impl CodexAdapter {
             Ok(found) => {
                 self.multiple_choice_version_verified = matches!(
                     &found,
-                    version::CliVersion::Verified(label) if label == "0.177.4"
+                    version::CliVersion::Verified(label) if version::supports_session_features(label)
                 );
                 self.catalog_probe_version = Some(found.label().to_owned());
             }
@@ -4045,6 +4053,7 @@ fn owner_env(cfg: &CodexConfig) -> Vec<(std::ffi::OsString, std::ffi::OsString)>
 
 fn turn_error_text(kind: &str, http_status: Option<u16>) -> String {
     let name = match kind {
+        "gatewaySpendLimitExceeded" => "Исчерпан бюджет шлюза Codex",
         "serverOverloaded" => "Сервер перегружен",
         "internalServerError" => "Внутренняя ошибка сервера",
         "responseTooManyFailedAttempts" => "Слишком много неудачных попыток",
@@ -4314,7 +4323,7 @@ impl Adapter for CodexAdapter {
         }
         self.multiple_choice_version_verified = matches!(
             &found,
-            version::CliVersion::Verified(label) if label == "0.177.4"
+            version::CliVersion::Verified(label) if version::supports_session_features(label)
         );
         self.clear_multiple_choice_process();
         self.catalog_probe_version = Some(found.label().to_owned());
@@ -4734,6 +4743,21 @@ mod catalog_revalidate_tests {
             execution_generation: 1,
             harness: "codex".into(),
         }
+    }
+
+    #[test]
+    fn session_features_require_the_same_verified_version() {
+        let mut adapter = CodexAdapter::new(
+            CodexConfig::default(),
+            PathBuf::new(),
+            Duration::from_secs(5),
+        );
+        for label in ["0.177.4", "0.180.0"] {
+            adapter.catalog_probe_version = Some(label.into());
+            assert!(adapter.session_version_matches(label));
+            assert!(!adapter.session_version_matches("0.180.0-rc.1"));
+        }
+        assert!(!adapter.session_version_matches("0.177.4"));
     }
 
     fn adapter_with_pending(deadline: Instant) -> (CodexAdapter, SessionCatalogHandle) {

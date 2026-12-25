@@ -4033,6 +4033,7 @@ async fn lazy_discover_waits_for_go_on_supported_and_untested_newer_versions() {
         "opencode v2.6.0",
         "opencode v2.6.1",
         "opencode v2.6.3",
+        "opencode v2.6.7",
         "opencode v2.7.0",
     ] {
         let (models, polls, creates) = discovered_lazily_with_version(
