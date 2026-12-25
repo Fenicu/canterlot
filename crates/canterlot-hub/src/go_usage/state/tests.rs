@@ -1447,14 +1447,15 @@ async fn provenance_trial_held_at_activation_then_named_success() -> TestResult 
     };
     let trial = started(start(&pool, &start_request(OWNER, account, ctx, at(30)), at(0)).await?);
     mark_named(&pool, OWNER, account).await?;
-    let (epoch, floor, activated_at): (Uuid, i64, DateTime<Utc>) = sqlx::query_as(
-        "select activation_epoch, activation_attempt_floor, activation_established_at
-           from quota_pair_lifecycle where owner_id=$1 and account=$2",
-    )
-    .bind(OWNER)
-    .bind(account)
-    .fetch_one(&pool)
-    .await?;
+    let (epoch, floor, activated_at, confirmation): (Uuid, i64, DateTime<Utc>, Uuid) =
+        sqlx::query_as(
+            "select activation_epoch, activation_attempt_floor, activation_established_at, confirmation_id
+               from quota_pair_lifecycle where owner_id=$1 and account=$2",
+        )
+        .bind(OWNER)
+        .bind(account)
+        .fetch_one(&pool)
+        .await?;
     assert_eq!(floor, 1);
 
     assert!(matches!(
@@ -1512,15 +1513,60 @@ async fn provenance_trial_held_at_activation_then_named_success() -> TestResult 
     ));
     assert!(strict_provenance(&pool, OWNER, account, 2).await?);
 
+    assert!(matches!(
+        record(
+            &pool,
+            trust(OWNER, ctx, received, received),
+            &success_reply(&trial)
+        )
+        .await?,
+        RecordedPollReply::Ignored(_)
+    ));
+
+    let mut tx = crate::db::begin(&pool).await?;
+    lock_poll_pair_in_tx(&mut tx, OWNER, account).await?;
     sqlx::query("update go_account_revisions set revision=2 where machine_id=$1")
         .bind(MACHINE_A)
-        .execute(&pool)
+        .execute(&mut *tx)
         .await?;
-    assert!(!strict_provenance(&pool, OWNER, account, 2).await?);
+    assert!(!has_current_named_provenance_in_tx(&mut tx, OWNER, account, 2).await?);
+    tx.rollback().await?;
+    assert!(strict_provenance(&pool, OWNER, account, 2).await?);
+
+    let mut tx = crate::db::begin(&pool).await?;
+    lock_poll_pair_in_tx(&mut tx, OWNER, account).await?;
+    sqlx::query("update installation set restore_generation=gen_random_uuid()")
+        .execute(&mut *tx)
+        .await?;
+    assert!(!has_current_named_provenance_in_tx(&mut tx, OWNER, account, 2).await?);
+    tx.rollback().await?;
+    assert!(strict_provenance(&pool, OWNER, account, 2).await?);
+
     sqlx::query(
         "update quota_pair_lifecycle set confirmation_id=gen_random_uuid() where owner_id=$1",
     )
     .bind(OWNER)
+    .execute(&pool)
+    .await?;
+    assert!(!strict_provenance(&pool, OWNER, account, 2).await?);
+
+    sqlx::query(
+        "update quota_pair_lifecycle
+            set mode='legacy', converted_at=null, confirmation_id=null, polling_machine_id=null
+          where owner_id=$1",
+    )
+    .bind(OWNER)
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "update quota_pair_lifecycle
+            set mode='named', converted_at=$2, confirmation_id=$3, polling_machine_id=$4
+          where owner_id=$1",
+    )
+    .bind(OWNER)
+    .bind(at(0))
+    .bind(confirmation)
+    .bind(MACHINE_A)
     .execute(&pool)
     .await?;
     let (new_epoch, new_floor): (Uuid, i64) = sqlx::query_as(
