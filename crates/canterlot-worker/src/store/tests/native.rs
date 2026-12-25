@@ -137,7 +137,7 @@ fn t13_native_receipt_and_tombstone_block_ordinary_collision() {
     store.mark_terminal(&cmd.command_id, 1).unwrap();
     assert_eq!(
         store
-            .forget_receipts(&[cmd.execution_id.clone()], &id(12))
+            .forget_receipts(std::slice::from_ref(&cmd.execution_id), &id(12))
             .unwrap(),
         1
     );
@@ -248,16 +248,18 @@ fn run_prior_reader(data: &Path, blocked: bool) {
             )
             .output()
             .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let expected = if blocked {
+            "pinned V3 reader refused V4 primary before reconcile"
+        } else {
+            "pinned V3 reader opened V3 fixture"
+        };
         assert!(
-            output.status.success(),
-            "old reader fixture blocked={blocked}: {}{}",
-            String::from_utf8_lossy(&output.stdout),
+            output.status.success() && stdout.contains(expected),
+            "old reader fixture blocked={blocked}: {stdout}{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        println!(
-            "old reader fixture blocked={blocked}: {}",
-            String::from_utf8_lossy(&output.stdout)
-        );
+        println!("{expected}");
     }
 }
 
@@ -538,4 +540,82 @@ fn t11_native_ownership_requires_its_admitted_start_and_preserves_pins() {
         WorkerStore::open(dir.path()),
         Err(StoreError::ReaderFloor(_))
     ));
+}
+
+#[test]
+fn t14_cj_transmission_crash_never_redelivers() {
+    let (dir, mut store) = activated();
+    let mut cmd = native();
+    assert!(matches!(
+        admit(&mut store, &cmd).unwrap(),
+        Accept::Stored { .. }
+    ));
+    store.crash_after = Some(AppendPoint::Cj);
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| {
+            store
+                .append_cj_fact(record_body::Body::TransmissionStarted(
+                    canterlot_proto::worker::v1::InputTransmissionStarted {
+                        command_id: cmd.command_id.clone(),
+                        dispatch_attempt: cmd.dispatch_attempt,
+                        machine_time_ms: 1,
+                    },
+                ))
+                .unwrap();
+        }))
+        .is_err()
+    );
+    drop(store);
+    let mut store = WorkerStore::open(dir.path()).unwrap();
+    assert!(
+        store
+            .command_state(&cmd.command_id)
+            .unwrap()
+            .unwrap()
+            .transmitted
+    );
+    cmd.dispatch_attempt += 1;
+    assert_eq!(
+        admit(&mut store, &cmd).unwrap(),
+        Accept::NativeRetryBlocked {
+            reason: "already_transmitted"
+        }
+    );
+    assert_eq!(store.cj.last_seq(), 2);
+    assert_eq!(store.inbox.last_seq(), 1);
+}
+
+#[test]
+fn t15_forgotten_post_store_rejection_never_recovers_an_inbox_command() {
+    let (dir, mut store) = activated();
+    let mut cmd = native();
+    assert!(matches!(
+        admit(&mut store, &cmd).unwrap(),
+        Accept::Stored { .. }
+    ));
+    store
+        .append_cj_fact(record_body::Body::CommandRejected(CommandRejected {
+            command_id: cmd.command_id.clone(),
+            dispatch_attempt: cmd.dispatch_attempt,
+            reason: "local_native_source_changed".into(),
+        }))
+        .unwrap();
+    cmd.dispatch_attempt += 1;
+    assert_eq!(
+        admit(&mut store, &cmd).unwrap(),
+        Accept::NativeRetryBlocked {
+            reason: "already_terminal"
+        }
+    );
+    assert_eq!(
+        store
+            .forget_receipts(std::slice::from_ref(&cmd.execution_id), &id(12))
+            .unwrap(),
+        1,
+    );
+    drop(store);
+    let mut store = WorkerStore::open(dir.path()).unwrap();
+    assert_eq!(store.cj.last_seq(), 2);
+    assert_eq!(admit(&mut store, &cmd).unwrap(), Accept::Collision);
+    assert!(store.command_state(&cmd.command_id).unwrap().is_none());
 }

@@ -133,6 +133,24 @@ impl OwnershipStore {
         self.append_inner(record, true)
     }
 
+    pub(crate) fn retire_owner_lost(
+        &mut self,
+        execution: Uuid,
+        seq: u64,
+    ) -> Result<(), StoreError> {
+        if let Some(mut record) = self.get(execution).cloned()
+            && record.released_reason != "owner_lost_reported"
+            && record.phase != OwnershipPhase::Released as i32
+            && seq > record.reclaimed_cj_seq
+        {
+            // Отчёт CJ обновляет существующее владение и сохраняет его привязку.
+            let native = record.go_native_binding.is_some();
+            record.released_reason = "owner_lost_reported".into();
+            self.append_inner(record, native)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn has_native(&self) -> bool {
         self.latest
             .values()

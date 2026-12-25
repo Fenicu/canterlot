@@ -1395,6 +1395,7 @@ impl WorkerStore {
         let mut rejected_facts: HashMap<(String, u32), String> = HashMap::new();
         let mut cj_fact_ids = HashSet::new();
         let mut transmitted = HashSet::new();
+        let mut native_transmissions = Vec::new();
         let mut cancelled_starts = Vec::new();
         let mut owner_lost = Vec::new();
         let mut from_seq = self.cj.first_seq();
@@ -1460,10 +1461,29 @@ impl WorkerStore {
                         }
                     }
                     Some(record_body::Body::TransmissionStarted(fact)) => {
-                        transmitted.insert(receipt_id(&fact.command_id));
+                        let command_id = receipt_id(&fact.command_id);
+                        if native_commands.contains(&command_id) {
+                            native_transmissions.push((command_id.clone(), fact.dispatch_attempt));
+                        }
+                        transmitted.insert(command_id);
                     }
                     _ => {}
                 }
+            }
+        }
+
+        for (command_id, attempt) in &native_transmissions {
+            if self.forgotten.contains_key(command_id) {
+                continue;
+            }
+            self.check_native_transmission(command_id, *attempt)?;
+            if inbox_by_command
+                .get(command_id)
+                .is_some_and(|entries| entries.iter().any(|(incoming, _)| incoming > attempt))
+            {
+                return Err(StoreError::ReaderFloor(
+                    "native inbox attempt advanced after transmission",
+                ));
             }
         }
 
@@ -1637,7 +1657,12 @@ impl WorkerStore {
                 return Err(StoreError::ReaderFloor("invalid named rejection reason"));
             }
             let key = (entry.command_id.clone(), entry.attempt);
-            if fact_classes.get(&key) != Some(&ReceiptClass::Stored) {
+            let native_stored_compacted = entry
+                .identity
+                .as_ref()
+                .is_some_and(ReceiptIdentity::is_native)
+                && self.cj.first_seq() > 1;
+            if fact_classes.get(&key) != Some(&ReceiptClass::Stored) && !native_stored_compacted {
                 return Err(StoreError::ReaderFloor(
                     "named post-store rejection lacks stored CJ",
                 ));
@@ -2673,6 +2698,12 @@ impl WorkerStore {
             {
                 return Ok(seq);
             }
+            if let record_body::Body::TransmissionStarted(fact) = &body {
+                self.check_native_transmission(
+                    &receipt_id(&fact.command_id),
+                    fact.dispatch_attempt,
+                )?;
+            }
             let seq = self.cj.append(
                 &RecordBody {
                     body: Some(body.clone()),
@@ -2782,10 +2813,28 @@ impl WorkerStore {
         Ok(Some(seq))
     }
 
+    fn check_native_transmission(&self, command_id: &str, attempt: u32) -> Result<(), StoreError> {
+        if let Some(entry) = self.index.get(command_id)
+            && entry
+                .identity
+                .as_ref()
+                .is_some_and(ReceiptIdentity::is_native)
+            && (entry.attempt != attempt
+                || entry.class != ReceiptClass::Stored
+                || entry.post_store_rejection.is_some())
+        {
+            return Err(StoreError::ReaderFloor(
+                "transmission contradicts native receipt",
+            ));
+        }
+        Ok(())
+    }
+
     fn record_transmission(&mut self, command_id: &str) -> Result<(), StoreError> {
         if let Some(entry) = self.index.get(command_id)
             && !entry.transmitted
         {
+            self.check_native_transmission(command_id, entry.attempt)?;
             let mut entry = entry.clone();
             entry.transmitted = true;
             self.append_receipt(entry)?;
@@ -3045,15 +3094,8 @@ impl WorkerStore {
     }
 
     fn retire_owner_lost(&mut self, execution: &str, seq: u64) -> Result<(), StoreError> {
-        if let Some(mut record) = self.ownership.get(Uuid::parse_str(execution)?).cloned()
-            && record.released_reason != "owner_lost_reported"
-            && record.phase != OwnershipPhase::Released as i32
-            && seq > record.reclaimed_cj_seq
-        {
-            record.released_reason = "owner_lost_reported".into();
-            self.ownership.append(record)?;
-        }
-        Ok(())
+        self.ownership
+            .retire_owner_lost(Uuid::parse_str(execution)?, seq)
     }
 
     pub fn ownership_mut(&mut self) -> Result<&mut OwnershipStore, StoreError> {
