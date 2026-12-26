@@ -9,11 +9,11 @@ pub(crate) async fn archive_purged_workload_in_tx(
     owner_id: Uuid,
     conversation_id: Uuid,
 ) -> Result<(), sqlx::Error> {
-    // Только первая выдача сохраняет значение отсутствующего захвата: при
-    // повторной выдаче текущие отметки очищаются, а префикс proven_unsent
-    // у именованной команды не обязательно отступает при повторном захвате.
-    // Резерв нативного хода до включения нативной доставки сам по себе не
-    // выдаётся. После включения для него потребуется отдельное доказательство.
+    // Повторная выдача очищает отметки попытки, а префикс proven_unsent
+    // не отступает при каждом повторном захвате. Для первой попытки годятся
+    // свежий незахваченный слот или принятая квитанция отвода до передачи.
+    // Квитанция ввода не покрывает отдельную команду вливания. У нативного
+    // резерва до включения нативной доставки вообще нет пути выдачи.
     sqlx::query(
         "with unresolved as (
             select a.subscription, a.account, b.profile_id as source_profile_id
@@ -27,18 +27,37 @@ pub(crate) async fn archive_purged_workload_in_tx(
                and a.state in ('assigned','active','uncertain')
                and not (
                  a.state='assigned' and a.transmission_started_at is null
-                 and c.dispatch_claimed_at is null and c.last_status is null
-                 and c.last_status_rank=0 and c.stored_at is null
-                 and c.machine_stored_at_ms is null and c.completed_at is null
-                 and c.result is null
                  and (
-                   ($3 and c.delivery_state='native_reserved')
-                   or (c.kind='go_input' and c.delivery_state='pending'
-                       and c.dispatch_attempt=1 and i.state is not distinct from 'dispatched'
-                       and i.transmitted_machine_ms is null and i.agent_confirmed_machine_ms is null
-                       and q.run_slot='dispatching'
-                       and q.run_slot_input_id is not distinct from i.id
-                       and q.run_slot_attempt is not distinct from c.dispatch_attempt)
+                   ($3 and c.delivery_state='native_reserved'
+                       and c.dispatch_claimed_at is null and c.last_status is null
+                       and c.last_status_rank=0 and c.stored_at is null
+                       and c.machine_stored_at_ms is null and c.completed_at is null
+                       and c.result is null)
+                   or (c.kind='go_input' and b.command_id is not null and c.dispatch_attempt=1
+                       and i.transmitted_machine_ms is null
+                       and i.agent_confirmed_machine_ms is null
+                       and i.agent_confirmed_at is null
+                       and c.completed_at is null
+                       and not exists (
+                         select 1 from commands steer
+                          where steer.target_command_id=c.id
+                            and steer.kind in ('steer_input','go_steer','go_native_steer')
+                       )
+                       and (
+                         (c.delivery_state='pending'
+                          and c.dispatch_claimed_at is null and c.last_status is null
+                          and c.last_status_rank=0 and c.stored_at is null
+                          and c.machine_stored_at_ms is null and c.result is null
+                          and i.state is not distinct from 'dispatched'
+                          and q.run_slot='dispatching'
+                          and q.run_slot_input_id is not distinct from i.id
+                          and q.run_slot_attempt is not distinct from c.dispatch_attempt)
+                         or (c.delivery_state='held'
+                             and i.state is not distinct from 'queued'
+                             and c.last_status_rank=3
+                             and (c.last_status is not distinct from 'withdrawn'
+                                  or c.last_status is not distinct from 'dispatch_deferred'))
+                       ))
                  )
                )
              order by a.turn_id for update of a

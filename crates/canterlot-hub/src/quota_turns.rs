@@ -851,12 +851,11 @@ pub async fn turn_workload_in_tx(
     // Читаем живые назначения, перенос и границы опроса из одного снимка.
     // Перенесённый ход добавляет единицу платной нагрузки и помечен как
     // неопределённый. Покрытие опроса применяется только к завершённым ходам.
-    // Новый UUID на прежней метке не доказывает смену подписки. Два готовых
-    // источника в одном отчёте управляемого реестра подтверждают её разделение.
+    // Готовность профиля не доказывает смену подписки на прежней метке.
+    // Совпавший UUID сохраняет нагрузку и при смене метки.
     let row: (i64, i64, i64, i64, i64) = sqlx::query_as(
         "with poll as (
-            select completion_seq, covered_completion_seq,
-                   source_machine_id, source_profile_id, source_binding_revision
+            select completion_seq, covered_completion_seq, source_profile_id
               from go_usage_poll_state
              where owner_id=$1 and provider=$2 and account=$3
          ), live as (
@@ -874,25 +873,7 @@ pub async fn turn_workload_in_tx(
               from go_purged_paid_workload a
               left join poll p on true
              where a.owner_id=$1 and a.subscription=$2
-               and (a.source_profile_id=p.source_profile_id or (
-                 a.account=$3 and not exists (
-                   select 1
-                     from go_profile_sources current_source
-                     join go_profile_sources historical_source
-                       on historical_source.machine_id=current_source.machine_id
-                      and historical_source.connection_id=current_source.connection_id
-                      and historical_source.restore_generation=current_source.restore_generation
-                      and historical_source.reported_at=current_source.reported_at
-                    where current_source.machine_id=p.source_machine_id
-                      and current_source.account=$3
-                      and current_source.profile_id=p.source_profile_id
-                      and current_source.binding_revision=p.source_binding_revision
-                      and current_source.source_state='ready'
-                      and historical_source.profile_id=a.source_profile_id
-                      and historical_source.account<>current_source.account
-                      and historical_source.source_state='ready'
-                 )
-               ))
+               and (a.account=$3 or a.source_profile_id=p.source_profile_id)
          )
          select live.paid, live.free, live.uncertain, purged.paid,
                 coalesce(poll.completion_seq-poll.covered_completion_seq,0)

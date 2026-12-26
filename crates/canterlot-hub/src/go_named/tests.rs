@@ -4954,3 +4954,128 @@ async fn named_purge_excludes_deferred_first_attempt() -> TestResult {
     })
     .await
 }
+
+#[tokio::test]
+async fn named_purge_keeps_attempt_after_stale_deferral_and_already_transmitted() -> TestResult {
+    use crate::delivery::receipts::Ignored;
+
+    let env = setup(MODEL_PAID, GoPricing::Paid).await?;
+    bind(&env, &env.choice).await?;
+    let started = start(&env, &env.choice).await?;
+    let input = submit(&env, &env.choice, "stale-deferral", CANARY).await?;
+    let command = input.command_id;
+    claim_purge_test_input(&env, command).await?;
+    assert_eq!(
+        apply_input_receipt(
+            &env.pool,
+            command,
+            2,
+            InputReceipt::DispatchDeferred {
+                reason: "execution_stopped".into()
+            },
+            Uuid::now_v7(),
+        )
+        .await?,
+        ApplyOutcome::Ignored(Ignored::StaleAttempt)
+    );
+    assert_eq!(
+        apply_input_receipt(
+            &env.pool,
+            command,
+            1,
+            InputReceipt::DispatchDeferred {
+                reason: "already_transmitted".into()
+            },
+            Uuid::now_v7(),
+        )
+        .await?,
+        ApplyOutcome::Applied {
+            input_state: InputState::AcceptanceUnconfirmed
+        }
+    );
+    stop_execution(&env, started.execution_id).await?;
+    crate::deletion::trash(
+        &env.pool,
+        env.seed.owner_id,
+        env.seed.conversation_id,
+        "stale-trash",
+        Uuid::now_v7(),
+    )
+    .await?;
+    purge_test_conversation(&env, started.execution_id, command).await?;
+    assert_eq!(purge_test_workload(&env).await?.unobserved_paid(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn named_purge_keeps_withdrawn_attempt_with_conflicting_transmission_evidence() -> TestResult
+{
+    use canterlot_proto::worker::v1::{InputTransmissionStarted, JournalOpened, record_body::Body};
+
+    let env = setup(MODEL_PAID, GoPricing::Paid).await?;
+    bind(&env, &env.choice).await?;
+    let started = start(&env, &env.choice).await?;
+    let execution = started.execution_id;
+    let input = submit(&env, &env.choice, "contradictory-withdrawal", CANARY).await?;
+    let command = input.command_id;
+    claim_purge_test_input(&env, command).await?;
+    assert_eq!(
+        apply_input_receipt(
+            &env.pool,
+            command,
+            1,
+            InputReceipt::Withdrawn,
+            Uuid::now_v7()
+        )
+        .await?,
+        ApplyOutcome::Applied {
+            input_state: InputState::Queued
+        }
+    );
+    let journal = Uuid::now_v7();
+    purge_test_journal(
+        &env,
+        journal,
+        1,
+        Body::JournalOpened(JournalOpened {
+            execution_id: execution.to_string(),
+            generation: started.generation.try_into()?,
+            supervisor_protocol_version: 1,
+        }),
+    )
+    .await?;
+    purge_test_journal(
+        &env,
+        journal,
+        2,
+        Body::TransmissionStarted(InputTransmissionStarted {
+            command_id: command.to_string(),
+            dispatch_attempt: 1,
+            machine_time_ms: 1000,
+        }),
+    )
+    .await?;
+    assert_eq!(
+        assignment_state(&env.pool, command).await?,
+        Some(("assigned".into(), None))
+    );
+    let (state, transmitted): (String, Option<i64>) =
+        sqlx::query_as("select state, transmitted_machine_ms from inputs where id=$1")
+            .bind(input.input_id)
+            .fetch_one(&env.pool)
+            .await?;
+    assert_eq!((state.as_str(), transmitted), ("queued", Some(1000)));
+
+    stop_execution(&env, execution).await?;
+    crate::deletion::trash(
+        &env.pool,
+        env.seed.owner_id,
+        env.seed.conversation_id,
+        "conflicting-trash",
+        Uuid::now_v7(),
+    )
+    .await?;
+    purge_test_conversation(&env, execution, command).await?;
+    assert_eq!(purge_test_workload(&env).await?.unobserved_paid(), 1);
+    Ok(())
+}
