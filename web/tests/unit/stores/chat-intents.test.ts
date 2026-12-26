@@ -751,6 +751,66 @@ describe("кнопки карточек ручной паузы", () => {
   });
 
   it.each([
+    { method: "POST", label: "Продолжить при сбросе", confirmation: "Включение таймера не подтверждено", id: 5051 },
+    { method: "DELETE", label: "Не продолжать", confirmation: "Отмена таймера не подтверждена", id: 5052 },
+  ])("таймер 502: $method сообщает об отсутствии подтверждения и ждёт нажатия", async ({
+    method, label, confirmation, id,
+  }) => {
+    const fetch = recordRequests().mockResolvedValueOnce(new Response("Bad Gateway", { status: 502 }));
+    const store = chat(wakeConversation(id));
+    const armed = method === "DELETE";
+    const queue = {
+      ...manualQueue,
+      pause_reasons: armed ? [] : [timedGo],
+      hold_reasons: armed ? [quotaHold] : [],
+      manual_pi_pauses: [],
+    };
+    store.applier.applySnapshot({ queue }, "1");
+    render(store);
+
+    buttons(label)[0]!.click();
+    const alert = () => target.querySelector('[role="alert"]')?.textContent?.trim();
+    await vi.waitFor(() => expect(alert()).toBeTruthy());
+    const errorBeforeRefresh = alert();
+
+    store.applier.applySnapshot({ queue }, "2");
+    flushSync();
+    const errorAfterRefresh = alert();
+    const url = `/api/v1/conversations/${store.id}/auto-resume`;
+    expect(fetch).toHaveBeenCalledExactlyOnceWith(url, expect.objectContaining({ method }));
+
+    buttons(label)[0]!.click();
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+    expect(fetch).toHaveBeenLastCalledWith(url, expect.objectContaining({ method }));
+    const keys = fetch.mock.calls.map(([, request]) => new Headers(request.headers).get("Idempotency-Key"));
+    expect(keys[0]).toBeTruthy();
+    expect(keys[1]).toBe(keys[0]);
+    expect([errorBeforeRefresh, errorAfterRefresh]).toEqual([
+      `${confirmation}. Проверьте его состояние.`,
+      `${confirmation}. Проверьте его состояние.`,
+    ]);
+  });
+
+  it("ошибка таймера из хаба сохраняет конкретную причину", async () => {
+    const fetch = recordRequests().mockResolvedValueOnce(Response.json({
+      error: {
+        code: "invalid_state", message: "Invalid state", scope: "conversation",
+        retry: "never", correlation_id: "timer-rejected",
+      },
+    }, { status: 409 }));
+    const store = chat(wakeConversation(5053));
+    const queue = { ...manualQueue, pause_reasons: [timedGo], manual_pi_pauses: [] };
+    store.applier.applySnapshot({ queue }, "1");
+    render(store);
+    buttons("Продолжить при сбросе")[0]!.click();
+
+    await vi.waitFor(() => expect(target.querySelector('[role="alert"]')?.textContent?.trim()).toBe(
+      "Действие недопустимо в текущем состоянии",
+    ));
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
     { live: true, stoppedHold: false, label: "Продолжить очередь", path: "queue/continue" },
     { live: false, stoppedHold: false, label: "Возобновить", path: "resume" },
     { live: true, stoppedHold: true, label: "Возобновить", path: "resume" },
