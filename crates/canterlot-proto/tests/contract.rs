@@ -204,6 +204,8 @@ fn hello_has_no_credential_field() {
 
 #[test]
 fn data_incarnation_is_additive_and_omitted_from_debug() {
+    use canterlot_proto::worker::v1::Accepted;
+
     const PROOF: &str = "00000000-0000-7000-8000-000000000001";
     let hello = Hello {
         data_incarnation: Some(PROOF.into()),

@@ -3272,7 +3272,7 @@ mod native_go_protocol_tests {
     use canterlot_proto::release::ReleaseGates;
     use canterlot_proto::worker::v1::{
         Command, ControlDown, GoNativeExecutionBinding, GoNativeStart, GoPricing, Hello,
-        StartExecution, command, control_down, control_up, record_body,
+        StartExecution, StreamKind, command, control_down, control_up, record_body,
     };
     use std::fs;
     use std::time::Duration;
