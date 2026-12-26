@@ -5534,10 +5534,14 @@ async fn real_go_input_paid_pi_recovers_then_dispatches_after_source_rotation() 
         Utc::now(),
     )
     .await?;
-    assert!(matches!(
-        removed,
-        DeclarationOutcome::Applied { sources: 0, .. }
-    ));
+    assert_eq!(removed, DeclarationOutcome::Cleared);
+    let declarations: i64 = sqlx::query_scalar(
+        "select count(*) from go_profile_sources where machine_id=$1 and account='go-pi'",
+    )
+    .bind(rotated.machine)
+    .fetch_one(&mut *tx)
+    .await?;
+    assert_eq!(declarations, 0);
     tx.commit().await?;
     real_declarations_for_source(
         &pool,
@@ -5686,10 +5690,7 @@ async fn real_go_input_paid_pi_physical_relabel_preserves_manual_pause() -> Test
         &report("physical-pi"),
         &[crate::session::CAPABILITY_GO_DECLARATIONS_V1.into()],
         Uuid::now_v7(),
-        crate::machine_info::ReportOrigin {
-            connection_id: Some(REAL_CONNECTION),
-            registry: None,
-        },
+        crate::machine_info::ReportOrigin::Direct(Some(REAL_CONNECTION)),
     )
     .await?;
     let queued = queue_named_continue_probe(&pool, &turn, "go-pi", "after-relabel").await?;
@@ -5702,12 +5703,21 @@ async fn real_go_input_paid_pi_physical_relabel_preserves_manual_pause() -> Test
         &report("renamed-pi"),
         &[crate::session::CAPABILITY_GO_DECLARATIONS_V1.into()],
         Uuid::now_v7(),
-        crate::machine_info::ReportOrigin {
-            connection_id: Some(REAL_CONNECTION),
-            registry: None,
-        },
+        crate::machine_info::ReportOrigin::Direct(Some(REAL_CONNECTION)),
     )
     .await?;
+    let accounts: (String, String) = sqlx::query_as(
+        "select h.account,b.account from go_chat_bindings b
+           join machine_harnesses h on h.machine_id=b.machine_id and h.harness=b.harness
+          where b.conversation_id=$1",
+    )
+    .bind(turn.conversation)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        (accounts.0.as_str(), accounts.1.as_str()),
+        ("renamed-pi", "go-pi")
+    );
     let outcome = pi_recovery_dispatch(&pool, &turn).await?;
     assert!(
         matches!(outcome, DispatchOutcome::Blocked(reasons) if matches!(reasons.as_slice(), [BlockReason::Paused(_)])),
