@@ -368,6 +368,27 @@ impl Scenario {
         commit: bool,
         now: DateTime<Utc>,
     ) -> Result<SubmittedInput, Box<dyn std::error::Error + Send + Sync>> {
+        let mut conn = self.pool.acquire().await?;
+        let db_now: DateTime<Utc> = sqlx::query_scalar("select clock_timestamp()")
+            .fetch_one(&mut *conn)
+            .await?;
+        let snap = quota_lifecycle::current_go_snapshot_in_tx(
+            &mut conn,
+            self.owner,
+            source.account,
+            db_now,
+            Duration::from_secs(300),
+        )
+        .await?;
+        let pair = QuotaPair::new(GO_SUBSCRIPTION, source.account).unwrap();
+        let workload =
+            quota_turns::history::historical_workload_in_tx(&mut conn, self.owner, &pair).await?;
+        eprintln!(
+            "probe {} db={db_now} reject={:?} workload={workload:?}",
+            source.account,
+            snap.err()
+        );
+        drop(conn);
         let choice = self.choice(machine, source).await?;
         let conversation = testkit::seed_conversation(&self.pool, self.owner, machine).await;
         open_code_chat(&self.pool, conversation).await?;
@@ -389,6 +410,7 @@ impl Scenario {
         let mut tx = crate::db::begin(&self.pool).await?;
         let result = async {
             bind_chat_in_tx(&mut tx, self.owner, conversation, &choice, now, &context).await?;
+            eprintln!("bind passed, entering submit");
             submit_input_in_tx(
                 &mut tx,
                 &SubmitInput {
@@ -407,6 +429,7 @@ impl Scenario {
             .await
         }
         .await;
+        eprintln!("admission error={:?}", result.as_ref().err());
         let submitted = result?;
         if commit {
             tx.commit().await?;
@@ -553,6 +576,20 @@ async fn scenario() -> Result<Scenario, Box<dyn std::error::Error + Send + Sync>
         apply_input_receipt(&env.pool, input.command_id, 1, receipt, Uuid::now_v7()).await?;
     }
     assert_eq!(scenario.live_assignments().await?, 1);
+    let evidence:String=sqlx::query_scalar("select row(b.created_at,l.activation_established_at,a.confirmed_source_pin_id,a.through_pin_id,
+        (select array_agg(row(account,id)::text) from go_confirmed_source_pins),
+        (select array_agg(row(earlier_pin,later_pin)::text) from go_confirmed_source_edges))::text
+        from go_command_bindings b join quota_turn_assignments a on a.turn_id=b.command_id
+        join quota_pair_lifecycle l on l.owner_id=a.owner_id and l.account=a.account where b.command_id=$1")
+        .bind(input.command_id).fetch_one(&scenario.pool).await?;
+    let pair = QuotaPair::new(GO_SUBSCRIPTION, INDEPENDENT).unwrap();
+    let live = quota_turns::history::historical_workload_in_tx(
+        &mut *scenario.pool.acquire().await?,
+        scenario.owner,
+        &pair,
+    )
+    .await?;
+    eprintln!("binding activation source cutoff pins edges={evidence} independent live={live:?}");
     stop_execution(&env, started.execution_id).await?;
     crate::deletion::trash(
         &env.pool,
@@ -568,6 +605,8 @@ async fn scenario() -> Result<Scenario, Box<dyn std::error::Error + Send + Sync>
         scenario.archive().await?,
         [(ACCOUNT.into(), Some(PROFILE), 1)]
     );
+    let archive:String=sqlx::query_scalar("select row(confirmed_source_pin_id,through_pin_id,unresolved_paid)::text from go_purged_paid_workload").fetch_one(&scenario.pool).await?;
+    eprintln!("archive source cutoff count={archive}");
     Ok(scenario)
 }
 

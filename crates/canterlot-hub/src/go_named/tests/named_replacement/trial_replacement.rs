@@ -90,6 +90,7 @@ async fn poll_activated(s: &mut Scenario, source: Source, machine: Uuid) -> Test
     .fetch_one(&s.pool)
     .await?;
     for (machine, source) in [(machine, source), (s.other, s.independent)] {
+        let times:String=sqlx::query_scalar("select row(clock_timestamp(),l.activation_established_at,p.next_due_at)::text from quota_pair_lifecycle l join go_usage_poll_state p using(owner_id,provider,account) where l.owner_id=$1 and l.account=$2").bind(s.owner).bind(source.account).fetch_one(&s.pool).await?;
         s.poll(machine, source, 1, 50).await?;
         let mut conn = s.pool.acquire().await?;
         let current = quota_lifecycle::current_go_snapshot_in_tx(
@@ -101,6 +102,10 @@ async fn poll_activated(s: &mut Scenario, source: Source, machine: Uuid) -> Test
         )
         .await?
         .expect("successful post-activation measurement");
+        eprintln!(
+            "{} db activation due={times} start={} received={}",
+            source.account, current.snapshot.hub_started_at, current.snapshot.hub_received_at
+        );
         assert_eq!(current.snapshot.profile_id, source.profile);
         assert!(
             go_usage::has_current_named_provenance_in_tx(
