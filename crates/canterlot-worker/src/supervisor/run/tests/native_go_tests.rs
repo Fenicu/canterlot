@@ -72,6 +72,9 @@ impl Fixture {
         supervisor.exec_dir = exec;
         supervisor.release = ReleaseGates::tests_with_go_native_execution();
         let config = supervisor.native_config().unwrap();
+        let secret_base = supervisor.exec_dir.join("unused-secrets");
+        assert_eq!(config.secrets.base_dir.as_ref(), Some(&secret_base));
+        assert!(!secret_base.exists());
         let identities = reconcile_profiles(&config);
         let profile = &identities[0];
         assert!(profile.usable);
