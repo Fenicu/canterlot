@@ -401,7 +401,7 @@ async fn exercise(recovery: Option<(StreamDamage, Projection, bool)>) {
             }
             Body::AdapterDiagnostic(diagnostic) => {
                 projection == Projection::Running
-                    && diagnostic.kind == "autonomous_run_unattributed"
+                    && diagnostic.event_type == "autonomous_run_unattributed"
             }
             _ => false,
         };
