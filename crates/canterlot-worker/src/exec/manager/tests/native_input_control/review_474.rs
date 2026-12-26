@@ -64,6 +64,16 @@ async fn process_old_sj(rejection: bool, cancel: bool) {
     let thread = StoreThread::new(store);
     let manager = manager_for(root.path(), &thread);
     let (mut actor, mut peer) = actor_with_peer(&manager, &input, vec![], 0);
+    if !rejection {
+        actor.on_command(control.clone()).await.unwrap();
+        let msg = read_catalog_down(&mut peer).await;
+        assert!(match msg {
+            down::Msg::Cancel(request) if cancel => request.target_command_id == input.command_id,
+            down::Msg::Withdraw(request) if !cancel =>
+                request.target_command_id == input.command_id,
+            _ => false,
+        });
+    }
     let (id, attempt) = (input.command_id.clone(), input.dispatch_attempt);
     let records = if rejection {
         vec![Body::InputRejected(InputRejected {
@@ -194,7 +204,8 @@ async fn g2_474_cancel_after_acknowledged_pretransmission_rejection() {
 async fn g2_474_exact_attached_evidence_overrides_default_handoff_bit() {
     let root = tempfile::tempdir().unwrap();
     let (input, control) = native_input(Uuid::now_v7(), true);
-    let mut store = WorkerStore::open(&root.path().join("store")).unwrap();
+    let directory = root.path().join("store");
+    let mut store = WorkerStore::open(&directory).unwrap();
     admit(&mut store, &input);
     assert!(matches!(
         store.accept_command(&control).unwrap(),
@@ -235,6 +246,8 @@ async fn g2_474_exact_attached_evidence_overrides_default_handoff_bit() {
     drop(actor);
     manager.shutdown().await;
     thread.close().await.unwrap();
+    let store = WorkerStore::open(&directory).unwrap();
+    assert!(store.native_handoff_reserved(&input.command_id, input.dispatch_attempt));
 }
 
 #[tokio::test]
@@ -315,4 +328,39 @@ fn g2_474_pending_control_fences_replay_of_reserved_input() {
             if controls == vec![control]
     ));
     assert!(store.native_handoff_reserved(&input.command_id, input.dispatch_attempt));
+}
+
+#[tokio::test]
+async fn g2_474_attached_from_other_attempt_does_not_block_local_cancel() {
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("store");
+    let (input, control) = native_input(Uuid::now_v7(), true);
+    let mut store = WorkerStore::open(&directory).unwrap();
+    admit(&mut store, &input);
+    store.accept_command(&control).unwrap();
+    let thread = StoreThread::new(store);
+    let manager = manager_for(root.path(), &thread);
+    let (mut actor, peer) = actor_with_peer(
+        &manager,
+        &input,
+        vec![ReceivedInput {
+            command_id: input.command_id.clone(),
+            dispatch_attempt: input.dispatch_attempt + 1,
+            state: "queued".into(),
+        }],
+        0,
+    );
+    actor.on_command(control).await.unwrap();
+    drop(actor);
+    manager.shutdown().await;
+    thread.close().await.unwrap();
+    let store = WorkerStore::open(&directory).unwrap();
+    assert_eq!(
+        store
+            .input_control_outcome(&input.command_id, input.dispatch_attempt, true)
+            .unwrap(),
+        Some(true)
+    );
+    assert!(!store.native_handoff_reserved(&input.command_id, input.dispatch_attempt));
+    assert_eq!(peer.try_read(&mut [0]).unwrap(), 0);
 }

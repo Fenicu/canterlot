@@ -280,6 +280,7 @@ impl Relayed {
                 | Body::CancelWon(_)
                 | Body::InputWithdrawn(_)
                 | Body::WithdrawRefused(_)
+                | Body::InputRejected(_)
         ) {
             self.input_controls.push(body.clone());
         }
@@ -300,9 +301,6 @@ impl Relayed {
                 .terminal
                 .push((f.command_id.clone(), f.dispatch_attempt)),
             Body::AcceptanceUnconfirmed(f) => self
-                .terminal
-                .push((f.command_id.clone(), f.dispatch_attempt)),
-            Body::CancelLost(f) => self
                 .terminal
                 .push((f.command_id.clone(), f.dispatch_attempt)),
             Body::CancelWon(f) => self
@@ -370,6 +368,15 @@ impl Relayed {
                         store.note_transmitted(&command_id)?;
                     }
                 }
+                // Отказ в отмене не закрывает нативный ввод без его собственного итога.
+                for body in &input_controls {
+                    if let Body::CancelLost(fact) = body
+                        && store.native_input_receipt(&fact.command_id).is_none()
+                    {
+                        terminal.push((fact.command_id.clone(), fact.dispatch_attempt));
+                    }
+                }
+                store.settle_native_input_controls(&execution, generation, input_controls)?;
                 for (command_id, attempt) in terminal {
                     if store.native_input_receipt_matches(
                         &command_id,
@@ -380,7 +387,6 @@ impl Relayed {
                         store.mark_terminal(&command_id, attempt)?;
                     }
                 }
-                store.settle_native_input_controls(&execution, generation, input_controls)?;
                 Ok(())
             })
             .await?;
@@ -1534,6 +1540,12 @@ enum ControlResolution {
     Supervisor { await_outcome: bool },
 }
 
+#[derive(Default)]
+struct InputHandoffObservation {
+    ordinary: bool,
+    exact: bool,
+}
+
 /// Результат отмены относится к конкретной попытке. После обрыва между CJ
 /// и квитанциями достаточно погасить запрос отмены по уже записанному исходу.
 async fn cancel_locally(
@@ -1542,13 +1554,14 @@ async fn cancel_locally(
     target: &str,
     target_attempt: u32,
     cancel: bool,
-    handed: bool,
+    handed: InputHandoffObservation,
     has_supervisor: bool,
 ) -> Result<ControlResolution, ExecError> {
     let (cid, attempt) = (command.command_id.clone(), command.dispatch_attempt);
     let execution = command.execution_id.clone();
     let generation = command.execution_generation;
     let target = target.to_owned();
+    let control = command.clone();
     Ok(shared
         .store
         .call(move |slot| {
@@ -1577,9 +1590,27 @@ async fn cancel_locally(
                 store.mark_terminal(&cid, attempt)?;
                 return Ok(ControlResolution::Complete);
             }
-            if let Some(prevents_delivery) =
-                store.input_control_outcome(&target, target_attempt, cancel)?
+            if native.is_some()
+                && store
+                    .inbox_command(&cid, attempt)?
+                    .is_some_and(|stored| stored != control)
             {
+                return Ok(ControlResolution::Complete);
+            }
+            let reserved = native.as_ref().is_some_and(|receipt| receipt.handoff);
+            let native_outcome = native
+                .as_ref()
+                .and_then(|receipt| receipt.control_outcome(cancel));
+            let exact = native.is_some() && handed.exact;
+            let ordinary = native.is_none() && handed.ordinary;
+            if exact && !reserved {
+                store.remember_native_input_handoff(&target)?;
+            }
+            let outcome = match native_outcome {
+                Some(outcome) => Some(outcome),
+                None => store.input_control_outcome(&target, target_attempt, cancel)?,
+            };
+            if let Some(prevents_delivery) = outcome {
                 if prevents_delivery {
                     store.mark_terminal(&target, target_attempt)?;
                 }
@@ -1591,16 +1622,15 @@ async fn cancel_locally(
                 });
             }
             // Отсутствие ввода в Attached не доказывает, что кадр не дошёл.
-            let reserved = native.as_ref().is_some_and(|receipt| receipt.handoff);
-            if native.map_or(handed, |receipt| receipt.handoff)
-                || state.is_some_and(|state| state.transmitted)
-            {
-                if has_supervisor {
+            let reserved = reserved || exact;
+            if reserved || ordinary || state.as_ref().is_some_and(|state| state.transmitted) {
+                let closed_native = reserved && state.is_some_and(|state| state.terminal);
+                if has_supervisor && !closed_native {
                     return Ok(ControlResolution::Supervisor {
                         await_outcome: reserved,
                     });
                 }
-                // Связь уже не восстановится. Вручённый ввод мог дойти до CLI.
+                // Без нового ответа по попытке нельзя утверждать, что ввод не дошёл.
                 let fact = if cancel {
                     Body::CancelLost(InputCancelLost {
                         command_id: target,
@@ -1982,7 +2012,16 @@ async fn answer_input_control_without_execution(
         ),
         _ => unreachable!("expected input control command"),
     };
-    cancel_locally(shared, command, target, attempt, cancel, false, false).await?;
+    cancel_locally(
+        shared,
+        command,
+        target,
+        attempt,
+        cancel,
+        InputHandoffObservation::default(),
+        false,
+    )
+    .await?;
     Ok(())
 }
 
@@ -3991,9 +4030,17 @@ impl Actor {
                     {
                         return Ok(());
                     }
+                    let native = store.native_input_receipt(command_id).is_some();
+                    let mut fact = fact;
+                    if native && let Body::CancelLost(ref mut refusal) = fact {
+                        refusal.reason = "too_late".into();
+                    }
                     store.append_cj_fact(fact.clone())?;
-                    store.mark_terminal(command_id, *attempt)?;
+                    let refused = matches!(fact, Body::CancelLost(_));
                     store.settle_native_input_controls(&execution, generation, vec![fact])?;
+                    if !native || !refused {
+                        store.mark_terminal(command_id, *attempt)?;
+                    }
                     Ok(())
                 })
                 .await?;
@@ -4971,10 +5018,11 @@ impl Actor {
         {
             return self.shared.cj(vec![], terminal_self(command)).await;
         }
-        if self.fetching.contains_key(&(target_id, target_attempt)) {
-            self.cancel_fetch((target_id, target_attempt)).await;
-        }
-        let handed = self.handed.iter().any(|(id, _)| *id == target_id);
+        let key = (target_id, target_attempt);
+        let handed = InputHandoffObservation {
+            ordinary: self.handed.iter().any(|(id, _)| *id == target_id),
+            exact: command.execution_id == self.id.to_string() && self.handed.contains(&key),
+        };
         let await_outcome = match cancel_locally(
             &self.shared,
             command,
@@ -4988,11 +5036,13 @@ impl Actor {
         {
             ControlResolution::Complete => return Ok(()),
             ControlResolution::PreventDelivery => {
-                self.cancelled_local.insert((target_id, target_attempt));
+                self.cancel_fetch(key).await;
+                self.cancelled_local.insert(key);
                 return Ok(());
             }
             ControlResolution::Supervisor { await_outcome } => await_outcome,
         };
+        self.cancel_fetch(key).await;
         if await_outcome && self.waiting.contains(command) {
             return Ok(());
         }
