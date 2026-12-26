@@ -180,22 +180,12 @@ impl PublishedWindows {
     }
 }
 
-async fn publish_success(
+async fn start_poll(
     f: &Fixture,
     pair: Declared,
-    times: PollTimes,
-    windows: PublishedWindows,
-) -> TestResult {
-    let PollTimes {
-        started,
-        fetched,
-        received,
-    } = times;
-    let PublishedWindows {
-        rolling,
-        weekly,
-        monthly,
-    } = windows;
+    started: DateTime<Utc>,
+    reply_deadline: DateTime<Utc>,
+) -> Result<u64, sqlx::Error> {
     let connection = AuthenticatedConnection {
         machine_id: pair.machine,
         connection_id: pair.connection,
@@ -232,7 +222,7 @@ async fn publish_success(
                 account: pair.account.to_owned(),
                 connection,
                 restore_generation: pair.restore,
-                reply_deadline: received + Duration::seconds(60),
+                reply_deadline,
             },
             started,
         )
@@ -244,11 +234,35 @@ async fn publish_success(
         tx.commit().await?;
         started_poll
     };
+    Ok(started_poll.request.attempt)
+}
+
+async fn publish_success(
+    f: &Fixture,
+    pair: Declared,
+    times: PollTimes,
+    windows: PublishedWindows,
+) -> TestResult {
+    let PollTimes {
+        started,
+        fetched,
+        received,
+    } = times;
+    let PublishedWindows {
+        rolling,
+        weekly,
+        monthly,
+    } = windows;
+    let connection = AuthenticatedConnection {
+        machine_id: pair.machine,
+        connection_id: pair.connection,
+    };
+    let attempt = start_poll(f, pair, started, received + Duration::seconds(60)).await?;
     let reply = GoUsagePollResult {
         account: pair.account.to_owned(),
         profile_id: pair.profile.to_string(),
         binding_revision: pair.revision.to_string(),
-        attempt: started_poll.request.attempt,
+        attempt,
         restore_generation: pair.restore.to_string(),
         connection_id: pair.connection.to_string(),
         success: Some(GoUsagePollSuccess {
@@ -292,55 +306,12 @@ async fn publish_failure(
         machine_id: pair.machine,
         connection_id: pair.connection,
     };
-    let mut tx = canterlot_hub::db::begin(&f.pool).await?;
-    go_usage::set_poll_source_in_tx(
-        &mut tx,
-        f.seed.owner_id,
-        pair.account,
-        PollSource {
-            machine_id: pair.machine,
-            profile_id: pair.profile,
-            binding_revision: pair.revision,
-        },
-        started,
-    )
-    .await?;
-    go_usage::request_poll_in_tx(&mut tx, f.seed.owner_id, pair.account, started).await?;
-    sqlx::query(
-        "update go_usage_poll_state set next_due_at=null
-          where owner_id=$1 and provider='opencode' and account=$2",
-    )
-    .bind(f.seed.owner_id)
-    .bind(pair.account)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    let started_poll = {
-        let mut tx = canterlot_hub::db::begin(&f.pool).await?;
-        let started_poll = match go_usage::start_poll_in_tx(
-            &mut tx,
-            &PollStartRequest {
-                owner_id: f.seed.owner_id,
-                account: pair.account.to_owned(),
-                connection,
-                restore_generation: pair.restore,
-                reply_deadline: received + Duration::seconds(60),
-            },
-            started,
-        )
-        .await?
-        {
-            PollStart::Started(started_poll) => started_poll,
-            other => panic!("expected started poll, got {other:?}"),
-        };
-        tx.commit().await?;
-        started_poll
-    };
+    let attempt = start_poll(f, pair, started, received + Duration::seconds(60)).await?;
     let reply = GoUsagePollResult {
         account: pair.account.to_owned(),
         profile_id: pair.profile.to_string(),
         binding_revision: pair.revision.to_string(),
-        attempt: started_poll.request.attempt,
+        attempt,
         restore_generation: pair.restore.to_string(),
         connection_id: pair.connection.to_string(),
         success: None,
@@ -1331,6 +1302,44 @@ async fn named_current_hides_previous_activation_success_and_failure() -> TestRe
 }
 
 #[tokio::test]
+async fn named_current_retains_last_good_during_retry() -> TestResult {
+    let pool = testkit::db().await;
+    let f = Fixture::new(pool).await;
+    declare_pair(&f, f.seed.machine_id, "go-primary", &["pi"]).await?;
+    let now = Utc::now();
+    let pair = declared(&f, "go-primary").await?;
+    named_sample(&f, now - Duration::minutes(20), now, 20).await?;
+    publish_failure(
+        &f,
+        pair,
+        now - Duration::minutes(10),
+        now - Duration::minutes(9),
+        GoUsagePollFailureCode::RateLimited,
+        Some(600),
+    )
+    .await?;
+    let before = named_row(&f).await;
+    let retry_at = now - Duration::minutes(8);
+    start_poll(&f, declared(&f, "go-primary").await?, retry_at, now).await?;
+    let retry = named_row(&f).await;
+    assert_eq!(retry["five_hour"], before["five_hour"]);
+    assert_eq!(retry["weekly"], before["weekly"]);
+    assert_eq!(retry["monthly"], before["monthly"]);
+    assert_eq!(
+        retry["direct"]["started_at"],
+        before["direct"]["started_at"]
+    );
+    assert_eq!(
+        retry["direct"]["last_failure_at"],
+        before["direct"]["last_failure_at"]
+    );
+    assert_eq!(retry["direct"]["last_failure"], "unavailable");
+    assert!(retry["direct"]["retry_after_seconds"].is_null());
+    assert_eq!(retry["direct"]["in_flight"], true);
+    Ok(())
+}
+
+#[tokio::test]
 async fn named_current_hides_mismatched_success_provenance() -> TestResult {
     let pool = testkit::db().await;
     let f = Fixture::new(pool).await;
@@ -1395,5 +1404,20 @@ async fn named_current_forecast_uses_only_stamped_current_history() -> TestResul
             "{window}: {row}"
         );
     }
+    sqlx::query(
+        "update go_usage_snapshots
+            set weekly_resets_at=hub_received_at, monthly_resets_at=$2
+          where owner_id=$1 and account='go-primary' and hub_started_at=$3",
+    )
+    .bind(f.seed.owner_id)
+    .bind(now - Duration::minutes(1))
+    .bind(now - Duration::minutes(8))
+    .execute(&f.pool)
+    .await?;
+    let row = named_row(&f).await;
+    assert_eq!(row["five_hour"]["forecast"]["rate_permille_per_hour"], 300);
+    assert!(row["weekly"].is_null());
+    assert_eq!(row["monthly"]["used_permille"], 500);
+    assert!(row["monthly"]["forecast"].is_null());
     Ok(())
 }
