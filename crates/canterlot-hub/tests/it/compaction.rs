@@ -1120,7 +1120,36 @@ async fn legacy_schema(pool: &PgPool) -> sqlx::migrate::Migrator {
 async fn unmarked_legacy_stop_and_committed_refusal_survive_upgrade(pool: PgPool) {
     let old = legacy_schema(&pool).await;
     let (mut run, command) = legacy_compact(&pool, LegacyEvidence::Refusal).await;
+    let stop = forced_stop(&run, &pool).await;
+    let resumed_before = resumed_events(&run, &pool).await;
+    let committed_seq = async |run: &Run| {
+        sqlx::query_scalar::<_, i64>(
+            "select committed_seq from journal_cursors
+             where machine_id = $1 and journal_id = $2 and execution_id = $3 and kind = 'sj'",
+        )
+        .bind(run.seed.machine_id)
+        .bind(run.journal)
+        .bind(run.execution.execution_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(committed_seq(&run).await, 2);
+
     schema_through(222).run(&pool).await.unwrap();
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "select journal_fatal_pause from queue_state where conversation_id = $1",
+        )
+        .bind(run.seed.conversation_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    );
+    assert_eq!(
+        run.pauses(&pool).await,
+        overflowed(Some(CompactionProgress::Requested))
+    );
     assert_eq!(
         canterlot_hub::db::schema_newer_than(&pool, &old)
             .await
@@ -1131,10 +1160,11 @@ async fn unmarked_legacy_stop_and_committed_refusal_survive_upgrade(pool: PgPool
         old.run(&pool).await,
         Err(sqlx::migrate::MigrateError::VersionMissing(222))
     ));
-    let resumed_before = resumed_events(&run, &pool).await;
+    assert_eq!(committed_seq(&run).await, 2);
     ship_sj(&mut run, &pool, vec![compact_terminal(command)]).await;
+    assert_eq!(committed_seq(&run).await, 3);
     assert_compact_result(&pool, command, "completed").await;
-    forced_stop(&run, &pool).await;
+    assert_eq!(forced_stop(&run, &pool).await, stop);
     assert_eq!(
         run.pauses(&pool).await,
         vec![PauseReason::FatalError],
