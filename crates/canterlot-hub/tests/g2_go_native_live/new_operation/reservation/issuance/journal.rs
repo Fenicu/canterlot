@@ -112,6 +112,20 @@ impl History {
         .unwrap()
     }
 
+    async fn facts(&self, cmd: &pb::Command) -> Vec<(String, Uuid, i64)> {
+        sqlx::query_as("select fact,journal_id,seq from go_native_journal_facts where command_id=$1 order by fact")
+            .bind(cmd.command_id.parse::<Uuid>().unwrap()).fetch_all(&self.f.pool).await.unwrap()
+    }
+
+    async fn commit(&self, kind: JournalKind, journal: Uuid, seq: u64, records: Vec<Body>) {
+        let last = seq + records.len() as u64 - 1;
+        assert_eq!(
+            self.submit(kind, journal, seq, records).await.unwrap(),
+            IngestOutcome::Committed { up_to_seq: last }
+        );
+        assert_eq!(self.cursor(journal).await, Some(last as i64));
+    }
+
     async fn ordinary(&self) -> Uuid {
         let id = Uuid::now_v7();
         sqlx::query("insert into commands (id,machine_id,conversation_id,execution_id,execution_generation,kind,payload,delivery_state,dispatch_attempt)
@@ -167,23 +181,6 @@ async fn check_receipt(h: &History, cmd: &pb::Command, reject: bool) {
     let result = h.submit(JournalKind::Cj, h.cj, 1, records.clone()).await;
     let cursor = h.cursor(h.cj).await;
     assert_eq!(before, h.image().await);
-    if result.is_err() {
-        assert_eq!(h.ordinary_state(stop).await, ("pending".into(), None));
-        let sql = if reject {
-            "update commands set delivery_state='completed', completed_at=coalesce(completed_at,now()),result='{}' where id=$1 and dispatch_attempt=1 and delivery_state<>'completed'"
-        } else {
-            "update commands set machine_stored_at_ms=coalesce(machine_stored_at_ms,123) where id=$1 and dispatch_attempt=1"
-        };
-        let error = sqlx::query(sql)
-            .bind(cmd.command_id.parse::<Uuid>().unwrap())
-            .execute(&h.f.pool)
-            .await
-            .unwrap_err();
-        let db = error.as_database_error().unwrap();
-        assert_eq!(db.code().as_deref(), Some("P0001"));
-        assert_eq!(db.message(), "native Go reservation is immutable");
-        eprintln!("isolated mutation P0001, native Go reservation is immutable");
-    }
     assert!(
         matches!(result, Ok(IngestOutcome::Committed { up_to_seq: 2 })),
         "CJ stalled: result={result:?}, cursor={cursor:?}"
@@ -198,6 +195,8 @@ async fn check_receipt(h: &History, cmd: &pb::Command, reject: bool) {
         IngestOutcome::Committed { up_to_seq: 2 }
     );
     assert_eq!(before, h.image().await);
+    let kind = if reject { "rejected" } else { "stored" };
+    assert_eq!(h.facts(cmd).await, [(kind.into(), h.cj, 1)]);
 }
 
 #[tokio::test]
@@ -278,4 +277,179 @@ async fn stale_attempts_leave_native_history_intact_and_ordinary_cj_progresses()
     );
     assert_eq!(h.ordinary_state(last).await, ("completed".into(), None));
     assert_eq!(h.image().await, before);
+    assert!(h.facts(&h.start).await.is_empty());
+    assert!(h.facts(&input).await.is_empty());
+}
+
+#[tokio::test]
+async fn cj_conflicting_facts_after_revocation_survive_once_until_purge() {
+    let pool = testkit::db().await;
+    let h = History::new(pool, true).await;
+    let input = h.paid(false).await;
+    let f = &h.f;
+    let before = h.image().await;
+    assert!(
+        approval::disable(&f.pool, &f.hub.registry, f.scope(), MAIN.0)
+            .await
+            .unwrap()
+    );
+    let id = &input.command_id;
+    h.commit(
+        JournalKind::Cj,
+        h.cj,
+        1,
+        vec![
+            stored(id, 1),
+            rejected(id, 1),
+            stored(id, 1),
+            rejected(id, 1),
+        ],
+    )
+    .await;
+    assert_eq!(
+        h.facts(&input).await,
+        [("rejected".into(), h.cj, 2), ("stored".into(), h.cj, 1)]
+    );
+    assert_eq!(h.image().await, before);
+    assert_eq!(workload(f).await.active_paid, 1);
+    let err = sqlx::query("update go_native_journal_facts set seq=5 where journal_id=$1")
+        .bind(h.cj)
+        .execute(&f.pool)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.as_database_error().unwrap().code().as_deref(),
+        Some("P0001")
+    );
+    trash_reserved_chat(f, h.conversation).await;
+    purge_reserved_chat(f, h.conversation).await;
+    assert!(h.facts(&input).await.is_empty());
+    h.commit(
+        JournalKind::Cj,
+        h.cj,
+        5,
+        vec![stored(id, 1), rejected(id, 1)],
+    )
+    .await;
+    assert!(h.facts(&input).await.is_empty());
+    assert!(h.image().await.is_empty());
+    assert_eq!(
+        archived_intent_workload(f).await,
+        [(
+            MAIN.1.into(),
+            Some(h.binding.source_profile_id.parse().unwrap()),
+            1
+        )]
+    );
+}
+
+#[tokio::test]
+async fn cj_cursor_failure_rolls_back_only_the_uncommitted_receipt() {
+    let pool = testkit::db().await;
+    let h = History::new(pool, true).await;
+    let cmd = h.paid(false).await;
+    let stop = h.ordinary().await;
+    let batch = vec![
+        stored(&h.start.command_id, 1),
+        rejected(&cmd.command_id, 1),
+        stored(&stop.to_string(), 1),
+    ];
+    let before = h.image().await;
+    sqlx::query(
+        "alter table journal_cursors add constraint fail_second check(committed_seq<>2) not valid",
+    )
+    .execute(&h.f.pool)
+    .await
+    .unwrap();
+    assert!(matches!(
+        h.submit(JournalKind::Cj, h.cj, 1, batch.clone()).await,
+        Err(IngestError::Database)
+    ));
+    assert_eq!(h.cursor(h.cj).await, Some(1));
+    assert_eq!(h.facts(&h.start).await, [("stored".into(), h.cj, 1)]);
+    assert!(h.facts(&cmd).await.is_empty());
+    assert_eq!(h.ordinary_state(stop).await, ("pending".into(), None));
+    sqlx::query("alter table journal_cursors drop constraint fail_second")
+        .execute(&h.f.pool)
+        .await
+        .unwrap();
+    h.commit(JournalKind::Cj, h.cj, 1, batch).await;
+    assert_eq!(h.facts(&cmd).await, [("rejected".into(), h.cj, 2)]);
+    assert_eq!(
+        h.ordinary_state(stop).await,
+        ("stored_on_machine".into(), Some(123))
+    );
+    assert_eq!(h.image().await, before);
+}
+
+#[tokio::test]
+async fn only_the_registered_machine_cj_can_attest_storage() {
+    let pool = testkit::db().await;
+    let h = History::new(pool, true).await;
+    let id = &h.start.command_id;
+    let records = vec![stored(id, 1), rejected(id, 1)];
+    let other = testkit::seed(&h.f.pool).await;
+    let other_cj = Uuid::now_v7();
+    let ingest = Ingest::new(h.f.pool.clone());
+    assert_eq!(
+        ingest
+            .apply_batch(
+                other.machine_id,
+                &other.credential_digest(),
+                JournalKind::Cj,
+                &batch(other_cj, 1, records.clone())
+            )
+            .await
+            .unwrap(),
+        IngestOutcome::Committed { up_to_seq: 2 }
+    );
+    assert!(matches!(
+        h.submit(JournalKind::Cj, other_cj, 3, records.clone())
+            .await,
+        Err(IngestError::ForeignJournal)
+    ));
+    h.commit(JournalKind::Cj, Uuid::now_v7(), 1, records.clone())
+        .await;
+    h.commit(JournalKind::Sj, Uuid::now_v7(), 1, records).await;
+    assert!(h.facts(&h.start).await.is_empty());
+    h.commit(JournalKind::Cj, h.cj, 1, vec![stored(id, 1)])
+        .await;
+    assert_eq!(h.facts(&h.start).await, [("stored".into(), h.cj, 1)]);
+}
+
+#[sqlx::test(migrations = false)]
+async fn upgrade_preserves_issued_history_without_inventing_receipts(pool: PgPool) {
+    use canterlot_hub::db::{MIGRATOR, SchemaNewer, schema_newer_than};
+    use sqlx::migrate::{MigrateError, Migrator};
+    let through = |v| Migrator {
+        migrations: MIGRATOR
+            .iter()
+            .filter(|m| m.version <= v)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into(),
+        ..Migrator::DEFAULT
+    };
+    let old = through(232);
+    old.run(&pool).await.unwrap();
+    let h = History::new(pool, true).await;
+    let input = h.paid(false).await;
+    let before = h.image().await;
+    let new = through(233);
+    new.run(&h.f.pool).await.unwrap();
+    assert_eq!(schema_newer_than(&h.f.pool, &new).await.unwrap(), None);
+    assert_eq!(
+        schema_newer_than(&h.f.pool, &old).await.unwrap(),
+        Some(SchemaNewer { from: 233, to: 232 })
+    );
+    assert!(matches!(
+        old.run(&h.f.pool).await,
+        Err(MigrateError::VersionMissing(233))
+    ));
+    assert_eq!(h.image().await, before);
+    assert!(h.facts(&h.start).await.is_empty());
+    assert!(h.facts(&input).await.is_empty());
+    h.commit(JournalKind::Cj, h.cj, 1, vec![stored(&input.command_id, 1)])
+        .await;
+    assert_eq!(h.facts(&input).await, [("stored".into(), h.cj, 1)]);
 }

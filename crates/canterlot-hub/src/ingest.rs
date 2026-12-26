@@ -33,6 +33,7 @@ use crate::{
     },
     events::{self, NewEvent, Scope},
     executions::{self, ExecutionError},
+    go_native_approval::journal::{self as native_journal, Receipt as NativeReceipt},
     model::{ExecutionState, HoldReason, InputState},
 };
 
@@ -293,6 +294,7 @@ impl Ingest {
                     }),
                     Uuid::now_v7(),
                     current_epoch.as_deref(),
+                    None,
                 )
                 .await?;
             } else {
@@ -700,6 +702,7 @@ impl Ingest {
                     body,
                     correlation_id,
                     current_epoch.as_deref(),
+                    Some((journal_id, seq)),
                 )
                 .await
                 {
@@ -1960,7 +1963,7 @@ impl Ingest {
                 _ => unreachable!(),
             }
         } else {
-            let ignored = apply_body(conn, machine, body, correlation, None).await?;
+            let ignored = apply_body(conn, machine, body, correlation, None, None).await?;
             match body {
                 Body::InputAccepted(f) => {
                     let cmd = parse_id(&f.command_id)?;
@@ -2350,12 +2353,25 @@ async fn apply_body(
     body: &Body,
     correlation_id: Uuid,
     current_epoch: Option<&str>,
+    cj: Option<(Uuid, i64)>,
 ) -> Result<bool, IngestError> {
     match body {
         Body::CommandStored(fact) => {
             let command_id = parse_id(&fact.command_id)?;
             let dispatch_attempt = attempt(fact.dispatch_attempt)?;
             if let Some(target) = command(conn, machine_id, command_id).await? {
+                if target.delivery_state == "native_reserved" {
+                    i64::try_from(fact.machine_time_ms).map_err(|_| IngestError::InvalidRecord)?;
+                    return Ok(!native_journal::receive(
+                        conn,
+                        machine_id,
+                        command_id,
+                        dispatch_attempt,
+                        cj,
+                        NativeReceipt::Stored,
+                    )
+                    .await?);
+                }
                 if matches!(target.kind.as_str(), "deliver_input" | "go_input") {
                     timed_receipt(
                         conn,
@@ -2387,13 +2403,14 @@ async fn apply_body(
         Body::CommandRejected(fact) => {
             let command_id = parse_id(&fact.command_id)?;
             let dispatch_attempt = attempt(fact.dispatch_attempt)?;
-            apply_command_rejected_in_tx(
+            reject_command(
                 conn,
                 machine_id,
                 command_id,
                 dispatch_attempt,
                 &fact.reason,
                 correlation_id,
+                cj,
             )
             .await?;
         }
@@ -3162,9 +3179,42 @@ pub async fn apply_command_rejected_in_tx(
     reason: &str,
     correlation_id: Uuid,
 ) -> Result<(), IngestError> {
+    reject_command(
+        conn,
+        machine_id,
+        command_id,
+        dispatch_attempt,
+        reason,
+        correlation_id,
+        None,
+    )
+    .await
+}
+
+async fn reject_command(
+    conn: &mut PgConnection,
+    machine_id: Uuid,
+    command_id: Uuid,
+    dispatch_attempt: i32,
+    reason: &str,
+    correlation_id: Uuid,
+    cj: Option<(Uuid, i64)>,
+) -> Result<(), IngestError> {
     let Some(target) = command(conn, machine_id, command_id).await? else {
         return Ok(());
     };
+    if target.delivery_state == "native_reserved" {
+        native_journal::receive(
+            conn,
+            machine_id,
+            command_id,
+            dispatch_attempt,
+            cj,
+            NativeReceipt::Rejected,
+        )
+        .await?;
+        return Ok(());
+    }
     if matches!(target.kind.as_str(), "deliver_input" | "go_input") {
         apply_input_receipt_in_tx(
             conn,
