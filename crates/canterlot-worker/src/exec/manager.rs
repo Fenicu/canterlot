@@ -3526,6 +3526,7 @@ impl Actor {
     }
 
     async fn on_cli_started(&mut self, started: CliStarted) -> Result<(), ExecError> {
+        let first = !self.cli_started;
         self.cli_started = true;
         let (pid, ticks) = (started.pid, started.start_ticks);
         ownership_update(&self.shared, self.id, move |record| {
@@ -3538,7 +3539,40 @@ impl Actor {
                 info.state = "running".into();
             }
         });
-        self.mark_start_terminal().await
+        self.mark_start_terminal().await?;
+        if first && self.native_binding.is_some() {
+            let id = self.id.to_string();
+            let generation = self.generation;
+            let stored = self
+                .shared
+                .store
+                .call(move |slot| {
+                    Ok(open(slot)?
+                        .stored_commands()?
+                        .into_iter()
+                        .filter(|command| {
+                            command.execution_id == id && command.execution_generation == generation
+                        })
+                        .collect::<Vec<_>>())
+                })
+                .await?;
+            // Сначала обычная остановка этого поколения, если она уже принята
+            // за время восстановления IPC. Прочие обычные команды идут старым путём.
+            if let Some(stop) = stored
+                .iter()
+                .find(|command| matches!(command.kind, Some(Kind::StopExecution(_))))
+            {
+                self.pending.push_front(Msg::Command(stop.clone()));
+            } else {
+                self.pending.extend(
+                    stored
+                        .into_iter()
+                        .filter(canterlot_proto::go_native_execution::is_native_command)
+                        .filter_map(|command| self.shared.execution_replay_message(command)),
+                );
+            }
+        }
+        Ok(())
     }
 
     async fn on_deliver_ack(&mut self, ack: DeliverAck) -> Result<(), ExecError> {
@@ -3822,7 +3856,10 @@ impl Actor {
                 let Some(input) = operation.input else {
                     return Ok(());
                 };
-                if !self.cli_started || conversation.as_ref() != Some(&input.conversation_id) {
+                if !self.cli_started {
+                    return Ok(());
+                }
+                if conversation.as_ref() != Some(&input.conversation_id) {
                     return reject_pending_native(
                         &self.shared,
                         &command,
@@ -3838,7 +3875,10 @@ impl Actor {
                 let Some(steer) = operation.steer else {
                     return Ok(());
                 };
-                if !self.cli_started || conversation.as_ref() != Some(&steer.conversation_id) {
+                if !self.cli_started {
+                    return Ok(());
+                }
+                if conversation.as_ref() != Some(&steer.conversation_id) {
                     return reject_pending_native(
                         &self.shared,
                         &command,
@@ -3852,13 +3892,7 @@ impl Actor {
             }
             Some(Kind::GoNativeCompact(operation)) => {
                 if !self.cli_started {
-                    return reject_pending_native(
-                        &self.shared,
-                        &command,
-                        &dispatch,
-                        "execution_closed",
-                    )
-                    .await;
+                    return Ok(());
                 }
                 let frame = canterlot_proto::worker::ipc::GoNativeCompact {
                     binding: operation.binding,
@@ -10038,6 +10072,11 @@ usage_source = "reader-open"
             panic!("missing CliStarted reply")
         };
         actor.on_up(ack).await.unwrap();
+        let pending = actor
+            .pending
+            .pop_front()
+            .expect("ready reply wakes durable input");
+        actor.on_msg(pending).await.unwrap();
         assert!(
             matches!(read_catalog_down(&mut peer).await, down::Msg::GoNativeDeliver(frame)
             if frame.deliver.as_ref().and_then(|delivery| delivery.command.as_ref()) == Some(&prompt))
