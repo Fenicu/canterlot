@@ -4846,8 +4846,40 @@ pub async fn handle_wake_in_tx(
     handle_wake_in_tx_with_named_context(conn, job, config, now, correlation_id, None).await
 }
 
+pub(crate) struct WakePair {
+    pub(crate) named: bool,
+    named_chat: bool,
+}
+
+/// Привязка действующего чата появляется при его создании. Проверяем только её
+/// наличие, чтобы старое задание без именованного чата не ждало владельца.
+/// Режим пары читаем отдельным запросом после блокировки владельца.
+pub(crate) async fn prepare_wake_pair_in_tx(
+    conn: &mut PgConnection,
+    job: &ClaimedJob,
+    provider: &str,
+    account: &str,
+) -> Result<WakePair, sqlx::Error> {
+    let named_chat = if provider == crate::quota_lifecycle::GO_SUBSCRIPTION
+        && canterlot_proto::limits::valid_account(account)
+        && let Some(id) = job.conversation_id
+    {
+        crate::go_named::is_named_conversation_in_tx(&mut *conn, id).await?
+    } else {
+        false
+    };
+    if named_chat {
+        crate::conversations::lock_owner(&mut *conn, job.owner_id).await?;
+    }
+    let named =
+        crate::quota_lifecycle::is_named_pair_in_tx(&mut *conn, job.owner_id, provider, account)
+            .await?;
+    Ok(WakePair { named, named_chat })
+}
+
 /// То же пробуждение с доверенным контекстом именованной пары: без него
 /// именованное продолжение не подменяется обычным вводом.
+/// Вызывать в READ COMMITTED до блокировок пары, опроса и очереди.
 pub async fn handle_wake_in_tx_with_named_context(
     conn: &mut PgConnection,
     job: &ClaimedJob,
@@ -4855,6 +4887,23 @@ pub async fn handle_wake_in_tx_with_named_context(
     now: DateTime<Utc>,
     correlation_id: Uuid,
     named_context: Option<&crate::go_named::NamedValidationContext>,
+) -> Result<JobOutcome, sqlx::Error> {
+    let provider = job.payload["provider"].as_str().unwrap_or_default();
+    let account = job.payload["account"]
+        .as_str()
+        .unwrap_or(canterlot_proto::limits::OWNER_ACCOUNT);
+    let pair = prepare_wake_pair_in_tx(conn, job, provider, account).await?;
+    handle_prepared_wake_in_tx(conn, job, config, now, correlation_id, named_context, pair).await
+}
+
+pub(crate) async fn handle_prepared_wake_in_tx(
+    conn: &mut PgConnection,
+    job: &ClaimedJob,
+    config: &LimitsConfig,
+    now: DateTime<Utc>,
+    correlation_id: Uuid,
+    named_context: Option<&crate::go_named::NamedValidationContext>,
+    pair: WakePair,
 ) -> Result<JobOutcome, sqlx::Error> {
     let (Ok(payload), Some(id)) = (
         serde_json::from_value::<WakePayload>(job.payload.clone()),
@@ -4873,10 +4922,8 @@ pub async fn handle_wake_in_tx_with_named_context(
     {
         return Ok(JobOutcome::Cancelled("invalid_payload"));
     }
-    // Порядок блокировок: задание, строка пары, состояние опроса, очередь, разговор.
-    let named =
-        crate::quota_lifecycle::is_named_pair_in_tx(&mut *conn, job.owner_id, provider, account)
-            .await?;
+    // Порядок блокировок: задание, владелец, пара, состояние опроса, очередь, разговор.
+    let named = pair.named;
     if named {
         crate::go_usage::lock_poll_pair_in_tx(&mut *conn, job.owner_id, account).await?;
         crate::go_usage::lock_or_create_poll_state_in_tx(&mut *conn, job.owner_id, account, now)
@@ -5118,8 +5165,7 @@ pub async fn handle_wake_in_tx_with_named_context(
     .await?;
     // Одноразовое продолжение по паузе лимита идёт тем же путём, что и «кранч».
     let resume_allowed = crunch || payload.one_shot;
-    let named_conversation =
-        named && crate::go_named::is_named_conversation_in_tx(&mut *conn, id).await?;
+    let named_conversation = named && pair.named_chat;
     let mut deferred_hold = false;
     if payload.verified {
         // Пробуждение после сброса недели создано правилом, уже снявшим удержание `weekly_reserve`.
