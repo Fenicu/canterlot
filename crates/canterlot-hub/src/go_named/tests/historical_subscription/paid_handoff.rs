@@ -1,5 +1,6 @@
 use super::*;
 use crate::delivery::dispatch::dispatch_next_with_named_context;
+use crate::go_accounts::{SubmitGoInputRequest, submit_go_input_in_tx};
 use crate::quota_turns::history::historical_workload_in_tx;
 
 const C: &str = "go-handoff";
@@ -20,7 +21,8 @@ async fn admit(
 ) -> Result<Input, Box<dyn std::error::Error + Send + Sync>> {
     open_code_chat(&s.pool, conversation).await?;
     let choice = s.choice(machine, source).await?;
-    let context = policy_context().with_turn(Some(NamedTurnContext::placement(
+    let context = policy_context();
+    let placement = context.clone().with_turn(Some(NamedTurnContext::placement(
         s.owner,
         DELEGATE,
         NamedPolicyOrigin::NewChat,
@@ -29,7 +31,7 @@ async fn admit(
     )?));
     let mut tx = crate::db::begin(&s.pool).await?;
     let now = test_db_clock(&mut tx).await?;
-    bind_chat_in_tx(&mut tx, s.owner, conversation, &choice, now, &context).await?;
+    bind_chat_in_tx(&mut tx, s.owner, conversation, &choice, now, &placement).await?;
     let started = start_execution_in_tx(
         &mut tx,
         s.owner,
@@ -37,7 +39,7 @@ async fn admit(
         &choice,
         Uuid::now_v7(),
         now,
-        &context,
+        &placement,
     )
     .await?;
     tx.commit().await?;
@@ -59,24 +61,37 @@ async fn admit(
         machine,
     )
     .await?;
+    tx.commit().await?;
+    let mut tx = crate::db::begin(&s.pool).await?;
     let now = test_db_clock(&mut tx).await?;
-    let input = submit_input_in_tx(
+    let input = submit_go_input_in_tx(
         &mut tx,
-        &SubmitInput {
-            owner_id: s.owner,
-            conversation_id: conversation,
-            idempotency_key: Uuid::now_v7().to_string(),
-            content: text("synthetic handoff"),
-            received_at: now,
-            correlation_id: Uuid::now_v7(),
-            origin: None,
+        SubmitGoInputRequest {
+            input: SubmitInput {
+                owner_id: s.owner,
+                conversation_id: conversation,
+                idempotency_key: Uuid::now_v7().to_string(),
+                content: text("synthetic handoff"),
+                received_at: now,
+                correlation_id: Uuid::now_v7(),
+                origin: None,
+            },
+            choice: &choice,
+            actor: DELEGATE,
+            origin: NamedPolicyOrigin::NewChat,
+            intent,
+            approval: None,
+            target_effort: None,
+            context: &context,
         },
-        &choice,
-        now,
-        &context,
     )
     .await?;
     tx.commit().await?;
+    assert_eq!(
+        assignment_state(&s.pool, input.command_id).await?,
+        Some(("assigned".into(), None)),
+        "input writer must assign its exact command before dispatch"
+    );
     Ok(Input {
         id: input.input_id,
         command: input.command_id,
@@ -142,7 +157,8 @@ async fn fixture(
     let c = Source::fresh(C);
     s.report(s.other, &[INDEPENDENT], &[s.independent, c])
         .await?;
-    s.poll(s.other, c, 84).await?;
+    let reading = s.start_poll(s.other, c).await?;
+    let snapshot = s.publish_poll(&reading, 84).await?;
     s.confirm(s.other, c.account).await?;
     s.enable(c.account).await?;
     let mut tx = crate::db::begin(&s.pool).await?;
@@ -177,16 +193,87 @@ async fn fixture(
             (ORIGINAL.account, 1, 0, 0)
         );
     }
-    let cost = crate::go_policy::load_turn_cost_in_tx(&mut conn, s.owner).await?;
-    assert_eq!(cost.turn_cost, 5);
     drop(conn);
+    assert_reading(&s, c, &snapshot, 84, historical).await?;
     Ok((s, c, input))
+}
+
+async fn assert_reading(
+    s: &Scenario,
+    c: Source,
+    published: &go_usage::PublishedSnapshot,
+    used: u32,
+    historical: bool,
+) -> TestResult {
+    let mut tx = crate::db::begin(&s.pool).await?;
+    let now = test_db_clock(&mut tx).await?;
+    let (thresholds, turn_cost) =
+        crate::go_accounts::load_choice_admission_in_tx(&mut tx, s.owner).await?;
+    assert_eq!(thresholds.five_hour, 95.0);
+    assert_eq!(turn_cost.get(), 5);
+    let pair = QuotaPair::new(GO_SUBSCRIPTION, c.account)?;
+    let facts = quota_lifecycle::load_named_selector_facts_in_tx(
+        &mut tx,
+        &quota_lifecycle::SelectorFactsRequest {
+            owner_id: s.owner,
+            machine_id: s.other,
+            harness: "opencode",
+            account: c.account,
+            pair: &pair,
+            billing: BillingEvidence::Paid,
+            thresholds,
+            expected_minutes: DEFAULT_EXPECTED_MINUTES,
+            stale_after: policy_context().stale_after,
+            turn_cost,
+            now,
+        },
+        true,
+    )
+    .await?;
+    assert!(facts.snapshot_current, "{facts:?}");
+    let current = facts.last_success_snapshot.expect("current C reading");
+    assert_eq!(current.attempt, published.attempt);
+    assert_eq!(
+        (
+            current.machine_id,
+            current.profile_id,
+            current.binding_revision
+        ),
+        (s.other, c.profile, c.revision)
+    );
+    assert_eq!(u32::from(current.rolling.percent), used);
+    assert!(current.rolling.resets_at <= now + ChronoDuration::minutes(DEFAULT_EXPECTED_MINUTES));
+    assert!(
+        go_usage::has_current_named_provenance_in_tx(&mut tx, s.owner, c.account, current.attempt)
+            .await?
+    );
+    validate_paid_windows_for_new_turn(&facts.windows, thresholds)?;
+    let headroom = facts.headroom.expect("current C headroom");
+    let margin = f64::from(95 - used);
+    assert_eq!(headroom.margin, margin);
+    assert_eq!(facts.workload.unobserved_paid(), 1);
+    assert_eq!(facts.historical_paid, u64::from(historical));
+    assert_eq!(headroom.unobserved, 1 + u64::from(historical));
+    // Запас селектора включает ещё один будущий ход. Проверяем уже назначенный.
+    assert_eq!(
+        headroom.score + f64::from(turn_cost.get()),
+        margin - if historical { 10.0 } else { 5.0 }
+    );
+    tx.rollback().await?;
+    Ok(())
+}
+
+async fn refresh(s: &Scenario, c: Source, used: u32, historical: bool) -> TestResult {
+    let reading = s.start_poll(s.other, c).await?;
+    let snapshot = s.publish_poll(&reading, used).await?;
+    assert_reading(s, c, &snapshot, used, historical).await
 }
 
 #[derive(Debug, PartialEq, sqlx::FromRow)]
 struct State {
     account: String,
     actor: String,
+    origin: String,
     intent: String,
     attempt: i32,
     delivery_state: String,
@@ -202,7 +289,7 @@ struct State {
 
 async fn state(s: &Scenario, input: &Input, auto: bool) -> Result<State, sqlx::Error> {
     let current: State = sqlx::query_as(
-        "select b.account, p.actor, p.intent, c.dispatch_attempt as attempt,
+        "select b.account, p.actor, p.origin, p.intent, c.dispatch_attempt as attempt,
                 c.delivery_state, c.dispatch_claimed_at is not null as claimed,
                 c.proven_unsent_through, i.state as input_state, q.run_slot as slot,
                 q.run_slot_input_id as slot_input, q.run_slot_attempt as slot_attempt,
@@ -212,6 +299,7 @@ async fn state(s: &Scenario, input: &Input, auto: bool) -> Result<State, sqlx::E
            join inputs i on i.command_id=c.id
            join queue_state q on q.conversation_id=c.conversation_id
            join quota_turn_assignments a on a.turn_id=c.id and a.account=b.account
+                                       and a.billing='paid'
           where c.id=$1 and c.kind='go_input' and c.machine_id=$2 and i.id=$3",
     )
     .bind(input.command)
@@ -220,8 +308,18 @@ async fn state(s: &Scenario, input: &Input, auto: bool) -> Result<State, sqlx::E
     .fetch_one(&s.pool)
     .await?;
     assert_eq!(
-        (&*current.account, &*current.actor, &*current.intent),
-        (C, "delegate", if auto { "auto" } else { "explicit" })
+        (
+            &*current.account,
+            &*current.actor,
+            &*current.origin,
+            &*current.intent
+        ),
+        (
+            C,
+            "delegate",
+            "new_chat",
+            if auto { "auto" } else { "explicit" }
+        )
     );
     Ok(current)
 }
@@ -254,7 +352,7 @@ async fn paid_auto_dispatch_rechecks_assigned_turn() -> TestResult {
     let mut observed = Vec::new();
     for used in [87, 85, 84] {
         let (s, c, input) = fixture(true, true).await?;
-        s.poll(s.other, c, used).await?;
+        refresh(&s, c, used, true).await?;
         let before = state(&s, &input, true).await?;
         assert_eq!(
             (
@@ -298,7 +396,7 @@ async fn paid_auto_claim_rechecks_first_issue() -> TestResult {
         let (s, c, input) = fixture(true, true).await?;
         assert_dispatch(&dispatch(&s, &input).await?, &s, &input);
         let row = command_row(&s.pool, input.command).await?;
-        s.poll(s.other, c, used).await?;
+        refresh(&s, c, used, true).await?;
         assert_pending(&state(&s, &input, true).await?, &input, false, 0);
         let claimed = claim(&s, &row).await?;
         let after = state(&s, &input, true).await?;
@@ -362,7 +460,7 @@ async fn paid_auto_claim_rechecks_proven_unsent_reissue() -> TestResult {
     assert_pending(&state(&s, &input, true).await?, &input, true, 0);
     transport(&s, &first, true).await?;
     assert_pending(&state(&s, &input, true).await?, &input, false, 1);
-    s.poll(s.other, c, 87).await?;
+    refresh(&s, c, 87, true).await?;
     let reissued = claim(&s, &row).await?;
     let after = state(&s, &input, true).await?;
     assert!(
@@ -382,7 +480,7 @@ async fn paid_auto_claim_preserves_possible_transmission_replay() -> TestResult 
     let first = claim(&s, &row).await?.expect("first claim at +1");
     assert!(first.newly_claimed);
     transport(&s, &first, false).await?;
-    s.poll(s.other, c, 87).await?;
+    refresh(&s, c, 87, true).await?;
     let before = state(&s, &input, true).await?;
     assert_pending(&before, &input, true, 0);
     let replay = claim(&s, &row)
@@ -437,7 +535,7 @@ async fn paid_auto_claim_preserves_possible_transmission_replay() -> TestResult 
 async fn paid_handoff_preserves_one_unit_and_explicit_controls() -> TestResult {
     for (historical, auto) in [(false, true), (true, false)] {
         let (s, c, input) = fixture(historical, auto).await?;
-        s.poll(s.other, c, 87).await?;
+        refresh(&s, c, 87, historical).await?;
         assert_dispatch(&dispatch(&s, &input).await?, &s, &input);
         let row = command_row(&s.pool, input.command).await?;
         assert!(
