@@ -2492,6 +2492,168 @@ async fn withdraw_refused_completes_withdraw_command(pool: PgPool) -> TestResult
     Ok(())
 }
 
+async fn issued_withdrawal(
+    pool: &PgPool,
+    seed: &Seed,
+    execution: &executions::StartedExecution,
+    target: Uuid,
+    target_attempt: i32,
+) -> Uuid {
+    let withdrawal = control_command(pool, seed, execution, "withdraw_input").await;
+    sqlx::query(
+        "update commands set target_command_id = $2, dispatch_claimed_at = now(),
+            payload = jsonb_build_object('target_command_id', $2::uuid, 'target_dispatch_attempt', $3::int)
+         where id = $1",
+    )
+    .bind(withdrawal)
+    .bind(target)
+    .bind(target_attempt)
+    .execute(pool)
+    .await
+    .unwrap();
+    withdrawal
+}
+
+fn withdrawal_refusal(command: Uuid, dispatch_attempt: u32, reason: &str) -> record_body::Body {
+    record_body::Body::WithdrawRefused(WithdrawRefused {
+        command_id: command.to_string(),
+        dispatch_attempt,
+        reason: reason.into(),
+    })
+}
+
+async fn assert_target_withdrawal_refusal(kind: JournalKind) -> TestResult {
+    let pool = canterlot_hub::testkit::db().await;
+    let (seed, execution, input) = setup(&pool).await;
+    let attacker = testkit::seed(&pool).await;
+    sqlx::query("update commands set dispatch_attempt = 3 where id = $1")
+        .bind(input.command_id)
+        .execute(&pool)
+        .await?;
+    let withdraw = issued_withdrawal(&pool, &seed, &execution, input.command_id, 3).await;
+    let outdated = issued_withdrawal(&pool, &seed, &execution, input.command_id, 2).await;
+    let future = issued_withdrawal(&pool, &seed, &execution, input.command_id, 4).await;
+    let before_input = snapshot(&pool, input.input_id).await;
+    let before_delivery = command_result(&pool, input.command_id).await;
+    let ingest = Ingest::new(pool.clone());
+    let refused = |dispatch_attempt, reason| {
+        let refusal = withdrawal_refusal(input.command_id, dispatch_attempt, reason);
+        let bodies = if kind == JournalKind::Sj {
+            vec![opened(&execution), refusal]
+        } else {
+            vec![refusal]
+        };
+        batch(Uuid::now_v7(), bodies)
+    };
+    ingest
+        .apply_batch(
+            attacker.machine_id,
+            &attacker.credential_digest(),
+            JournalKind::Cj,
+            &batch(
+                Uuid::now_v7(),
+                vec![withdrawal_refusal(input.command_id, 3, "too_late")],
+            ),
+        )
+        .await?;
+    for wrong in [0, 2, 4] {
+        ingest
+            .apply_batch(
+                seed.machine_id,
+                &seed.credential_digest(),
+                kind,
+                &refused(wrong, "too_late"),
+            )
+            .await?;
+    }
+    assert_eq!(command_result(&pool, withdraw).await.0, "pending");
+    assert_eq!(command_result(&pool, outdated).await.0, "pending");
+    assert_eq!(command_result(&pool, future).await.0, "pending");
+
+    let records = refused(3, "too_late");
+    for records in [records.clone(), records, refused(3, "duplicate")] {
+        ingest
+            .apply_batch(seed.machine_id, &seed.credential_digest(), kind, &records)
+            .await?;
+    }
+    let result = command_result(&pool, withdraw).await;
+    assert_eq!(result.0, "completed");
+    assert_eq!(result.2, Some(json!({"refused": "too_late"})));
+    assert_eq!(command_result(&pool, outdated).await.0, "pending");
+    assert_eq!(command_result(&pool, future).await.0, "pending");
+    assert_eq!(
+        command_result(&pool, input.command_id).await,
+        before_delivery
+    );
+    assert_eq!(snapshot(&pool, input.input_id).await, before_input);
+    Ok(())
+}
+
+#[tokio::test]
+async fn g2_335_target_withdraw_refused_completes_sj() -> TestResult {
+    assert_target_withdrawal_refusal(JournalKind::Sj).await
+}
+
+#[tokio::test]
+async fn g2_335_target_withdraw_refused_completes_cj() -> TestResult {
+    assert_target_withdrawal_refusal(JournalKind::Cj).await
+}
+
+#[tokio::test]
+async fn g2_335_target_withdraw_refused_requires_unique_issued_control() -> TestResult {
+    let pool = canterlot_hub::testkit::db().await;
+    let (seed, execution, input) = setup(&pool).await;
+    let ingest = Ingest::new(pool.clone());
+    let apply = |body| {
+        let ingest = &ingest;
+        let seed = &seed;
+        async move {
+            ingest
+                .apply_batch(
+                    seed.machine_id,
+                    &seed.credential_digest(),
+                    JournalKind::Cj,
+                    &batch(Uuid::now_v7(), vec![body]),
+                )
+                .await
+        }
+    };
+    let before_input = snapshot(&pool, input.input_id).await;
+    let before_delivery = command_result(&pool, input.command_id).await;
+    let fact = withdrawal_refusal(input.command_id, 1, "too_late");
+    apply(fact.clone()).await?;
+    let first = issued_withdrawal(&pool, &seed, &execution, input.command_id, 1).await;
+    sqlx::query("update commands set dispatch_claimed_at = null where id = $1")
+        .bind(first)
+        .execute(&pool)
+        .await?;
+    apply(fact.clone()).await?;
+    assert_eq!(command_result(&pool, first).await.0, "pending");
+
+    sqlx::query("update commands set dispatch_claimed_at = now() where id = $1")
+        .bind(first)
+        .execute(&pool)
+        .await?;
+    let second = issued_withdrawal(&pool, &seed, &execution, input.command_id, 1).await;
+    apply(fact.clone()).await?;
+    assert_eq!(command_result(&pool, first).await.0, "pending");
+    assert_eq!(command_result(&pool, second).await.0, "pending");
+
+    apply(withdrawal_refusal(first, 0, "command_form")).await?;
+    apply(fact).await?;
+    assert_eq!(
+        command_result(&pool, first).await.2,
+        Some(json!({"refused": "command_form"}))
+    );
+    assert_eq!(command_result(&pool, second).await.0, "pending");
+    assert_eq!(
+        command_result(&pool, input.command_id).await,
+        before_delivery
+    );
+    assert_eq!(snapshot(&pool, input.input_id).await, before_input);
+    Ok(())
+}
+
 async fn machine_times_are_stored_from_records(pool: PgPool) -> TestResult {
     let (seed, execution, input) = setup(&pool).await;
     Ingest::new(pool.clone())

@@ -2756,6 +2756,37 @@ impl WorkerStore {
         Ok(false)
     }
 
+    /// Исход управления относится к той же попытке, даже если inbox уже очищен.
+    /// Успешная отмена или отзыв исключают дальнейшую доставку этой попытки.
+    pub(crate) fn input_control_outcome(
+        &self,
+        command_id: &str,
+        attempt: u32,
+        cancel: bool,
+    ) -> Result<Option<bool>, StoreError> {
+        let requested = if cancel {
+            InputControl::Cancel
+        } else {
+            InputControl::Withdraw
+        };
+        let mut from = self.cj.first_seq();
+        while from <= self.cj.last_seq() {
+            for record in self.cj_records_from(from, MAX_MESSAGE_BYTES)? {
+                from = record.seq + 1;
+                if let Some(body) = record.body.and_then(|body| body.body)
+                    && let Some((id, fact_attempt, control, prevents_delivery)) =
+                        input_control_fact(body)
+                    && id == command_id
+                    && fact_attempt == attempt
+                    && (control == requested || prevents_delivery)
+                {
+                    return Ok(Some(prevents_delivery));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     pub fn inbox_command(
         &self,
         command_id: &str,
@@ -3401,6 +3432,8 @@ impl WorkerStore {
         }
         let result = (|| {
             self.cj.ack(up_to)?;
+            let up_to = self.cj.acked_seq();
+            let mut controls = HashMap::new();
             let mut next = self.cj.first_seq();
             while next <= up_to {
                 let records = self.cj_records_from(next, MAX_MESSAGE_BYTES)?;
@@ -3412,11 +3445,52 @@ impl WorkerStore {
                     if record.seq > up_to {
                         break;
                     }
-                    if let Some(record_body::Body::ExecutionState(fact)) =
-                        record.body.and_then(|body| body.body)
+                    let Some(body) = record.body.and_then(|body| body.body) else {
+                        continue;
+                    };
+                    if let record_body::Body::ExecutionState(fact) = &body
                         && fact.state == "owner_lost"
                     {
                         self.retire_owner_lost(&fact.execution_id, record.seq)?;
+                    }
+                    if let Some((target, attempt, control, prevents_delivery)) =
+                        input_control_fact(body)
+                    {
+                        controls
+                            .entry((receipt_id(&target), attempt, control))
+                            .or_insert(prevents_delivery);
+                    }
+                }
+            }
+            // После обрыва исход мог остаться без квитанции запроса. Она должна
+            // пережить удаление сегмента, даже если его актор ещё не восстановлен.
+            if !controls.is_empty() {
+                for request in self.stored_commands()? {
+                    let (target, attempt, kind) = match request.kind {
+                        Some(command::Kind::CancelInput(control)) => (
+                            control.target_command_id,
+                            control.target_dispatch_attempt,
+                            InputControl::Cancel,
+                        ),
+                        Some(command::Kind::WithdrawInput(control)) => (
+                            control.target_command_id,
+                            control.target_dispatch_attempt,
+                            InputControl::Withdraw,
+                        ),
+                        _ => continue,
+                    };
+                    let key = (receipt_id(&target), attempt, kind);
+                    if let Some(&prevents_delivery) = controls.get(&key)
+                        && self
+                            .index
+                            .get(&key.0)
+                            .and_then(|entry| entry.execution_id.as_deref())
+                            .is_none_or(|execution| execution == request.execution_id)
+                    {
+                        if prevents_delivery {
+                            self.mark_terminal(&target, attempt)?;
+                        }
+                        self.mark_terminal(&request.command_id, request.dispatch_attempt)?;
                     }
                 }
             }
@@ -4360,6 +4434,43 @@ fn machine_time_ms() -> u64 {
         .as_millis()
         .try_into()
         .unwrap_or(u64::MAX)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum InputControl {
+    Cancel,
+    Withdraw,
+}
+
+fn input_control_fact(body: record_body::Body) -> Option<(String, u32, InputControl, bool)> {
+    use record_body::Body;
+    match body {
+        Body::CancelWon(fact) => Some((
+            fact.command_id,
+            fact.dispatch_attempt,
+            InputControl::Cancel,
+            true,
+        )),
+        Body::InputWithdrawn(fact) => Some((
+            fact.command_id,
+            fact.dispatch_attempt,
+            InputControl::Withdraw,
+            true,
+        )),
+        Body::CancelLost(fact) => Some((
+            fact.command_id,
+            fact.dispatch_attempt,
+            InputControl::Cancel,
+            false,
+        )),
+        Body::WithdrawRefused(fact) => Some((
+            fact.command_id,
+            fact.dispatch_attempt,
+            InputControl::Withdraw,
+            false,
+        )),
+        _ => None,
+    }
 }
 
 pub(crate) fn delivery_outcome_key(body: &record_body::Body) -> Option<(&str, u32)> {

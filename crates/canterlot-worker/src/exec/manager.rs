@@ -26,7 +26,8 @@ use canterlot_proto::{
             ExecutionState, GoExecutionBinding, InputCancelLost, InputCancelWon,
             InputDispatchDeferred, InputWithdrawn, InterruptState, InterruptStatus, MediaHeader,
             RemoveWorktree, RequestSessionCatalog, SessionCatalogReply, StartExecution,
-            WithdrawInput, WorktreeRemoved, command::Kind, content_block, record_body::Body,
+            WithdrawInput, WithdrawRefused, WorktreeRemoved, command::Kind, content_block,
+            record_body::Body,
         },
     },
 };
@@ -1386,6 +1387,12 @@ async fn defer_unhanded(shared: &Shared, command: &Command) -> Result<(), ExecEr
     Ok(())
 }
 
+enum ControlResolution {
+    Complete,
+    PreventDelivery,
+    Supervisor,
+}
+
 /// Результат отмены относится к конкретной попытке. После обрыва между CJ
 /// и квитанциями достаточно погасить запрос отмены по уже записанному исходу.
 async fn cancel_locally(
@@ -1395,7 +1402,8 @@ async fn cancel_locally(
     target_attempt: u32,
     cancel: bool,
     handed: bool,
-) -> Result<bool, ExecError> {
+    has_supervisor: bool,
+) -> Result<ControlResolution, ExecError> {
     let (cid, attempt) = (command.command_id.clone(), command.dispatch_attempt);
     let execution = command.execution_id.clone();
     let generation = command.execution_generation;
@@ -1408,28 +1416,55 @@ async fn cancel_locally(
                 .command_state(&cid)?
                 .is_some_and(|state| state.terminal || state.attempt != attempt)
             {
-                return Ok(true);
+                return Ok(ControlResolution::Complete);
             }
-            if store.delivery_is_closed(&target, target_attempt)? {
-                store.mark_terminal(&target, target_attempt)?;
-                store.mark_terminal(&cid, attempt)?;
-                return Ok(true);
-            }
-            if store
-                .inbox_command(&target, target_attempt)?
-                .is_some_and(|input| {
-                    input.execution_id != execution || input.execution_generation != generation
-                })
-            {
-                store.mark_terminal(&cid, attempt)?;
-                return Ok(true);
-            }
-            if handed
+            let state = store.command_state(&target)?;
+            if state
+                .as_ref()
+                .is_some_and(|state| state.attempt > target_attempt)
                 || store
-                    .command_state(&target)?
-                    .is_some_and(|state| state.transmitted && state.attempt == target_attempt)
+                    .inbox_command(&target, target_attempt)?
+                    .is_some_and(|input| {
+                        input.execution_id != execution || input.execution_generation != generation
+                    })
             {
-                return Ok(false);
+                store.mark_terminal(&cid, attempt)?;
+                return Ok(ControlResolution::Complete);
+            }
+            if let Some(prevents_delivery) =
+                store.input_control_outcome(&target, target_attempt, cancel)?
+            {
+                if prevents_delivery {
+                    store.mark_terminal(&target, target_attempt)?;
+                }
+                store.mark_terminal(&cid, attempt)?;
+                return Ok(if prevents_delivery {
+                    ControlResolution::PreventDelivery
+                } else {
+                    ControlResolution::Complete
+                });
+            }
+            if handed || state.is_some_and(|state| state.transmitted) {
+                if has_supervisor {
+                    return Ok(ControlResolution::Supervisor);
+                }
+                // Связь уже не восстановится. Вручённый ввод мог дойти до CLI.
+                let fact = if cancel {
+                    Body::CancelLost(InputCancelLost {
+                        command_id: target,
+                        dispatch_attempt: target_attempt,
+                        reason: "too_late".into(),
+                    })
+                } else {
+                    Body::WithdrawRefused(WithdrawRefused {
+                        command_id: target,
+                        dispatch_attempt: target_attempt,
+                        reason: "too_late".into(),
+                    })
+                };
+                store.append_cj_fact(fact)?;
+                store.mark_terminal(&cid, attempt)?;
+                return Ok(ControlResolution::Complete);
             }
             let fact = if cancel {
                 Body::CancelWon(InputCancelWon {
@@ -1445,7 +1480,7 @@ async fn cancel_locally(
             store.append_cj_fact(fact)?;
             store.mark_terminal(&target, target_attempt)?;
             store.mark_terminal(&cid, attempt)?;
-            Ok(true)
+            Ok(ControlResolution::PreventDelivery)
         })
         .await?)
 }
@@ -1611,6 +1646,7 @@ pub(super) async fn answer_without_execution(
                 target_command_id,
                 *target_dispatch_attempt,
                 matches!(command.kind, Some(Kind::CancelInput(_))),
+                false,
                 false,
             )
             .await?;
@@ -3297,6 +3333,25 @@ impl Actor {
         let terminal = vec![(ack.command_id.clone(), ack.dispatch_attempt)];
         let fact = match ack.result.as_str() {
             "generation_mismatch" | "execution_stopped" | "execution_closed" => {
+                if let Ok(id) = Uuid::parse_str(&ack.command_id) {
+                    let key = (id, ack.dispatch_attempt);
+                    if self.handed.contains(&key) {
+                        let command_id = ack.command_id.clone();
+                        let ordinary_delivery = self
+                            .shared
+                            .store
+                            .call(move |slot| {
+                                Ok(open(slot)?.inbox_command(&command_id, key.1)?.is_some_and(
+                                    |command| matches!(command.kind, Some(Kind::DeliverInput(_))),
+                                ))
+                            })
+                            .await?;
+                        // Обычная доставка получает этот ответ только до приёма в очередь.
+                        if ordinary_delivery {
+                            self.handed.remove(&key);
+                        }
+                    }
+                }
                 Body::DispatchDeferred(InputDispatchDeferred {
                     command_id: ack.command_id,
                     dispatch_attempt: ack.dispatch_attempt,
@@ -3787,25 +3842,32 @@ impl Actor {
         let Ok(target_id) = Uuid::parse_str(target) else {
             return self.shared.cj(vec![], terminal_self(command)).await;
         };
-        if self.cancelled_local.contains(&(target_id, target_attempt)) {
+        if command.execution_generation != self.generation
+            || self.cancelled_local.contains(&(target_id, target_attempt))
+        {
             return self.shared.cj(vec![], terminal_self(command)).await;
         }
         if self.fetching.contains_key(&(target_id, target_attempt)) {
             self.cancel_fetch((target_id, target_attempt)).await;
         }
         let handed = self.handed.iter().any(|(id, _)| *id == target_id);
-        if cancel_locally(
+        match cancel_locally(
             &self.shared,
             command,
             target,
             target_attempt,
             cancel,
             handed,
+            !self.finished && !self.journal_closed,
         )
         .await?
         {
-            self.cancelled_local.insert((target_id, target_attempt));
-            return Ok(());
+            ControlResolution::Complete => return Ok(()),
+            ControlResolution::PreventDelivery => {
+                self.cancelled_local.insert((target_id, target_attempt));
+                return Ok(());
+            }
+            ControlResolution::Supervisor => {}
         }
         if live {
             let message = if cancel {
@@ -8547,6 +8609,229 @@ mod tests {
     #[tokio::test]
     async fn review_326_missing_ordinary_attachment_still_rejects() {
         review_326_ordinary_attachment(false).await;
+    }
+
+    fn input_control_test_commands(execution: Uuid, cancel: bool) -> (Command, Command) {
+        let input = Command {
+            command_id: Uuid::now_v7().to_string(),
+            dispatch_attempt: 1,
+            execution_id: execution.to_string(),
+            execution_generation: 1,
+            kind: Some(Kind::DeliverInput(DeliverInput::default())),
+        };
+        let request = Command {
+            command_id: Uuid::now_v7().to_string(),
+            kind: Some(if cancel {
+                Kind::CancelInput(CancelInput {
+                    target_command_id: input.command_id.clone(),
+                    target_dispatch_attempt: input.dispatch_attempt,
+                })
+            } else {
+                Kind::WithdrawInput(WithdrawInput {
+                    target_command_id: input.command_id.clone(),
+                    target_dispatch_attempt: input.dispatch_attempt,
+                })
+            }),
+            ..input.clone()
+        };
+        (input, request)
+    }
+
+    async fn g2_334_terminal_delivery_control(transmitted: bool, closed_ack: bool) {
+        for cancel in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let mut store = WorkerStore::open(&root.path().join("store")).unwrap();
+            let execution = Uuid::now_v7();
+            let (input, request) = input_control_test_commands(execution, cancel);
+            store.accept_command(&input).unwrap();
+            store.accept_command(&request).unwrap();
+            if transmitted {
+                store.note_transmitted(&input.command_id).unwrap();
+            } else if !closed_ack {
+                store
+                    .append_cj_fact(Body::DispatchDeferred(InputDispatchDeferred {
+                        command_id: input.command_id.clone(),
+                        dispatch_attempt: 1,
+                        reason: "generation_closed".into(),
+                    }))
+                    .unwrap();
+            }
+            if !closed_ack {
+                store.mark_terminal(&input.command_id, 1).unwrap();
+            }
+            let thread = StoreThread::new(store);
+            let (relay, _rx) = mpsc::channel(1);
+            let manager = ExecutionManager::new_with_runtime_dir(
+                ExecutionConfig::default(),
+                thread.client(),
+                relay,
+                Some(root.path().join("runtime")),
+            );
+            let (_tx, rx) = mpsc::unbounded_channel();
+            let mut actor = Actor::new(manager.shared.clone(), execution, 1, rx);
+            actor.finished = !transmitted && !closed_ack;
+            if closed_ack {
+                actor.journal_closed = true;
+                actor
+                    .handed
+                    .insert((Uuid::parse_str(&input.command_id).unwrap(), 1));
+                actor
+                    .on_deliver_ack(DeliverAck {
+                        command_id: input.command_id.clone(),
+                        dispatch_attempt: 1,
+                        result: "execution_closed".into(),
+                    })
+                    .await
+                    .unwrap();
+            }
+            actor.on_command(request.clone()).await.unwrap();
+            let queued = actor.waiting.pop_front();
+            drop(actor);
+            let (terminal, facts) = thread
+                .client()
+                .call(move |slot| {
+                    let store = open(slot)?;
+                    let terminal = store.command_state(&request.command_id)?.unwrap().terminal;
+                    let facts = store
+                        .cj_records_from(1, usize::MAX)?
+                        .into_iter()
+                        .filter_map(|record| record.body.and_then(|body| body.body))
+                        .filter(|body| match body {
+                            Body::CancelWon(fact) => {
+                                cancel
+                                    && fact.command_id == input.command_id
+                                    && fact.dispatch_attempt == 1
+                            }
+                            Body::InputWithdrawn(fact) => {
+                                !cancel
+                                    && fact.command_id == input.command_id
+                                    && fact.dispatch_attempt == 1
+                            }
+                            _ => false,
+                        })
+                        .count();
+                    Ok((terminal, facts))
+                })
+                .await
+                .unwrap();
+            manager.shutdown().await;
+            thread.close().await.unwrap();
+            assert_eq!(queued.is_some(), transmitted);
+            assert_ne!(terminal, transmitted);
+            assert_eq!(facts, usize::from(!transmitted));
+        }
+    }
+
+    #[tokio::test]
+    async fn g2_334_deferred_delivery_still_owes_control_outcome() {
+        g2_334_terminal_delivery_control(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn g2_334_transmitted_delivery_still_needs_supervisor_control() {
+        g2_334_terminal_delivery_control(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn g2_334_supervisor_closed_delivery_still_owes_control_outcome() {
+        g2_334_terminal_delivery_control(false, true).await;
+    }
+
+    async fn g2_335_torn_control_compaction(cancel: bool) {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("store");
+        let execution = Uuid::now_v7();
+        let (input, request) = input_control_test_commands(execution, cancel);
+        let (_, unrelated) = input_control_test_commands(execution, !cancel);
+        let mut store = WorkerStore::open(&data).unwrap();
+        for command in [&input, &request, &unrelated] {
+            store.accept_command(command).unwrap();
+        }
+        let outcome = if cancel {
+            Body::CancelWon(InputCancelWon {
+                command_id: input.command_id.clone(),
+                dispatch_attempt: 1,
+            })
+        } else {
+            Body::InputWithdrawn(InputWithdrawn {
+                command_id: input.command_id.clone(),
+                dispatch_attempt: 1,
+            })
+        };
+        let seq = store.append_cj_fact(outcome).unwrap();
+        store.mark_terminal(&input.command_id, 1).unwrap();
+        assert!(
+            !store
+                .command_state(&request.command_id)
+                .unwrap()
+                .unwrap()
+                .terminal
+        );
+        drop(store);
+
+        let mut store = WorkerStore::open(&data).unwrap();
+        store.on_cj_ack(seq).unwrap();
+        assert_eq!(store.cj_cursor().unwrap().first_stored_seq, seq + 1);
+        drop(store);
+        let store = WorkerStore::open(&data).unwrap();
+        assert_eq!(store.cj_cursor().unwrap().first_stored_seq, seq + 1);
+        assert!(
+            store
+                .cj_records_from(seq + 1, usize::MAX)
+                .unwrap()
+                .is_empty()
+        );
+        drop(store);
+
+        let store = WorkerStore::open(&data).unwrap();
+        let replay = store.inbox_command(&request.command_id, 1).unwrap();
+        let thread = StoreThread::new(store);
+        let (relay, _rx) = mpsc::channel(1);
+        let manager = ExecutionManager::new_with_runtime_dir(
+            ExecutionConfig::default(),
+            thread.client(),
+            relay,
+            Some(root.path().join("runtime")),
+        );
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let mut actor = Actor::new(manager.shared.clone(), execution, 1, rx);
+        if let Some(replay) = replay {
+            actor.on_command(replay).await.unwrap();
+        }
+        drop(actor);
+        manager.shutdown().await;
+        thread.close().await.unwrap();
+
+        let store = WorkerStore::open(&data).unwrap();
+        assert!(
+            store
+                .command_state(&request.command_id)
+                .unwrap()
+                .unwrap()
+                .terminal
+        );
+        assert!(
+            !store
+                .command_state(&unrelated.command_id)
+                .unwrap()
+                .unwrap()
+                .terminal
+        );
+        assert_eq!(
+            store.cj_last_seq(),
+            seq,
+            "replay repeated the compacted control outcome"
+        );
+    }
+
+    #[tokio::test]
+    async fn g2_335_torn_cancel_replay_after_cj_compaction() {
+        g2_335_torn_control_compaction(true).await;
+    }
+
+    #[tokio::test]
+    async fn g2_335_torn_withdraw_replay_after_cj_compaction() {
+        g2_335_torn_control_compaction(false).await;
     }
 
     async fn review_326_managed_cancellation(cancel: bool, torn: bool, newer: bool) {

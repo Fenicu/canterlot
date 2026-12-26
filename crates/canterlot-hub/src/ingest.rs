@@ -15,7 +15,7 @@ use canterlot_proto::{
     worker::v1::{
         AdapterDiagnostic, DecisionApplied, DecisionNotApplied, DecisionTransmissionStarted,
         DecisionUnconfirmed, ForkCut, Hello, JournalCommitted, JournalRecords, ReconcileReport,
-        RequestClosed, RequestOpened, RunEnd, RunFinished, record_body::Body,
+        RequestClosed, RequestOpened, RunEnd, RunFinished, WithdrawRefused, record_body::Body,
     },
 };
 use prost::Message;
@@ -2746,16 +2746,6 @@ async fn apply_body(
                 }
             }
         }
-        Body::WithdrawRefused(fact) => {
-            let command_id = parse_id(&fact.command_id)?;
-            if let Some(target) = command(conn, machine_id, command_id).await?
-                && target.kind == "withdraw_input"
-                && target.dispatch_attempt == attempt(fact.dispatch_attempt)?
-            {
-                sqlx::query("update commands set delivery_state = 'completed', completed_at = coalesce(completed_at, now()), result = $2 where id = $1 and delivery_state <> 'completed'")
-                    .bind(command_id).bind(json!({"refused": sanitize_reason(&fact.reason)})).execute(&mut *conn).await?;
-            }
-        }
         Body::AdapterDiagnostic(fact) => {
             let execution_id = parse_id(&fact.execution_id)?;
             if let Some(run) = owned_execution(conn, machine_id, execution_id, None).await? {
@@ -2789,6 +2779,7 @@ async fn apply_body(
         | Body::BlockFile(_)
         | Body::PhaseChanged(_)
         | Body::JournalOpened(_)
+        | Body::WithdrawRefused(_)
         | Body::TodoUpdated(_)
         | Body::BackgroundWorkChanged(_)
         | Body::CompactionEvent(_)
@@ -5426,6 +5417,94 @@ async fn execution_event(
     Ok(())
 }
 
+async fn apply_withdraw_refused(
+    conn: &mut PgConnection,
+    machine_id: Uuid,
+    journal_kind: JournalKind,
+    journal_execution: Option<Uuid>,
+    fact: &WithdrawRefused,
+) -> Result<bool, IngestError> {
+    let command_id = parse_id(&fact.command_id)?;
+    let dispatch_attempt = attempt(fact.dispatch_attempt)?;
+    let Some(target) = command(conn, machine_id, command_id).await? else {
+        return Ok(true);
+    };
+    let result = json!({"refused": sanitize_reason(&fact.reason)});
+    if target.kind == "withdraw_input" {
+        if target.dispatch_attempt == dispatch_attempt {
+            sqlx::query(
+                "update commands set delivery_state = 'completed', completed_at = now(), result = $2
+                 where id = $1 and dispatch_attempt = $3 and delivery_state <> 'completed'",
+            )
+            .bind(command_id)
+            .bind(result)
+            .bind(dispatch_attempt)
+            .execute(conn)
+            .await?;
+        }
+        return Ok(false);
+    }
+
+    let Some(execution_id) = target.execution_id else {
+        return Ok(true);
+    };
+    if !matches!(target.kind.as_str(), "deliver_input" | "go_input")
+        || target.dispatch_attempt != dispatch_attempt
+        || (journal_kind == JournalKind::Sj && journal_execution != Some(execution_id))
+    {
+        return Ok(true);
+    }
+
+    // Выдача отзыва и повторная выдача ввода меняют те же команды под замком очереди.
+    let conversation_id: Option<Uuid> = sqlx::query_scalar(
+        "select q.conversation_id from queue_state q
+          join executions e on e.conversation_id = q.conversation_id
+          join conversations conv on conv.id = q.conversation_id
+         where e.id = $1 and conv.machine_id = $2 for update of q",
+    )
+    .bind(execution_id)
+    .bind(machine_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(conversation_id) = conversation_id else {
+        return Ok(true);
+    };
+
+    // Сопровождение ссылается на попытку ввода. Завершённый выданный отзыв
+    // тоже участвует в выборе, иначе повтор отказа мог бы погасить новый отзыв.
+    let changed = sqlx::query(
+        "with delivery as (
+             select t.id, t.execution_generation from commands t join executions e on e.id = t.execution_id
+             where t.id = $1 and t.machine_id = $2 and t.dispatch_attempt = $3
+               and t.execution_id = $4 and t.conversation_id = $5
+               and t.execution_generation = e.generation
+               and t.kind in ('deliver_input', 'go_input')
+             for update of t
+         ), candidates as (
+             select w.id from commands w join delivery t on w.target_command_id = t.id
+             where w.kind = 'withdraw_input' and w.machine_id = $2
+               and w.execution_id = $4 and w.conversation_id = $5
+               and w.execution_generation = t.execution_generation
+               and w.dispatch_claimed_at is not null
+               and w.payload @> jsonb_build_object('target_command_id', $1::uuid, 'target_dispatch_attempt', $3::int)
+             limit 2
+         )
+         update commands set delivery_state = 'completed', completed_at = now(), result = $6
+         where id in (select id from candidates) and (select count(*) from candidates) = 1
+           and delivery_state in ('pending', 'stored_on_machine') and dispatch_claimed_at is not null",
+    )
+    .bind(command_id)
+    .bind(machine_id)
+    .bind(dispatch_attempt)
+    .bind(execution_id)
+    .bind(conversation_id)
+    .bind(result)
+    .execute(conn)
+    .await?
+    .rows_affected();
+    Ok(changed == 0)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn apply_journal_body(
     conn: &mut PgConnection,
@@ -5437,6 +5516,11 @@ async fn apply_journal_body(
     correlation_id: Uuid,
     execution_id: &mut Option<Uuid>,
 ) -> Result<Option<bool>, IngestError> {
+    if let Body::WithdrawRefused(fact) = body {
+        return apply_withdraw_refused(conn, machine_id, kind, *execution_id, fact)
+            .await
+            .map(Some);
+    }
     let attachment = match body {
         Body::AttachmentReady(fact) => Some((
             fact.command_id.as_str(),
