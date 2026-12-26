@@ -1160,7 +1160,11 @@ async fn unmarked_legacy_stop_and_committed_refusal_survive_upgrade(pool: PgPool
         old.run(&pool).await,
         Err(sqlx::migrate::MigrateError::VersionMissing(222))
     ));
+
+    // Приём SJ сохраняет очередь с ревизиями, которых ещё нет в схеме 0222.
+    canterlot_hub::db::MIGRATOR.run(&pool).await.unwrap();
     assert_eq!(committed_seq(&run).await, 2);
+    assert_eq!(resumed_events(&run, &pool).await, resumed_before);
     ship_sj(&mut run, &pool, vec![compact_terminal(command)]).await;
     assert_eq!(committed_seq(&run).await, 3);
     assert_compact_result(&pool, command, "completed").await;
