@@ -1556,11 +1556,11 @@ async fn exclusion_v1_chat_first_refuses_native_start_after_lock_wait() {
     let mut holder_tx = f.pool.begin().await.unwrap();
     let mut waiter_tx = f.pool.begin().await.unwrap();
     let mut observer = f.pool.acquire().await.unwrap();
-    let holder = sqlx::query_scalar("select pg_backend_pid()")
+    let holder: i32 = sqlx::query_scalar("select pg_backend_pid()")
         .fetch_one(&mut *holder_tx)
         .await
         .unwrap();
-    let waiter = sqlx::query_scalar("select pg_backend_pid()")
+    let waiter: i32 = sqlx::query_scalar("select pg_backend_pid()")
         .fetch_one(&mut *waiter_tx)
         .await
         .unwrap();
