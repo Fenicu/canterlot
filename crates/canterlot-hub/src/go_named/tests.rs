@@ -4468,12 +4468,6 @@ async fn named_purge_failed_side_input_survives_rollback_and_source_changes() ->
     let pool = &env.pool;
     let owner = env.seed.owner_id;
     let conversation = env.seed.conversation_id;
-    let parent = testkit::seed_conversation(pool, owner, env.seed.machine_id).await;
-    sqlx::query("update conversations set side_of=$2 where id=$1")
-        .bind(conversation)
-        .bind(parent)
-        .execute(pool)
-        .await?;
     bind(&env, &env.choice).await?;
     let started = start(&env, &env.choice).await?;
     let execution = started.execution_id;
@@ -4494,6 +4488,13 @@ async fn named_purge_failed_side_input_survives_rollback_and_source_changes() ->
         Some(("active".into(), None))
     );
 
+    // Связь боковой копии нужна для проверки уборки, а не для запуска форка.
+    let parent = testkit::seed_conversation(pool, owner, env.seed.machine_id).await;
+    sqlx::query("update conversations set side_of=$2 where id=$1")
+        .bind(conversation)
+        .bind(parent)
+        .execute(pool)
+        .await?;
     let mut tx = crate::db::begin(pool).await?;
     crate::deletion::delete_side_in_tx(&mut tx, owner, conversation, Uuid::now_v7()).await?;
     let pair = QuotaPair::new(GO_SUBSCRIPTION, ACCOUNT)?;
@@ -4518,9 +4519,12 @@ async fn named_purge_failed_side_input_survives_rollback_and_source_changes() ->
         (1, 1)
     );
 
-    // Состояния опроса здесь моделируют смену метки и подключение другого профиля.
+    let replacement_profile = Uuid::now_v7();
     let mut tx = crate::db::begin(pool).await?;
-    for (account, profile_id) in [("renamed-source", PROFILE), (ACCOUNT, Uuid::now_v7())] {
+    for (account, profile_id, binding_revision) in [
+        ("renamed-source", PROFILE, REV_B),
+        (ACCOUNT, replacement_profile, REV_A),
+    ] {
         go_usage::set_poll_source_in_tx(
             &mut tx,
             owner,
@@ -4528,7 +4532,7 @@ async fn named_purge_failed_side_input_survives_rollback_and_source_changes() ->
             PollSource {
                 machine_id: env.seed.machine_id,
                 profile_id,
-                binding_revision: REV_B,
+                binding_revision,
             },
             at(400),
         )
@@ -4536,24 +4540,143 @@ async fn named_purge_failed_side_input_survives_rollback_and_source_changes() ->
     }
     let renamed_pair = QuotaPair::new(GO_SUBSCRIPTION, "renamed-source")?;
     let renamed = quota_turns::turn_workload_in_tx(&mut tx, owner, &renamed_pair).await?;
+    let unproven = quota_turns::turn_workload_in_tx(&mut tx, owner, &pair).await?;
+    assert_eq!(renamed.unobserved_paid(), 1);
+    assert_eq!(unproven.unobserved_paid(), 1);
+
+    // Два готовых источника из одного отчёта управляемого реестра подтверждают
+    // разные подписки. Замена UUID сама по себе ничего не доказывает.
+    let outcome = go_declarations::apply_report_declarations_in_tx(
+        &mut tx,
+        owner,
+        env.seed.machine_id,
+        CONNECTION,
+        RESTORE,
+        true,
+        Some(&GoDeclarations {
+            schema_version: SCHEMA_VERSION,
+            sources: [
+                (ACCOUNT, replacement_profile, REV_A),
+                ("renamed-source", PROFILE, REV_B),
+            ]
+            .into_iter()
+            .map(|(account, profile, revision)| GoSourceDeclaration {
+                account: account.into(),
+                profile_id: profile.to_string(),
+                binding_revision: revision.to_string(),
+                source_state: GoSourceState::Ready as i32,
+            })
+            .collect(),
+            launches: Vec::new(),
+        }),
+        at(400),
+    )
+    .await?;
+    assert!(matches!(outcome, DeclarationOutcome::Applied { .. }));
     let replacement = quota_turns::turn_workload_in_tx(&mut tx, owner, &pair).await?;
-    let other_owner = testkit::seed(pool).await.owner_id;
+    assert_eq!(replacement.unobserved_paid(), 0);
+
     go_usage::set_poll_source_in_tx(
         &mut tx,
-        other_owner,
-        "renamed-source",
+        owner,
+        ACCOUNT,
         PollSource {
             machine_id: env.seed.machine_id,
+            profile_id: PROFILE,
+            binding_revision: REV_B,
+        },
+        at(410),
+    )
+    .await?;
+    let restored = quota_turns::turn_workload_in_tx(&mut tx, owner, &pair).await?;
+    assert_eq!(restored.unobserved_paid(), 1);
+    tx.commit().await?;
+
+    let other = testkit::seed(pool).await;
+    let mut tx = crate::db::begin(pool).await?;
+    go_usage::set_poll_source_in_tx(
+        &mut tx,
+        other.owner_id,
+        "renamed-source",
+        PollSource {
+            machine_id: other.machine_id,
             profile_id: PROFILE,
             binding_revision: REV_B,
         },
         at(400),
     )
     .await?;
-    let other = quota_turns::turn_workload_in_tx(&mut tx, other_owner, &renamed_pair).await?;
+    let other_workload =
+        quota_turns::turn_workload_in_tx(&mut tx, other.owner_id, &renamed_pair).await?;
     tx.commit().await?;
-    assert_eq!(renamed.unobserved_paid(), 1);
-    assert_eq!(replacement.unobserved_paid(), 0);
-    assert_eq!(other.unobserved_paid(), 0);
+    assert_eq!(other_workload.unobserved_paid(), 0);
+    Ok(())
+}
+
+#[cfg(feature = "testkit")]
+#[tokio::test]
+async fn named_purge_keeps_reclaimed_attempt_despite_unsent_prefix() -> TestResult {
+    let env = setup(MODEL_PAID, GoPricing::Paid).await?;
+    bind(&env, &env.choice).await?;
+    let started = start(&env, &env.choice).await?;
+    let input = submit(&env, &env.choice, "reclaimed", CANARY).await?;
+    let command = input.command_id;
+    claim_purge_test_input(&env, command).await?;
+    let row = command_row(&env.pool, command).await?;
+    outbox::test_release_claim(&env.pool, &row).await;
+    let mut conn = env.pool.acquire().await?;
+    assert_eq!(
+        crate::quota_store::proven_unsent_through_in_tx(&mut conn, command).await?,
+        Some(1)
+    );
+    drop(conn);
+    assert!(claim_named(&env, &row, validation_context()).await?);
+    stop_execution(&env, started.execution_id).await?;
+    crate::deletion::trash(
+        &env.pool,
+        env.seed.owner_id,
+        env.seed.conversation_id,
+        "reclaimed-trash",
+        Uuid::now_v7(),
+    )
+    .await?;
+    purge_test_conversation(&env, started.execution_id, command).await?;
+    assert_eq!(purge_test_workload(&env).await?.unobserved_paid(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn named_purge_keeps_prior_attempt_without_continuous_unsent_proof() -> TestResult {
+    let env = setup(MODEL_PAID, GoPricing::Paid).await?;
+    bind(&env, &env.choice).await?;
+    let started = start(&env, &env.choice).await?;
+    let input = submit(&env, &env.choice, "previous-attempt", CANARY).await?;
+    let command = input.command_id;
+    claim_purge_test_input(&env, command).await?;
+    apply_input_receipt(
+        &env.pool,
+        command,
+        1,
+        InputReceipt::DispatchDeferred {
+            reason: "capability_missing".into(),
+        },
+        Uuid::now_v7(),
+    )
+    .await?;
+    assert!(matches!(
+        dispatch_named(&env).await?,
+        DispatchOutcome::Dispatched { command_id, attempt: 2, .. } if command_id == command
+    ));
+    stop_execution(&env, started.execution_id).await?;
+    crate::deletion::trash(
+        &env.pool,
+        env.seed.owner_id,
+        env.seed.conversation_id,
+        "previous-trash",
+        Uuid::now_v7(),
+    )
+    .await?;
+    purge_test_conversation(&env, started.execution_id, command).await?;
+    assert_eq!(purge_test_workload(&env).await?.unobserved_paid(), 1);
     Ok(())
 }
