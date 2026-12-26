@@ -390,3 +390,52 @@ async fn named_wake_accepted_after_withdraw_claim_retires_control() -> TestResul
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn named_reclaimed_wake_keeps_charge_when_accepted_after_interrupt() -> TestResult {
+    let pool = crate::testkit::db().await;
+    let wake = ClaimedWake::new(&pool).await?;
+    let before = workload(&pool, &wake).await?;
+    let (tx, mut rx) = mpsc::channel(1);
+    tx.try_send(ControlDown { msg: None })?;
+    assert_eq!(wake.send(&pool, &tx).await, HandOff::Full);
+    assert!(rx.try_recv()?.msg.is_none());
+    let released = wake_state(&pool, wake.input_id).await?;
+    assert_eq!(released.proven_unsent_through, 1);
+    assert_eq!(released.dispatch_claimed_at, None);
+
+    let replay = claim_named(&pool, wake.first.row.id, &wake.context)
+        .await?
+        .expect("same-attempt named reclaim");
+    assert!(replay.newly_claimed);
+    assert_eq!(replay.row.dispatch_attempt, 1);
+    assert_eq!(send_control(&pool, &replay, &tx).await?, HandOff::Sent);
+    let sent = wake.assert_frame(rx.try_recv()?);
+    let withdraw_id = wake.interrupt(&pool).await?;
+    let after = wake_state(&pool, wake.input_id).await?;
+    assert_eq!(after.turn_state, "assigned");
+    assert_eq!(after.input_state, "dispatched");
+    assert_eq!(after.command_state, "pending");
+    assert!(after.dispatch_claimed_at.is_some());
+    assert_eq!(workload(&pool, &wake).await?, before);
+
+    let command_id = sent.command_id.clone();
+    journal(
+        &pool,
+        &wake,
+        sent,
+        vec![Body::InputAccepted(InputAccepted {
+            command_id,
+            dispatch_attempt: 1,
+            machine_time_ms: 100,
+            fork_cut: None,
+        })],
+    )
+    .await?;
+    let accepted = wake_state(&pool, wake.input_id).await?;
+    assert_eq!(accepted.input_state, "accepted");
+    assert_eq!(accepted.turn_state, "active");
+    assert_eq!(workload(&pool, &wake).await?, before);
+    assert!(claim_control(&pool, withdraw_id).await?.is_none());
+    Ok(())
+}

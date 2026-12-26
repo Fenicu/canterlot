@@ -306,3 +306,6 @@ async fn ordinary_wake_accepted_after_cancel_claim_retires_control() {
     let pool = canterlot_hub::testkit::db().await;
     late_acceptance_retires_control(pool, true).await;
 }
+
+#[path = "review_532.rs"]
+mod review_532;
