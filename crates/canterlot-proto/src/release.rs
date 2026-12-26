@@ -140,6 +140,15 @@ impl ReleaseGates {
         }
     }
 
+    /// В сквозной проверке ввода отчёт о каталоге и проба идут по одному соединению.
+    #[cfg(feature = "test-seams")]
+    pub const fn tests_with_native_input_and_catalog() -> Self {
+        Self {
+            go_declarations: true,
+            ..Self::tests_with_go_native_execution()
+        }
+    }
+
     /// Тестовый шов только нативной возможности для отрицательных проверок:
     /// прежние рубильники Go остаются закрытыми.
     #[cfg(feature = "test-seams")]

@@ -588,3 +588,41 @@ exec /usr/bin/python3 '{}' '{}' '{}' \"$@\"
 
 #[path = "../../../../../src/adapter/pi/failed_native_switch_tests.rs"]
 mod failed_native_switch_tests;
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn authenticated_hub_renews_native_pi_input_and_stops_after_reconnect() {
+    let pool = canterlot_hub::testkit::db().await;
+    let (bench, local, log) = fixture();
+    let mut config = (*local.config).clone();
+    config.pi = Some(bench.cfg.clone());
+    let _other = canterlot_worker::machine::go_native::acquire_profile_lease(
+        &config.data_dir,
+        &local.pins[1 - TARGET].native_profile_id,
+    )
+    .unwrap();
+    crate::native_input::exercise(
+        pool,
+        config,
+        local.pins[TARGET].clone(),
+        &bench.spec,
+        true,
+        || {
+            bench
+                .log_frames()
+                .iter()
+                .filter(|row| row["type"] == "prompt")
+                .map(|row| row["message"].as_str().unwrap().to_owned())
+                .collect()
+        },
+    )
+    .await;
+    let rows = observations(&log);
+    let execution: Vec<_> = rows
+        .iter()
+        .filter(|row| row["op"] == "exec" && row["login"] == "ready-pi")
+        .collect();
+    assert_eq!(execution.len(), 1);
+    assert_receiver(execution[0]);
+    local.assert_no_key_opens();
+}

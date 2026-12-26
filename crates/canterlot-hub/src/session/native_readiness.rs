@@ -125,6 +125,32 @@ pub struct ReadyReadinessTicket {
 }
 
 impl ReadyReadinessTicket {
+    /// У настоящего воркера предложение знает только получатель ответа.
+    /// Собираем конверт внутри билета, сохраняя все проверки очереди.
+    pub fn enqueue_test_input(
+        &self,
+        operation: Uuid,
+        credential: &[u8],
+        command: Command,
+    ) -> Result<(), NativeCommandEnqueueError> {
+        let target = self.guard.target;
+        self.enqueue(
+            operation,
+            credential,
+            GoNativeInputDelivery {
+                correlation: Some(GoNativeInputProbe {
+                    request_id: self.guard.request.clone(),
+                    command_id: target.command.to_string(),
+                    execution_id: target.execution.to_string(),
+                    execution_generation: target.generation,
+                    dispatch_attempt: target.attempt,
+                }),
+                offer_id: self.offer.to_string(),
+                command: Some(command),
+            },
+        )
+    }
+
     /// Отмена по точному запросу допустима и после помещения в очередь.
     pub fn cancel(&self) {
         self.guard.remove(true);
@@ -237,6 +263,28 @@ impl Registry {
                 .current_native_catalog(entry, scope.owner, scope.connection, scope.restore)
                 .is_some_and(|report| report.report_generation == scope.report_generation)
             && entry.availability == Availability::Available
+    }
+
+    /// Снимок уже применённого отчёта воркера без подмены его содержимого.
+    pub fn test_readiness_scope(
+        &self,
+        owner: Uuid,
+        machine: Uuid,
+        connection: Uuid,
+        restore: Uuid,
+    ) -> Option<(NativeCommandScope, GoNativeCatalog)> {
+        let snapshot = self.native_catalog_snapshot(owner, machine, connection, restore)?;
+        Some((
+            NativeCommandScope {
+                owner,
+                machine,
+                connection,
+                restore,
+                incarnation: snapshot.incarnation,
+                report_generation: snapshot.report_generation,
+            },
+            snapshot.catalog,
+        ))
     }
 
     /// Публикует пустой снимок синтетического сеанса через обычный путь отчёта.
