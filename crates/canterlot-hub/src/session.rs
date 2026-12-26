@@ -2143,6 +2143,7 @@ impl Registry {
             || !self
                 .current_native_catalog(entry, scope.owner, scope.connection, scope.restore)
                 .is_some_and(|catalog| catalog.report_generation == scope.report_generation)
+            || entry.availability != Availability::Available
         {
             return Err(StaleScope);
         }
