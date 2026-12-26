@@ -1610,7 +1610,8 @@ async fn provenance_migration_seals_legacy_attempts_and_rejects_downgrade(
     through(214).run(&pool).await?;
     let previous = through(216);
     previous.run(&pool).await?;
-    crate::db::MIGRATOR.run(&pool).await?;
+    let reservation_schema = through(217);
+    reservation_schema.run(&pool).await?;
     assert_eq!(
         crate::db::schema_newer_than(&pool, &previous).await?,
         Some(crate::db::SchemaNewer { from: 217, to: 216 })
@@ -1619,13 +1620,107 @@ async fn provenance_migration_seals_legacy_attempts_and_rejects_downgrade(
         previous.run(&pool).await,
         Err(sqlx::migrate::MigrateError::VersionMissing(217))
     ));
+    let fixture = crate::testkit::seed(&pool).await;
+    let execution = Uuid::now_v7();
+    let anchor = Uuid::now_v7();
+    sqlx::query(
+        "with execution as (
+           insert into executions(id,conversation_id,generation,state) values($1,$2,1,'created')
+          returning id
+         ), command as (
+           insert into commands(id,conversation_id,execution_id,execution_generation,machine_id,
+                                kind,payload,delivery_state,dispatch_attempt)
+           select $3,$2,id,1,$4,'go_native_start','{}','native_reserved',1 from execution
+           returning *
+         )
+         insert into go_native_reservations
+           (command_id,owner_id,operation_id,conversation_id,execution_id,execution_generation,
+            machine_id,harness,binding,activation_epoch,confirmation_id,provenance,start_anchor)
+         select cmd.id,c.owner_id,gen_random_uuid(),c.id,cmd.execution_id,1,cmd.machine_id,
+                c.harness,decode('00','hex'),gen_random_uuid(),gen_random_uuid(),'{}',true
+         from command cmd join conversations c on c.id=cmd.conversation_id",
+    )
+    .bind(execution)
+    .bind(fixture.conversation_id)
+    .bind(anchor)
+    .bind(fixture.machine_id)
+    .execute(&pool)
+    .await?;
+    let mixed = Uuid::now_v7();
+    sqlx::query(
+        "insert into commands (id,machine_id,conversation_id,execution_id,execution_generation,
+                               kind,payload,delivery_state)
+         values($1,$2,$3,$4,1,'compact_session','{}','pending')",
+    )
+    .bind(mixed)
+    .bind(fixture.machine_id)
+    .bind(fixture.conversation_id)
+    .bind(execution)
+    .execute(&pool)
+    .await?;
+    let mut migration = crate::db::begin(&pool).await?;
+    let denied = sqlx::raw_sql(include_str!(
+        "../../../migrations/0218_go_native_execution_exclusion.sql"
+    ))
+    .execute(&mut *migration)
+    .await;
+    assert!(
+        matches!(&denied, Err(sqlx::Error::Database(err))
+            if err.is_check_violation() && err.constraint() == Some("go_native_mode_conflict")),
+        "{denied:?}"
+    );
+    migration.rollback().await?;
+    assert!(
+        crate::db::schema_newer_than(&pool, &reservation_schema)
+            .await?
+            .is_none()
+    );
+    sqlx::query("delete from commands where id=$1")
+        .bind(mixed)
+        .execute(&pool)
+        .await?;
+    let exclusion_schema = through(218);
+    exclusion_schema.run(&pool).await?;
+    let preserved: Uuid =
+        sqlx::query_scalar("select command_id from go_native_reservations where execution_id=$1")
+            .bind(execution)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(preserved, anchor);
+    assert_eq!(
+        crate::db::schema_newer_than(&pool, &reservation_schema).await?,
+        Some(crate::db::SchemaNewer { from: 218, to: 217 })
+    );
+    assert!(matches!(
+        reservation_schema.run(&pool).await,
+        Err(sqlx::migrate::MigrateError::VersionMissing(218))
+    ));
     assert_eq!(
         crate::db::schema_newer_than(&pool, &old).await?,
-        Some(crate::db::SchemaNewer { from: 217, to: 213 })
+        Some(crate::db::SchemaNewer { from: 218, to: 213 })
     );
     assert!(matches!(
         old.run(&pool).await,
         Err(sqlx::migrate::MigrateError::VersionMissing(_))
+    ));
+    through(219).run(&pool).await?;
+    let (preserved, proven): (Uuid, bool) = sqlx::query_as(
+        "select command_id, authority_actor is not null or authority_initiator is not null
+                            or authority_origin is not null or authority_selection is not null
+                            or authority_grant_id is not null
+           from go_native_reservations where execution_id=$1",
+    )
+    .bind(execution)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!((preserved, proven), (anchor, false));
+    assert_eq!(
+        crate::db::schema_newer_than(&pool, &exclusion_schema).await?,
+        Some(crate::db::SchemaNewer { from: 219, to: 218 })
+    );
+    assert!(matches!(
+        exclusion_schema.run(&pool).await,
+        Err(sqlx::migrate::MigrateError::VersionMissing(219))
     ));
     let (floor, provenance_attempt): (i64, Option<i64>) = sqlx::query_as(
         "select l.activation_attempt_floor, p.attempt_provenance_attempt

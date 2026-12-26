@@ -1096,10 +1096,7 @@ async fn crunch_enabled_true_quota_holds_and_schedules_wake() {
 #[tokio::test]
 async fn stuck_session_pauses_the_queue_until_compaction_finishes() {
     let pool = canterlot_hub::testkit::db().await;
-    let script = Script::from_capture("stuck_invalid_request", None)
-        .with_canterlot_mcp("connected")
-        .with_recorded_models()
-        .with_recorded_agents();
+    let script = opencode::stuck_compaction_script();
     let stack = Stack::start(pool.clone(), script).await;
     let execution = stack.execution().await;
     stack.say("one").await;

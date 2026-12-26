@@ -2,8 +2,11 @@ use super::*;
 use canterlot_proto::worker::v1::GoNativeExecutionBinding;
 use canterlot_worker::containment::start_ticks;
 
+mod background;
+mod compact_boundary;
 mod concurrent;
 mod local;
+mod reattach;
 mod regressions;
 mod session_replay;
 use local::Local;
@@ -581,3 +584,6 @@ exec /usr/bin/python3 '{}' '{}' '{}' \"$@\"
     }
     local.assert_no_key_opens();
 }
+
+#[path = "../../../../../src/adapter/pi/failed_native_switch_tests.rs"]
+mod failed_native_switch_tests;

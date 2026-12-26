@@ -1530,6 +1530,18 @@ impl Supervisor {
                 received,
                 ipc_capabilities: attached_ipc_capabilities(self.release),
             }));
+            // Подтверждение уже состоявшегося запуска не требует повторной команды.
+            if self.native_go.effective.is_some()
+                && matches!(self.lifecycle, Lifecycle::Running)
+                && self.adapter.is_some()
+                && !self.adapter_exited
+                && let Some(started) = self.started.clone()
+                && crate::containment::stat(started.pid).is_ok_and(|process| {
+                    !process.zombie && process.member.start_ticks == started.start_ticks
+                })
+            {
+                self.send(up::Msg::CliStarted(started));
+            }
             tracing::info!(kind = "attached", "control attached");
             // Новая управляющая служба получает незавершённую загрузку заново.
             self.media.inflight = None;

@@ -40,6 +40,8 @@ pub enum RpcError {
     Refused(String),
     /// Тело запроса не объект: у команд Pi поля лежат в объекте.
     Invalid(&'static str),
+    /// В нативном режиме Pi обязан подтвердить отключение автосжатия.
+    UnverifiedAutoCompaction,
 }
 
 impl fmt::Display for RpcError {
@@ -50,6 +52,9 @@ impl fmt::Display for RpcError {
             Self::Timeout(_) => f.write_str("pi rpc request timed out"),
             Self::Refused(error) => write!(f, "pi refused the request: {error}"),
             Self::Invalid(reason) => write!(f, "pi rpc request is invalid: {reason}"),
+            Self::UnverifiedAutoCompaction => {
+                f.write_str("pi auto-compaction is not confirmed off")
+            }
         }
     }
 }
@@ -499,6 +504,8 @@ impl RpcChannel {
 
 #[cfg(test)]
 mod tests {
+    mod compact_boundary;
+
     use super::*;
     use std::io;
     use tokio::io::{AsyncWriteExt, duplex};
