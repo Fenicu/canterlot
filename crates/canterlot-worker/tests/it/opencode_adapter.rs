@@ -9074,17 +9074,10 @@ async fn retry_of_the_server_sends_no_second_prompt() {
     bench.close(CloseMode::Graceful).await;
 }
 
-fn stuck_session() -> Script {
-    Script::from_capture("stuck_invalid_request", None)
-        .with_canterlot_mcp("connected")
-        .with_recorded_models()
-        .with_recorded_agents()
-}
-
 // Запись целиком: два отказа подряд, сжатие, следующий ввод проходит.
 #[tokio::test]
 async fn same_refusal_twice_offers_compaction_and_compaction_clears_it() {
-    let mut bench = Bench::new(stuck_session());
+    let mut bench = Bench::new(opencode::stuck_compaction_script());
     bench.start_ok().await;
     let one = bench.input("one");
     bench.accepted(&one).await;
@@ -9130,6 +9123,125 @@ async fn same_refusal_twice_offers_compaction_and_compaction_clears_it() {
         compact["body"]["id"]
             .as_str()
             .is_some_and(|id| id.starts_with("msg_"))
+    );
+    bench.close(CloseMode::Graceful).await;
+}
+
+#[tokio::test]
+async fn g2_377_idless_terminal_rereads_on_live_stream_and_settles_once() {
+    let mut script = session_only();
+    let session = session_of(&script);
+    let command = Uuid::now_v7();
+    let id = format!("msg_{}", command.simple());
+    let path = format!("/api/session/{session}");
+    let message_path = format!("{path}/message/{id}");
+    script.steps.push(Step::Expect {
+        method: "POST".into(),
+        path: format!("{path}/compact"),
+        reply: Reply {
+            body: Some(json!({"data": {"id": id, "type": "compaction"}})),
+            ..Default::default()
+        },
+        bind: Default::default(),
+    });
+    let terminal = json!({
+        "type": "session.compaction.ended",
+        "durable": {"aggregateID": session, "seq": 26, "version": 1},
+        "data": {"sessionID": session, "reason": "manual",
+            "model": {"providerID": "fake", "id": "tiny"}, "text": "Summary",
+            "tokens": {"input": 70, "output": 15}, "cost": 0}
+    });
+    script.steps.push(Step::Emit {
+        events: vec![terminal.clone()],
+    });
+    script.set_route(
+        "GET",
+        &message_path,
+        vec![
+            Reply {
+                body: Some(json!({"data": {
+                    "id": "msg_b", "type": "compaction", "reason": "manual", "status": "failed"
+                }})),
+                ..Default::default()
+            },
+            Reply {
+                body: Some(json!({"data": {
+                    "id": id, "type": "compaction", "reason": "manual", "status": "completed"
+                }})),
+                ..Default::default()
+            },
+        ],
+    );
+    script.steps.push(Step::AwaitSubscription { count: 2 });
+    script.steps.push(Step::Emit {
+        events: vec![
+            terminal,
+            json!({"type": "session.compaction.started",
+            "data": {"sessionID": session, "reason": "auto"}}),
+        ],
+    });
+
+    let mut bench = Bench::new(script);
+    let started = bench.start_ok().await;
+    assert_eq!(bench.compact(command).await, CompactOutcome::Accepted);
+    let mut events = bench
+        .until(|event| matches!(event, AdapterEvent::Compacted { .. }))
+        .await;
+    assert!(matches!(
+        events.last(),
+        Some(AdapterEvent::Compacted { ok: true })
+    ));
+    assert_eq!(subscriptions(&bench), 1);
+    let live_message_path = format!(
+        "/api/session/{}/message/{id}",
+        started.native_conversation_id
+    );
+    assert_eq!(
+        bench
+            .fake
+            .requests()
+            .iter()
+            .filter(|request| request["method"] == "GET" && path_of(request) == live_message_path)
+            .count(),
+        2
+    );
+
+    bench.adapter.cut_stream();
+    events.extend(
+        bench
+            .until(|event| matches!(event, AdapterEvent::CompactionStarted { manual: false }))
+            .await,
+    );
+    assert_eq!(subscriptions(&bench), 2);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, AdapterEvent::Compacted { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(
+                event,
+                AdapterEvent::CompactionFinished {
+                    manual: true,
+                    ok: true,
+                    ..
+                }
+            ))
+            .count(),
+        1
+    );
+    assert_eq!(
+        bench
+            .fake
+            .requests()
+            .iter()
+            .filter(|request| request["method"] == "POST" && path_of(request).ends_with("/compact"))
+            .count(),
+        1
     );
     bench.close(CloseMode::Graceful).await;
 }

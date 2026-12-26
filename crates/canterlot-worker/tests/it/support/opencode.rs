@@ -6,9 +6,9 @@
 
 #![allow(dead_code)]
 
-use canterlot_worker::adapter::opencode::replay::Script;
+use canterlot_worker::adapter::opencode::replay::{Reply, Script, Step};
 use rustix::process::{Pid, Signal, kill_process};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     fs,
     path::PathBuf,
@@ -18,6 +18,38 @@ use tempfile::TempDir;
 
 #[path = "fake_exec.rs"]
 pub mod fake_exec;
+
+pub fn stuck_compaction_script() -> Script {
+    let mut script = Script::from_capture("stuck_invalid_request", None)
+        .with_canterlot_mcp("connected")
+        .with_recorded_models()
+        .with_recorded_agents();
+    let (path, id) = script
+        .steps
+        .iter()
+        .find_map(|step| match step {
+            Step::Expect { path, reply, .. } => Some((
+                path.strip_suffix("/compact")?,
+                reply.body.as_ref()?.pointer("/data/id")?.as_str()?,
+            )),
+            _ => None,
+        })
+        .expect("recorded compact request");
+    let path = format!("{path}/message/{id}");
+    let projection = json!({"data": {
+        "id": id, "type": "compaction", "reason": "manual", "status": "completed"
+    }});
+    // В записи успех не содержит inputID, а запрос проекции не записывали.
+    script.set_route(
+        "GET",
+        &path,
+        vec![Reply {
+            body: Some(projection),
+            ..Default::default()
+        }],
+    );
+    script
+}
 
 pub struct Fake {
     pub dir: TempDir,
