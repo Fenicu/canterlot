@@ -14,14 +14,20 @@ export function goSubscription(row: ProviderLimits, now: number) {
   const failure = reading.last_failure ? pollFailureText(reading.last_failure) : '';
   return {
     label: `Go · ${reading.account}`,
-    harnesses: row.subscriptionReload ? [] : reading.harnesses.map(harness => harness === 'pi' ? 'Pi' : 'OpenCode'),
-    observed: row.subscriptionReload ? '' : stamp(reading.observed_at),
-    source: row.subscriptionReload ? '' : reading.source_available ? 'Источник доступен' : 'Источник недоступен',
-    failure: row.subscriptionReload === 'failed' ? 'Ошибка обновления'
-      : !row.subscriptionReload && failure ? `Ошибка обновления · ${failure}${failedAt ? ` · ${failedAt}` : ''}` : '',
-    pending: row.subscriptionReload === 'pending',
-    retained: !row.subscriptionReload && reading.last_good_retained,
+    harnesses: row.pairReload ? [] : reading.harnesses.map(harness => harness === 'pi' ? 'Pi' : 'OpenCode'),
+    observed: row.pairReload ? '' : stamp(reading.observed_at),
+    source: row.pairReload ? '' : reading.source_available ? 'Источник доступен' : 'Источник недоступен',
+    failure: row.pairReload === 'failed' ? 'Ошибка обновления'
+      : !row.pairReload && failure ? `Ошибка обновления · ${failure}${failedAt ? ` · ${failedAt}` : ''}` : '',
+    pending: row.pairReload === 'pending',
+    retained: !row.pairReload && reading.last_good_retained,
   };
+}
+
+export function pendingPairText(row: ProviderLimits): string {
+  if (row.subscription) return '';
+  if (row.pairReload === 'pending') return 'Обновляем показания…';
+  return row.pairReload === 'failed' ? 'Ошибка обновления' : '';
 }
 
 export type GoSubscriptionView = NonNullable<ReturnType<typeof goSubscription>>;

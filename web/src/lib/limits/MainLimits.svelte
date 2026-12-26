@@ -38,8 +38,8 @@
     now,
     machines
   }));
-  const named = $derived(view.main.filter((pair) => pair.subscription));
-  const legacy = $derived(view.main.filter((pair) => !pair.subscription));
+  const detailed = $derived(view.main.filter((pair) => pair.subscription || pair.reloadMessage));
+  const legacy = $derived(view.main.filter((pair) => !pair.subscription && !pair.reloadMessage));
   const kind = $derived(limitDisplay.display.view);
   const sheet = $derived(limitsSheet(view, open));
   function show(key: string) {
@@ -57,8 +57,8 @@
   {#if view.warnings.length}
     <LimitsWarnings warnings={view.warnings} onopen={() => show('all')} />
   {/if}
-  {#if kind !== 'cards' && named.length}
-    <LimitsCards pairs={named} orphans={[]} onopen={show} />
+  {#if kind !== 'cards' && detailed.length}
+    <LimitsCards pairs={detailed} orphans={[]} onopen={show} />
   {/if}
   {#if kind === 'line'}
     {#if view.summary}<LimitsLine pairs={legacy} summary={view.summary} onopen={() => show('all')} />{/if}

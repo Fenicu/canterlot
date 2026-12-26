@@ -398,11 +398,11 @@ describe("subscription invalidation", () => {
     list.applier.applyEvents([invalidated("opencode", "go-pi", "2")]);
     expect(weekly("go-pi"), "unconfirmed subscription window").toBe("нет данных");
     expect(weekly("go-other")).toBe("осталось 61%");
-    expect(list.limits[0]!.subscriptionReload).toBe("pending");
+    expect(list.limits[0]!.pairReload).toBe("pending");
     await flushMicrotasks();
     rejectRead(new Error("offline"));
     await flushMicrotasks();
-    expect(list.limits[0]!.subscriptionReload).toBe("failed");
+    expect(list.limits[0]!.pairReload).toBe("failed");
     expect(weekly("go-pi")).toBe("нет данных");
     list.applier.applyEvents([invalidated("opencode", "go-pi", "3")]);
     await flushMicrotasks();
@@ -411,7 +411,7 @@ describe("subscription invalidation", () => {
     list.applier.applyEvents([invalidated("opencode", "go-pi", "4")]);
     await flushMicrotasks();
     expect(weekly("go-pi")).toBe("осталось 45%");
-    expect(list.limits[0]!.subscriptionReload).toBeUndefined();
+    expect(list.limits[0]!.pairReload).toBeUndefined();
   });
 
   it("discards queued and in-flight reads from before a subscription snapshot", async () => {
@@ -429,7 +429,7 @@ describe("subscription invalidation", () => {
     await flushMicrotasks();
     expect(reload).toHaveBeenCalledTimes(1);
     expect(list.limits[0]!.subscription?.weekly?.remaining_percent).toBe(25);
-    expect(list.limits[0]!.subscriptionReload).toBeUndefined();
+    expect(list.limits[0]!.pairReload).toBeUndefined();
   });
 
   it("does not revive a removed subscription before a new authoritative read", async () => {

@@ -189,7 +189,7 @@ export class ListStore {
   #limitReloadQueue = new SvelteMap<string, { provider: string; account: string }>();
   #limitReloadScheduled = false;
   #limitKeyVersions = new SvelteMap<string, number>();
-  #subscriptionKeys = new Set<string>();
+  #authoritativeLimitKeys = new SvelteSet<string>();
   #removedLimitKeys = new SvelteSet<string>();
   #providerStatusVersions = new SvelteMap<string, number>();
 
@@ -325,13 +325,14 @@ export class ListStore {
       && (!item.subscription || item.subscription.account === account));
     if (!row && (rows === null || rows.length > 0)) {
       // Ошибка или чужая пара не подтверждает прежние показания.
-      this.#markSubscriptionReload(key, "failed");
+      this.#markLimitReload(key, "failed");
       return;
     }
     if (!row) {
       // Только пустой ответ означает, что пара больше недоступна.
       const next = this.limits.filter((item) => limitKey(item.provider, item.account) !== key);
       if (next.length !== this.limits.length) this.limits = next;
+      if (provider === "opencode") this.#removedLimitKeys.add(key);
       return;
     }
     const statusChanged = statusVersion !== (this.#providerStatusVersions.get(provider) ?? 0);
@@ -344,19 +345,19 @@ export class ListStore {
     else next.push(applied);
     this.limits = next;
     this.#removedLimitKeys.delete(key);
-    if (row.subscription) this.#subscriptionKeys.add(key);
-    else this.#subscriptionKeys.delete(key);
+    if (row.subscription) this.#authoritativeLimitKeys.add(key);
+    else this.#authoritativeLimitKeys.delete(key);
     if (!statusChanged && row.status) {
       this.providerStatus = { ...this.providerStatus, [provider]: row.status };
     }
     this.#notifyLimitsHistory({ kind: "ready", pair: { provider, account } });
   }
 
-  #markSubscriptionReload(key: string, subscriptionReload: "pending" | "failed"): void {
-    const index = this.limits.findIndex((item) => item.subscription && limitKey(item.provider, item.account) === key);
+  #markLimitReload(key: string, pairReload: "pending" | "failed"): void {
+    const index = this.limits.findIndex((item) => (item.provider === "opencode" || item.subscription) && limitKey(item.provider, item.account) === key);
     const row = this.limits[index];
     if (!row) return;
-    this.limits = this.limits.with(index, { ...row, subscriptionReload });
+    this.limits = this.limits.with(index, { ...row, pairReload });
   }
 
   #markDeleted(id: string): void {
@@ -407,7 +408,7 @@ export class ListStore {
     this.limits = data.limits ?? [];
     this.#limitsEpoch += 1;
     this.#limitReloadQueue.clear();
-    this.#subscriptionKeys = new Set(this.limits.flatMap((row) => row.subscription ? [limitKey(row.provider, row.account)] : []));
+    this.#authoritativeLimitKeys = new SvelteSet(this.limits.flatMap((row) => row.subscription ? [limitKey(row.provider, row.account)] : []));
     this.#removedLimitKeys.clear();
     this.providerStatus = Object.fromEntries(
       this.limits.flatMap((item) => (item.status ? [[item.provider, item.status]] : [])),
@@ -520,7 +521,11 @@ export class ListStore {
       const { provider, account } = event.payload;
       const key = limitKey(provider, account);
       this.#bumpLimitKey(key);
-      this.#markSubscriptionReload(key, this.deps.reloadLimits ? "pending" : "failed");
+      // Событию достаточно имени пары: это может быть переход со старой подписки на именованную.
+      if (provider === "opencode") {
+        this.#authoritativeLimitKeys.add(key);
+        this.#markLimitReload(key, this.deps.reloadLimits ? "pending" : "failed");
+      }
       this.#notifyLimitsHistory({ kind: "invalidated", pair: { provider, account } });
       this.#queueLimitReload(provider, account);
       return;
@@ -531,9 +536,8 @@ export class ListStore {
       // Строка лимитов — пара (провайдер, учётная запись); событие без записи касается `owner`.
       const key = limitKey(payload.provider, payload.account);
       let provider = next.find((item) => limitKey(item.provider, item.account) === key);
-      // Числовая проекция не должна перетирать известную прямую пару: статус окна,
-      // возраст хаба и сбой обновляет только авторитетное перечитывание пары.
-      if (provider?.direct || this.#subscriptionKeys.has(key)) return;
+      // Числовая проекция не подтверждает тип пары и статус окна.
+      if (provider?.direct || this.#authoritativeLimitKeys.has(key)) return;
       if (!provider) {
         provider = {
           provider: payload.provider,
@@ -618,6 +622,7 @@ export class ListStore {
         if (!keep) {
           removed.add(key);
           this.#removedLimitKeys.add(key);
+          if (offered && this.deps.reloadLimits && item.provider === "opencode") this.#authoritativeLimitKeys.add(key);
         }
         return keep;
       });

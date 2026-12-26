@@ -20,7 +20,8 @@
           <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- внешняя страница статуса провайдера -->
           <a class="pstatus" data-console-status data-status-tone={block.consoleStatus.tone} href={block.consoleStatus.url} target="_blank" rel="noopener noreferrer" title={block.consoleStatus.title} aria-label={block.consoleStatus.title}>{block.consoleStatus.text}</a>{/if}</p>{/if}
       </header>
-      {#if block.subscription}<div class="poll"><GoSubscriptionInfo details={block.subscription} /></div>{/if}
+      {#if block.subscription}<div class="poll"><GoSubscriptionInfo details={block.subscription} /></div>
+      {:else if block.reloadMessage}<p class="poll-line poll-failure">{block.reloadMessage}</p>{/if}
       {#each block.catalogWarnings as warning (warning.key)}
         <p class="catalog-warning" data-catalog-warning>{warning.text} <span>{GO_MISSING_HINT}</span></p>
       {/each}

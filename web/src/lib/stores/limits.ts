@@ -149,7 +149,7 @@ export interface ProviderLimits {
   direct?: GoDirectPoll | null;
   subscription?: GoSubscriptionReading;
   /** Состояние перечитывания пары после события хаба. */
-  subscriptionReload?: "pending" | "failed";
+  pairReload?: "pending" | "failed";
 }
 
 /** Сброс лимитов, подаренный провайдером: заголовок и срок, когда он сгорит. */
@@ -519,7 +519,7 @@ function subscriptionWindow(
   const reading = provider.subscription;
   const window = reading?.[id];
   const observed = reading?.observed_at;
-  if (provider.subscriptionReload || !window || !observed) return NOT_SEEN;
+  if (!window || !observed) return NOT_SEEN;
   const used = (100 - window.remaining_percent) * 10;
   const resetAt = Date.parse(window.resets_at);
   const compatibility = provider[id];
@@ -552,6 +552,10 @@ export function limitView(
   now: number,
   cfg: LimitThresholds,
 ): LimitView {
+  if (provider.pairReload) {
+    return { five: NOT_SEEN, week: NOT_SEEN, fable: null, month: provider.subscription ? NOT_SEEN : null,
+      tone: "warning", stale: false };
+  }
   const options = {
     staleAfterMs: cfg.stale_after_secs * 1000,
     thresholds: cfg,

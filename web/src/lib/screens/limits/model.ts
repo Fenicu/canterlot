@@ -117,6 +117,7 @@ export function currentBlocks(
       seen: Number.isFinite(seenAt) ? `показание ${dayClock(seenAt, now)}` : '',
       status: lead && !row.subscription ? TONE_WORD[lead.tone] : '',
       subscription: row.subscription,
+      reloadMessage: row.reloadMessage,
       /** Статус провайдера словом, когда он не в порядке. */
       providerStatus: row.status,
       /** Отдельный сбой Console API, не смешанный с поколением Go. */

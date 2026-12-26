@@ -91,7 +91,7 @@ describe("named Go limits", () => {
     expect(displayed({ ...item, weekly })).toMatchObject({ before: false });
     expect(displayed({ ...item, weekly: { ...weekly, observed_at: "2026-11-20T09:59:55Z" } })).toBeNull();
     expect(displayed({ ...item, weekly }, Date.parse(RESET))).toBeNull();
-    expect(displayed({ ...item, weekly, subscriptionReload: "failed" })).toBeNull();
+    expect(displayed({ ...item, weekly, pairReload: "failed" })).toBeNull();
   });
 
   it("leaves named quotas out of a chat notice scoped only to its provider", () => {
@@ -124,6 +124,11 @@ describe("subscription strip and details scope", () => {
     expect(limitsSheet(view, "opencode@pi-only").warnings, "unassociated catalog warning").toEqual([]);
     const legacy = overview([row("owner")], true);
     expect(limitsSheet(legacy, "opencode").warnings).toMatchObject([{ kind: "catalog" }]);
+    view.warnings.push({
+      key: "exact-poll", subscription: "opencode", pairKey: "opencode@pi-only", kind: "poll",
+      tone: "warning", text: "Ошибка опроса", detail: "",
+    });
+    expect(limitsSheet(view, "opencode@pi-only").warnings).toMatchObject([{ key: "exact-poll" }]);
   });
 
   it("uses the selected subscription observation for its refresh baseline and feedback", () => {
@@ -141,8 +146,8 @@ describe("subscription strip and details scope", () => {
     ["restricted", named("shared")],
     ["historical", named("shared", { weekly: remaining(64, { historical: true }) })],
     ["unavailable", named("shared", { source_available: false })],
-    ["pending", { ...named("shared"), subscriptionReload: "pending" as const }],
-    ["failed", { ...named("shared"), subscriptionReload: "failed" as const }],
+    ["pending", { ...named("shared"), pairReload: "pending" as const }],
+    ["failed", { ...named("shared"), pairReload: "failed" as const }],
   ])("scopes the line summary with a %s Go subscription", (_state, go) => {
     const claude = { ...row("owner"), provider: "claude" };
     const view = overview([claude, go]);

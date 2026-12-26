@@ -89,7 +89,8 @@
           {/each}
         </div>
       {/if}
-      {#if pair.subscription}<div class="block"><GoSubscriptionInfo details={pair.subscription} /></div>{/if}
+      {#if pair.subscription}<div class="block"><GoSubscriptionInfo details={pair.subscription} /></div>
+      {:else if pair.reloadMessage}<p class="block line" data-tone="warning">{pair.reloadMessage}</p>{/if}
       {#if pair.poll}
         <div class="block poll" data-poll>
           <p class="poll-line">Опрашивает: {pair.poll.poller ?? 'не назначен'}</p>

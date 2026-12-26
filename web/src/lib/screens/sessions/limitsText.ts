@@ -1,4 +1,4 @@
-import { goSubscription, type GoSubscriptionView } from "#lib/limits/goSubscription.js";
+import { goSubscription, pendingPairText, type GoSubscriptionView } from "#lib/limits/goSubscription.js";
 import { directPollView, type PairPoll } from "#lib/limits/direct.js";
 import {
   accountRank,
@@ -57,6 +57,7 @@ export interface LimitRow {
   /** Прямой опрос OpenCode Go: опросчик, потребители, возраст и сбой; `null` у прежнего канала. */
   poll: PairPoll | null;
   subscription: GoSubscriptionView | null;
+  reloadMessage: string;
 }
 
 export interface LimitStrip {
@@ -99,7 +100,7 @@ export function limitStrip(
   for (const { provider, view } of views) {
     const started = !provider.subscription && provider.direct?.started_at ? Date.parse(provider.direct.started_at) : Number.NaN;
     const unhealthy = (provider.subscription
-      ? Boolean(provider.subscriptionReload || provider.subscription.last_failure || !provider.subscription.source_available || view.stale)
+      ? Boolean(provider.pairReload || provider.subscription.last_failure || !provider.subscription.source_available || view.stale)
       : Boolean(provider.direct?.last_failure))
       || (Number.isFinite(started) && now - started > cfg.stale_after_secs * 1000);
     const effective = unhealthy && view.tone === "default" ? "warning" : view.tone;
@@ -107,7 +108,7 @@ export function limitStrip(
   }
   const seen = views
     .flatMap(({ provider, view }) => provider.subscription
-      ? provider.subscriptionReload ? [] : [Date.parse(provider.subscription.observed_at ?? "")]
+      ? provider.pairReload ? [] : [Date.parse(provider.subscription.observed_at ?? "")]
       : [view.five.observedAt, view.week.observedAt, view.fable?.observedAt ?? Number.NaN])
     .filter((stamp) => Number.isFinite(stamp));
   const latest = seen.length ? Math.max(...seen) : 0;
@@ -135,6 +136,7 @@ function limitRow(
   consoleStatus: ConsoleBadge | null,
 ): LimitRow {
   const subscription = goSubscription(provider, now);
+  const hiddenReading = Boolean(subscription || provider.pairReload);
   const label = subscription?.label ?? accountLabel(provider.provider, provider.account, multi);
   return {
     provider: provider.provider,
@@ -146,16 +148,17 @@ function limitRow(
     week: view.week,
     fable: view.fable,
     month: view.month,
-    empty: subscription ? !view.five.known && !view.week.known && !view.month?.known : !hasWindows(provider),
-    reserve: !subscription && provider.weekly_reserve_active,
-    estimated: !subscription && provider.data_confidence === "estimated",
+    empty: hiddenReading ? !view.five.known && !view.week.known && !view.month?.known : !hasWindows(provider),
+    reserve: !hiddenReading && provider.weekly_reserve_active,
+    estimated: !hiddenReading && provider.data_confidence === "estimated",
     status: statusBadge(provider.provider, provider.status),
     consoleStatus,
-    credentials: subscription ? [] : accountCredentialLines(provider, label, now),
-    creditLines: subscription ? [] : accountCreditLines(provider, label, now),
-    creditList: subscription ? [] : accountCreditEntries(provider),
-    poll: subscription ? null : directPollView(provider.direct, now),
+    credentials: hiddenReading ? [] : accountCredentialLines(provider, label, now),
+    creditLines: hiddenReading ? [] : accountCreditLines(provider, label, now),
+    creditList: hiddenReading ? [] : accountCreditEntries(provider),
+    poll: hiddenReading ? null : directPollView(provider.direct, now),
     subscription,
+    reloadMessage: pendingPairText(provider),
   };
 }
 

@@ -14,12 +14,13 @@
       {#each pairs as pair (pair.key)}
         {@const note = pair.notes[0]}
         <button type="button" class="card" data-pair={pair.key} data-tone={pair.tone} class:named={Boolean(pair.subscription)} onclick={() => onopen(pair.key)}>
-          {#if !pair.subscription}<span class="sr-only">{pairLabel(pair)}{note ? `, ${note.brief}` : ''}</span>{/if}
-          <span class="head" aria-hidden={!pair.subscription}>
+          {#if !pair.subscription && !pair.reloadMessage}<span class="sr-only">{pairLabel(pair)}{note ? `, ${note.brief}` : ''}</span>{/if}
+          <span class="head" aria-hidden={!pair.subscription && !pair.reloadMessage}>
             <SubscriptionLogo vendor={pair.vendor} name={pair.name} size="small" />
             <span class="name">{pair.name}</span>
           </span>
-          {#if pair.subscription}<GoSubscriptionInfo details={pair.subscription} />{/if}
+          {#if pair.subscription}<GoSubscriptionInfo details={pair.subscription} />
+          {:else if pair.reloadMessage}<span class="note" data-tone="warning">{pair.reloadMessage}</span>{/if}
           {#each cardWindows(pair) as window (window.id)}
             <span class="window" data-window={window.id} data-tone={window.tone} data-stale={window.state === 'stale' || undefined} aria-hidden={!pair.subscription}>
               <span class="tag">{pair.subscription ? window.label : window.short}</span>
