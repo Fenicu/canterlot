@@ -10,6 +10,7 @@ use canterlot_hub::{
         submit::{ContentBlock, SubmitInput, submit_input},
     },
     executions,
+    grpc::Ingest as _,
     ingest::{Ingest, IngestOutcome, JournalKind},
     model::{CompactionProgress, ExecutionState, PauseReason},
     outbox::{self, CommandRow},
@@ -17,8 +18,8 @@ use canterlot_hub::{
 };
 use canterlot_proto::worker::v1::{
     CommandStored, CompactionEvent, CompactionState, CompactionStatus, ContextProgress,
-    InputAccepted, JournalOpened, JournalRecord, JournalRecords, RecordBody, RunEnd, RunFinished,
-    SessionStuck, command, record_body::Body,
+    InputAccepted, JournalOpened, JournalRecord, JournalRecords, RecordBody, RequestOpened, RunEnd,
+    RunFinished, SessionStuck, command, record_body::Body,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -694,6 +695,156 @@ async fn superseded_compact_attempt_cannot_settle_current_attempt() {
     .await;
     assert_compact_result(&pool, id, "completed").await;
     assert!(run.pauses(&pool).await.is_empty());
+}
+
+async fn compacting_overflow(pool: &PgPool) -> (Run, Uuid) {
+    let mut run = Run::start(pool).await;
+    run.overflow(pool).await;
+    run.resume(pool).await;
+    let command = dispatched_compact(&mut run, pool, KEY).await;
+    assert_eq!(
+        run.pauses(pool).await,
+        overflowed(Some(CompactionProgress::Requested))
+    );
+    (run, command)
+}
+
+async fn ship_sj(run: &mut Run, pool: &PgPool, bodies: Vec<Body>) {
+    let first = run.seq + 1;
+    run.seq += bodies.len() as u64;
+    let batch = records(run.journal, first, bodies);
+    assert_eq!(
+        Ingest::new(pool.clone())
+            .sj_records(run.seed.machine_id, &run.seed.credential_digest(), batch)
+            .await
+            .unwrap()
+            .up_to_seq,
+        run.seq
+    );
+}
+
+fn refused_sj(run: &Run) -> Body {
+    // Одиночный суррогат не декодируется в UTF-8. Хаб пропускает запись и останавливает исполнение.
+    Body::RequestOpened(RequestOpened {
+        request_id: "request".into(),
+        execution_id: run.execution.execution_id.to_string(),
+        generation: run.execution.generation as u64,
+        kind: "permission".into(),
+        payload_json: br#"{"text":"\ud83d"}"#.to_vec(),
+    })
+}
+
+fn compact_terminal(command: Uuid) -> Body {
+    Body::CompactionStatus(CompactionStatus {
+        command_id: command.to_string(),
+        dispatch_attempt: 0,
+        state: CompactionState::Completed.into(),
+    })
+}
+
+async fn forced_stop(run: &Run, pool: &PgPool) -> Uuid {
+    let stops: Vec<(Uuid, String, bool)> = sqlx::query_as(
+        "select id, delivery_state, (payload->>'force')::bool
+         from commands where execution_id = $1 and kind = 'stop_execution'",
+    )
+    .bind(run.execution.execution_id)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let [(id, delivery_state, true)] = stops.as_slice() else {
+        panic!("one forced Stop expected: {stops:?}");
+    };
+    assert_eq!(delivery_state, "pending");
+    *id
+}
+
+async fn resumed_events(run: &Run, pool: &PgPool) -> i64 {
+    sqlx::query_scalar(
+        "select count(*) from events where conversation_id = $1 and kind = 'queue_resumed'",
+    )
+    .bind(run.seed.conversation_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn compact_success_preserves_fatal_pause_from_sj_containment() {
+    let pool = canterlot_hub::testkit::db().await;
+    let (mut run, command) = compacting_overflow(&pool).await;
+    let resumed_before = resumed_events(&run, &pool).await;
+    let refused = refused_sj(&run);
+    ship_sj(&mut run, &pool, vec![refused, compact_terminal(command)]).await;
+    assert_compact_result(&pool, command, "completed").await;
+    let stop = forced_stop(&run, &pool).await;
+    let diagnostic: String = sqlx::query_scalar(
+        "select payload->>'event_type' from events where execution_id = $1
+         and kind = 'adapter_diagnostic' and payload->>'kind' = 'journal_record_rejected'",
+    )
+    .bind(run.execution.execution_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(diagnostic, format!("invalid_record seq={}", run.seq - 1));
+    assert_eq!(
+        resumed_events(&run, &pool).await,
+        resumed_before,
+        "contained SJ must not resume the queue"
+    );
+    assert_eq!(run.pauses(&pool).await, vec![PauseReason::FatalError]);
+
+    submit(&run, &pool).await;
+    assert!(matches!(
+        dispatch(&run, &pool).await,
+        DispatchOutcome::Blocked(reasons) if reasons.contains(&BlockReason::Paused(vec![PauseReason::FatalError]))
+    ));
+    run.progress(&pool, 100, 1_000).await;
+    ship_sj(&mut run, &pool, vec![compact_terminal(command)]).await;
+    assert_eq!(run.pauses(&pool).await, vec![PauseReason::FatalError]);
+    assert_eq!(resumed_events(&run, &pool).await, resumed_before);
+    assert_eq!(forced_stop(&run, &pool).await, stop);
+}
+
+#[tokio::test]
+async fn compact_success_through_sj_resumes_overflow_without_containment() {
+    let pool = canterlot_hub::testkit::db().await;
+    let (mut run, command) = compacting_overflow(&pool).await;
+    let resumed_before = resumed_events(&run, &pool).await;
+    ship_sj(&mut run, &pool, vec![compact_terminal(command)]).await;
+    assert_compact_result(&pool, command, "completed").await;
+    assert!(run.pauses(&pool).await.is_empty());
+    assert_eq!(resumed_events(&run, &pool).await, resumed_before + 1);
+}
+
+#[tokio::test]
+async fn continue_and_new_pause_during_containment_survive_old_compact_receipts() {
+    let pool = canterlot_hub::testkit::db().await;
+    let (mut run, command) = compacting_overflow(&pool).await;
+    let refused = refused_sj(&run);
+    ship_sj(&mut run, &pool, vec![refused]).await;
+    let stop = forced_stop(&run, &pool).await;
+    control::continue_queue(
+        &pool,
+        run.seed.owner_id,
+        run.seed.conversation_id,
+        OTHER_KEY,
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    assert!(run.pauses(&pool).await.is_empty());
+    run.stuck(&pool).await;
+    let resumed_before = resumed_events(&run, &pool).await;
+    ship_sj(
+        &mut run,
+        &pool,
+        vec![compact_terminal(command), compact_terminal(command)],
+    )
+    .await;
+    assert_compact_result(&pool, command, "completed").await;
+    assert_eq!(run.pauses(&pool).await, vec![stuck(None)]);
+    assert_eq!(resumed_events(&run, &pool).await, resumed_before);
+    assert_eq!(forced_stop(&run, &pool).await, stop);
 }
 
 /// Новое измерение без окна: окно неизвестно, а не прежнее окно другой модели.
