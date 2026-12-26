@@ -2036,34 +2036,36 @@ impl Actor {
             self.shared.actors.lock().expect("actors lock").remove(&id);
         }
         if self.orphaned || self.released {
-            self.rx.close();
-            let mut rest: Vec<Command> = self.waiting.drain(..).collect();
-            for message in self.pending.drain(..) {
-                if let Msg::Command(command) = message {
-                    rest.push(command);
+            self.retire_commands().await;
+        }
+    }
+
+    async fn retire_commands(&mut self) {
+        self.rx.close();
+        let mut rest: VecDeque<Msg> = self.waiting.drain(..).map(Msg::Command).collect();
+        rest.append(&mut self.pending);
+        while let Ok(message) = self.rx.try_recv() {
+            rest.push_back(message);
+        }
+        for message in rest {
+            let command = match &message {
+                Msg::Command(command) => command,
+                Msg::NativeCommand(command, dispatch) if dispatch.is_live() => command,
+                _ => continue,
+            };
+            let watcher = self
+                .shared
+                .actors
+                .lock()
+                .expect("actors lock")
+                .get(&self.id)
+                .cloned();
+            if let Some(sender) = watcher {
+                if sender.send(message).is_ok() {
+                    continue;
                 }
-            }
-            while let Ok(message) = self.rx.try_recv() {
-                if let Msg::Command(command) = message {
-                    rest.push(command);
-                }
-            }
-            for command in rest {
-                let watcher = self
-                    .shared
-                    .actors
-                    .lock()
-                    .expect("actors lock")
-                    .get(&id)
-                    .cloned();
-                match watcher {
-                    Some(sender) => {
-                        let _ = sender.send(Msg::Command(command));
-                    }
-                    None => {
-                        let _ = answer_without_execution(&self.shared, &command).await;
-                    }
-                }
+            } else {
+                let _ = answer_without_execution(&self.shared, command).await;
             }
         }
     }
@@ -2677,16 +2679,15 @@ impl Actor {
             .iter()
             .map(|command| (command.command_id.clone(), command.dispatch_attempt))
             .collect();
-        let mut rest = Vec::new();
-        for message in self.pending.drain(..) {
-            if let Msg::Command(command) = message {
-                if matches!(command.kind, Some(Kind::StopExecution(_))) {
-                    terminal.push((command.command_id.clone(), command.dispatch_attempt));
-                } else {
-                    rest.push(command);
-                }
+        self.pending.retain(|message| {
+            if let Msg::Command(command) = message
+                && matches!(command.kind, Some(Kind::StopExecution(_)))
+            {
+                terminal.push((command.command_id.clone(), command.dispatch_attempt));
+                return false;
             }
-        }
+            true
+        });
         self.shared
             .cj(
                 vec![Body::ExecutionState(ExecutionState {
@@ -2708,7 +2709,6 @@ impl Actor {
             info.outcome = "start_cancelled".into();
         });
         self.released = true;
-        self.pending.extend(rest.into_iter().map(Msg::Command));
         Ok(())
     }
 
