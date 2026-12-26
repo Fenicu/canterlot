@@ -521,9 +521,9 @@ mod new_operation {
             .unwrap();
         let baseline =
             limits_forecast::forecast(Window::Weekly, current, &[], current.observed_at).unwrap();
-        assert!(!baseline.before_reset);
+        assert!(baseline.before_reset);
         let contaminant = Reading {
-            used_permille: 10,
+            used_permille: 240,
             observed_at,
             ..current
         };
@@ -531,12 +531,12 @@ mod new_operation {
             limits_forecast::forecast(Window::Weekly, current, &[contaminant], current.observed_at)
                 .unwrap();
         assert!(
-            positive.before_reset,
+            !positive.before_reset,
             "control: this sample must affect the forecast"
         );
         sqlx::query(
             "insert into limit_snapshots(provider,account,window_kind,used_permille,resets_at,observed_at,source)
-             values('opencode',$1,'weekly',10,$2,$3,'poll')",
+             values('opencode',$1,'weekly',240,$2,$3,'poll')",
         )
         .bind(MAIN.1)
         .bind(current.resets_at)
