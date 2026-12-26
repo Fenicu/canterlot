@@ -760,21 +760,21 @@ mod tests {
         let cases: [(u32, usize, ControlToSupervisor); 3] = [
             (
                 24,
-                outer_ipc_len(24, &start),
+                length_delimited_field_len(24, &start),
                 ControlToSupervisor {
                     msg: Some(control_to_supervisor::Msg::GoNativeStart(start)),
                 },
             ),
             (
                 25,
-                outer_ipc_len(25, &deliver),
+                length_delimited_field_len(25, &deliver),
                 ControlToSupervisor {
                     msg: Some(control_to_supervisor::Msg::GoNativeDeliver(deliver)),
                 },
             ),
             (
                 26,
-                outer_ipc_len(26, &compact),
+                length_delimited_field_len(26, &compact),
                 ControlToSupervisor {
                     msg: Some(control_to_supervisor::Msg::GoNativeCompact(compact)),
                 },
