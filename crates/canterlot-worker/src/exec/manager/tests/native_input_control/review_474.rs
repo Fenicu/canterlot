@@ -257,7 +257,9 @@ async fn g2_474_superseded_control_preserves_attachment_fetch() {
     let manager = manager_for(root.path(), &thread);
     let (mut actor, _peer) = actor_with_peer(&manager, &input, vec![], 0);
     actor.attachments = Some(Arc::new(AttachmentStore::new(root.path(), 1).unwrap()));
-    let reference = review_326_attachment();
+    let Some(content_block::Block::Attachment(reference)) = review_326_attachment().block else {
+        unreachable!()
+    };
     let temporary = root
         .path()
         .join("attachments/.tmp")
