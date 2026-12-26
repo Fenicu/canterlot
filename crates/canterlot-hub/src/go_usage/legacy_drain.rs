@@ -16,6 +16,7 @@ pub(crate) async fn record_exposure_in_tx(
          values($1,$2,$3,$4)
          on conflict(owner_id,account,machine_id) do update
            set untracked=go_legacy_drain.untracked or excluded.untracked,
+               exposure_generation=excluded.exposure_generation,
                request_epoch=null, connection_id=null, request_id=null, drained_epoch=null",
     )
     .bind(owner)
@@ -143,7 +144,9 @@ pub(crate) async fn admit_unsuppressible_in_tx(
     }
     sqlx::query(
         "insert into go_legacy_drain (owner_id,machine_id,account,untracked)
-         values($1,$2,'',true) on conflict do nothing",
+         values($1,$2,'',true)
+         on conflict(owner_id,account,machine_id) do update
+           set exposure_generation=excluded.exposure_generation, untracked=true",
     )
     .bind(owner)
     .bind(machine)

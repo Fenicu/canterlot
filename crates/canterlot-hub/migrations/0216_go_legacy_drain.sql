@@ -4,6 +4,8 @@ create table go_legacy_drain (
   machine_id uuid not null,
   account text not null,
   untracked boolean not null,
+  historical boolean not null default false,
+  exposure_generation uuid not null default gen_random_uuid(),
   request_epoch uuid,
   connection_id uuid,
   request_id uuid,
@@ -11,17 +13,29 @@ create table go_legacy_drain (
   primary key (owner_id, account, machine_id)
 );
 
-insert into go_legacy_drain (owner_id, machine_id, account, untracked)
-select distinct m.owner_id, m.id, coalesce(nullif(h.account, ''), 'owner'), true
-from machines m join machine_harnesses h on h.machine_id = m.id
-where h.provider = 'opencode';
+-- Сохраняем известные прежние адреса, в том числе области переведённых пар.
+insert into go_legacy_drain (owner_id, machine_id, account, untracked, historical)
+select owner_id, machine_id, account, true, true
+from (
+  select m.owner_id, m.id as machine_id, coalesce(nullif(h.account, ''), 'owner') as account
+  from machines m join machine_harnesses h on h.machine_id = m.id
+  where h.provider = 'opencode'
+  union
+  select owner_id, machine_id, account from quota_pair_legacy_scopes
+  where provider = 'opencode'
+) as known;
 
--- Пустой адрес означает, что старый воркер мог выбрать любую пару владельца.
-insert into go_legacy_drain (owner_id, machine_id, account, untracked)
-select owner_id, id, '', true
-from machines m
-where cj_journal_id is not null
-  and not exists (select 1 from machine_harnesses h where h.machine_id = m.id);
+-- Последний отчёт не перечисляет прежние адреса. У ранее принятой машины
+-- мог остаться опрос любого адреса, даже если OpenCode уже убран из отчёта.
+insert into go_legacy_drain (owner_id, machine_id, account, untracked, historical)
+select owner_id, machine_id, '', true, true
+from (
+  select owner_id, id as machine_id from machines
+  where cj_journal_id is not null or reported_at is not null
+  union
+  select owner_id, machine_id from quota_pair_legacy_scopes
+  where provider = 'opencode'
+) as previously_admitted;
 
 -- Начатый именованный опрос закрывает допуск соединений, которые могут
 -- самостоятельно начать старый опрос с ещё неизвестным адресом.

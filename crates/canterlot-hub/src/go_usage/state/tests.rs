@@ -1714,7 +1714,7 @@ async fn provenance_upgrade_fences_former_legacy_scopes(pool: PgPool) -> TestRes
     );
     let known: bool = sqlx::query_scalar(
         "select exists(select 1 from go_legacy_drain
-          where owner_id=$1 and machine_id=$2 and account='former-account' and untracked)",
+          where owner_id=$1 and machine_id=$2 and account='former-account' and untracked and historical)",
     )
     .bind(OWNER)
     .bind(MACHINE_A)
