@@ -282,7 +282,7 @@ impl Fixture {
         .bind(machine)
         .execute(&pool)
         .await?;
-        publish_snapshot(&pool, owner, machine, connection, restore, ACC_A).await?;
+        publish_snapshot(&pool, owner, machine, connection, restore, None).await?;
         let client = TestClient::in_process(http::router(state.clone())).as_owner();
         Ok(Self {
             pool,
@@ -438,7 +438,22 @@ impl Fixture {
             self.machine,
             self.connection,
             self.restore,
-            ACC_A,
+            None,
+        )
+        .await
+    }
+
+    pub async fn publish_snapshot_started_at(
+        &self,
+        started_at: DateTime<Utc>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        publish_snapshot(
+            &self.pool,
+            self.owner,
+            self.machine,
+            self.connection,
+            self.restore,
+            Some(started_at),
         )
         .await
     }
@@ -469,8 +484,10 @@ async fn publish_snapshot(
     machine: Uuid,
     connection: Uuid,
     restore: Uuid,
-    account: &str,
+    started_at: Option<DateTime<Utc>>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let account = ACC_A;
+    let start = started_at.unwrap_or_else(|| at(0));
     let authenticated = AuthenticatedConnection {
         machine_id: machine,
         connection_id: connection,
@@ -486,7 +503,7 @@ async fn publish_snapshot(
                 profile_id: profile_for(account),
                 binding_revision: revision_for(account),
             },
-            at(0),
+            start,
         )
         .await?;
         sqlx::query(
@@ -496,7 +513,7 @@ async fn publish_snapshot(
         .bind(account)
         .execute(&mut *tx)
         .await?;
-        go_usage::request_poll_in_tx(&mut tx, owner, account, at(0)).await?;
+        go_usage::request_poll_in_tx(&mut tx, owner, account, start).await?;
         tx.commit().await?;
     }
     let started = {
@@ -508,9 +525,9 @@ async fn publish_snapshot(
                 account: account.to_owned(),
                 connection: authenticated,
                 restore_generation: restore,
-                reply_deadline: at(60),
+                reply_deadline: start + ChronoDuration::minutes(1),
             },
-            at(0),
+            start,
         )
         .await?
         {
@@ -526,7 +543,15 @@ async fn publish_snapshot(
         resets_at_seconds: u64::try_from(reset.timestamp()).expect("positive reset"),
         resets_at_nanos: reset.timestamp_subsec_nanos(),
     };
-    let fetched = at(2);
+    let (fetched, received_at) = match started_at {
+        Some(_) => {
+            let now: DateTime<Utc> = sqlx::query_scalar("select clock_timestamp()")
+                .fetch_one(pool)
+                .await?;
+            (now, now)
+        }
+        None => (at(2), at(6)),
+    };
     let reply = GoUsagePollResult {
         account: started.request.account.clone(),
         profile_id: started.request.profile_id.to_string(),
@@ -549,8 +574,8 @@ async fn publish_snapshot(
             owner_id: owner,
             connection: authenticated,
             restore_generation: restore,
-            hub_received_at: at(6),
-            next_due_at: at(300),
+            hub_received_at: received_at,
+            next_due_at: received_at + ChronoDuration::minutes(5),
         },
         &reply,
     )
