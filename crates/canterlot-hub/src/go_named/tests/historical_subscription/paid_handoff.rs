@@ -677,6 +677,10 @@ async fn paid_auto_repeated_refusal_then_purge_is_free() -> TestResult {
     let (s, c, input) = fixture(true, true).await?;
     defer(&s, c, &input, 1).await?;
     defer(&s, c, &input, 2).await?;
+    purge(s, c, input, 0).await
+}
+
+async fn purge(s: Scenario, c: Source, input: Input, unresolved: i64) -> TestResult {
     let env = Env {
         choice: s.choice(s.other, c).await?,
         pool: s.pool.clone(),
@@ -696,7 +700,12 @@ async fn paid_auto_repeated_refusal_then_purge_is_free() -> TestResult {
     )
     .await?;
     purge_test_conversation(&env, input.execution, input.command).await?;
-    assert!(s.archive().await?.is_empty());
+    let archived = s.archive().await?;
+    assert_eq!(
+        archived.iter().map(|(_, _, count)| count).sum::<i64>(),
+        unresolved,
+        "{archived:?}"
+    );
     Ok(())
 }
 
@@ -733,4 +742,45 @@ async fn paid_auto_revocation_after_refusal_prevents_retry() -> TestResult {
         Some(("cancelled".into(), None))
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn paid_auto_purge_before_first_dispatch_has_no_charge() -> TestResult {
+    let (s, c, input) = fixture(true, true).await?;
+    refresh(&s, c, 87, true).await?;
+    assert_eq!(
+        dispatch(&s, &input).await?,
+        DispatchOutcome::Blocked(vec![BlockReason::NamedBinding("score_not_positive")])
+    );
+    purge(s, c, input, 0).await
+}
+
+#[tokio::test]
+async fn paid_auto_purge_before_retry_claim_has_no_charge() -> TestResult {
+    let (s, c, input) = fixture(true, true).await?;
+    defer(&s, c, &input, 1).await?;
+    assert!(matches!(
+        dispatch(&s, &input).await?,
+        DispatchOutcome::Dispatched { attempt: 2, .. }
+    ));
+    purge(s, c, input, 0).await
+}
+
+#[tokio::test]
+async fn paid_auto_reclaimed_retry_is_not_refunded_by_its_prefix() -> TestResult {
+    let (s, c, input) = fixture(true, true).await?;
+    defer(&s, c, &input, 1).await?;
+    assert!(matches!(
+        dispatch(&s, &input).await?,
+        DispatchOutcome::Dispatched { attempt: 2, .. }
+    ));
+    let row = command_row(&s.pool, input.command).await?;
+    let first = claim(&s, &row).await?.expect("retry claim");
+    transport(&s, &first, true).await?;
+    assert_eq!(state(&s, &input, true).await?.proven_unsent_through, 2);
+    let reclaim = claim(&s, &row).await?.expect("retry reclaim");
+    transport(&s, &reclaim, false).await?;
+    refresh(&s, c, 87, true).await?;
+    assert!(!claim(&s, &row).await?.expect("replay").newly_claimed);
+    purge(s, c, input, 1).await
 }
