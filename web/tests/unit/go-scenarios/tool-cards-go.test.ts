@@ -125,6 +125,43 @@ describe('Go route preview and launch tool cards', () => {
     expect(all).not.toContain('chosen:');
   });
 
+  it.each([
+    { name: 'paid Auto', history: 1, basis: 'auto_paid', price: 'paid', intent: 'auto', shows: true },
+    { name: 'missing history', history: undefined },
+    { name: 'zero history', history: 0 },
+    { name: 'negative history', history: -1 },
+    { name: 'fractional history', history: 0.5 },
+    { name: 'text history', history: 'RAW_HISTORY' },
+    { name: 'unsafe history', history: Number.MAX_SAFE_INTEGER + 1 },
+    { name: 'history greater than total', history: 2 },
+    { name: 'free Auto', history: 1, basis: 'auto_free', price: 'free', intent: 'auto' },
+    { name: 'explicit selection', history: 1, basis: 'explicit', price: 'paid', intent: 'explicit:go-b' },
+  ])('renders the stored score for $name', ({ history, basis = 'auto_paid', price = 'paid', intent = 'auto', shows }) => {
+    const trace = goTrace();
+    const candidate = trace.candidates[1]!;
+    candidate.account_intent = intent;
+    const account = candidate.accounts[0]!;
+    Object.assign(account, {
+      basis,
+      effective_price: price,
+      reason: 'chosen: historical_paid=1 RAW_ACCOUNT_REASON',
+      score: {
+        M: 18, K: 5, score: 8, active_paid: 0, awaiting_reflection_paid: 0, unobserved: 1,
+        ...(history === undefined ? {} : { historical_paid: history }),
+      },
+    });
+    const answer = hub({ decision: trace.decision, go: trace });
+    const call = made('mcp__canterlot__route_preview', { task_type: 'bugfix', level: 'high' }, answer);
+    const { target } = mountCard(call);
+    const score = flat(role(target, 'go-score')!);
+
+    const legacy = 'M=18 п.п. · K=5 · активных=0 · ждут отражения=0 · вне снимка=1';
+    expect(score).toBe(shows
+      ? legacy + ' (из них до 1 — с других подписок)'
+      : legacy);
+    expect(flat(target)).not.toMatch(/historical_paid|RAW_HISTORY|RAW_ACCOUNT_REASON/);
+  });
+
   it('shows the Go account and confirmation state on a spawned launch without claiming confirmation early', () => {
     const input = { title: 'Проверка', brief: 'x', harness: 'pi', model: MODEL, effort: 'high' };
     const pending = hub({

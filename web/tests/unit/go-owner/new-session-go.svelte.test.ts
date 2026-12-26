@@ -417,6 +417,42 @@ describe('sessions/new Go picker', () => {
     expect(button(target, 'Создать').disabled).toBe(false);
   });
 
+  it('explains history once inside the unobserved workload for a refused paid Auto account', async () => {
+    mocks.previewRouting.mockImplementation(async (body: Record<string, unknown>) => {
+      const answer = previewBody(body);
+      const refused = {
+        account: 'go-other',
+        outcome: 'refused',
+        basis: null,
+        effective_price: 'paid',
+        refusal: { code: 'score_not_positive', detail: 'RAW_REFUSAL_DETAIL' },
+        reason: 'refused: historical_paid=1',
+        score: {
+          M: 8,
+          K: 5,
+          active_paid: 0,
+          awaiting_reflection_paid: 0,
+          historical_paid: 1,
+          unobserved: 1,
+          score: -2
+        }
+      };
+      answer.data.go.candidates[0]!.accounts.push(refused);
+      return answer;
+    });
+    const target = await open();
+    await pick(target, 'auto');
+    const row = target.querySelector('[data-go-account="go-other"]');
+    expect(row?.textContent).toContain(
+      'запас 8, K 5, оценка -2 · вне снимка=1 (из них до 1 — с других подписок)'
+    );
+    expect(row?.textContent).toContain('Недостаточный запас подписки для следующего хода');
+    expect(row?.textContent?.match(/вне снимка=1/g)).toHaveLength(1);
+    expect(row?.textContent?.match(/с других подписок/g)).toHaveLength(1);
+    expect(row?.textContent).not.toContain('historical_paid');
+    expect(row?.textContent).not.toContain('RAW_REFUSAL_DETAIL');
+  });
+
   it('shows the route Go picker after a Go preview, sends go_intent to preview and create, and never invents a separate candidate choice', async () => {
     mocks.state.ambientModels = [{ id: MODEL, title: DEEPSEEK_TITLE, efforts: ['medium', 'high'] }];
     const target = await open();
@@ -424,6 +460,8 @@ describe('sessions/new Go picker', () => {
     const preview = target.querySelector<HTMLElement>('[data-role="auto-preview"]')!;
     expect(preview.textContent).toContain('go-primary');
     expect(preview.textContent).toContain('запас на ход');
+    expect(preview.textContent).toContain('запас 60, K 5, оценка 55');
+    expect(preview.textContent).not.toContain('с других подписок');
     expect(preview.textContent).not.toContain('стоимость');
     const picker = pickerSelect(target);
     expect(picker).not.toBeNull();
