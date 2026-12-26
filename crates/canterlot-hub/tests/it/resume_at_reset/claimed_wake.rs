@@ -489,3 +489,6 @@ async fn revoked_wake_refusal_conflicts_with_later_withdrawal() {
     assert_eq!(after.dispatch_claimed_at, before.dispatch_claimed_at);
     assert!(claim(&f, &input).await.is_none());
 }
+
+#[path = "review_509.rs"]
+mod review_509;
