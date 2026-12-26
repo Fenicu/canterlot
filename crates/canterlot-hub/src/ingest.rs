@@ -3618,18 +3618,13 @@ impl Ingest {
         let event_type = format!("{reason} seq={seq}");
         let noted = crate::db::in_tx::<bool, IngestError, _>(&self.pool, move |conn| {
             Box::pin(async move {
-                let changed = insert_journal_stop(
-                    &mut *conn,
-                    machine_id,
-                    journal_id,
-                    kind,
-                    stored_seq,
-                    &reason,
-                    &event_type,
-                )
-                .await?;
-                if !changed {
+                if !store_journal_stop(conn, machine_id, journal_id, kind, stored_seq, &reason)
+                    .await?
+                {
                     return Ok(false);
+                }
+                if let Some(run) = journal_stop_execution(conn, machine_id, journal_id).await? {
+                    emit_journal_stop_diagnostic(conn, &run, &event_type).await?;
                 }
                 emit_journal_stops(&mut *conn, machine_id, Uuid::now_v7()).await?;
                 Ok(true)
@@ -3778,16 +3773,14 @@ fn is_reused(seq: u64, lost_from: Option<(i64, i64)>) -> bool {
         .is_some_and(|(cut, cursor)| i64::try_from(seq).is_ok_and(|seq| seq > cut && seq <= cursor))
 }
 
-/// Одна строка стопа журнала; `false` — такая же уже стоит. Общая для отказа записи и
-/// для запечатанного журнала: экран машины, событие и диагностика одинаковы.
-async fn insert_journal_stop(
+/// Одна строка стопа журнала; `false` — такая же уже стоит.
+async fn store_journal_stop(
     conn: &mut PgConnection,
     machine_id: Uuid,
     journal_id: Uuid,
     kind: JournalKind,
     seq: i64,
     reason: &str,
-    event_type: &str,
 ) -> Result<bool, IngestError> {
     let changed = sqlx::query(
         "insert into journal_stops (journal_id, machine_id, kind, seq, reason)
@@ -3807,41 +3800,52 @@ async fn insert_journal_stop(
     .execute(&mut *conn)
     .await?
     .rows_affected();
-    if changed == 0 {
-        return Ok(false);
-    }
-    let correlation_id = Uuid::now_v7();
+    Ok(changed != 0)
+}
+
+async fn journal_stop_execution(
+    conn: &mut PgConnection,
+    machine_id: Uuid,
+    journal_id: Uuid,
+) -> Result<Option<ExecutionRef>, IngestError> {
     let execution: Option<Uuid> =
         sqlx::query_scalar("select execution_id from journal_cursors where journal_id = $1")
             .bind(journal_id)
             .fetch_optional(&mut *conn)
             .await?
             .flatten();
-    if let Some(execution) = execution
-        && let Some(run) = owned_execution(&mut *conn, machine_id, execution, None).await?
-    {
-        execution_event(
-            &mut *conn,
-            &run,
-            "adapter_diagnostic",
-            json!({"kind": "journal_stopped", "event_type": event_type}),
-            correlation_id,
-        )
-        .await?;
+    match execution {
+        Some(execution) => owned_execution(conn, machine_id, execution, None).await,
+        None => Ok(None),
     }
-    Ok(true)
+}
+
+async fn emit_journal_stop_diagnostic(
+    conn: &mut PgConnection,
+    run: &ExecutionRef,
+    event_type: &str,
+) -> Result<(), IngestError> {
+    execution_event(
+        conn,
+        run,
+        "adapter_diagnostic",
+        json!({"kind": "journal_stopped", "event_type": event_type}),
+        Uuid::now_v7(),
+    )
+    .await
 }
 
 /// Воркер назвал потерянный хвост журнала. Точка обрезки запоминается: по ней хаб
 /// отличает потерянный номер, выданный заново, от обычного повтора. Если хаб закоммитил
 /// записи выше точки, журнал на машине запечатан, приём стоит, и владелец видит причину.
 pub(crate) async fn note_truncated_journals(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     machine_id: Uuid,
     hello: &Hello,
     committed: &[JournalCommitted],
 ) -> Result<(), IngestError> {
     let mut noted = false;
+    let mut diagnostics = Vec::new();
     for truncation in &hello.truncated {
         let journal_id = parse_id(&truncation.journal_id)?;
         let kind = if truncation.journal_id == hello.cj_journal_id {
@@ -3862,73 +3866,59 @@ pub(crate) async fn note_truncated_journals(
         let seq = committed_seq
             .checked_add(1)
             .ok_or(IngestError::InvalidRecord)?;
-        let changed = crate::db::in_tx::<bool, IngestError, _>(pool, move |conn| {
-            Box::pin(async move {
-                // Чужой журнал не заводит строку: машина отвечает только за свои журналы.
-                let owned: bool = sqlx::query_scalar(
-                    "select exists(select 1 from journal_cursors
-                                    where journal_id = $1 and machine_id = $2)
-                         or exists(select 1 from machines
-                                    where id = $2 and cj_journal_id = $1)",
-                )
-                .bind(journal_id)
-                .bind(machine_id)
-                .fetch_one(&mut *conn)
-                .await?;
-                if !owned {
-                    return Ok(false);
-                }
-                // Последний отчёт — истина: точка может опуститься после отката, а
-                // `greatest` оставил бы старую высокую точку и ложные расхождения.
-                sqlx::query(
-                    "insert into journal_losses
-                         (journal_id, machine_id, last_intact_seq, committed_seq)
-                     values ($1, $2, $3, $4)
-                     on conflict (journal_id) do update
-                       set machine_id = excluded.machine_id,
-                           last_intact_seq = excluded.last_intact_seq,
-                           committed_seq = excluded.committed_seq,
-                           reported_at = clock_timestamp()",
-                )
-                .bind(journal_id)
-                .bind(machine_id)
-                .bind(last_intact)
-                .bind(committed_seq)
-                .execute(&mut *conn)
-                .await?;
-                if !sealed {
-                    return Ok(false);
-                }
-                insert_journal_stop(
-                    &mut *conn,
-                    machine_id,
-                    journal_id,
-                    kind,
-                    seq,
-                    STORAGE_LOST_DATA,
-                    STORAGE_LOST_DATA,
-                )
-                .await
-            })
-        })
+        // Чужой журнал не заводит строку: машина отвечает только за свои журналы.
+        let owned: bool = sqlx::query_scalar(
+            "select exists(select 1 from journal_cursors
+                            where journal_id = $1 and machine_id = $2)
+                 or exists(select 1 from machines
+                            where id = $2 and cj_journal_id = $1)",
+        )
+        .bind(journal_id)
+        .bind(machine_id)
+        .fetch_one(&mut *conn)
         .await?;
-        if changed {
+        if !owned {
+            continue;
+        }
+        // Последний отчёт — истина: точка может опуститься после отката, а
+        // `greatest` оставил бы старую высокую точку и ложные расхождения.
+        sqlx::query(
+            "insert into journal_losses
+                 (journal_id, machine_id, last_intact_seq, committed_seq)
+             values ($1, $2, $3, $4)
+             on conflict (journal_id) do update
+               set machine_id = excluded.machine_id,
+                   last_intact_seq = excluded.last_intact_seq,
+                   committed_seq = excluded.committed_seq,
+                   reported_at = clock_timestamp()",
+        )
+        .bind(journal_id)
+        .bind(machine_id)
+        .bind(last_intact)
+        .bind(committed_seq)
+        .execute(&mut *conn)
+        .await?;
+        if sealed
+            && store_journal_stop(conn, machine_id, journal_id, kind, seq, STORAGE_LOST_DATA)
+                .await?
+        {
             noted = true;
+            if let Some(run) = journal_stop_execution(conn, machine_id, journal_id).await? {
+                diagnostics.push(run);
+            }
             tracing::error!(kind = "journal_sealed", machine_id = %machine_id,
                 journal_id = %journal_id, journal_kind = kind.as_str(),
                 last_intact_seq = truncation.last_intact_seq, committed_seq,
                 "worker storage lost journal records below the hub cursor");
         }
     }
+    // Сначала все строки стопов, затем счётчики разговоров и счётчик машин.
+    diagnostics.sort_by_key(|run| run.conversation_id);
+    for run in diagnostics {
+        emit_journal_stop_diagnostic(conn, &run, STORAGE_LOST_DATA).await?;
+    }
     if noted {
-        crate::db::in_tx::<(), IngestError, _>(pool, move |conn| {
-            Box::pin(async move {
-                emit_journal_stops(conn, machine_id, Uuid::now_v7())
-                    .await
-                    .map_err(IngestError::from)
-            })
-        })
-        .await?;
+        emit_journal_stops(conn, machine_id, Uuid::now_v7()).await?;
     }
     Ok(())
 }

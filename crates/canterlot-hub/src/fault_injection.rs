@@ -20,6 +20,8 @@ pub enum Point {
     BeforeGoLegacyDrainSync,
     BeforeControlAcceptedPublication,
     BeforeControlTruncationWrite,
+    BeforeControlTruncationCommit,
+    AfterControlTruncationCommit,
     BeforeCjCommit,
     BeforeSjCommit,
     BeforeAckSend,

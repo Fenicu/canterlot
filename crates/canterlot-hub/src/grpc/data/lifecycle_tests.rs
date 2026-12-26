@@ -829,6 +829,19 @@ async fn superseded_control_cannot_overwrite_replacement_truncation() {
         stop: Some(("cj".into(), 2, crate::ingest::STORAGE_LOST_DATA.into())),
     };
     assert_eq!(journal_loss(&pool, &old.cj_journal_id).await, expected);
+    let evidence = || {
+        sqlx::query_as::<_, (chrono::DateTime<chrono::Utc>, i64)>(
+            "select reported_at, (select count(*) from events
+                        where kind = 'machine_journal_stops_changed'
+                          and payload->>'machine_id' = $2)
+             from journal_losses where journal_id = $1",
+        )
+        .bind(old.cj_journal_id.parse::<Uuid>().unwrap())
+        .bind(fx.machine.machine_id.to_string())
+        .fetch_one(&pool)
+    };
+    let recorded = evidence().await.unwrap();
+    assert_eq!(recorded.1, 1);
 
     resume.send(()).unwrap();
     assert!(old_stream.message().await.unwrap().is_none());
@@ -837,4 +850,194 @@ async fn superseded_control_cannot_overwrite_replacement_truncation() {
         expected,
         "superseded Control changed the replacement's committed loss interval",
     );
+    assert_eq!(evidence().await.unwrap(), recorded);
+}
+
+#[cfg(feature = "fault-injection")]
+async fn truncation_event_counts(pool: &PgPool, machine: Uuid, execution: Uuid) -> (i64, i64) {
+    sqlx::query_as(
+        "select count(*) filter (where kind = 'machine_journal_stops_changed'
+                     and payload->>'machine_id' = $1),
+                count(*) filter (where kind = 'adapter_diagnostic'
+                     and execution_id = $2 and payload->>'kind' = 'journal_stopped'
+                     and payload->>'event_type' = 'storage_lost_data')
+         from events",
+    )
+    .bind(machine.to_string())
+    .bind(execution)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[cfg(feature = "fault-injection")]
+async fn control_truncation_transaction(rollback: bool) {
+    use crate::fault_injection::Point;
+
+    let pool = crate::testkit::db().await;
+    let fx = Fixture::start(pool.clone(), None, false).await;
+    let machine = fx.machine.machine_id;
+    let owner = fx.installation.owner_id;
+    let mut hello = legacy_truncation_hello(&fx);
+    hello.truncated.clear();
+    let (tx, mut stream, _) = fx.control(&hello).await;
+    advance_cj(&tx, &mut stream, &hello.cj_journal_id).await;
+
+    let conversation = crate::testkit::seed_conversation(&pool, owner, machine).await;
+    let execution = crate::executions::start(&pool, owner, conversation, Uuid::now_v7())
+        .await
+        .unwrap()
+        .execution_id;
+    let sj = Uuid::now_v7();
+    sqlx::query(
+        "insert into journal_cursors (machine_id, journal_id, kind, committed_seq, execution_id)
+         values ($1, $2, 'sj', 2, $3)",
+    )
+    .bind(machine)
+    .bind(sj)
+    .bind(execution)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let mut recovery = hello.clone();
+    recovery.connection_id = Uuid::now_v7().to_string();
+    recovery.cursors.push(wire::JournalCursor {
+        journal_id: sj.to_string(),
+        ..Default::default()
+    });
+    recovery.truncated = vec![
+        wire::JournalTruncation {
+            journal_id: hello.cj_journal_id.clone(),
+            last_intact_seq: 0,
+        },
+        wire::JournalTruncation {
+            journal_id: sj.to_string(),
+            last_intact_seq: 1,
+        },
+    ];
+
+    let before_commit = fx.faults.pause_next(Point::BeforeControlTruncationCommit);
+    let after_commit =
+        (!rollback).then(|| fx.faults.pause_next(Point::AfterControlTruncationCommit));
+    fx.registry.expire_control_for_tests(machine);
+    let (recovery_tx, mut recovery_stream) = fx.begin_control(&recovery).await;
+    let resume = before_commit.await.unwrap();
+    let absent = JournalLoss {
+        report: None,
+        stop: None,
+    };
+    assert_eq!(journal_loss(&pool, &hello.cj_journal_id).await, absent);
+    assert_eq!(journal_loss(&pool, &sj.to_string()).await, absent);
+    assert_eq!(
+        truncation_event_counts(&pool, machine, execution).await,
+        (0, 0)
+    );
+
+    let mut replacement = recovery.clone();
+    replacement.connection_id = Uuid::now_v7().to_string();
+    replacement.truncated.clear();
+    fx.registry.expire_control_for_tests(machine);
+    let (replacement_tx, mut replacement_stream) = fx.begin_control(&replacement).await;
+    // Тот же замок нужен допуску замены. NOWAIT даёт явный конфликт независимо
+    // от того, дошёл ли обработчик второго RPC до запроса.
+    let locked = sqlx::query("select id from machines where id=$1 for no key update nowait")
+        .bind(machine)
+        .fetch_one(&pool)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        locked.as_database_error().unwrap().code().as_deref(),
+        Some("55P03")
+    );
+    let old_id = recovery.connection_id.parse().unwrap();
+    assert_eq!(
+        fx.registry.entries.lock().unwrap()[&machine]
+            .info
+            .connection_id,
+        old_id
+    );
+
+    if rollback {
+        assert!(fx.registry.disconnect_control(machine, old_id));
+        resume.send(()).unwrap();
+        assert!(recovery_stream.message().await.unwrap().is_none());
+    } else {
+        resume.send(()).unwrap();
+        let reply_gate = after_commit.unwrap().await.unwrap();
+        // Запись уже зафиксирована, но ответ ещё не опубликован.
+        drop(recovery_stream);
+        drop(recovery_tx);
+        drop(reply_gate);
+    }
+
+    let Some(control_down::Msg::HelloReply(wire::HelloReply {
+        result: Some(wire::hello_reply::Result::Accepted(accepted)),
+    })) = replacement_stream.message().await.unwrap().unwrap().msg
+    else {
+        panic!("expected replacement Control Accepted");
+    };
+    assert_eq!(accepted.capabilities, [CAPABILITY_JOURNAL_SEAL_V1]);
+    assert!(accepted.data_incarnation.is_none());
+    let committed: std::collections::BTreeMap<_, _> = accepted
+        .committed
+        .into_iter()
+        .map(|cursor| (cursor.journal_id, cursor.committed_seq))
+        .collect();
+    assert_eq!(
+        committed,
+        [(hello.cj_journal_id.clone(), 1), (sj.to_string(), 2)].into()
+    );
+    if rollback {
+        assert_eq!(journal_loss(&pool, &hello.cj_journal_id).await, absent);
+        assert_eq!(journal_loss(&pool, &sj.to_string()).await, absent);
+        assert_eq!(
+            truncation_event_counts(&pool, machine, execution).await,
+            (0, 0)
+        );
+        return;
+    }
+
+    let cj_sealed = JournalLoss {
+        report: Some((0, 1)),
+        stop: Some(("cj".into(), 2, crate::ingest::STORAGE_LOST_DATA.into())),
+    };
+    let mut sj_sealed = JournalLoss {
+        report: Some((1, 2)),
+        stop: Some(("sj".into(), 3, crate::ingest::STORAGE_LOST_DATA.into())),
+    };
+    assert_eq!(journal_loss(&pool, &hello.cj_journal_id).await, cj_sealed);
+    assert_eq!(journal_loss(&pool, &sj.to_string()).await, sj_sealed);
+    assert_eq!(
+        truncation_event_counts(&pool, machine, execution).await,
+        (1, 1)
+    );
+
+    drop(replacement_tx);
+    for cut in [1, 0] {
+        recovery.connection_id = Uuid::now_v7().to_string();
+        recovery.truncated[1].last_intact_seq = cut;
+        fx.registry.expire_control_for_tests(machine);
+        let (_tx, _stream, accepted) = fx.control(&recovery).await;
+        assert_eq!(accepted.committed.len(), 2);
+        sj_sealed.report = Some((i64::try_from(cut).unwrap(), 2));
+        assert_eq!(journal_loss(&pool, &hello.cj_journal_id).await, cj_sealed);
+        assert_eq!(journal_loss(&pool, &sj.to_string()).await, sj_sealed);
+        assert_eq!(
+            truncation_event_counts(&pool, machine, execution).await,
+            (1, 1)
+        );
+    }
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn control_truncation_rolls_back_before_replacement() {
+    control_truncation_transaction(true).await;
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn control_truncation_survives_lost_reply_and_accepts_lower_cut() {
+    control_truncation_transaction(false).await;
 }
