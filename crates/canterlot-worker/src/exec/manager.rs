@@ -4133,6 +4133,14 @@ impl Actor {
         let Some(reservation) = reservation else {
             return Ok(false);
         };
+        #[cfg(test)]
+        if start {
+            let barrier = self.shared.native_handoff_barrier.lock().unwrap().take();
+            if let Some((committed, resume)) = barrier {
+                let _ = committed.send(());
+                let _ = resume.await;
+            }
+        }
         if reservation == crate::store::NativeHandoffReservation::New {
             self.native_unwritten.insert(key);
         }
@@ -10081,6 +10089,172 @@ mod tests {
         );
     }
 
+    async fn g2_352_attached_start(
+        thread: &StoreThread,
+        command: &Command,
+        journal: Uuid,
+        issued: bool,
+    ) -> (crate::store::NativeGoAdmissionAuthorized, Ownership) {
+        let Some(Kind::GoNativeStart(operation)) = command.kind.clone() else {
+            unreachable!()
+        };
+        let binding = operation.binding.unwrap();
+        let generation = binding.restore_generation.parse().unwrap();
+        let command = command.clone();
+        let owner = Ownership {
+            execution_id: command.execution_id.clone(),
+            generation: command.execution_generation,
+            conversation_id: operation.start.unwrap().conversation_id,
+            phase: OwnershipPhase::Spawning as i32,
+            go_native_binding: Some(binding),
+            ..Default::default()
+        };
+        thread
+            .client()
+            .call(move |slot| {
+                let store = open(slot)?;
+                store.set_restore_generation(generation)?;
+                let admission = store
+                    .activate_native_go_local_opt_in(
+                        crate::store::NativeGoLocalOptInAuthorized::for_test(),
+                    )?
+                    .admission()
+                    .unwrap();
+                assert!(matches!(
+                    store.accept_native_command_authorized(&command, admission, false)?,
+                    crate::store::Accept::Stored { .. }
+                ));
+                assert!(store.reserve_native_start_preparation(&command, admission)?);
+                store.append_native_ownership_authorized(owner.clone(), admission)?;
+                let attached = Ownership {
+                    phase: OwnershipPhase::Attached as i32,
+                    sj_journal_id: journal.to_string(),
+                    ..owner
+                };
+                store.update_ownership(attached.clone())?;
+                if issued {
+                    assert!(store.reserve_native_handoff(&command, admission)?.is_some());
+                }
+                Ok((admission, attached))
+            })
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn g2_352_lost_owner_keeps_issued_start_for_reclamation() {
+        let (_root, thread, manager, _relay) = catalog_environment().await;
+        let execution = Uuid::now_v7();
+        let command = native_route_command(&Uuid::now_v7().to_string(), execution, 1);
+        let (_admission, _) = g2_352_attached_start(&thread, &command, Uuid::now_v7(), true).await;
+        report_owner_lost(&manager.shared, execution, 1)
+            .await
+            .unwrap();
+        // Это тот же ответ, которым пользуется наблюдатель при повторе Start.
+        answer_without_execution(&manager.shared, &command)
+            .await
+            .unwrap();
+        let original = command.clone();
+        let pending = thread
+            .client()
+            .call(move |slot| {
+                Ok(open(slot)?.inbox_command(&original.command_id, original.dispatch_attempt)?)
+            })
+            .await
+            .unwrap();
+        manager.shutdown().await;
+        thread.close().await.unwrap();
+        assert_eq!(pending, Some(command));
+    }
+
+    #[tokio::test]
+    async fn g2_352_ordinary_stop_settles_native_start_without_negotiation() {
+        let (root, thread, manager, _relay) = catalog_environment().await;
+        let execution = Uuid::now_v7();
+        let start = native_route_command(&Uuid::now_v7().to_string(), execution, 1);
+        let journal = Uuid::now_v7();
+        let (_, owner) = g2_352_attached_start(&thread, &start, journal, false).await;
+        let stop = Command {
+            command_id: Uuid::now_v7().to_string(),
+            kind: Some(Kind::StopExecution(Default::default())),
+            ..start.clone()
+        };
+        let admitted_stop = stop.clone();
+        thread
+            .client()
+            .call(move |slot| {
+                assert!(matches!(
+                    open(slot)?.accept_command(&admitted_stop)?,
+                    crate::store::Accept::Stored { .. }
+                ));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let mut actor = Actor::new(manager.shared.clone(), execution, 1, rx);
+        let (local, mut peer) = tokio::net::UnixStream::pair().unwrap();
+        let (read, write) = local.into_split();
+        actor.native_binding = owner.go_native_binding;
+        actor.relink(spawn::Linked {
+            read,
+            write,
+            attached: canterlot_proto::worker::ipc::Attached {
+                sj_journal_id: journal.to_string(),
+                ipc_capabilities: vec![IPC_CAP_GO_NATIVE_EXECUTION_V1.into()],
+                ..Default::default()
+            },
+        });
+        actor.on_command(stop.clone()).await.unwrap();
+        assert!(
+            matches!(read_catalog_down(&mut peer).await, down::Msg::Stop(request)
+            if request.command_id == stop.command_id)
+        );
+        write_catalog_up(
+            &mut peer,
+            up::Msg::SjBatch(SjBatch {
+                journal_id: journal.to_string(),
+                records: vec![canterlot_proto::worker::v1::JournalRecord {
+                    seq: 1,
+                    body: Some(canterlot_proto::worker::v1::RecordBody {
+                        body: Some(Body::JournalClosed(
+                            canterlot_proto::worker::v1::JournalClosed {
+                                execution_id: execution.to_string(),
+                                generation: 1,
+                                ..Default::default()
+                            },
+                        )),
+                    }),
+                }],
+            }),
+        )
+        .await;
+        let Some(Up::Msg(batch)) = recv_up(&mut actor.link).await else {
+            panic!("missing SJ close")
+        };
+        actor.on_up(batch).await.unwrap();
+        actor.on_ack(1).await.unwrap();
+        assert!(matches!(
+            read_catalog_down(&mut peer).await,
+            down::Msg::SjAck(_)
+        ));
+        drop(actor);
+        manager.shutdown().await;
+        thread.close().await.unwrap();
+        let store = WorkerStore::open(&root.path().join("store")).unwrap();
+        assert_eq!(
+            store.ownership().get(execution).unwrap().phase,
+            OwnershipPhase::Released as i32
+        );
+        assert!(
+            store
+                .command_state(&start.command_id)
+                .unwrap()
+                .unwrap()
+                .terminal
+        );
+    }
+
     #[tokio::test]
     async fn g2_314_actor_native_frames_are_pinned_to_receipts_and_live_links() {
         use canterlot_proto::worker::v1::{
@@ -10282,6 +10456,36 @@ usage_source = "reader-open"
             peer.try_read(&mut [0]).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
+        let (committed, reservation_ready) = tokio::sync::oneshot::channel();
+        let (resume, wait) = tokio::sync::oneshot::channel();
+        *manager.shared.native_handoff_barrier.lock().unwrap() = Some((committed, wait));
+        let (attempted, ()) = tokio::join!(
+            actor.on_native_command(start.clone(), live.clone()),
+            async {
+                tokio::time::timeout(Duration::from_secs(5), reservation_ready)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                drop(link);
+                resume.send(()).unwrap();
+            },
+        );
+        attempted.unwrap();
+        let command = start.clone();
+        assert!(
+            thread
+                .client()
+                .call(move |slot| { Ok(open(slot)?.native_start_preparation_only(&command)) })
+                .await
+                .unwrap(),
+            "cancellation before polling IPC must preserve the durable unwritten proof"
+        );
+        assert_eq!(
+            peer.try_read(&mut [0]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let link = manager.native_hub_link(Uuid::now_v7(), Some(admission));
+        let live = link.dispatch.clone().unwrap();
         actor
             .on_native_command(start.clone(), live.clone())
             .await

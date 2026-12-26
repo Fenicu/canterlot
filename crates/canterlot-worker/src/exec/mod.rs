@@ -585,6 +585,8 @@ pub(crate) struct Shared {
     native_dispatch: Mutex<Option<NativeDispatch>>,
     #[cfg(test)]
     native_preparation_barrier: Mutex<Option<NativePreparationBarrier>>,
+    #[cfg(test)]
+    native_handoff_barrier: Mutex<Option<NativePreparationBarrier>>,
     native_config: OnceCell<(Arc<crate::config::WorkerConfig>, Option<PathBuf>)>,
     /// Учётные записи, назначенные секциями `[go_profiles.*]` только для опроса.
     /// Именованный запуск и ввод по ним отклоняются до открытия ключа.
@@ -1542,6 +1544,8 @@ impl ExecutionManager {
                 native_dispatch: Mutex::default(),
                 #[cfg(test)]
                 native_preparation_barrier: Mutex::default(),
+                #[cfg(test)]
+                native_handoff_barrier: Mutex::default(),
                 usage_only_go_sources: Mutex::new(Arc::new(BTreeSet::new())),
             }),
             shutdown,
