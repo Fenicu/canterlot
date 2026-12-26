@@ -882,33 +882,104 @@ mod new_operation {
         ));
         tx.commit().await.unwrap();
 
-        for account in [MAIN.1, canterlot_hub::free_tier::LEGACY_ACCOUNT] {
+        let legacy = canterlot_hub::free_tier::LEGACY_ACCOUNT;
+        for (converted, mapping, harness, model, account, blocked, ambiguous) in [
+            (false, None, "opencode", MODEL, MAIN.1, true, false),
+            (false, None, "opencode", MODEL, legacy, false, false),
+            (true, None, "opencode", MODEL, legacy, true, true),
+            (true, Some(MAIN.1), "opencode", MODEL, legacy, true, false),
+            (true, Some(PI.1), "opencode", MODEL, legacy, false, false),
+            (true, None, "pi", MODEL, legacy, false, false),
+            (
+                true,
+                None,
+                "opencode",
+                "synthetic/model",
+                legacy,
+                false,
+                false,
+            ),
+            (
+                true,
+                None,
+                "opencode",
+                "opencode/model",
+                MAIN.1,
+                true,
+                false,
+            ),
+        ] {
             let mut tx = f.pool.begin().await.unwrap();
-            sqlx::query("update quota_pair_lifecycle set origin='converted'")
-                .execute(&mut *tx)
-                .await
-                .unwrap();
+            if converted {
+                sqlx::query("update quota_pair_lifecycle set origin='converted'")
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+            }
+            if let Some(mapped_account) = mapping {
+                if mapped_account != MAIN.1 {
+                    sqlx::query(
+                        "insert into quota_pair_lifecycle
+                           (owner_id,provider,account,mode,origin)
+                         values($1,'opencode',$2,'legacy','converted')",
+                    )
+                    .bind(f.scope().owner)
+                    .bind(mapped_account)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                }
+                sqlx::query(
+                    "insert into quota_pair_legacy_scopes(owner_id,provider,account,machine_id,harness)
+                     values($1,'opencode',$2,$3,'opencode')",
+                )
+                .bind(f.scope().owner).bind(mapped_account).bind(f.scope().machine)
+                .execute(&mut *tx).await.unwrap();
+            }
             canterlot_hub::free_tier::record_scoped_in_tx(
                 &mut tx,
                 f.scope().machine,
-                &binding.harness,
-                MODEL,
+                harness,
+                model,
                 account,
                 None,
                 f.now().await,
             )
             .await
             .unwrap();
-            let Decision::Denied(Denial::FreeBlocked(facts)) =
-                check(&registry, f.scope(), &mut tx, &binding).await
-            else {
-                panic!("free pair restriction must be enforced");
-            };
-            assert_eq!(facts.ambiguous_legacy, account.is_empty());
+            let decision = check(&registry, f.scope(), &mut tx, &binding).await;
+            match decision {
+                Decision::Denied(Denial::FreeBlocked(facts)) => {
+                    assert!(blocked);
+                    assert_eq!(facts.ambiguous_legacy, ambiguous);
+                }
+                Decision::Free(_) => assert!(!blocked, "free pair restriction must be enforced"),
+                other => panic!("unexpected free decision: {other:?}"),
+            }
             tx.rollback().await.unwrap();
         }
 
         reading_now(&f).await;
+        let mut tx = f.pool.begin().await.unwrap();
+        canterlot_hub::free_tier::record_scoped_in_tx(
+            &mut tx,
+            f.scope().machine,
+            "opencode",
+            MODEL,
+            MAIN.1,
+            None,
+            f.now().await,
+        )
+        .await
+        .unwrap();
+        let mut paid = binding.clone();
+        paid.pricing = pb::GoPricing::Paid as i32;
+        assert!(matches!(
+            native(&f, &mut tx, &paid).await,
+            Decision::Paid { .. }
+        ));
+        tx.rollback().await.unwrap();
+
         let mut tx = f.pool.begin().await.unwrap();
         sqlx::query("update go_usage_poll_state set hard_failure_code='wire_access_not_confirmed'")
             .execute(&mut *tx)

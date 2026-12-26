@@ -80,12 +80,12 @@ pub async fn check_new_operation_in_tx(
         return Ok(Denied(Denial::HardAccess(block)));
     }
     let ExecutionMeasurement::Paid(snapshot) = &proof.measurement else {
-        let block = quota_lifecycle::named_pair_free_block_facts_in_tx(
+        let block = quota_lifecycle::native_pair_free_block_facts_in_tx(
             tx,
             scope.owner,
             scope.machine,
             &proposed.harness,
-            "opencode",
+            &proposed.model,
             account,
             now,
         )
