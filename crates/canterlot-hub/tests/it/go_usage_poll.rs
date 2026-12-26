@@ -985,6 +985,136 @@ async fn named_poll_requires_drain_on_another_machine() -> TestResult {
 }
 
 #[tokio::test]
+async fn named_poll_blocks_on_unreported_old_worker() -> TestResult {
+    let pool = testkit::db().await;
+    let limits = LimitsConfig::default();
+    let mut scheduler_config = config();
+    scheduler_config.tick = Duration::from_secs(3600);
+    let hub = testkit::spawn_test_hub_with(
+        pool.clone(),
+        TestHubOptions {
+            limits: limits.clone(),
+            go_usage_poll: Some(scheduler_config.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let owner = hub.installation.owner_id;
+    let legacy = machines::add(&pool, owner, "synthetic-unreported-worker").await?;
+    let poller = machines::add(&pool, owner, "synthetic-named-worker").await?;
+    let (old, caps) = connect(&hub, &legacy, Uuid::now_v7(), Uuid::now_v7(), &["pilot_v1"]).await;
+    assert!(
+        !caps
+            .iter()
+            .any(|cap| cap == CAPABILITY_GO_LEGACY_SUPPRESSION_V1)
+    );
+    let (mut direct, _) = connect(
+        &hub,
+        &poller,
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        &[
+            "pilot_v1",
+            CAPABILITY_GO_USAGE_POLL_V1,
+            CAPABILITY_GO_LEGACY_SUPPRESSION_V1,
+        ],
+    )
+    .await;
+    let scheduler = canterlot_hub::go_usage::GoUsageScheduler::new(
+        pool.clone(),
+        hub.registry.clone(),
+        std::sync::Arc::new(limits),
+        hub.installation.restore_generation,
+        scheduler_config,
+    );
+    let now = Utc::now();
+    designate(&pool, owner, "trial", poller.machine_id, now).await?;
+    scheduler.run_once(now).await?;
+    assert_eq!(direct.poll().await.account, "trial");
+
+    insert_named_lifecycle(&pool, owner, "unreported-go-account", poller.machine_id).await?;
+    designate(
+        &pool,
+        owner,
+        "unreported-go-account",
+        poller.machine_id,
+        now,
+    )
+    .await?;
+    scheduler.run_once(now).await?;
+    assert_eq!(outstanding(&pool, "unreported-go-account").await, None);
+    drop(old);
+    wait_connection_gone(&hub.registry, legacy.machine_id).await;
+    scheduler.run_once(now).await?;
+    assert_eq!(outstanding(&pool, "unreported-go-account").await, None);
+
+    drop(direct);
+    hub.shutdown.send(()).unwrap();
+    hub.join.await??;
+    Ok(())
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn stale_drain_writer_cannot_replace_current_challenge() -> TestResult {
+    use canterlot_hub::fault_injection::Point;
+    use canterlot_proto::limits::CAPABILITY_GO_LEGACY_SUPPRESSION_ACK_V1;
+
+    let pool = testkit::db().await;
+    let hub = testkit::spawn_test_hub_with(
+        pool.clone(),
+        TestHubOptions {
+            timers: HubTimers {
+                unavailable_after: Duration::ZERO,
+                dispatch_sweep: Duration::from_secs(3600),
+                ..HubTimers::default()
+            },
+            go_usage_poll: Some(config()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let owner = hub.installation.owner_id;
+    let machine = machines::add(&pool, owner, "synthetic-replaced-worker").await?;
+    insert_named_lifecycle(&pool, owner, "owner", machine.machine_id).await?;
+    let connection = Uuid::now_v7();
+    let journal = Uuid::now_v7();
+    let caps = [
+        "pilot_v1",
+        CAPABILITY_GO_LEGACY_SUPPRESSION_V1,
+        CAPABILITY_GO_LEGACY_SUPPRESSION_ACK_V1,
+    ];
+    let (mut old, _) = connect(&hub, &machine, connection, journal, &caps).await;
+    let paused = hub.faults.pause_next(Point::BeforeGoLegacyDrainSync);
+    announce_legacy_account(&old, "owner").await;
+    let release = timeout(WAIT, paused).await??;
+    let (mut current, _) = connect(&hub, &machine, connection, journal, &caps).await;
+    announce_legacy_account(&current, "owner").await;
+    let current_id = loop {
+        if let control_down::Msg::GoLegacyDrain(request) = current.next().await {
+            break Uuid::parse_str(&request.request_id)?;
+        }
+    };
+    release
+        .send(())
+        .expect("old stream is still inside drain sync");
+    while let Ok(Some(message)) = timeout(WAIT, old.stream.message()).await? {
+        assert!(
+            !matches!(message.msg, Some(control_down::Msg::GoLegacyDrain(_))),
+            "a replaced stream created a drain request"
+        );
+    }
+    let stored: Uuid = sqlx::query_scalar(
+        "select request_id from go_legacy_drain where owner_id=$1 and account='owner' and machine_id=$2",
+    ).bind(owner).bind(machine.machine_id).fetch_one(&pool).await?;
+    assert_eq!(stored, current_id);
+    drop(current);
+    hub.shutdown.send(()).unwrap();
+    hub.join.await??;
+    Ok(())
+}
+
+#[tokio::test]
 async fn named_poll_requires_current_drain_acknowledgment() -> TestResult {
     use canterlot_proto::{
         limits::CAPABILITY_GO_LEGACY_SUPPRESSION_ACK_V1,

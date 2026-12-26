@@ -17,6 +17,7 @@ pub enum Point {
     BeforeMediaChunk,
     BeforeMediaPublish,
     BeforeCommandSend,
+    BeforeGoLegacyDrainSync,
     BeforeCjCommit,
     BeforeSjCommit,
     BeforeAckSend,

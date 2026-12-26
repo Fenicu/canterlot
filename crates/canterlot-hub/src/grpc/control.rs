@@ -117,6 +117,11 @@ async fn legacy_suppression_if_changed(
 
     const NAMED: &str = "select activation_epoch from quota_pair_lifecycle
         where owner_id=$1 and provider='opencode' and account=$2 and mode='named'";
+    #[cfg(feature = "fault-injection")]
+    state
+        .faults
+        .pause(crate::fault_injection::Point::BeforeGoLegacyDrainSync)
+        .await;
     let sync = async {
         let named: Option<Option<Uuid>> = sqlx::query_scalar(NAMED)
             .bind(owner_id)

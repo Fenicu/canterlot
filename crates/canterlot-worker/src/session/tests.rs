@@ -2342,6 +2342,27 @@ mod legacy_go_suppression_tests {
             "direct source started before drain"
         );
 
+        let sibling = GoUsagePoll {
+            account: "sibling".into(),
+            ..poll.clone()
+        };
+        worker
+            .hub
+            .send(ControlDown {
+                msg: Some(control_down::Msg::GoUsagePoll(sibling.clone())),
+            })
+            .await;
+        let reply = next_direct_result(&mut worker.hub).await;
+        assert_poll_reply(&sibling, &reply);
+        assert_eq!(
+            reply.failure.expect("fake direct result").code,
+            GoUsagePollFailureCode::Unavailable as i32
+        );
+        assert_eq!(
+            started.try_recv(),
+            Ok(()),
+            "the sibling starts before legacy drain completes"
+        );
         drop(held);
         let ack = tokio::time::timeout(Duration::from_secs(5), async {
             loop {

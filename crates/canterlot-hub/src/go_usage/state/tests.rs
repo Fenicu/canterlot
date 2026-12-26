@@ -1611,7 +1611,7 @@ async fn provenance_migration_seals_legacy_attempts_and_rejects_downgrade(
     crate::db::MIGRATOR.run(&pool).await?;
     assert_eq!(
         crate::db::schema_newer_than(&pool, &old).await?,
-        Some(crate::db::SchemaNewer { from: 215, to: 213 })
+        Some(crate::db::SchemaNewer { from: 216, to: 213 })
     );
     assert!(matches!(
         old.run(&pool).await,
