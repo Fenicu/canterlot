@@ -46,7 +46,13 @@ impl Fixture {
     }
 
     async fn purge_turn(&self, turn: &TurnRegistration, canary: &str) -> TestResult {
-        purge_conversation(&self.pool, self.owner, turn.conversation_id, canary).await?;
+        purge_conversation(
+            &self.pool,
+            self.owner,
+            turn.conversation_id,
+            &format!("purge-workload-{}", Uuid::now_v7()),
+        )
+        .await?;
         assert_purged_clean(
             &self.pool,
             turn.conversation_id,
@@ -57,21 +63,34 @@ impl Fixture {
         .await
     }
 
-    fn workload_poll<'a>(&self, a: &'a Endpoint, start: i64) -> PollSnapshotSpec<'a> {
-        PollSnapshotSpec {
+    async fn workload_poll<'a>(
+        &self,
+        a: &'a Endpoint,
+        start: i64,
+    ) -> ValueResult<PollSnapshotSpec<'a>> {
+        let activated: DateTime<Utc> = sqlx::query_scalar(
+            "select activation_established_at from quota_pair_lifecycle
+              where owner_id=$1 and provider='opencode' and account=$2",
+        )
+        .bind(self.owner)
+        .bind(a.account)
+        .fetch_one(&self.pool)
+        .await?;
+        let time = |offset| activated + Duration::seconds(offset);
+        Ok(PollSnapshotSpec {
             owner: self.owner,
             machine: a.source.machine_id,
             account: a.account,
             set_source: None,
-            started_at: at(start),
-            deadline: at(start + 60),
-            fetched_at: at(start + 1),
-            received_at: at(start + 2),
-            next_due_at: at(start + 3),
-            resets: [at(10_000), at(300_000), at(1_000_000)],
+            started_at: time(start),
+            deadline: time(start + 60),
+            fetched_at: time(start + 1),
+            received_at: time(start + 2),
+            next_due_at: time(start + 3),
+            resets: [time(10_000), time(300_000), time(1_000_000)],
             percents: [32, 42, 22],
             statuses: [WindowStatus::Ok; 3],
-        }
+        })
     }
 
     async fn completed(&self) -> ValueResult<Vec<CompletedCohort>> {
@@ -135,7 +154,7 @@ async fn workload_poll_order(pool: PgPool, reverse: bool) -> TestResult {
     assert!(pin.is_some() && cutoff.is_some());
     assert_ne!(cutoff, fixture.saved(before).await?.unwrap().2);
     assert!(fixture.settle(before, true).await?.advanced_completion());
-    let spec = fixture.workload_poll(&a, 20);
+    let spec = fixture.workload_poll(&a, 20).await?;
     let poll = start_poll_snapshot(&fixture.pool, &spec, fixture.restore).await?;
     assert_eq!(poll.completion_boundary, 1);
     assert!(fixture.settle(during, false).await?.advanced_completion());
@@ -159,6 +178,17 @@ async fn workload_poll_order(pool: PgPool, reverse: bool) -> TestResult {
         2
     );
     record_poll_snapshot(&fixture.pool, &spec, fixture.restore, &poll).await?;
+    let mut conn = fixture.pool.acquire().await?;
+    assert!(
+        go_usage::has_current_named_provenance_in_tx(
+            &mut conn,
+            fixture.owner,
+            a.account,
+            poll.request.attempt
+        )
+        .await?,
+        "the poll must prove the current named source"
+    );
     let remaining = fixture.completed().await?;
     assert_eq!(remaining.iter().map(|row| row.3).sum::<i64>(), 1);
     assert_eq!(
@@ -189,7 +219,7 @@ async fn workload_purge_groups_equal_assignment_cutoffs() -> TestResult {
     ));
     fixture.purge_turn(&a1, "private-archive-a1").await?;
     fixture.purge_turn(&a3, "private-archive-a3").await?;
-    let spec = fixture.workload_poll(&a, 20);
+    let spec = fixture.workload_poll(&a, 20).await?;
     publish_poll_snapshot_with_restore(&fixture.pool, &spec, fixture.restore).await?;
     let archived = fixture.archived().await?;
     assert_eq!(archived.iter().map(|row| row.3).sum::<i64>(), 3);
