@@ -720,3 +720,40 @@ async fn rights_given_to_unpolled_replacement_do_not_survive_its_disappearance()
     ));
     Ok(())
 }
+
+#[tokio::test]
+async fn clearing_conflict_elsewhere_does_not_confirm_stored_replacement() -> TestResult {
+    let s = scenario().await?;
+    let shadow = Source::fresh(ACCOUNT);
+    let replacement = Source::fresh(ACCOUNT);
+    s.report(s.other, &[INDEPENDENT], &[s.independent, shadow], 9)
+        .await?;
+    s.report(s.primary, &[ACCOUNT], &[replacement], 10).await?;
+    s.report(s.other, &[INDEPENDENT, ACCOUNT], &[s.independent], 11)
+        .await?;
+    s.snapshot_reject(ORIGINAL, SnapshotReject::SourceMissing)
+        .await?;
+    let rights = crate::go_policy::load_account_permissions_in_tx(
+        &mut *s.pool.acquire().await?,
+        s.owner,
+        ACCOUNT,
+    )
+    .await?;
+    assert_eq!(
+        (
+            rights.auto_enabled,
+            rights.delegates_allowed,
+            rights.revision
+        ),
+        (true, true, 1)
+    );
+    s.report(s.primary, &[ACCOUNT], &[replacement], 12).await?;
+    s.poll(s.primary, replacement, 13, 84).await?;
+    assert!(matches!(
+        s.save_rights(ACCOUNT, true, 1).await,
+        Err(go_sources::GoSourcesError::RevisionConflict(2))
+    ));
+    s.submit_probe(s.other, s.independent, DELEGATE, AccountIntent::Auto)
+        .await?;
+    Ok(())
+}

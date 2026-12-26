@@ -1885,6 +1885,11 @@ pub async fn reconcile_declared_sources_in_tx(
             if let Some((previous, candidate)) = previous_profile.zip(desired.or(existing_source))
                 && previous != candidate.profile_id
             {
+                // Исчезновение конфликта на другой машине не подтверждает
+                // сохранённое объявление о замене на штатном опросчике.
+                if desired.is_some_and(|source| source.machine_id != machine_id) {
+                    continue;
+                }
                 replacements.push(account.clone());
             }
         }
