@@ -39,8 +39,7 @@
 	type TimerAction = 'arm' | 'cancel';
 	type TimerContext = {
 		chat: ChatStore;
-		armEpoch: number | null;
-		cancelEpoch: number;
+		epoch: number;
 	};
 	type TimerError = {
 		context: TimerContext;
@@ -53,28 +52,25 @@
 	const armError = $derived(visibleTimerError('arm'));
 	const cancelError = $derived(visibleTimerError('cancel'));
 
-	function matchesTimerContext(context: TimerContext): boolean {
-		return context.chat === chat &&
-			context.cancelEpoch === chat.autoResumeEpoch.cancel &&
-			(context.armEpoch === null || context.armEpoch === chat.autoResumeEpoch.arm);
+	function matchesTimerContext(action: TimerAction, context: TimerContext): boolean {
+		return context.chat === chat && context.epoch === chat.autoResumeEpoch[action];
 	}
 
 	function visibleTimerError(action: TimerAction): TimerError | undefined {
 		const error = timerErrors[action];
-		return error && matchesTimerContext(error.context) ? error : undefined;
+		return error && matchesTimerContext(action, error.context) ? error : undefined;
 	}
 
 	async function handleTimer(action: TimerAction, cardKey: string) {
 		const context: TimerContext = {
 			chat,
-			armEpoch: action === 'arm' ? chat.autoResumeEpoch.arm : null,
-			cancelEpoch: chat.autoResumeEpoch.cancel
+			epoch: chat.autoResumeEpoch[action]
 		};
 		try {
 			await (action === 'arm' ? resumeAtReset(chat.id) : cancelResumeAtReset(chat.id));
-			if (matchesTimerContext(context)) delete timerErrors[action];
+			if (matchesTimerContext(action, context)) delete timerErrors[action];
 		} catch (err) {
-			if (!matchesTimerContext(context)) return;
+			if (!matchesTimerContext(action, context)) return;
 			const unconfirmed = err instanceof NetworkError;
 			const message = unconfirmed
 				? action === 'arm'
