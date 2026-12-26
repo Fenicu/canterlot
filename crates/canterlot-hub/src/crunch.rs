@@ -5164,7 +5164,13 @@ pub(crate) async fn handle_prepared_wake_in_tx(
     .fetch_one(&mut *conn)
     .await?;
     // Одноразовое продолжение по паузе лимита идёт тем же путём, что и «кранч».
-    let resume_allowed = crunch || payload.one_shot;
+    let protected =
+        crate::quota_lifecycle::manual_pi_pause_keys_in_tx(conn, id, &queue.pause_reasons.0)
+            .await?;
+    // Старое пробуждение может снять своё подтверждённое удержание, но ручная
+    // пауза запрещает ему создавать ввод или новое намерение продолжить.
+    let resume_allowed = (crunch || payload.one_shot)
+        && !crate::quota_lifecycle::has_legacy_manual_pi_pause(&queue.pause_reasons.0, &protected);
     let named_conversation = named && pair.named_chat;
     let mut deferred_hold = false;
     if payload.verified {
@@ -7172,6 +7178,11 @@ async fn resume_at_reset_in_tx(
         pauses.as_ref().map_or(&[], |pauses| pauses.0.as_slice()),
     )
     .await?;
+    if pauses.as_ref().is_some_and(|pauses| {
+        crate::quota_lifecycle::has_legacy_manual_pi_pause(&pauses.0, &protected)
+    }) {
+        return Err(CrunchError::InvalidState);
+    }
     let pause_before = pauses.and_then(|p| {
         p.0.into_iter().find(|reason| {
             if crate::quota_lifecycle::is_manual_pi_pause(reason, &protected) {
@@ -7331,13 +7342,12 @@ async fn resume_at_reset_in_tx(
     else {
         return Err(CrunchError::InvalidState);
     };
-    let protected = crate::quota_lifecycle::manual_pi_pause_keys_in_tx(
-        &mut *conn,
-        id,
-        std::slice::from_ref(&pause_reason),
-    )
-    .await?;
-    if crate::quota_lifecycle::is_manual_pi_pause(&pause_reason, &protected) {
+    let protected =
+        crate::quota_lifecycle::manual_pi_pause_keys_in_tx(&mut *conn, id, &queue.pause_reasons.0)
+            .await?;
+    if crate::quota_lifecycle::is_manual_pi_pause(&pause_reason, &protected)
+        || crate::quota_lifecycle::has_legacy_manual_pi_pause(&queue.pause_reasons.0, &protected)
+    {
         return Err(CrunchError::InvalidState);
     }
     if expected_subscription.is_some()

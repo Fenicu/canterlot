@@ -1629,6 +1629,15 @@ fn manual_pi_pause_key(pause: &crate::model::PauseReason) -> Option<(&str, &str,
             unmetered: false,
             model: Some(model),
         } if provider == GO_SUBSCRIPTION => Some((account, window, model)),
+        // Локальный отказ старого Pi не записывает модель или метку подписки.
+        crate::model::PauseReason::LimitReached {
+            provider: Some(provider),
+            account,
+            window: Some(window),
+            resets_at: None,
+            unmetered: false,
+            model: None,
+        } if provider == "pi" => Some((account, window, "")),
         _ => None,
     }
 }
@@ -1660,6 +1669,16 @@ pub(crate) fn is_manual_pi_pause(
         keys.iter().any(|(tag_account, tag_window, tag_model)| {
             tag_account == account && tag_window == window && tag_model == model
         })
+    })
+}
+
+pub(crate) fn has_legacy_manual_pi_pause(
+    pauses: &[crate::model::PauseReason],
+    keys: &[(String, String, String)],
+) -> bool {
+    pauses.iter().any(|pause| {
+        manual_pi_pause_key(pause).is_some_and(|(_, _, model)| model.is_empty())
+            && is_manual_pi_pause(pause, keys)
     })
 }
 
