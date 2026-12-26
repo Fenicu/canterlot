@@ -7,7 +7,10 @@
 //! пары и состояние опроса до очереди и назначения. Удаление под очередью
 //! не захватывает исторические пары.
 
+pub(crate) mod history;
 mod purged;
+
+pub use history::turn_workload_in_tx;
 
 pub(crate) use purged::archive_purged_workload_in_tx;
 
@@ -938,70 +941,6 @@ async fn complete_turn_with_source_in_tx(
             })
         }
     }
-}
-
-/// Счётчики нагрузки пары по различимым ходам. Завершённые платные ходы ждут
-/// отражения, пока их `completion_seq` больше покрытой границы успешного снимка;
-/// отменённые до передачи и завершённые бесплатные не занимают слот.
-pub async fn turn_workload_in_tx(
-    conn: &mut PgConnection,
-    owner_id: Uuid,
-    pair: &QuotaPair,
-) -> Result<TurnWorkload, sqlx::Error> {
-    if owner_id.is_nil() || pair.validate().is_err() {
-        return Err(sqlx::Error::InvalidArgument(
-            "invalid turn workload pair".into(),
-        ));
-    }
-    // Читаем живые назначения, перенос и границы опроса из одного снимка.
-    // Перенесённый ход добавляет единицу платной нагрузки и помечен как
-    // неопределённый. Покрытие опроса применяется только к завершённым ходам.
-    // Готовность профиля не доказывает смену подписки на прежней метке.
-    // Совпавший UUID сохраняет нагрузку и при смене метки.
-    let row: (i64, i64, i64, i64, i64) = sqlx::query_as(
-        "with poll as (
-            select source_profile_id
-              from go_usage_poll_state
-             where owner_id=$1 and provider=$2 and account=$3
-         ), live as (
-            select count(*) filter (
-                     where billing='paid' and state in ('assigned','active','uncertain')
-                   ) as paid,
-                   count(*) filter (
-                     where billing='free' and state in ('assigned','active','uncertain')
-                   ) as free,
-                   count(*) filter (where billing='paid' and state='uncertain') as uncertain
-              from quota_turn_assignments
-             where owner_id=$1 and subscription=$2 and account=$3
-         ), purged as (
-            select coalesce(sum(a.unresolved_paid),0)::bigint as paid
-              from go_purged_paid_workload a
-              left join poll p on true
-             where a.owner_id=$1 and a.subscription=$2
-               and (a.account=$3 or a.source_profile_id=p.source_profile_id)
-         )
-         select live.paid, live.free, live.uncertain, purged.paid,
-                (select coalesce(sum(outstanding_paid),0)::bigint
-                   from go_completed_paid_workload
-                  where owner_id=$1 and provider=$2 and account=$3)
-           from live cross join purged",
-    )
-    .bind(owner_id)
-    .bind(&pair.subscription)
-    .bind(&pair.account)
-    .fetch_one(&mut *conn)
-    .await?;
-    let purged_paid = u64::try_from(row.3).unwrap_or(u64::MAX);
-    Ok(TurnWorkload {
-        active_paid: u64::try_from(row.0)
-            .unwrap_or(u64::MAX)
-            .saturating_add(purged_paid),
-        awaiting_reflection_paid: u64::try_from(row.4).unwrap_or(0),
-        free: u64::try_from(row.1).unwrap_or(u64::MAX),
-        uncertain_paid: u64::try_from(row.2)
-            .unwrap_or(u64::MAX)
-            .saturating_add(purged_paid),
-    })
 }
 
 /// Заранее взять строку состояния 0202 в утверждённом порядке после строки пары
