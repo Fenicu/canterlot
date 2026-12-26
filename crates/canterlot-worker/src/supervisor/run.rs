@@ -12,7 +12,6 @@ use std::{
 };
 
 use canterlot_proto::{
-    go_native_execution as native,
     goals::{GoalAction, GoalState},
     limits::{
         BLOCK_FINAL_INLINE_MAX_BYTES, IPC_CAP_GO_EXECUTION_V1, IPC_CAP_GO_NATIVE_EXECUTION_V1,
@@ -190,6 +189,27 @@ enum InputState {
     Withdrawn,
 }
 
+struct CommittedInput {
+    transmission: Transmission,
+    direct_owner_input: bool,
+    merge_branches: Vec<String>,
+    late_facts: Option<super::evidence::TransmittedFacts>,
+    binding: TransmissionBinding,
+}
+
+enum TransmissionBinding {
+    Ordinary,
+    Managed {
+        proposed: Option<canterlot_proto::worker::v1::GoExecutionBinding>,
+        switching: bool,
+    },
+    Native {
+        proposed: Box<GoNativeExecutionBinding>,
+        switching: bool,
+        attachments: NativeAttachments,
+    },
+}
+
 struct Input {
     state: InputState,
     text: String,
@@ -203,7 +223,7 @@ struct Input {
     /// Предложенная привязка именованного ввода; действующей становится только
     /// после подтверждения приёма, а не при постановке в очередь.
     native_binding: Option<GoNativeExecutionBinding>,
-    native_attachments: Option<NativeAttachments>,
+    native_steer: bool,
     go_binding: Option<canterlot_proto::worker::v1::GoExecutionBinding>,
 }
 
@@ -455,6 +475,13 @@ fn checksum(text: &str) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+fn input_with_fork_workdir_note(workdir: Option<&Path>, text: &str) -> String {
+    let workdir = workdir.map(Path::to_string_lossy).unwrap_or_default();
+    format!(
+        "[canterlot] This branch runs in a new working copy at {workdir}. Paths in the inherited history refer to the original copy.\n\n{text}"
+    )
 }
 
 fn snake<T: serde::Serialize>(value: &T) -> String {
@@ -1213,6 +1240,21 @@ impl Supervisor {
                 event = adapter_event(&mut self.adapter, self.adapter_exited || matches!(self.lifecycle, Lifecycle::Draining { .. })) => {
                     self.on_adapter_events(event).await
                 },
+                result = native_input_readiness::native_input_prepared(&mut self.input_readiness) => {
+                    // Уже ожидающие события получают своё место перед решением о передаче.
+                    if !self.adapter_exited && !matches!(self.lifecycle, Lifecycle::Draining { .. })
+                        && let Some(event) = ready_adapter_event(&mut self.adapter).await
+                    {
+                        let handled = self.on_adapter_events(event).await;
+                        self.survive_storage_failure(handled)?;
+                    }
+                    for _ in 0..control_rx.len() {
+                        let Ok(control) = control_rx.try_recv() else { break };
+                        let handled = self.on_control(control).await;
+                        self.survive_storage_failure(handled)?;
+                    }
+                    self.on_native_input_prepared(result).await
+                }
                 result = close_result(&mut self.closing) => {
                     self.closing = None;
                     self.adapter = result.ok();
@@ -1574,21 +1616,36 @@ impl Supervisor {
             return Ok(());
         }
         // Проверка готовности не проходит через ограничения очереди и не пишет SJ.
-        if let down::Msg::GoNativeInputProbe(probe) = message {
-            self.on_native_input_probe(id, probe);
-            return Ok(());
+        match message {
+            down::Msg::GoNativeInputProbe(probe) => {
+                self.on_native_input_probe(id, probe);
+                return Ok(());
+            }
+            down::Msg::GoNativeInputDelivery(delivery) => {
+                self.on_native_input_delivery(id, delivery);
+                return Ok(());
+            }
+            _ => {}
         }
-        if matches!(
+        let native_steer = matches!(
             &message,
-            down::Msg::Cancel(_)
-                | down::Msg::Withdraw(_)
-                | down::Msg::Interrupt(_)
-                | down::Msg::Goal(_)
-                | down::Msg::DeliverDecision(_)
-                | down::Msg::GoNativeDeliver(_)
-                | down::Msg::GoNativeCompact(_)
-                | down::Msg::Stop(_)
-        ) {
+            down::Msg::GoNativeDeliver(frame)
+                if frame.deliver.as_ref().and_then(|deliver| deliver.command.as_ref()).is_some_and(|command| {
+                    matches!(&command.kind, Some(canterlot_proto::worker::v1::command::Kind::GoNativeSteer(_)))
+                })
+        );
+        if native_steer
+            || matches!(
+                &message,
+                down::Msg::Cancel(_)
+                    | down::Msg::Withdraw(_)
+                    | down::Msg::Interrupt(_)
+                    | down::Msg::Goal(_)
+                    | down::Msg::DeliverDecision(_)
+                    | down::Msg::GoNativeCompact(_)
+                    | down::Msg::Stop(_)
+            )
+        {
             // Операция может начать и закончить работу в пределах одного события.
             self.input_readiness.retire();
         }
@@ -1626,7 +1683,6 @@ impl Supervisor {
             match message {
                 down::Msg::Attach(_)
                 | down::Msg::Stop(_)
-                | down::Msg::GoNativeInputDelivery(_)
                 | down::Msg::ShipFrom(_)
                 | down::Msg::SjAck(_) => {}
                 message => {
@@ -3395,6 +3451,12 @@ impl Supervisor {
                 result: result.into(),
             })
         };
+        if matches!(
+            &command.kind,
+            Some(canterlot_proto::worker::v1::command::Kind::GoNativeInput(_))
+        ) {
+            return self.send(ack(command.command_id, command.dispatch_attempt, "invalid"));
+        }
         let parsed = Uuid::parse_str(&command.command_id).ok();
         let (Some(id), Some(text)) = (parsed, input_text(&command)) else {
             return self.send(ack(command.command_id, command.dispatch_attempt, "invalid"));
@@ -3413,10 +3475,6 @@ impl Supervisor {
                 input.direct_owner_input
             }
             Some(canterlot_proto::worker::v1::command::Kind::GoInput(go)) => go
-                .input
-                .as_ref()
-                .is_some_and(|input| input.direct_owner_input),
-            Some(canterlot_proto::worker::v1::command::Kind::GoNativeInput(go)) => go
                 .input
                 .as_ref()
                 .is_some_and(|input| input.direct_owner_input),
@@ -3454,7 +3512,7 @@ impl Supervisor {
                     merge_branches: Vec::new(),
                     direct_owner_input: false,
                     native_binding: None,
-                    native_attachments: None,
+                    native_steer: false,
                     go_binding: None,
                 },
             );
@@ -3479,19 +3537,8 @@ impl Supervisor {
                     settings,
                     merge_branches,
                     direct_owner_input,
-                    native_binding: match &command.kind {
-                        Some(canterlot_proto::worker::v1::command::Kind::GoNativeInput(go)) => {
-                            go.binding.clone()
-                        }
-                        _ => None,
-                    },
-                    native_attachments: match &command.kind {
-                        Some(canterlot_proto::worker::v1::command::Kind::GoNativeInput(go)) => go
-                            .input
-                            .as_ref()
-                            .map(|input| NativeAttachments::new(&self.exec_dir, &input.content)),
-                        _ => None,
-                    },
+                    native_binding: None,
+                    native_steer: false,
                     go_binding: proposed_go_binding,
                 },
             );
@@ -3638,7 +3685,7 @@ impl Supervisor {
                 merge_branches: Vec::new(),
                 direct_owner_input: false,
                 native_binding: None,
-                native_attachments: None,
+                native_steer,
                 go_binding: None,
             },
         );
@@ -3809,7 +3856,7 @@ impl Supervisor {
                     merge_branches: Vec::new(),
                     direct_owner_input: false,
                     native_binding: None,
-                    native_attachments: None,
+                    native_steer: false,
                     go_binding: None,
                 },
             );
@@ -3851,7 +3898,7 @@ impl Supervisor {
                         merge_branches: Vec::new(),
                         direct_owner_input: false,
                         native_binding: None,
-                        native_attachments: None,
+                        native_steer: false,
                         go_binding: None,
                     },
                 );
@@ -3921,7 +3968,7 @@ impl Supervisor {
             || self.compaction_holds_input()
             || self.faults.gate_held(&self.exec_dir)
             || (self.go_start_binding.is_some() && self.go_switch_blocked)
-            || self.native_go.switching.is_some()
+            || self.native_go.selected
         {
             return Ok(());
         }
@@ -4009,37 +4056,6 @@ impl Supervisor {
                 }))?;
                 continue;
             }
-            let native_binding = input.native_binding.clone();
-            let native_config = self.native_go.config.clone();
-            let mut native_switch = false;
-            if self.native_go.selected {
-                let (Some(effective), Some(proposed), Some(config)) =
-                    (&self.native_go.effective, &native_binding, &native_config)
-                else {
-                    self.reject_native_input(key, "local_native_binding_invalid")?;
-                    continue;
-                };
-                let settings_model = input
-                    .settings
-                    .as_ref()
-                    .and_then(|settings| settings.model.as_deref());
-                if !native::valid_native_input_switch(effective, proposed, settings_model) {
-                    self.reject_native_input(key, "local_native_binding_invalid")?;
-                    continue;
-                }
-                native_switch = proposed != effective;
-                if proposed.model != effective.model
-                    && let Some(adapter) = self.adapter.as_mut()
-                    && let Err(reason) = adapter.authorize_go_switch(&proposed.model)
-                {
-                    self.reject_native_input(key, reason)?;
-                    continue;
-                }
-                if let Err(reason) = Self::recheck_native_binding(config.clone(), proposed).await {
-                    self.reject_native_input(key, reason)?;
-                    continue;
-                }
-            }
             let mut text = std::mem::take(&mut input.text);
             let mut transformed = false;
             // Ветка работает в новой рабочей копии, а унаследованная история называет
@@ -4047,14 +4063,7 @@ impl Supervisor {
             if self.fork_workdir_note {
                 transformed = true;
                 self.fork_workdir_note = false;
-                let workdir = self
-                    .workdir
-                    .as_deref()
-                    .map(|path| path.to_string_lossy())
-                    .unwrap_or_default();
-                text = format!(
-                    "[canterlot] This branch runs in a new working copy at {workdir}. Paths in the inherited history refer to the original copy.\n\n{text}"
-                );
+                text = input_with_fork_workdir_note(self.workdir.as_deref(), &text);
             }
             let direct_owner_input = input.direct_owner_input;
             let transmission = Transmission {
@@ -4064,13 +4073,6 @@ impl Supervisor {
                 files: std::mem::take(&mut input.files),
                 settings: input.settings.take(),
             };
-            let attachments = input.native_attachments.take();
-            if let Some(attachments) = &attachments
-                && let Err(reason) = attachments.verify(&transmission.files).await
-            {
-                self.reject_native_input(key, reason)?;
-                continue;
-            }
             // Снимок именно переданного представления захватывается сейчас,
             // пока текст ещё целый, но записывается только после принятого
             // исхода передачи ниже: отклонённый или неподтверждённый ввод
@@ -4111,109 +4113,145 @@ impl Supervisor {
                 }))?;
                 continue;
             }
-            if let (Some(binding), Some(config)) = (&native_binding, native_config)
-                && let Err(reason) = Self::recheck_native_binding(config, binding).await
-            {
-                self.reject_native_input(key, reason)?;
-                continue;
-            }
             input.state = InputState::Transmitting;
             self.transmitted.insert(key.0);
             self.suggestion_turn = None;
             self.turn_started = Some(Instant::now());
-            self.sj
-                .intent(Body::TransmissionStarted(InputTransmissionStarted {
-                    command_id: key.0.to_string(),
-                    dispatch_attempt: key.1,
-                    machine_time_ms: now_ms(),
-                }))?;
-            // Рецепт форка ветки расходуется первым же намерением передачи: даже если
-            // байты не ушли, доказать это нельзя, а повторный форк источника исполнил бы
-            // ввод дважды. Перезапуск CLI продолжит родную сессию ребёнка.
-            if let Some(adapter) = self.adapter.as_mut() {
-                adapter.retire_fork_recipe();
-            }
-            // Передача может ждать доказательства от CLI секундами: хаб узнаёт о ней сразу.
-            // Отказ журнала здесь выходит наружу до передачи: начавшаяся остановка не должна
-            // открывать новый ход.
-            self.pump_shipping()?;
-            self.faults.abort_at("before_first_byte");
-            self.ready = false;
-            self.aborting_turn = false;
-            // Новый ход: выход процесса после него — уже не остановка пользователем.
-            self.interrupted = false;
-            self.active_turn = Some(key.0);
-            self.turn_merge_branches = merge_branches;
-            let Some(adapter) = self.adapter.as_mut() else {
-                break;
-            };
-            adapter.set_direct_owner_input(key.0, direct_owner_input);
-            let outcome = match &attachments {
-                Some(attachments) => {
-                    adapter
-                        .transmit_native(&transmission, attachments, &*self.containment)
-                        .await
+            self.journal_input_intent(key)?;
+            let binding = if self.go_start_binding.is_some() {
+                TransmissionBinding::Managed {
+                    proposed: proposed_go_binding,
+                    switching: is_go_switch,
                 }
-                None => adapter.transmit(&transmission, &*self.containment).await,
+            } else {
+                TransmissionBinding::Ordinary
             };
-            match outcome {
-                TransmitOutcome::Accepted(_) => {
-                    self.faults.abort_at("after_accepted_before_record");
-                    if let Some(input) = self.inputs.get_mut(&key) {
-                        input.accepted = true;
-                    }
-                    if let Some(proposed) = proposed_go_binding.clone()
-                        && self.go_start_binding.is_some()
-                    {
+            self.transmit_committed_input(CommittedInput {
+                transmission,
+                direct_owner_input,
+                merge_branches,
+                late_facts,
+                binding,
+            })
+            .await?;
+            break;
+        }
+        Ok(())
+    }
+
+    fn journal_input_intent(&mut self, key: (Uuid, u32)) -> Result<(), SupervisorError> {
+        self.sj
+            .intent(Body::TransmissionStarted(InputTransmissionStarted {
+                command_id: key.0.to_string(),
+                dispatch_attempt: key.1,
+                machine_time_ms: now_ms(),
+            }))
+    }
+
+    async fn transmit_committed_input(
+        &mut self,
+        input: CommittedInput,
+    ) -> Result<(), SupervisorError> {
+        let CommittedInput {
+            transmission,
+            direct_owner_input,
+            merge_branches,
+            late_facts,
+            binding,
+        } = input;
+        let key = (transmission.command_id, transmission.attempt);
+        // Только записанное намерение расходует рецепт. При отказе SJ до CLI не доходим.
+        if let Some(adapter) = self.adapter.as_mut() {
+            adapter.retire_fork_recipe();
+        }
+        self.pump_shipping()?;
+        self.faults.abort_at("before_first_byte");
+        if matches!(&binding, TransmissionBinding::Native { .. }) {
+            self.send_native_input_ack(key, "accepted_for_gate");
+        }
+        self.ready = false;
+        self.aborting_turn = false;
+        self.interrupted = false;
+        self.active_turn = Some(key.0);
+        self.turn_merge_branches = merge_branches;
+        let Some(adapter) = self.adapter.as_mut() else {
+            return Ok(());
+        };
+        adapter.set_direct_owner_input(key.0, direct_owner_input);
+        let outcome = match &binding {
+            TransmissionBinding::Native { attachments, .. } => {
+                adapter
+                    .transmit_native(&transmission, attachments, &*self.containment)
+                    .await
+            }
+            _ => adapter.transmit(&transmission, &*self.containment).await,
+        };
+        match outcome {
+            TransmitOutcome::Accepted(_) => {
+                self.faults.abort_at("after_accepted_before_record");
+                if let Some(input) = self.inputs.get_mut(&key) {
+                    input.accepted = true;
+                }
+                match binding {
+                    TransmissionBinding::Managed {
+                        proposed: Some(proposed),
+                        ..
+                    } => {
                         self.go_effective_binding = Some(proposed);
                         self.go_switch_blocked = false;
                     }
-                    if let Some(binding) = native_binding {
-                        self.native_go.effective = Some(binding);
+                    TransmissionBinding::Native { proposed, .. } => {
+                        self.native_go.effective = Some(*proposed);
                     }
-                    self.record_late_transmitted(key, late_facts);
-                    let accepted = self.input_accepted(key.0.to_string(), key.1);
-                    self.record(Body::InputAccepted(accepted))?;
+                    _ => {}
                 }
-                TransmitOutcome::Rejected(reason) => {
-                    self.record(Body::InputRejected(InputRejected {
-                        command_id: key.0.to_string(),
-                        dispatch_attempt: key.1,
-                        reason: journal_rejection(&reason),
-                    }))?;
-                    if let Some(input) = self.inputs.get_mut(&key) {
-                        input.state = InputState::Done;
-                    }
-                    self.active_turn = None;
-                    self.ready = true;
-                }
-                TransmitOutcome::Transmitting => {
-                    // CLI держит сообщение в очереди за своим ходом: это обычная передача,
-                    // а не неподтверждённый приём. Ход ввода занят, доказательство придёт
-                    // событием; не придёт к концу хода — срок простоя назовёт приём
-                    // неподтверждённым, как у вливания.
-                    if native_switch {
-                        self.native_go.switching = Some(key);
-                    }
-                    self.record_late_transmitted(key, late_facts);
-                    self.pending_steers.insert(key, None);
-                }
-                TransmitOutcome::Undetermined => {
-                    if is_go_switch {
-                        self.go_switch_blocked = true;
-                    }
-                    if native_switch {
-                        self.native_go.switching = Some(key);
-                    }
-                    self.record(Body::AcceptanceUnconfirmed(InputAcceptanceUnconfirmed {
-                        command_id: key.0.to_string(),
-                        dispatch_attempt: key.1,
-                        reason: "undetermined".into(),
-                    }))?;
-                    self.reported.insert((key.0, key.1, "unconfirmed"));
-                }
+                self.record_late_transmitted(key, late_facts);
+                let accepted = self.input_accepted(key.0.to_string(), key.1);
+                self.record(Body::InputAccepted(accepted))?;
             }
-            break;
+            TransmitOutcome::Rejected(reason) => {
+                self.record(Body::InputRejected(InputRejected {
+                    command_id: key.0.to_string(),
+                    dispatch_attempt: key.1,
+                    reason: journal_rejection(&reason),
+                }))?;
+                if let Some(input) = self.inputs.get_mut(&key) {
+                    input.state = InputState::Done;
+                }
+                self.active_turn = None;
+                self.ready = true;
+            }
+            TransmitOutcome::Transmitting => {
+                // Пока CLI держит ввод за своим ходом, ждём событие принятия.
+                if matches!(
+                    binding,
+                    TransmissionBinding::Native {
+                        switching: true,
+                        ..
+                    }
+                ) {
+                    self.native_go.switching = Some(key);
+                }
+                self.record_late_transmitted(key, late_facts);
+                self.pending_steers.insert(key, None);
+            }
+            TransmitOutcome::Undetermined => {
+                match binding {
+                    TransmissionBinding::Managed {
+                        switching: true, ..
+                    } => self.go_switch_blocked = true,
+                    TransmissionBinding::Native {
+                        switching: true, ..
+                    } => self.native_go.switching = Some(key),
+                    _ => {}
+                }
+                self.record(Body::AcceptanceUnconfirmed(InputAcceptanceUnconfirmed {
+                    command_id: key.0.to_string(),
+                    dispatch_attempt: key.1,
+                    reason: "undetermined".into(),
+                }))?;
+                self.reported.insert((key.0, key.1, "unconfirmed"));
+            }
         }
         Ok(())
     }
@@ -4718,6 +4756,11 @@ impl Supervisor {
                         .and_then(|input| input.go_binding.clone());
                     if let Some(input) = self.inputs.get_mut(&key) {
                         input.accepted = true;
+                        // У нативного вливания не будет собственного RunFinished. Основной
+                        // ввод тоже может ждать доказательство, но его ход ещё продолжается.
+                        if input.native_steer {
+                            input.state = InputState::Done;
+                        }
                         if let Some(binding) = input.native_binding.clone() {
                             self.native_go.effective = Some(binding);
                             if self.native_go.switching == Some(key) {
@@ -6387,6 +6430,8 @@ mod tests {
         /// Прямой ввод вернётся адаптером как `Undetermined`: доказательство придёт позже событием.
         transmit_undetermined: bool,
         /// Адаптер держит переданный ввод за ходом CLI: доказательство придёт позже.
+        native_input_epoch: u64,
+        native_input_recovering: bool,
         transmit_queued: bool,
         decision_undetermined: bool,
         /// Запросы, по которым адаптер вернёт `Undetermined`, не трогая общий флаг.
@@ -6436,6 +6481,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Adapter for StubAdapter {
+        fn native_input_ready_epoch(&self) -> Option<u64> {
+            let state = self.state.lock().unwrap();
+            (!state.native_input_recovering).then_some(state.native_input_epoch)
+        }
+
         fn holds_input_during_compaction(&self) -> bool {
             self.hold_compaction
         }
@@ -7689,7 +7739,7 @@ mod tests {
                 merge_branches: Vec::new(),
                 direct_owner_input: false,
                 native_binding: None,
-                native_attachments: None,
+                native_steer: false,
                 go_binding: None,
             },
         );
@@ -9697,7 +9747,7 @@ mod tests {
                 merge_branches: Vec::new(),
                 direct_owner_input: false,
                 native_binding: None,
-                native_attachments: None,
+                native_steer: false,
                 go_binding: None,
             },
         );
@@ -9776,7 +9826,7 @@ mod tests {
                 merge_branches: Vec::new(),
                 direct_owner_input: false,
                 native_binding: None,
-                native_attachments: None,
+                native_steer: false,
                 go_binding: None,
             },
         );

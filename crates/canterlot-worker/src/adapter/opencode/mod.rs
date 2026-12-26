@@ -1026,6 +1026,11 @@ pub struct OpenCodeAdapter {
     steer_pending: HashSet<Uuid>,
     shells: Option<ShellList>,
     resync: Option<Resync>,
+    native_input_epoch: u64,
+    /// Сервер может выполнять ход, ещё не приписанный команде супервизора.
+    native_observed_running: bool,
+    /// Оборванный хвост, потерянный ввод или незакрытые запросы требуют новой сверки.
+    native_unsettled_projection: bool,
     /// Вызовы, чей результат ещё не пришёл: пометка «Разрешено правилами CLI» ставится
     /// на результат, а начало уходит сразу по готовности входа — иначе скорость врёт.
     /// Ключ — блок вызова, значение — пара для `cli_mark`.
@@ -1174,6 +1179,9 @@ impl OpenCodeAdapter {
             steer_pending: HashSet::new(),
             shells: None,
             resync: None,
+            native_input_epoch: 0,
+            native_observed_running: false,
+            native_unsettled_projection: false,
             pending_marks: HashMap::new(),
             asked: HashSet::new(),
             requests: Requests::default(),
@@ -1527,6 +1535,10 @@ impl OpenCodeAdapter {
     }
 
     fn go_switch_idle(&self) -> bool {
+        self.input_session_idle() && !self.side
+    }
+
+    fn input_session_idle(&self) -> bool {
         !self.exited
             && self.exit.is_none()
             && self.stream.is_some()
@@ -1536,7 +1548,6 @@ impl OpenCodeAdapter {
             && !self.requests.has_open()
             && self.compaction.is_none()
             && self.resync.is_none()
-            && !self.side
     }
 
     fn go_settings_target(
@@ -3280,6 +3291,10 @@ impl OpenCodeAdapter {
     }
 
     fn on_run_started(&mut self) {
+        if self.native_go.is_some() {
+            self.native_input_epoch += 1;
+            self.native_observed_running = true;
+        }
         if self.delivery.active.is_some() {
             // Период начался раньше записи нашего ввода: начал его не ввод.
             self.delivery.foreign |= !self.delivery.enqueued;
@@ -3458,6 +3473,7 @@ impl OpenCodeAdapter {
     }
 
     fn on_run_ended(&mut self, outcome: RunOutcome) {
+        self.native_observed_running = false;
         self.pending_marks.clear();
         self.asked.clear();
         self.requests.drop_session(&self.session);
@@ -3786,6 +3802,17 @@ impl OpenCodeAdapter {
         {
             self.clear_settled();
         }
+        let projection_may_have_settled = self.native_unsettled_projection
+            && matches!(
+                &item,
+                Translated::RequestSettled(_)
+                    | Translated::InboxSeen {
+                        delivered: true,
+                        ..
+                    }
+                    | Translated::CompactionEnded { .. }
+                    | Translated::RunEnded(_)
+            );
         match item {
             Translated::Event(mut event) => {
                 // Пометка итога: запрос, если ему быть, приходит раньше конца вызова,
@@ -3870,6 +3897,9 @@ impl OpenCodeAdapter {
                     }
                 }
             }
+        }
+        if projection_may_have_settled {
+            self.start_resync(false);
         }
     }
 
@@ -3969,6 +3999,8 @@ impl OpenCodeAdapter {
 
     // Единственный путь сверки на живом сервере: потерянное приходит теми же обработчиками.
     fn apply_snapshot(&mut self, snapshot: Snapshot) {
+        // Обработчики истории не должны запустить следующую сверку старого снимка.
+        self.native_unsettled_projection = false;
         if snapshot.truncated {
             self.diagnostic("history_unreadable", false);
         }
@@ -4013,6 +4045,13 @@ impl OpenCodeAdapter {
                 summary: None,
             });
         }
+        if self.native_go.is_some() {
+            self.native_observed_running = snapshot.running;
+            self.native_unsettled_projection = snapshot.truncated
+                || !snapshot.inbox.is_empty()
+                || !snapshot.permissions.is_empty()
+                || !snapshot.forms.is_empty();
+        }
     }
 
     fn on_resynced(&mut self, done: Option<Resynced>) {
@@ -4036,6 +4075,9 @@ impl OpenCodeAdapter {
             self.stream = Some(stream);
         }
         self.apply_snapshot(done.snapshot);
+        if self.native_input_ready_epoch().is_some() {
+            self.awaiting_input();
+        }
     }
 
     fn start_resync(&mut self, reconnect: bool) {
@@ -4056,6 +4098,9 @@ impl OpenCodeAdapter {
         } else {
             tokio::spawn(reread(http, session, children))
         };
+        // Чтение может закончиться в одном опросе next_event. Старое предложение
+        // должно устареть и тогда, когда супервизор видел только два простоя.
+        self.native_input_epoch += 1;
         self.resync = Some(Resync { task });
     }
 
@@ -4164,6 +4209,12 @@ impl OpenCodeAdapter {
         }
         if !snapshot.inbox.is_empty() {
             self.resume_notice(STALE_INPUT_NOTICE.to_owned());
+        }
+        if self.native_go.is_some() {
+            self.native_observed_running = snapshot.running;
+            self.native_unsettled_projection = snapshot.truncated
+                || !snapshot.permissions.is_empty()
+                || !snapshot.forms.is_empty();
         }
         Ok(())
     }
@@ -5200,6 +5251,16 @@ impl Adapter for OpenCodeAdapter {
             Some(binding) => binding.allow_model(model),
             None => Err(go_profile::MODEL_DISALLOWED),
         }
+    }
+
+    fn native_input_ready_epoch(&self) -> Option<u64> {
+        (self.native_go.is_some()
+            && self.input_session_idle()
+            && !self.native_observed_running
+            && !self.native_unsettled_projection
+            && self.steer_pending.is_empty()
+            && self.settled_finish.is_none())
+        .then_some(self.native_input_epoch)
     }
 
     fn validate_transmission(&self, input: &Transmission) -> Result<(), &'static str> {

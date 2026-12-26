@@ -1,9 +1,26 @@
-use super::{InputState, Lifecycle, Supervisor, Uuid, up};
+use std::{
+    future::{Future, pending},
+    pin::Pin,
+};
+
+use super::native_go::fingerprint;
+use super::{
+    CommittedInput, Input, InputState, Lifecycle, LocalFile, NativeAttachments, Supervisor,
+    SupervisorError, Transmission, TransmissionBinding, Uuid, input_settings, input_text,
+    input_with_fork_workdir_note, up,
+};
 use canterlot_proto::{
-    go_native_input_readiness::{CAPABILITY_GO_NATIVE_INPUT_READY_V1, valid_probe, valid_reply},
+    go_native_execution::valid_native_input_switch,
+    go_native_input_readiness::{
+        CAPABILITY_GO_NATIVE_INPUT_READY_V1, valid_ipc_delivery, valid_probe, valid_reply,
+    },
     release::ReleaseGates,
-    worker::v1::{
-        GoNativeInputProbe, GoNativeInputReadinessReply, GoNativeInputReadinessStatus as Status,
+    worker::{
+        ipc::{DeliverAck, GoNativeInputDelivery},
+        v1::{
+            GoNativeExecutionBinding, GoNativeInputProbe, GoNativeInputReadinessReply,
+            GoNativeInputReadinessStatus as Status, command::Kind,
+        },
     },
 };
 
@@ -20,6 +37,9 @@ pub(super) struct InputReadiness {
     epoch: u64,
     offer: Option<Offer>,
     recovering: bool,
+    preparation: Option<Preparation>,
+    #[cfg(test)]
+    pub(super) before_verification: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
 struct Offer {
@@ -27,6 +47,30 @@ struct Offer {
     epoch: u64,
     correlation: GoNativeInputProbe,
     id: String,
+    adapter_epoch: u64,
+}
+
+struct Preparation {
+    offer: Offer,
+    digest: [u8; 32],
+    effective: GoNativeExecutionBinding,
+    verification: Pin<Box<dyn Future<Output = PreparationResult> + Send>>,
+}
+
+pub(super) type PreparationResult = Result<NativeInput, &'static str>;
+
+pub(super) struct NativeInput {
+    transmission: Transmission,
+    direct_owner_input: bool,
+    attachments: NativeAttachments,
+    binding: GoNativeExecutionBinding,
+}
+
+pub(super) async fn native_input_prepared(state: &mut InputReadiness) -> PreparationResult {
+    match &mut state.preparation {
+        Some(preparation) => preparation.verification.as_mut().await,
+        None => pending().await,
+    }
 }
 
 impl InputReadiness {
@@ -98,6 +142,10 @@ impl Supervisor {
             && !self.faults.gate_held(&self.exec_dir)
     }
 
+    fn native_input_adapter_epoch(&self) -> Option<u64> {
+        self.adapter.as_ref()?.native_input_ready_epoch()
+    }
+
     fn live_native_input_adapter(&self) -> bool {
         self.started.as_ref().is_some_and(|started| {
             crate::containment::stat(started.pid).is_ok_and(|process| {
@@ -107,8 +155,17 @@ impl Supervisor {
     }
 
     pub(super) fn retire_ineligible_input_offer(&mut self) {
-        if let Some(offer) = &self.input_readiness.offer
-            && (!self.readiness_attachment(offer.attachment) || !self.eligible_native_input())
+        let current = self.input_readiness.offer.as_ref().or_else(|| {
+            self.input_readiness
+                .preparation
+                .as_ref()
+                .map(|preparation| &preparation.offer)
+        });
+        if let Some(offer) = current
+            && offer.epoch == self.input_readiness.epoch
+            && (!self.readiness_attachment(offer.attachment)
+                || !self.eligible_native_input()
+                || self.native_input_adapter_epoch() != Some(offer.adapter_epoch))
         {
             self.input_readiness.retire();
         }
@@ -120,7 +177,10 @@ impl Supervisor {
         };
         self.native_go.has_frame(command)
             || self.transmitted.contains(&command)
-            || self.inputs.contains_key(&(command, probe.dispatch_attempt))
+            || self
+                .inputs
+                .keys()
+                .any(|(id, attempt)| *id == command && *attempt >= probe.dispatch_attempt)
             || self
                 .cancel_marks
                 .get(&command)
@@ -137,9 +197,14 @@ impl Supervisor {
             // Даже повтор того же запроса получает другое предложение.
             self.input_readiness.retire();
         }
+        let adapter_epoch = self.native_input_adapter_epoch();
         let status = if !scoped || self.obsolete_input_probe(&probe) {
             Status::ProbeStale
-        } else if self.eligible_native_input() && self.live_native_input_adapter() {
+        } else if adapter_epoch.is_some()
+            && self.input_readiness.preparation.is_none()
+            && self.eligible_native_input()
+            && self.live_native_input_adapter()
+        {
             Status::ProbeReady
         } else {
             Status::ProbeBusy
@@ -149,7 +214,7 @@ impl Supervisor {
             status: status as i32,
             offer_id: String::new(),
         };
-        if status == Status::ProbeReady {
+        if let (Status::ProbeReady, Some(adapter_epoch)) = (status, adapter_epoch) {
             reply.offer_id = Uuid::new_v4().to_string();
             if !valid_reply(&reply) {
                 return;
@@ -159,21 +224,19 @@ impl Supervisor {
                 epoch: self.input_readiness.epoch,
                 correlation: probe,
                 id: reply.offer_id.clone(),
+                adapter_epoch,
             });
         }
         // Между проверкой прикрепления и отправкой нет точки ожидания.
         self.send(up::Msg::GoNativeInputReadinessReply(reply));
     }
 
-    /// Проверка и погашение выполняются в цикле супервизора одним шагом.
-    /// Приём доставки ещё не подключён к этой операции.
-    #[allow(dead_code)]
-    pub(super) fn consume_native_input_offer(
+    fn take_native_input_offer(
         &mut self,
         id: u64,
         correlation: &GoNativeInputProbe,
         offer_id: &str,
-    ) -> bool {
+    ) -> Option<Offer> {
         self.retire_ineligible_input_offer();
         let exact = self.input_readiness.offer.as_ref().is_some_and(|offer| {
             offer.attachment == id
@@ -182,9 +245,242 @@ impl Supervisor {
                 && offer.id == offer_id
         });
         if !exact {
-            return false;
+            return None;
         }
-        self.input_readiness.retire();
-        !self.obsolete_input_probe(correlation) && self.live_native_input_adapter()
+        let offer = self.input_readiness.offer.take()?;
+        (!self.obsolete_input_probe(correlation) && self.live_native_input_adapter())
+            .then_some(offer)
+    }
+
+    #[cfg(test)]
+    pub(super) fn consume_native_input_offer(
+        &mut self,
+        id: u64,
+        correlation: &GoNativeInputProbe,
+        offer_id: &str,
+    ) -> bool {
+        self.take_native_input_offer(id, correlation, offer_id)
+            .is_some()
+    }
+
+    fn reply_stale_delivery(&mut self, correlation: GoNativeInputProbe, offer_id: String) {
+        self.send(up::Msg::GoNativeInputReadinessReply(
+            GoNativeInputReadinessReply {
+                correlation: Some(correlation),
+                status: Status::DeliveryStale as i32,
+                offer_id,
+            },
+        ));
+    }
+
+    pub(super) fn send_native_input_ack(&mut self, key: (Uuid, u32), result: &str) {
+        self.send(up::Msg::DeliverAck(DeliverAck {
+            command_id: key.0.to_string(),
+            dispatch_attempt: key.1,
+            result: result.into(),
+        }));
+    }
+
+    pub(super) fn on_native_input_delivery(&mut self, id: u64, wrapper: GoNativeInputDelivery) {
+        if !self.readiness_attachment(id) || !valid_ipc_delivery(&wrapper) {
+            return;
+        }
+        let correlation = wrapper.correlation.unwrap();
+        let frame = wrapper.delivery.unwrap();
+        let deliver = frame.deliver.as_ref().unwrap();
+        let command = deliver.command.as_ref().unwrap();
+        let Some(Kind::GoNativeInput(operation)) = &command.kind else {
+            return;
+        };
+        let input = operation.input.as_ref().unwrap();
+        if correlation.execution_id != self.spec.execution_id.to_string()
+            || correlation.execution_generation != self.spec.generation
+            || input.conversation_id != self.spec.conversation_id.to_string()
+        {
+            self.reply_stale_delivery(correlation, wrapper.offer_id);
+            return;
+        }
+        let key = (
+            Uuid::parse_str(&correlation.command_id).unwrap(),
+            correlation.dispatch_attempt,
+        );
+        let digest = fingerprint(&frame);
+        if let Some(previous) = self.native_go.frames.get(&key.0) {
+            self.send_native_input_ack(
+                key,
+                if *previous == digest {
+                    "duplicate"
+                } else {
+                    "invalid"
+                },
+            );
+            return;
+        }
+        if let Some(preparation) = &self.input_readiness.preparation
+            && preparation.offer.attachment == id
+            && preparation.offer.epoch == self.input_readiness.epoch
+            && preparation.offer.correlation == correlation
+            && preparation.offer.id == wrapper.offer_id
+        {
+            // Пока первая проверка идёт, повтор ждёт её исхода.
+            if preparation.digest != digest {
+                self.send_native_input_ack(key, "invalid");
+            }
+            return;
+        }
+        let Some(offer) = self.take_native_input_offer(id, &correlation, &wrapper.offer_id) else {
+            self.reply_stale_delivery(correlation, wrapper.offer_id);
+            return;
+        };
+        let (Some(effective), Some(config), Some(text), Ok(settings)) = (
+            self.native_go.effective.clone(),
+            self.native_go.config.clone(),
+            input_text(command),
+            input_settings(command),
+        ) else {
+            self.reply_stale_delivery(offer.correlation, offer.id);
+            return;
+        };
+        let binding = frame.binding.clone().unwrap();
+        let settings_model = settings.as_ref().and_then(|change| change.model.as_deref());
+        if !valid_native_input_switch(&effective, &binding, settings_model) {
+            self.reply_stale_delivery(offer.correlation, offer.id);
+            return;
+        }
+        let attachments = NativeAttachments::new(&self.exec_dir, &input.content);
+        let direct_owner_input = input.direct_owner_input;
+        let files = frame
+            .deliver
+            .unwrap()
+            .files
+            .into_iter()
+            .map(|file| LocalFile {
+                path: file.path.into(),
+                name: file.name,
+                mime: file.mime,
+                size: file.size,
+                image: file.image,
+            })
+            .collect();
+        let transmission = Transmission {
+            command_id: key.0,
+            attempt: key.1,
+            text,
+            files,
+            settings,
+        };
+        #[cfg(test)]
+        let before_verification = self.input_readiness.before_verification.take();
+        self.input_readiness.preparation = Some(Preparation {
+            offer,
+            digest,
+            effective,
+            verification: Box::pin(async move {
+                #[cfg(test)]
+                if let Some(gate) = before_verification {
+                    gate.await.map_err(|_| "test_verification_cancelled")?;
+                }
+                attachments.verify(&transmission.files).await?;
+                Self::recheck_native_binding(config, &binding).await?;
+                Ok(NativeInput {
+                    transmission,
+                    direct_owner_input,
+                    attachments,
+                    binding,
+                })
+            }),
+        });
+    }
+
+    pub(super) async fn on_native_input_prepared(
+        &mut self,
+        result: PreparationResult,
+    ) -> Result<(), SupervisorError> {
+        let Some(Preparation {
+            offer,
+            digest,
+            effective,
+            ..
+        }) = self.input_readiness.preparation.take()
+        else {
+            return Ok(());
+        };
+        if offer.epoch != self.input_readiness.epoch
+            || !self.readiness_attachment(offer.attachment)
+            || self.native_input_adapter_epoch() != Some(offer.adapter_epoch)
+        {
+            return Ok(());
+        }
+        let Ok(mut input) = result else {
+            self.reply_stale_delivery(offer.correlation, offer.id);
+            return Ok(());
+        };
+        if !self.eligible_native_input()
+            || !self.live_native_input_adapter()
+            || self.obsolete_input_probe(&offer.correlation)
+            || self.native_go.effective.as_ref() != Some(&effective)
+        {
+            self.reply_stale_delivery(offer.correlation, offer.id);
+            return Ok(());
+        }
+        let transformed = self.fork_workdir_note;
+        if transformed {
+            input.transmission.text =
+                input_with_fork_workdir_note(self.workdir.as_deref(), &input.transmission.text);
+        }
+        if self
+            .adapter
+            .as_ref()
+            .is_none_or(|adapter| adapter.validate_transmission(&input.transmission).is_err())
+        {
+            self.reply_stale_delivery(offer.correlation, offer.id);
+            return Ok(());
+        }
+        let key = (input.transmission.command_id, input.transmission.attempt);
+        let switching = input.binding != effective;
+        let late_facts = self.late_fork.as_ref().map(|_| {
+            super::super::evidence::TransmittedFacts::capture(
+                &input.transmission.text,
+                !input.transmission.files.is_empty(),
+                input.transmission.settings.is_some(),
+                transformed,
+            )
+        });
+
+        // После проверки не уступаем циклу до записи намерения. До неё ни
+        // таблица принятых команд, ни рецепт форка, ни адаптер не меняются.
+        self.journal_input_intent(key)?;
+        self.native_go.frames.insert(key.0, digest);
+        self.inputs.insert(
+            key,
+            Input {
+                state: InputState::Transmitting,
+                text: String::new(),
+                accepted: false,
+                files: Vec::new(),
+                settings: None,
+                merge_branches: Vec::new(),
+                direct_owner_input: input.direct_owner_input,
+                native_binding: Some(input.binding.clone()),
+                native_steer: false,
+                go_binding: None,
+            },
+        );
+        self.transmitted.insert(key.0);
+        self.suggestion_turn = None;
+        self.turn_started = Some(tokio::time::Instant::now());
+        self.fork_workdir_note = false;
+        self.transmit_committed_input(CommittedInput {
+            transmission: input.transmission,
+            direct_owner_input: input.direct_owner_input,
+            merge_branches: Vec::new(),
+            late_facts,
+            binding: TransmissionBinding::Native {
+                proposed: Box::new(input.binding),
+                switching,
+                attachments: input.attachments,
+            },
+        })
+        .await
     }
 }
