@@ -387,7 +387,7 @@ mod tests {
     #[tokio::test]
     async fn native_probe_supersedes_and_bounds_the_ingress_and_reply_queues() {
         let root = tempfile::tempdir().unwrap();
-        let mut store = WorkerStore::open(root.path()).unwrap();
+        let mut store = WorkerStore::open(&root.path().join("store")).unwrap();
         store.set_restore_generation(Uuid::now_v7()).unwrap();
         let admission = store
             .activate_native_go_local_opt_in(NativeGoLocalOptInAuthorized::for_test())
@@ -491,7 +491,7 @@ mod tests {
     #[tokio::test]
     async fn native_probe_drops_old_control_actor_and_ipc_state_and_preserves_stop() {
         let root = tempfile::tempdir().unwrap();
-        let mut store = WorkerStore::open(root.path()).unwrap();
+        let mut store = WorkerStore::open(&root.path().join("store")).unwrap();
         store.set_restore_generation(Uuid::now_v7()).unwrap();
         let admission = store
             .activate_native_go_local_opt_in(NativeGoLocalOptInAuthorized::for_test())
