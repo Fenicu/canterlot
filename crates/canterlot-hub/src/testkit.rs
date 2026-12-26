@@ -541,6 +541,8 @@ pub struct TestHubOptions {
     pub pki: Option<tls::TestPki>,
     /// Явное включение прямого опроса Go на тестовом хабе.
     pub go_usage_poll: Option<crate::go_usage::GoUsageSchedulerConfig>,
+    /// Согласование на тестовом Control без подключения отправителя команд.
+    pub test_go_native_execution: bool,
     /// Свои цены моделей, как `[pricing]` в `serve`: шов политики Go строится из них.
     pub pricing: std::collections::BTreeMap<String, crate::config::PriceConfig>,
     #[cfg(feature = "fault-injection")]
@@ -644,6 +646,7 @@ pub async fn spawn_test_hub_with(pool: PgPool, options: TestHubOptions) -> TestH
         addr,
         pki,
         go_usage_poll,
+        test_go_native_execution,
         pricing,
         #[cfg(feature = "fault-injection")]
         faults,
@@ -671,6 +674,7 @@ pub async fn spawn_test_hub_with(pool: PgPool, options: TestHubOptions) -> TestH
             .with_blob_store(blobs.clone())
             .with_limits(limits.clone())
             .with_go_usage_poll(go_usage_poll.clone())
+            .with_test_go_native_execution(test_go_native_execution)
             .with_orchestrator(&orchestrator)
             .with_session_tools(session_tools.clone())
             .with_activity(&activity)

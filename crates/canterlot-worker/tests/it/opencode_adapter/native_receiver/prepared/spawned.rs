@@ -407,3 +407,71 @@ async fn g2_360_spawned_native_opencode_replays_once_and_stops_after_login_drift
         OwnershipPhase::Released as i32
     );
 }
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn authenticated_hub_renews_native_opencode_input_and_stops_after_reconnect() {
+    let pool = canterlot_hub::testkit::db().await;
+    authenticated_input(pool, true).await;
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn authenticated_hub_without_negotiation_refuses_native_opencode_input_but_stops() {
+    let pool = canterlot_hub::testkit::db().await;
+    authenticated_input(pool, false).await;
+}
+
+#[cfg(feature = "fault-injection")]
+async fn authenticated_input(pool: sqlx::PgPool, negotiated: bool) {
+    let (bench, local, log) = fixture_with_version("2.6.7");
+    let mut config = (*local.config).clone();
+    config.opencode = Some(OpenCodeConfig {
+        executable: bench.fake.exe.clone(),
+        owner_config: Some(bench.fake.dir.path().join("owner-config")),
+        ..Default::default()
+    });
+    let _other = canterlot_worker::machine::go_native::acquire_profile_lease(
+        &config.data_dir,
+        &local.pins[1 - TARGET].native_profile_id,
+    )
+    .unwrap();
+    crate::native_input::exercise(
+        pool,
+        config,
+        local.pins[TARGET].clone(),
+        &bench.spec,
+        negotiated,
+        || {
+            bench
+                .fake
+                .requests()
+                .iter()
+                .filter(|row| row["method"] == "POST" && path_of(row).ends_with("/prompt"))
+                .map(|row| {
+                    assert_eq!(row["authorized"], true);
+                    assert_eq!(
+                        path_of(row),
+                        format!("/api/session/{}/prompt", bench.fake.session())
+                    );
+                    row["body"]["text"].as_str().unwrap().to_owned()
+                })
+                .collect()
+        },
+    )
+    .await;
+    let rows = observations(&log);
+    let execution: Vec<_> = rows
+        .iter()
+        .filter(|row| {
+            row["op"] == "serve"
+                && row["paths"]["TMPDIR"]
+                    .as_str()
+                    .is_some_and(|path| path.starts_with("data/executions/"))
+        })
+        .collect();
+    assert_eq!(execution.len(), 1);
+    assert_receiver(execution[0]);
+    assert!(bench.fake.pids().is_empty());
+    local.assert_no_key_opens();
+}

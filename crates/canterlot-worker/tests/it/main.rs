@@ -5,6 +5,14 @@
 
 mod support;
 
+#[cfg(all(
+    feature = "fault-injection",
+    feature = "synthetic-adapter",
+    feature = "test-seams"
+))]
+#[path = "support/native_input.rs"]
+mod native_input;
+
 // Помощник с проверкой чистки процессов включается один раз на весь бинарник:
 // локальные копии модуля нужны только самим сценариям.
 #[path = "support/process_guard.rs"]
