@@ -11842,6 +11842,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn g2_330_native_start_attempt_prevents_ordinary_compaction() {
+        for native_start in [false, true] {
+            let (_dir, mut supervisor, state) = test_supervisor();
+            supervisor.release = ReleaseGates::tests_with_go_native_execution();
+            let (tx, _rx) = mpsc::channel(16);
+            supervisor.conns.insert(0, Conn { tx, attached: true });
+            supervisor.attached = Some(0);
+            let next = supervisor.sj.next_seq();
+            if native_start {
+                supervisor
+                    .on_control(Control::Message(
+                        0,
+                        ControlToSupervisor {
+                            msg: Some(down::Msg::GoNativeStart(Default::default())),
+                        },
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(supervisor.sj.next_seq(), next);
+                assert!(!supervisor.start_attempted);
+            }
+            supervisor
+                .on_control(Control::Message(
+                    0,
+                    ControlToSupervisor {
+                        msg: Some(down::Msg::Compact(
+                            canterlot_proto::worker::ipc::CompactRequest {
+                                command_id: Uuid::now_v7().to_string(),
+                                dispatch_attempt: 1,
+                            },
+                        )),
+                    },
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                state.lock().unwrap().compact_calls,
+                usize::from(!native_start)
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn native_go_ipc_arms_are_refused_without_effects_or_positive_ack() {
         use canterlot_proto::worker::ipc::{self, control_to_supervisor::Msg as Down};
         use canterlot_proto::worker::v1::{
