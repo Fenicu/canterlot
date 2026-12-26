@@ -5729,10 +5729,25 @@ async fn apply_journal_body(
         sqlx::query("update journal_cursors set execution_id = $2 where journal_id = $1")
             .bind(journal_id)
             .bind(opened)
-            .execute(conn)
+            .execute(&mut *conn)
             .await?;
+        if execution_id.is_none() {
+            native_journal::observe_start(conn, machine_id, opened, journal_id, 1, body).await?;
+        }
         *execution_id = Some(opened);
         return Ok(Some(false));
+    }
+    if kind == JournalKind::Sj
+        && let Body::ExecutionState(fact) = body
+    {
+        let target = parse_id(&fact.execution_id)?;
+        if *execution_id == Some(target) {
+            let seq = i64::try_from(seq).map_err(|_| IngestError::InvalidRecord)?;
+            native_journal::observe_start(conn, machine_id, target, journal_id, seq, body).await?;
+        } else if crate::go_native_approval::execution_pinned(conn, target).await? {
+            // Чужой SJ не вправе менять и общее состояние закреплённого исполнения.
+            return Ok(Some(true));
+        }
     }
     // Отметка вместо записи, не влезшей в пакет, не знает исполнения: его знает журнал.
     if let Body::AdapterDiagnostic(fact) = body

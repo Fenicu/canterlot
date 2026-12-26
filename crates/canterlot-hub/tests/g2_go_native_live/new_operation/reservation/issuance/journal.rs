@@ -499,15 +499,18 @@ impl History {
     }
 }
 
-async fn check_launch(h: &History, cj_first: bool) {
+async fn check_launch(h: &History, cj_first: bool) -> Uuid {
     let sj = Uuid::now_v7();
     let before = h.image().await;
+    assert!(!h.established().await);
     if cj_first {
         h.stored_start().await;
+        assert!(!h.established().await);
     }
     h.commit(JournalKind::Sj, sj, 1, launch(h.execution)).await;
     assert_eq!(h.execution_state().await, "running");
     if !cj_first {
+        assert!(!h.established().await);
         h.stored_start().await;
     }
     h.commit(JournalKind::Sj, sj, 1, launch(h.execution)).await;
@@ -524,6 +527,8 @@ async fn check_launch(h: &History, cj_first: bool) {
         ],
         "missing authenticated Start history"
     );
+    assert!(h.established().await);
+    sj
 }
 
 #[tokio::test]
@@ -549,4 +554,431 @@ async fn running_without_original_intent_has_no_launch_evidence() {
         .await;
     assert_eq!(h.execution_state().await, "running");
     assert_eq!(h.facts(&h.start).await, [("unissued".into(), h.cj, 1)]);
+    assert!(!h.established().await);
+}
+
+impl History {
+    fn control(&self) -> approval::ExecutionControl {
+        approval::ExecutionControl::capture(&self.f.hub.registry, self.f.scope()).unwrap()
+    }
+
+    fn key(&self) -> testkit::NativeOperationKey<'_> {
+        testkit::NativeOperationKey {
+            conversation: self.conversation,
+            operation_id: self.operation,
+            command: &self.start,
+        }
+    }
+
+    async fn check(
+        &self,
+        control: approval::ExecutionControl,
+        key: testkit::NativeOperationKey<'_>,
+    ) -> bool {
+        let mut tx = self.f.pool.begin().await.unwrap();
+        let result = testkit::native_start_established_in_tx(
+            &mut tx,
+            &self.f.hub.registry,
+            control,
+            key,
+            &LimitsConfig::default(),
+        )
+        .await
+        .unwrap();
+        tx.rollback().await.unwrap();
+        result
+    }
+
+    async fn established(&self) -> bool {
+        self.check(self.control(), self.key()).await
+    }
+}
+
+#[tokio::test]
+async fn state_and_foreign_sj_cannot_supply_running_evidence() {
+    let pool = testkit::db().await;
+    let h = History::new(pool, true).await;
+    h.stored_start().await;
+    let sj = Uuid::now_v7();
+    let mut bad = opened(h.execution);
+    if let Body::JournalOpened(f) = &mut bad {
+        f.generation += 1;
+    }
+    assert!(matches!(
+        h.submit(JournalKind::Sj, sj, 1, vec![bad]).await,
+        Err(IngestError::ForeignExecution)
+    ));
+    assert_eq!(h.cursor(sj).await.unwrap_or_default(), 0);
+    h.commit(
+        JournalKind::Sj,
+        sj,
+        1,
+        vec![opened(h.execution), state(h.execution, "starting")],
+    )
+    .await;
+    assert!(!h.established().await);
+    let mut stale = state(h.execution, "running");
+    if let Body::ExecutionState(f) = &mut stale {
+        f.generation += 1;
+    }
+    h.commit(JournalKind::Sj, sj, 3, vec![stale]).await;
+    let (_, other) = target(&h.f, &h.binding).await;
+    h.commit(
+        JournalKind::Sj,
+        Uuid::now_v7(),
+        1,
+        vec![opened(other), state(h.execution, "running")],
+    )
+    .await;
+    assert_eq!(h.execution_state().await, "starting");
+    sqlx::query("update executions set state='running' where id=$1")
+        .bind(h.execution)
+        .execute(&h.f.pool)
+        .await
+        .unwrap();
+    h.commit(JournalKind::Sj, sj, 4, vec![state(h.execution, "running")])
+        .await;
+    assert!(!h.established().await);
+    assert_eq!(
+        h.facts(&h.start).await,
+        [
+            ("opened".into(), sj, 1),
+            ("starting".into(), sj, 2),
+            ("stored".into(), h.cj, 1)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn journal_opened_before_intent_cannot_be_adopted() {
+    let pool = testkit::db().await;
+    let h = History::new(pool, false).await;
+    let sj = Uuid::now_v7();
+    h.commit(JournalKind::Sj, sj, 1, vec![opened(h.execution)])
+        .await;
+    h.prepare(&h.start, h.operation, true).await;
+    h.stored_start().await;
+    h.commit(JournalKind::Sj, sj, 1, launch(h.execution)).await;
+    assert_eq!(h.execution_state().await, "running");
+    assert_eq!(h.facts(&h.start).await, [("stored".into(), h.cj, 1)]);
+    assert!(!h.established().await);
+}
+
+#[tokio::test]
+async fn second_sj_and_close_never_replace_the_original_journal() {
+    let pool = testkit::db().await;
+    let h = History::new(pool, true).await;
+    let original = check_launch(&h, true).await;
+    let facts = h.facts(&h.start).await;
+    let other = Uuid::now_v7();
+    h.commit(JournalKind::Sj, other, 1, launch(h.execution))
+        .await;
+    assert!(!h.established().await);
+    h.commit(JournalKind::Sj, other, 4, vec![closed(h.execution)])
+        .await;
+    assert!(!h.established().await);
+    h.commit(
+        JournalKind::Sj,
+        original,
+        5,
+        vec![state(h.execution, "running")],
+    )
+    .await;
+    assert_eq!(h.facts(&h.start).await, facts);
+    assert!(!h.established().await);
+}
+
+fn closed(execution: Uuid) -> Body {
+    Body::JournalClosed(pb::JournalClosed {
+        execution_id: execution.to_string(),
+        generation: 1,
+        reason: "normal_exit".into(),
+    })
+}
+
+#[tokio::test]
+async fn closed_journal_and_late_storage_cannot_reopen_execution() {
+    let pool = testkit::db().await;
+    let h = History::new(pool, true).await;
+    let sj = check_launch(&h, false).await;
+    h.commit(JournalKind::Sj, sj, 5, vec![closed(h.execution)])
+        .await;
+    assert_eq!(h.execution_state().await, "running");
+    assert!(!h.established().await);
+    h.commit(
+        JournalKind::Cj,
+        h.cj,
+        2,
+        vec![stored(&h.start.command_id, 1)],
+    )
+    .await;
+    assert!(!h.established().await);
+}
+
+#[tokio::test]
+async fn terminal_state_blocks_start_and_purge_discards_late_facts() {
+    let pool = testkit::db().await;
+    let h = History::new(pool, true).await;
+    let sj = check_launch(&h, true).await;
+    let mut stopped = state(h.execution, "stopped");
+    if let Body::ExecutionState(f) = &mut stopped {
+        f.outcome = "user_stop".into();
+    }
+    h.commit(
+        JournalKind::Sj,
+        sj,
+        5,
+        vec![state(h.execution, "stopping"), stopped],
+    )
+    .await;
+    assert_eq!(h.execution_state().await, "stopped");
+    assert!(!h.established().await);
+    h.commit(JournalKind::Sj, sj, 7, vec![closed(h.execution)])
+        .await;
+    trash_reserved_chat(&h.f, h.conversation).await;
+    purge_reserved_chat(&h.f, h.conversation).await;
+    h.commit(JournalKind::Sj, sj, 8, vec![state(h.execution, "running")])
+        .await;
+    h.commit(
+        JournalKind::Cj,
+        h.cj,
+        2,
+        vec![stored(&h.start.command_id, 1)],
+    )
+    .await;
+    assert!(h.facts(&h.start).await.is_empty());
+    assert!(!h.established().await);
+}
+
+#[tokio::test]
+async fn conflicting_rejection_and_late_storage_keep_start_ineligible() {
+    let pool = testkit::db().await;
+    let h = History::new(pool, true).await;
+    let sj = check_launch(&h, true).await;
+    h.commit(
+        JournalKind::Cj,
+        h.cj,
+        2,
+        vec![
+            rejected(&h.start.command_id, 1),
+            stored(&h.start.command_id, 1),
+        ],
+    )
+    .await;
+    assert!(!h.established().await);
+    assert_eq!(h.execution_state().await, "running");
+    h.commit(JournalKind::Sj, sj, 5, vec![state(h.execution, "running")])
+        .await;
+    assert!(!h.established().await);
+}
+
+#[tokio::test]
+async fn live_control_and_exact_key_are_required_even_after_reattachment() {
+    let pool = testkit::db().await;
+    let mut h = History::new(pool, true).await;
+    let old = h.control();
+    let sj = Uuid::now_v7();
+    h.commit(
+        JournalKind::Sj,
+        sj,
+        1,
+        vec![opened(h.execution), state(h.execution, "starting")],
+    )
+    .await;
+    h.f.peer =
+        h.f.peer
+            .reconnect_reusing_id(&h.f.hub, &h.f.machine, &[PILOT, V1, NATIVE])
+            .await;
+    h.f.report("replacement", declarations(), catalog()).await;
+    reading_now(&h.f).await;
+    h.commit(JournalKind::Sj, sj, 3, vec![state(h.execution, "running")])
+        .await;
+    h.stored_start().await;
+    assert_ne!(old.incarnation(), h.control().incarnation());
+    assert!(!h.check(old, h.key()).await);
+    assert!(h.established().await);
+    for mutation in 0..4 {
+        let mut cmd = h.start.clone();
+        match mutation {
+            0 => cmd.execution_generation += 1,
+            1 => cmd.execution_id = Uuid::now_v7().to_string(),
+            2 => cmd.dispatch_attempt += 1,
+            _ => cmd.command_id = Uuid::now_v7().to_string(),
+        }
+        assert!(
+            !h.check(
+                h.control(),
+                testkit::NativeOperationKey {
+                    command: &cmd,
+                    ..h.key()
+                }
+            )
+            .await
+        );
+    }
+    assert!(
+        !h.check(h.control(), operation_key(h.conversation, &h.start))
+            .await
+    );
+    let before = h.facts(&h.start).await;
+    assert!(
+        approval::disable(&h.f.pool, &h.f.hub.registry, h.f.scope(), MAIN.0)
+            .await
+            .unwrap()
+    );
+    assert!(!h.established().await);
+    assert_eq!(h.facts(&h.start).await, before);
+}
+
+#[tokio::test]
+async fn journal_loss_or_an_unresolved_switch_blocks_fixed_binding() {
+    let pool = testkit::db().await;
+    let h = History::new(pool, true).await;
+    let sj = check_launch(&h, true).await;
+    for journal in [h.cj, sj] {
+        let mut tx = h.f.pool.begin().await.unwrap();
+        sqlx::query("insert into journal_losses(journal_id,machine_id,last_intact_seq,committed_seq)
+              select journal_id,machine_id,0,committed_seq from journal_cursors where journal_id=$1")
+            .bind(journal).execute(&mut *tx).await.unwrap();
+        assert!(
+            !testkit::native_start_established_in_tx(
+                &mut tx,
+                &h.f.hub.registry,
+                h.control(),
+                h.key(),
+                &LimitsConfig::default()
+            )
+            .await
+            .unwrap()
+        );
+        tx.rollback().await.unwrap();
+        assert!(h.established().await);
+    }
+    let mut switched = h.binding.clone();
+    switched.pricing = pb::GoPricing::Free as i32;
+    let mut cmd = input(h.conversation, h.execution, &switched);
+    input_body(&mut cmd).content = vec![text_block("synthetic switch")];
+    h.prepare(&cmd, Uuid::now_v7(), false).await;
+    assert!(!h.established().await);
+}
+
+#[tokio::test]
+async fn admission_rechecks_the_execution_after_waiting_for_the_queue() {
+    let pool = testkit::db().await;
+    let h = History::new(pool, true).await;
+    check_launch(&h, true).await;
+    let mut writer = h.f.pool.begin().await.unwrap();
+    let pid = sqlx::query_scalar(
+        "select pg_backend_pid() from queue_state where conversation_id=$1 for update",
+    )
+    .bind(h.conversation)
+    .fetch_one(&mut *writer)
+    .await
+    .unwrap();
+    let retire = async {
+        wait_blocking_query(&h.f.pool, pid, "select not closed from queue_state%").await;
+        sqlx::query("update executions set state='stopping' where id=$1")
+            .bind(h.execution)
+            .execute(&mut *writer)
+            .await
+            .unwrap();
+        writer.commit().await.unwrap();
+    };
+    let (eligible, ()) = tokio::join!(h.established(), retire);
+    assert!(!eligible);
+}
+
+#[tokio::test]
+async fn owner_loss_does_not_turn_replayed_running_into_a_new_start() {
+    let pool = testkit::db().await;
+    let h = History::new(pool, true).await;
+    let sj = check_launch(&h, true).await;
+    let before = h.facts(&h.start).await;
+    Ingest::new(h.f.pool.clone())
+        .reconcile(h.f.scope().machine, &pb::ReconcileReport::default())
+        .await
+        .unwrap();
+    assert_eq!(h.execution_state().await, "owner_lost");
+    h.commit(JournalKind::Sj, sj, 5, vec![state(h.execution, "running")])
+        .await;
+    assert!(!h.established().await);
+    assert_eq!(h.facts(&h.start).await, before);
+}
+
+#[tokio::test]
+async fn mixed_cj_preserves_managed_storage_and_skips_orphan_native_commands() {
+    let pool = testkit::db().await;
+    let h = History::new(pool, true).await;
+    let f = &h.f;
+    let mut tx = f.pool.begin().await.unwrap();
+    let turn = register(f, &mut tx, &h.binding.harness, f.now().await).await;
+    mark_v1_input(&mut tx, turn, &h.binding).await;
+    let chat: Uuid = sqlx::query_scalar(
+        "update commands set dispatch_attempt=1 where id=$1 returning conversation_id",
+    )
+    .bind(turn)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    let input_id = Uuid::now_v7();
+    sqlx::query(
+        "insert into queue_state(conversation_id,run_slot,run_slot_input_id,run_slot_attempt)
+            values($1,'dispatching',$2,1)",
+    )
+    .bind(chat)
+    .bind(input_id)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    materialize_input(
+        f,
+        &mut tx,
+        &pb::DeliverInput {
+            input_id: input_id.to_string(),
+            conversation_id: chat.to_string(),
+            content: vec![text_block("synthetic managed input")],
+            ..Default::default()
+        },
+        turn,
+        1,
+        "dispatched",
+    )
+    .await;
+    let orphan = Uuid::now_v7();
+    sqlx::query("insert into commands (id,machine_id,conversation_id,execution_id,execution_generation,kind,payload,delivery_state,dispatch_attempt)
+            values ($1,$2,$3,$4,1,'go_native_steer','{}','native_reserved',1)")
+        .bind(orphan).bind(f.scope().machine).bind(h.conversation).bind(h.execution)
+        .execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let before = h.image().await;
+    h.commit(
+        JournalKind::Cj,
+        h.cj,
+        1,
+        vec![
+            stored(&orphan.to_string(), 1),
+            rejected(&orphan.to_string(), 1),
+            stored(&h.start.command_id, 1),
+            stored(&turn.to_string(), 1),
+        ],
+    )
+    .await;
+    assert_eq!(
+        h.ordinary_state(orphan).await,
+        ("native_reserved".into(), None)
+    );
+    assert_eq!(
+        h.ordinary_state(turn).await,
+        ("stored_on_machine".into(), Some(123))
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("select state from inputs where id=$1")
+            .bind(input_id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap(),
+        "on_machine"
+    );
+    assert_eq!(h.facts(&h.start).await, [("stored".into(), h.cj, 3)]);
+    assert_eq!(h.image().await, before);
 }
