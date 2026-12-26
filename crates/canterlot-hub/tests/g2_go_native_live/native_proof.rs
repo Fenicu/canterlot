@@ -494,3 +494,215 @@ async fn writer_first_invalidates_proof_after_waiting_for_new_non_ready_declarat
     writer.await.unwrap();
     assert!(!proof.await.unwrap());
 }
+
+mod new_operation {
+    use super::*;
+    use canterlot_hub::limits::Window;
+    use canterlot_hub::limits_forecast::{self, Reading};
+    use canterlot_hub::quota_turns::{self, TurnBilling, TurnRegistration};
+    use go_selection::*;
+
+    #[tokio::test]
+    async fn native_forecast_ignores_same_reset_unstamped_history() {
+        let pool = testkit::db().await;
+        let (f, _) = named_fixture(pool).await;
+        let snapshot = reading_now(&f).await;
+        let current = Reading {
+            used_permille: 250,
+            resets_at: Some(snapshot.weekly.resets_at),
+            observed_at: snapshot.worker_fetched_at,
+        };
+        let observed_at = current.observed_at - TimeDelta::hours(3);
+        let mut tx = f.pool.begin().await.unwrap();
+        sqlx::query("delete from limit_snapshots where provider='opencode' and account=$1")
+            .bind(MAIN.1)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let baseline =
+            limits_forecast::forecast(Window::Weekly, current, &[], current.observed_at).unwrap();
+        assert!(!baseline.before_reset);
+        let contaminant = Reading {
+            used_permille: 10,
+            observed_at,
+            ..current
+        };
+        let positive =
+            limits_forecast::forecast(Window::Weekly, current, &[contaminant], current.observed_at)
+                .unwrap();
+        assert!(
+            positive.before_reset,
+            "control: this sample must affect the forecast"
+        );
+        sqlx::query(
+            "insert into limit_snapshots(provider,account,window_kind,used_permille,resets_at,observed_at,source)
+             values('opencode',$1,'weekly',10,$2,$3,'poll')",
+        )
+        .bind(MAIN.1)
+        .bind(current.resets_at)
+        .bind(observed_at)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let actual = limits_forecast::load(
+            &mut tx,
+            "opencode",
+            MAIN.1,
+            Window::Weekly,
+            current,
+            current.observed_at,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            actual, baseline,
+            "unstamped history must leave native pace unchanged"
+        );
+    }
+
+    async fn register(
+        f: &Fixture,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        harness: &str,
+        now: DateTime<Utc>,
+    ) -> Uuid {
+        let conversation = Uuid::now_v7();
+        let turn_id = Uuid::now_v7();
+        let scope = f.scope();
+        sqlx::query(
+            "insert into conversations(id,owner_id,machine_id,harness,model,workdir,title)
+             values($1,$2,$3,$4,$5,'/tmp/w','synthetic turn')",
+        )
+        .bind(conversation)
+        .bind(scope.owner)
+        .bind(scope.machine)
+        .bind(harness)
+        .bind(MODEL)
+        .execute(&mut **tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "insert into commands(id,machine_id,conversation_id,kind,payload,delivery_state)
+             values($1,$2,$3,'deliver_input','{}'::jsonb,'pending')",
+        )
+        .bind(turn_id)
+        .bind(scope.machine)
+        .bind(conversation)
+        .execute(&mut **tx)
+        .await
+        .unwrap();
+        quota_turns::register_turn_assignment_in_tx(
+            tx,
+            &TurnRegistration {
+                turn_id,
+                owner_id: scope.owner,
+                conversation_id: conversation,
+                harness: harness.into(),
+                pair: QuotaPair::new("opencode", MAIN.1).unwrap(),
+                billing: TurnBilling::Paid,
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        turn_id
+    }
+
+    async fn explicit(
+        f: &Fixture,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        binding: &pb::GoNativeExecutionBinding,
+    ) -> (bool, quota_lifecycle::HeadroomFacts) {
+        let proof = prove_in(f, tx, binding, &LimitsConfig::default())
+            .await
+            .unwrap();
+        let pair = QuotaPair::new("opencode", MAIN.1).unwrap();
+        let thresholds = EffectiveThresholds {
+            five_hour: 100.0,
+            weekly: 100.0,
+            monthly: 63.0,
+        };
+        let facts = quota_lifecycle::load_selector_account_facts_in_tx(
+            tx,
+            &SelectorFactsRequest {
+                owner_id: f.scope().owner,
+                machine_id: f.scope().machine,
+                harness: &binding.harness,
+                account: MAIN.1,
+                pair: &pair,
+                billing: BillingEvidence::Paid,
+                thresholds,
+                expected_minutes: 60,
+                stale_after: Duration::from_secs(300),
+                turn_cost: TurnCost::default(),
+                now: proof.checked_at,
+            },
+        )
+        .await
+        .unwrap();
+        let identity = CandidateIdentity {
+            harness: binding.harness.clone(),
+            model: binding.model.clone(),
+        };
+        let account = AccountInput {
+            identity: AccountIdentity {
+                harness: identity.harness.clone(),
+                model: identity.model.clone(),
+                account: MAIN.1.into(),
+            },
+            permissions: AccountPermissions {
+                auto_eligible: true,
+                delegates_allowed: true,
+                explicit_approval_granted: false,
+            },
+            eligibility: facts.eligibility,
+            hard_access: None,
+            thresholds,
+            status: facts.status,
+            windows: facts.windows,
+            billing: BillingEvidence::Paid,
+            free_blocked: false,
+            reserve_active: facts.reserve_active,
+            parallel: ParallelCapacity {
+                active: 0,
+                limit: None,
+            },
+            workload: Workload {
+                active_paid: facts.workload.active_paid,
+                awaiting_reflection_paid: facts.workload.awaiting_reflection_paid,
+                free: facts.workload.free,
+            },
+        };
+        let decision = select(&SelectionInput {
+            candidate: identity,
+            intent: AccountIntent::Explicit(MAIN.1.into()),
+            actor: Actor::Owner,
+            turn_cost: TurnCost::default(),
+            general_block: None,
+            bypass_soft_threshold: false,
+            accounts: &[account],
+        });
+        (
+            matches!(decision.outcome, SelectionOutcome::Selected(_)),
+            facts.headroom.unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn native_explicit_operation_requires_workload_adjusted_headroom() {
+        let pool = testkit::db().await;
+        let (f, binding) = named_fixture(pool).await;
+        let mut tx = f.pool.begin().await.unwrap();
+        let (eligible, headroom) = explicit(&f, &mut tx, &binding).await;
+        assert!(eligible, "control: one slot remains");
+        assert_eq!(headroom.score, 3.0);
+        register(&f, &mut tx, "opencode", f.now().await).await;
+        let (eligible, headroom) = explicit(&f, &mut tx, &binding).await;
+        assert_eq!((headroom.unobserved, headroom.score), (1, -2.0));
+        assert!(
+            !eligible,
+            "new operation must be refused after the last slot is assigned"
+        );
+    }
+}
