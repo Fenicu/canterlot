@@ -8592,39 +8592,43 @@ mod tests {
         review_326_ordinary_attachment(false).await;
     }
 
-    async fn g2_334_terminal_delivery_control(transmitted: bool) {
+    fn input_control_test_commands(execution: Uuid, cancel: bool) -> (Command, Command) {
+        let input = Command {
+            command_id: Uuid::now_v7().to_string(),
+            dispatch_attempt: 1,
+            execution_id: execution.to_string(),
+            execution_generation: 1,
+            kind: Some(Kind::DeliverInput(DeliverInput::default())),
+        };
+        let request = Command {
+            command_id: Uuid::now_v7().to_string(),
+            kind: Some(if cancel {
+                Kind::CancelInput(CancelInput {
+                    target_command_id: input.command_id.clone(),
+                    target_dispatch_attempt: input.dispatch_attempt,
+                })
+            } else {
+                Kind::WithdrawInput(WithdrawInput {
+                    target_command_id: input.command_id.clone(),
+                    target_dispatch_attempt: input.dispatch_attempt,
+                })
+            }),
+            ..input.clone()
+        };
+        (input, request)
+    }
+
+    async fn g2_334_terminal_delivery_control(transmitted: bool, closed_ack: bool) {
         for cancel in [true, false] {
             let root = tempfile::tempdir().unwrap();
             let mut store = WorkerStore::open(&root.path().join("store")).unwrap();
             let execution = Uuid::now_v7();
-            let target = Uuid::now_v7();
-            let input = Command {
-                command_id: target.to_string(),
-                dispatch_attempt: 1,
-                execution_id: execution.to_string(),
-                execution_generation: 1,
-                kind: Some(Kind::DeliverInput(DeliverInput::default())),
-            };
-            let request = Command {
-                command_id: Uuid::now_v7().to_string(),
-                kind: Some(if cancel {
-                    Kind::CancelInput(CancelInput {
-                        target_command_id: input.command_id.clone(),
-                        target_dispatch_attempt: 1,
-                    })
-                } else {
-                    Kind::WithdrawInput(WithdrawInput {
-                        target_command_id: input.command_id.clone(),
-                        target_dispatch_attempt: 1,
-                    })
-                }),
-                ..input.clone()
-            };
+            let (input, request) = input_control_test_commands(execution, cancel);
             store.accept_command(&input).unwrap();
             store.accept_command(&request).unwrap();
             if transmitted {
                 store.note_transmitted(&input.command_id).unwrap();
-            } else {
+            } else if !closed_ack {
                 store
                     .append_cj_fact(Body::DispatchDeferred(InputDispatchDeferred {
                         command_id: input.command_id.clone(),
@@ -8633,7 +8637,9 @@ mod tests {
                     }))
                     .unwrap();
             }
-            store.mark_terminal(&input.command_id, 1).unwrap();
+            if !closed_ack {
+                store.mark_terminal(&input.command_id, 1).unwrap();
+            }
             let thread = StoreThread::new(store);
             let (relay, _rx) = mpsc::channel(1);
             let manager = ExecutionManager::new_with_runtime_dir(
@@ -8644,7 +8650,21 @@ mod tests {
             );
             let (_tx, rx) = mpsc::unbounded_channel();
             let mut actor = Actor::new(manager.shared.clone(), execution, 1, rx);
-            actor.finished = !transmitted;
+            actor.finished = !transmitted && !closed_ack;
+            if closed_ack {
+                actor.journal_closed = true;
+                actor
+                    .handed
+                    .insert((Uuid::parse_str(&input.command_id).unwrap(), 1));
+                actor
+                    .on_deliver_ack(DeliverAck {
+                        command_id: input.command_id.clone(),
+                        dispatch_attempt: 1,
+                        result: "execution_closed".into(),
+                    })
+                    .await
+                    .unwrap();
+            }
             actor.on_command(request.clone()).await.unwrap();
             let queued = actor.waiting.pop_front();
             drop(actor);
@@ -8685,12 +8705,114 @@ mod tests {
 
     #[tokio::test]
     async fn g2_334_deferred_delivery_still_owes_control_outcome() {
-        g2_334_terminal_delivery_control(false).await;
+        g2_334_terminal_delivery_control(false, false).await;
     }
 
     #[tokio::test]
     async fn g2_334_transmitted_delivery_still_needs_supervisor_control() {
-        g2_334_terminal_delivery_control(true).await;
+        g2_334_terminal_delivery_control(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn g2_334_supervisor_closed_delivery_still_owes_control_outcome() {
+        g2_334_terminal_delivery_control(false, true).await;
+    }
+
+    async fn g2_335_torn_control_compaction(cancel: bool) {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("store");
+        let execution = Uuid::now_v7();
+        let (input, request) = input_control_test_commands(execution, cancel);
+        let (_, unrelated) = input_control_test_commands(execution, !cancel);
+        let mut store = WorkerStore::open(&data).unwrap();
+        for command in [&input, &request, &unrelated] {
+            store.accept_command(command).unwrap();
+        }
+        let outcome = if cancel {
+            Body::CancelWon(InputCancelWon {
+                command_id: input.command_id.clone(),
+                dispatch_attempt: 1,
+            })
+        } else {
+            Body::InputWithdrawn(InputWithdrawn {
+                command_id: input.command_id.clone(),
+                dispatch_attempt: 1,
+            })
+        };
+        let seq = store.append_cj_fact(outcome).unwrap();
+        store.mark_terminal(&input.command_id, 1).unwrap();
+        assert!(
+            !store
+                .command_state(&request.command_id)
+                .unwrap()
+                .unwrap()
+                .terminal
+        );
+        drop(store);
+
+        let mut store = WorkerStore::open(&data).unwrap();
+        store.on_cj_ack(seq).unwrap();
+        assert_eq!(store.cj_cursor().unwrap().first_stored_seq, seq + 1);
+        drop(store);
+        let store = WorkerStore::open(&data).unwrap();
+        assert_eq!(store.cj_cursor().unwrap().first_stored_seq, seq + 1);
+        assert!(
+            store
+                .cj_records_from(seq + 1, usize::MAX)
+                .unwrap()
+                .is_empty()
+        );
+        drop(store);
+
+        let store = WorkerStore::open(&data).unwrap();
+        let replay = store.inbox_command(&request.command_id, 1).unwrap();
+        let thread = StoreThread::new(store);
+        let (relay, _rx) = mpsc::channel(1);
+        let manager = ExecutionManager::new_with_runtime_dir(
+            ExecutionConfig::default(),
+            thread.client(),
+            relay,
+            Some(root.path().join("runtime")),
+        );
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let mut actor = Actor::new(manager.shared.clone(), execution, 1, rx);
+        if let Some(replay) = replay {
+            actor.on_command(replay).await.unwrap();
+        }
+        drop(actor);
+        manager.shutdown().await;
+        thread.close().await.unwrap();
+
+        let store = WorkerStore::open(&data).unwrap();
+        assert!(
+            store
+                .command_state(&request.command_id)
+                .unwrap()
+                .unwrap()
+                .terminal
+        );
+        assert!(
+            !store
+                .command_state(&unrelated.command_id)
+                .unwrap()
+                .unwrap()
+                .terminal
+        );
+        assert_eq!(
+            store.cj_last_seq(),
+            seq,
+            "replay repeated the compacted control outcome"
+        );
+    }
+
+    #[tokio::test]
+    async fn g2_335_torn_cancel_replay_after_cj_compaction() {
+        g2_335_torn_control_compaction(true).await;
+    }
+
+    #[tokio::test]
+    async fn g2_335_torn_withdraw_replay_after_cj_compaction() {
+        g2_335_torn_control_compaction(false).await;
     }
 
     async fn review_326_managed_cancellation(cancel: bool, torn: bool, newer: bool) {
