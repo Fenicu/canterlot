@@ -267,12 +267,22 @@ async fn ownership_update(
 #[derive(Default)]
 struct Relayed {
     terminal: Vec<(String, u32)>,
-    transmitted: Vec<String>,
+    transmitted: Vec<(String, u32)>,
     decisions: Vec<(String, String)>,
+    input_controls: Vec<Body>,
 }
 
 impl Relayed {
     fn note(&mut self, body: &Body) {
+        if matches!(
+            body,
+            Body::CancelLost(_)
+                | Body::CancelWon(_)
+                | Body::InputWithdrawn(_)
+                | Body::WithdrawRefused(_)
+        ) {
+            self.input_controls.push(body.clone());
+        }
         match body {
             Body::DecisionApplied(f) => self
                 .decisions
@@ -307,18 +317,30 @@ impl Relayed {
             Body::CompactionStatus(f) if crate::store::compaction_terminal(f.state) => self
                 .terminal
                 .push((f.command_id.clone(), f.dispatch_attempt)),
-            Body::TransmissionStarted(f) => self.transmitted.push(f.command_id.clone()),
+            Body::TransmissionStarted(f) => self
+                .transmitted
+                .push((f.command_id.clone(), f.dispatch_attempt)),
             _ => {}
         }
     }
 
-    async fn store(self, shared: &Shared, execution: Uuid) -> Result<(), ExecError> {
+    async fn store(
+        self,
+        shared: &Shared,
+        execution: Uuid,
+        generation: u64,
+    ) -> Result<(), ExecError> {
         let Relayed {
             mut terminal,
             transmitted,
             decisions,
+            input_controls,
         } = self;
-        if terminal.is_empty() && transmitted.is_empty() && decisions.is_empty() {
+        if terminal.is_empty()
+            && transmitted.is_empty()
+            && decisions.is_empty()
+            && input_controls.is_empty()
+        {
             return Ok(());
         }
         let execution = execution.to_string();
@@ -338,12 +360,27 @@ impl Relayed {
                         }
                     }
                 }
-                for command_id in transmitted {
-                    store.note_transmitted(&command_id)?;
+                for (command_id, attempt) in transmitted {
+                    if store.native_input_receipt_matches(
+                        &command_id,
+                        attempt,
+                        &execution,
+                        generation,
+                    ) {
+                        store.note_transmitted(&command_id)?;
+                    }
                 }
                 for (command_id, attempt) in terminal {
-                    store.mark_terminal(&command_id, attempt)?;
+                    if store.native_input_receipt_matches(
+                        &command_id,
+                        attempt,
+                        &execution,
+                        generation,
+                    ) {
+                        store.mark_terminal(&command_id, attempt)?;
+                    }
                 }
+                store.settle_native_input_controls(&execution, generation, input_controls)?;
                 Ok(())
             })
             .await?;
@@ -355,6 +392,7 @@ impl Relayed {
 pub(super) async fn store_relayed(
     shared: &Shared,
     execution: Uuid,
+    generation: u64,
     records: &[canterlot_proto::worker::v1::JournalRecord],
 ) -> Result<(), ExecError> {
     let mut relayed = Relayed::default();
@@ -364,7 +402,7 @@ pub(super) async fn store_relayed(
     {
         relayed.note(body);
     }
-    relayed.store(shared, execution).await
+    relayed.store(shared, execution, generation).await
 }
 
 /// Регистрирует актор исполнения; новый отправитель заменяет прежний.
@@ -1322,6 +1360,7 @@ pub(super) async fn reject(
         reason: reason.into(),
     });
     let (command_id, attempt) = (command.command_id.clone(), command.dispatch_attempt);
+    let native_input = matches!(command.kind, Some(Kind::GoNativeInput(_)));
     let protect_delivery = reason == "attachment_unavailable"
         || crate::go_execution::named_kind(command).is_some()
         || canterlot_proto::go_native_execution::is_native_command(command);
@@ -1329,6 +1368,9 @@ pub(super) async fn reject(
         .store
         .call(move |store| {
             let store = open(store)?;
+            if native_input && store.native_handoff_reserved(&command_id, attempt) {
+                return Ok(None);
+            }
             if protect_delivery
                 && store.command_state(&command_id)?.is_some_and(|state| {
                     state.attempt != attempt || state.terminal || state.transmitted
@@ -1489,7 +1531,7 @@ async fn defer_unhanded(shared: &Shared, command: &Command) -> Result<(), ExecEr
 enum ControlResolution {
     Complete,
     PreventDelivery,
-    Supervisor,
+    Supervisor { await_outcome: bool },
 }
 
 /// Результат отмены относится к конкретной попытке. После обрыва между CJ
@@ -1518,7 +1560,12 @@ async fn cancel_locally(
                 return Ok(ControlResolution::Complete);
             }
             let state = store.command_state(&target)?;
-            if state
+            let native = store.native_input_receipt(&target);
+            if native.as_ref().is_some_and(|receipt| {
+                receipt.execution_id != execution
+                    || receipt.generation != generation
+                    || receipt.attempt != target_attempt
+            }) || state
                 .as_ref()
                 .is_some_and(|state| state.attempt > target_attempt)
                 || store
@@ -1543,9 +1590,15 @@ async fn cancel_locally(
                     ControlResolution::Complete
                 });
             }
-            if handed || state.is_some_and(|state| state.transmitted) {
+            // Отсутствие ввода в Attached не доказывает, что кадр не дошёл.
+            let reserved = native.as_ref().is_some_and(|receipt| receipt.handoff);
+            if native.map_or(handed, |receipt| receipt.handoff)
+                || state.is_some_and(|state| state.transmitted)
+            {
                 if has_supervisor {
-                    return Ok(ControlResolution::Supervisor);
+                    return Ok(ControlResolution::Supervisor {
+                        await_outcome: reserved,
+                    });
                 }
                 // Связь уже не восстановится. Вручённый ввод мог дойти до CLI.
                 let fact = if cancel {
@@ -1782,6 +1835,21 @@ pub(super) async fn answer_without_execution(
             return Ok(());
         }
     }
+    if let Some(target) = match &command.kind {
+        Some(Kind::CancelInput(control)) => Some(&control.target_command_id),
+        Some(Kind::WithdrawInput(control)) => Some(&control.target_command_id),
+        _ => None,
+    } && known.is_some()
+    {
+        let target = target.clone();
+        let native = shared
+            .store
+            .call(move |slot| Ok(open(slot)?.native_input_receipt(&target).is_some()))
+            .await?;
+        if native {
+            return answer_input_control_without_execution(shared, command).await;
+        }
+    }
     match &command.kind {
         Some(Kind::DeliverDecision(decision)) => {
             decision_rejected(
@@ -1801,25 +1869,8 @@ pub(super) async fn answer_without_execution(
         Some(Kind::DeliverInput(_)) | Some(Kind::SteerInput(_)) => {
             defer_unhanded(shared, command).await
         }
-        Some(Kind::CancelInput(CancelInput {
-            target_command_id,
-            target_dispatch_attempt,
-        }))
-        | Some(Kind::WithdrawInput(WithdrawInput {
-            target_command_id,
-            target_dispatch_attempt,
-        })) if known.is_none() => {
-            cancel_locally(
-                shared,
-                command,
-                target_command_id,
-                *target_dispatch_attempt,
-                matches!(command.kind, Some(Kind::CancelInput(_))),
-                false,
-                false,
-            )
-            .await?;
-            Ok(())
+        Some(Kind::CancelInput(_) | Kind::WithdrawInput(_)) if known.is_none() => {
+            answer_input_control_without_execution(shared, command).await
         }
         Some(Kind::Interrupt(_)) => {
             let state = match known {
@@ -1912,6 +1963,27 @@ pub(super) async fn answer_without_execution(
         ) => reject_invalid(shared, command).await,
         _ => shared.cj(vec![], terminal_self(command)).await,
     }
+}
+
+async fn answer_input_control_without_execution(
+    shared: &Shared,
+    command: &Command,
+) -> Result<(), ExecError> {
+    let (target, attempt, cancel) = match &command.kind {
+        Some(Kind::CancelInput(control)) => (
+            &control.target_command_id,
+            control.target_dispatch_attempt,
+            true,
+        ),
+        Some(Kind::WithdrawInput(control)) => (
+            &control.target_command_id,
+            control.target_dispatch_attempt,
+            false,
+        ),
+        _ => unreachable!("expected input control command"),
+    };
+    cancel_locally(shared, command, target, attempt, cancel, false, false).await?;
+    Ok(())
 }
 
 /// Команда цели, не дошедшая до адаптера, закрывается у хаба отказом: иначе она
@@ -3903,6 +3975,30 @@ impl Actor {
             }),
             _ => return Ok(()),
         };
+        if matches!(
+            fact,
+            Body::CancelWon(_) | Body::InputWithdrawn(_) | Body::CancelLost(_)
+        ) {
+            let execution = self.id.to_string();
+            let generation = self.generation;
+            self.shared
+                .store
+                .call(move |slot| {
+                    let store = open(slot)?;
+                    let (command_id, attempt) = &terminal[0];
+                    if !store
+                        .native_input_receipt_matches(command_id, *attempt, &execution, generation)
+                    {
+                        return Ok(());
+                    }
+                    store.append_cj_fact(fact.clone())?;
+                    store.mark_terminal(command_id, *attempt)?;
+                    store.settle_native_input_controls(&execution, generation, vec![fact])?;
+                    Ok(())
+                })
+                .await?;
+            return Ok(());
+        }
         self.shared.cj(vec![fact], terminal).await
     }
 
@@ -3960,7 +4056,32 @@ impl Actor {
                 self.native_received.remove(&(id, *attempt));
             }
         }
-        relayed.store(&self.shared, self.id).await?;
+        let input_controls = !relayed.input_controls.is_empty();
+        relayed
+            .store(&self.shared, self.id, self.generation)
+            .await?;
+        if input_controls && !self.waiting.is_empty() {
+            let waiting = std::mem::take(&mut self.waiting);
+            self.waiting = self
+                .shared
+                .store
+                .call(move |slot| {
+                    let store = open(slot)?;
+                    let mut pending = VecDeque::new();
+                    for command in waiting {
+                        if !store
+                            .command_state(&command.command_id)?
+                            .is_some_and(|state| {
+                                state.terminal || state.attempt != command.dispatch_attempt
+                            })
+                        {
+                            pending.push_back(command);
+                        }
+                    }
+                    Ok(pending)
+                })
+                .await?;
+        }
         if let Some(journal_id) = self.journal_id {
             self.outbox.push_back(SjRelay {
                 journal_id,
@@ -4369,6 +4490,12 @@ impl Actor {
                 None
             }
             crate::store::NativeHandoffReservation::Existing => None,
+            crate::store::NativeHandoffReservation::PendingInputControls(controls) => {
+                for control in controls.into_iter().rev() {
+                    self.pending.push_front(Msg::Command(control));
+                }
+                return Ok(false);
+            }
         };
         if !start && !self.check_native_dispatch(command, dispatch).await? {
             return Ok(false);
@@ -4848,7 +4975,7 @@ impl Actor {
             self.cancel_fetch((target_id, target_attempt)).await;
         }
         let handed = self.handed.iter().any(|(id, _)| *id == target_id);
-        match cancel_locally(
+        let await_outcome = match cancel_locally(
             &self.shared,
             command,
             target,
@@ -4864,7 +4991,10 @@ impl Actor {
                 self.cancelled_local.insert((target_id, target_attempt));
                 return Ok(());
             }
-            ControlResolution::Supervisor => {}
+            ControlResolution::Supervisor { await_outcome } => await_outcome,
+        };
+        if await_outcome && self.waiting.contains(command) {
+            return Ok(());
         }
         if live {
             let message = if cancel {
@@ -4878,7 +5008,7 @@ impl Actor {
                     target_dispatch_attempt: target_attempt,
                 })
             };
-            if self.send(message).await {
+            if self.send(message).await && !await_outcome {
                 return self.shared.cj(vec![], terminal_self(command)).await;
             }
         }

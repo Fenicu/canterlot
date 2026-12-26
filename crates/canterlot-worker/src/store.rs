@@ -53,6 +53,14 @@ pub(crate) enum NativeHandoffReservation {
     New,
     Existing,
     FirstStart(UnwrittenNativeStart),
+    PendingInputControls(Vec<Command>),
+}
+
+pub(crate) struct NativeInputReceipt<'a> {
+    pub execution_id: &'a str,
+    pub generation: u64,
+    pub attempt: u32,
+    pub handoff: bool,
 }
 
 /// Значение выдаётся только при первом разрешении записи Start и живёт до её первого опроса.
@@ -1557,6 +1565,7 @@ impl WorkerStore {
                     }
                     Some(body) => {
                         if let Some((id, attempt)) = delivery_outcome_key(&body)
+                            && !self.is_native_local_cancel_loss(&body)
                             && self.index.get(id).is_some_and(|entry| {
                                 !entry.terminal
                                     && entry.attempt == attempt
@@ -2868,6 +2877,26 @@ impl WorkerStore {
             .get(&command.command_id)
             .expect("checked receipt")
             .clone();
+        // Порядок задаётся приёмом в inbox, даже если актор ещё не обработал управление.
+        if matches!(command.kind, Some(command::Kind::GoNativeInput(_))) {
+            let controls = self
+                .stored_commands()?
+                .into_iter()
+                .filter(|pending| {
+                    pending.execution_id == command.execution_id
+                        && pending.execution_generation == command.execution_generation
+                        && (matches!(pending.kind, Some(command::Kind::StopExecution(_)))
+                            || input_control_target(pending).is_some_and(|(target, attempt, _)| {
+                                target == command.command_id && attempt == command.dispatch_attempt
+                            }))
+                })
+                .collect::<Vec<_>>();
+            if !controls.is_empty() {
+                return Ok(Some(NativeHandoffReservation::PendingInputControls(
+                    controls,
+                )));
+            }
+        }
         if entry.native_handoff && !entry.native_start_unissued {
             return Ok((!preparing_start).then_some(NativeHandoffReservation::Existing));
         }
@@ -2929,6 +2958,76 @@ impl WorkerStore {
             && Uuid::parse_str(&command.execution_id)
                 .ok()
                 .is_some_and(|id| self.ownership.get(id).is_none())
+    }
+
+    pub(crate) fn native_input_receipt(&self, command_id: &str) -> Option<NativeInputReceipt<'_>> {
+        let entry = self.index.get(&receipt_id(command_id))?;
+        let Some(ReceiptIdentity::Native(assignment)) = &entry.identity else {
+            return None;
+        };
+        (assignment.kind == NativeCommandKind::Input).then_some(NativeInputReceipt {
+            execution_id: &assignment.execution_id,
+            generation: assignment.execution_generation.parse().ok()?,
+            attempt: entry.attempt,
+            handoff: entry.native_handoff,
+        })
+    }
+
+    pub(crate) fn native_input_receipt_matches(
+        &self,
+        id: &str,
+        attempt: u32,
+        execution: &str,
+        generation: u64,
+    ) -> bool {
+        self.native_input_receipt(id).is_none_or(|receipt| {
+            receipt.attempt == attempt
+                && receipt.execution_id == execution
+                && receipt.generation == generation
+        })
+    }
+
+    pub(crate) fn settle_native_input_controls(
+        &mut self,
+        execution: &str,
+        generation: u64,
+        facts: Vec<record_body::Body>,
+    ) -> Result<(), StoreError> {
+        let mut outcomes = HashSet::new();
+        for (target, attempt, control, won) in facts.into_iter().filter_map(input_control_fact) {
+            if self.native_input_receipt(&target).is_some_and(|receipt| {
+                receipt.handoff
+                    && receipt.execution_id == execution
+                    && receipt.generation == generation
+                    && receipt.attempt == attempt
+            }) {
+                outcomes.insert((target.clone(), attempt, control));
+                if won {
+                    outcomes.insert((target.clone(), attempt, InputControl::Cancel));
+                    outcomes.insert((target, attempt, InputControl::Withdraw));
+                }
+            }
+        }
+        if !outcomes.is_empty() {
+            for command in self.stored_commands()? {
+                if command.execution_id == execution
+                    && command.execution_generation == generation
+                    && input_control_target(&command).is_some_and(|(target, attempt, kind)| {
+                        outcomes.contains(&(target.to_owned(), attempt, kind))
+                    })
+                {
+                    self.mark_terminal(&command.command_id, command.dispatch_attempt)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn is_native_local_cancel_loss(&self, body: &record_body::Body) -> bool {
+        matches!(body, record_body::Body::CancelLost(fact)
+            if fact.reason == "too_late"
+                && self.native_input_receipt(&fact.command_id)
+                    .is_some_and(|receipt| receipt.handoff && receipt.attempt == fact.dispatch_attempt))
     }
 
     pub(crate) fn native_handoff_reserved(&self, command_id: &str, attempt: u32) -> bool {
@@ -3048,6 +3147,7 @@ impl WorkerStore {
                     .body
                     .and_then(|b| b.body)
                     .as_ref()
+                    .filter(|body| !self.is_native_local_cancel_loss(body))
                     .and_then(delivery_outcome_key)
                     == Some((command_id, attempt))
                 {
@@ -3940,6 +4040,12 @@ impl WorkerStore {
                     };
                     let key = (receipt_id(&target), attempt, kind);
                     if let Some(&prevents_delivery) = controls.get(&key)
+                        && self.native_input_receipt_matches(
+                            &target,
+                            attempt,
+                            &request.execution_id,
+                            request.execution_generation,
+                        )
                         && self
                             .index
                             .get(&key.0)
@@ -4901,6 +5007,22 @@ fn machine_time_ms() -> u64 {
 enum InputControl {
     Cancel,
     Withdraw,
+}
+
+fn input_control_target(command: &Command) -> Option<(&str, u32, InputControl)> {
+    match command.kind.as_ref()? {
+        command::Kind::CancelInput(control) => Some((
+            &control.target_command_id,
+            control.target_dispatch_attempt,
+            InputControl::Cancel,
+        )),
+        command::Kind::WithdrawInput(control) => Some((
+            &control.target_command_id,
+            control.target_dispatch_attempt,
+            InputControl::Withdraw,
+        )),
+        _ => None,
+    }
 }
 
 fn input_control_fact(body: record_body::Body) -> Option<(String, u32, InputControl, bool)> {

@@ -673,7 +673,7 @@ impl Watch {
         drain.next = last + 1;
         drain.inflight = Some(last);
         let journal_id = drain.journal_id;
-        manager::store_relayed(&self.shared, self.id, &records).await?;
+        manager::store_relayed(&self.shared, self.id, self.record.generation, &records).await?;
         self.outbox.push_back(SjRelay {
             journal_id,
             records,
