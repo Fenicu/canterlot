@@ -474,8 +474,6 @@ async fn paid_auto_claim_rechecks_proven_unsent_reissue() -> TestResult {
 
 #[tokio::test]
 async fn paid_auto_claim_preserves_possible_transmission_replay() -> TestResult {
-    use canterlot_proto::worker::v1::{JournalOpened, RunEnd, RunFinished, record_body::Body};
-
     let (s, c, input) = fixture(true, true).await?;
     assert_dispatch(&dispatch(&s, &input).await?, &s, &input);
     let row = command_row(&s.pool, input.command).await?;
@@ -506,12 +504,23 @@ async fn paid_auto_claim_preserves_possible_transmission_replay() -> TestResult 
         )
     );
     assert_eq!(state(&s, &input, true).await?, before);
+    finish(s, c, input, replay, 1).await
+}
+
+async fn finish(
+    s: Scenario,
+    c: Source,
+    input: Input,
+    replay: outbox::Claim,
+    attempt: i32,
+) -> TestResult {
+    use canterlot_proto::worker::v1::{JournalOpened, RunEnd, RunFinished, record_body::Body};
     for receipt in [
         InputReceipt::Stored,
         InputReceipt::TransmissionStarted,
         InputReceipt::AcceptanceUndetermined,
     ] {
-        apply_input_receipt(&s.pool, input.command, 1, receipt, Uuid::now_v7()).await?;
+        apply_input_receipt(&s.pool, input.command, attempt, receipt, Uuid::now_v7()).await?;
     }
     assert_eq!(
         assignment_state(&s.pool, input.command).await?,
@@ -521,7 +530,7 @@ async fn paid_auto_claim_preserves_possible_transmission_replay() -> TestResult 
         apply_input_receipt(
             &s.pool,
             input.command,
-            1,
+            attempt,
             InputReceipt::Accepted,
             Uuid::now_v7(),
         )
@@ -604,5 +613,124 @@ async fn paid_handoff_preserves_one_unit_and_explicit_controls() -> TestResult {
         );
         assert_pending(&state(&s, &input, auto).await?, &input, true, 0);
     }
+    Ok(())
+}
+
+async fn defer(s: &Scenario, c: Source, input: &Input, attempt: i32) -> TestResult {
+    let result = dispatch(s, input).await?;
+    assert!(
+        matches!(result,DispatchOutcome::Dispatched{attempt:a,command_id,execution_id,..} if a==attempt && command_id==input.command && execution_id==input.execution),
+        "{result:?}"
+    );
+    let row = command_row(&s.pool, input.command).await?;
+    refresh(s, c, 87, true).await?;
+    assert!(claim(s, &row).await?.is_none(), "issued at -2");
+    let after = state(s, input, true).await?;
+    assert_eq!(
+        (
+            &*after.delivery_state,
+            &*after.input_state,
+            &*after.slot,
+            &*after.assignment,
+            after.proven_unsent_through
+        ),
+        ("held", "queued", "free", "assigned", attempt)
+    );
+    assert!(!after.claimed && !after.transmitted);
+    assert_eq!(
+        command_row(&s.pool, input.command).await?.payload,
+        row.payload
+    );
+    refresh(s, c, 84, true).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn paid_auto_recovers_on_same_execution_after_refusal() -> TestResult {
+    let (s, c, input) = fixture(true, true).await?;
+    defer(&s, c, &input, 1).await?;
+    assert!(matches!(
+        dispatch(&s, &input).await?,
+        DispatchOutcome::Dispatched { attempt: 2, .. }
+    ));
+    let row = command_row(&s.pool, input.command).await?;
+    assert_eq!(row.execution_id, Some(input.execution));
+    assert_eq!(
+        apply_input_receipt(
+            &s.pool,
+            input.command,
+            1,
+            InputReceipt::Stored,
+            Uuid::now_v7()
+        )
+        .await?,
+        ApplyOutcome::Ignored(crate::delivery::receipts::Ignored::StaleAttempt)
+    );
+    let issued = claim(&s, &row).await?.expect("positive retry");
+    assert!(issued.newly_claimed);
+    transport(&s, &issued, false).await?;
+    finish(s, c, input, issued, 2).await
+}
+
+#[tokio::test]
+async fn paid_auto_repeated_refusal_then_purge_is_free() -> TestResult {
+    let (s, c, input) = fixture(true, true).await?;
+    defer(&s, c, &input, 1).await?;
+    defer(&s, c, &input, 2).await?;
+    let env = Env {
+        choice: s.choice(s.other, c).await?,
+        pool: s.pool.clone(),
+        seed: Seed {
+            owner_id: s.owner,
+            machine_id: s.other,
+            conversation_id: input.conversation,
+        },
+    };
+    stop_execution(&env, input.execution).await?;
+    crate::deletion::trash(
+        &s.pool,
+        s.owner,
+        input.conversation,
+        "trash-refused",
+        Uuid::now_v7(),
+    )
+    .await?;
+    purge_test_conversation(&env, input.execution, input.command).await?;
+    assert!(s.archive().await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn paid_auto_revocation_after_refusal_prevents_retry() -> TestResult {
+    let (s, c, input) = fixture(true, true).await?;
+    defer(&s, c, &input, 1).await?;
+    let mut tx = crate::db::begin(&s.pool).await?;
+    let revision = crate::go_policy::load_account_permissions_in_tx(&mut tx, s.owner, C)
+        .await?
+        .revision;
+    let now = test_db_clock(&mut tx).await?;
+    go_sources::save_permissions_in_tx(
+        &mut tx,
+        s.owner,
+        C,
+        &GoAccountPermissionsBody {
+            auto_enabled: false,
+            delegates_allowed: true,
+            base_revision: revision,
+        },
+        now,
+        Uuid::now_v7(),
+    )
+    .await?;
+    tx.commit().await?;
+    s.enable(C).await?;
+    assert!(!matches!(
+        dispatch(&s, &input).await?,
+        DispatchOutcome::Dispatched { .. }
+    ));
+    assert_eq!(
+        assignment_state(&s.pool, input.command).await?,
+        Some(("cancelled".into(), None))
+    );
     Ok(())
 }
