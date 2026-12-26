@@ -64,6 +64,11 @@ async fn declare_pair(f: &Fixture, machine: Uuid, account: &str, harnesses: &[&s
     let restore: Uuid = sqlx::query_scalar("select restore_generation from installation")
         .fetch_one(&f.pool)
         .await?;
+    sqlx::query("insert into go_account_revisions(machine_id,account,revision) values($1,$2,1)")
+        .bind(machine)
+        .bind(account)
+        .execute(&f.pool)
+        .await?;
     sqlx::query(
         "insert into go_profile_sources
            (machine_id,account,profile_id,binding_revision,source_state,account_revision,
@@ -90,6 +95,14 @@ async fn declare_pair(f: &Fixture, machine: Uuid, account: &str, harnesses: &[&s
     .bind(machine)
     .execute(&f.pool)
     .await?;
+    sqlx::query(
+        "update quota_pair_lifecycle set activation_established_at=converted_at-interval '1 day'
+         where owner_id=$1 and provider='opencode' and account=$2",
+    )
+    .bind(f.seed.owner_id)
+    .bind(account)
+    .execute(&f.pool)
+    .await?;
     for harness in harnesses {
         sqlx::query(
             "insert into go_launch_declarations
@@ -107,16 +120,6 @@ async fn declare_pair(f: &Fixture, machine: Uuid, account: &str, harnesses: &[&s
         .execute(&f.pool)
         .await?;
     }
-    Ok(())
-}
-
-// Замеры в этих проверках заданы относительно одной опорной даты.
-async fn establish_activation_before_history(f: &Fixture, now: DateTime<Utc>) -> TestResult {
-    sqlx::query("update quota_pair_lifecycle set activation_established_at=$2 where owner_id=$1")
-        .bind(f.seed.owner_id)
-        .bind(now - Duration::hours(1))
-        .execute(&f.pool)
-        .await?;
     Ok(())
 }
 
@@ -177,22 +180,12 @@ impl PublishedWindows {
     }
 }
 
-async fn publish_success(
+async fn start_poll(
     f: &Fixture,
     pair: Declared,
-    times: PollTimes,
-    windows: PublishedWindows,
-) -> TestResult {
-    let PollTimes {
-        started,
-        fetched,
-        received,
-    } = times;
-    let PublishedWindows {
-        rolling,
-        weekly,
-        monthly,
-    } = windows;
+    started: DateTime<Utc>,
+    reply_deadline: DateTime<Utc>,
+) -> Result<u64, sqlx::Error> {
     let connection = AuthenticatedConnection {
         machine_id: pair.machine,
         connection_id: pair.connection,
@@ -229,7 +222,7 @@ async fn publish_success(
                 account: pair.account.to_owned(),
                 connection,
                 restore_generation: pair.restore,
-                reply_deadline: received + Duration::seconds(60),
+                reply_deadline,
             },
             started,
         )
@@ -241,11 +234,35 @@ async fn publish_success(
         tx.commit().await?;
         started_poll
     };
+    Ok(started_poll.request.attempt)
+}
+
+async fn publish_success(
+    f: &Fixture,
+    pair: Declared,
+    times: PollTimes,
+    windows: PublishedWindows,
+) -> TestResult {
+    let PollTimes {
+        started,
+        fetched,
+        received,
+    } = times;
+    let PublishedWindows {
+        rolling,
+        weekly,
+        monthly,
+    } = windows;
+    let connection = AuthenticatedConnection {
+        machine_id: pair.machine,
+        connection_id: pair.connection,
+    };
+    let attempt = start_poll(f, pair, started, received + Duration::seconds(60)).await?;
     let reply = GoUsagePollResult {
         account: pair.account.to_owned(),
         profile_id: pair.profile.to_string(),
         binding_revision: pair.revision.to_string(),
-        attempt: started_poll.request.attempt,
+        attempt,
         restore_generation: pair.restore.to_string(),
         connection_id: pair.connection.to_string(),
         success: Some(GoUsagePollSuccess {
@@ -289,55 +306,12 @@ async fn publish_failure(
         machine_id: pair.machine,
         connection_id: pair.connection,
     };
-    let mut tx = canterlot_hub::db::begin(&f.pool).await?;
-    go_usage::set_poll_source_in_tx(
-        &mut tx,
-        f.seed.owner_id,
-        pair.account,
-        PollSource {
-            machine_id: pair.machine,
-            profile_id: pair.profile,
-            binding_revision: pair.revision,
-        },
-        started,
-    )
-    .await?;
-    go_usage::request_poll_in_tx(&mut tx, f.seed.owner_id, pair.account, started).await?;
-    sqlx::query(
-        "update go_usage_poll_state set next_due_at=null
-          where owner_id=$1 and provider='opencode' and account=$2",
-    )
-    .bind(f.seed.owner_id)
-    .bind(pair.account)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    let started_poll = {
-        let mut tx = canterlot_hub::db::begin(&f.pool).await?;
-        let started_poll = match go_usage::start_poll_in_tx(
-            &mut tx,
-            &PollStartRequest {
-                owner_id: f.seed.owner_id,
-                account: pair.account.to_owned(),
-                connection,
-                restore_generation: pair.restore,
-                reply_deadline: received + Duration::seconds(60),
-            },
-            started,
-        )
-        .await?
-        {
-            PollStart::Started(started_poll) => started_poll,
-            other => panic!("expected started poll, got {other:?}"),
-        };
-        tx.commit().await?;
-        started_poll
-    };
+    let attempt = start_poll(f, pair, started, received + Duration::seconds(60)).await?;
     let reply = GoUsagePollResult {
         account: pair.account.to_owned(),
         profile_id: pair.profile.to_string(),
         binding_revision: pair.revision.to_string(),
-        attempt: started_poll.request.attempt,
+        attempt,
         restore_generation: pair.restore.to_string(),
         connection_id: pair.connection.to_string(),
         success: None,
@@ -396,7 +370,6 @@ async fn two_named_go_pairs_are_one_card_each_without_legacy_login() -> TestResu
     let pair_a = declared(&f, "go-primary").await?;
     // Прежняя запись владельца существует, но не предлагается машинами и не смешивается с парами.
     let now = Utc::now();
-    establish_activation_before_history(&f, now).await?;
     sqlx::query(
         "insert into provider_limits(provider,account,five_hour_used_permille,
            five_hour_resets_at,five_hour_observed_at)
@@ -587,7 +560,6 @@ async fn forecast_and_history_stay_with_their_own_pair() -> TestResult {
     let pair_a = declared(&f, "go-primary").await?;
     let pair_b = declared(&f, "go-secondary").await?;
     let now = Utc::now();
-    establish_activation_before_history(&f, now).await?;
     let reset_rolling = now + Duration::hours(4);
     let reset_weekly = now + Duration::days(6);
     let reset_monthly = now + Duration::days(20);
@@ -869,6 +841,12 @@ async fn source_switch_uses_current_declaration_and_hides_old_snapshot_windows()
     assert_eq!(before_a["weekly"]["used_permille"], 990);
 
     // Источник переехал на machine-b с новой ревизией; старый снимок и проекция остаются в базе.
+    sqlx::query(
+        "insert into go_account_revisions(machine_id,account,revision) values($1,'go-primary',2)",
+    )
+    .bind(machine_b)
+    .execute(&f.pool)
+    .await?;
     let profile_b = Uuid::now_v7();
     let revision_b = Uuid::now_v7();
     let connection_b = Uuid::now_v7();
@@ -913,6 +891,14 @@ async fn source_switch_uses_current_declaration_and_hides_old_snapshot_windows()
     )
     .bind(owner)
     .bind(machine_b)
+    .execute(&f.pool)
+    .await?;
+    sqlx::query(
+        "update quota_pair_lifecycle set activation_established_at=$2
+         where owner_id=$1 and provider='opencode' and account='go-primary'",
+    )
+    .bind(owner)
+    .bind(now - Duration::seconds(50))
     .execute(&f.pool)
     .await?;
     let mut tx = canterlot_hub::db::begin(&f.pool).await?;
@@ -962,9 +948,9 @@ async fn source_switch_uses_current_declaration_and_hides_old_snapshot_windows()
         &f,
         pair_b,
         PollTimes::new(
-            now + Duration::seconds(10),
-            now + Duration::seconds(20),
-            now + Duration::seconds(30),
+            now - Duration::seconds(40),
+            now - Duration::seconds(30),
+            now - Duration::seconds(20),
         ),
         PublishedWindows::new(
             (WindowStatus::Ok, 30, reset_rolling),
@@ -1211,5 +1197,227 @@ async fn legacy_single_profile_row_keeps_the_old_read_shape() -> TestResult {
     assert_eq!(row["five_hour"]["used_permille"], 120);
     assert_eq!(row["weekly"]["used_permille"], 340);
     assert_eq!(row["monthly"]["used_permille"], 560);
+    Ok(())
+}
+
+async fn named_row(f: &Fixture) -> Value {
+    let list = f
+        .get("/api/v1/limits?provider=opencode&account=go-primary")
+        .await;
+    let rows = opencode_rows(&list);
+    assert_eq!(rows.len(), 1, "{list}");
+    row_of(&rows, "go-primary").clone()
+}
+
+async fn reactivate(f: &Fixture, established_at: DateTime<Utc>) -> TestResult {
+    sqlx::query(
+        "update quota_pair_lifecycle set confirmation_id=$2
+         where owner_id=$1 and provider='opencode' and account='go-primary'",
+    )
+    .bind(f.seed.owner_id)
+    .bind(Uuid::now_v7())
+    .execute(&f.pool)
+    .await?;
+    sqlx::query(
+        "update quota_pair_lifecycle set activation_established_at=$2
+         where owner_id=$1 and provider='opencode' and account='go-primary'",
+    )
+    .bind(f.seed.owner_id)
+    .bind(established_at)
+    .execute(&f.pool)
+    .await?;
+    Ok(())
+}
+
+async fn named_sample(
+    f: &Fixture,
+    started: DateTime<Utc>,
+    reset_base: DateTime<Utc>,
+    used: u32,
+) -> TestResult {
+    publish_success(
+        f,
+        declared(f, "go-primary").await?,
+        PollTimes::new(
+            started,
+            started + Duration::seconds(1),
+            started + Duration::seconds(2),
+        ),
+        PublishedWindows::new(
+            (WindowStatus::Ok, used, reset_base + Duration::hours(3)),
+            (
+                WindowStatus::RateLimited,
+                used,
+                reset_base + Duration::days(5),
+            ),
+            (WindowStatus::Ok, used, reset_base + Duration::days(20)),
+        ),
+    )
+    .await
+}
+
+fn assert_no_named_sample(row: &Value) {
+    for window in ["five_hour", "weekly", "monthly"] {
+        assert!(row[window].is_null(), "unexpected {window} in {row}");
+    }
+    for field in ["started_at", "fetched_at", "received_at"] {
+        assert!(
+            row["direct"][field].is_null(),
+            "unexpected {field} in {row}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn named_current_hides_previous_activation_success_and_failure() -> TestResult {
+    let pool = testkit::db().await;
+    let f = Fixture::new(pool).await;
+    declare_pair(&f, f.seed.machine_id, "go-primary", &["pi"]).await?;
+    let now = Utc::now();
+    named_sample(&f, now - Duration::minutes(20), now, 20).await?;
+    publish_failure(
+        &f,
+        declared(&f, "go-primary").await?,
+        now - Duration::minutes(10),
+        now - Duration::minutes(9),
+        GoUsagePollFailureCode::RateLimited,
+        Some(600),
+    )
+    .await?;
+    let before = named_row(&f).await;
+    assert_eq!(before["five_hour"]["used_permille"], 200);
+    assert_eq!(before["weekly"]["status"], "rate_limited");
+    assert_eq!(before["monthly"]["used_permille"], 200);
+    assert_eq!(before["direct"]["last_failure"], "rate_limited");
+    reactivate(&f, now - Duration::minutes(8)).await?;
+    let after = named_row(&f).await;
+    assert_no_named_sample(&after);
+    for field in ["last_failure", "last_failure_at", "retry_after_seconds"] {
+        assert!(
+            after["direct"][field].is_null(),
+            "unexpected {field} in {after}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn named_current_retains_last_good_during_retry() -> TestResult {
+    let pool = testkit::db().await;
+    let f = Fixture::new(pool).await;
+    declare_pair(&f, f.seed.machine_id, "go-primary", &["pi"]).await?;
+    let now = Utc::now();
+    let pair = declared(&f, "go-primary").await?;
+    named_sample(&f, now - Duration::minutes(20), now, 20).await?;
+    publish_failure(
+        &f,
+        pair,
+        now - Duration::minutes(10),
+        now - Duration::minutes(9),
+        GoUsagePollFailureCode::RateLimited,
+        Some(600),
+    )
+    .await?;
+    let before = named_row(&f).await;
+    let retry_at = now - Duration::minutes(8);
+    start_poll(&f, declared(&f, "go-primary").await?, retry_at, now).await?;
+    let retry = named_row(&f).await;
+    assert_eq!(retry["five_hour"], before["five_hour"]);
+    assert_eq!(retry["weekly"], before["weekly"]);
+    assert_eq!(retry["monthly"], before["monthly"]);
+    assert_eq!(
+        retry["direct"]["started_at"],
+        before["direct"]["started_at"]
+    );
+    assert_eq!(
+        retry["direct"]["last_failure_at"],
+        before["direct"]["last_failure_at"]
+    );
+    assert_eq!(retry["direct"]["last_failure"], "unavailable");
+    assert!(retry["direct"]["retry_after_seconds"].is_null());
+    assert_eq!(retry["direct"]["in_flight"], true);
+    Ok(())
+}
+
+#[tokio::test]
+async fn named_current_hides_mismatched_success_provenance() -> TestResult {
+    let pool = testkit::db().await;
+    let f = Fixture::new(pool).await;
+    declare_pair(&f, f.seed.machine_id, "go-primary", &["pi"]).await?;
+    let now = Utc::now();
+    named_sample(&f, now - Duration::minutes(20), now, 20).await?;
+    assert_eq!(named_row(&f).await["five_hour"]["used_permille"], 200);
+    let mut rejected = Vec::new();
+    for (kind, revision, generation) in [
+        ("trial", 1, None),
+        ("named", 2, None),
+        ("named", 1, Some(Uuid::from_u128(1))),
+        ("named", 1, None),
+    ] {
+        sqlx::query(
+            "update go_usage_snapshots
+                set poll_kind=$2, source_revision=$3,
+                    restore_generation=coalesce($4,(select restore_generation from installation))
+              where owner_id=$1 and account='go-primary'",
+        )
+        .bind(f.seed.owner_id)
+        .bind(kind)
+        .bind(revision)
+        .bind(generation)
+        .execute(&f.pool)
+        .await?;
+        let row = named_row(&f).await;
+        if kind == "named" && revision == 1 && generation.is_none() {
+            assert_eq!(row["five_hour"]["used_permille"], 200);
+        } else {
+            rejected.push(row);
+        }
+    }
+    for row in rejected {
+        assert_no_named_sample(&row);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn named_current_forecast_uses_only_stamped_current_history() -> TestResult {
+    let pool = testkit::db().await;
+    let f = Fixture::new(pool).await;
+    declare_pair(&f, f.seed.machine_id, "go-primary", &["pi"]).await?;
+    let now = Utc::now();
+    named_sample(&f, now - Duration::minutes(48), now, 10).await?;
+    reactivate(&f, now - Duration::minutes(42)).await?;
+    sqlx::query(
+        "insert into limit_snapshots(provider,account,window_kind,used_permille,resets_at,observed_at,source)
+         values ('opencode','go-primary','five_hour',200,$1,$2,'poll')",
+    )
+    .bind(now + Duration::hours(3))
+    .bind(now - Duration::minutes(37))
+    .execute(&f.pool)
+    .await?;
+    named_sample(&f, now - Duration::minutes(28), now, 40).await?;
+    named_sample(&f, now - Duration::minutes(8), now, 50).await?;
+    let row = named_row(&f).await;
+    for window in ["five_hour", "weekly", "monthly"] {
+        assert_eq!(
+            row[window]["forecast"]["rate_permille_per_hour"], 300,
+            "{window}: {row}"
+        );
+    }
+    sqlx::query(
+        "update go_usage_snapshots
+            set weekly_resets_at=hub_received_at, monthly_resets_at=$2
+          where owner_id=$1 and account='go-primary' and hub_started_at=$3",
+    )
+    .bind(f.seed.owner_id)
+    .bind(now - Duration::minutes(1))
+    .bind(now - Duration::minutes(8))
+    .execute(&f.pool)
+    .await?;
+    let row = named_row(&f).await;
+    assert_eq!(row["five_hour"]["forecast"]["rate_permille_per_hour"], 300);
+    assert!(row["weekly"].is_null());
+    assert_eq!(row["monthly"]["used_permille"], 500);
+    assert!(row["monthly"]["forecast"].is_null());
     Ok(())
 }
