@@ -1339,25 +1339,30 @@ async fn named_current_hides_mismatched_success_provenance() -> TestResult {
     named_sample(&f, now - Duration::minutes(20), now, 20).await?;
     assert_eq!(named_row(&f).await["five_hour"]["used_permille"], 200);
     let mut rejected = Vec::new();
-    for (column, bad, good) in [
-        ("poll_kind", "'trial'", "'named'"),
-        ("source_revision", "2", "1"),
-        (
-            "restore_generation",
-            "'00000000-0000-0000-0000-000000000001'",
-            "(select restore_generation from installation)",
-        ),
+    for (kind, revision, generation) in [
+        ("trial", 1, None),
+        ("named", 2, None),
+        ("named", 1, Some(Uuid::from_u128(1))),
+        ("named", 1, None),
     ] {
-        for value in [bad, good] {
-            sqlx::query(&format!("update go_usage_snapshots set {column}={value} where owner_id=$1 and account='go-primary'"))
-                .bind(f.seed.owner_id)
-                .execute(&f.pool)
-                .await?;
-            if value == bad {
-                rejected.push(named_row(&f).await);
-            }
+        sqlx::query(
+            "update go_usage_snapshots
+                set poll_kind=$2, source_revision=$3,
+                    restore_generation=coalesce($4,(select restore_generation from installation))
+              where owner_id=$1 and account='go-primary'",
+        )
+        .bind(f.seed.owner_id)
+        .bind(kind)
+        .bind(revision)
+        .bind(generation)
+        .execute(&f.pool)
+        .await?;
+        let row = named_row(&f).await;
+        if kind == "named" && revision == 1 && generation.is_none() {
+            assert_eq!(row["five_hour"]["used_permille"], 200);
+        } else {
+            rejected.push(row);
         }
-        assert_eq!(named_row(&f).await["five_hour"]["used_permille"], 200);
     }
     for row in rejected {
         assert_no_named_sample(&row);
