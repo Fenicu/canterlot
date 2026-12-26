@@ -409,12 +409,21 @@ impl Scenario {
 }
 
 fn policy_context() -> NamedValidationContext {
+    let prices = std::collections::BTreeMap::from([(
+        MODEL_FREE.to_owned(),
+        crate::config::PriceConfig {
+            input: 0.0,
+            output: 0.0,
+            cache_read: Some(0.0),
+            cache_write: None,
+        },
+    )]);
     NamedValidationContext::with_authority(
         CONNECTION,
         RESTORE,
         Duration::from_secs(300),
         std::sync::Arc::new(PolicyNamedAuthority::new(
-            crate::pricing::PriceBook::default(),
+            crate::pricing::PriceBook::with_overrides(&prices),
         )),
     )
 }
