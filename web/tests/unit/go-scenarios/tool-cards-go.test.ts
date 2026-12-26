@@ -157,7 +157,7 @@ describe('Go route preview and launch tool cards', () => {
 
     const legacy = 'M=18 п.п. · K=5 · активных=0 · ждут отражения=0 · вне снимка=1';
     expect(score).toBe(shows
-      ? legacy + ' (в том числе возможная нагрузка прошлых платных ходов — 1)'
+      ? legacy + ' (из них до 1 — с других подписок)'
       : legacy);
     expect(flat(target)).not.toMatch(/historical_paid|RAW_HISTORY|RAW_ACCOUNT_REASON/);
   });

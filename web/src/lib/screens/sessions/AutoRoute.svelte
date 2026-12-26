@@ -8,6 +8,7 @@
   import { ApiError } from '#lib/api/http.js';
   import { effortLabel } from '#lib/format/labels.js';
   import { chosenText, pairName, type Considered, type ModelTitles, type RouteDecision, asDecision } from '#lib/routing/decision.js';
+  import { goAutoScoreText } from '#lib/routing/goText.js';
   import { reasonText, verdictLabel } from '#lib/routing/reasons.js';
   import Select from '#lib/ui/Select.svelte';
   import { untrack } from 'svelte';
@@ -48,16 +49,7 @@
     outcome?: string;
     basis?: string | null;
     refusal?: { code?: string; detail?: string } | null;
-    score?: {
-      M?: number;
-      K?: number;
-      margin?: number;
-      k?: number;
-      score?: number;
-      active_paid?: number;
-      awaiting_reflection_paid?: number;
-      unobserved?: number;
-    } | null;
+    score?: unknown;
   }
   interface GoCandidateTrace {
     harness?: string;
@@ -207,6 +199,7 @@
             {#if candidate.accounts && candidate.accounts.length > 0}
               <ul>
                 {#each candidate.accounts as account, accountIndex (accountIndex)}
+                  {@const score = goAutoScoreText(account, candidate.account_intent)}
                   <li data-go-account={account.account ?? ''} data-go-outcome={account.outcome ?? ''}>
                     <span>{account.account ?? ''}</span>
                     <span class="muted">
@@ -218,8 +211,8 @@
                             : 'выбрана в Авто'
                         : 'отклонена'}
                     </span>
-                    {#if account.score}
-                      <span class="muted">запас {account.score.M ?? account.score.margin ?? '—'}, K {account.score.K ?? account.score.k ?? '—'}, оценка {account.score.score ?? '—'}</span>
+                    {#if score}
+                      <span class="muted">{score}</span>
                     {/if}
                     {#if account.refusal?.code}
                       <span class="why">{goRefusalText(account.refusal.code)}</span>

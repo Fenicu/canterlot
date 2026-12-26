@@ -129,7 +129,7 @@ export function parseGoScore(raw: unknown): GoScore | null {
     : score;
 }
 
-export function goScoreText(raw: unknown): string {
+function goScoreText(raw: unknown, historicalLoad: string): string {
   const score = parseGoScore(raw);
   if (!score) return '';
   const parts: string[] = [];
@@ -137,8 +137,42 @@ export function goScoreText(raw: unknown): string {
   if (score.k !== null) parts.push(`K=${trimNumber(score.k)}`);
   if (score.activePaid !== null) parts.push(`активных=${trimNumber(score.activePaid)}`);
   if (score.awaitingPaid !== null) parts.push(`ждут отражения=${trimNumber(score.awaitingPaid)}`);
-  if (score.unobserved !== null) parts.push(`вне снимка=${trimNumber(score.unobserved)}`);
+  if (score.unobserved !== null) {
+    parts.push(historicalLoad || `вне снимка=${trimNumber(score.unobserved)}`);
+  }
   return parts.join(' · ');
+}
+
+function goHistoricalLoadText(account: Obj, intent: unknown): string {
+  if (intent !== 'auto' || account.effective_price !== 'paid') return '';
+  const refusal = record(account.refusal).code;
+  const scored =
+    (account.outcome === 'selected' && account.basis === 'auto_paid') ||
+    (account.outcome === 'refused' && account.basis == null &&
+      (refusal === 'score_not_positive' || refusal === 'outranked' || refusal === 'mixed_billing'));
+  if (!scored) return '';
+
+  const score = record(account.score);
+  const historical = finite(score.historical_paid);
+  const total = finite(score.unobserved);
+  if (
+    historical === null || total === null ||
+    !Number.isSafeInteger(historical) || !Number.isSafeInteger(total) ||
+    historical <= 0 || historical > total
+  ) return '';
+
+  return `вне снимка=${total} (из них до ${historical} — с других подписок)`;
+}
+
+export function goAutoScoreText(raw: unknown, intent: unknown): string {
+  const account = record(raw);
+  if (!account.score) return '';
+  const score = record(account.score);
+  const margin = finite(score.M) ?? finite(score.margin) ?? '—';
+  const cost = finite(score.K) ?? finite(score.k) ?? '—';
+  const result = finite(score.score) ?? '—';
+  const historicalLoad = goHistoricalLoadText(account, intent);
+  return `запас ${margin}, K ${cost}, оценка ${result}${historicalLoad ? ` · ${historicalLoad}` : ''}`;
 }
 
 export interface GoAccountTrace {
@@ -150,7 +184,7 @@ export interface GoAccountTrace {
   pricing: string;
   refusalCode: string;
   reason: string;
-  score: unknown;
+  score: string;
 }
 
 export interface GoCandidateTrace {
@@ -227,7 +261,7 @@ export function parseGoTrace(raw: unknown): GoTracePreview | null {
         pricing: goPricingText(accountItem.effective_price),
         refusalCode: text(refusal.code),
         reason: text(accountItem.reason),
-        score: accountItem.score ?? null,
+        score: goScoreText(accountItem.score, goHistoricalLoadText(accountItem, item.account_intent)),
       });
     }
     candidates.push({

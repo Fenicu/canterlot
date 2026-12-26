@@ -5,7 +5,6 @@
     goAccountRefusalText,
     goCandidateReasonText,
     goCandidateVerdictText,
-    goScoreText,
     type GoTracePreview,
   } from './goText.js';
 
@@ -44,7 +43,6 @@
             {#if candidate.accounts.length > 0}
               <ul class="accounts">
                 {#each candidate.accounts as account (account.account)}
-                  {@const score = goScoreText(account.score)}
                   <li data-role="go-account" data-account={account.account} data-outcome={account.outcome}>
                     <p class="account-line">
                       <strong>{account.account}</strong>
@@ -55,7 +53,7 @@
                     {#if account.refusalCode}
                       <p class="warning" data-role="go-refusal">{goAccountRefusalText(account.refusalCode)}</p>
                     {/if}
-                    {#if score}<p class="meta" data-role="go-score">{score}</p>{/if}
+                    {#if account.score}<p class="meta" data-role="go-score">{account.score}</p>{/if}
                   </li>
                 {/each}
               </ul>
