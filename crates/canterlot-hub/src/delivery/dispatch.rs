@@ -391,6 +391,7 @@ pub async fn dispatch_next_with_named_context(
                          and target_command_id = inputs.command_id
                          and delivery_state <> 'completed')
          from inputs where conversation_id = $1 and state = 'queued'
+           and quota_wake_revoked_at is null
          order by input_seq limit 1",
     )
     .bind(conversation_id)

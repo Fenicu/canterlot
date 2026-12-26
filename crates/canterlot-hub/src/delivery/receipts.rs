@@ -128,6 +128,7 @@ struct ReceiptTarget {
     input_id: Uuid,
     state: String,
     cancel_requested: bool,
+    wake_revoked: bool,
     dispatch_attempt: i32,
     last_status_rank: i32,
     delivery_state: String,
@@ -146,11 +147,58 @@ pub async fn apply_input_receipt(
 ) -> Result<ApplyOutcome, sqlx::Error> {
     crate::db::in_tx(pool, move |conn| {
         Box::pin(async move {
-            apply_input_receipt_in_tx(&mut *conn, command_id, attempt, receipt, correlation_id)
-                .await
+            apply_worker_input_receipt_in_tx(
+                &mut *conn,
+                command_id,
+                attempt,
+                receipt,
+                correlation_id,
+            )
+            .await
         })
     })
     .await
+}
+
+/// Для квитанции воркера о непереданном вливании пара базового ввода
+/// берётся до очереди. Внутренние страховки уже могут держать очередь.
+pub(crate) async fn apply_worker_input_receipt_in_tx(
+    conn: &mut PgConnection,
+    command_id: Uuid,
+    attempt: i32,
+    receipt: InputReceipt,
+    correlation_id: Uuid,
+) -> Result<ApplyOutcome, sqlx::Error> {
+    let definitive_defer = matches!(&receipt, InputReceipt::DispatchDeferred { reason }
+        if reason != "already_transmitted");
+    let steer = if definitive_defer {
+        super::control::wake::prelock_deferred_steer(conn, command_id).await?
+    } else {
+        None
+    };
+    let result =
+        apply_input_receipt_in_tx(conn, command_id, attempt, receipt, correlation_id).await?;
+    if let Some(steer) = steer
+        && matches!(
+            result,
+            ApplyOutcome::Applied {
+                input_state: InputState::Queued
+            }
+        )
+        && super::control::wake::settle_deferred_steer(
+            conn,
+            &steer,
+            command_id,
+            attempt,
+            correlation_id,
+        )
+        .await?
+    {
+        return Ok(ApplyOutcome::Applied {
+            input_state: InputState::Cancelled,
+        });
+    }
+    Ok(result)
 }
 
 pub async fn apply_input_receipt_in_tx(
@@ -171,7 +219,8 @@ pub async fn apply_input_receipt_in_tx(
     .fetch_optional(&mut *conn)
     .await?;
     let target: Option<ReceiptTarget> = sqlx::query_as(
-        "select i.id as input_id, i.state, i.cancel_requested, c.dispatch_attempt, c.last_status_rank,
+        "select i.id as input_id, i.state, i.cancel_requested,
+                i.quota_wake_revoked_at is not null as wake_revoked, c.dispatch_attempt, c.last_status_rank,
                 c.delivery_state, c.execution_id, e.state as execution_state, c.kind as command_kind,
                 case when c.kind in ('steer_input','go_steer') then c.target_command_id else c.id end as deliver_command_id
          from commands c join inputs i on i.command_id = case when c.kind in ('steer_input','go_steer')
@@ -346,6 +395,38 @@ pub async fn apply_input_receipt_in_tx(
         return Ok(ApplyOutcome::Ignored(ignored));
     }
     let mut slot = queue.slot()?;
+    let revoked_base_receipt = target.wake_revoked
+        && !steer
+        && matches!(
+            receipt,
+            InputReceipt::Withdrawn
+                | InputReceipt::DispatchDeferred { .. }
+                | InputReceipt::DispatchBlocked { .. }
+        );
+    if revoked_base_receipt
+        && slot
+            != (RunSlot::Dispatching {
+                input_id: target.input_id,
+                attempt,
+            })
+    {
+        return Ok(ApplyOutcome::Ignored(Ignored::NotMonotonic));
+    }
+    let settle_revoked = if revoked_base_receipt {
+        let Some(settle) = super::control::wake::base_receipt_proof(
+            conn,
+            command_id,
+            target.input_id,
+            receipt == InputReceipt::Withdrawn,
+        )
+        .await?
+        else {
+            return Ok(ApplyOutcome::Ignored(Ignored::NotMonotonic));
+        };
+        settle
+    } else {
+        false
+    };
     let mut settings_reconciled = false;
     match &receipt {
         InputReceipt::Accepted => {
@@ -473,6 +554,10 @@ pub async fn apply_input_receipt_in_tx(
                 // сжатие) — та же ветвь: ввод не потерян, подпись показала хаб.
                 delivery = "completed";
                 InputState::Queued
+            } else if settle_revoked {
+                slot = RunSlot::Free;
+                delivery = "completed";
+                InputState::Cancelled
             } else {
                 if let InputReceipt::DispatchBlocked {
                     hold: Some(hold), ..

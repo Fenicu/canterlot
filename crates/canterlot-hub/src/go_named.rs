@@ -1874,7 +1874,7 @@ pub async fn steer_input_in_tx(
     }
     let target: Option<(String, Uuid)> = sqlx::query_as(
         "select i.state, i.command_id from inputs i
-          where i.id=$1 and i.conversation_id=$2",
+          where i.id=$1 and i.conversation_id=$2 and i.quota_wake_revoked_at is null",
     )
     .bind(input_id)
     .bind(conversation_id)
@@ -2689,7 +2689,7 @@ pub(crate) async fn dispatch_named_next_in_tx(
     }
     let head: Option<(Uuid, Uuid)> = sqlx::query_as(
         "select id, command_id from inputs
-          where conversation_id=$1 and state='queued'
+          where conversation_id=$1 and state='queued' and quota_wake_revoked_at is null
           order by input_seq limit 1",
     )
     .bind(conversation_id)

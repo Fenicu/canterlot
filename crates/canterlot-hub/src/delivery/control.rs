@@ -1,4 +1,4 @@
-mod wake;
+pub(crate) mod wake;
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -362,9 +362,7 @@ pub async fn request_stop_guarded_in_tx(
         crate::crunch::clear_resume_in_tx(&mut *conn, conversation_id, None, correlation_id)
             .await?;
         let slot = match &manual_wake {
-            Some(prelocked) => {
-                wake::cancel_unissued(conn, &mut queue, prelocked, correlation_id).await?
-            }
+            Some(prelocked) => wake::revoke(conn, &mut queue, prelocked, correlation_id).await?,
             None => queue.slot()?,
         };
         let live = executions::live(&mut *conn, conversation_id).await?;
@@ -908,9 +906,7 @@ async fn stop_locked_in_tx(
         queue.pause_reasons.0.push(PauseReason::UserStop);
     }
     let slot = match manual_wake {
-        Some(prelocked) => {
-            wake::cancel_unissued(conn, &mut queue, prelocked, correlation_id).await?
-        }
+        Some(prelocked) => wake::revoke(conn, &mut queue, prelocked, correlation_id).await?,
         None => queue.slot()?,
     };
     queue.save(&mut *conn, &slot, None, correlation_id).await?;
@@ -1409,7 +1405,7 @@ pub(crate) async fn request_send_now_in_tx(
         }
         let input: Option<(String, Uuid)> = sqlx::query_as(
             "select i.state, i.command_id from inputs i
-                 where i.id = $1 and i.conversation_id = $2",
+                 where i.id = $1 and i.conversation_id = $2 and i.quota_wake_revoked_at is null",
         )
         .bind(input_id)
         .bind(conversation_id)

@@ -2160,6 +2160,22 @@ impl Registry {
         })
     }
 
+    pub(crate) fn try_send_current_command(
+        &self,
+        machine_id: Uuid,
+        connection_id: Uuid,
+        sender: &mpsc::Sender<ControlDown>,
+        frame: ControlDown,
+    ) -> Option<Result<(), mpsc::error::TrySendError<ControlDown>>> {
+        let entries = self.entries.lock().expect("session registry lock");
+        let entry = entries.get(&machine_id)?;
+        (entry.info.connection_id == connection_id
+            && entry.commands.same_channel(sender)
+            && !entry.revoked.load(Ordering::Acquire)
+            && !entry.cancel.is_cancelled())
+        .then(|| entry.commands.try_send(frame))
+    }
+
     /// Перед вызовом проверяют право выдачи именно этой команды и реквизит
     /// текущего воплощения в БД. Вызывающий удерживает замки этой транзакции
     /// до выдачи. Поколение отчёта берут из того же снимка реестра, по которому

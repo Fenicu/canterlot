@@ -1308,6 +1308,11 @@ async fn claim_for_send_inner(
                 return Ok(None);
             }
             let kind = locked.kind;
+            if wake_delivery(&kind)
+                && wake_target(conn, id).await?.is_some_and(|target| target.revoked)
+            {
+                return Ok(None);
+            }
             let machine_id = locked.machine_id;
             let conversation_id = locked.conversation_id;
             let execution_id = locked.execution_id;
@@ -1814,39 +1819,97 @@ async fn withhold(
     Ok(())
 }
 
-/// Снимает захват команды, которая точно не попала в транспорт. Замок тот же,
-/// что у выдачи и правки: отмена не увидит команду захваченной.
+fn wake_delivery(kind: &str) -> bool {
+    matches!(
+        kind,
+        "deliver_input" | "go_input" | "steer_input" | "go_steer"
+    )
+}
+
+#[derive(sqlx::FromRow)]
+struct WakeTarget {
+    base_command: Uuid,
+    verified: bool,
+    revoked: bool,
+}
+
+async fn wake_target(
+    conn: &mut sqlx::PgConnection,
+    id: Uuid,
+) -> Result<Option<WakeTarget>, sqlx::Error> {
+    sqlx::query_as(
+        "select i.command_id as base_command, i.quota_wake_job_id is not null as verified,
+                i.quota_wake_revoked_at is not null as revoked
+           from commands c join inputs i on i.command_id=
+                case when c.kind in ('steer_input','go_steer','withdraw_input','cancel_input')
+                     then c.target_command_id else c.id end
+          where c.id=$1 and i.conversation_id=c.conversation_id",
+    )
+    .bind(id)
+    .fetch_optional(conn)
+    .await
+}
+
+/// Снимает захват только после доказанного отказа локального транспорта.
 async fn release_claim(pool: &PgPool, row: &CommandRow) {
     let id = row.id;
     let attempt = row.dispatch_attempt;
     let conversation_id = row.conversation_id;
-    let lock_queue = row.kind == "deliver_input"
-        || model_work(&row.kind)
-        || crate::go_named::is_named_command_kind(&row.kind);
+    let can_wake = wake_delivery(&row.kind);
+    let lock_queue =
+        can_wake || model_work(&row.kind) || crate::go_named::is_named_command_kind(&row.kind);
     let result: Result<(), sqlx::Error> = crate::db::in_tx(pool, move |conn| {
         Box::pin(async move {
-            if lock_queue && let Some(conversation_id) = conversation_id {
-                sqlx::query(
-                    "select conversation_id from queue_state where conversation_id = $1 for update",
-                )
-                .bind(conversation_id)
-                .execute(&mut *conn)
-                .await?;
+            let target = if can_wake {
+                wake_target(conn, id)
+                    .await?
+                    .filter(|target| target.verified)
+            } else {
+                None
+            };
+            // Историческая пара назначения может отличаться от текущей пары чата.
+            let mut account = None;
+            if let Some(target) = &target
+                && let Some((owner, pair)) =
+                    crate::go_named::named_pair_for_command_in_tx(conn, target.base_command).await?
+            {
+                crate::go_usage::lock_poll_pair_in_tx(conn, owner, &pair).await?;
+                account = Some(pair);
             }
-            sqlx::query(
+            let mut queue: Option<crate::delivery::LockedQueue> = None;
+            if lock_queue && let Some(conversation_id) = conversation_id {
+                queue =
+                    sqlx::query_as("select * from queue_state where conversation_id=$1 for update")
+                        .bind(conversation_id)
+                        .fetch_optional(&mut *conn)
+                        .await?;
+            }
+            let changed = sqlx::query(
                 "update commands
                     set dispatch_claimed_at = null,
                         proven_unsent_through = case
-                          when dispatch_claimed_at is not null
-                           and proven_unsent_through = $2 - 1
-                           and $2 > 0
+                          when proven_unsent_through = $2 - 1 and $2 > 0
                           then $2 else proven_unsent_through end
-                  where id = $1 and dispatch_attempt = $2 and delivery_state = 'pending'",
+                  where id=$1 and dispatch_attempt=$2 and delivery_state='pending'
+                    and dispatch_claimed_at is not null",
             )
             .bind(id)
             .bind(attempt)
             .execute(&mut *conn)
             .await?;
+            if changed.rows_affected() == 1
+                && let Some(target) = target
+                && let Some(queue) = &mut queue
+            {
+                crate::delivery::control::wake::settle_unissued(
+                    conn,
+                    queue,
+                    account.as_deref(),
+                    Some(target.base_command),
+                    Uuid::now_v7(),
+                )
+                .await?;
+            }
             Ok(())
         })
     })
@@ -1866,6 +1929,7 @@ pub enum HandOff {
     Sent,
     Full,
     Closed,
+    Suppressed,
 }
 
 /// Отдаёт захваченную команду транспорту. При отказе канала захват снимается,
@@ -1878,21 +1942,153 @@ pub async fn hand_off(
     sender: &mpsc::Sender<ControlDown>,
     release: bool,
 ) -> HandOff {
-    match sender.try_send(envelope(command)) {
-        Ok(()) => HandOff::Sent,
-        Err(mpsc::error::TrySendError::Closed(_)) => {
-            if release {
-                release_claim(pool, row).await;
+    hand_off_inner(pool, row, command, sender, release, None).await
+}
+
+async fn hand_off_inner(
+    pool: &PgPool,
+    row: &CommandRow,
+    command: Command,
+    sender: &mpsc::Sender<ControlDown>,
+    fresh: bool,
+    session: Option<(&Registry, Uuid)>,
+) -> HandOff {
+    let frame = envelope(command);
+    let outcome = if wake_delivery(&row.kind)
+        || matches!(row.kind.as_str(), "withdraw_input" | "cancel_input")
+    {
+        match hand_off_wake(pool, row, frame, sender, session).await {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                // Ошибка проверки не даёт нового доказательства для снятия захвата.
+                eprintln!("outbox_database_error");
+                return HandOff::Suppressed;
             }
-            HandOff::Closed
         }
-        Err(mpsc::error::TrySendError::Full(_)) => {
-            if release {
-                release_claim(pool, row).await;
-            }
-            HandOff::Full
-        }
+    } else {
+        try_send(sender, frame)
+    };
+    if fresh && outcome != HandOff::Sent {
+        release_claim(pool, row).await;
     }
+    outcome
+}
+
+fn try_send(sender: &mpsc::Sender<ControlDown>, frame: ControlDown) -> HandOff {
+    send_result(sender.try_send(frame))
+}
+
+fn send_result(result: Result<(), mpsc::error::TrySendError<ControlDown>>) -> HandOff {
+    match result {
+        Ok(()) => HandOff::Sent,
+        Err(mpsc::error::TrySendError::Closed(_)) => HandOff::Closed,
+        Err(mpsc::error::TrySendError::Full(_)) => HandOff::Full,
+    }
+}
+
+#[cfg(feature = "testkit")]
+pub async fn test_hand_off_before_release(
+    pool: &PgPool,
+    row: &CommandRow,
+    command: Command,
+    sender: &mpsc::Sender<ControlDown>,
+    session: Option<(&Registry, Uuid)>,
+) -> Result<HandOff, sqlx::Error> {
+    hand_off_wake(pool, row, envelope(command), sender, session).await
+}
+
+async fn hand_off_wake(
+    pool: &PgPool,
+    row: &CommandRow,
+    frame: ControlDown,
+    sender: &mpsc::Sender<ControlDown>,
+    session: Option<(&Registry, Uuid)>,
+) -> Result<HandOff, sqlx::Error> {
+    let Some(target) = wake_target(&mut *pool.acquire().await?, row.id).await? else {
+        return Ok(HandOff::Suppressed);
+    };
+    if !target.verified {
+        return Ok(try_send(sender, frame));
+    }
+    let Some(conversation_id) = row.conversation_id else {
+        return Ok(HandOff::Suppressed);
+    };
+    // Транзакция только ограждает try_send: захват уже зафиксирован, повторов нет.
+    let mut tx = crate::db::begin(pool).await?;
+    let queue: Option<crate::delivery::LockedQueue> =
+        sqlx::query_as("select * from queue_state where conversation_id=$1 for update")
+            .bind(conversation_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some(queue) = queue else {
+        return Ok(HandOff::Suppressed);
+    };
+    let slot = queue.slot()?;
+    let steer = matches!(row.kind.as_str(), "steer_input" | "go_steer");
+    let protective = matches!(row.kind.as_str(), "withdraw_input" | "cancel_input");
+    let (slot_input, slot_attempt) = match slot {
+        crate::model::RunSlot::Running { input_id } if steer => (input_id, None),
+        crate::model::RunSlot::Dispatching { input_id, attempt } if !steer => {
+            (input_id, Some(attempt))
+        }
+        _ => return Ok(HandOff::Suppressed),
+    };
+    let eligible: bool = sqlx::query_scalar(
+        "select exists (
+            select 1 from commands c join inputs i on i.command_id=$9
+             join inputs active on active.id=$10 and active.conversation_id=c.conversation_id
+             join commands base on base.id=i.command_id and base.conversation_id=c.conversation_id
+             join executions e on e.id=c.execution_id and e.generation=c.execution_generation
+                             and e.conversation_id=c.conversation_id
+            where c.id=$1 and c.dispatch_attempt=$2 and c.machine_id=$3 and c.conversation_id=$4
+              and c.execution_id=$5 and c.execution_generation=$6 and c.kind=$7 and c.payload=$8
+              and c.dispatch_claimed_at is not null and c.delivery_state='pending'
+              and i.conversation_id=c.conversation_id and i.quota_wake_job_id is not null
+              and (
+                   ($13 and c.target_command_id=i.command_id and i.id=active.id
+                         and i.state in ('dispatched','on_machine')
+                         and base.machine_id=c.machine_id and base.execution_id=c.execution_id
+                         and base.execution_generation=c.execution_generation
+                         and base.dispatch_attempt=$12
+                         and c.payload->>'target_command_id'=base.id::text
+                         and c.payload->>'target_dispatch_attempt'=$12::int::text)
+                   or (not $13 and i.quota_wake_revoked_at is null and e.state='running'
+                         and c.payload->>'input_id'=i.id::text
+                         and ((not $11 and c.id=base.id and i.id=active.id
+                                 and i.state='dispatched' and c.dispatch_attempt=$12)
+                              or ($11 and c.target_command_id=base.id and i.state='queued'
+                                 and c.payload->>'expected_running_command_id'=active.command_id::text)))
+              ))",
+    )
+    .bind(row.id)
+    .bind(row.dispatch_attempt)
+    .bind(row.machine_id)
+    .bind(conversation_id)
+    .bind(row.execution_id)
+    .bind(row.execution_generation)
+    .bind(&row.kind)
+    .bind(&row.payload)
+    .bind(target.base_command)
+    .bind(slot_input)
+    .bind(steer)
+    .bind(slot_attempt)
+    .bind(protective)
+    .fetch_one(&mut *tx)
+    .await?;
+    let outcome = if !eligible || (queue.closed && !protective) {
+        HandOff::Suppressed
+    } else if let Some((registry, connection)) = session {
+        registry
+            .try_send_current_command(row.machine_id, connection, sender, frame)
+            .map_or(HandOff::Suppressed, send_result)
+    } else {
+        try_send(sender, frame)
+    };
+    // После успешного try_send ошибка закрытия транзакции не отзывает кадр.
+    if tx.commit().await.is_err() {
+        eprintln!("outbox_database_error");
+    }
+    Ok(outcome)
 }
 
 pub async fn run(
@@ -2350,7 +2546,16 @@ async fn run_machine(context: SenderContext, machine: Uuid, mut wake: mpsc::Rece
                     continue;
                 }
             };
-            match hand_off(&pool, &row, command, &sender, fresh).await {
+            match hand_off_inner(
+                &pool,
+                &row,
+                command,
+                &sender,
+                fresh,
+                Some((&registry, connection)),
+            )
+            .await
+            {
                 HandOff::Sent => {
                     let resent = sent.contains_key(&row.id);
                     if resent {
@@ -2366,6 +2571,7 @@ async fn run_machine(context: SenderContext, machine: Uuid, mut wake: mpsc::Rece
                     );
                 }
                 HandOff::Closed => break,
+                HandOff::Suppressed => continue,
                 HandOff::Full => {
                     if let Some(item) = sent.get_mut(&row.id) {
                         item.deadline = Instant::now() + timers.dispatch_sweep;
