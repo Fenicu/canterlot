@@ -40,6 +40,7 @@ fn compact(binding: &GoNativeExecutionBinding, execution: Uuid, id: &str) -> dow
 
 fn durable(dir: &Path) -> Vec<(u64, Body)> {
     let journal = Journal::open_read_only(&dir.join("sj")).unwrap();
+    assert!(!journal.incomplete());
     journal
         .read_from(journal.first_seq(), usize::MAX)
         .unwrap()
@@ -76,15 +77,24 @@ fn peer_frames(bench: &Bench) -> Vec<Value> {
 async fn shipped(
     link: &mut Link,
     journal: &str,
+    checkpoint: &str,
     predicate: impl Fn(&Body) -> bool,
 ) -> ipc::SjBatch {
     loop {
-        match link.recv().await {
+        let msg = timeout(WAIT, read_message::<SupervisorToControl, _>(&mut link.0))
+            .await
+            .unwrap_or_else(|_| panic!("missing SJ checkpoint: {checkpoint}"))
+            .unwrap()
+            .msg
+            .unwrap();
+        match msg {
             up::Msg::CliStarted(_) => {}
             up::Msg::SjBatch(batch) => {
                 assert_eq!(batch.journal_id, journal);
+                // Не подтверждаем последнюю запись: иначе SJ удалит сегмент
+                // до повторного открытия. Предыдущий пакет освобождает окно IPC.
                 link.send(down::Msg::SjAck(ipc::SjAck {
-                    up_to_seq: batch.records.last().unwrap().seq,
+                    up_to_seq: batch.records.last().unwrap().seq - 1,
                 }))
                 .await;
                 if batch.records.iter().any(|entry| {
@@ -150,6 +160,7 @@ async fn run(peer: Peer) {
     shipped(
         &mut link,
         journal,
+        "start ready",
         |body| matches!(body, Body::PhaseChanged(fact) if fact.phase == "awaiting_input"),
     )
     .await;
@@ -198,7 +209,7 @@ async fn run(peer: Peer) {
         marker(dir, "compact-hold").await;
         assert_eq!(peer_frames(&bench).as_slice(), std::slice::from_ref(&frame));
         let manual_start = |body: &Body| matches!(body, Body::CompactionEvent(event) if event.started && event.manual);
-        shipped(&mut link, journal, manual_start).await;
+        shipped(&mut link, journal, "live manual start", manual_start).await;
         link.detach_without_reading_replies().await;
 
         let (mut reattached, current) = attach(&supervisor.socket, execution).await;
@@ -210,7 +221,13 @@ async fn run(peer: Peer) {
         reattached
             .send(down::Msg::ShipFrom(ipc::ShipFrom { committed_seq: 0 }))
             .await;
-        shipped(&mut reattached, journal, manual_start).await;
+        shipped(
+            &mut reattached,
+            journal,
+            "replayed manual start",
+            manual_start,
+        )
+        .await;
         reattached.send(request).await;
         let fence = Uuid::now_v7().to_string();
         reattached
@@ -234,7 +251,7 @@ async fn run(peer: Peer) {
     }
 
     let terminal = if peer == Peer::CorrelatedReply {
-        shipped(&mut link, journal, |body| {
+        shipped(&mut link, journal, "matching Compact success", |body| {
             matches!(body, Body::CompactionStatus(status)
                 if status.command_id == id && status.state == i32::from(CompactionState::Completed))
         })
@@ -250,17 +267,11 @@ async fn run(peer: Peer) {
     } else {
         CompactionState::Superseded
     };
-    let closed = shipped(&mut link, journal, |body| {
+    let closed = shipped(&mut link, journal, "closed journal", |body| {
         matches!(body, Body::JournalClosed(_))
     })
     .await;
     let closed_seq = closed.records.last().unwrap().seq;
-    assert!(matches!(link.recv().await, up::Msg::Exited(_)));
-    timeout(WAIT, supervisor.child.wait())
-        .await
-        .unwrap()
-        .unwrap();
-
     let rows = durable(&supervisor.dir);
     let outcomes = statuses(&rows, &id);
     assert_eq!(outcomes.len(), 2, "{rows:?}");
@@ -315,6 +326,23 @@ async fn run(peer: Peer) {
     assert_eq!(launches.len(), 1);
     assert_receiver(&launches[0]);
     local.assert_no_key_opens();
+
+    link.send(down::Msg::SjAck(ipc::SjAck {
+        up_to_seq: closed_seq,
+    }))
+    .await;
+    assert!(matches!(link.recv().await, up::Msg::Exited(_)));
+    assert!(
+        timeout(WAIT, supervisor.child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    let reopened = Journal::open_read_only(&supervisor.dir.join("sj")).unwrap();
+    assert!(!reopened.incomplete());
+    assert_eq!(reopened.last_seq(), closed_seq);
+    assert_eq!(reopened.acked_seq(), closed_seq);
 }
 
 #[tokio::test]
