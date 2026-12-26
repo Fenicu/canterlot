@@ -602,29 +602,41 @@ mod new_operation {
         );
         tx.commit().await.unwrap();
 
-        for mutation in [
-            "poll_kind='trial'",
-            "poll_kind=null, activation_epoch=null, confirmation_id=null, source_revision=null",
-            "activation_epoch=gen_random_uuid()",
-            "confirmation_id=gen_random_uuid()",
-            "profile_id=gen_random_uuid()",
-            "account='usage-pi'",
-            "source_machine_id=gen_random_uuid()",
-            "binding_revision=gen_random_uuid()",
-            "restore_generation=gen_random_uuid()",
-            "source_revision=source_revision+1",
-            "hub_started_at=hub_started_at-interval '2 minutes'",
-            "hub_received_at=hub_received_at+interval '4 hours'",
-            "weekly_resets_at=weekly_resets_at+interval '3 minutes'",
+        macro_rules! mutate_history {
+            ($assignment:literal) => {
+                (
+                    concat!(
+                        "update go_usage_snapshots set ",
+                        $assignment,
+                        " where attempt=$1"
+                    ),
+                    $assignment,
+                )
+            };
+        }
+        for (statement, mutation) in [
+            mutate_history!("poll_kind='trial'"),
+            mutate_history!(
+                "poll_kind=null, activation_epoch=null, confirmation_id=null, source_revision=null"
+            ),
+            mutate_history!("activation_epoch=gen_random_uuid()"),
+            mutate_history!("confirmation_id=gen_random_uuid()"),
+            mutate_history!("profile_id=gen_random_uuid()"),
+            mutate_history!("account='usage-pi'"),
+            mutate_history!("source_machine_id=gen_random_uuid()"),
+            mutate_history!("binding_revision=gen_random_uuid()"),
+            mutate_history!("restore_generation=gen_random_uuid()"),
+            mutate_history!("source_revision=source_revision+1"),
+            mutate_history!("hub_started_at=hub_started_at-interval '2 minutes'"),
+            mutate_history!("hub_received_at=hub_received_at+interval '4 hours'"),
+            mutate_history!("weekly_resets_at=weekly_resets_at+interval '3 minutes'"),
         ] {
             let mut tx = f.pool.begin().await.unwrap();
-            sqlx::query(&format!(
-                "update go_usage_snapshots set {mutation} where attempt=$1"
-            ))
-            .bind(i64::try_from(historic.request.attempt).unwrap())
-            .execute(&mut *tx)
-            .await
-            .unwrap();
+            sqlx::query(statement)
+                .bind(i64::try_from(historic.request.attempt).unwrap())
+                .execute(&mut *tx)
+                .await
+                .unwrap();
             // Проекция v1 сохраняет тот же сброс и темп, даже когда отметка уже негодна.
             sqlx::query(
                 "insert into limit_snapshots(provider,account,window_kind,used_permille,resets_at,observed_at,source)
