@@ -251,9 +251,15 @@ async fn g2_349_profile_drift_during_attach_stops_unstarted_supervisor() {
     native_supervisor_negotiation(NativeSpawnCase::DriftDuringAttach).await;
 }
 
+#[tokio::test]
+async fn g2_347_busy_start_retries_on_same_hub_connection() {
+    native_supervisor_negotiation(NativeSpawnCase::BusyBeforeStart).await;
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NativeSpawnCase {
     Ready,
+    BusyBeforeStart,
     OldPeer,
     DriftDuringAttach,
 }
@@ -267,8 +273,8 @@ async fn native_supervisor_negotiation(case: NativeSpawnCase) {
         go_native_execution::CAPABILITY_GO_NATIVE_EXECUTION_V1,
         release::ReleaseGates,
         worker::v1::{
-            Command, ControlDown, GoNativeStart, Instructions, StartExecution, StopExecution,
-            command::Kind, control_down, control_up, data_up, record_body::Body,
+            CancelInput, Command, ControlDown, GoNativeStart, Instructions, StartExecution,
+            StopExecution, command::Kind, control_down, control_up, data_up, record_body::Body,
         },
     };
     use canterlot_worker::{
@@ -298,7 +304,7 @@ async fn native_supervisor_negotiation(case: NativeSpawnCase) {
     let guard = ProcessGuard::for_executable(bench._root.path(), &executable);
     let mut before_attach = None;
     let supervisor = match case {
-        NativeSpawnCase::Ready => executable,
+        NativeSpawnCase::Ready | NativeSpawnCase::BusyBeforeStart => executable,
         NativeSpawnCase::OldPeer => {
             let path = bench._root.path().join("old-supervisor");
             fs::write(
@@ -387,11 +393,68 @@ exec /usr/bin/python3 '{}' '{}' '{}' \"$@\"
     assert!(canterlot_proto::go_native_execution::valid_command(
         &command
     ));
+    let busy_profile = (case == NativeSpawnCase::BusyBeforeStart).then(|| {
+        canterlot_worker::machine::go_native::acquire_profile_lease(
+            &hub.config.data_dir,
+            &local.pins[TARGET].native_profile_id,
+        )
+        .expect("fixture holds the exclusive native profile lock")
+    });
     let command_id = command.command_id.clone();
     hub.send(ControlDown {
         msg: Some(control_down::Msg::Command(command.clone())),
     })
     .await;
+    if let Some(busy_profile) = busy_profile {
+        let target = Uuid::now_v7().to_string();
+        hub.send(ControlDown {
+            msg: Some(control_down::Msg::Command(Command {
+                command_id: Uuid::now_v7().to_string(),
+                dispatch_attempt: 1,
+                execution_id: Uuid::now_v7().to_string(),
+                execution_generation: 1,
+                kind: Some(Kind::CancelInput(CancelInput {
+                    target_command_id: target.clone(),
+                    target_dispatch_attempt: 1,
+                })),
+            })),
+        })
+        .await;
+        // Обе команды проходят один слот выдачи. Ответ отмены означает, что
+        // попытка выдачи Start уже вернулась при удерживаемой аренде.
+        timeout(WAIT, async {
+            let mut stored = false;
+            loop {
+                if let Observed::Control(message) = hub.event().await
+                    && let Some(control_up::Msg::CjRecords(batch)) = message.msg
+                {
+                    for fact in batch
+                        .records
+                        .into_iter()
+                        .filter_map(|record| record.body.and_then(|body| body.body))
+                    {
+                        match fact {
+                            Body::CommandStored(fact) if fact.command_id == command_id => {
+                                stored = true
+                            }
+                            Body::CancelWon(fact) if fact.command_id == target => {
+                                assert!(stored);
+                                return;
+                            }
+                            Body::CommandRejected(fact) if fact.command_id == command_id => {
+                                panic!("busy input was rejected")
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("ordinary control passes an admitted busy Start");
+        assert!(observations(&log).is_empty());
+        drop(busy_profile);
+    }
     if let Some(barrier) = before_attach {
         let (mut child, _) = timeout(WAIT, barrier.accept()).await.unwrap().unwrap();
         local.rotate_source(TARGET);
@@ -410,6 +473,9 @@ exec /usr/bin/python3 '{}' '{}' '{}' \"$@\"
                     Some(control_up::Msg::CjRecords(batch)) => batch.records,
                     _ => continue,
                 },
+                Observed::Hello(_, _) if case == NativeSpawnCase::BusyBeforeStart => {
+                    panic!("busy Start retried on a new hub connection");
+                }
                 _ => continue,
             };
             for record in records {
