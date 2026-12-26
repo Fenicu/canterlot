@@ -1,0 +1,773 @@
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+use std::time::Duration;
+
+use canterlot_proto::worker::v1::{
+    self as wire, worker_control_client::WorkerControlClient,
+    worker_control_server::WorkerControlServer, worker_data_client::WorkerDataClient,
+    worker_data_server::WorkerDataServer,
+};
+use sha2::{Digest, Sha256};
+use sqlx::{PgPool, postgres::PgPoolOptions};
+use tokio::{net::TcpListener, task::JoinHandle};
+use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
+use tonic::{
+    Request, Streaming,
+    transport::{Channel, Endpoint, Server},
+};
+
+use super::*;
+use crate::{
+    grpc::{HubGrpc, PROTOCOL_VERSION},
+    installation, machines,
+};
+
+#[derive(Default)]
+struct CursorBarrier {
+    acquisitions: AtomicUsize,
+    entered: Notify,
+    resume: Notify,
+}
+
+struct Fixture {
+    registry: Registry,
+    installation: installation::Installation,
+    machine: machines::NewMachine,
+    credential: Vec<u8>,
+    channel: Channel,
+    server: JoinHandle<Result<(), tonic::transport::Error>>,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+impl Fixture {
+    async fn start(
+        pool: PgPool,
+        barrier: Option<Arc<CursorBarrier>>,
+        native_execution: bool,
+    ) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let installation = installation::init(&pool, &dir.path().join("manifest"))
+            .await
+            .unwrap();
+        let machine = machines::add(&pool, installation.owner_id, "synthetic")
+            .await
+            .unwrap();
+        let credential = Sha256::digest(machine.token.as_bytes()).to_vec();
+        let rpc_pool = if let Some(barrier) = barrier {
+            PgPoolOptions::new()
+                .max_connections(1)
+                .before_acquire(move |_, _| {
+                    let barrier = barrier.clone();
+                    Box::pin(async move {
+                        // Два запроса аутентификации предшествуют чтению курсоров
+                        // после проверки Hello и до привязки Data.
+                        if barrier.acquisitions.fetch_add(1, Ordering::SeqCst) == 2 {
+                            barrier.entered.notify_one();
+                            barrier.resume.notified().await;
+                        }
+                        Ok(true)
+                    })
+                })
+                .connect_with((*pool.connect_options()).clone())
+                .await
+                .unwrap()
+        } else {
+            pool.clone()
+        };
+        let timers = HubTimers {
+            degraded_after: Duration::from_secs(3600),
+            unavailable_after: Duration::from_secs(3600),
+            ..HubTimers::default()
+        };
+        let registry = Registry::new(timers.clone());
+        let control = HubGrpc::new(pool, registry.clone(), installation, timers.clone())
+            .with_test_go_native_execution(native_execution);
+        let data = HubGrpc::new(rpc_pool, registry.clone(), installation, timers)
+            .with_test_go_native_execution(native_execution);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(
+            Server::builder()
+                .add_service(WorkerControlServer::new(control))
+                .add_service(WorkerDataServer::new(data))
+                .serve_with_incoming_shutdown(
+                    TcpListenerStream::new(listener),
+                    std::future::pending(),
+                ),
+        );
+        let channel = Endpoint::from_shared(format!("http://{address}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        Self {
+            registry,
+            installation,
+            machine,
+            credential,
+            channel,
+            server,
+        }
+    }
+
+    fn hello(&self) -> wire::Hello {
+        wire::Hello {
+            installation_id: self.installation.installation_id.to_string(),
+            machine_id: self.machine.machine_id.to_string(),
+            restore_generation: self.installation.restore_generation.to_string(),
+            protocol_version: PROTOCOL_VERSION,
+            connection_id: Uuid::now_v7().to_string(),
+            cj_journal_id: Uuid::now_v7().to_string(),
+            boot_id: Uuid::now_v7().to_string(),
+            stream_kind: wire::StreamKind::Control as i32,
+            optional_capabilities: [
+                CAPABILITY_GO_DECLARATIONS_V1,
+                CAPABILITY_GO_NATIVE_CATALOG_V1,
+                CAPABILITY_GO_NATIVE_EXECUTION_V1,
+                go_native_execution::CAPABILITY_DATA_INCARNATION_V1,
+            ]
+            .map(str::to_owned)
+            .into(),
+            ..Default::default()
+        }
+    }
+
+    async fn data(
+        &self,
+        control_hello: &wire::Hello,
+    ) -> (mpsc::Sender<wire::DataUp>, Streaming<wire::DataDown>) {
+        let mut hello = control_hello.clone();
+        hello.stream_kind = wire::StreamKind::Data as i32;
+        let (tx, rx) = mpsc::channel(1);
+        tx.try_send(wire::DataUp {
+            msg: Some(wire::data_up::Msg::Hello(hello)),
+        })
+        .unwrap();
+        let response = WorkerDataClient::new(self.channel.clone())
+            .data(self.auth(ReceiverStream::new(rx)))
+            .await
+            .unwrap();
+        (tx, response.into_inner())
+    }
+
+    fn auth<T>(&self, stream: T) -> Request<T> {
+        let mut request = Request::new(stream);
+        let mut metadata = format!("Bearer {}", self.machine.token)
+            .parse::<tonic::metadata::MetadataValue<_>>()
+            .unwrap();
+        metadata.set_sensitive(true);
+        request.metadata_mut().insert("authorization", metadata);
+        request
+    }
+
+    async fn control(
+        &self,
+        hello: &wire::Hello,
+    ) -> (
+        mpsc::Sender<wire::ControlUp>,
+        Streaming<ControlDown>,
+        wire::Accepted,
+    ) {
+        let (tx, rx) = mpsc::channel(1);
+        tx.try_send(wire::ControlUp {
+            msg: Some(wire::control_up::Msg::Hello(hello.clone())),
+        })
+        .unwrap();
+        let mut stream = WorkerControlClient::new(self.channel.clone())
+            .control(self.auth(ReceiverStream::new(rx)))
+            .await
+            .unwrap()
+            .into_inner();
+        let Some(control_down::Msg::HelloReply(wire::HelloReply {
+            result: Some(wire::hello_reply::Result::Accepted(accepted)),
+        })) = stream.message().await.unwrap().unwrap().msg
+        else {
+            panic!("expected Control Accepted");
+        };
+        (tx, stream, accepted)
+    }
+
+    async fn native_scope(&self, hello: &wire::Hello) -> NativeCommandScope {
+        let machine = self.machine.machine_id;
+        let connection = hello.connection_id.parse().unwrap();
+        let incarnation = self.registry.entries.lock().unwrap()[&machine].key;
+        let owner = self.installation.owner_id;
+        let restore = self.installation.restore_generation;
+        let token = self
+            .registry
+            .begin_report_apply(machine, connection)
+            .unwrap();
+        let generation =
+            self.registry
+                .set_report_scope(
+                    machine,
+                    connection,
+                    Some(token),
+                    Vec::new(),
+                    ReportScopePublication {
+                        owner_id: owner,
+                        restore_generation: Some(restore),
+                        native_catalog: Some(
+                            canterlot_proto::go_native_catalog::empty_native_catalog(),
+                        ),
+                        effective_sources: Vec::new(),
+                    },
+                )
+                .await
+                .unwrap();
+        assert!(matches!(
+            self.registry
+                .finish_report_scope_update_and_send(
+                    machine,
+                    connection,
+                    generation,
+                    &[],
+                    Vec::new()
+                )
+                .await,
+            SnapshotFinish::Sent(0)
+        ));
+        NativeCommandScope {
+            owner,
+            machine,
+            connection,
+            restore,
+            incarnation,
+            report_generation: generation,
+        }
+    }
+
+    fn enqueue(
+        &self,
+        scope: NativeCommandScope,
+    ) -> (Result<(), NativeCommandEnqueueError>, ControlDown) {
+        let frame = ControlDown {
+            msg: Some(control_down::Msg::Command(wire::Command {
+                command_id: Uuid::now_v7().to_string(),
+                dispatch_attempt: 1,
+                execution_id: Uuid::now_v7().to_string(),
+                execution_generation: 1,
+                kind: Some(wire::command::Kind::GoNativeCompact(
+                    wire::GoNativeCompact {
+                        binding: Some(wire::GoNativeExecutionBinding {
+                            profile_name: "synthetic".into(),
+                            harness: "opencode".into(),
+                            native_profile_id: Uuid::now_v7().to_string(),
+                            native_revision: Uuid::now_v7().to_string(),
+                            usage_source: "synthetic".into(),
+                            source_profile_id: Uuid::now_v7().to_string(),
+                            source_binding_revision: Uuid::now_v7().to_string(),
+                            account_revision: 1,
+                            pair_generation: 1,
+                            approval_request_id: Uuid::now_v7().to_string(),
+                            restore_generation: scope.restore.to_string(),
+                            target_machine_id: scope.machine.to_string(),
+                            model: "opencode-go/demo".into(),
+                            pricing: wire::GoPricing::Paid as i32,
+                        }),
+                        compact: Some(Default::default()),
+                    },
+                )),
+            })),
+        };
+        let result = self.registry.try_enqueue_native_command_with_gates(
+            ReleaseGates::tests_with_go_native_execution(),
+            scope,
+            &self.credential,
+            frame.clone(),
+        );
+        (result, frame)
+    }
+
+    fn availability(&self) -> Availability {
+        self.registry.availability(self.machine.machine_id)
+    }
+}
+
+async fn hello_result(stream: &mut Streaming<wire::DataDown>) -> wire::hello_reply::Result {
+    let Some(wire::data_down::Msg::HelloReply(reply)) =
+        stream.message().await.unwrap().unwrap().msg
+    else {
+        panic!("expected Data HelloReply");
+    };
+    reply.result.unwrap()
+}
+
+fn data_hello(control: &wire::Hello, accepted: wire::Accepted) -> wire::Hello {
+    assert!(go_native_execution::offers_data_incarnation(
+        &accepted.capabilities
+    ));
+    assert!(accepted.data_incarnation.is_some());
+    wire::Hello {
+        data_incarnation: accepted.data_incarnation,
+        ..control.clone()
+    }
+}
+
+async fn assert_binding_rejected(stream: &mut Streaming<wire::DataDown>) {
+    let wire::hello_reply::Result::Rejected(rejection) = hello_result(stream).await else {
+        panic!("expected Data rejection");
+    };
+    assert_eq!(
+        rejection.reason,
+        wire::RejectReason::ConnectionBindingMismatch as i32
+    );
+}
+
+async fn assert_data_accepted(stream: &mut Streaming<wire::DataDown>) {
+    let wire::hello_reply::Result::Accepted(accepted) = hello_result(stream).await else {
+        panic!("expected Data Accepted");
+    };
+    assert!(accepted.data_incarnation.is_none());
+}
+
+async fn assert_genuine_enables_enqueue(
+    fx: &Fixture,
+    scope: NativeCommandScope,
+    commands: &mut Streaming<ControlDown>,
+) {
+    assert_eq!(fx.availability(), Availability::Available);
+    let (result, frame) = fx.enqueue(scope);
+    assert_eq!(result, Ok(()));
+    assert_eq!(commands.message().await.unwrap(), Some(frame));
+}
+
+async fn reproduce(pool: PgPool, barrier: Option<Arc<CursorBarrier>>) {
+    let fx = Fixture::start(pool, barrier.clone(), true).await;
+    let hello_a = fx.hello();
+    let hello_b = hello_a.clone();
+    let (_a_tx, mut a_control, accepted_a) = fx.control(&hello_a).await;
+    let stale = fx.native_scope(&hello_a).await;
+    let data_a = data_hello(&hello_a, accepted_a);
+    assert_eq!(fx.availability(), Availability::Degraded);
+
+    let old_data = barrier.is_none().then(|| {
+        fx.registry
+            .attach_data_to_control(stale.machine, stale.incarnation, 0)
+            .unwrap()
+    });
+    let pending = if let Some(barrier) = &barrier {
+        let mut rpc = Box::pin(fx.data(&data_a));
+        let result = tokio::select! {
+            result = &mut rpc => {
+                barrier.entered.notified().await;
+                Some(result)
+            }
+            () = barrier.entered.notified() => None,
+        };
+        Some((rpc, result))
+    } else {
+        None
+    };
+
+    fx.registry.expire_control_for_tests(fx.machine.machine_id);
+    let (_b_tx, mut b_control, accepted_b) = fx.control(&hello_b).await;
+    let fresh = fx.native_scope(&hello_b).await;
+    let data_b = data_hello(&hello_b, accepted_b);
+    assert_ne!(stale.incarnation, fresh.incarnation);
+    assert_eq!(stale.connection, fresh.connection);
+    assert!(data_a.data_incarnation != data_b.data_incarnation);
+    assert!(a_control.message().await.unwrap().is_none());
+    assert_eq!(fx.availability(), Availability::Degraded);
+    assert_eq!(
+        fx.enqueue(fresh).0,
+        Err(NativeCommandEnqueueError::StaleScope)
+    );
+
+    if let Some(barrier) = barrier {
+        barrier.resume.notify_one();
+    }
+    let (_tx, mut data) = match pending {
+        Some((_, Some(stream))) => stream,
+        Some((rpc, None)) => rpc.await,
+        None => fx.data(&data_a).await,
+    };
+    assert_binding_rejected(&mut data).await;
+    assert_eq!(fx.availability(), Availability::Degraded);
+    for scope in [stale, fresh] {
+        assert_eq!(
+            fx.enqueue(scope).0,
+            Err(NativeCommandEnqueueError::StaleScope)
+        );
+    }
+
+    let (_genuine_tx, mut genuine) = fx.data(&data_b).await;
+    assert_data_accepted(&mut genuine).await;
+    let (_tx, mut late_a) = fx.data(&data_a).await;
+    assert_binding_rejected(&mut late_a).await;
+    fx.registry
+        .revoke_control_serialized(stale.machine, stale.connection, stale.incarnation)
+        .await;
+    if let Some(old_data) = old_data {
+        assert!(old_data.cancel.is_cancelled());
+        drop(old_data);
+    }
+    assert_genuine_enables_enqueue(&fx, fresh, &mut b_control).await;
+}
+
+#[tokio::test]
+async fn delayed_data_validated_before_same_hello_replacement() {
+    let pool = crate::testkit::db().await;
+    reproduce(pool, Some(Arc::new(CursorBarrier::default()))).await;
+}
+
+#[tokio::test]
+async fn delayed_data_arrives_after_same_hello_replacement() {
+    let pool = crate::testkit::db().await;
+    reproduce(pool, None).await;
+}
+
+#[tokio::test]
+async fn distinct_hello_rejects_old_data_and_genuine_data_enables_native_enqueue() {
+    let pool = crate::testkit::db().await;
+    let fx = Fixture::start(pool, None, true).await;
+    let hello_a = fx.hello();
+    let (_a_tx, _a_control, accepted_a) = fx.control(&hello_a).await;
+    let scope_a = fx.native_scope(&hello_a).await;
+    let data_a = data_hello(&hello_a, accepted_a);
+    let old_data = fx
+        .registry
+        .attach_data_to_control(scope_a.machine, scope_a.incarnation, 0)
+        .unwrap();
+    fx.registry.expire_control_for_tests(fx.machine.machine_id);
+
+    let hello_b = wire::Hello {
+        connection_id: Uuid::now_v7().to_string(),
+        ..hello_a.clone()
+    };
+    let (_b_tx, mut b_control, accepted_b) = fx.control(&hello_b).await;
+    let fresh = fx.native_scope(&hello_b).await;
+    let data_b = data_hello(&hello_b, accepted_b);
+    let (_tx, mut stale_stream) = fx.data(&data_a).await;
+    assert_binding_rejected(&mut stale_stream).await;
+    assert_eq!(fx.availability(), Availability::Degraded);
+    assert_eq!(
+        fx.enqueue(fresh).0,
+        Err(NativeCommandEnqueueError::StaleScope)
+    );
+
+    let (data_tx, mut genuine) = fx.data(&data_b).await;
+    assert_data_accepted(&mut genuine).await;
+    assert!(old_data.cancel.is_cancelled());
+    drop(old_data);
+    assert_genuine_enables_enqueue(&fx, fresh, &mut b_control).await;
+
+    drop(data_tx);
+    assert!(genuine.message().await.unwrap().is_none());
+    assert_eq!(fx.availability(), Availability::Degraded);
+    assert_eq!(
+        fx.enqueue(fresh).0,
+        Err(NativeCommandEnqueueError::StaleScope)
+    );
+}
+
+#[tokio::test]
+async fn negotiated_data_requires_proof_and_matching_offers() {
+    let pool = crate::testkit::db().await;
+    let fx = Fixture::start(pool, None, true).await;
+    let hello = fx.hello();
+    let (_ct, mut commands, accepted) = fx.control(&hello).await;
+    let scope = fx.native_scope(&hello).await;
+    let data = data_hello(&hello, accepted);
+    let (_genuine_tx, mut genuine) = fx.data(&data).await;
+    assert_data_accepted(&mut genuine).await;
+    for invalid in [
+        wire::Hello {
+            data_incarnation: None,
+            ..data.clone()
+        },
+        wire::Hello {
+            data_incarnation: Some("invalid".to_owned()),
+            ..data.clone()
+        },
+        wire::Hello {
+            optional_capabilities: vec![CAPABILITY_GO_NATIVE_EXECUTION_V1.into()],
+            ..data
+        },
+    ] {
+        let (_tx, mut rejected) = fx.data(&invalid).await;
+        assert_binding_rejected(&mut rejected).await;
+        assert_genuine_enables_enqueue(&fx, scope, &mut commands).await;
+    }
+}
+
+#[tokio::test]
+async fn unnegotiated_data_requires_control_acceptance_and_no_proof() {
+    let pool = crate::testkit::db().await;
+    let fx = Fixture::start(pool, None, true).await;
+    let mut hello = fx.hello();
+    hello
+        .optional_capabilities
+        .retain(|cap| cap != go_native_execution::CAPABILITY_DATA_INCARNATION_V1);
+    hello
+        .optional_capabilities
+        .push(CAPABILITY_GO_EXECUTION_V1.into());
+    let mut proof = hello.clone();
+    proof.data_incarnation = Some(Uuid::now_v7().to_string());
+    let machine = fx.machine.machine_id;
+    let connection = hello.connection_id.parse().unwrap();
+    let (pending, _) = fx
+        .registry
+        .register(machine, connection, fx.credential.clone())
+        .unwrap();
+    let (_tx, mut rejected) = fx.data(&hello).await;
+    assert_binding_rejected(&mut rejected).await;
+    assert_eq!(fx.availability(), Availability::Degraded);
+    drop(pending);
+    let (_control_tx, _control, accepted) = fx.control(&hello).await;
+    assert!(accepted.data_incarnation.is_none());
+    assert!(
+        accepted
+            .capabilities
+            .iter()
+            .any(|cap| cap == CAPABILITY_GO_EXECUTION_V1)
+    );
+    assert!(
+        !accepted
+            .capabilities
+            .iter()
+            .any(|cap| cap == CAPABILITY_GO_NATIVE_EXECUTION_V1)
+    );
+    let (_tx, mut rejected) = fx.data(&proof).await;
+    assert_binding_rejected(&mut rejected).await;
+    assert_eq!(fx.availability(), Availability::Degraded);
+    let (_tx, mut genuine) = fx.data(&hello).await;
+    assert_data_accepted(&mut genuine).await;
+    assert_eq!(fx.availability(), Availability::Available);
+    let scope = fx.native_scope(&hello).await;
+    assert_eq!(
+        fx.enqueue(scope).0,
+        Err(NativeCommandEnqueueError::StaleScope)
+    );
+}
+
+fn legacy_truncation_hello(fx: &Fixture) -> wire::Hello {
+    let mut hello = fx.hello();
+    hello.optional_capabilities = vec![CAPABILITY_JOURNAL_SEAL_V1.into()];
+    hello.truncated.push(wire::JournalTruncation {
+        journal_id: hello.cj_journal_id.clone(),
+        last_intact_seq: 0,
+    });
+    hello
+}
+
+fn first_record(journal_id: &str) -> wire::JournalRecords {
+    wire::JournalRecords {
+        journal_id: journal_id.into(),
+        records: vec![wire::JournalRecord {
+            seq: 1,
+            body: Some(wire::RecordBody {
+                body: Some(wire::record_body::Body::CommandStored(
+                    wire::CommandStored {
+                        command_id: Uuid::now_v7().to_string(),
+                        dispatch_attempt: 0,
+                        machine_time_ms: 0,
+                    },
+                )),
+            }),
+        }],
+    }
+}
+
+async fn advance_cj(
+    tx: &mpsc::Sender<wire::ControlUp>,
+    rx: &mut Streaming<wire::ControlDown>,
+    journal_id: &str,
+) {
+    tx.send(wire::ControlUp {
+        msg: Some(wire::control_up::Msg::CjRecords(first_record(journal_id))),
+    })
+    .await
+    .unwrap();
+    let Some(control_down::Msg::CjAck(ack)) = rx.message().await.unwrap().unwrap().msg else {
+        panic!("expected CJ ACK after committing record");
+    };
+    assert_eq!(ack.journal_id, journal_id);
+    assert_eq!(ack.up_to_seq, 1);
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct JournalLoss {
+    report: Option<(i64, i64)>,
+    stop: Option<(String, i64, String)>,
+}
+
+async fn journal_loss(pool: &PgPool, journal_id: &str) -> JournalLoss {
+    let id: Uuid = journal_id.parse().unwrap();
+    let report = sqlx::query_as(
+        "select last_intact_seq, committed_seq from journal_losses where journal_id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+    .unwrap();
+    let stop = sqlx::query_as("select kind, seq, reason from journal_stops where journal_id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .unwrap();
+    JournalLoss { report, stop }
+}
+
+#[tokio::test]
+async fn stale_unnegotiated_data_does_not_record_initial_cj_truncation_after_replacement() {
+    let pool = crate::testkit::db().await;
+    let barrier = Arc::new(CursorBarrier::default());
+    let fx = Fixture::start(pool.clone(), Some(barrier.clone()), false).await;
+    let hello_a = legacy_truncation_hello(&fx);
+    let (_a_tx, _a_control, accepted) = fx.control(&hello_a).await;
+    assert_eq!(accepted.capabilities, [CAPABILITY_JOURNAL_SEAL_V1]);
+    let before = journal_loss(&pool, &hello_a.cj_journal_id).await;
+    assert_eq!(
+        before,
+        JournalLoss {
+            report: Some((0, 0)),
+            stop: None
+        }
+    );
+
+    let mut rpc = Box::pin(fx.data(&hello_a));
+    let pending = tokio::select! {
+        result = &mut rpc => {
+            barrier.entered.notified().await;
+            Some(result)
+        }
+        () = barrier.entered.notified() => None,
+    };
+    fx.registry.expire_control_for_tests(fx.machine.machine_id);
+    let hello_b = wire::Hello {
+        truncated: Vec::new(),
+        ..hello_a.clone()
+    };
+    let (b_tx, mut b_control, _) = fx.control(&hello_b).await;
+    advance_cj(&b_tx, &mut b_control, &hello_b.cj_journal_id).await;
+    barrier.resume.notify_one();
+
+    let (_stale_tx, mut stale) = match pending {
+        Some(stream) => stream,
+        None => rpc.await,
+    };
+    assert_binding_rejected(&mut stale).await;
+    let (_genuine_tx, mut genuine) = fx.data(&hello_b).await;
+    assert_data_accepted(&mut genuine).await;
+    assert_eq!(fx.availability(), Availability::Available);
+    assert_eq!(
+        journal_loss(&pool, &hello_b.cj_journal_id).await,
+        before,
+        "stale Data must not record a CJ loss or stop"
+    );
+}
+
+#[tokio::test]
+async fn unnegotiated_data_only_reconnect_does_not_record_initial_cj_truncation() {
+    let pool = crate::testkit::db().await;
+    let fx = Fixture::start(pool.clone(), None, false).await;
+    let hello = legacy_truncation_hello(&fx);
+    let (control_tx, mut control, _) = fx.control(&hello).await;
+    let (data_tx, mut data) = fx.data(&hello).await;
+    assert_data_accepted(&mut data).await;
+    let before = journal_loss(&pool, &hello.cj_journal_id).await;
+    assert_eq!(
+        before,
+        JournalLoss {
+            report: Some((0, 0)),
+            stop: None
+        }
+    );
+    advance_cj(&control_tx, &mut control, &hello.cj_journal_id).await;
+    drop(data_tx);
+    assert!(data.message().await.unwrap().is_none());
+
+    let (_data_tx, mut reattached) = fx.data(&hello).await;
+    let wire::hello_reply::Result::Accepted(accepted) = hello_result(&mut reattached).await else {
+        panic!("expected reattached Data Accepted");
+    };
+    assert_eq!(
+        accepted.committed,
+        [wire::JournalCommitted {
+            journal_id: hello.cj_journal_id.clone(),
+            committed_seq: 1,
+        }]
+    );
+    assert_eq!(fx.availability(), Availability::Available);
+    assert_eq!(
+        journal_loss(&pool, &hello.cj_journal_id).await,
+        before,
+        "Data reattachment must not record a CJ loss or stop"
+    );
+}
+
+#[tokio::test]
+async fn control_only_truncation_records_lost_cj_and_resumable_sj() {
+    let pool = crate::testkit::db().await;
+    let fx = Fixture::start(pool.clone(), None, false).await;
+    let mut hello = legacy_truncation_hello(&fx);
+    hello.truncated.clear();
+    let (tx, mut control, _) = fx.control(&hello).await;
+    advance_cj(&tx, &mut control, &hello.cj_journal_id).await;
+    let (data_tx, mut data) = fx.data(&hello).await;
+    assert_data_accepted(&mut data).await;
+
+    let sj = Uuid::now_v7().to_string();
+    data_tx
+        .send(wire::DataUp {
+            msg: Some(wire::data_up::Msg::SjRecords(first_record(&sj))),
+        })
+        .await
+        .unwrap();
+    let Some(wire::data_down::Msg::SjAck(ack)) = data.message().await.unwrap().unwrap().msg else {
+        panic!("expected SJ ACK after committing record");
+    };
+    assert_eq!(ack.journal_id, sj);
+    assert_eq!(ack.up_to_seq, 1);
+    fx.registry.expire_control_for_tests(fx.machine.machine_id);
+
+    let recovery = wire::Hello {
+        connection_id: Uuid::now_v7().to_string(),
+        cursors: vec![wire::JournalCursor {
+            journal_id: sj.clone(),
+            ..Default::default()
+        }],
+        truncated: vec![
+            wire::JournalTruncation {
+                journal_id: hello.cj_journal_id.clone(),
+                last_intact_seq: 0,
+            },
+            wire::JournalTruncation {
+                journal_id: sj.clone(),
+                last_intact_seq: 1,
+            },
+        ],
+        ..hello
+    };
+    let (_recovery_tx, _recovery_control, accepted) = fx.control(&recovery).await;
+    assert_eq!(fx.availability(), Availability::Degraded);
+    assert_eq!(accepted.committed.len(), 2);
+    assert!(
+        accepted
+            .committed
+            .iter()
+            .all(|cursor| cursor.committed_seq == 1)
+    );
+    assert_eq!(
+        journal_loss(&pool, &recovery.cj_journal_id).await,
+        JournalLoss {
+            report: Some((0, 1)),
+            stop: Some(("cj".into(), 2, crate::ingest::STORAGE_LOST_DATA.into())),
+        }
+    );
+    assert_eq!(
+        journal_loss(&pool, &sj).await,
+        JournalLoss {
+            report: Some((1, 1)),
+            stop: None,
+        }
+    );
+}

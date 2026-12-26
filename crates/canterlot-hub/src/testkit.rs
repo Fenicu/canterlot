@@ -901,7 +901,7 @@ pub fn fake_session(
         .expect("free test machine slot");
     registry.mark_testkit_legacy_db_fallback(machine_id, connection);
     let capabilities: Vec<String> = capabilities.iter().map(|c| (*c).to_owned()).collect();
-    assert!(registry.accept_control(&control, &capabilities));
+    assert!(registry.accept_control(&control, &capabilities).is_some());
     let data = data.then(|| {
         registry
             .attach_data(machine_id, connection, &[])

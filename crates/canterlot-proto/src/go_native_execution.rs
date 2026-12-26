@@ -23,6 +23,16 @@ use crate::worker::v1::{
 
 /// Независимая возможность нативных команд Go на обоих каналах.
 pub const CAPABILITY_GO_NATIVE_EXECUTION_V1: &str = "go_native_execution_v1";
+pub const CAPABILITY_DATA_INCARNATION_V1: &str = "data_incarnation_v1";
+
+pub fn offers_data_incarnation(capabilities: &[String]) -> bool {
+    [
+        CAPABILITY_GO_NATIVE_EXECUTION_V1,
+        CAPABILITY_DATA_INCARNATION_V1,
+    ]
+    .into_iter()
+    .all(|required| capabilities.iter().any(|capability| capability == required))
+}
 
 /// Хаб подтверждает нативную возможность только при собственной поддержке и
 /// явном предложении воркера; старое предложение без поддержки хаба не проходит.

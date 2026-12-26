@@ -274,7 +274,7 @@ async fn native_supervisor_negotiation(case: NativeSpawnCase) {
         support::{Behavior, Observed, ProtocolHub},
     };
     use canterlot_proto::{
-        go_native_execution::CAPABILITY_GO_NATIVE_EXECUTION_V1,
+        go_native_execution::{CAPABILITY_DATA_INCARNATION_V1, CAPABILITY_GO_NATIVE_EXECUTION_V1},
         release::ReleaseGates,
         worker::v1::{
             CancelInput, Command, ControlDown, GoNativeStart, Instructions, StartExecution,
@@ -292,6 +292,7 @@ async fn native_supervisor_negotiation(case: NativeSpawnCase) {
         generation: local.config.restore_generation,
         capabilities: vec![
             CAPABILITY_GO_NATIVE_EXECUTION_V1.into(),
+            CAPABILITY_DATA_INCARNATION_V1.into(),
             "exec_v1".into(),
             "pilot_v1".into(),
         ],

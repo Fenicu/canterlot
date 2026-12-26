@@ -66,6 +66,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "#[allow(clippy::large_enum_variant)]",
         )
         .skip_debug([
+            ".canterlot.worker.v1.Hello",
+            ".canterlot.worker.v1.Accepted",
             ".canterlot.worker.v1.DeliverDecision",
             ".canterlot.worker.v1.RequestOpened",
             ".canterlot.worker.v1.TodoItem",

@@ -186,6 +186,9 @@ pub(super) async fn run(
                     Some(data_down::Msg::HelloReply(reply)) => accept(reply)?,
                     _ => return Err(WorkerError::Protocol),
                 };
+                if accepted.data_incarnation.is_some() {
+                    return Err(WorkerError::Protocol);
+                }
                 let generation = Uuid::parse_str(&hello.restore_generation)
                     .map_err(|_| WorkerError::Protocol)?;
                 check_generation(generation, &accepted)?;

@@ -112,6 +112,10 @@ pub const CAPABILITY_GO_DECLARATIONS_V1: &str =
 /// Воркер объявляет отдельный нативный каталог подготовленных локальных профилей.
 pub const CAPABILITY_GO_NATIVE_CATALOG_V1: &str =
     canterlot_proto::go_native_catalog::CAPABILITY_GO_NATIVE_CATALOG_V1;
+use canterlot_proto::go_native_execution::{
+    CAPABILITY_DATA_INCARNATION_V1, offers_data_incarnation,
+};
+
 /// Воркер принимает нативные команды Go; отдельная возможность, по умолчанию
 /// выключенная и не выводимая из прежних возможностей Go.
 pub const CAPABILITY_GO_NATIVE_EXECUTION_V1: &str =
@@ -583,6 +587,7 @@ fn advertised_capabilities_with(
     }
     if release.go_native_execution() && native_go_active {
         capabilities.push(CAPABILITY_GO_NATIVE_EXECUTION_V1.to_owned());
+        capabilities.push(CAPABILITY_DATA_INCARNATION_V1.to_owned());
     }
     if release.go_usage_poll() {
         capabilities.push(CAPABILITY_GO_USAGE_POLL_V1.to_owned());
@@ -2638,6 +2643,7 @@ impl Worker {
             machine_id: self.config.machine_id.to_string(),
             restore_generation: generation.to_string(),
             protocol_version: PROTOCOL_VERSION,
+            data_incarnation: None,
             connection_id: connection_id.to_string(),
             cj_journal_id: cursor.journal_id.clone(),
             cursors: candidates
@@ -3133,6 +3139,7 @@ impl Worker {
             machine_id: self.config.machine_id.to_string(),
             restore_generation: generation.to_string(),
             protocol_version: PROTOCOL_VERSION,
+            data_incarnation: None,
             connection_id: connection_id.to_string(),
             cj_journal_id: cursor.journal_id.clone(),
             cursors: (!cj_pilot)
@@ -3204,6 +3211,18 @@ impl Worker {
                     .chain(self.manager.as_ref().unwrap().journal_cursors())
                     .collect();
             }
+            let bind_data = offers_data_incarnation(&hello.optional_capabilities)
+                && offers_data_incarnation(&accepted.capabilities);
+            hello.data_incarnation = match accepted.data_incarnation.take() {
+                Some(proof)
+                    if bind_data && Uuid::parse_str(&proof).is_ok_and(|id| !id.is_nil()) =>
+                {
+                    Some(proof)
+                }
+                None if !bind_data => None,
+                _ => return Err(WorkerError::Protocol),
+            };
+            hello.truncated.clear();
             hello.stream_kind = StreamKind::Data as i32;
             hello.machine_time_ms = crate::machine::now_ms();
             send(
@@ -3228,6 +3247,9 @@ impl Worker {
                 Some(data_down::Msg::HelloReply(reply)) => accept(reply)?,
                 _ => return Err(WorkerError::Protocol),
             };
+            if data_accepted.data_incarnation.is_some() {
+                return Err(WorkerError::Protocol);
+            }
             if data_accepted.restore_generation != accepted.restore_generation {
                 return Err(WorkerError::RestoreGenerationChanged);
             }
@@ -3292,14 +3314,15 @@ impl Worker {
             .as_ref()
             .unwrap()
             .set_hub_go_execution(named_go_enabled);
-        let native_go_enabled = canterlot_proto::go_native_execution::hub_worker_capability(
-            self.release,
-            hello
-                .optional_capabilities
-                .iter()
-                .any(|cap| cap == CAPABILITY_GO_NATIVE_EXECUTION_V1),
-            &accepted.capabilities,
-        );
+        let native_go_enabled = hello.data_incarnation.is_some()
+            && canterlot_proto::go_native_execution::hub_worker_capability(
+                self.release,
+                hello
+                    .optional_capabilities
+                    .iter()
+                    .any(|cap| cap == CAPABILITY_GO_NATIVE_EXECUTION_V1),
+                &accepted.capabilities,
+            );
         let native_hub_link = self.manager.as_ref().unwrap().native_hub_link(
             connection_id,
             native_go_authorization.filter(|_| native_go_enabled),

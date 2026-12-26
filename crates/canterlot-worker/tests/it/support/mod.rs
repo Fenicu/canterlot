@@ -9,6 +9,7 @@ use std::{
 
 use canterlot_hub::testkit::tls::test_pki;
 use canterlot_proto::{
+    go_native_execution::offers_data_incarnation,
     limits::MAX_MESSAGE_BYTES,
     worker::v1::{
         worker_control_server::{WorkerControl, WorkerControlServer},
@@ -128,20 +129,27 @@ struct Service {
     connections: Arc<std::sync::atomic::AtomicUsize>,
 }
 
+pub const TEST_DATA_INCARNATION: &str = "00000000-0000-7000-8000-000000000001";
+
 impl Service {
     fn reply(&self, hello: &Hello) -> HelloReply {
+        let capabilities = self
+            .behavior
+            .capabilities
+            .iter()
+            .filter(|c| hello.optional_capabilities.contains(c))
+            .cloned()
+            .chain(self.behavior.unsolicited_capability.iter().cloned())
+            .collect::<Vec<_>>();
+        let data_incarnation = (hello.stream_kind == StreamKind::Control as i32
+            && offers_data_incarnation(&capabilities))
+        .then(|| TEST_DATA_INCARNATION.to_owned());
         HelloReply {
             result: Some(hello_reply::Result::Accepted(Accepted {
-                capabilities: self
-                    .behavior
-                    .capabilities
-                    .iter()
-                    .filter(|c| hello.optional_capabilities.contains(c))
-                    .cloned()
-                    .chain(self.behavior.unsolicited_capability.iter().cloned())
-                    .collect(),
+                capabilities,
                 restore_generation: self.behavior.generation.to_string(),
                 hub_version: String::new(),
+                data_incarnation,
                 committed: hello
                     .cursors
                     .iter()

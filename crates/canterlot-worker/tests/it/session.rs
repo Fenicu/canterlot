@@ -808,6 +808,10 @@ async fn configured_generation_is_persisted_and_binds_two_verified_connections()
     assert_eq!(data.restore_generation, generation.to_string());
     assert_eq!(control.connection_id, data.connection_id);
     assert_eq!(control.cj_journal_id, data.cj_journal_id);
+    assert_eq!(control.truncated.len(), 1);
+    assert_eq!(control.truncated[0].journal_id, journal_id.to_string());
+    assert_eq!(control.truncated[0].last_intact_seq, 0);
+    assert!(data.truncated.is_empty());
     assert_eq!(
         control.boot_id,
         fs::read_to_string("/proc/sys/kernel/random/boot_id")

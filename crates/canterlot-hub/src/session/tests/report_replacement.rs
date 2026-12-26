@@ -1,6 +1,6 @@
 use super::*;
 use crate::{grpc::Ingest as _, ingest::Ingest, machine_info, testkit};
-use canterlot_proto::worker::v1::MachineReport;
+use canterlot_proto::worker::v1::{Hello, MachineReport};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 
 struct Fixture {
@@ -30,7 +30,11 @@ impl Fixture {
         let registry = Registry::new(HubTimers::default());
         let ingest = Ingest::new(pool.clone()).with_registry(registry.clone());
         let mut capabilities = native_caps();
-        capabilities.push(CAPABILITY_PILOT_V1.to_owned());
+        capabilities.extend([
+            CAPABILITY_PILOT_V1.to_owned(),
+            CAPABILITY_GO_NATIVE_EXECUTION_V1.to_owned(),
+            go_native_execution::CAPABILITY_DATA_INCARNATION_V1.to_owned(),
+        ]);
         Self {
             pool,
             registry,
@@ -49,7 +53,11 @@ impl Fixture {
             .register_serialized(self.machine, self.hello, b"fixture".to_vec())
             .await
             .unwrap();
-        assert!(self.registry.accept_control(&lease, &self.capabilities));
+        assert!(
+            self.registry
+                .accept_control(&lease, &self.capabilities)
+                .is_some()
+        );
         assert!(self.registry.reconcile_control(&lease));
         (lease, commands)
     }
@@ -65,13 +73,28 @@ impl Fixture {
         assert!(old.cancel.is_cancelled());
         assert_ne!(old.key, current.key);
         assert_eq!(old.connection_id, current.connection_id);
-        let data = self.attach_data();
+        let data = self.attach_data(&current);
         (current, data, commands)
     }
 
-    fn attach_data(&self) -> DataLease {
+    fn attach_data(&self, lease: &ControlLease) -> DataLease {
+        let data_incarnation = self.registry.entries.lock().unwrap()[&self.machine]
+            .control_acceptance
+            .unwrap()
+            .data_incarnation
+            .unwrap();
+        let data_hello = Hello {
+            optional_capabilities: self.capabilities.clone(),
+            data_incarnation: Some(data_incarnation.to_string()),
+            ..Default::default()
+        };
+        let control = self
+            .registry
+            .data_control(self.machine, self.hello, b"fixture", &data_hello)
+            .unwrap();
+        assert_eq!(control.key, lease.key);
         self.registry
-            .attach_data(self.machine, self.hello, b"fixture")
+            .attach_data_to_control(self.machine, control.key, 0)
             .unwrap()
     }
 
@@ -172,7 +195,7 @@ async fn ordinary_and_fresh_reports_publish() {
     let pool = testkit::db().await;
     let f = Fixture::new(pool).await;
     let (old, _commands) = f.connect().await;
-    let _old_data = f.attach_data();
+    let _old_data = f.attach_data(&old);
     f.ingest(&old, report("ordinary-a", None)).await;
     assert_eq!(f.observed(&old).await, (Some("ordinary-a".into()), 1, None));
 
@@ -311,7 +334,7 @@ async fn stale_snapshot_and_retry_leave_replacement_work_pending() {
     let pool = testkit::db().await;
     let f = Fixture::new(pool).await;
     let (old, _commands) = f.connect().await;
-    let _old_data = f.attach_data();
+    let _old_data = f.attach_data(&old);
     f.ingest(&old, report("ordinary-a", None)).await;
     assert_eq!(f.observed(&old).await, (Some("ordinary-a".into()), 1, None));
 
