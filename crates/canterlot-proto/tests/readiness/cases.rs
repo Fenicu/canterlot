@@ -409,10 +409,12 @@ fn readiness_renewal_preserves_inner_wire_bytes_and_redacts_correlation() {
             )),
         };
         let control_frame = ControlDown {
-            msg: Some(control_down::Msg::GoNativeInputDelivery(control)),
+            msg: Some(control_down::Msg::GoNativeInputDelivery(control.clone())),
         };
         let ipc_frame = ControlToSupervisor {
-            msg: Some(control_to_supervisor::Msg::GoNativeInputDelivery(ipc)),
+            msg: Some(control_to_supervisor::Msg::GoNativeInputDelivery(
+                ipc.clone(),
+            )),
         };
         let debug = format!(
             "{control_probe:?} {ipc_probe:?} {control_reply:?} {ipc_reply:?} {control_frame:?} {ipc_frame:?}"
