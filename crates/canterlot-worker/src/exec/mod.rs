@@ -496,6 +496,12 @@ pub(crate) struct AdapterConfig {
     pub pi: Option<crate::config::PiConfig>,
 }
 
+#[cfg(test)]
+type NativePreparationBarrier = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
 pub(crate) struct Shared {
     pub adapters: Mutex<AdapterConfig>,
     /// Вердикт пробы песочницы Codex из каталога машины (пусто — работает); ставит сеанс.
@@ -577,6 +583,8 @@ pub(crate) struct Shared {
     /// Нативная возможность согласована текущим соединением с хабом отдельно.
     pub hub_go_native_execution: AtomicBool,
     native_dispatch: Mutex<Option<NativeDispatch>>,
+    #[cfg(test)]
+    native_preparation_barrier: Mutex<Option<NativePreparationBarrier>>,
     native_config: OnceCell<(Arc<crate::config::WorkerConfig>, Option<PathBuf>)>,
     /// Учётные записи, назначенные секциями `[go_profiles.*]` только для опроса.
     /// Именованный запуск и ввод по ним отклоняются до открытия ключа.
@@ -1532,6 +1540,8 @@ impl ExecutionManager {
                 hub_go_native_execution: AtomicBool::new(false),
                 native_config: OnceCell::new(),
                 native_dispatch: Mutex::default(),
+                #[cfg(test)]
+                native_preparation_barrier: Mutex::default(),
                 usage_only_go_sources: Mutex::new(Arc::new(BTreeSet::new())),
             }),
             shutdown,
@@ -2730,13 +2740,14 @@ impl ExecutionManager {
             let _ = sender.send(Msg::NativeCommand(command, dispatch));
             return Ok(());
         }
+        let execution_generation = command.execution_generation;
         let (known, cancelled) = shared
             .store
             .call(move |slot| {
                 let store = open(slot)?;
                 Ok((
                     store.ownership().get(id).is_some(),
-                    store.start_cancelled(id),
+                    store.native_start_cancelled(id, execution_generation),
                 ))
             })
             .await?;

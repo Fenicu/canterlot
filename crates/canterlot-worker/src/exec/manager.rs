@@ -1366,7 +1366,9 @@ pub(super) async fn reject_pending_native(
     dispatch: &super::NativeDispatch,
     reason: &str,
 ) -> Result<(), ExecError> {
-    reject_native_before_write(shared, command, dispatch, reason, false).await
+    reject_native_before_write(shared, command, dispatch, reason, false, false)
+        .await
+        .map(|_| ())
 }
 
 async fn reject_native_before_write(
@@ -1375,7 +1377,8 @@ async fn reject_native_before_write(
     dispatch: &super::NativeDispatch,
     reason: &str,
     proven_unwritten: bool,
-) -> Result<(), ExecError> {
+    actor_start: bool,
+) -> Result<bool, ExecError> {
     let command = command.clone();
     let dispatch = dispatch.clone();
     let reason = canterlot_proto::go_native_execution::normalize_native_rejection_reason(reason);
@@ -1385,9 +1388,13 @@ async fn reject_native_before_write(
         .store
         .call(move |slot| {
             let store = open(slot)?;
+            let owns_start = actor_start && store.owns_reserved_native_start(&command);
+            let unissued = owns_start && store.native_start_preparation_only(&command);
             if !dispatch.is_live()
                 || !store.native_dispatch_allowed(&command, dispatch.admission)?
                 || (!proven_unwritten
+                    && !unissued
+                    && !store.native_start_without_ownership(&command)
                     && store.native_handoff_reserved(&command.command_id, command.dispatch_attempt))
             {
                 return Ok(None);
@@ -1397,18 +1404,20 @@ async fn reject_native_before_write(
                 dispatch_attempt: command.dispatch_attempt,
                 reason: reason.into(),
             }))?;
-            Ok(Some(seq))
+            Ok(Some((seq, owns_start)))
         })
         .await?;
-    if let (true, Some(id), Some(seq)) = (start, id, rejected) {
+    if let (true, Some(id), Some((seq, owns_start))) = (start, id, rejected) {
         shared.with_info(id, |info| {
             info.state = "failed".into();
             info.outcome = "start_rejected".into();
-            info.cj_terminal_seq = Some(seq);
-            info.retired = seq <= shared.cj_acked.load(Ordering::Relaxed);
+            if !owns_start {
+                info.cj_terminal_seq = Some(seq);
+                info.retired = seq <= shared.cj_acked.load(Ordering::Relaxed);
+            }
         });
     }
-    Ok(())
+    Ok(rejected.is_some_and(|(_, owns_start)| owns_start))
 }
 
 pub(super) async fn reject_invalid(shared: &Shared, command: &Command) -> Result<(), ExecError> {
@@ -1946,6 +1955,7 @@ pub(super) struct Actor {
     native_fetch_dispatch: HashMap<(Uuid, u32), super::NativeDispatch>,
     native_received: HashSet<(Uuid, u32)>,
     native_unwritten: HashSet<(Uuid, u32)>,
+    native_start_aborted: bool,
 }
 
 impl Actor {
@@ -2005,6 +2015,7 @@ impl Actor {
             native_fetch_dispatch: HashMap::new(),
             native_received: HashSet::new(),
             native_unwritten: HashSet::new(),
+            native_start_aborted: false,
         }
     }
 
@@ -2219,7 +2230,15 @@ impl Actor {
                 self.start_cli_sent = self.cli_started;
                 self.go_binding = record.go_binding.clone();
                 self.native_binding = record.go_native_binding.clone();
+                if self.native_binding.is_some() {
+                    self.native_start_aborted = self
+                        .shared
+                        .store
+                        .call(move |slot| Ok(open(slot)?.native_start_abort_pending(&record)))
+                        .await?;
+                }
                 self.relink(linked);
+                self.stop_aborted_native_start().await;
             }
         }
         self.apply_hub().await?;
@@ -2431,6 +2450,19 @@ impl Actor {
                 return self.spawn_failed(&command, false, reason).await;
             }
         };
+        #[cfg(test)]
+        if native.is_some() {
+            let barrier = self
+                .shared
+                .native_preparation_barrier
+                .lock()
+                .unwrap()
+                .take();
+            if let Some((reached, resume)) = barrier {
+                let _ = reached.send(());
+                let _ = resume.await;
+            }
+        }
         let dir = prepared.dir.clone();
         self.exec_dir = Some(dir.clone());
         self.ipc_socket = Some(prepared.socket.clone());
@@ -2460,29 +2492,35 @@ impl Actor {
         let issuance_guard = self.shared.issuance.clone().read_owned().await;
         let native_dispatch = native.as_ref().map(|native| native.dispatch.clone());
         let checked_start = command.clone();
-        let (owned, reservation) = self
+        let (owned, matching_stops) = self
             .shared
             .store
-            .call(move |store| {
-                let store = open(store)?;
-                let reservation = if let Some(dispatch) = native_dispatch {
-                    if !dispatch.is_live() {
-                        return Ok((false, None));
+            .call(move |slot| {
+                let store = open(slot)?;
+                if let Some(dispatch) = native_dispatch {
+                    let stops = store.pending_start_stops(&checked_start)?;
+                    if !stops.is_empty() {
+                        return Ok((false, stops));
                     }
-                    let Some(reservation) =
-                        store.reserve_native_handoff(&checked_start, dispatch.admission)?
-                    else {
-                        return Ok((false, None));
-                    };
+                    if !dispatch.is_live()
+                        || !store
+                            .reserve_native_start_preparation(&checked_start, dispatch.admission)?
+                    {
+                        return Ok((false, Vec::new()));
+                    }
                     store.append_native_ownership_authorized(record, dispatch.admission)?;
-                    Some(reservation)
                 } else {
                     store.ownership_mut()?.append(record)?;
-                    None
-                };
-                Ok((true, reservation))
+                }
+                Ok((true, Vec::new()))
             })
             .await?;
+        if !matching_stops.is_empty() {
+            self.pending
+                .extend(matching_stops.into_iter().map(Msg::Command));
+            self.cancel_start().await?;
+            return Ok(false);
+        }
         if !owned {
             self.shared
                 .infos
@@ -2490,9 +2528,6 @@ impl Actor {
                 .expect("infos lock")
                 .remove(&self.id);
             return Ok(false);
-        }
-        if reservation == Some(crate::store::NativeHandoffReservation::New) {
-            self.native_unwritten.insert(native_key(&command)?);
         }
         // Сопровождение идёт из того же бинарника, что воркер; детям для аренды отдаётся
         // путь, который переживёт выкатку (`current/bin`, если воркер запущен по нему).
@@ -2699,15 +2734,11 @@ impl Actor {
     }
 
     fn stop_pending(&self) -> bool {
-        self.pending.iter().any(|message| {
-            matches!(
-                message,
-                Msg::Command(Command {
-                    kind: Some(Kind::StopExecution(_)),
-                    ..
-                })
-            )
-        })
+        self.pending.iter().any(|message| matches!(message,
+            Msg::Command(command)
+                if matches!(command.kind, Some(Kind::StopExecution(_)))
+                    && (self.native_binding.is_none() || command.execution_generation == self.generation)
+        ))
     }
 
     async fn cancel_start(&mut self) -> Result<(), ExecError> {
@@ -2721,15 +2752,38 @@ impl Actor {
             .iter()
             .map(|command| (command.command_id.clone(), command.dispatch_attempt))
             .collect();
+        let native = self.native_binding.is_some();
+        let generation = self.generation;
         self.pending.retain(|message| {
             if let Msg::Command(command) = message
                 && matches!(command.kind, Some(Kind::StopExecution(_)))
+                && (!native || command.execution_generation == generation)
             {
                 terminal.push((command.command_id.clone(), command.dispatch_attempt));
                 return false;
             }
             true
         });
+        if native {
+            let execution = self.id.to_string();
+            let starts = self
+                .shared
+                .store
+                .call(move |slot| {
+                    Ok(open(slot)?
+                        .stored_commands()?
+                        .into_iter()
+                        .filter(|command| {
+                            command.execution_id == execution
+                                && command.execution_generation == generation
+                                && matches!(command.kind, Some(Kind::GoNativeStart(_)))
+                        })
+                        .map(|command| (command.command_id, command.dispatch_attempt))
+                        .collect::<Vec<_>>())
+                })
+                .await?;
+            terminal.extend(starts);
+        }
         self.shared
             .cj(
                 vec![Body::ExecutionState(ExecutionState {
@@ -2885,6 +2939,7 @@ impl Actor {
             Ok(linked) => {
                 self.relink(linked);
                 self.apply_hub().await?;
+                self.stop_aborted_native_start().await;
                 let id = self.id.to_string();
                 let stored = self
                     .shared
@@ -3701,23 +3756,43 @@ impl Actor {
     }
 
     async fn reject_native_before_write(
-        &self,
+        &mut self,
         command: &Command,
         dispatch: &super::NativeDispatch,
         reason: &str,
     ) -> Result<(), ExecError> {
-        reject_native_before_write(
+        let key = native_key(command)?;
+        let owns_unstarted = self.supervisor.is_some()
+            && !self.cli_started
+            && matches!(command.kind, Some(Kind::GoNativeStart(_)));
+        if reject_native_before_write(
             &self.shared,
             command,
             dispatch,
             reason,
-            self.native_unwritten.contains(&native_key(command)?),
+            self.native_unwritten.contains(&key),
+            owns_unstarted,
         )
-        .await
+        .await?
+        {
+            self.native_start_aborted = true;
+            self.stop_aborted_native_start().await;
+        }
+        Ok(())
+    }
+
+    async fn stop_aborted_native_start(&mut self) {
+        if self.native_start_aborted && self.link.is_some() && !self.finished {
+            self.send(down::Msg::Stop(StopRequest {
+                force: true,
+                ..Default::default()
+            }))
+            .await;
+        }
     }
 
     async fn check_native_dispatch(
-        &self,
+        &mut self,
         command: &Command,
         dispatch: &super::NativeDispatch,
     ) -> Result<bool, ExecError> {
@@ -4022,25 +4097,46 @@ impl Actor {
         if !dispatch.is_live() || self.link.is_none() {
             return Ok(false);
         }
+        let start = matches!(msg, down::Msg::GoNativeStart(_));
+        if start && !self.check_native_dispatch(command, dispatch).await? {
+            return Ok(false);
+        }
         let checked = command.clone();
         let authority = dispatch.clone();
-        let reservation = self
+        let (reservation, stops) = self
             .shared
             .store
             .call(move |slot| {
-                if !authority.is_live() {
-                    return Ok(None);
+                let store = open(slot)?;
+                if start {
+                    let stops = store.pending_start_stops(&checked)?;
+                    if !stops.is_empty() {
+                        return Ok((None, stops));
+                    }
                 }
-                Ok(open(slot)?.reserve_native_handoff(&checked, authority.admission)?)
+                if !authority.is_live() {
+                    return Ok((None, Vec::new()));
+                }
+                Ok((
+                    store.reserve_native_handoff(&checked, authority.admission)?,
+                    Vec::new(),
+                ))
             })
             .await?;
+        if !stops.is_empty() {
+            self.mark_start_terminal().await?;
+            for stop in stops.into_iter().rev() {
+                self.pending.push_front(Msg::Command(stop));
+            }
+            return Ok(false);
+        }
         let Some(reservation) = reservation else {
             return Ok(false);
         };
         if reservation == crate::store::NativeHandoffReservation::New {
             self.native_unwritten.insert(key);
         }
-        if !self.check_native_dispatch(command, dispatch).await? {
+        if !start && !self.check_native_dispatch(command, dispatch).await? {
             return Ok(false);
         }
         self.native_unwritten.remove(&key);
@@ -4398,6 +4494,9 @@ impl Actor {
                 }
             }
             Some(Kind::StopExecution(stop)) => {
+                if self.native_binding.is_some() && command.execution_generation != self.generation {
+                    return self.shared.cj(vec![], self_terminal).await;
+                }
                 self.cancel_fetches().await?;
                 if !live && !self.finished {
                     self.waiting.push_back(command);
@@ -9773,6 +9872,148 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn g2_349_durable_stop_fences_replacement_start_during_preparation() {
+        let (root, thread, manager, _relay) = catalog_environment().await;
+        let execution = Uuid::now_v7();
+        let command = native_route_command(&Uuid::now_v7().to_string(), execution, 1);
+        let Some(Kind::GoNativeStart(operation)) = command.kind.clone() else {
+            unreachable!()
+        };
+        let binding = operation.binding.unwrap();
+        let start = operation.start.unwrap();
+        let generation = binding.restore_generation.parse().unwrap();
+        let admitted = command.clone();
+        let admission = thread
+            .client()
+            .call(move |slot| {
+                let store = open(slot)?;
+                store.set_restore_generation(generation)?;
+                let admission = store
+                    .activate_native_go_local_opt_in(
+                        crate::store::NativeGoLocalOptInAuthorized::for_test(),
+                    )?
+                    .admission()
+                    .unwrap();
+                assert!(matches!(
+                    store.accept_native_command_authorized(&admitted, admission, false)?,
+                    crate::store::Accept::Stored { .. }
+                ));
+                Ok(admission)
+            })
+            .await
+            .unwrap();
+        let link = manager.native_hub_link(Uuid::now_v7(), Some(admission));
+        let (reached, prepared) = tokio::sync::oneshot::channel();
+        let (resume, wait) = tokio::sync::oneshot::channel();
+        *manager.shared.native_preparation_barrier.lock().unwrap() = Some((reached, wait));
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let mut actor = Actor::new(manager.shared.clone(), execution, 1, rx);
+        let first = command.clone();
+        let dispatch = link.dispatch.clone().unwrap();
+        let workdir = root.path().to_path_buf();
+        let task = tokio::spawn(async move {
+            actor
+                .spawn_sequence(SpawnRequest {
+                    command: first,
+                    conversation_id: start.conversation_id.parse().unwrap(),
+                    start,
+                    named: None,
+                    source: None,
+                    native: Some(NativeSpawn {
+                        spec: crate::supervisor::NativeGoSpec {
+                            machine_id: binding.target_machine_id.parse().unwrap(),
+                            restore_generation: generation,
+                            go_profiles: std::collections::BTreeMap::from([(
+                                binding.profile_name.clone(),
+                                crate::config::NativeGoProfileConfig {
+                                    opencode_home: Some(workdir.clone()),
+                                    pi_home: None,
+                                    revision: binding.native_revision.clone(),
+                                    usage_source: binding.usage_source.clone(),
+                                },
+                            )]),
+                        },
+                        binding,
+                        dispatch,
+                    }),
+                    workdir,
+                })
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), prepared)
+            .await
+            .unwrap()
+            .unwrap();
+        let start_id = command.command_id.clone();
+        let matching_stop = Command {
+            command_id: Uuid::now_v7().to_string(),
+            dispatch_attempt: 1,
+            kind: Some(Kind::StopExecution(Default::default())),
+            ..command.clone()
+        };
+        let foreign_stop = Command {
+            command_id: Uuid::now_v7().to_string(),
+            execution_generation: 2,
+            ..matching_stop.clone()
+        };
+        let stop_ids = [
+            matching_stop.command_id.clone(),
+            foreign_stop.command_id.clone(),
+        ];
+        thread
+            .client()
+            .call(move |slot| {
+                let store = open(slot)?;
+                let mut replacement = command;
+                replacement.dispatch_attempt = 2;
+                assert!(matches!(
+                    store.accept_native_command_authorized(&replacement, admission, false)?,
+                    crate::store::Accept::Redelivered { .. }
+                ));
+                assert!(matches!(
+                    store.accept_command(&foreign_stop)?,
+                    crate::store::Accept::Stored { .. }
+                ));
+                assert!(matches!(
+                    store.accept_command(&matching_stop)?,
+                    crate::store::Accept::Stored { .. }
+                ));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        resume.send(()).unwrap();
+        assert!(!task.await.unwrap().unwrap());
+        thread
+            .client()
+            .call(move |slot| {
+                let store = open(slot)?;
+                let current = store.command_state(&start_id)?.unwrap();
+                assert_eq!(current.attempt, 2);
+                assert!(current.terminal);
+                assert!(store.command_state(&stop_ids[0])?.unwrap().terminal);
+                assert!(!store.command_state(&stop_ids[1])?.unwrap().terminal);
+                assert!(store.native_start_cancelled(execution, 1));
+                assert!(!store.native_start_cancelled(execution, 2));
+                assert!(store.ownership().get(execution).is_none());
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(
+            !root
+                .path()
+                .join("store/executions")
+                .join(execution.to_string())
+                .join("supervisor.log")
+                .exists()
+        );
+        drop(link);
+        manager.shutdown().await;
+        thread.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn g2_349_reopened_primary_start_reservation_settles_without_owner() {
         let root = tempfile::tempdir().unwrap();
         let data = root.path().join("store");
@@ -9798,9 +10039,8 @@ mod tests {
         ));
         assert!(
             store
-                .reserve_native_handoff(&command, admission)
+                .reserve_native_start_preparation(&command, admission)
                 .unwrap()
-                .is_some()
         );
         assert!(store.ownership().get(execution).is_none());
         drop(store);
@@ -9995,6 +10235,20 @@ usage_source = "reader-open"
             .push(review_326_attachment());
         let queued_key = native_key(&queued).unwrap();
 
+        let owned_start = start.clone();
+        let owner = Ownership {
+            execution_id: start.execution_id.clone(),
+            generation: start.execution_generation,
+            conversation_id: conversation_id.clone(),
+            phase: OwnershipPhase::Spawning as i32,
+            go_native_binding: Some(binding.clone()),
+            ..Default::default()
+        };
+        let attached_owner = Ownership {
+            phase: OwnershipPhase::Attached as i32,
+            sj_journal_id: journal.to_string(),
+            ..owner.clone()
+        };
         let check = [
             start.clone(),
             prompt.clone(),
@@ -10015,6 +10269,9 @@ usage_source = "reader-open"
                         crate::store::Accept::Stored { .. }
                     ));
                 }
+                assert!(store.reserve_native_start_preparation(&owned_start, admission)?);
+                store.append_native_ownership_authorized(owner, admission)?;
+                store.update_ownership(attached_owner)?;
                 Ok(())
             })
             .await
