@@ -5452,6 +5452,36 @@ pub fn multiple_choice_root(start: &StartExecution) -> bool {
             .any(|c| c == crate::session::CAPABILITY_CODEX_MULTIPLE_CHOICE_V1)
 }
 
+#[cfg(all(test, feature = "test-seams"))]
+pub(crate) fn install_probe_test_actor(
+    manager: &super::ExecutionManager,
+    start: Command,
+    socket: tokio::net::UnixStream,
+    caps: Vec<String>,
+) {
+    let Some(Kind::GoNativeStart(operation)) = start.kind else {
+        panic!("probe fixture requires native start");
+    };
+    let id = Uuid::parse_str(&start.execution_id).unwrap();
+    let (sender, receiver) = mpsc::unbounded_channel();
+    let shared = manager.shared();
+    let mut actor = Actor::new(shared.clone(), id, start.execution_generation, receiver);
+    actor.native_binding = operation.binding;
+    let (read, write) = socket.into_split();
+    actor.relink(spawn::Linked {
+        read,
+        write,
+        attached: canterlot_proto::worker::ipc::Attached {
+            ipc_capabilities: caps,
+            ..Default::default()
+        },
+    });
+    shared.actors.lock().unwrap().insert(id, sender);
+    shared.tasks.lock().unwrap().push(tokio::spawn(async move {
+        actor.main_loop().await.unwrap();
+    }));
+}
+
 #[cfg(test)]
 mod tests {
     mod native_stop_relink;

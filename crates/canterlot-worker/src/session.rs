@@ -1215,6 +1215,8 @@ pub struct Worker {
     named_go_authorization: Option<NamedGoAdmissionAuthorized>,
     #[cfg(test)]
     go_poll_test_start: Option<go_poll::NamedGoPollStart>,
+    #[cfg(all(test, feature = "test-seams"))]
+    install_test_actor: Option<Box<dyn FnOnce(&ExecutionManager) + Send>>,
     #[cfg(feature = "test-seams")]
     legacy_go_status_watch: Option<tokio::sync::watch::Sender<Option<bool>>>,
     #[cfg(feature = "test-seams")]
@@ -1690,6 +1692,8 @@ impl Worker {
             named_go_authorization: None,
             #[cfg(test)]
             go_poll_test_start: None,
+            #[cfg(all(test, feature = "test-seams"))]
+            install_test_actor: None,
             #[cfg(feature = "test-seams")]
             legacy_go_status_watch: None,
             #[cfg(feature = "test-seams")]
@@ -2266,6 +2270,10 @@ impl Worker {
                 drain.await;
                 let _ = drained.send(true);
             })));
+        }
+        #[cfg(all(test, feature = "test-seams"))]
+        if let Some(install) = self.install_test_actor.take() {
+            install(&manager);
         }
         self.manager = Some(manager);
         self.relay = Some(relay);

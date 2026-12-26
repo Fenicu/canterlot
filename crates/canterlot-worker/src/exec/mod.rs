@@ -44,6 +44,9 @@ mod ipc_caps;
 mod lost;
 pub(crate) mod maintenance;
 mod manager;
+#[cfg(all(test, feature = "test-seams"))]
+pub(crate) use manager::install_probe_test_actor;
+
 mod procfs;
 mod spawn;
 
