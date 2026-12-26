@@ -6,6 +6,7 @@ mod background;
 mod compact_boundary;
 mod concurrent;
 mod local;
+mod reattach;
 mod regressions;
 use local::Local;
 
