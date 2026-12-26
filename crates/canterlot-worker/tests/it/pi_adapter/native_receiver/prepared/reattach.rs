@@ -247,6 +247,11 @@ async fn reattach_case(mode: Mode) {
     let watch = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).unwrap();
     inotify::add_watch(&watch, &dir, WatchFlags::MOVED_TO | WatchFlags::ATTRIB).unwrap();
     let watch = AsyncFd::new(watch).unwrap();
+    let runtime = tempfile::Builder::new()
+        .prefix("cl-reattach-")
+        .tempdir_in("/dev/shm")
+        .unwrap();
+    fs::set_permissions(runtime.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let executable = Path::new(env!("CARGO_BIN_EXE_canterlot-worker"));
     let _guard = ProcessGuard::for_executable(bench._root.path(), executable);
     let mut child = process::Command::new(executable)
@@ -255,6 +260,7 @@ async fn reattach_case(mode: Mode) {
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", &bench.home)
+        .env("XDG_RUNTIME_DIR", runtime.path())
         .env("TMPDIR", bench._root.path())
         .env(
             if mode == Mode::Managed {
@@ -290,6 +296,14 @@ async fn reattach_case(mode: Mode) {
     }
     link.send(start_message(mode, &bench, &local, execution, conversation))
         .await;
+    let original_reply = if mode.native() {
+        None
+    } else {
+        let up::Msg::CliStarted(started) = link.recv().await else {
+            panic!("ordinary and managed Start must still reply with CliStarted");
+        };
+        Some(started)
+    };
     link.detach_without_reading_replies().await;
 
     let launches = || {
@@ -311,6 +325,9 @@ async fn reattach_case(mode: Mode) {
         let pid = launched[0]["pid"].as_u64().unwrap().try_into().unwrap();
         Some((pid, start_ticks(pid).unwrap()))
     };
+    if let Some(started) = original_reply {
+        assert_eq!(Some((started.pid, started.start_ticks)), expected);
+    }
     let mut observations = Vec::new();
     let mut active = None;
     for _ in 0..2 {
