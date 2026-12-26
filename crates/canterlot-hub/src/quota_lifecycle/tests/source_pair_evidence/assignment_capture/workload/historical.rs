@@ -26,8 +26,15 @@ async fn historical_snapshot(
     owner: Uuid,
     pair: &QuotaPair,
 ) -> ValueResult<(TurnWorkload, Counts)> {
-    let base = quota_turns::turn_workload_in_tx(conn, owner, pair).await?;
-    Ok((base, (0, 0, 0)))
+    let snapshot = quota_turns::history::historical_workload_in_tx(conn, owner, pair).await?;
+    let counts = snapshot.additional.iter().fold((0, 0, 0), |acc, source| {
+        (
+            acc.0 + source.live_paid,
+            acc.1 + source.unreflected_paid,
+            acc.2 + source.purged_paid,
+        )
+    });
+    Ok((snapshot.base, counts))
 }
 
 #[tokio::test]
@@ -118,6 +125,15 @@ async fn historical_workload_keeps_original_cutoff_through_purge_rotation_and_re
     fixture.prepare(&c).await?;
     fixture.confirm(&c, false, true).await?;
     seen.push(fixture.possible(c.account).await?);
+    let mut conn = fixture.pool.acquire().await?;
+    let c_pair = QuotaPair::new(GO_SUBSCRIPTION, c.account)?;
+    let c_snapshot =
+        quota_turns::history::historical_workload_in_tx(&mut conn, fixture.owner, &c_pair).await?;
+    assert_eq!(c_snapshot.additional.len(), 1);
+    let source = &c_snapshot.additional[0];
+    assert_eq!(source.account, a.account);
+    assert_eq!(source.profile_id, Some(a.source.profile_id));
+    assert_eq!(source.confirmed_pin_id, fixture.archived().await?[0].1);
     let (base, extra) = fixture.history(a.account).await?;
     assert_eq!((base.active_paid, base.uncertain_paid), (2, 2));
     assert_eq!(extra, (0, 0, 0));
@@ -127,6 +143,14 @@ async fn historical_workload_keeps_original_cutoff_through_purge_rotation_and_re
     fixture.report(&c, true).await?;
     assert!(fixture.capture(&c).await?.is_none());
     seen.push(fixture.possible(c.account).await?);
+    let old_b = b.source;
+    b.source.profile_id = Uuid::now_v7();
+    b.source.binding_revision = Uuid::now_v7();
+    fixture.report(&b, true).await?;
+    assert!(fixture.capture(&b).await?.is_none());
+    seen.push(fixture.possible(b.account).await?);
+    b.source = old_b;
+
     fixture.restore = Uuid::now_v7();
     sqlx::query("update installation set restore_generation=$1")
         .bind(fixture.restore)
@@ -143,7 +167,8 @@ async fn historical_workload_keeps_original_cutoff_through_purge_rotation_and_re
             (0, 0, 1),
             (0, 0, 2),
             (0, 0, 2),
-            (0, 0, 2)
+            (0, 0, 2),
+            (0, 0, 2),
         ],
         "historical workload must follow original assignment evidence"
     );
