@@ -2725,25 +2725,41 @@ async fn apply_body(
                 CompactionState::RejectedStale => "rejected_stale",
                 CompactionState::Unspecified => return Err(IngestError::InvalidRecord),
             };
-            if let Some(target) = command(conn, machine_id, command_id).await?
-                && target.kind == "compact_session"
-                && target.dispatch_attempt == attempt(fact.dispatch_attempt)?
+            let dispatch_attempt = attempt(fact.dispatch_attempt)?;
+            let terminal = state != CompactionState::SentToAgent;
+            // Как при запросе и захвате команды: сначала очередь, потом команда.
+            lock_command_queue(conn, command_id).await?;
+            let applied: Option<(Option<Uuid>, Option<Uuid>, Option<i64>)> = sqlx::query_as(
+                "update commands set last_status = $4,
+                    delivery_state = case when $5 then 'completed' else delivery_state end,
+                    completed_at = case when $5 then coalesce(completed_at, now()) else completed_at end,
+                    result = case when $5 then jsonb_build_object('status', $4::text) else result end
+                 where id = $1 and machine_id = $2 and dispatch_attempt = $3
+                    and kind = 'compact_session' and delivery_state <> 'completed'
+                 returning conversation_id, execution_id, execution_generation",
+            )
+            .bind(command_id)
+            .bind(machine_id)
+            .bind(dispatch_attempt)
+            .bind(status)
+            .bind(terminal)
+            .fetch_optional(&mut *conn)
+            .await?;
+            // Итог команды сохраняется и после смены исполнения. Очередь меняется,
+            // только если это первый итог команды и её поколение ещё живо.
+            if terminal
+                && let Some((Some(conversation_id), Some(execution_id), Some(generation))) = applied
+                && let Some(run) = owned_execution(conn, machine_id, execution_id, None).await?
+                && run.conversation_id == conversation_id
             {
-                let terminal = state != CompactionState::SentToAgent;
-                sqlx::query("update commands set last_status = $2, delivery_state = case when $3 then 'completed' else delivery_state end, completed_at = case when $3 then coalesce(completed_at, now()) else completed_at end, result = case when $3 then jsonb_build_object('status', $2::text) else result end where id = $1")
-                    .bind(command_id).bind(status).bind(terminal).execute(&mut *conn).await?;
-                if terminal
-                    && let Some(execution_id) = target.execution_id
-                    && let Some(run) = owned_execution(conn, machine_id, execution_id, None).await?
-                {
-                    crate::delivery::control::on_compaction_done_in_tx(
-                        conn,
-                        &run,
-                        state == CompactionState::Completed,
-                        correlation_id,
-                    )
-                    .await?;
-                }
+                crate::delivery::control::on_compaction_done_in_tx(
+                    conn,
+                    &run,
+                    generation,
+                    state == CompactionState::Completed,
+                    correlation_id,
+                )
+                .await?;
             }
         }
         Body::AdapterDiagnostic(fact) => {

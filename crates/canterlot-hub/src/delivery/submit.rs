@@ -939,7 +939,7 @@ async fn submit_attempt(
         let account_stop =
             crate::delivery::repeated_failure::account_stop_in_tx(conn, req.conversation_id)
                 .await?;
-        if account_stop && only_account_stop {
+        if account_stop && only_account_stop && !queue.journal_fatal_pause {
             sqlx::query("savepoint owner_restart")
                 .execute(&mut *conn)
                 .await?;

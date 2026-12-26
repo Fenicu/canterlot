@@ -520,6 +520,7 @@ struct FireFacts {
     run_slot_input_id: Option<Uuid>,
     run_slot_attempt: Option<i32>,
     pause_reasons: Json<Vec<PauseReason>>,
+    journal_fatal_pause: bool,
     hold_reasons: Json<Vec<HoldReason>>,
     queued: bool,
     availability: String,
@@ -685,6 +686,7 @@ async fn resume_job_in_tx(
                                where x.conversation_id=c.id) as current_generation,
                 e.state as execution_state,
                 q.run_slot,q.run_slot_input_id,q.run_slot_attempt,q.pause_reasons,q.hold_reasons,
+                q.journal_fatal_pause,
                 exists(select 1 from inputs qi where qi.conversation_id=c.id
                          and qi.state='queued') as queued,
                 m.availability,m.disconnected_at,
@@ -711,6 +713,7 @@ async fn resume_job_in_tx(
     // удержание `NoLiveExecution` — это и есть отказ, с которым владелец борется входом.
     // Остальные паузы и удержания остаются и по-прежнему мешают.
     let restarting = kind == ResumeKind::Login
+        && !facts.journal_fatal_pause
         && matches!(
             facts.execution_state.as_str(),
             "failed" | "stopped" | "owner_lost"
