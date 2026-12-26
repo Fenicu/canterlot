@@ -624,3 +624,5 @@ async fn named_pair_evidence_stale_confirmation_leaves_no_pin_or_edge() -> TestR
     assert!(fixture.edges().await?.is_empty());
     Ok(())
 }
+
+mod assignment_capture;
