@@ -1225,6 +1225,7 @@ impl PiAdapter {
         &mut self,
         spec: &StartSpec,
         group: &dyn Containment,
+        restart: Option<(&str, &native_go::NativeGate)>,
     ) -> Result<Started, AdapterError> {
         if self.go_profile.is_some() {
             return Err(AdapterError::StartFailed("go_native_pi_conflict"));
@@ -1246,8 +1247,19 @@ impl PiAdapter {
         if binding.harness != "pi" {
             return Err(AdapterError::StartFailed("go_native_pi_harness_mismatch"));
         }
-        if spec.model != binding.model {
-            return Err(AdapterError::StartFailed(go_profile::MODEL_DISALLOWED));
+        match restart {
+            None if spec.model != binding.model => {
+                return Err(AdapterError::StartFailed(go_profile::MODEL_DISALLOWED));
+            }
+            Some((session, gate)) => {
+                if spec.native_conversation_id.as_deref() != Some(session)
+                    || !mode.allows_model(&spec.model)
+                {
+                    return Err(AdapterError::StartFailed(go_profile::MODEL_DISALLOWED));
+                }
+                gate.revalidate().await.map_err(AdapterError::StartFailed)?;
+            }
+            None => {}
         }
         let data_root = self.data_root();
         // Владение файлом продолжения проверяется до пробы и любых записей.
@@ -1294,12 +1306,13 @@ impl PiAdapter {
         .await;
         drop(lease);
         let models = probe_result.map_err(|error| AdapterError::StartFailed(error.code()))?;
-        let gate = native_go::NativeGate::new(
+        let launch_gate = native_go::NativeGate::new(
             config.clone(),
             binding.clone(),
             root.clone(),
             baseline.clone(),
         );
+        let gate = restart.map_or(&launch_gate, |(_, gate)| gate);
         gate.revalidate().await.map_err(AdapterError::StartFailed)?;
         let Some(declared) = models.iter().find(|model| model.model == spec.model) else {
             return Err(AdapterError::StartFailed(go_profile::MODEL_DISALLOWED));
@@ -1532,7 +1545,7 @@ impl PiAdapter {
                 .map_err(|_| AdapterError::StartFailed("pi_not_ready"))?;
             self.handshake(&nonce).await?;
             self.wait_relay(started_at, &nonce, true).await?;
-            let state = self.apply_start_settings(spec, state, Some(&gate)).await?;
+            let state = self.apply_start_settings(spec, state, Some(gate)).await?;
             let state = if state.get("sessionFile").is_none() {
                 self.get_state()
                     .await
@@ -1541,6 +1554,11 @@ impl PiAdapter {
                 state
             };
             if !spec.model.is_empty() && Self::state_model(&state) != spec.model {
+                return Err(AdapterError::StartFailed("settings_not_applied"));
+            }
+            if restart.is_some()
+                && state.get("thinkingLevel").and_then(Value::as_str) != Some(spec.effort.as_str())
+            {
                 return Err(AdapterError::StartFailed("settings_not_applied"));
             }
             let session =
@@ -1586,7 +1604,13 @@ impl PiAdapter {
             self.spec = Some(spec.clone());
             self.inline_installed = inline_installed;
             if let Some(mode) = self.native_go.as_mut() {
-                mode.commit_session(root.clone(), baseline.clone(), models.clone());
+                let baseline = if restart.is_some() {
+                    mode.login_baseline()
+                        .ok_or(AdapterError::StartFailed("go_native_pi_not_started"))?
+                } else {
+                    baseline.clone()
+                };
+                mode.commit_session(root.clone(), baseline, models.clone());
             }
             Ok(Started {
                 native_conversation_id: session,
@@ -1645,7 +1669,7 @@ impl PiAdapter {
         group: &dyn Containment,
     ) -> Result<Started, AdapterError> {
         if self.native_go.is_some() {
-            return self.spawn_native_process(spec, group).await;
+            return self.spawn_native_process(spec, group, None).await;
         }
         let named_binding = self.go_profile.clone();
         if let Some(binding) = &named_binding
@@ -2236,26 +2260,42 @@ impl PiAdapter {
             .instructions
             .clone()
             .ok_or("instructions_change_failed")?;
-        let mut spec = self.spec.clone().ok_or("instructions_change_failed")?;
+        let mut previous = self.spec.clone().ok_or("instructions_change_failed")?;
         let session = self
             .translator
             .as_ref()
             .map(|translator| translator.session().to_owned())
             .ok_or("instructions_change_failed")?;
-        spec.native_conversation_id = Some(session.clone());
+        previous.native_conversation_id = Some(session.clone());
+        previous.permission_mode = self.mode.as_str().to_owned();
+        let native_gate = self.native_go_gate()?;
+        let native_restart = native_gate.as_ref().map(|gate| (session.as_str(), gate));
+        let previous_images = self.model_images;
+        let mut spec = previous.clone();
         spec.instructions = next;
-        spec.model = change.model.clone().unwrap_or_else(|| self.model.clone());
-        spec.effort = change.effort.clone().unwrap_or_else(|| self.effort.clone());
-        spec.permission_mode = self.mode.as_str().to_owned();
-        let previous = self
-            .spec
-            .as_ref()
-            .map(|spec| spec.instructions.clone())
-            .ok_or("instructions_change_failed")?;
+        if native_restart.is_some() {
+            // После перезапуска смену модели проведёт обычная проверка
+            // настроек ввода. Оба запуска начинают с подтверждённых настроек.
+            previous.model = self.model.clone();
+            previous.effort = self.effort.clone();
+            spec.model = previous.model.clone();
+            spec.effort = previous.effort.clone();
+        } else {
+            spec.model = change.model.clone().unwrap_or_else(|| self.model.clone());
+            spec.effort = change.effort.clone().unwrap_or_else(|| self.effort.clone());
+            previous.model = spec.model.clone();
+            previous.effort = spec.effort.clone();
+        }
 
         self.stop_for_restart().await;
-        match self.spawn_process(&spec, group).await {
-            Ok(started) if Self::same_native_session(&started, &session) => {
+        match self
+            .spawn_instruction_restart(&spec, group, native_restart)
+            .await
+        {
+            Ok(started)
+                if Self::same_native_session(&started, &session)
+                    && (native_restart.is_none() || self.model_images == previous_images) =>
+            {
                 self.events.push_back(AdapterEvent::CliRestarted {
                     cli_pid: started.cli_pid,
                     cli_start_ticks: started.cli_start_ticks,
@@ -2264,10 +2304,16 @@ impl PiAdapter {
             }
             Ok(_) | Err(_) => {
                 self.stop_for_restart().await;
-                let mut fallback = spec;
-                fallback.instructions = previous;
-                match self.spawn_process(&fallback, group).await {
-                    Ok(started) if Self::same_native_session(&started, &session) => {
+                match self
+                    .spawn_instruction_restart(&previous, group, native_restart)
+                    .await
+                {
+                    Ok(started)
+                        if Self::same_native_session(&started, &session)
+                            && (native_restart.is_none()
+                                || (previous_images.is_some()
+                                    && self.model_images == previous_images)) =>
+                    {
                         self.events.push_back(AdapterEvent::CliRestarted {
                             cli_pid: started.cli_pid,
                             cli_start_ticks: started.cli_start_ticks,
@@ -2282,6 +2328,19 @@ impl PiAdapter {
                     }
                 }
             }
+        }
+    }
+
+    async fn spawn_instruction_restart(
+        &mut self,
+        spec: &StartSpec,
+        group: &dyn Containment,
+        native_restart: Option<(&str, &native_go::NativeGate)>,
+    ) -> Result<Started, AdapterError> {
+        if let Some(restart) = native_restart {
+            self.spawn_native_process(spec, group, Some(restart)).await
+        } else {
+            self.spawn_process(spec, group).await
         }
     }
 
@@ -2623,6 +2682,17 @@ impl PiAdapter {
                 .is_some_and(|current| current.same_effect(change_instructions));
             if !applied {
                 self.restart_for_instructions(change, group).await?;
+                if self.native_go.is_some() {
+                    let model = change.model.as_deref().unwrap_or(&self.model);
+                    if !self.model_allowed(model) {
+                        return Err(go_profile::MODEL_DISALLOWED);
+                    }
+                    if let Some(effort) = change.effort.as_deref()
+                        && !self.native_effort_allowed(model, effort)
+                    {
+                        return Err("settings_not_applied");
+                    }
+                }
             }
         }
         let requested_model = change.model.clone().filter(|model| !model.is_empty());
