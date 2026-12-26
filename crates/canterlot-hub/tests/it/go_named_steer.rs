@@ -651,14 +651,21 @@ async fn expire_purge_steer(f: &Fixture, steer: Uuid) -> TestResult {
     Ok(())
 }
 
-async fn claim_purge_command(f: &Fixture, command: Uuid) -> TestResult {
-    let row = sqlx::query_as(
+async fn purge_command_row(
+    f: &Fixture,
+    command: Uuid,
+) -> Result<canterlot_hub::outbox::CommandRow, sqlx::Error> {
+    sqlx::query_as(
         "select id,machine_id,conversation_id,execution_id,execution_generation,
                 kind,payload,dispatch_attempt from commands where id=$1",
     )
     .bind(command)
     .fetch_one(&f.pool)
-    .await?;
+    .await
+}
+
+async fn claim_purge_command(f: &Fixture, command: Uuid) -> TestResult {
+    let row = purge_command_row(f, command).await?;
     assert!(
         canterlot_hub::outbox::claim_for_send_for_named_context(
             &f.pool,
@@ -872,5 +879,81 @@ async fn one_possibly_issued_steer_among_completed_steers_keeps_paid_work_after_
     assert_eq!(input_state(&f, turn.second_input).await?, "queued");
     finish_and_cover_purge_first_input(&f, &turn).await?;
     dispatch_purge_second_input(&f, &turn).await?;
+    purge_steer_test_chat(&f, &turn, 1).await
+}
+
+#[tokio::test]
+async fn expired_steer_with_released_claim_still_keeps_paid_work_after_purge() -> TestResult {
+    let f = Fixture::new().await?;
+    let turn = reserved_second_input(&f, "released-steer").await?;
+    let steer = send_now(&f, turn.conversation, turn.second_input, "release-steer").await?;
+    claim_purge_command(&f, steer).await?;
+    let row = purge_command_row(&f, steer).await?;
+    canterlot_hub::outbox::test_release_claim(&f.pool, &row).await;
+    let (claimed, prefix): (bool, i32) = sqlx::query_as(
+        "select dispatch_claimed_at is not null,proven_unsent_through from commands where id=$1",
+    )
+    .bind(steer)
+    .fetch_one(&f.pool)
+    .await?;
+    assert_eq!((claimed, prefix), (false, 1));
+    finish_and_cover_purge_first_input(&f, &turn).await?;
+    expire_purge_steer(&f, steer).await?;
+    assert_eq!(input_state(&f, turn.second_input).await?, "queued");
+    dispatch_purge_second_input(&f, &turn).await?;
+    purge_steer_test_chat(&f, &turn, 1).await
+}
+
+#[tokio::test]
+async fn expired_steer_with_missing_receipt_status_keeps_paid_work_after_purge() -> TestResult {
+    let f = Fixture::new().await?;
+    let turn = reserved_second_input(&f, "unknown-steer").await?;
+    let steer = send_now(&f, turn.conversation, turn.second_input, "unknown-expiry").await?;
+    finish_and_cover_purge_first_input(&f, &turn).await?;
+    expire_purge_steer(&f, steer).await?;
+    // Стенд воспроизводит неполную запись об исходе: причина и флаг завершения
+    // сохранились, но вид квитанции неизвестен.
+    sqlx::query("update commands set last_status=null where id=$1")
+        .bind(steer)
+        .execute(&f.pool)
+        .await?;
+    dispatch_purge_second_input(&f, &turn).await?;
+    purge_steer_test_chat(&f, &turn, 1).await
+}
+
+#[tokio::test]
+async fn expired_steer_with_late_transmission_fact_keeps_paid_work_after_purge() -> TestResult {
+    use canterlot_proto::worker::v1::{InputTransmissionStarted, JournalOpened};
+
+    let f = Fixture::new().await?;
+    let turn = reserved_second_input(&f, "late-steer-fact").await?;
+    let steer = send_now(&f, turn.conversation, turn.second_input, "late-expiry").await?;
+    finish_and_cover_purge_first_input(&f, &turn).await?;
+    expire_purge_steer(&f, steer).await?;
+    dispatch_purge_second_input(&f, &turn).await?;
+    f.ingest_sj(
+        Uuid::now_v7(),
+        0,
+        vec![
+            Body::JournalOpened(JournalOpened {
+                execution_id: turn.execution.to_string(),
+                generation: 1,
+                supervisor_protocol_version: 1,
+            }),
+            Body::TransmissionStarted(InputTransmissionStarted {
+                command_id: steer.to_string(),
+                dispatch_attempt: 1,
+                machine_time_ms: 1000,
+            }),
+        ],
+    )
+    .await?;
+    assert_eq!(input_state(&f, turn.second_input).await?, "dispatched");
+    let transmitted: Option<i64> =
+        sqlx::query_scalar("select transmitted_machine_ms from inputs where id=$1")
+            .bind(turn.second_input)
+            .fetch_one(&f.pool)
+            .await?;
+    assert_eq!(transmitted, Some(1000));
     purge_steer_test_chat(&f, &turn, 1).await
 }
