@@ -290,3 +290,141 @@ async fn free_assignment_has_no_paid_source_or_completion_charge() {
     assert_eq!(workload(&f).await.free, 0);
     assert_eq!(counters(&f).await, (0, 0, 0, 0, 0));
 }
+
+#[tokio::test]
+async fn restore_during_queue_wait_invalidates_new_charge() {
+    let (f, binding) = named_fixture(testkit::db().await).await;
+    policy(&f, 100.0, 63.5, 5).await;
+    let (conversation, execution) = target(&f, &binding).await;
+    let mut tx = f.pool.begin().await.unwrap();
+    start(&f, &mut tx, conversation, execution, &binding).await;
+    tx.commit().await.unwrap();
+
+    let mut blocker = f.pool.begin().await.unwrap();
+    let holder = sqlx::query_scalar(
+        "select pg_backend_pid() from queue_state where conversation_id=$1 for update",
+    )
+    .bind(conversation)
+    .fetch_one(&mut *blocker)
+    .await
+    .unwrap();
+    let admission = async {
+        let cmd = input(conversation, execution, &binding);
+        let mut tx = f.pool.begin().await.unwrap();
+        let result = reserve(&f, &mut tx, conversation, Uuid::now_v7(), &cmd).await;
+        tx.commit().await.unwrap();
+        result
+    };
+    let restore = async {
+        wait_blocking_query(&f.pool, holder, "select not closed from queue_state%").await;
+        sqlx::query("update installation set restore_generation=gen_random_uuid()")
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+        blocker.commit().await.unwrap();
+    };
+    let (result, ()) = tokio::join!(admission, restore);
+    assert!(result.is_none(), "proof belongs to the previous restore");
+    assert_eq!(counters(&f).await, (0, 0, 0, 0, 0));
+    let count: i64 = sqlx::query_scalar("select count(*) from commands where conversation_id=$1")
+        .bind(conversation)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+async fn confirm_source(f: &Fixture, account: &str) -> i64 {
+    let now = f.now().await;
+    let trial = f.reading_at(account, now, now).await;
+    let mut tx = f.pool.begin().await.unwrap();
+    let revision = sqlx::query_scalar(
+        "select account_revision from go_profile_sources where machine_id=$1 and account=$2",
+    )
+    .bind(trial.machine_id)
+    .bind(account)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    let confirmation_id = Uuid::now_v7();
+    quota_lifecycle::confirm_fresh_named_pair_in_tx(
+        &mut tx,
+        f.scope().owner,
+        &trial.pair,
+        &quota_lifecycle::FreshPairConfirmation {
+            confirmation_id,
+            polling_machine_id: trial.machine_id,
+            expected: Some(quota_lifecycle::PairConfirmationExpectation {
+                source_profile_id: Some(trial.profile_id),
+                source_binding_revision: Some(trial.binding_revision),
+                source_account_revision: Some(revision),
+                ..Default::default()
+            }),
+        },
+        f.now().await,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    sqlx::query_scalar("select id from go_confirmed_source_pins where confirmation_id=$1")
+        .bind(confirmation_id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn original_pin_cutoff_survives_later_confirmation_and_purge() {
+    let f = Fixture::new(testkit::db().await).await;
+    let pin = confirm_source(&f, MAIN.1).await;
+    let binding = active_binding(&f, &f.approve(MAIN.0).await).await;
+    reading_now(&f).await;
+    let r = single_turn(f, binding, false).await;
+    let f = &r.fixture;
+    let before = saved(&r).await;
+    assert!(confirm_source(f, "usage-pi").await > pin);
+    replay_and_record(&r).await;
+    assert_eq!(before["confirmed_source_pin_id"], pin);
+    assert_eq!(before["through_pin_id"], pin);
+    complete_directly(&r).await;
+    trash_reserved_chat(f, r.conversation).await;
+    purge_reserved_chat(f, r.conversation).await;
+    assert!(archived_intent_workload(f).await.is_empty());
+    let retained: Value =
+        sqlx::query_scalar("select to_jsonb(w) from go_completed_paid_workload w")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(retained["confirmed_source_pin_id"], pin);
+    assert_eq!(retained["through_pin_id"], pin);
+    assert_eq!(retained["source_profile_id"], r.binding.source_profile_id);
+    for id in [
+        r.command_id(),
+        r.conversation,
+        r.operation,
+        r.command.execution_id.parse().unwrap(),
+        r.binding.native_profile_id.parse().unwrap(),
+    ] {
+        assert!(!retained.to_string().contains(&id.to_string()));
+    }
+    assert_eq!(counters(f).await, (1, 0, 1, 0, 1));
+    reading_now(f).await;
+    assert_eq!(counters(f).await, (1, 1, 0, 0, 0));
+}
+
+#[tokio::test]
+async fn replay_does_not_attest_a_historical_unknown_assignment() {
+    let (f, binding) = named_fixture(testkit::db().await).await;
+    let r = single_turn(f, binding, false).await;
+    let f = &r.fixture;
+    // Имитируем запись прежнего писателя без свидетельства.
+    sqlx::query("update quota_turn_assignments set completion_machine_id=null,
+        completion_profile_id=null, completion_binding_revision=null, completion_account_revision=null,
+        completion_activation_epoch=null, completion_restore_generation=null where turn_id=$1")
+        .bind(r.command_id()).execute(&f.pool).await.unwrap();
+    replay_and_record(&r).await;
+    complete_directly(&r).await;
+    assert_eq!(reading_now(f).await.completion_boundary, 1);
+    assert_eq!(counters(f).await, (1, 0, 1, 0, 1));
+    assert!(saved(&r).await["completion_profile_id"].is_null());
+}
