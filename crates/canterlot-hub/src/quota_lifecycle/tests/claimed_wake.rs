@@ -250,3 +250,46 @@ async fn named_claimed_wake_deferral_after_interrupt_cannot_requeue() -> TestRes
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn named_wake_closed_before_interrupt_is_retired_by_release_after_interrupt() -> TestResult {
+    let pool = crate::testkit::db().await;
+    let wake = ClaimedWake::new(&pool).await?;
+    let (tx, rx) = mpsc::channel(1);
+    drop(rx);
+    assert_eq!(
+        outbox::test_hand_off_before_release(
+            &pool,
+            &wake.first.row,
+            outbox::to_proto(&wake.first.row)?,
+            &tx,
+            None,
+        )
+        .await?,
+        HandOff::Closed
+    );
+    let withdraw = wake.interrupt(&pool).await?;
+    outbox::test_release_claim(&pool, &wake.first.row).await;
+
+    let after = wake_state(&pool, wake.input_id).await?;
+    let queue: crate::delivery::LockedQueue =
+        sqlx::query_as("select * from queue_state where conversation_id=$1")
+            .bind(wake.wake.turn.conversation)
+            .fetch_one(&pool)
+            .await?;
+    let withdraw_state: String =
+        sqlx::query_scalar("select delivery_state from commands where id=$1")
+            .bind(withdraw)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(queue.slot()?, RunSlot::Free);
+    assert_eq!(after.dispatch_attempt, 1);
+    assert_eq!(after.dispatch_claimed_at, None);
+    assert_eq!(after.proven_unsent_through, 1);
+    assert_eq!(after.input_state, "cancelled");
+    assert_eq!(after.command_state, "completed");
+    assert_eq!(after.turn_state, "cancelled");
+    assert_eq!(after.transmission_started_at, None);
+    assert_eq!(withdraw_state, "completed");
+    Ok(())
+}

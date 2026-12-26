@@ -5,7 +5,7 @@ use canterlot_hub::{
 };
 use canterlot_proto::worker::v1::{
     Command, ControlDown, InputWithdrawn, JournalOpened, JournalRecord, JournalRecords, RecordBody,
-    command, record_body::Body,
+    WithdrawRefused, command, record_body::Body,
 };
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
@@ -146,16 +146,12 @@ async fn claimed_wake_closed_during_interrupt_cannot_reissue() {
     retry_after_failed_handoff(pool, true).await;
 }
 
-#[tokio::test]
-async fn claimed_wake_withdrawal_after_interrupt_cannot_requeue() {
-    let pool = canterlot_hub::testkit::db().await;
-    let f = Fixture::new(pool).await;
-    let credential = synthetic_credential(&f).await;
-    let (input, first) = claimed_wake(&f).await;
+async fn handed_wake_with_withdrawal(f: &Fixture) -> (InputStatus, Command, Uuid) {
+    let (input, first) = claimed_wake(f).await;
     let (tx, mut rx) = mpsc::channel(1);
-    assert_eq!(send(&f, &first, &tx).await, HandOff::Sent);
+    assert_eq!(send(f, &first, &tx).await, HandOff::Sent);
     let delivered = frame(rx.try_recv().unwrap());
-    let withdraw_id = interrupt(&f).await.expect("exact withdrawal");
+    let withdraw_id = interrupt(f).await.expect("exact withdrawal");
     let withdraw: CommandRow = sqlx::query_as("select * from commands where id=$1")
         .bind(withdraw_id)
         .fetch_one(&f.pool)
@@ -165,7 +161,7 @@ async fn claimed_wake_withdrawal_after_interrupt_cannot_requeue() {
         .await
         .unwrap()
         .expect("withdrawal claim");
-    assert_eq!(send(&f, &withdraw, &tx).await, HandOff::Sent);
+    assert_eq!(send(f, &withdraw, &tx).await, HandOff::Sent);
     let request = frame(rx.try_recv().unwrap());
     assert_eq!(request.command_id, withdraw_id.to_string());
     assert!(matches!(
@@ -178,27 +174,38 @@ async fn claimed_wake_withdrawal_after_interrupt_cannot_requeue() {
     );
     assert_eq!(withdraw.row.payload["target_dispatch_attempt"], 1);
 
-    let batch = JournalRecords {
+    (input, delivered, withdraw_id)
+}
+
+fn wake_journal(delivered: Command, facts: impl IntoIterator<Item = Body>) -> JournalRecords {
+    JournalRecords {
         journal_id: Uuid::now_v7().to_string(),
-        records: [
-            Body::JournalOpened(JournalOpened {
-                execution_id: delivered.execution_id,
-                generation: delivered.execution_generation,
-                supervisor_protocol_version: 1,
-            }),
-            Body::InputWithdrawn(InputWithdrawn {
-                command_id: delivered.command_id,
-                dispatch_attempt: delivered.dispatch_attempt,
-            }),
-        ]
-        .into_iter()
+        records: std::iter::once(Body::JournalOpened(JournalOpened {
+            execution_id: delivered.execution_id,
+            generation: delivered.execution_generation,
+            supervisor_protocol_version: 1,
+        }))
+        .chain(facts)
         .enumerate()
         .map(|(i, body)| JournalRecord {
             seq: i as u64 + 1,
             body: Some(RecordBody { body: Some(body) }),
         })
         .collect(),
-    };
+    }
+}
+
+#[tokio::test]
+async fn claimed_wake_withdrawal_after_interrupt_cannot_requeue() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fixture::new(pool).await;
+    let credential = synthetic_credential(&f).await;
+    let (input, delivered, withdraw_id) = handed_wake_with_withdrawal(&f).await;
+    let fact = Body::InputWithdrawn(InputWithdrawn {
+        command_id: delivered.command_id.clone(),
+        dispatch_attempt: delivered.dispatch_attempt,
+    });
+    let batch = wake_journal(delivered, [fact]);
     assert_eq!(
         Ingest::new(f.pool.clone())
             .apply_batch(f.seed.machine_id, &credential, JournalKind::Sj, &batch)
@@ -301,11 +308,13 @@ async fn wake_provenance_survives_fired_job_cleanup() {
     let wake = arm_wake(&f, execution).await;
     let input = fire_wake(&f, &wake).await;
 
-    sqlx::query("update scheduled_jobs set updated_at=clock_timestamp()-interval '31 days' where id=$1")
-        .bind(wake.id)
-        .execute(&f.pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "update scheduled_jobs set updated_at=clock_timestamp()-interval '31 days' where id=$1",
+    )
+    .bind(wake.id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
     Scheduler::new(f.pool.clone(), Dispatcher::channel().0, Default::default())
         .maintenance()
         .await
@@ -319,4 +328,164 @@ async fn wake_provenance_survives_fired_job_cleanup() {
     );
     interrupt(&f).await;
     assert_no_first_claim(&f, &wake, &input).await;
+}
+
+#[tokio::test]
+async fn replaced_connection_cannot_accept_a_held_wake_frame() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fixture::new(pool).await;
+    let credential = synthetic_credential(&f).await;
+    let (input, first) = claimed_wake(&f).await;
+    let registry = Registry::new(HubTimers::default());
+    let capabilities = ["pilot_v1".into()];
+    let mut lease = registry.connect_for_tests_with_credential(
+        f.seed.machine_id,
+        &capabilities,
+        credential.clone(),
+    );
+    let old_connection = registry.connection_id(f.seed.machine_id).unwrap();
+    let old_sender = registry.command_sender(f.seed.machine_id).unwrap();
+    let (_, spare) = mpsc::channel(1);
+    let mut old_receiver = std::mem::replace(lease.commands(), spare);
+    drop(lease);
+    let _current =
+        registry.connect_for_tests_with_credential(f.seed.machine_id, &capabilities, credential);
+    assert_ne!(
+        registry.connection_id(f.seed.machine_id),
+        Some(old_connection)
+    );
+
+    let outcome = outbox::test_hand_off_before_release(
+        &f.pool,
+        &first.row,
+        outbox::to_proto(&first.row).unwrap(),
+        &old_sender,
+        Some((&registry, old_connection)),
+    )
+    .await
+    .unwrap();
+    assert!(old_receiver.try_recv().is_err());
+    assert_eq!(outcome, HandOff::Suppressed);
+    outbox::test_release_claim(&f.pool, &first.row).await;
+    let released = input_status(&f, input.id).await;
+    assert_eq!(released.state, "dispatched");
+    assert_eq!(released.dispatch_claimed_at, None);
+    let retry = claim(&f, &input).await.expect("unrevoked wake can reclaim");
+    assert!(retry.newly_claimed);
+}
+
+#[sqlx::test(migrations = false)]
+async fn quota_wake_migration_backfills_only_proven_inputs_and_refuses_downgrade(pool: PgPool) {
+    use canterlot_hub::db::{MIGRATOR, SchemaNewer, schema_newer_than};
+    let through = |version| sqlx::migrate::Migrator {
+        migrations: MIGRATOR
+            .iter()
+            .filter(|m| m.version <= version)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into(),
+        ..sqlx::migrate::Migrator::DEFAULT
+    };
+    let old = through(228);
+    let old_version = old.iter().map(|migration| migration.version).max().unwrap();
+    old.run(&pool).await.unwrap();
+    let seed = canterlot_hub::testkit::seed(&pool).await;
+    let mut cases = Vec::new();
+    for (kind, exact) in [("wake", true), ("message", false), ("wake", false)] {
+        let job = Uuid::now_v7();
+        let input = canterlot_hub::delivery::submit_input(
+            &pool,
+            canterlot_hub::delivery::SubmitInput {
+                owner_id: seed.owner_id,
+                conversation_id: seed.conversation_id,
+                idempotency_key: format!("wake:{job}"),
+                content: vec![canterlot_hub::delivery::ContentBlock::Text {
+                    text: "test".into(),
+                }],
+                received_at: now(),
+                correlation_id: Uuid::now_v7(),
+                origin: Some(json!({"kind":"event","event":{"kind":"limit_resumed"}})),
+            },
+        )
+        .await
+        .unwrap();
+        let result_id = if kind == "wake" && !exact {
+            Uuid::now_v7()
+        } else {
+            input.input_id
+        };
+        sqlx::query(
+            "insert into scheduled_jobs (id,kind,owner_id,conversation_id,run_at,state,payload,result)
+             values ($1,$2,$3,$4,now(),'fired','{}',$5)",
+        )
+        .bind(job)
+        .bind(kind)
+        .bind(seed.owner_id)
+        .bind(seed.conversation_id)
+        .bind(json!({"input_id": result_id}))
+        .execute(&pool)
+        .await
+        .unwrap();
+        cases.push((input.input_id, exact.then_some(job)));
+    }
+    through(229).run(&pool).await.unwrap();
+    assert_eq!(
+        schema_newer_than(&pool, &old).await.unwrap(),
+        Some(SchemaNewer {
+            from: 229,
+            to: old_version
+        }),
+    );
+    assert!(matches!(
+        old.run(&pool).await,
+        Err(sqlx::migrate::MigrateError::VersionMissing(229))
+    ));
+    for (input, job) in cases {
+        let row: (Option<Uuid>, bool, String) = sqlx::query_as(
+            "select quota_wake_job_id, quota_wake_revoked_at is not null, state
+               from inputs where id=$1",
+        )
+        .bind(input)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row, (job, false, "queued".into()));
+    }
+}
+
+#[tokio::test]
+async fn revoked_wake_refusal_conflicts_with_later_withdrawal() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fixture::new(pool).await;
+    let credential = synthetic_credential(&f).await;
+    let (input, delivered, withdraw_id) = handed_wake_with_withdrawal(&f).await;
+    let refused = Body::WithdrawRefused(WithdrawRefused {
+        command_id: delivered.command_id.clone(),
+        dispatch_attempt: delivered.dispatch_attempt,
+        reason: "too_late".into(),
+    });
+    let conflicting = Body::InputWithdrawn(InputWithdrawn {
+        command_id: delivered.command_id.clone(),
+        dispatch_attempt: delivered.dispatch_attempt,
+    });
+    let before = input_status(&f, input.id).await;
+    let journal = wake_journal(delivered, [refused, conflicting]);
+    assert_eq!(
+        Ingest::new(f.pool.clone())
+            .apply_batch(f.seed.machine_id, &credential, JournalKind::Sj, &journal)
+            .await
+            .unwrap(),
+        IngestOutcome::Committed { up_to_seq: 3 },
+    );
+    let result: Value = sqlx::query_scalar("select result from commands where id=$1")
+        .bind(withdraw_id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(result["refused"], "too_late");
+    let after = input_status(&f, input.id).await;
+    assert_eq!(after.state, before.state);
+    assert_eq!(after.delivery_state, before.delivery_state);
+    assert_eq!(after.dispatch_claimed_at, before.dispatch_claimed_at);
+    assert!(claim(&f, &input).await.is_none());
 }
