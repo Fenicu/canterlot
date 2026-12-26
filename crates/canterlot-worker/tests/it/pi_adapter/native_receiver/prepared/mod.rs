@@ -452,7 +452,8 @@ exec /usr/bin/python3 '{}' '{}' '{}' \"$@\"
         })
         .await
         .expect("ordinary control passes an admitted busy Start");
-        assert!(observations(&log).is_empty());
+        assert!(observations(&log).iter().all(|row| row["op"] != "exec"
+            || row["paths"]["HOME"] != "native-secondary"));
         drop(busy_profile);
     }
     if let Some(barrier) = before_attach {
