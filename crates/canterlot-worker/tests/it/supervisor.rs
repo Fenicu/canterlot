@@ -570,6 +570,71 @@ async fn attach_requires_the_secret_and_same_uid() {
     harness.shutdown().await;
 }
 
+#[cfg(feature = "test-seams")]
+#[tokio::test]
+async fn native_readiness_wire_probe_requires_attach_and_does_not_write_sj() {
+    use canterlot_proto::{
+        go_native_input_readiness::{CAPABILITY_GO_NATIVE_INPUT_READY_V1, valid_reply},
+        limits::IPC_CAP_GO_NATIVE_EXECUTION_V1,
+        worker::v1::{GoNativeInputProbe, GoNativeInputReadinessStatus},
+    };
+
+    let mut harness = Harness::start(&[("CANTERLOT_TEST_SEAMS_GO_NATIVE_EXECUTION", "1")]).await;
+    let probe = GoNativeInputProbe {
+        request_id: Uuid::now_v7().to_string(),
+        command_id: Uuid::now_v7().to_string(),
+        execution_id: harness.execution_id.to_string(),
+        execution_generation: 1,
+        dispatch_attempt: 1,
+    };
+    let mut unauthenticated = connect(&harness.exec_dir).await;
+    write_message(
+        &mut unauthenticated.write,
+        &ControlToSupervisor {
+            msg: Some(down::Msg::GoNativeInputProbe(probe.clone())),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        timeout(WAIT, unauthenticated.rx.recv())
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let attached = harness.attach().await;
+    for capability in [
+        IPC_CAP_GO_NATIVE_EXECUTION_V1,
+        CAPABILITY_GO_NATIVE_INPUT_READY_V1,
+    ] {
+        assert!(
+            attached
+                .ipc_capabilities
+                .iter()
+                .any(|value| value == capability)
+        );
+    }
+    harness
+        .send(down::Msg::GoNativeInputProbe(probe.clone()))
+        .await;
+    let conn = harness.conn.as_mut().unwrap();
+    let message = timeout(WAIT, conn.rx.recv()).await.unwrap().unwrap();
+    let Some(up::Msg::GoNativeInputReadinessReply(reply)) = message.msg else {
+        panic!("expected correlated IPC readiness reply");
+    };
+    assert!(valid_reply(&reply));
+    assert_eq!(reply.status, GoNativeInputReadinessStatus::ProbeBusy as i32);
+    assert_eq!(reply.correlation, Some(probe));
+    assert!(reply.offer_id.is_empty());
+
+    let after_probe = harness.attach_and_ship(0).await;
+    assert_eq!(after_probe.last_sj_seq, attached.last_sj_seq);
+    assert!(after_probe.received.is_empty());
+    assert!(!harness.stdin_log.exists());
+    harness.shutdown().await;
+}
+
 /// Файл `ipc.sock` появляется только после `listen`: между `bind` и `listen` он уже
 /// виден, а `connect` получает `ECONNREFUSED`. Проверка держит сопровождение перед
 /// публикацией и убеждается, что боевого имени ещё нет, а после публикации оно принимает.

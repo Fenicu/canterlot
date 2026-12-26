@@ -3561,6 +3561,9 @@ mod native_go_protocol_tests {
         assert_eq!(reason, "local_native_machine_mismatch");
     }
 
+    #[cfg(feature = "test-seams")]
+    mod native_probe_relay;
+
     #[tokio::test(flavor = "current_thread")]
     async fn released_worker_hides_native_and_old_caps_do_not_enable_it() {
         let (mut hub, store) = support::ProtocolHub::start(support::Behavior {

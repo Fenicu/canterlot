@@ -115,6 +115,7 @@ pub const CAPABILITY_GO_NATIVE_CATALOG_V1: &str =
 use canterlot_proto::go_native_execution::{
     CAPABILITY_DATA_INCARNATION_V1, offers_data_incarnation,
 };
+use canterlot_proto::go_native_input_readiness::CAPABILITY_GO_NATIVE_INPUT_READY_V1;
 
 /// Воркер принимает нативные команды Go; отдельная возможность, по умолчанию
 /// выключенная и не выводимая из прежних возможностей Go.
@@ -1153,6 +1154,9 @@ impl Interceptor for Bearer {
     }
 }
 
+#[cfg(all(test, feature = "test-seams"))]
+type InstallTestActor = Box<dyn FnOnce(&ExecutionManager) + Send>;
+
 pub struct Worker {
     #[cfg(feature = "fault-injection")]
     probe: crate::fault_injection::SessionProbe,
@@ -1215,6 +1219,8 @@ pub struct Worker {
     named_go_authorization: Option<NamedGoAdmissionAuthorized>,
     #[cfg(test)]
     go_poll_test_start: Option<go_poll::NamedGoPollStart>,
+    #[cfg(all(test, feature = "test-seams"))]
+    install_test_actor: Option<InstallTestActor>,
     #[cfg(feature = "test-seams")]
     legacy_go_status_watch: Option<tokio::sync::watch::Sender<Option<bool>>>,
     #[cfg(feature = "test-seams")]
@@ -1690,6 +1696,8 @@ impl Worker {
             named_go_authorization: None,
             #[cfg(test)]
             go_poll_test_start: None,
+            #[cfg(all(test, feature = "test-seams"))]
+            install_test_actor: None,
             #[cfg(feature = "test-seams")]
             legacy_go_status_watch: None,
             #[cfg(feature = "test-seams")]
@@ -2266,6 +2274,10 @@ impl Worker {
                 drain.await;
                 let _ = drained.send(true);
             })));
+        }
+        #[cfg(all(test, feature = "test-seams"))]
+        if let Some(install) = self.install_test_actor.take() {
+            install(&manager);
         }
         self.manager = Some(manager);
         self.relay = Some(relay);
@@ -3128,6 +3140,13 @@ impl Worker {
             self.named_go_authorization.is_some(),
             native_go_authorization.is_some(),
         );
+        if cfg!(feature = "test-seams")
+            && self.release != ReleaseGates::RELEASE
+            && self.release.go_native_execution()
+            && native_go_authorization.is_some()
+        {
+            optional_capabilities.push(CAPABILITY_GO_NATIVE_INPUT_READY_V1.to_owned());
+        }
         optional_capabilities.extend(fork_at_capabilities(
             &self.config,
             claude_version.as_ref(),
@@ -3327,6 +3346,15 @@ impl Worker {
             connection_id,
             native_go_authorization.filter(|_| native_go_enabled),
         );
+        let native_probe_enabled = native_go_enabled
+            && hello
+                .optional_capabilities
+                .iter()
+                .any(|cap| cap == CAPABILITY_GO_NATIVE_INPUT_READY_V1)
+            && accepted
+                .capabilities
+                .iter()
+                .any(|cap| cap == CAPABILITY_GO_NATIVE_INPUT_READY_V1);
         let native_enabled = self.release.go_declarations()
             && !self.config.go_profiles.is_empty()
             && hello
@@ -4406,8 +4434,12 @@ impl Worker {
                 message = inbound.message(), if commands.len() < 32 => {
                     let message = message.map_err(status_error)?.ok_or(WorkerError::Transport)?;
                     match message.msg {
-                        Some(control_down::Msg::GoNativeInputProbe(_)
-                            | control_down::Msg::GoNativeInputDelivery(_)) => {}
+                        Some(control_down::Msg::GoNativeInputProbe(probe)) => {
+                            if native_probe_enabled {
+                                native_hub_link.try_probe(probe, &tx);
+                            }
+                        }
+                        Some(control_down::Msg::GoNativeInputDelivery(_)) => {}
                         // Корректная просьба старого формата не по адресу этой машины
                         // отбрасывается без вызова источника и без разрыва связи.
                         Some(control_down::Msg::PollLimits(request)) => {

@@ -25,6 +25,12 @@ pub(super) struct NativeGo {
     frames: HashMap<Uuid, [u8; 32]>,
 }
 
+impl NativeGo {
+    pub(super) fn has_frame(&self, command: Uuid) -> bool {
+        self.frames.contains_key(&command)
+    }
+}
+
 fn fingerprint(frame: &impl prost::Message) -> [u8; 32] {
     Sha256::digest(frame.encode_to_vec()).into()
 }

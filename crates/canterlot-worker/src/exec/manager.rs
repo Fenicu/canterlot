@@ -52,6 +52,8 @@ use crate::{
     supervisor::ipc::{read_message, write_message},
 };
 
+pub(super) mod native_probe;
+
 const ORPHANED: &str = "owner_lost";
 const REPORTED: &str = "owner_lost_reported";
 /// Намерение сообщить `owner_lost`: запись принадлежности получает его до факта в CJ.
@@ -168,6 +170,11 @@ pub(super) enum Start {
 #[allow(clippy::large_enum_variant)]
 enum Up {
     Msg(up::Msg),
+    ProbeReply(
+        Arc<native_probe::Probe>,
+        canterlot_proto::worker::v1::GoNativeInputReadinessReply,
+        tokio::sync::OwnedSemaphorePermit,
+    ),
     Eof,
 }
 struct Link {
@@ -180,10 +187,12 @@ struct Link {
 /// записано, запрос можно потерять. Частичный кадр или ошибка означают, что
 /// связь закрывается: недописанный кадр не должен пережить её.
 fn try_send_session_catalog(link: &mut Link, request: RequestSessionCatalog) -> Result<bool, ()> {
+    try_send_frame(link, down::Msg::RequestSessionCatalog(request))
+}
+
+fn try_send_frame(link: &mut Link, msg: down::Msg) -> Result<bool, ()> {
     use prost::Message as _;
-    let message = ControlToSupervisor {
-        msg: Some(down::Msg::RequestSessionCatalog(request)),
-    };
+    let message = ControlToSupervisor { msg: Some(msg) };
     let length = message.encoded_len();
     if length > IPC_MAX_MESSAGE_BYTES {
         return Ok(false);
@@ -215,17 +224,33 @@ fn sha256(bytes: &[u8]) -> Vec<u8> {
     Sha256::digest(bytes).to_vec()
 }
 
-fn start_reader(mut read: OwnedReadHalf) -> mpsc::UnboundedReceiver<Up> {
+fn start_reader(
+    mut read: OwnedReadHalf,
+    probes: Option<native_probe::ReplyGate>,
+) -> mpsc::UnboundedReceiver<Up> {
     let (sender, receiver) = mpsc::unbounded_channel();
     tokio::spawn(async move {
+        let probes = probes.map(|gate| (gate, Arc::new(tokio::sync::Semaphore::new(1))));
         loop {
             tokio::select! {
                 () = sender.closed() => break,
                 message = read_message::<SupervisorToControl, _>(&mut read) => match message {
                     Ok(message) => {
-                        if let Some(message) = message.msg
-                            && sender.send(Up::Msg(message)).is_err()
-                        {
+                        let event = match message.msg {
+                            Some(up::Msg::GoNativeInputReadinessReply(reply)) => {
+                                let Some((gate, budget)) = &probes else { continue };
+                                let Some(original) = native_probe::take_for_reply(gate, &reply) else {
+                                    continue;
+                                };
+                                let Ok(permit) = budget.clone().try_acquire_owned() else {
+                                    continue;
+                                };
+                                Up::ProbeReply(original, reply, permit)
+                            }
+                            Some(message) => Up::Msg(message),
+                            None => continue,
+                        };
+                        if sender.send(event).is_err() {
                             break;
                         }
                     }
@@ -2132,6 +2157,7 @@ pub(super) struct Actor {
     shutdown: watch::Receiver<bool>,
     reconnect_at: Option<Instant>,
     pending_catalogs: HashMap<String, PendingCatalogRequest>,
+    native_probe: Option<native_probe::ProbeAttachment>,
     /// Номер текущей живой привязки: запрос с другим номером не уходит в IPC.
     attachment_epoch: u64,
     /// Именованная привязка Go этого исполнения; у прежних исполнений нет.
@@ -2197,6 +2223,7 @@ impl Actor {
             shutdown,
             reconnect_at: None,
             pending_catalogs: HashMap::new(),
+            native_probe: None,
             attachment_epoch,
             go_binding: None,
             native_binding: None,
@@ -2522,6 +2549,7 @@ impl Actor {
         // Ответы прежнего соединения этому не принадлежат: ожидания снимаются
         // до замены набора возможностей, а не наследуют его.
         self.fail_pending_catalogs();
+        self.native_probe = None;
         #[allow(unused_mut)]
         let mut attached = linked.attached;
         #[cfg(feature = "fault-injection")]
@@ -2568,9 +2596,12 @@ impl Actor {
                 }
             }
         }
+        let probes = (self.native_binding.is_some()
+            && native_probe::attached_capable(&attached.ipc_capabilities))
+        .then(native_probe::ReplyGate::default);
         self.link = Some(Link {
             write: linked.write,
-            up_rx: start_reader(linked.read),
+            up_rx: start_reader(linked.read, probes.clone()),
         });
         self.reconnect_at = None;
         let (journal, last, acked, cli) = (
@@ -2591,6 +2622,9 @@ impl Actor {
         // Номер растёт только после того, как новое соединение и его
         // возможности уже на месте: снимок до этого не пройдёт проверку.
         self.bump_attachment_epoch();
+        if let Some(probes) = probes {
+            self.native_probe = native_probe::ProbeAttachment::attach(self, probes);
+        }
     }
 
     async fn spawn_sequence(&mut self, request: SpawnRequest) -> Result<bool, ExecError> {
@@ -3104,6 +3138,7 @@ impl Actor {
         tracing::debug!(execution_id = %self.id, "supervisor gone, reporting owner_lost");
         report_owner_lost(&self.shared, self.id, self.generation).await?;
         self.link = None;
+        self.native_probe = None;
         self.fail_pending_catalogs();
         self.orphaned = true;
         Ok(())
@@ -3133,6 +3168,10 @@ impl Actor {
                 return Ok(());
             }
             let relay = self.shared.relay.clone();
+            let probe_dispatch = self
+                .native_probe
+                .as_ref()
+                .and_then(native_probe::ProbeAttachment::pending_dispatch);
             tokio::select! {
                 biased;
                 _ = self.shutdown.changed() => return Ok(()),
@@ -3141,8 +3180,11 @@ impl Actor {
                     Some(message) => self.on_msg(message).await?,
                     None => return Ok(()),
                 },
+                () = native_probe::control_closed(probe_dispatch) => self.clear_revoked_probe(),
+                probe = native_probe::next_probe(&mut self.native_probe) => self.on_native_probe(probe),
                 up = recv_up(&mut self.link) => match up {
                     Some(Up::Msg(message)) => self.on_up(message).await?,
+                    Some(Up::ProbeReply(original, reply, _permit)) => self.on_native_probe_reply(original, reply),
                     Some(Up::Eof) | None => self.link_lost(),
                 },
                 permit = relay.reserve(), if !self.outbox.is_empty() => {
@@ -3193,6 +3235,7 @@ impl Actor {
             "supervisor link lost"
         );
         self.link = None;
+        self.native_probe = None;
         self.fail_pending_catalogs();
         self.bump_attachment_epoch();
         if !self.finished {
@@ -5631,6 +5674,37 @@ pub fn multiple_choice_root(start: &StartExecution) -> bool {
             .any(|c| c == crate::session::CAPABILITY_CODEX_MULTIPLE_CHOICE_V1)
 }
 
+#[cfg(all(test, feature = "test-seams"))]
+pub(crate) fn install_probe_test_actor(
+    manager: &super::ExecutionManager,
+    start: Command,
+    socket: tokio::net::UnixStream,
+    caps: Vec<String>,
+) {
+    let Some(Kind::GoNativeStart(operation)) = start.kind else {
+        panic!("probe fixture requires native start");
+    };
+    let id = Uuid::parse_str(&start.execution_id).unwrap();
+    let (sender, receiver) = mpsc::unbounded_channel();
+    let shared = manager.shared();
+    let mut actor = Actor::new(shared.clone(), id, start.execution_generation, receiver);
+    actor.native_binding = operation.binding;
+    actor.registration = Some(sender.downgrade());
+    shared.actors.lock().unwrap().insert(id, sender);
+    let (read, write) = socket.into_split();
+    actor.relink(spawn::Linked {
+        read,
+        write,
+        attached: canterlot_proto::worker::ipc::Attached {
+            ipc_capabilities: caps,
+            ..Default::default()
+        },
+    });
+    shared.tasks.lock().unwrap().push(tokio::spawn(async move {
+        actor.main_loop().await.unwrap();
+    }));
+}
+
 #[cfg(test)]
 mod tests {
     mod native_input_control;
@@ -7835,7 +7909,7 @@ mod tests {
         let mut actor = Actor::new(shared.clone(), id, generation, receiver);
         actor.link = Some(Link {
             write,
-            up_rx: start_reader(read),
+            up_rx: start_reader(read, None),
         });
         for cap in caps {
             actor.ipc_caps.insert((*cap).to_owned());
@@ -7862,6 +7936,7 @@ mod tests {
                                 break;
                             }
                         }
+                        Some(Up::ProbeReply(original, reply, _permit)) => actor.on_native_probe_reply(original, reply),
                         Some(Up::Eof) | None => actor.link_lost(),
                     },
                 }
