@@ -66,6 +66,7 @@ async fn seed_native_start(
         restore,
         control,
         incarnation,
+        issuance,
     ] = ids;
     let binding = GoNativeExecutionBinding {
         profile_name: "seed-native-profile".into(),
@@ -148,6 +149,23 @@ async fn seed_native_start(
     .execute(&f.pool)
     .await
     .unwrap();
+
+    exec(
+        &f.pool,
+        "insert into go_native_transfer_intents
+            (command_id,issuance_id,dispatch_attempt,connection_id,control_incarnation,
+             report_generation,restore_generation,source_profile_id)
+         values($1,$2,1,$3,$4,18446744073709551615,$5,$6)",
+        &[
+            command,
+            issuance,
+            control,
+            incarnation,
+            restore,
+            source_profile,
+        ],
+    )
+    .await;
 
     ids.into_iter().map(|id| id.to_string()).chain([payload])
 }

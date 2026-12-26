@@ -156,3 +156,110 @@ pub async fn check_reserved_eligibility_in_tx(
         scope: proof.command_scope(),
     }))
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferIntentResult {
+    Recorded,
+    AlreadyRecorded,
+}
+
+/// Сохранить исходное свидетельство возможной передачи. Результат служит
+/// только учёту. Вызывающий отвечает за допуск по жизненному циклу операции.
+/// Вызывать до замков очереди и исполнения в транзакции READ COMMITTED.
+#[cfg_attr(not(feature = "testkit"), allow(dead_code))]
+pub async fn record_transfer_intent_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    registry: &Registry,
+    control: ExecutionControl,
+    key: OperationKey<'_>,
+    issuance_id: Uuid,
+    limits: &LimitsConfig,
+) -> Result<Option<TransferIntentResult>, ApprovalError> {
+    let Some(op) = Operation::parse(key.command).filter(|op| op.running.is_none()) else {
+        return Ok(None);
+    };
+    let (Ok(command_id), Ok(dispatch_attempt), Ok(source_profile_id)) = (
+        key.command.command_id.parse::<Uuid>(),
+        i32::try_from(key.command.dispatch_attempt),
+        op.binding.source_profile_id.parse::<Uuid>(),
+    ) else {
+        return Ok(None);
+    };
+    if issuance_id.is_nil() || !valid_command(key.command) {
+        return Ok(None);
+    }
+    // Удаление держит очередь до архива и каскада. Префикс берём до очереди,
+    // а точный резерв и назначение перепроверяем после ожидания.
+    if prove_execution_in_tx(tx, registry, control, op.binding, limits)
+        .await?
+        .is_none()
+    {
+        return Ok(None);
+    }
+    let open: Option<bool> = sqlx::query_scalar(
+        "select not closed from queue_state where conversation_id=$1 for update",
+    )
+    .bind(key.conversation)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if open != Some(true) {
+        return Ok(None);
+    }
+    let available: Option<Uuid> = sqlx::query_scalar(
+        "select id from conversations where id=$1 and owner_id=$2 and trashed_at is null
+          for no key update",
+    )
+    .bind(key.conversation)
+    .bind(control.scope().owner)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if available.is_none() {
+        return Ok(None);
+    }
+    let Some(ReservedEligibility { scope }) =
+        check_reserved_eligibility_in_tx(tx, registry, control, key, limits).await?
+    else {
+        return Ok(None);
+    };
+    let report_generation = scope.report_generation.to_string();
+    let inserted = sqlx::query(
+        "insert into go_native_transfer_intents
+            (command_id,issuance_id,dispatch_attempt,connection_id,control_incarnation,
+             report_generation,restore_generation,source_profile_id)
+         values($1,$2,$3,$4,$5,$6::text::numeric,$7,$8)
+         on conflict do nothing",
+    )
+    .bind(command_id)
+    .bind(issuance_id)
+    .bind(dispatch_attempt)
+    .bind(scope.connection)
+    .bind(scope.incarnation)
+    .bind(&report_generation)
+    .bind(scope.restore)
+    .bind(source_profile_id)
+    .execute(&mut **tx)
+    .await?;
+    if inserted.rows_affected() == 1 {
+        return Ok(Some(TransferIntentResult::Recorded));
+    }
+
+    let existing: Option<(Uuid, i32, Uuid, Uuid, String, Uuid, Uuid)> = sqlx::query_as(
+        "select issuance_id,dispatch_attempt,connection_id,control_incarnation,
+                report_generation::text,restore_generation,source_profile_id
+           from go_native_transfer_intents where command_id=$1",
+    )
+    .bind(command_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok((existing
+        == Some((
+            issuance_id,
+            dispatch_attempt,
+            scope.connection,
+            scope.incarnation,
+            report_generation,
+            scope.restore,
+            source_profile_id,
+        )))
+    .then_some(TransferIntentResult::AlreadyRecorded))
+}
