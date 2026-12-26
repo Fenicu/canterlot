@@ -2194,3 +2194,96 @@ async fn tls_openssl_s_client_reports_post_quantum_group() {
     assert!(line.contains("X25519MLKEM768"), "unexpected group: {line}");
     eprintln!("{line}");
 }
+fn readiness_input(
+    probe: &GoNativeInputProbe,
+    machine: Uuid,
+    restore: Uuid,
+    conversation: Uuid,
+) -> Command {
+    let id = || Uuid::now_v7().to_string();
+    Command {
+        command_id: probe.command_id.clone(),
+        execution_id: probe.execution_id.clone(),
+        execution_generation: probe.execution_generation,
+        dispatch_attempt: probe.dispatch_attempt,
+        kind: Some(command::Kind::GoNativeInput(GoNativeInput {
+            binding: Some(GoNativeExecutionBinding {
+                profile_name: "open-launch".into(),
+                harness: "opencode".into(),
+                native_profile_id: id(),
+                native_revision: id(),
+                usage_source: "reader-open".into(),
+                source_profile_id: id(),
+                source_binding_revision: id(),
+                account_revision: 1,
+                pair_generation: 1,
+                approval_request_id: id(),
+                restore_generation: restore.to_string(),
+                target_machine_id: machine.to_string(),
+                model: "opencode-go/mock-paid".into(),
+                pricing: GoPricing::Paid as i32,
+            }),
+            input: Some(DeliverInput {
+                input_id: id(),
+                conversation_id: conversation.to_string(),
+                content: vec![ContentBlock {
+                    block: Some(content_block::Block::Text(TextBlock {
+                        text: "Synthetic input".into(),
+                    })),
+                }],
+                ..Default::default()
+            }),
+        })),
+    }
+}
+
+#[tokio::test]
+async fn readiness_untracked_delivery_never_reaches_control() {
+    let pool = canterlot_hub::testkit::db().await;
+    let host = Host::start_configured(pool, timers(), |state| {
+        state.with_test_go_native_execution(false)
+    })
+    .await;
+    let machine = host.machine.machine_id;
+    let (tx, mut control) = host.control(readiness_hello(&host, &READINESS_OFFER)).await;
+    assert!(accepted(&mut control).await.capabilities.is_empty());
+    let probe = readiness_probe();
+    let delivery = GoNativeInputDelivery {
+        command: Some(readiness_input(
+            &probe,
+            machine,
+            host.installation.restore_generation,
+            Uuid::now_v7(),
+        )),
+        correlation: Some(probe.clone()),
+        offer_id: Uuid::now_v7().to_string(),
+    };
+    assert!(canterlot_proto::go_native_input_readiness::valid_control_delivery(&delivery));
+    let raw = ControlDown {
+        msg: Some(control_down::Msg::GoNativeInputDelivery(delivery)),
+    };
+    let stop = ControlDown {
+        msg: Some(control_down::Msg::Command(Command {
+            command_id: Uuid::now_v7().to_string(),
+            execution_id: probe.execution_id,
+            execution_generation: 1,
+            dispatch_attempt: 1,
+            kind: Some(command::Kind::StopExecution(StopExecution { force: false })),
+        })),
+    };
+    let commands = host.registry.command_sender(machine).unwrap();
+    commands.try_send(raw.clone()).unwrap();
+    commands.try_send(stop.clone()).unwrap();
+    let first = next(&mut control).await;
+    let leaked = first == raw;
+    assert_eq!(
+        if leaked {
+            next(&mut control).await
+        } else {
+            first
+        },
+        stop
+    );
+    heartbeat(&tx, &mut control, 3).await;
+    assert!(!leaked, "untracked wrapped Input reached Control");
+}
