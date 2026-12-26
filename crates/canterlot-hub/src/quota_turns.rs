@@ -914,4 +914,4 @@ pub(crate) fn notify_poll_demand_after_commit() {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -1805,7 +1805,7 @@ async fn table_mentions(
     Ok(found)
 }
 
-async fn assert_purged_clean(
+pub(crate) async fn assert_purged_clean(
     pool: &PgPool,
     conversation: Uuid,
     execution: Uuid,

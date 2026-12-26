@@ -288,6 +288,16 @@ async fn publish_snapshot_on(
         .await?;
     go_usage::request_poll_in_tx(&mut tx, owner, ACCOUNT, at(0)).await?;
     tx.commit().await?;
+    let started = start_snapshot(pool, owner, connection, 0).await?;
+    publish_started_snapshot(pool, owner, connection, &started, 0).await
+}
+
+async fn start_snapshot(
+    pool: &PgPool,
+    owner: Uuid,
+    connection: AuthenticatedConnection,
+    seconds: i64,
+) -> Result<go_usage::StartedPoll, Box<dyn std::error::Error + Send + Sync>> {
     let mut tx = crate::db::begin(pool).await?;
     let started = match go_usage::start_poll_in_tx(
         &mut tx,
@@ -296,9 +306,9 @@ async fn publish_snapshot_on(
             account: ACCOUNT.into(),
             connection,
             restore_generation: RESTORE,
-            reply_deadline: at(60),
+            reply_deadline: at(seconds + 60),
         },
-        at(0),
+        at(seconds),
     )
     .await?
     {
@@ -306,13 +316,23 @@ async fn publish_snapshot_on(
         other => panic!("expected started poll, got {other:?}"),
     };
     tx.commit().await?;
+    Ok(started)
+}
+
+async fn publish_started_snapshot(
+    pool: &PgPool,
+    owner: Uuid,
+    connection: AuthenticatedConnection,
+    started: &go_usage::StartedPoll,
+    seconds: i64,
+) -> TestResult {
     let window = |percent: u32, reset: DateTime<Utc>| GoUsagePollWindow {
         status: GoUsageWindowStatus::Ok as i32,
         percent: Some(percent),
         resets_at_seconds: u64::try_from(reset.timestamp()).expect("positive reset"),
         resets_at_nanos: reset.timestamp_subsec_nanos(),
     };
-    let fetched = at(2);
+    let fetched = at(seconds + 2);
     let reply = GoUsagePollResult {
         account: started.request.account.clone(),
         profile_id: started.request.profile_id.to_string(),
@@ -335,8 +355,8 @@ async fn publish_snapshot_on(
             owner_id: owner,
             connection,
             restore_generation: RESTORE,
-            hub_received_at: at(6),
-            next_due_at: at(300),
+            hub_received_at: at(seconds + 6),
+            next_due_at: at(seconds + 300),
         },
         &reply,
     )
@@ -4146,5 +4166,237 @@ async fn collision_outcome_is_ignored_when_connection_changes_during_db_wait() -
         assignment_state(&env.pool, first.command_id).await?,
         Some(("assigned".into(), None))
     );
+    Ok(())
+}
+
+async fn purge_test_workload(env: &Env) -> Result<quota_turns::TurnWorkload, sqlx::Error> {
+    let mut conn = env.pool.acquire().await?;
+    let pair = QuotaPair::new(GO_SUBSCRIPTION, ACCOUNT).expect("test pair");
+    quota_turns::turn_workload_in_tx(&mut conn, env.seed.owner_id, &pair).await
+}
+
+async fn claim_purge_test_input(env: &Env, command: Uuid) -> TestResult {
+    assert!(matches!(
+        dispatch_named(env).await?,
+        DispatchOutcome::Dispatched { command_id, attempt: 1, .. } if command_id == command
+    ));
+    let row = command_row(&env.pool, command).await?;
+    assert!(claim_named(env, &row, validation_context()).await?);
+    Ok(())
+}
+
+async fn purge_test_journal(
+    env: &Env,
+    journal: Uuid,
+    seq: u64,
+    body: canterlot_proto::worker::v1::record_body::Body,
+) -> TestResult {
+    use crate::ingest::{Ingest, IngestOutcome, JournalKind};
+    use canterlot_proto::worker::v1::{JournalRecord, JournalRecords, RecordBody};
+
+    let outcome = Ingest::new(env.pool.clone())
+        .apply_batch(
+            env.seed.machine_id,
+            &env.seed.credential_digest(),
+            JournalKind::Sj,
+            &JournalRecords {
+                journal_id: journal.to_string(),
+                records: vec![JournalRecord {
+                    seq,
+                    body: Some(RecordBody { body: Some(body) }),
+                }],
+            },
+        )
+        .await?;
+    assert_eq!(outcome, IngestOutcome::Committed { up_to_seq: seq });
+    Ok(())
+}
+
+async fn purge_test_conversation(env: &Env, execution: Uuid, command: Uuid) -> TestResult {
+    let pool = &env.pool;
+    let owner = env.seed.owner_id;
+    let conversation = env.seed.conversation_id;
+    let directory = testkit::scratch_dir()?;
+    let (_config, store) = testkit::test_blob_store(directory.path());
+    for _ in 0..2 {
+        crate::deletion::purge(
+            pool,
+            store.as_ref(),
+            owner,
+            conversation,
+            DateTime::<Utc>::MAX_UTC,
+            "named-permanent-purge",
+            Uuid::now_v7(),
+        )
+        .await?;
+    }
+    quota_turns::tests::assert_purged_clean(pool, conversation, execution, command, CANARY).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn named_purge_retains_uncovered_paid_input() -> TestResult {
+    use canterlot_proto::worker::v1::{JournalOpened, RunEnd, RunFinished, record_body::Body};
+
+    let env = setup(MODEL_PAID, GoPricing::Paid).await?;
+    let pool = &env.pool;
+    let owner = env.seed.owner_id;
+    let conversation = env.seed.conversation_id;
+    bind(&env, &env.choice).await?;
+    let started = start(&env, &env.choice).await?;
+    let execution = started.execution_id;
+    let journal = Uuid::now_v7();
+    purge_test_journal(
+        &env,
+        journal,
+        1,
+        Body::JournalOpened(JournalOpened {
+            execution_id: execution.to_string(),
+            generation: started.generation.try_into()?,
+            supervisor_protocol_version: 1,
+        }),
+    )
+    .await?;
+    let finished = |command: Uuid| {
+        Body::RunFinished(RunFinished {
+            execution_id: execution.to_string(),
+            input_command_id: command.to_string(),
+            duration_ms: 1000,
+            end: RunEnd::Completed as i32,
+            ..Default::default()
+        })
+    };
+
+    let completed = submit(&env, &env.choice, "completed-control", "completed").await?;
+    claim_purge_test_input(&env, completed.command_id).await?;
+    for receipt in [InputReceipt::TransmissionStarted, InputReceipt::Accepted] {
+        apply_input_receipt(pool, completed.command_id, 1, receipt, Uuid::now_v7()).await?;
+    }
+    purge_test_journal(&env, journal, 2, finished(completed.command_id)).await?;
+    assert_eq!(
+        assignment_state(pool, completed.command_id).await?,
+        Some(("completed".into(), Some(1)))
+    );
+
+    let cancelled = submit(&env, &env.choice, "cancelled-control", "cancelled").await?;
+    claim_purge_test_input(&env, cancelled.command_id).await?;
+    apply_input_receipt(
+        pool,
+        cancelled.command_id,
+        1,
+        InputReceipt::RejectedBeforeTransmission {
+            reason: "resource_limit".into(),
+        },
+        Uuid::now_v7(),
+    )
+    .await?;
+    assert_eq!(
+        assignment_state(pool, cancelled.command_id).await?,
+        Some(("cancelled".into(), None))
+    );
+
+    let unresolved = submit(&env, &env.choice, "unresolved", CANARY).await?;
+    let command = unresolved.command_id;
+    claim_purge_test_input(&env, command).await?;
+    for receipt in [
+        InputReceipt::Stored,
+        InputReceipt::TransmissionStarted,
+        InputReceipt::AcceptanceUndetermined,
+    ] {
+        apply_input_receipt(pool, command, 1, receipt, Uuid::now_v7()).await?;
+    }
+    let mut conn = pool.acquire().await?;
+    assert!(matches!(
+        quota_turns::authoritative_turn_in_tx(&mut conn, owner, env.seed.machine_id, command).await?,
+        quota_turns::TurnAuthorityLookup::Valid(turn)
+            if turn.execution_id == execution && turn.binding.billing == quota_turns::TurnBilling::Paid
+    ));
+    drop(conn);
+    let before = purge_test_workload(&env).await?;
+    assert_eq!(
+        (
+            before.active_paid,
+            before.uncertain_paid,
+            before.awaiting_reflection_paid
+        ),
+        (1, 1, 1)
+    );
+    stop_execution(&env, execution).await?;
+    assert_eq!(
+        assignment_state(pool, command).await?,
+        Some(("uncertain".into(), None))
+    );
+    assert_eq!(purge_test_workload(&env).await?, before);
+
+    crate::deletion::trash(pool, owner, conversation, "named-trash", Uuid::now_v7()).await?;
+    assert_eq!(purge_test_workload(&env).await?, before);
+    crate::deletion::restore(pool, owner, conversation, "named-restore", Uuid::now_v7()).await?;
+    assert_eq!(purge_test_workload(&env).await?, before);
+    crate::deletion::trash(pool, owner, conversation, "named-retrash", Uuid::now_v7()).await?;
+
+    let connection = AuthenticatedConnection {
+        machine_id: env.seed.machine_id,
+        connection_id: CONNECTION,
+    };
+    let poll = start_snapshot(pool, owner, connection, 310).await?;
+    assert_eq!(poll.completion_boundary, 1);
+
+    purge_test_conversation(&env, execution, command).await?;
+    let after_purge = purge_test_workload(&env).await?;
+    publish_started_snapshot(pool, owner, connection, &poll, 310).await?;
+    let after_poll = purge_test_workload(&env).await?;
+
+    purge_test_journal(&env, journal, 3, finished(command)).await?;
+    let cursor: (i64, bool, bool) = sqlx::query_as(
+        "select committed_seq, closed, discarded from journal_cursors where journal_id=$1",
+    )
+    .bind(journal)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(cursor, (3, true, true));
+    quota_turns::tests::assert_purged_clean(pool, conversation, execution, command, CANARY).await?;
+    let counters: (i64, i64) = sqlx::query_as(
+        "select completion_seq, covered_completion_seq from go_usage_poll_state
+          where owner_id=$1 and provider='opencode' and account=$2",
+    )
+    .bind(owner)
+    .bind(ACCOUNT)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(counters, (1, 1));
+    assert_eq!(
+        (after_purge.unobserved_paid(), after_poll.unobserved_paid()),
+        (2, 1),
+        "purge and a poll covering only the completed turn must retain possible paid work exactly once; after purge: {after_purge:?}, after poll: {after_poll:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn named_purge_free_input_creates_no_paid_workload() -> TestResult {
+    let env = setup(MODEL_FREE, GoPricing::Free).await?;
+    bind(&env, &env.choice).await?;
+    let started = start(&env, &env.choice).await?;
+    let input = submit(&env, &env.choice, "free-control", CANARY).await?;
+    claim_purge_test_input(&env, input.command_id).await?;
+    for receipt in [
+        InputReceipt::TransmissionStarted,
+        InputReceipt::AcceptanceUndetermined,
+    ] {
+        apply_input_receipt(&env.pool, input.command_id, 1, receipt, Uuid::now_v7()).await?;
+    }
+    let before = purge_test_workload(&env).await?;
+    assert_eq!((before.free, before.unobserved_paid()), (1, 0));
+    stop_execution(&env, started.execution_id).await?;
+    crate::deletion::trash(
+        &env.pool,
+        env.seed.owner_id,
+        env.seed.conversation_id,
+        "named-free-trash",
+        Uuid::now_v7(),
+    )
+    .await?;
+    purge_test_conversation(&env, started.execution_id, input.command_id).await?;
+    assert_eq!(purge_test_workload(&env).await?.unobserved_paid(), 0);
     Ok(())
 }
