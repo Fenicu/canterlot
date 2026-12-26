@@ -5466,12 +5466,25 @@ mod tests {
             mpsc::Receiver<ControlDown>,
             NativeCommandScope,
         ) {
+            self.connect_with_extra_capabilities(registry, &[]).await
+        }
+
+        async fn connect_with_extra_capabilities(
+            self,
+            registry: &Registry,
+            extra: &[&str],
+        ) -> (
+            ControlLease,
+            mpsc::Receiver<ControlDown>,
+            NativeCommandScope,
+        ) {
             let (lease, commands) = registry
                 .register(self.machine, self.connection, b"fixture".to_vec())
                 .unwrap();
             let mut capabilities = native_caps();
             capabilities.push(CAPABILITY_GO_NATIVE_EXECUTION_V1.to_owned());
             capabilities.push(CAPABILITY_EXEC_V1.to_owned());
+            capabilities.extend(extra.iter().map(|capability| (*capability).to_owned()));
             assert!(registry.accept_control(&lease, &capabilities).is_some());
             assert!(registry.reconcile_control(&lease));
             let generation = publish_native(
@@ -5549,6 +5562,132 @@ mod tests {
             b"fixture",
             frame,
         )
+    }
+
+    #[tokio::test]
+    async fn native_delivery_rejects_bare_input_with_or_without_readiness() {
+        use canterlot_proto::go_native_input_readiness::CAPABILITY_GO_NATIVE_INPUT_READY_V1;
+        use canterlot_proto::worker::v1::{
+            ContentBlock, DeliverInput, GoNativeInput, TextBlock, content_block,
+        };
+
+        let fixture = NativeDeliveryFixture::new();
+        let mut outcomes = Vec::new();
+        for extra in [&[][..], &[CAPABILITY_GO_NATIVE_INPUT_READY_V1]] {
+            let registry = Registry::new(HubTimers::default());
+            let (_lease, mut commands, scope) = fixture
+                .connect_with_extra_capabilities(&registry, extra)
+                .await;
+            let _data = fixture.attach_data(&registry);
+
+            let mut frame = fixture.frame();
+            let Some(control_down::Msg::Command(command)) = &mut frame.msg else {
+                unreachable!()
+            };
+            let Some(command::Kind::GoNativeCompact(compact)) = command.kind.take() else {
+                unreachable!()
+            };
+            command.kind = Some(command::Kind::GoNativeInput(GoNativeInput {
+                binding: compact.binding,
+                input: Some(DeliverInput {
+                    input_id: Uuid::from_u128(7).to_string(),
+                    conversation_id: Uuid::from_u128(8).to_string(),
+                    content: vec![ContentBlock {
+                        block: Some(content_block::Block::Text(TextBlock {
+                            text: "fixture input".into(),
+                        })),
+                    }],
+                    ..Default::default()
+                }),
+            }));
+            assert!(go_native_execution::valid_command(command));
+            assert_eq!(
+                registry.try_enqueue_native_command(scope, b"fixture", frame.clone()),
+                Err(NativeCommandEnqueueError::ReleaseDisabled)
+            );
+            assert_eq!(commands.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+
+            let result = enqueue_native_for_test(&registry, scope, frame.clone());
+            let queued = commands.try_recv();
+            let unexpected_input = queued.as_ref().is_ok_and(|value| *value == frame);
+            outcomes.push((result, unexpected_input, queued.err()));
+
+            let compact = fixture.frame();
+            assert_eq!(
+                enqueue_native_for_test(&registry, scope, compact.clone()),
+                Ok(())
+            );
+            assert_eq!(commands.try_recv(), Ok(compact));
+            assert_eq!(commands.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+        }
+        let refused = (
+            Err(NativeCommandEnqueueError::InvalidFrame),
+            false,
+            Some(mpsc::error::TryRecvError::Empty),
+        );
+        assert_eq!(
+            outcomes,
+            [refused, refused],
+            "bare Input reached the command channel"
+        );
+    }
+
+    #[tokio::test]
+    async fn native_delivery_preserves_non_input_operations_without_readiness() {
+        use canterlot_proto::worker::v1::{
+            GoNativeStart, GoNativeSteer, StartExecution, SteerInput,
+        };
+
+        let registry = Registry::new(HubTimers::default());
+        let fixture = NativeDeliveryFixture::new();
+        let (_lease, mut commands, scope) = fixture.connect(&registry).await;
+        let _data = fixture.attach_data(&registry);
+        let frame = fixture.frame();
+        let Some(control_down::Msg::Command(compact)) = &frame.msg else {
+            unreachable!()
+        };
+        let Some(command::Kind::GoNativeCompact(body)) = &compact.kind else {
+            unreachable!()
+        };
+        let binding = body.binding.as_ref().unwrap();
+        let conversation_id = Uuid::from_u128(8).to_string();
+        let operations = [
+            command::Kind::GoNativeStart(GoNativeStart {
+                binding: Some(binding.clone()),
+                start: Some(StartExecution {
+                    conversation_id: conversation_id.clone(),
+                    harness: binding.harness.clone(),
+                    model: binding.model.clone(),
+                    ..Default::default()
+                }),
+            }),
+            command::Kind::GoNativeSteer(GoNativeSteer {
+                binding: Some(binding.clone()),
+                steer: Some(SteerInput {
+                    input_id: Uuid::from_u128(7).to_string(),
+                    conversation_id,
+                    expected_running_command_id: Uuid::from_u128(9).to_string(),
+                    ..Default::default()
+                }),
+            }),
+            compact.kind.clone().unwrap(),
+        ];
+        for kind in operations {
+            let frame = ControlDown {
+                msg: Some(control_down::Msg::Command(
+                    canterlot_proto::worker::v1::Command {
+                        kind: Some(kind),
+                        ..compact.clone()
+                    },
+                )),
+            };
+            assert_eq!(
+                enqueue_native_for_test(&registry, scope, frame.clone()),
+                Ok(())
+            );
+            assert_eq!(commands.try_recv(), Ok(frame));
+        }
+        assert_eq!(commands.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     }
 
     #[tokio::test]
