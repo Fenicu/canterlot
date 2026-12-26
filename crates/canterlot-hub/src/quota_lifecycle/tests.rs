@@ -5382,6 +5382,10 @@ async fn manual_pi_provenance_upgrade_preserves_ordinary_episodes_and_rejects_do
         .fetch_one(&pool)
         .await?;
     assert_eq!(provenance, 0);
+    let manual_pauses: i64 = sqlx::query_scalar("select count(*) from go_pi_manual_pauses")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(manual_pauses, 0);
     assert_eq!(
         crate::db::schema_newer_than(&pool, &old).await?,
         Some(crate::db::SchemaNewer { from: 221, to: 220 })
@@ -5410,13 +5414,17 @@ async fn finish_recovery_turn(pool: &PgPool, turn: &RealNamedDelivery) -> TestRe
     Ok(())
 }
 
-async fn rotate_recovery_source(pool: &PgPool, turn: &RealNamedDelivery) -> TestResult {
+async fn rotate_recovery_source(
+    pool: &PgPool,
+    turn: &RealNamedDelivery,
+    profile_id: Uuid,
+) -> TestResult {
     real_declarations_for_source(
         pool,
         turn.owner,
         PollSource {
             machine_id: turn.machine,
-            profile_id: REAL_PROFILE,
+            profile_id,
             binding_revision: Uuid::now_v7(),
         },
         &["pi"],
@@ -5473,7 +5481,7 @@ async fn real_go_input_paid_pi_recovers_then_dispatches_after_source_rotation() 
         crate::executions::set_state(&pool, subsequent.execution, state, outcome, Uuid::now_v7())
             .await?;
     }
-    rotate_recovery_source(&pool, &subsequent).await?;
+    rotate_recovery_source(&pool, &subsequent, REAL_PROFILE).await?;
     // Старт снимает только служебные причины остановленного исполнения.
     crate::delivery::control::continue_queue(
         &pool,
@@ -5501,13 +5509,61 @@ async fn real_go_input_paid_pi_recovers_then_dispatches_after_source_rotation() 
     assert!(
         result.is_ok(),
         "verified recovery must not pin the pair to the superseded revision: {:?}",
-        result.err()
+        result.as_ref().err()
     );
+    let rotated = result.expect("paid turn dispatched after rotation");
+    finish_recovery_turn(&pool, &rotated).await?;
+    let mut tx = crate::db::begin(&pool).await?;
+    let revision: Uuid = sqlx::query_scalar(
+        "select binding_revision from go_profile_sources where machine_id=$1 and account='go-pi'",
+    )
+    .bind(rotated.machine)
+    .fetch_one(&mut *tx)
+    .await?;
+    let removed = go_declarations::apply_report_declarations_in_tx(
+        &mut tx,
+        rotated.owner,
+        rotated.machine,
+        REAL_CONNECTION,
+        REAL_RESTORE,
+        true,
+        Some(&GoDeclarations {
+            schema_version: canterlot_proto::go_declarations::SCHEMA_VERSION,
+            ..Default::default()
+        }),
+        Utc::now(),
+    )
+    .await?;
+    assert!(matches!(
+        removed,
+        DeclarationOutcome::Applied { sources: 0, .. }
+    ));
+    tx.commit().await?;
+    real_declarations_for_source(
+        &pool,
+        rotated.owner,
+        PollSource {
+            machine_id: rotated.machine,
+            profile_id: REAL_PROFILE,
+            binding_revision: revision,
+        },
+        &["pi"],
+        "go-pi",
+        &[REAL_PAID_MODEL],
+        Utc::now(),
+    )
+    .await?;
+    publish_eligible_pi_reading(&pool, &rotated).await?;
+    let queued =
+        queue_named_continue_probe(&pool, &rotated, "go-pi", "after-declaration-restored").await?;
+    assert!(matches!(
+        pi_recovery_dispatch(&pool, &rotated).await?,
+        DispatchOutcome::Dispatched { command_id, .. } if command_id == queued.command_id
+    ));
     Ok(())
 }
 
-#[tokio::test]
-async fn real_go_input_paid_pi_late_old_revision_refusal_needs_new_rotated_poll() -> TestResult {
+async fn late_pi_refusal_after_source_change(profile_id: Uuid) -> TestResult {
     use crate::delivery::dispatch::BlockReason;
 
     let pool = crate::testkit::db().await;
@@ -5520,7 +5576,7 @@ async fn real_go_input_paid_pi_late_old_revision_refusal_needs_new_rotated_poll(
         &[REAL_PAID_MODEL],
     )
     .await?;
-    rotate_recovery_source(&pool, &old).await?;
+    rotate_recovery_source(&pool, &old, profile_id).await?;
     let seed = crate::testkit::Seed {
         owner_id: old.owner,
         machine_id: old.machine,
@@ -5557,11 +5613,29 @@ async fn real_go_input_paid_pi_late_old_revision_refusal_needs_new_rotated_poll(
     );
     publish_eligible_pi_reading(&pool, &new).await?;
     let outcome = pi_recovery_dispatch(&pool, &new).await?;
+    if profile_id != REAL_PROFILE {
+        assert_eq!(
+            outcome,
+            DispatchOutcome::Blocked(vec![BlockReason::NamedBinding("quota_unavailable")]),
+            "the same account label cannot prove recovery for a different profile"
+        );
+        return Ok(());
+    }
     assert!(
         matches!(outcome, DispatchOutcome::Dispatched { command_id, .. } if command_id == queued.command_id),
         "only new proof from the rotated stable profile admits the paid input: {outcome:?}"
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn real_go_input_paid_pi_late_old_revision_refusal_needs_new_rotated_poll() -> TestResult {
+    late_pi_refusal_after_source_change(REAL_PROFILE).await
+}
+
+#[tokio::test]
+async fn real_go_input_paid_pi_different_profile_cannot_clear_late_refusal() -> TestResult {
+    late_pi_refusal_after_source_change(Uuid::now_v7()).await
 }
 
 #[tokio::test]
@@ -5639,6 +5713,19 @@ async fn real_go_input_paid_pi_physical_relabel_preserves_manual_pause() -> Test
         matches!(outcome, DispatchOutcome::Blocked(reasons) if matches!(reasons.as_slice(), [BlockReason::Paused(_)])),
         "physical relabel must preserve the named pause until Continue"
     );
+    assert!(matches!(
+        crate::crunch::resume_at_reset(
+            &pool,
+            turn.owner,
+            turn.conversation,
+            "attempt-auto-resume",
+            &LimitsConfig::default(),
+            Utc::now(),
+            Uuid::now_v7(),
+        )
+        .await,
+        Err(crate::crunch::CrunchError::InvalidState)
+    ));
     crate::delivery::control::continue_queue(
         &pool,
         turn.owner,
