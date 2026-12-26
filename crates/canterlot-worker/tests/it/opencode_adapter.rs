@@ -9127,14 +9127,11 @@ async fn same_refusal_twice_offers_compaction_and_compaction_clears_it() {
     bench.close(CloseMode::Graceful).await;
 }
 
-#[tokio::test]
-async fn g2_377_idless_terminal_rereads_on_live_stream_and_settles_once() {
+fn synthetic_compaction(command: Uuid) -> (Script, String, Value) {
     let mut script = session_only();
     let session = session_of(&script);
-    let command = Uuid::now_v7();
     let id = format!("msg_{}", command.simple());
     let path = format!("/api/session/{session}");
-    let message_path = format!("{path}/message/{id}");
     script.steps.push(Step::Expect {
         method: "POST".into(),
         path: format!("{path}/compact"),
@@ -9151,8 +9148,22 @@ async fn g2_377_idless_terminal_rereads_on_live_stream_and_settles_once() {
             "model": {"providerID": "fake", "id": "tiny"}, "text": "Summary",
             "tokens": {"input": 70, "output": 15}, "cost": 0}
     });
+    (script, session, terminal)
+}
+
+#[tokio::test]
+async fn g2_377_idless_terminal_rereads_on_live_stream_and_settles_once() {
+    let command = Uuid::now_v7();
+    let (mut script, session, terminal) = synthetic_compaction(command);
+    let id = format!("msg_{}", command.simple());
+    let message_path = format!("/api/session/{session}/message/{id}");
+    let start = json!({
+        "type": "session.compaction.started",
+        "durable": {"aggregateID": session, "seq": 25, "version": 1},
+        "data": {"sessionID": session, "reason": "manual", "inputID": id}
+    });
     script.steps.push(Step::Emit {
-        events: vec![terminal.clone()],
+        events: vec![start.clone(), terminal.clone()],
     });
     script.set_route(
         "GET",
@@ -9175,6 +9186,7 @@ async fn g2_377_idless_terminal_rereads_on_live_stream_and_settles_once() {
     script.steps.push(Step::AwaitSubscription { count: 2 });
     script.steps.push(Step::Emit {
         events: vec![
+            start,
             terminal,
             json!({"type": "session.compaction.started",
             "data": {"sessionID": session, "reason": "auto"}}),
@@ -9212,6 +9224,13 @@ async fn g2_377_idless_terminal_rereads_on_live_stream_and_settles_once() {
             .until(|event| matches!(event, AdapterEvent::CompactionStarted { manual: false }))
             .await,
     );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, AdapterEvent::CompactionStarted { manual: true }))
+            .count(),
+        1
+    );
     assert_eq!(subscriptions(&bench), 2);
     assert_eq!(
         events
@@ -9244,6 +9263,132 @@ async fn g2_377_idless_terminal_rereads_on_live_stream_and_settles_once() {
         1
     );
     bench.close(CloseMode::Graceful).await;
+}
+
+#[tokio::test]
+async fn g2_377_recovers_after_four_unsuccessful_reads_on_idle_stream() {
+    let command = Uuid::now_v7();
+    let (mut script, session, terminal) = synthetic_compaction(command);
+    let id = format!("msg_{}", command.simple());
+    script.steps.push(Step::Emit {
+        events: vec![terminal, finish(&session)],
+    });
+    script.set_route(
+        "GET",
+        &format!("/api/session/{session}/message/{id}"),
+        vec![
+            Reply {
+                status: 503,
+                ..Default::default()
+            },
+            Reply {
+                status: 404,
+                ..Default::default()
+            },
+            Reply {
+                body: Some(json!({"data": {
+                    "id": id, "type": "compaction", "reason": "manual", "status": "running"
+                }})),
+                ..Default::default()
+            },
+            Reply {
+                body: Some(json!({"data": {
+                    "id": "msg_b", "type": "compaction", "reason": "manual", "status": "failed"
+                }})),
+                ..Default::default()
+            },
+            Reply {
+                body: Some(json!({"data": {
+                    "id": id, "type": "compaction", "reason": "manual", "status": "completed"
+                }})),
+                ..Default::default()
+            },
+        ],
+    );
+
+    let mut bench = Bench::new(script);
+    let started = bench.start_ok().await;
+    assert_eq!(bench.compact(command).await, CompactOutcome::Accepted);
+    let events = tokio::time::timeout(
+        Duration::from_secs(20),
+        bench.until(|event| matches!(event, AdapterEvent::Compacted { .. })),
+    )
+    .await
+    .expect("a delayed authoritative projection must settle the request");
+    assert!(matches!(
+        events.last(),
+        Some(AdapterEvent::Compacted { ok: true })
+    ));
+    assert_eq!(subscriptions(&bench), 1);
+    let requests = bench.fake.requests();
+    let path = format!(
+        "/api/session/{}/message/{id}",
+        started.native_conversation_id
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request["method"] == "GET" && path_of(request) == path)
+            .count(),
+        5
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request["method"] == "POST" && path_of(request).ends_with("/compact"))
+            .count(),
+        1
+    );
+    bench.close(CloseMode::Graceful).await;
+}
+
+#[tokio::test]
+async fn g2_377_shutdown_cancels_pending_compaction_lookup() {
+    let command = Uuid::now_v7();
+    let (mut script, session, terminal) = synthetic_compaction(command);
+    let id = format!("msg_{}", command.simple());
+    script.steps.push(Step::Emit {
+        events: vec![terminal],
+    });
+    script.steps.push(Step::Expect {
+        method: "GET".into(),
+        path: format!("/api/session/{session}/message/{id}"),
+        reply: Reply {
+            status: 503,
+            ..Default::default()
+        },
+        bind: Default::default(),
+    });
+    script.steps.push(Step::Emit {
+        events: vec![json!({"type": "session.compaction.started",
+            "data": {"sessionID": session, "reason": "auto"}})],
+    });
+    let mut bench = Bench::new(script);
+    let started = bench.start_ok().await;
+    assert_eq!(bench.compact(command).await, CompactOutcome::Accepted);
+    let events = bench
+        .until(|event| matches!(event, AdapterEvent::CompactionStarted { manual: false }))
+        .await;
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::Compacted { .. }))
+    );
+    bench.close(CloseMode::Graceful).await;
+    bench.fake.wait_gone().await;
+    let requests = bench.fake.requests();
+    let path = format!(
+        "/api/session/{}/message/{id}",
+        started.native_conversation_id
+    );
+    assert!(find_exact(&requests, "GET", &path).is_some());
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request["method"] == "POST" && path_of(request).ends_with("/compact"))
+            .count(),
+        1
+    );
 }
 
 // Настоящая последовательность `live/invalid_request_stuck.jsonl`: отказ сжатия закрывает период
