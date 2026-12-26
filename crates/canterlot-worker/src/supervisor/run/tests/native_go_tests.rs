@@ -6,8 +6,9 @@ use crate::{
 use canterlot_proto::worker::{
     ipc::{self, control_to_supervisor::Msg as Down},
     v1::{
-        CompactSession, ContentBlock, DeliverInput, GoNativeCompact, GoNativeInput, GoNativeStart,
-        GoPricing, SettingsOverride, StartExecution, TextBlock, command::Kind,
+        CancelInput, CompactSession, ContentBlock, DeliverInput, GoNativeCompact, GoNativeInput,
+        GoNativeInputProbe, GoNativeInputReadinessReply, GoNativeInputReadinessStatus as Status,
+        GoNativeStart, GoPricing, SettingsOverride, StartExecution, TextBlock, command::Kind,
     },
 };
 use std::os::unix::fs::DirBuilderExt;
@@ -254,6 +255,10 @@ impl Fixture {
             .on_control(Control::Closed(self.conn_id))
             .await
             .unwrap();
+        self.attach_next().await;
+    }
+
+    async fn attach_next(&mut self) -> Attached {
         self.conn_id += 1;
         let (tx, rx) = mpsc::channel(32);
         self.replies = rx;
@@ -271,10 +276,10 @@ impl Fixture {
             generation: self.supervisor.spec.generation,
         }))
         .await;
-        assert!(matches!(
-            self.replies.try_recv().unwrap().msg,
-            Some(up::Msg::Attached(_))
-        ));
+        let Some(up::Msg::Attached(attached)) = self.replies.try_recv().unwrap().msg else {
+            panic!("expected successful attachment");
+        };
+        attached
     }
 
     fn ack(&mut self) -> String {
@@ -415,11 +420,16 @@ async fn readiness_fixture() -> Fixture {
         f.replies.try_recv().unwrap().msg,
         Some(up::Msg::CliStarted(_))
     ));
+    // Заглушка не создаёт процесс. Для проверки пары pid/start_ticks берём
+    // процесс этого теста, не помещая его в группу исполнения.
+    let started = f.supervisor.started.as_mut().unwrap();
+    started.pid = std::process::id();
+    started.start_ticks = crate::containment::start_ticks(started.pid).unwrap();
     f
 }
 
-fn input_probe(f: &Fixture) -> canterlot_proto::worker::v1::GoNativeInputProbe {
-    canterlot_proto::worker::v1::GoNativeInputProbe {
+fn input_probe(f: &Fixture) -> GoNativeInputProbe {
+    GoNativeInputProbe {
         request_id: Uuid::now_v7().to_string(),
         command_id: Uuid::now_v7().to_string(),
         execution_id: f.supervisor.spec.execution_id.to_string(),
@@ -428,20 +438,26 @@ fn input_probe(f: &Fixture) -> canterlot_proto::worker::v1::GoNativeInputProbe {
     }
 }
 
-async fn probe_reply(
-    f: &mut Fixture,
-    probe: canterlot_proto::worker::v1::GoNativeInputProbe,
-) -> canterlot_proto::worker::v1::GoNativeInputReadinessReply {
+async fn probe_reply(f: &mut Fixture, probe: GoNativeInputProbe) -> GoNativeInputReadinessReply {
     use canterlot_proto::go_native_input_readiness as readiness;
 
     assert!(readiness::valid_probe(&probe));
     let before = f.supervisor.sj.next_seq();
     let received = f.supervisor.received_table();
+    let adapter_calls = f.effects.lock().unwrap().calls.clone();
     f.send(Down::GoNativeInputProbe(probe.clone())).await;
     f.supervisor.try_transmit().await.unwrap();
     assert_eq!(f.supervisor.sj.next_seq(), before);
     assert_eq!(f.supervisor.received_table(), received);
-    assert!(f.effects.lock().unwrap().transmit_calls.is_empty());
+    let state = f.effects.lock().unwrap();
+    assert!(state.transmit_calls.is_empty());
+    assert_eq!(state.calls, adapter_calls);
+    assert!(
+        !f.supervisor
+            .native_go
+            .has_frame(Uuid::parse_str(&probe.command_id).unwrap())
+    );
+    drop(state);
     assert_eq!(key_open_count(&f.key_watch), 0);
     let Some(up::Msg::GoNativeInputReadinessReply(reply)) =
         f.replies.try_recv().ok().and_then(|frame| frame.msg)
@@ -456,8 +472,6 @@ async fn probe_reply(
 
 #[tokio::test]
 async fn native_readiness_replies_ready_without_effects() {
-    use canterlot_proto::worker::v1::GoNativeInputReadinessStatus as Status;
-
     let mut f = readiness_fixture().await;
     let probe = input_probe(&f);
     let reply = probe_reply(&mut f, probe).await;
@@ -466,8 +480,6 @@ async fn native_readiness_replies_ready_without_effects() {
 
 #[tokio::test]
 async fn native_readiness_replies_busy_then_ready_after_idle() {
-    use canterlot_proto::worker::v1::GoNativeInputReadinessStatus as Status;
-
     let mut f = readiness_fixture().await;
     let turn = Uuid::now_v7();
     f.supervisor.active_turn = Some(turn);
@@ -490,6 +502,328 @@ async fn native_readiness_replies_busy_then_ready_after_idle() {
         probe_reply(&mut f, probe).await.status,
         Status::ProbeReady as i32
     );
+}
+
+#[tokio::test]
+async fn native_readiness_offer_is_exact_and_single_use_after_renewal() {
+    let mut f = readiness_fixture().await;
+    let probe = input_probe(&f);
+    let first = probe_reply(&mut f, probe.clone()).await;
+    let second = probe_reply(&mut f, probe.clone()).await;
+    assert_ne!(first.offer_id, second.offer_id);
+    assert!(
+        !f.supervisor
+            .consume_native_input_offer(f.conn_id, &probe, &first.offer_id)
+    );
+    let mismatches = [
+        GoNativeInputProbe {
+            request_id: Uuid::now_v7().to_string(),
+            ..probe.clone()
+        },
+        GoNativeInputProbe {
+            command_id: Uuid::now_v7().to_string(),
+            ..probe.clone()
+        },
+        GoNativeInputProbe {
+            execution_id: Uuid::now_v7().to_string(),
+            ..probe.clone()
+        },
+        GoNativeInputProbe {
+            execution_generation: probe.execution_generation + 1,
+            ..probe.clone()
+        },
+        GoNativeInputProbe {
+            dispatch_attempt: probe.dispatch_attempt + 1,
+            ..probe.clone()
+        },
+    ];
+    for mismatch in mismatches {
+        assert!(
+            !f.supervisor
+                .consume_native_input_offer(f.conn_id, &mismatch, &second.offer_id)
+        );
+    }
+    assert!(
+        !f.supervisor
+            .consume_native_input_offer(f.conn_id + 1, &probe, &second.offer_id)
+    );
+    let before = f.supervisor.sj.next_seq();
+    assert!(
+        f.supervisor
+            .consume_native_input_offer(f.conn_id, &probe, &second.offer_id)
+    );
+    assert!(
+        !f.supervisor
+            .consume_native_input_offer(f.conn_id, &probe, &second.offer_id)
+    );
+    assert_eq!(f.supervisor.sj.next_seq(), before);
+    assert!(f.effects.lock().unwrap().transmit_calls.is_empty());
+}
+
+#[tokio::test]
+async fn native_readiness_discards_malformed_and_replies_stale_to_foreign_scope() {
+    let mut f = readiness_fixture().await;
+    let probe = input_probe(&f);
+    let ready = probe_reply(&mut f, probe.clone()).await;
+    let before = f.supervisor.sj.next_seq();
+    let mut nested = f.input(&f.binding, false);
+    let command = nested.deliver.as_mut().unwrap().command.as_mut().unwrap();
+    command.command_id.clone_from(&probe.command_id);
+    f.send(Down::GoNativeInputDelivery(ipc::GoNativeInputDelivery {
+        correlation: Some(probe.clone()),
+        offer_id: ready.offer_id.clone(),
+        delivery: Some(nested),
+    }))
+    .await;
+    f.send(Down::GoNativeInputProbe(GoNativeInputProbe::default()))
+        .await;
+    assert!(f.replies.try_recv().is_err());
+    assert_eq!(f.supervisor.sj.next_seq(), before);
+    for foreign in [
+        GoNativeInputProbe {
+            execution_id: Uuid::now_v7().to_string(),
+            ..probe.clone()
+        },
+        GoNativeInputProbe {
+            execution_generation: probe.execution_generation + 1,
+            ..probe.clone()
+        },
+    ] {
+        let reply = probe_reply(&mut f, foreign).await;
+        assert_eq!(reply.status, Status::ProbeStale as i32);
+        assert!(reply.offer_id.is_empty());
+    }
+    assert!(
+        f.supervisor
+            .consume_native_input_offer(f.conn_id, &probe, &ready.offer_id)
+    );
+}
+
+#[tokio::test]
+async fn native_readiness_retires_offers_on_direct_replacement_and_eof() {
+    use canterlot_proto::go_native_input_readiness::CAPABILITY_GO_NATIVE_INPUT_READY_V1;
+
+    let mut f = readiness_fixture().await;
+    let probe = input_probe(&f);
+    let old_id = f.conn_id;
+    let initial = probe_reply(&mut f, probe.clone()).await;
+    let (_, dummy) = mpsc::channel(1);
+    let mut old_rx = std::mem::replace(&mut f.replies, dummy);
+    let attached = f.attach_next().await;
+    assert!(
+        attached
+            .ipc_capabilities
+            .iter()
+            .any(|cap| cap == CAPABILITY_GO_NATIVE_INPUT_READY_V1)
+    );
+    assert!(matches!(
+        f.replies.try_recv().unwrap().msg,
+        Some(up::Msg::CliStarted(_))
+    ));
+    assert!(
+        !f.supervisor
+            .consume_native_input_offer(f.conn_id, &probe, &initial.offer_id)
+    );
+    assert!(
+        !f.supervisor
+            .consume_native_input_offer(old_id, &probe, &initial.offer_id)
+    );
+    f.supervisor
+        .on_control(Control::Message(
+            old_id,
+            ControlToSupervisor {
+                msg: Some(Down::GoNativeInputProbe(probe.clone())),
+            },
+        ))
+        .await
+        .unwrap();
+    assert!(old_rx.try_recv().is_err());
+    assert!(f.replies.try_recv().is_err());
+
+    let current = probe_reply(&mut f, probe.clone()).await;
+    assert_ne!(initial.offer_id, current.offer_id);
+    f.supervisor
+        .on_control(Control::Closed(old_id))
+        .await
+        .unwrap();
+    assert!(
+        !f.supervisor
+            .consume_native_input_offer(old_id, &probe, &current.offer_id)
+    );
+    assert!(
+        f.supervisor
+            .consume_native_input_offer(f.conn_id, &probe, &current.offer_id)
+    );
+    let last = probe_reply(&mut f, probe.clone()).await;
+    f.supervisor
+        .on_control(Control::Closed(f.conn_id))
+        .await
+        .unwrap();
+    assert!(
+        !f.supervisor
+            .consume_native_input_offer(f.conn_id, &probe, &last.offer_id)
+    );
+}
+
+#[tokio::test]
+async fn native_readiness_retires_offer_across_busy_aba_and_control() {
+    let mut f = readiness_fixture().await;
+    let probe = input_probe(&f);
+    let old = probe_reply(&mut f, probe.clone()).await;
+    for phase in [Phase::Generating, Phase::AwaitingInput] {
+        f.supervisor
+            .on_adapter_event(AdapterEvent::Phase {
+                phase,
+                tool_name: None,
+                summary: None,
+            })
+            .await
+            .unwrap();
+    }
+    assert!(
+        !f.supervisor
+            .consume_native_input_offer(f.conn_id, &probe, &old.offer_id)
+    );
+
+    let renewed = probe_reply(&mut f, probe.clone()).await;
+    assert_eq!(renewed.status, Status::ProbeReady as i32);
+    f.send(Down::Cancel(CancelInput {
+        target_command_id: probe.command_id.clone(),
+        target_dispatch_attempt: probe.dispatch_attempt,
+    }))
+    .await;
+    assert!(
+        !f.supervisor
+            .consume_native_input_offer(f.conn_id, &probe, &renewed.offer_id)
+    );
+    assert_eq!(
+        probe_reply(&mut f, probe).await.status,
+        Status::ProbeStale as i32
+    );
+
+    let probe = input_probe(&f);
+    let before_stop = probe_reply(&mut f, probe.clone()).await;
+    assert_eq!(before_stop.status, Status::ProbeReady as i32);
+    f.send(Down::Stop(ipc::StopRequest::default())).await;
+    assert!(
+        !f.supervisor
+            .consume_native_input_offer(f.conn_id, &probe, &before_stop.offer_id)
+    );
+    assert_eq!(
+        probe_reply(&mut f, probe).await.status,
+        Status::ProbeBusy as i32
+    );
+}
+
+#[tokio::test]
+async fn native_readiness_requires_a_live_cli_and_no_switch() {
+    let mut f = readiness_fixture().await;
+    let probe = input_probe(&f);
+    f.supervisor.native_go.switching = Some((Uuid::now_v7(), 1));
+    assert_eq!(
+        probe_reply(&mut f, probe.clone()).await.status,
+        Status::ProbeBusy as i32
+    );
+    f.supervisor.native_go.switching = None;
+    let ready = probe_reply(&mut f, probe.clone()).await;
+    assert_eq!(ready.status, Status::ProbeReady as i32);
+    f.supervisor.started.as_mut().unwrap().start_ticks += 1;
+    assert!(
+        !f.supervisor
+            .consume_native_input_offer(f.conn_id, &probe, &ready.offer_id)
+    );
+    assert_eq!(
+        probe_reply(&mut f, probe).await.status,
+        Status::ProbeBusy as i32
+    );
+}
+
+#[tokio::test]
+async fn native_readiness_retires_offers_on_compaction_recovery_and_exit() {
+    let mut f = readiness_fixture().await;
+    let probe = input_probe(&f);
+    let initial = probe_reply(&mut f, probe.clone()).await;
+    f.supervisor
+        .on_adapter_event(AdapterEvent::CompactionStarted { manual: false })
+        .await
+        .unwrap();
+    assert_eq!(
+        probe_reply(&mut f, probe.clone()).await.status,
+        Status::ProbeBusy as i32
+    );
+    f.supervisor
+        .on_adapter_event(AdapterEvent::CompactionFinished {
+            manual: false,
+            ok: true,
+            pre_tokens: 10,
+            post_tokens: 5,
+        })
+        .await
+        .unwrap();
+    assert!(
+        !f.supervisor
+            .consume_native_input_offer(f.conn_id, &probe, &initial.offer_id)
+    );
+
+    let next = probe_reply(&mut f, probe.clone()).await;
+    assert_eq!(next.status, Status::ProbeReady as i32);
+    f.supervisor
+        .on_adapter_event(AdapterEvent::SessionStuck)
+        .await
+        .unwrap();
+    assert!(
+        !f.supervisor
+            .consume_native_input_offer(f.conn_id, &probe, &next.offer_id)
+    );
+    assert_eq!(
+        probe_reply(&mut f, probe.clone()).await.status,
+        Status::ProbeBusy as i32
+    );
+    f.supervisor
+        .on_adapter_event(AdapterEvent::Phase {
+            phase: Phase::AwaitingInput,
+            tool_name: None,
+            summary: None,
+        })
+        .await
+        .unwrap();
+    let recovered = probe_reply(&mut f, probe.clone()).await;
+    assert_eq!(recovered.status, Status::ProbeReady as i32);
+
+    f.supervisor
+        .on_adapter_event(AdapterEvent::ProcessExited {
+            code: Some(0),
+            signal: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        !f.supervisor
+            .consume_native_input_offer(f.conn_id, &probe, &recovered.offer_id)
+    );
+    assert_eq!(
+        probe_reply(&mut f, probe).await.status,
+        Status::ProbeBusy as i32
+    );
+}
+
+#[tokio::test]
+async fn native_readiness_does_not_upgrade_an_old_attachment() {
+    let mut f = readiness_fixture().await;
+    let release = f.supervisor.release;
+    f.supervisor.release = ReleaseGates::RELEASE;
+    let old = f.attach_next().await;
+    assert!(!old.ipc_capabilities.iter().any(|cap| {
+        cap == canterlot_proto::go_native_input_readiness::CAPABILITY_GO_NATIVE_INPUT_READY_V1
+    }));
+    assert!(matches!(
+        f.replies.try_recv().unwrap().msg,
+        Some(up::Msg::CliStarted(_))
+    ));
+    f.supervisor.release = release;
+    let probe = input_probe(&f);
+    f.send(Down::GoNativeInputProbe(probe)).await;
+    assert!(f.replies.try_recv().is_err());
 }
 
 #[tokio::test]
