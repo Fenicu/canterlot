@@ -71,6 +71,8 @@ mod limits_absent;
 mod limits_fable;
 #[path = "it/limits_forecast.rs"]
 mod limits_forecast;
+#[path = "it/limits_go_history.rs"]
+mod limits_go_history;
 #[path = "it/limits_go_read.rs"]
 mod limits_go_read;
 #[path = "it/limits_kimi.rs"]
