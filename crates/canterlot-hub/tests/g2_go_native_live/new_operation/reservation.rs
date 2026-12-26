@@ -1553,26 +1553,65 @@ async fn exclusion_v1_chat_first_refuses_native_start_after_lock_wait() {
     let pool = testkit::db().await;
     let (f, binding) = named_fixture(pool).await;
     let (conversation, execution) = target(&f, &binding).await;
-    let mut tx = f.pool.begin().await.unwrap();
+    let mut holder_tx = f.pool.begin().await.unwrap();
+    let mut waiter_tx = f.pool.begin().await.unwrap();
+    let mut observer = f.pool.acquire().await.unwrap();
     let holder = sqlx::query_scalar("select pg_backend_pid()")
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut *holder_tx)
         .await
         .unwrap();
-    write_v1_chat(&mut tx, conversation, &binding)
+    let waiter = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *waiter_tx)
+        .await
+        .unwrap();
+    write_v1_chat(&mut holder_tx, conversation, &binding)
         .await
         .unwrap();
     let command = start_command(conversation, execution, &binding, "");
-    let waiting = async {
-        let mut tx = f.pool.begin().await.unwrap();
-        let decision = reserve(&f, &mut tx, conversation, Uuid::now_v7(), &command).await;
-        tx.commit().await.unwrap();
-        decision
+    let waiting = reserve(&f, &mut waiter_tx, conversation, Uuid::now_v7(), &command);
+    tokio::pin!(waiting);
+    let mut last = None;
+    let lock = tokio::select! {
+        decision = &mut waiting => {
+            panic!("native reservation completed before the conversation lock was observed (reserved={})",
+                decision.is_some());
+        }
+        lock = observe_backend(async || {
+            // Снимок активности читается отдельным запросом вне транзакций участников.
+            // Текст запроса используется только для метки этапа.
+            let observed: (Vec<i32>, String, Option<String>, Option<String>) = sqlx::query_as(
+                "with blockers as materialized (select pg_blocking_pids($1) as pids)
+                 select pids,
+                   case when query like 'select id from conversations%for no key update'
+                          then 'conversation'
+                        when query like 'select not closed from queue_state%for update'
+                          then 'queue'
+                        when query like 'select pg_advisory_xact_lock%' then 'advisory'
+                        else 'other' end,
+                   wait_event_type, wait_event
+                 from blockers cross join pg_stat_activity
+                 where pid=$1 and datname=current_database()",
+            )
+            .bind(waiter)
+            .fetch_one(&mut *observer)
+            .await
+            .unwrap();
+            let blocked = !observed.0.is_empty();
+            last = Some(observed);
+            blocked.then_some(())
+        }) => lock,
     };
-    let release = async {
-        wait_blocking_query(&f.pool, holder, "select id from conversations%").await;
-        tx.commit().await.unwrap();
-    };
-    let (decision, ()) = tokio::join!(waiting, release);
+    assert!(
+        lock.is_some(),
+        "waiter {waiter} never blocked; holder {holder}; last observation {last:?}"
+    );
+    let (blockers, stage, event_type, event) = last.unwrap();
+    assert!(
+        blockers == [holder] && stage == "conversation" && event_type.as_deref() == Some("Lock"),
+        "waiter {waiter} reached an unexpected lock: stage={stage}, event={event_type:?}/{event:?}, blockers={blockers:?}, expected holder={holder}"
+    );
+    holder_tx.commit().await.unwrap();
+    let decision = waiting.await;
     assert!(decision.is_none());
 }
 

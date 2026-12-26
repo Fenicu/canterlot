@@ -407,25 +407,32 @@ fn start_non_ready_writer(mut peer: Peer) -> tokio::task::JoinHandle<()> {
 }
 
 async fn wait_blocking_query(pool: &PgPool, holder: i32, prefix: &str) -> i32 {
+    observe_backend(async || {
+        sqlx::query_scalar(
+            "select pid from pg_stat_activity where datname=current_database()
+                  and $1=any(pg_blocking_pids(pid)) and query like $2 limit 1",
+        )
+        .bind(holder)
+        .bind(prefix)
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+    })
+    .await
+    .expect("backend must reach the expected lock")
+}
+
+async fn observe_backend<T>(mut observe: impl AsyncFnMut() -> Option<T>) -> Option<T> {
     timeout(WAIT, async {
         loop {
-            let waiter = sqlx::query_scalar(
-                "select pid from pg_stat_activity where datname=current_database()
-                  and $1=any(pg_blocking_pids(pid)) and query like $2 limit 1",
-            )
-            .bind(holder)
-            .bind(prefix)
-            .fetch_optional(pool)
-            .await
-            .unwrap();
-            if let Some(waiter) = waiter {
-                return waiter;
+            if let Some(observation) = observe().await {
+                return observation;
             }
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("backend must reach the expected lock")
+    .ok()
 }
 
 async fn sibling(f: &Fixture) -> (NewMachine, Peer) {
