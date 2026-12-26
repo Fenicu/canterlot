@@ -20,7 +20,8 @@ pub(crate) async fn archive_purged_workload_in_tx(
     sqlx::query(
         "with unresolved as (
             select a.subscription, a.account,
-                   coalesce(n.source_profile_id,b.profile_id) as source_profile_id
+                   coalesce(n.source_profile_id,b.profile_id) as source_profile_id,
+                   a.confirmed_source_pin_id, a.through_pin_id
               from quota_turn_assignments a
               join commands c on c.id=a.turn_id
               join queue_state q on q.conversation_id=a.conversation_id
@@ -85,10 +86,14 @@ pub(crate) async fn archive_purged_workload_in_tx(
              order by a.turn_id for update of a
          )
          insert into go_purged_paid_workload
-            (owner_id, subscription, account, source_profile_id, unresolved_paid)
-         select $2, subscription, account, source_profile_id, count(*)
-           from unresolved group by subscription, account, source_profile_id
-         on conflict (owner_id, subscription, account, source_profile_id)
+            (owner_id, subscription, account, source_profile_id,
+             confirmed_source_pin_id, through_pin_id, unresolved_paid)
+         select $2, subscription, account, source_profile_id,
+                confirmed_source_pin_id, through_pin_id, count(*)
+           from unresolved
+          group by subscription, account, source_profile_id, confirmed_source_pin_id, through_pin_id
+         on conflict (owner_id, subscription, account, source_profile_id,
+                      confirmed_source_pin_id, through_pin_id)
          do update set unresolved_paid=go_purged_paid_workload.unresolved_paid
                                       + excluded.unresolved_paid",
     )

@@ -102,6 +102,8 @@ struct TurnRow {
     completion_profile_id: Option<Uuid>,
     completion_activation_epoch: Option<Uuid>,
     completion_restore_generation: Option<Uuid>,
+    confirmed_source_pin_id: Option<i64>,
+    through_pin_id: Option<i64>,
     registered_at: DateTime<Utc>,
     transmission_started_at: Option<DateTime<Utc>>,
     completed_at: Option<DateTime<Utc>>,
@@ -864,6 +866,8 @@ async fn complete_turn_with_source_in_tx(
         profile_id: row.completion_profile_id,
         activation_epoch: row.completion_activation_epoch,
         restore_generation: row.completion_restore_generation,
+        confirmed_source_pin_id: row.confirmed_source_pin_id,
+        through_pin_id: row.through_pin_id,
         synthetic,
     };
     let assignment = row.into_assignment()?;

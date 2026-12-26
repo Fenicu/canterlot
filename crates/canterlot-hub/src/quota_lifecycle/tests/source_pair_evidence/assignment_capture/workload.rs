@@ -177,6 +177,9 @@ async fn workload_poll_order(pool: PgPool, reverse: bool) -> TestResult {
             .sum::<i64>(),
         2
     );
+    fixture.purge_turn(&a1, "private-cohort-a1").await?;
+    fixture.purge_turn(&a2, "private-cohort-a2").await?;
+    assert!(fixture.archived().await?.is_empty());
     record_poll_snapshot(&fixture.pool, &spec, fixture.restore, &poll).await?;
     let mut conn = fixture.pool.acquire().await?;
     assert!(
@@ -212,6 +215,10 @@ async fn workload_purge_groups_equal_assignment_cutoffs() -> TestResult {
     assert_eq!(profile, Some(a.source.profile_id));
     assert_ne!(first, second);
     assert_eq!(fixture.saved(&a2).await?, fixture.saved(&a3).await?);
+    let mut tx = crate::db::begin(&fixture.pool).await?;
+    quota_turns::archive_purged_workload_in_tx(&mut tx, fixture.owner, a2.conversation_id).await?;
+    tx.rollback().await?;
+    assert!(fixture.archived().await?.is_empty());
     fixture.purge_turn(&a2, "private-archive-a2").await?;
     assert!(matches!(
         fixture.settle(&a2, true).await?,
@@ -230,6 +237,229 @@ async fn workload_purge_groups_equal_assignment_cutoffs() -> TestResult {
             (a.source.profile_id, pin, second, 2)
         ],
         "the archive groups by the original assignment cutoff"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn workload_poll_updates_each_cutoff_after_failure_and_rotation() -> TestResult {
+    let pool = crate::testkit::db().await;
+    let (fixture, mut a, b) = workload_fixture(pool).await?;
+    let before = fixture.workload_turn(&a, "private-cutoff-before").await?;
+    let after_one = fixture
+        .workload_turn(&a, "private-cutoff-after-one")
+        .await?;
+    let (_, pin, first) = fixture.saved(&before).await?.unwrap();
+    fixture.confirm(&b, false, true).await?;
+    let after_two = fixture
+        .workload_turn(&a, "private-cutoff-after-two")
+        .await?;
+    let after_three = fixture
+        .workload_turn(&a, "private-cutoff-after-three")
+        .await?;
+    let (_, _, second) = fixture.saved(&after_two).await?.unwrap();
+    let unknown = fixture.workload_turn(&a, "private-cutoff-unknown").await?;
+    // Назначение прежней версии с тем же известным источником завершения.
+    sqlx::query(
+        "update quota_turn_assignments set confirmed_source_pin_id=null, through_pin_id=null
+          where turn_id=$1",
+    )
+    .bind(unknown.turn_id)
+    .execute(&fixture.pool)
+    .await?;
+    for turn in [&before, &unknown] {
+        assert!(fixture.settle(turn, true).await?.advanced_completion());
+    }
+    let initial = fixture.completed().await?;
+    assert_eq!(
+        initial,
+        [
+            (a.source.profile_id, pin, first, 1, 1),
+            (a.source.profile_id, None, None, 1, 2),
+        ]
+    );
+
+    let failure = fixture.workload_poll(&a, 20).await?;
+    record_failed_poll(
+        &fixture.pool,
+        &PollFailureSpec {
+            owner: failure.owner,
+            machine: failure.machine,
+            account: failure.account,
+            started_at: failure.started_at,
+            deadline: failure.deadline,
+            received_at: failure.received_at,
+            next_due_at: failure.next_due_at,
+        },
+    )
+    .await?;
+    assert_eq!(fixture.completed().await?, initial);
+    let unrelated = fixture.workload_poll(&b, 30).await?;
+    publish_poll_snapshot_with_restore(&fixture.pool, &unrelated, fixture.restore).await?;
+    assert_eq!(fixture.completed().await?, initial);
+
+    a.source.binding_revision = Uuid::now_v7();
+    fixture.report(&a, true).await?;
+    let spec = fixture.workload_poll(&a, 40).await?;
+    let poll = start_poll_snapshot(&fixture.pool, &spec, fixture.restore).await?;
+    assert_eq!(poll.request.binding_revision, a.source.binding_revision);
+    assert_eq!(poll.completion_boundary, 2);
+    for turn in [&after_two, &after_one, &after_three] {
+        assert!(fixture.settle(turn, true).await?.advanced_completion());
+    }
+    record_poll_snapshot(&fixture.pool, &spec, fixture.restore, &poll).await?;
+    assert_eq!(
+        fixture.completed().await?,
+        [
+            (a.source.profile_id, pin, second, 2, 3),
+            (a.source.profile_id, pin, first, 1, 4),
+        ]
+    );
+    let next = fixture.workload_poll(&a, 50).await?;
+    publish_poll_snapshot_with_restore(&fixture.pool, &next, fixture.restore).await?;
+    assert!(fixture.completed().await?.is_empty());
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+async fn workload_cohort_upgrade_preserves_populated_counters(pool: PgPool) -> TestResult {
+    let through = |version| sqlx::migrate::Migrator {
+        migrations: crate::db::MIGRATOR
+            .iter()
+            .filter(|migration| migration.version <= version)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into(),
+        ..sqlx::migrate::Migrator::DEFAULT
+    };
+    let old = through(227);
+    old.run(&pool).await?;
+    let fixture = Fixture::new(pool).await?;
+    let a = fixture.endpoint("go-alpha").await?;
+    let b = fixture.endpoint("go-beta").await?;
+    let owner = fixture.owner;
+    let profile = a.source.profile_id;
+    let legacy = "go-legacy";
+    let mut tx = crate::db::begin(&fixture.pool).await?;
+    go_usage::set_poll_source_in_tx(&mut tx, owner, legacy, a.source, at(0)).await?;
+    tx.commit().await?;
+    sqlx::query(
+        "update go_usage_poll_state set completion_seq=9, covered_completion_seq=2
+          where owner_id=$1 and account=$2",
+    )
+    .bind(owner)
+    .bind(legacy)
+    .execute(&fixture.pool)
+    .await?;
+    let spec = PollSnapshotSpec {
+        owner,
+        machine: a.source.machine_id,
+        account: legacy,
+        set_source: None,
+        started_at: at(20),
+        deadline: at(80),
+        fetched_at: at(21),
+        received_at: at(22),
+        next_due_at: at(23),
+        resets: [at(10_000), at(300_000), at(1_000_000)],
+        percents: [32, 42, 22],
+        statuses: [WindowStatus::Ok; 3],
+    };
+    let poll = start_poll_snapshot(&fixture.pool, &spec, fixture.restore).await?;
+    assert_eq!(poll.completion_boundary, 9);
+    sqlx::query(
+        "update go_usage_poll_state set completion_seq=12 where owner_id=$1 and account=$2",
+    )
+    .bind(owner)
+    .bind(legacy)
+    .execute(&fixture.pool)
+    .await?;
+    sqlx::query(
+        "insert into go_completed_paid_workload
+           (owner_id,provider,account,source_machine_id,source_profile_id,activation_epoch,
+            restore_generation,outstanding_paid,earliest_seq,post_attempt,post_paid,post_earliest_seq)
+         values ($1,'opencode',$2,$3,$4,gen_random_uuid(),$5,6,3,$6,2,10),
+                ($1,'opencode',$2,null,null,null,null,4,4,$6,1,12)",
+    )
+    .bind(owner)
+    .bind(legacy)
+    .bind(a.source.machine_id)
+    .bind(profile)
+    .bind(fixture.restore)
+    .bind(i64::try_from(poll.request.attempt)?)
+    .execute(&fixture.pool)
+    .await?;
+    sqlx::query(
+        "insert into go_purged_paid_workload
+           (owner_id,subscription,account,source_profile_id,unresolved_paid)
+         values($1,'opencode',$2,$3,5),($1,'opencode',$2,null,7)",
+    )
+    .bind(owner)
+    .bind(a.account)
+    .bind(profile)
+    .execute(&fixture.pool)
+    .await?;
+
+    async fn stored(pool: &PgPool) -> ValueResult<serde_json::Value> {
+        Ok(sqlx::query_scalar(
+            "select jsonb_build_array(
+                  (select jsonb_agg(to_jsonb(w) order by earliest_seq)
+                     from go_completed_paid_workload w),
+                  (select jsonb_agg(to_jsonb(w) order by unresolved_paid)
+                     from go_purged_paid_workload w),
+                  (select jsonb_agg(to_jsonb(p) order by account) from go_usage_poll_state p)
+                )",
+        )
+        .fetch_one(pool)
+        .await?)
+    }
+    let mut expected = stored(&fixture.pool).await?;
+    for table in [0, 1] {
+        for row in expected[table].as_array_mut().expect("populated workload") {
+            row["confirmed_source_pin_id"] = serde_json::Value::Null;
+            row["through_pin_id"] = serde_json::Value::Null;
+        }
+    }
+
+    through(228).run(&fixture.pool).await?;
+    assert_eq!(stored(&fixture.pool).await?, expected);
+    assert_eq!(
+        crate::db::schema_newer_than(&fixture.pool, &old).await?,
+        Some(crate::db::SchemaNewer { from: 228, to: 227 })
+    );
+    assert!(matches!(
+        old.run(&fixture.pool).await,
+        Err(sqlx::migrate::MigrateError::VersionMissing(228))
+    ));
+
+    fixture.prepare(&a).await?;
+    fixture.prepare(&b).await?;
+    fixture.confirm(&a, false, true).await?;
+    let before = fixture.workload_turn(&a, "private-upgrade-before").await?;
+    fixture.confirm(&b, false, true).await?;
+    let after = fixture.workload_turn(&a, "private-upgrade-after").await?;
+    let (_, pin, first) = fixture.saved(&before).await?.unwrap();
+    let (_, _, second) = fixture.saved(&after).await?.unwrap();
+    fixture
+        .purge_turn(&before, "private-upgrade-before")
+        .await?;
+    fixture.purge_turn(&after, "private-upgrade-after").await?;
+    let counts: Vec<(Option<Uuid>, Option<i64>, Option<i64>, i64)> = sqlx::query_as(
+        "select source_profile_id, confirmed_source_pin_id, through_pin_id, unresolved_paid
+           from go_purged_paid_workload where owner_id=$1
+          order by through_pin_id nulls last, unresolved_paid",
+    )
+    .bind(owner)
+    .fetch_all(&fixture.pool)
+    .await?;
+    assert_eq!(
+        counts,
+        [
+            (Some(profile), pin, first, 1),
+            (Some(profile), pin, second, 1),
+            (Some(profile), None, None, 5),
+            (None, None, None, 7),
+        ]
     );
     Ok(())
 }
