@@ -9127,6 +9127,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn g2_396_actor_replay_cannot_authorize_pending_or_ambiguous_compact() {
+        use canterlot_proto::worker::v1::{CompactSession, GoNativeCompact};
+
+        let (_root, thread, manager, _relay) = catalog_environment().await;
+        let mut compact = native_route_command(&Uuid::now_v7().to_string(), Uuid::now_v7(), 1);
+        let Some(Kind::GoNativeStart(start)) = compact.kind.take() else {
+            unreachable!()
+        };
+        let binding = start.binding.unwrap();
+        let generation = binding.restore_generation.parse().unwrap();
+        compact.kind = Some(Kind::GoNativeCompact(GoNativeCompact {
+            binding: Some(binding),
+            compact: Some(CompactSession {}),
+        }));
+        let command = compact.clone();
+        let (admission, pending) = thread
+            .client()
+            .call(move |slot| {
+                let store = open(slot)?;
+                store.set_restore_generation(generation)?;
+                let admission = store
+                    .activate_native_go_local_opt_in(
+                        crate::store::NativeGoLocalOptInAuthorized::for_test(),
+                    )?
+                    .admission()
+                    .unwrap();
+                assert!(matches!(
+                    store.accept_native_command_authorized(&command, admission, false)?,
+                    crate::store::Accept::Stored { .. }
+                ));
+                Ok((
+                    admission,
+                    store.inbox_command(&command.command_id, 1)?.unwrap(),
+                ))
+            })
+            .await
+            .unwrap();
+        let connection = Uuid::now_v7();
+        let original = manager.native_hub_link(connection, Some(admission));
+        let ordinary_pending = manager
+            .shared
+            .execution_replay_message(pending.clone())
+            .is_some();
+        let command = compact.clone();
+        thread
+            .client()
+            .call(move |slot| {
+                assert!(matches!(
+                    open(slot)?.reserve_native_handoff(&command, admission)?,
+                    Some(crate::store::NativeHandoffReservation::New)
+                ));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        drop(original);
+        let replacement = manager.native_hub_link(connection, Some(admission));
+        let ambiguous_pending = manager
+            .shared
+            .execution_replay_message(pending.clone())
+            .is_some();
+        let command = compact.clone();
+        let remaining = thread
+            .client()
+            .call(move |slot| {
+                Ok(open(slot)?.inbox_command(&command.command_id, command.dispatch_attempt)?)
+            })
+            .await
+            .unwrap();
+        drop(replacement);
+        manager.shutdown().await;
+        thread.close().await.unwrap();
+
+        assert_eq!(remaining, Some(compact));
+        assert_eq!((ordinary_pending, ambiguous_pending), (false, false));
+    }
+
+    #[tokio::test]
     async fn g2_313_startup_settles_spawning_and_leaves_other_native_starts_for_handshake() {
         use crate::store::NativeGoLocalOptInAuthorized;
 

@@ -6,6 +6,7 @@ use crate::{
 use canterlot_proto::{
     go_native_execution::{CAPABILITY_GO_NATIVE_EXECUTION_V1 as CAP, valid_command},
     release::ReleaseGates,
+    worker::ipc::OwnershipPhase,
     worker::v1::{
         CancelInput, Command, ControlDown, GoNativeStart, Instructions, NativeGoCommandOutcome,
         NativeGoCommandOutcomeKind as Outcome, StartExecution, StopExecution, StreamKind,
@@ -17,7 +18,13 @@ use canterlot_worker::{
     session::{SessionState, Worker, WorkerError},
     store::WorkerStore,
 };
-use tokio::{sync::watch, task::JoinHandle, time::timeout};
+use rustix::process::{Pid, PidfdFlags, pidfd_open};
+use tokio::{
+    io::{Interest, unix::AsyncFd},
+    sync::watch,
+    task::JoinHandle,
+    time::timeout,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Case {
@@ -156,7 +163,17 @@ fn native_launches(log: &Path) -> Vec<Value> {
         .collect()
 }
 
-async fn stop_execution(hub: &mut ProtocolHub, start: &Command) {
+async fn stop_execution(hub: &mut ProtocolHub, start: &Command, guard: &ProcessGuard) {
+    let members = guard.members();
+    let [(pid, _)] = members.as_slice() else {
+        panic!("expected one synthetic supervisor: {members:?}");
+    };
+    let pid = Pid::from_raw(i32::try_from(*pid).unwrap()).unwrap();
+    let exit = AsyncFd::with_interest(
+        pidfd_open(pid, PidfdFlags::empty()).unwrap(),
+        Interest::READABLE,
+    )
+    .unwrap();
     send(
         hub,
         Command {
@@ -176,6 +193,26 @@ async fn stop_execution(hub: &mut ProtocolHub, start: &Command) {
     )
     .await
     .expect("ordinary Stop closed the synthetic execution journal");
+    let _ready = timeout(WAIT, exit.readable()).await.unwrap().unwrap();
+}
+
+fn assert_pending_unowned(store: &WorkerStore, command: &Command) {
+    let receipt = store.command_state(&command.command_id).unwrap().unwrap();
+    assert_eq!(receipt.attempt, command.dispatch_attempt);
+    assert!(!receipt.terminal && !receipt.transmitted);
+    assert_eq!(
+        store
+            .inbox_command(&command.command_id, command.dispatch_attempt)
+            .unwrap()
+            .as_ref(),
+        Some(command)
+    );
+    assert!(
+        store
+            .ownership()
+            .get(command.execution_id.parse().unwrap())
+            .is_none()
+    );
 }
 
 async fn exercise(case: Case) {
@@ -204,7 +241,7 @@ async fn exercise(case: Case) {
     let execution_id = Uuid::now_v7();
     let start = Command {
         command_id: Uuid::now_v7().to_string(),
-        dispatch_attempt: 1,
+        dispatch_attempt: 2,
         execution_id: execution_id.to_string(),
         execution_generation: 1,
         kind: Some(Kind::GoNativeStart(GoNativeStart {
@@ -253,8 +290,7 @@ async fn exercise(case: Case) {
         worker.shutdown().await;
         {
             let store = WorkerStore::open(&hub.config.data_dir).unwrap();
-            assert!(store.stored_commands().unwrap().contains(&start));
-            assert!(store.ownership().get(execution_id).is_none());
+            assert_pending_unowned(&store, &start);
         }
         assert!(native_launches(&log).is_empty());
         assert!(guard.members().is_empty());
@@ -265,23 +301,29 @@ async fn exercise(case: Case) {
         worker = RunningWorker::start(&hub, &runtime);
         let replacement = worker.live(&mut hub).await;
         assert_ne!(replacement, original);
+        routing_fence(&mut hub).await;
         if case == Case::IdenticalResend {
-            routing_fence(&mut hub).await;
-            // Первый повтор на новом соединении тоже встретил занятый профиль.
             drop(busy.take());
+            let mut stale = start.clone();
+            stale.dispatch_attempt -= 1;
+            send(&hub, stale.clone()).await;
+            assert_eq!(outcome(&mut hub, &stale).await.kind, Outcome::Stale as i32);
+            let mut conflict = start.clone();
+            let Some(Kind::GoNativeStart(operation)) = &mut conflict.kind else {
+                unreachable!()
+            };
+            operation.start.as_mut().unwrap().conversation_id = Uuid::now_v7().to_string();
+            send(&hub, conflict.clone()).await;
+            assert_eq!(
+                outcome(&mut hub, &conflict).await.kind,
+                Outcome::Collision as i32
+            );
+            routing_fence(&mut hub).await;
             send(&hub, start.clone()).await;
             let duplicate = outcome(&mut hub, &start).await;
             assert_eq!(duplicate.kind, Outcome::Duplicate as i32, "{duplicate:?}");
             assert_eq!(duplicate.connection_id, replacement);
             routing_fence(&mut hub).await;
-            worker.shutdown().await;
-            let store = WorkerStore::open(&hub.config.data_dir).unwrap();
-            assert!(store.stored_commands().unwrap().contains(&start));
-            assert!(store.ownership().get(execution_id).is_none());
-            assert!(native_launches(&log).is_empty());
-            assert!(guard.members().is_empty());
-            local.assert_no_key_opens();
-            return;
         }
     }
 
@@ -300,25 +342,36 @@ async fn exercise(case: Case) {
     )
     .await;
     if observed.is_ok() {
-        stop_execution(&mut hub, &start).await;
+        stop_execution(&mut hub, &start, &guard).await;
+        send(&hub, start.clone()).await;
+        assert_eq!(
+            outcome(&mut hub, &start).await.kind,
+            Outcome::Duplicate as i32
+        );
+        routing_fence(&mut hub).await;
     }
     worker.shutdown().await;
     local.assert_no_key_opens();
     let launches = native_launches(&log);
+    let store = WorkerStore::open(&hub.config.data_dir).unwrap();
+    if observed.is_ok() {
+        assert_eq!(
+            store.ownership().get(execution_id).unwrap().phase,
+            OwnershipPhase::Released as i32
+        );
+    }
+    assert!(guard.members().is_empty());
 
     match case {
-        Case::Authorized => {
-            observed.expect("fresh explicit admission must start Pi");
+        Case::Authorized | Case::IdenticalResend => {
+            observed.expect("explicit pending envelope must start Pi");
             assert_eq!(launches.len(), 1);
             assert_receiver(&launches[0]);
         }
-        Case::Withheld => assert_eq!(
-            launches.len(),
-            0,
-            "a newly negotiated link launched synthetic Pi for an unissued stored Start without a fresh reissue (running={}, Stop verified if running)",
-            observed.is_ok()
-        ),
-        Case::IdenticalResend => unreachable!(),
+        Case::Withheld => {
+            assert_pending_unowned(&store, &start);
+            assert!(launches.is_empty());
+        }
     }
 }
 
@@ -333,6 +386,6 @@ async fn g2_371_reconnect_without_reissue_must_not_launch_unissued_start() {
 }
 
 #[tokio::test]
-async fn g2_371_identical_reissue_after_deferred_replay_returns_only_duplicate() {
+async fn g2_396_identical_reissue_after_withholding_stays_duplicate_and_launches_once() {
     exercise(Case::IdenticalResend).await;
 }
