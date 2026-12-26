@@ -1065,7 +1065,6 @@ async fn stale_drain_writer_cannot_replace_current_challenge() -> TestResult {
         pool.clone(),
         TestHubOptions {
             timers: HubTimers {
-                unavailable_after: Duration::ZERO,
                 dispatch_sweep: Duration::from_secs(3600),
                 ..HubTimers::default()
             },
@@ -1087,7 +1086,10 @@ async fn stale_drain_writer_cannot_replace_current_challenge() -> TestResult {
     let (mut old, _) = connect(&hub, &machine, connection, journal, &caps).await;
     let paused = hub.faults.pause_next(Point::BeforeGoLegacyDrainSync);
     announce_legacy_account(&old, "owner").await;
-    let release = timeout(WAIT, paused).await??;
+    let release = timeout(WAIT, paused)
+        .await
+        .expect("old stream reached drain barrier")?;
+    hub.registry.expire_control_for_tests(machine.machine_id);
     let (mut current, _) = connect(&hub, &machine, connection, journal, &caps).await;
     announce_legacy_account(&current, "owner").await;
     let current_id = loop {
@@ -1098,7 +1100,10 @@ async fn stale_drain_writer_cannot_replace_current_challenge() -> TestResult {
     release
         .send(())
         .expect("old stream is still inside drain sync");
-    while let Ok(Some(message)) = timeout(WAIT, old.stream.message()).await? {
+    while let Ok(Some(message)) = timeout(WAIT, old.stream.message())
+        .await
+        .expect("stale stream finished after releasing its drain barrier")
+    {
         assert!(
             !matches!(message.msg, Some(control_down::Msg::GoLegacyDrain(_))),
             "a replaced stream created a drain request"

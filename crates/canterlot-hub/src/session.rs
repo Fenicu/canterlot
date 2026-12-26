@@ -1934,6 +1934,15 @@ impl Registry {
         }
     }
 
+    #[cfg(feature = "testkit")]
+    pub fn expire_control_for_tests(&self, machine_id: Uuid) {
+        let mut entries = self.entries.lock().expect("session registry lock");
+        let entry = entries
+            .get_mut(&machine_id)
+            .expect("test control connection");
+        entry.info.last_heartbeat -= self.timers.unavailable_after;
+    }
+
     /// Тестовый шов: зарегистрировать машину с capabilities без полного handshake.
     #[cfg(feature = "testkit")]
     pub fn connect_for_tests(&self, machine_id: Uuid, capabilities: &[String]) -> TestLease {
