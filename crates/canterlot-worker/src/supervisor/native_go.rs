@@ -9,7 +9,10 @@ use canterlot_proto::{
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, path::Path, sync::Arc};
 
-use crate::{config::WorkerConfig, go_execution::acquire_local_native_execution_profile};
+use crate::{
+    config::{SecretConfig, WorkerConfig},
+    go_execution::acquire_local_native_execution_profile,
+};
 
 #[derive(Default)]
 pub(super) struct NativeGo {
@@ -74,7 +77,11 @@ impl Supervisor {
             opencode: None,
             pi: None,
             legacy_ignored: None,
-            secrets: Default::default(),
+            // Адаптеры не используют службу секретов воркера. Закрепляем путь
+            // за исполнением, чтобы конфиг не ссылался на общий каталог XDG.
+            secrets: SecretConfig {
+                base_dir: Some(self.exec_dir.join("unused-secrets")),
+            },
             memory: Default::default(),
             jobs: Default::default(),
             runners: Default::default(),
