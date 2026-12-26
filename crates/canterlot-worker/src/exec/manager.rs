@@ -4030,17 +4030,16 @@ impl Actor {
                     {
                         return Ok(());
                     }
-                    let native = store.native_input_receipt(command_id).is_some();
-                    let mut fact = fact;
-                    if native && let Body::CancelLost(ref mut refusal) = fact {
-                        refusal.reason = "too_late".into();
+                    // not_applicable не различает отказ в отмене и отказ в отзыве.
+                    // Для нативного ввода ждём типизированный итог или закрытие SJ.
+                    if store.native_input_receipt(command_id).is_some()
+                        && matches!(fact, Body::CancelLost(_))
+                    {
+                        return Ok(());
                     }
                     store.append_cj_fact(fact.clone())?;
-                    let refused = matches!(fact, Body::CancelLost(_));
                     store.settle_native_input_controls(&execution, generation, vec![fact])?;
-                    if !native || !refused {
-                        store.mark_terminal(command_id, *attempt)?;
-                    }
+                    store.mark_terminal(command_id, *attempt)?;
                     Ok(())
                 })
                 .await?;
