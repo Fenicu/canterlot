@@ -1,3 +1,5 @@
+mod review_535;
+
 use super::*;
 use crate::{
     attachments::{AttachmentSource, ChunkStream},
@@ -266,6 +268,15 @@ impl Fixture {
 
 async fn relink(actor: &mut Actor, journal: Uuid) -> UnixStream {
     let (worker, peer) = UnixStream::pair().unwrap();
+    attach_pair(actor, journal, worker, peer).await
+}
+
+async fn attach_pair(
+    actor: &mut Actor,
+    journal: Uuid,
+    worker: UnixStream,
+    peer: UnixStream,
+) -> UnixStream {
     worker.writable().await.unwrap();
     let (read, write) = worker.into_split();
     actor.relink(spawn::Linked {
