@@ -15,7 +15,7 @@ use canterlot_hub::{
     ingest::{Ingest, IngestError, IngestOutcome, JournalKind},
     limits::{self, DataConfidence, Observation, ObservationSource, Window},
     machine_info,
-    model::{ExecutionState, HoldReason},
+    model::{ExecutionState, HoldReason, PauseReason},
     outbox,
     quota_identity::{
         BindingAvailability, BindingIdentity, BindingKey, BindingTarget, ConflictReason,
@@ -3182,28 +3182,42 @@ async fn pi_text_stop_preserves_timed_shared_episode_without_numeric_usage(
             .fetch_one(&pool)
             .await?;
     assert_eq!(after_wake, (native_wake.1, native_wake.2));
-    let pi_holds: Json<Vec<HoldReason>> =
-        sqlx::query_scalar("select hold_reasons from queue_state where conversation_id=$1")
-            .bind(pi_conv)
-            .fetch_one(&pool)
-            .await?;
+    let (pi_pauses, pi_holds): (Json<Vec<PauseReason>>, Json<Vec<HoldReason>>) = sqlx::query_as(
+        "select pause_reasons,hold_reasons from queue_state where conversation_id=$1",
+    )
+    .bind(pi_conv)
+    .fetch_one(&pool)
+    .await?;
     assert!(
-        pi_holds.0.iter().any(|hold| matches!(
-            hold,
-            HoldReason::QuotaExhausted {
-                provider,
-                account,
-                window,
-                wake_at,
-                ..
-            } if provider == "codex"
-                && account == "work"
-                && window == "five_hour"
-                && wake_at.timestamp_millis() == t1.timestamp_millis()
-        )),
-        "Pi conversation gets its own hold with the shared reset: {:?}",
-        pi_holds.0
+        !pi_holds
+            .0
+            .iter()
+            .any(|hold| matches!(hold, HoldReason::QuotaExhausted { .. }))
     );
+    assert!(matches!(
+        pi_pauses.0.as_slice(),
+        [PauseReason::LimitReached {
+            provider: Some(provider), window: Some(window), resets_at: None, ..
+        }] if provider == "pi" && window == "five_hour"
+    ));
+    assert!(matches!(
+        crunch::resume_at_reset(
+            &pool,
+            owner,
+            pi_conv,
+            "arm-pi",
+            &LimitsConfig::default(),
+            now(),
+            Uuid::now_v7(),
+        )
+        .await,
+        Err(crunch::CrunchError::InvalidState)
+    ));
+    let continued =
+        delivery::control::continue_queue(&pool, owner, pi_conv, "continue-pi", Uuid::now_v7())
+            .await?;
+    assert_eq!(continued.removed, pi_pauses.0);
+    assert!(continued.remaining.is_empty());
     Ok(())
 }
 

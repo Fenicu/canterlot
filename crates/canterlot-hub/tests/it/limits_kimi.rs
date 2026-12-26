@@ -448,3 +448,200 @@ async fn history_and_refresh_take_subscriptions_from_the_registry() {
     }
     assert_eq!(polled, pairs(&[("claude", "owner"), ("kimi", "a-pi")]));
 }
+
+#[sqlx::test(migrations = false)]
+async fn kimi_receipts_upgrade_preserves_limits_and_rejects_downgrade(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use canterlot_hub::db::{MIGRATOR, SchemaNewer, schema_newer_than};
+    use chrono::DateTime;
+    use sqlx::migrate::{MigrateError, Migrator};
+
+    const KIMI_RECEIPTS: i64 = 232;
+    let through = |version| Migrator {
+        migrations: MIGRATOR
+            .iter()
+            .filter(|migration| migration.version <= version)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into(),
+        ..Migrator::DEFAULT
+    };
+    let previous = MIGRATOR
+        .iter()
+        .filter(|migration| migration.version < KIMI_RECEIPTS)
+        .map(|migration| migration.version)
+        .max()
+        .expect("predecessor of Kimi receipt migration");
+    let old = through(previous);
+    old.run(&pool).await?;
+
+    let seed = testkit::seed(&pool).await;
+    let at = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+    let reset = at + TimeDelta::days(1);
+    sqlx::query(
+        "insert into provider_limits
+           (provider,account,five_hour_used_permille,five_hour_resets_at,five_hour_observed_at,
+            monthly_used_permille,monthly_resets_at,monthly_observed_at,data_confidence,updated_at)
+         values ('kimi','owner',300,$1,$2,750,$1,$2,'exact',$2),
+                ('claude','owner',100,$1,$2,null,null,null,'exact',$2)",
+    )
+    .bind(reset)
+    .bind(at)
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "insert into limit_snapshots
+           (provider,account,window_kind,used_permille,resets_at,observed_at,received_at,source,machine_id)
+         values ('kimi','owner','five_hour',300,$1,$2,$2,'poll',$3),
+                ('kimi','owner','monthly',750,$1,$2,$2,'poll',$3)",
+    )
+    .bind(reset)
+    .bind(at)
+    .bind(seed.machine_id)
+    .execute(&pool)
+    .await?;
+    let before: Vec<Value> =
+        sqlx::query_scalar("select to_jsonb(p) from provider_limits p order by provider,account")
+            .fetch_all(&pool)
+            .await?;
+    let history_sql = "select to_jsonb(s) from limit_snapshots s order by id";
+    let history: Vec<Value> = sqlx::query_scalar(history_sql).fetch_all(&pool).await?;
+
+    through(KIMI_RECEIPTS).run(&pool).await?;
+    let after: Vec<Value> = sqlx::query_scalar(
+        "select to_jsonb(p) - 'kimi_five_hour_exact_poll_written_at'
+                            - 'kimi_monthly_exact_poll_written_at'
+                            - 'kimi_exhaustion_selection_changed_at'
+           from provider_limits p order by provider,account",
+    )
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(before, after);
+    assert_eq!(
+        sqlx::query_scalar::<_, Value>(history_sql)
+            .fetch_all(&pool)
+            .await?,
+        history
+    );
+    let read_proofs = async |provider: &'static str| {
+        sqlx::query_as::<_, (Option<DateTime<Utc>>, Option<DateTime<Utc>>)>(
+            "select kimi_five_hour_exact_poll_written_at,kimi_monthly_exact_poll_written_at
+               from provider_limits where provider=$1 and account='owner'",
+        )
+        .bind(provider)
+        .fetch_one(&pool)
+        .await
+    };
+    assert_eq!(read_proofs("kimi").await?, (None, None));
+    assert_eq!(read_proofs("claude").await?, (None, None));
+    let selection_count: i64 = sqlx::query_scalar(
+        "select count(*) from provider_limits where kimi_exhaustion_selection_changed_at is not null",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(selection_count, 0);
+    assert_eq!(
+        schema_newer_than(&pool, &old).await?,
+        Some(SchemaNewer {
+            from: KIMI_RECEIPTS,
+            to: previous
+        })
+    );
+    assert!(matches!(
+        old.run(&pool).await,
+        Err(MigrateError::VersionMissing(KIMI_RECEIPTS))
+    ));
+
+    let publish =
+        async |provider: &'static str, window, source, confidence, used_permille, offset| {
+            let mut tx = pool.begin().await?;
+            let observed_at = at + TimeDelta::seconds(offset);
+            limits::record_observation_in_tx(
+                &mut tx,
+                seed.owner_id,
+                &Observation {
+                    provider: provider.into(),
+                    account: "owner".into(),
+                    window,
+                    used_permille,
+                    resets_at: Some(reset),
+                    observed_at,
+                    source,
+                    data_confidence: confidence,
+                    machine_id: seed.machine_id,
+                    execution_id: None,
+                },
+                observed_at,
+                &LimitsConfig::default(),
+                Uuid::now_v7(),
+            )
+            .await?;
+            tx.commit().await
+        };
+    let exact = DataConfidence::Exact;
+    let estimated = DataConfidence::Estimated;
+    let poll = ObservationSource::Poll;
+    let session = ObservationSource::Session;
+    publish("kimi", Window::FiveHour, poll, exact, 410, 10).await?;
+    let five_hour = read_proofs("kimi")
+        .await?
+        .0
+        .expect("exact five-hour receipt");
+    assert_eq!(read_proofs("kimi").await?, (Some(five_hour), None));
+    publish("kimi", Window::Monthly, poll, estimated, 410, 20).await?;
+    assert_eq!(read_proofs("kimi").await?, (Some(five_hour), None));
+    publish("kimi", Window::Monthly, poll, exact, 410, 30).await?;
+    let monthly = read_proofs("kimi").await?.1.expect("exact monthly receipt");
+    assert!(five_hour < monthly);
+    assert_eq!(read_proofs("kimi").await?, (Some(five_hour), Some(monthly)));
+    publish("kimi", Window::FiveHour, session, exact, 410, 40).await?;
+    assert_eq!(read_proofs("kimi").await?, (None, Some(monthly)));
+    publish("kimi", Window::FiveHour, poll, exact, 1000, 50).await?;
+
+    let selection_changed = async || {
+        sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
+            "select kimi_exhaustion_selection_changed_at from provider_limits
+               where provider='kimi' and account='owner'",
+        )
+        .fetch_one(&pool)
+        .await
+    };
+    let before_absence = selection_changed()
+        .await?
+        .expect("exhausted five-hour window");
+    let mut tx = pool.begin().await?;
+    assert!(
+        limits::record_absence_in_tx(
+            &mut tx,
+            seed.owner_id,
+            "kimi",
+            "owner",
+            Window::FiveHour,
+            at + TimeDelta::seconds(60),
+            Uuid::now_v7(),
+        )
+        .await?
+    );
+    tx.commit().await?;
+    assert_eq!(read_proofs("kimi").await?, (None, Some(monthly)));
+    assert!(
+        selection_changed()
+            .await?
+            .is_some_and(|at| at > before_absence)
+    );
+
+    publish("claude", Window::FiveHour, poll, exact, 410, 10).await?;
+    assert_eq!(read_proofs("claude").await?, (None, None));
+    let claude: (i32, DateTime<Utc>, DateTime<Utc>, String) = sqlx::query_as(
+        "select five_hour_used_permille,five_hour_resets_at,five_hour_observed_at,data_confidence
+           from provider_limits where provider='claude' and account='owner'",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        claude,
+        (410, reset, at + TimeDelta::seconds(10), "exact".into())
+    );
+    Ok(())
+}

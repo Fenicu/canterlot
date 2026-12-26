@@ -3,11 +3,16 @@
 use super::*;
 use canterlot_hub::{
     ingest::{IngestOutcome, JournalKind},
+    limit_sources::{
+        self, LimitSourceAction, LimitSourceKeyView, LimitSourcesPreviewBody, LimitSourcesPutBody,
+        ProviderGroupView,
+    },
     model::ExecutionState,
     outbox,
 };
 use canterlot_proto::worker::v1::{
-    JournalOpened, JournalRecord, JournalRecords, RecordBody, RunEnd, RunFinished,
+    JournalOpened, JournalRecord, JournalRecords, LimitDataConfidence, LimitsReport, RecordBody,
+    RunEnd, RunFinished,
 };
 
 const KIMI: &str = "kimi-coding/k3";
@@ -70,6 +75,15 @@ impl Pi {
         .execute(&pool)
         .await
         .unwrap();
+        Self::for_conversation(pool, seed, model, crunch).await
+    }
+
+    async fn for_conversation(
+        pool: PgPool,
+        seed: testkit::Seed,
+        model: &str,
+        crunch: bool,
+    ) -> Self {
         sqlx::query(
             "update conversations set harness='pi',model=$2,effort='low',crunch_enabled=$3
               where id=$1",
@@ -163,6 +177,18 @@ impl Pi {
     }
 
     async fn refuse(&self, command: Uuid, attempt: i32, window: Window, now: DateTime<Utc>) {
+        let batch = self.refusal_batch(command, attempt, window, now, 1000);
+        self.ingest_refusal(&batch).await;
+    }
+
+    fn refusal_batch(
+        &self,
+        command: Uuid,
+        attempt: i32,
+        window: Window,
+        now: DateTime<Utc>,
+        duration_ms: u64,
+    ) -> JournalRecords {
         let execution_id = self.execution.execution_id.to_string();
         let ms = now.timestamp_millis();
         let records = [
@@ -189,33 +215,41 @@ impl Pi {
             Body::RunFinished(RunFinished {
                 execution_id,
                 input_command_id: command.to_string(),
-                machine_time_ms: (ms + 1000) as u64,
-                duration_ms: 1000,
+                machine_time_ms: ms as u64 + duration_ms,
+                duration_ms,
                 end: RunEnd::Failed as i32,
                 error_category: "rate_limit".into(),
                 ..Default::default()
             }),
         ];
-        let result = Ingest::new(self.pool.clone())
+        JournalRecords {
+            journal_id: Uuid::now_v7().to_string(),
+            records: records
+                .into_iter()
+                .zip(1..)
+                .map(|(body, seq)| JournalRecord {
+                    seq,
+                    body: Some(RecordBody { body: Some(body) }),
+                })
+                .collect(),
+        }
+    }
+
+    async fn ingest(&self, batch: &JournalRecords) -> IngestOutcome {
+        Ingest::new(self.pool.clone())
             .with_limits(self.config.clone())
             .apply_batch(
                 self.seed.machine_id,
                 &self.seed.credential_digest(),
                 JournalKind::Sj,
-                &JournalRecords {
-                    journal_id: Uuid::now_v7().to_string(),
-                    records: records
-                        .into_iter()
-                        .zip(1..)
-                        .map(|(body, seq)| JournalRecord {
-                            seq,
-                            body: Some(RecordBody { body: Some(body) }),
-                        })
-                        .collect(),
-                },
+                batch,
             )
             .await
-            .unwrap();
+            .unwrap()
+    }
+
+    async fn ingest_refusal(&self, batch: &JournalRecords) {
+        let result = self.ingest(batch).await;
         assert_eq!(result, IngestOutcome::Committed { up_to_seq: 4 });
         assert_eq!(
             events_of(&self.pool, self.id(), "limit_reached")
@@ -251,6 +285,135 @@ impl Pi {
             },
             at,
             &self.config,
+            Uuid::now_v7(),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    async fn report_kimi(
+        &self,
+        window: Window,
+        used: u32,
+        reset: DateTime<Utc>,
+        at: DateTime<Utc>,
+    ) -> (DateTime<Utc>, DateTime<Utc>) {
+        self.publish_kimi(window, used, reset, at, LimitDataConfidence::Exact)
+            .await;
+        let reading: (DateTime<Utc>, DateTime<Utc>) = sqlx::query_as(
+            "select observed_at,received_at from limit_snapshots
+              where provider='kimi' and account='owner' and window_kind=$1 and resets_at=$2
+                and source='poll' order by id desc limit 1",
+        )
+        .bind(window.as_str())
+        .bind(reset)
+        .fetch_one(&self.pool)
+        .await
+        .unwrap();
+        let projected: bool = sqlx::query_scalar(
+            "select exists(select 1 from provider_limits
+              where provider='kimi' and account='owner' and data_confidence='exact'
+                and case $1
+                    when 'five_hour' then five_hour_observed_at=$2 and five_hour_resets_at=$3
+                    when 'monthly' then monthly_observed_at=$2 and monthly_resets_at=$3
+                    else false
+                end)",
+        )
+        .bind(window.as_str())
+        .bind(reading.0)
+        .bind(reset)
+        .fetch_one(&self.pool)
+        .await
+        .unwrap();
+        assert!(
+            projected,
+            "mapped control report must populate the exact numeric projection"
+        );
+        reading
+    }
+
+    async fn publish_kimi(
+        &self,
+        window: Window,
+        used: u32,
+        reset: DateTime<Utc>,
+        at: DateTime<Utc>,
+        confidence: LimitDataConfidence,
+    ) {
+        let registry = Registry::new(timers());
+        let _session = testkit::fake_session(&registry, self.seed.machine_id, &["pilot_v1"], false);
+        registry.observe_clock(self.seed.machine_id, at.timestamp_millis() as u64, at);
+        canterlot_hub::grpc::Ingest::limits_report(
+            &Ingest::new(self.pool.clone())
+                .with_limits(self.config.clone())
+                .with_registry(registry),
+            self.seed.machine_id,
+            LimitsReport {
+                observations: vec![LimitObservation {
+                    provider: "kimi".into(),
+                    window: proto_window(window),
+                    used_permille: used,
+                    resets_at_ms: reset.timestamp_millis() as u64,
+                    observed_machine_ms: at.timestamp_millis() as u64,
+                    data_confidence: confidence.into(),
+                    account: "owner".into(),
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn assignment_time(&self, command: Uuid) -> DateTime<Utc> {
+        sqlx::query_scalar("select created_at from quota_dispatch_assignments where command_id=$1")
+            .bind(command)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn bind_kimi(&self, prefix: &str, now: DateTime<Utc>) {
+        let owner = self.seed.owner_id;
+        let key = LimitSourceKeyView {
+            machine_id: self.seed.machine_id,
+            harness: "pi".into(),
+            group: ProviderGroupView::Prefix {
+                prefix: prefix.into(),
+            },
+        };
+        let action = LimitSourceAction::Pair {
+            subscription: "kimi".into(),
+            account: "owner".into(),
+        };
+        let revision = limit_sources::view(&self.pool, owner)
+            .await
+            .unwrap()
+            .revision;
+        let preview = limit_sources::preview(
+            &self.pool,
+            owner,
+            &LimitSourcesPreviewBody {
+                revision,
+                key: key.clone(),
+                action: action.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(preview.changed);
+        let mut tx = self.pool.begin().await.unwrap();
+        limit_sources::apply_in_tx(
+            &mut tx,
+            owner,
+            &LimitSourcesPutBody {
+                revision,
+                preview_id: preview.preview_id,
+                key,
+                action,
+            },
+            now,
             Uuid::now_v7(),
         )
         .await
@@ -309,6 +472,48 @@ impl Pi {
         .await
         .unwrap();
         assert_eq!(settings.pending["model"], model);
+    }
+
+    async fn restart_without_continue(&self) -> executions::StartedExecution {
+        for (state, outcome) in [
+            (ExecutionState::Stopping, None),
+            (ExecutionState::Stopped, Some("user_stop")),
+        ] {
+            executions::set_state(
+                &self.pool,
+                self.execution.execution_id,
+                state,
+                outcome,
+                Uuid::now_v7(),
+            )
+            .await
+            .unwrap();
+        }
+        let resumed = executions::start_with_key(
+            &self.pool,
+            self.seed.owner_id,
+            self.id(),
+            "resume-without-continue",
+            (true, false),
+            Uuid::now_v7(),
+            #[cfg(feature = "fault-injection")]
+            &canterlot_hub::fault_injection::Faults::default(),
+        )
+        .await
+        .unwrap();
+        assert_ne!(resumed.execution_id, self.execution.execution_id);
+        for state in [ExecutionState::Starting, ExecutionState::Running] {
+            executions::set_state(
+                &self.pool,
+                resumed.execution_id,
+                state,
+                None,
+                Uuid::now_v7(),
+            )
+            .await
+            .unwrap();
+        }
+        resumed
     }
 
     async fn continue_and_claim(&self, input: Uuid) {
@@ -474,12 +679,14 @@ async fn kimi_to_go_and_back_cannot_dispatch_queued_input_before_continue() {
 async fn confirmed_kimi_timing_still_wakes_on_unchanged_binding() {
     let pi = Pi::new(canterlot_hub::testkit::db().await, KIMI, true).await;
     let now = start();
+    let reset = now + secs(7200);
+    let (_, received) = pi.report_kimi(Window::FiveHour, 1000, reset, now).await;
     let input = pi.submit("first", now).await;
     let (command, attempt) = pi.claim(pi.dispatch().await, input).await;
-    let reset = now + secs(7200);
-    pi.observe("kimi", Window::FiveHour, 1000, reset, now - secs(10))
+    let dispatch = pi.assignment_time(command).await;
+    assert!(received < dispatch);
+    pi.refuse(command, attempt, Window::FiveHour, dispatch)
         .await;
-    pi.refuse(command, attempt, Window::FiveHour, now).await;
     let refused = pi.state().await;
     assert!(refused.resume, "{refused:?}");
     assert!(
@@ -591,35 +798,7 @@ async fn resume_without_continue_keeps_refusal() {
         now + secs(10),
     )
     .await;
-    for state in [ExecutionState::Stopping, ExecutionState::Stopped] {
-        executions::set_state(
-            &pi.pool,
-            pi.execution.execution_id,
-            state,
-            None,
-            Uuid::now_v7(),
-        )
-        .await
-        .unwrap();
-    }
-    let resumed = executions::start_with_key(
-        &pi.pool,
-        pi.seed.owner_id,
-        pi.id(),
-        "resume-without-continue",
-        (true, false),
-        Uuid::now_v7(),
-        #[cfg(feature = "fault-injection")]
-        &canterlot_hub::fault_injection::Faults::default(),
-    )
-    .await
-    .unwrap();
-    assert_ne!(resumed.execution_id, pi.execution.execution_id);
-    for state in [ExecutionState::Starting, ExecutionState::Running] {
-        executions::set_state(&pi.pool, resumed.execution_id, state, None, Uuid::now_v7())
-            .await
-            .unwrap();
-    }
+    pi.restart_without_continue().await;
     let state = pi.state().await;
     assert!(state.manual_only(), "{state:?}");
     let outcome = pi.dispatch().await;
@@ -678,4 +857,773 @@ async fn pending_weekly_wake_cannot_resume_after_manual_refusal() {
             .unwrap();
     assert_eq!(terminal.0, "cancelled");
     assert_eq!(terminal.1["reason"], "stale_epoch");
+}
+
+async fn delayed_kimi_refusal(pool: PgPool, crunch: bool, late_receipt: bool) {
+    let pi = Pi::new(pool, KIMI, crunch).await;
+    let now = start();
+    let input = pi.submit("first", now).await;
+    let (command, attempt) = pi.claim(pi.dispatch().await, input).await;
+    let dispatch = pi.assignment_time(command).await;
+    // Отказ уже находится в очереди SJ. До передачи пакета опрос идёт по другому каналу.
+    let refusal = pi.refusal_batch(command, attempt, Window::FiveHour, dispatch, 0);
+    let reset = now + secs(7200);
+    let poll_at = if late_receipt {
+        now - secs(10)
+    } else {
+        DateTime::from_timestamp_millis(dispatch.timestamp_millis() + 1).unwrap()
+    };
+    let (observed, received) = pi.report_kimi(Window::FiveHour, 990, reset, poll_at).await;
+    assert!(
+        dispatch < received && (observed < dispatch) == late_receipt,
+        "{dispatch} / {observed} / {received}"
+    );
+    pi.ingest_refusal(&refusal).await;
+    let refused = pi.state().await;
+    let arm = pi.arm(reset - secs(60)).await;
+    let due = reset + secs(40);
+    pi.observe(
+        "kimi",
+        Window::FiveHour,
+        120,
+        due + secs(18000),
+        due - secs(5),
+    )
+    .await;
+    let tick = pi.tick(due).await;
+    let final_state = pi.state().await;
+    assert!(
+        refused.manual_only()
+            && matches!(arm, Err(crunch::CrunchError::InvalidState))
+            && final_state.manual_only(),
+        "control poll overtook the refused SJ; dispatch={dispatch}; reading={observed}/{received};          crunch={crunch}; refusal={refused:?}; arm={arm:?}; tick={tick:?}; final={final_state:?}"
+    );
+    let queued = pi.submit("next", due).await;
+    assert!(matches!(pi.dispatch().await, DispatchOutcome::Blocked(_)));
+    pi.continue_and_claim(queued).await;
+}
+
+#[tokio::test]
+async fn delayed_kimi_refusal_cannot_arm_automatic_wake() {
+    delayed_kimi_refusal(canterlot_hub::testkit::db().await, true, false).await;
+}
+
+#[tokio::test]
+async fn delayed_kimi_refusal_cannot_arm_one_shot() {
+    delayed_kimi_refusal(canterlot_hub::testkit::db().await, false, false).await;
+}
+
+#[tokio::test]
+async fn late_received_kimi_report_cannot_backdate_automatic_wake() {
+    delayed_kimi_refusal(canterlot_hub::testkit::db().await, true, true).await;
+}
+
+async fn kimi_timing_before_dispatch(pool: PgPool, explicit: bool) {
+    let pi = Pi::new(pool, KIMI, true).await;
+    let now = start();
+    if explicit {
+        pi.bind_kimi("kimi-coding", now).await;
+    }
+    let reset = now + secs(7200);
+    let (observed, received) = pi.report_kimi(Window::FiveHour, 990, reset, now).await;
+    let input = pi.submit("first", now).await;
+    let (command, attempt) = pi.claim(pi.dispatch().await, input).await;
+    let dispatch = pi.assignment_time(command).await;
+    assert!(
+        observed <= received && received < dispatch,
+        "{observed} / {received} / {dispatch}"
+    );
+    pi.refuse(command, attempt, Window::FiveHour, dispatch)
+        .await;
+    let refused = pi.state().await;
+    assert!(
+        refused.resume
+            && matches!(refused.pending_wakes.as_slice(), [job] if job.run_at == reset + secs(20)),
+        "prior native Kimi report must authorize wake; explicit={explicit};          reading={observed}/{received}; dispatch={dispatch}; refusal={refused:?}"
+    );
+    let due = reset + secs(40);
+    pi.observe(
+        "kimi",
+        Window::FiveHour,
+        120,
+        due + secs(18000),
+        due - secs(5),
+    )
+    .await;
+    let tick = pi.tick(due).await;
+    assert_eq!(tick.fired, 1, "{tick:?}");
+    assert_eq!(
+        wake_texts(&pi.pool, pi.id()).await,
+        vec![pi.config.default_resume_text]
+    );
+}
+
+#[tokio::test]
+async fn prior_auto_native_kimi_report_authorizes_timed_wake() {
+    kimi_timing_before_dispatch(canterlot_hub::testkit::db().await, false).await;
+}
+
+#[tokio::test]
+async fn prior_explicit_native_kimi_report_authorizes_timed_wake() {
+    kimi_timing_before_dispatch(canterlot_hub::testkit::db().await, true).await;
+}
+
+#[tokio::test]
+async fn unrelated_explicit_kimi_mapping_does_not_authorize_timing() {
+    let pi = Pi::new(canterlot_hub::testkit::db().await, GO, true).await;
+    let now = start();
+    pi.bind_kimi("opencode-go", now).await;
+    let reset = now + secs(7200);
+    let (_, received) = pi.report_kimi(Window::FiveHour, 990, reset, now).await;
+    let input = pi.submit("first", now).await;
+    let (command, attempt) = pi.claim(pi.dispatch().await, input).await;
+    let dispatch = pi.assignment_time(command).await;
+    assert!(received < dispatch);
+    pi.refuse(command, attempt, Window::FiveHour, dispatch)
+        .await;
+    let state = pi.state().await;
+    assert!(state.manual_only(), "{state:?}");
+}
+
+#[tokio::test]
+async fn exhausted_monthly_kimi_window_owns_the_wake() {
+    let pi = Pi::new(canterlot_hub::testkit::db().await, KIMI, true).await;
+    let now = start();
+    let monthly = now + secs(7200);
+    pi.report_kimi(Window::FiveHour, 990, now + secs(3600), now)
+        .await;
+    pi.report_kimi(Window::Monthly, 1000, monthly, start())
+        .await;
+    let input = pi.submit("first", now).await;
+    let (command, attempt) = pi.claim(pi.dispatch().await, input).await;
+    pi.refuse(command, attempt, Window::FiveHour, start()).await;
+    let refused = pi.state().await;
+    let due = monthly + secs(40);
+    pi.observe(
+        "kimi",
+        Window::Monthly,
+        1000,
+        due + secs(86400),
+        due - secs(10),
+    )
+    .await;
+    pi.observe(
+        "kimi",
+        Window::FiveHour,
+        120,
+        due + secs(18000),
+        due - secs(5),
+    )
+    .await;
+    let tick = pi.tick(due).await;
+    let still_exhausted = pi.state().await;
+    assert!(
+        matches!(refused.pending_wakes.as_slice(), [job]
+            if job.run_at == monthly + secs(20) && job.payload["window"] == "monthly")
+            && tick.retried == 1
+            && still_exhausted.wake_inputs.is_empty(),
+        "only the exhausted monthly window can verify this wake;          refusal={refused:?}; tick={tick:?}; exhausted={still_exhausted:?}"
+    );
+    let next_due = tick.next_due.expect("monthly wake was delayed");
+    pi.observe(
+        "kimi",
+        Window::Monthly,
+        120,
+        next_due + secs(86400),
+        next_due - secs(5),
+    )
+    .await;
+    assert_eq!(pi.tick(next_due).await.fired, 1);
+    assert_eq!(
+        wake_texts(&pi.pool, pi.id()).await,
+        vec![pi.config.default_resume_text]
+    );
+}
+
+#[tokio::test]
+async fn unsupported_kimi_weekly_refusal_remains_manual() {
+    let pi = Pi::new(canterlot_hub::testkit::db().await, KIMI, true).await;
+    let now = start();
+    pi.report_kimi(Window::Monthly, 1000, now + secs(7200), now)
+        .await;
+    let input = pi.submit("first", now).await;
+    let (command, attempt) = pi.claim(pi.dispatch().await, input).await;
+    // Pi сопоставляет текст «weekly limit» недельному окну, которого в Kimi нет.
+    pi.refuse(command, attempt, Window::Weekly, start()).await;
+    let state = pi.state().await;
+    assert!(state.manual_only(), "{state:?}");
+}
+
+#[tokio::test]
+async fn valid_epoch_wake_releases_its_hold_without_releasing_manual_refusal_or_blocking_peer() {
+    let pi = Pi::new(canterlot_hub::testkit::db().await, KIMI, true).await;
+    let now = start();
+    let due = now + secs(7200);
+    let sibling_id =
+        testkit::seed_conversation(&pi.pool, pi.seed.owner_id, pi.seed.machine_id).await;
+    let sibling = Pi::for_conversation(
+        pi.pool.clone(),
+        testkit::Seed {
+            owner_id: pi.seed.owner_id,
+            machine_id: pi.seed.machine_id,
+            conversation_id: sibling_id,
+        },
+        KIMI,
+        true,
+    )
+    .await;
+    let input = pi.submit("first", now).await;
+    let (command, attempt) = pi.claim(pi.dispatch().await, input).await;
+
+    let reset = due - secs(40);
+    let wake = Uuid::now_v7();
+    let mut tx = pi.pool.begin().await.unwrap();
+    sqlx::query("update queue_state set hold_reasons=$2 where conversation_id=$1")
+        .bind(pi.id())
+        .bind(sqlx::types::Json([quota_hold("kimi", "monthly", reset)]))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into scheduled_jobs
+           (id,kind,owner_id,conversation_id,run_at,state,payload,created_at,updated_at)
+         values($1,'wake',$2,$3,$4,'pending',$5,$6,$6)",
+    )
+    .bind(wake)
+    .bind(pi.seed.owner_id)
+    .bind(pi.id())
+    .bind(reset + secs(20))
+    .bind(
+        json!({"provider":"kimi","window":"monthly","hold_key":"quota:kimi:monthly",
+                 "resets_at":reset,"one_shot":true}),
+    )
+    .bind(now)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    canterlot_hub::quota_store::record_wake_epoch_in_tx(
+        &mut tx,
+        pi.seed.owner_id,
+        pi.id(),
+        wake,
+        "quota:kimi:monthly",
+        now,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    set_resume_pending(&pi.pool, &[pi.id()]).await;
+    pi.refuse(command, attempt, Window::FiveHour, now).await;
+    let paused = pi.state().await;
+    assert!(
+        paused
+            .queue
+            .1
+            .contains(&quota_hold("kimi", "monthly", reset)),
+        "{paused:?}"
+    );
+
+    let bystander = sibling.submit("independent", now).await;
+    sibling.claim(sibling.dispatch().await, bystander).await;
+    pi.observe(
+        "kimi",
+        Window::Monthly,
+        120,
+        due + secs(86400),
+        due - secs(10),
+    )
+    .await;
+    let tick = pi.tick(due).await;
+    let terminal: (String, Value) =
+        sqlx::query_as("select state,result from scheduled_jobs where id=$1")
+            .bind(wake)
+            .fetch_one(&pi.pool)
+            .await
+            .unwrap();
+    let still_paused = pi.state().await;
+    assert_eq!(tick.fired, 1, "{tick:?}; {terminal:?}");
+    assert_eq!(terminal.1["skipped"], "manual_pi_refusal");
+    assert!(still_paused.manual_only(), "{still_paused:?}");
+    assert!(still_paused.queue.1.is_empty(), "{still_paused:?}");
+}
+
+async fn binding_edit_during_delayed_refusal(pool: PgPool, model: &str, prefix: &str) {
+    let pi = Pi::new(pool, model, true).await;
+    let sibling_id =
+        testkit::seed_conversation(&pi.pool, pi.seed.owner_id, pi.seed.machine_id).await;
+    let sibling = Pi::for_conversation(
+        pi.pool.clone(),
+        testkit::Seed {
+            owner_id: pi.seed.owner_id,
+            machine_id: pi.seed.machine_id,
+            conversation_id: sibling_id,
+        },
+        KIMI,
+        true,
+    )
+    .await;
+    let now = start();
+    let input = pi.submit("first", now).await;
+    let (command, attempt) = pi.claim(pi.dispatch().await, input).await;
+    let batch = pi.refusal_batch(command, attempt, Window::FiveHour, now, 0);
+    pi.bind_kimi(prefix, now).await;
+    let queued = pi.submit("after-binding-edit", now).await;
+    let sibling_before = sibling.state().await;
+    assert_eq!(
+        pi.ingest(&batch).await,
+        IngestOutcome::Committed { up_to_seq: 4 }
+    );
+    let refused = pi.state().await;
+    let arm = pi.arm(now + secs(10)).await;
+    let dispatch = pi.dispatch().await;
+    let premature_claim = if matches!(dispatch, DispatchOutcome::Dispatched { .. }) {
+        Some(pi.claim(dispatch.clone(), queued).await)
+    } else {
+        None
+    };
+    assert!(
+        refused.manual_only()
+            && matches!(arm, Err(crunch::CrunchError::InvalidState))
+            && matches!(dispatch, DispatchOutcome::Blocked(_)),
+        "delayed current turn must stop locally after binding edit;          prefix={prefix}; refusal={refused:?}; arm={arm:?}; dispatch={dispatch:?};          premature_claim={premature_claim:?}"
+    );
+    let sibling_after = sibling.state().await;
+    assert_eq!(sibling_before.queue, sibling_after.queue);
+    assert!(!sibling_after.resume && sibling_after.pending_wakes.is_empty());
+    let bystander = sibling.submit("independent", now).await;
+    sibling.claim(sibling.dispatch().await, bystander).await;
+    let shared: i64 = sqlx::query_scalar("select count(*) from quota_episodes where owner_id=$1")
+        .bind(pi.seed.owner_id)
+        .fetch_one(&pi.pool)
+        .await
+        .unwrap();
+    assert_eq!(shared, 0, "the stale binding cannot write a shared episode");
+    pi.observe(
+        "kimi",
+        Window::FiveHour,
+        120,
+        now + secs(7200),
+        now + secs(15),
+    )
+    .await;
+    pi.continue_and_claim(queued).await;
+}
+
+#[tokio::test]
+async fn in_flight_refusal_survives_explicit_own_pair_edit() {
+    binding_edit_during_delayed_refusal(canterlot_hub::testkit::db().await, KIMI, "kimi-coding")
+        .await;
+}
+
+#[tokio::test]
+async fn in_flight_refusal_survives_actual_quota_target_edit() {
+    binding_edit_during_delayed_refusal(canterlot_hub::testkit::db().await, GO, "opencode-go")
+        .await;
+}
+
+async fn deduplicated_projection(
+    pi: &Pi,
+    window: Window,
+    used: u32,
+    reset: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> (DateTime<Utc>, DateTime<Utc>) {
+    let old = now - secs(90);
+    let renewed = now - secs(30);
+    let initial = pi.report_kimi(window, used, reset, old).await;
+    pi.publish_kimi(window, used, reset, renewed, LimitDataConfidence::Exact)
+        .await;
+    let (snapshot_count, snapshot_time): (i64, DateTime<Utc>) = sqlx::query_as(
+        "select count(*),min(observed_at) from limit_snapshots
+           where provider='kimi' and account='owner' and window_kind=$1 and resets_at=$2",
+    )
+    .bind(window.as_str())
+    .bind(reset)
+    .fetch_one(&pi.pool)
+    .await
+    .unwrap();
+    let (projected, updated_at, exact): (DateTime<Utc>, DateTime<Utc>, bool) = sqlx::query_as(
+        "select case $1 when 'monthly' then monthly_observed_at else five_hour_observed_at end,
+                updated_at, data_confidence='exact'
+           from provider_limits where provider='kimi' and account='owner'",
+    )
+    .bind(window.as_str())
+    .fetch_one(&pi.pool)
+    .await
+    .unwrap();
+    assert_eq!((snapshot_count, snapshot_time), (1, initial.0));
+    assert_eq!(snapshot_time, old);
+    assert_eq!(projected, renewed);
+    assert!(exact);
+    (projected, updated_at)
+}
+
+async fn fresh_deduplicated_kimi_reset(pool: PgPool, window: Window) {
+    let mut pi = Pi::new(pool, KIMI, true).await;
+    pi.config.stale_after = Duration::from_secs(60);
+    let now = start();
+    let reset = now + secs(7200);
+    let used = if window == Window::Monthly { 1000 } else { 990 };
+    let (observed, received) = deduplicated_projection(&pi, window, used, reset, now).await;
+    if window == Window::Monthly {
+        pi.report_kimi(Window::FiveHour, 990, now + secs(3600), now)
+            .await;
+    }
+    let input = pi.submit("first", now).await;
+    let (command, attempt) = pi.claim(pi.dispatch().await, input).await;
+    let dispatch = pi.assignment_time(command).await;
+    assert!(received < dispatch);
+    pi.refuse(command, attempt, Window::FiveHour, dispatch)
+        .await;
+    let state = pi.state().await;
+    assert!(
+        matches!(state.pending_wakes.as_slice(), [job]
+            if job.run_at == reset + secs(20) && job.payload["window"] == window.as_str()),
+        "fresh deduplicated native projection must time the correct window;          window={window:?}; projected={observed}; projected receipt={received};          dispatch={dispatch}; refusal={state:?}"
+    );
+}
+
+#[tokio::test]
+async fn deduplicated_five_hour_projection_preserves_prior_reset() {
+    fresh_deduplicated_kimi_reset(canterlot_hub::testkit::db().await, Window::FiveHour).await;
+}
+
+#[tokio::test]
+async fn deduplicated_exhausted_monthly_projection_takes_priority() {
+    fresh_deduplicated_kimi_reset(canterlot_hub::testkit::db().await, Window::Monthly).await;
+}
+
+#[tokio::test]
+async fn identical_refresh_after_dispatch_cannot_revalidate_old_snapshot() {
+    let mut pi = Pi::new(canterlot_hub::testkit::db().await, KIMI, true).await;
+    pi.config.stale_after = Duration::from_secs(60);
+    let now = start();
+    let reset = now + secs(7200);
+    pi.report_kimi(Window::FiveHour, 990, reset, now - secs(90))
+        .await;
+    let input = pi.submit("first", now).await;
+    let (command, attempt) = pi.claim(pi.dispatch().await, input).await;
+    let batch = pi.refusal_batch(command, attempt, Window::FiveHour, now, 0);
+    let dispatch = pi.assignment_time(command).await;
+    let (_, received) = deduplicated_projection(&pi, Window::FiveHour, 990, reset, now).await;
+    assert!(dispatch < received);
+    pi.ingest_refusal(&batch).await;
+    let state = pi.state().await;
+    assert!(state.manual_only(), "{state:?}");
+}
+
+async fn old_refusal_cannot_pause_new_input(pool: PgPool, replace_execution: bool) {
+    let pi = Pi::new(pool, KIMI, true).await;
+    let now = start();
+    let input = pi.submit("first", now).await;
+    let (command, attempt) = pi.claim(pi.dispatch().await, input).await;
+    let mut batch = pi.refusal_batch(command, attempt, Window::FiveHour, now, 0);
+    let mut late = batch.records.remove(2);
+    batch.records[2].seq = 3;
+    assert_eq!(
+        pi.ingest(&batch).await,
+        IngestOutcome::Committed { up_to_seq: 3 }
+    );
+    if replace_execution {
+        pi.restart_without_continue().await;
+    }
+    let next = pi.submit("next", now).await;
+    let new_assignment = pi.claim(pi.dispatch().await, next).await;
+    let before = pi.state().await;
+    pi.bind_kimi("kimi-coding", now).await;
+    late.seq = 4;
+    batch.records = vec![late];
+    assert_eq!(
+        pi.ingest(&batch).await,
+        IngestOutcome::Committed { up_to_seq: 4 }
+    );
+    let after = pi.state().await;
+    assert_eq!(after.queue, before.queue, "{new_assignment:?}; {after:?}");
+    assert!(!after.resume && after.pending_wakes.is_empty());
+    assert!(
+        events_of(&pi.pool, pi.id(), "limit_reached")
+            .await
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn stale_execution_refusal_cannot_pause_new_input() {
+    old_refusal_cannot_pause_new_input(canterlot_hub::testkit::db().await, true).await;
+}
+
+#[tokio::test]
+async fn resolved_command_refusal_cannot_pause_new_input() {
+    old_refusal_cannot_pause_new_input(canterlot_hub::testkit::db().await, false).await;
+}
+
+#[tokio::test]
+async fn wrong_pi_account_cannot_pause_current_turn_after_binding_edit() {
+    let pi = Pi::new(canterlot_hub::testkit::db().await, KIMI, true).await;
+    let now = start();
+    let input = pi.submit("first", now).await;
+    let (command, attempt) = pi.claim(pi.dispatch().await, input).await;
+    let mut batch = pi.refusal_batch(command, attempt, Window::FiveHour, now, 0);
+    let Some(Body::LimitReached(fact)) = batch.records[2].body.as_mut().unwrap().body.as_mut()
+    else {
+        panic!("fixture must emit a quota refusal");
+    };
+    fact.account = "unrelated".into();
+    pi.bind_kimi("kimi-coding", now).await;
+    assert_eq!(
+        pi.ingest(&batch).await,
+        IngestOutcome::Committed { up_to_seq: 4 }
+    );
+    assert!(
+        events_of(&pi.pool, pi.id(), "limit_reached")
+            .await
+            .is_empty()
+    );
+    let next = pi.submit("next", now).await;
+    pi.claim(pi.dispatch().await, next).await;
+}
+
+#[tokio::test]
+async fn stale_exact_kimi_report_cannot_time_refusal() {
+    let mut pi = Pi::new(canterlot_hub::testkit::db().await, KIMI, true).await;
+    pi.config.stale_after = Duration::from_secs(60);
+    let now = start();
+    pi.report_kimi(Window::FiveHour, 990, now + secs(7200), now - secs(90))
+        .await;
+    let input = pi.submit("first", now).await;
+    let (command, attempt) = pi.claim(pi.dispatch().await, input).await;
+    pi.refuse(command, attempt, Window::FiveHour, now).await;
+    let state = pi.state().await;
+    assert!(state.manual_only(), "{state:?}");
+}
+
+#[tokio::test]
+async fn estimated_identical_kimi_refresh_cannot_time_refusal() {
+    let pi = Pi::new(canterlot_hub::testkit::db().await, KIMI, true).await;
+    let now = start();
+    let reset = now + secs(7200);
+    pi.report_kimi(Window::FiveHour, 990, reset, now - secs(90))
+        .await;
+    pi.publish_kimi(
+        Window::FiveHour,
+        990,
+        reset,
+        now - secs(30),
+        LimitDataConfidence::Estimated,
+    )
+    .await;
+    let input = pi.submit("first", now).await;
+    let (command, attempt) = pi.claim(pi.dispatch().await, input).await;
+    pi.refuse(command, attempt, Window::FiveHour, now).await;
+    let state = pi.state().await;
+    assert!(state.manual_only(), "{state:?}");
+}
+
+#[tokio::test]
+async fn identical_kimi_session_observation_cannot_refresh_poll_provenance() {
+    let pi = Pi::new(canterlot_hub::testkit::db().await, KIMI, true).await;
+    let now = start();
+    let reset = now + secs(7200);
+    pi.report_kimi(Window::FiveHour, 990, reset, now - secs(90))
+        .await;
+    let mut tx = pi.pool.begin().await.unwrap();
+    limits::record_observation_in_tx(
+        &mut tx,
+        pi.seed.owner_id,
+        &Observation {
+            provider: "kimi".into(),
+            account: "owner".into(),
+            window: Window::FiveHour,
+            used_permille: 990,
+            resets_at: Some(reset),
+            observed_at: now - secs(30),
+            source: ObservationSource::Session,
+            data_confidence: DataConfidence::Exact,
+            machine_id: pi.seed.machine_id,
+            execution_id: Some(pi.execution.execution_id),
+        },
+        now,
+        &pi.config,
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let input = pi.submit("first", now).await;
+    let (command, attempt) = pi.claim(pi.dispatch().await, input).await;
+    pi.refuse(command, attempt, Window::FiveHour, now).await;
+    let state = pi.state().await;
+    assert!(state.manual_only(), "{state:?}");
+}
+
+async fn delayed_kimi_with_monthly_update(pool: PgPool, crunch: bool, recovered: bool) {
+    let pi = Pi::new(pool, KIMI, crunch).await;
+    let now = start();
+    let five_hour = now + secs(3600);
+    let monthly = now + secs(7200);
+    if recovered {
+        pi.report_kimi(Window::Monthly, 1000, monthly, now).await;
+        pi.report_kimi(Window::FiveHour, 990, five_hour, start())
+            .await;
+    } else {
+        pi.report_kimi(Window::FiveHour, 990, five_hour, now).await;
+        pi.report_kimi(Window::Monthly, 1000, monthly, start())
+            .await;
+    }
+    let input = pi.submit("first", now).await;
+    let (command, attempt) = pi.claim(pi.dispatch().await, input).await;
+    let dispatch = pi.assignment_time(command).await;
+    let written = kimi_poll_writes(&pi).await;
+    assert!(matches!(written, (Some(five), Some(month)) if five < dispatch && month < dispatch));
+    let batch = pi.refusal_batch(command, attempt, Window::FiveHour, dispatch, 0);
+    let fresh_usage = if recovered { 120 } else { 1000 };
+    let fresh_reset = if recovered {
+        monthly + secs(86400)
+    } else {
+        monthly
+    };
+    // Отказ уже находится в очереди SJ. Управляющий канал меняет только месячное окно.
+    let now = DateTime::from_timestamp_millis(dispatch.timestamp_millis() + 1).unwrap();
+    pi.publish_kimi(
+        Window::Monthly,
+        fresh_usage,
+        fresh_reset,
+        now,
+        LimitDataConfidence::Exact,
+    )
+    .await;
+    let updated = kimi_poll_writes(&pi).await;
+    assert_eq!(updated.0, written.0);
+    assert!(updated.1.is_some_and(|at| at > dispatch));
+    pi.ingest_refusal(&batch).await;
+    let refused = pi.state().await;
+    let arm = pi.arm(five_hour - secs(60)).await;
+    let due = five_hour + secs(40);
+    pi.observe(
+        "kimi",
+        Window::FiveHour,
+        120,
+        due + secs(18000),
+        due - secs(5),
+    )
+    .await;
+    let tick = pi.tick(due).await;
+    let early = pi.state().await;
+    assert!(
+        refused.manual_only()
+            && matches!(arm, Err(crunch::CrunchError::InvalidState))
+            && early.manual_only(),
+        "later monthly report must not authorize an earlier five-hour wake;          recovered={recovered}; crunch={crunch}; five_hour={five_hour}; monthly={monthly};          refusal={refused:?}; arm={arm:?}; early tick={tick:?}; early state={early:?}"
+    );
+}
+
+async fn kimi_poll_writes(pi: &Pi) -> (Option<DateTime<Utc>>, Option<DateTime<Utc>>) {
+    sqlx::query_as(
+        "select kimi_five_hour_exact_poll_written_at,kimi_monthly_exact_poll_written_at
+           from provider_limits where provider='kimi' and account='owner'",
+    )
+    .fetch_one(&pi.pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn monthly_exhaustion_after_dispatch_cannot_shorten_crunch_wake() {
+    delayed_kimi_with_monthly_update(canterlot_hub::testkit::db().await, true, false).await;
+}
+
+#[tokio::test]
+async fn monthly_recovery_after_dispatch_cannot_shorten_crunch_wake() {
+    delayed_kimi_with_monthly_update(canterlot_hub::testkit::db().await, true, true).await;
+}
+
+#[tokio::test]
+async fn monthly_exhaustion_after_dispatch_cannot_shorten_one_shot() {
+    delayed_kimi_with_monthly_update(canterlot_hub::testkit::db().await, false, false).await;
+}
+
+#[tokio::test]
+async fn monthly_recovery_after_dispatch_cannot_shorten_one_shot() {
+    delayed_kimi_with_monthly_update(canterlot_hub::testkit::db().await, false, true).await;
+}
+
+#[tokio::test]
+async fn healthy_monthly_partial_refresh_preserves_proven_five_hour_timer() {
+    let pi = Pi::new(canterlot_hub::testkit::db().await, KIMI, true).await;
+    let now = start();
+    let five_hour = now + secs(3600);
+    let monthly = now + secs(7200);
+    pi.report_kimi(Window::FiveHour, 990, five_hour, now).await;
+    pi.report_kimi(Window::Monthly, 220, monthly, start()).await;
+    let input = pi.submit("first", now).await;
+    let (command, attempt) = pi.claim(pi.dispatch().await, input).await;
+    let dispatch = pi.assignment_time(command).await;
+    let written = kimi_poll_writes(&pi).await;
+    assert!(matches!(written, (Some(five), Some(month)) if five < dispatch && month < dispatch));
+    let batch = pi.refusal_batch(command, attempt, Window::FiveHour, dispatch, 0);
+    let now = DateTime::from_timestamp_millis(dispatch.timestamp_millis() + 1).unwrap();
+    pi.report_kimi(Window::Monthly, 240, monthly + secs(86400), now)
+        .await;
+    let updated = kimi_poll_writes(&pi).await;
+    assert_eq!(updated.0, written.0);
+    assert!(updated.1.is_some_and(|at| at > dispatch));
+    pi.ingest_refusal(&batch).await;
+    let state = pi.state().await;
+    assert!(
+        matches!(state.pending_wakes.as_slice(), [job]
+            if job.run_at == five_hour + secs(20) && job.payload["window"] == "five_hour"),
+        "a healthy competing window does not control timing; {state:?}"
+    );
+}
+
+#[tokio::test]
+async fn dispatch_between_partial_polls_preserves_proven_monthly_timer() {
+    let pi = Pi::new(canterlot_hub::testkit::db().await, KIMI, true).await;
+    let now = start();
+    let monthly = now + secs(7200);
+    pi.report_kimi(Window::Monthly, 1000, monthly, now).await;
+    let input = pi.submit("first", now).await;
+    let (command, attempt) = pi.claim(pi.dispatch().await, input).await;
+    let dispatch = pi.assignment_time(command).await;
+    let written = kimi_poll_writes(&pi).await;
+    assert!(matches!(written, (None, Some(month)) if month < dispatch));
+    let batch = pi.refusal_batch(command, attempt, Window::FiveHour, dispatch, 0);
+    let now = DateTime::from_timestamp_millis(dispatch.timestamp_millis() + 1).unwrap();
+    pi.report_kimi(Window::FiveHour, 120, now + secs(3600), now)
+        .await;
+    let updated = kimi_poll_writes(&pi).await;
+    assert_eq!(updated.1, written.1);
+    assert!(updated.0.is_some_and(|at| at > dispatch));
+    pi.ingest_refusal(&batch).await;
+    let state = pi.state().await;
+    assert!(
+        matches!(state.pending_wakes.as_slice(), [job]
+            if job.run_at == monthly + secs(20) && job.payload["window"] == "monthly"),
+        "an unrelated partial poll cannot displace the proven monthly reset; {state:?}"
+    );
+}
+
+#[tokio::test]
+async fn noncontrolling_exhausted_window_recovery_keeps_prior_monthly_timer() {
+    let pi = Pi::new(canterlot_hub::testkit::db().await, KIMI, true).await;
+    let now = start();
+    let monthly = now + secs(7200);
+    pi.report_kimi(Window::FiveHour, 1000, now + secs(3600), now)
+        .await;
+    pi.report_kimi(Window::Monthly, 1000, monthly, start())
+        .await;
+    let input = pi.submit("first", now).await;
+    let (command, attempt) = pi.claim(pi.dispatch().await, input).await;
+    let dispatch = pi.assignment_time(command).await;
+    let batch = pi.refusal_batch(command, attempt, Window::FiveHour, dispatch, 0);
+    let at = DateTime::from_timestamp_millis(dispatch.timestamp_millis() + 1).unwrap();
+    pi.report_kimi(Window::FiveHour, 120, at + secs(3600), at)
+        .await;
+    pi.ingest_refusal(&batch).await;
+    let state = pi.state().await;
+    assert!(
+        matches!(state.pending_wakes.as_slice(), [job]
+            if job.run_at == monthly + secs(20) && job.payload["window"] == "monthly"),
+        "recovery of the shorter exhausted window must not obscure the monthly reset; {state:?}"
+    );
 }
