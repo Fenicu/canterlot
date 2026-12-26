@@ -2756,6 +2756,43 @@ impl WorkerStore {
         Ok(false)
     }
 
+    /// Исход управления относится к той же попытке, даже если inbox уже очищен.
+    /// Успешная отмена или отзыв исключают дальнейшую доставку этой попытки.
+    pub(crate) fn input_control_outcome(
+        &self,
+        command_id: &str,
+        attempt: u32,
+        cancel: bool,
+    ) -> Result<Option<bool>, StoreError> {
+        use record_body::Body;
+        let mut from = self.cj.first_seq();
+        while from <= self.cj.last_seq() {
+            for record in self.cj_records_from(from, MAX_MESSAGE_BYTES)? {
+                from = record.seq + 1;
+                let (id, fact_attempt, prevents_delivery) = match record
+                    .body
+                    .and_then(|body| body.body)
+                {
+                    Some(Body::CancelWon(fact)) => (fact.command_id, fact.dispatch_attempt, true),
+                    Some(Body::InputWithdrawn(fact)) => {
+                        (fact.command_id, fact.dispatch_attempt, true)
+                    }
+                    Some(Body::CancelLost(fact)) if cancel => {
+                        (fact.command_id, fact.dispatch_attempt, false)
+                    }
+                    Some(Body::WithdrawRefused(fact)) if !cancel => {
+                        (fact.command_id, fact.dispatch_attempt, false)
+                    }
+                    _ => continue,
+                };
+                if id == command_id && fact_attempt == attempt {
+                    return Ok(Some(prevents_delivery));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     pub fn inbox_command(
         &self,
         command_id: &str,

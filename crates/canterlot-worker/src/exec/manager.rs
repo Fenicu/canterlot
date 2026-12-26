@@ -26,7 +26,8 @@ use canterlot_proto::{
             ExecutionState, GoExecutionBinding, InputCancelLost, InputCancelWon,
             InputDispatchDeferred, InputWithdrawn, InterruptState, InterruptStatus, MediaHeader,
             RemoveWorktree, RequestSessionCatalog, SessionCatalogReply, StartExecution,
-            WithdrawInput, WorktreeRemoved, command::Kind, content_block, record_body::Body,
+            WithdrawInput, WithdrawRefused, WorktreeRemoved, command::Kind, content_block,
+            record_body::Body,
         },
     },
 };
@@ -1386,6 +1387,12 @@ async fn defer_unhanded(shared: &Shared, command: &Command) -> Result<(), ExecEr
     Ok(())
 }
 
+enum ControlResolution {
+    Complete,
+    PreventDelivery,
+    Supervisor,
+}
+
 /// Результат отмены относится к конкретной попытке. После обрыва между CJ
 /// и квитанциями достаточно погасить запрос отмены по уже записанному исходу.
 async fn cancel_locally(
@@ -1395,7 +1402,8 @@ async fn cancel_locally(
     target_attempt: u32,
     cancel: bool,
     handed: bool,
-) -> Result<bool, ExecError> {
+    has_supervisor: bool,
+) -> Result<ControlResolution, ExecError> {
     let (cid, attempt) = (command.command_id.clone(), command.dispatch_attempt);
     let execution = command.execution_id.clone();
     let generation = command.execution_generation;
@@ -1408,28 +1416,55 @@ async fn cancel_locally(
                 .command_state(&cid)?
                 .is_some_and(|state| state.terminal || state.attempt != attempt)
             {
-                return Ok(true);
+                return Ok(ControlResolution::Complete);
             }
-            if store.delivery_is_closed(&target, target_attempt)? {
-                store.mark_terminal(&target, target_attempt)?;
-                store.mark_terminal(&cid, attempt)?;
-                return Ok(true);
-            }
-            if store
-                .inbox_command(&target, target_attempt)?
-                .is_some_and(|input| {
-                    input.execution_id != execution || input.execution_generation != generation
-                })
-            {
-                store.mark_terminal(&cid, attempt)?;
-                return Ok(true);
-            }
-            if handed
+            let state = store.command_state(&target)?;
+            if state
+                .as_ref()
+                .is_some_and(|state| state.attempt > target_attempt)
                 || store
-                    .command_state(&target)?
-                    .is_some_and(|state| state.transmitted && state.attempt == target_attempt)
+                    .inbox_command(&target, target_attempt)?
+                    .is_some_and(|input| {
+                        input.execution_id != execution || input.execution_generation != generation
+                    })
             {
-                return Ok(false);
+                store.mark_terminal(&cid, attempt)?;
+                return Ok(ControlResolution::Complete);
+            }
+            if let Some(prevents_delivery) =
+                store.input_control_outcome(&target, target_attempt, cancel)?
+            {
+                if prevents_delivery {
+                    store.mark_terminal(&target, target_attempt)?;
+                }
+                store.mark_terminal(&cid, attempt)?;
+                return Ok(if prevents_delivery {
+                    ControlResolution::PreventDelivery
+                } else {
+                    ControlResolution::Complete
+                });
+            }
+            if handed || state.is_some_and(|state| state.transmitted) {
+                if has_supervisor {
+                    return Ok(ControlResolution::Supervisor);
+                }
+                // Связь уже не восстановится. Вручённый ввод мог дойти до CLI.
+                let fact = if cancel {
+                    Body::CancelLost(InputCancelLost {
+                        command_id: target,
+                        dispatch_attempt: target_attempt,
+                        reason: "too_late".into(),
+                    })
+                } else {
+                    Body::WithdrawRefused(WithdrawRefused {
+                        command_id: target,
+                        dispatch_attempt: target_attempt,
+                        reason: "too_late".into(),
+                    })
+                };
+                store.append_cj_fact(fact)?;
+                store.mark_terminal(&cid, attempt)?;
+                return Ok(ControlResolution::Complete);
             }
             let fact = if cancel {
                 Body::CancelWon(InputCancelWon {
@@ -1445,7 +1480,7 @@ async fn cancel_locally(
             store.append_cj_fact(fact)?;
             store.mark_terminal(&target, target_attempt)?;
             store.mark_terminal(&cid, attempt)?;
-            Ok(true)
+            Ok(ControlResolution::PreventDelivery)
         })
         .await?)
 }
@@ -1611,6 +1646,7 @@ pub(super) async fn answer_without_execution(
                 target_command_id,
                 *target_dispatch_attempt,
                 matches!(command.kind, Some(Kind::CancelInput(_))),
+                false,
                 false,
             )
             .await?;
@@ -3787,25 +3823,32 @@ impl Actor {
         let Ok(target_id) = Uuid::parse_str(target) else {
             return self.shared.cj(vec![], terminal_self(command)).await;
         };
-        if self.cancelled_local.contains(&(target_id, target_attempt)) {
+        if command.execution_generation != self.generation
+            || self.cancelled_local.contains(&(target_id, target_attempt))
+        {
             return self.shared.cj(vec![], terminal_self(command)).await;
         }
         if self.fetching.contains_key(&(target_id, target_attempt)) {
             self.cancel_fetch((target_id, target_attempt)).await;
         }
         let handed = self.handed.iter().any(|(id, _)| *id == target_id);
-        if cancel_locally(
+        match cancel_locally(
             &self.shared,
             command,
             target,
             target_attempt,
             cancel,
             handed,
+            !self.finished && !self.journal_closed,
         )
         .await?
         {
-            self.cancelled_local.insert((target_id, target_attempt));
-            return Ok(());
+            ControlResolution::Complete => return Ok(()),
+            ControlResolution::PreventDelivery => {
+                self.cancelled_local.insert((target_id, target_attempt));
+                return Ok(());
+            }
+            ControlResolution::Supervisor => {}
         }
         if live {
             let message = if cancel {
