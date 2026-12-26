@@ -67,6 +67,8 @@ mod limit_settings;
 mod limit_sources;
 #[path = "it/limits_absent.rs"]
 mod limits_absent;
+#[path = "it/limits_consistency.rs"]
+mod limits_consistency;
 #[path = "it/limits_fable.rs"]
 mod limits_fable;
 #[path = "it/limits_forecast.rs"]

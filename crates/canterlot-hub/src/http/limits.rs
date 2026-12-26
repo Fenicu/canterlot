@@ -372,18 +372,16 @@ async fn current(
     {
         return Err(ApiError::new(ErrorCode::InvalidRequest));
     }
-    Ok(Json(
-        limits::shown_filtered(
-            &mut *s.pool.acquire().await?,
-            o.owner_id,
-            p.provider.as_deref(),
-            p.account.as_deref(),
-        )
-        .await?
-        .into_iter()
-        .map(ProviderView::from)
-        .collect(),
-    ))
+    let mut tx = crate::snapshot::begin(&s.pool).await?;
+    let rows = limits::shown_filtered(
+        &mut tx,
+        o.owner_id,
+        p.provider.as_deref(),
+        p.account.as_deref(),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(rows.into_iter().map(ProviderView::from).collect()))
 }
 #[utoipa::path(get,path="/api/v1/limits/history",tag="limits",params(HistoryParams),responses((status=200,description="Расход и история лимитов",body=History)))]
 async fn history(
