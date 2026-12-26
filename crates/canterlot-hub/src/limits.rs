@@ -702,12 +702,23 @@ async fn record_in_tx_mode(
         let exact_kimi_poll = o.provider == "kimi"
             && o.source == ObservationSource::Poll
             && o.data_confidence == DataConfidence::Exact;
+        let selection_changed = o.provider == "kimi"
+            && kimi_exhaustion_selection_changes_in_tx(
+                conn,
+                &o.account,
+                o.window,
+                (used, reset),
+                (Some(i32::from(o.used_permille)), o.resets_at),
+            )
+            .await?;
         let mut update = sqlx::query(match o.window {
             Window::Weekly => "update provider_limits set weekly_used_permille=$2,weekly_resets_at=$3,weekly_observed_at=$4,data_confidence=$5,updated_at=$6 where provider=$1 and account=$7",
             Window::FiveHour => "update provider_limits set five_hour_used_permille=$2,five_hour_resets_at=$3,five_hour_observed_at=$4,five_hour_absent_at=null,data_confidence=$5,updated_at=$6,
-                kimi_five_hour_exact_poll_written_at=case when $8 then clock_timestamp() end where provider=$1 and account=$7",
+                kimi_five_hour_exact_poll_written_at=case when $8 then clock_timestamp() end,
+                kimi_exhaustion_selection_changed_at=case when $9 then clock_timestamp() else kimi_exhaustion_selection_changed_at end where provider=$1 and account=$7",
             Window::Monthly => "update provider_limits set monthly_used_permille=$2,monthly_resets_at=$3,monthly_observed_at=$4,data_confidence=$5,updated_at=$6,
-                kimi_monthly_exact_poll_written_at=case when $8 then clock_timestamp() end where provider=$1 and account=$7",
+                kimi_monthly_exact_poll_written_at=case when $8 then clock_timestamp() end,
+                kimi_exhaustion_selection_changed_at=case when $9 then clock_timestamp() else kimi_exhaustion_selection_changed_at end where provider=$1 and account=$7",
             Window::WeeklyFable => "update provider_limits set weekly_fable_used_permille=$2,weekly_fable_resets_at=$3,weekly_fable_observed_at=$4,data_confidence=$5,updated_at=$6 where provider=$1 and account=$7",
         })
         .bind(&o.provider)
@@ -718,7 +729,7 @@ async fn record_in_tx_mode(
         .bind(now)
         .bind(&o.account);
         if matches!(o.window, Window::FiveHour | Window::Monthly) {
-            update = update.bind(exact_kimi_poll);
+            update = update.bind(exact_kimi_poll).bind(selection_changed);
         }
         update.execute(&mut *conn).await?;
     }
@@ -1115,6 +1126,36 @@ pub(crate) async fn project_published_poll_in_tx(
     Ok(())
 }
 
+async fn kimi_exhaustion_selection_changes_in_tx(
+    conn: &mut PgConnection,
+    account: &str,
+    window: Window,
+    previous: (Option<i32>, Option<DateTime<Utc>>),
+    next: (Option<i32>, Option<DateTime<Utc>>),
+) -> Result<bool, sqlx::Error> {
+    // Неизвестный срок исчерпанного окна нельзя обойти сроком другого окна.
+    let rank = |(used, reset): (Option<i32>, Option<DateTime<Utc>>)| {
+        used.filter(|used| *used >= 1000)
+            .map(|_| reset.unwrap_or(DateTime::<Utc>::MAX_UTC))
+    };
+    let before = rank(previous);
+    let after = rank(next);
+    if before == after {
+        return Ok(false);
+    }
+    let other = match window {
+        Window::FiveHour => {
+            "select monthly_used_permille,monthly_resets_at from provider_limits where provider='kimi' and account=$1"
+        }
+        Window::Monthly => {
+            "select five_hour_used_permille,five_hour_resets_at from provider_limits where provider='kimi' and account=$1"
+        }
+        Window::Weekly | Window::WeeklyFable => return Ok(false),
+    };
+    let other = sqlx::query_as(other).bind(account).fetch_one(conn).await?;
+    Ok(before.max(after) >= rank(other))
+}
+
 /// Записывает, что у провайдера нет пятичасового окна. Возвращает `true`, если клиентам нужно событие.
 /// История снимков не трогается; показание окна, наблюдённое позже, снимает отметку.
 pub async fn record_absence_in_tx(
@@ -1139,8 +1180,14 @@ pub async fn record_absence_in_tx(
     if crate::quota_lifecycle::is_named_pair_in_tx(&mut *conn, owner_id, provider, account).await? {
         return Ok(false);
     }
-    let (seen, absent): (Option<DateTime<Utc>>, Option<DateTime<Utc>>) = sqlx::query_as(
-        "select five_hour_observed_at,five_hour_absent_at from provider_limits where provider=$1 and account=$2",
+    let (seen, absent, used, reset): (
+        Option<DateTime<Utc>>,
+        Option<DateTime<Utc>>,
+        Option<i32>,
+        Option<DateTime<Utc>>,
+    ) = sqlx::query_as(
+        "select five_hour_observed_at,five_hour_absent_at,five_hour_used_permille,five_hour_resets_at
+           from provider_limits where provider=$1 and account=$2",
     )
     .bind(provider)
     .bind(account)
@@ -1158,9 +1205,18 @@ pub async fn record_absence_in_tx(
     {
         return Ok(false);
     }
-    sqlx::query("update provider_limits set five_hour_used_permille=null,five_hour_resets_at=null,five_hour_observed_at=null,five_hour_absent_at=$2,kimi_five_hour_exact_poll_written_at=null,updated_at=clock_timestamp() where provider=$1 and account=$3")
+    let selection_changed = provider == "kimi"
+        && kimi_exhaustion_selection_changes_in_tx(
+            conn,
+            account,
+            window,
+            (used, reset),
+            (None, None),
+        )
+        .await?;
+    sqlx::query("update provider_limits set five_hour_used_permille=null,five_hour_resets_at=null,five_hour_observed_at=null,five_hour_absent_at=$2,kimi_five_hour_exact_poll_written_at=null,kimi_exhaustion_selection_changed_at=case when $4 then clock_timestamp() else kimi_exhaustion_selection_changed_at end,updated_at=clock_timestamp() where provider=$1 and account=$3")
         .bind(provider)
-        .bind(observed_at)
+        .bind(observed_at).bind(selection_changed)
         .bind(account)
         .execute(&mut *conn)
         .await?;
@@ -1484,24 +1540,33 @@ async fn confirmed_kimi_refusal_reset_in_tx(
 ) -> Result<Option<(Window, DateTime<Utc>)>, sqlx::Error> {
     let stale_after = chrono::TimeDelta::from_std(config.stale_after)
         .map_err(|_| sqlx::Error::InvalidArgument("limit observation age overflow".into()))?;
-    // Часы PostgreSQL общие с назначением. Момент записи отмечен под замком
-    // проекции, поэтому опрос, ждавший выдачу, не получает более раннее время.
+    // Сначала выбираем управляющее окно, иначе чужая подтверждённая дата
+    // скроет исчерпанное окно без доказательства. Смена приоритета после
+    // выдачи не позволяет восстановить состояние на момент отказа.
     let timing: Option<(String, DateTime<Utc>)> = sqlx::query_as(
         "select w.kind, w.resets_at
          from quota_dispatch_assignments d
          join provider_limits p on p.provider=$3 and p.account=$4
-         cross join lateral (values
-             ('five_hour', p.five_hour_used_permille, p.five_hour_resets_at, p.five_hour_observed_at,
-              p.kimi_five_hour_exact_poll_written_at),
-             ('monthly', p.monthly_used_permille, p.monthly_resets_at, p.monthly_observed_at,
-              p.kimi_monthly_exact_poll_written_at)
-         ) w(kind, used_permille, resets_at, observed_at, written_at)
+         cross join lateral (
+             select candidate.kind, candidate.resets_at, candidate.observed_at, candidate.written_at
+             from (values
+                 ('five_hour', p.five_hour_used_permille, p.five_hour_resets_at, p.five_hour_observed_at,
+                  p.kimi_five_hour_exact_poll_written_at),
+                 ('monthly', p.monthly_used_permille, p.monthly_resets_at, p.monthly_observed_at,
+                  p.kimi_monthly_exact_poll_written_at)
+             ) candidate(kind, used_permille, resets_at, observed_at, written_at)
+             where (candidate.used_permille >= 1000 and
+                    (candidate.resets_at is null or candidate.resets_at > d.created_at))
+                or (candidate.kind=$5 and candidate.resets_at > d.created_at)
+             order by coalesce(candidate.used_permille >= 1000, false) desc,
+                      candidate.resets_at desc nulls first, (candidate.kind=$5) desc
+             limit 1
+         ) w
          where d.command_id=$1 and d.dispatch_attempt=$2
+           and (p.kimi_exhaustion_selection_changed_at is null
+                or p.kimi_exhaustion_selection_changed_at < d.created_at)
            and w.written_at < d.created_at
-           and w.resets_at>$6 and w.observed_at between $7 and w.written_at
-           and (w.used_permille >= 1000 or w.kind=$5)
-         order by (w.used_permille >= 1000) desc, w.resets_at desc, (w.kind=$5) desc
-         limit 1",
+           and w.resets_at>$6 and w.observed_at between $7 and w.written_at",
     )
     .bind(assignment.command_id)
     .bind(assignment.dispatch_attempt)

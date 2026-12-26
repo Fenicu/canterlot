@@ -510,7 +510,9 @@ async fn kimi_receipts_upgrade_preserves_limits_and_rejects_downgrade(
 
     through(KIMI_RECEIPTS).run(&pool).await?;
     let after: Vec<Value> = sqlx::query_scalar(
-        "select to_jsonb(p) - 'kimi_five_hour_exact_poll_written_at' - 'kimi_monthly_exact_poll_written_at'
+        "select to_jsonb(p) - 'kimi_five_hour_exact_poll_written_at'
+                            - 'kimi_monthly_exact_poll_written_at'
+                            - 'kimi_exhaustion_selection_changed_at'
            from provider_limits p order by provider,account",
     )
     .fetch_all(&pool)
@@ -533,6 +535,12 @@ async fn kimi_receipts_upgrade_preserves_limits_and_rejects_downgrade(
     };
     assert_eq!(read_proofs("kimi").await?, (None, None));
     assert_eq!(read_proofs("claude").await?, (None, None));
+    let selection_count: i64 = sqlx::query_scalar(
+        "select count(*) from provider_limits where kimi_exhaustion_selection_changed_at is not null",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(selection_count, 0);
     assert_eq!(
         schema_newer_than(&pool, &old).await?,
         Some(SchemaNewer {

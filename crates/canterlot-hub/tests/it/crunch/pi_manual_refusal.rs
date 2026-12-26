@@ -1602,3 +1602,28 @@ async fn dispatch_between_partial_polls_preserves_proven_monthly_timer() {
         "an unrelated partial poll cannot displace the proven monthly reset; {state:?}"
     );
 }
+
+#[tokio::test]
+async fn noncontrolling_exhausted_window_recovery_keeps_prior_monthly_timer() {
+    let pi = Pi::new(canterlot_hub::testkit::db().await, KIMI, true).await;
+    let now = start();
+    let monthly = now + secs(7200);
+    pi.report_kimi(Window::FiveHour, 1000, now + secs(3600), now)
+        .await;
+    pi.report_kimi(Window::Monthly, 1000, monthly, start())
+        .await;
+    let input = pi.submit("first", now).await;
+    let (command, attempt) = pi.claim(pi.dispatch().await, input).await;
+    let dispatch = pi.assignment_time(command).await;
+    let batch = pi.refusal_batch(command, attempt, Window::FiveHour, dispatch, 0);
+    let at = DateTime::from_timestamp_millis(dispatch.timestamp_millis() + 1).unwrap();
+    pi.report_kimi(Window::FiveHour, 120, at + secs(3600), at)
+        .await;
+    pi.ingest_refusal(&batch).await;
+    let state = pi.state().await;
+    assert!(
+        matches!(state.pending_wakes.as_slice(), [job]
+            if job.run_at == monthly + secs(20) && job.payload["window"] == "monthly"),
+        "recovery of the shorter exhausted window must not obscure the monthly reset; {state:?}"
+    );
+}
