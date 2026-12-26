@@ -3,6 +3,7 @@ use canterlot_proto::worker::v1::GoNativeExecutionBinding;
 use canterlot_worker::containment::start_ticks;
 
 mod background;
+mod compact_boundary;
 mod concurrent;
 mod local;
 mod regressions;
