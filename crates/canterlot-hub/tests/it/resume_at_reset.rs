@@ -1,5 +1,7 @@
 //! «Продолжить при сбросе»: одноразовое продолжение по паузе лимита без «кранча».
 use crate::support::task7 as support;
+#[path = "resume_at_reset/one_shot_history.rs"]
+mod one_shot_history;
 
 use axum::http::Method;
 use canterlot_hub::{
