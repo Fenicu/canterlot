@@ -875,3 +875,6 @@ async fn trial_measurement_is_never_named_or_spendable_and_does_not_transfer_to_
     assert!(next.attempt > renewed.attempt_floor);
     assert_eq!(f.eligible(MAIN.0).await, Eligibility::Fresh(renewed));
 }
+
+#[path = "g2_go_native_live/native_proof.rs"]
+mod native_proof;
