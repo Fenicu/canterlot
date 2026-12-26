@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
+import { mountAnnouncements } from "#lib/a11y/announce.js";
 import PauseCards from "#lib/screens/chat/PauseCards.svelte";
 import type { OpJournal } from "#lib/ops/journal.js";
 import type { DraftStore } from "#lib/drafts/store.js";
@@ -709,6 +710,7 @@ describe("метки ручной паузы в очереди чата", () => 
 describe("кнопки карточек ручной паузы", () => {
   let target: HTMLDivElement;
   let instance: ReturnType<typeof mount> | undefined;
+  let announcements: ReturnType<typeof mountAnnouncements> | undefined;
   const buttons = (text: string) => [...target.querySelectorAll("button")].filter(
     (button) => button.textContent?.trim() === text,
   );
@@ -733,6 +735,7 @@ describe("кнопки карточек ручной паузы", () => {
     } finally {
       instance = undefined;
       target?.remove();
+      announcements?.destroy();
       vi.unstubAllGlobals();
     }
   });
@@ -842,6 +845,129 @@ describe("кнопки карточек ручной паузы", () => {
       `${confirmation}. Проверьте его состояние.`,
       `${confirmation}. Проверьте его состояние.`,
     ]);
+  });
+
+  it.each([
+    { method: "POST", label: "Продолжить при сбросе", confirmation: "Включение", id: 5251 },
+    { method: "DELETE", label: "Не продолжать", confirmation: "Отмена", id: 5252 },
+  ])("525: $method показывает одно предупреждение на карточке нажатой кнопки", async ({
+    method, label, confirmation, id,
+  }) => {
+    const fetch = recordRequests().mockResolvedValueOnce(new Response("Bad Gateway", { status: 502 }));
+    const store = chat(wakeConversation(id));
+    const cancel = method === "DELETE";
+    const queue = {
+      ...manualQueue,
+      pause_reasons: [paidGo, timedGo],
+      hold_reasons: cancel ? [quotaHold] : [],
+      manual_pi_pauses: [reasonMarker],
+    };
+    store.applier.applySnapshot({ queue }, "1");
+    render(store);
+    const button = buttons(label)[0]!;
+    const card = button.closest("section")!;
+    expect(target.querySelectorAll("section button").length).toBeGreaterThan(1);
+    button.click();
+
+    await vi.waitFor(() => expect(card.querySelector('[role="alert"]')?.textContent?.trim()).toBe(
+      `${confirmation} таймера не подтвержден${cancel ? "а" : "о"}. Проверьте его состояние.`,
+    ));
+    expect(target.querySelectorAll('[role="alert"]')).toHaveLength(1);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("525: неподтверждённая отмена убирает обещание продолжения до смены таймера", async () => {
+    const fetch = recordRequests().mockResolvedValueOnce(new Response("Bad Gateway", { status: 502 }));
+    const store = chat(wakeConversation(5253));
+    const queue = { ...manualQueue, pause_reasons: [], hold_reasons: [quotaHold] };
+    const knownTitle = /затем продолжу автоматически/;
+    const knownBody = /Вкладку можно закрыть/;
+    store.applier.applySnapshot({ queue }, "1");
+    render(store);
+    const card = buttons("Не продолжать")[0]!.closest("section")!;
+    const liveRegion = document.createElement("div");
+    announcements = mountAnnouncements(liveRegion);
+    expect(card.getAttribute("aria-label")).toMatch(knownTitle);
+    expect(card.textContent).toMatch(knownBody);
+    buttons("Не продолжать")[0]!.click();
+    await vi.waitFor(() => expect(card.querySelector('[role="alert"]')).toBeTruthy());
+
+    store.applier.applySnapshot({ queue: structuredClone(queue) }, "2");
+    flushSync();
+    expect(card.getAttribute("aria-label")).not.toMatch(knownTitle);
+    expect(card.textContent).not.toMatch(knownTitle);
+    expect(card.textContent).not.toMatch(knownBody);
+    expect(card.querySelector('[role="alert"]')?.textContent?.trim()).toBe(
+      "Отмена таймера не подтверждена. Проверьте его состояние.",
+    );
+    expect(buttons("Не продолжать")).toHaveLength(1);
+    await vi.waitFor(() => expect(liveRegion.textContent).toContain(card.getAttribute("aria-label")));
+    expect(liveRegion.textContent).not.toMatch(knownTitle);
+
+    // У нового таймера может быть то же время пробуждения.
+    store.applier.applySnapshot({ queue: { ...queue, auto_resume_cancel_revision: "12" } }, "3");
+    flushSync();
+    expect(card.querySelector('[role="alert"]')).toBeNull();
+    expect(card.getAttribute("aria-label")).toMatch(knownTitle);
+    expect(card.textContent).toMatch(knownBody);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { method: "POST", label: "Продолжить при сбросе", id: 5254 },
+    { method: "DELETE", label: "Не продолжать", id: 5255 },
+  ])("525: запоздалый $method не помечает новую паузу", async ({ method, label, id }) => {
+    const reply = Promise.withResolvers<Response>();
+    const fetch = recordRequests().mockReturnValueOnce(reply.promise);
+    const store = chat(wakeConversation(id));
+    const queue = {
+      ...manualQueue,
+      pause_reasons: method === "POST" ? [timedGo] : [],
+      hold_reasons: method === "DELETE" ? [quotaHold] : [],
+    };
+    store.applier.applySnapshot({ queue }, "1");
+    render(store);
+    buttons(label)[0]!.click();
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
+
+    queueEvent(store, "queue_state_changed", {
+      ...queue, pause_reasons: [], hold_reasons: [],
+    }, "2");
+    flushSync();
+    store.applier.applySnapshot({ queue }, "3");
+    flushSync();
+    reply.resolve(new Response("Bad Gateway", { status: 502 }));
+    const alerts: Element[] = [];
+    await vi.waitFor(() => {
+      alerts.push(...target.querySelectorAll('[role="alert"]'));
+      buttons(label)[0]!.click();
+      expect(fetch).toHaveBeenCalledTimes(2);
+    });
+    expect(alerts).toEqual([]);
+  });
+
+  it("525: запоздалый отказ отмены в старом чате не меняет карточку в новом", async () => {
+    const reply = Promise.withResolvers<Response>();
+    const fetch = recordRequests().mockReturnValueOnce(reply.promise);
+    const queue = { ...manualQueue, pause_reasons: [], hold_reasons: [quotaHold] };
+    const previous = chat(wakeConversation(5256));
+    previous.applier.applySnapshot({ queue }, "1");
+    render(previous);
+    buttons("Не продолжать")[0]!.click();
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
+
+    await unmount(instance!);
+    target.remove();
+    const next = chat(wakeConversation(5257));
+    next.applier.applySnapshot({ queue }, "1");
+    render(next);
+    reply.resolve(new Response("Bad Gateway", { status: 502 }));
+    buttons("Не продолжать")[0]!.click();
+    await vi.waitFor(() => expect(fetch).toHaveBeenLastCalledWith(
+      `/api/v1/conversations/${next.id}/auto-resume`, expect.objectContaining({ method: "DELETE" }),
+    ));
+    expect(target.querySelector('[role="alert"]')).toBeNull();
+    expect(target.querySelector("h2")?.textContent).toMatch(/затем продолжу автоматически/);
   });
 
   it("ошибка таймера из хаба сохраняет конкретную причину", async () => {
