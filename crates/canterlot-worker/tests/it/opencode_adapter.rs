@@ -9433,6 +9433,229 @@ async fn g2_377_shutdown_cancels_pending_compaction_lookup() {
     );
 }
 
+#[tokio::test]
+async fn g2_397_delayed_compaction_receipt_preserves_newer_failure_streak() {
+    let compact = Uuid::now_v7();
+    let (mut script, session, terminal) = synthetic_compaction(compact);
+    let id = format!("msg_{}", compact.simple());
+    let failure = json!({"type": "provider.invalid-request", "message": "Same refusal"});
+    let turns = turns_script(vec![
+        (None, TurnEnd::Failed(failure.clone())),
+        (None, TurnEnd::Failed(failure)),
+    ]);
+    script.steps.push(Step::Emit {
+        events: vec![terminal, finish(&session)],
+    });
+    script
+        .steps
+        .extend(turns.steps.into_iter().skip(session_only().steps.len()));
+    script.steps.push(Step::Emit {
+        events: vec![json!({
+            "type": "session.compaction.started",
+            "data": {"sessionID": session, "reason": "auto"}
+        })],
+    });
+
+    let mut bench = Bench::new(script);
+    let started = bench.start_ok().await;
+    let path = format!(
+        "/api/session/{}/message/{id}",
+        started.native_conversation_id
+    );
+    let projection = |status| {
+        json!({"data": {
+            "id": id, "type": "compaction", "reason": "manual", "status": status
+        }})
+    };
+    bench
+        .fake
+        .set_override("GET", &path, &projection("running"));
+    assert_eq!(bench.compact(compact).await, CompactOutcome::Accepted);
+    bench
+        .until(|event| {
+            matches!(
+                event,
+                AdapterEvent::CompactionFinished {
+                    manual: true,
+                    ok: true,
+                    ..
+                }
+            )
+        })
+        .await;
+    bench
+        .until(|event| {
+            matches!(
+                event,
+                AdapterEvent::Phase {
+                    phase: Phase::AwaitingInput,
+                    ..
+                }
+            )
+        })
+        .await;
+
+    let first = bench.input("B");
+    bench.accepted(&first).await;
+    bench.until_finished(first.command_id).await;
+    bench
+        .fake
+        .set_override("GET", &path, &projection("completed"));
+    let receipt = bench
+        .until(|event| matches!(event, AdapterEvent::Compacted { .. }))
+        .await;
+    assert!(matches!(
+        receipt.last(),
+        Some(AdapterEvent::Compacted { ok: true })
+    ));
+    assert!(
+        !receipt
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::SessionStuck))
+    );
+
+    let second = bench.input("C");
+    bench.accepted(&second).await;
+    let mut events = bench.until_finished(second.command_id).await;
+    events.extend(
+        bench
+            .until(|event| matches!(event, AdapterEvent::CompactionStarted { manual: false }))
+            .await,
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::SessionStuck)),
+        "late compact receipt erased the newer failure streak"
+    );
+    assert_eq!(prompts(&bench), 2);
+    assert_eq!(subscriptions(&bench), 1);
+    bench.close(CloseMode::Graceful).await;
+}
+
+async fn compact_recovers_after_instruction_relaunch(fallback: bool) {
+    let compact = Uuid::now_v7();
+    let (mut script, session, terminal) = synthetic_compaction(compact);
+    let id = format!("msg_{}", compact.simple());
+    let path = format!("/api/session/{session}/message/{id}");
+    script.steps.push(Step::Emit {
+        events: vec![terminal, finish(&session)],
+    });
+    script.steps.push(Step::Expect {
+        method: "GET".into(),
+        path: path.clone(),
+        reply: Reply {
+            status: 503,
+            ..Default::default()
+        },
+        bind: Default::default(),
+    });
+    script.steps.push(Step::Emit {
+        events: vec![json!({
+            "type": "session.compaction.started", "data": {"sessionID": session, "reason": "auto"}
+        })],
+    });
+    let (script, native_session) = resumable(script);
+    let mut bench = Bench::new(script);
+    bench.spec.native_conversation_id = Some(native_session);
+    bench.spec.instructions = instructions(InstructionMode::Owner, "");
+    let started = bench.start_ok().await;
+    assert_eq!(bench.compact(compact).await, CompactOutcome::Accepted);
+    bench
+        .until(|event| matches!(event, AdapterEvent::CompactionStarted { manual: false }))
+        .await;
+
+    let (mut replacement, _) = resumable(session_only());
+    replacement.set_route(
+        "GET",
+        &path,
+        vec![Reply {
+            body: Some(json!({"data": {
+                "id": id, "type": "compaction", "reason": "manual", "status": "completed"
+            }})),
+            ..Default::default()
+        }],
+    );
+    replacement.set_route(
+        "POST",
+        &format!("/api/session/{session}/prompt"),
+        vec![Reply {
+            status: 400,
+            body: Some(json!({"_tag": "InvalidRequestError"})),
+            ..Default::default()
+        }],
+    );
+    bench.fake.rewrite(replacement);
+    if fallback {
+        let flag = bench.fake.dir.path().join("fail-next");
+        let wrapper = std::fs::read_to_string(&bench.fake.exe).unwrap();
+        std::fs::write(
+            &bench.fake.exe,
+            wrapper.replacen(
+                "exec ",
+                &format!(
+                    "if [ -f '{0}' ]; then mv '{0}' '{0}.used'; exit 3; fi\nexec ",
+                    flag.display()
+                ),
+                1,
+            ),
+        )
+        .unwrap();
+        std::fs::write(flag, "").unwrap();
+    }
+    let before = bench.fake.requests().len();
+    let mut input = bench.input("B");
+    input.settings = Some(instructions_change(preset("Текст", 1)));
+    let reason = if fallback {
+        "instructions_change_failed"
+    } else {
+        "InvalidRequestError"
+    };
+    assert!(
+        matches!(bench.transmit(&input).await, TransmitOutcome::Rejected(actual) if actual == reason)
+    );
+    let pids = bench.fake.pids();
+    assert_eq!(pids.len(), 1);
+    assert_ne!(pids[0], started.cli_pid);
+    assert_eq!(subscriptions(&bench), 2);
+    let events = tokio::time::timeout(
+        Duration::from_secs(8),
+        bench.until(|event| matches!(event, AdapterEvent::Compacted { .. })),
+    )
+    .await
+    .expect("replacement server did not reconcile the pending compaction");
+    assert!(matches!(
+        events.last(),
+        Some(AdapterEvent::Compacted { ok: true })
+    ));
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::RunFinished { .. }))
+    );
+    assert!(find_exact(&bench.since(before), "GET", &path).is_some());
+    assert_eq!(
+        bench
+            .fake
+            .requests()
+            .iter()
+            .filter(|request| request["method"] == "POST" && path_of(request).ends_with("/compact"))
+            .count(),
+        1
+    );
+    bench.close(CloseMode::Graceful).await;
+}
+
+#[tokio::test]
+async fn g2_397_pending_compact_recovers_after_relaunch_and_prompt_rejection() {
+    compact_recovers_after_instruction_relaunch(false).await;
+}
+
+#[tokio::test]
+async fn g2_397_pending_compact_recovers_after_successful_instruction_fallback() {
+    compact_recovers_after_instruction_relaunch(true).await;
+}
+
 // Настоящая последовательность `live/invalid_request_stuck.jsonl`: отказ сжатия закрывает период
 // как успешный, блока ошибки хода нет, текст провайдера показывает только сжатие.
 /// Сжатия на общем стенде: ходы идут, сжатие отвечает, конец закрывает ход.
