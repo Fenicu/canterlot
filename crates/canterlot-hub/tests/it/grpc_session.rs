@@ -783,6 +783,141 @@ async fn readiness_untracked_probe_is_dropped_before_control_yield() {
     );
 }
 
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn readiness_tracked_probe_supersedes_dequeued_probe() {
+    use canterlot_hub::{
+        fault_injection::Point,
+        session::{
+            CAPABILITY_GO_DECLARATIONS_V1, CAPABILITY_GO_NATIVE_CATALOG_V1, ProbeEnded,
+            ReadinessTarget,
+        },
+    };
+    use canterlot_proto::release::ReleaseGates;
+    use sha2::{Digest, Sha256};
+
+    let pool = canterlot_hub::testkit::db().await;
+    let host = Host::start_configured(pool, timers(), |state| {
+        state.with_test_go_native_execution(true)
+    })
+    .await;
+    let machine = host.machine.machine_id;
+    let mut capabilities = READINESS_OFFER.to_vec();
+    capabilities.extend([
+        CAPABILITY_GO_DECLARATIONS_V1,
+        CAPABILITY_GO_NATIVE_CATALOG_V1,
+    ]);
+    let hello = readiness_hello(&host, &capabilities);
+    let connection = Uuid::parse_str(&hello.connection_id).unwrap();
+    let (tx, mut control) = host.control(hello.clone()).await;
+    let accepted = accepted(&mut control).await;
+    let (_data_tx, mut data) = host
+        .data(
+            Hello {
+                stream_kind: StreamKind::Data as i32,
+                data_incarnation: accepted.data_incarnation,
+                ..hello
+            },
+            &host.machine.token,
+        )
+        .await;
+    data_accepted(&mut data).await;
+    let scope = host
+        .registry
+        .publish_test_readiness_scope(
+            host.installation.owner_id,
+            machine,
+            connection,
+            host.installation.restore_generation,
+        )
+        .await
+        .unwrap();
+    let target = ReadinessTarget {
+        scope,
+        conversation: Uuid::now_v7(),
+        operation: Uuid::now_v7(),
+        execution: Uuid::now_v7(),
+        generation: 1,
+        command: Uuid::now_v7(),
+        attempt: 1,
+    };
+    let credential = Sha256::digest(host.machine.token.as_bytes());
+    let start = || {
+        host.registry
+            .start_test_readiness_probe(
+                ReleaseGates::tests_with_go_native_execution(),
+                target,
+                &credential,
+            )
+            .unwrap()
+    };
+
+    let release = host.faults.pause_next(Point::BeforeCommandSend);
+    let a = start();
+    let release = timeout(WAIT, release).await.unwrap().unwrap();
+    let b = start();
+    let a_id = a.request_id().to_owned();
+    assert_ne!(a_id, b.request_id());
+    assert!(matches!(a.wait().await, Err(ProbeEnded::Invalidated)));
+    release.send(()).unwrap();
+    let Some(control_down::Msg::GoNativeInputProbe(probe)) = next(&mut control).await.msg else {
+        panic!("expected successor readiness probe");
+    };
+    assert_eq!(probe.request_id, b.request_id());
+
+    let ready = |correlation| ControlUp {
+        msg: Some(control_up::Msg::GoNativeInputReadinessReply(
+            GoNativeInputReadinessReply {
+                correlation: Some(correlation),
+                status: GoNativeInputReadinessStatus::ProbeReady as i32,
+                offer_id: Uuid::now_v7().to_string(),
+            },
+        )),
+    };
+    send(
+        &tx,
+        ready(GoNativeInputProbe {
+            request_id: a_id,
+            ..probe.clone()
+        }),
+    )
+    .await;
+    send(&tx, ready(probe.clone())).await;
+    heartbeat(&tx, &mut control, 31).await;
+
+    let stop = Command {
+        command_id: Uuid::now_v7().to_string(),
+        execution_id: probe.execution_id,
+        execution_generation: probe.execution_generation,
+        dispatch_attempt: 1,
+        kind: Some(command::Kind::StopExecution(StopExecution { force: false })),
+    };
+    host.registry
+        .command_sender(machine)
+        .unwrap()
+        .try_send(ControlDown {
+            msg: Some(control_down::Msg::Command(stop.clone())),
+        })
+        .unwrap();
+    assert_eq!(
+        next(&mut control).await.msg,
+        Some(control_down::Msg::Command(stop))
+    );
+    heartbeat(&tx, &mut control, 32).await;
+
+    let ticket = b.wait().await.unwrap();
+    assert!(ticket.is_current());
+    let successor = start();
+    assert!(!ticket.is_current());
+    drop(ticket);
+    let Some(control_down::Msg::GoNativeInputProbe(probe)) = next(&mut control).await.msg else {
+        panic!("expected fresh readiness probe");
+    };
+    assert_eq!(probe.request_id, successor.request_id());
+    send(&tx, ready(probe)).await;
+    assert!(successor.wait().await.unwrap().is_current());
+}
+
 async fn handshake_accepts_and_reports_cursors(pool: PgPool) -> TestResult {
     let host = Host::start(pool.clone(), timers()).await;
     let other = machines::add(&pool, host.installation.owner_id, "other").await?;

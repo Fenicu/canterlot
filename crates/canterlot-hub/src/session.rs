@@ -32,6 +32,14 @@ use uuid::Uuid;
 
 use crate::config::HubTimers;
 
+#[cfg(any(test, feature = "testkit"))]
+mod native_readiness;
+#[cfg(any(test, feature = "testkit"))]
+#[doc(hidden)]
+pub use native_readiness::{
+    PendingReadinessProbe, ProbeEnded, ReadinessTarget, ReadyReadinessTicket,
+};
+
 pub const CAPABILITY_PILOT_V1: &str = "pilot_v1";
 pub const CAPABILITY_LIMITS_FABLE_V1: &str = "limits_fable_v1";
 pub const CAPABILITY_INSTRUCTIONS_V1: &str = "instructions_v1";
@@ -204,6 +212,8 @@ pub struct SessionInfo {
 }
 
 struct SessionEntry {
+    #[cfg(any(test, feature = "testkit"))]
+    readiness: HashMap<Uuid, native_readiness::ProbeSlot>,
     info: SessionInfo,
     key: Uuid,
     commands: mpsc::Sender<ControlDown>,
@@ -304,7 +314,7 @@ pub(crate) struct NativeCatalogRead {
 
 /// Область и версия живого отчёта, закреплённые при выдаче нативной команды.
 #[doc(hidden)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct NativeCommandScope {
     pub owner: Uuid,
     pub machine: Uuid,
@@ -980,6 +990,8 @@ impl Registry {
         entry.report_apply_next = entry.report_apply_next.saturating_add(1);
         let token = entry.report_apply_next;
         entry.report_apply_active.insert(token);
+        #[cfg(any(test, feature = "testkit"))]
+        entry.readiness.clear();
         entry.report_apply_pending = true;
         Some(token)
     }
@@ -1046,6 +1058,8 @@ impl Registry {
         entry.report_apply_active.remove(&token);
         entry.report_scope_apply_token = token;
         entry.report_apply_pending = !entry.report_apply_active.is_empty();
+        #[cfg(any(test, feature = "testkit"))]
+        entry.readiness.clear();
         entry.report_generation = entry.report_generation.saturating_add(1);
         let generation = entry.report_generation;
         entry.report_scopes = Some(scopes);
@@ -3560,6 +3574,10 @@ impl Registry {
         } else {
             Availability::Available
         };
+        #[cfg(any(test, feature = "testkit"))]
+        if availability != Availability::Available {
+            entry.readiness.clear();
+        }
         if entry.availability != availability {
             entry.availability = availability;
             let _ = self.changes.send((entry.info.machine_id, availability));
@@ -3603,6 +3621,8 @@ impl Registry {
             }
         }
         let mut entry = SessionEntry {
+            #[cfg(any(test, feature = "testkit"))]
+            readiness: HashMap::new(),
             info: SessionInfo {
                 machine_id,
                 connection_id,
@@ -3745,6 +3765,8 @@ impl Registry {
     }
 
     fn install_data(&self, entry: &mut SessionEntry) -> DataLease {
+        #[cfg(any(test, feature = "testkit"))]
+        entry.readiness.clear();
         let key = Uuid::now_v7();
         let cancel = CancellationToken::new();
         if let Some((_, previous)) = entry.data.replace((key, cancel.clone())) {
@@ -3771,6 +3793,10 @@ impl Registry {
         else {
             return false;
         };
+        #[cfg(any(test, feature = "testkit"))]
+        if !entry.readiness.is_empty() {
+            self.refresh(entry);
+        }
         entry.info.last_heartbeat = Instant::now();
         self.refresh(entry);
         entry.wake.notify_one();
