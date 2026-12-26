@@ -78,9 +78,28 @@ impl WorkerData for HubGrpc {
                     return;
                 }
             };
-            let reply = state.accepted(machine_id, &hello).await?;
-            let reply = checked(DataDown { msg: Some(data_down::Msg::HelloReply(reply)) })?;
-            let Some(lease) = state.registry.attach_data(machine_id, connection_id, &authenticated.credential) else {
+            let attachment = async {
+                let Some(control) = state.registry.data_control(
+                    machine_id, connection_id, &authenticated.credential, &hello,
+                ) else {
+                    return Ok(None);
+                };
+                let accepted = state.accepted(machine_id, &hello, control.capabilities).await?;
+                let reply = HelloReply { result: Some(hello_reply::Result::Accepted(accepted)) };
+                let reply = checked(DataDown { msg: Some(data_down::Msg::HelloReply(reply)) })?;
+                let mut db = state.pool.acquire().await.map_err(|_| Status::internal("database"))?;
+                let active = crate::machines::credential_active(&mut db, machine_id, &authenticated.credential)
+                    .await.map_err(|_| Status::internal("database"))?;
+                drop(db);
+                if !active {
+                    state.registry.revoke_control_serialized(machine_id, connection_id, control.key).await;
+                    return Err(Status::unauthenticated("credential_revoked"));
+                }
+                Ok(state.registry.attach_data_to_control(machine_id, control.key, hello.machine_time_ms)
+                    .map(|lease| (lease, control.key, reply)))
+            }.await.map_err(|error| session_log.error(error))?;
+            let Some((lease, control_key, reply)) = attachment else {
+                session_log.reason = "connection_binding_mismatch";
                 tracing::warn!(kind = "session_rejected", reason = "connection_binding_mismatch", machine_id = %machine_id,
                     connection_id = %connection_id, stream = "data", "handshake rejected");
                 let reply = HelloReply {
@@ -89,12 +108,6 @@ impl WorkerData for HubGrpc {
                 yield checked(DataDown { msg: Some(data_down::Msg::HelloReply(reply)) })?;
                 return;
             };
-            if !crate::machines::credential_active(&mut *state.pool.acquire().await.map_err(|_| Status::internal("database"))?, machine_id, &authenticated.credential)
-                .await.map_err(|_| Status::internal("database"))? {
-                state.registry.revoke_serialized(machine_id, connection_id).await;
-                Err(session_log.error(Status::unauthenticated("credential_revoked")))?;
-            }
-            state.registry.observe_clock(machine_id,hello.machine_time_ms,chrono::Utc::now());
             tracing::info!(kind = "session_accepted", reason = "handshake_accepted", machine_id = %machine_id,
                 connection_id = %connection_id, stream = "data", "session accepted");
             session_log.accepted = true;
@@ -122,7 +135,7 @@ impl WorkerData for HubGrpc {
                             Ok(ack) => ack,
                             Err(error) => {
                                 let error = state
-                                    .revoked_by_ingest(machine_id, connection_id, error)
+                                    .revoked_by_ingest(machine_id, connection_id, control_key, error)
                                     .await;
                                 Err(session_log.error(error))?
                             }

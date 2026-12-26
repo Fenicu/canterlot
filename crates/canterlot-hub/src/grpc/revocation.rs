@@ -43,7 +43,7 @@ pub(super) async fn start(pool: PgPool, registry: Registry) -> AbortOnDropHandle
                     },
                     _ = sweep.tick() => None,
                 };
-                for (id, connection, credential) in registry.credentials() {
+                for (id, connection, key, credential) in registry.credentials() {
                     if machine.is_some_and(|machine| machine != id) {
                         continue;
                     }
@@ -53,7 +53,11 @@ pub(super) async fn start(pool: PgPool, registry: Registry) -> AbortOnDropHandle
                     }
                     .await;
                     match active {
-                        Ok(false) => registry.revoke_serialized(id, connection).await,
+                        Ok(false) => {
+                            registry
+                                .revoke_control_serialized(id, connection, key)
+                                .await
+                        }
                         Ok(true) => {}
                         Err(_) => {
                             tracing::warn!(kind = "revocation_check_database", machine_id = %id, "revocation check failed")

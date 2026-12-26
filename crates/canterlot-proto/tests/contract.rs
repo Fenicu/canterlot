@@ -203,6 +203,31 @@ fn hello_has_no_credential_field() {
 }
 
 #[test]
+fn data_incarnation_is_additive_and_omitted_from_debug() {
+    const PROOF: &str = "00000000-0000-7000-8000-000000000001";
+    let hello = Hello {
+        data_incarnation: Some(PROOF.into()),
+        ..Default::default()
+    };
+    let accepted = Accepted {
+        data_incarnation: Some(PROOF.into()),
+        ..Default::default()
+    };
+    assert_eq!(hello.encode_to_vec()[0], 15 << 3 | 2);
+    assert_eq!(accepted.encode_to_vec()[0], 5 << 3 | 2);
+    assert!(Hello::decode(&[][..]).unwrap().data_incarnation.is_none());
+    assert!(
+        Accepted::decode(&[][..])
+            .unwrap()
+            .data_incarnation
+            .is_none()
+    );
+    assert!(!format!("{hello:?} {accepted:?}").contains(PROOF));
+    assert_roundtrip(hello);
+    assert_roundtrip(accepted);
+}
+
+#[test]
 fn limits_match_contract() {
     assert_eq!(PROTOCOL_VERSION, 1);
     assert_eq!(MAX_MESSAGE_BYTES, 1_048_576);

@@ -1,6 +1,31 @@
 use std::fmt;
 
-use crate::worker::v1::{Command, DeliverInput, SteerInput, TextBlock, command};
+use crate::worker::v1::{Accepted, Command, DeliverInput, Hello, SteerInput, TextBlock, command};
+
+impl fmt::Debug for Hello {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Hello")
+            .field("machine_id", &self.machine_id)
+            .field("connection_id", &self.connection_id)
+            .field("protocol_version", &self.protocol_version)
+            .field("stream_kind", &self.stream_kind)
+            .field("optional_capabilities", &self.optional_capabilities)
+            .field("has_data_incarnation", &self.data_incarnation.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for Accepted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Accepted")
+            .field("restore_generation", &self.restore_generation)
+            .field("committed", &self.committed)
+            .field("capabilities", &self.capabilities)
+            .field("hub_version", &self.hub_version)
+            .field("has_data_incarnation", &self.data_incarnation.is_some())
+            .finish()
+    }
+}
 
 impl fmt::Debug for TextBlock {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

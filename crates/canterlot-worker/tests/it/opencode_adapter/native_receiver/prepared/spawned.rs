@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, btree_map::Entry};
 
 use canterlot_proto::{
-    go_native_execution::{CAPABILITY_GO_NATIVE_EXECUTION_V1, valid_command},
+    go_native_execution::{CAPABILITY_DATA_INCARNATION_V1, CAPABILITY_GO_NATIVE_EXECUTION_V1, valid_command},
     release::ReleaseGates,
     worker::{
         ipc::OwnershipPhase,
@@ -154,7 +154,7 @@ async fn g2_360_spawned_native_opencode_replays_once_and_stops_after_login_drift
     let pin = &local.pins[TARGET];
     let (mut hub, unused_store) = ProtocolHub::start(Behavior {
         generation: local.config.restore_generation,
-        capabilities: vec![CAPABILITY_GO_NATIVE_EXECUTION_V1.into(), "exec_v1".into(), "pilot_v1".into()],
+        capabilities: vec![CAPABILITY_DATA_INCARNATION_V1.into(), CAPABILITY_GO_NATIVE_EXECUTION_V1.into(), "exec_v1".into(), "pilot_v1".into()],
         ..Default::default()
     })
     .await;

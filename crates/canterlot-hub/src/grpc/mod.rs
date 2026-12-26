@@ -49,6 +49,8 @@ mod media;
 mod revocation;
 mod runners;
 
+use canterlot_proto::go_native_execution::{self, CAPABILITY_DATA_INCARNATION_V1};
+
 pub const PROTOCOL_VERSION: u32 = canterlot_proto::limits::PROTOCOL_VERSION;
 /// Одновременных вызовов инструментов агента на машину: ожидание держит слот,
 /// поэтому без предела один воркер может занять пул базы сотнями `sessions.wait`.
@@ -99,6 +101,7 @@ pub const KNOWN_OPTIONAL_CAPABILITIES: &[&str] = &[
     crate::session::CAPABILITY_GO_DECLARATIONS_V1,
     crate::session::CAPABILITY_GO_NATIVE_CATALOG_V1,
     crate::session::CAPABILITY_GO_NATIVE_EXECUTION_V1,
+    CAPABILITY_DATA_INCARNATION_V1,
     crate::memory::CAPABILITY_MEMORY_SCOPE_V1,
     crate::session::CAPABILITY_MCP_SERVERS_V1,
     crate::session::CAPABILITY_MCP_CONFIG_V1,
@@ -815,12 +818,13 @@ impl HubGrpc {
         &self,
         machine_id: Uuid,
         connection_id: Uuid,
+        control_key: Uuid,
         status: Status,
     ) -> Status {
         if status.code() == tonic::Code::Unauthenticated && status.message() == "credential_revoked"
         {
             self.registry
-                .revoke_serialized(machine_id, connection_id)
+                .revoke_control_serialized(machine_id, connection_id, control_key)
                 .await;
         }
         status
@@ -976,6 +980,9 @@ impl HubGrpc {
         {
             return Err(rejection(RejectReason::UnknownRequiredCapability));
         }
+        if kind == StreamKind::Control && hello.data_incarnation.is_some() {
+            return Err(rejection(RejectReason::ConnectionBindingMismatch));
+        }
         if hello.stream_kind != kind as i32 {
             return Err(rejection(if kind == StreamKind::Data {
                 RejectReason::ConnectionBindingMismatch
@@ -1008,10 +1015,15 @@ impl HubGrpc {
                     .optional_capabilities
                     .iter()
                     .any(|capability| capability == **known);
-                if **known == crate::session::CAPABILITY_GO_NATIVE_EXECUTION_V1 {
-                    canterlot_proto::go_native_execution::hub_accepts_offer(
+                if [
+                    crate::session::CAPABILITY_GO_NATIVE_EXECUTION_V1,
+                    CAPABILITY_DATA_INCARNATION_V1,
+                ]
+                .contains(known)
+                {
+                    go_native_execution::hub_accepts_offer(
                         self.go_native_execution,
-                        offered,
+                        go_native_execution::offers_data_incarnation(&hello.optional_capabilities),
                     )
                 } else {
                     offered
@@ -1055,7 +1067,12 @@ impl HubGrpc {
         capabilities
     }
 
-    async fn accepted(&self, machine_id: Uuid, hello: &Hello) -> Result<HelloReply, Status> {
+    async fn accepted(
+        &self,
+        machine_id: Uuid,
+        hello: &Hello,
+        capabilities: Vec<String>,
+    ) -> Result<Accepted, Status> {
         let mut named = vec![Uuid::parse_str(&hello.cj_journal_id).expect("validated journal")];
         named.extend(
             hello
@@ -1081,21 +1098,24 @@ impl HubGrpc {
             .collect::<Result<Vec<_>, Status>>()?;
         #[cfg(feature = "fault-injection")]
         self.faults.accepted(&committed);
-        if !hello.truncated.is_empty()
+        // При связке Go обрезку уже обработал Control. Устаревший Data
+        // может закончить чтение курсоров после замены и не должен менять отметки.
+        let handles_truncation = hello.stream_kind != StreamKind::Data as i32
+            || !go_native_execution::offers_data_incarnation(&capabilities);
+        if handles_truncation
+            && !hello.truncated.is_empty()
             && let Err(error) =
                 crate::ingest::note_truncated_journals(&self.pool, machine_id, hello, &committed)
                     .await
         {
             return Err(Status::internal(error.to_string()));
         }
-        Ok(HelloReply {
-            result: Some(hello_reply::Result::Accepted(Accepted {
-                capabilities: self.accepted_capabilities(hello),
-                restore_generation: self.installation.restore_generation.to_string(),
-                committed,
-                hub_version: env!("CARGO_PKG_VERSION").to_owned(),
-                data_incarnation: None,
-            })),
+        Ok(Accepted {
+            capabilities,
+            restore_generation: self.installation.restore_generation.to_string(),
+            committed,
+            hub_version: env!("CARGO_PKG_VERSION").to_owned(),
+            data_incarnation: None,
         })
     }
 }
@@ -1290,7 +1310,10 @@ mod tests {
         let default = grpc(false);
         assert!(
             !default
-                .accepted_capabilities(&offer(&[CAPABILITY_GO_NATIVE_EXECUTION_V1]))
+                .accepted_capabilities(&offer(&[
+                    CAPABILITY_GO_NATIVE_EXECUTION_V1,
+                    CAPABILITY_DATA_INCARNATION_V1
+                ]))
                 .iter()
                 .any(|capability| capability == CAPABILITY_GO_NATIVE_EXECUTION_V1)
         );
@@ -1304,10 +1327,19 @@ mod tests {
             !old.iter()
                 .any(|capability| capability == CAPABILITY_GO_NATIVE_EXECUTION_V1)
         );
+        for incomplete in [
+            CAPABILITY_GO_NATIVE_EXECUTION_V1,
+            CAPABILITY_DATA_INCARNATION_V1,
+        ] {
+            let accepted =
+                grpc(true).accepted_capabilities(&offer(&[incomplete, CAPABILITY_EXEC_V1]));
+            assert_eq!(accepted, [CAPABILITY_EXEC_V1]);
+        }
         let accepted = grpc(true).accepted_capabilities(&offer(&[
             CAPABILITY_GO_EXECUTION_V1,
             CAPABILITY_GO_NATIVE_CATALOG_V1,
             CAPABILITY_GO_NATIVE_EXECUTION_V1,
+            CAPABILITY_DATA_INCARNATION_V1,
         ]));
         assert!(
             accepted

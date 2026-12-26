@@ -3266,11 +3266,13 @@ mod native_go_protocol_tests {
     use super::support;
     use crate::session::{SessionState, Worker};
     use crate::store::WorkerStore;
-    use canterlot_proto::go_native_execution::CAPABILITY_GO_NATIVE_EXECUTION_V1;
+    use canterlot_proto::go_native_execution::{
+        CAPABILITY_DATA_INCARNATION_V1, CAPABILITY_GO_NATIVE_EXECUTION_V1,
+    };
     use canterlot_proto::release::ReleaseGates;
     use canterlot_proto::worker::v1::{
-        Command, ControlDown, GoNativeExecutionBinding, GoNativeStart, GoPricing, StartExecution,
-        command, control_down, control_up, record_body,
+        Command, ControlDown, GoNativeExecutionBinding, GoNativeStart, GoPricing, Hello,
+        StartExecution, command, control_down, control_up, record_body,
     };
     use std::fs;
     use std::time::Duration;
@@ -3342,6 +3344,20 @@ mod native_go_protocol_tests {
         })
         .await
         .expect("control hello event")
+    }
+
+    async fn next_data_hello(hub: &mut support::ProtocolHub) -> Hello {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let support::Observed::Hello(hello, _) = hub.event().await
+                    && hello.stream_kind == StreamKind::Data as i32
+                {
+                    return hello;
+                }
+            }
+        })
+        .await
+        .expect("data hello event")
     }
 
     async fn rejection(
@@ -3418,7 +3434,7 @@ mod native_go_protocol_tests {
     async fn g2_314_verified_local_profile_reaches_v4_admission() {
         let (mut hub, store) = support::ProtocolHub::start(support::Behavior {
             generation: Uuid::parse_str(&id(0x14)).unwrap(),
-            capabilities: vec![CAP.into()],
+            capabilities: vec![CAP.into(), CAPABILITY_DATA_INCARNATION_V1.into()],
             ..Default::default()
         })
         .await;
@@ -3431,6 +3447,10 @@ mod native_go_protocol_tests {
         wait_live(&mut state).await;
         let hello = next_hello(&mut hub).await;
         assert!(hello.optional_capabilities.iter().any(|cap| cap == CAP));
+        assert!(hello.data_incarnation.is_none());
+        let data_hello = next_data_hello(&mut hub).await;
+        assert_eq!(data_hello.connection_id, hello.connection_id);
+        assert!(data_hello.data_incarnation.as_deref() == Some(support::TEST_DATA_INCARNATION));
         let mut command = native_command();
         let Some(command::Kind::GoNativeStart(native)) = &mut command.kind else {
             unreachable!();
@@ -3489,7 +3509,7 @@ mod native_go_protocol_tests {
         let generation = Uuid::parse_str(&id(0x10)).unwrap();
         let (mut hub, store) = support::ProtocolHub::start(support::Behavior {
             generation,
-            capabilities: vec![CAP.into()],
+            capabilities: vec![CAP.into(), CAPABILITY_DATA_INCARNATION_V1.into()],
             ..Default::default()
         })
         .await;
@@ -3559,6 +3579,7 @@ mod native_go_protocol_tests {
             !hello.optional_capabilities.iter().any(|cap| cap == CAP),
             "released worker must not advertise {CAP}"
         );
+        assert!(next_data_hello(&mut hub).await.data_incarnation.is_none());
         let command = native_command();
         let command_id = command.command_id.clone();
         hub.send(ControlDown {
@@ -3621,7 +3642,7 @@ mod native_go_protocol_tests {
     async fn negotiated_native_worker_still_refuses_before_inbox_and_fresh_link_requires_it() {
         let release = ReleaseGates::tests_with_go_native_execution();
         let (mut hub, store) = support::ProtocolHub::start(support::Behavior {
-            capabilities: vec![CAP.into()],
+            capabilities: vec![CAP.into(), CAPABILITY_DATA_INCARNATION_V1.into()],
             ..Default::default()
         })
         .await;

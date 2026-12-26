@@ -658,18 +658,18 @@ impl WorkerControl for HubGrpc {
                     return;
                 }
             };
-            let reply = state.accepted(machine_id, &hello).await;
+            let reply = state.accepted(machine_id, &hello, caps).await;
             #[cfg(feature = "fault-injection")]
             state.faults.pause(crate::fault_injection::Point::BeforeControlAcceptedPublication).await;
             if !lease.is_current() {
                 return;
             }
-            let reply = reply?;
-            if let Some(hello_reply::Result::Accepted(accepted)) = &reply.result
-                && !state.registry.accept_control(&lease, &accepted.capabilities)
-            {
+            let mut accepted = reply?;
+            let Some(acceptance) = state.registry.accept_control(&lease, &accepted.capabilities) else {
                 return;
-            }
+            };
+            accepted.data_incarnation = acceptance.data_incarnation.map(|id| id.to_string());
+            let reply = HelloReply { result: Some(hello_reply::Result::Accepted(accepted)) };
             let go_usage_enabled = negotiated(
                 &state,
                 machine_id,
@@ -973,7 +973,7 @@ impl WorkerControl for HubGrpc {
                             Ok(ack) => ack,
                             Err(error) => {
                                 let error = state
-                                    .revoked_by_ingest(machine_id, connection_id, error)
+                                    .revoked_by_ingest(machine_id, connection_id, lease.key, error)
                                     .await;
                                 Err(session_log.error(error))?
                             }

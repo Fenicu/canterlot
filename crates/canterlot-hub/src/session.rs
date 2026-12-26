@@ -16,7 +16,7 @@ use canterlot_proto::{
     },
     release::ReleaseGates,
     worker::v1::{
-        CancelOpenCodeLogin, ClaudeHistories, ClaudeHistory, ControlDown, GoNativeCatalog,
+        CancelOpenCodeLogin, ClaudeHistories, ClaudeHistory, ControlDown, GoNativeCatalog, Hello,
         ListClaudeHistories, McpConfigRequest, McpConfigResult, McpServersOverview,
         OpenCodeCatalogOverview, OpenCodeModelFilter, ProbePath, ReadOwnerInstructions,
         RequestMcpServers, RequestOpenCodeCatalog, RequestOpenCodeLogin, RequestSessionCatalog,
@@ -214,6 +214,7 @@ struct SessionEntry {
     revoked: Arc<AtomicBool>,
     credential: Vec<u8>,
     reconciled: bool,
+    control_acceptance: Option<ControlAcceptance>,
     capabilities: Vec<String>,
     clock_samples: VecDeque<chrono::Duration>,
     /// Подтверждённые текущим отчётом этого соединения области провайдера.
@@ -1870,6 +1871,13 @@ impl Registry {
         machine_ms: u64,
         received_at: chrono::DateTime<chrono::Utc>,
     ) {
+        let mut entries = self.entries.lock().expect("session registry lock");
+        if let Some(entry) = entries.get_mut(&machine_id) {
+            Self::record_clock(entry, machine_ms, received_at);
+        }
+    }
+
+    fn record_clock(entry: &mut SessionEntry, machine_ms: u64, received_at: DateTime<Utc>) {
         if machine_ms == 0 {
             return;
         }
@@ -1879,15 +1887,11 @@ impl Registry {
         else {
             return;
         };
-        let mut entries = self.entries.lock().expect("session registry lock");
-        if let Some(entry) = entries.get_mut(&machine_id) {
-            let received_at =
-                chrono::DateTime::from_timestamp_micros(received_at.timestamp_micros())
-                    .expect("valid clock sample");
-            entry.clock_samples.push_back(received_at - at);
-            if entry.clock_samples.len() > 8 {
-                entry.clock_samples.pop_front();
-            }
+        let received_at = DateTime::from_timestamp_micros(received_at.timestamp_micros())
+            .expect("valid clock sample");
+        entry.clock_samples.push_back(received_at - at);
+        if entry.clock_samples.len() > 8 {
+            entry.clock_samples.pop_front();
         }
     }
 
@@ -1930,8 +1934,17 @@ impl Registry {
     }
 
     /// Возможности и неявное согласование публикуются одной записью реестра.
-    pub(crate) fn accept_control(&self, lease: &ControlLease, capabilities: &[String]) -> bool {
+    pub(crate) fn accept_control(
+        &self,
+        lease: &ControlLease,
+        capabilities: &[String],
+    ) -> Option<ControlAcceptance> {
         self.with_current_control(lease, |entry| {
+            let acceptance = ControlAcceptance {
+                data_incarnation: go_native_execution::offers_data_incarnation(capabilities)
+                    .then(Uuid::now_v7),
+            };
+            entry.control_acceptance = Some(acceptance);
             entry.capabilities = capabilities.to_vec();
             if !capabilities
                 .iter()
@@ -1939,28 +1952,27 @@ impl Registry {
             {
                 self.reconcile_entry(entry);
             }
+            acceptance
         })
     }
 
     pub(crate) fn reconcile_control(&self, lease: &ControlLease) -> bool {
         self.with_current_control(lease, |entry| self.reconcile_entry(entry))
+            .is_some()
     }
 
-    fn with_current_control(
+    fn with_current_control<T>(
         &self,
         lease: &ControlLease,
-        update: impl FnOnce(&mut SessionEntry),
-    ) -> bool {
+        update: impl FnOnce(&mut SessionEntry) -> T,
+    ) -> Option<T> {
         let mut entries = self.entries.lock().expect("session registry lock");
-        let Some(entry) = entries.get_mut(&lease.machine_id).filter(|entry| {
+        let entry = entries.get_mut(&lease.machine_id).filter(|entry| {
             entry.key == lease.key
                 && !entry.revoked.load(Ordering::Acquire)
                 && !entry.cancel.is_cancelled()
-        }) else {
-            return false;
-        };
-        update(entry);
-        true
+        })?;
+        Some(update(entry))
     }
 
     fn reconcile_entry(&self, entry: &mut SessionEntry) {
@@ -2037,7 +2049,7 @@ impl Registry {
             .expect("test slot free");
         self.mark_testkit_legacy_db_fallback(machine_id, connection);
         assert!(
-            self.accept_control(&lease, capabilities),
+            self.accept_control(&lease, capabilities).is_some(),
             "test control is current"
         );
         // Поток данных подключён только при настоящем токене: без него машина `degraded`.
@@ -3410,7 +3422,7 @@ impl Registry {
             .map(|entry| entry.info.clone())
     }
 
-    pub(crate) fn credentials(&self) -> Vec<(Uuid, Uuid, Vec<u8>)> {
+    pub(crate) fn credentials(&self) -> Vec<(Uuid, Uuid, Uuid, Vec<u8>)> {
         self.entries
             .lock()
             .expect("session registry lock")
@@ -3419,6 +3431,7 @@ impl Registry {
                 (
                     entry.info.machine_id,
                     entry.info.connection_id,
+                    entry.key,
                     entry.credential.clone(),
                 )
             })
@@ -3427,21 +3440,33 @@ impl Registry {
 
     #[cfg(test)]
     pub(crate) fn revoke(&self, machine_id: Uuid, connection_id: Uuid) {
-        self.revoke_inner(machine_id, connection_id);
+        self.revoke_inner(machine_id, connection_id, None);
     }
 
     pub(crate) async fn revoke_serialized(&self, machine_id: Uuid, connection_id: Uuid) {
         let gate = self.authority_gate(machine_id);
         let _guard = gate.lock().await;
-        self.revoke_inner(machine_id, connection_id);
+        self.revoke_inner(machine_id, connection_id, None);
     }
 
-    fn revoke_inner(&self, machine_id: Uuid, connection_id: Uuid) {
+    pub(crate) async fn revoke_control_serialized(
+        &self,
+        machine_id: Uuid,
+        connection_id: Uuid,
+        key: Uuid,
+    ) {
+        let gate = self.authority_gate(machine_id);
+        let _guard = gate.lock().await;
+        self.revoke_inner(machine_id, connection_id, Some(key));
+    }
+
+    fn revoke_inner(&self, machine_id: Uuid, connection_id: Uuid, key: Option<Uuid>) {
         let mut entries = self.entries.lock().expect("session registry lock");
-        if !entries
-            .get(&machine_id)
-            .is_some_and(|entry| entry.info.connection_id == connection_id)
-        {
+        let current = entries.get(&machine_id);
+        if key.is_some_and(|key| current.is_none_or(|entry| entry.key != key)) {
+            return;
+        }
+        if !current.is_some_and(|entry| entry.info.connection_id == connection_id) {
             drop(entries);
             // Замена уже зарегистрировалась: чужое ожидание не трогаем,
             // своё будим, чтобы не висеть до таймера.
@@ -3530,6 +3555,7 @@ impl Registry {
             revoked: revoked.clone(),
             credential,
             reconciled: false,
+            control_acceptance: None,
             capabilities: Vec::new(),
             clock_samples: VecDeque::new(),
             report_scopes: None,
@@ -3583,6 +3609,60 @@ impl Registry {
         ))
     }
 
+    pub(crate) fn data_control(
+        &self,
+        machine_id: Uuid,
+        connection_id: Uuid,
+        credential: &[u8],
+        hello: &Hello,
+    ) -> Option<DataControl> {
+        let entries = self.entries.lock().expect("session registry lock");
+        let entry = entries.get(&machine_id)?;
+        if entry.info.connection_id != connection_id
+            || entry.credential != credential
+            || !self.can_attach_data(entry)
+        {
+            return None;
+        }
+        let acceptance = entry.control_acceptance?;
+        match (
+            acceptance.data_incarnation,
+            hello.data_incarnation.as_deref(),
+        ) {
+            (None, None) => {}
+            (Some(expected), Some(proof))
+                if go_native_execution::offers_data_incarnation(&hello.optional_capabilities)
+                    && Uuid::parse_str(proof).ok() == Some(expected) => {}
+            _ => return None,
+        }
+        Some(DataControl {
+            key: entry.key,
+            capabilities: entry.capabilities.clone(),
+        })
+    }
+
+    pub(crate) fn attach_data_to_control(
+        &self,
+        machine_id: Uuid,
+        control_key: Uuid,
+        machine_time_ms: u64,
+    ) -> Option<DataLease> {
+        let mut entries = self.entries.lock().expect("session registry lock");
+        let entry = entries.get_mut(&machine_id)?;
+        if entry.key != control_key || !self.can_attach_data(entry) {
+            return None;
+        }
+        Self::record_clock(entry, machine_time_ms, Utc::now());
+        Some(self.install_data(entry))
+    }
+
+    fn can_attach_data(&self, entry: &SessionEntry) -> bool {
+        !entry.cancel.is_cancelled()
+            && !entry.revoked.load(Ordering::Acquire)
+            && entry.info.last_heartbeat.elapsed() < self.timers.unavailable_after
+    }
+
+    #[cfg(any(test, feature = "testkit"))]
     pub(crate) fn attach_data(
         &self,
         machine_id: Uuid,
@@ -3597,6 +3677,10 @@ impl Registry {
         {
             return None;
         }
+        Some(self.install_data(entry))
+    }
+
+    fn install_data(&self, entry: &mut SessionEntry) -> DataLease {
         let key = Uuid::now_v7();
         let cancel = CancellationToken::new();
         if let Some((_, previous)) = entry.data.replace((key, cancel.clone())) {
@@ -3605,14 +3689,14 @@ impl Registry {
         entry.info.data_attached = true;
         entry.data_was_attached = true;
         self.refresh(entry);
-        Some(DataLease {
+        DataLease {
             registry: self.clone(),
-            machine_id,
+            machine_id: entry.info.machine_id,
             revoked: entry.revoked.clone(),
             session_key: entry.key,
             key,
             cancel,
-        })
+        }
     }
 
     pub(crate) fn heartbeat(&self, machine_id: Uuid, key: Uuid) -> bool {
@@ -3666,6 +3750,16 @@ impl Registry {
             }
         }
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ControlAcceptance {
+    pub data_incarnation: Option<Uuid>,
+}
+
+pub(crate) struct DataControl {
+    pub key: Uuid,
+    pub capabilities: Vec<String>,
 }
 
 pub(crate) struct ControlLease {
@@ -5270,7 +5364,7 @@ mod tests {
             let mut capabilities = native_caps();
             capabilities.push(CAPABILITY_GO_NATIVE_EXECUTION_V1.to_owned());
             capabilities.push(CAPABILITY_EXEC_V1.to_owned());
-            assert!(registry.accept_control(&lease, &capabilities));
+            assert!(registry.accept_control(&lease, &capabilities).is_some());
             assert!(registry.reconcile_control(&lease));
             let generation = publish_native(
                 registry,
@@ -5594,14 +5688,14 @@ mod tests {
 
         let mut capabilities = native_caps();
         capabilities.push(CAPABILITY_EXEC_V1.to_owned());
-        assert!(registry.accept_control(&lease, &capabilities));
+        assert!(registry.accept_control(&lease, &capabilities).is_some());
         assert_eq!(
             enqueue_native_for_test(&registry, scope, frame.clone()),
             Err(StaleScope)
         );
 
         capabilities.push(CAPABILITY_GO_NATIVE_EXECUTION_V1.to_owned());
-        assert!(registry.accept_control(&lease, &capabilities));
+        assert!(registry.accept_control(&lease, &capabilities).is_some());
         registry
             .entries
             .lock()
