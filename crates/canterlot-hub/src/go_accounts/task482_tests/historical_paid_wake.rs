@@ -166,17 +166,91 @@ impl WakeCase {
     }
 
     async fn publish_margin(&self, margin: u32) -> TestResult {
-        let used = 100 - margin;
-        publish_snapshot(
-            &self.env.pool,
-            self.env.owner(),
-            self.env.machine(),
-            CURRENT,
-            used,
-            used,
-            used,
+        let owner = self.env.owner();
+        let connection = AuthenticatedConnection {
+            machine_id: self.env.machine(),
+            connection_id: CONNECTION,
+        };
+        let mut tx = crate::db::begin(&self.env.pool).await?;
+        // Граница попытки должна покрывать завершение уже активированной пары.
+        let now = db_clock(&mut tx).await?;
+        go_usage::request_poll_in_tx(&mut tx, owner, CURRENT, now).await?;
+        sqlx::query(
+            "update go_usage_poll_state set next_due_at=null where owner_id=$1 and account=$2",
         )
-        .await
+        .bind(owner)
+        .bind(CURRENT)
+        .execute(&mut *tx)
+        .await?;
+        let started = go_usage::start_poll_in_tx(
+            &mut tx,
+            &PollStartRequest {
+                owner_id: owner,
+                account: CURRENT.into(),
+                connection,
+                restore_generation: RESTORE,
+                reply_deadline: now + ChronoDuration::seconds(30),
+            },
+            now,
+        )
+        .await?;
+        let PollStart::Started(started) = started else {
+            panic!("expected current named poll: {started:?}");
+        };
+        assert_eq!(started.completion_boundary, 1);
+        tx.commit().await?;
+
+        let mut tx = crate::db::begin(&self.env.pool).await?;
+        let received = db_clock(&mut tx).await?;
+        let reset = received + ChronoDuration::hours(2);
+        let make_window = || GoUsagePollWindow {
+            status: GoUsageWindowStatus::Ok as i32,
+            percent: Some(100 - margin),
+            resets_at_seconds: u64::try_from(reset.timestamp()).expect("positive timestamp"),
+            resets_at_nanos: reset.timestamp_subsec_nanos(),
+        };
+        let wire = started.to_wire();
+        let reply = GoUsagePollResult {
+            account: wire.account,
+            profile_id: wire.profile_id,
+            binding_revision: wire.binding_revision,
+            attempt: wire.attempt,
+            restore_generation: wire.restore_generation,
+            connection_id: wire.connection_id,
+            success: Some(GoUsagePollSuccess {
+                fetched_at_ms: u64::try_from(received.timestamp_millis())?,
+                rolling: Some(make_window()),
+                weekly: Some(make_window()),
+                monthly: Some(make_window()),
+            }),
+            failure: None,
+        };
+        let recorded = go_usage::record_reply_in_tx(
+            &mut tx,
+            PollReplyTrust {
+                owner_id: owner,
+                connection,
+                restore_generation: RESTORE,
+                hub_received_at: received,
+                next_due_at: received + ChronoDuration::minutes(10),
+            },
+            &reply,
+        )
+        .await?;
+        assert!(
+            matches!(recorded, RecordedPollReply::Published { .. }),
+            "{recorded:?}"
+        );
+        assert!(
+            go_usage::has_current_named_provenance_in_tx(&mut tx, owner, CURRENT, wire.attempt)
+                .await?
+        );
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn tick_time(&self, run_at: DateTime<Utc>) -> FixtureResult<DateTime<Utc>> {
+        Ok(run_at.max(db_clock(&mut *self.env.pool.acquire().await?).await?))
     }
 
     async fn seed_wake(&self) -> TestResult {
@@ -377,7 +451,7 @@ impl WakeCase {
     }
 
     async fn assert_fired(&self, before: &ContinuationState, at: DateTime<Utc>) -> TestResult {
-        let report = self.scheduler.tick(at).await?;
+        let report = self.scheduler.tick(self.tick_time(at).await?).await?;
         assert_eq!(
             (
                 report.retried,
@@ -458,7 +532,10 @@ async fn auto_wake_retries_at_zero_then_reserves_at_positive_one() -> TestResult
         ("free", None, None)
     );
     assert_eq!(before.wake_inputs, 0);
-    let report = case.scheduler.tick(due.run_at).await?;
+    let report = case
+        .scheduler
+        .tick(case.tick_time(due.run_at).await?)
+        .await?;
     let retry = case.assert_retry(&before, &due, report).await?;
 
     case.publish_margin(11).await?;
@@ -489,7 +566,7 @@ async fn auto_wake_observes_history_committed_while_waiting_for_owner() -> TestR
     let pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
         .fetch_one(&mut *holder)
         .await?;
-    let wake = case.scheduler.tick(due.run_at);
+    let wake = case.scheduler.tick(case.tick_time(due.run_at).await?);
     tokio::pin!(wake);
     tokio::select! {
         early = &mut wake => panic!("wake did not wait for the owner fence: {early:?}"),
