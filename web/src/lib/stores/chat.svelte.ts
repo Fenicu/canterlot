@@ -72,6 +72,7 @@ import {
   type InlineSuggestionView,
 } from "#lib/composer/inlineSuggestion.js";
 import { isMainAgent } from "#lib/timeline/present.js";
+import { trackAutoResumeQueue } from "#lib/screens/chat/controls.js";
 
 export interface HistoryBlock {
   kind: "block";
@@ -464,6 +465,7 @@ export class ChatStore {
   readonly routineReports = new RoutineReportsModel();
   readonly rewinds = new RewindsModel();
   readonly diagnostics: unknown[] = [];
+  readonly #autoResumeQueue: ReturnType<typeof trackAutoResumeQueue>;
   readonly queue = $state({
     pause_reasons: [] as unknown[],
     hold_reasons: [] as unknown[],
@@ -752,6 +754,7 @@ export class ChatStore {
     });
     this.requests = new RequestsModel(this.id);
     this.secretRequests = new SecretRequestsModel(this.id);
+    this.#autoResumeQueue = trackAutoResumeQueue(this.id);
   }
 
   get status(): ScopeStatus {
@@ -835,6 +838,7 @@ export class ChatStore {
 
   dispose(): void {
     this.close();
+    this.#autoResumeQueue.dispose();
     this.#stopRefused?.();
     this.#stopRefused = null;
     this.#releaseConsent?.();
@@ -1687,6 +1691,15 @@ export class ChatStore {
     }
   }
 
+  #setQueueReasons(pauseReasons: unknown[], holdReasons?: unknown[]): void {
+    this.#autoResumeQueue.observe("arm", pauseReasons);
+    this.queue.pause_reasons = pauseReasons;
+    if (holdReasons !== undefined) {
+      this.#autoResumeQueue.observe("cancel", holdReasons);
+      this.queue.hold_reasons = holdReasons;
+    }
+  }
+
   #applyBatch(batch: AppliedEvent[]): void {
     for (const item of batch) this.#take(item.event);
   }
@@ -2018,8 +2031,7 @@ export class ChatStore {
         return;
       case "queue_state_changed":
         if (event.kind === "queue_state_changed") {
-          this.queue.pause_reasons = event.payload.pause_reasons;
-          this.queue.hold_reasons = event.payload.hold_reasons;
+          this.#setQueueReasons(event.payload.pause_reasons, event.payload.hold_reasons);
           this.queue.run_slot = event.payload.run_slot;
           this.#demoteWaiting();
           const blocked =
@@ -2040,7 +2052,7 @@ export class ChatStore {
       case "queue_resumed":
         intents.forget(`continue:${this.id}`);
         if (event.kind === "queue_resumed") {
-          this.queue.pause_reasons = event.payload.pause_reasons;
+          this.#setQueueReasons(event.payload.pause_reasons);
           this.#demoteWaiting();
         }
         return;
@@ -2882,8 +2894,7 @@ export class ChatStore {
       }
     }
     if (data.queue) {
-      this.queue.pause_reasons = data.queue.pause_reasons ?? [];
-      this.queue.hold_reasons = data.queue.hold_reasons ?? [];
+      this.#setQueueReasons(data.queue.pause_reasons ?? [], data.queue.hold_reasons ?? []);
       if (data.queue.run_slot) this.queue.run_slot = data.queue.run_slot;
     }
     if (data.scheduled) this.scheduled = data.scheduled;

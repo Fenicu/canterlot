@@ -1,6 +1,6 @@
 import * as client from "#lib/api/client.js";
 import type { components } from "#lib/api/generated/openapi.js";
-import { intents } from "#lib/ops/intent.js";
+import { intents, RETRY_WINDOW_MS } from "#lib/ops/intent.js";
 
 export type SpendOutcome = components["schemas"]["SpendOutcome"];
 export type SettingsPatch = components["schemas"]["SettingsPatch"];
@@ -159,14 +159,120 @@ export async function setNotificationsMuted(
   );
 }
 
+type AutoResumeAction = "arm" | "cancel";
+
+interface AutoResumeIntent {
+  scope: string;
+  observation?: string;
+  flight?: Promise<unknown>;
+  expiry?: ReturnType<typeof setTimeout>;
+}
+
+const autoResumeQueues = new Map<string, Partial<Record<AutoResumeAction, string>>>();
+const autoResumeIntents = new Map<string, AutoResumeIntent>();
+let autoResumeGeneration = 0;
+
+function autoResumeScopeId(conversationId: string, action: AutoResumeAction): string {
+  return JSON.stringify([conversationId, action]);
+}
+
+function retireAutoResumeIntent(id: string, intent: AutoResumeIntent): void {
+  if (autoResumeIntents.get(id) !== intent) return;
+  clearTimeout(intent.expiry);
+  autoResumeIntents.delete(id);
+  intents.forget(intent.scope);
+}
+
+function onceAutoResume<T>(
+  conversationId: string,
+  action: AutoResumeAction,
+  key: string | undefined,
+  call: (key: string) => Promise<T>,
+): Promise<T> {
+  if (key) return call(key);
+  const id = autoResumeScopeId(conversationId, action);
+  let intent = autoResumeIntents.get(id);
+  if (intent === undefined) {
+    intent = {
+      scope: `one-shot-wake:${id}:${++autoResumeGeneration}:`,
+      observation: autoResumeQueues.get(conversationId)?.[action],
+    };
+    autoResumeIntents.set(id, intent);
+  }
+  const active = intent;
+  const flight = intents.run(active.scope, call);
+  if (active.flight !== flight) {
+    clearTimeout(active.expiry);
+    active.flight = flight;
+    // У ответа и таймера свой полёт. Старый исход не убирает область нового нажатия.
+    void flight.then(
+      () => {
+        if (active.flight === flight) retireAutoResumeIntent(id, active);
+      },
+      () => {
+        if (active.flight !== flight || autoResumeIntents.get(id) !== active) return;
+        active.expiry = setTimeout(() => {
+          if (active.flight === flight) retireAutoResumeIntent(id, active);
+        }, RETRY_WINDOW_MS);
+      },
+    );
+  }
+  return flight;
+}
+
+function quotaObservation(reasons: readonly unknown[], action: AutoResumeAction): string {
+  const tuples: string[] = [];
+  for (const item of reasons) {
+    if (typeof item !== "object" || item === null) continue;
+    const reason = item as Partial<components["schemas"]["PauseReason"] | components["schemas"]["HoldView"]>;
+    if (action === "arm" && reason.reason === "limit_reached") {
+      tuples.push(JSON.stringify([
+        reason.provider ?? null, reason.account ?? "owner", reason.window ?? null,
+        reason.resets_at ?? null, reason.model ?? null, reason.unmetered ?? false,
+      ]));
+    } else if (action === "cancel" && reason.reason === "quota_exhausted") {
+      // Снимок удержания не передаёт unmetered, а событие может его содержать.
+      tuples.push(JSON.stringify([
+        reason.provider, reason.account ?? "owner", reason.window, reason.wake_at,
+      ]));
+    }
+  }
+  return JSON.stringify(tuples.sort());
+}
+
+export function trackAutoResumeQueue(conversationId: string) {
+  const observations: Partial<Record<AutoResumeAction, string>> = {};
+  autoResumeQueues.set(conversationId, observations);
+
+  function observe(action: AutoResumeAction, reasons: readonly unknown[]): void {
+    if (autoResumeQueues.get(conversationId) !== observations) return;
+    const observation = quotaObservation(reasons, action);
+    observations[action] = observation;
+    const id = autoResumeScopeId(conversationId, action);
+    const intent = autoResumeIntents.get(id);
+    if (!intent) return;
+    // Намерение переживает хранилище чата, чтобы сравнить с первым снимком при возврате.
+    if (intent.observation === undefined) intent.observation = observation;
+    else if (intent.observation !== observation) retireAutoResumeIntent(id, intent);
+  }
+
+  return {
+    observe,
+    dispose() {
+      if (autoResumeQueues.get(conversationId) === observations)
+        autoResumeQueues.delete(conversationId);
+    },
+  };
+}
+
 export async function resumeAtReset(conversationId: string, key?: string) {
-  return once(`auto-resume:${conversationId}`, key, (used) =>
+  return onceAutoResume(conversationId, "arm", key, (used) =>
     client.resumeAtReset(conversationId, used),
   );
 }
 
 export async function cancelResumeAtReset(conversationId: string, key?: string) {
-  return once(`cancel-auto-resume:${conversationId}`, key, (used) =>
+  return onceAutoResume(conversationId, "cancel", key, (used) =>
     client.cancelResumeAtReset(conversationId, used),
   );
 }
