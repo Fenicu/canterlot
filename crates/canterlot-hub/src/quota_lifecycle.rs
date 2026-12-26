@@ -1076,8 +1076,6 @@ pub async fn confirm_legacy_pair_conversion_with_limits_in_tx(
         correlation_id,
     )
     .await?;
-    crate::limits::emit_pair_invalidated(&mut *conn, owner_id, &pair.account, correlation_id)
-        .await?;
     Ok(ConversionOutcome::Confirmed {
         copied_free_blocks: copied,
     })
@@ -1267,8 +1265,6 @@ pub async fn confirm_fresh_named_pair_with_limits_in_tx(
         correlation_id,
     )
     .await?;
-    crate::limits::emit_pair_invalidated(&mut *conn, owner_id, &pair.account, correlation_id)
-        .await?;
     Ok(ConversionOutcome::Confirmed {
         copied_free_blocks: 0,
     })

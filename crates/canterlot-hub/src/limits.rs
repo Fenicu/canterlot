@@ -922,6 +922,12 @@ pub(crate) async fn emit_pair_invalidated(
     .await?;
     Ok(())
 }
+
+pub(crate) enum PollPublication {
+    Refresh,
+    NamedTransition,
+}
+
 /// Записать успешный прямой снимок в проекцию и историю и провести его через
 /// действующую политику: недельный резерв/правило, будильники сброса и событие
 /// лимитов. Вызывающий держит замок пары и строку состояния опроса.
@@ -934,6 +940,7 @@ pub(crate) async fn project_published_poll_in_tx(
     config: &LimitsConfig,
     now: DateTime<Utc>,
     correlation_id: Uuid,
+    publication: PollPublication,
 ) -> Result<(), sqlx::Error> {
     let provider = "opencode";
     type PreviousRow = (
@@ -1091,6 +1098,11 @@ pub(crate) async fn project_published_poll_in_tx(
             ),
         ),
     ];
+    // При смене режима клиент должен перечитать пару до применения чисел.
+    // Счётчик событий берём после записи проекции и обработки будильников.
+    if matches!(publication, PollPublication::NamedTransition) {
+        emit_pair_invalidated(conn, owner_id, account, correlation_id).await?;
+    }
     for (window, changed) in windows {
         if changed {
             emit_changed(conn, owner_id, provider, account, window, correlation_id).await?;

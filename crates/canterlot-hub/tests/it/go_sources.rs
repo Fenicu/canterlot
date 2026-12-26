@@ -8,6 +8,7 @@ use std::time::Duration;
 use axum::http::Method;
 use canterlot_hub::{
     config::{HubTimers, LimitsConfig},
+    events::{self, ReadAfter, Scope},
     go_declarations::{self, DeclarationOutcome},
     go_usage::{
         self, GoUsageSchedulerConfig, IgnoreReason, PollReplyTrust, PollSource, PollStart,
@@ -1382,6 +1383,9 @@ async fn fresh_pair_source_conflict_failure_rollback_and_legacy_owner_compatibil
     assert_eq!(status_of(&ready), 200);
     let ready_json: Value = ready.json();
     assert_eq!(ready_json["status"], "ready", "{ready_json}");
+    assert_eq!(pair_events(&pool, "go-fresh").await?, 0);
+    let scope = Scope::Conversations { owner_id: owner };
+    let cursor = events::boundary(&mut *pool.acquire().await?, &scope).await?;
     let confirm = client
         .send(
             Method::POST,
@@ -1460,6 +1464,7 @@ async fn fresh_pair_source_conflict_failure_rollback_and_legacy_owner_compatibil
     .await?;
     assert!(old_fresh.stale);
     tx.commit().await?;
+    assert_transition_event_order(&pool, &scope, cursor, "go-fresh").await?;
     let _ = QuotaPair::new("opencode", "go-fresh")?;
     Ok(())
 }
@@ -1507,6 +1512,58 @@ async fn pair_events(pool: &PgPool, account: &str) -> Result<i64, sqlx::Error> {
     .bind(account)
     .fetch_one(pool)
     .await
+}
+
+async fn assert_transition_event_order(
+    pool: &PgPool,
+    scope: &Scope,
+    cursor: i64,
+    account: &str,
+) -> TestResult {
+    let ReadAfter::Events(batch) = events::read_after(pool, scope, cursor, 128).await? else {
+        panic!("expected committed events after confirmation");
+    };
+    let mut matching = batch.into_iter().filter(|event| {
+        event.payload["provider"] == "opencode" && event.payload["account"] == account
+    });
+    let first = matching.next().expect("expected confirmation event");
+    let correlation_id = first.correlation_id;
+    let first_seq = first.scope_seq;
+    let transition: Vec<_> = std::iter::once(first).chain(matching).collect();
+    assert!(
+        transition
+            .iter()
+            .all(|event| event.correlation_id == correlation_id)
+    );
+    let wire = events::project_for_client(transition);
+    let sequence: Vec<_> = wire
+        .iter()
+        .map(|event| {
+            (
+                event.kind.as_str(),
+                event.payload["window"].as_str(),
+                event.payload["used_permille"].as_i64(),
+            )
+        })
+        .collect();
+    // Подписчик может получить только первое событие и продолжить с его курсора.
+    let ReadAfter::Events(prefix) = events::read_after(pool, scope, first_seq - 1, 1).await? else {
+        panic!("expected one-event delivery");
+    };
+    let prefix = events::project_for_client(prefix);
+    assert_eq!(prefix.len(), 1);
+    assert_eq!(prefix[0].id, wire[0].id);
+    assert_eq!(
+        sequence,
+        [
+            ("limits_pair_invalidated", None, None),
+            ("limits_changed", Some("five_hour"), Some(200)),
+            ("limits_changed", Some("weekly"), Some(300)),
+            ("limits_changed", Some("monthly"), Some(400)),
+        ],
+        "first deliverable event at scope_seq {first_seq} must quarantine the pair"
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -1693,6 +1750,7 @@ async fn trial_poll_is_isolated_until_exact_confirmation_and_stale_after_blocks(
     assert!(stale.blockers.iter().any(|b| b.code == "snapshot_stale"));
     // Stale preview confirmation rolls back without publication or lifecycle.
     let confirm_path = "/api/v1/go-accounts/conversion/confirm";
+    let events_before_stale = pair_events(&pool, "go-a").await?;
     let stale_confirm = client
         .send(
             Method::POST,
@@ -1708,6 +1766,7 @@ async fn trial_poll_is_isolated_until_exact_confirmation_and_stale_after_blocks(
         )
         .await;
     assert_eq!(status_of(&stale_confirm), 409);
+    assert_eq!(pair_events(&pool, "go-a").await?, events_before_stale);
     let lifecycle: i64 =
         sqlx::query_scalar("select count(*) from quota_pair_lifecycle where account='go-a'")
             .fetch_one(&pool)
@@ -1735,6 +1794,8 @@ async fn trial_poll_is_isolated_until_exact_confirmation_and_stale_after_blocks(
     .fetch_one(&pool)
     .await?;
     let events_before_confirm = pair_events(&pool, "go-a").await?;
+    let scope = Scope::Conversations { owner_id: owner };
+    let cursor = events::boundary(&mut *pool.acquire().await?, &scope).await?;
     let confirm = client
         .send(
             Method::POST,
@@ -1758,7 +1819,8 @@ async fn trial_poll_is_isolated_until_exact_confirmation_and_stale_after_blocks(
     .fetch_one(&pool)
     .await?;
     assert_eq!(history_after, history_before_confirm + 3);
-    assert!(pair_events(&pool, "go-a").await? > events_before_confirm);
+    let events_after = pair_events(&pool, "go-a").await?;
+    assert!(events_after > events_before_confirm);
     let replay = client
         .send(
             Method::POST,
@@ -1798,6 +1860,8 @@ async fn trial_poll_is_isolated_until_exact_confirmation_and_stale_after_blocks(
     .fetch_one(&pool)
     .await?;
     assert_eq!(history_late, history_after);
+    assert_eq!(pair_events(&pool, "go-a").await?, events_after);
+    assert_transition_event_order(&pool, &scope, cursor, "go-a").await?;
     Ok(())
 }
 
