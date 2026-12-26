@@ -46,7 +46,7 @@ async fn negotiated_probe_round_trips_through_current_worker_links() {
             start,
             socket,
             vec![CAP.into(), READY.into()],
-            false,
+            None,
         );
     }));
     let mut state = worker.state();
@@ -160,7 +160,7 @@ async fn readiness_probe_requires_both_capabilities_on_accepted_control() {
                 start,
                 socket,
                 vec![CAP.into(), READY.into()],
-                false,
+                None,
             );
         }));
         let mut state = worker.state();
@@ -230,6 +230,7 @@ async fn exercise_input_ingress(case: InputIngress) {
     let Some(command::Kind::GoNativeStart(operation)) = &mut start.kind else {
         unreachable!();
     };
+    operation.start.as_mut().unwrap().native_conversation_id = "ses_mock".into();
     let binding = operation.binding.as_mut().unwrap();
     binding.target_machine_id = hub.config.machine_id.to_string();
     binding.restore_generation = hub.config.restore_generation.to_string();
@@ -275,23 +276,28 @@ async fn exercise_input_ingress(case: InputIngress) {
     };
     assert!(valid_control_delivery(&delivery));
 
+    let owned_start = start.clone();
+    let journal = Uuid::now_v7();
+    let (owner_setup, retained_store) = tokio::sync::oneshot::channel();
     let (socket, mut peer) = tokio::net::UnixStream::pair().unwrap();
     socket.writable().await.unwrap();
     let mut worker = Worker::new(hub.config.clone(), store)
         .with_release_gates(ReleaseGates::tests_with_go_native_execution());
     worker.install_test_actor = Some(Box::new(move |manager| {
-        crate::exec::install_probe_test_actor(
+        let store = crate::exec::install_probe_test_actor(
             manager,
             start,
             socket,
             vec![CAP.into(), READY.into()],
-            true,
+            Some(journal),
         );
+        assert!(owner_setup.send(store).is_ok());
     }));
     let mut state = worker.state();
     let (stop, shutdown) = watch::channel(false);
     let join = tokio::spawn(worker.run(shutdown));
     wait_live(&mut state).await;
+    seed_attached_owner(retained_store.await.unwrap(), owned_start, journal).await;
     let hello = next_hello(&mut hub).await;
     assert!(hello.optional_capabilities.iter().any(|cap| cap == READY));
 
@@ -366,10 +372,25 @@ async fn exercise_input_ingress(case: InputIngress) {
             assert!(valid_control_delivery(&foreign));
             send_delivery(&mut hub, foreign).await;
         }
-        if matches!(case, InputIngress::ExactOffer) {
-            send_delivery(&mut hub, delivery.clone()).await;
-            send_delivery(&mut hub, delivery.clone()).await;
+    }
+
+    let mut deliveries = Vec::new();
+    if matches!(case, InputIngress::ExactOffer) {
+        send_delivery(&mut hub, delivery.clone()).await;
+        // Следующая проба может отозвать предложение, поэтому сначала читаем выдачу.
+        if let Ok(frame) = tokio::time::timeout(Duration::from_secs(3), async {
+            read_message::<ControlToSupervisor, _>(&mut peer)
+                .await
+                .unwrap()
+        })
+        .await
+        {
+            let Some(control_to_supervisor::Msg::GoNativeInputDelivery(frame)) = frame.msg else {
+                panic!("unexpected IPC frame for the live offer: {:?}", frame.msg);
+            };
+            deliveries.push(frame);
         }
+        send_delivery(&mut hub, delivery.clone()).await;
     }
 
     // Следующая проба подтверждает продвижение того же Control и IPC.
@@ -379,7 +400,6 @@ async fn exercise_input_ingress(case: InputIngress) {
         ..probe
     };
     send_probe(&mut hub, barrier.clone()).await;
-    let mut deliveries = Vec::new();
     let mut unwrapped = Vec::new();
     loop {
         match next_ipc(&mut peer).await {
@@ -446,4 +466,46 @@ async fn next_ipc(peer: &mut tokio::net::UnixStream) -> control_to_supervisor::M
     .unwrap()
     .msg
     .unwrap()
+}
+
+async fn seed_attached_owner(
+    store: crate::session_store::StoreClient,
+    start: Command,
+    journal: Uuid,
+) {
+    use crate::store::{Accept, NativeGoLocalOptInAuthorized};
+    use canterlot_proto::worker::ipc::{Ownership, OwnershipPhase};
+
+    store
+        .call(move |slot| {
+            let store = crate::exec::open(slot)?;
+            let admission = store
+                .activate_native_go_local_opt_in(NativeGoLocalOptInAuthorized::for_test())?
+                .admission()
+                .unwrap();
+            assert!(matches!(
+                store.accept_native_command_authorized(&start, admission, true)?,
+                Accept::Stored { .. }
+            ));
+            let Some(command::Kind::GoNativeStart(operation)) = &start.kind else {
+                unreachable!();
+            };
+            assert!(store.reserve_native_start_preparation(&start, admission)?);
+            let mut owner = Ownership {
+                execution_id: start.execution_id.clone(),
+                generation: start.execution_generation,
+                conversation_id: operation.start.as_ref().unwrap().conversation_id.clone(),
+                phase: OwnershipPhase::Spawning as i32,
+                go_native_binding: operation.binding.clone(),
+                ..Default::default()
+            };
+            store.append_native_ownership_authorized(owner.clone(), admission)?;
+            owner.phase = OwnershipPhase::Attached as i32;
+            owner.sj_journal_id = journal.to_string();
+            store.update_ownership(owner)?;
+            store.mark_terminal(&start.command_id, start.dispatch_attempt)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
 }

@@ -5680,8 +5680,8 @@ pub(crate) fn install_probe_test_actor(
     start: Command,
     socket: tokio::net::UnixStream,
     caps: Vec<String>,
-    started: bool,
-) {
+    started: Option<Uuid>,
+) -> crate::session_store::StoreClient {
     let Some(Kind::GoNativeStart(operation)) = start.kind else {
         panic!("probe fixture requires native start");
     };
@@ -5690,7 +5690,7 @@ pub(crate) fn install_probe_test_actor(
     let shared = manager.shared();
     let mut actor = Actor::new(shared.clone(), id, start.execution_generation, receiver);
     actor.native_binding = operation.binding;
-    if started {
+    if started.is_some() {
         let conversation = operation.start.unwrap().conversation_id.parse().unwrap();
         tests::catalog_execution(&shared, id, conversation, start.execution_generation);
         actor.cli_started = true;
@@ -5702,6 +5702,9 @@ pub(crate) fn install_probe_test_actor(
         read,
         write,
         attached: canterlot_proto::worker::ipc::Attached {
+            sj_journal_id: started
+                .map(|journal| journal.to_string())
+                .unwrap_or_default(),
             ipc_capabilities: caps,
             ..Default::default()
         },
@@ -5709,6 +5712,7 @@ pub(crate) fn install_probe_test_actor(
     shared.tasks.lock().unwrap().push(tokio::spawn(async move {
         actor.main_loop().await.unwrap();
     }));
+    shared.store.clone()
 }
 
 #[cfg(test)]
