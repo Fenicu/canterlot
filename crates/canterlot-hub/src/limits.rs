@@ -1582,6 +1582,16 @@ async fn apply_pair_limit_reached_in_tx(
             return Ok(LimitReachedEffect::Paused);
         }
     }
+    if manual_pause && let Some(model) = model {
+        crate::quota_lifecycle::record_manual_pi_pause_in_tx(
+            &mut *conn,
+            run.conversation_id,
+            &pair.account,
+            window,
+            model,
+        )
+        .await?;
+    }
     let existing = queue.pause_reasons.0.iter_mut().find(|reason| {
         matches!(reason, PauseReason::LimitReached { provider, account: stored_account, window: stored, model: stored_model, unmetered, .. }
             if provider.as_deref() == Some(pair.subscription.as_str()) && stored_account == &pair.account && stored.as_deref() == Some(window.as_str())

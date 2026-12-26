@@ -1576,6 +1576,81 @@ pub(crate) async fn resolve_manual_pi_refusals_in_tx(
     Ok(())
 }
 
+pub(crate) async fn record_manual_pi_pause_in_tx(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+    account: &str,
+    window: Window,
+    model: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "insert into go_pi_manual_pauses(conversation_id, account, window_kind, model)
+         values($1,$2,$3,$4) on conflict do nothing",
+    )
+    .bind(conversation_id)
+    .bind(account)
+    .bind(window.as_str())
+    .bind(model)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn clear_manual_pi_pauses_in_tx(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("delete from go_pi_manual_pauses where conversation_id=$1")
+        .bind(conversation_id)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+fn manual_pi_pause_key(pause: &crate::model::PauseReason) -> Option<(&str, &str, &str)> {
+    match pause {
+        crate::model::PauseReason::LimitReached {
+            provider: Some(provider),
+            account,
+            window: Some(window),
+            resets_at: None,
+            unmetered: false,
+            model: Some(model),
+        } if provider == GO_SUBSCRIPTION => Some((account, window, model)),
+        _ => None,
+    }
+}
+
+pub(crate) async fn manual_pi_pause_keys_in_tx(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+    pauses: &[crate::model::PauseReason],
+) -> Result<Vec<(String, String, String)>, sqlx::Error> {
+    if !pauses
+        .iter()
+        .any(|pause| manual_pi_pause_key(pause).is_some())
+    {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
+        "select account, window_kind, model from go_pi_manual_pauses where conversation_id=$1",
+    )
+    .bind(conversation_id)
+    .fetch_all(conn)
+    .await
+}
+
+pub(crate) fn is_manual_pi_pause(
+    pause: &crate::model::PauseReason,
+    keys: &[(String, String, String)],
+) -> bool {
+    manual_pi_pause_key(pause).is_some_and(|(account, window, model)| {
+        keys.iter().any(|(tag_account, tag_window, tag_model)| {
+            tag_account == account && tag_window == window && tag_model == model
+        })
+    })
+}
+
 /// Проверка сброса удержания именованной пары Go. Реального отказа мало: нужен
 /// прямой опрос, начатый хабом после отказа и не раньше старого срока сброса,
 /// с тремя окнами `ok` ниже предела, новым сроком целевого окна и без более

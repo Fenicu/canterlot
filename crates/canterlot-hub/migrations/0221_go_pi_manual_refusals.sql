@@ -17,3 +17,13 @@ create table go_pi_manual_refusals (
   unique (owner_id, account, window_kind, activation_epoch, confirmation_id,
           restore_generation, machine_id, profile_id)
 );
+
+-- Пауза конкретного разговора переживает смену физической метки Pi и
+-- завершение проверки пары. Continue снимает её под замком очереди.
+create table go_pi_manual_pauses (
+  conversation_id uuid not null references conversations(id) on delete cascade,
+  account text not null check (account ~ '^[a-z0-9-]{1,40}$'),
+  window_kind text not null check (window_kind in ('five_hour', 'weekly', 'monthly')),
+  model text not null,
+  primary key (conversation_id, account, window_kind, model)
+);
