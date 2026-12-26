@@ -110,6 +110,16 @@ async fn declare_pair(f: &Fixture, machine: Uuid, account: &str, harnesses: &[&s
     Ok(())
 }
 
+// Замеры в этих проверках заданы относительно одной опорной даты.
+async fn establish_activation_before_history(f: &Fixture, now: DateTime<Utc>) -> TestResult {
+    sqlx::query("update quota_pair_lifecycle set activation_established_at=$2 where owner_id=$1")
+        .bind(f.seed.owner_id)
+        .bind(now - Duration::hours(1))
+        .execute(&f.pool)
+        .await?;
+    Ok(())
+}
+
 async fn declared(f: &Fixture, account: &'static str) -> Result<Declared, sqlx::Error> {
     let (machine, profile, revision, connection, restore): (Uuid, Uuid, Uuid, Uuid, Uuid) =
         sqlx::query_as(
@@ -386,6 +396,7 @@ async fn two_named_go_pairs_are_one_card_each_without_legacy_login() -> TestResu
     let pair_a = declared(&f, "go-primary").await?;
     // Прежняя запись владельца существует, но не предлагается машинами и не смешивается с парами.
     let now = Utc::now();
+    establish_activation_before_history(&f, now).await?;
     sqlx::query(
         "insert into provider_limits(provider,account,five_hour_used_permille,
            five_hour_resets_at,five_hour_observed_at)
@@ -576,6 +587,7 @@ async fn forecast_and_history_stay_with_their_own_pair() -> TestResult {
     let pair_a = declared(&f, "go-primary").await?;
     let pair_b = declared(&f, "go-secondary").await?;
     let now = Utc::now();
+    establish_activation_before_history(&f, now).await?;
     let reset_rolling = now + Duration::hours(4);
     let reset_weekly = now + Duration::days(6);
     let reset_monthly = now + Duration::days(20);

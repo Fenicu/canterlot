@@ -277,10 +277,31 @@ async fn exact_reconnect_preserves_named_quota_history() -> TestResult {
     let pool = testkit::db().await;
     let f = Fixture::new(pool).await;
     let (_, primary, secondary, baseline) = initial_history(&f).await?;
+    for (account, used) in [(PRIMARY, 310), (SECONDARY, 530)] {
+        assert_eq!(
+            windows(&series(&baseline, account).unwrap()),
+            [vec![used], vec![used], vec![used]],
+            "the confirmation projection must not add a trial to named history",
+        );
+    }
     let connection = Uuid::now_v7();
     report(&f, connection, &[primary, secondary]).await?;
     let reconnected = f.get(HISTORY).await;
     assert_eq!(baseline["series"], reconnected["series"]);
+
+    let primary_row = series(&reconnected, PRIMARY).unwrap();
+    let observed_at = primary_row["weekly"][0]["observed_at"].as_str().unwrap();
+    let before = f
+        .get(&format!("{HISTORY}&account={PRIMARY}&to={observed_at}"))
+        .await;
+    assert_eq!(
+        windows(&series(&before, PRIMARY).unwrap()),
+        [vec![], vec![], vec![]]
+    );
+    let since = f
+        .get(&format!("{HISTORY}&account={PRIMARY}&from={observed_at}"))
+        .await;
+    assert_eq!(series(&since, PRIMARY), Some(primary_row));
 
     publish(&f, connection, PRIMARY, 36, "named").await?;
     let after = f.get(HISTORY).await;
