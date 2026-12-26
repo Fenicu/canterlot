@@ -402,12 +402,102 @@ async fn g2_330_native_compaction_records_terminal_once_across_reconnect() {
     assert_eq!(key_open_count(&f.key_watch), 0);
 }
 
+async fn readiness_fixture() -> Fixture {
+    let mut f = Fixture::new();
+    f.load_serialized_spec();
+    f.supervisor.native_test_adapter = Some((
+        f.supervisor.adapter.take().unwrap(),
+        crate::adapter::Support::Unsupported,
+    ));
+    f.reconnect().await;
+    f.send(Down::GoNativeStart(f.start_frame())).await;
+    assert!(matches!(
+        f.replies.try_recv().unwrap().msg,
+        Some(up::Msg::CliStarted(_))
+    ));
+    f
+}
+
+fn input_probe(f: &Fixture) -> canterlot_proto::worker::v1::GoNativeInputProbe {
+    canterlot_proto::worker::v1::GoNativeInputProbe {
+        request_id: Uuid::now_v7().to_string(),
+        command_id: Uuid::now_v7().to_string(),
+        execution_id: f.supervisor.spec.execution_id.to_string(),
+        execution_generation: f.supervisor.spec.generation,
+        dispatch_attempt: 1,
+    }
+}
+
+async fn probe_reply(
+    f: &mut Fixture,
+    probe: canterlot_proto::worker::v1::GoNativeInputProbe,
+) -> canterlot_proto::worker::v1::GoNativeInputReadinessReply {
+    use canterlot_proto::go_native_input_readiness as readiness;
+
+    assert!(readiness::valid_probe(&probe));
+    let before = f.supervisor.sj.next_seq();
+    let received = f.supervisor.received_table();
+    f.send(Down::GoNativeInputProbe(probe.clone())).await;
+    f.supervisor.try_transmit().await.unwrap();
+    assert_eq!(f.supervisor.sj.next_seq(), before);
+    assert_eq!(f.supervisor.received_table(), received);
+    assert!(f.effects.lock().unwrap().transmit_calls.is_empty());
+    assert_eq!(key_open_count(&f.key_watch), 0);
+    let Some(up::Msg::GoNativeInputReadinessReply(reply)) =
+        f.replies.try_recv().ok().and_then(|frame| frame.msg)
+    else {
+        panic!("missing correlated IPC readiness reply");
+    };
+    assert!(readiness::valid_reply(&reply));
+    assert_eq!(reply.correlation.as_ref(), Some(&probe));
+    assert!(f.replies.try_recv().is_err());
+    reply
+}
+
+#[tokio::test]
+async fn native_readiness_replies_ready_without_effects() {
+    use canterlot_proto::worker::v1::GoNativeInputReadinessStatus as Status;
+
+    let mut f = readiness_fixture().await;
+    let probe = input_probe(&f);
+    let reply = probe_reply(&mut f, probe).await;
+    assert_eq!(reply.status, Status::ProbeReady as i32);
+}
+
+#[tokio::test]
+async fn native_readiness_replies_busy_then_ready_after_idle() {
+    use canterlot_proto::worker::v1::GoNativeInputReadinessStatus as Status;
+
+    let mut f = readiness_fixture().await;
+    let turn = Uuid::now_v7();
+    f.supervisor.active_turn = Some(turn);
+    let probe = input_probe(&f);
+    let reply = probe_reply(&mut f, probe).await;
+    assert_eq!(reply.status, Status::ProbeBusy as i32);
+    assert!(reply.offer_id.is_empty());
+
+    f.supervisor
+        .on_adapter_event(run_finished(turn, crate::adapter::RunEnd::Completed))
+        .await
+        .unwrap();
+    // Готовность сама по себе не отправляет ответ и не поднимает старый ввод.
+    f.supervisor.ready = true;
+    f.supervisor.try_transmit().await.unwrap();
+    assert!(f.replies.try_recv().is_err());
+    assert!(f.effects.lock().unwrap().transmit_calls.is_empty());
+    let probe = input_probe(&f);
+    assert_eq!(
+        probe_reply(&mut f, probe).await.status,
+        Status::ProbeReady as i32
+    );
+}
+
 #[tokio::test]
 async fn unsolicited_ipc_readiness_keeps_ordinary_stop_and_attach_fence() {
     let mut f = Fixture::new();
     f.supervisor.release = ReleaseGates::RELEASE;
     f.supervisor.lifecycle = Lifecycle::Starting;
-    let probe = canterlot_proto::worker::v1::GoNativeInputProbe::default();
+    let probe = input_probe(&f);
     let delivery = ipc::GoNativeInputDelivery {
         correlation: Some(probe.clone()),
         delivery: Some(f.input(&f.binding, false)),
