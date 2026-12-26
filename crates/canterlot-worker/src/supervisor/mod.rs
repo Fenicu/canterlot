@@ -83,6 +83,18 @@ pub struct SupervisorSpec {
     /// именованный запуск и ввод по ним отклоняются до открытия ключа.
     #[serde(default)]
     pub usage_only_go_sources: BTreeSet<String>,
+    #[serde(default)]
+    pub native_go: Option<NativeGoSpec>,
+}
+
+/// Закрепления из конфигурации воркера. Каталог данных берётся из каталога
+/// исполнения, а материал входа и параметры соединения сюда не входят.
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeGoSpec {
+    pub machine_id: Uuid,
+    pub restore_generation: Uuid,
+    pub go_profiles: std::collections::BTreeMap<String, crate::config::NativeGoProfileConfig>,
 }
 
 impl SupervisorSpec {

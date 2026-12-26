@@ -195,9 +195,9 @@ pub(crate) enum LocalNativeBindingError {
     LockUnavailable,
 }
 
-impl fmt::Display for LocalNativeBindingError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
+impl LocalNativeBindingError {
+    pub(crate) fn code(self) -> &'static str {
+        match self {
             Self::InvalidBinding => "local_native_binding_invalid",
             Self::MachineMismatch => "local_native_machine_mismatch",
             Self::RestoreMismatch => "local_native_restore_mismatch",
@@ -210,7 +210,13 @@ impl fmt::Display for LocalNativeBindingError {
             Self::SourceRejected => "local_native_source_rejected",
             Self::Busy => "local_native_busy",
             Self::LockUnavailable => "local_native_lock_unavailable",
-        })
+        }
+    }
+}
+
+impl fmt::Display for LocalNativeBindingError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.code())
     }
 }
 

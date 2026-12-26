@@ -261,6 +261,27 @@ pub fn supervisor_spec_toml(params: &SupervisorSpecParams<'_>) -> Result<String,
     toml::to_string(&spec).map_err(|_| ExecError::Verify("spec"))
 }
 
+/// Нативная спека закрепляет отдельное семейство до первого кадра IPC.
+/// Обычный сборщик по-прежнему выдаёт прежнюю форму.
+pub fn supervisor_spec_toml_with_native_go(
+    params: &SupervisorSpecParams<'_>,
+    native: &crate::supervisor::NativeGoSpec,
+) -> Result<String, ExecError> {
+    if native.machine_id.is_nil()
+        || native.restore_generation.is_nil()
+        || native.go_profiles.is_empty()
+    {
+        return Err(ExecError::Verify("native_go_spec"));
+    }
+    let base = supervisor_spec_toml(params)?;
+    let mut spec: toml::Table = toml::from_str(&base).map_err(|_| ExecError::Verify("spec"))?;
+    spec.insert(
+        "native_go".into(),
+        toml::Value::try_from(native).map_err(|_| ExecError::Verify("native_go_spec"))?,
+    );
+    toml::to_string(&spec).map_err(|_| ExecError::Verify("spec"))
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ExecError {
     #[error(transparent)]

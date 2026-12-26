@@ -1702,6 +1702,33 @@ pub(crate) fn registry_with_named_go(
     }
 }
 
+/// Подготовленные корни выбираются только нативными адаптерами.
+pub(crate) fn registry_with_native_go(
+    ctx: &AdapterContext,
+    config: std::sync::Arc<crate::config::WorkerConfig>,
+    binding: &canterlot_proto::worker::v1::GoNativeExecutionBinding,
+) -> Option<Box<dyn Adapter>> {
+    match binding.harness.as_str() {
+        "pi" => ctx.pi.clone().map(|cfg| {
+            Box::new(
+                pi::PiAdapter::new(cfg, ctx.exec_dir.clone(), ctx.transmit_deadline)
+                    .with_ready_wait(ctx.ready_deadline)
+                    .with_delegate_mcp_servers(&ctx.delegate_mcp_servers)
+                    .with_data_dir(config.data_dir.clone())
+                    .with_native_go_profile(config, binding.clone()),
+            ) as Box<dyn Adapter>
+        }),
+        "opencode" => ctx.opencode.clone().map(|cfg| {
+            Box::new(
+                opencode::OpenCodeAdapter::new(cfg, ctx.exec_dir.clone(), ctx.transmit_deadline)
+                    .with_delegate_mcp_servers(&ctx.delegate_mcp_servers)
+                    .with_native_go_profile(config, binding.clone()),
+            ) as Box<dyn Adapter>
+        }),
+        _ => None,
+    }
+}
+
 pub fn registry_with(profile: &str, ctx: &AdapterContext) -> Option<Box<dyn Adapter>> {
     if profile == "claude_code" {
         return ctx.claude_code.clone().map(|cfg| {

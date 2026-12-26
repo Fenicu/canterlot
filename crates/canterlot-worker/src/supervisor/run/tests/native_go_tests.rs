@@ -1,0 +1,414 @@
+use super::*;
+use crate::{
+    config::NativeGoProfileConfig, go_profiles::GoProfiles, machine::go_native::reconcile_profiles,
+    supervisor::NativeGoSpec,
+};
+use canterlot_proto::worker::{
+    ipc::{self, control_to_supervisor::Msg as Down},
+    v1::{
+        CompactSession, ContentBlock, DeliverInput, GoNativeCompact, GoNativeInput, GoNativeStart,
+        GoPricing, SettingsOverride, StartExecution, TextBlock, command::Kind,
+    },
+};
+use std::os::unix::fs::DirBuilderExt;
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    supervisor: Supervisor,
+    effects: Arc<std::sync::Mutex<StubState>>,
+    binding: GoNativeExecutionBinding,
+    key_watch: rustix::fd::OwnedFd,
+    replies: mpsc::Receiver<SupervisorToControl>,
+    conn_id: u64,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
+
+        let (dir, mut supervisor, effects) = test_supervisor();
+        let data = dir.path().join("data");
+        let home = dir.path().join("pi-home");
+        for path in [&data, &home] {
+            std::fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+        }
+        let exec = data
+            .join("executions")
+            .join(supervisor.spec.execution_id.to_string());
+        std::fs::create_dir_all(&exec).unwrap();
+        let profiles = GoProfiles::new(&data);
+        let source = profiles
+            .create(
+                "usage-test",
+                &["pi".into()],
+                true,
+                true,
+                b"synthetic-poll-secret",
+            )
+            .unwrap();
+        let lease = profiles.acquire(&source.account).unwrap();
+        let key_watch = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).unwrap();
+        inotify::add_watch(&key_watch, lease.key_file(), WatchFlags::OPEN).unwrap();
+        drop(std::fs::File::open(lease.key_file()).unwrap());
+        drop(lease);
+        assert!(key_open_count(&key_watch) > 0);
+        supervisor.spec.native_go = Some(NativeGoSpec {
+            machine_id: Uuid::now_v7(),
+            restore_generation: Uuid::now_v7(),
+            go_profiles: BTreeMap::from([(
+                "prepared-test".into(),
+                NativeGoProfileConfig {
+                    pi_home: Some(home),
+                    opencode_home: None,
+                    revision: Uuid::now_v7().to_string(),
+                    usage_source: source.account.clone(),
+                },
+            )]),
+        });
+        supervisor.exec_dir = exec;
+        supervisor.release = ReleaseGates::tests_with_go_native_execution();
+        let config = supervisor.native_config().unwrap();
+        let identities = reconcile_profiles(&config);
+        let profile = &identities[0];
+        assert!(profile.usable);
+        let binding = GoNativeExecutionBinding {
+            profile_name: profile.profile_name.clone(),
+            harness: profile.harness.clone(),
+            native_profile_id: profile.native_profile_id.clone(),
+            native_revision: profile.revision.clone(),
+            usage_source: source.account,
+            source_profile_id: source.profile_id,
+            source_binding_revision: source.binding_revision,
+            account_revision: 1,
+            pair_generation: 1,
+            approval_request_id: Uuid::now_v7().to_string(),
+            restore_generation: config.restore_generation.to_string(),
+            target_machine_id: config.machine_id.to_string(),
+            model: "opencode-go/fixture-old".into(),
+            pricing: GoPricing::Paid as i32,
+        };
+        let (tx, replies) = mpsc::channel(32);
+        supervisor.conns.insert(0, Conn { tx, attached: true });
+        supervisor.attached = Some(0);
+        Self {
+            _dir: dir,
+            supervisor,
+            effects,
+            binding,
+            key_watch,
+            replies,
+            conn_id: 0,
+        }
+    }
+
+    fn set_running(&mut self) {
+        self.supervisor.native_go.selected = true;
+        self.supervisor.native_go.config = self.supervisor.native_config();
+        self.supervisor.native_go.effective = Some(self.binding.clone());
+        self.supervisor.start_attempted = true;
+    }
+
+    fn command(&self, kind: Kind) -> Command {
+        Command {
+            command_id: Uuid::now_v7().to_string(),
+            dispatch_attempt: 1,
+            execution_id: self.supervisor.spec.execution_id.to_string(),
+            execution_generation: self.supervisor.spec.generation,
+            kind: Some(kind),
+        }
+    }
+
+    fn input(&self, binding: &GoNativeExecutionBinding, switch: bool) -> ipc::GoNativeDeliver {
+        ipc::GoNativeDeliver {
+            binding: Some(binding.clone()),
+            deliver: Some(ipc::Deliver {
+                command: Some(self.command(Kind::GoNativeInput(GoNativeInput {
+                    binding: Some(binding.clone()),
+                    input: Some(DeliverInput {
+                        conversation_id: self.supervisor.spec.conversation_id.to_string(),
+                        input_id: Uuid::now_v7().to_string(),
+                        content: vec![ContentBlock {
+                            block: Some(content_block::Block::Text(TextBlock {
+                                text: "fixture".into(),
+                            })),
+                        }],
+                        settings: switch.then(|| SettingsOverride {
+                            model: binding.model.clone(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                }))),
+                files: vec![],
+            }),
+        }
+    }
+
+    fn compact(&self, binding: &GoNativeExecutionBinding) -> ipc::GoNativeCompact {
+        let command = self.command(Kind::GoNativeCompact(GoNativeCompact {
+            binding: Some(binding.clone()),
+            compact: Some(CompactSession {}),
+        }));
+        ipc::GoNativeCompact {
+            binding: Some(binding.clone()),
+            compact: Some(ipc::CompactRequest {
+                command_id: command.command_id.clone(),
+                dispatch_attempt: command.dispatch_attempt,
+            }),
+            command: Some(command),
+        }
+    }
+
+    async fn send(&mut self, msg: Down) {
+        self.supervisor
+            .on_control(Control::Message(
+                self.conn_id,
+                ControlToSupervisor { msg: Some(msg) },
+            ))
+            .await
+            .unwrap();
+    }
+
+    async fn reconnect(&mut self) {
+        self.supervisor
+            .on_control(Control::Closed(self.conn_id))
+            .await
+            .unwrap();
+        self.conn_id += 1;
+        let (tx, rx) = mpsc::channel(32);
+        self.replies = rx;
+        self.supervisor.conns.insert(
+            self.conn_id,
+            Conn {
+                tx,
+                attached: false,
+            },
+        );
+        self.send(Down::Attach(ipc::Attach {
+            protocol_version: IPC_PROTOCOL_VERSION,
+            secret: vec![],
+            execution_id: self.supervisor.spec.execution_id.to_string(),
+            generation: self.supervisor.spec.generation,
+        }))
+        .await;
+        assert!(matches!(
+            self.replies.try_recv().unwrap().msg,
+            Some(up::Msg::Attached(_))
+        ));
+    }
+
+    fn ack(&mut self) -> String {
+        match self.replies.try_recv().unwrap().msg {
+            Some(up::Msg::DeliverAck(ack)) => ack.result,
+            other => panic!("expected deliver acknowledgment, got {other:?}"),
+        }
+    }
+}
+
+fn key_open_count(watch: &rustix::fd::OwnedFd) -> usize {
+    use rustix::fs::inotify::{ReadFlags, Reader};
+    use std::mem::MaybeUninit;
+    let mut buffer = [MaybeUninit::<u8>::uninit(); 512];
+    let mut reader = Reader::new(watch, &mut buffer);
+    let mut count = 0;
+    loop {
+        match reader.next() {
+            Ok(event) if event.events().contains(ReadFlags::OPEN) => count += 1,
+            Ok(_) => {}
+            Err(rustix::io::Errno::AGAIN) => return count,
+            Err(error) => panic!("inotify failed: {error}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn g2_330_native_switch_late_acceptance_and_reconnect() {
+    let mut f = Fixture::new();
+    f.set_running();
+    let mut switched = f.binding.clone();
+    switched.model = "opencode-go/fixture-new".into();
+    switched.pricing = GoPricing::Free as i32;
+    let input = f.input(&switched, true);
+    let command = input.deliver.as_ref().unwrap().command.as_ref().unwrap();
+    let id = Uuid::parse_str(&command.command_id).unwrap();
+    let next = f.input(&switched, false);
+    let mut conflict = input.clone();
+    conflict
+        .deliver
+        .as_mut()
+        .unwrap()
+        .command
+        .as_mut()
+        .unwrap()
+        .dispatch_attempt += 1;
+
+    f.effects.lock().unwrap().transmit_undetermined = true;
+    f.send(Down::GoNativeDeliver(input.clone())).await;
+    assert_eq!(f.ack(), "accepted_for_gate");
+    f.supervisor.try_transmit().await.unwrap();
+    assert_eq!(f.effects.lock().unwrap().transmit_calls, [id]);
+    assert_eq!(f.supervisor.native_go.effective.as_ref(), Some(&f.binding));
+
+    f.reconnect().await;
+    f.send(Down::GoNativeDeliver(conflict)).await;
+    assert_eq!(f.ack(), "invalid");
+    f.send(Down::GoNativeDeliver(input)).await;
+    assert_eq!(f.ack(), "duplicate");
+    f.send(Down::GoNativeDeliver(next)).await;
+    assert_eq!(f.ack(), "accepted_for_gate");
+    f.supervisor
+        .on_adapter_event(run_finished(id, crate::adapter::RunEnd::Completed))
+        .await
+        .unwrap();
+    f.supervisor.ready = true;
+    f.supervisor.try_transmit().await.unwrap();
+    assert_eq!(f.effects.lock().unwrap().transmit_calls, [id]);
+
+    f.supervisor
+        .on_adapter_event(AdapterEvent::InputAccepted { command_id: id })
+        .await
+        .unwrap();
+    assert_eq!(f.supervisor.native_go.effective.as_ref(), Some(&switched));
+    assert!(
+        shipped_bodies(&mut f.supervisor)
+            .iter()
+            .any(|body| matches!(
+                body, Body::InputAccepted(fact) if fact.command_id == id.to_string()
+            ))
+    );
+    f.effects.lock().unwrap().transmit_undetermined = false;
+    f.supervisor.try_transmit().await.unwrap();
+    assert_eq!(f.effects.lock().unwrap().transmit_calls.len(), 2);
+    assert_eq!(key_open_count(&f.key_watch), 0);
+}
+
+#[tokio::test]
+async fn g2_330_native_compaction_records_terminal_once_across_reconnect() {
+    let mut f = Fixture::new();
+    f.set_running();
+    let native_compact = f.compact(&f.binding);
+    let request = native_compact.compact.as_ref().unwrap().clone();
+    let mut conflicting = native_compact.clone();
+    conflicting.command.as_mut().unwrap().dispatch_attempt = 2;
+    conflicting.compact.as_mut().unwrap().dispatch_attempt = 2;
+
+    f.send(Down::Compact(request.clone())).await;
+    assert_eq!(f.effects.lock().unwrap().compact_calls, 0);
+    f.send(Down::GoNativeCompact(native_compact.clone())).await;
+    f.reconnect().await;
+    f.send(Down::GoNativeCompact(conflicting)).await;
+    f.send(Down::GoNativeCompact(native_compact)).await;
+    assert_eq!(f.effects.lock().unwrap().compact_calls, 1);
+    f.supervisor
+        .begin_stop(StopCause::User { force: false }, false)
+        .unwrap();
+    f.supervisor.finish_stop().unwrap();
+    let states: Vec<_> = shipped_bodies(&mut f.supervisor)
+        .into_iter()
+        .filter_map(|body| match body {
+            Body::CompactionStatus(fact) if fact.command_id == request.command_id => {
+                Some(fact.state)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        states,
+        [
+            CompactionState::SentToAgent as i32,
+            CompactionState::Superseded as i32
+        ]
+    );
+    assert_eq!(key_open_count(&f.key_watch), 0);
+}
+
+#[tokio::test]
+async fn g2_330_native_start_rejects_worktree_and_release_closed() {
+    let mut f = Fixture::new();
+    f.supervisor.lifecycle = Lifecycle::Starting;
+    let start = StartExecution {
+        conversation_id: f.supervisor.spec.conversation_id.to_string(),
+        harness: "pi".into(),
+        model: f.binding.model.clone(),
+        workdir: f._dir.path().to_str().unwrap().into(),
+        ..Default::default()
+    };
+    let frame = ipc::GoNativeStart {
+        binding: Some(f.binding.clone()),
+        start: Some(ipc::StartCli {
+            profile: start.harness.clone(),
+            model: start.model.clone(),
+            workdir: start.workdir.clone(),
+            ..Default::default()
+        }),
+        command: Some(f.command(Kind::GoNativeStart(GoNativeStart {
+            binding: Some(f.binding.clone()),
+            start: Some(start),
+        }))),
+    };
+    assert!(native::valid_ipc_start(&frame));
+    let mut worktree = frame.clone();
+    worktree.start.as_mut().unwrap().source_workdir = "/srv/example".into();
+    let before = f.supervisor.sj.next_seq();
+    f.send(Down::GoNativeStart(worktree)).await;
+    f.supervisor.release = ReleaseGates::RELEASE;
+    f.send(Down::GoNativeStart(frame)).await;
+    assert!(!f.supervisor.start_attempted);
+    assert_eq!(f.supervisor.sj.next_seq(), before);
+    assert_eq!(key_open_count(&f.key_watch), 0);
+}
+
+#[tokio::test]
+async fn g2_330_native_attachment_accepts_only_the_execution_path() {
+    use canterlot_proto::worker::v1::AttachmentRef;
+
+    let mut f = Fixture::new();
+    f.set_running();
+    let mut frame = f.input(&f.binding, false);
+    let deliver = frame.deliver.as_mut().unwrap();
+    let Some(Kind::GoNativeInput(go)) = &mut deliver.command.as_mut().unwrap().kind else {
+        unreachable!();
+    };
+    let attachment_id = Uuid::now_v7();
+    let sha256 = format!("{:x}", Sha256::digest(b"fixture"));
+    go.input.as_mut().unwrap().content.push(ContentBlock {
+        block: Some(content_block::Block::Attachment(AttachmentRef {
+            attachment_id: attachment_id.to_string(),
+            name: "fixture.txt".into(),
+            mime: "text/plain".into(),
+            size: 7,
+            sha256,
+            image: false,
+        })),
+    });
+    let directory = f.supervisor.exec_dir.join("attachments");
+    std::fs::create_dir(&directory).unwrap();
+    let path = directory.join(crate::attachments::safe_file_name(
+        attachment_id,
+        "fixture.txt",
+    ));
+    std::fs::write(&path, "fixture").unwrap();
+    deliver.files.push(ipc::LocalFile {
+        path: path.to_str().unwrap().into(),
+        name: "fixture.txt".into(),
+        mime: "text/plain".into(),
+        size: 7,
+        image: false,
+    });
+    let mut wrong_path = frame.clone();
+    wrong_path.deliver.as_mut().unwrap().files[0].path = "/srv/example/fixture.txt".into();
+    f.send(Down::GoNativeDeliver(wrong_path.clone())).await;
+    assert_eq!(f.ack(), "invalid");
+    f.send(Down::GoNativeDeliver(frame.clone())).await;
+    assert_eq!(f.ack(), "accepted_for_gate");
+    f.supervisor.try_transmit().await.unwrap();
+
+    f.reconnect().await;
+    f.send(Down::GoNativeDeliver(wrong_path)).await;
+    assert_eq!(f.ack(), "invalid");
+    f.send(Down::GoNativeDeliver(frame)).await;
+    assert_eq!(f.ack(), "duplicate");
+    f.supervisor.try_transmit().await.unwrap();
+    assert_eq!(f.effects.lock().unwrap().transmit_calls.len(), 1);
+    assert_eq!(key_open_count(&f.key_watch), 0);
+}

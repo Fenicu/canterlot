@@ -710,7 +710,7 @@ pub fn load(path: &Path) -> Result<WorkerConfig, ConfigError> {
 
 /// Одна секция `[go_profiles.<name>]`: подготовленный корень одного харнесса,
 /// явная локальная ревизия и существующая учётная запись только для опроса.
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeGoProfileConfig {
     #[serde(default)]

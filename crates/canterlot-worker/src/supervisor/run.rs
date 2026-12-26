@@ -1,3 +1,6 @@
+#[path = "native_go.rs"]
+mod native_go;
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
@@ -7,6 +10,7 @@ use std::{
 };
 
 use canterlot_proto::{
+    go_native_execution as native,
     goals::{GoalAction, GoalState},
     limits::{
         BLOCK_FINAL_INLINE_MAX_BYTES, IPC_CAP_GO_EXECUTION_V1, IPC_CAP_GO_NATIVE_EXECUTION_V1,
@@ -27,14 +31,14 @@ use canterlot_proto::{
             BackgroundTaskState, BackgroundWorkChanged, BlockDelta, BlockFinal, BlockIncomplete,
             BlockMedia, BlockStarted, Command, CompactionEvent, CompactionState, CompactionStatus,
             ContextProgress, DecisionApplied, DecisionNotApplied, DecisionTransmissionStarted,
-            DecisionUnconfirmed, DeliverDecision, ForkCut, GoalChanged, InputAcceptanceUnconfirmed,
-            InputAccepted, InputCancelLost, InputCancelWon, InputDispatchDeferred, InputRejected,
-            InputTransmissionStarted, InputWithdrawn, InterruptState, InterruptStatus,
-            JournalClosed, JournalOpened, PhaseChanged, PromptSuggested, RequestClosed,
-            RequestOpened, RequestSessionCatalog, ResolvedForkCut, RunFinished,
-            SessionCatalogEntryKind, SessionCatalogReply, SessionCatalogStatus, SessionStuck,
-            TodoItem as ProtoTodoItem, TodoStatus as ProtoTodoStatus, TodoUpdated, content_block,
-            record_body::Body,
+            DecisionUnconfirmed, DeliverDecision, ForkCut, GoNativeExecutionBinding, GoalChanged,
+            InputAcceptanceUnconfirmed, InputAccepted, InputCancelLost, InputCancelWon,
+            InputDispatchDeferred, InputRejected, InputTransmissionStarted, InputWithdrawn,
+            InterruptState, InterruptStatus, JournalClosed, JournalOpened, PhaseChanged,
+            PromptSuggested, RequestClosed, RequestOpened, RequestSessionCatalog, ResolvedForkCut,
+            RunFinished, SessionCatalogEntryKind, SessionCatalogReply, SessionCatalogStatus,
+            SessionStuck, TodoItem as ProtoTodoItem, TodoStatus as ProtoTodoStatus, TodoUpdated,
+            content_block, record_body::Body,
         },
     },
 };
@@ -195,6 +199,7 @@ struct Input {
     direct_owner_input: bool,
     /// Предложенная привязка именованного ввода; действующей становится только
     /// после подтверждения приёма, а не при постановке в очередь.
+    native_binding: Option<GoNativeExecutionBinding>,
     go_binding: Option<canterlot_proto::worker::v1::GoExecutionBinding>,
 }
 
@@ -385,6 +390,7 @@ struct Supervisor {
     /// Этот процесс уже заявлен именованным путём: обычный запуск и ввод
     /// в него не принимаются даже при повреждённых или подсунутых конвертах.
     named_only: bool,
+    native_go: native_go::NativeGo,
     /// Единственный принятый запрос каталога исполнения, ждущий адаптера.
     pending_catalog: Option<PendingSessionCatalog>,
     /// Срок этого запроса: в бою всегда [`SESSION_CATALOG_TIMEOUT`].
@@ -538,7 +544,13 @@ fn input_text(command: &canterlot_proto::worker::v1::Command) -> Option<String> 
         Some(canterlot_proto::worker::v1::command::Kind::GoInput(go)) => {
             &go.input.as_ref()?.content
         }
+        Some(canterlot_proto::worker::v1::command::Kind::GoNativeInput(go)) => {
+            &go.input.as_ref()?.content
+        }
         Some(canterlot_proto::worker::v1::command::Kind::GoSteer(go)) => {
+            &go.steer.as_ref()?.content
+        }
+        Some(canterlot_proto::worker::v1::command::Kind::GoNativeSteer(go)) => {
             &go.steer.as_ref()?.content
         }
         _ => return None,
@@ -570,7 +582,13 @@ fn input_settings(
         Some(canterlot_proto::worker::v1::command::Kind::GoInput(go)) => {
             go.input.as_ref().and_then(|input| input.settings.as_ref())
         }
+        Some(canterlot_proto::worker::v1::command::Kind::GoNativeInput(go)) => {
+            go.input.as_ref().and_then(|input| input.settings.as_ref())
+        }
         Some(canterlot_proto::worker::v1::command::Kind::GoSteer(go)) => {
+            go.steer.as_ref().and_then(|steer| steer.settings.as_ref())
+        }
+        Some(canterlot_proto::worker::v1::command::Kind::GoNativeSteer(go)) => {
             go.steer.as_ref().and_then(|steer| steer.settings.as_ref())
         }
         _ => None,
@@ -713,6 +731,7 @@ pub(super) async fn run(exec_dir: PathBuf) -> Result<ExitCode, SupervisorError> 
         go_switch_blocked: false,
         go_start_command: None,
         named_only: false,
+        native_go: Default::default(),
         pending_catalog: None,
         session_catalog_timeout: SESSION_CATALOG_TIMEOUT,
         // Продуктивная привязка контекста появится с доверенным launch
@@ -1556,7 +1575,7 @@ impl Supervisor {
             down::Msg::StartCli(start) => {
                 // Именованный процесс не запускает обычный CLI даже подсунутым
                 // конвертом; без именованного запуска прежний путь не меняется.
-                if self.named_only || self.go_start_binding.is_some() {
+                if self.native_only() || self.named_only || self.go_start_binding.is_some() {
                     return Ok(());
                 }
                 self.start_cli(start).await?
@@ -1564,7 +1583,7 @@ impl Supervisor {
             down::Msg::Deliver(deliver) => {
                 // В именованное исполнение обычный конверт не превращается во
                 // ввод: только явный отказ без очереди и передачи.
-                if self.named_only || self.go_start_binding.is_some() {
+                if self.native_only() || self.named_only || self.go_start_binding.is_some() {
                     if let Some(command) = deliver.command {
                         self.send(up::Msg::DeliverAck(DeliverAck {
                             command_id: command.command_id,
@@ -1604,8 +1623,10 @@ impl Supervisor {
                 .await?
             }
             down::Msg::Compact(compact) => {
-                self.on_compact(compact.command_id, compact.dispatch_attempt)
-                    .await?
+                if !self.native_only() {
+                    self.on_compact(compact.command_id, compact.dispatch_attempt)
+                        .await?;
+                }
             }
             down::Msg::Goal(goal) => self.on_goal_command(goal).await?,
             down::Msg::Stop(stop) if stop.machine_shutdown => {
@@ -1622,30 +1643,26 @@ impl Supervisor {
             // передачи, подтверждения и распаковки в прежние сообщения.
             down::Msg::GuardedStart(_) | down::Msg::GuardedInput(_) => {}
             down::Msg::GoStart(go) => {
-                if self.release.go_execution() {
+                if self.release.go_execution() && !self.native_only() {
                     self.on_go_start(go).await?;
                 }
             }
             down::Msg::GoDeliver(go) => {
-                if self.release.go_execution() {
+                if self.native_only() {
+                    if let Some(command) = go.deliver.and_then(|deliver| deliver.command) {
+                        self.send(up::Msg::DeliverAck(DeliverAck {
+                            command_id: command.command_id,
+                            dispatch_attempt: command.dispatch_attempt,
+                            result: "invalid".into(),
+                        }));
+                    }
+                } else if self.release.go_execution() {
                     self.on_go_deliver(go).await?;
                 }
             }
-            // Нативные конверты Go в этом срезе не исполняются: без запуска,
-            // журнала и передачи. Доставка получает явный отрицательный ответ.
-            down::Msg::GoNativeStart(_) | down::Msg::GoNativeCompact(_) => {
-                tracing::debug!(kind = "go_native_unsupported", "native Go IPC refused");
-            }
-            down::Msg::GoNativeDeliver(go) => {
-                tracing::debug!(kind = "go_native_unsupported", "native Go IPC refused");
-                if let Some(command) = go.deliver.and_then(|deliver| deliver.command) {
-                    self.send(up::Msg::DeliverAck(DeliverAck {
-                        command_id: command.command_id,
-                        dispatch_attempt: command.dispatch_attempt,
-                        result: "invalid".into(),
-                    }));
-                }
-            }
+            down::Msg::GoNativeStart(go) => self.on_native_start(go).await?,
+            down::Msg::GoNativeDeliver(go) => self.on_native_deliver(go).await?,
+            down::Msg::GoNativeCompact(go) => self.on_native_compact(go).await?,
             down::Msg::RequestSessionCatalog(request) => self.on_session_catalog(id, request),
         }
         Ok(())
@@ -2934,6 +2951,21 @@ impl Supervisor {
                 Ok(None) => return self.fail_named_start("go_profile_harness_disabled"),
                 Err(reason) => return self.fail_named_start(reason),
             }
+        } else if self.native_only() {
+            let (Some(config), Some(binding)) = (
+                self.native_go.config.clone(),
+                self.native_go.effective.as_ref(),
+            ) else {
+                return self.fail_named_start("local_native_config_mismatch");
+            };
+            if let Err(reason) = Self::recheck_native_binding(config.clone(), binding).await {
+                return self.fail_named_start(reason);
+            }
+            let Some(adapter) = crate::adapter::registry_with_native_go(&context, config, binding)
+            else {
+                return self.fail_named_start("local_native_config_mismatch");
+            };
+            adapter
         } else {
             let Some(adapter) = registry_with(&start.profile, &context) else {
                 self.fail_start("unknown_profile")?;
@@ -3311,6 +3343,10 @@ impl Supervisor {
                 .input
                 .as_ref()
                 .is_some_and(|input| input.direct_owner_input),
+            Some(canterlot_proto::worker::v1::command::Kind::GoNativeInput(go)) => go
+                .input
+                .as_ref()
+                .is_some_and(|input| input.direct_owner_input),
             _ => false,
         };
         let attempt = command.dispatch_attempt;
@@ -3344,6 +3380,7 @@ impl Supervisor {
                     settings: None,
                     merge_branches: Vec::new(),
                     direct_owner_input: false,
+                    native_binding: None,
                     go_binding: None,
                 },
             );
@@ -3368,6 +3405,12 @@ impl Supervisor {
                     settings,
                     merge_branches,
                     direct_owner_input,
+                    native_binding: match &command.kind {
+                        Some(canterlot_proto::worker::v1::command::Kind::GoNativeInput(go)) => {
+                            go.binding.clone()
+                        }
+                        _ => None,
+                    },
                     go_binding: proposed_go_binding,
                 },
             );
@@ -3406,9 +3449,19 @@ impl Supervisor {
         // Подтверждения steer каналу управления не нужны: итог едет записью
         // журнала, хаб маршрутизирует её по виду команды. Строки здесь ни с чем
         // не пересекаются, управляющая служба их игнорирует.
+        let native_steer = matches!(
+            &command.kind,
+            Some(canterlot_proto::worker::v1::command::Kind::GoNativeSteer(_))
+        );
         let steer = match command.kind.clone() {
             Some(canterlot_proto::worker::v1::command::Kind::SteerInput(steer)) => steer,
             Some(canterlot_proto::worker::v1::command::Kind::GoSteer(go)) => {
+                let Some(steer) = go.steer else {
+                    return Ok(());
+                };
+                steer
+            }
+            Some(canterlot_proto::worker::v1::command::Kind::GoNativeSteer(go)) => {
                 let Some(steer) = go.steer else {
                     return Ok(());
                 };
@@ -3472,9 +3525,9 @@ impl Supervisor {
         if self.pending_compaction.is_some() || self.compaction_episode.is_some() {
             return deferred(self, "steer_compacting");
         }
-        let Some(adapter) = self.adapter.as_mut() else {
+        if self.adapter.is_none() {
             return deferred(self, "steer_no_turn");
-        };
+        }
         let Ok(settings) = input_settings(&command) else {
             self.record(Body::InputRejected(InputRejected {
                 command_id: command.command_id.clone(),
@@ -3503,6 +3556,7 @@ impl Supervisor {
                 settings,
                 merge_branches: Vec::new(),
                 direct_owner_input: false,
+                native_binding: None,
                 go_binding: None,
             },
         );
@@ -3514,6 +3568,15 @@ impl Supervisor {
             settings: self.inputs.get_mut(&key).unwrap().settings.take(),
         };
         self.inputs.get_mut(&key).unwrap().state = InputState::Transmitting;
+        if native_steer {
+            self.sj
+                .intent(Body::TransmissionStarted(InputTransmissionStarted {
+                    command_id: command.command_id.clone(),
+                    dispatch_attempt: attempt,
+                    machine_time_ms: now_ms(),
+                }))?;
+        }
+        let adapter = self.adapter.as_mut().expect("checked steer adapter");
         adapter.set_direct_owner_input(sid, false);
         // Снимка влитому вводу не нужно: он испортит доказательство
         // родительского хода пометкой ниже, а не отдельной записью.
@@ -3538,11 +3601,13 @@ impl Supervisor {
                 self.spoil_active_turn();
                 // Кадр уже в stdin, процесс жив: это обычная передача, а не
                 // неподтверждённый приём. Доказательство придёт на границе шага.
-                self.record(Body::TransmissionStarted(InputTransmissionStarted {
-                    command_id: command.command_id.clone(),
-                    dispatch_attempt: attempt,
-                    machine_time_ms: now_ms(),
-                }))?;
+                if !native_steer {
+                    self.record(Body::TransmissionStarted(InputTransmissionStarted {
+                        command_id: command.command_id.clone(),
+                        dispatch_attempt: attempt,
+                        machine_time_ms: now_ms(),
+                    }))?;
+                }
                 self.pending_steers.insert(key, None);
                 self.send(ack(
                     command.command_id.clone(),
@@ -3649,6 +3714,7 @@ impl Supervisor {
                     settings: None,
                     merge_branches: Vec::new(),
                     direct_owner_input: false,
+                    native_binding: None,
                     go_binding: None,
                 },
             );
@@ -3689,6 +3755,7 @@ impl Supervisor {
                         settings: None,
                         merge_branches: Vec::new(),
                         direct_owner_input: false,
+                        native_binding: None,
                         go_binding: None,
                     },
                 );
@@ -3732,6 +3799,24 @@ impl Supervisor {
                 .is_none_or(|adapter| adapter.holds_input_during_compaction())
     }
 
+    fn reject_native_input(
+        &mut self,
+        key: (Uuid, u32),
+        reason: &str,
+    ) -> Result<(), SupervisorError> {
+        if let Some(input) = self.inputs.get_mut(&key) {
+            input.state = InputState::Done;
+            input.text.clear();
+            input.files.clear();
+        }
+        self.record(Body::InputRejected(InputRejected {
+            command_id: key.0.to_string(),
+            dispatch_attempt: key.1,
+            reason: reason.into(),
+        }))?;
+        Ok(())
+    }
+
     async fn try_transmit(&mut self) -> Result<(), SupervisorError> {
         if !matches!(self.lifecycle, Lifecycle::Running)
             || self.adapter_exited
@@ -3740,6 +3825,7 @@ impl Supervisor {
             || self.compaction_holds_input()
             || self.faults.gate_held(&self.exec_dir)
             || (self.go_start_binding.is_some() && self.go_switch_blocked)
+            || self.native_go.switching.is_some()
         {
             return Ok(());
         }
@@ -3826,6 +3912,37 @@ impl Supervisor {
                 }))?;
                 continue;
             }
+            let native_binding = input.native_binding.clone();
+            let native_config = self.native_go.config.clone();
+            let mut native_switch = false;
+            if self.native_go.selected {
+                let (Some(effective), Some(proposed), Some(config)) =
+                    (&self.native_go.effective, &native_binding, &native_config)
+                else {
+                    self.reject_native_input(key, "local_native_binding_invalid")?;
+                    continue;
+                };
+                let settings_model = input
+                    .settings
+                    .as_ref()
+                    .and_then(|settings| settings.model.as_deref());
+                if !native::valid_native_input_switch(effective, proposed, settings_model) {
+                    self.reject_native_input(key, "local_native_binding_invalid")?;
+                    continue;
+                }
+                native_switch = proposed != effective;
+                if proposed.model != effective.model
+                    && let Some(adapter) = self.adapter.as_mut()
+                    && let Err(reason) = adapter.authorize_go_switch(&proposed.model)
+                {
+                    self.reject_native_input(key, reason)?;
+                    continue;
+                }
+                if let Err(reason) = Self::recheck_native_binding(config.clone(), proposed).await {
+                    self.reject_native_input(key, reason)?;
+                    continue;
+                }
+            }
             let mut text = std::mem::take(&mut input.text);
             let mut transformed = false;
             // Ветка работает в новой рабочей копии, а унаследованная история называет
@@ -3890,6 +4007,12 @@ impl Supervisor {
                 }))?;
                 continue;
             }
+            if let (Some(binding), Some(config)) = (&native_binding, native_config)
+                && let Err(reason) = Self::recheck_native_binding(config, binding).await
+            {
+                self.reject_native_input(key, reason)?;
+                continue;
+            }
             input.state = InputState::Transmitting;
             self.transmitted.insert(key.0);
             self.suggestion_turn = None;
@@ -3934,6 +4057,9 @@ impl Supervisor {
                         self.go_effective_binding = Some(proposed);
                         self.go_switch_blocked = false;
                     }
+                    if let Some(binding) = native_binding {
+                        self.native_go.effective = Some(binding);
+                    }
                     self.record_late_transmitted(key, late_facts);
                     let accepted = self.input_accepted(key.0.to_string(), key.1);
                     self.record(Body::InputAccepted(accepted))?;
@@ -3955,12 +4081,18 @@ impl Supervisor {
                     // а не неподтверждённый приём. Ход ввода занят, доказательство придёт
                     // событием; не придёт к концу хода — срок простоя назовёт приём
                     // неподтверждённым, как у вливания.
+                    if native_switch {
+                        self.native_go.switching = Some(key);
+                    }
                     self.record_late_transmitted(key, late_facts);
                     self.pending_steers.insert(key, None);
                 }
                 TransmitOutcome::Undetermined => {
                     if is_go_switch {
                         self.go_switch_blocked = true;
+                    }
+                    if native_switch {
+                        self.native_go.switching = Some(key);
                     }
                     self.record(Body::AcceptanceUnconfirmed(InputAcceptanceUnconfirmed {
                         command_id: key.0.to_string(),
@@ -4431,7 +4563,8 @@ impl Supervisor {
                     .iter()
                     .find(|(key, input)| {
                         key.0 == command_id
-                            && input.state == InputState::Transmitting
+                            && (input.state == InputState::Transmitting
+                                || self.native_go.switching == Some(**key))
                             && !input.accepted
                     })
                     .map(|(key, _)| *key);
@@ -4443,6 +4576,12 @@ impl Supervisor {
                         .and_then(|input| input.go_binding.clone());
                     if let Some(input) = self.inputs.get_mut(&key) {
                         input.accepted = true;
+                        if let Some(binding) = input.native_binding.clone() {
+                            self.native_go.effective = Some(binding);
+                            if self.native_go.switching == Some(key) {
+                                self.native_go.switching = None;
+                            }
+                        }
                     }
                     if let Some(proposed) = proposed
                         && self.go_start_binding.is_some()
@@ -6409,6 +6548,7 @@ mod tests {
                 pi: None,
                 delegate_mcp_servers: Vec::new(),
                 usage_only_go_sources: BTreeSet::new(),
+                native_go: None,
             },
             exec_dir: dir.path().to_owned(),
             secret: Vec::new(),
@@ -6490,6 +6630,7 @@ mod tests {
             go_switch_blocked: false,
             go_start_command: None,
             named_only: false,
+            native_go: Default::default(),
             pending_catalog: None,
             session_catalog_timeout: SESSION_CATALOG_TIMEOUT,
             late_fork: None,
@@ -7397,6 +7538,7 @@ mod tests {
                 settings: None,
                 merge_branches: Vec::new(),
                 direct_owner_input: false,
+                native_binding: None,
                 go_binding: None,
             },
         );
@@ -9403,6 +9545,7 @@ mod tests {
                 settings: None,
                 merge_branches: Vec::new(),
                 direct_owner_input: false,
+                native_binding: None,
                 go_binding: None,
             },
         );
@@ -9480,6 +9623,7 @@ mod tests {
                 settings: None,
                 merge_branches: Vec::new(),
                 direct_owner_input: false,
+                native_binding: None,
                 go_binding: None,
             },
         );
@@ -11840,6 +11984,9 @@ mod tests {
                 .any(|capability| capability == IPC_CAP_GO_NATIVE_EXECUTION_V1)
         );
     }
+
+    #[path = "native_go_tests.rs"]
+    mod native_go_tests;
 
     #[tokio::test]
     async fn g2_330_native_start_attempt_prevents_ordinary_compaction() {
