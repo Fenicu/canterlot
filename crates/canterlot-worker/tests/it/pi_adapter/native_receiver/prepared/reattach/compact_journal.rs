@@ -294,10 +294,25 @@ async fn run(peer: Peer) {
             Some((*seq, event))
         })
         .collect();
-    let write_failure = rows.iter().any(|(_, body)| {
-        matches!(body, Body::AdapterDiagnostic(fact) if fact.kind == "pi_rpc_write_failed")
-    });
-    assert_eq!(write_failure, peer == Peer::BrokenReader);
+    let write_failures: Vec<_> = rows
+        .iter()
+        .filter_map(|(seq, body)| match body {
+            Body::AdapterDiagnostic(fact) if fact.event_type == "pi_rpc_write_failed" => {
+                assert_eq!(fact.kind, "unknown_required_event");
+                assert_eq!(fact.execution_id, execution.to_string());
+                Some(*seq)
+            }
+            _ => None,
+        })
+        .collect();
+    if peer == Peer::BrokenReader {
+        let [diagnostic] = write_failures.as_slice() else {
+            panic!("expected one write failure: {rows:?}")
+        };
+        assert!(sent < *diagnostic && *diagnostic < outcomes[1].0);
+    } else {
+        assert!(write_failures.is_empty());
+    }
     match peer {
         Peer::BrokenReader => {
             assert!(episode.is_empty());
