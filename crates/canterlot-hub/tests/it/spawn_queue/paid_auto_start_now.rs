@@ -202,23 +202,7 @@ impl Queued {
     }
 
     async fn start_now(&self) -> (u16, Value) {
-        let (mut deps, _dir) =
-            testkit::test_app_deps(self.f.pool.clone(), testkit::test_http_config(), None).await;
-        assert_eq!(deps.installation.owner_id, self.f.owner);
-        deps.registry = self.f.context.registry.clone();
-        let client = TestClient::in_process(http::router(http::AppState::new(deps))).as_owner();
-        let response = client
-            .send(
-                Method::POST,
-                &format!(
-                    "/api/v1/conversations/{}/spawn-queue/{}/start-now",
-                    self.f.parent, self.id
-                ),
-                Some("paid-auto-start-now"),
-                None,
-            )
-            .await;
-        (response.status.as_u16(), response.json())
+        post_start_now(&self.f, self.id).await
     }
 
     async fn counts(&self) -> (i64, i64, i64, i64, i64, i64) {
@@ -289,6 +273,26 @@ impl Queued {
         }
         (*input, *command)
     }
+}
+
+async fn post_start_now(f: &Fx, queue_id: Uuid) -> (u16, Value) {
+    let (mut deps, _dir) =
+        testkit::test_app_deps(f.pool.clone(), testkit::test_http_config(), None).await;
+    assert_eq!(deps.installation.owner_id, f.owner);
+    deps.registry = f.context.registry.clone();
+    let client = TestClient::in_process(http::router(http::AppState::new(deps))).as_owner();
+    let response = client
+        .send(
+            Method::POST,
+            &format!(
+                "/api/v1/conversations/{}/spawn-queue/{queue_id}/start-now",
+                f.parent
+            ),
+            Some("paid-auto-start-now"),
+            None,
+        )
+        .await;
+    (response.status.as_u16(), response.json())
 }
 
 fn score(margin: f64, score: f64) -> ScoreFacts {
@@ -437,4 +441,193 @@ async fn nonpositive_pinned_paid_auto_http_start_now_dispatches_and_reclaims() {
     assert_eq!(retry.row.execution_id, Some(execution));
     assert_eq!(retry.row.execution_generation, Some(generation));
     assert_eq!(retry.row.payload, claim.row.payload);
+}
+
+async fn set_pi_parallel_cap(f: &Fx, cap: i64) {
+    let mut tx = f.pool.begin().await.unwrap();
+    let (mut policy, revision) = routing::load_policy(&mut tx, f.owner).await.unwrap();
+    policy.max_parallel.insert(format!("pi/{GO_MODEL}"), cap);
+    routing::save_policy(&mut tx, f.owner, Some(&policy), Some(revision))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
+struct Unpinned {
+    f: Fx,
+    id: Uuid,
+    connection: Uuid,
+    restore: Uuid,
+}
+
+impl Unpinned {
+    async fn enqueue() -> Self {
+        let (f, connection, restore) = named_go_fx(
+            testkit::db().await,
+            no_stagger(),
+            (100, 100, 100),
+            (20, 20, 20),
+        )
+        .await;
+        set_go_policy(
+            &f,
+            TASK,
+            vec![go_candidate("pi", Some(GoIntentInput::auto()), None, &[])],
+        )
+        .await;
+        set_pi_parallel_cap(&f, 1).await;
+        let first = f
+            .call(
+                "sessions.spawn",
+                json!({"route":{"task_type":TASK},"brief":"Fill the Pi parallel slot."}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first["status"], "started", "{first}");
+        assert_eq!(first["go_account"], GO_ACC_B, "{first}");
+        let queued = f
+            .call(
+                "sessions.spawn",
+                json!({"route":{"task_type":TASK},"brief":BRIEF}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(queued["status"], "queued", "{queued}");
+        assert_eq!(queued["reason"], "concurrency", "{queued}");
+        let id = serde_json::from_value(queued["queue_id"].clone()).unwrap();
+        let pin: Option<Value> =
+            sqlx::query_scalar("select spec->'resolved_go' from spawn_queue where id=$1")
+                .bind(id)
+                .fetch_one(&f.pool)
+                .await
+                .unwrap();
+        assert!(pin.is_none_or(|v| v.is_null()), "{queued}");
+        set_pi_parallel_cap(&f, 2).await;
+        Self {
+            f,
+            id,
+            connection,
+            restore,
+        }
+    }
+
+    async fn preview(&self, manual: bool) -> canterlot_hub::go_accounts::GoRoutePreview {
+        let f = &self.f;
+        let context = NamedValidationContext::with_authority(
+            self.connection,
+            self.restore,
+            f.context.limits.stale_after,
+            Arc::new(PolicyNamedAuthority::new(PriceBook::default())),
+        );
+        let mut tx = f.pool.begin().await.unwrap();
+        let result = canterlot_hub::go_accounts::preview_go_route_with_bypass_in_tx(
+            &mut tx,
+            &GoRouteQuery {
+                owner_id: f.owner,
+                machine_id: f.machine,
+                request: routing::RouteRequest {
+                    task_type: TASK.into(),
+                    level: None,
+                    parent_harness: "opencode".into(),
+                    parent_mode: "bypass".into(),
+                    explicit_mode: None,
+                    workdir: "/tmp/w".into(),
+                    remote: false,
+                },
+                intents: vec![AccountIntent::Auto],
+                actor: Actor::Delegate {
+                    can_request_approval: true,
+                },
+                now: Utc::now(),
+                stale: f.context.routing_stale,
+                force_busy: Vec::new(),
+                schedule_rules: None,
+            },
+            &context,
+            manual,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        result
+    }
+}
+
+#[tokio::test]
+async fn positive_unpinned_paid_auto_http_start_now_launches_after_parallel_cap_clears() {
+    let q = Unpinned::enqueue().await;
+    let preview = q.preview(false).await;
+    assert_eq!(preview.chosen_account(), Some(GO_ACC_B), "{preview:?}");
+    assert_eq!(
+        preview.selected_basis,
+        Some(SelectionBasis::AutoPaid(score(80.0, 70.0)))
+    );
+    let (status, body) = post_start_now(&q.f, q.id).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["status"], "started", "{body}");
+    assert_eq!(body["go_account"], GO_ACC_B);
+    let child = serde_json::from_value(body["session_id"].clone()).unwrap();
+    assert_eq!(queue_row(&q.f.pool, q.id).await.3, Some(child));
+    assert_named_pair(&q.f.pool, child, "pi", GO_ACC_B).await;
+}
+
+#[tokio::test]
+async fn nonpositive_unpinned_paid_auto_http_start_now_loses_bypass_at_placement() {
+    let q = Unpinned::enqueue().await;
+    let f = &q.f;
+    let positive = q.preview(false).await;
+    let choice = positive
+        .selected_choice
+        .expect("executor after the cap clears");
+    assert_eq!(choice.account, GO_ACC_B);
+    assert_eq!(choice.pricing, GoPricing::Paid);
+    assert_eq!(
+        positive.selected_basis,
+        Some(SelectionBasis::AutoPaid(score(80.0, 70.0)))
+    );
+    publish_named_go_snapshot(
+        &f.pool,
+        f.owner,
+        f.machine,
+        q.connection,
+        q.restore,
+        GO_ACC_B,
+        (LOW_USAGE, LOW_USAGE, LOW_USAGE),
+    )
+    .await;
+    let ordinary = q.preview(false).await;
+    let trace = ordinary
+        .candidate("pi", GO_MODEL)
+        .unwrap()
+        .accounts
+        .iter()
+        .find(|a| a.account == GO_ACC_B)
+        .unwrap();
+    assert_eq!(trace.refusal, Some(Refusal::ScoreNotPositive));
+    assert_eq!(trace.score, Some(score(9.0, -1.0)));
+    let manual = q.preview(true).await;
+    assert_eq!(manual.selected_choice.as_ref(), Some(&choice), "{manual:?}");
+    let basis = SelectionBasis::AutoPaid(score(9.0, -1.0));
+    assert_eq!(manual.selected_basis, Some(basis.clone()));
+
+    let before = named_work_counts(&f.pool, f.parent, f.owner).await;
+    let (status, body) = post_start_now(f, q.id).await;
+    // Ручной выбор проходит предпросмотр, но повторная проверка при размещении
+    // теряет разрешение и оставляет закреплённый вариант без дочерней сессии.
+    assert_eq!(status, 409, "{body}");
+    assert_structured_refusal(&body, "no_executor_available", "failed");
+    assert!(
+        body["error"]["details"]["spawn_refusal"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("NoPositiveAutoScore"),
+        "{body}"
+    );
+    let (state, _, _, child, _) = queue_row(&f.pool, q.id).await;
+    assert_eq!(state, "failed");
+    assert_eq!(child, None);
+    assert_eq!(named_work_counts(&f.pool, f.parent, f.owner).await, before);
+    let pin = Queued::read_pin(&f.pool, q.id).await;
+    assert_eq!(pin["choice"], serde_json::to_value(choice).unwrap());
+    assert_eq!(pin["basis"], serde_json::to_value(basis).unwrap());
 }
