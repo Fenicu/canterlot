@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use crate::blocks::ExecutionRef;
+use crate::{blocks::ExecutionRef, delivery::repeated_failure::Failure};
 use canterlot_proto::worker::v1::{GitFacts, RunFinished};
 use chrono::{DateTime, Utc};
 use prost::Message;
@@ -309,10 +309,23 @@ pub async fn finish_in_tx(
     now: DateTime<Utc>,
     prices: &crate::pricing::PriceBook,
 ) -> Result<bool, sqlx::Error> {
+    Ok(finish_classified_in_tx(conn, fact, run, at, now, prices)
+        .await?
+        .is_some())
+}
+
+pub(crate) async fn finish_classified_in_tx(
+    conn: &mut PgConnection,
+    fact: &RunFinished,
+    run: &ExecutionRef,
+    at: DateTime<Utc>,
+    now: DateTime<Utc>,
+    prices: &crate::pricing::PriceBook,
+) -> Result<Option<Failure>, sqlx::Error> {
     let command = Uuid::parse_str(&fact.input_command_id)
         .map_err(|_| sqlx::Error::InvalidArgument("invalid run command".into()))?;
     let Some((provider, account)) = provider_of_input(conn, command, run).await? else {
-        return Ok(false);
+        return Ok(None);
     };
     let duration = number(fact.duration_ms)?;
     let restored = chrono::Duration::try_milliseconds(duration)
@@ -338,34 +351,52 @@ pub async fn finish_in_tx(
     if provider.is_some() {
         prelock_overlap(conn, &[command], started).await?;
     }
-    // Подпись отказа — из категории и текста блока ошибки этого хода. Блок закрыт
-    // раньше конца хода, поэтому читается здесь; без блока остаётся категория.
-    let error_signature = if outcome_of(fact.end) == Some("failed") {
-        let text = crate::blocks::last_error_text(conn, run.conversation_id, command).await?;
-        // Ни категории, ни текста — сравнивать нечего: старый воркер без обоих полей.
-        (!fact.error_category.is_empty() || !text.trim().is_empty())
-            .then(|| crate::delivery::repeated_failure::signature(&fact.error_category, &text))
+    let codex = provider == Some("codex");
+    let failure = if outcome_of(fact.end) == Some("failed") {
+        let (text, summary) = if codex {
+            crate::blocks::codex_error(conn, run, command).await?
+        } else {
+            (
+                crate::blocks::last_error_text(conn, run.conversation_id, command).await?,
+                String::new(),
+            )
+        };
+        Failure::classify(codex, &fact.error_category, &text, &summary)
     } else {
-        None
+        Failure::default()
     };
     let changed=sqlx::query("update runs set finished_at=started_at+($2::bigint * interval '1 millisecond'),duration_ms=$2,outcome=$7,error_category=nullif($8,''),error_signature=$9,last_block_seq=(select max(created_seq) from blocks where conversation_id=(select conversation_id from runs where input_command_id=$1)),context_tokens=$3,context_window_tokens=$4,weekly_after_permille=$10,exact=exact and $5,git=coalesce($6,git),forced_close=false,working_ms=null,finish_count=finish_count+1 where input_command_id=$1 and (finished_at is null or forced_close)")
-        .bind(command).bind(duration).bind(context_value(fact.context_tokens)?).bind(context_value(fact.context_window_tokens)?).bind(now - at <= EXACT_WINDOW).bind(git_json(fact)?).bind(outcome_of(fact.end)).bind(&fact.error_category).bind(error_signature).bind(weekly_after).execute(&mut *conn).await?.rows_affected();
+        .bind(command).bind(duration).bind(context_value(fact.context_tokens)?).bind(context_value(fact.context_window_tokens)?).bind(now - at <= EXACT_WINDOW).bind(git_json(fact)?).bind(outcome_of(fact.end)).bind(&failure.category).bind(&failure.signature).bind(weekly_after).execute(&mut *conn).await?.rows_affected();
     if changed == 0 {
         if fact.adopted {
             // Номер конца хода: задание продолжения, поставленное после прежнего конца,
             // видит, что ход кончился ещё раз.
-            sqlx::query("update runs set finish_count=finish_count+1 where input_command_id=$1")
-                .bind(command)
-                .execute(&mut *conn)
-                .await?;
+            // Для Codex категория и подпись относятся к последнему сегменту.
+            // Исход, длительность и граница первоначального ответа не меняются.
+            let finish: i32 = sqlx::query_scalar(
+                "update runs set finish_count=finish_count+1,
+                   error_category=case when $3 then nullif($4,'') else error_category end,
+                   error_signature=case when $3 then $5 else error_signature end
+                 where input_command_id=$1 and execution_id=$2 returning finish_count",
+            )
+            .bind(command)
+            .bind(run.execution_id)
+            .bind(codex)
+            .bind(&failure.category)
+            .bind(&failure.signature)
+            .fetch_one(&mut *conn)
+            .await?;
             add_adopted(conn, command, fact, prices).await?;
             announce_cost(conn, command, run).await?;
+            if codex {
+                crate::blocks::close_codex_segment(conn, run, command, finish).await?;
+            }
             // Приписанный запуск — отдельная запись журнала и отдельный конец хода:
             // обычный повтор итога отсекается ещё курсором приёма, а этот сегмент
             // должен решать о продолжении сам.
-            return Ok(true);
+            return Ok(Some(failure));
         }
-        return Ok(false);
+        return Ok(None);
     }
     // Блок, ещё не закрытый к настоящему концу хода, уже не ответ этого хода: позднее
     // закрытие живой подсказки не оживляет. Закрытые блоки не трогаем — повторный
@@ -387,7 +418,7 @@ pub async fn finish_in_tx(
         refresh_overlap(conn, &[command], started).await?;
     }
     announce_cost(conn, command, run).await?;
-    Ok(true)
+    Ok(Some(failure))
 }
 
 /// Расход хода изменился: клиент обновляет строку цены под ответом без запроса.

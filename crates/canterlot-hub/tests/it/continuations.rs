@@ -1363,3 +1363,83 @@ async fn the_setting_toggles_over_http() {
         .json();
     assert_eq!(off["enabled"], false);
 }
+
+impl T {
+    async fn replace_execution(&self) {
+        use canterlot_hub::{executions, model::ExecutionState};
+        for (state, outcome) in [
+            (ExecutionState::Stopping, None),
+            (ExecutionState::Stopped, Some("normal_exit")),
+        ] {
+            executions::set_state(
+                &self.pool,
+                self.r.execution.execution_id,
+                state,
+                outcome,
+                Uuid::now_v7(),
+            )
+            .await
+            .unwrap();
+        }
+        let started =
+            executions::start(&self.pool, self.seed().owner_id, self.id(), Uuid::now_v7())
+                .await
+                .unwrap();
+        for state in [ExecutionState::Starting, ExecutionState::Running] {
+            executions::set_state(
+                &self.pool,
+                started.execution_id,
+                state,
+                None,
+                Uuid::now_v7(),
+            )
+            .await
+            .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn superseded_execution_cannot_schedule_a_delayed_finish() {
+    let mut t = T::new().await;
+    let command = t.owner_turn().await;
+    t.end(command, RunEnd::Completed, "", false).await;
+    t.replace_execution().await;
+    t.end_at(
+        command,
+        RunEnd::Failed,
+        "server_error",
+        true,
+        Utc::now() - TimeDelta::minutes(5),
+    )
+    .await;
+    assert!(t.jobs().await.is_empty());
+    assert!(t.snapshot().await.is_none());
+}
+
+#[tokio::test]
+async fn superseded_execution_hides_the_pending_projection() {
+    let mut t = T::new().await;
+    let command = t.owner_turn().await;
+    t.fail(command).await;
+    assert_eq!(t.snapshot().await.unwrap().state, "pending");
+    t.replace_execution().await;
+    assert!(t.snapshot().await.is_none());
+    assert!(t.fire().await.is_none());
+    assert_eq!(t.last_reason().await.as_deref(), Some("execution_changed"));
+}
+
+#[tokio::test]
+async fn superseded_execution_cannot_emit_exhaustion() {
+    let mut t = T::new().await;
+    let mut command = t.owner_turn().await;
+    for _ in 0..3 {
+        t.fail(command).await;
+        command = t.fire_and_run().await;
+    }
+    t.end(command, RunEnd::Completed, "", false).await;
+    t.replace_execution().await;
+    t.end(command, RunEnd::Failed, "overloaded", true).await;
+    assert_eq!(t.gave_up_notes().await, 0);
+    assert!(t.snapshot().await.is_none());
+}

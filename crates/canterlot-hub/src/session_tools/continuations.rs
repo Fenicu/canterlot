@@ -1,6 +1,6 @@
 //! Автоматическое продолжение после временной ошибки API.
 //!
-//! Ход, кончившийся `overloaded` или `server_error`, не должен ждать владельца: хаб
+//! Ход, прерванный временной ошибкой API, не должен ждать владельца: хаб
 //! сам отправляет короткое продолжение через 1, 3 и 10 минут, не больше трёх подряд.
 //!
 //! Хранимого состояния серии нет. Конец хода R (ввод I) ставит одно задание
@@ -48,8 +48,8 @@ const PAUSES_MINUTES: [i64; MAX_ATTEMPTS] = [1, 3, 10];
 const RETRYABLE: [&str; 2] = ["overloaded", "server_error"];
 
 /// Временный отказ: его продолжает `continuations`, а не правило повторов.
-pub(crate) fn is_retryable(category: &str) -> bool {
-    RETRYABLE.contains(&category)
+pub(crate) fn is_retryable(failure: &crate::delivery::repeated_failure::Failure) -> bool {
+    failure.transport || RETRYABLE.contains(&failure.category.as_str())
 }
 /// Машина без авторитетного ответа (хаб только что запущен, воркер ещё не сверился):
 /// задание ждёт столько раз по столько секунд, потом сдаётся.
@@ -178,7 +178,9 @@ async fn snapshot_from_in_tx(
          join runs r on r.conversation_id=j.conversation_id
                     and r.input_command_id::text=j.payload->>'trigger_run_id'
          join inputs i on i.command_id=r.input_command_id
-         where j.conversation_id=$1 and j.kind='session_task' and j.state='pending'
+         join executions e on e.id=r.execution_id and e.conversation_id=r.conversation_id
+         where e.generation=(select max(x.generation) from executions x where x.conversation_id=$1)
+           and j.conversation_id=$1 and j.kind='session_task' and j.state='pending'
            and j.payload->>'action'='continuation'
            and ($3::uuid is null or j.id<>$3)
            and ($2::bigint is null or i.input_seq<$2)
@@ -208,7 +210,11 @@ async fn snapshot_from_in_tx(
     // Заметка о сдаче, после которой не было ввода.
     let gave_up: Option<Option<String>> = sqlx::query_scalar(
         "select g.origin->'event'->>'detail' from inputs g
-         where g.conversation_id=$1 and g.service_note and g.idempotency_key like $2
+         join runs r on r.conversation_id=g.conversation_id
+                    and g.idempotency_key=($2 || r.input_command_id::text)
+         join executions e on e.id=r.execution_id and e.conversation_id=r.conversation_id
+         where g.conversation_id=$1 and g.service_note
+           and e.generation=(select max(x.generation) from executions x where x.conversation_id=$1)
            and ($3::bigint is null or g.input_seq<$3)
            and not exists(select 1 from inputs n where n.conversation_id=g.conversation_id
                             and n.input_seq>g.input_seq
@@ -217,7 +223,7 @@ async fn snapshot_from_in_tx(
          order by g.input_seq desc limit 1",
     )
     .bind(target_id)
-    .bind(format!("{GAVE_UP_KEY}%"))
+    .bind(GAVE_UP_KEY)
     .bind(before)
     .fetch_optional(&mut *conn)
     .await?;
@@ -318,17 +324,18 @@ async fn attempts_before(
 /// Конец хода: временная ошибка ставит одно задание на этот конец, предел серии —
 /// заметку о сдаче. Вызывается приёмом журнала под очередью разговора и только для
 /// нового конца хода (`runs::finish_in_tx` вернул `true`).
-pub async fn on_turn_end_in_tx(
+pub(crate) async fn on_turn_end_in_tx(
     conn: &mut PgConnection,
     target_id: Uuid,
     input_command_id: Uuid,
     end: i32,
-    category: &str,
+    failure: &crate::delivery::repeated_failure::Failure,
     finished_at: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> Result<(), sqlx::Error> {
     use canterlot_proto::worker::v1::RunEnd;
-    if RunEnd::try_from(end) != Ok(RunEnd::Failed) || !RETRYABLE.contains(&category) {
+    let category = failure.category.as_str();
+    if RunEnd::try_from(end) != Ok(RunEnd::Failed) || !is_retryable(failure) {
         return Ok(());
     }
     let facts: Option<(Uuid, i64, i32, bool, bool, bool)> = sqlx::query_as(
@@ -345,8 +352,9 @@ pub async fn on_turn_end_in_tx(
          from runs r
          join conversations c on c.id=r.conversation_id
          join inputs i on i.command_id=r.input_command_id and i.conversation_id=r.conversation_id
-         join executions e on e.id=r.execution_id
-         where r.input_command_id=$1 and r.conversation_id=$2",
+         join executions e on e.id=r.execution_id and e.conversation_id=c.id
+         where r.input_command_id=$1 and r.conversation_id=$2
+           and e.generation=(select max(x.generation) from executions x where x.conversation_id=c.id)",
     )
     .bind(input_command_id)
     .bind(target_id)

@@ -131,3 +131,15 @@ describe('timeline/rows api errors', () => {
     ]);
   });
 });
+
+it('groups Codex diagnoses on arrival and after history refresh', () => {
+  const options = { now: NOW, harness: { id: 'codex' } };
+  const error = entry('failure', '1', 'error', '', 'run-1');
+  if (error.kind !== 'block') throw new Error('expected error block');
+  const cache = new RowsCache();
+  expect(kinds(cache.build([error], options).rows)).toEqual(['answer']);
+  error.block.summary = 'codex:v1:responseStreamDisconnected';
+  error.block.text = 'Соединение прервалось во время ответа Codex';
+  expect(kinds(cache.build([error], options).rows)).toEqual(['system']);
+  expect(kinds(buildRows([error], options))).toEqual(['system']);
+});

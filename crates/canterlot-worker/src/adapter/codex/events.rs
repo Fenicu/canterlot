@@ -66,37 +66,68 @@ pub struct TurnErrorInfo {
 impl fmt::Debug for TurnErrorInfo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TurnErrorInfo")
-            .field("kind", &self.kind)
             .field("http_status", &self.http_status)
             .finish_non_exhaustive()
     }
 }
 
-fn parse_turn_error(error: &Value) -> TurnErrorInfo {
-    let info = error.get("codexErrorInfo").unwrap_or(&Value::Null);
-    let (kind, http_status) = match info {
-        Value::String(tag) => (tag.clone(), None),
-        Value::Object(map) => {
-            let kind = map.keys().next().cloned().unwrap_or_default();
-            let http_status = map
-                .values()
-                .next()
-                .and_then(|v| v.get("httpStatusCode"))
-                .and_then(Value::as_u64)
-                .and_then(|n| u16::try_from(n).ok());
-            (kind, http_status)
+impl TurnErrorInfo {
+    pub(super) fn code(&self) -> &str {
+        if self.kind == "other" && self.message == "model_not_found" {
+            "modelNotFound"
+        } else {
+            &self.kind
         }
-        _ => (String::new(), None),
-    };
-    TurnErrorInfo {
-        kind,
-        http_status,
-        message: error
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
     }
+
+    fn unknown() -> Self {
+        Self {
+            kind: "other".into(),
+            http_status: None,
+            message: String::new(),
+        }
+    }
+}
+
+// Неизвестный тег или испорченный статус противоречит запасной причине.
+// Только отсутствие сведений и явный other допускают подстановку.
+fn parse_turn_error(error: &Value) -> Option<TurnErrorInfo> {
+    let info = error
+        .as_object()?
+        .get("codexErrorInfo")
+        .unwrap_or(&Value::Null);
+    let (kind, http_status) = match info {
+        Value::Null => ("other", None),
+        Value::String(tag) => (tag.as_str(), None),
+        Value::Object(map) if map.len() == 1 => {
+            let (tag, data) = map.iter().next()?;
+            let status = match data.as_object()?.get("httpStatusCode") {
+                None | Some(Value::Null) => None,
+                Some(n) => Some(u16::try_from(n.as_u64()?).ok()?),
+            };
+            (tag.as_str(), status)
+        }
+        _ => return None,
+    };
+    let diagnosis = canterlot_proto::codex_failure::Diagnosis::new(kind, http_status)?;
+    let mut result = TurnErrorInfo {
+        kind: diagnosis.code.into(),
+        http_status,
+        message: String::new(),
+    };
+    // Старый CLI вкладывал в message JSON. Сохраняем только известный код.
+    if kind == "other"
+        && let Some(message) = error.get("message").and_then(Value::as_str)
+        && (message == "model_not_found"
+            || serde_json::from_str::<Value>(message)
+                .ok()
+                .is_some_and(|v| {
+                    v.pointer("/error/code").and_then(Value::as_str) == Some("model_not_found")
+                }))
+    {
+        result.message = "model_not_found".into();
+    }
+    Some(result)
 }
 
 /// Шаг живого расхода контекста между записями `ContextProgress`.
@@ -141,48 +172,17 @@ impl fmt::Debug for Translated {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Translated::Event(event) => f.debug_tuple("Event").field(event).finish(),
-            Translated::UserMessage {
-                thread_id,
-                turn_id,
-                client_id,
-            } => f
-                .debug_struct("UserMessage")
-                .field("thread_id", thread_id)
-                .field("turn_id", turn_id)
-                .field("has_client_id", &client_id.is_some())
-                .finish(),
-            Translated::TurnStarted { turn_id } => f
-                .debug_struct("TurnStarted")
-                .field("turn_id", turn_id)
-                .finish(),
-            Translated::TurnCompleted {
-                turn_id,
-                status,
-                error,
-            } => f
+            Translated::UserMessage { .. } => f.write_str("UserMessage"),
+            Translated::TurnStarted { .. } => f.write_str("TurnStarted"),
+            Translated::TurnCompleted { status, error, .. } => f
                 .debug_struct("TurnCompleted")
-                .field("turn_id", turn_id)
                 .field("status", status)
                 .field("has_error", &error.is_some())
-                .finish(),
+                .finish_non_exhaustive(),
             Translated::UntrackedTurnEnded => f.write_str("UntrackedTurnEnded"),
             Translated::RateLimits(_) => f.write_str("RateLimits"),
-            Translated::ServerRequestResolved { request_id } => f
-                .debug_struct("ServerRequestResolved")
-                .field("request_id", request_id)
-                .finish(),
-            Translated::ItemCompleted {
-                item_id,
-                item_type,
-                status,
-                approved_by_cli,
-            } => f
-                .debug_struct("ItemCompleted")
-                .field("item_id", item_id)
-                .field("item_type", item_type)
-                .field("status", status)
-                .field("approved_by_cli", approved_by_cli)
-                .finish(),
+            Translated::ServerRequestResolved { .. } => f.write_str("ServerRequestResolved"),
+            Translated::ItemCompleted { .. } => f.write_str("ItemCompleted"),
             Translated::SettingsUpdated(_) => f.write_str("SettingsUpdated"),
             Translated::Goal { goal } => f
                 .debug_struct("Goal")
@@ -267,13 +267,13 @@ pub struct Translator {
     /// Сжатие главного потока началось и ещё не закрыто своим `item/completed`.
     open_compaction: bool,
     /// Категория финальной ошибки хода: hub решает по ней, продолжать ли сам.
+    pending_error: Option<TurnErrorInfo>,
     error_category: Option<&'static str>,
 }
 
 impl fmt::Debug for Translator {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Translator")
-            .field("main_thread_id", &self.main_thread_id)
             .field("open_blocks", &self.open.len())
             .field("children", &self.children.len())
             .field("has_active_turn", &self.active_turn.is_some())
@@ -328,6 +328,7 @@ impl Translator {
             late_usage_noted: false,
             last_compaction_item: None,
             open_compaction: false,
+            pending_error: None,
             error_category: None,
         }
     }
@@ -339,6 +340,8 @@ impl Translator {
 
     // Задача 3 зовёт после ответа turn/start.
     pub fn begin_turn(&mut self, turn_id: &str, command_id: Uuid) {
+        self.pending_error = None;
+        self.error_category = None;
         self.active_turn = Some((turn_id.to_owned(), command_id));
         self.usage.clear();
         self.last_context_tokens = 0;
@@ -378,6 +381,7 @@ impl Translator {
 
     // RunFinished с расходом и контекстом; зовут на TurnCompleted главного хода.
     pub fn finish_turn(&mut self, end: RunEnd) -> AdapterEvent {
+        self.pending_error = None;
         let command_id = self
             .active_turn
             .take()
@@ -417,6 +421,9 @@ impl Translator {
     }
 
     pub fn feed(&mut self, method: &str, params: &Value) -> Vec<Translated> {
+        if method == "error" {
+            return self.on_error(params);
+        }
         if let Some(held) = self.hold_orphan(method, params) {
             return held;
         }
@@ -439,10 +446,24 @@ impl Translator {
         if self.active_turn.is_none() || self.orphan_frames >= MAX_ORPHAN_FRAMES {
             return Some(self.unattributed(method, params));
         }
+        // Для позднего объявления потомка достаточно статуса и ответа.
+        // В буфер не попадают ошибка провайдера и произвольные поля кадра.
+        let held = if method == "turn/completed" {
+            let turn = &params["turn"];
+            let status = match turn["status"].as_str() {
+                Some("failed") => "failed",
+                Some("interrupted") => "interrupted",
+                _ => "completed",
+            };
+            serde_json::json!({"threadId":thread,"turn":{"status":status,
+                "items":[{"type":"agentMessage","text":final_message(turn)}]}})
+        } else {
+            params.clone()
+        };
         self.orphans
             .entry(thread.to_owned())
             .or_default()
-            .push((method.to_owned(), params.clone()));
+            .push((method.to_owned(), held));
         self.orphan_frames += 1;
         Some(vec![Translated::Ignored])
     }
@@ -458,7 +479,11 @@ impl Translator {
             kind: "unattributed_thread_frame",
             event_type: name,
             required: false,
-            field_names: object_field_names(params),
+            field_names: if method == "turn/completed" {
+                Vec::new()
+            } else {
+                object_field_names(params)
+            },
         })]
     }
 
@@ -518,7 +543,6 @@ impl Translator {
                 params.get("rateLimits").cloned().unwrap_or(Value::Null),
             )],
             "mcpServer/startupStatus/updated" => vec![Translated::Ignored],
-            "error" => self.on_error(params),
             "warning" => self.on_warning(params),
             "configWarning" => vec![self.optional("codex_config_warning")],
             "deprecationNotice" => vec![self.optional("codex_deprecation")],
@@ -709,10 +733,20 @@ impl Translator {
         self.open
             .retain(|_, block| block.command_id != active_command);
         let status = parse_turn_status(turn.get("status").and_then(Value::as_str).unwrap_or(""));
-        let error = turn
-            .get("error")
-            .filter(|e| !e.is_null())
-            .map(parse_turn_error);
+        let pending = self.pending_error.take();
+        let error = if status == TurnStatus::Failed {
+            let final_error = match turn.get("error") {
+                None | Some(Value::Null) => Some(TurnErrorInfo::unknown()),
+                Some(value) => parse_turn_error(value),
+            };
+            Some(match final_error {
+                Some(e) if e.code() == "other" => pending.unwrap_or(e),
+                Some(e) => e,
+                None => TurnErrorInfo::unknown(),
+            })
+        } else {
+            None
+        };
         let context_exhausted = error
             .as_ref()
             .is_some_and(|e| e.kind == "contextWindowExceeded");
@@ -2231,13 +2265,21 @@ impl Translator {
     }
 
     fn on_error(&mut self, params: &Value) -> Vec<Translated> {
-        let will_retry = params
-            .get("willRetry")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if !will_retry {
-            // Запомнили; supersede придёт с turn/completed.turn.error.
+        if !self.is_main(params)
+            || !self.active_turn.as_ref().is_some_and(|(id, _)| {
+                !id.trim().is_empty()
+                    && params.get("turnId").and_then(Value::as_str) == Some(id.as_str())
+            })
+        {
             return vec![Translated::Ignored];
+        }
+        match params.get("willRetry").and_then(Value::as_bool) {
+            Some(false) => {
+                self.pending_error = params.get("error").and_then(parse_turn_error);
+                return vec![Translated::Ignored];
+            }
+            None => return vec![Translated::Ignored],
+            Some(true) => {}
         }
         self.retry_count += 1;
         let n = self.retry_count;
@@ -2554,11 +2596,6 @@ fn final_message(turn: &Value) -> String {
         .rev()
         .find(|item| item.get("type").and_then(Value::as_str) == Some("agentMessage"))
         .and_then(|item| item.get("text").and_then(Value::as_str))
-        .or_else(|| {
-            turn.get("error")
-                .and_then(|error| error.get("message"))
-                .and_then(Value::as_str)
-        })
         .unwrap_or_default()
         .to_owned()
 }

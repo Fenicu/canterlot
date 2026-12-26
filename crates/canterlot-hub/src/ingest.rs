@@ -2007,10 +2007,16 @@ impl Ingest {
                             }
                             _ => false,
                         };
-                        let finished_newly =
-                            crate::runs::finish_in_tx(conn, f, &run, finished_at, now, prices)
-                                .await
-                                .map_err(pilot_error)?;
+                        let finished = crate::runs::finish_classified_in_tx(
+                            conn,
+                            f,
+                            &run,
+                            finished_at,
+                            now,
+                            prices,
+                        )
+                        .await
+                        .map_err(pilot_error)?;
                         // Первый завершённый ход может завести точку; повтор того же ввода
                         // может только пометить уже записанную строку недостоверной.
                         if f.resolved_fork_cut.is_some() {
@@ -2020,13 +2026,13 @@ impl Ingest {
                                 execution,
                                 &run,
                                 f,
-                                finished_newly && started_before_finish,
+                                finished.is_some() && started_before_finish,
                             )
                             .await?;
                         }
                         // Продолжение после временной ошибки API: только новый конец хода.
                         // Очередь разговора пачка уже держит, других замков решение не берёт.
-                        if finished_newly {
+                        if let Some(failure) = finished {
                             if let Ok(turn_id) = Uuid::parse_str(&f.input_command_id) {
                                 let owner_id: Option<Uuid> = sqlx::query_scalar(
                                     "select owner_id from conversations where id=$1",
@@ -2088,7 +2094,7 @@ impl Ingest {
                                 run.conversation_id,
                                 parse_id(&f.input_command_id)?,
                                 f.end,
-                                &f.error_category,
+                                &failure,
                                 finished_at,
                                 now,
                             )
@@ -2101,7 +2107,7 @@ impl Ingest {
                                 &run,
                                 parse_id(&f.input_command_id)?,
                                 f.end,
-                                &f.error_category,
+                                failure,
                                 i64::try_from(f.machine_time_ms).unwrap_or(i64::MAX),
                                 correlation,
                             )

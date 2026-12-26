@@ -9040,3 +9040,151 @@ async fn clear_accepts_the_known_and_the_legacy_response_shapes() {
 
 #[path = "codex_catalog.rs"]
 mod catalog;
+
+fn check_codex_failure(events: &[AdapterEvent], reason: &str, summary: &str, category: &str) {
+    assert!(!format!("{events:?}").contains("CANARY"));
+    assert!(error_text(events).contains(reason), "{events:?}");
+    let summaries: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            AdapterEvent::BlockStarted { summary, .. }
+            | AdapterEvent::BlockFinal { summary, .. } => summary.as_deref(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(summaries, [summary, summary]);
+    assert!(
+        matches!(events,[..,AdapterEvent::RunFinished{error_category:Some(actual),..}] if *actual==category),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn codex548_pending_only_matches_this_main_turn() {
+    let mut lines = handshake("thread-mini");
+    for (n, id) in [(10, "one"), (11, "two")] {
+        lines.extend(turn_exchange(n, "thread-mini", id));
+        if n == 10 {
+            lines.push(note("error",json!({"threadId":"thread-mini","turnId":id,"willRetry":false,"error":{"codexErrorInfo":"responseStreamDisconnected","message":"CANARY","additionalDetails":"CANARY"}})));
+        }
+        for (thread, turn, retry) in [
+            (Some("child"), Some(id), false),
+            (Some("thread-mini"), Some("old"), false),
+            (None, Some(id), false),
+            (Some("thread-mini"), None, false),
+            (Some("thread-mini"), Some(id), true),
+        ] {
+            lines.push(note("error",json!({"threadId":thread,"turnId":turn,"willRetry":retry,"error":{"codexErrorInfo":"unauthorized"}})));
+        }
+        lines.push(note("turn/completed",json!({"threadId":"thread-mini","turn":{"id":id,"status":"failed","error":{"codexErrorInfo":"other","message":"CANARY"},"items":[]}})));
+    }
+    let mut fake = Fake::new(lines);
+    fake.start().await;
+    let (_, first) = fake.send("hi").await;
+    assert!(matches!(
+        fake.event().await,
+        AdapterEvent::Phase {
+            phase: Phase::AwaitingInput,
+            ..
+        }
+    ));
+    let (_, second) = fake.send("again").await;
+    fake.close().await;
+    check_codex_failure(
+        &first,
+        "Соединение прервалось во время ответа Codex",
+        "codex:v1:responseStreamDisconnected",
+        "transport_error",
+    );
+    check_codex_failure(&second, "причина недоступна", "codex:v1:other", "unknown");
+}
+
+#[tokio::test]
+async fn codex548_final_overrides_pending_and_filters_untrusted_fields() {
+    for (info, reason, code, category) in [
+        (
+            json!({"responseStreamConnectionFailed":{"httpStatusCode":403,"metadata":"CANARY"}}),
+            "Не удалось подключиться к потоку ответа Codex",
+            "codex:v1:responseStreamConnectionFailed:403",
+            "authentication_failed",
+        ),
+        (
+            json!({"httpConnectionFailed":{"httpStatusCode":503}}),
+            "HTTP 503",
+            "codex:v1:httpConnectionFailed:503",
+            "server_error",
+        ),
+        (
+            json!("modelNotFound"),
+            "Модель не найдена",
+            "codex:v1:modelNotFound",
+            "model_not_found",
+        ),
+        (
+            json!({"CANARY":{"httpStatusCode":503}}),
+            "причина недоступна",
+            "codex:v1:other",
+            "unknown",
+        ),
+        (
+            json!({"responseStreamDisconnected":{"httpStatusCode":"503"}}),
+            "причина недоступна",
+            "codex:v1:other",
+            "unknown",
+        ),
+        (
+            json!({"responseStreamDisconnected":{"httpStatusCode":600}}),
+            "причина недоступна",
+            "codex:v1:other",
+            "unknown",
+        ),
+        (
+            json!({"serverOverloaded":{},"CANARY":{}}),
+            "причина недоступна",
+            "codex:v1:other",
+            "unknown",
+        ),
+    ] {
+        let mut lines = failed_turn(
+            "thread-mini",
+            "one",
+            json!({"codexErrorInfo":info,"message":"CANARY model_not_found","additionalDetails":"CANARY"}),
+        );
+        lines.insert(lines.len()-1,note("error",json!({"threadId":"thread-mini","turnId":"one","willRetry":false,"error":{"codexErrorInfo":"serverOverloaded"}})));
+        let events = run_failed_turn(lines, "hi").await;
+        check_codex_failure(&events, reason, code, category);
+    }
+}
+
+#[tokio::test]
+async fn codex_transport_status_does_not_prove_login_or_quota() {
+    for (status, category) in [
+        (401, "authentication_failed"),
+        (403, "authentication_failed"),
+        (429, "rate_limit"),
+    ] {
+        let events = run_failed_turn(
+            failed_turn(
+                "thread-mini",
+                "one",
+                json!({"codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":status}}}),
+            ),
+            "hi",
+        )
+        .await;
+        check_codex_failure(
+            &events,
+            &format!("HTTP {status}"),
+            &format!("codex:v1:httpConnectionFailed:{status}"),
+            category,
+        );
+        assert!(!events.iter().any(|e| matches!(
+            e,
+            AdapterEvent::Limit(_)
+                | AdapterEvent::Diagnostic {
+                    kind: "auth_required",
+                    ..
+                }
+        )));
+    }
+}

@@ -139,6 +139,10 @@ impl T {
 
     /// Ход с отказом: ввод владельца, приём, блок ошибки и конец хода.
     async fn failed_turn(&mut self, category: &str, text: &str) -> Uuid {
+        self.diagnosed_turn(category, text, "").await
+    }
+
+    async fn diagnosed_turn(&mut self, category: &str, text: &str, summary: &str) -> Uuid {
         let input = self.owner_message("работай").await;
         let DispatchOutcome::Dispatched { .. } = self.dispatch().await else {
             panic!("the owner input is dispatched: {:?}", self.dispatch().await);
@@ -155,25 +159,7 @@ impl T {
         .unwrap();
         let ms = Utc::now().timestamp_millis();
         self.r.send(vec![accepted(command, ms)]).await;
-        let block = Uuid::now_v7();
-        self.r
-            .send(vec![
-                Body::BlockStarted(BlockStarted {
-                    block_id: block.to_string(),
-                    kind: "error".into(),
-                    input_command_id: command.to_string(),
-                    agent: "main".into(),
-                    ..Default::default()
-                }),
-                Body::BlockFinal(BlockFinal {
-                    block_id: block.to_string(),
-                    rev: 1,
-                    text: text.into(),
-                    checksum: checksum(text),
-                    ..Default::default()
-                }),
-            ])
-            .await;
+        self.error(command, text, summary).await;
         let Body::RunFinished(mut fact) = finished(&self.r, command, ms) else {
             unreachable!()
         };
@@ -794,4 +780,343 @@ async fn a_late_finish_of_the_old_generation_does_not_seed_the_new_streak() {
         "the old generation does not seed the new streak: {:?}",
         t2.pauses().await
     );
+}
+
+impl T {
+    async fn error(&mut self, command: Uuid, text: &str, summary: &str) {
+        let block = Uuid::now_v7();
+        self.r
+            .send(vec![
+                Body::BlockStarted(BlockStarted {
+                    block_id: block.to_string(),
+                    summary: summary.into(),
+                    kind: "error".into(),
+                    input_command_id: command.to_string(),
+                    agent: "main".into(),
+                    ..Default::default()
+                }),
+                Body::BlockFinal(BlockFinal {
+                    block_id: block.to_string(),
+                    summary: summary.into(),
+                    rev: 1,
+                    text: text.into(),
+                    checksum: checksum(text),
+                    ..Default::default()
+                }),
+            ])
+            .await;
+    }
+    async fn codex() -> Self {
+        let t = Self::new().await;
+        testkit::offer_provider(&t.pool, t.seed().machine_id, "codex").await;
+        sqlx::query("update conversations set harness='codex' where id=$1")
+            .bind(t.id())
+            .execute(&t.pool)
+            .await
+            .unwrap();
+        t
+    }
+    async fn continuation_count(&self) -> i64 {
+        sqlx::query_scalar("select count(*) from scheduled_jobs where conversation_id=$1 and payload->>'action'='continuation'").bind(self.id()).fetch_one(&self.pool).await.unwrap()
+    }
+}
+
+#[tokio::test]
+async fn codex548_unknown_breaks_the_streak() {
+    let mut t = T::codex().await;
+    for _ in 0..3 {
+        t.failed_turn("", "Ошибка Codex").await;
+    }
+    assert!(!t.repeated_failure().await);
+    assert_eq!(t.continuation_count().await, 0);
+}
+
+#[tokio::test]
+async fn codex548_signature_uses_code_and_status() {
+    let mut t = T::codex().await;
+    for (i, summary) in [
+        "codex:v1:httpConnectionFailed:400",
+        "codex:v1:responseStreamDisconnected:400",
+        "codex:v1:responseStreamDisconnected:404",
+        "codex:v1:responseStreamDisconnected:404",
+        "codex:v1:responseStreamDisconnected:404",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let text = if i < 3 { "Сбой" } else { "Обрыв" };
+        let command = t.diagnosed_turn("invalid_request", text, summary).await;
+        let (stored,live,saved):(Option<String>,Option<String>,String)=sqlx::query_as("select r.error_signature,q.failure_signature,b.summary from runs r join blocks b using(input_command_id) join queue_state q on q.conversation_id=b.conversation_id where r.input_command_id=$1 and b.kind='error'").bind(command).fetch_one(&t.pool).await.unwrap();
+        assert_eq!(saved, summary);
+        assert!(stored.is_some());
+        assert_eq!(stored, live);
+        assert_eq!(t.repeated_failure().await, i == 4);
+    }
+}
+
+#[tokio::test]
+async fn codex548_only_confirmed_transport_continues() {
+    let mut t = T::codex().await;
+    t.diagnosed_turn("server_error", "Сбой", "codex:v1:httpConnectionFailed:401")
+        .await;
+    assert_eq!(t.continuation_count().await, 0);
+    t.diagnosed_turn(
+        "transport_error",
+        "Сбой",
+        "codex:v1:responseStreamDisconnected",
+    )
+    .await;
+    assert_eq!(t.continuation_count().await, 1);
+}
+
+#[tokio::test]
+async fn codex548_disabled_duplicate_and_malformed_evidence() {
+    use canterlot_hub::session_tools::continuations::{
+        ContinuationSettings, replace_settings_in_tx,
+    };
+    let mut t = T::codex().await;
+    let cmd = t
+        .diagnosed_turn("server_error", "Сбой", "codex:v1:CANARY:503")
+        .await;
+    let stored:(String,Option<String>)=sqlx::query_as("select b.summary,r.error_signature from blocks b join runs r using(input_command_id) where b.input_command_id=$1 and b.kind='error'").bind(cmd).fetch_one(&t.pool).await.unwrap();
+    assert_eq!(stored, ("codex:v1:other".into(), None));
+    assert_eq!(t.continuation_count().await, 0);
+    let mut tx = canterlot_hub::db::begin(&t.pool).await.unwrap();
+    replace_settings_in_tx(
+        &mut tx,
+        t.seed().owner_id,
+        ContinuationSettings { enabled: false },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let command = t
+        .diagnosed_turn("transport_error", "Сбой", "codex:v1:httpConnectionFailed")
+        .await;
+    let duplicate = t.fact(
+        command,
+        RunEnd::Failed,
+        "transport_error",
+        false,
+        Utc::now().timestamp_millis(),
+    );
+    t.r.send(vec![Body::RunFinished(duplicate)]).await;
+    assert_eq!(t.continuation_count().await, 0);
+    let count: i32 = sqlx::query_scalar("select finish_count from runs where input_command_id=$1")
+        .bind(command)
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+impl T {
+    async fn adopted_segment(
+        &mut self,
+        command: Uuid,
+        category: &str,
+        summary: Option<&str>,
+        end: RunEnd,
+    ) {
+        if let Some(summary) = summary {
+            self.error(command, "Сбой", summary).await;
+        }
+        let fact = self.fact(command, end, category, true, Utc::now().timestamp_millis());
+        let batch = self.r.batch(vec![Body::RunFinished(fact)]);
+        self.send_raw(&batch).await;
+        self.send_raw(&batch).await;
+    }
+
+    async fn segment_state(
+        &self,
+        command: Uuid,
+        finishes: i32,
+        streak: i32,
+        category: Option<&str>,
+    ) -> (Option<String>, Option<i64>) {
+        type Segment = (
+            Option<String>,
+            Option<String>,
+            i32,
+            i32,
+            String,
+            Option<String>,
+            i64,
+            Option<i64>,
+        );
+        let (stored, live, count, actual, original, latest, tokens, boundary) =
+            sqlx::query_as::<_, Segment>(
+                "select r.error_signature,q.failure_signature,q.failure_count,r.finish_count,
+                    r.outcome,r.error_category,u.input_tokens,r.last_block_seq
+             from runs r join queue_state q using(conversation_id)
+             join run_model_usage u using(input_command_id)
+             where r.input_command_id=$1",
+            )
+            .bind(command)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap();
+        assert_eq!(actual, finishes);
+        assert_eq!(tokens, 10 * i64::from(finishes));
+        assert_eq!(original, "failed");
+        assert_eq!(latest.as_deref(), category);
+        assert_eq!(stored, live);
+        assert_eq!(stored.is_some(), streak > 0);
+        assert_eq!(count, streak);
+        (stored, boundary)
+    }
+}
+
+#[tokio::test]
+async fn codex_segment_missing_evidence_breaks_the_streak() {
+    let mut t = T::codex().await;
+    let cmd = t
+        .diagnosed_turn("invalid_request", "Запрос", "codex:v1:badRequest")
+        .await;
+    for _ in 0..2 {
+        t.adopted_segment(cmd, "", None, RunEnd::Failed).await;
+    }
+    assert!(!t.repeated_failure().await);
+    t.segment_state(cmd, 3, 0, None).await;
+    t.adopted_segment(
+        cmd,
+        "transport_error",
+        Some("codex:v1:httpConnectionFailed"),
+        RunEnd::Failed,
+    )
+    .await;
+    assert_eq!(t.continuation_count().await, 1);
+    t.adopted_segment(cmd, "transport_error", None, RunEnd::Failed)
+        .await;
+    assert_eq!(t.continuation_count().await, 1);
+    t.segment_state(cmd, 5, 0, None).await;
+}
+
+#[tokio::test]
+async fn codex_segment_updates_latest_identity_preserving_original_history() {
+    let mut t = T::codex().await;
+    let cmd = t
+        .diagnosed_turn("invalid_request", "Запрос", "codex:v1:badRequest")
+        .await;
+    let (first, boundary) = t.segment_state(cmd, 1, 1, Some("invalid_request")).await;
+    let sandbox = Some("codex:v1:sandboxError");
+    t.adopted_segment(cmd, "unknown", sandbox, RunEnd::Failed)
+        .await;
+    let (second, after) = t.segment_state(cmd, 2, 1, Some("unknown")).await;
+    assert_eq!(after, boundary);
+    assert_ne!(first, second);
+    t.adopted_segment(cmd, "", None, RunEnd::Completed).await;
+    t.segment_state(cmd, 3, 0, None).await;
+    t.adopted_segment(cmd, "unknown", None, RunEnd::Failed)
+        .await;
+    t.segment_state(cmd, 4, 0, None).await;
+    for n in 1..=3 {
+        t.adopted_segment(cmd, "unknown", sandbox, RunEnd::Failed)
+            .await;
+        assert_eq!(
+            t.segment_state(cmd, 4 + n, n, Some("unknown")).await,
+            (second.clone(), boundary)
+        );
+        assert_eq!(t.repeated_failure().await, n == 3);
+    }
+}
+
+#[tokio::test]
+async fn codex_segment_category_mismatch_has_no_identity() {
+    let mut t = T::codex().await;
+    for _ in 0..3 {
+        t.diagnosed_turn("server_error", "Сбой", "codex:v1:httpConnectionFailed:401")
+            .await;
+    }
+    assert!(!t.repeated_failure().await);
+    assert_eq!(t.continuation_count().await, 0);
+}
+
+#[tokio::test]
+async fn codex_legacy_transport_requires_exact_typed_server_evidence() {
+    let mut t = T::codex().await;
+    for (category, text) in [
+        ("server_error", "Ошибка соединения (HTTP 503)"),
+        ("overloaded", "Ошибка соединения (HTTP 529)"),
+        ("server_error", "Слишком много неудачных попыток (HTTP 500)"),
+        ("overloaded", "Слишком много неудачных попыток (HTTP 529)"),
+        ("server_error", "Внутренняя ошибка сервера (HTTP 529)"),
+        ("overloaded", "Сервер перегружен (HTTP 503)"),
+    ] {
+        let before = t.continuation_count().await;
+        t.failed_turn(category, text).await;
+        assert_eq!(t.continuation_count().await, before + 1, "{text}");
+    }
+}
+
+#[tokio::test]
+async fn codex_legacy_rejects_ambiguous_evidence() {
+    let mut t = T::codex().await;
+    for (category, text) in [
+        ("server_error", "Ошибка соединения (HTTP 529)"),
+        ("overloaded", "Ошибка соединения (HTTP 503)"),
+        ("server_error", "Ошибка соединения (HTTP 503) extra"),
+        ("server_error", "Ошибка соединения (HTTP 600)"),
+        ("server_error", "Ошибка соединения (HTTP 429)"),
+        ("overloaded", "Слишком много неудачных попыток"),
+        ("server_error", "Ошибка Codex (HTTP 503)"),
+        ("server_error", "Сервер перегружен (HTTP 500)"),
+    ] {
+        t.failed_turn(category, text).await;
+        assert_eq!(t.continuation_count().await, 0, "{text}");
+    }
+}
+
+#[tokio::test]
+async fn codex_segment_ambiguous_or_purged_boundary_is_not_evidence() {
+    use canterlot_hub::events::{Scope, purge_before};
+    let mut t = T::codex().await;
+    let cmd = t
+        .diagnosed_turn("invalid_request", "Запрос", "codex:v1:badRequest")
+        .await;
+    t.error(cmd, "Отказ", "codex:v1:badRequest").await;
+    let transport = Some("codex:v1:responseStreamDisconnected");
+    t.adopted_segment(cmd, "transport_error", transport, RunEnd::Failed)
+        .await;
+    t.segment_state(cmd, 2, 0, None).await;
+    purge_before(&t.pool, &Scope::Conversation { id: t.id() }, i64::MAX)
+        .await
+        .unwrap();
+    t.adopted_segment(cmd, "transport_error", transport, RunEnd::Failed)
+        .await;
+    t.segment_state(cmd, 3, 0, None).await;
+    assert_eq!(t.continuation_count().await, 0);
+    t.adopted_segment(cmd, "transport_error", transport, RunEnd::Failed)
+        .await;
+    assert_eq!(t.continuation_count().await, 1);
+}
+
+#[tokio::test]
+async fn codex_segment_old_execution_does_not_schedule_transport() {
+    let mut t = T::codex().await;
+    let command = t.successful_turn().await;
+    t.error(command, "Сбой", "codex:v1:responseStreamDisconnected")
+        .await;
+    for (state, outcome) in [
+        (ExecutionState::Stopping, None),
+        (ExecutionState::Stopped, Some("normal_exit")),
+    ] {
+        executions::set_state(
+            &t.pool,
+            t.r.execution.execution_id,
+            state,
+            outcome,
+            Uuid::now_v7(),
+        )
+        .await
+        .unwrap();
+    }
+    executions::start(&t.pool, t.seed().owner_id, t.id(), Uuid::now_v7())
+        .await
+        .unwrap();
+    t.adopted_segment(command, "transport_error", None, RunEnd::Failed)
+        .await;
+    let category:Option<String>=sqlx::query_scalar("select error_category from runs where input_command_id=$1 and outcome='completed' and finish_count=2").bind(command).fetch_one(&t.pool).await.unwrap();
+    assert_eq!(category.as_deref(), Some("transport_error"));
+    assert_eq!(t.continuation_count().await, 0);
 }

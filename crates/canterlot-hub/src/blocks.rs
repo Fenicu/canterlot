@@ -78,6 +78,8 @@ struct Block {
     rev: i64,
     state: String,
     revision_gap: bool,
+    kind: String,
+    summary: Option<String>,
     checksum: Option<String>,
 }
 async fn load(
@@ -85,7 +87,7 @@ async fn load(
     run: &ExecutionRef,
     block_id: Uuid,
 ) -> Result<Option<Block>, sqlx::Error> {
-    sqlx::query_as("select b.block_id, b.rev, b.state, b.revision_gap, b.checksum from blocks b join executions e on e.id = b.execution_id join conversations c on c.id = e.conversation_id where b.block_id = $1 and b.execution_id = $2 and b.conversation_id = $3 and c.machine_id = $4 for update of b")
+    sqlx::query_as("select b.block_id, b.rev, b.state, b.kind,case when b.kind='error' then b.summary end as summary,b.revision_gap, b.checksum from blocks b join executions e on e.id = b.execution_id join conversations c on c.id = e.conversation_id where b.block_id = $1 and b.execution_id = $2 and b.conversation_id = $3 and c.machine_id = $4 for update of b")
         .bind(block_id).bind(run.execution_id).bind(run.conversation_id).bind(run.machine_id).fetch_optional(conn).await
 }
 async fn emit(
@@ -196,6 +198,19 @@ async fn confirmed_inline_revision(
     Ok(found.map(|_| claimed))
 }
 
+// Зарезервированный формат ошибки. Не сохраняем незнакомый тег или
+// противоречивое завершение и не оставляем прежнюю временную причину.
+fn checked_summary<'a>(kind: &str, start: Option<&str>, summary: &'a str) -> &'a str {
+    if kind == "error"
+        && (summary.starts_with("codex:") || start.is_some_and(|s| s.starts_with("codex:")))
+        && (start.is_some_and(|s| s != summary)
+            || canterlot_proto::codex_failure::Diagnosis::parse(summary).is_none())
+    {
+        return "codex:v1:other";
+    }
+    summary
+}
+
 pub async fn start_block(
     conn: &mut PgConnection,
     run: &ExecutionRef,
@@ -240,8 +255,9 @@ pub async fn start_block(
     // главного текста: иначе поле блока остаётся пустым, а ответ — обычным.
     let inline_suggestion_revision =
         confirmed_inline_revision(conn, run, input, fact, main_assistant_text).await?;
+    let summary = checked_summary(&fact.kind, None, &fact.summary);
     let inserted = sqlx::query("insert into blocks (block_id, execution_id, conversation_id, kind, state, rev, input_command_id, parent_block_id, agent, model, tool_name, summary, approved_by, main_assistant_text, inline_suggestion_revision, line_count) select $1, e.id, e.conversation_id, $4, 'streaming', $5, $6, $7, $9, $10, nullif($11,''), nullif($12,''), nullif($13,''), $14, $15, case when $4='tool_result' then 0 end from executions e join conversations c on c.id = e.conversation_id where e.id = $2 and c.id = $3 and c.machine_id = $8 and ($6::uuid is null or exists (select 1 from commands cmd where cmd.id = $6 and cmd.execution_id = e.id and cmd.conversation_id = e.conversation_id and cmd.machine_id = $8 and cmd.kind in ('deliver_input','go_input'))) and ($7::uuid is null or exists (select 1 from blocks b where b.block_id = $7 and b.conversation_id = e.conversation_id)) on conflict (block_id) do nothing")
-        .bind(block_id).bind(run.execution_id).bind(run.conversation_id).bind(&fact.kind).bind(rev(fact.rev)?).bind(input).bind(parent).bind(run.machine_id).bind(if fact.agent.is_empty(){"main"}else{&fact.agent}).bind(&fact.model).bind(&fact.tool_name).bind(&fact.summary).bind(&fact.approved_by).bind(main_assistant_text).bind(inline_suggestion_revision).execute(&mut *conn).await?.rows_affected();
+        .bind(block_id).bind(run.execution_id).bind(run.conversation_id).bind(&fact.kind).bind(rev(fact.rev)?).bind(input).bind(parent).bind(run.machine_id).bind(if fact.agent.is_empty(){"main"}else{&fact.agent}).bind(&fact.model).bind(&fact.tool_name).bind(summary).bind(&fact.approved_by).bind(main_assistant_text).bind(inline_suggestion_revision).execute(&mut *conn).await?.rows_affected();
     if inserted == 0 {
         return Ok(BlockOutcome::Ignored(BlockIgnored::UnknownBlock));
     }
@@ -252,7 +268,7 @@ pub async fn start_block(
     {
         crate::model_resolution::observe(conn, run, &fact.model, correlation_id).await?;
     }
-    let event = emit(conn, run, "block_started", json!({"block_id": block_id, "rev": fact.rev, "kind": fact.kind, "input_command_id": input, "parent_block_id": parent, "agent": if fact.agent.is_empty(){"main"}else{&fact.agent}, "model": fact.model, "tool_name": non_empty(&fact.tool_name), "summary": non_empty(&fact.summary), "approved_by": non_empty(&fact.approved_by), "main_assistant_text": main_assistant_text}), correlation_id).await?;
+    let event = emit(conn, run, "block_started", json!({"block_id": block_id, "rev": fact.rev, "kind": fact.kind, "input_command_id": input, "parent_block_id": parent, "agent": if fact.agent.is_empty(){"main"}else{&fact.agent}, "model": fact.model, "tool_name": non_empty(&fact.tool_name), "summary": non_empty(summary), "approved_by": non_empty(&fact.approved_by), "main_assistant_text": main_assistant_text}), correlation_id).await?;
     sqlx::query("update blocks set created_seq=$2,created_at=$3 where block_id=$1")
         .bind(block_id)
         .bind(event.scope_seq)
@@ -330,6 +346,7 @@ pub async fn finalize(
     let Some(block) = load(conn, run, block_id).await? else {
         return Ok(BlockOutcome::Ignored(BlockIgnored::UnknownBlock));
     };
+    let summary = checked_summary(&block.kind, block.summary.as_deref(), &fact.summary);
     let text = without_nul(&fact.text);
     let accumulated = read_text(conn, block_id).await?;
     let content: &str = if fact.text_omitted {
@@ -391,7 +408,7 @@ pub async fn finalize(
             .bind(content)
             .bind(rev(fact.rev)?)
             .bind(event.committed_at)
-            .bind(&fact.summary)
+            .bind(summary)
             .bind(line_count)
             .bind(content_bytes);
         if let Some(raw) = raw {
@@ -412,7 +429,7 @@ pub async fn finalize(
             && !block.revision_gap
             && !mismatch
             && accumulated_checksum == expected;
-        let mut payload = json!({"block_id": block_id, "rev": fact.rev, "checksum": expected, "text_omitted": covered || fact.text_omitted, "summary": non_empty(&fact.summary)});
+        let mut payload = json!({"block_id": block_id, "rev": fact.rev, "checksum": expected, "text_omitted": covered || fact.text_omitted, "summary": non_empty(summary)});
         if !covered {
             // Пропуск воркера хранится старым видом: пустой текст и признак, без восполнения.
             payload["text"] = json!(if fact.text_omitted { "" } else { text.as_ref() });
@@ -429,7 +446,7 @@ pub async fn finalize(
         .bind(rev(fact.rev)?)
         .bind(&expected)
         .bind(event.committed_at)
-        .bind(&fact.summary)
+        .bind(summary)
         .bind(line_count)
         .bind(content_bytes);
     if let Some(raw) = raw {
@@ -622,7 +639,7 @@ pub async fn close_journal(
     fact: &JournalClosed,
     correlation_id: Uuid,
 ) -> Result<u64, sqlx::Error> {
-    let blocks: Vec<Block> = sqlx::query_as("select b.block_id, b.rev, b.state, b.revision_gap, b.checksum from blocks b join conversations c on c.id = b.conversation_id where b.execution_id = $1 and b.conversation_id = $2 and c.machine_id = $3 and b.state = 'streaming' order by b.block_id for update of b")
+    let blocks: Vec<Block> = sqlx::query_as("select b.block_id, b.rev, b.state, b.kind,case when b.kind='error' then b.summary end as summary,b.revision_gap, b.checksum from blocks b join conversations c on c.id = b.conversation_id where b.execution_id = $1 and b.conversation_id = $2 and c.machine_id = $3 and b.state = 'streaming' order by b.block_id for update of b")
         .bind(run.execution_id).bind(run.conversation_id).bind(run.machine_id).fetch_all(&mut *conn).await?;
     let count = blocks.len() as u64;
     for block in blocks {
@@ -646,28 +663,86 @@ pub async fn read_text(conn: &mut PgConnection, block_id: Uuid) -> Result<String
         .bind(block_id).fetch_one(conn).await
 }
 
-/// Текст последнего блока ошибки хода. По нему хаб отличает повтор одного отказа от
-/// нового: категория у разных ошибок бывает общей. Пусто — блока не было (старый
-/// воркер или адаптер без блока ошибки).
-pub async fn last_error_text(
+// last_block_seq навсегда ограничивает исходный ответ для отчёта.
+// Приписанным ходам нужна своя граница даже без расхода и без блоков.
+// Это внутренняя отметка журнала, клиент получает только пропуск.
+const CODEX_SEGMENT_END: &str = "codex_segment_end";
+
+pub(crate) async fn close_codex_segment(
+    conn: &mut PgConnection,
+    run: &ExecutionRef,
+    command: Uuid,
+    finish: i32,
+) -> Result<(), sqlx::Error> {
+    emit(
+        conn,
+        run,
+        CODEX_SEGMENT_END,
+        json!({"input_command_id":command,"finish":finish}),
+        Uuid::now_v7(),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Для автоматического продолжения пригоден один закрытый блок главного хода.
+/// Если отметка предыдущего сегмента уже вычищена, сравнение с NULL
+/// исключит все блоки. Брать вместо неё границу первого хода опасно.
+pub(crate) async fn codex_error(
+    conn: &mut PgConnection,
+    run: &ExecutionRef,
+    command: Uuid,
+) -> Result<(String, String), sqlx::Error> {
+    let rows: Vec<(String, String, bool)> = sqlx::query_as(
+        "select coalesce(b.content,''),coalesce(b.summary,''),b.state='final'
+         from runs r join blocks b using(conversation_id,execution_id,input_command_id)
+         where r.conversation_id=$1 and r.execution_id=$2 and r.input_command_id=$3
+           and b.kind='error' and b.parent_block_id is null and b.agent=any($6)
+           and b.created_seq > case when r.finish_count<=1 then coalesce(r.last_block_seq,0)
+             else (select e.scope_seq from events e
+                   where e.scope=$4 and e.execution_id=$2 and e.kind=$5
+                     and e.payload->>'input_command_id'=$3::uuid::text
+                     and e.payload->>'finish'=r.finish_count::text
+                   order by e.scope_seq desc limit 1) end
+         limit 2",
+    )
+    .bind(run.conversation_id)
+    .bind(run.execution_id)
+    .bind(command)
+    .bind(
+        Scope::Conversation {
+            id: run.conversation_id,
+        }
+        .key(),
+    )
+    .bind(CODEX_SEGMENT_END)
+    .bind(crate::agents::MAIN_AGENTS)
+    .fetch_all(conn)
+    .await?;
+    let mut rows = rows.into_iter();
+    Ok(match (rows.next(), rows.next()) {
+        (Some((text, summary, true)), None) => (text, summary),
+        _ => Default::default(),
+    })
+}
+
+pub(crate) async fn last_error_text(
     conn: &mut PgConnection,
     conversation_id: Uuid,
-    input_command_id: Uuid,
+    command: Uuid,
 ) -> Result<String, sqlx::Error> {
-    sqlx::query_scalar(
-        "select coalesce(
-           (select case when b.state = 'streaming'
-                        then coalesce((select string_agg(ch.text, '' order by ch.seq)
-                                       from block_chunks ch where ch.block_id = b.block_id), '')
-                        else b.content end
-              from blocks b
-             where b.conversation_id = $1 and b.input_command_id = $2 and b.kind = 'error'
-             order by b.created_seq desc nulls last, b.block_id desc
-             limit 1),
-           '')",
+    Ok(sqlx::query_scalar(
+        "select case when b.state='streaming'
+                     then coalesce((select string_agg(ch.text,'' order by ch.seq)
+                                    from block_chunks ch where ch.block_id=b.block_id),'')
+                     else coalesce(b.content,'') end
+         from blocks b
+         where b.conversation_id=$1 and b.input_command_id=$2 and b.kind='error'
+         order by b.created_seq desc nulls last,b.block_id desc limit 1",
     )
     .bind(conversation_id)
-    .bind(input_command_id)
-    .fetch_one(conn)
-    .await
+    .bind(command)
+    .fetch_optional(conn)
+    .await?
+    .unwrap_or_default())
 }

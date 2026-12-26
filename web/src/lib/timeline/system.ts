@@ -2,6 +2,7 @@ import { modelLabel, providerLabel } from '#lib/format/labels.js';
 import { fmt } from '#lib/format/ru.js';
 import {
   OPENAI_BILLING_URL,
+  codexDiagnosis,
   providerApiError,
   providerOf,
   type GoLimitReset,
@@ -492,11 +493,26 @@ function tokenCount(value: number | null | undefined): string | null {
  * (отказ инструмента, ошибка адаптера или воркера) остаётся в карточке ответа.
  */
 export function apiErrorView(
-  block: { kind: string; text: string },
+  block: { kind: string; text: string; summary?: string | null },
   harness?: { id?: string; provider?: string } | null
 ): SystemView | null {
   if (block.kind !== 'error') return null;
-  const error = providerApiError(block.text, providerOf(harness));
+  const provider = providerOf(harness);
+  const diagnosis = codexDiagnosis(block, provider);
+  if (diagnosis) {
+    return {
+      kind: 'api_error',
+      icon: 'warning',
+      title: diagnosis.title,
+      tone: 'danger',
+      facts: [],
+      rows: [],
+      foldLabel: 'Подробнее',
+      plain: true,
+      text: diagnosis.details
+    };
+  }
+  const error = providerApiError(block.text, provider);
   if (!error) return null;
   const facts: SystemFact[] = [];
   if (error.kind === 'openrouter_credits' && error.limits) {
