@@ -4069,6 +4069,77 @@ async fn named_send_waits_for_owner_before_conversation_locks() {
         probes.iter().all(Result::is_ok),
         "owner-first FOR UPDATE NOWAIT failed on caller or target: {probes:?}"
     );
+
+    let (deps, _dir) =
+        testkit::test_app_deps(f.pool.clone(), testkit::test_http_config(), None).await;
+    let client = TestClient::in_process(http::router(http::AppState::new(deps))).as_owner();
+    let path = format!("/api/v1/conversations/{target}");
+    let refused = client
+        .send(Method::DELETE, &path, Some("named-live"), None)
+        .await;
+    assert_eq!(refused.status, 409, "{:?}", refused.body);
+    assert_eq!(
+        refused.json::<Value>()["error"]["code"],
+        "conversation_live"
+    );
+    let execution: Uuid = sqlx::query_scalar(
+        "select id from executions where conversation_id=$1 and state not in ('stopped','failed')",
+    )
+    .bind(target)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    canterlot_hub::executions::set_state(
+        &f.pool,
+        execution,
+        canterlot_hub::model::ExecutionState::Failed,
+        Some("start_rejected"),
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+
+    let mut queue = canterlot_hub::db::begin(&f.pool).await.unwrap();
+    let queue_pid = pid(&mut queue).await;
+    sqlx::query("select conversation_id from queue_state where conversation_id=$1 for update")
+        .bind(target)
+        .execute(&mut *queue)
+        .await
+        .unwrap();
+    let trash = client.send(Method::DELETE, &path, Some("named-stopped"), None);
+    let send_after_trash = async {
+        // Корзина держит владельца и ждёт очередь. Отправка должна встать за ней.
+        waiting_behind(&f.pool, queue_pid, 1).await;
+        f.call(
+            "sessions.send",
+            json!({"session_id":target,"text":"racing trash"}),
+        )
+        .await
+    };
+    let release_queue = async {
+        waiting_behind(&f.pool, queue_pid, 2).await;
+        queue.commit().await.unwrap();
+    };
+    let (trashed, refused, ()) = tokio::join!(trash, send_after_trash, release_queue);
+    assert_eq!(trashed.status, 204, "{:?}", trashed.body);
+    assert_eq!(refused.unwrap_err().code, Code::SessionNotFound);
+    let purged = client
+        .send(
+            Method::DELETE,
+            &format!("{path}/trash"),
+            Some("named-purge"),
+            None,
+        )
+        .await;
+    assert_eq!(purged.status, 204, "{:?}", purged.body);
+    let removed = f
+        .call(
+            "sessions.send",
+            json!({"session_id":target,"text":"after purge"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(removed.code, Code::SessionNotFound);
 }
 
 #[tokio::test]

@@ -273,6 +273,10 @@ async fn send_in_tx(
             false,
         ));
     }
+    // Удаление держит замок владельца перед строками разговоров. Привязку Go
+    // определяем под этим замком после проверки доступа, поэтому его берёт
+    // любая новая отправка.
+    crate::conversations::lock_owner(conn, caller.owner_id).await?;
     let sender = access::caller_in_tx(conn, caller.owner_id, caller.conversation_id).await?;
     if target_id == sender.id {
         return Err(ToolError::new(ToolErrorCode::SessionNotFound));
@@ -285,7 +289,6 @@ async fn send_in_tx(
     access::check_read_only(&sender, &target)?;
     let named_chat = go_named::chat_binding_in_tx(&mut *conn, target_id).await?;
     if let Some(chat) = named_chat.as_ref() {
-        crate::conversations::lock_owner(&mut *conn, caller.owner_id).await?;
         go_accounts::prelock_machine_accounts_in_tx(
             &mut *conn,
             caller.owner_id,
