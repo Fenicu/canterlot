@@ -69,6 +69,7 @@ use crate::{
         SessionCatalogHandle, SettingsChange, StartSpec, SteerOutcome, TodoStatus, Transmission,
         TransmitOutcome, frame_names, registry_with, session_catalog_refusal,
     },
+    attachments::NativeAttachments,
     containment::{Containment, ContainmentError, Member, Termination, TreeContainment},
     machine::share::{self, Prepared as PreparedShare, ShareError},
     media::{self, Prepared, Skip},
@@ -200,6 +201,7 @@ struct Input {
     /// Предложенная привязка именованного ввода; действующей становится только
     /// после подтверждения приёма, а не при постановке в очередь.
     native_binding: Option<GoNativeExecutionBinding>,
+    native_attachments: Option<NativeAttachments>,
     go_binding: Option<canterlot_proto::worker::v1::GoExecutionBinding>,
 }
 
@@ -3392,6 +3394,7 @@ impl Supervisor {
                     merge_branches: Vec::new(),
                     direct_owner_input: false,
                     native_binding: None,
+                    native_attachments: None,
                     go_binding: None,
                 },
             );
@@ -3420,6 +3423,13 @@ impl Supervisor {
                         Some(canterlot_proto::worker::v1::command::Kind::GoNativeInput(go)) => {
                             go.binding.clone()
                         }
+                        _ => None,
+                    },
+                    native_attachments: match &command.kind {
+                        Some(canterlot_proto::worker::v1::command::Kind::GoNativeInput(go)) => go
+                            .input
+                            .as_ref()
+                            .map(|input| NativeAttachments::new(&self.exec_dir, &input.content)),
                         _ => None,
                     },
                     go_binding: proposed_go_binding,
@@ -3568,6 +3578,7 @@ impl Supervisor {
                 merge_branches: Vec::new(),
                 direct_owner_input: false,
                 native_binding: None,
+                native_attachments: None,
                 go_binding: None,
             },
         );
@@ -3578,6 +3589,15 @@ impl Supervisor {
             files: std::mem::take(&mut self.inputs.get_mut(&key).unwrap().files),
             settings: self.inputs.get_mut(&key).unwrap().settings.take(),
         };
+        let attachments =
+            native_steer.then(|| NativeAttachments::new(&self.exec_dir, &steer.content));
+        if let Some(attachments) = &attachments
+            && let Err(reason) = attachments.verify(&transmission.files).await
+        {
+            self.reject_native_input(key, reason)?;
+            self.send(ack(command.command_id.clone(), attempt, "steer_rejected"));
+            return Ok(());
+        }
         self.inputs.get_mut(&key).unwrap().state = InputState::Transmitting;
         if native_steer {
             self.sj
@@ -3591,7 +3611,10 @@ impl Supervisor {
         adapter.set_direct_owner_input(sid, false);
         // Снимка влитому вводу не нужно: он испортит доказательство
         // родительского хода пометкой ниже, а не отдельной записью.
-        let outcome = adapter.steer(&transmission).await;
+        let outcome = match &attachments {
+            Some(attachments) => adapter.steer_native(&transmission, attachments).await,
+            None => adapter.steer(&transmission).await,
+        };
         match outcome {
             SteerOutcome::Accepted(_) => {
                 self.spoil_active_turn();
@@ -3726,6 +3749,7 @@ impl Supervisor {
                     merge_branches: Vec::new(),
                     direct_owner_input: false,
                     native_binding: None,
+                    native_attachments: None,
                     go_binding: None,
                 },
             );
@@ -3767,6 +3791,7 @@ impl Supervisor {
                         merge_branches: Vec::new(),
                         direct_owner_input: false,
                         native_binding: None,
+                        native_attachments: None,
                         go_binding: None,
                     },
                 );
@@ -3978,6 +4003,13 @@ impl Supervisor {
                 files: std::mem::take(&mut input.files),
                 settings: input.settings.take(),
             };
+            let attachments = input.native_attachments.take();
+            if let Some(attachments) = &attachments
+                && let Err(reason) = attachments.verify(&transmission.files).await
+            {
+                self.reject_native_input(key, reason)?;
+                continue;
+            }
             // Снимок именно переданного представления захватывается сейчас,
             // пока текст ещё целый, но записывается только после принятого
             // исхода передачи ниже: отклонённый или неподтверждённый ввод
@@ -4055,7 +4087,14 @@ impl Supervisor {
                 break;
             };
             adapter.set_direct_owner_input(key.0, direct_owner_input);
-            let outcome = adapter.transmit(&transmission, &*self.containment).await;
+            let outcome = match &attachments {
+                Some(attachments) => {
+                    adapter
+                        .transmit_native(&transmission, attachments, &*self.containment)
+                        .await
+                }
+                None => adapter.transmit(&transmission, &*self.containment).await,
+            };
             match outcome {
                 TransmitOutcome::Accepted(_) => {
                     self.faults.abort_at("after_accepted_before_record");
@@ -7556,6 +7595,7 @@ mod tests {
                 merge_branches: Vec::new(),
                 direct_owner_input: false,
                 native_binding: None,
+                native_attachments: None,
                 go_binding: None,
             },
         );
@@ -9563,6 +9603,7 @@ mod tests {
                 merge_branches: Vec::new(),
                 direct_owner_input: false,
                 native_binding: None,
+                native_attachments: None,
                 go_binding: None,
             },
         );
@@ -9641,6 +9682,7 @@ mod tests {
                 merge_branches: Vec::new(),
                 direct_owner_input: false,
                 native_binding: None,
+                native_attachments: None,
                 go_binding: None,
             },
         );

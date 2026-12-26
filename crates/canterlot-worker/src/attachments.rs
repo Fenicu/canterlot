@@ -359,6 +359,105 @@ impl AttachmentStore {
     }
 }
 
+/// Закреплённые ссылки в исходном порядке блоков. Обычные и управляемые
+/// передачи сохраняют прежнее представление локальных файлов.
+pub struct NativeAttachments {
+    exec_dir: PathBuf,
+    references: Vec<AttachmentRef>,
+}
+
+impl NativeAttachments {
+    pub(crate) fn new(
+        exec_dir: &Path,
+        blocks: &[canterlot_proto::worker::v1::ContentBlock],
+    ) -> Self {
+        use canterlot_proto::worker::v1::content_block::Block;
+
+        Self {
+            exec_dir: exec_dir.to_owned(),
+            references: blocks
+                .iter()
+                .filter_map(|block| match &block.block {
+                    Some(Block::Attachment(reference)) => Some(reference.clone()),
+                    _ => None,
+                })
+                .collect(),
+        }
+    }
+
+    pub(crate) async fn verify(
+        &self,
+        files: &[crate::adapter::LocalFile],
+    ) -> Result<(), &'static str> {
+        self.read_verified(files, |_| false).await.map(drop)
+    }
+
+    /// Проверка и получение байтов идут с одного дескриптора. Для файлов,
+    /// передаваемых путём, следующий читатель сам открывает это имя.
+    pub(crate) async fn read_verified(
+        &self,
+        files: &[crate::adapter::LocalFile],
+        capture: impl Fn(&crate::adapter::LocalFile) -> bool + Send,
+    ) -> Result<Vec<Option<Vec<u8>>>, &'static str> {
+        const INVALID: &str = "attachment_unreadable";
+        if files.len() != self.references.len()
+            || files.len() > canterlot_proto::limits::MAX_ATTACHMENTS_PER_INPUT
+        {
+            return Err(INVALID);
+        }
+        if files.is_empty() {
+            return Ok(Vec::new());
+        }
+        let execution = tokio::fs::canonicalize(&self.exec_dir)
+            .await
+            .map_err(|_| INVALID)?;
+        let directory = execution.join("attachments");
+        let parent = directory.clone();
+        let dir_fd = Arc::new(
+            tokio::task::spawn_blocking(move || crate::machine::nofollow::open_dir(&parent))
+                .await
+                .map_err(|_| INVALID)?
+                .map_err(|_| INVALID)?,
+        );
+        let mut verified = Vec::with_capacity(files.len());
+        for (file, reference) in files.iter().zip(&self.references) {
+            let id = Uuid::parse_str(&reference.attachment_id).map_err(|_| INVALID)?;
+            let name = safe_file_name(id, &reference.name);
+            if file.path != directory.join(&name)
+                || file.name != reference.name
+                || file.mime != reference.mime
+                || file.size != reference.size
+                || file.image != reference.image
+                || file.size > MAX_ATTACHMENT_BYTES
+            {
+                return Err(INVALID);
+            }
+            let parent = dir_fd.clone();
+            let limit = reference.size;
+            let file_handle = tokio::task::spawn_blocking(move || {
+                let handle =
+                    crate::machine::nofollow::open_file(&parent, &name).map_err(|_| INVALID)?;
+                let meta = handle.metadata().map_err(|_| INVALID)?;
+                if !meta.is_file() || meta.len() != limit {
+                    return Err(INVALID);
+                }
+                Ok(handle)
+            })
+            .await
+            .map_err(|_| INVALID)??;
+            let mut captured = capture(file).then(Vec::new);
+            let (size, hash) = hash_open_file(file_handle, limit, captured.as_mut())
+                .await
+                .map_err(|_| INVALID)?;
+            if size != limit || hex(&hash.finalize()) != reference.sha256 {
+                return Err(INVALID);
+            }
+            verified.push(captured);
+        }
+        Ok(verified)
+    }
+}
+
 async fn hash_file(path: &Path) -> Result<(u64, Sha256), FetchError> {
     let file = fs::OpenOptions::new()
         .read(true)
@@ -367,6 +466,14 @@ async fn hash_file(path: &Path) -> Result<(u64, Sha256), FetchError> {
     if !file.metadata()?.is_file() {
         return Err(FetchError::Io);
     }
+    hash_open_file(file, MAX_ATTACHMENT_BYTES, None).await
+}
+
+async fn hash_open_file(
+    file: fs::File,
+    limit: u64,
+    mut captured: Option<&mut Vec<u8>>,
+) -> Result<(u64, Sha256), FetchError> {
     let mut file = tokio::fs::File::from_std(file);
     let mut hash = Sha256::new();
     let mut size = 0;
@@ -376,10 +483,13 @@ async fn hash_file(path: &Path) -> Result<(u64, Sha256), FetchError> {
         if n == 0 {
             return Ok((size, hash));
         }
-        hash.update(&bytes[..n]);
         size += n as u64;
-        if size > MAX_ATTACHMENT_BYTES {
+        if size > limit {
             return Err(FetchError::SizeMismatch);
+        }
+        hash.update(&bytes[..n]);
+        if let Some(output) = captured.as_deref_mut() {
+            output.extend_from_slice(&bytes[..n]);
         }
     }
 }

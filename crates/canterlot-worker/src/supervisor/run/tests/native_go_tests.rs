@@ -635,3 +635,79 @@ async fn review_336_native_queued_image_must_match_the_admitted_digest() {
         assert_eq!(key_open_count(&f.key_watch), 0);
     }
 }
+
+#[tokio::test]
+async fn review_336_native_steer_rejects_replaced_or_missing_attachment() {
+    use canterlot_proto::worker::v1::{AttachmentRef, GoNativeSteer, SteerInput};
+
+    for condition in ["healthy", "replaced", "missing", "symlink"] {
+        let mut f = Fixture::new();
+        f.set_running();
+        let turn = Uuid::now_v7();
+        f.supervisor.active_turn = Some(turn);
+        f.effects.lock().unwrap().steer_accept = true;
+        let attachment_id = Uuid::now_v7();
+        let directory = f.supervisor.exec_dir.join("attachments");
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join(crate::attachments::safe_file_name(
+            attachment_id,
+            "fixture.txt",
+        ));
+        match condition {
+            "missing" => {}
+            "symlink" => {
+                let other = f._dir.path().join("other.txt");
+                std::fs::write(&other, "fixture").unwrap();
+                std::os::unix::fs::symlink(other, &path).unwrap();
+            }
+            "replaced" => std::fs::write(&path, "changed").unwrap(),
+            _ => std::fs::write(&path, "fixture").unwrap(),
+        }
+        let command = f.command(Kind::GoNativeSteer(GoNativeSteer {
+            binding: Some(f.binding.clone()),
+            steer: Some(SteerInput {
+                conversation_id: f.supervisor.spec.conversation_id.to_string(),
+                input_id: Uuid::now_v7().to_string(),
+                expected_running_command_id: turn.to_string(),
+                content: vec![ContentBlock {
+                    block: Some(content_block::Block::Attachment(AttachmentRef {
+                        attachment_id: attachment_id.to_string(),
+                        name: "fixture.txt".into(),
+                        mime: "text/plain".into(),
+                        size: 7,
+                        sha256: checksum("fixture"),
+                        image: false,
+                    })),
+                }],
+                ..Default::default()
+            }),
+        }));
+        let frame = ipc::GoNativeDeliver {
+            binding: Some(f.binding.clone()),
+            deliver: Some(ipc::Deliver {
+                command: Some(command),
+                files: vec![ipc::LocalFile {
+                    path: path.to_str().unwrap().into(),
+                    name: "fixture.txt".into(),
+                    mime: "text/plain".into(),
+                    size: 7,
+                    image: false,
+                }],
+            }),
+        };
+        f.send(Down::GoNativeDeliver(frame)).await;
+        assert_eq!(
+            f.ack(),
+            match condition {
+                "healthy" => "steer_accepted",
+                "replaced" => "steer_rejected",
+                _ => "invalid",
+            }
+        );
+        assert_eq!(
+            f.effects.lock().unwrap().steer_calls.len(),
+            usize::from(condition == "healthy")
+        );
+        assert_eq!(key_open_count(&f.key_watch), 0);
+    }
+}

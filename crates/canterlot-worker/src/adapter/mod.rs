@@ -1498,6 +1498,18 @@ pub trait Adapter: Send {
         Ok(())
     }
     async fn transmit(&mut self, input: &Transmission, group: &dyn Containment) -> TransmitOutcome;
+
+    async fn transmit_native(
+        &mut self,
+        input: &Transmission,
+        attachments: &crate::attachments::NativeAttachments,
+        group: &dyn Containment,
+    ) -> TransmitOutcome {
+        if let Err(reason) = attachments.verify(&input.files).await {
+            return TransmitOutcome::Rejected(reason.into());
+        }
+        self.transmit(input, group).await
+    }
     async fn deliver_decision(
         &mut self,
         request_id: &str,
@@ -1518,6 +1530,17 @@ pub trait Adapter: Send {
     /// только когда ход идёт; новый ход не открывается, слот хода не трогается.
     /// Отказ — через `NotApplicable` с причиной для подписи в очереди.
     async fn steer(&mut self, input: &Transmission) -> SteerOutcome;
+
+    async fn steer_native(
+        &mut self,
+        input: &Transmission,
+        attachments: &crate::attachments::NativeAttachments,
+    ) -> SteerOutcome {
+        if let Err(reason) = attachments.verify(&input.files).await {
+            return SteerOutcome::Rejected(reason.into());
+        }
+        self.steer(input).await
+    }
     /// Сжать контекст по действию владельца. Сжимает только адаптер, который это умеет.
     async fn compact(&mut self, _command: Uuid) -> CompactOutcome {
         CompactOutcome::NotApplicable

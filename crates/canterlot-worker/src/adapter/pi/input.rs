@@ -6,7 +6,10 @@
 //! открывает файл инструментом. Картинка вдобавок уходит блоком `image`, если
 //! модель её принимает и файл в пределах крышки; иначе остаётся только путь.
 
-use crate::adapter::{LocalFile, Transmission, codex::input::attachment_lines};
+use crate::{
+    adapter::{LocalFile, Transmission, codex::input::attachment_lines},
+    attachments::NativeAttachments,
+};
 use base64::Engine as _;
 use canterlot_proto::limits::MAX_INPUT_TEXT_BYTES;
 use serde_json::{Value, json};
@@ -36,21 +39,29 @@ pub fn compact_id(command: Uuid, seq: u64) -> String {
     format!("m_{command}_{seq}")
 }
 
+fn inline_image(file: &LocalFile) -> bool {
+    file.image && IMAGE_MIMES.contains(&file.mime.as_str()) && file.size <= MAX_IMAGE_BYTES
+}
+
+fn encoded_image(bytes: &[u8], mime: &str) -> Value {
+    json!({
+        "type": "image",
+        "data": base64::engine::general_purpose::STANDARD.encode(bytes),
+        "mimeType": mime,
+    })
+}
+
 /// Картинка для нативного блока. Неподходящий, большой или нечитаемый файл
 /// остаётся только путём в тексте: отказывать во вложении целиком нельзя.
 fn image_block(file: &LocalFile) -> Option<Value> {
-    if !file.image || !IMAGE_MIMES.contains(&file.mime.as_str()) || file.size > MAX_IMAGE_BYTES {
+    if !inline_image(file) {
         return None;
     }
     let bytes = fs::read(&file.path).ok()?;
     if bytes.len() as u64 > MAX_IMAGE_BYTES {
         return None;
     }
-    Some(json!({
-        "type": "image",
-        "data": base64::engine::general_purpose::STANDARD.encode(bytes),
-        "mimeType": file.mime,
-    }))
+    Some(encoded_image(&bytes, &file.mime))
 }
 
 /// Кадр `prompt` или `steer`: текст с путями вложений и, если модель принимает
@@ -73,6 +84,33 @@ pub fn prompt_frame(input: &Transmission, attach_images: bool) -> Result<Value, 
         if !images.is_empty() {
             body["images"] = Value::Array(images);
         }
+    }
+    Ok(body)
+}
+
+pub(super) async fn native_frame(
+    input: &Transmission,
+    attach_images: bool,
+    attachments: &NativeAttachments,
+) -> Result<Value, &'static str> {
+    let mut body = prompt_frame(input, false)?;
+    let bytes = attachments
+        .read_verified(&input.files, move |file| {
+            attach_images && inline_image(file)
+        })
+        .await?;
+    if bytes.iter().any(Option::is_some) {
+        let mimes: Vec<_> = input.files.iter().map(|file| file.mime.clone()).collect();
+        let images = tokio::task::spawn_blocking(move || {
+            bytes
+                .into_iter()
+                .zip(mimes)
+                .filter_map(|(bytes, mime)| bytes.map(|bytes| encoded_image(&bytes, &mime)))
+                .collect::<Vec<_>>()
+        })
+        .await
+        .map_err(|_| "attachment_unreadable")?;
+        body["images"] = Value::Array(images);
     }
     Ok(body)
 }
@@ -140,6 +178,52 @@ mod tests {
         assert_eq!(
             body["images"],
             json!([{"type": "image", "data": "YWJj", "mimeType": "image/png"}])
+        );
+    }
+
+    #[tokio::test]
+    async fn review_336_native_frame_encodes_only_verified_bytes() {
+        use canterlot_proto::worker::v1::{AttachmentRef, ContentBlock, content_block::Block};
+
+        let exec = TempDir::new().unwrap();
+        let directory = exec.path().join("attachments");
+        fs::create_dir(&directory).unwrap();
+        let id = Uuid::now_v7();
+        let name = "image.png";
+        let path = directory.join(crate::attachments::safe_file_name(id, name));
+        fs::write(&path, b"abc").unwrap();
+        let file = LocalFile {
+            path: path.clone(),
+            ..file(name, "image/png", 3, true)
+        };
+        let input = input("", vec![file]);
+        let attachments = NativeAttachments::new(
+            exec.path(),
+            &[ContentBlock {
+                block: Some(Block::Attachment(AttachmentRef {
+                    attachment_id: id.to_string(),
+                    name: name.into(),
+                    mime: "image/png".into(),
+                    size: 3,
+                    sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+                        .into(),
+                    image: true,
+                })),
+            }],
+        );
+        let body = native_frame(&input, true, &attachments).await.unwrap();
+        assert_eq!(
+            body["images"],
+            json!([{"type": "image", "data": "YWJj", "mimeType": "image/png"}])
+        );
+        fs::write(path, b"xyz").unwrap();
+        assert_eq!(
+            native_frame(&input, true, &attachments).await,
+            Err("attachment_unreadable")
+        );
+        assert_eq!(
+            native_frame(&input, false, &attachments).await,
+            Err("attachment_unreadable")
         );
     }
 

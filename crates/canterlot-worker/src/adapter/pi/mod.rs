@@ -56,6 +56,7 @@ use crate::adapter::{
     RunEnd, SessionCatalogHandle, SettingsChange, StartSpec, Started, SteerOutcome, Support,
     Transmission, TransmitOutcome,
 };
+use crate::attachments::NativeAttachments;
 use crate::config::PiConfig;
 use crate::containment::Containment;
 use canterlot_proto::requests::{AnswerValue, DecisionPayload, PermissionBehavior};
@@ -2386,6 +2387,18 @@ impl PiAdapter {
         native.gate().map(Some).ok_or("go_native_pi_not_started")
     }
 
+    fn revalidate_native_pin(
+        &self,
+    ) -> impl std::future::Future<Output = Result<(), &'static str>> + use<> {
+        let gate = self.native_go_gate();
+        async move {
+            if let Some(gate) = gate? {
+                gate.revalidate().await?;
+            }
+            Ok(())
+        }
+    }
+
     fn named_state_matches(state: &Value, model: &str, effort: &str) -> bool {
         Self::state_model(state) == model
             && (effort.is_empty()
@@ -2467,12 +2480,7 @@ impl PiAdapter {
         if self.go_switch_unusable {
             return false;
         }
-        let authorized = match self.native_go_gate() {
-            Ok(Some(gate)) => gate.revalidate().await.is_ok(),
-            Ok(None) => true,
-            Err(_) => false,
-        };
-        if !authorized {
+        if self.revalidate_native_pin().await.is_err() {
             self.fail_named_switch_closed();
             return false;
         }
@@ -2842,6 +2850,7 @@ impl PiAdapter {
     async fn transmit_inner(
         &mut self,
         input: &Transmission,
+        attachments: Option<&NativeAttachments>,
         group: &dyn Containment,
     ) -> TransmitOutcome {
         // Новый ввод отравляет удержание прежнего: два доказательства в одном
@@ -2856,7 +2865,13 @@ impl PiAdapter {
             return TransmitOutcome::Rejected(reason.into());
         }
         let named_go = self.is_named_go();
-        let body = match input::prompt_frame(input, self.attach_images()) {
+        let frame = match attachments {
+            Some(attachments) => {
+                input::native_frame(input, self.attach_images(), attachments).await
+            }
+            None => input::prompt_frame(input, self.attach_images()),
+        };
+        let body = match frame {
             Ok(body) => body,
             Err(reason) => {
                 if named_go
@@ -2874,12 +2889,7 @@ impl PiAdapter {
                 return TransmitOutcome::Rejected(reason.into());
             }
         };
-        let authorized = match self.native_go_gate() {
-            Ok(Some(gate)) => gate.revalidate().await,
-            Ok(None) => Ok(()),
-            Err(reason) => Err(reason),
-        };
-        if let Err(reason) = authorized {
+        if let Err(reason) = self.revalidate_native_pin().await {
             // До этого места модель уже могла измениться. Профиль больше
             // не доказывает право даже на RPC отката; закрываем процесс
             // до того, как следующий ввод сможет уйти под старой привязкой.
@@ -4684,6 +4694,142 @@ fn question_answer(question: &Value, answers: &BTreeMap<String, AnswerValue>) ->
         AnswerValue::Single(value) => Some(value.clone()),
         AnswerValue::Multiple(values) => serde_json::to_string(values).ok(),
     }
+
+    async fn transmit_checked(
+        &mut self,
+        input: &Transmission,
+        attachments: Option<&NativeAttachments>,
+        group: &dyn Containment,
+    ) -> TransmitOutcome {
+        if self.native_go.is_some() && attachments.is_none() && !input.files.is_empty() {
+            return TransmitOutcome::Rejected("attachment_unreadable".into());
+        }
+        if self.proc.is_none() || self.exited {
+            return TransmitOutcome::Undetermined;
+        }
+        if self.is_named_go() && self.go_switch_unusable {
+            return TransmitOutcome::Rejected("settings_not_applied".into());
+        }
+        match self.native_go_gate() {
+            Ok(Some(gate)) => {
+                if let Err(reason) = gate.revalidate().await {
+                    return TransmitOutcome::Rejected(reason.into());
+                }
+            }
+            Ok(None) => {}
+            Err(reason) => return TransmitOutcome::Rejected(reason.into()),
+        }
+        // Начало хода делает снимок каталога чужим ещё до первого кадра Pi.
+        self.invalidate_live_catalog();
+        self.transmit_inner(input, attachments, group).await
+    }
+
+    /// Влить ввод в идущий ход. Pi ставит его в очередь и отдаёт на границе
+    /// шага; ответ `queued` доказывает только запись, не доставку.
+    async fn steer_checked(
+        &mut self,
+        input: &Transmission,
+        attachments: Option<&NativeAttachments>,
+    ) -> SteerOutcome {
+        if self.native_go.is_some() && attachments.is_none() && !input.files.is_empty() {
+            return SteerOutcome::Rejected("attachment_unreadable".into());
+        }
+        if self.proc.is_none() || self.exited {
+            return SteerOutcome::Undetermined;
+        }
+        if self.is_named_go() && self.go_switch_unusable {
+            return SteerOutcome::Rejected("settings_not_applied".into());
+        }
+        match self.native_go_gate() {
+            Ok(Some(gate)) => {
+                if let Err(reason) = gate.revalidate().await {
+                    return SteerOutcome::Rejected(reason.into());
+                }
+            }
+            Ok(None) => {}
+            Err(reason) => return SteerOutcome::Rejected(reason.into()),
+        }
+        // Вливание в ход несовместимо со снимком каталога по построению.
+        self.invalidate_live_catalog();
+        if self.is_idle() {
+            return SteerOutcome::NotApplicable("no_turn".into());
+        }
+        if self.aborting.load(Ordering::Relaxed) {
+            return SteerOutcome::NotApplicable("aborting".into());
+        }
+        if self.compacting {
+            return SteerOutcome::NotApplicable("compacting".into());
+        }
+        if self.gate.has_open() {
+            return SteerOutcome::NotApplicable("request_open".into());
+        }
+        // Любое вливание делает ход не единственным обычным: доказательство
+        // умирает, сама передача идёт обычным путём.
+        self.spoil_settled();
+        let frame = match attachments {
+            Some(attachments) => {
+                input::native_frame(input, self.attach_images(), attachments).await
+            }
+            None => input::steer_frame(input, self.attach_images()),
+        };
+        let body = match frame {
+            Ok(body) => body,
+            Err(reason) => return SteerOutcome::Rejected(reason.into()),
+        };
+        if attachments.is_some()
+            && let Err(reason) = self.revalidate_native_pin().await
+        {
+            return SteerOutcome::Rejected(reason.into());
+        }
+        let message = input::visible_text(&body);
+        let id = input::steer_id(input.command_id, input.attempt);
+        if let Some(translator) = self.translator.as_mut() {
+            // До записи: пользовательское сообщение могло обогнать ответ.
+            translator.steer_queued(input.command_id, &message);
+        }
+        match self.request_with_id(&id, "steer", body).await {
+            Ok(reply) => {
+                let disposition = reply
+                    .get("disposition")
+                    .and_then(Value::as_str)
+                    .unwrap_or("queued");
+                match disposition {
+                    "queued" => SteerOutcome::Transmitting,
+                    "handled" => {
+                        // Обработчик расширения поглотил ввод: сообщения не будет.
+                        if let Some(translator) = self.translator.as_mut() {
+                            translator.steer_dropped(input.command_id);
+                        }
+                        SteerOutcome::Accepted(Proof {
+                            command_id: input.command_id,
+                            kind: "pi_steer_handled",
+                        })
+                    }
+                    _ => {
+                        if let Some(translator) = self.translator.as_mut() {
+                            translator.steer_dropped(input.command_id);
+                        }
+                        SteerOutcome::Undetermined
+                    }
+                }
+            }
+            Err(rpc::RpcError::Refused(text)) => {
+                if let Some(translator) = self.translator.as_mut() {
+                    translator.steer_dropped(input.command_id);
+                }
+                SteerOutcome::Rejected(text)
+            }
+            Err(_) => SteerOutcome::Undetermined,
+        }
+    }
+
+    /// Ответ хаба на вызов инструмента canterlot уходит в relay; чужой итог брокер отбросит.
+    async fn agent_call_result(&mut self, call_id: Uuid, result: AgentCallResult) {
+        let result = crate::adapter::limits_fallback(&mut self.limits_calls, call_id, result);
+        if let Some(broker) = self.broker.as_mut() {
+            broker.answer_agent_tool(call_id, &result).await;
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -4783,7 +4929,7 @@ impl Adapter for PiAdapter {
                 return Err("settings_not_applied");
             }
         }
-        input::prompt_frame(input, self.attach_images()).map(|_| ())
+        input::prompt_frame(input, self.native_go.is_none() && self.attach_images()).map(|_| ())
     }
 
     async fn start(
@@ -4805,24 +4951,16 @@ impl Adapter for PiAdapter {
     }
 
     async fn transmit(&mut self, input: &Transmission, group: &dyn Containment) -> TransmitOutcome {
-        if self.proc.is_none() || self.exited {
-            return TransmitOutcome::Undetermined;
-        }
-        if self.is_named_go() && self.go_switch_unusable {
-            return TransmitOutcome::Rejected("settings_not_applied".into());
-        }
-        match self.native_go_gate() {
-            Ok(Some(gate)) => {
-                if let Err(reason) = gate.revalidate().await {
-                    return TransmitOutcome::Rejected(reason.into());
-                }
-            }
-            Ok(None) => {}
-            Err(reason) => return TransmitOutcome::Rejected(reason.into()),
-        }
-        // Начало хода делает снимок каталога чужим ещё до первого кадра Pi.
-        self.invalidate_live_catalog();
-        self.transmit_inner(input, group).await
+        self.transmit_checked(input, None, group).await
+    }
+
+    async fn transmit_native(
+        &mut self,
+        input: &Transmission,
+        attachments: &NativeAttachments,
+        group: &dyn Containment,
+    ) -> TransmitOutcome {
+        self.transmit_checked(input, Some(attachments), group).await
     }
 
     async fn deliver_decision(
@@ -4956,93 +5094,16 @@ impl Adapter for PiAdapter {
         }
     }
 
-    /// Влить ввод в идущий ход. Pi ставит его в очередь и отдаёт на границе
-    /// шага; ответ `queued` доказывает только запись, не доставку.
     async fn steer(&mut self, input: &Transmission) -> SteerOutcome {
-        if self.proc.is_none() || self.exited {
-            return SteerOutcome::Undetermined;
-        }
-        if self.is_named_go() && self.go_switch_unusable {
-            return SteerOutcome::Rejected("settings_not_applied".into());
-        }
-        match self.native_go_gate() {
-            Ok(Some(gate)) => {
-                if let Err(reason) = gate.revalidate().await {
-                    return SteerOutcome::Rejected(reason.into());
-                }
-            }
-            Ok(None) => {}
-            Err(reason) => return SteerOutcome::Rejected(reason.into()),
-        }
-        // Вливание в ход несовместимо со снимком каталога по построению.
-        self.invalidate_live_catalog();
-        if self.is_idle() {
-            return SteerOutcome::NotApplicable("no_turn".into());
-        }
-        if self.aborting.load(Ordering::Relaxed) {
-            return SteerOutcome::NotApplicable("aborting".into());
-        }
-        if self.compacting {
-            return SteerOutcome::NotApplicable("compacting".into());
-        }
-        if self.gate.has_open() {
-            return SteerOutcome::NotApplicable("request_open".into());
-        }
-        // Любое вливание делает ход не единственным обычным: доказательство
-        // умирает, сама передача идёт обычным путём.
-        self.spoil_settled();
-        let body = match input::steer_frame(input, self.attach_images()) {
-            Ok(body) => body,
-            Err(reason) => return SteerOutcome::Rejected(reason.into()),
-        };
-        let message = input::visible_text(&body);
-        let id = input::steer_id(input.command_id, input.attempt);
-        if let Some(translator) = self.translator.as_mut() {
-            // До записи: пользовательское сообщение могло обогнать ответ.
-            translator.steer_queued(input.command_id, &message);
-        }
-        match self.request_with_id(&id, "steer", body).await {
-            Ok(reply) => {
-                let disposition = reply
-                    .get("disposition")
-                    .and_then(Value::as_str)
-                    .unwrap_or("queued");
-                match disposition {
-                    "queued" => SteerOutcome::Transmitting,
-                    "handled" => {
-                        // Обработчик расширения поглотил ввод: сообщения не будет.
-                        if let Some(translator) = self.translator.as_mut() {
-                            translator.steer_dropped(input.command_id);
-                        }
-                        SteerOutcome::Accepted(Proof {
-                            command_id: input.command_id,
-                            kind: "pi_steer_handled",
-                        })
-                    }
-                    _ => {
-                        if let Some(translator) = self.translator.as_mut() {
-                            translator.steer_dropped(input.command_id);
-                        }
-                        SteerOutcome::Undetermined
-                    }
-                }
-            }
-            Err(rpc::RpcError::Refused(text)) => {
-                if let Some(translator) = self.translator.as_mut() {
-                    translator.steer_dropped(input.command_id);
-                }
-                SteerOutcome::Rejected(text)
-            }
-            Err(_) => SteerOutcome::Undetermined,
-        }
+        self.steer_checked(input, None).await
     }
 
-    /// Ответ хаба на вызов инструмента canterlot уходит в relay; чужой итог брокер отбросит.
-    async fn agent_call_result(&mut self, call_id: Uuid, result: AgentCallResult) {
-        let result = crate::adapter::limits_fallback(&mut self.limits_calls, call_id, result);
-        if let Some(broker) = self.broker.as_mut() {
-            broker.answer_agent_tool(call_id, &result).await;
-        }
+    async fn steer_native(
+        &mut self,
+        input: &Transmission,
+        attachments: &NativeAttachments,
+    ) -> SteerOutcome {
+        self.steer_checked(input, Some(attachments)).await
     }
 
     /// Сжать контекст. Команда только отправляет запрос с уникальным id и не ждёт
