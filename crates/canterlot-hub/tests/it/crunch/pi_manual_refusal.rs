@@ -1455,3 +1455,150 @@ async fn identical_kimi_session_observation_cannot_refresh_poll_provenance() {
     let state = pi.state().await;
     assert!(state.manual_only(), "{state:?}");
 }
+
+async fn delayed_kimi_with_monthly_update(pool: PgPool, crunch: bool, recovered: bool) {
+    let pi = Pi::new(pool, KIMI, crunch).await;
+    let now = start();
+    let five_hour = now + secs(3600);
+    let monthly = now + secs(7200);
+    if recovered {
+        pi.report_kimi(Window::Monthly, 1000, monthly, now).await;
+        pi.report_kimi(Window::FiveHour, 990, five_hour, start())
+            .await;
+    } else {
+        pi.report_kimi(Window::FiveHour, 990, five_hour, now).await;
+        pi.report_kimi(Window::Monthly, 1000, monthly, start())
+            .await;
+    }
+    let input = pi.submit("first", now).await;
+    let (command, attempt) = pi.claim(pi.dispatch().await, input).await;
+    let dispatch = pi.assignment_time(command).await;
+    let written = kimi_poll_writes(&pi).await;
+    assert!(matches!(written, (Some(five), Some(month)) if five < dispatch && month < dispatch));
+    let batch = pi.refusal_batch(command, attempt, Window::FiveHour, dispatch, 0);
+    let fresh_usage = if recovered { 120 } else { 1000 };
+    let fresh_reset = if recovered {
+        monthly + secs(86400)
+    } else {
+        monthly
+    };
+    // Отказ уже находится в очереди SJ. Управляющий канал меняет только месячное окно.
+    let now = DateTime::from_timestamp_millis(dispatch.timestamp_millis() + 1).unwrap();
+    pi.publish_kimi(
+        Window::Monthly,
+        fresh_usage,
+        fresh_reset,
+        now,
+        LimitDataConfidence::Exact,
+    )
+    .await;
+    let updated = kimi_poll_writes(&pi).await;
+    assert_eq!(updated.0, written.0);
+    assert!(updated.1.is_some_and(|at| at > dispatch));
+    pi.ingest_refusal(&batch).await;
+    let refused = pi.state().await;
+    let arm = pi.arm(five_hour - secs(60)).await;
+    let due = five_hour + secs(40);
+    pi.observe(
+        "kimi",
+        Window::FiveHour,
+        120,
+        due + secs(18000),
+        due - secs(5),
+    )
+    .await;
+    let tick = pi.tick(due).await;
+    let early = pi.state().await;
+    assert!(
+        refused.manual_only()
+            && matches!(arm, Err(crunch::CrunchError::InvalidState))
+            && early.manual_only(),
+        "later monthly report must not authorize an earlier five-hour wake;          recovered={recovered}; crunch={crunch}; five_hour={five_hour}; monthly={monthly};          refusal={refused:?}; arm={arm:?}; early tick={tick:?}; early state={early:?}"
+    );
+}
+
+async fn kimi_poll_writes(pi: &Pi) -> (Option<DateTime<Utc>>, Option<DateTime<Utc>>) {
+    sqlx::query_as(
+        "select kimi_five_hour_exact_poll_written_at,kimi_monthly_exact_poll_written_at
+           from provider_limits where provider='kimi' and account='owner'",
+    )
+    .fetch_one(&pi.pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn monthly_exhaustion_after_dispatch_cannot_shorten_crunch_wake() {
+    delayed_kimi_with_monthly_update(canterlot_hub::testkit::db().await, true, false).await;
+}
+
+#[tokio::test]
+async fn monthly_recovery_after_dispatch_cannot_shorten_crunch_wake() {
+    delayed_kimi_with_monthly_update(canterlot_hub::testkit::db().await, true, true).await;
+}
+
+#[tokio::test]
+async fn monthly_exhaustion_after_dispatch_cannot_shorten_one_shot() {
+    delayed_kimi_with_monthly_update(canterlot_hub::testkit::db().await, false, false).await;
+}
+
+#[tokio::test]
+async fn monthly_recovery_after_dispatch_cannot_shorten_one_shot() {
+    delayed_kimi_with_monthly_update(canterlot_hub::testkit::db().await, false, true).await;
+}
+
+#[tokio::test]
+async fn healthy_monthly_partial_refresh_preserves_proven_five_hour_timer() {
+    let pi = Pi::new(canterlot_hub::testkit::db().await, KIMI, true).await;
+    let now = start();
+    let five_hour = now + secs(3600);
+    let monthly = now + secs(7200);
+    pi.report_kimi(Window::FiveHour, 990, five_hour, now).await;
+    pi.report_kimi(Window::Monthly, 220, monthly, start()).await;
+    let input = pi.submit("first", now).await;
+    let (command, attempt) = pi.claim(pi.dispatch().await, input).await;
+    let dispatch = pi.assignment_time(command).await;
+    let written = kimi_poll_writes(&pi).await;
+    assert!(matches!(written, (Some(five), Some(month)) if five < dispatch && month < dispatch));
+    let batch = pi.refusal_batch(command, attempt, Window::FiveHour, dispatch, 0);
+    let now = DateTime::from_timestamp_millis(dispatch.timestamp_millis() + 1).unwrap();
+    pi.report_kimi(Window::Monthly, 240, monthly + secs(86400), now)
+        .await;
+    let updated = kimi_poll_writes(&pi).await;
+    assert_eq!(updated.0, written.0);
+    assert!(updated.1.is_some_and(|at| at > dispatch));
+    pi.ingest_refusal(&batch).await;
+    let state = pi.state().await;
+    assert!(
+        matches!(state.pending_wakes.as_slice(), [job]
+            if job.run_at == five_hour + secs(20) && job.payload["window"] == "five_hour"),
+        "a healthy competing window does not control timing; {state:?}"
+    );
+}
+
+#[tokio::test]
+async fn dispatch_between_partial_polls_preserves_proven_monthly_timer() {
+    let pi = Pi::new(canterlot_hub::testkit::db().await, KIMI, true).await;
+    let now = start();
+    let monthly = now + secs(7200);
+    pi.report_kimi(Window::Monthly, 1000, monthly, now).await;
+    let input = pi.submit("first", now).await;
+    let (command, attempt) = pi.claim(pi.dispatch().await, input).await;
+    let dispatch = pi.assignment_time(command).await;
+    let written = kimi_poll_writes(&pi).await;
+    assert!(matches!(written, (None, Some(month)) if month < dispatch));
+    let batch = pi.refusal_batch(command, attempt, Window::FiveHour, dispatch, 0);
+    let now = DateTime::from_timestamp_millis(dispatch.timestamp_millis() + 1).unwrap();
+    pi.report_kimi(Window::FiveHour, 120, now + secs(3600), now)
+        .await;
+    let updated = kimi_poll_writes(&pi).await;
+    assert_eq!(updated.1, written.1);
+    assert!(updated.0.is_some_and(|at| at > dispatch));
+    pi.ingest_refusal(&batch).await;
+    let state = pi.state().await;
+    assert!(
+        matches!(state.pending_wakes.as_slice(), [job]
+            if job.run_at == monthly + secs(20) && job.payload["window"] == "monthly"),
+        "an unrelated partial poll cannot displace the proven monthly reset; {state:?}"
+    );
+}
