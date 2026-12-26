@@ -1691,11 +1691,15 @@ export class ChatStore {
     }
   }
 
-  #setQueueReasons(pauseReasons: unknown[], holdReasons?: unknown[]): void {
-    this.#autoResumeQueue.observe("arm", pauseReasons);
+  #setQueueReasons(
+    pauseReasons: unknown[],
+    holdReasons?: unknown[],
+    revisions?: Pick<QueueSnapshot, "auto_resume_arm_revision" | "auto_resume_cancel_revision">,
+  ): void {
+    this.#autoResumeQueue.observe("arm", pauseReasons, revisions?.auto_resume_arm_revision);
     this.queue.pause_reasons = pauseReasons;
     if (holdReasons !== undefined) {
-      this.#autoResumeQueue.observe("cancel", holdReasons);
+      this.#autoResumeQueue.observe("cancel", holdReasons, revisions?.auto_resume_cancel_revision);
       this.queue.hold_reasons = holdReasons;
     }
   }
@@ -2031,13 +2035,14 @@ export class ChatStore {
         return;
       case "queue_state_changed":
         if (event.kind === "queue_state_changed") {
-          this.#setQueueReasons(event.payload.pause_reasons, event.payload.hold_reasons);
-          this.queue.run_slot = event.payload.run_slot;
+          const queue = event.payload;
+          this.#setQueueReasons(queue.pause_reasons, queue.hold_reasons, queue);
+          this.queue.run_slot = queue.run_slot;
           this.#demoteWaiting();
           const blocked =
-            event.payload.run_slot !== "free" ||
-            event.payload.pause_reasons.length > 0 ||
-            event.payload.hold_reasons.length > 0;
+            queue.run_slot !== "free" ||
+            queue.pause_reasons.length > 0 ||
+            queue.hold_reasons.length > 0;
           if (blocked) {
             if (this.inlineLive || this.#runFacts) this.#revokeLive();
           } else {
@@ -2894,7 +2899,7 @@ export class ChatStore {
       }
     }
     if (data.queue) {
-      this.#setQueueReasons(data.queue.pause_reasons ?? [], data.queue.hold_reasons ?? []);
+      this.#setQueueReasons(data.queue.pause_reasons ?? [], data.queue.hold_reasons ?? [], data.queue);
       if (data.queue.run_slot) this.queue.run_slot = data.queue.run_slot;
     }
     if (data.scheduled) this.scheduled = data.scheduled;

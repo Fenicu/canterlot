@@ -482,6 +482,7 @@ describe("одноразовое продолжение в чате", () => {
     server.observe(store, "cancel_resume", true, false, { auto_resume_cancel_revision: "1" });
     server.replyWith(reply.promise);
     const old = cancelResumeAtReset(id);
+    await Promise.resolve();
     await resumeAtReset(id, "00000000-0000-4000-8000-000000000495");
     server.observe(store, "cancel_resume", false, false, { auto_resume_cancel_revision: "3" });
     server.replyWith("lose");

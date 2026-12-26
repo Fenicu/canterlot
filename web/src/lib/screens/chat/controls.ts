@@ -161,14 +161,19 @@ export async function setNotificationsMuted(
 
 type AutoResumeAction = "arm" | "cancel";
 
+interface AutoResumeObservation {
+  signature: string;
+  revision?: string;
+}
+
 interface AutoResumeIntent {
   scope: string;
-  observation?: string;
+  observation?: AutoResumeObservation;
   flight?: Promise<unknown>;
   expiry?: ReturnType<typeof setTimeout>;
 }
 
-const autoResumeQueues = new Map<string, Partial<Record<AutoResumeAction, string>>>();
+const autoResumeQueues = new Map<string, Partial<Record<AutoResumeAction, AutoResumeObservation>>>();
 const autoResumeIntents = new Map<string, AutoResumeIntent>();
 let autoResumeGeneration = 0;
 
@@ -241,19 +246,32 @@ function quotaObservation(reasons: readonly unknown[], action: AutoResumeAction)
 }
 
 export function trackAutoResumeQueue(conversationId: string) {
-  const observations: Partial<Record<AutoResumeAction, string>> = {};
+  const observations: Partial<Record<AutoResumeAction, AutoResumeObservation>> = {};
   autoResumeQueues.set(conversationId, observations);
 
-  function observe(action: AutoResumeAction, reasons: readonly unknown[]): void {
+  function observe(action: AutoResumeAction, reasons: readonly unknown[], revision?: string): void {
     if (autoResumeQueues.get(conversationId) !== observations) return;
-    const observation = quotaObservation(reasons, action);
-    observations[action] = observation;
     const id = autoResumeScopeId(conversationId, action);
     const intent = autoResumeIntents.get(id);
+    const signature = quotaObservation(reasons, action);
+    // Намерение переживает хранилище чата. Старое событие с теми же причинами не стирает ревизию.
+    const previous = observations[action] ?? intent?.observation;
+    const observation = {
+      signature,
+      revision: revision ?? (previous?.signature === signature ? previous.revision : undefined),
+    };
+    observations[action] = observation;
     if (!intent) return;
-    // Намерение переживает хранилище чата, чтобы сравнить с первым снимком при возврате.
-    if (intent.observation === undefined) intent.observation = observation;
-    else if (intent.observation !== observation) retireAutoResumeIntent(id, intent);
+
+    const baseline = intent.observation;
+    if (baseline && (
+      baseline.signature !== signature ||
+      (baseline.revision !== undefined && revision !== undefined && baseline.revision !== revision)
+    )) {
+      retireAutoResumeIntent(id, intent);
+    } else {
+      intent.observation = observation;
+    }
   }
 
   return {
