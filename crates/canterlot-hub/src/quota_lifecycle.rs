@@ -1455,8 +1455,8 @@ pub async fn record_episode_refusal_in_tx(
     Ok(())
 }
 
-/// Граница попыток фиксируется под замком пары. Уже начатый опрос не может
-/// подтвердить отказ, даже если его ответ записан после отказа.
+/// Граница попыток фиксируется под замком пары независимо от текущего
+/// эпизода окна. Ошибка без срока может прийти до или после обычного отказа.
 pub(crate) async fn record_manual_pi_refusal_in_tx(
     conn: &mut PgConnection,
     episode_id: Uuid,
@@ -1465,10 +1465,11 @@ pub(crate) async fn record_manual_pi_refusal_in_tx(
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "insert into go_pi_manual_refusals
-           (episode_id, activation_epoch, confirmation_id, restore_generation,
-            machine_id, profile_id, binding_revision, account_revision, attempt_floor)
-         select e.id, l.activation_epoch, l.confirmation_id, i.restore_generation,
-                b.machine_id, b.profile_id, b.binding_revision, b.account_revision, p.latest_attempt
+           (owner_id, account, window_kind, activation_epoch, confirmation_id,
+            restore_generation, machine_id, profile_id, refused_at, attempt_floor, manual_episode_id)
+         select e.owner_id, e.account, e.window_kind, l.activation_epoch, l.confirmation_id,
+                i.restore_generation, b.machine_id, b.profile_id, e.last_refusal_at, p.latest_attempt,
+                case when $3 then e.id end
            from quota_episodes e
            join quota_pair_lifecycle l on l.owner_id=e.owner_id
                 and l.provider=e.subscription and l.account=e.account
@@ -1478,14 +1479,15 @@ pub(crate) async fn record_manual_pi_refusal_in_tx(
            join quota_turn_assignments t on t.turn_id=$2 and t.owner_id=e.owner_id
                 and t.subscription=e.subscription and t.account=e.account
            join go_command_bindings b on b.command_id=t.turn_id and b.account=t.account
-          where e.id=$1 and e.subscription='opencode' and e.kind='quota'
-            and e.state='active' and e.resets_at is null
+          where e.id=$1 and e.subscription='opencode' and e.kind='quota' and e.state='active'
             and t.harness='pi' and t.billing='paid' and t.registered_at >= l.activation_established_at
             and b.harness='pi' and b.kind='go_input' and b.pricing='paid'
             and l.mode='named' and l.activation_epoch is not null and l.confirmation_id is not null
-            and ($3 or exists(select 1 from go_pi_manual_refusals where episode_id=e.id))
-         on conflict (episode_id) do update
-           set attempt_floor=greatest(go_pi_manual_refusals.attempt_floor, excluded.attempt_floor)",
+         on conflict (owner_id, account, window_kind, activation_epoch, confirmation_id,
+                      restore_generation, machine_id, profile_id) do update
+           set refused_at=greatest(go_pi_manual_refusals.refused_at, excluded.refused_at),
+               attempt_floor=greatest(go_pi_manual_refusals.attempt_floor, excluded.attempt_floor),
+               manual_episode_id=coalesce(excluded.manual_episode_id, go_pi_manual_refusals.manual_episode_id)",
     )
     .bind(episode_id)
     .bind(command_id)
@@ -1496,60 +1498,82 @@ pub(crate) async fn record_manual_pi_refusal_in_tx(
 }
 
 /// Обычный отказ, попавший в тот же эпизод, больше нельзя снять по правилу Pi.
-pub(crate) async fn clear_manual_pi_refusal_in_tx(
+/// Граница независимого отказа Pi продолжает действовать.
+pub(crate) async fn detach_manual_pi_episode_in_tx(
     conn: &mut PgConnection,
     episode_id: Uuid,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("delete from go_pi_manual_refusals where episode_id=$1")
-        .bind(episode_id)
-        .execute(conn)
-        .await?;
+    sqlx::query(
+        "update go_pi_manual_refusals set manual_episode_id=null where manual_episode_id=$1",
+    )
+    .bind(episode_id)
+    .execute(conn)
+    .await?;
     Ok(())
 }
 
-async fn snapshot_proves_manual_pi_recovery_in_tx(
+/// Под замком пары новый авторитетный замер подтверждает только отказы своего
+/// профиля и поколения активации. Паузы разговоров и эпизоды со сроком здесь
+/// не меняются. Текущую ревизию проверяет происхождение снимка, а не старый ввод.
+pub(crate) async fn resolve_manual_pi_refusals_in_tx(
     conn: &mut PgConnection,
-    episode_id: Uuid,
     snapshot: &go_usage::PublishedSnapshot,
-    refusal_at: DateTime<Utc>,
-) -> Result<bool, sqlx::Error> {
-    if snapshot.hub_started_at <= refusal_at {
-        return Ok(false);
-    }
+    now: DateTime<Utc>,
+    max_age: StdDuration,
+) -> Result<(), sqlx::Error> {
+    let owner_id = snapshot.owner_id;
+    let account = &snapshot.pair.account;
     let attempt = i64::try_from(snapshot.attempt)
         .map_err(|_| sqlx::Error::Protocol("invalid snapshot attempt".into()))?;
-    let matching_refusal: bool = sqlx::query_scalar(
-        "select exists (
-           select 1
-             from go_pi_manual_refusals m
-             join quota_pair_lifecycle l on l.owner_id=$2 and l.provider='opencode' and l.account=$3
-             join go_account_revisions r on r.machine_id=m.machine_id and r.account=l.account
-            where m.episode_id=$1 and m.attempt_floor < $4
-              and m.activation_epoch=l.activation_epoch and m.confirmation_id=l.confirmation_id
-              and m.machine_id=$5 and m.profile_id=$6 and m.binding_revision=$7
-              and m.restore_generation=$8 and m.account_revision=r.revision
-         )",
+    let matching: Vec<Uuid> = sqlx::query_scalar(
+        "select m.id from go_pi_manual_refusals m
+           join quota_pair_lifecycle l on l.owner_id=m.owner_id and l.provider='opencode'
+                and l.account=m.account and l.activation_epoch=m.activation_epoch
+                and l.confirmation_id=m.confirmation_id
+          where m.owner_id=$1 and m.account=$2 and m.machine_id=$3 and m.profile_id=$4
+            and m.restore_generation=$5 and m.attempt_floor < $6 and m.refused_at < $7",
     )
-    .bind(episode_id)
-    .bind(snapshot.owner_id)
-    .bind(&snapshot.pair.account)
-    .bind(attempt)
+    .bind(owner_id)
+    .bind(account)
     .bind(snapshot.machine_id)
     .bind(snapshot.profile_id)
-    .bind(snapshot.binding_revision)
     .bind(snapshot.restore_generation)
-    .fetch_one(&mut *conn)
+    .bind(attempt)
+    .bind(snapshot.hub_started_at)
+    .fetch_all(&mut *conn)
     .await?;
-    if !matching_refusal {
-        return Ok(false);
+    if matching.is_empty() {
+        return Ok(());
     }
-    go_usage::has_current_named_provenance_in_tx(
-        conn,
-        snapshot.owner_id,
-        &snapshot.pair.account,
-        snapshot.attempt,
+    let Ok(current) =
+        current_go_snapshot_in_tx(&mut *conn, owner_id, account, now, max_age).await?
+    else {
+        return Ok(());
+    };
+    if current.snapshot.attempt != snapshot.attempt
+        || !go_usage::has_current_named_provenance_in_tx(
+            &mut *conn,
+            owner_id,
+            account,
+            snapshot.attempt,
+        )
+        .await?
+    {
+        return Ok(());
+    }
+    sqlx::query(
+        "with recovered as (
+           delete from go_pi_manual_refusals where id=any($1) returning manual_episode_id
+         )
+         update quota_episodes set state='closed', closed_at=$2
+          where id in (select manual_episode_id from recovered)
+            and state='active' and kind='quota' and resets_at is null",
     )
-    .await
+    .bind(&matching)
+    .bind(now)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// Проверка сброса удержания именованной пары Go. Реального отказа мало: нужен
@@ -1634,15 +1658,25 @@ pub(crate) async fn paid_hard_hold_active_in_tx(
             "invalid paid hold pair".into(),
         ));
     }
+    if pair.subscription == GO_SUBSCRIPTION
+        && sqlx::query_scalar::<_, bool>(
+            "select exists(select 1 from go_pi_manual_refusals where owner_id=$1 and account=$2)",
+        )
+        .bind(owner_id)
+        .bind(&pair.account)
+        .fetch_one(&mut *conn)
+        .await?
+    {
+        return Ok(true);
+    }
     type EpisodeRow = (
-        Uuid,
         String,
         Option<DateTime<Utc>>,
         DateTime<Utc>,
         Option<DateTime<Utc>>,
     );
     let episodes: Vec<EpisodeRow> = sqlx::query_as(
-        "select id, window_kind, resets_at, opened_at, last_refusal_at
+        "select window_kind, resets_at, opened_at, last_refusal_at
            from quota_episodes
           where owner_id=$1 and subscription=$2 and account=$3
             and kind='quota' and state='active'",
@@ -1664,31 +1698,21 @@ pub(crate) async fn paid_hard_hold_active_in_tx(
         let Ok(current) = current else {
             return Ok(true);
         };
-        for (episode_id, window_kind, resets_at, opened_at, last_refusal_at) in episodes {
+        for (window_kind, resets_at, opened_at, last_refusal_at) in episodes {
             let Some(window) = window_from_db(&window_kind) else {
                 return Ok(true);
             };
-            let refusal_at = last_refusal_at.unwrap_or(opened_at);
-            let proven = match resets_at {
-                Some(old_reset) => snapshot_proves_episode_reset(
-                    &current.snapshot,
-                    &current.state,
-                    window,
-                    old_reset,
-                    refusal_at,
-                ),
-                None if pair.subscription == GO_SUBSCRIPTION && last_refusal_at.is_some() => {
-                    snapshot_proves_manual_pi_recovery_in_tx(
-                        &mut *conn,
-                        episode_id,
-                        &current.snapshot,
-                        refusal_at,
-                    )
-                    .await?
-                }
-                None => false,
+            let Some(old_reset) = resets_at else {
+                return Ok(true);
             };
-            if !proven {
+            let refusal_at = last_refusal_at.unwrap_or(opened_at);
+            if !snapshot_proves_episode_reset(
+                &current.snapshot,
+                &current.state,
+                window,
+                old_reset,
+                refusal_at,
+            ) {
                 return Ok(true);
             }
         }

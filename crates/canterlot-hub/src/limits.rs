@@ -1515,7 +1515,7 @@ async fn apply_pair_limit_reached_in_tx(
     } else if legacy_binding.is_none()
         && let Some(episode) = &episode
     {
-        crate::quota_lifecycle::clear_manual_pi_refusal_in_tx(&mut *conn, episode.id).await?;
+        crate::quota_lifecycle::detach_manual_pi_episode_in_tx(&mut *conn, episode.id).await?;
     }
     let (crunch, _harness): (bool, String) =
         sqlx::query_as("select crunch_enabled,harness from conversations where id=$1")
