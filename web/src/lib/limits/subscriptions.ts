@@ -25,6 +25,7 @@ import { fmt } from '#lib/format/ru.js';
 import type { LimitDisplay, Subscription, WindowId } from './api.js';
 import { orderedSubscriptions } from './display.js';
 import { directPollStale, directPollView, type PairPoll } from './direct.js';
+import { goSubscription, pendingPairText, type GoSubscriptionView } from './goSubscription.js';
 import { displayName, subscriptionPlan } from './names.js';
 import {
   catalogWarnings,
@@ -112,6 +113,8 @@ export interface Pair {
   updatedAt: number;
   /** Прямой опрос OpenCode Go; `null` у прежнего канала и без именованных профилей. */
   poll: PairPoll | null;
+  subscription?: GoSubscriptionView | null;
+  reloadMessage?: string;
 }
 
 export interface Summary {
@@ -152,7 +155,8 @@ const urgency = (a: Note, b: Note) => NOTE_RANK[a.kind] - NOTE_RANK[b.kind] || a
 function windowViews(subscription: Subscription, row: ProviderLimits | null, now: number, cfg: LimitThresholds): WindowView[] {
   const view = row ? limitView(row, now, cfg) : null;
   return WINDOW_IDS.flatMap((id) => {
-    const listed = subscription.windows.includes(id);
+    if (row?.subscription && id === 'weekly_fable') return [];
+    const listed = Boolean(row?.subscription) || subscription.windows.includes(id);
     const seen = view?.[METER[id]] ?? null;
     if (!listed && !seen?.known) return [];
     const meter: MeterView = seen ?? {
@@ -209,7 +213,7 @@ function notesOf(pair: Pair, row: ProviderLimits | null, input: OverviewInput): 
     const raw = row?.[item.id]?.forecast?.exhausts_at;
     notes.push(note('forecast', forecast.text, item.tone === 'danger' ? 'danger' : 'warning', raw ? Date.parse(raw) : now));
   }
-  if (!row) return notes.sort(urgency);
+  if (!row || pair.subscription || row.pairReload) return notes.sort(urgency);
   if (display.notes.login.enabled) {
     for (const login of logins(row)) {
       if (login.at - now > display.notes.login.days * DAY_MS) continue;
@@ -261,7 +265,7 @@ function pairWarnings(pair: Pair, row: ProviderLimits | null, input: OverviewInp
   return warnings;
 }
 
-function summaryOf(main: Pair[], note: Note | null): Summary | null {
+function summaryOf(main: Pair[], note: Note | null, partial: boolean): Summary | null {
   if (note) return { text: note.text, tone: note.tone };
   // Сначала тревожные, затем с меньшим остатком и близким сбросом.
   const closest = main.toSorted((a, b) =>
@@ -271,7 +275,7 @@ function summaryOf(main: Pair[], note: Note | null): Summary | null {
   if (!closest) return null;
   const { meter } = closest.tight!;
   const reset = meter.resetShort;
-  if (closest.tone !== 'normal') {
+  if (partial || closest.tone !== 'normal') {
     return { text: `${closest.name}: осталось ${meter.text}${reset ? ` · сброс через ${reset}` : ''}`, tone: closest.tone };
   }
   return { text: `Лимиты в норме · ближе всех ${closest.name}${reset ? `, сброс через ${reset}` : ''}`, tone: 'normal' };
@@ -308,13 +312,16 @@ export function buildOverview(input: OverviewInput): Overview {
       const key = limitKey(subscription.id, row?.account);
       const account = accountOf(row ?? {});
       const suffix = multi.has(subscription.id) ? ` · ${account}` : '';
-      const name = `${displayName(subscription, display.names, row?.plan)}${suffix}`;
+      const reading = row ? goSubscription(row, now) : null;
+      const hiddenReading = Boolean(reading || row?.pairReload);
+      const name = reading?.label ?? `${displayName(subscription, display.names, row?.plan)}${suffix}`;
       const windows = windowViews(subscription, row, now, thresholds);
       const tight = tightest(windows);
       const seen = windows.map((item) => item.meter.observedAt).filter((stamp) => Number.isFinite(stamp));
-      const updatedAt = seen.length ? Math.max(...seen) : 0;
+      const observedAt = reading?.observed ? Date.parse(row?.subscription?.observed_at ?? '') : 0;
+      const updatedAt = observedAt || (seen.length ? Math.max(...seen) : 0);
       if (row) rowOf.set(key, row);
-      const attachCatalog = subscription.id === 'opencode' && !catalogAttached;
+      const attachCatalog = subscription.id === 'opencode' && !reading && !catalogAttached;
       if (attachCatalog) catalogAttached = true;
       return {
         key,
@@ -328,18 +335,20 @@ export function buildOverview(input: OverviewInput): Overview {
         stale: tight === null && windows.some((item) => item.state === 'stale'),
         tight,
         tone: tight?.tone ?? 'normal',
-        reserve: row?.weekly_reserve_active ?? false,
-        estimated: row?.data_confidence === 'estimated',
+        reserve: !hiddenReading && (row?.weekly_reserve_active ?? false),
+        estimated: !hiddenReading && row?.data_confidence === 'estimated',
         status: statusBadge(subscription.id, row?.status),
         consoleStatus: subscription.id === 'opencode' ? consoleBadge(row?.status) : null,
         catalogWarnings: attachCatalog ? missingMachines : [],
         notes: [],
-        credentials: row ? accountCredentialLines(row, name, now) : [],
-        credits: row ? accountCreditEntries(row) : [],
+        credentials: row && !hiddenReading ? accountCredentialLines(row, name, now) : [],
+        credits: row && !hiddenReading ? accountCreditEntries(row) : [],
         payment: null,
         updated: updatedAt ? `обновлено ${dayClock(updatedAt, now)}` : '',
         updatedAt,
-        poll: directPollView(row?.direct, now)
+        poll: hiddenReading ? null : directPollView(row?.direct, now),
+        subscription: reading,
+        reloadMessage: row ? pendingPairText(row) : ''
       };
     });
     for (const pair of built) {
@@ -347,7 +356,7 @@ export function buildOverview(input: OverviewInput): Overview {
       pair.notes = notesOf(pair, row, input);
       for (const warning of pairWarnings(pair, row, input)) addWarning(warning);
       addWarning(consoleWarning(pair.id, statusLabel, row?.status));
-      if ((pair.poll?.failure || pair.stale
+      if ((pair.poll?.failure || pair.subscription?.failure || pair.reloadMessage || pair.stale
         || directPollStale(pair.poll, now, thresholds.stale_after_secs * 1000)) && pair.tone === 'normal') {
         pair.tone = 'warning';
       }
@@ -370,17 +379,18 @@ export function buildOverview(input: OverviewInput): Overview {
   for (const warning of catalog) addWarning(warning);
 
   const open = pairs.filter((pair) => !pair.hidden);
-  const main = open.filter((pair) => pair.hasData);
+  const main = open.filter((pair) => pair.hasData || pair.subscription || pair.reloadMessage);
+  const legacy = main.filter((pair) => pair.hasData && !pair.subscription);
   const notes = open.flatMap((pair) => pair.notes).sort(urgency);
   const shown = new Set(main.map((pair) => pair.id));
-  const note = notes[0] ?? null;
+  const note = notes.find((item) => !rowOf.get(item.key)?.subscription) ?? null;
   const updatedAt = Math.max(0, ...pairs.map((pair) => pair.updatedAt));
   return {
     pairs,
     main,
     note,
     orphanNotes: notes.filter((item) => !shown.has(item.subscription)),
-    summary: summaryOf(main, note),
+    summary: summaryOf(legacy, note, legacy.length !== main.length),
     warnings,
     updated: updatedAt ? `обновлено ${dayClock(updatedAt, now)}` : '',
     updatedAt
@@ -389,8 +399,23 @@ export function buildOverview(input: OverviewInput): Overview {
 
 /** Два окна карточки: первые по порядку, самое тесное среди них всегда. */
 export function cardWindows(pair: Pair): WindowView[] {
+  if (pair.subscription) return pair.windows;
   const present = pair.windows.filter((item) => item.state === 'live' || item.state === 'stale');
   const picked = present.slice(0, 2);
   if (pair.tight && !picked.some((item) => item.id === pair.tight!.id)) picked.splice(picked.length - 1, 1, pair.tight);
   return picked;
+}
+
+/** Пары и предупреждения для листа, который открыт с главного экрана. */
+export function limitsSheet(view: Overview, open: string) {
+  const single = open !== 'all';
+  const pairs = single ? view.pairs.filter((pair) => pair.key === open) : view.pairs;
+  const target = single ? pairs[0] : undefined;
+  const warnings = single ? view.warnings.filter((warning) => warning.pairKey === open
+    || (!warning.pairKey && warning.subscription === target?.id
+      && (warning.kind !== 'catalog' || (!target?.subscription && !target?.reloadMessage)))) : view.warnings;
+  return { single, pairs, warnings,
+    updated: single ? target?.updated ?? '' : view.updated,
+    updatedAt: single ? target?.updatedAt ?? 0 : view.updatedAt,
+  };
 }

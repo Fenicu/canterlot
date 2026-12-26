@@ -2,6 +2,7 @@
   import { onDestroy } from 'svelte';
   import { resolve } from '$app/paths';
   import Sheet from '#lib/ui/Sheet.svelte';
+  import GoSubscriptionInfo from './GoSubscriptionInfo.svelte';
   import Gauge from '#lib/ui/Gauge.svelte';
   import IconButton from '#lib/ui/IconButton.svelte';
   import { LimitsRefresh } from '#lib/stores/limitsRefresh.svelte.js';
@@ -88,6 +89,8 @@
           {/each}
         </div>
       {/if}
+      {#if pair.subscription}<div class="block"><GoSubscriptionInfo details={pair.subscription} /></div>
+      {:else if pair.reloadMessage}<p class="block line" data-tone="warning">{pair.reloadMessage}</p>{/if}
       {#if pair.poll}
         <div class="block poll" data-poll>
           <p class="poll-line">Опрашивает: {pair.poll.poller ?? 'не назначен'}</p>
@@ -101,13 +104,15 @@
       {/if}
       {#each pair.windows as window (window.id)}
         <div class="block" data-window={window.id} data-state={window.state} data-tone={window.tone}>
-          <div class="row"><span>{window.label}{#if window.meter.limited}<span class="limited" data-window-status="rate_limited">&#32;· ограничено</span>{/if}</span><b>{value(window)}</b></div>
+          <div class="row"><span>{window.label}{#if window.meter.limited}<span class="limited" data-window-status="rate_limited">&#32;· ограничено</span>{/if}</span><b>{value(window)}{#if pair.subscription && window.state === 'stale'} · устарело{/if}</b></div>
           {#if window.state === 'live' || window.state === 'stale'}
             <span class="gauge"><Gauge value={window.meter.fill} tone={window.tone} quiet dim={window.state === 'stale'} label="{pair.name}, {window.label}" /></span>
           {/if}
-          {#if window.meter.reset || window.meter.forecast}
+          {#if (pair.subscription ? window.meter.resetLong : window.meter.reset) || window.meter.forecast}
             <p class="meta">
-              {#if window.meter.reset}<span title={fmt.fullStamp(window.meter.resetAt)}>{resetPhrase(window.meter.reset)}</span>{/if}
+              {#if pair.subscription && window.meter.resetLong}
+                <time datetime={new Date(window.meter.resetAt).toISOString()}>{window.meter.resetLong}</time>
+              {:else if window.meter.reset}<span title={fmt.fullStamp(window.meter.resetAt)}>{resetPhrase(window.meter.reset)}</span>{/if}
               {#if window.meter.forecast}<span class="forecast" data-before={window.meter.forecast.before || undefined}>{window.meter.forecast.text} · {window.meter.forecast.pace}</span>{/if}
             </p>
           {/if}

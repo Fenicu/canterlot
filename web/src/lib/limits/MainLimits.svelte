@@ -9,7 +9,7 @@
   import type SubscriptionSheet from './SubscriptionSheet.svelte';
   import { loadLazy } from '#lib/pwa/lazy.js';
   import { limitDisplay, loadLimitDisplay } from './store.svelte.js';
-  import { buildOverview } from './subscriptions.js';
+  import { buildOverview, limitsSheet } from './subscriptions.js';
   import type { MachineCatalogSource } from './warnings.js';
 
   let {
@@ -38,14 +38,10 @@
     now,
     machines
   }));
+  const detailed = $derived(view.main.filter((pair) => pair.subscription || pair.reloadMessage));
+  const legacy = $derived(view.main.filter((pair) => !pair.subscription && !pair.reloadMessage));
   const kind = $derived(limitDisplay.display.view);
-  const sheetPairs = $derived(open === 'all' ? view.pairs : view.pairs.filter((pair) => pair.key === open));
-  const sheetWarnings = $derived(
-    open === 'all'
-      ? view.warnings
-      : view.warnings.filter((warning) => warning.pairKey === open
-        || (!warning.pairKey && warning.subscription === sheetPairs[0]?.id))
-  );
+  const sheet = $derived(limitsSheet(view, open));
   function show(key: string) {
     open = key;
     if (!Sheet) void loadLazy(() => import('./SubscriptionSheet.svelte'), (value) => { Sheet = value; });
@@ -61,14 +57,17 @@
   {#if view.warnings.length}
     <LimitsWarnings warnings={view.warnings} onopen={() => show('all')} />
   {/if}
+  {#if kind !== 'cards' && detailed.length}
+    <LimitsCards pairs={detailed} orphans={[]} onopen={show} />
+  {/if}
   {#if kind === 'line'}
-    {#if view.summary}<LimitsLine pairs={view.main} summary={view.summary} onopen={() => show('all')} />{/if}
+    {#if view.summary}<LimitsLine pairs={legacy} summary={view.summary} onopen={() => show('all')} />{/if}
   {:else if kind === 'cards'}
     {#if view.main.length || view.orphanNotes.length}<LimitsCards pairs={view.main} orphans={view.orphanNotes.slice(0, 1)} onopen={show} />{/if}
-  {:else if view.main.length || view.note || view.warnings.length}
-    <LimitsIcons pairs={view.main} note={view.note} onopen={show} />
+  {:else if legacy.length || view.note || view.warnings.length}
+    <LimitsIcons pairs={legacy} note={view.note} onopen={show} />
   {/if}
-  {#if open && Sheet && (sheetPairs.length || sheetWarnings.length)}
-    <Sheet pairs={sheetPairs} warnings={sheetWarnings} single={open !== 'all'} updated={view.updated} updatedAt={view.updatedAt} onclose={() => { open = ''; }} />
+  {#if open && Sheet && (sheet.pairs.length || sheet.warnings.length)}
+    <Sheet {...sheet} onclose={() => { open = ''; }} />
   {/if}
 {/if}

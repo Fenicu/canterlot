@@ -25,7 +25,8 @@ export function criticalLimit(
 ): CriticalLimit | null {
 	let worst: { name: string; meter: MeterView } | null = null;
 	for (const entry of providers) {
-		if (entry.provider !== provider) continue;
+		// Шапка знает провайдера сессии, но не имя её подписки Go.
+		if (entry.provider !== provider || entry.subscription) continue;
 		const view = limitView(entry, now, cfg);
 		const windows = [
 			['five', view.five],
