@@ -1158,6 +1158,7 @@ pub struct Worker {
     /// Выпускные рубильники: в бою всегда [`ReleaseGates::RELEASE`].
     release: ReleaseGates,
     config: WorkerConfig,
+    config_path: Option<PathBuf>,
     store: StoreThread,
     state: watch::Sender<SessionState>,
     runtime_dir: Option<PathBuf>,
@@ -1472,6 +1473,11 @@ fn scan_dead_journal(dir: &Path) -> Result<Option<DeadJournal>, canterlot_journa
 }
 
 impl Worker {
+    pub fn with_config_path(mut self, path: PathBuf) -> Self {
+        self.config_path = Some(path);
+        self
+    }
+
     pub fn new(config: WorkerConfig, store: WorkerStore) -> Worker {
         let profiles = crate::go_profiles::GoProfiles::new(config.data_dir.clone());
         let factory: go_poll::NamedGoPollPollerFactory = std::sync::Arc::new(move || {
@@ -1632,6 +1638,7 @@ impl Worker {
             }
         });
         Self {
+            config_path: None,
             runners,
             watchdog: std::sync::Arc::new(watchdog),
             systemd_watchdog: crate::watchdog::SystemdWatchdog::from_env(),
@@ -2038,6 +2045,10 @@ impl Worker {
             sender,
             self.config.attachments.clone(),
             runtime_dir.clone(),
+        );
+        manager.set_native_config(
+            std::sync::Arc::new(self.config.clone()),
+            self.config_path.clone(),
         );
         manager.set_usage_only_sources(self.config.usage_only_sources());
         if runtime_allowed {
@@ -3069,7 +3080,7 @@ impl Worker {
                 .manager
                 .as_ref()
                 .unwrap()
-                .activate_local_native_go(self.config.clone(), self.release)
+                .activate_local_native_go(self.release)
                 .await
             {
                 Ok(authorization) => authorization,
@@ -3267,11 +3278,11 @@ impl Worker {
                 .any(|cap| cap == CAPABILITY_GO_NATIVE_EXECUTION_V1),
             &accepted.capabilities,
         );
-        let _native_hub_link = self
+        let native_hub_link = self
             .manager
             .as_ref()
             .unwrap()
-            .native_hub_link(native_go_enabled);
+            .native_hub_link(native_go_authorization.filter(|_| native_go_enabled));
         let native_enabled = self.release.go_declarations()
             && !self.config.go_profiles.is_empty()
             && hello
@@ -3783,7 +3794,11 @@ impl Worker {
             .await?
             .into_iter()
             .filter(|command| {
-                exec_enabled || matches!(command.kind, Some(command::Kind::StartExecution(_)))
+                if canterlot_proto::go_native_execution::is_native_command(command) {
+                    native_go_enabled
+                } else {
+                    exec_enabled || matches!(command.kind, Some(command::Kind::StartExecution(_)))
+                }
             })
             .collect();
         loop {
@@ -4240,20 +4255,29 @@ impl Worker {
                 } else if execution_operation.is_none()
                     && named_go_outcomes.len() < 32
                     && native_go_outcomes.len() < 32
-                    && let Some(command) = replay.pop_front().or_else(|| commands.pop_front())
+                    && let Some((command, replayed)) = replay
+                        .pop_front()
+                        .map(|command| (command, true))
+                        .or_else(|| commands.pop_front().map(|command| (command, false)))
                 {
+                    let native_dispatch = native_hub_link.dispatch.clone();
                     operation = Some(Box::pin(self.store.call(move |slot| {
                         let store = store_mut(slot)?;
                         let accept =
                             if canterlot_proto::go_native_execution::is_native_command(&command) {
-                                match native_go_authorization {
-                                    Some(authorization) if native_go_enabled => store
-                                        .accept_native_command_authorized(
-                                            &command,
-                                            authorization,
-                                            pilot,
-                                        )?,
-                                    _ => store.accept_native_command(&command, false)?,
+                                if replayed {
+                                    Accept::Duplicate
+                                } else {
+                                    match native_dispatch {
+                                        Some(dispatch) if dispatch.is_live() => store
+                                            .accept_native_command_authorized(
+                                                &command,
+                                                dispatch.admission,
+                                                pilot,
+                                            )?,
+                                        Some(_) => return Err(WorkerError::Transport),
+                                        None => store.accept_native_command(&command, false)?,
+                                    }
                                 }
                             } else if crate::go_execution::named_kind(&command).is_some() {
                                 match named_go_authorization {
@@ -4264,7 +4288,7 @@ impl Worker {
                             } else {
                                 store.accept_command_with_pilot(&command, pilot)?
                             };
-                        Ok(StoreReply::Command(Box::new(command), accept))
+                        Ok(StoreReply::Command(Box::new(command), accept, replayed))
                     })));
                 }
             }
@@ -4676,18 +4700,36 @@ impl Worker {
                 result = async { operation.as_mut().unwrap().await }, if operation.is_some() => {
                     operation = None;
                     match result? {
-                        StoreReply::Command(command, accept) => {
+                        StoreReply::Command(command, accept, replayed) => {
                             dirty |= matches!(accept, Accept::Stored { .. } | Accept::Redelivered { .. } | Accept::Rejected { .. });
                             let native = canterlot_proto::go_native_execution::is_native_command(&command);
-                            if native && native_go_enabled
+                            if native && native_go_enabled && !replayed
                                 && let Some(message) = native_go_outcome_message(
                                     &accept, &command, &accepted.restore_generation, connection_id,
                                 )
                             {
                                 native_go_outcomes.push_back(message);
                             }
+                            if native {
+                                if let Some(dispatch) = native_hub_link.dispatch.clone()
+                                    && (replayed || matches!(accept, Accept::Stored { .. } | Accept::Redelivered { .. }))
+                                {
+                                    #[cfg(test)]
+                                    let gate = self.command_gate.clone();
+                                    execution_operation = Some(Box::pin(async move {
+                                        #[cfg(test)]
+                                        if let Some(gate) = gate {
+                                            gate.notified().await;
+                                        }
+                                        manager.route_durable_native(*command, dispatch).await
+                                            .map_err(|_| WorkerError::Execution)?;
+                                        Ok(None)
+                                    }));
+                                }
+                                continue;
+                            }
                             // Без exec_v1 сохраняется протокол воркеров 1.2a.
-                            if exec_enabled || (native && native_go_enabled) || matches!(command.kind, Some(command::Kind::StartExecution(_))) {
+                            if exec_enabled || matches!(command.kind, Some(command::Kind::StartExecution(_))) {
                                 // Только для тестов: пауза перед передачей команды
                                 // исполнению; цикл сеанса при этом продолжает работу.
                                 #[cfg(test)]
@@ -5007,7 +5049,7 @@ impl Worker {
 }
 
 enum StoreReply {
-    Command(Box<Command>, Accept),
+    Command(Box<Command>, Accept, bool),
     Ack(u64),
     Batch(u64, Option<Box<(ControlUp, u64)>>, bool),
 }

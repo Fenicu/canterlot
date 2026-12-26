@@ -177,6 +177,16 @@ pub(crate) fn valid_go_steer_effective(
     settings_model.is_none_or(str::is_empty)
 }
 
+pub(crate) fn native_command_binding(command: &Command) -> Option<&GoNativeExecutionBinding> {
+    match command.kind.as_ref()? {
+        command::Kind::GoNativeStart(operation) => operation.binding.as_ref(),
+        command::Kind::GoNativeInput(operation) => operation.binding.as_ref(),
+        command::Kind::GoNativeSteer(operation) => operation.binding.as_ref(),
+        command::Kind::GoNativeCompact(operation) => operation.binding.as_ref(),
+        _ => None,
+    }
+}
+
 /// Безопасный короткий отказ локальной границы нативного исполнения.
 /// Варианты не несут путей, секретов, сырых ошибок и диагностики входа.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,6 +203,8 @@ pub(crate) enum LocalNativeBindingError {
     SourceRejected,
     Busy,
     LockUnavailable,
+    WorkdirNotAllowed,
+    WorkdirNotCanonical,
 }
 
 impl LocalNativeBindingError {
@@ -210,6 +222,8 @@ impl LocalNativeBindingError {
             Self::SourceRejected => "local_native_source_rejected",
             Self::Busy => "local_native_busy",
             Self::LockUnavailable => "local_native_lock_unavailable",
+            Self::WorkdirNotAllowed => "workdir_not_allowed",
+            Self::WorkdirNotCanonical => "workdir_not_canonical",
         }
     }
 }

@@ -65,6 +65,7 @@ const MAX_ACTOR_RESTARTS: u32 = 3;
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum Msg {
     Command(Command),
+    NativeCommand(Command, super::NativeDispatch),
     SjAck(u64),
     Replay(u64),
     AttachmentProgress {
@@ -138,6 +139,12 @@ impl Drop for FetchTask {
     }
 }
 
+pub(super) struct NativeSpawn {
+    pub spec: crate::supervisor::NativeGoSpec,
+    pub binding: canterlot_proto::worker::v1::GoNativeExecutionBinding,
+    pub dispatch: super::NativeDispatch,
+}
+
 pub(super) struct SpawnRequest {
     pub command: Command,
     pub start: StartExecution,
@@ -147,6 +154,7 @@ pub(super) struct SpawnRequest {
     pub conversation_id: Uuid,
     /// Неизменяемая именованная привязка Go; `None` — прежний путь запуска.
     pub named: Option<GoExecutionBinding>,
+    pub native: Option<NativeSpawn>,
 }
 
 pub(super) enum Start {
@@ -951,7 +959,7 @@ pub(super) struct Validated {
     pub source: Option<PathBuf>,
 }
 
-fn under_roots(roots: &[PathBuf], path: &Path) -> Option<PathBuf> {
+pub(super) fn under_roots(roots: &[PathBuf], path: &Path) -> Option<PathBuf> {
     let path = fs::canonicalize(path).ok()?;
     roots
         .iter()
@@ -990,7 +998,25 @@ pub(super) async fn validate(
     start: &StartExecution,
     conversation_id: Uuid,
 ) -> Result<Result<Validated, &'static str>, ExecError> {
-    if !shared.enabled.load(Ordering::Relaxed) {
+    validate_with_roots(
+        shared,
+        command,
+        start,
+        conversation_id,
+        &shared.config.allowed_workdir_roots,
+    )
+    .await
+}
+
+pub(super) async fn validate_with_roots(
+    shared: &Shared,
+    command: &Command,
+    start: &StartExecution,
+    conversation_id: Uuid,
+    roots: &[PathBuf],
+) -> Result<Result<Validated, &'static str>, ExecError> {
+    let native = canterlot_proto::go_native_execution::is_native_command(command);
+    if !native && !shared.enabled.load(Ordering::Relaxed) {
         return Ok(Err("hub_capability_missing"));
     }
     if !adapter::known_harness(&start.harness)
@@ -1029,7 +1055,7 @@ pub(super) async fn validate(
         return Ok(Err(reason));
     }
     let workdir = start.workdir.clone();
-    let roots = shared.config.allowed_workdir_roots.clone();
+    let roots = roots.to_vec();
     let source = start
         .worktree
         .as_ref()
@@ -1327,6 +1353,35 @@ pub(super) async fn reject(
 /// Сопровождение этого исполнения не объявило нужную возможность IPC.
 const CAPABILITY_MISSING: &str = "capability_missing";
 
+pub(super) async fn reject_pending_native(
+    shared: &Shared,
+    command: &Command,
+    dispatch: &super::NativeDispatch,
+    reason: &str,
+) -> Result<(), ExecError> {
+    let command = command.clone();
+    let dispatch = dispatch.clone();
+    let reason = canterlot_proto::go_native_execution::normalize_native_rejection_reason(reason);
+    shared
+        .store
+        .call(move |slot| {
+            let store = open(slot)?;
+            if dispatch.is_live()
+                && store.native_dispatch_allowed(&command, dispatch.admission)?
+                && !store.native_handoff_reserved(&command.command_id, command.dispatch_attempt)
+            {
+                store.append_cj_fact(Body::CommandRejected(CommandRejected {
+                    command_id: command.command_id.clone(),
+                    dispatch_attempt: command.dispatch_attempt,
+                    reason: reason.into(),
+                }))?;
+            }
+            Ok(())
+        })
+        .await?;
+    Ok(())
+}
+
 pub(super) async fn reject_invalid(shared: &Shared, command: &Command) -> Result<(), ExecError> {
     reject(shared, command, "unsupported_command").await
 }
@@ -1352,6 +1407,11 @@ fn compaction_status(command: &Command, state: CompactionState) -> Body {
         dispatch_attempt: command.dispatch_attempt,
         state: state.into(),
     })
+}
+
+fn native_key(command: &Command) -> Result<(Uuid, u32), ExecError> {
+    let id = Uuid::parse_str(&command.command_id).map_err(|_| ExecError::InvalidCommand)?;
+    Ok((id, command.dispatch_attempt))
 }
 
 fn terminal_self(command: &Command) -> Vec<(String, u32)> {
@@ -1852,6 +1912,9 @@ pub(super) struct Actor {
     attachment_epoch: u64,
     /// Именованная привязка Go этого исполнения; у прежних исполнений нет.
     go_binding: Option<GoExecutionBinding>,
+    native_binding: Option<canterlot_proto::worker::v1::GoNativeExecutionBinding>,
+    native_frames: HashMap<(Uuid, u32), (down::Msg, Option<u64>)>,
+    native_fetch_dispatch: HashMap<(Uuid, u32), super::NativeDispatch>,
 }
 
 impl Actor {
@@ -1906,6 +1969,9 @@ impl Actor {
             pending_catalogs: HashMap::new(),
             attachment_epoch,
             go_binding: None,
+            native_binding: None,
+            native_frames: HashMap::new(),
+            native_fetch_dispatch: HashMap::new(),
         }
     }
 
@@ -2062,9 +2128,9 @@ impl Actor {
             let execution = id.to_string();
             for command in commands {
                 if command.execution_id == execution
-                    && !super::waits_for_native_handshake(&self.shared, &command)
+                    && let Some(message) = self.shared.execution_replay_message(command)
                 {
-                    let _ = sender.send(Msg::Command(command));
+                    let _ = sender.send(message);
                 }
             }
         }
@@ -2115,6 +2181,7 @@ impl Actor {
                 self.cli_started = record.cli_pid != 0;
                 self.start_cli_sent = self.cli_started;
                 self.go_binding = record.go_binding.clone();
+                self.native_binding = record.go_native_binding.clone();
                 self.relink(linked);
             }
         }
@@ -2142,6 +2209,7 @@ impl Actor {
             caps.remove(IPC_CAP_SESSION_CATALOG_CODEX_V1);
             caps.remove(IPC_CAP_SESSION_CATALOG_PI_V1);
             caps.remove(IPC_CAP_SESSION_CATALOG_OPENCODE_V1);
+            caps.remove(IPC_CAP_GO_NATIVE_EXECUTION_V1);
             tracing::info!(
                 execution_id = %self.id,
                 kind = "supervisor_ipc_legacy",
@@ -2199,8 +2267,10 @@ impl Actor {
             source,
             conversation_id,
             named,
+            native,
         } = request;
         self.go_binding = named.clone();
+        self.native_binding = native.as_ref().map(|native| native.binding.clone());
         self.start_command = Some(command.clone());
         self.start = Some(start.clone());
         self.validated_source = source.clone();
@@ -2279,8 +2349,9 @@ impl Actor {
             .map(|delegation| delegation.names.clone())
             .unwrap_or_else(|| self.shared.config.delegate_mcp_servers.clone());
         let usage_only_go_sources = self.shared.usage_only_sources();
+        let native_spec = native.as_ref().map(|native| native.spec.clone());
         let prepared = tokio::task::spawn_blocking(move || {
-            let spec = supervisor_spec_toml(&SupervisorSpecParams {
+            let params = SupervisorSpecParams {
                 execution_id: id,
                 generation,
                 conversation_id,
@@ -2294,7 +2365,11 @@ impl Actor {
                 pi: adapters.pi,
                 delegate_mcp_servers: &delegate_mcp_servers,
                 usage_only_go_sources: usage_only_go_sources.as_ref(),
-            })?;
+            };
+            let spec = match native_spec {
+                Some(native) => super::supervisor_spec_toml_with_native_go(&params, &native)?,
+                None => supervisor_spec_toml(&params)?,
+            };
             let prepared = spawn::prepare(&data_dir, id, runtime_dir.as_deref(), &spec)?;
             fs::File::open(prepared.dir.join("spec.toml"))?.sync_all()?;
             Ok::<_, ExecError>(prepared)
@@ -2338,16 +2413,38 @@ impl Actor {
             phase: OwnershipPhase::Spawning as i32,
             native_conversation_id: start.native_conversation_id.clone(),
             go_binding: named.clone(),
+            go_native_binding: self.native_binding.clone(),
             ..Default::default()
         };
         let issuance_guard = self.shared.issuance.clone().read_owned().await;
-        self.shared
+        let native_dispatch = native.as_ref().map(|native| native.dispatch.clone());
+        let checked_start = command.clone();
+        let owned = self
+            .shared
             .store
             .call(move |store| {
-                open(store)?.ownership_mut()?.append(record)?;
-                Ok(())
+                let store = open(store)?;
+                if let Some(dispatch) = native_dispatch {
+                    if !dispatch.is_live()
+                        || !store.native_dispatch_allowed(&checked_start, dispatch.admission)?
+                    {
+                        return Ok(false);
+                    }
+                    store.append_native_ownership_authorized(record, dispatch.admission)?;
+                } else {
+                    store.ownership_mut()?.append(record)?;
+                }
+                Ok(true)
             })
             .await?;
+        if !owned {
+            self.shared
+                .infos
+                .lock()
+                .expect("infos lock")
+                .remove(&self.id);
+            return Ok(false);
+        }
         // Сопровождение идёт из того же бинарника, что воркер; детям для аренды отдаётся
         // путь, который переживёт выкатку (`current/bin`, если воркер запущен по нему).
         let (exe, worker_bin) = match &self.shared.config.supervisor_exe {
@@ -2440,6 +2537,9 @@ impl Actor {
         self.drain_mailbox();
         if self.stop_pending() {
             self.mark_start_terminal().await?;
+        } else if let Some(native) = native {
+            self.send_native_start(command, start, &workdir, native.dispatch)
+                .await?;
         } else if named.is_some() {
             self.send_go_start(&command, &start, &workdir).await?;
         } else {
@@ -2605,6 +2705,9 @@ impl Actor {
 
     async fn mark_start_terminal(&mut self) -> Result<(), ExecError> {
         if let Some(start) = self.start_command.take() {
+            if let Ok(key) = native_key(&start) {
+                self.native_frames.remove(&key);
+            }
             self.shared
                 .cj(vec![], vec![(start.command_id, start.dispatch_attempt)])
                 .await?;
@@ -2737,8 +2840,7 @@ impl Actor {
                 self.pending.extend(
                     stored
                         .into_iter()
-                        .filter(|command| !super::waits_for_native_handshake(&self.shared, command))
-                        .map(Msg::Command),
+                        .filter_map(|command| self.shared.execution_replay_message(command)),
                 );
                 let waiting: Vec<Command> = self.waiting.drain(..).collect();
                 self.pending.extend(waiting.into_iter().map(Msg::Command));
@@ -3025,6 +3127,9 @@ impl Actor {
                 Ok(())
             }
             Msg::Command(command) => self.on_command(command).await,
+            Msg::NativeCommand(command, dispatch) => {
+                self.on_native_command(command, dispatch).await
+            }
             Msg::SjAck(up_to) => self.on_ack(up_to).await,
             Msg::Replay(committed) => {
                 self.outbox.clear();
@@ -3123,6 +3228,14 @@ impl Actor {
                     if !lost::go_operation(&fetch.command) {
                         defer_unhanded(&self.shared, &fetch.command).await?;
                     }
+                    return Ok(());
+                }
+                if self
+                    .native_fetch_dispatch
+                    .get(&key)
+                    .is_some_and(|dispatch| !dispatch.is_live())
+                {
+                    self.native_fetch_dispatch.remove(&key);
                     return Ok(());
                 }
                 match files {
@@ -3330,6 +3443,15 @@ impl Actor {
     }
 
     async fn on_deliver_ack(&mut self, ack: DeliverAck) -> Result<(), ExecError> {
+        if self.native_binding.is_some()
+            && matches!(
+                ack.result.as_str(),
+                "generation_mismatch" | "execution_stopped" | "execution_closed" | "invalid"
+            )
+            && let Ok(id) = Uuid::parse_str(&ack.command_id)
+        {
+            self.native_frames.remove(&(id, ack.dispatch_attempt));
+        }
         let terminal = vec![(ack.command_id.clone(), ack.dispatch_attempt)];
         let fact = match ack.result.as_str() {
             "generation_mismatch" | "execution_stopped" | "execution_closed" => {
@@ -3429,6 +3551,11 @@ impl Actor {
         }
         let last = self.last_seq;
         self.shared.with_info(self.id, |info| info.last_seq = last);
+        for (command_id, attempt) in &relayed.terminal {
+            if let Ok(id) = Uuid::parse_str(command_id) {
+                self.native_frames.remove(&(id, *attempt));
+            }
+        }
         relayed.store(&self.shared, self.id).await?;
         if let Some(journal_id) = self.journal_id {
             self.outbox.push_back(SjRelay {
@@ -3437,6 +3564,314 @@ impl Actor {
             });
         }
         Ok(())
+    }
+
+    async fn check_native_dispatch(
+        &self,
+        command: &Command,
+        dispatch: &super::NativeDispatch,
+    ) -> Result<bool, ExecError> {
+        use canterlot_proto::go_native_execution as native;
+
+        if !self
+            .shared
+            .native_receipt_current(command, dispatch)
+            .await?
+        {
+            return Ok(false);
+        }
+        let binding = crate::go_execution::native_command_binding(command);
+        let reason =
+            if !self.ipc_caps.contains(IPC_CAP_GO_NATIVE_EXECUTION_V1) {
+                Some(CAPABILITY_MISSING)
+            } else if command.execution_id != self.id.to_string()
+                || command.execution_generation != self.generation
+            {
+                Some("generation_mismatch")
+            } else if !native::valid_command(command) {
+                Some("unsupported_command")
+            } else if !binding.zip(self.native_binding.as_ref()).is_some_and(
+                |(incoming, approved)| native::same_native_execution_identity(approved, incoming),
+            ) {
+                Some("local_native_binding_invalid")
+            } else {
+                None
+            };
+        if let Some(reason) = reason {
+            if dispatch.is_live() {
+                reject_pending_native(&self.shared, command, dispatch, reason).await?;
+            }
+            return Ok(false);
+        }
+        let checked = self.shared.verify_native_profile(command).await?;
+        if !dispatch.is_live() {
+            return Ok(false);
+        }
+        if let Err(error) = checked {
+            if error != crate::go_execution::LocalNativeBindingError::Busy {
+                reject_pending_native(&self.shared, command, dispatch, error.code()).await?;
+            }
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    async fn on_native_command(
+        &mut self,
+        command: Command,
+        dispatch: super::NativeDispatch,
+    ) -> Result<(), ExecError> {
+        if !dispatch.is_live() {
+            return Ok(());
+        }
+        if self.finished || self.journal_closed {
+            return answer_without_execution(&self.shared, &command).await;
+        }
+        if self.link.is_none() || !self.check_native_dispatch(&command, &dispatch).await? {
+            return Ok(());
+        }
+        let key = native_key(&command)?;
+        if let Some((frame, epoch)) = self.native_frames.get(&key).cloned() {
+            if epoch != Some(self.attachment_epoch) {
+                self.send_native_frame(&dispatch, &command, key, frame)
+                    .await?;
+            }
+            return Ok(());
+        }
+        let conversation = self
+            .shared
+            .infos
+            .lock()
+            .expect("infos lock")
+            .get(&self.id)
+            .map(|info| info.conversation_id.to_string());
+        match command.kind.clone() {
+            Some(Kind::GoNativeStart(operation)) => {
+                if self.native_binding != operation.binding {
+                    return reject_pending_native(
+                        &self.shared,
+                        &command,
+                        &dispatch,
+                        "unsupported_command",
+                    )
+                    .await;
+                }
+                if self.cli_started {
+                    return self.shared.cj(vec![], terminal_self(&command)).await;
+                }
+                let Some(start) = operation.start else {
+                    return Ok(());
+                };
+                if conversation.as_ref() != Some(&start.conversation_id)
+                    || self
+                        .start_command
+                        .as_ref()
+                        .is_some_and(|known| known != &command)
+                {
+                    return reject_pending_native(
+                        &self.shared,
+                        &command,
+                        &dispatch,
+                        "unsupported_command",
+                    )
+                    .await;
+                }
+                self.start_command = Some(command.clone());
+                let workdir = PathBuf::from(&start.workdir);
+                self.send_native_start(command, start, &workdir, dispatch)
+                    .await?;
+            }
+            Some(Kind::GoNativeInput(operation)) => {
+                let Some(input) = operation.input else {
+                    return Ok(());
+                };
+                if !self.cli_started || conversation.as_ref() != Some(&input.conversation_id) {
+                    return reject_pending_native(
+                        &self.shared,
+                        &command,
+                        &dispatch,
+                        "execution_closed",
+                    )
+                    .await;
+                }
+                self.deliver_native_input(command, input.content, key, dispatch)
+                    .await?;
+            }
+            Some(Kind::GoNativeSteer(operation)) => {
+                let Some(steer) = operation.steer else {
+                    return Ok(());
+                };
+                if !self.cli_started || conversation.as_ref() != Some(&steer.conversation_id) {
+                    return reject_pending_native(
+                        &self.shared,
+                        &command,
+                        &dispatch,
+                        "execution_closed",
+                    )
+                    .await;
+                }
+                self.deliver_native_input(command, steer.content, key, dispatch)
+                    .await?;
+            }
+            Some(Kind::GoNativeCompact(operation)) => {
+                if !self.cli_started {
+                    return reject_pending_native(
+                        &self.shared,
+                        &command,
+                        &dispatch,
+                        "execution_closed",
+                    )
+                    .await;
+                }
+                let frame = canterlot_proto::worker::ipc::GoNativeCompact {
+                    binding: operation.binding,
+                    compact: Some(CompactRequest {
+                        command_id: command.command_id.clone(),
+                        dispatch_attempt: command.dispatch_attempt,
+                    }),
+                    command: Some(command.clone()),
+                };
+                if !canterlot_proto::go_native_execution::valid_ipc_compact(&frame) {
+                    return reject_pending_native(
+                        &self.shared,
+                        &command,
+                        &dispatch,
+                        "unsupported_command",
+                    )
+                    .await;
+                }
+                self.send_native_frame(&dispatch, &command, key, down::Msg::GoNativeCompact(frame))
+                    .await?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    async fn send_native_start(
+        &mut self,
+        command: Command,
+        start: StartExecution,
+        workdir: &Path,
+        dispatch: super::NativeDispatch,
+    ) -> Result<(), ExecError> {
+        if !self.check_native_dispatch(&command, &dispatch).await? {
+            return Ok(());
+        }
+        let frame = canterlot_proto::worker::ipc::GoNativeStart {
+            binding: self.native_binding.clone(),
+            start: Some(self.start_cli_message(&start, workdir)),
+            command: Some(command.clone()),
+        };
+        if !canterlot_proto::go_native_execution::valid_ipc_start(&frame) {
+            return reject_pending_native(&self.shared, &command, &dispatch, "unsupported_command")
+                .await;
+        }
+        self.start_cli_sent = self
+            .send_native_frame(
+                &dispatch,
+                &command,
+                native_key(&command)?,
+                down::Msg::GoNativeStart(frame),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn deliver_native_input(
+        &mut self,
+        command: Command,
+        content: Vec<ContentBlock>,
+        key: (Uuid, u32),
+        dispatch: super::NativeDispatch,
+    ) -> Result<(), ExecError> {
+        if self.cancelled_local.contains(&key) {
+            return Ok(());
+        }
+        self.native_fetch_dispatch.insert(key, dispatch);
+        self.deliver_input_like(command, content, true).await?;
+        if !self.fetching.contains_key(&key) {
+            self.native_fetch_dispatch.remove(&key);
+        }
+        Ok(())
+    }
+
+    async fn send_native_deliver(
+        &mut self,
+        command: Command,
+        files: Vec<LocalFile>,
+        dispatch: super::NativeDispatch,
+    ) -> Result<(), ExecError> {
+        if !self.check_native_dispatch(&command, &dispatch).await? {
+            return Ok(());
+        }
+        let frame = canterlot_proto::worker::ipc::GoNativeDeliver {
+            binding: crate::go_execution::native_command_binding(&command).cloned(),
+            deliver: Some(Deliver {
+                command: Some(command.clone()),
+                files,
+            }),
+        };
+        if !canterlot_proto::go_native_execution::valid_ipc_deliver(&frame) {
+            return reject_pending_native(
+                &self.shared,
+                &command,
+                &dispatch,
+                "attachment_unavailable",
+            )
+            .await;
+        }
+        self.send_native_frame(
+            &dispatch,
+            &command,
+            native_key(&command)?,
+            down::Msg::GoNativeDeliver(frame),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn send_native_frame(
+        &mut self,
+        dispatch: &super::NativeDispatch,
+        command: &Command,
+        key: (Uuid, u32),
+        msg: down::Msg,
+    ) -> Result<bool, ExecError> {
+        if !dispatch.is_live() || self.link.is_none() {
+            return Ok(false);
+        }
+        let checked = command.clone();
+        let authority = dispatch.clone();
+        let reserved = self
+            .shared
+            .store
+            .call(move |slot| {
+                if !authority.is_live() {
+                    return Ok(false);
+                }
+                Ok(open(slot)?.reserve_native_handoff(&checked, authority.admission)?)
+            })
+            .await?;
+        if !reserved || !self.check_native_dispatch(command, dispatch).await? {
+            return Ok(false);
+        }
+        self.native_frames.insert(key, (msg.clone(), None));
+        self.handed.insert(key);
+        let sent = tokio::select! {
+            biased;
+            () = dispatch.live.cancelled() => false,
+            sent = self.send(msg) => sent,
+        };
+        if sent {
+            if let Some((_, epoch)) = self.native_frames.get_mut(&key) {
+                *epoch = Some(self.attachment_epoch);
+            }
+        } else if self.link.is_some() {
+            // Отмена могла прервать запись посреди кадра.
+            self.link_lost();
+        }
+        Ok(sent)
     }
 
     async fn reject_native(&self, command: &Command) -> Result<(), ExecError> {
@@ -3473,6 +3908,22 @@ impl Actor {
         }
         if canterlot_proto::go_native_execution::is_native_command(&command) {
             return self.reject_native(&command).await;
+        }
+        if self.native_binding.is_some()
+            && matches!(
+                command.kind,
+                Some(
+                    Kind::StartExecution(_)
+                        | Kind::GoStart(_)
+                        | Kind::DeliverInput(_)
+                        | Kind::SteerInput(_)
+                        | Kind::GoInput(_)
+                        | Kind::GoSteer(_)
+                        | Kind::CompactSession(_)
+                )
+            )
+        {
+            return reject(&self.shared, &command, "unsupported_command").await;
         }
         if matches!(
             command.kind,
@@ -3898,7 +4349,11 @@ impl Actor {
         content: Vec<ContentBlock>,
         live: bool,
     ) -> Result<(), ExecError> {
-        if canterlot_proto::go_native_execution::is_native_command(&command) {
+        if canterlot_proto::go_native_execution::is_native_command(&command)
+            && !self
+                .native_fetch_dispatch
+                .contains_key(&native_key(&command)?)
+        {
             return self.reject_native(&command).await;
         }
         let (cid_text, attempt) = (command.command_id.clone(), command.dispatch_attempt);
@@ -3994,11 +4449,16 @@ impl Actor {
     }
 
     async fn deliver(&mut self, command: Command, files: Vec<LocalFile>) -> Result<(), ExecError> {
-        // Отложенное завершение загрузки тоже проходит запрет до IPC.
-        if canterlot_proto::go_native_execution::is_native_command(&command) {
-            return self.reject_native(&command).await;
-        }
         let id = Uuid::parse_str(&command.command_id).map_err(|_| ExecError::InvalidCommand)?;
+        if canterlot_proto::go_native_execution::is_native_command(&command) {
+            let Some(dispatch) = self
+                .native_fetch_dispatch
+                .remove(&(id, command.dispatch_attempt))
+            else {
+                return self.reject_native(&command).await;
+            };
+            return self.send_native_deliver(command, files, dispatch).await;
+        }
         let message = if matches!(command.kind, Some(Kind::GoInput(_) | Kind::GoSteer(_))) {
             if self.link.is_some() && !self.ipc_caps.contains(IPC_CAP_GO_EXECUTION_V1) {
                 return reject(&self.shared, &command, CAPABILITY_MISSING).await;
@@ -4239,6 +4699,7 @@ impl Actor {
     }
 
     async fn cancel_fetch(&mut self, key: (Uuid, u32)) {
+        self.native_fetch_dispatch.remove(&key);
         if let Some(mut fetch) = self.fetching.remove(&key) {
             fetch.cancel.cancel();
             let _ = (&mut fetch.task).await;
@@ -6365,6 +6826,7 @@ mod tests {
                 source: None,
                 conversation_id: Uuid::now_v7(),
                 named: None,
+                native: None,
             })
             .await
             .unwrap();
@@ -8998,6 +9460,307 @@ mod tests {
         for cancel in [true, false] {
             review_326_managed_cancellation(cancel, true, true).await;
         }
+    }
+
+    #[tokio::test]
+    async fn g2_314_actor_native_frames_are_pinned_to_receipts_and_live_links() {
+        use canterlot_proto::worker::v1::{
+            CompactSession, GoNativeCompact, GoNativeInput, GoNativeSteer, SteerInput,
+        };
+        use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
+        use std::{mem::MaybeUninit, os::unix::fs::DirBuilderExt};
+
+        let (root, thread, manager, _relay) = catalog_environment().await;
+        let execution = Uuid::now_v7();
+        let mut start = native_route_command(&Uuid::now_v7().to_string(), execution, 1);
+        let Some(Kind::GoNativeStart(operation)) = &mut start.kind else {
+            unreachable!();
+        };
+        let binding = operation.binding.as_mut().unwrap();
+        let prepared = root.path().join("prepared");
+        fs::DirBuilder::new().mode(0o700).create(&prepared).unwrap();
+        let directory = root.path().join("store");
+        let text = format!(
+            r#"
+hub_url = "https://hub.example.invalid"
+ca_cert = "/srv/ca.pem"
+token_file = "/srv/token"
+machine_id = "{}"
+installation_id = "{}"
+restore_generation = "{}"
+data_dir = "{}"
+[execution]
+allowed_workdir_roots = ["{}"]
+[go_profiles.open-launch]
+opencode_home = "{}"
+revision = "{}"
+usage_source = "reader-open"
+"#,
+            binding.target_machine_id,
+            Uuid::now_v7(),
+            binding.restore_generation,
+            directory.display(),
+            root.path().display(),
+            prepared.display(),
+            binding.native_revision,
+        );
+        let config_path = root.path().join("worker.toml");
+        fs::write(&config_path, &text).unwrap();
+        let config = crate::config::load(&config_path).unwrap();
+        let mut prepared_profiles = crate::machine::go_native::reconcile_profiles(&config);
+        binding.native_profile_id = prepared_profiles.pop().unwrap().native_profile_id;
+        let profiles = crate::go_profiles::GoProfiles::new(&directory);
+        let source = profiles
+            .create(
+                "reader-open",
+                &["opencode".into()],
+                true,
+                true,
+                b"synthetic-quota-key",
+            )
+            .unwrap();
+        binding.source_profile_id = source.profile_id;
+        binding.source_binding_revision = source.binding_revision;
+        let key_file = profiles
+            .acquire("reader-open")
+            .unwrap()
+            .key_file()
+            .to_owned();
+        let watcher = inotify::init(CreateFlags::NONBLOCK).unwrap();
+        inotify::add_watch(&watcher, &key_file, WatchFlags::OPEN).unwrap();
+        let start_body = operation.start.as_mut().unwrap();
+        start_body.workdir = root.path().to_str().unwrap().into();
+        let conversation_id = start_body.conversation_id.clone();
+        let binding = binding.clone();
+        let generation = config.restore_generation;
+        thread
+            .client()
+            .call(move |slot| Ok(open(slot)?.set_restore_generation(generation)?))
+            .await
+            .unwrap();
+        manager.set_native_config(Arc::new(config), Some(config_path.clone()));
+        let admission = manager
+            .activate_local_native_go(
+                canterlot_proto::release::ReleaseGates::tests_with_go_native_execution(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let first = manager.native_hub_link(Some(admission));
+        let stale = first.dispatch.clone().unwrap();
+        drop(first);
+        let link = manager.native_hub_link(Some(admission));
+        let live = link.dispatch.clone().unwrap();
+        catalog_execution(
+            &manager.shared,
+            execution,
+            conversation_id.parse().unwrap(),
+            1,
+        );
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let mut actor = Actor::new(manager.shared.clone(), execution, 1, rx);
+        actor.native_binding = Some(binding.clone());
+        let (local, mut peer) = tokio::net::UnixStream::pair().unwrap();
+        let (read, write) = local.into_split();
+        let journal = Uuid::now_v7();
+        actor.relink(spawn::Linked {
+            read,
+            write,
+            attached: canterlot_proto::worker::ipc::Attached {
+                sj_journal_id: journal.to_string(),
+                ipc_capabilities: vec![IPC_CAP_GO_NATIVE_EXECUTION_V1.into()],
+                ..Default::default()
+            },
+        });
+
+        let input = |kind| Command {
+            command_id: Uuid::now_v7().to_string(),
+            dispatch_attempt: 1,
+            kind: Some(kind),
+            ..start.clone()
+        };
+        let prompt = input(Kind::GoNativeInput(GoNativeInput {
+            binding: Some(binding.clone()),
+            input: Some(DeliverInput {
+                conversation_id: conversation_id.clone(),
+                input_id: Uuid::now_v7().to_string(),
+                ..Default::default()
+            }),
+        }));
+        let steer = input(Kind::GoNativeSteer(GoNativeSteer {
+            binding: Some(binding.clone()),
+            steer: Some(SteerInput {
+                conversation_id: conversation_id.clone(),
+                input_id: Uuid::now_v7().to_string(),
+                expected_running_command_id: prompt.command_id.clone(),
+                ..Default::default()
+            }),
+        }));
+        let compact = input(Kind::GoNativeCompact(GoNativeCompact {
+            binding: Some(binding.clone()),
+            compact: Some(CompactSession {}),
+        }));
+        let old_peer = input(prompt.kind.clone().unwrap());
+        let drifted = input(prompt.kind.clone().unwrap());
+        let check = [
+            start.clone(),
+            prompt.clone(),
+            steer.clone(),
+            compact.clone(),
+            old_peer.clone(),
+            drifted.clone(),
+        ];
+        thread
+            .client()
+            .call(move |slot| {
+                let store = open(slot)?;
+                for command in check {
+                    assert!(matches!(
+                        store.accept_native_command_authorized(&command, admission, true)?,
+                        crate::store::Accept::Stored { .. }
+                    ));
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        actor.on_native_command(start.clone(), stale).await.unwrap();
+        assert_eq!(
+            peer.try_read(&mut [0]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        actor
+            .on_native_command(start.clone(), live.clone())
+            .await
+            .unwrap();
+        assert!(
+            matches!(read_catalog_down(&mut peer).await, down::Msg::GoNativeStart(frame)
+            if frame.command == Some(start))
+        );
+        actor.cli_started = true;
+        actor.ipc_caps.remove(IPC_CAP_GO_NATIVE_EXECUTION_V1);
+        actor
+            .on_native_command(old_peer.clone(), live.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            peer.try_read(&mut [0]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        actor.ipc_caps.insert(IPC_CAP_GO_NATIVE_EXECUTION_V1.into());
+        actor
+            .on_native_command(prompt.clone(), live.clone())
+            .await
+            .unwrap();
+        assert!(
+            matches!(read_catalog_down(&mut peer).await, down::Msg::GoNativeDeliver(frame)
+            if frame.deliver.as_ref().and_then(|delivery| delivery.command.as_ref()) == Some(&prompt))
+        );
+        actor
+            .on_native_command(steer.clone(), live.clone())
+            .await
+            .unwrap();
+        assert!(
+            matches!(read_catalog_down(&mut peer).await, down::Msg::GoNativeDeliver(frame)
+            if frame.deliver.as_ref().and_then(|delivery| delivery.command.as_ref()) == Some(&steer))
+        );
+        actor
+            .on_native_command(compact.clone(), live.clone())
+            .await
+            .unwrap();
+        assert!(
+            matches!(read_catalog_down(&mut peer).await, down::Msg::GoNativeCompact(frame)
+            if frame.command == Some(compact.clone()))
+        );
+
+        let compact_id = compact.command_id.clone();
+        let prompt_id = prompt.command_id.clone();
+        let rejection_id = old_peer.command_id;
+        thread
+            .client()
+            .call(move |slot| {
+                let store = open(slot)?;
+                assert!(!store.command_state(&compact_id)?.unwrap().terminal);
+                let mut conflicting = prompt.clone();
+                let Some(Kind::GoNativeInput(native)) = &mut conflicting.kind else {
+                    unreachable!()
+                };
+                native.input.as_mut().unwrap().content.push(ContentBlock {
+                    block: Some(content_block::Block::Text(
+                        canterlot_proto::worker::v1::TextBlock {
+                            text: "Conflicting synthetic replay".into(),
+                        },
+                    )),
+                });
+                assert_eq!(
+                    store.accept_native_command_authorized(&conflicting, admission, true)?,
+                    crate::store::Accept::Collision
+                );
+                let mut advanced = prompt;
+                advanced.dispatch_attempt += 1;
+                assert_eq!(
+                    store.accept_native_command_authorized(&advanced, admission, true)?,
+                    crate::store::Accept::NativeRetryBlocked {
+                        reason: "local_native_busy"
+                    }
+                );
+                assert!(store.command_state(&rejection_id)?.unwrap().terminal);
+                assert!(!store.command_state(&prompt_id)?.unwrap().transmitted);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        actor
+            .on_batch(SjBatch {
+                journal_id: journal.to_string(),
+                records: vec![canterlot_proto::worker::v1::JournalRecord {
+                    seq: 1,
+                    body: Some(canterlot_proto::worker::v1::RecordBody {
+                        body: Some(compaction_status(&compact, CompactionState::Completed)),
+                    }),
+                }],
+            })
+            .await
+            .unwrap();
+        let compact_id = compact.command_id;
+        thread
+            .client()
+            .call(move |slot| {
+                assert!(open(slot)?.command_state(&compact_id)?.unwrap().terminal);
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let changed = Uuid::now_v7().to_string();
+        fs::write(
+            &config_path,
+            text.replace(&binding.native_revision, &changed),
+        )
+        .unwrap();
+        actor.on_native_command(drifted, live).await.unwrap();
+        assert_eq!(
+            peer.try_read(&mut [0]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let mut buffer = [MaybeUninit::uninit(); 1024];
+        let mut reader = inotify::Reader::new(&watcher, &mut buffer);
+        assert!(matches!(reader.next(), Err(rustix::io::Errno::AGAIN)));
+        let opened = fs::File::open(key_file).unwrap();
+        assert!(
+            reader
+                .next()
+                .unwrap()
+                .events()
+                .contains(inotify::ReadFlags::OPEN)
+        );
+        drop(opened);
+
+        drop(actor);
+        drop(link);
+        manager.shutdown().await;
+        thread.close().await.unwrap();
     }
 
     #[tokio::test]

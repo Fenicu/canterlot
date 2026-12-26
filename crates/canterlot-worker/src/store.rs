@@ -555,6 +555,10 @@ struct ReceiptEntry {
     terminal: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     transmitted: bool,
+    /// До попытки записи IPC фиксирует номер попытки. Сам факт передачи
+    /// следует только из SJ, поэтому закреплённый кадр можно доиграть.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    native_handoff: bool,
     #[serde(default)]
     pilot_v1: bool,
     /// Исполнение, которому принадлежала команда: по нему `ForgetConversation` находит
@@ -721,6 +725,15 @@ fn validate_receipt_entry(entry: &ReceiptEntry) -> Result<(), StoreError> {
             .is_some_and(|identity| identity.valid_rejection_reason(reason))
     };
     let native_rejected = matches!(entry.identity, Some(ReceiptIdentity::NativeRejected(_)));
+    if entry.native_handoff
+        && (!matches!(entry.identity, Some(ReceiptIdentity::Native(_)))
+            || !matches!(entry.class, ReceiptClass::Stored)
+            || entry.forgotten)
+    {
+        return Err(StoreError::ReaderFloor(
+            "native handoff requires a stored assignment",
+        ));
+    }
     if entry.pending_rejection || native_rejected {
         if !matches!(entry.class, ReceiptClass::Rejected) || entry.forgotten || !entry.terminal {
             return Err(StoreError::ReaderFloor("invalid pending named rejection"));
@@ -879,6 +892,9 @@ fn validate_receipt_transition(
         if previous.inbox_seq.is_some() && previous.inbox_seq != next.inbox_seq {
             return Err(StoreError::ReaderFloor("named receipt inbox changed"));
         }
+        if previous.native_handoff && !next.native_handoff {
+            return Err(StoreError::ReaderFloor("native handoff evidence regressed"));
+        }
         if previous.transmitted && !next.transmitted {
             return Err(StoreError::ReaderFloor(
                 "named transmission evidence regressed",
@@ -925,6 +941,9 @@ fn validate_receipt_transition(
             ));
         }
     } else {
+        if previous.native_handoff || next.native_handoff {
+            return Err(StoreError::ReaderFloor("native handoff attempt changed"));
+        }
         if next.post_store_rejection.is_some() || next.pending_post_store_rejection {
             return Err(StoreError::ReaderFloor(
                 "named post-store rejection changed attempt",
@@ -1897,6 +1916,7 @@ impl WorkerStore {
                     pending_rejection: false,
                     rejection_reason: None,
                     post_store_rejection: None,
+                    native_handoff: false,
                     pending_post_store_rejection: false,
                 })?;
             }
@@ -1953,6 +1973,7 @@ impl WorkerStore {
                     pending_rejection: false,
                     rejection_reason: None,
                     post_store_rejection: None,
+                    native_handoff: false,
                     pending_post_store_rejection: false,
                 })?;
             } else if let Some(entry) = self.index.get(&command_id)
@@ -2068,6 +2089,7 @@ impl WorkerStore {
             pending_rejection: false,
             rejection_reason: None,
             post_store_rejection: None,
+            native_handoff: false,
             pending_post_store_rejection: false,
         }
     }
@@ -2359,6 +2381,12 @@ impl WorkerStore {
             ) {
                 return Ok(Accept::Collision);
             }
+            if let Some(mut original) = self.inbox_command(&command_id, entry.attempt)? {
+                original.dispatch_attempt = cmd.dispatch_attempt;
+                if original != *cmd {
+                    return Ok(Accept::Collision);
+                }
+            }
             if cmd.dispatch_attempt <= entry.attempt {
                 return Ok(if cmd.dispatch_attempt == entry.attempt {
                     Accept::Duplicate
@@ -2373,6 +2401,11 @@ impl WorkerStore {
                     } else {
                         "already_terminal"
                     },
+                });
+            }
+            if entry.native_handoff {
+                return Ok(Accept::NativeRetryBlocked {
+                    reason: "local_native_busy",
                 });
             }
         }
@@ -2546,6 +2579,7 @@ impl WorkerStore {
             pending_rejection: true,
             rejection_reason: Some(reason.to_owned()),
             post_store_rejection: None,
+            native_handoff: false,
             pending_post_store_rejection: false,
         })?;
         let cj_seq = self.cj.append(
@@ -2627,6 +2661,7 @@ impl WorkerStore {
             pending_rejection: false,
             rejection_reason: None,
             post_store_rejection: None,
+            native_handoff: false,
             pending_post_store_rejection: false,
         })?;
         Ok(Accept::Rejected { cj_seq, reason })
@@ -2676,6 +2711,7 @@ impl WorkerStore {
             pending_rejection: false,
             rejection_reason: None,
             post_store_rejection: None,
+            native_handoff: false,
             pending_post_store_rejection: false,
         })?;
         if pilot_v1 {
@@ -2706,6 +2742,68 @@ impl WorkerStore {
                 transmitted: entry.transmitted,
                 pilot_v1: entry.pilot_v1,
             }))
+    }
+
+    pub(crate) fn native_dispatch_allowed(
+        &self,
+        command: &Command,
+        authorization: NativeGoAdmissionAuthorized,
+    ) -> Result<bool, StoreError> {
+        self.ensure_open()?;
+        let _lock = self.lock_data_dir()?;
+        self.native_dispatch_allowed_locked(command, authorization)
+    }
+
+    fn native_dispatch_allowed_locked(
+        &self,
+        command: &Command,
+        authorization: NativeGoAdmissionAuthorized,
+    ) -> Result<bool, StoreError> {
+        match self.check_native_admission(authorization) {
+            Err(StoreError::ReaderFloorBlocked) => return Ok(false),
+            other => other?,
+        }
+        self.check_native_cj_writable()?;
+        let Some(entry) = self.index.get(&command.command_id) else {
+            return Ok(false);
+        };
+        Ok(!entry.transmitted
+            && matches!(entry.identity, Some(ReceiptIdentity::Native(_)))
+            && self
+                .inbox_command(&command.command_id, command.dispatch_attempt)?
+                .as_ref()
+                == Some(command))
+    }
+
+    pub(crate) fn reserve_native_handoff(
+        &mut self,
+        command: &Command,
+        authorization: NativeGoAdmissionAuthorized,
+    ) -> Result<bool, StoreError> {
+        self.ensure_open()?;
+        let _lock = self.lock_data_dir()?;
+        if !self.native_dispatch_allowed_locked(command, authorization)? {
+            return Ok(false);
+        }
+        let mut entry = self
+            .index
+            .get(&command.command_id)
+            .expect("checked receipt")
+            .clone();
+        if !entry.native_handoff {
+            entry.native_handoff = true;
+            if let Err(error) = self.append_receipt(entry) {
+                self.poisoned = true;
+                return Err(error);
+            }
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn native_handoff_reserved(&self, command_id: &str, attempt: u32) -> bool {
+        self.index
+            .get(command_id)
+            .is_some_and(|entry| entry.native_handoff && entry.attempt == attempt)
     }
 
     pub(crate) fn attachment_delivery_allowed(
@@ -3031,6 +3129,7 @@ impl WorkerStore {
                     pending_rejection: false,
                     rejection_reason: None,
                     post_store_rejection: None,
+                    native_handoff: false,
                     pending_post_store_rejection: false,
                 })?;
             }

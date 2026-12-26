@@ -375,6 +375,8 @@ impl Watch {
                     }
                 }
                 message = self.rx.recv() => match message {
+                    Some(Msg::NativeCommand(command, dispatch)) if dispatch.is_live() =>
+                        self.on_command(command).await?,
                     Some(Msg::Command(command)) => self.on_command(command).await?,
                     Some(Msg::SjAck(up_to)) => self.on_ack(up_to).await?,
                     Some(Msg::Replay(committed)) => self.restart_from(committed).await?,
@@ -503,10 +505,9 @@ impl Watch {
             .await?;
         if let Some(sender) = sender {
             for command in stored {
-                if super::waits_for_native_handshake(&self.shared, &command) {
-                    continue;
+                if let Some(message) = self.shared.execution_replay_message(command) {
+                    let _ = sender.send(message);
                 }
-                let _ = sender.send(Msg::Command(command));
             }
         }
         self.done = true;

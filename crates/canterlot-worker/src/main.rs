@@ -684,6 +684,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let data_dir_hint = std::fs::read_to_string(&path)
         .ok()
         .and_then(|text| canterlot_worker::fatal::data_dir_hint(&text));
+    let config_path = path.clone();
     let loaded = tokio::task::spawn_blocking(move || {
         let config = config::load(&path)?;
         let _token = config::read_token(&config.token_file)?;
@@ -712,7 +713,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let data_dir = config.data_dir.clone();
     let (stop, shutdown) = watch::channel(false);
-    let worker = Worker::new(config, store);
+    let worker = Worker::new(config, store).with_config_path(config_path);
     let run = worker.run(shutdown);
     tokio::pin!(run);
     tokio::select! {
