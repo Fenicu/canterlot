@@ -441,15 +441,15 @@ async fn quota_wake_migration_backfills_only_proven_inputs_and_refuses_downgrade
         Err(sqlx::migrate::MigrateError::VersionMissing(229))
     ));
     for (input, job) in cases {
-        let row: (Option<Uuid>, bool, String) = sqlx::query_as(
-            "select quota_wake_job_id, quota_wake_revoked_at is not null, state
+        let row: (Option<Uuid>, bool, i32, String) = sqlx::query_as(
+            "select quota_wake_job_id, quota_wake_revoked_at is not null, quota_wake_no_transmit_through, state
                from inputs where id=$1",
         )
         .bind(input)
         .fetch_one(&pool)
         .await
         .unwrap();
-        assert_eq!(row, (job, false, "queued".into()));
+        assert_eq!(row, (job, false, 0, "queued".into()));
     }
 }
 

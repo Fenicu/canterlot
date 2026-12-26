@@ -67,7 +67,14 @@ async fn withdraw(
     .await;
 }
 
-async fn retry_wake_revocation(pool: PgPool, full: bool) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SecondHandoff {
+    Unclaimed,
+    Full,
+    Sent,
+}
+
+async fn retry_wake_revocation(pool: PgPool, handoff: SecondHandoff) {
     let f = Fixture::new(pool).await;
     let credential = synthetic_credential(&f).await;
     let execution = live(&f).await;
@@ -112,16 +119,29 @@ async fn retry_wake_revocation(pool: PgPool, full: bool) {
         if input_id == input.id && command_id == input.command_id && execution_id == execution),
         "{second:?}"
     );
-    if full {
+    if handoff != SecondHandoff::Unclaimed {
         let fresh = claim(&f, &input).await.expect("fresh second claim");
         assert!(fresh.newly_claimed);
-        tx.try_send(ControlDown { msg: None }).unwrap();
-        assert_eq!(send(&f, &fresh, &tx).await, HandOff::Full);
-        assert!(rx.try_recv().unwrap().msg.is_none());
+        if handoff == SecondHandoff::Full {
+            tx.try_send(ControlDown { msg: None }).unwrap();
+            assert_eq!(send(&f, &fresh, &tx).await, HandOff::Full);
+            assert!(rx.try_recv().unwrap().msg.is_none());
+        } else {
+            assert_eq!(send(&f, &fresh, &tx).await, HandOff::Sent);
+            let sent = frame(rx.try_recv().unwrap());
+            assert_eq!(sent.command_id, input.command_id.to_string());
+            assert_eq!(sent.dispatch_attempt, 2);
+        }
     }
     let before = input_status(&f, input.id).await;
-    assert_eq!(before.dispatch_claimed_at, None);
+    assert_eq!(
+        before.dispatch_claimed_at.is_some(),
+        handoff == SecondHandoff::Sent
+    );
     let withdrawal = interrupt(&f).await;
+    if handoff == SecondHandoff::Sent {
+        assert!(withdrawal.is_some());
+    }
     if let Some(id) = withdrawal {
         withdraw(&f, &credential, &input, id, 2, &tx, &mut rx).await;
     }
@@ -133,8 +153,8 @@ async fn retry_wake_revocation(pool: PgPool, full: bool) {
     .fetch_one(&f.pool)
     .await
     .unwrap();
-    let (revoked, prefix): (bool, i32) = sqlx::query_as(
-        "select i.quota_wake_revoked_at is not null,c.proven_unsent_through
+    let (revoked, prefix, worker_proof): (bool, i32, i32) = sqlx::query_as(
+        "select i.quota_wake_revoked_at is not null,c.proven_unsent_through,i.quota_wake_no_transmit_through
          from inputs i join commands c on c.id=i.command_id where i.id=$1",
     )
     .bind(input.id)
@@ -143,6 +163,11 @@ async fn retry_wake_revocation(pool: PgPool, full: bool) {
     .unwrap();
     assert!(revoked);
     assert_eq!(prefix, 0, "worker withdrawal did not prove local non-send");
+    assert_eq!(
+        worker_proof,
+        if handoff == SecondHandoff::Sent { 2 } else { 1 },
+        "worker proof covers only attempts with an exact withdrawal",
+    );
     assert!(claim(&f, &input).await.is_none());
     let owner = f.input("next-owner-input").await;
     let next = dispatch(&f).await;
@@ -158,13 +183,19 @@ async fn retry_wake_revocation(pool: PgPool, full: bool) {
 #[tokio::test]
 async fn withdrawn_wake_second_unclaimed_attempt_does_not_strand_ordinary_slot() {
     let pool = canterlot_hub::testkit::db().await;
-    retry_wake_revocation(pool, false).await;
+    retry_wake_revocation(pool, SecondHandoff::Unclaimed).await;
 }
 
 #[tokio::test]
 async fn withdrawn_wake_second_full_attempt_does_not_strand_ordinary_slot() {
     let pool = canterlot_hub::testkit::db().await;
-    retry_wake_revocation(pool, true).await;
+    retry_wake_revocation(pool, SecondHandoff::Full).await;
+}
+
+#[tokio::test]
+async fn withdrawn_wake_sent_again_settles_with_matching_ordinary_receipt() {
+    let pool = canterlot_hub::testkit::db().await;
+    retry_wake_revocation(pool, SecondHandoff::Sent).await;
 }
 
 async fn late_acceptance_retires_control(pool: PgPool, cancel_already_claimed: bool) {
@@ -243,6 +274,25 @@ async fn late_acceptance_retires_control(pool: PgPool, cancel_already_claimed: b
         repeated.is_some(),
     );
     assert!(claim(&f, &input).await.is_none());
+
+    let timers = HubTimers::default();
+    let registry = Registry::new(timers.clone());
+    let mut lease = registry.connect_for_tests_with_credential(
+        f.seed.machine_id,
+        &["pilot_v1".into()],
+        credential,
+    );
+    let (shutdown, signal) = watch::channel(false);
+    let runner = tokio::spawn(outbox::run(f.pool.clone(), registry, timers, signal));
+    let message = tokio::time::timeout(Duration::from_secs(10), lease.commands().recv()).await;
+    shutdown.send(true).unwrap();
+    runner.await.unwrap();
+    let first = frame(
+        message
+            .expect("outbox must send the independent interrupt")
+            .unwrap(),
+    );
+    assert!(matches!(first.kind, Some(command::Kind::Interrupt(_))));
 }
 
 #[tokio::test]

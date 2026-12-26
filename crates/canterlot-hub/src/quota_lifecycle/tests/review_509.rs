@@ -180,7 +180,14 @@ async fn submit_owner(pool: &PgPool, wake: &ClaimedWake) -> ValueResult<Uuid> {
     Ok(submitted.input_id)
 }
 
-async fn retry_wake_revocation(pool: PgPool, close: bool) -> TestResult {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SecondHandoff {
+    Unclaimed,
+    Closed,
+    Sent,
+}
+
+async fn retry_wake_revocation(pool: PgPool, handoff: SecondHandoff) -> TestResult {
     let wake = ClaimedWake::new(&pool)
         .await
         .map_err(|error| format!("initial named wake: {error}"))?;
@@ -228,18 +235,30 @@ async fn retry_wake_revocation(pool: PgPool, close: bool) -> TestResult {
         if input_id == wake.input_id && command_id == wake.first.row.id && execution_id == turn.execution),
         "{second:?}"
     );
-    if close {
+    if handoff != SecondHandoff::Unclaimed {
         let fresh = claim_named(&pool, wake.first.row.id, &wake.context)
             .await?
             .expect("second claim");
         assert!(fresh.newly_claimed);
-        let (closed, receive) = mpsc::channel(1);
-        drop(receive);
-        assert_eq!(send_control(&pool, &fresh, &closed).await?, HandOff::Closed);
+        if handoff == SecondHandoff::Closed {
+            let (closed, receive) = mpsc::channel(1);
+            drop(receive);
+            assert_eq!(send_control(&pool, &fresh, &closed).await?, HandOff::Closed);
+        } else {
+            assert_eq!(send_control(&pool, &fresh, &tx).await?, HandOff::Sent);
+            let Some(control_down::Msg::Command(sent)) = rx.try_recv()?.msg else {
+                panic!("missing attempt two frame");
+            };
+            assert_eq!(sent.command_id, wake.first.row.id.to_string());
+            assert_eq!(sent.dispatch_attempt, 2);
+        }
     }
     let before_control = workload(&pool, &wake).await?;
     let before = wake_state(&pool, wake.input_id).await?;
-    assert_eq!(before.dispatch_claimed_at, None);
+    assert_eq!(
+        before.dispatch_claimed_at.is_some(),
+        handoff == SecondHandoff::Sent
+    );
     let control::StopOutcome::Requested {
         withdraw_command_id,
         ..
@@ -251,6 +270,9 @@ async fn retry_wake_revocation(pool: PgPool, close: bool) -> TestResult {
         Uuid::now_v7(),
     )
     .await?;
+    if handoff == SecondHandoff::Sent {
+        assert!(withdraw_command_id.is_some());
+    }
     if let Some(id) = withdraw_command_id {
         withdraw(&pool, &wake, id, 2, &tx, &mut rx).await?;
     }
@@ -263,6 +285,16 @@ async fn retry_wake_revocation(pool: PgPool, close: bool) -> TestResult {
             .await?;
     let slot = queue.slot()?;
     assert_eq!(after.proven_unsent_through, 0);
+    let worker_proof: i32 =
+        sqlx::query_scalar("select quota_wake_no_transmit_through from inputs where id=$1")
+            .bind(wake.input_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(
+        worker_proof,
+        if handoff == SecondHandoff::Sent { 2 } else { 1 }
+    );
+
     assert!(
         claim_named(&pool, wake.first.row.id, &wake.context)
             .await?
@@ -289,13 +321,19 @@ async fn retry_wake_revocation(pool: PgPool, close: bool) -> TestResult {
 #[tokio::test]
 async fn withdrawn_wake_second_unclaimed_attempt_does_not_strand_named_slot() -> TestResult {
     let pool = crate::testkit::db().await;
-    retry_wake_revocation(pool, false).await
+    retry_wake_revocation(pool, SecondHandoff::Unclaimed).await
 }
 
 #[tokio::test]
 async fn withdrawn_wake_second_closed_attempt_does_not_strand_named_slot() -> TestResult {
     let pool = crate::testkit::db().await;
-    retry_wake_revocation(pool, true).await
+    retry_wake_revocation(pool, SecondHandoff::Closed).await
+}
+
+#[tokio::test]
+async fn withdrawn_wake_sent_again_settles_with_matching_named_receipt() -> TestResult {
+    let pool = crate::testkit::db().await;
+    retry_wake_revocation(pool, SecondHandoff::Sent).await
 }
 
 #[tokio::test]
