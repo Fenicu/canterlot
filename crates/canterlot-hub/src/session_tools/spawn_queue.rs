@@ -19,8 +19,8 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::{
-    Caller, ToolContext, ToolError, ToolErrorCode, access, guard, origin, routing, spawn, subs,
-    whitelist,
+    Caller, ToolContext, ToolError, ToolErrorCode, access, go_selection::AccountIntent, guard,
+    origin, routing, spawn, subs, whitelist,
 };
 use crate::{
     config::{GuardsConfig, LimitsConfig, SessionToolsConfig, SpawnQueueConfig},
@@ -29,6 +29,7 @@ use crate::{
     delivery::SubmitError,
     events::{self, NewEvent, Scope},
     go_accounts,
+    go_named::GoPricing,
     requests::RequestState,
     scheduler::ClaimedJob,
     session::Registry,
@@ -1455,7 +1456,7 @@ async fn try_start(
         });
     }
     let context = runtime.spawn_context();
-    let spec = if let Some(pin) = queued.resolved_go.as_ref() {
+    let mut spec = if let Some(pin) = queued.resolved_go.as_ref() {
         match spawn::validate_pinned_go(
             &mut *conn,
             spawn::PinnedCheck {
@@ -1592,9 +1593,9 @@ async fn try_start(
         });
     }
     if queued.resolved_go.is_none()
-        && let Some(go) = spec.go.clone()
+        && let Some(go) = spec.go.as_mut()
     {
-        queued.resolved_go = Some(go);
+        queued.resolved_go = Some(go.clone());
         row.spec = serde_json::to_value(&queued)
             .map_err(|_| sqlx::Error::Protocol("queue spec encode".into()))?;
         sqlx::query("update spawn_queue set spec=$2 where id=$1")
@@ -1602,6 +1603,15 @@ async fn try_start(
             .bind(&row.spec)
             .execute(&mut *conn)
             .await?;
+        // Ручной допуск нужен только для этого размещения, а очередь хранит выбор
+        // без допуска для автоматических повторов.
+        if start_now
+            && args.route.is_some()
+            && go.choice.pricing == GoPricing::Paid
+            && go.account_intent() == AccountIntent::Auto
+        {
+            go.bypass_soft_threshold = true;
+        }
     }
     let list = whitelist::view(&mut *conn, caller.owner_id).await?;
     let first_model: String = sqlx::query_scalar(
