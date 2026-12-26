@@ -283,6 +283,7 @@ async fn exercise_input_ingress(case: InputIngress) {
     assert!(valid_control_delivery(&delivery));
 
     let owned_start = start.clone();
+    let start_id = start.command_id.clone();
     let journal = Uuid::now_v7();
     let (owner_setup, retained_store) = tokio::sync::oneshot::channel();
     let (socket, mut peer) = tokio::net::UnixStream::pair().unwrap();
@@ -409,6 +410,30 @@ async fn exercise_input_ingress(case: InputIngress) {
         };
         ready_offer(&mut hub, &mut peer, &historical).await;
         send_delivery(&mut hub, historical).await;
+
+        // Сначала проходим границу очереди для терминальной квитанции.
+        // Затем повторяем проверку после очистки её содержимого и индекса.
+        let forgotten = GoNativeInputDelivery {
+            correlation: Some(GoNativeInputProbe {
+                request_id: id(0x88),
+                ..probe.clone()
+            }),
+            offer_id: id(0x89),
+            ..delivery.clone()
+        };
+        ready_offer(&mut hub, &mut peer, &forgotten).await;
+        let execution = input.execution_id.clone();
+        let command_id = input.command_id.clone();
+        retained_store
+            .call(move |slot| {
+                let store = crate::exec::open(slot)?;
+                assert_eq!(store.forget_receipts(&[execution], &start_id)?, 1);
+                assert!(store.inbox_command(&command_id, ATTEMPT)?.is_none());
+                Ok(())
+            })
+            .await
+            .unwrap();
+        send_delivery(&mut hub, forgotten).await;
     }
 
     // Следующая проба подтверждает продвижение того же Control и IPC.
@@ -445,6 +470,14 @@ async fn exercise_input_ingress(case: InputIngress) {
         let inner = frame.delivery.unwrap().deliver.unwrap();
         assert_eq!(inner.command, Some(input));
         assert!(inner.files.is_empty());
+        if matches!(case, InputIngress::Renewal) {
+            assert!(
+                store
+                    .command_state(&delivery.command.unwrap().command_id)
+                    .unwrap()
+                    .is_none()
+            );
+        }
     } else {
         let receipt = store.inbox_command(&input.command_id, ATTEMPT).unwrap();
         let handoff = store.native_handoff_reserved(&input.command_id, ATTEMPT);
