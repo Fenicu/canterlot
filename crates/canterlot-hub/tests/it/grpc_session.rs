@@ -2194,3 +2194,343 @@ async fn tls_openssl_s_client_reports_post_quantum_group() {
     assert!(line.contains("X25519MLKEM768"), "unexpected group: {line}");
     eprintln!("{line}");
 }
+fn readiness_input(
+    probe: &GoNativeInputProbe,
+    machine: Uuid,
+    restore: Uuid,
+    conversation: Uuid,
+) -> Command {
+    let id = || Uuid::now_v7().to_string();
+    Command {
+        command_id: probe.command_id.clone(),
+        execution_id: probe.execution_id.clone(),
+        execution_generation: probe.execution_generation,
+        dispatch_attempt: probe.dispatch_attempt,
+        kind: Some(command::Kind::GoNativeInput(GoNativeInput {
+            binding: Some(GoNativeExecutionBinding {
+                profile_name: "open-launch".into(),
+                harness: "opencode".into(),
+                native_profile_id: id(),
+                native_revision: id(),
+                usage_source: "reader-open".into(),
+                source_profile_id: id(),
+                source_binding_revision: id(),
+                account_revision: 1,
+                pair_generation: 1,
+                approval_request_id: id(),
+                restore_generation: restore.to_string(),
+                target_machine_id: machine.to_string(),
+                model: "opencode-go/mock-paid".into(),
+                pricing: GoPricing::Paid as i32,
+            }),
+            input: Some(DeliverInput {
+                input_id: id(),
+                conversation_id: conversation.to_string(),
+                content: vec![ContentBlock {
+                    block: Some(content_block::Block::Text(TextBlock {
+                        text: "Synthetic input".into(),
+                    })),
+                }],
+                ..Default::default()
+            }),
+        })),
+    }
+}
+
+#[tokio::test]
+async fn readiness_untracked_delivery_never_reaches_control() {
+    let pool = canterlot_hub::testkit::db().await;
+    let host = Host::start_configured(pool, timers(), |state| {
+        state.with_test_go_native_execution(false)
+    })
+    .await;
+    let machine = host.machine.machine_id;
+    let (tx, mut control) = host.control(readiness_hello(&host, &READINESS_OFFER)).await;
+    assert!(accepted(&mut control).await.capabilities.is_empty());
+    let probe = readiness_probe();
+    let delivery = GoNativeInputDelivery {
+        command: Some(readiness_input(
+            &probe,
+            machine,
+            host.installation.restore_generation,
+            Uuid::now_v7(),
+        )),
+        correlation: Some(probe.clone()),
+        offer_id: Uuid::now_v7().to_string(),
+    };
+    assert!(canterlot_proto::go_native_input_readiness::valid_control_delivery(&delivery));
+    let raw = ControlDown {
+        msg: Some(control_down::Msg::GoNativeInputDelivery(delivery)),
+    };
+    let stop = ControlDown {
+        msg: Some(control_down::Msg::Command(Command {
+            command_id: Uuid::now_v7().to_string(),
+            execution_id: probe.execution_id,
+            execution_generation: 1,
+            dispatch_attempt: 1,
+            kind: Some(command::Kind::StopExecution(StopExecution { force: false })),
+        })),
+    };
+    let commands = host.registry.command_sender(machine).unwrap();
+    commands.try_send(raw.clone()).unwrap();
+    commands.try_send(stop.clone()).unwrap();
+    let first = next(&mut control).await;
+    let leaked = first == raw;
+    assert_eq!(
+        if leaked {
+            next(&mut control).await
+        } else {
+            first
+        },
+        stop
+    );
+    heartbeat(&tx, &mut control, 3).await;
+    assert!(!leaked, "untracked wrapped Input reached Control");
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn readiness_delivery_orders_raw_copies_stop_renewal_and_cancellation() {
+    use canterlot_hub::{
+        fault_injection::Point,
+        session::{
+            CAPABILITY_GO_DECLARATIONS_V1, CAPABILITY_GO_NATIVE_CATALOG_V1, ReadinessTarget,
+        },
+    };
+    use canterlot_proto::release::ReleaseGates;
+    use sha2::{Digest, Sha256};
+
+    let pool = canterlot_hub::testkit::db().await;
+    let host = Host::start_configured(
+        pool,
+        HubTimers {
+            degraded_after: WAIT * 4,
+            unavailable_after: WAIT * 8,
+            ..timers()
+        },
+        |state| state.with_test_go_native_execution(true),
+    )
+    .await;
+    let machine = host.machine.machine_id;
+    let mut capabilities = READINESS_OFFER.to_vec();
+    capabilities.extend([
+        CAPABILITY_GO_DECLARATIONS_V1,
+        CAPABILITY_GO_NATIVE_CATALOG_V1,
+    ]);
+    let hello = readiness_hello(&host, &capabilities);
+    let connection = Uuid::parse_str(&hello.connection_id).unwrap();
+    let (tx, mut control) = host.control(hello.clone()).await;
+    let accepted = accepted(&mut control).await;
+    let (data_tx, mut data) = host
+        .data(
+            Hello {
+                stream_kind: StreamKind::Data as i32,
+                data_incarnation: accepted.data_incarnation,
+                ..hello
+            },
+            &host.machine.token,
+        )
+        .await;
+    data_accepted(&mut data).await;
+    let scope = host
+        .registry
+        .publish_test_readiness_scope(
+            host.installation.owner_id,
+            machine,
+            connection,
+            host.installation.restore_generation,
+        )
+        .await
+        .unwrap();
+    let target = ReadinessTarget {
+        scope,
+        conversation: Uuid::now_v7(),
+        operation: Uuid::now_v7(),
+        execution: Uuid::now_v7(),
+        generation: 1,
+        command: Uuid::now_v7(),
+        attempt: 1,
+    };
+    let credential = Sha256::digest(host.machine.token.as_bytes());
+    use GoNativeInputReadinessStatus as Status;
+    use canterlot_hub::session::NativeCommandEnqueueError::{
+        InvalidFrame, ReleaseDisabled, StaleScope,
+    };
+    let mut original = readiness_input(
+        &GoNativeInputProbe {
+            command_id: target.command.to_string(),
+            execution_id: target.execution.to_string(),
+            execution_generation: 1,
+            dispatch_attempt: 1,
+            ..Default::default()
+        },
+        machine,
+        scope.restore,
+        target.conversation,
+    );
+    let Some(command::Kind::GoNativeInput(op)) = &mut original.kind else {
+        unreachable!()
+    };
+    op.input.as_mut().unwrap().content.push(ContentBlock {
+        block: Some(content_block::Block::Attachment(AttachmentRef {
+            attachment_id: Uuid::now_v7().to_string(),
+            name: "mock.txt".into(),
+            mime: "text/plain".into(),
+            size: 1,
+            sha256: "a".repeat(64),
+            image: false,
+        })),
+    });
+    let start = |release, command: &Command| {
+        host.registry
+            .start_test_input_probe(release, target, &credential, command)
+    };
+    let enabled = ReleaseGates::tests_with_go_native_execution();
+    assert!(matches!(
+        start(ReleaseGates::default(), &original),
+        Err(ReleaseDisabled)
+    ));
+    let mut wrong = original.clone();
+    let Some(command::Kind::GoNativeInput(op)) = &mut wrong.kind else {
+        unreachable!()
+    };
+    op.binding.as_mut().unwrap().target_machine_id = Uuid::now_v7().to_string();
+    assert!(matches!(start(enabled, &wrong), Err(InvalidFrame)));
+    let commands = host.registry.command_sender(machine).unwrap();
+    let stop = ControlDown {
+        msg: Some(control_down::Msg::Command(Command {
+            command_id: Uuid::now_v7().to_string(),
+            execution_id: original.execution_id.clone(),
+            execution_generation: 1,
+            dispatch_attempt: 1,
+            kind: Some(command::Kind::StopExecution(StopExecution { force: false })),
+        })),
+    };
+    let frame = |delivery| ControlDown {
+        msg: Some(control_down::Msg::GoNativeInputDelivery(delivery)),
+    };
+    let feedback = |delivery: &GoNativeInputDelivery, status: Status| ControlUp {
+        msg: Some(control_up::Msg::GoNativeInputReadinessReply(
+            GoNativeInputReadinessReply {
+                correlation: delivery.correlation.clone(),
+                offer_id: delivery.offer_id.clone(),
+                status: status as i32,
+            },
+        )),
+    };
+    let mut data_tx = Some(data_tx);
+    let mut previous: Option<GoNativeInputDelivery> = None;
+    let mut successor = None;
+    for seq in 1..=4 {
+        let pending = successor
+            .take()
+            .unwrap_or_else(|| start(enabled, &original).unwrap());
+        let Some(control_down::Msg::GoNativeInputProbe(probe)) = next(&mut control).await.msg
+        else {
+            panic!("expected probe")
+        };
+        assert_eq!(probe.request_id, pending.request_id());
+        let delivery = GoNativeInputDelivery {
+            command: Some(original.clone()),
+            correlation: Some(probe),
+            offer_id: Uuid::now_v7().to_string(),
+        };
+        send(&tx, feedback(&delivery, Status::ProbeReady)).await;
+        let ticket = timeout(WAIT, pending.wait()).await.unwrap().unwrap();
+        let enqueue = || ticket.enqueue(target.operation, &credential, delivery.clone());
+        if let Some(old) = &previous {
+            assert_ne!(old.offer_id, delivery.offer_id);
+            assert_eq!(old.command, delivery.command);
+            send(&tx, feedback(old, Status::DeliveryBusy)).await;
+            send(&tx, feedback(old, Status::DeliveryStale)).await;
+            heartbeat(&tx, &mut control, seq * 10).await;
+        }
+        let release = host.faults.pause_next(Point::BeforeCommandSend);
+        if seq == 1 {
+            assert_eq!(
+                ticket.enqueue(Uuid::now_v7(), &credential, delivery.clone()),
+                Err(InvalidFrame)
+            );
+            assert_eq!(
+                ticket.enqueue(target.operation, b"wrong", delivery.clone()),
+                Err(StaleScope)
+            );
+            for kind in 0..5 {
+                let mut changed = delivery.clone();
+                let Some(command::Kind::GoNativeInput(op)) =
+                    &mut changed.command.as_mut().unwrap().kind
+                else {
+                    unreachable!()
+                };
+                let input = op.input.as_mut().unwrap();
+                match kind {
+                    0 => {
+                        input.content[0].block = Some(content_block::Block::Text(TextBlock {
+                            text: "changed".into(),
+                        }))
+                    }
+                    1 => {
+                        input.content.pop();
+                    }
+                    2 => op.binding.as_mut().unwrap().native_revision = Uuid::now_v7().to_string(),
+                    3 => input.input_id.clear(),
+                    _ => {
+                        input.content[0].block = Some(content_block::Block::Text(TextBlock {
+                            text: "x".repeat(MAX_MESSAGE_BYTES),
+                        }))
+                    }
+                }
+                assert_eq!(
+                    ticket.enqueue(target.operation, &credential, changed.clone()),
+                    Err(InvalidFrame)
+                );
+                if kind < 3 {
+                    assert!(
+                        canterlot_proto::go_native_input_readiness::valid_control_delivery(
+                            &changed
+                        )
+                    );
+                    commands.try_send(frame(changed)).unwrap();
+                }
+            }
+            commands.try_send(frame(delivery.clone())).unwrap();
+            commands.try_send(stop.clone()).unwrap();
+            let release = timeout(WAIT, release).await.unwrap().unwrap();
+            enqueue().unwrap();
+            assert_eq!(enqueue(), Err(StaleScope));
+            commands.try_send(stop.clone()).unwrap();
+            drop(ticket);
+            release.send(()).unwrap();
+            assert_eq!(next(&mut control).await, stop);
+            assert_eq!(next(&mut control).await, frame(delivery.clone()));
+            assert_eq!(next(&mut control).await, stop);
+        } else {
+            enqueue().unwrap();
+            let release = timeout(WAIT, release).await.unwrap().unwrap();
+            if seq == 2 {
+                ticket.cancel();
+            }
+            commands.try_send(stop.clone()).unwrap();
+            if seq == 3 {
+                // Новая проба стоит после Stop и отзывает уже извлечённый ввод.
+                successor = Some(start(enabled, &original).unwrap());
+            }
+            if seq == 4 {
+                drop(data_tx.take());
+                assert!(
+                    timeout(WAIT, data.message())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            release.send(()).unwrap();
+            assert_eq!(next(&mut control).await, stop);
+        }
+        if successor.is_none() {
+            heartbeat(&tx, &mut control, seq * 10 + 1).await;
+        }
+        previous = Some(delivery);
+    }
+}

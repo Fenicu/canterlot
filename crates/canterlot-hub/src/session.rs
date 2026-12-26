@@ -33,6 +33,8 @@ use uuid::Uuid;
 use crate::config::HubTimers;
 
 #[cfg(any(test, feature = "testkit"))]
+mod native_queue;
+#[cfg(any(test, feature = "testkit"))]
 mod native_readiness;
 #[cfg(any(test, feature = "testkit"))]
 #[doc(hidden)]
@@ -212,6 +214,8 @@ pub struct SessionInfo {
 }
 
 struct SessionEntry {
+    #[cfg(any(test, feature = "testkit"))]
+    queue: std::sync::Weak<Mutex<native_queue::Queue>>,
     #[cfg(any(test, feature = "testkit"))]
     readiness: HashMap<Uuid, native_readiness::ProbeSlot>,
     info: SessionInfo,
@@ -3654,6 +3658,8 @@ impl Registry {
             }
         }
         let mut entry = SessionEntry {
+            #[cfg(any(test, feature = "testkit"))]
+            queue: Default::default(),
             #[cfg(any(test, feature = "testkit"))]
             readiness: HashMap::new(),
             info: SessionInfo {

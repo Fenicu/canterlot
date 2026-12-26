@@ -462,7 +462,7 @@ async fn settle_command(
 enum Next {
     Ack(Option<Result<Option<JournalRangeAck>, Status>>),
     Inbound(Result<Option<ControlUp>, Status>),
-    Command(Option<ControlDown>),
+    Command(Option<(ControlDown, bool)>),
     /// Пора сверить то, что хаб шлёт по изменению: раннеры несущей и настройку OpenCode.
     Periodic,
     /// Уведомление о смене подтверждённых именованных пар: обновить статус подавления.
@@ -646,7 +646,7 @@ impl WorkerControl for HubGrpc {
             let unsuppressible_legacy = state.go_usage_poll.is_some()
                 && caps.iter().any(|cap| cap == crate::session::CAPABILITY_PILOT_V1)
                 && !caps.iter().any(|cap| cap == crate::session::CAPABILITY_GO_LEGACY_SUPPRESSION_V1);
-            let (owner_id, lease, mut commands) = match state.admit_control(machine_id, connection_id,
+            let (owner_id, lease, commands) = match state.admit_control(machine_id, connection_id,
                 Uuid::parse_str(&hello.cj_journal_id).expect("validated journal"), authenticated.credential.clone(), unsuppressible_legacy).await.map_err(|error| session_log.error(error))? {
                 Ok(session) => session,
                 Err(rejected) => {
@@ -658,6 +658,10 @@ impl WorkerControl for HubGrpc {
                     return;
                 }
             };
+            #[cfg(any(test, feature = "testkit"))]
+            let mut commands = state.registry.control_queue(&lease, commands);
+            #[cfg(not(any(test, feature = "testkit")))]
+            let mut commands = commands;
             let reply = state.accepted(machine_id, &hello, caps).await;
             #[cfg(feature = "fault-injection")]
             state.faults.pause(crate::fault_injection::Point::BeforeControlAcceptedPublication).await;
@@ -836,7 +840,11 @@ impl WorkerControl for HubGrpc {
                     ack = lane.next_ack(), if served_fast & FAST_ACK == 0 => Next::Ack(ack),
                     next = inbound.message(), if served_fast & FAST_INBOUND == 0 => Next::Inbound(next),
                     notice = legacy_suppression_notice(&mut go_suppression_notices, &go_suppression_scope), if served_fast & FAST_NOTICE == 0 => notice,
-                    command = commands.recv(), if served_fast & FAST_COMMAND == 0 => Next::Command(command),
+                    command = commands.recv(), if served_fast & FAST_COMMAND == 0 => {
+                        #[cfg(not(any(test, feature = "testkit")))]
+                        let command = command.map(|frame| (frame, false));
+                        Next::Command(command)
+                    },
                     _ = tokio::time::sleep_until(next_deferred), if !force_service && !deferred_legacy.is_empty() => Next::DrainDeferred,
                     _ = tokio::time::sleep_until(next_periodic), if !force_service && periodic_enabled => Next::Periodic,
                     _ = tokio::time::sleep_until(next_go_retry), if !force_service && go_retry_cond => Next::GoRetry,
@@ -1377,7 +1385,7 @@ impl WorkerControl for HubGrpc {
                         }
                     }
                     Next::Command(command) => {
-                        let Some(command) = command else { break; };
+                        let Some((command, _private)) = command else { break; };
                         if command.msg.is_none() { session_log.reason = "command_stored_timeout"; break; }
                         #[cfg(feature = "fault-injection")]
                         {
@@ -1387,6 +1395,14 @@ impl WorkerControl for HubGrpc {
                                 _ = lease.cancel.cancelled() => break,
                                 _ = state.faults.pause(crate::fault_injection::Point::BeforeCommandSend) => {},
                             }
+                        }
+                        if let Some(control_down::Msg::GoNativeInputDelivery(_delivery)) = &command.msg {
+                            // Обычная очередь не удостоверяет происхождение обёртки.
+                            #[cfg(any(test, feature = "testkit"))]
+                            if _private && state.registry.attempt_delivery(&lease, &authenticated.credential, _delivery) {
+                                yield checked(command)?;
+                            }
+                            continue;
                         }
                         if let Some(control_down::Msg::GoNativeInputProbe(_probe)) = &command.msg {
                             #[cfg(any(test, feature = "testkit"))]

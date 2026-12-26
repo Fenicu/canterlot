@@ -2,9 +2,12 @@
 
 use super::*;
 use canterlot_proto::{
-    go_native_input_readiness::{CAPABILITY_GO_NATIVE_INPUT_READY_V1, valid_probe, valid_reply},
+    go_native_input_readiness::{
+        CAPABILITY_GO_NATIVE_INPUT_READY_V1, valid_control_delivery, valid_probe, valid_reply,
+    },
     worker::v1::{
-        GoNativeInputProbe, GoNativeInputReadinessReply, GoNativeInputReadinessStatus as Status,
+        Command, GoNativeInputDelivery, GoNativeInputProbe, GoNativeInputReadinessReply,
+        GoNativeInputReadinessStatus as Status, command,
     },
 };
 use tokio::time::{Instant, timeout_at};
@@ -29,6 +32,7 @@ pub(super) struct ProbeSlot {
     wire: GoNativeInputProbe,
     data_key: Uuid,
     deadline: Instant,
+    original: Option<Vec<u8>>,
     phase: Phase,
 }
 
@@ -38,6 +42,8 @@ enum Phase {
         sent: bool,
     },
     Ready(Uuid),
+    Queued(Uuid),
+    Attempted(Uuid),
 }
 
 #[doc(hidden)]
@@ -57,6 +63,12 @@ struct ProbeGuard {
 
 impl Drop for ProbeGuard {
     fn drop(&mut self) {
+        self.remove(false);
+    }
+}
+
+impl ProbeGuard {
+    fn remove(&self, cancel: bool) {
         let scope = self.target.scope;
         let mut entries = self.registry.entries.lock().expect("session registry lock");
         if let Some(entry) = entries
@@ -66,7 +78,10 @@ impl Drop for ProbeGuard {
                 .readiness
                 .get(&self.target.execution)
                 .is_some_and(|slot| {
-                    slot.target == self.target && slot.wire.request_id == self.request
+                    slot.target == self.target
+                        && slot.wire.request_id == self.request
+                        && (matches!(slot.phase, Phase::Pending { .. } | Phase::Ready(_))
+                            || (cancel && matches!(slot.phase, Phase::Queued(_))))
                 })
         {
             entry.readiness.remove(&self.target.execution);
@@ -110,6 +125,82 @@ pub struct ReadyReadinessTicket {
 }
 
 impl ReadyReadinessTicket {
+    /// Отмена по точному запросу допустима и после помещения в очередь.
+    pub fn cancel(&self) {
+        self.guard.remove(true);
+    }
+
+    pub fn enqueue(
+        &self,
+        operation: Uuid,
+        credential: &[u8],
+        delivery: GoNativeInputDelivery,
+    ) -> Result<(), NativeCommandEnqueueError> {
+        use NativeCommandEnqueueError::{Closed, InvalidFrame, StaleScope};
+        let target = self.guard.target;
+        let registry = &self.guard.registry;
+        if operation != target.operation
+            || !valid_control_delivery(&delivery)
+            || delivery.offer_id != self.offer.to_string()
+            || delivery
+                .correlation
+                .as_ref()
+                .is_none_or(|wire| wire.request_id != self.guard.request)
+        {
+            return Err(InvalidFrame);
+        }
+        let bytes = delivery
+            .command
+            .as_ref()
+            .expect("validated command")
+            .encode_to_vec();
+        let mut entries = registry.entries.lock().expect("session registry lock");
+        let entry = entries.get_mut(&target.scope.machine).ok_or(StaleScope)?;
+        if entry.credential != credential || !registry.readiness_current(entry, target.scope) {
+            return Err(StaleScope);
+        }
+        let slot = entry.readiness.get(&target.execution).ok_or(StaleScope)?;
+        if slot.target != target
+            || Some(&slot.wire) != delivery.correlation.as_ref()
+            || !matches!(slot.phase, Phase::Ready(id) if id == self.offer)
+            || entry
+                .data
+                .as_ref()
+                .is_none_or(|(key, _)| *key != slot.data_key)
+        {
+            return Err(StaleScope);
+        }
+        if slot.original.as_ref() != Some(&bytes) {
+            return Err(InvalidFrame);
+        }
+        if slot.deadline <= Instant::now() {
+            return Err(StaleScope);
+        }
+        let frame = ControlDown {
+            msg: Some(control_down::Msg::GoNativeInputDelivery(delivery)),
+        };
+        match native_queue::Queue::enqueue(entry, frame, slot.deadline) {
+            Ok(waiter) => {
+                entry
+                    .readiness
+                    .get_mut(&target.execution)
+                    .expect("current slot")
+                    .phase = Phase::Queued(self.offer);
+                drop(entries);
+                if let Some(waiter) = waiter {
+                    waiter.wake();
+                }
+                Ok(())
+            }
+            Err(error) => {
+                if error == Closed {
+                    entry.readiness.remove(&target.execution);
+                }
+                Err(error)
+            }
+        }
+    }
+
     pub fn is_current(&self) -> bool {
         let target = self.guard.target;
         let registry = &self.guard.registry;
@@ -203,6 +294,28 @@ impl Registry {
         target: ReadinessTarget,
         credential: &[u8],
     ) -> Result<PendingReadinessProbe, NativeCommandEnqueueError> {
+        self.start_probe(release, target, credential, None)
+    }
+
+    /// Только синтетическая фикстура задаёт исходную команду до пробы.
+    #[doc(hidden)]
+    pub fn start_test_input_probe(
+        &self,
+        release: ReleaseGates,
+        target: ReadinessTarget,
+        credential: &[u8],
+        original: &Command,
+    ) -> Result<PendingReadinessProbe, NativeCommandEnqueueError> {
+        self.start_probe(release, target, credential, Some(original))
+    }
+
+    fn start_probe(
+        &self,
+        release: ReleaseGates,
+        target: ReadinessTarget,
+        credential: &[u8],
+        original: Option<&Command>,
+    ) -> Result<PendingReadinessProbe, NativeCommandEnqueueError> {
         use NativeCommandEnqueueError::{Closed, Full, InvalidFrame, ReleaseDisabled, StaleScope};
 
         if !release.go_native_execution() {
@@ -223,6 +336,27 @@ impl Registry {
         {
             return Err(InvalidFrame);
         }
+        if let Some(command) = original {
+            let Some(command::Kind::GoNativeInput(input)) = &command.kind else {
+                return Err(InvalidFrame);
+            };
+            if !input.binding.as_ref().is_some_and(|b| {
+                b.target_machine_id == target.scope.machine.to_string()
+                    && b.restore_generation == target.scope.restore.to_string()
+            }) || input
+                .input
+                .as_ref()
+                .is_none_or(|i| i.conversation_id != target.conversation.to_string())
+                || !valid_control_delivery(&GoNativeInputDelivery {
+                    correlation: Some(wire.clone()),
+                    offer_id: Uuid::now_v7().to_string(),
+                    command: Some(command.clone()),
+                })
+            {
+                return Err(InvalidFrame);
+            }
+        }
+        let original = original.map(Message::encode_to_vec);
         let mut entries = self.entries.lock().expect("session registry lock");
         let entry = entries.get_mut(&target.scope.machine).ok_or(StaleScope)?;
         if credential.is_empty()
@@ -246,6 +380,7 @@ impl Registry {
                 wire: wire.clone(),
                 data_key,
                 deadline,
+                original,
                 phase: Phase::Pending { reply, sent: false },
             },
         );
@@ -328,6 +463,42 @@ impl Registry {
         .unwrap_or(false)
     }
 
+    pub(crate) fn attempt_delivery(
+        &self,
+        lease: &ControlLease,
+        credential: &[u8],
+        delivery: &GoNativeInputDelivery,
+    ) -> bool {
+        if !valid_control_delivery(delivery) {
+            return false;
+        }
+        let wire = delivery
+            .correlation
+            .as_ref()
+            .expect("validated correlation");
+        let bytes = delivery
+            .command
+            .as_ref()
+            .expect("validated command")
+            .encode_to_vec();
+        self.with_readiness_slot(lease, credential, wire, |entry, execution| {
+            let slot = entry.readiness.get_mut(&execution).expect("current slot");
+            let Phase::Queued(offer) = slot.phase else {
+                return false;
+            };
+            if offer.to_string() != delivery.offer_id
+                || slot.original.as_ref() != Some(&bytes)
+                || slot.deadline <= Instant::now()
+            {
+                return false;
+            }
+            slot.original = None;
+            slot.phase = Phase::Attempted(offer);
+            true
+        })
+        .unwrap_or(false)
+    }
+
     pub(crate) fn receive_readiness_reply(
         &self,
         lease: &ControlLease,
@@ -340,6 +511,17 @@ impl Registry {
         let status = match Status::try_from(reply.status) {
             Ok(Status::ProbeReady) => {
                 Ok(Uuid::parse_str(&reply.offer_id).expect("validated offer"))
+            }
+            Ok(Status::DeliveryBusy | Status::DeliveryStale) => {
+                // Ответ снимает только подавление повтора этой попытки.
+                // О передаче предыдущих попыток он ничего не говорит.
+                let wire = reply.correlation.as_ref().expect("validated correlation");
+                self.with_readiness_slot(lease, credential, wire, |entry, execution| {
+                    if matches!(entry.readiness[&execution].phase, Phase::Attempted(id) if id.to_string() == reply.offer_id) {
+                        entry.readiness.remove(&execution);
+                    }
+                });
+                return;
             }
             Ok(Status::ProbeBusy) => Err(ProbeEnded::Busy),
             Ok(Status::ProbeStale) => Err(ProbeEnded::Stale),
@@ -373,6 +555,7 @@ impl Registry {
 
 #[cfg(test)]
 mod tests {
+    mod delivery_tests;
     use super::*;
 
     const CREDENTIAL: &[u8] = b"fixture";
