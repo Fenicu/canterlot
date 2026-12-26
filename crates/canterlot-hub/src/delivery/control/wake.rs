@@ -47,7 +47,7 @@ pub(super) async fn cancel_unissued(
     queue: &mut LockedQueue,
     prelocked: &PrelockedWake,
     correlation_id: Uuid,
-) -> Result<(), sqlx::Error> {
+) -> Result<RunSlot, sqlx::Error> {
     // Результат задания и происхождение ввода устанавливает одна транзакция.
     // Само задание здесь только читается: таймер берёт его раньше очереди.
     let wakes: Vec<UnissuedWake> = sqlx::query_as(
@@ -80,21 +80,21 @@ pub(super) async fn cancel_unissued(
     .bind(queue.conversation_id)
     .fetch_all(&mut *conn)
     .await?;
+    let mut slot = queue.slot()?;
     for wake in wakes {
-        let slot = queue.slot()?;
         // Первый незахваченный dispatch безопасен и после доказанного отказа
         // транспорта. После повторной выдачи пустая отметка не доказывает
         // отсутствие передачи предыдущей попытки.
-        let delivery = match (wake.dispatch_attempt, slot) {
+        let delivery = match (wake.dispatch_attempt, &slot) {
             (
                 1,
                 RunSlot::Dispatching {
                     input_id,
                     attempt: 1,
                 },
-            ) if input_id == wake.input_id => DeliveryState::Pending,
+            ) if *input_id == wake.input_id => DeliveryState::Pending,
             (0, RunSlot::Running { input_id } | RunSlot::Dispatching { input_id, .. })
-                if input_id == wake.input_id =>
+                if *input_id == wake.input_id =>
             {
                 continue;
             }
@@ -123,8 +123,9 @@ pub(super) async fn cancel_unissued(
                 wake.dispatch_attempt,
             )
             .await?;
+            slot = RunSlot::Free;
             queue
-                .save(conn, &RunSlot::Free, wake.execution_id, correlation_id)
+                .save(conn, &slot, wake.execution_id, correlation_id)
                 .await?;
         }
         cancel_local_input(
@@ -138,7 +139,8 @@ pub(super) async fn cancel_unissued(
         )
         .await?;
     }
-    Ok(())
+    // Снимок очереди хранит прочитанный слот, а вызывающий ещё сохраняет паузу.
+    Ok(slot)
 }
 
 async fn lock_untransmitted_turn(

@@ -213,9 +213,18 @@ async fn queued_wake_cannot_claim_after_interrupt() {
     eprintln!("after dispatch: {:?}", dispatch(&f).await);
     assert_no_first_claim(&f, &wake, &input).await;
 
-    let owner = f.input("owner-after-cancelled-wake").await;
+    let owner: SubmittedInput = post(
+        &f,
+        "/inputs",
+        "owner-after-cancelled-wake",
+        Some(json!({"content":[{"type":"text","text":"Новый ввод после прерывания"}]})),
+        201,
+    )
+    .await
+    .json();
     assert_ne!(owner.command_id, input.command_id);
     let status = input_status(&f, owner.input_id).await;
+    assert!(status.owner_authored);
     assert_dispatched(&f, &status).await;
     assert!(
         claim(&f, &status)

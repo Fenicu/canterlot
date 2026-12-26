@@ -361,10 +361,12 @@ pub async fn request_stop_guarded_in_tx(
         mark_owner_stop(&mut *conn, conversation_id, false).await?;
         crate::crunch::clear_resume_in_tx(&mut *conn, conversation_id, None, correlation_id)
             .await?;
-        if let Some(prelocked) = &manual_wake {
-            wake::cancel_unissued(conn, &mut queue, prelocked, correlation_id).await?;
-        }
-        let slot = queue.slot()?;
+        let slot = match &manual_wake {
+            Some(prelocked) => {
+                wake::cancel_unissued(conn, &mut queue, prelocked, correlation_id).await?
+            }
+            None => queue.slot()?,
+        };
         let live = executions::live(&mut *conn, conversation_id).await?;
         let interrupt_command_id = if let Some((execution_id, generation, _)) = live {
             let expected = guard.map(|g| g.turn_id.to_string());
@@ -905,10 +907,12 @@ async fn stop_locked_in_tx(
     if !queue.pause_reasons.0.contains(&PauseReason::UserStop) {
         queue.pause_reasons.0.push(PauseReason::UserStop);
     }
-    if let Some(prelocked) = manual_wake {
-        wake::cancel_unissued(conn, &mut queue, prelocked, correlation_id).await?;
-    }
-    let slot = queue.slot()?;
+    let slot = match manual_wake {
+        Some(prelocked) => {
+            wake::cancel_unissued(conn, &mut queue, prelocked, correlation_id).await?
+        }
+        None => queue.slot()?,
+    };
     queue.save(&mut *conn, &slot, None, correlation_id).await?;
     let live = executions::live(&mut *conn, conversation_id).await?;
     let outcome = if let Some((execution_id, generation, _)) = live {
