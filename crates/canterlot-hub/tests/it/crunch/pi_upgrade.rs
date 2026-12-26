@@ -16,6 +16,19 @@ enum LegacyStop {
     Confirmed,
 }
 
+#[derive(Clone, Copy)]
+enum Evidence {
+    Original,
+    PrunedFallback,
+    MissingExecution,
+    LaterReading,
+    OtherMachine,
+    OtherChannel,
+    ChangedBinding,
+    OverwrittenProjection,
+    PauseControls,
+}
+
 struct Upgrade {
     pool: PgPool,
     owner: Uuid,
@@ -54,6 +67,15 @@ async fn insert_chat(
 }
 
 async fn upgrade(pool: PgPool, stop: LegacyStop) -> Upgrade {
+    upgrade_with_evidence(pool, stop, Evidence::Original, 213).await
+}
+
+async fn upgrade_with_evidence(
+    pool: PgPool,
+    stop: LegacyStop,
+    evidence: Evidence,
+    prior: i64,
+) -> Upgrade {
     MIGRATOR.run_to(213, &pool).await.unwrap();
     let owner = Uuid::now_v7();
     let machine = Uuid::now_v7();
@@ -255,7 +277,145 @@ async fn upgrade(pool: PgPool, stop: LegacyStop) -> Upgrade {
             }]
         ));
     }
-    MIGRATOR.run(&pool).await.unwrap();
+    match evidence {
+        Evidence::Original => {}
+        Evidence::PrunedFallback => {
+            sqlx::query("delete from events where conversation_id=$1")
+                .bind(chat)
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(
+                r#"update queue_state set hold_reasons=hold_reasons || $2,
+                                         pause_reasons='[{"reason":"user_stop"}]'
+                   where conversation_id=$1"#,
+            )
+            .bind(chat)
+            .bind(json!([weekly_hold("codex", Some(reserve_reset))]))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        Evidence::MissingExecution => {
+            // В 0213 у события нет внешнего ключа на исполнение.
+            sqlx::query("delete from executions where id=$1")
+                .bind(execution)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        Evidence::LaterReading => {
+            // Даже часы воркера до отказа не доказывают, что показание уже пришло.
+            sqlx::query("update limit_snapshots set received_at=$1")
+                .bind(now + secs(30))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        Evidence::OtherMachine => {
+            let other = Uuid::now_v7();
+            sqlx::query("insert into machines(id,owner_id,name) values($1,$2,'synthetic-other')")
+                .bind(other)
+                .bind(owner)
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("update limit_snapshots set machine_id=$1")
+                .bind(other)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        Evidence::OtherChannel => {
+            sqlx::query("update limit_snapshots set source='session', execution_id=$1")
+                .bind(execution)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        Evidence::ChangedBinding => {
+            sqlx::query(
+                "insert into quota_binding_generations
+                    (owner_id,machine_id,harness,group_kind,provider_group,generation,updated_at)
+                 values($1,$2,'pi','prefix','kimi-coding',1,$3)",
+            )
+            .bind(owner)
+            .bind(machine)
+            .bind(now + secs(10))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        Evidence::OverwrittenProjection => {
+            sqlx::query(
+                "update provider_limits
+                    set five_hour_used_permille=120, five_hour_observed_at=$1,
+                        five_hour_resets_at=$2 where provider='kimi' and account='owner'",
+            )
+            .bind(now + secs(30))
+            .bind(wake_at + TimeDelta::hours(5))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        Evidence::PauseControls => {
+            sqlx::query("delete from events where conversation_id=$1")
+                .bind(chat)
+                .execute(&pool)
+                .await
+                .unwrap();
+            for harness in ["pi", "synthetic-codex"] {
+                let unrelated =
+                    insert_chat(&pool, owner, machine, harness, "synthetic-small").await;
+                sqlx::query("insert into queue_state(conversation_id,pause_reasons) values($1,$2)")
+                    .bind(unrelated)
+                    .bind(json!([
+                        {"reason":"process_exited"},
+                        {"reason":"limit_reached","provider":"pi","window":"weekly","unmetered":true},
+                        {"reason":"limit_reached","provider":"pi","window":"weekly","model":"synthetic/free"},
+                        {"reason":"limit_reached","provider":"opencode","account":"synthetic-pair","window":"weekly"}
+                    ]))
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+    if prior != 213 {
+        MIGRATOR.run_to(prior, &pool).await.unwrap();
+        assert_eq!(
+            canterlot_hub::db::applied_versions(&pool)
+                .await
+                .unwrap()
+                .last(),
+            Some(&prior)
+        );
+    }
+    if matches!(evidence, Evidence::PrunedFallback)
+        && let Some(migration) = MIGRATOR.iter().find(|m| m.version == 230)
+    {
+        let before = queue(&pool, chat).await;
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::raw_sql(migration.sql.clone())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let marker: bool = sqlx::query_scalar(
+            "select exists(select 1 from go_pi_manual_pauses where conversation_id=$1)",
+        )
+        .bind(chat)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert!(marker);
+        tx.rollback().await.unwrap();
+        assert_eq!(queue(&pool, chat).await, before);
+        assert!(resume_pending(&pool, chat).await);
+        assert_eq!(jobs(&pool, "wake").await[0].state, "pending");
+        MIGRATOR.run_to(230, &pool).await.unwrap();
+    } else {
+        MIGRATOR.run(&pool).await.unwrap();
+    }
 
     let (deps, dir) = testkit::test_app_deps(pool.clone(), testkit::test_http_config(), None).await;
     assert_eq!(deps.installation.owner_id, owner);
@@ -433,4 +593,173 @@ async fn confirmed_kimi_wake_and_foreign_weekly_reserve_survive_upgrade(pool: Pg
     );
     assert_eq!(wakes.len(), 1);
     assert_eq!(wakes[0].state, "fired");
+}
+
+impl Upgrade {
+    async fn assert_manual_stop(&self) {
+        let marker: Vec<(String, String, String)> = sqlx::query_as(
+            "select account,window_kind,model from go_pi_manual_pauses where conversation_id=$1",
+        )
+        .bind(self.chat)
+        .fetch_all(&self.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            marker,
+            [("owner".into(), "five_hour".into(), String::new())],
+            "legacy refusal lacks its canonical manual marker"
+        );
+        let (pauses, holds, wakes, count) = self.state("manual stop").await;
+        assert!(pauses.contains(&PauseReason::LimitReached {
+            provider: Some("pi".into()),
+            account: "owner".into(),
+            window: Some("five_hour".into()),
+            resets_at: None,
+            unmetered: false,
+            model: None,
+        }));
+        assert!(!has_quota(&holds));
+        assert!(wakes.iter().all(|job| job.state == "cancelled"));
+        assert!(!resume_pending(&self.pool, self.chat).await);
+        assert_eq!(count, 0);
+    }
+}
+
+#[sqlx::test(migrations = false)]
+async fn pruned_fallback_fences_its_wake_and_preserves_same_chat_reasons(pool: PgPool) {
+    let f = upgrade_with_evidence(pool, LegacyStop::Fallback, Evidence::PrunedFallback, 225).await;
+    f.assert_manual_stop().await;
+    let (pause, hold, _, _) = f.state("separate queue reasons").await;
+    assert!(pause.contains(&PauseReason::UserStop));
+    assert_eq!(hold, [weekly_hold("codex", Some(f.reserve_reset))]);
+    let fence: (i64, i64, i64) = sqlx::query_as(
+        "select c.resume_intent_generation, h.generation, w.hold_generation
+           from conversations c join quota_hold_epochs h on h.conversation_id=c.id
+           join quota_wake_epochs w on w.conversation_id=c.id and w.reason_key=h.reason_key
+          where c.id=$1 and h.reason_key='quota:pi:five_hour'",
+    )
+    .bind(f.chat)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(fence, (1, 2, 1));
+    let before_upgrade = sqlx::migrate::Migrator {
+        migrations: MIGRATOR
+            .iter()
+            .filter(|m| m.version <= 225)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into(),
+        ..sqlx::migrate::Migrator::DEFAULT
+    };
+    let downgrade = canterlot_hub::db::schema_newer_than(&f.pool, &before_upgrade)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((downgrade.from, downgrade.to), (230, 225));
+}
+
+#[sqlx::test(migrations = false)]
+async fn untagged_refusal_survives_deleted_execution(pool: PgPool) {
+    let f = upgrade_with_evidence(
+        pool,
+        LegacyStop::UntaggedPause,
+        Evidence::MissingExecution,
+        221,
+    )
+    .await;
+    f.assert_manual_stop().await;
+    f.poll(f.now + secs(90)).await;
+    conversations::change_settings(
+        &f.pool,
+        f.owner,
+        f.chat,
+        "change-effort",
+        SettingsPatch {
+            model: None,
+            effort: Some("low".into()),
+            permission_mode: None,
+            instruction_profile: None,
+        },
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    f.assert_manual_stop().await;
+    assert_eq!(f.post("/auto-resume", "after-later-poll").await.status, 409);
+    f.continue_queue().await;
+    assert!(queue(&f.pool, f.chat).await.0.is_empty());
+}
+
+#[sqlx::test(migrations = false)]
+async fn later_received_poll_cannot_prove_legacy_deadline(pool: PgPool) {
+    let f = upgrade_with_evidence(pool, LegacyStop::Confirmed, Evidence::LaterReading, 213).await;
+    f.assert_manual_stop().await;
+}
+
+#[sqlx::test(migrations = false)]
+async fn another_machine_cannot_prove_legacy_deadline(pool: PgPool) {
+    let f = upgrade_with_evidence(pool, LegacyStop::Confirmed, Evidence::OtherMachine, 213).await;
+    f.assert_manual_stop().await;
+}
+
+#[sqlx::test(migrations = false)]
+async fn session_reading_cannot_prove_legacy_deadline(pool: PgPool) {
+    let f = upgrade_with_evidence(pool, LegacyStop::Confirmed, Evidence::OtherChannel, 213).await;
+    f.assert_manual_stop().await;
+}
+
+#[sqlx::test(migrations = false)]
+async fn changed_binding_cannot_prove_legacy_deadline(pool: PgPool) {
+    let f = upgrade_with_evidence(pool, LegacyStop::Confirmed, Evidence::ChangedBinding, 213).await;
+    f.assert_manual_stop().await;
+}
+
+#[sqlx::test(migrations = false)]
+async fn overwritten_projection_preserves_proven_timer(pool: PgPool) {
+    let f = upgrade_with_evidence(
+        pool,
+        LegacyStop::Confirmed,
+        Evidence::OverwrittenProjection,
+        225,
+    )
+    .await;
+    let (pause, hold, wakes, count) = f.state("proven timer").await;
+    assert!(pause.is_empty());
+    assert_eq!(hold, [quota_hold("pi", "five_hour", f.wake_at)]);
+    assert_eq!(wakes.len(), 1);
+    assert_eq!(wakes[0].state, "pending");
+    assert_eq!(count, 0);
+}
+
+#[sqlx::test(migrations = false)]
+async fn pruned_refusal_leaves_other_stop_types_untouched(pool: PgPool) {
+    let f = upgrade_with_evidence(
+        pool,
+        LegacyStop::UntaggedPause,
+        Evidence::PauseControls,
+        225,
+    )
+    .await;
+    let controls: Vec<Value> = sqlx::query_scalar(
+        "select q.pause_reasons from queue_state q join conversations c on c.id=q.conversation_id
+          where c.model='synthetic-small' and c.id<>$1",
+    )
+    .bind(f.reserve_chat)
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        controls,
+        vec![
+            json!([
+                {"reason":"process_exited"},
+                {"reason":"limit_reached","provider":"pi","window":"weekly","unmetered":true},
+                {"reason":"limit_reached","provider":"pi","window":"weekly","model":"synthetic/free"},
+                {"reason":"limit_reached","provider":"opencode","account":"synthetic-pair","window":"weekly"}
+            ]);
+            2
+        ]
+    );
+    f.assert_manual_stop().await;
 }
