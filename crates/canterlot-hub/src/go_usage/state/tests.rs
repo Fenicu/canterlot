@@ -1726,3 +1726,90 @@ async fn provenance_upgrade_fences_former_legacy_scopes(pool: PgPool) -> TestRes
     );
     Ok(())
 }
+
+#[sqlx::test(migrations = false)]
+async fn provenance_upgrade_fences_token_reset_before_first_report(pool: PgPool) -> TestResult {
+    let old = sqlx::migrate::Migrator {
+        migrations: crate::db::MIGRATOR
+            .iter()
+            .filter(|migration| migration.version <= 215)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into(),
+        ..sqlx::migrate::Migrator::DEFAULT
+    };
+    old.run(&pool).await?;
+    seed(&pool).await?;
+    let pending_owner = Uuid::now_v7();
+    let fresh_owner = Uuid::now_v7();
+    for owner in [pending_owner, fresh_owner] {
+        sqlx::query("insert into owners(id) values($1)")
+            .bind(owner)
+            .execute(&pool)
+            .await?;
+    }
+    let reset = crate::machines::add(&pool, OWNER_B, "synthetic-reset").await?;
+    let pending = crate::machines::add(&pool, pending_owner, "synthetic-pending").await?;
+    sqlx::query("update machines set pending_enrollment=true where id=$1 or id=$2")
+        .bind(reset.machine_id)
+        .bind(pending.machine_id)
+        .execute(&pool)
+        .await?;
+
+    // Старое рукопожатие могло выдать разрешение до отчёта и первой записи CJ.
+    sqlx::query("update machines set cj_journal_id=$2,pending_enrollment=false where id=$1")
+        .bind(reset.machine_id)
+        .bind(Uuid::now_v7())
+        .execute(&pool)
+        .await?;
+    assert!(
+        crate::machines::rotate_token(&pool, reset.machine_id, true, false)
+            .await?
+            .is_some()
+    );
+    let remaining: (Option<Uuid>, Option<DateTime<Utc>>, bool, bool) = sqlx::query_as(
+        "select m.cj_journal_id,m.reported_at,m.pending_enrollment,
+                exists(select 1 from journal_cursors c where c.machine_id=m.id)
+           from machines m where m.id=$1",
+    )
+    .bind(reset.machine_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(remaining, (None, None, false, false));
+
+    crate::db::MIGRATOR.run(&pool).await?;
+    let fresh = crate::machines::add(&pool, fresh_owner, "synthetic-fresh").await?;
+    let mut readiness = Vec::new();
+    for (owner, machine) in [
+        (pending_owner, pending.machine_id),
+        (fresh_owner, fresh.machine_id),
+        (OWNER_B, reset.machine_id),
+    ] {
+        mark_named(&pool, owner, "former-account").await?;
+        let mut tx = crate::db::begin(&pool).await?;
+        lock_poll_pair_in_tx(&mut tx, owner, "former-account").await?;
+        let epoch = sqlx::query_scalar(
+            "select activation_epoch from quota_pair_lifecycle
+             where owner_id=$1 and provider='opencode' and account='former-account'",
+        )
+        .bind(owner)
+        .fetch_one(&mut *tx)
+        .await?;
+        let candidate = PollScanCandidate {
+            owner_id: owner,
+            account: "former-account".into(),
+            source_machine_id: Some(machine),
+            activation_epoch: Some(epoch),
+            named: true,
+        };
+        readiness
+            .push(crate::go_usage::legacy_drain::cutover_ready_in_tx(&mut tx, &candidate).await?);
+        tx.rollback().await?;
+    }
+    assert_eq!(
+        readiness,
+        [true, true, false],
+        "untouched enrollment, fresh machine, reset after legacy admission"
+    );
+    Ok(())
+}
