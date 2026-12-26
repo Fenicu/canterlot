@@ -410,6 +410,35 @@ async fn check_manual_delivery(q: &Queued, child: Uuid, input: Uuid, command: Uu
     .fetch_one(pool)
     .await
     .unwrap();
+    // Ручное решение не отменяет исчерпание, пришедшее до захвата.
+    for usage in [
+        (100, LOW_USAGE, LOW_USAGE),
+        (LOW_USAGE, LOW_USAGE, LOW_USAGE),
+    ] {
+        publish_named_go_snapshot(
+            pool,
+            q.f.owner,
+            q.f.machine,
+            q.connection,
+            q.restore,
+            GO_ACC_B,
+            usage,
+        )
+        .await;
+        if usage.0 == 100 {
+            assert!(
+                outbox::claim_for_send_for_named_context(
+                    pool,
+                    &row,
+                    &capabilities,
+                    q.named_context()
+                )
+                .await
+                .unwrap()
+                .is_none()
+            );
+        }
+    }
     let claim =
         outbox::claim_for_send_for_named_context(pool, &row, &capabilities, q.named_context())
             .await

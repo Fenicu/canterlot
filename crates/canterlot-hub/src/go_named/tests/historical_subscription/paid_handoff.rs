@@ -641,6 +641,24 @@ async fn defer(s: &Scenario, c: Source, input: &Input, attempt: i32) -> TestResu
         command_row(&s.pool, input.command).await?.payload,
         row.payload
     );
+    let proof: (String, i32, String, serde_json::Value, String) = sqlx::query_as(
+        "select c.last_status,c.last_status_rank,c.result->>'reason',q.hold_reasons,e.state
+         from commands c join queue_state q on q.conversation_id=c.conversation_id
+         join executions e on e.id=c.execution_id where c.id=$1",
+    )
+    .bind(input.command)
+    .fetch_one(&s.pool)
+    .await?;
+    assert_eq!(
+        proof,
+        (
+            "dispatch_deferred".into(),
+            3,
+            "score_not_positive".into(),
+            json!([]),
+            "running".into()
+        )
+    );
     refresh(s, c, 84, true).await?;
     Ok(())
 }
@@ -783,4 +801,62 @@ async fn paid_auto_reclaimed_retry_is_not_refunded_by_its_prefix() -> TestResult
     refresh(&s, c, 87, true).await?;
     assert!(!claim(&s, &row).await?.expect("replay").newly_claimed);
     purge(s, c, input, 1).await
+}
+
+#[tokio::test]
+async fn paid_auto_forecast_reads_cost_after_authority_wait() -> TestResult {
+    for before_claim in [false, true] {
+        let (s, _, input) = fixture(true, true).await?;
+        if before_claim {
+            assert_dispatch(&dispatch(&s, &input).await?, &s, &input);
+        }
+        let pool = s.pool.clone();
+        let mut writer = crate::db::begin(&pool).await?;
+        let now = test_db_clock(&mut writer).await?;
+        crate::go_policy::save_turn_cost_in_tx(&mut writer, s.owner, 6, 0, now).await?;
+        let pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+            .fetch_one(&mut *writer)
+            .await?;
+        let task = tokio::spawn(async move {
+            if before_claim {
+                let row = command_row(&s.pool, input.command).await?;
+                Ok::<_, sqlx::Error>(claim(&s, &row).await?.is_some())
+            } else {
+                Ok(matches!(
+                    dispatch(&s, &input).await?,
+                    DispatchOutcome::Dispatched { .. }
+                ))
+            }
+        });
+        let blocked = wait_backends_blocked(&pool, pid).await;
+        writer.commit().await?;
+        let issued = task.await??;
+        blocked?;
+        assert!(!issued, "stale positive score after cost change");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn paid_auto_zero_cost_still_requires_positive_margin() -> TestResult {
+    let (s, c, input) = fixture(true, true).await?;
+    let mut tx = crate::db::begin(&s.pool).await?;
+    let now = test_db_clock(&mut tx).await?;
+    crate::go_policy::save_turn_cost_in_tx(&mut tx, s.owner, 0, 0, now).await?;
+    tx.commit().await?;
+    s.poll(s.other, c, 95).await?;
+    assert_eq!(
+        dispatch(&s, &input).await?,
+        DispatchOutcome::Blocked(vec![BlockReason::NamedBinding("score_not_positive")])
+    );
+    s.poll(s.other, c, 94).await?;
+    assert_dispatch(&dispatch(&s, &input).await?, &s, &input);
+    let row = command_row(&s.pool, input.command).await?;
+    assert!(
+        claim(&s, &row)
+            .await?
+            .expect("positive margin at zero cost")
+            .newly_claimed
+    );
+    Ok(())
 }
