@@ -48,6 +48,12 @@ struct Scenario {
     clock: DateTime<Utc>,
 }
 
+async fn db_now(conn: &mut sqlx::PgConnection) -> Result<DateTime<Utc>, sqlx::Error> {
+    sqlx::query_scalar("select clock_timestamp()")
+        .fetch_one(conn)
+        .await
+}
+
 impl Scenario {
     fn time(&self, seconds: i64) -> DateTime<Utc> {
         self.clock + ChronoDuration::seconds(seconds)
@@ -136,7 +142,7 @@ impl Scenario {
         &self,
         machine: Uuid,
         source: Source,
-        seconds: i64,
+        started: DateTime<Utc>,
     ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
         let connection = AuthenticatedConnection {
             machine_id: machine,
@@ -150,9 +156,9 @@ impl Scenario {
                 account: source.account.into(),
                 connection,
                 restore_generation: RESTORE,
-                reply_deadline: self.time(seconds + 30),
+                reply_deadline: started + ChronoDuration::seconds(30),
             },
-            self.time(seconds),
+            started,
         )
         .await?;
         let PollStart::Started(started) = start else {
@@ -166,14 +172,74 @@ impl Scenario {
     }
 
     async fn poll(&self, machine: Uuid, source: Source, seconds: i64, percent: u32) -> TestResult {
-        let attempt = self.start_poll(machine, source, seconds).await?;
+        let attempt = self.start_poll(machine, source, self.time(seconds)).await?;
+        self.publish_poll(machine, source, attempt, percent, Some(seconds))
+            .await
+    }
+
+    async fn poll_current(&self, machine: Uuid, source: Source, percent: u32) -> TestResult {
+        // После активации срок следующего опроса может быть в будущем.
+        // Запрашиваем новый замер по тем же часам БД, что и при допуске хода.
+        let mut tx = crate::db::begin(&self.pool).await?;
+        let requested = db_now(&mut tx).await?;
+        go_usage::request_poll_in_tx(&mut tx, self.owner, source.account, requested).await?;
+        tx.commit().await?;
+        let started = db_now(&mut *self.pool.acquire().await?).await?;
+        let attempt = self.start_poll(machine, source, started).await?;
+        self.publish_poll(machine, source, attempt, percent, None)
+            .await?;
+        let mut conn = self.pool.acquire().await?;
+        let now = db_now(&mut conn).await?;
+        let current = quota_lifecycle::current_go_snapshot_in_tx(
+            &mut conn,
+            self.owner,
+            source.account,
+            now,
+            Duration::from_secs(300),
+        )
+        .await?
+        .expect("successful post-activation measurement");
+        assert_eq!(current.snapshot.profile_id, source.profile);
+        assert!(
+            go_usage::has_current_named_provenance_in_tx(
+                &mut conn,
+                self.owner,
+                source.account,
+                current.snapshot.attempt,
+            )
+            .await?
+        );
+        assert_eq!(current.snapshot.attempt, attempt);
+        Ok(())
+    }
+
+    async fn publish_poll(
+        &self,
+        machine: Uuid,
+        source: Source,
+        attempt: u64,
+        percent: u32,
+        historical_seconds: Option<i64>,
+    ) -> TestResult {
         let connection = AuthenticatedConnection {
             machine_id: machine,
             connection_id: CONNECTION,
         };
-        let fetched = self.time(seconds + 1);
+        let mut tx = crate::db::begin(&self.pool).await?;
+        let (fetched, received, next_due, origin) = match historical_seconds {
+            Some(seconds) => (
+                self.time(seconds + 1),
+                self.time(seconds + 2),
+                self.time(seconds + 300),
+                self.clock,
+            ),
+            None => {
+                let now = db_now(&mut tx).await?;
+                (now, now, now + ChronoDuration::seconds(300), now)
+            }
+        };
         let window = |percent: u32, reset_seconds: i64| {
-            let reset = self.time(reset_seconds);
+            let reset = origin + ChronoDuration::seconds(reset_seconds);
             GoUsagePollWindow {
                 status: GoUsageWindowStatus::Ok as i32,
                 percent: Some(percent),
@@ -197,15 +263,14 @@ impl Scenario {
             }),
             failure: None,
         };
-        let mut tx = crate::db::begin(&self.pool).await?;
         let result = go_usage::record_reply_in_tx(
             &mut tx,
             PollReplyTrust {
                 owner_id: self.owner,
                 connection,
                 restore_generation: RESTORE,
-                hub_received_at: self.time(seconds + 2),
-                next_due_at: self.time(seconds + 300),
+                hub_received_at: received,
+                next_due_at: next_due,
             },
             &reply,
         )
@@ -355,40 +420,6 @@ impl Scenario {
         intent: AccountIntent,
         commit: bool,
     ) -> Result<SubmittedInput, Box<dyn std::error::Error + Send + Sync>> {
-        self.submit_with_policy_at(machine, source, actor, intent, commit, Utc::now())
-            .await
-    }
-
-    async fn submit_with_policy_at(
-        &self,
-        machine: Uuid,
-        source: Source,
-        actor: Actor,
-        intent: AccountIntent,
-        commit: bool,
-        now: DateTime<Utc>,
-    ) -> Result<SubmittedInput, Box<dyn std::error::Error + Send + Sync>> {
-        let mut conn = self.pool.acquire().await?;
-        let db_now: DateTime<Utc> = sqlx::query_scalar("select clock_timestamp()")
-            .fetch_one(&mut *conn)
-            .await?;
-        let snap = quota_lifecycle::current_go_snapshot_in_tx(
-            &mut conn,
-            self.owner,
-            source.account,
-            db_now,
-            Duration::from_secs(300),
-        )
-        .await?;
-        let pair = QuotaPair::new(GO_SUBSCRIPTION, source.account).unwrap();
-        let workload =
-            quota_turns::history::historical_workload_in_tx(&mut conn, self.owner, &pair).await?;
-        eprintln!(
-            "probe {} db={db_now} reject={:?} workload={workload:?}",
-            source.account,
-            snap.err()
-        );
-        drop(conn);
         let choice = self.choice(machine, source).await?;
         let conversation = testkit::seed_conversation(&self.pool, self.owner, machine).await;
         open_code_chat(&self.pool, conversation).await?;
@@ -408,9 +439,9 @@ impl Scenario {
             None,
         )?));
         let mut tx = crate::db::begin(&self.pool).await?;
+        let now = db_now(&mut tx).await?;
         let result = async {
             bind_chat_in_tx(&mut tx, self.owner, conversation, &choice, now, &context).await?;
-            eprintln!("bind passed, entering submit");
             submit_input_in_tx(
                 &mut tx,
                 &SubmitInput {
@@ -429,7 +460,6 @@ impl Scenario {
             .await
         }
         .await;
-        eprintln!("admission error={:?}", result.as_ref().err());
         let submitted = result?;
         if commit {
             tx.commit().await?;
@@ -456,11 +486,13 @@ impl Scenario {
     }
 
     async fn snapshot_reject(&self, source: Source, reason: SnapshotReject) -> TestResult {
+        let mut conn = self.pool.acquire().await?;
+        let now = db_now(&mut conn).await?;
         let current = quota_lifecycle::current_go_snapshot_in_tx(
-            &mut *self.pool.acquire().await?,
+            &mut conn,
             self.owner,
             source.account,
-            Utc::now(),
+            now,
             Duration::from_secs(300),
         )
         .await?;
@@ -535,6 +567,76 @@ async fn empty_scenario_in_pool(
     Ok((scenario, seed))
 }
 
+async fn start_paid_turn(
+    env: &Env,
+) -> Result<(StartedNamedExecution, SubmittedInput), Box<dyn std::error::Error + Send + Sync>> {
+    // Общие помощники задают время до активации, когда независимость подписок ещё не доказана.
+    let mut tx = crate::db::begin(&env.pool).await?;
+    let now = db_now(&mut tx).await?;
+    bind_chat_in_tx(
+        &mut tx,
+        env.seed.owner_id,
+        env.seed.conversation_id,
+        &env.choice,
+        now,
+        &validation_context(),
+    )
+    .await
+    .expect("bind A after its named measurement");
+    let started = start_execution_in_tx(
+        &mut tx,
+        env.seed.owner_id,
+        env.seed.conversation_id,
+        &env.choice,
+        Uuid::now_v7(),
+        now,
+        &validation_context(),
+    )
+    .await
+    .expect("start A after its named measurement");
+    tx.commit().await?;
+    crate::executions::set_state(
+        &env.pool,
+        started.execution_id,
+        ExecutionState::Starting,
+        None,
+        Uuid::now_v7(),
+    )
+    .await?;
+    let mut tx = crate::db::begin(&env.pool).await?;
+    crate::executions::set_state_in_tx_with_start_receipt(
+        &mut tx,
+        started.execution_id,
+        ExecutionState::Running,
+        None,
+        Uuid::now_v7(),
+        env.seed.machine_id,
+    )
+    .await?;
+    tx.commit().await?;
+    let mut tx = crate::db::begin(&env.pool).await?;
+    let now = db_now(&mut tx).await?;
+    let input = submit_input_in_tx(
+        &mut tx,
+        &SubmitInput {
+            owner_id: env.seed.owner_id,
+            conversation_id: env.seed.conversation_id,
+            idempotency_key: "historical-paid".into(),
+            content: text(CANARY),
+            received_at: now,
+            correlation_id: Uuid::now_v7(),
+            origin: None,
+        },
+        &env.choice,
+        now,
+        &validation_context(),
+    )
+    .await
+    .expect("submit paid A after both initial confirmations");
+    tx.commit().await?;
+    Ok((started, input))
+}
+
 async fn scenario() -> Result<Scenario, Box<dyn std::error::Error + Send + Sync>> {
     let (scenario, seed) = empty_scenario().await?;
     let other = scenario.other;
@@ -549,6 +651,12 @@ async fn scenario() -> Result<Scenario, Box<dyn std::error::Error + Send + Sync>
         scenario.confirm(machine, source.account).await?;
         scenario.save_rights(source.account, true, 0).await?;
     }
+    scenario
+        .poll_current(scenario.primary, ORIGINAL, 87)
+        .await?;
+    scenario
+        .poll_current(other, scenario.independent, 87)
+        .await?;
     // Запас 8 покрывает один ход (K=5), но не два.
     scenario
         .submit_probe(
@@ -564,9 +672,7 @@ async fn scenario() -> Result<Scenario, Box<dyn std::error::Error + Send + Sync>
         seed,
     };
     open_code_chat(&env.pool, env.seed.conversation_id).await?;
-    bind(&env, &env.choice).await?;
-    let started = start(&env, &env.choice).await?;
-    let input = submit(&env, &env.choice, "historical-paid", CANARY).await?;
+    let (started, input) = start_paid_turn(&env).await?;
     claim_purge_test_input(&env, input.command_id).await?;
     for receipt in [
         InputReceipt::Stored,
@@ -576,20 +682,6 @@ async fn scenario() -> Result<Scenario, Box<dyn std::error::Error + Send + Sync>
         apply_input_receipt(&env.pool, input.command_id, 1, receipt, Uuid::now_v7()).await?;
     }
     assert_eq!(scenario.live_assignments().await?, 1);
-    let evidence:String=sqlx::query_scalar("select row(b.created_at,l.activation_established_at,a.confirmed_source_pin_id,a.through_pin_id,
-        (select array_agg(row(account,id)::text) from go_confirmed_source_pins),
-        (select array_agg(row(earlier_pin,later_pin)::text) from go_confirmed_source_edges))::text
-        from go_command_bindings b join quota_turn_assignments a on a.turn_id=b.command_id
-        join quota_pair_lifecycle l on l.owner_id=a.owner_id and l.account=a.account where b.command_id=$1")
-        .bind(input.command_id).fetch_one(&scenario.pool).await?;
-    let pair = QuotaPair::new(GO_SUBSCRIPTION, INDEPENDENT).unwrap();
-    let live = quota_turns::history::historical_workload_in_tx(
-        &mut *scenario.pool.acquire().await?,
-        scenario.owner,
-        &pair,
-    )
-    .await?;
-    eprintln!("binding activation source cutoff pins edges={evidence} independent live={live:?}");
     stop_execution(&env, started.execution_id).await?;
     crate::deletion::trash(
         &env.pool,
@@ -605,8 +697,16 @@ async fn scenario() -> Result<Scenario, Box<dyn std::error::Error + Send + Sync>
         scenario.archive().await?,
         [(ACCOUNT.into(), Some(PROFILE), 1)]
     );
-    let archive:String=sqlx::query_scalar("select row(confirmed_source_pin_id,through_pin_id,unresolved_paid)::text from go_purged_paid_workload").fetch_one(&scenario.pool).await?;
-    eprintln!("archive source cutoff count={archive}");
+    // Архив должен сохранить доказательство независимости на момент назначения.
+    let pair = QuotaPair::new(GO_SUBSCRIPTION, INDEPENDENT).expect("independent pair");
+    let history = quota_turns::history::historical_workload_in_tx(
+        &mut *scenario.pool.acquire().await?,
+        scenario.owner,
+        &pair,
+    )
+    .await?;
+    assert_eq!(history.base.active_paid, 0);
+    assert!(history.additional.is_empty(), "{history:?}");
     Ok(scenario)
 }
 
@@ -643,7 +743,7 @@ async fn rotation_and_independent_pair_keep_their_own_workload() -> TestResult {
     s.report(s.primary, &[ACCOUNT], &[rotated], 10).await?;
     s.snapshot_reject(rotated, SnapshotReject::SourceMismatch)
         .await?;
-    s.poll(s.primary, rotated, 11, 87).await?;
+    s.poll_current(s.primary, rotated, 87).await?;
     s.assert_workload(rotated, 1).await?;
     assert!(score_denied(
         s.submit_probe(s.primary, rotated, DELEGATE, AccountIntent::Auto)
@@ -659,7 +759,7 @@ async fn rotation_and_independent_pair_keep_their_own_workload() -> TestResult {
         ..s.independent
     };
     s.report(s.other, &[INDEPENDENT], &[boundary], 14).await?;
-    s.poll(s.other, boundary, 15, 90).await?;
+    s.poll_current(s.other, boundary, 90).await?;
     // Запас 5 даёт нулевой расчётный остаток перед новым платным ходом.
     assert!(score_denied(
         s.submit_probe(s.other, boundary, DELEGATE, AccountIntent::Auto)
@@ -678,7 +778,7 @@ async fn replacement_under_same_label_requires_fresh_delegate_and_auto_rights() 
     s.report(s.primary, &[ACCOUNT], &[], 9).await?;
     s.report(s.primary, &[], &[replacement], 10).await?;
     // Запаса хватает даже с перенесённым ходом: проверка прав независима от штрафа.
-    s.poll(s.primary, replacement, 11, 84).await?;
+    s.poll_current(s.primary, replacement, 84).await?;
     let owner = s
         .submit_probe(s.primary, replacement, Actor::Owner, AccountIntent::Auto)
         .await;
@@ -731,7 +831,7 @@ async fn replacement_and_return_retire_old_rights_and_pending_input() -> TestRes
 
     let replacement = Source::fresh(ACCOUNT);
     s.report(s.primary, &[ACCOUNT], &[replacement], 10).await?;
-    s.poll(s.primary, replacement, 11, 84).await?;
+    s.poll_current(s.primary, replacement, 84).await?;
     let rights = crate::go_policy::load_account_permissions_in_tx(
         &mut *s.pool.acquire().await?,
         s.owner,
@@ -756,7 +856,7 @@ async fn replacement_and_return_retire_old_rights_and_pending_input() -> TestRes
         .await?;
     s.report(s.primary, &[ACCOUNT], &[], 19).await?;
     s.report(s.primary, &[], &[ORIGINAL], 20).await?;
-    s.poll(s.primary, ORIGINAL, 21, 84).await?;
+    s.poll_current(s.primary, ORIGINAL, 84).await?;
     assert!(matches!(
         s.save_rights(ACCOUNT, true, 3).await,
         Err(go_sources::GoSourcesError::RevisionConflict(4))
@@ -801,7 +901,7 @@ async fn absence_and_same_profile_reconnect_preserve_approved_rights() -> TestRe
     s.snapshot_reject(ORIGINAL, SnapshotReject::SourceMissing)
         .await?;
     s.report(s.primary, &[], &[ORIGINAL], 11).await?;
-    s.poll(s.primary, ORIGINAL, 12, 84).await?;
+    s.poll_current(s.primary, ORIGINAL, 84).await?;
     s.submit_probe(s.primary, ORIGINAL, DELEGATE, AccountIntent::Auto)
         .await?;
     let disabled = s.save_rights(ACCOUNT, false, 1).await?;
@@ -824,7 +924,7 @@ async fn rights_given_to_unpolled_replacement_do_not_survive_its_disappearance()
     s.save_rights(ACCOUNT, true, 2).await?;
     s.report(s.primary, &[ACCOUNT], &[], 11).await?;
     s.report(s.primary, &[], &[ORIGINAL], 12).await?;
-    s.poll(s.primary, ORIGINAL, 13, 84).await?;
+    s.poll_current(s.primary, ORIGINAL, 84).await?;
     assert!(matches!(
         s.save_rights(ACCOUNT, true, 3).await,
         Err(go_sources::GoSourcesError::RevisionConflict(4))
@@ -864,7 +964,7 @@ async fn clearing_conflict_elsewhere_does_not_confirm_stored_replacement() -> Te
         (true, true, 1)
     );
     s.report(s.primary, &[ACCOUNT], &[replacement], 12).await?;
-    s.poll(s.primary, replacement, 13, 84).await?;
+    s.poll_current(s.primary, replacement, 84).await?;
     assert!(matches!(
         s.save_rights(ACCOUNT, true, 1).await,
         Err(go_sources::GoSourcesError::RevisionConflict(2))
