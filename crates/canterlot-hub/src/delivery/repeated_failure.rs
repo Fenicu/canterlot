@@ -294,13 +294,51 @@ async fn store_streak_in_tx(
     Ok(())
 }
 
-fn legacy_server(text: &str, title: &str) -> bool {
-    text == title
-        || text
-            .strip_prefix(title)
-            .and_then(|tail| tail.strip_prefix(" (HTTP "))
-            .and_then(|tail| tail.strip_suffix(')'))
-            .is_some_and(|s| is_http_status(s) && s.starts_with('5'))
+// Старый воркер задавал категорию по типу сервера, а для соединения
+// и исчерпанных попыток брал её из статуса. В частности, 529 у внутренней
+// ошибки оставался server_error. Другие формулировки ничего не доказывают.
+fn legacy_codex_matches(category: &str, text: &str) -> bool {
+    let (title, status) = match text.split_once(" (HTTP ") {
+        None => (text, None),
+        Some((title, tail)) => {
+            let Some(status) = tail.strip_suffix(')').filter(|s| is_http_status(s)) else {
+                return false;
+            };
+            (title, status.parse::<u16>().ok())
+        }
+    };
+    let expected = match title {
+        "Сервер перегружен" if status.is_none_or(|s| s >= 500) => "overloaded",
+        "Внутренняя ошибка сервера" if status.is_none_or(|s| s >= 500) => {
+            "server_error"
+        }
+        "Ошибка соединения" | "Слишком много неудачных попыток" => {
+            match status {
+                Some(529) => "overloaded",
+                Some(500..=599) => "server_error",
+                Some(401 | 403) => "authentication_failed",
+                Some(402) => "billing_error",
+                Some(429) => "rate_limit",
+                _ => "",
+            }
+        }
+        "Некорректный запрос" => "invalid_request",
+        "Исчерпан бюджет шлюза Codex" => match status {
+            Some(401 | 403) => "authentication_failed",
+            Some(402) => "billing_error",
+            Some(429) => "rate_limit",
+            _ => "",
+        },
+        "Модель не найдена" if status.is_none() => "",
+        "Codex требует входа: выполните codex login на машине" if status.is_none() => {
+            "authentication_failed"
+        }
+        "Исчерпан лимит Codex" | "Codex ограничил частоту запросов" if status.is_none() => {
+            "rate_limit"
+        }
+        _ => return false,
+    };
+    category == expected
 }
 
 /// Одно решение для записи хода, очереди и планировщика, в том числе
@@ -319,38 +357,18 @@ impl Failure {
                 let Some(d) = canterlot_proto::codex_failure::Diagnosis::parse(summary) else {
                     return Self::default();
                 };
-                // Расхождение с итогом не даёт разрешения повторить запрос.
-                let effective = if d.category == category {
-                    category
-                } else {
-                    "unknown"
-                };
+                if d.category != category || d.code == "other" {
+                    return Self::default();
+                }
                 return Self {
-                    category: effective.into(),
-                    signature: (d.code != "other").then(|| signature(summary, "")),
-                    transport: effective == "transport_error",
+                    category: category.into(),
+                    signature: Some(signature(summary, "")),
+                    transport: category == "transport_error",
                 };
             }
-            // Старый воркер не различал причины за общей надписью.
-            if text.trim().is_empty()
-                || text.trim() == "Ошибка Codex"
-                || text.starts_with("Ошибка Codex (HTTP ")
-            {
+            if !legacy_codex_matches(category, text) {
                 return Self::default();
             }
-            let category = canterlot_proto::retry_category(category);
-            // У старых воркеров категория 5xx могла прийти от любого тега.
-            let trusted = match category {
-                "overloaded" => legacy_server(text, "Сервер перегружен"),
-                "server_error" => legacy_server(text, "Внутренняя ошибка сервера"),
-                _ => true,
-            };
-            let effective = if trusted { category } else { "unknown" };
-            return Self {
-                category: effective.into(),
-                signature: Some(signature(effective, text)),
-                transport: false,
-            };
         }
         Self {
             category: category.into(),
