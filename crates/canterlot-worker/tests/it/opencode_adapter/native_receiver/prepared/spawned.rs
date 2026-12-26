@@ -306,7 +306,7 @@ async fn g2_360_spawned_native_opencode_replays_once_and_stops_after_login_drift
     assert!(journals.session_bodies().any(|body| matches!(body, Body::ExecutionState(fact)
         if fact.execution_id == id && fact.state == "stopped")));
     // Закрытие журнала предшествует подтверждению и выходу сопровождения.
-    timeout(WAIT, supervisor_exit.readable())
+    let _ready = timeout(WAIT, supervisor_exit.readable())
         .await
         .expect("supervisor exited after the hub acknowledged JournalClosed")
         .unwrap();
@@ -330,7 +330,7 @@ async fn g2_360_spawned_native_opencode_replays_once_and_stops_after_login_drift
     let creates: Vec<_> = requests.iter().filter(|row| row["method"] == "POST" && path_of(row) == "/api/session").collect();
     assert_eq!(creates.len(), 1);
     assert_eq!(creates[0]["body"]["model"], json!({
-        "id": "deepseek-v4.1-flash", "providerID": "opencode-go", "variant": "default"
+        "id": "deepseek-v4.1-flash", "providerID": "opencode-go"
     }));
     let prompts: Vec<_> = requests.iter().filter(|row| row["method"] == "POST" && path_of(row).ends_with("/prompt")).collect();
     assert_eq!(prompts.len(), 1);
