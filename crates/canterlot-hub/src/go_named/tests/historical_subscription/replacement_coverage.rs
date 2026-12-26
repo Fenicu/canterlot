@@ -13,6 +13,7 @@ impl PaidTurn {
         scenario: &Scenario,
         seed: Seed,
         source: Source,
+        content: &str,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let env = Env {
             choice: scenario.choice(scenario.primary, source).await?,
@@ -83,7 +84,7 @@ impl PaidTurn {
                 owner_id: scenario.owner,
                 conversation_id: env.seed.conversation_id,
                 idempotency_key: format!("coverage-paid-{}", env.seed.conversation_id),
-                content: text(CANARY),
+                content: text(content),
                 received_at: now,
                 correlation_id: Uuid::now_v7(),
                 origin: None,
@@ -253,7 +254,7 @@ async fn observation(
 #[tokio::test]
 async fn replacement_poll_does_not_cover_live_predecessor_completion() -> TestResult {
     let (s, seed) = configured_pairs().await?;
-    let turn = PaidTurn::begin(&s, seed, ORIGINAL).await?;
+    let turn = PaidTurn::begin(&s, seed, ORIGINAL, CANARY).await?;
     turn.finish(1).await?;
     assert_eq!(observation(&s, &turn, ORIGINAL, None).await?, (0, 1, true));
 
@@ -277,7 +278,7 @@ async fn replacement_poll_does_not_cover_live_predecessor_completion() -> TestRe
 #[tokio::test]
 async fn replacement_poll_does_not_cover_purged_predecessor_completion() -> TestResult {
     let (s, seed) = configured_pairs().await?;
-    let turn = PaidTurn::begin(&s, seed, ORIGINAL).await?;
+    let turn = PaidTurn::begin(&s, seed, ORIGINAL, CANARY).await?;
     turn.finish(1).await?;
     turn.purge().await?;
     assert_eq!(s.live_assignments().await?, 0);
@@ -299,7 +300,7 @@ async fn replacement_poll_does_not_cover_purged_predecessor_completion() -> Test
 #[tokio::test]
 async fn continuous_rotation_covers_purged_completion() -> TestResult {
     let (s, seed) = configured_pairs().await?;
-    let turn = PaidTurn::begin(&s, seed, ORIGINAL).await?;
+    let turn = PaidTurn::begin(&s, seed, ORIGINAL, CANARY).await?;
     turn.finish(1).await?;
     turn.purge().await?;
     assert_eq!(observation(&s, &turn, ORIGINAL, None).await?, (0, 1, true));
@@ -325,7 +326,7 @@ async fn continuous_rotation_covers_purged_completion() -> TestResult {
 #[tokio::test]
 async fn replacement_poll_started_before_old_completion_cannot_cover_it() -> TestResult {
     let (s, seed) = configured_pairs().await?;
-    let turn = PaidTurn::begin(&s, seed, ORIGINAL).await?;
+    let turn = PaidTurn::begin(&s, seed, ORIGINAL, CANARY).await?;
     let replacement = replace(&s).await?;
     let poll = s.start_poll(s.primary, replacement).await?;
     assert_eq!(poll.completion_boundary, 0);
@@ -395,7 +396,7 @@ async fn score(
 #[tokio::test]
 async fn followup_replacement_poll_leaves_late_predecessor_uncovered() -> TestResult {
     let (s, seed) = configured_pairs().await?;
-    let turn = PaidTurn::begin(&s, seed, ORIGINAL).await?;
+    let turn = PaidTurn::begin(&s, seed, ORIGINAL, CANARY).await?;
     let replacement = replace(&s).await?;
     let first = s.start_poll(s.primary, replacement).await?;
     assert_eq!(first.completion_boundary, 0);
@@ -420,14 +421,20 @@ async fn followup_replacement_poll_leaves_late_predecessor_uncovered() -> TestRe
 #[tokio::test]
 async fn matching_poll_retires_only_its_cohort_through_its_cutoff() -> TestResult {
     let (s, seed) = configured_pairs().await?;
-    let first = PaidTurn::begin(&s, seed, ORIGINAL).await?;
+    let first = PaidTurn::begin(&s, seed, ORIGINAL, CANARY).await?;
     first.finish(1).await?;
-    let third = PaidTurn::begin(&s, new_chat(&s).await, ORIGINAL).await?;
+    let third = PaidTurn::begin(&s, new_chat(&s).await, ORIGINAL, "synthetic third input").await?;
     let replacement = replace(&s).await?;
     let ready = s.start_poll(s.primary, replacement).await?;
     publish(&s, &ready, 79).await?;
     s.enable(replacement.account).await?;
-    let second = PaidTurn::begin(&s, new_chat(&s).await, replacement).await?;
+    let second = PaidTurn::begin(
+        &s,
+        new_chat(&s).await,
+        replacement,
+        "synthetic replacement input",
+    )
+    .await?;
     second.finish(2).await?;
 
     let cutoff = s.start_poll(s.primary, replacement).await?;
