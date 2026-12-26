@@ -618,7 +618,7 @@ async fn validate_choice_for_admission_in_tx(
         crate::go_accounts::load_choice_admission_in_tx(&mut *conn, choice.owner_id).await?;
     let now = if paid_auto_forecast {
         // Пара уже закреплена вызывающим; при ожидании замка возраст замера проверяем заново.
-        go_usage::lock_poll_pair_in_tx(&mut *conn, choice.owner_id, &choice.account).await?;
+        crate::go_usage::lock_poll_pair_in_tx(&mut *conn, choice.owner_id, &choice.account).await?;
         sqlx::query_scalar("select clock_timestamp()")
             .fetch_one(&mut *conn)
             .await?
