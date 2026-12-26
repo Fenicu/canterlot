@@ -5092,7 +5092,7 @@ impl Ingest {
     async fn apply_machine_report(
         &self,
         machine_id: Uuid,
-        origin: crate::machine_info::ReportOrigin,
+        origin: crate::machine_info::ReportOrigin<'_>,
         report: canterlot_proto::worker::v1::MachineReport,
     ) -> Result<(), tonic::Status> {
         let owner: Uuid = sqlx::query_scalar("select owner_id from machines where id=$1")
@@ -5156,10 +5156,7 @@ impl crate::grpc::Ingest for Ingest {
             .registry
             .as_ref()
             .ok_or_else(|| tonic::Status::internal("machine_report_registry_missing"))?;
-        let origin = crate::machine_info::ReportOrigin::Control {
-            registry: registry.clone(),
-            link,
-        };
+        let origin = crate::machine_info::ReportOrigin::Control { registry, link };
         self.apply_machine_report(machine_id, origin, report).await
     }
 

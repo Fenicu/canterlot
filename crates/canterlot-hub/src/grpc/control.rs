@@ -3,7 +3,7 @@ use tonic::{Request, Response, Status, Streaming};
 use uuid::Uuid;
 
 use super::{
-    HubGrpc, IngestLane, LaneKind, ReplyStream,
+    HubGrpc, IngestLane, ReplyStream,
     auth::{self, AuthenticatedMachine},
     checked,
 };

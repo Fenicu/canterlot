@@ -93,7 +93,7 @@ impl Fixture {
             Uuid::now_v7(),
             machine_info::ReportOrigin::Control {
                 link: lease.report_link(),
-                registry: self.registry.clone(),
+                registry: &self.registry,
             },
         )
         .await
@@ -311,6 +311,7 @@ async fn stale_snapshot_and_retry_leave_replacement_work_pending() {
     let pool = testkit::db().await;
     let f = Fixture::new(pool).await;
     let (old, _commands) = f.connect().await;
+    let _old_data = f.attach_data();
     f.ingest(&old, report("ordinary-a", None)).await;
     assert_eq!(f.observed(&old).await, (Some("ordinary-a".into()), 1, None));
 

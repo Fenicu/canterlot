@@ -248,10 +248,10 @@ async fn extant_binding_keys_in_tx(
 /// Возвращает разговоры, у которых смена метки харнесса сняла удержания: их очередь надо разбудить.
 /// Доверенный контекст управляющего соединения для отчёта машины.
 #[derive(Clone)]
-pub enum ReportOrigin {
+pub enum ReportOrigin<'a> {
     Direct(Option<Uuid>),
     Control {
-        registry: Registry,
+        registry: &'a Registry,
         link: crate::session::ReportLink,
     },
 }
@@ -297,7 +297,7 @@ pub async fn apply_report_with_origin(
     report: &MachineReport,
     negotiated: &[String],
     correlation_id: Uuid,
-    origin: ReportOrigin,
+    origin: ReportOrigin<'_>,
 ) -> Result<Vec<Uuid>, sqlx::Error> {
     let mut capabilities = vec!["pilot_v1".to_owned()];
     let mut extra: Vec<String> = negotiated
@@ -324,7 +324,7 @@ pub async fn apply_report_with_origin(
             (
                 Some(link.connection_id),
                 Some(ReportApplyGuard {
-                    registry,
+                    registry: registry.clone(),
                     machine_id,
                     link,
                     token,
