@@ -668,6 +668,18 @@ mod new_operation {
         harness: &str,
         now: DateTime<Utc>,
     ) -> Uuid {
+        let registration = prepare_turn(f, tx, harness).await;
+        quota_turns::register_turn_assignment_in_tx(tx, &registration, now)
+            .await
+            .unwrap();
+        registration.turn_id
+    }
+
+    async fn prepare_turn(
+        f: &Fixture,
+        tx: &mut Transaction<'_, Postgres>,
+        harness: &str,
+    ) -> TurnRegistration {
         let conversation = Uuid::now_v7();
         let turn_id = Uuid::now_v7();
         let scope = f.scope();
@@ -693,21 +705,14 @@ mod new_operation {
         .execute(&mut **tx)
         .await
         .unwrap();
-        quota_turns::register_turn_assignment_in_tx(
-            tx,
-            &TurnRegistration {
-                turn_id,
-                owner_id: scope.owner,
-                conversation_id: conversation,
-                harness: harness.into(),
-                pair: QuotaPair::new("opencode", MAIN.1).unwrap(),
-                billing: TurnBilling::Paid,
-            },
-            now,
-        )
-        .await
-        .unwrap();
-        turn_id
+        TurnRegistration {
+            turn_id,
+            owner_id: scope.owner,
+            conversation_id: conversation,
+            harness: harness.into(),
+            pair: QuotaPair::new("opencode", MAIN.1).unwrap(),
+            billing: TurnBilling::Paid,
+        }
     }
 
     async fn mark_v1_input(
@@ -759,12 +764,17 @@ mod new_operation {
         let (f, binding) = named_fixture(pool).await;
         policy(&f, 100.0, 63.5, 5).await;
         let mut tx = f.pool.begin().await.unwrap();
-        let Decision::Paid { proof, facts } = native(&f, &mut tx, &binding).await else {
+        let Decision::Paid { facts, .. } = native(&f, &mut tx, &binding).await else {
             panic!("control: one slot remains");
         };
         assert_eq!(facts.headroom.score, 3.5);
-        let turn = register(&f, &mut tx, "opencode", proof.checked_at).await;
+        let registration = prepare_turn(&f, &mut tx, "opencode").await;
+        let turn = registration.turn_id;
         mark_v1_input(&mut tx, turn, &binding).await;
+        let now = f.now().await;
+        quota_turns::register_turn_assignment_in_tx(&mut tx, &registration, now)
+            .await
+            .unwrap();
         let exact_source: bool = sqlx::query_scalar(
             "select row(a.completion_machine_id, a.completion_profile_id,
                         a.completion_binding_revision, a.completion_account_revision,
@@ -790,15 +800,10 @@ mod new_operation {
             exact_source,
             "paid assignment must capture its exact poll source"
         );
-        quota_turns::mark_turn_transmission_started_in_tx(
-            &mut tx,
-            f.scope().owner,
-            turn,
-            proof.checked_at,
-        )
-        .await
-        .unwrap();
-        quota_turns::mark_turn_uncertain_in_tx(&mut tx, f.scope().owner, turn, proof.checked_at)
+        quota_turns::mark_turn_transmission_started_in_tx(&mut tx, f.scope().owner, turn, now)
+            .await
+            .unwrap();
+        quota_turns::mark_turn_uncertain_in_tx(&mut tx, f.scope().owner, turn, now)
             .await
             .unwrap();
         let Decision::Denied(Denial::NonPositiveHeadroom(facts)) =
@@ -808,7 +813,7 @@ mod new_operation {
         };
         assert_eq!(facts.workload.uncertain_paid, 1);
         assert_eq!((facts.headroom.unobserved, facts.headroom.score), (1, -1.5));
-        quota_turns::complete_turn_in_tx(&mut tx, f.scope().owner, turn, proof.checked_at)
+        quota_turns::complete_turn_in_tx(&mut tx, f.scope().owner, turn, now)
             .await
             .unwrap();
         let Decision::Denied(Denial::NonPositiveHeadroom(facts)) =
