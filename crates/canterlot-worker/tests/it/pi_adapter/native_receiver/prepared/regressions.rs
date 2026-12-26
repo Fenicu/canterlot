@@ -536,3 +536,99 @@ async fn review_338_native_instruction_restart_never_falls_back_to_rejected_mode
         local.assert_no_key_opens();
     }
 }
+
+async fn instruction_replacement_case(case: &str) {
+    const FREE: &str = "opencode-go/pi-fixture-second";
+    let (mut bench, local, _) = fixture();
+    configure(&mut bench, &local, local.pins[TARGET].clone());
+    let root = bench._root.path();
+    fs::write(root.join("second-probe-model"), b"fixture").unwrap();
+    let replay = root.join("node-replay");
+    let inner = root.join("node-without-restart-fault");
+    fs::rename(&replay, &inner).unwrap();
+    let flags = match case {
+        "model refusal" => "--mutate-refuse-model-call 2",
+        "prompt refusal" => "--prompt-refused-once",
+        _ => "",
+    };
+    fs::write(&replay, format!(
+            "#!/bin/sh\nfor arg do\n  if [ \"$arg\" = --session ]; then exec '{}' {flags} \"$@\"; fi\ndone\nexec '{}' \"$@\"\n",
+            inner.display(),
+            inner.display(),
+        )).unwrap();
+    fs::set_permissions(&replay, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+
+    let started = bench.start_ok().await;
+    let mut initial = bench.input("Initial free model");
+    initial.settings = Some(SettingsChange {
+        model: Some(FREE.into()),
+        effort: Some("high".into()),
+        ..Default::default()
+    });
+    assert!(matches!(
+        bench.transmit(&initial).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    bench.until_finished().await;
+    bench.expect_awaiting_input().await;
+
+    let mut change = bench.input("New instructions prompt");
+    change.settings = Some(SettingsChange {
+        model: (case != "prompt refusal").then(|| MODEL.into()),
+        instructions: Some(preset("REVIEW_340_INSTRUCTIONS")),
+        ..Default::default()
+    });
+    let result = bench.transmit(&change).await;
+    let frames = bench.log_frames();
+    let starts = start_positions(&frames);
+    assert_eq!(starts.len(), 2, "{case} must start the replacement process");
+    let args = frames[starts[1]]["fake_pi_start"]["args"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        arg_value(args, "--session").as_deref(),
+        Some(started.native_conversation_id.as_str())
+    );
+    assert!(arg_value(args, "--append-system-prompt").is_some());
+    if case == "healthy" {
+        assert!(matches!(result, TransmitOutcome::Accepted(_)), "{result:?}");
+        bench.until_finished().await;
+    } else {
+        assert!(
+            matches!(result, TransmitOutcome::Rejected(_)),
+            "{case}: {result:?}"
+        );
+        assert_eq!(
+            prompt_position(&frames[starts[1]..], &change.text).is_some(),
+            case == "prompt refusal"
+        );
+        let later = bench.input("Next input without overrides");
+        let outcome = bench.transmit(&later).await;
+        assert!(
+            matches!(
+                outcome,
+                TransmitOutcome::Rejected(_) | TransmitOutcome::Undetermined
+            ),
+            "{case} allowed a later prompt in the process with rejected instructions"
+        );
+        assert!(prompt_position(&bench.log_frames(), &later.text).is_none());
+    }
+    bench.close().await;
+    assert_gone(&started);
+    local.assert_no_key_opens();
+}
+
+#[tokio::test]
+async fn review_340_healthy_input_keeps_the_replacement() {
+    instruction_replacement_case("healthy").await;
+}
+
+#[tokio::test]
+async fn review_340_refused_model_cannot_leave_new_instructions_active() {
+    instruction_replacement_case("model refusal").await;
+}
+
+#[tokio::test]
+async fn review_340_refused_prompt_cannot_leave_new_instructions_active() {
+    instruction_replacement_case("prompt refusal").await;
+}
