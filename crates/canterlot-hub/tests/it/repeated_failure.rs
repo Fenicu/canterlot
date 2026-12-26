@@ -139,6 +139,10 @@ impl T {
 
     /// Ход с отказом: ввод владельца, приём, блок ошибки и конец хода.
     async fn failed_turn(&mut self, category: &str, text: &str) -> Uuid {
+        self.diagnosed_turn(category, text, "").await
+    }
+
+    async fn diagnosed_turn(&mut self, category: &str, text: &str, summary: &str) -> Uuid {
         let input = self.owner_message("работай").await;
         let DispatchOutcome::Dispatched { .. } = self.dispatch().await else {
             panic!("the owner input is dispatched: {:?}", self.dispatch().await);
@@ -160,6 +164,7 @@ impl T {
             .send(vec![
                 Body::BlockStarted(BlockStarted {
                     block_id: block.to_string(),
+                    summary: summary.into(),
                     kind: "error".into(),
                     input_command_id: command.to_string(),
                     agent: "main".into(),
@@ -167,6 +172,7 @@ impl T {
                 }),
                 Body::BlockFinal(BlockFinal {
                     block_id: block.to_string(),
+                    summary: summary.into(),
                     rev: 1,
                     text: text.into(),
                     checksum: checksum(text),
@@ -794,4 +800,68 @@ async fn a_late_finish_of_the_old_generation_does_not_seed_the_new_streak() {
         "the old generation does not seed the new streak: {:?}",
         t2.pauses().await
     );
+}
+
+impl T {
+    async fn codex() -> Self {
+        let t = Self::new().await;
+        testkit::offer_provider(&t.pool, t.seed().machine_id, "codex").await;
+        sqlx::query("update conversations set harness='codex' where id=$1")
+            .bind(t.id())
+            .execute(&t.pool)
+            .await
+            .unwrap();
+        t
+    }
+    async fn continuation_count(&self) -> i64 {
+        sqlx::query_scalar("select count(*) from scheduled_jobs where conversation_id=$1 and payload->>'action'='continuation'").bind(self.id()).fetch_one(&self.pool).await.unwrap()
+    }
+}
+
+#[tokio::test]
+async fn codex548_unknown_breaks_the_streak() {
+    let mut t = T::codex().await;
+    for _ in 0..3 {
+        t.failed_turn("", "Ошибка Codex").await;
+    }
+    assert!(!t.repeated_failure().await);
+    assert_eq!(t.continuation_count().await, 0);
+}
+
+#[tokio::test]
+async fn codex548_signature_uses_code_and_status() {
+    let mut t = T::codex().await;
+    for (i, summary) in [
+        "codex:v1:httpConnectionFailed:400",
+        "codex:v1:responseStreamDisconnected:400",
+        "codex:v1:responseStreamDisconnected:404",
+        "codex:v1:responseStreamDisconnected:404",
+        "codex:v1:responseStreamDisconnected:404",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let text = if i < 3 { "Сбой" } else { "Обрыв" };
+        let command = t.diagnosed_turn("invalid_request", text, summary).await;
+        let (stored,live,saved):(Option<String>,Option<String>,String)=sqlx::query_as("select r.error_signature,q.failure_signature,b.summary from runs r join blocks b using(input_command_id) join queue_state q on q.conversation_id=b.conversation_id where r.input_command_id=$1 and b.kind='error'").bind(command).fetch_one(&t.pool).await.unwrap();
+        assert_eq!(saved, summary);
+        assert!(stored.is_some());
+        assert_eq!(stored, live);
+        assert_eq!(t.repeated_failure().await, i == 4);
+    }
+}
+
+#[tokio::test]
+async fn codex548_only_confirmed_transport_continues() {
+    let mut t = T::codex().await;
+    t.diagnosed_turn("server_error", "Сбой", "codex:v1:httpConnectionFailed:401")
+        .await;
+    assert_eq!(t.continuation_count().await, 0);
+    t.diagnosed_turn(
+        "transport_error",
+        "Сбой",
+        "codex:v1:responseStreamDisconnected",
+    )
+    .await;
+    assert_eq!(t.continuation_count().await, 1);
 }
