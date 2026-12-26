@@ -46,6 +46,52 @@ async fn auto_resume(f: &Fixture, method: Method, key: &str, outcome: &str) {
     assert_eq!(response.json::<String>(), outcome, "{key}");
 }
 
+async fn lose_auto_resume_response(f: &Fixture, method: Method, key: &str) {
+    let router = http::router(f.state.clone()).layer(middleware::from_fn(
+        |request: Request, next: Next| async move {
+            let committed: Response = next.run(request).await;
+            assert_eq!(committed.status(), StatusCode::OK);
+            StatusCode::BAD_GATEWAY.into_response()
+        },
+    ));
+    let lost = TestClient::in_process(router)
+        .as_owner()
+        .send(method, &f.path("/auto-resume"), Some(key), None)
+        .await;
+    assert_eq!(lost.status, StatusCode::BAD_GATEWAY);
+    assert!(lost.body.is_empty());
+}
+
+async fn snapshot_queue(f: &Fixture) -> Value {
+    let response = f
+        .client
+        .send(Method::GET, &f.path("/snapshot"), None, None)
+        .await;
+    assert_eq!(response.status, StatusCode::OK);
+    response.json::<Value>()["data"]["queue"].clone()
+}
+
+async fn queue_event(f: &Fixture) -> Value {
+    sqlx::query_scalar(
+        "select payload from events where conversation_id=$1 and kind='queue_state_changed'
+         order by scope_seq desc limit 1",
+    )
+    .bind(f.seed.conversation_id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap()
+}
+
+fn assert_revision_changed(before: &Value, after: &Value, event: &Value, field: &str) {
+    assert_ne!(
+        before[field], after[field],
+        "{field} must distinguish identical reasons after missed transitions"
+    );
+    let parse = |value: &Value| value.as_str().unwrap().parse::<u64>().unwrap();
+    assert_eq!(parse(&after[field]), parse(&before[field]) + 2);
+    assert_eq!(event[field], after[field]);
+}
+
 async fn assert_cancelled(f: &Fixture, window: Window, reset: DateTime<Utc>) {
     let id = f.seed.conversation_id;
     assert_eq!(
@@ -218,26 +264,11 @@ async fn lost_cancel_response_replays_success_without_cancelling_identical_rearm
     plain_stop(&f, execution, "claude", Window::FiveHour, Some(reset), at).await;
     auto_resume(&f, Method::POST, "arm-original", "armed").await;
     let original = jobs(&pool, id).await.pop().unwrap();
+    let before = snapshot_queue(&f).await;
+    assert_eq!(before, snapshot_queue(&f).await);
 
     // Прокси теряет ответ после выполнения DELETE. Для PWA 502 без конверта — сетевая ошибка.
-    let router = http::router(f.state.clone()).layer(middleware::from_fn(
-        |request: Request, next: Next| async move {
-            let committed: Response = next.run(request).await;
-            assert_eq!(committed.status(), StatusCode::OK);
-            StatusCode::BAD_GATEWAY.into_response()
-        },
-    ));
-    let lost = TestClient::in_process(router)
-        .as_owner()
-        .send(
-            Method::DELETE,
-            &f.path("/auto-resume"),
-            Some("cancel-lost"),
-            None,
-        )
-        .await;
-    assert_eq!(lost.status, StatusCode::BAD_GATEWAY);
-    assert!(lost.body.is_empty());
+    lose_auto_resume_response(&f, Method::DELETE, "cancel-lost").await;
     assert_cancelled(&f, Window::FiveHour, reset).await;
     let cancelled = jobs(&pool, id).await;
     assert_eq!(cancelled[0].id, original.id);
@@ -258,6 +289,11 @@ async fn lost_cancel_response_replays_success_without_cancelling_identical_rearm
     assert_eq!(new.epoch, cancelled[0].current_epoch + 1);
     assert_eq!(new.epoch, new.current_epoch);
 
+    let after = snapshot_queue(&f).await;
+    let event = queue_event(&f).await;
+    assert_eq!(before["hold_reasons"], after["hold_reasons"]);
+    assert_eq!(before["pause_reasons"], after["pause_reasons"]);
+    assert_eq!(after["hold_reasons"], event["hold_reasons"]);
     auto_resume(&f, Method::DELETE, "cancel-lost", "cancelled").await;
     assert_eq!(jobs(&pool, id).await, rearmed);
     assert_armed(&pool, id, Window::FiveHour, reset).await;
@@ -274,4 +310,43 @@ async fn lost_cancel_response_replays_success_without_cancelling_identical_rearm
     tick(&pool, new.run_at).await;
     assert_eq!(jobs(&pool, id).await, finished);
     assert!(wake_texts(&pool, id).await.is_empty());
+
+    assert_revision_changed(&before, &after, &event, "auto_resume_cancel_revision");
+}
+
+#[tokio::test]
+async fn lost_arm_response_distinguishes_identically_restored_pause() {
+    let pool = testkit::db().await;
+    let f = Fixture::new(pool.clone()).await;
+    let id = f.seed.conversation_id;
+    let execution = live(&f).await;
+    let at = now();
+    let reset = at + TimeDelta::hours(1);
+    plain_stop(&f, execution, "claude", Window::FiveHour, Some(reset), at).await;
+    let before = snapshot_queue(&f).await;
+    assert_eq!(before, snapshot_queue(&f).await);
+
+    lose_auto_resume_response(&f, Method::POST, "arm-lost").await;
+    assert_armed(&pool, id, Window::FiveHour, reset).await;
+    let original = jobs(&pool, id).await.pop().unwrap();
+    auto_resume(&f, Method::DELETE, "cancel-elsewhere", "cancelled").await;
+    assert_cancelled(&f, Window::FiveHour, reset).await;
+    let after = snapshot_queue(&f).await;
+    let event = queue_event(&f).await;
+    assert_eq!(before["pause_reasons"], after["pause_reasons"]);
+    assert_eq!(before["hold_reasons"], after["hold_reasons"]);
+    assert_eq!(after["pause_reasons"], event["pause_reasons"]);
+
+    auto_resume(&f, Method::POST, "arm-lost", "armed").await;
+    assert_cancelled(&f, Window::FiveHour, reset).await;
+    assert_eq!(snapshot_queue(&f).await, after);
+    auto_resume(&f, Method::POST, "arm-fresh", "armed").await;
+    assert_armed(&pool, id, Window::FiveHour, reset).await;
+    let armed = jobs(&pool, id).await;
+    let new = armed.iter().find(|job| job.state == "pending").unwrap();
+    assert_ne!(original.id, new.id);
+    assert_eq!(original.run_at, new.run_at);
+    assert_eq!(original.payload, new.payload);
+
+    assert_revision_changed(&before, &after, &event, "auto_resume_arm_revision");
 }
