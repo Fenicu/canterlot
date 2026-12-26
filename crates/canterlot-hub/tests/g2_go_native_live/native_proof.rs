@@ -242,15 +242,7 @@ async fn paid_proof_requires_new_samples_and_receipts_after_activation_and_revis
     assert!(!proves(&f, &renewed).await);
 }
 
-#[tokio::test]
-async fn free_proof_requires_explicit_price_but_no_measurement() {
-    let pool = testkit::db().await;
-    let f = Fixture::new(pool).await;
-    let receipt = f.approve(MAIN.0).await;
-    let mut binding = active_binding(&f, &receipt).await;
-    binding.pricing = pb::GoPricing::Free as i32;
-    activate(&f).await;
-    assert!(!proves(&f, &binding).await);
+fn free_price_registry(f: &Fixture) -> canterlot_hub::session::Registry {
     let prices =
         canterlot_hub::pricing::PriceBook::with_overrides(&std::collections::BTreeMap::from([(
             MODEL.into(),
@@ -261,13 +253,86 @@ async fn free_proof_requires_explicit_price_but_no_measurement() {
                 cache_write: None,
             },
         )]));
-    let registry = f
-        .hub
+    f.hub
         .registry
         .clone()
         .with_named_authority(std::sync::Arc::new(
             canterlot_hub::go_policy::PolicyNamedAuthority::new(prices),
-        ));
+        ))
+}
+
+#[tokio::test]
+async fn stale_registry_credential_denies_free_and_paid_even_with_a_live_replacement() {
+    let pool = testkit::db().await;
+    let (f, paid) = named_fixture(pool).await;
+    let scope = f.scope();
+    let control = approval::ExecutionControl::capture(&f.hub.registry, scope).unwrap();
+    let free_registry = free_price_registry(&f);
+    let mut free = paid.clone();
+    free.pricing = pb::GoPricing::Free as i32;
+    let limits = LimitsConfig::default();
+    let mut control_tx = f.pool.begin().await.unwrap();
+    let free_control =
+        approval::prove_execution_in_tx(&mut control_tx, &free_registry, control, &free, &limits)
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(matches!(
+        free_control.measurement,
+        approval::ExecutionMeasurement::Free
+    ));
+    control_tx.commit().await.unwrap();
+
+    let (mut rotation, _) = machines::begin_rotation_keep_revoked(&f.pool, scope.machine)
+        .await
+        .unwrap()
+        .unwrap();
+    let counts: (i64, i64) = sqlx::query_as(
+        "select count(*) filter (where revoked_at is null),
+                count(*) filter (where revoked_at is not null)
+           from machine_credentials where machine_id=$1",
+    )
+    .bind(scope.machine)
+    .fetch_one(&mut *rotation)
+    .await
+    .unwrap();
+    assert_eq!(counts, (1, 1));
+    assert_eq!(
+        approval::ExecutionControl::capture(&f.hub.registry, scope),
+        Some(control),
+        "rotation is uncommitted and registry still holds the old session"
+    );
+
+    let paid_proof =
+        approval::prove_execution_in_tx(&mut rotation, &f.hub.registry, control, &paid, &limits)
+            .await
+            .unwrap();
+    let free_proof =
+        approval::prove_execution_in_tx(&mut rotation, &free_registry, control, &free, &limits)
+            .await
+            .unwrap();
+    rotation.rollback().await.unwrap();
+    assert!(
+        proves(&f, &paid).await,
+        "rollback preserves the original control"
+    );
+    assert_eq!(
+        (paid_proof.is_some(), free_proof.is_some()),
+        (false, false),
+        "neither pricing class can use the revoked credential of the captured session"
+    );
+}
+
+#[tokio::test]
+async fn free_proof_requires_explicit_price_but_no_measurement() {
+    let pool = testkit::db().await;
+    let f = Fixture::new(pool).await;
+    let receipt = f.approve(MAIN.0).await;
+    let mut binding = active_binding(&f, &receipt).await;
+    binding.pricing = pb::GoPricing::Free as i32;
+    activate(&f).await;
+    assert!(!proves(&f, &binding).await);
+    let registry = free_price_registry(&f);
     let control = approval::ExecutionControl::capture(&registry, f.scope()).unwrap();
     let mut tx = f.pool.begin().await.unwrap();
     let proof = approval::prove_execution_in_tx(
@@ -298,10 +363,17 @@ async fn captured_control_and_catalog_are_revalidated() {
     assert!(!proves(&f, &binding).await);
     f.peer = f
         .peer
-        .reconnect(&f.hub, &f.machine, &[PILOT, V1, NATIVE])
+        .reconnect_reusing_id(&f.hub, &f.machine, &[PILOT, V1, NATIVE])
         .await;
     f.report("replacement-control", declarations(), catalog())
         .await;
+    reading_now(&f).await;
+    let new_control = approval::ExecutionControl::capture(&f.hub.registry, f.scope()).unwrap();
+    assert_ne!(old_control.incarnation(), new_control.incarnation());
+    assert!(
+        proves(&f, &binding).await,
+        "replacement with the same Hello UUID has a valid current reading"
+    );
     let mut tx = f.pool.begin().await.unwrap();
     assert!(
         approval::prove_execution_in_tx(
@@ -316,8 +388,6 @@ async fn captured_control_and_catalog_are_revalidated() {
         .is_none()
     );
     tx.commit().await.unwrap();
-    reading_now(&f).await;
-    assert!(proves(&f, &binding).await);
 }
 
 fn start_non_ready_writer(mut peer: Peer) -> tokio::task::JoinHandle<()> {
