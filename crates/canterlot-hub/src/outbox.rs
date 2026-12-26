@@ -2077,9 +2077,14 @@ async fn hand_off_wake(
     let outcome = if !eligible || (queue.closed && !protective) {
         HandOff::Suppressed
     } else if let Some((registry, connection)) = session {
-        registry
-            .try_send_current_command(row.machine_id, connection, sender, command)
-            .map_or(HandOff::Suppressed, send_result)
+        use crate::session::CommandSendError;
+
+        match registry.try_send_current_command(row.machine_id, connection, sender, command) {
+            Ok(()) => HandOff::Sent,
+            Err(CommandSendError::Closed) => HandOff::Closed,
+            Err(CommandSendError::Full) => HandOff::Full,
+            Err(CommandSendError::Replaced) => HandOff::Suppressed,
+        }
     } else {
         try_send(sender, command)
     };
