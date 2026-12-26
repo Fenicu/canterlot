@@ -79,39 +79,9 @@ async fn prepare_trial(
 }
 
 async fn poll_activated(s: &mut Scenario, source: Source, machine: Uuid) -> TestResult {
-    // Опрос должен начинаться после активации и в срок следующей попытки.
-    s.clock = sqlx::query_scalar(
-        "select max(greatest(l.activation_established_at, p.next_due_at))
-           from quota_pair_lifecycle l
-           join go_usage_poll_state p using (owner_id, provider, account)
-          where l.owner_id=$1",
-    )
-    .bind(s.owner)
-    .fetch_one(&s.pool)
-    .await?;
-    for (machine, source) in [(machine, source), (s.other, s.independent)] {
-        s.poll(machine, source, 1, 50).await?;
-        let mut conn = s.pool.acquire().await?;
-        let current = quota_lifecycle::current_go_snapshot_in_tx(
-            &mut conn,
-            s.owner,
-            source.account,
-            s.time(4),
-            Duration::from_secs(300),
-        )
-        .await?
-        .expect("successful post-activation measurement");
-        assert_eq!(current.snapshot.profile_id, source.profile);
-        assert!(
-            go_usage::has_current_named_provenance_in_tx(
-                &mut conn,
-                s.owner,
-                source.account,
-                current.snapshot.attempt,
-            )
-            .await?
-        );
-    }
+    s.poll_current(machine, source, 50).await?;
+    s.poll_current(s.other, s.independent, 50).await?;
+    s.clock = db_now(&mut *s.pool.acquire().await?).await?;
     Ok(())
 }
 
@@ -122,14 +92,27 @@ async fn paid_probe(
     actor: Actor,
     intent: AccountIntent,
 ) -> TestResult {
-    s.submit_with_policy_at(machine, source, actor, intent, false, s.time(5))
-        .await?;
-    Ok(())
+    s.submit_probe(machine, source, actor, intent).await
 }
 
 async fn assert_paid_access(s: &Scenario, machine: Uuid, source: Source) -> TestResult {
     paid_probe(s, machine, source, Actor::Owner, AccountIntent::Auto).await?;
     paid_probe(s, machine, source, DELEGATE, explicit(source)).await
+}
+
+#[tokio::test]
+async fn future_named_poll_cannot_authorize_paid_auto() -> TestResult {
+    let (s, source) = prepare_trial(false).await?;
+    paid_probe(&s, s.primary, source, Actor::Owner, AccountIntent::Auto).await?;
+    // Даже успешный опрос с тем же профилем нельзя использовать до его получения.
+    s.poll(s.primary, source, 600, 50).await?;
+    s.snapshot_reject(source, SnapshotReject::FutureTimestamp)
+        .await?;
+    assert!(is_denied(
+        paid_probe(&s, s.primary, source, Actor::Owner, AccountIntent::Auto).await,
+        |error| matches!(error, NamedError::QuotaUnavailable("snapshot_unavailable")),
+    ));
+    Ok(())
 }
 
 #[tokio::test]
@@ -346,7 +329,7 @@ async fn withdrawn_trial_replacement(withdrawal: Withdrawal) -> TestResult {
     let mut granted_revision = granted.revision;
 
     if matches!(withdrawal, Withdrawal::InFlight | Withdrawal::Failed) {
-        let attempt = s.start_poll(s.primary, ORIGINAL, 3).await?;
+        let attempt = s.start_poll(s.primary, ORIGINAL, s.time(3)).await?;
         if matches!(withdrawal, Withdrawal::Failed) {
             fail_original_poll(&s, attempt).await?;
         }
