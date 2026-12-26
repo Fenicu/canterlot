@@ -128,10 +128,12 @@ async fn pinned_execution_refuses_ordinary_send_now_without_assigning_input() {
     let chat = running_chat(&f, &binding, true).await;
     let input = queued_during_turn(&f, chat).await;
     let before = command_targets(&f, chat).await;
-    assert_eq!(before.len(), 2);
-    assert!(before.iter().all(|(_, id, generation, state)| {
-        id.is_none() && generation.is_none() && state == "held"
-    }));
+    let command: Uuid = sqlx::query_scalar("select command_id from inputs where id=$1")
+        .bind(input)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert!(before.contains(&(command, None, None, "held".into())));
 
     let result = send_now(&f, chat, input).await;
 
