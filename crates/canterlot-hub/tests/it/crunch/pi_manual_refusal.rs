@@ -75,6 +75,15 @@ impl Pi {
         .execute(&pool)
         .await
         .unwrap();
+        Self::for_conversation(pool, seed, model, crunch).await
+    }
+
+    async fn for_conversation(
+        pool: PgPool,
+        seed: testkit::Seed,
+        model: &str,
+        crunch: bool,
+    ) -> Self {
         sqlx::query(
             "update conversations set harness='pi',model=$2,effort='low',crunch_enabled=$3
               where id=$1",
@@ -935,4 +944,166 @@ async fn unrelated_explicit_kimi_mapping_does_not_authorize_timing() {
         .await;
     let state = pi.state().await;
     assert!(state.manual_only(), "{state:?}");
+}
+
+#[tokio::test]
+async fn exhausted_monthly_kimi_window_owns_the_wake() {
+    let pi = Pi::new(canterlot_hub::testkit::db().await, KIMI, true).await;
+    let now = start();
+    let monthly = now + secs(7200);
+    pi.report_kimi(Window::FiveHour, 990, now + secs(3600), now)
+        .await;
+    pi.report_kimi(Window::Monthly, 1000, monthly, start())
+        .await;
+    let input = pi.submit("first", now).await;
+    let (command, attempt) = pi.claim(pi.dispatch().await, input).await;
+    pi.refuse(command, attempt, Window::FiveHour, start()).await;
+    let refused = pi.state().await;
+    let due = monthly + secs(40);
+    pi.observe(
+        "kimi",
+        Window::Monthly,
+        1000,
+        due + secs(86400),
+        due - secs(10),
+    )
+    .await;
+    pi.observe(
+        "kimi",
+        Window::FiveHour,
+        120,
+        due + secs(18000),
+        due - secs(5),
+    )
+    .await;
+    let tick = pi.tick(due).await;
+    let still_exhausted = pi.state().await;
+    assert!(
+        matches!(refused.pending_wakes.as_slice(), [job]
+            if job.run_at == monthly + secs(20) && job.payload["window"] == "monthly")
+            && tick.retried == 1
+            && still_exhausted.wake_inputs.is_empty(),
+        "only the exhausted monthly window can verify this wake;          refusal={refused:?}; tick={tick:?}; exhausted={still_exhausted:?}"
+    );
+    let next_due = tick.next_due.expect("monthly wake was delayed");
+    pi.observe(
+        "kimi",
+        Window::Monthly,
+        120,
+        next_due + secs(86400),
+        next_due - secs(5),
+    )
+    .await;
+    assert_eq!(pi.tick(next_due).await.fired, 1);
+    assert_eq!(
+        wake_texts(&pi.pool, pi.id()).await,
+        vec![pi.config.default_resume_text]
+    );
+}
+
+#[tokio::test]
+async fn unsupported_kimi_weekly_refusal_remains_manual() {
+    let pi = Pi::new(canterlot_hub::testkit::db().await, KIMI, true).await;
+    let now = start();
+    pi.report_kimi(Window::Monthly, 1000, now + secs(7200), now)
+        .await;
+    let input = pi.submit("first", now).await;
+    let (command, attempt) = pi.claim(pi.dispatch().await, input).await;
+    // Pi сопоставляет текст «weekly limit» недельному окну, которого в Kimi нет.
+    pi.refuse(command, attempt, Window::Weekly, start()).await;
+    let state = pi.state().await;
+    assert!(state.manual_only(), "{state:?}");
+}
+
+#[tokio::test]
+async fn valid_epoch_wake_releases_its_hold_without_releasing_manual_refusal_or_blocking_peer() {
+    let pi = Pi::new(canterlot_hub::testkit::db().await, KIMI, true).await;
+    let now = start();
+    let due = now + secs(7200);
+    let sibling_id =
+        testkit::seed_conversation(&pi.pool, pi.seed.owner_id, pi.seed.machine_id).await;
+    let sibling = Pi::for_conversation(
+        pi.pool.clone(),
+        testkit::Seed {
+            owner_id: pi.seed.owner_id,
+            machine_id: pi.seed.machine_id,
+            conversation_id: sibling_id,
+        },
+        KIMI,
+        true,
+    )
+    .await;
+    let input = pi.submit("first", now).await;
+    let (command, attempt) = pi.claim(pi.dispatch().await, input).await;
+
+    let reset = due - secs(40);
+    let wake = Uuid::now_v7();
+    let mut tx = pi.pool.begin().await.unwrap();
+    sqlx::query("update queue_state set hold_reasons=$2 where conversation_id=$1")
+        .bind(pi.id())
+        .bind(sqlx::types::Json([quota_hold("kimi", "monthly", reset)]))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into scheduled_jobs
+           (id,kind,owner_id,conversation_id,run_at,state,payload,created_at,updated_at)
+         values($1,'wake',$2,$3,$4,'pending',$5,$6,$6)",
+    )
+    .bind(wake)
+    .bind(pi.seed.owner_id)
+    .bind(pi.id())
+    .bind(reset + secs(20))
+    .bind(
+        json!({"provider":"kimi","window":"monthly","hold_key":"quota:kimi:monthly",
+                 "resets_at":reset,"one_shot":true}),
+    )
+    .bind(now)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    canterlot_hub::quota_store::record_wake_epoch_in_tx(
+        &mut tx,
+        pi.seed.owner_id,
+        pi.id(),
+        wake,
+        "quota:kimi:monthly",
+        now,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    set_resume_pending(&pi.pool, &[pi.id()]).await;
+    pi.refuse(command, attempt, Window::FiveHour, now).await;
+    let paused = pi.state().await;
+    assert!(
+        paused
+            .queue
+            .1
+            .contains(&quota_hold("kimi", "monthly", reset)),
+        "{paused:?}"
+    );
+
+    let bystander = sibling.submit("independent", now).await;
+    sibling.claim(sibling.dispatch().await, bystander).await;
+    pi.observe(
+        "kimi",
+        Window::Monthly,
+        120,
+        due + secs(86400),
+        due - secs(10),
+    )
+    .await;
+    let tick = pi.tick(due).await;
+    let terminal: (String, Value) =
+        sqlx::query_as("select state,result from scheduled_jobs where id=$1")
+            .bind(wake)
+            .fetch_one(&pi.pool)
+            .await
+            .unwrap();
+    let still_paused = pi.state().await;
+    assert_eq!(tick.fired, 1, "{tick:?}; {terminal:?}");
+    assert_eq!(terminal.1["skipped"], "manual_pi_refusal");
+    assert!(still_paused.manual_only(), "{still_paused:?}");
+    assert!(still_paused.queue.1.is_empty(), "{still_paused:?}");
 }
