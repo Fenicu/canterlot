@@ -1,4 +1,5 @@
 mod compact_journal;
+mod queued_input;
 
 use super::*;
 use crate::process_guard::ProcessGuard;

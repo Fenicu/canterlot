@@ -8,6 +8,7 @@ use canterlot_worker::containment::start_ticks;
 mod local;
 mod mutation_boundary;
 mod mutation_matrix;
+mod readiness;
 mod regressions;
 mod spawned;
 use local::Local;
