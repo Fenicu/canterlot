@@ -1658,7 +1658,7 @@ async fn provenance_migration_seals_legacy_attempts_and_rejects_downgrade(
     .bind(execution)
     .execute(&pool)
     .await?;
-    let mut migration = pool.begin().await?;
+    let mut migration = crate::db::begin(&pool).await?;
     let denied = sqlx::raw_sql(include_str!(
         "../../../migrations/0218_go_native_execution_exclusion.sql"
     ))
