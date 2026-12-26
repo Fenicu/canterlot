@@ -1,5 +1,7 @@
 #[path = "native_go.rs"]
 mod native_go;
+#[path = "native_input_readiness.rs"]
+mod native_input_readiness;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
@@ -393,6 +395,7 @@ struct Supervisor {
     /// в него не принимаются даже при повреждённых или подсунутых конвертах.
     named_only: bool,
     native_go: native_go::NativeGo,
+    input_readiness: native_input_readiness::InputReadiness,
     #[cfg(test)]
     native_test_adapter: Option<(Box<dyn Adapter>, crate::adapter::Support)>,
     /// Единственный принятый запрос каталога исполнения, ждущий адаптера.
@@ -433,7 +436,9 @@ fn attached_ipc_capabilities(release: ReleaseGates) -> Vec<String> {
                 && (release.go_execution() || **capability != IPC_CAP_GO_EXECUTION_V1)
                 && (release.go_native_execution() || **capability != IPC_CAP_GO_NATIVE_EXECUTION_V1)
         })
-        .map(|capability| (*capability).to_owned())
+        .copied()
+        .chain(native_input_readiness::advertised_capability(release))
+        .map(str::to_owned)
         .collect()
 }
 
@@ -740,6 +745,7 @@ pub(super) async fn run(exec_dir: PathBuf) -> Result<ExitCode, SupervisorError> 
         go_start_command: None,
         named_only: false,
         native_go: Default::default(),
+        input_readiness: Default::default(),
         #[cfg(test)]
         native_test_adapter: None,
         pending_catalog: None,
@@ -1337,6 +1343,7 @@ impl Supervisor {
     }
 
     async fn after_event(&mut self) -> Result<Option<ExitCode>, SupervisorError> {
+        self.retire_ineligible_input_offer();
         self.flush_due_deltas()?;
         self.commit()?;
         self.drive_session_catalog();
@@ -1419,6 +1426,7 @@ impl Supervisor {
         }
         self.conns.remove(&id);
         if self.attached == Some(id) {
+            self.input_readiness.attach(None);
             self.attached = None;
             self.media.inflight = None;
             self.shares.inflight = None;
@@ -1454,6 +1462,12 @@ impl Supervisor {
     }
 
     async fn on_control(&mut self, control: Control) -> Result<(), SupervisorError> {
+        let result = self.handle_control(control).await;
+        self.retire_ineligible_input_offer();
+        result
+    }
+
+    async fn handle_control(&mut self, control: Control) -> Result<(), SupervisorError> {
         let (id, message) = match control {
             Control::Closed(id) => {
                 self.drop_connection(id);
@@ -1520,6 +1534,8 @@ impl Supervisor {
                 conn.attached = true;
             }
             self.attached = Some(id);
+            self.input_readiness
+                .attach(native_input_readiness::advertised_capability(self.release).map(|_| id));
             if !matches!(self.lifecycle, Lifecycle::Draining { .. }) {
                 for request in self.sj.open_requests() {
                     self.record(Body::RequestOpened(request))?;
@@ -1557,6 +1573,25 @@ impl Supervisor {
             self.pump_share();
             return Ok(());
         }
+        // Проверка готовности не проходит через ограничения очереди и не пишет SJ.
+        if let down::Msg::GoNativeInputProbe(probe) = message {
+            self.on_native_input_probe(id, probe);
+            return Ok(());
+        }
+        if matches!(
+            &message,
+            down::Msg::Cancel(_)
+                | down::Msg::Withdraw(_)
+                | down::Msg::Interrupt(_)
+                | down::Msg::Goal(_)
+                | down::Msg::DeliverDecision(_)
+                | down::Msg::GoNativeDeliver(_)
+                | down::Msg::GoNativeCompact(_)
+                | down::Msg::Stop(_)
+        ) {
+            // Операция может начать и закончить работу в пределах одного события.
+            self.input_readiness.retire();
+        }
         if matches!(self.lifecycle, Lifecycle::Draining { .. }) {
             match message {
                 down::Msg::Cancel(cancel) => {
@@ -1591,7 +1626,6 @@ impl Supervisor {
             match message {
                 down::Msg::Attach(_)
                 | down::Msg::Stop(_)
-                | down::Msg::GoNativeInputProbe(_)
                 | down::Msg::GoNativeInputDelivery(_)
                 | down::Msg::ShipFrom(_)
                 | down::Msg::SjAck(_) => {}
@@ -3892,6 +3926,7 @@ impl Supervisor {
             return Ok(());
         }
         while let Some(key) = self.queue.pop_front() {
+            self.input_readiness.retire();
             let mut proposed_go_binding: Option<canterlot_proto::worker::v1::GoExecutionBinding> =
                 None;
             let mut is_go_switch = false;
@@ -4184,6 +4219,37 @@ impl Supervisor {
     }
 
     async fn on_adapter_event(&mut self, event: AdapterEvent) -> Result<(), SupervisorError> {
+        // Пачка событий адаптера может пройти через занятость и снова стать свободной
+        // до возврата в цикл. Проверяем каждое событие отдельно.
+        match &event {
+            AdapterEvent::DeferredRestartDue | AdapterEvent::SessionStuck => {
+                self.input_readiness.set_recovering(true);
+            }
+            AdapterEvent::CliRestarted { .. } => self.input_readiness.set_recovering(false),
+            AdapterEvent::Phase { phase, .. } if !matches!(phase, Phase::AwaitingInput) => {
+                self.input_readiness.retire();
+            }
+            AdapterEvent::RequestOpened { .. } | AdapterEvent::CompactionStarted { .. } => {
+                self.input_readiness.retire();
+            }
+            _ => {}
+        }
+        let idle = matches!(
+            &event,
+            AdapterEvent::Phase {
+                phase: Phase::AwaitingInput,
+                ..
+            }
+        );
+        let result = self.handle_adapter_event(event).await;
+        if idle && result.is_ok() {
+            self.input_readiness.confirm_recovery();
+        }
+        self.retire_ineligible_input_offer();
+        result
+    }
+
+    async fn handle_adapter_event(&mut self, event: AdapterEvent) -> Result<(), SupervisorError> {
         // Любое не-дельта событие сначала дописывает накопленный текст: порядок записей
         // одного хода остаётся причинным.
         if !matches!(&event, AdapterEvent::BlockDelta { .. }) {
@@ -5354,6 +5420,7 @@ impl Supervisor {
     }
 
     fn begin_stop(&mut self, cause: StopCause, force: bool) -> Result<(), SupervisorError> {
+        self.input_readiness.retire();
         match &mut self.lifecycle {
             Lifecycle::Stopping(_) | Lifecycle::Draining { .. } => return Ok(()),
             _ => {}
@@ -6711,6 +6778,7 @@ mod tests {
             go_start_command: None,
             named_only: false,
             native_go: Default::default(),
+            input_readiness: Default::default(),
             #[cfg(test)]
             native_test_adapter: None,
             pending_catalog: None,
