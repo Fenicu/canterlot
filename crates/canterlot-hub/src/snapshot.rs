@@ -130,6 +130,15 @@ pub async fn conversations(
     pool: &PgPool,
     owner_id: Uuid,
 ) -> Result<Snapshot<ListSnapshot>, sqlx::Error> {
+    conversations_with_limits(pool, owner_id, &Default::default()).await
+}
+
+pub(crate) async fn conversations_with_limits(
+    pool: &PgPool,
+    owner_id: Uuid,
+    limits: &crate::config::LimitsConfig,
+) -> Result<Snapshot<ListSnapshot>, sqlx::Error> {
+    let limits = limits.clone();
     crate::db::in_tx(pool, move |conn| {
         Box::pin(async move {
             sqlx::query("set transaction isolation level repeatable read read only")
@@ -146,11 +155,18 @@ pub async fn conversations(
                 counts: conversations::counts(&mut *conn, owner_id).await?,
                 groups: groups::list(&mut *conn, owner_id).await?,
                 presets: crate::presets::list(&mut *conn, owner_id).await?,
-                limits: crate::limits::shown(&mut *conn, owner_id)
-                    .await?
-                    .into_iter()
-                    .map(ProviderLimits::from)
-                    .collect(),
+                limits: crate::limits::shown_with_readings(
+                    &mut *conn,
+                    owner_id,
+                    None,
+                    None,
+                    chrono::Utc::now(),
+                    &limits,
+                )
+                .await?
+                .into_iter()
+                .map(ProviderLimits::from)
+                .collect(),
                 plan_tasks: crate::session_tools::plan::snapshot_views(&mut *conn, owner_id)
                     .await?,
                 cloud_cards: sqlx::query_as::<_, crate::requests::RequestRow>(

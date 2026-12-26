@@ -45,6 +45,8 @@ mod credentials;
 mod enroll;
 #[path = "it/go_sources.rs"]
 mod go_sources;
+#[path = "it/go_subscription_read.rs"]
+mod go_subscription_read;
 #[path = "it/goals.rs"]
 mod goals;
 #[path = "it/http_core.rs"]

@@ -171,6 +171,8 @@ pub struct ProviderLimits {
     pub status: Option<crate::provider_status::Status>,
     /// Прямой опрос OpenCode Go: опросчик, потребители, времена, сбой и активная попытка.
     pub direct: Option<DirectPoll>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subscription: Option<crate::go_sources::GoSubscriptionReading>,
 }
 impl ProviderLimits {
     /// У пары есть хоть одно окно лимита. Pi лимитов не отдаёт: его строка, созданная
@@ -2000,6 +2002,7 @@ async fn current_rows(
             machine_credits: Vec::new(),
             status,
             direct: None,
+            subscription: None,
         });
     }
     Ok(out)
@@ -2185,9 +2188,15 @@ pub async fn shown_filtered(
     provider_filter: Option<&str>,
     account_filter: Option<&str>,
 ) -> Result<Vec<ProviderLimits>, sqlx::Error> {
-    let (rows, _) =
-        shown_with_readings(conn, owner_id, provider_filter, account_filter, Utc::now()).await?;
-    Ok(rows)
+    shown_with_readings(
+        conn,
+        owner_id,
+        provider_filter,
+        account_filter,
+        Utc::now(),
+        &LimitsConfig::default(),
+    )
+    .await
 }
 
 pub(crate) async fn shown_with_readings(
@@ -2196,13 +2205,8 @@ pub(crate) async fn shown_with_readings(
     provider_filter: Option<&str>,
     account_filter: Option<&str>,
     now: DateTime<Utc>,
-) -> Result<
-    (
-        Vec<ProviderLimits>,
-        Vec<crate::go_sources::subscription_readings::ReadingRow>,
-    ),
-    sqlx::Error,
-> {
+    limits: &LimitsConfig,
+) -> Result<Vec<ProviderLimits>, sqlx::Error> {
     let offered = offered_accounts(&mut *conn, owner_id).await?;
     let matches = |provider: &str, account: &str| {
         provider_filter.is_none_or(|wanted| wanted == provider)
@@ -2214,7 +2218,7 @@ pub(crate) async fn shown_with_readings(
         .cloned()
         .collect();
     if offered_matching.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(Vec::new());
     }
     let only = match (provider_filter, account_filter) {
         (Some(provider), Some(account))
@@ -2300,6 +2304,7 @@ pub(crate) async fn shown_with_readings(
             machine_credits: Vec::new(),
             status: opencode_status.clone(),
             direct: None,
+            subscription: None,
         });
     }
     rows.sort_by(|left, right| {
@@ -2314,28 +2319,12 @@ pub(crate) async fn shown_with_readings(
             continue;
         };
         let poller = reading.poller();
-        let consumers: Vec<(Uuid, String, String)> = if poller.is_some() {
-            sqlx::query_as(
-                "select l.machine_id, m.name, l.harness
-                   from go_launch_declarations l
-                   join machines m on m.id=l.machine_id
-                   join go_profile_sources s
-                     on s.machine_id=l.machine_id and s.account=l.account
-                    and s.profile_id=l.profile_id
-                    and s.binding_revision=l.binding_revision
-                  where m.owner_id=$1 and l.account=$2 and l.catalog_state='ready'
-                  order by m.name, l.machine_id, l.harness",
-            )
-            .bind(owner_id)
-            .bind(&reading.account)
-            .fetch_all(&mut *conn)
-            .await?
-        } else {
-            Vec::new()
-        };
+        let consumers = reading.consumers(&mut *conn, owner_id).await?;
+        let subscription = reading.project(now, limits, &consumers);
+
         let windows = reading.windows();
         let forecasts = reading
-            .forecasts(&mut *conn, owner_id, &windows, now)
+            .forecasts(&mut *conn, owner_id, &windows, now, limits)
             .await?;
         let mut states = windows
             .into_iter()
@@ -2356,16 +2345,22 @@ pub(crate) async fn shown_with_readings(
         row.weekly_fable = None;
         row.five_hour_absent = false;
         row.five_hour_absent_at = None;
+        row.subscription = Some(subscription);
         row.direct = Some(DirectPoll {
+            consumers: if poller.is_some() {
+                consumers
+                    .into_iter()
+                    .filter(|consumer| consumer.ready)
+                    .map(|consumer| DirectConsumer {
+                        machine_id: consumer.machine_id,
+                        machine_name: consumer.machine_name,
+                        harness: consumer.harness,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
             poller,
-            consumers: consumers
-                .into_iter()
-                .map(|(machine_id, machine_name, harness)| DirectConsumer {
-                    machine_id,
-                    machine_name,
-                    harness,
-                })
-                .collect(),
             started_at: reading.observed_at,
             fetched_at: reading.fetched_at,
             received_at: reading.received_at,
@@ -2382,7 +2377,7 @@ pub(crate) async fn shown_with_readings(
         row.machine_credits =
             machine_credits(&mut *conn, owner_id, &row.provider, &row.account).await?;
     }
-    Ok((rows, named_pairs))
+    Ok(rows)
 }
 
 /// Самый ранний конец входа провайдера среди машин владельца с этой учётной записью:

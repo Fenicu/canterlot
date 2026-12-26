@@ -1800,6 +1800,7 @@ pub async fn confirm_conversion_in_tx(
 
 #[allow(dead_code, reason = "Читатели проекции появятся в следующем срезе")]
 pub(crate) mod subscription_readings;
+pub use subscription_readings::{GoRemainingWindow, GoSubscriptionHarness, GoSubscriptionReading};
 
 #[cfg(test)]
 mod subscription_readings_tests;
