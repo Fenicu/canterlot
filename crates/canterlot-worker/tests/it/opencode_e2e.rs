@@ -572,28 +572,7 @@ async fn preset_change_through_the_supervisor_keeps_the_server_and_the_text_priv
 #[tokio::test]
 async fn relay_from_the_boot_config_reaches_the_broker_of_the_supervisor() {
     use tokio::io::AsyncBufReadExt as _;
-    let replies = TempDir::new().unwrap();
-    let reply_to = replies.path().join("mcp-reply");
-    assert!(
-        std::process::Command::new("mkfifo")
-            .arg(&reply_to)
-            .status()
-            .unwrap()
-            .success()
-    );
-    // Канал открыт на чтение и запись: двойник пишет в него, не дожидаясь читателя.
-    let reply = tokio::net::unix::pipe::OpenOptions::new()
-        .read_write(true)
-        .open_receiver(&reply_to)
-        .unwrap();
-    let mut script = ready();
-    script.mcp_call = Some(canterlot_worker::adapter::opencode::replay::McpCall {
-        request: json!({
-            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": "canterlot_limits", "arguments": {}},
-        }),
-        reply_to,
-    });
+    let (_replies, reply, script) = limits_mcp_call(json!(1));
     let mut env = Env::new(Some(script)).await;
     env.start("bypass").await;
     env.wait_running().await;
@@ -623,6 +602,303 @@ async fn relay_from_the_boot_config_reaches_the_broker_of_the_supervisor() {
     );
     env.stop().await;
     env.fake().wait_gone().await;
+}
+
+fn limits_mcp_call(rpc_id: Value) -> (TempDir, tokio::net::unix::pipe::Receiver, Script) {
+    let replies = TempDir::new().unwrap();
+    let reply_to = replies.path().join("mcp-reply");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&reply_to)
+            .status()
+            .unwrap()
+            .success()
+    );
+    // Канал открыт на чтение и запись: двойник пишет в него, не дожидаясь читателя.
+    let reply = tokio::net::unix::pipe::OpenOptions::new()
+        .read_write(true)
+        .open_receiver(&reply_to)
+        .unwrap();
+    let mut script = ready();
+    script.mcp_call = Some(canterlot_worker::adapter::opencode::replay::McpCall {
+        request: json!({
+            "jsonrpc": "2.0", "id": rpc_id, "method": "tools/call",
+            "params": {"name": "canterlot_limits", "arguments": {}},
+        }),
+        reply_to,
+    });
+    (replies, reply, script)
+}
+
+// Подменяется только сетевой переход к диспетчеру. Авторизацию и выбор
+// исполнения по токену по-прежнему проверяет сам хаб.
+struct InProcessLimitsCaller {
+    hub: canterlot_hub::grpc::HubGrpc,
+    token: String,
+    responses: mpsc::UnboundedSender<(
+        canterlot_proto::worker::v1::AgentCallRequest,
+        canterlot_proto::worker::v1::AgentCallResponse,
+    )>,
+}
+
+#[async_trait::async_trait]
+impl canterlot_worker::exec::AgentCaller for InProcessLimitsCaller {
+    async fn call(
+        &self,
+        body: canterlot_proto::worker::v1::AgentCallRequest,
+    ) -> Result<canterlot_proto::worker::v1::AgentCallResponse, tonic::Status> {
+        use canterlot_proto::worker::v1::worker_data_server::WorkerData;
+
+        let mut request = tonic::Request::new(body.clone());
+        request.metadata_mut().insert(
+            "authorization",
+            format!("Bearer {}", self.token).parse().unwrap(),
+        );
+        let response = self.hub.agent_call(request).await?.into_inner();
+        self.responses.send((body, response.clone())).unwrap();
+        Ok(response)
+    }
+}
+
+async fn seed_named_go_report(pool: &sqlx::PgPool, owner: Uuid, machine: Uuid) {
+    sqlx::query(
+        "with revisions as (
+             insert into go_account_revisions(machine_id,account,revision)
+             values ($2,'go-fresh',1),($2,'go-stale',1) returning *
+         ), sources as (
+             insert into go_profile_sources
+                 (machine_id,account,profile_id,binding_revision,source_state,account_revision,
+                  connection_id,restore_generation)
+             select machine_id,account,gen_random_uuid(),gen_random_uuid(),'ready',revision,
+                    gen_random_uuid(),restore_generation from revisions cross join installation
+             returning *
+         )
+         insert into quota_pair_lifecycle
+             (owner_id,provider,account,mode,origin,converted_at,confirmation_id,polling_machine_id)
+         select $1,'opencode',account,'named','fresh',now(),gen_random_uuid(),machine_id
+         from sources",
+    )
+    .bind(owner)
+    .bind(machine)
+    .execute(pool)
+    .await
+    .unwrap();
+    // Триггер ставит время активации при вставке. Для замеров в прошлом
+    // переносим начало той же активации без смены эпохи.
+    sqlx::query(
+        "update quota_pair_lifecycle set activation_established_at=now()-interval '1 day'
+         where owner_id=$1",
+    )
+    .bind(owner)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    // У свежей подписки короткое окно уже сброшено. У второй истёк
+    // срок свежести всего замера, а причина сбоя оказалась неизвестной.
+    sqlx::query(
+        "with samples(account, age, rolling, weekly, monthly, failure) as (
+             values ('go-fresh', interval '5 min', 20, 99, 40, 'wire_unauthorized'),
+                    ('go-stale', interval '1 hour', 35, 25, 10, 'synthetic-internal-detail')
+         ), readings as (
+             insert into go_usage_snapshots
+                 (id,owner_id,account,source_machine_id,connection_id,restore_generation,
+                  profile_id,binding_revision,attempt,hub_started_at,worker_fetched_at,
+                  hub_received_at,completion_boundary,rolling_status,rolling_percent,
+                  rolling_resets_at,weekly_status,weekly_percent,weekly_resets_at,monthly_status,
+                  monthly_percent,monthly_resets_at,poll_kind,activation_epoch,confirmation_id,
+                  source_revision)
+             select gen_random_uuid(),p.owner_id,p.account,s.machine_id,s.connection_id,
+                    s.restore_generation,s.profile_id,s.binding_revision,1,now()-v.age,
+                    now()-v.age+interval '1 min',now()-v.age+interval '1 min',0,
+                    'ok',v.rolling,now()-v.age+interval '3 min',
+                    case when v.weekly=99 then 'rate_limited' else 'ok' end,
+                    v.weekly,now()+interval '1 day','ok',v.monthly,now()+interval '20 days',
+                    'named',p.activation_epoch,p.confirmation_id,s.account_revision
+             from quota_pair_lifecycle p
+             join go_profile_sources s on s.machine_id=p.polling_machine_id and s.account=p.account
+             join samples v on v.account=p.account
+             where p.owner_id=$1
+             returning *
+         )
+         insert into go_usage_poll_state
+             (owner_id,account,source_machine_id,source_profile_id,source_binding_revision,
+              latest_attempt,last_success_attempt,last_success_fetched_at,last_success_received_at,
+              last_failure_at,last_failure_attempt,last_failure_code,attempt_provenance_attempt,
+              attempt_poll_kind,attempt_activation_epoch,attempt_confirmation_id,
+              attempt_source_revision)
+         select owner_id,account,source_machine_id,profile_id,binding_revision,2,1,
+                worker_fetched_at,hub_received_at,now()-interval '1 min',2,failure,2,
+                'named',activation_epoch,confirmation_id,source_revision
+         from readings join samples using (account)",
+    )
+    .bind(owner)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "insert into provider_status(provider,level,url,fetched_at,expires_at,checked_at,changed_at)
+         values('opencode','degraded','https://status.example.test',now(),
+                now()+interval '1 hour',now(),now())",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn authenticated_named_go_limits_reach_opencode_mcp() {
+    use canterlot_hub::{config::HubTimers, grpc::HubGrpc, machines, testkit};
+    use prost::Message as _;
+    use std::sync::Arc;
+    use tokio::io::AsyncBufReadExt as _;
+
+    let pool = testkit::db().await;
+    let (deps, _hub_dir) =
+        testkit::test_app_deps(pool.clone(), testkit::test_http_config(), None).await;
+    let owner = deps.installation.owner_id;
+    let hub = HubGrpc::new(
+        pool.clone(),
+        deps.registry,
+        deps.installation,
+        HubTimers::default(),
+    );
+    let machine = machines::add(&pool, owner, "synthetic-go-reader")
+        .await
+        .unwrap();
+    seed_named_go_report(&pool, owner, machine.machine_id).await;
+
+    let rpc_id = json!("named-go-limits");
+    let (_replies, reply, script) = limits_mcp_call(rpc_id.clone());
+    let mut env = Env::new(Some(script)).await;
+    env.conversation = testkit::seed_conversation(&pool, owner, machine.machine_id).await;
+    sqlx::query(
+        "insert into executions(id,conversation_id,generation,state) values($1,$2,1,'running')",
+    )
+    .bind(env.execution)
+    .bind(env.conversation)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let (responses, mut observed) = mpsc::unbounded_channel();
+    env.manager()
+        .set_agent_caller(Some(Arc::new(InProcessLimitsCaller {
+            hub,
+            token: machine.token,
+            responses,
+        })));
+    env.start("bypass").await;
+    env.wait_running().await;
+    let mut line = String::new();
+    timeout(WAIT, tokio::io::BufReader::new(reply).read_line(&mut line))
+        .await
+        .expect("MCP reply timed out")
+        .unwrap();
+    env.stop().await;
+    env.fake().wait_gone().await;
+
+    let (request, response) = observed
+        .try_recv()
+        .expect("authenticated limits.report response");
+    assert_eq!(request.execution_id, env.execution.to_string());
+    assert_eq!(request.generation, 1);
+    assert_eq!(request.tool, "limits.report");
+    assert_eq!(
+        serde_json::from_str::<Value>(&request.arguments_json).unwrap(),
+        json!({"provider":"opencode"})
+    );
+    assert!(response.error_code.is_empty(), "{}", response.error_message);
+    assert!(response.error_message.is_empty());
+
+    // Размер protobuf-ответа с двумя строками для сравнения с лимитом канала.
+    let bytes = response.encoded_len();
+    assert!(
+        bytes <= canterlot_proto::limits::MAX_MESSAGE_BYTES,
+        "{bytes} bytes"
+    );
+    let report: Value = serde_json::from_str(&response.result_json).unwrap();
+    let text = report["text"].as_str().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&line).unwrap(),
+        json!({"jsonrpc":"2.0","id":rpc_id,"result":{"content":[{"type":"text","text":text}]}})
+    );
+
+    let mut accounts = text.lines().filter(|line| line.starts_with("Go · "));
+    for (account, historical, remaining, failure) in [
+        (
+            "go-fresh",
+            [true, false, false],
+            [80, 1, 60],
+            "unauthorized",
+        ),
+        ("go-stale", [true; 3], [65, 75, 90], "unavailable"),
+    ] {
+        let line = accounts.next().expect("named Go account");
+        assert!(line.starts_with(&format!("Go · {account}: ")), "{line}");
+        let reading = report["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["account"] == account)
+            .unwrap();
+        for (((label, key), historical), remaining) in [
+            ("five-hour", "five_hour"),
+            ("weekly", "weekly"),
+            ("monthly", "monthly"),
+        ]
+        .into_iter()
+        .zip(historical)
+        .zip(remaining)
+        {
+            let at = reading["subscription"][key]["resets_at"].as_str().unwrap();
+            let history = if historical { " (historical)" } else { "" };
+            assert!(
+                line.contains(&format!(
+                    "{label} window {remaining}% remaining{history}, reset at {at}"
+                )),
+                "{line}"
+            );
+        }
+        let fresh = account == "go-fresh";
+        assert_eq!(line.contains(", rate limited"), fresh, "{line}");
+        assert_eq!(
+            line.matches("at the average pace").count(),
+            if fresh { 2 } else { 0 },
+            "{line}"
+        );
+        let subscription = &reading["subscription"];
+        let observed_at = subscription["observed_at"].as_str().unwrap();
+        let failure_at = subscription["last_failure_at"].as_str().unwrap();
+        assert!(
+            line.contains(&format!("observed at {observed_at}")),
+            "{line}"
+        );
+        assert!(
+            line.contains(&format!("refresh failed at {failure_at} ({failure})")),
+            "{line}"
+        );
+        assert!(line.contains("last good reading retained"), "{line}");
+    }
+    assert!(accounts.next().is_none(), "{text}");
+    assert_eq!(
+        text.matches("OpenCode status: degraded performance")
+            .count(),
+        1,
+        "{text}"
+    );
+    for private in [
+        "synthetic-go-reader",
+        &machine.machine_id.to_string(),
+        "wire_unauthorized",
+        "synthetic-internal-detail",
+    ] {
+        assert!(
+            !line.contains(private),
+            "internal metadata in the MCP reply"
+        );
+    }
 }
 
 fn recorded(scenario: &str) -> Script {
