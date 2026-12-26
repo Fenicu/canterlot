@@ -3379,6 +3379,79 @@ mod native_go_protocol_tests {
         .expect("command rejection fact")
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn g2_314_verified_local_profile_reaches_v4_admission() {
+        use crate::config::NativeGoProfileConfig;
+        use crate::machine::go_native::{read_persisted_native_identity, reconcile_profiles};
+        use std::os::unix::fs::DirBuilderExt;
+
+        let (mut hub, store) = support::ProtocolHub::start(support::Behavior {
+            capabilities: vec![CAP.into()],
+            ..Default::default()
+        })
+        .await;
+        let root = tempfile::tempdir().unwrap();
+        let profile_root = root.path().join("prepared");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&profile_root)
+            .unwrap();
+        hub.config.go_profiles.insert(
+            "open-launch".into(),
+            NativeGoProfileConfig {
+                opencode_home: Some(profile_root),
+                pi_home: None,
+                revision: id(0x21),
+                usage_source: "reader-open".into(),
+            },
+        );
+        let configured = reconcile_profiles(&hub.config);
+        assert!(configured.iter().any(|entry| entry.usable));
+        read_persisted_native_identity(&hub.config.data_dir, "open-launch").unwrap();
+        crate::go_profiles::GoProfiles::new(&hub.config.data_dir)
+            .create(
+                "reader-open",
+                &["opencode".into()],
+                true,
+                true,
+                b"synthetic-quota-key",
+            )
+            .unwrap();
+
+        let worker = Worker::new(hub.config.clone(), store)
+            .with_release_gates(ReleaseGates::tests_with_go_native_execution());
+        let mut state = worker.state();
+        let (stop, shutdown) = watch::channel(false);
+        let join = tokio::spawn(worker.run(shutdown));
+        wait_live(&mut state).await;
+        let hello = next_hello(&mut hub).await;
+        assert!(hello.optional_capabilities.iter().any(|cap| cap == CAP));
+        let mut command = native_command();
+        let Some(command::Kind::GoNativeStart(native)) = &mut command.kind else {
+            unreachable!();
+        };
+        native.start.as_mut().unwrap().native_conversation_id = "ses_mock".into();
+        assert!(canterlot_proto::go_native_execution::valid_command(
+            &command
+        ));
+        let command_id = command.command_id.clone();
+        hub.send(ControlDown {
+            msg: Some(control_down::Msg::Command(command)),
+        })
+        .await;
+        let outcome = rejection(&mut hub, &command_id, ATTEMPT).await;
+        stop.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(10), join)
+            .await
+            .expect("worker stop")
+            .expect("worker task")
+            .expect("worker result");
+        assert_eq!(outcome, (false, "local_native_restore_mismatch".into()));
+        let floor =
+            fs::read_to_string(hub.config.data_dir.join(".bound-reader-floor.toml")).unwrap();
+        assert_eq!(floor.trim(), "version = 4");
+    }
+
     fn copy_dir_all(from: &Path, to: &Path) {
         fs::create_dir_all(to).unwrap();
         fs::set_permissions(to, fs::metadata(from).unwrap().permissions()).unwrap();
