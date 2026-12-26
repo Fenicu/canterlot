@@ -973,7 +973,7 @@ mod tests {
         input: &Transmission,
     ) -> TransmitOutcome {
         let group = TreeContainment::new().unwrap();
-        adapter.transmit_inner(input, &group).await
+        adapter.transmit_inner(input, None, &group).await
     }
 
     /// События только через настоящий `next_event`: возврат `RunFinished` обязан
