@@ -756,6 +756,8 @@ pub(crate) struct CompletedSource {
     pub activation_epoch: Option<Uuid>,
     pub restore_generation: Option<Uuid>,
     pub synthetic: bool,
+    pub confirmed_source_pin_id: Option<i64>,
+    pub through_pin_id: Option<i64>,
 }
 
 #[cfg(test)]
@@ -765,6 +767,8 @@ const SYNTHETIC_COMPLETION: CompletedSource = CompletedSource {
     activation_epoch: None,
     restore_generation: None,
     synthetic: true,
+    confirmed_source_pin_id: None,
+    through_pin_id: None,
 };
 
 /// Под теми же замками сохраняем последовательность, остаток источника и
@@ -791,14 +795,14 @@ async fn advance_completion_with_due_in_tx(
              ), added as (
                insert into go_completed_paid_workload as w (
                  owner_id, provider, account, source_machine_id, source_profile_id,
-                 activation_epoch, restore_generation, synthetic,
+                 activation_epoch, restore_generation, synthetic, confirmed_source_pin_id, through_pin_id,
                  outstanding_paid, earliest_seq, post_attempt, post_paid, post_earliest_seq)
-               select $1,$2,$4,$5,$6,$7,$8,$9,1,completion_seq,outstanding_attempt,
+               select $1,$2,$4,$5,$6,$7,$8,$9,$10,$11,1,completion_seq,outstanding_attempt,
                       case when outstanding_attempt is null then 0 else 1 end,
                       case when outstanding_attempt is not null then completion_seq end
                  from advanced
                on conflict (owner_id, provider, account, source_machine_id, source_profile_id,
-                            activation_epoch, restore_generation, synthetic)
+                            activation_epoch, restore_generation, synthetic, confirmed_source_pin_id, through_pin_id)
                do update set
                  outstanding_paid=w.outstanding_paid+1,
                  post_attempt=excluded.post_attempt,
@@ -818,6 +822,8 @@ async fn advance_completion_with_due_in_tx(
         .bind(source.activation_epoch)
         .bind(source.restore_generation)
         .bind(source.synthetic)
+        .bind(source.confirmed_source_pin_id)
+        .bind(source.through_pin_id)
         .fetch_one(&mut *conn)
         .await?;
     let due = effective_due_for_row(&row, min_interval, now);
@@ -1728,6 +1734,7 @@ async fn record_reply_locked_in_tx(
                 trust.owner_id,
                 &reply.account,
                 &snapshot,
+                cfg!(test) && row.completion_seq > 0,
                 trust.hub_received_at,
                 next_due_at,
                 limits,
@@ -1748,6 +1755,7 @@ async fn publish_snapshot_in_tx(
     owner_id: Uuid,
     account: &str,
     snapshot: &PublishedSnapshot,
+    allow_synthetic_coverage: bool,
     received_at: DateTime<Utc>,
     next_due_at: DateTime<Utc>,
     limits: &crate::config::LimitsConfig,
@@ -1833,7 +1841,7 @@ async fn publish_snapshot_in_tx(
     let proven = named
         && has_current_named_provenance_in_tx(&mut *conn, owner_id, account, snapshot.attempt)
             .await?;
-    if proven || cfg!(test) {
+    if proven || allow_synthetic_coverage {
         // Удаление и перенос затрагивают непересекающиеся строки одного снимка.
         // Успех другой попытки не может использовать старую долю после границы.
         sqlx::query(
@@ -1850,9 +1858,10 @@ async fn publish_snapshot_in_tx(
                delete from go_completed_paid_workload w using matching m
                 where (w.owner_id,w.provider,w.account)=(m.owner_id,m.provider,m.account)
                   and (w.source_machine_id,w.source_profile_id,w.activation_epoch,
-                       w.restore_generation,w.synthetic) is not distinct from
+                       w.restore_generation,w.synthetic,w.confirmed_source_pin_id,w.through_pin_id)
+                      is not distinct from
                       (m.source_machine_id,m.source_profile_id,m.activation_epoch,
-                       m.restore_generation,m.synthetic)
+                       m.restore_generation,m.synthetic,m.confirmed_source_pin_id,m.through_pin_id)
                   and m.post_attempt is distinct from $4
              )
              update go_completed_paid_workload w
@@ -1861,16 +1870,17 @@ async fn publish_snapshot_in_tx(
                from matching m
               where (w.owner_id,w.provider,w.account)=(m.owner_id,m.provider,m.account)
                 and (w.source_machine_id,w.source_profile_id,w.activation_epoch,
-                     w.restore_generation,w.synthetic) is not distinct from
+                     w.restore_generation,w.synthetic,w.confirmed_source_pin_id,w.through_pin_id)
+                      is not distinct from
                     (m.source_machine_id,m.source_profile_id,m.activation_epoch,
-                     m.restore_generation,m.synthetic)
+                     m.restore_generation,m.synthetic,m.confirmed_source_pin_id,m.through_pin_id)
                 and m.post_attempt=$4",
         )
         .bind(owner_id)
         .bind(PROVIDER)
         .bind(account)
         .bind(attempt)
-        .bind(cfg!(test))
+        .bind(allow_synthetic_coverage)
         .bind(proven)
         .execute(&mut *conn)
         .await?;

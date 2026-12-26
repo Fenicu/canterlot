@@ -1753,7 +1753,12 @@ async fn commit_poll_reply(
     Ok(())
 }
 
-async fn purge_conversation(pool: &PgPool, owner: Uuid, id: Uuid, key: &str) -> TestResult {
+pub(crate) async fn purge_conversation(
+    pool: &PgPool,
+    owner: Uuid,
+    id: Uuid,
+    key: &str,
+) -> TestResult {
     let directory = crate::testkit::scratch_dir()?;
     let (_config, store) = crate::testkit::test_blob_store(directory.path());
     crate::deletion::trash(pool, owner, id, &format!("trash-{key}"), Uuid::now_v7()).await?;

@@ -650,6 +650,8 @@ async fn current_named_poll_leaves_other_restore_and_unknown_charges_uncovered()
         activation_epoch: epoch,
         restore_generation: Some(Uuid::now_v7()),
         synthetic: false,
+        confirmed_source_pin_id: None,
+        through_pin_id: None,
     };
     let unknown = go_usage::CompletedSource {
         machine_id: None,
@@ -657,6 +659,8 @@ async fn current_named_poll_leaves_other_restore_and_unknown_charges_uncovered()
         activation_epoch: None,
         restore_generation: None,
         synthetic: false,
+        confirmed_source_pin_id: None,
+        through_pin_id: None,
     };
     for source in [previous_restore, unknown] {
         go_usage::record_paid_completion_in_tx(&mut tx, s.owner, ACCOUNT, source, now).await?;

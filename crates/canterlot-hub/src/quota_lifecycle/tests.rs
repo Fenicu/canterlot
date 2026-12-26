@@ -1294,6 +1294,16 @@ async fn publish_poll_snapshot_with_restore(
     spec: &PollSnapshotSpec<'_>,
     restore_generation: Uuid,
 ) -> ValueResult<go_usage::StartedPoll> {
+    let started = start_poll_snapshot(pool, spec, restore_generation).await?;
+    record_poll_snapshot(pool, spec, restore_generation, &started).await?;
+    Ok(started)
+}
+
+async fn start_poll_snapshot(
+    pool: &PgPool,
+    spec: &PollSnapshotSpec<'_>,
+    restore_generation: Uuid,
+) -> ValueResult<go_usage::StartedPoll> {
     if let Some(source_value) = spec.set_source {
         let mut tx = crate::db::begin(pool).await?;
         go_usage::set_poll_source_in_tx(
@@ -1332,6 +1342,15 @@ async fn publish_poll_snapshot_with_restore(
         tx.commit().await?;
         started
     };
+    Ok(started)
+}
+
+async fn record_poll_snapshot(
+    pool: &PgPool,
+    spec: &PollSnapshotSpec<'_>,
+    restore_generation: Uuid,
+    started: &go_usage::StartedPoll,
+) -> TestResult {
     let reply = GoUsagePollResult {
         account: started.request.account.clone(),
         profile_id: started.request.profile_id.to_string(),
@@ -1374,7 +1393,7 @@ async fn publish_poll_snapshot_with_restore(
     .await?;
     assert!(matches!(outcome, RecordedPollReply::Published { .. }));
     tx.commit().await?;
-    Ok(started)
+    Ok(())
 }
 
 struct PollFailureSpec<'a> {
