@@ -1164,6 +1164,8 @@ pub struct Worker {
     runtime_dir: Option<PathBuf>,
     /// Оболочка задач на месте; `None` — этот же исполняемый файл.
     job_shim_exe: Option<PathBuf>,
+    #[cfg(feature = "test-seams")]
+    native_cli_identity_checkpoint: Option<tokio::sync::oneshot::Sender<()>>,
     manager: Option<ExecutionManager>,
     relay: Option<mpsc::Receiver<SjRelay>>,
     limits_cache: LimitsCache,
@@ -1673,6 +1675,8 @@ impl Worker {
             state: watch::channel(SessionState::Disconnected).0,
             runtime_dir,
             job_shim_exe: None,
+            #[cfg(feature = "test-seams")]
+            native_cli_identity_checkpoint: None,
             manager: None,
             relay: None,
             go_poll_starter,
@@ -1777,6 +1781,16 @@ impl Worker {
     #[cfg(feature = "fault-injection")]
     pub fn with_catalog_retry_delays(mut self, delays: Vec<Duration>) -> Self {
         self.catalog_retry_delays = Some(delays);
+        self
+    }
+
+    #[cfg(feature = "test-seams")]
+    #[doc(hidden)]
+    pub fn with_native_cli_identity_checkpoint(
+        mut self,
+        reached: tokio::sync::oneshot::Sender<()>,
+    ) -> Self {
+        self.native_cli_identity_checkpoint = Some(reached);
         self
     }
 
@@ -2050,6 +2064,14 @@ impl Worker {
             std::sync::Arc::new(self.config.clone()),
             self.config_path.clone(),
         );
+        #[cfg(feature = "test-seams")]
+        if let Some(reached) = self.native_cli_identity_checkpoint.take() {
+            *manager
+                .shared()
+                .native_cli_identity_checkpoint
+                .lock()
+                .unwrap() = Some(reached);
+        }
         manager.set_usage_only_sources(self.config.usage_only_sources());
         if runtime_allowed {
             let mut lease = crate::lease::server::ServerConfig::new(

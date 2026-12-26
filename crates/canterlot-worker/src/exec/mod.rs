@@ -584,6 +584,10 @@ pub(crate) struct Shared {
     pub hub_go_native_execution: AtomicBool,
     native_dispatch: Mutex<Option<NativeDispatch>>,
     #[cfg(test)]
+    native_receipt_barrier: Mutex<Option<NativePreparationBarrier>>,
+    #[cfg(feature = "test-seams")]
+    pub(crate) native_cli_identity_checkpoint: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    #[cfg(test)]
     native_preparation_barrier: Mutex<Option<NativePreparationBarrier>>,
     #[cfg(test)]
     native_handoff_barrier: Mutex<Option<NativePreparationBarrier>>,
@@ -1629,6 +1633,10 @@ impl ExecutionManager {
                 hub_go_native_execution: AtomicBool::new(false),
                 native_config: OnceCell::new(),
                 native_dispatch: Mutex::default(),
+                #[cfg(test)]
+                native_receipt_barrier: Mutex::default(),
+                #[cfg(feature = "test-seams")]
+                native_cli_identity_checkpoint: Mutex::default(),
                 #[cfg(test)]
                 native_preparation_barrier: Mutex::default(),
                 #[cfg(test)]

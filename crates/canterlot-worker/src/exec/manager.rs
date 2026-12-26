@@ -2423,6 +2423,14 @@ impl Actor {
             self.cancel_start().await?;
             return Ok(false);
         }
+        #[cfg(test)]
+        if native.is_some() {
+            let barrier = self.shared.native_receipt_barrier.lock().unwrap().take();
+            if let Some((reached, resume)) = barrier {
+                let _ = reached.send(());
+                let _ = resume.await;
+            }
+        }
         if let Some(native) = &native
             && !self
                 .shared
@@ -3699,6 +3707,22 @@ impl Actor {
             record.cli_start_ticks = ticks;
         })
         .await?;
+        #[cfg(feature = "test-seams")]
+        if self.native_binding.is_some() {
+            let checkpoint = self
+                .shared
+                .native_cli_identity_checkpoint
+                .lock()
+                .unwrap()
+                .take();
+            if let Some(reached) = checkpoint {
+                let _ = reached.send(());
+                if !*self.shutdown.borrow() {
+                    let _ = self.shutdown.changed().await;
+                }
+                return Ok(());
+            }
+        }
         self.shared.with_info(self.id, |info| {
             if info.state == "starting" {
                 info.state = "running".into();
@@ -10206,6 +10230,236 @@ mod tests {
             crate::store::Accept::Stored { .. }
         ));
         assert_eq!(state, "failed");
+    }
+
+    #[tokio::test]
+    async fn g2_425_interrupted_initial_route_clears_phantom_start() {
+        for superseded in [false, true] {
+            let (root, thread, manager, _relay) = catalog_environment().await;
+            let execution = Uuid::now_v7();
+            let mut first = native_route_command(&Uuid::now_v7().to_string(), execution, 1);
+            configure_watch_native_start(root.path(), &manager, &mut first);
+            let Some(Kind::GoNativeStart(operation)) = first.kind.clone() else {
+                unreachable!()
+            };
+            let binding = operation.binding.unwrap();
+            let start = operation.start.unwrap();
+            let generation = binding.restore_generation.parse().unwrap();
+            let conversation = start.conversation_id.parse().unwrap();
+            let admission = thread
+                .client()
+                .call(move |slot| {
+                    let store = open(slot)?;
+                    store.set_restore_generation(generation)?;
+                    Ok(store
+                        .activate_native_go_local_opt_in(
+                            crate::store::NativeGoLocalOptInAuthorized::for_test(),
+                        )?
+                        .admission()
+                        .unwrap())
+                })
+                .await
+                .unwrap();
+            let connection = Uuid::now_v7();
+            let original = manager.native_hub_link(connection, Some(admission));
+            let dispatch = original.dispatch.clone().unwrap();
+            let issued = first.clone();
+            thread
+                .client()
+                .call(move |slot| {
+                    assert!(matches!(
+                        dispatch.admit(open(slot)?, &issued, true)?,
+                        crate::store::Accept::Stored { .. }
+                    ));
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let (reached, entered) = tokio::sync::oneshot::channel();
+            let (resume, wait) = tokio::sync::oneshot::channel();
+            *manager.shared.native_receipt_barrier.lock().unwrap() = Some((reached, wait));
+            catalog_execution(&manager.shared, execution, conversation, 1);
+            manager.shared.with_info(execution, |info| {
+                info.state = "starting".into();
+                info.attached = false;
+            });
+            let actor_shared = manager.shared.clone();
+            let request = SpawnRequest {
+                command: first.clone(),
+                start: start.clone(),
+                workdir: root.path().to_path_buf(),
+                source: None,
+                conversation_id: conversation,
+                named: None,
+                native: Some(NativeSpawn {
+                    spec: crate::supervisor::NativeGoSpec {
+                        machine_id: binding.target_machine_id.parse().unwrap(),
+                        restore_generation: generation,
+                        go_profiles: Default::default(),
+                    },
+                    binding,
+                    dispatch: original.dispatch.clone().unwrap(),
+                }),
+            };
+            let (_tx, rx) = mpsc::unbounded_channel();
+            let task = tokio::spawn(
+                Actor::new(actor_shared, execution, 1, rx).run(Start::Spawn(Box::new(request))),
+            );
+            tokio::time::timeout(Duration::from_secs(5), entered)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut reissue = first.clone();
+            let replacement = if superseded {
+                reissue.dispatch_attempt += 1;
+                None
+            } else {
+                Some(manager.native_hub_link(connection, Some(admission)))
+            };
+            let current = replacement
+                .as_ref()
+                .unwrap_or(&original)
+                .dispatch
+                .clone()
+                .unwrap();
+            let received = reissue.clone();
+            let authority = current.clone();
+            thread
+                .client()
+                .call(move |slot| {
+                    let accept = authority.admit(open(slot)?, &received, true)?;
+                    if superseded {
+                        assert!(matches!(accept, crate::store::Accept::Redelivered { .. }));
+                    } else {
+                        assert_eq!(accept, crate::store::Accept::Duplicate);
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            resume.send(()).unwrap();
+            task.await.unwrap();
+            assert!(
+                manager
+                    .shared
+                    .native_receipt_current(&reissue, &current)
+                    .await
+                    .unwrap()
+            );
+            let validation = validate_with_roots(
+                &manager.shared,
+                &reissue,
+                &start,
+                conversation,
+                &[root.path().to_path_buf()],
+            )
+            .await
+            .unwrap();
+            drop(replacement);
+            drop(original);
+            manager.shutdown().await;
+            thread.close().await.unwrap();
+            let reopened = WorkerStore::open(&root.path().join("store")).unwrap();
+            assert_eq!(
+                reopened
+                    .inbox_command(&reissue.command_id, reissue.dispatch_attempt)
+                    .unwrap(),
+                Some(reissue)
+            );
+            assert!(reopened.ownership().get(execution).is_none());
+            assert!(
+                validation.is_ok(),
+                "interrupted Start left a phantom generation"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn g2_425_unowned_start_settles_only_on_matching_stop() {
+        let (root, thread, manager, _relay) = catalog_environment().await;
+        let execution = Uuid::now_v7();
+        let start = native_route_command(&Uuid::now_v7().to_string(), execution, 1);
+        let generation = crate::go_execution::native_command_binding(&start)
+            .unwrap()
+            .restore_generation
+            .parse()
+            .unwrap();
+        let admitted = start.clone();
+        thread
+            .client()
+            .call(move |slot| {
+                let store = open(slot)?;
+                store.set_restore_generation(generation)?;
+                let admission = store
+                    .activate_native_go_local_opt_in(
+                        crate::store::NativeGoLocalOptInAuthorized::for_test(),
+                    )?
+                    .admission()
+                    .unwrap();
+                assert!(matches!(
+                    store.accept_native_command_authorized(&admitted, admission, false)?,
+                    crate::store::Accept::Stored { .. }
+                ));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let mut stops = Vec::new();
+        for execution_generation in [2, 1] {
+            let stop = Command {
+                command_id: Uuid::now_v7().to_string(),
+                dispatch_attempt: 1,
+                execution_id: start.execution_id.clone(),
+                execution_generation,
+                kind: Some(Kind::StopExecution(Default::default())),
+            };
+            let stored = stop.clone();
+            let accept = thread
+                .client()
+                .call(move |slot| Ok(open(slot)?.accept_command(&stored)?))
+                .await
+                .unwrap();
+            manager.handle(stop.clone(), accept).await.unwrap();
+            stops.push(stop);
+            if execution_generation == 2 {
+                let pending = start.clone();
+                thread
+                    .client()
+                    .call(move |slot| {
+                        let store = open(slot)?;
+                        assert_eq!(
+                            store.inbox_command(&pending.command_id, pending.dispatch_attempt)?,
+                            Some(pending)
+                        );
+                        assert!(!store.native_start_cancelled(execution, 1));
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+            }
+        }
+        manager.shutdown().await;
+        thread.close().await.unwrap();
+        let reopened = WorkerStore::open(&root.path().join("store")).unwrap();
+        assert!(reopened.ownership().get(execution).is_none());
+        for stop in stops {
+            assert!(
+                reopened
+                    .command_state(&stop.command_id)
+                    .unwrap()
+                    .unwrap()
+                    .terminal
+            );
+        }
+        assert!(reopened.native_start_cancelled(execution, 1));
+        assert!(
+            reopened
+                .command_state(&start.command_id)
+                .unwrap()
+                .unwrap()
+                .terminal,
+            "matching Stop left unowned Start pending"
+        );
     }
 
     #[tokio::test]

@@ -37,6 +37,7 @@ enum Case {
     InvalidResend,
     Heartbeat,
     SameLinkRetry,
+    InterruptedSettlement,
 }
 
 struct RunningWorker {
@@ -47,10 +48,23 @@ struct RunningWorker {
 
 impl RunningWorker {
     fn start(hub: &ProtocolHub, runtime: &Path) -> Self {
+        Self::start_at_checkpoint(hub, runtime, None)
+    }
+
+    fn start_at_checkpoint(
+        hub: &ProtocolHub,
+        runtime: &Path,
+        checkpoint: Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> Self {
         let store = WorkerStore::open(&hub.config.data_dir).unwrap();
         let worker = Worker::new(hub.config.clone(), store)
             .with_runtime_dir(runtime.to_owned())
             .with_release_gates(ReleaseGates::tests_with_go_native_execution());
+        let worker = if let Some(reached) = checkpoint {
+            worker.with_native_cli_identity_checkpoint(reached)
+        } else {
+            worker
+        };
         let state = worker.state();
         let (stop, shutdown) = watch::channel(false);
         let join = tokio::spawn(worker.run(shutdown));
@@ -358,9 +372,14 @@ async fn exercise(case: Case) {
     };
     assert!(valid_command(&start));
 
-    let mut worker = RunningWorker::start(&hub, &runtime);
+    let (checkpoint, reached) = tokio::sync::oneshot::channel();
+    let mut worker = RunningWorker::start_at_checkpoint(
+        &hub,
+        &runtime,
+        (case == Case::InterruptedSettlement).then_some(checkpoint),
+    );
     let original = worker.live(&mut hub).await;
-    let mut busy = (case != Case::Authorized).then(|| {
+    let mut busy = (!matches!(case, Case::Authorized | Case::InterruptedSettlement)).then(|| {
         acquire_profile_lease(&hub.config.data_dir, &local.pins[TARGET].native_profile_id)
             .expect("fixture holds an exclusive profile lease before first dispatch")
     });
@@ -377,6 +396,67 @@ async fn exercise(case: Case) {
         }
         _ => false,
     };
+
+    if case == Case::InterruptedSettlement {
+        timeout(WAIT, reached)
+            .await
+            .unwrap()
+            .expect("CLI identity was persisted");
+        worker.shutdown().await;
+        let identity = {
+            let store = WorkerStore::open(&hub.config.data_dir).unwrap();
+            let owner = store.ownership().get(execution_id).unwrap();
+            assert_eq!(owner.phase, OwnershipPhase::Attached as i32);
+            assert_eq!(
+                store
+                    .inbox_command(&start.command_id, start.dispatch_attempt)
+                    .unwrap()
+                    .as_ref(),
+                Some(&start)
+            );
+            assert_ne!(owner.cli_pid, 0);
+            assert_eq!(start_ticks(owner.cli_pid).unwrap(), owner.cli_start_ticks);
+            (owner.cli_pid, owner.cli_start_ticks)
+        };
+
+        // Новый воркер только принимает свидетельство запуска и журнал от
+        // прежнего сопровождения. Хаб не выдаёт Start повторно.
+        worker = RunningWorker::start(&hub, &runtime);
+        assert_ne!(worker.live(&mut hub).await, original);
+        timeout(WAIT, wait_fact(&mut hub, running))
+            .await
+            .expect("running SJ after authenticated Attach");
+        worker.shutdown().await;
+        let settled = {
+            let store = WorkerStore::open(&hub.config.data_dir).unwrap();
+            let owner = store.ownership().get(execution_id).unwrap();
+            assert_eq!((owner.cli_pid, owner.cli_start_ticks), identity);
+            store
+                .command_state(&start.command_id)
+                .unwrap()
+                .unwrap()
+                .terminal
+        };
+
+        worker = RunningWorker::start(&hub, &runtime);
+        worker.live(&mut hub).await;
+        stop_execution(&mut hub, &start, &guard).await;
+        worker.shutdown().await;
+        assert!(guard.members().is_empty());
+        let store = WorkerStore::open(&hub.config.data_dir).unwrap();
+        assert_eq!(
+            store.ownership().get(execution_id).unwrap().phase,
+            OwnershipPhase::Released as i32
+        );
+        assert_eq!(native_launches(&log).len(), 1);
+        assert_ne!(start_ticks(identity.0).ok(), Some(identity.1));
+        local.assert_no_key_opens();
+        assert!(
+            settled,
+            "reattached CliStarted did not settle the earlier Start"
+        );
+        return;
+    }
 
     if case == Case::SameLinkRetry {
         let mut heartbeat_at_admission = None;
@@ -496,6 +576,7 @@ async fn exercise(case: Case) {
     assert!(guard.members().is_empty());
 
     match case {
+        Case::InterruptedSettlement => unreachable!(),
         Case::Authorized | Case::IdenticalResend | Case::SameLinkRetry => {
             assert!(observed, "explicit pending envelope must start Pi");
             assert_eq!(launches.len(), 1);
@@ -540,4 +621,9 @@ async fn g2_396_heartbeat_without_reissue_leaves_start_pending() {
 #[tokio::test]
 async fn g2_396_busy_start_retries_after_ack_on_issuing_link() {
     exercise(Case::SameLinkRetry).await;
+}
+
+#[tokio::test]
+async fn g2_425_authenticated_reattach_settles_start_after_cli_identity_write() {
+    exercise(Case::InterruptedSettlement).await;
 }
