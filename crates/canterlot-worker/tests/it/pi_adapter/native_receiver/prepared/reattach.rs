@@ -246,6 +246,8 @@ async fn reattach_case(mode: Mode) {
     fs::set_permissions(dir.join("secret"), fs::Permissions::from_mode(0o600)).unwrap();
     let watch = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).unwrap();
     inotify::add_watch(&watch, &dir, WatchFlags::MOVED_TO | WatchFlags::ATTRIB).unwrap();
+    // Дескриптор остаётся во владении AsyncFd, а register требует unsafe.
+    #[expect(deprecated)]
     let watch = AsyncFd::new(watch).unwrap();
     let runtime = tempfile::Builder::new()
         .prefix("cl-reattach-")
@@ -290,6 +292,13 @@ async fn reattach_case(mode: Mode) {
     let journal = &first.sj_journal_id;
     assert!(link.begin_shipping(journal).await.0.is_empty());
     assert!(observations(&log).is_empty());
+    link.detach_without_reading_replies().await;
+    let (mut link, unstarted) = attach(&socket, execution).await;
+    assert_eq!(
+        (unstarted.pid, unstarted.start_ticks),
+        (first.pid, first.start_ticks)
+    );
+    assert!(link.begin_shipping(journal).await.0.is_empty());
 
     if mode == Mode::FailedNative {
         local.rotate_source(TARGET);
@@ -330,6 +339,7 @@ async fn reattach_case(mode: Mode) {
     }
     let mut observations = Vec::new();
     let mut active = None;
+    let mut running_id = None;
     for _ in 0..2 {
         let (mut link, attached) = attach(&socket, execution).await;
         assert_eq!(
@@ -338,6 +348,20 @@ async fn reattach_case(mode: Mode) {
         );
         assert_eq!(&attached.sj_journal_id, journal);
         let (starts, batch) = link.begin_shipping(journal).await;
+        if expected.is_some() {
+            running_id = batch.records.iter().find_map(|record| {
+                match record.body.as_ref()?.body.as_ref()? {
+                    Body::ExecutionState(state) if state.state == "running" => {
+                        Some(state.native_conversation_id.clone())
+                    }
+                    _ => None,
+                }
+            });
+            assert!(
+                running_id.is_some(),
+                "the running state must replay in the SJ"
+            );
+        }
         observations.push(starts);
         active = Some((link, batch));
     }
@@ -358,7 +382,12 @@ async fn reattach_case(mode: Mode) {
     draining
         .send(down::Msg::SjAck(ipc::SjAck { up_to_seq: closed }))
         .await;
-    assert!(matches!(draining.recv().await, up::Msg::Exited(_)));
+    let up::Msg::Exited(exited) = draining.recv().await else {
+        panic!("closed SJ acknowledgment must let the supervisor exit");
+    };
+    if expected.is_some() {
+        assert_eq!(exited.reason, "force_stopped");
+    }
     timeout(WAIT, child.wait()).await.unwrap().unwrap();
     assert!(
         draining_starts.is_empty(),
@@ -386,6 +415,7 @@ async fn reattach_case(mode: Mode) {
         let first = &observations[0][0];
         assert_eq!((first.pid, first.start_ticks), (pid, ticks));
         assert!(!first.native_conversation_id.is_empty());
+        assert_eq!(Some(&first.native_conversation_id), running_id.as_ref());
         assert_eq!(observations[1].as_slice(), std::slice::from_ref(first));
         local.assert_no_key_opens();
     } else {
