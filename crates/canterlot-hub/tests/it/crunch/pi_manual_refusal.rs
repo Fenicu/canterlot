@@ -1627,3 +1627,172 @@ async fn noncontrolling_exhausted_window_recovery_keeps_prior_monthly_timer() {
         "recovery of the shorter exhausted window must not obscure the monthly reset; {state:?}"
     );
 }
+
+#[tokio::test]
+async fn manual_pi_projection_tracks_marker_only_changes_and_continue() {
+    let pi = Pi::new(canterlot_hub::testkit::db().await, KIMI, false).await;
+    let now = start();
+    let input = pi.submit("projection", now).await;
+    let (command, _) = pi.claim(pi.dispatch().await, input).await;
+    let snapshot = || async {
+        let snapshot =
+            canterlot_hub::snapshot::conversation(&pi.pool, pi.seed.owner_id, pi.id(), 10)
+                .await
+                .unwrap()
+                .unwrap();
+        serde_json::to_value(snapshot.data.queue).unwrap()
+    };
+    let queue_events = || events_of(&pi.pool, pi.id(), "queue_state_changed");
+    let refuse = async |window: Window, resets_at_ms, input_command_id| {
+        let mut tx = pi.pool.begin().await.unwrap();
+        limits::on_limit_reached_in_tx(
+            &mut tx,
+            pi.seed.owner_id,
+            &ExecutionRef {
+                execution_id: pi.execution.execution_id,
+                conversation_id: pi.id(),
+                machine_id: pi.seed.machine_id,
+            },
+            &LimitReached {
+                provider: "pi".into(),
+                window: proto_window(window),
+                resets_at_ms,
+                input_command_id,
+                ..Default::default()
+            },
+            &pi.config,
+            now,
+            Uuid::now_v7(),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    };
+    refuse(
+        Window::Weekly,
+        (now + secs(7200)).timestamp_millis() as u64,
+        String::new(),
+    )
+    .await;
+    refuse(Window::FiveHour, 0, String::new()).await;
+    let untagged = snapshot().await;
+    assert_eq!(
+        untagged["pause_reasons"],
+        json!([
+            {"reason":"limit_reached","provider":"pi","window":"weekly","resets_at":(now + secs(7200)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)},
+            {"reason":"limit_reached","provider":"pi","window":"five_hour"}
+        ])
+    );
+    let old_events = queue_events().await;
+    let old_event = old_events.last().unwrap();
+    let batch = JournalRecords {
+        journal_id: Uuid::now_v7().to_string(),
+        records: [
+            Body::JournalOpened(JournalOpened {
+                execution_id: pi.execution.execution_id.to_string(),
+                generation: pi.execution.generation as u64,
+                supervisor_protocol_version: 1,
+            }),
+            Body::RequestOpened(canterlot_proto::worker::v1::RequestOpened {
+                execution_id: pi.execution.execution_id.to_string(),
+                generation: pi.execution.generation as u64,
+                kind: "question".into(),
+                request_id: "synthetic-question".into(),
+                payload_json: Vec::new(),
+            }),
+        ]
+        .into_iter()
+        .zip(1..)
+        .map(|(body, seq)| JournalRecord {
+            seq,
+            body: Some(RecordBody { body: Some(body) }),
+        })
+        .collect(),
+    };
+    refuse(Window::FiveHour, 0, command.to_string()).await;
+    let tagged = snapshot().await;
+    let tagged_events = queue_events().await;
+    for key in [
+        "pause_reasons",
+        "run_slot",
+        "hold_reasons",
+        "auto_resume_arm_revision",
+        "auto_resume_cancel_revision",
+    ] {
+        assert_eq!(tagged[key], untagged[key], "{key}");
+        assert_eq!(tagged_events.last().unwrap()[key], old_event[key], "{key}");
+    }
+    refuse(Window::FiveHour, 0, command.to_string()).await;
+    assert_eq!(queue_events().await, tagged_events);
+    assert_eq!(
+        Ingest::new(pi.pool.clone())
+            .apply_batch(
+                pi.seed.machine_id,
+                &pi.seed.credential_digest(),
+                JournalKind::Sj,
+                &batch
+            )
+            .await
+            .unwrap(),
+        IngestOutcome::Committed { up_to_seq: 2 }
+    );
+    let request_events = queue_events().await;
+    let request_event = request_events.last().unwrap();
+    assert_eq!(request_events.len(), tagged_events.len() + 1);
+    assert!(
+        request_event["hold_reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::to_value(HoldReason::AwaitingUserRequest).unwrap())
+    );
+
+    let mut tx = pi.pool.begin().await.unwrap();
+    control::continue_queue_in_tx(&mut tx, pi.seed.owner_id, pi.id(), Uuid::now_v7())
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    let rolled_back = snapshot().await;
+    assert_eq!(queue_events().await, request_events);
+    control::continue_queue(
+        &pi.pool,
+        pi.seed.owner_id,
+        pi.id(),
+        "projection-continue",
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    let continued = snapshot().await;
+    let continued_events = queue_events().await;
+    assert_eq!(continued["pause_reasons"], json!([]));
+    assert_eq!(continued_events.len(), request_events.len() + 1);
+    assert_eq!(
+        continued_events.last().unwrap()["hold_reasons"],
+        request_event["hold_reasons"]
+    );
+
+    let manual = json!([{"index":1,"scope":"conversation"}]);
+    assert_eq!(
+        [
+            untagged["manual_pi_pauses"].clone(),
+            old_event["manual_pi_pauses"].clone(),
+            tagged["manual_pi_pauses"].clone(),
+            tagged_events.last().unwrap()["manual_pi_pauses"].clone(),
+            request_event["manual_pi_pauses"].clone(),
+            rolled_back["manual_pi_pauses"].clone(),
+            continued["manual_pi_pauses"].clone(),
+            continued_events.last().unwrap()["manual_pi_pauses"].clone()
+        ],
+        [
+            json!([]),
+            json!([]),
+            manual.clone(),
+            manual.clone(),
+            manual.clone(),
+            manual,
+            json!([]),
+            json!([])
+        ]
+    );
+    assert_eq!(tagged_events.len(), old_events.len() + 1);
+}
