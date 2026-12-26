@@ -342,6 +342,24 @@ async fn issuance_rechecks_exact_free_exhaustion_and_delegation() {
     }
 
     let mut tx = f.pool.begin().await.unwrap();
+    for key in [start_key, key] {
+        assert_eq!(
+            testkit::record_native_transfer_intent_in_tx(
+                &mut tx,
+                &registry,
+                control,
+                key,
+                Uuid::now_v7(),
+                &LimitsConfig::default(),
+            )
+            .await
+            .unwrap(),
+            Some(testkit::TransferIntentResult::Recorded)
+        );
+    }
+    tx.commit().await.unwrap();
+
+    let mut tx = f.pool.begin().await.unwrap();
     assert!(
         testkit::revoke_native_delegation_in_tx(&mut tx, delegation(&f, &binding, 1))
             .await
@@ -356,7 +374,23 @@ async fn issuance_rechecks_exact_free_exhaustion_and_delegation() {
             .await
             .is_some()
     );
+    assert_eq!(
+        testkit::record_native_transfer_intent_in_tx(
+            &mut tx,
+            &registry,
+            control,
+            key,
+            Uuid::now_v7(),
+            &LimitsConfig::default(),
+        )
+        .await
+        .unwrap(),
+        None
+    );
     tx.rollback().await.unwrap();
+    trash_reserved_chat(&f, conversation).await;
+    purge_reserved_chat(&f, conversation).await;
+    assert!(archived_intent_workload(&f).await.is_empty());
 }
 
 #[tokio::test]
@@ -490,6 +524,19 @@ async fn issuance_free_steer_requires_its_persisted_target() {
 
     let mut tx = f.pool.begin().await.unwrap();
     assert!(current(&mut tx, &registry, control, key).await.is_some());
+    assert_eq!(
+        testkit::record_native_transfer_intent_in_tx(
+            &mut tx,
+            &registry,
+            control,
+            key,
+            Uuid::now_v7(),
+            &LimitsConfig::default(),
+        )
+        .await
+        .unwrap(),
+        None
+    );
     let mut paid = steer.clone();
     let Some(pb::command::Kind::GoNativeSteer(body)) = paid.kind.as_mut() else {
         unreachable!()
@@ -515,4 +562,412 @@ async fn issuance_free_steer_requires_its_persisted_target() {
         .unwrap();
     assert!(current(&mut tx, &registry, control, key).await.is_none());
     tx.rollback().await.unwrap();
+}
+
+async fn trash_reserved_chat(f: &Fixture, conversation: Uuid) {
+    use canterlot_hub::deletion;
+    sqlx::query(
+        "update executions set state='stopped',outcome='user_stop' where conversation_id=$1",
+    )
+    .bind(conversation)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let owner = f.scope().owner;
+    deletion::trash(&f.pool, owner, conversation, "intent-trash", Uuid::now_v7())
+        .await
+        .unwrap();
+}
+
+async fn purge_reserved_chat(f: &Fixture, conversation: Uuid) {
+    use canterlot_hub::deletion;
+    let dir = tempfile::tempdir().unwrap();
+    let (_, blobs) = testkit::test_blob_store(dir.path());
+    deletion::purge(
+        &f.pool,
+        blobs.as_ref(),
+        f.scope().owner,
+        conversation,
+        f.now().await,
+        "intent-purge",
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+}
+
+async fn archived_intent_workload(f: &Fixture) -> Vec<(String, Option<Uuid>, i64)> {
+    sqlx::query_as(
+        "select account,source_profile_id,unresolved_paid from go_purged_paid_workload
+          where owner_id=$1 order by account,source_profile_id",
+    )
+    .bind(f.scope().owner)
+    .fetch_all(&f.pool)
+    .await
+    .unwrap()
+}
+
+async fn assert_possible_transfer_survives_purge(manual_compact: bool) {
+    let mut reserved = ReservedPaid::new(testkit::db().await, manual_compact).await;
+    let f = &reserved.fixture;
+    let source: Uuid = reserved.binding.source_profile_id.parse().unwrap();
+    assert_ne!(source.to_string(), reserved.binding.native_profile_id);
+    let issuance = Uuid::now_v7();
+    let control = approval::ExecutionControl::capture(&f.hub.registry, f.scope()).unwrap();
+    let mut tx = f.pool.begin().await.unwrap();
+    let proof = current(&mut tx, &f.hub.registry, control, reserved.key())
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    let mut tx = f.pool.begin().await.unwrap();
+    assert_eq!(
+        record_intent(f, &mut tx, control, reserved.key(), issuance).await,
+        Some(testkit::TransferIntentResult::Recorded)
+    );
+    let recorded: (i32, Uuid, Uuid, String, Uuid, Uuid) = sqlx::query_as(
+        "select dispatch_attempt,connection_id,control_incarnation,report_generation::text,
+                restore_generation,source_profile_id
+           from go_native_transfer_intents where command_id=$1 and issuance_id=$2",
+    )
+    .bind(reserved.command_id())
+    .bind(issuance)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(
+        recorded,
+        (
+            reserved.command.dispatch_attempt as i32,
+            proof.scope.connection,
+            proof.scope.incarnation,
+            proof.scope.report_generation.to_string(),
+            proof.scope.restore,
+            source,
+        )
+    );
+    tx.commit().await.unwrap();
+
+    let assigned: (String, bool) = sqlx::query_as(
+        "select state,transmission_started_at is null from quota_turn_assignments where turn_id=$1",
+    )
+    .bind(reserved.command_id())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(assigned, ("assigned".into(), true));
+    assert_eq!(workload(f).await.active_paid, 2);
+    if !manual_compact {
+        let mut sources = declarations();
+        sources.sources[0].profile_id = Uuid::now_v7().to_string();
+        reserved
+            .fixture
+            .report("new-poll-profile", sources, catalog())
+            .await;
+        assert!(!reserved.current_eligibility().await);
+    }
+    let f = &reserved.fixture;
+    trash_reserved_chat(f, reserved.conversation).await;
+    purge_reserved_chat(f, reserved.conversation).await;
+    let count: i64 =
+        sqlx::query_scalar("select count(*) from go_native_transfer_intents where issuance_id=$1")
+            .bind(issuance)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(count, 0);
+    assert_eq!(
+        archived_intent_workload(f).await,
+        [(MAIN.1.into(), Some(source), 1)],
+        "purge must retain the possible paid transfer with its original polling source"
+    );
+    let after = workload(f).await;
+    assert_eq!(after.unobserved_paid(), 2);
+    if manual_compact {
+        reading_now(f).await;
+        assert_eq!(workload(f).await, after);
+    }
+}
+
+#[tokio::test]
+async fn possible_paid_input_survives_permanent_purge() {
+    assert_possible_transfer_survives_purge(false).await;
+}
+
+#[tokio::test]
+async fn possible_paid_compact_survives_permanent_purge() {
+    assert_possible_transfer_survives_purge(true).await;
+}
+
+#[tokio::test]
+async fn unissued_paid_native_reservation_leaves_no_purge_charge() {
+    let reserved = ReservedPaid::new(testkit::db().await, false).await;
+    assert!(reserved.current_eligibility().await);
+    let f = &reserved.fixture;
+    trash_reserved_chat(f, reserved.conversation).await;
+    purge_reserved_chat(f, reserved.conversation).await;
+    assert!(archived_intent_workload(f).await.is_empty());
+    assert_eq!(workload(f).await.unobserved_paid(), 1);
+}
+
+async fn record_intent(
+    f: &Fixture,
+    tx: &mut Transaction<'_, Postgres>,
+    control: approval::ExecutionControl,
+    key: testkit::NativeOperationKey<'_>,
+    issuance: Uuid,
+) -> Option<testkit::TransferIntentResult> {
+    testkit::record_native_transfer_intent_in_tx(
+        tx,
+        &f.hub.registry,
+        control,
+        key,
+        issuance,
+        &LimitsConfig::default(),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn transfer_intent_rolls_back_and_serializes_exact_replay() {
+    use testkit::TransferIntentResult::{AlreadyRecorded, Recorded};
+    let mut reserved = ReservedPaid::new(testkit::db().await, false).await;
+    let f = &reserved.fixture;
+    let control = approval::ExecutionControl::capture(&f.hub.registry, f.scope()).unwrap();
+    let (other, execution) = target(f, &reserved.binding).await;
+    let issuance = Uuid::now_v7();
+    let mut writer = f.pool.begin().await.unwrap();
+    assert_eq!(
+        record_intent(f, &mut writer, control, reserved.key(), issuance).await,
+        Some(Recorded)
+    );
+    writer.rollback().await.unwrap();
+
+    let mut writer = f.pool.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *writer)
+        .await
+        .unwrap();
+    assert_eq!(
+        record_intent(f, &mut writer, control, reserved.key(), issuance).await,
+        Some(Recorded)
+    );
+    let replay = async {
+        let mut tx = f.pool.begin().await.unwrap();
+        let result = record_intent(f, &mut tx, control, reserved.key(), issuance).await;
+        tx.commit().await.unwrap();
+        result
+    };
+    let commit = async {
+        wait_blocking_query(&f.pool, holder, "select pg_advisory_xact_lock%").await;
+        writer.commit().await.unwrap();
+    };
+    let (result, ()) = tokio::join!(replay, commit);
+    assert_eq!(result, Some(AlreadyRecorded));
+    let mut tx = f.pool.begin().await.unwrap();
+    assert_eq!(
+        record_intent(f, &mut tx, control, reserved.key(), Uuid::now_v7()).await,
+        None
+    );
+    let mut changed_attempt = reserved.command.clone();
+    changed_attempt.dispatch_attempt += 1;
+    let wrong = testkit::NativeOperationKey {
+        command: &changed_attempt,
+        ..reserved.key()
+    };
+    assert_eq!(
+        record_intent(f, &mut tx, control, wrong, issuance).await,
+        None
+    );
+
+    let start = start_command(other, execution, &reserved.binding, "");
+    let start_key = operation_key(other, &start);
+    assert!(
+        reserve(f, &mut tx, other, start_key.operation_id, &start)
+            .await
+            .is_some()
+    );
+    assert_eq!(
+        record_intent(f, &mut tx, control, start_key, issuance).await,
+        None
+    );
+    assert_eq!(
+        record_intent(f, &mut tx, control, start_key, Uuid::now_v7()).await,
+        Some(Recorded)
+    );
+    tx.rollback().await.unwrap();
+
+    reserved
+        .fixture
+        .report("next-report", declarations(), catalog())
+        .await;
+    let f = &reserved.fixture;
+    let refreshed = approval::ExecutionControl::capture(&f.hub.registry, f.scope()).unwrap();
+    let mut tx = f.pool.begin().await.unwrap();
+    assert!(
+        current(&mut tx, &f.hub.registry, refreshed, reserved.key())
+            .await
+            .is_some()
+    );
+    assert_eq!(
+        record_intent(f, &mut tx, control, reserved.key(), issuance).await,
+        None
+    );
+    assert_eq!(
+        record_intent(f, &mut tx, refreshed, reserved.key(), issuance).await,
+        None
+    );
+    tx.rollback().await.unwrap();
+    let rejected =
+        sqlx::query("update go_native_transfer_intents set issuance_id=$2 where command_id=$1")
+            .bind(reserved.command_id())
+            .bind(Uuid::now_v7())
+            .execute(&f.pool)
+            .await
+            .unwrap_err();
+    assert!(
+        rejected
+            .to_string()
+            .contains("native Go reservation is immutable")
+    );
+}
+
+#[tokio::test]
+async fn transfer_intent_committed_while_permanent_purge_waits_is_archived() {
+    let reserved = ReservedPaid::new(testkit::db().await, false).await;
+    let f = &reserved.fixture;
+    let control = approval::ExecutionControl::capture(&f.hub.registry, f.scope()).unwrap();
+    let mut writer = f.pool.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *writer)
+        .await
+        .unwrap();
+    assert_eq!(
+        record_intent(f, &mut writer, control, reserved.key(), Uuid::now_v7()).await,
+        Some(testkit::TransferIntentResult::Recorded)
+    );
+    // Сделать разговор доступным уборке в той же фиксации, на которой она ждёт.
+    sqlx::query(
+        "update executions set state='stopped',outcome='user_stop' where conversation_id=$1",
+    )
+    .bind(reserved.conversation)
+    .execute(&mut *writer)
+    .await
+    .unwrap();
+    sqlx::query("update conversations set trashed_at=transaction_timestamp() where id=$1")
+        .bind(reserved.conversation)
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+
+    let commit = async {
+        wait_blocking_query(&f.pool, holder, "select pg_advisory_xact_lock%").await;
+        writer.commit().await.unwrap();
+    };
+    tokio::join!(purge_reserved_chat(f, reserved.conversation), commit);
+    assert_eq!(
+        archived_intent_workload(f).await,
+        [(
+            MAIN.1.into(),
+            Some(reserved.binding.source_profile_id.parse().unwrap()),
+            1
+        )]
+    );
+}
+
+#[tokio::test]
+async fn transfer_intent_refuses_purge_winner_and_unavailable_queue() {
+    let reserved = ReservedPaid::new(testkit::db().await, true).await;
+    let f = &reserved.fixture;
+    let control = approval::ExecutionControl::capture(&f.hub.registry, f.scope()).unwrap();
+    for mutation in [
+        "update queue_state set closed=true where conversation_id=$1",
+        "delete from queue_state where conversation_id=$1",
+    ] {
+        let mut tx = f.pool.begin().await.unwrap();
+        sqlx::query(mutation)
+            .bind(reserved.conversation)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(
+            record_intent(f, &mut tx, control, reserved.key(), Uuid::now_v7()).await,
+            None
+        );
+        tx.rollback().await.unwrap();
+    }
+    trash_reserved_chat(f, reserved.conversation).await;
+    let mut tx = f.pool.begin().await.unwrap();
+    assert_eq!(
+        record_intent(f, &mut tx, control, reserved.key(), Uuid::now_v7()).await,
+        None
+    );
+    tx.rollback().await.unwrap();
+
+    let mut blocker = f.pool.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    sqlx::query("select conversation_id from queue_state where conversation_id=$1 for update")
+        .bind(reserved.conversation)
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let release = async {
+        let purge_pid = wait_blocking_query(
+            &f.pool,
+            holder,
+            "select q.conversation_id from queue_state q%",
+        )
+        .await;
+        let record = async {
+            let mut tx = f.pool.begin().await.unwrap();
+            let result = record_intent(f, &mut tx, control, reserved.key(), Uuid::now_v7()).await;
+            tx.rollback().await.unwrap();
+            result
+        };
+        let resume_purge = async {
+            wait_blocking_query(&f.pool, purge_pid, "select pg_advisory_xact_lock%").await;
+            blocker.commit().await.unwrap();
+        };
+        let (result, ()) = tokio::join!(record, resume_purge);
+        assert_eq!(result, None);
+    };
+    tokio::join!(purge_reserved_chat(f, reserved.conversation), release);
+    assert!(archived_intent_workload(f).await.is_empty());
+}
+
+#[tokio::test]
+async fn transfer_intent_rechecks_reservation_after_queue_wait() {
+    let reserved = ReservedPaid::new(testkit::db().await, false).await;
+    let f = &reserved.fixture;
+    let control = approval::ExecutionControl::capture(&f.hub.registry, f.scope()).unwrap();
+    let mut blocker = f.pool.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    sqlx::query("select conversation_id from queue_state where conversation_id=$1 for update")
+        .bind(reserved.conversation)
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let record = async {
+        let mut tx = f.pool.begin().await.unwrap();
+        let result = record_intent(f, &mut tx, control, reserved.key(), Uuid::now_v7()).await;
+        tx.commit().await.unwrap();
+        result
+    };
+    let remove = async {
+        wait_blocking_query(&f.pool, holder, "select not closed from queue_state%").await;
+        sqlx::query("delete from go_native_reservations where command_id=$1")
+            .bind(reserved.command_id())
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+        blocker.commit().await.unwrap();
+    };
+    let (result, ()) = tokio::join!(record, remove);
+    assert_eq!(result, None);
 }

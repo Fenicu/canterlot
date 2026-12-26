@@ -1286,6 +1286,14 @@ async fn publish_poll_snapshot(
     pool: &PgPool,
     spec: &PollSnapshotSpec<'_>,
 ) -> Result<go_usage::StartedPoll, Box<dyn std::error::Error + Send + Sync>> {
+    publish_poll_snapshot_with_restore(pool, spec, MACHINE_RESTORE).await
+}
+
+async fn publish_poll_snapshot_with_restore(
+    pool: &PgPool,
+    spec: &PollSnapshotSpec<'_>,
+    restore_generation: Uuid,
+) -> ValueResult<go_usage::StartedPoll> {
     if let Some(source_value) = spec.set_source {
         let mut tx = crate::db::begin(pool).await?;
         go_usage::set_poll_source_in_tx(
@@ -1311,7 +1319,7 @@ async fn publish_poll_snapshot(
                 owner_id: spec.owner,
                 account: spec.account.to_owned(),
                 connection: connection(spec.machine),
-                restore_generation: MACHINE_RESTORE,
+                restore_generation,
                 reply_deadline: spec.deadline,
             },
             spec.started_at,
@@ -1357,7 +1365,7 @@ async fn publish_poll_snapshot(
         PollReplyTrust {
             owner_id: spec.owner,
             connection: connection(spec.machine),
-            restore_generation: MACHINE_RESTORE,
+            restore_generation,
             hub_received_at: spec.received_at,
             next_due_at: spec.next_due_at,
         },
@@ -5336,15 +5344,16 @@ async fn manual_pi_provenance_upgrade_preserves_ordinary_episodes_and_rejects_do
 ) -> TestResult {
     use crate::quota_store::{EpisodeKind, ensure_active_episode_in_tx};
 
-    let old = sqlx::migrate::Migrator {
+    let through = |version| sqlx::migrate::Migrator {
         migrations: crate::db::MIGRATOR
             .iter()
-            .filter(|migration| migration.version <= 220)
+            .filter(|migration| migration.version <= version)
             .cloned()
             .collect::<Vec<_>>()
             .into(),
         ..sqlx::migrate::Migrator::DEFAULT
     };
+    let old = through(220);
     old.run(&pool).await?;
     let seed = crate::testkit::seed(&pool).await;
     let pair = QuotaPair::new("opencode", "go-pi")?;
@@ -5372,7 +5381,7 @@ async fn manual_pi_provenance_upgrade_preserves_ordinary_episodes_and_rejects_do
         .bind(seed.owner_id)
         .fetch_all(&pool)
         .await?;
-    crate::db::MIGRATOR.run(&pool).await?;
+    through(221).run(&pool).await?;
     let after: Vec<serde_json::Value> = sqlx::query_scalar(rows)
         .bind(seed.owner_id)
         .fetch_all(&pool)
@@ -7883,3 +7892,6 @@ async fn named_wake_rejects_stale_earlier_execution_command() -> TestResult {
     );
     Ok(())
 }
+
+#[cfg(test)]
+mod source_pair_evidence;

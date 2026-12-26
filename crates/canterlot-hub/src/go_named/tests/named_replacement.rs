@@ -9,6 +9,8 @@ use crate::go_sources::{
 use crate::quota_lifecycle::{self, SnapshotReject};
 use crate::session_tools::go_selection::{AccountIntent, Actor};
 
+mod trial_replacement;
+
 const INDEPENDENT: &str = "go-independent";
 const DELEGATE: Actor = Actor::Delegate {
     can_request_approval: false,
@@ -193,9 +195,18 @@ impl Scenario {
     }
 
     async fn confirm(&self, machine: Uuid, account: &str) -> TestResult {
-        let limits = LimitsConfig::default();
         let now = Utc::now();
-        let preview = go_sources::preview_conversion(
+        let preview = self.preview(machine, account, now).await?;
+        self.confirm_preview(preview, now).await
+    }
+
+    async fn preview(
+        &self,
+        machine: Uuid,
+        account: &str,
+        now: DateTime<Utc>,
+    ) -> Result<go_sources::GoConversionPreviewView, go_sources::GoSourcesError> {
+        go_sources::preview_conversion(
             &self.pool,
             self.owner,
             &GoConversionPreviewBody {
@@ -205,9 +216,16 @@ impl Scenario {
                 legacy_scopes: vec![],
             },
             now,
-            &limits,
+            &LimitsConfig::default(),
         )
-        .await?;
+        .await
+    }
+
+    async fn confirm_preview(
+        &self,
+        preview: go_sources::GoConversionPreviewView,
+        now: DateTime<Utc>,
+    ) -> TestResult {
         assert!(preview.blockers.is_empty(), "{:?}", preview.blockers);
         let mut tx = crate::db::begin(&self.pool).await?;
         go_sources::confirm_conversion_in_tx(
@@ -221,7 +239,7 @@ impl Scenario {
                 expected: preview.expected,
             },
             now,
-            &limits,
+            &LimitsConfig::default(),
         )
         .await?;
         tx.commit().await?;
@@ -234,14 +252,25 @@ impl Scenario {
         enabled: bool,
         base_revision: i64,
     ) -> Result<go_sources::GoAccountPermissionsView, go_sources::GoSourcesError> {
+        self.write_permissions(account, enabled, enabled, base_revision)
+            .await
+    }
+
+    async fn write_permissions(
+        &self,
+        account: &str,
+        auto_enabled: bool,
+        delegates_allowed: bool,
+        base_revision: i64,
+    ) -> Result<go_sources::GoAccountPermissionsView, go_sources::GoSourcesError> {
         let mut tx = crate::db::begin(&self.pool).await?;
         let saved = go_sources::save_permissions_in_tx(
             &mut tx,
             self.owner,
             account,
             &GoAccountPermissionsBody {
-                auto_enabled: enabled,
-                delegates_allowed: enabled,
+                auto_enabled,
+                delegates_allowed,
                 base_revision,
             },
             Utc::now(),
@@ -302,6 +331,19 @@ impl Scenario {
         intent: AccountIntent,
         commit: bool,
     ) -> Result<SubmittedInput, Box<dyn std::error::Error + Send + Sync>> {
+        self.submit_with_policy_at(machine, source, actor, intent, commit, Utc::now())
+            .await
+    }
+
+    async fn submit_with_policy_at(
+        &self,
+        machine: Uuid,
+        source: Source,
+        actor: Actor,
+        intent: AccountIntent,
+        commit: bool,
+        now: DateTime<Utc>,
+    ) -> Result<SubmittedInput, Box<dyn std::error::Error + Send + Sync>> {
         let choice = self.choice(machine, source).await?;
         let conversation = testkit::seed_conversation(&self.pool, self.owner, machine).await;
         open_code_chat(&self.pool, conversation).await?;
@@ -320,7 +362,6 @@ impl Scenario {
             &intent,
             None,
         )?));
-        let now = Utc::now();
         let mut tx = crate::db::begin(&self.pool).await?;
         let result = async {
             bind_chat_in_tx(&mut tx, self.owner, conversation, &choice, now, &context).await?;
@@ -413,7 +454,8 @@ async fn open_code_chat(pool: &PgPool, conversation: Uuid) -> TestResult {
     Ok(())
 }
 
-async fn scenario() -> Result<Scenario, Box<dyn std::error::Error + Send + Sync>> {
+async fn empty_scenario()
+-> Result<(Scenario, testkit::Seed), Box<dyn std::error::Error + Send + Sync>> {
     let pool = testkit::db().await;
     let seed = testkit::seed(&pool).await;
     let other = Uuid::now_v7();
@@ -438,6 +480,12 @@ async fn scenario() -> Result<Scenario, Box<dyn std::error::Error + Send + Sync>
         independent: Source::fresh(INDEPENDENT),
         clock: at(0),
     };
+    Ok((scenario, seed))
+}
+
+async fn scenario() -> Result<Scenario, Box<dyn std::error::Error + Send + Sync>> {
+    let (scenario, seed) = empty_scenario().await?;
+    let other = scenario.other;
     scenario
         .report(scenario.primary, &[], &[ORIGINAL], 0)
         .await?;

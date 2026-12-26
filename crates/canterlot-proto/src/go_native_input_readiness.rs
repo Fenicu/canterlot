@@ -141,29 +141,106 @@ pub fn valid_ipc_delivery(value: &ipc::GoNativeInputDelivery) -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn readiness_frame_limits_include_oneof_and_transport_prefix() {
-        // Поле offer_id несёт здесь только байты для проверки размера.
-        // Вблизи предела длина поля и длина сообщения занимают по 3 байта.
-        for (tag, limit, prefix, key, fits) in [
-            (
-                32,
-                MAX_MESSAGE_BYTES,
-                5,
-                2,
-                control_frame_fits as fn(u32, &GoNativeInputDelivery) -> bool,
-            ),
-            (28, IPC_MAX_MESSAGE_BYTES, 4, 2, ipc_frame_fits),
-            (13, IPC_MAX_MESSAGE_BYTES, 4, 1, ipc_frame_fits),
-        ] {
-            let at_limit = GoNativeInputDelivery {
-                offer_id: "x".repeat(limit - prefix - key - 3 - 1 - 3),
-                ..Default::default()
-            };
-            assert!(fits(tag, &at_limit));
-            let mut over_limit = at_limit;
-            over_limit.offer_id.push('x');
-            assert!(!fits(tag, &over_limit));
-        }
+    use crate::worker::{
+        ipc::{
+            ControlToSupervisor, SupervisorToControl, control_to_supervisor, supervisor_to_control,
+        },
+        v1::{ControlDown, ControlUp, control_down, control_up},
+    };
+
+    macro_rules! boundary {
+        ($name:ident, $outer:ident, $arm:path, $inner:ident, $field:ident, $tag:literal,
+         $fits:ident, $prefix:literal, $max:ident, $key_bytes:literal) => {
+            #[test]
+            fn $name() {
+                // На границе обе длины занимают по три байта.
+                let mut payload = $inner {
+                    $field: "x".repeat($max - $prefix - $key_bytes - 3 - 1 - 3),
+                    ..Default::default()
+                };
+                for extra in 0..=1 {
+                    let frame = $outer {
+                        msg: Some($arm(payload.clone())),
+                    };
+                    assert_eq!($prefix + frame.encode_to_vec().len(), $max + extra);
+                    assert_eq!($fits($tag, &payload), extra == 0);
+                    payload.$field.push('x');
+                }
+            }
+        };
     }
+
+    boundary!(
+        control_probe_frame_boundary,
+        ControlDown,
+        control_down::Msg::GoNativeInputProbe,
+        GoNativeInputProbe,
+        request_id,
+        31,
+        control_frame_fits,
+        5,
+        MAX_MESSAGE_BYTES,
+        2
+    );
+    boundary!(
+        control_delivery_frame_boundary,
+        ControlDown,
+        control_down::Msg::GoNativeInputDelivery,
+        GoNativeInputDelivery,
+        offer_id,
+        32,
+        control_frame_fits,
+        5,
+        MAX_MESSAGE_BYTES,
+        2
+    );
+    boundary!(
+        control_reply_frame_boundary,
+        ControlUp,
+        control_up::Msg::GoNativeInputReadinessReply,
+        GoNativeInputReadinessReply,
+        offer_id,
+        34,
+        control_frame_fits,
+        5,
+        MAX_MESSAGE_BYTES,
+        2
+    );
+    boundary!(
+        ipc_probe_frame_boundary,
+        ControlToSupervisor,
+        control_to_supervisor::Msg::GoNativeInputProbe,
+        GoNativeInputProbe,
+        request_id,
+        27,
+        ipc_frame_fits,
+        4,
+        IPC_MAX_MESSAGE_BYTES,
+        2
+    );
+    use ipc::GoNativeInputDelivery as IpcDelivery;
+    boundary!(
+        ipc_delivery_frame_boundary,
+        ControlToSupervisor,
+        control_to_supervisor::Msg::GoNativeInputDelivery,
+        IpcDelivery,
+        offer_id,
+        28,
+        ipc_frame_fits,
+        4,
+        IPC_MAX_MESSAGE_BYTES,
+        2
+    );
+    boundary!(
+        ipc_reply_frame_boundary,
+        SupervisorToControl,
+        supervisor_to_control::Msg::GoNativeInputReadinessReply,
+        GoNativeInputReadinessReply,
+        offer_id,
+        13,
+        ipc_frame_fits,
+        4,
+        IPC_MAX_MESSAGE_BYTES,
+        1
+    );
 }
