@@ -15,9 +15,10 @@ afterEach(() => {
   document.body.textContent = '';
 });
 
-function render(kind: BlockModel['kind'], text: string) {
+function render(kind: BlockModel['kind'], text: string, harness = OPENCODE, summary: string | null = null) {
   const block = new BlockModel('b1', kind);
   block.text = text;
+  block.summary = summary;
   block.createdAt = 0;
   const state = $state({ open: false });
   const target = document.createElement('div');
@@ -26,7 +27,7 @@ function render(kind: BlockModel['kind'], text: string) {
     target,
     props: {
       block,
-      harness: OPENCODE,
+      harness,
       bookmarks: null,
       get open() {
         return state.open;
@@ -156,5 +157,40 @@ describe('ApiErrorBubble depleted API balance', () => {
     );
     expect(overload.target.textContent).not.toContain('закончились средства');
     expect(overload.target.textContent).not.toContain('пополните баланс');
+  });
+});
+
+describe('Codex terminal errors', () => {
+  const codex = { id: 'codex', provider: 'codex', title: 'Codex' };
+  it.each([
+    ['responseStreamDisconnected', 'Соединение прервалось во время ответа Codex'],
+    ['responseStreamConnectionFailed', 'Не удалось подключиться к потоку ответа Codex'],
+    ['serverOverloaded', 'Сервер перегружен']
+  ])('shows %s before expanding safe details', (code, reason) => {
+    const { target, state } = render('error', `${reason} (HTTP 503)`, codex, `codex:v1:${code}:503`);
+    target.style.width = '360px';
+    expect(target.querySelector('article')?.textContent).toContain(reason);
+    expect(target.textContent).not.toContain(code);
+    state.open = true;
+    flushSync();
+    const details = target.querySelector('[data-role="system-body"]')?.textContent;
+    expect(details).toContain(code);
+    expect(details).toContain('HTTP 503');
+    expect(target.querySelector('a')).toBeNull();
+  });
+
+  it.each([null, 'codex:v1:other', 'codex:v1:CANARY:503',
+    'codex:v1:responseStreamDisconnected:600', 'codex:v1:serverOverloaded:503:CANARY'
+  ])('makes missing evidence explicit for %s', (summary) => {
+    const { target, state } = render('error', 'Ошибка Codex', codex, summary);
+    expect(target.textContent).toContain('причина недоступна');
+    state.open = true;
+    flushSync();
+    expect(target.textContent).not.toMatch(/CANARY|600|поток|повторит|перегружен/iu);
+  });
+
+  it('keeps another harness independent of Codex metadata', () => {
+    const { target } = render('error', 'Ошибка Codex', OPENCODE, 'codex:v1:serverOverloaded');
+    expect(target.querySelector('article')).toBeNull();
   });
 });
