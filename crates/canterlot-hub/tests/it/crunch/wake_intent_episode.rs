@@ -207,6 +207,10 @@ struct SharedSetup {
 }
 
 async fn setup_shared_pause_and_timed_sibling(pool: &PgPool, pi_first: bool) -> SharedSetup {
+    setup_sibling_pair(pool, pi_first, true).await
+}
+
+async fn setup_sibling_pair(pool: &PgPool, pi_first: bool, timed_pi: bool) -> SharedSetup {
     let seed = testkit::seed(pool).await;
     let owner = seed.owner_id;
     let machine = seed.machine_id;
@@ -225,7 +229,14 @@ async fn setup_shared_pause_and_timed_sibling(pool: &PgPool, pi_first: bool) -> 
         ],
     )
     .await;
-    let now = fixed_now();
+    // При приёме журнала хаб сверяет явный срок с реальным временем обработки.
+    let now: DateTime<Utc> = sqlx::query_scalar(
+        "select date_trunc('milliseconds',created_at) from conversations where id=$1",
+    )
+    .bind(seed.conversation_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
     let t1 = now + TimeDelta::hours(2);
     let (native_conv, native_exec) =
         live_conversation(pool, owner, machine, "codex", "gpt-6.1", true).await;
@@ -233,8 +244,10 @@ async fn setup_shared_pause_and_timed_sibling(pool: &PgPool, pi_first: bool) -> 
     let (pi_conv, pi_exec) =
         live_conversation(pool, owner, machine, "pi", CODEX_MODEL, false).await;
     let pi_command = submit_and_claim(pool, owner, pi_conv).await;
+    // Срок соседнего чата сам по себе не разрешает одноразовое продолжение Pi.
+    let pi_reset = timed_pi.then_some(t1);
     if pi_first {
-        send_limit_fact(pool, &seed, &pi_exec, "pi", "work", pi_command, None).await;
+        send_limit_fact(pool, &seed, &pi_exec, "pi", "work", pi_command, pi_reset).await;
         send_limit_fact(
             pool,
             &seed,
@@ -256,7 +269,7 @@ async fn setup_shared_pause_and_timed_sibling(pool: &PgPool, pi_first: bool) -> 
             Some(t1),
         )
         .await;
-        send_limit_fact(pool, &seed, &pi_exec, "pi", "work", pi_command, None).await;
+        send_limit_fact(pool, &seed, &pi_exec, "pi", "work", pi_command, pi_reset).await;
     }
     let active: Vec<(Uuid, Option<DateTime<Utc>>)> = sqlx::query_as(
         "select id,resets_at from quota_episodes
@@ -449,6 +462,37 @@ async fn arm_preserves_timed_sibling(pool: &PgPool, pi_first: bool) {
     .await
     .unwrap();
     assert_eq!(wake_inputs, 0);
+}
+
+#[tokio::test]
+async fn one_shot_arm_cannot_borrow_native_reset_for_manual_pi_in_either_order() {
+    let pool = canterlot_hub::testkit::db().await;
+    for pi_first in [true, false] {
+        let s = setup_sibling_pair(&pool, pi_first, false).await;
+        let result = crunch::resume_at_reset(
+            &pool,
+            s.seed.owner_id,
+            s.pi_conv,
+            "arm-manual",
+            &LimitsConfig::default(),
+            s.t1 - TimeDelta::hours(1),
+            Uuid::now_v7(),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(crunch::CrunchError::InvalidState)),
+            "{result:?}"
+        );
+        let intact: bool = sqlx::query_scalar(
+            "select exists(select 1 from go_pi_manual_pauses where conversation_id=$1)
+             and not exists(select 1 from scheduled_jobs where conversation_id=$1 and kind='wake' and state='pending')
+             and exists(select 1 from scheduled_jobs where id=$2 and state='pending' and run_at=$3 and payload=$4)
+             and exists(select 1 from quota_episodes where id=$5 and state='active' and resets_at=$6)")
+             .bind(s.pi_conv).bind(s.wake_id).bind(s.wake_run_at).bind(s.wake_payload)
+             .bind(s.episode_id).bind(s.t1).fetch_one(&pool).await.unwrap();
+        assert!(intact);
+        assert_eq!(holds(&pool, s.native_conv).await, s.native_holds);
+    }
 }
 
 #[tokio::test]
