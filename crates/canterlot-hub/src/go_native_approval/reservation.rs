@@ -249,12 +249,20 @@ pub async fn reserve_in_tx(
     let scope = control.scope();
     // Очередь берётся после доказательства и до строк исполнения и команд.
     let open: Option<bool> = sqlx::query_scalar(
-        "select not q.closed from queue_state q join conversations c on c.id=q.conversation_id
-          where c.id=$1 and c.owner_id=$2 and c.machine_id=$3 and c.harness=$4
-            and c.trashed_at is null
-            and ($5::text is null or c.workdir=$5)
-            and not exists (select 1 from go_chat_bindings where conversation_id=c.id)
-          for update of q",
+        "select not closed from queue_state where conversation_id=$1 for update",
+    )
+    .bind(conversation)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if open != Some(true) {
+        return Ok(None);
+    }
+    // Привязка чата берёт строку разговора, назначение команды — строку исполнения.
+    let verified: Option<Uuid> = sqlx::query_scalar(
+        "select id from conversations
+          where id=$1 and owner_id=$2 and machine_id=$3 and harness=$4 and trashed_at is null
+            and ($5::text is null or workdir=$5)
+          for no key update",
     )
     .bind(conversation)
     .bind(scope.owner)
@@ -266,22 +274,13 @@ pub async fn reserve_in_tx(
     })
     .fetch_optional(&mut **tx)
     .await?;
-    if open != Some(true) {
+    if verified.is_none() {
         return Ok(None);
     }
     let state: Option<(String, Option<String>, bool)> = sqlx::query_as(
         "select e.state,e.native_conversation_id,e.fork_recipe is not null from executions e
           where e.id=$1 and e.conversation_id=$2 and e.generation=$3
-            and e.state in ('created','starting','running')
-            and not exists (select 1 from executions n
-                             where n.conversation_id=e.conversation_id and n.generation>e.generation)
-            and not exists (select 1 from go_execution_bindings where execution_id=e.id)
-            and not exists (select 1 from commands
-                             where execution_id=e.id and kind in ('start_execution','go_start'))
-            and not exists (select 1 from commands
-                             where execution_id=e.id and kind='stop_execution'
-                               and delivery_state<>'completed')
-          for update of e",
+          for no key update of e",
     )
     .bind(execution)
     .bind(conversation)
@@ -291,7 +290,23 @@ pub async fn reserve_in_tx(
     let Some((state, resume_id, has_fork_recipe)) = state else {
         return Ok(None);
     };
-    if crate::rewinds::model_work_blocked(tx, execution).await? {
+    // Предикаты из других строк читаются заново после ожидания замков.
+    let incompatible: bool = sqlx::query_scalar(
+        "select exists(select 1 from go_chat_bindings where conversation_id=$1)
+             or exists(select 1 from executions where conversation_id=$1 and generation>$3)
+             or go_native_execution_conflicts($2)
+             or exists(select 1 from commands where execution_id=$2 and kind='stop_execution'
+                        and delivery_state<>'completed')",
+    )
+    .bind(conversation)
+    .bind(execution)
+    .bind(generation)
+    .fetch_one(&mut **tx)
+    .await?;
+    if incompatible
+        || !matches!(state.as_str(), "created" | "starting" | "running")
+        || crate::rewinds::model_work_blocked(tx, execution).await?
+    {
         return Ok(None);
     }
     let binding = op.binding.encode_to_vec();
@@ -445,7 +460,8 @@ pub async fn reserve_in_tx(
         let inserted = sqlx::query(
             "insert into commands (id,machine_id,conversation_id,execution_id,execution_generation,
                                    kind,payload,target_command_id,delivery_state,dispatch_attempt)
-             values ($1,$2,$3,$4,$5,$6,$7,$8,'native_reserved',$9)
+             select $1,$2,$3,$4,$5,$6,$7,$8,'native_reserved',$9
+              where not exists (select 1 from commands where id=$1)
              on conflict (id) do nothing",
         )
         .bind(command_id)

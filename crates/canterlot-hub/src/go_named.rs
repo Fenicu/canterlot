@@ -1001,7 +1001,17 @@ pub async fn bind_chat_in_tx(
     .bind(stored_intent)
     .bind(now)
     .fetch_one(&mut *conn)
-    .await?;
+    .await
+    .map_err(|error| {
+        if error
+            .as_database_error()
+            .is_some_and(|db| db.constraint() == Some("go_native_mode_conflict"))
+        {
+            NamedError::ImmutableConflict("native_execution")
+        } else {
+            NamedError::Db(error)
+        }
+    })?;
     Ok(row)
 }
 

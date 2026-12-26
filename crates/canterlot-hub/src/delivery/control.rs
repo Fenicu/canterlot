@@ -446,6 +446,11 @@ pub async fn request_compaction(
                     reason: "no_live_execution",
                 });
             };
+            if crate::go_native_approval::execution_pinned(&mut *conn, execution_id).await? {
+                return Err(ControlError::InvalidRequest {
+                    reason: "native_execution",
+                });
+            }
             if crate::rewinds::live_fenced(&mut *conn, conversation_id).await? {
                 return Err(ControlError::InvalidRequest {
                     reason: "rewind_retiring",
@@ -1354,6 +1359,11 @@ pub(crate) async fn request_send_now_in_tx(
         let (execution_id, generation, exec_state) = live.ok_or(ControlError::InvalidRequest {
             reason: "no_running_turn",
         })?;
+        if crate::go_native_approval::execution_pinned(&mut *conn, execution_id).await? {
+            return Err(ControlError::InvalidRequest {
+                reason: "native_execution",
+            });
+        }
         if crate::rewinds::fenced(&mut *conn, execution_id).await? {
             return Err(ControlError::InvalidRequest {
                 reason: "rewind_retiring",

@@ -236,6 +236,11 @@ pub async fn dispatch_next_with_named_context(
     }
     let slot = queue.slot()?;
     let live = executions::live(&mut *conn, conversation_id).await?;
+    if let Some((execution, _, _)) = live
+        && crate::go_native_approval::execution_pinned(&mut *conn, execution).await?
+    {
+        return Ok(DispatchOutcome::Blocked(vec![BlockReason::BindingConflict]));
+    }
     // Повторная проверка ожидающих настроек идёт раньше решения об освобождении: модель,
     // отброшенная ею, не считается следующей доставкой, и судится подтверждённая.
     let (mut pending, rev, switch_blocked) =

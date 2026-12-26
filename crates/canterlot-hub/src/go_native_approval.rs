@@ -27,6 +27,17 @@ mod proof;
 pub(crate) mod reservation;
 pub use proof::{ExecutionControl, ExecutionMeasurement, ExecutionProof, prove_execution_in_tx};
 
+/// Вызывающий держит очередь разговора, как при резервировании запуска.
+pub(crate) async fn execution_pinned(
+    conn: &mut PgConnection,
+    execution: Uuid,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("select go_native_execution_pinned($1)")
+        .bind(execution)
+        .fetch_one(conn)
+        .await
+}
+
 /// Точная живая область владельца: машина, управляющее соединение и поколение
 /// восстановления установки.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
