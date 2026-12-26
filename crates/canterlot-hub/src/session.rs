@@ -1891,6 +1891,49 @@ impl Registry {
             .is_some_and(|entry| entry.reconciled)
     }
 
+    /// Возможности и неявное согласование публикуются одной записью реестра.
+    pub(crate) fn accept_control(&self, lease: &ControlLease, capabilities: &[String]) -> bool {
+        self.with_current_control(lease, |entry| {
+            entry.capabilities = capabilities.to_vec();
+            if !capabilities
+                .iter()
+                .any(|capability| capability == CAPABILITY_EXEC_V1)
+            {
+                self.reconcile_entry(entry);
+            }
+        })
+    }
+
+    pub(crate) fn reconcile_control(&self, lease: &ControlLease) -> bool {
+        self.with_current_control(lease, |entry| self.reconcile_entry(entry))
+    }
+
+    fn with_current_control(
+        &self,
+        lease: &ControlLease,
+        update: impl FnOnce(&mut SessionEntry),
+    ) -> bool {
+        let mut entries = self.entries.lock().expect("session registry lock");
+        let Some(entry) = entries.get_mut(&lease.machine_id).filter(|entry| {
+            entry.key == lease.key
+                && !entry.revoked.load(Ordering::Acquire)
+                && !entry.cancel.is_cancelled()
+        }) else {
+            return false;
+        };
+        update(entry);
+        true
+    }
+
+    fn reconcile_entry(&self, entry: &mut SessionEntry) {
+        entry.reconciled = true;
+        let availability = self.refresh(entry);
+        if availability == Availability::Available {
+            let _ = self.changes.send((entry.info.machine_id, availability));
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn mark_accepted(
         &self,
         machine_id: Uuid,
@@ -1955,7 +1998,10 @@ impl Registry {
             .register(machine_id, connection, credential.clone())
             .expect("test slot free");
         self.mark_testkit_legacy_db_fallback(machine_id, connection);
-        self.mark_accepted(machine_id, connection, capabilities);
+        assert!(
+            self.accept_control(&lease, capabilities),
+            "test control is current"
+        );
         // Поток данных подключён только при настоящем токене: без него машина `degraded`.
         let data = if credential.is_empty() {
             None
@@ -1969,17 +2015,14 @@ impl Registry {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn mark_reconciled(&self, machine_id: Uuid, connection_id: Uuid) {
         let mut entries = self.entries.lock().expect("session registry lock");
         if let Some(entry) = entries
             .get_mut(&machine_id)
             .filter(|entry| entry.info.connection_id == connection_id)
         {
-            entry.reconciled = true;
-            let availability = self.refresh(entry);
-            if availability == Availability::Available {
-                let _ = self.changes.send((machine_id, availability));
-            }
+            self.reconcile_entry(entry);
         }
     }
 

@@ -658,12 +658,17 @@ impl WorkerControl for HubGrpc {
                     return;
                 }
             };
-            let reply = state.accepted(machine_id, &hello).await?;
+            let reply = state.accepted(machine_id, &hello).await;
             #[cfg(feature = "fault-injection")]
             state.faults.pause(crate::fault_injection::Point::BeforeControlAcceptedPublication).await;
-
-            if let Some(hello_reply::Result::Accepted(accepted)) = &reply.result {
-                state.registry.mark_accepted(machine_id, connection_id, &accepted.capabilities);
+            if !lease.is_current() {
+                return;
+            }
+            let reply = reply?;
+            if let Some(hello_reply::Result::Accepted(accepted)) = &reply.result
+                && !state.registry.accept_control(&lease, &accepted.capabilities)
+            {
+                return;
             }
             let go_usage_enabled = negotiated(
                 &state,
@@ -724,6 +729,9 @@ impl WorkerControl for HubGrpc {
                 connection_id,
                 crate::session::CAPABILITY_GO_LEGACY_SUPPRESSION_V1,
             );
+            if !lease.is_current() {
+                return;
+            }
             yield reply;
             let cj_journal = Uuid::parse_str(&hello.cj_journal_id).ok();
             let mut lane = IngestLane::start(state.ingest.clone(), machine_id, connection_id, authenticated.credential.clone(), LaneKind::Cj);
@@ -836,6 +844,9 @@ impl WorkerControl for HubGrpc {
                 if fast_turns >= FAST_BUDGET {
                     fast_turns = 0;
                     service_due = true;
+                }
+                if !lease.is_current() {
+                    break;
                 }
                 match next {
                     Next::ResetRound => {}
@@ -968,11 +979,16 @@ impl WorkerControl for HubGrpc {
                             }
                         };
                         let Some(ack) = ack else {
-                            state.registry.mark_reconciled(machine_id, connection_id);
+                            if !state.registry.reconcile_control(&lease) {
+                                break;
+                            }
                             continue;
                         };
                         #[cfg(feature = "fault-injection")]
                         if state.faults.ack(&state.pool, machine_id, &ack).await { continue; }
+                        if !lease.is_current() {
+                            break;
+                        }
                         yield checked(ControlDown { msg: Some(control_down::Msg::CjAck(ack)) })?;
                     }
                     Next::Inbound(next) => {
