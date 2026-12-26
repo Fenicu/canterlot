@@ -317,6 +317,16 @@ function sameAlarms<T>(before: T[], after: T[]): boolean {
   );
 }
 
+function samePauseReasons(before: readonly unknown[], after: readonly unknown[]): boolean {
+  const sortFields = (_key: string, value: unknown) => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+    const fields = value as Record<string, unknown>;
+    return Object.fromEntries(Object.keys(fields).sort().map((key) => [key, fields[key]]));
+  };
+  return before.length === after.length &&
+    JSON.stringify(before, sortFields) === JSON.stringify(after, sortFields);
+}
+
 /** Элементы очереди по времени постановки: так их запускает хаб. */
 function queueOrder(a: SpawnQueueItemView, b: SpawnQueueItemView): number {
   return a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id);
@@ -2061,7 +2071,13 @@ export class ChatStore {
       case "queue_resumed":
         intents.forget(`continue:${this.id}`);
         if (event.kind === "queue_resumed") {
-          this.#setQueueReasons(event.payload.pause_reasons);
+          const reasons = event.payload.pause_reasons;
+          const previousMarkers = this.queue.manual_pi_pauses;
+          // После пробуждения событие может повторять полный вид очереди без меток.
+          const markers = previousMarkers !== undefined && samePauseReasons(this.queue.pause_reasons, reasons)
+            ? previousMarkers
+            : undefined;
+          this.#setQueueReasons(reasons, undefined, { manual_pi_pauses: markers });
           this.#demoteWaiting();
         }
         return;

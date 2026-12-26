@@ -694,6 +694,16 @@ describe("метки ручной паузы в очереди чата", () => 
     expect(store.queue.manual_pi_pauses).toBeUndefined();
     expect(store.queue.pause_reasons).toEqual(pause_reasons);
   });
+
+  it("частичное событие сохраняет метку при другом порядке полей той же причины", () => {
+    const store = chat();
+    const queue = { ...manualQueue, manual_pi_pauses: [conversationMarker] };
+    store.applier.applySnapshot({ queue }, "1");
+    const sameReason = { window: legacyPi.window, provider: legacyPi.provider, reason: legacyPi.reason };
+    queueEvent(store, "queue_resumed", { pause_reasons: [sameReason] }, "2");
+    expect(store.queue.manual_pi_pauses).toEqual([conversationMarker]);
+    expect(resetCards(store)).toHaveLength(0);
+  });
 });
 
 describe("кнопки карточек ручной паузы", () => {
