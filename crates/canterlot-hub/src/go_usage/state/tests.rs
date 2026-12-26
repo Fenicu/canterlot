@@ -1734,12 +1734,11 @@ async fn provenance_migration_seals_legacy_attempts_and_rejects_downgrade(
     assert_eq!((floor, provenance_attempt), (7, None));
     mark_named(&pool, OWNER, "legacy-writer").await?;
     assert!(!strict_provenance(&pool, OWNER, account, 7).await?);
-    let reservation_before: serde_json::Value = sqlx::query_scalar(
-        "select to_jsonb(r) from go_native_reservations r where command_id=$1",
-    )
-    .bind(anchor)
-    .fetch_one(&pool)
-    .await?;
+    let reservation_before: serde_json::Value =
+        sqlx::query_scalar("select to_jsonb(r) from go_native_reservations r where command_id=$1")
+            .bind(anchor)
+            .fetch_one(&pool)
+            .await?;
     through(220).run(&pool).await?;
     let (reservation_after, anonymous): (serde_json::Value, i64) = sqlx::query_as(
         "select to_jsonb(r), (select count(*) from go_purged_paid_workload)

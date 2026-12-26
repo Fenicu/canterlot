@@ -4556,6 +4556,78 @@ async fn named_purge_failed_side_input_survives_rollback_and_source_changes() ->
         (1, 1)
     );
 
+    declarations(
+        pool,
+        owner,
+        env.seed.machine_id,
+        PROFILE,
+        REV_B,
+        &[MODEL_PAID],
+    )
+    .await?;
+    let mut tx = crate::db::begin(pool).await?;
+    go_usage::reconcile_declared_sources_in_tx(
+        &mut tx,
+        owner,
+        env.seed.machine_id,
+        &[ACCOUNT.into()],
+        at(350),
+    )
+    .await?;
+    let rotated = go_usage::load_poll_state_in_tx(&mut tx, owner, ACCOUNT)
+        .await?
+        .and_then(|state| state.source)
+        .expect("rotated source");
+    assert_eq!(
+        (rotated.profile_id, rotated.binding_revision),
+        (PROFILE, REV_B)
+    );
+    assert_eq!(
+        quota_turns::turn_workload_in_tx(&mut tx, owner, &pair)
+            .await?
+            .unobserved_paid(),
+        1
+    );
+    let no_sources = GoDeclarations {
+        schema_version: SCHEMA_VERSION,
+        ..Default::default()
+    };
+    go_declarations::apply_report_declarations_in_tx(
+        &mut tx,
+        owner,
+        env.seed.machine_id,
+        CONNECTION,
+        RESTORE,
+        true,
+        Some(&no_sources),
+        at(360),
+    )
+    .await?;
+    go_usage::reconcile_declared_sources_in_tx(
+        &mut tx,
+        owner,
+        env.seed.machine_id,
+        &[ACCOUNT.into()],
+        at(360),
+    )
+    .await?;
+    assert!(
+        go_usage::load_poll_state_in_tx(&mut tx, owner, ACCOUNT)
+            .await?
+            .expect("poll state")
+            .source
+            .is_none()
+    );
+    assert_eq!(
+        quota_turns::turn_workload_in_tx(&mut tx, owner, &pair)
+            .await?
+            .unobserved_paid(),
+        1
+    );
+    tx.commit().await?;
+
+    // Дальше стенд подставляет сопоставления профилей и меток; управляемый
+    // реестр не умеет переименовывать профиль.
     let replacement_profile = Uuid::now_v7();
     let mut tx = crate::db::begin(pool).await?;
     for (account, profile_id, binding_revision) in [
@@ -4581,8 +4653,7 @@ async fn named_purge_failed_side_input_survives_rollback_and_source_changes() ->
     assert_eq!(renamed.unobserved_paid(), 1);
     assert_eq!(unproven.unobserved_paid(), 1);
 
-    // Два готовых источника из одного отчёта управляемого реестра подтверждают
-    // разные подписки. Замена UUID сама по себе ничего не доказывает.
+    // Готовность двух профилей не устанавливает их связь с прежней подпиской.
     let outcome = go_declarations::apply_report_declarations_in_tx(
         &mut tx,
         owner,
@@ -4611,17 +4682,43 @@ async fn named_purge_failed_side_input_survives_rollback_and_source_changes() ->
     .await?;
     assert!(matches!(outcome, DeclarationOutcome::Applied { .. }));
     let replacement = quota_turns::turn_workload_in_tx(&mut tx, owner, &pair).await?;
-    assert_eq!(replacement.unobserved_paid(), 0);
-
+    assert_eq!(replacement.unobserved_paid(), 1);
+    let independent_pair = QuotaPair::new(GO_SUBSCRIPTION, "independent-source")?;
     go_usage::set_poll_source_in_tx(
         &mut tx,
         owner,
-        ACCOUNT,
+        &independent_pair.account,
         PollSource {
             machine_id: env.seed.machine_id,
-            profile_id: PROFILE,
-            binding_revision: REV_B,
+            profile_id: Uuid::now_v7(),
+            binding_revision: Uuid::now_v7(),
         },
+        at(405),
+    )
+    .await?;
+    assert_eq!(
+        quota_turns::turn_workload_in_tx(&mut tx, owner, &independent_pair)
+            .await?
+            .unobserved_paid(),
+        0
+    );
+
+    tx.commit().await?;
+    declarations(
+        pool,
+        owner,
+        env.seed.machine_id,
+        PROFILE,
+        REV_B,
+        &[MODEL_PAID],
+    )
+    .await?;
+    let mut tx = crate::db::begin(pool).await?;
+    go_usage::reconcile_declared_sources_in_tx(
+        &mut tx,
+        owner,
+        env.seed.machine_id,
+        &[ACCOUNT.into()],
         at(410),
     )
     .await?;
@@ -4806,4 +4903,54 @@ async fn named_purge_serializes_before_late_completion() -> TestResult {
         (1, 1, 0)
     );
     Ok(())
+}
+
+async fn purge_first_paid_attempt_after_nontransmission(receipt: InputReceipt) -> TestResult {
+    let env = setup(MODEL_PAID, GoPricing::Paid).await?;
+    bind(&env, &env.choice).await?;
+    let started = start(&env, &env.choice).await?;
+    let input = submit(&env, &env.choice, "never-transmitted", CANARY).await?;
+    let command = input.command_id;
+    claim_purge_test_input(&env, command).await?;
+    assert_eq!(
+        apply_input_receipt(&env.pool, command, 1, InputReceipt::Stored, Uuid::now_v7()).await?,
+        ApplyOutcome::Applied {
+            input_state: InputState::OnMachine
+        }
+    );
+    assert_eq!(
+        apply_input_receipt(&env.pool, command, 1, receipt, Uuid::now_v7()).await?,
+        ApplyOutcome::Applied {
+            input_state: InputState::Queued
+        }
+    );
+    assert_eq!(
+        assignment_state(&env.pool, command).await?,
+        Some(("assigned".into(), None))
+    );
+    stop_execution(&env, started.execution_id).await?;
+    crate::deletion::trash(
+        &env.pool,
+        env.seed.owner_id,
+        env.seed.conversation_id,
+        "nontransmission-trash",
+        Uuid::now_v7(),
+    )
+    .await?;
+    purge_test_conversation(&env, started.execution_id, command).await?;
+    assert_eq!(purge_test_workload(&env).await?.unobserved_paid(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn named_purge_excludes_withdrawn_first_attempt() -> TestResult {
+    purge_first_paid_attempt_after_nontransmission(InputReceipt::Withdrawn).await
+}
+
+#[tokio::test]
+async fn named_purge_excludes_deferred_first_attempt() -> TestResult {
+    purge_first_paid_attempt_after_nontransmission(InputReceipt::DispatchDeferred {
+        reason: "execution_stopped".into(),
+    })
+    .await
 }
