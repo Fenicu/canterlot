@@ -89,6 +89,13 @@ message GoNativeDeliver {
   Deliver deliver = 2;
 }
 
+// Предложение и исходная доставка с локальными файлами.
+message GoNativeInputDelivery {
+  canterlot.worker.v1.GoNativeInputProbe correlation = 1;
+  string offer_id = 2;
+  GoNativeDeliver delivery = 3;
+}
+
 // Нативное сжатие Go: исходная команда с той же привязкой, а команда и
 // попытка совпадают с CompactRequest.
 message GoNativeCompact {
