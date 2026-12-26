@@ -765,6 +765,31 @@ mod new_operation {
         assert_eq!(facts.headroom.score, 3.5);
         let turn = register(&f, &mut tx, "opencode", proof.checked_at).await;
         mark_v1_input(&mut tx, turn, &binding).await;
+        let exact_source: bool = sqlx::query_scalar(
+            "select row(a.completion_machine_id, a.completion_profile_id,
+                        a.completion_binding_revision, a.completion_account_revision,
+                        a.completion_activation_epoch, a.completion_restore_generation)
+                    is not distinct from row($2::uuid, $3::uuid, $4::uuid, $5::bigint,
+                                             l.activation_epoch, $6::uuid)
+               from quota_turn_assignments a
+               join quota_pair_lifecycle l
+                 on (l.owner_id, l.provider, l.account) =
+                    (a.owner_id, a.subscription, a.account)
+              where a.turn_id = $1 and l.activation_epoch is not null",
+        )
+        .bind(turn)
+        .bind(f.scope().machine)
+        .bind(Uuid::parse_str(&binding.source_profile_id).unwrap())
+        .bind(Uuid::parse_str(&binding.source_binding_revision).unwrap())
+        .bind(binding.account_revision)
+        .bind(f.scope().restore)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert!(
+            exact_source,
+            "paid assignment must capture its exact poll source"
+        );
         quota_turns::mark_turn_transmission_started_in_tx(
             &mut tx,
             f.scope().owner,
@@ -800,12 +825,44 @@ mod new_operation {
         );
         assert_eq!(facts.headroom.score, -1.5);
         tx.commit().await.unwrap();
-        reading_now(&f).await;
+        let poll = reading_now(&f).await;
+        assert_eq!(poll.completion_boundary, 1);
         let mut tx = f.pool.begin().await.unwrap();
-        assert!(matches!(
-            native(&f, &mut tx, &binding).await,
-            Decision::Paid { .. }
-        ));
+        let Decision::Paid { facts, .. } = native(&f, &mut tx, &binding).await else {
+            panic!("a matching poll must retire the proven completion");
+        };
+        assert_eq!(facts.workload.awaiting_reflection_paid, 0);
+        assert_eq!((facts.headroom.unobserved, facts.headroom.score), (0, 3.5));
+        tx.commit().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_poll_keeps_completion_with_late_v1_binding_counted() {
+        let pool = testkit::db().await;
+        let (f, binding) = named_fixture(pool).await;
+        policy(&f, 100.0, 63.5, 5).await;
+        let mut tx = f.pool.begin().await.unwrap();
+        let Decision::Paid { proof, facts } = native(&f, &mut tx, &binding).await else {
+            panic!("control: one slot remains before the unproven assignment");
+        };
+        assert_eq!(facts.headroom.score, 3.5);
+        let turn = register(&f, &mut tx, "opencode", proof.checked_at).await;
+        mark_v1_input(&mut tx, turn, &binding).await;
+        quota_turns::complete_turn_in_tx(&mut tx, f.scope().owner, turn, proof.checked_at)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        let poll = reading_now(&f).await;
+        assert_eq!(poll.completion_boundary, 1);
+        let mut tx = f.pool.begin().await.unwrap();
+        let Decision::Denied(Denial::NonPositiveHeadroom(facts)) =
+            native(&f, &mut tx, &binding).await
+        else {
+            panic!("a poll must keep counting completion with an unproven source");
+        };
+        assert_eq!(facts.workload.awaiting_reflection_paid, 1);
+        assert_eq!((facts.headroom.unobserved, facts.headroom.score), (1, -1.5));
         tx.commit().await.unwrap();
     }
 
