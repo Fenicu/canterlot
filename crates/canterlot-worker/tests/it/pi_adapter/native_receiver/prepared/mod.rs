@@ -452,8 +452,11 @@ exec /usr/bin/python3 '{}' '{}' '{}' \"$@\"
         })
         .await
         .expect("ordinary control passes an admitted busy Start");
-        assert!(observations(&log).iter().all(|row| row["op"] != "exec"
-            || row["paths"]["HOME"] != "native-secondary"));
+        assert!(
+            observations(&log)
+                .iter()
+                .all(|row| row["op"] != "exec" || row["paths"]["HOME"] != "native-secondary")
+        );
         drop(busy_profile);
     }
     if let Some(barrier) = before_attach {
@@ -546,7 +549,11 @@ exec /usr/bin/python3 '{}' '{}' '{}' \"$@\"
     let observations = observations(&log);
     let launches: Vec<_> = observations
         .iter()
-        .filter(|row| row["op"] == "exec")
+        .filter(|row| {
+            row["op"] == "exec"
+                && (case != NativeSpawnCase::BusyBeforeStart
+                    || row["paths"]["HOME"] == "native-secondary")
+        })
         .collect();
     if case == NativeSpawnCase::OldPeer {
         assert_eq!(observed, Err("capability_missing".into()));

@@ -10355,6 +10355,212 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn g2_353_lost_watcher_keeps_stop_through_reclamation() {
+        for reported in [false, true] {
+            exercise_native_watch_handover(reported, true, true).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn g2_353_reclaimed_native_start_launches_once_without_stop() {
+        exercise_native_watch_handover(true, true, false).await;
+    }
+
+    #[tokio::test]
+    async fn g2_353_confirmed_lost_exit_settles_unissued_start_and_stop() {
+        exercise_native_watch_handover(true, false, true).await;
+    }
+
+    async fn exercise_native_watch_handover(reported: bool, reclaim: bool, with_stop: bool) {
+        use std::os::unix::fs::DirBuilderExt;
+
+        let (root, thread, manager, _relay) = catalog_environment().await;
+        let execution = Uuid::now_v7();
+        let mut start = native_route_command(&Uuid::now_v7().to_string(), execution, 1);
+        let Some(Kind::GoNativeStart(operation)) = &mut start.kind else {
+            unreachable!()
+        };
+        let binding = operation.binding.as_mut().unwrap();
+        operation.start.as_mut().unwrap().workdir = root.path().to_str().unwrap().to_owned();
+        let prepared = root.path().join("prepared");
+        fs::DirBuilder::new().mode(0o700).create(&prepared).unwrap();
+        let directory = root.path().join("store");
+        let config: crate::config::WorkerConfig = toml::from_str(&format!(
+            r#"
+hub_url = "https://hub.example.invalid"
+ca_cert = "/srv/ca.pem"
+token_file = "/srv/token"
+machine_id = "{}"
+installation_id = "{}"
+restore_generation = "{}"
+data_dir = "{}"
+[execution]
+allowed_workdir_roots = ["{}"]
+[go_profiles.open-launch]
+opencode_home = "{}"
+revision = "{}"
+usage_source = "reader-open"
+"#,
+            binding.target_machine_id,
+            Uuid::now_v7(),
+            binding.restore_generation,
+            directory.display(),
+            root.path().display(),
+            prepared.display(),
+            binding.native_revision,
+        ))
+        .unwrap();
+        let mut identities = crate::machine::go_native::reconcile_profiles(&config);
+        binding.native_profile_id = identities.pop().unwrap().native_profile_id;
+        let quota = crate::go_profiles::GoProfiles::new(&directory)
+            .create(
+                "reader-open",
+                &["opencode".into()],
+                true,
+                true,
+                b"synthetic-quota-key",
+            )
+            .unwrap();
+        binding.source_profile_id = quota.profile_id;
+        binding.source_binding_revision = quota.binding_revision;
+        manager.set_native_config(Arc::new(config), None);
+        let journal = Uuid::now_v7();
+        let (admission, owner) = g2_352_attached_start(&thread, &start, journal, false).await;
+        let link = manager.native_hub_link(Uuid::now_v7(), Some(admission));
+        catalog_execution(
+            &manager.shared,
+            execution,
+            owner.conversation_id.parse().unwrap(),
+            1,
+        );
+        report_owner_lost(&manager.shared, execution, 1)
+            .await
+            .unwrap();
+        let stop = with_stop.then(|| Command {
+            command_id: Uuid::now_v7().to_string(),
+            kind: Some(Kind::StopExecution(Default::default())),
+            ..start.clone()
+        });
+        let store_stop = stop.clone();
+        let owner = thread
+            .client()
+            .call(move |slot| {
+                let store = open(slot)?;
+                if reported {
+                    store.on_cj_ack(store.cj_cursor()?.last_seq)?;
+                }
+                if let Some(stop) = store_stop {
+                    assert!(matches!(
+                        store.accept_command(&stop)?,
+                        crate::store::Accept::Stored { .. }
+                    ));
+                }
+                Ok(store.ownership().get(execution).unwrap().clone())
+            })
+            .await
+            .unwrap();
+        assert_eq!(is_reported(&owner), reported);
+        assert_eq!(is_orphaned(&owner), !reported);
+        let mut peer = None;
+        let linked = if reclaim {
+            let socket = root.path().join("test-supervisor.sock");
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let secret = b"synthetic-attach";
+            let (attached, remote) = tokio::join!(
+                spawn::connect_attach(
+                    &socket,
+                    secret,
+                    execution,
+                    1,
+                    Some(std::process::id()),
+                    None
+                ),
+                async {
+                    let (mut client, _) = listener.accept().await.unwrap();
+                    assert!(
+                        matches!(read_catalog_down(&mut client).await, down::Msg::Attach(attach)
+                        if attach.execution_id == execution.to_string() && attach.secret == secret)
+                    );
+                    write_catalog_up(
+                        &mut client,
+                        up::Msg::Attached(canterlot_proto::worker::ipc::Attached {
+                            sj_journal_id: journal.to_string(),
+                            ipc_capabilities: vec![IPC_CAP_GO_NATIVE_EXECUTION_V1.into()],
+                            ..Default::default()
+                        }),
+                    )
+                    .await;
+                    client
+                },
+            );
+            peer = Some(remote);
+            Some(attached.unwrap())
+        } else {
+            None
+        };
+        lost::drive_watch_handover(&manager.shared, owner, stop.clone(), linked)
+            .await
+            .unwrap();
+        if let Some(peer) = &mut peer {
+            let frame = read_catalog_down(peer).await;
+            if let Some(stop) = stop.as_ref() {
+                assert!(
+                    matches!(frame, down::Msg::Stop(request) if request.command_id == stop.command_id),
+                    "matching durable Stop must reach the reclaimed supervisor before Start"
+                );
+                assert_eq!(
+                    peer.try_read(&mut [0]).unwrap_err().kind(),
+                    io::ErrorKind::WouldBlock
+                );
+            } else {
+                assert!(
+                    matches!(frame, down::Msg::GoNativeStart(frame) if frame.command.as_ref() == Some(&start))
+                );
+                let dispatch = link.dispatch.clone().unwrap();
+                manager
+                    .route_durable_native(start.clone(), dispatch)
+                    .await
+                    .unwrap();
+                let control = Command {
+                    command_id: Uuid::now_v7().to_string(),
+                    kind: Some(Kind::StopExecution(Default::default())),
+                    ..start.clone()
+                };
+                let durable = control.clone();
+                let accepted = thread
+                    .client()
+                    .call(move |slot| Ok(open(slot)?.accept_command(&durable)?))
+                    .await
+                    .unwrap();
+                manager.handle(control.clone(), accepted).await.unwrap();
+                assert!(
+                    matches!(read_catalog_down(peer).await, down::Msg::Stop(request)
+                    if request.command_id == control.command_id)
+                );
+            }
+        }
+        let start_id = start.command_id;
+        drop(link);
+        manager.shutdown().await;
+        thread.close().await.unwrap();
+        let store = WorkerStore::open(&directory).unwrap();
+        if !reclaim {
+            assert_eq!(
+                store.ownership().get(execution).unwrap().phase,
+                OwnershipPhase::Released as i32
+            );
+            assert!(store.command_state(&start_id).unwrap().unwrap().terminal);
+            assert!(
+                store
+                    .command_state(&stop.unwrap().command_id)
+                    .unwrap()
+                    .unwrap()
+                    .terminal
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn g2_352_lost_owner_keeps_issued_start_for_reclamation() {
         let (_root, thread, manager, _relay) = catalog_environment().await;
         let execution = Uuid::now_v7();
