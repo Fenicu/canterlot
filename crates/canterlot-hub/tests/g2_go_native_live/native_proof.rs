@@ -805,37 +805,44 @@ mod new_operation {
         tx.commit().await.unwrap();
     }
 
+    async fn bind_shared_source(f: &mut Fixture, index: usize) -> pb::GoNativeExecutionBinding {
+        // Протокол допускает лишь один профиль на источник в живом каталоге.
+        let mut single = catalog();
+        let mut entry = single.entries.remove(index);
+        entry.usage_source = MAIN.1.into();
+        entry.models = vec![model(MODEL, &["low"], "low")];
+        let profile = entry.profile_name.clone();
+        single.entries = vec![entry];
+        f.report("shared-source", declarations(), single).await;
+        let receipt = f.approve(&profile).await;
+        let binding = binding_for_profile(f, &receipt, &profile).await;
+        reading_now(f).await;
+        binding
+    }
+
     #[tokio::test]
-    async fn native_pi_and_opencode_serialize_the_last_paid_slot_in_both_orders() {
+    async fn native_last_paid_slot_serializes_and_survives_switching_harnesses() {
         let pool = testkit::db().await;
         let mut f = Fixture::new(pool).await;
-        let mut shared = catalog();
-        shared.entries[1].usage_source = MAIN.1.into();
-        shared.entries[1].models = vec![model(MODEL, &["low"], "low")];
-        f.report("shared-source", declarations(), shared).await;
-        let oc = f.approve(MAIN.0).await;
-        let pi = f.approve(PI.0).await;
-        let oc = active_binding(&f, &oc).await;
-        let pi = binding_for_profile(&f, &pi, PI.0).await;
         activate(&f).await;
-        reading_now(&f).await;
         policy(&f, 100.0, 63.0, 5).await;
-        for (first, second) in [(&oc, &pi), (&pi, &oc)] {
+        for (first_index, next_index) in [(0, 1), (1, 0)] {
+            let first = bind_shared_source(&mut f, first_index).await;
             let mut held = f.pool.begin().await.unwrap();
             let pid = sqlx::query_scalar("select pg_backend_pid()")
                 .fetch_one(&mut *held)
                 .await
                 .unwrap();
-            let Decision::Paid { proof, .. } = native(&f, &mut held, first).await else {
+            let Decision::Paid { proof, .. } = native(&f, &mut held, &first).await else {
                 panic!("{} must have the remaining slot", first.harness);
             };
             let pool = f.pool.clone();
             let registry = f.hub.registry.clone();
             let scope = f.scope();
-            let second = second.clone();
+            let second_operation = first.clone();
             let waiter = tokio::spawn(async move {
                 let mut tx = pool.begin().await.unwrap();
-                let decision = check(&registry, scope, &mut tx, &second).await;
+                let decision = check(&registry, scope, &mut tx, &second_operation).await;
                 tx.commit().await.unwrap();
                 decision
             });
@@ -849,7 +856,20 @@ mod new_operation {
                 (facts.workload.active_paid, facts.headroom.score),
                 (1, -2.0)
             );
+
+            let next = bind_shared_source(&mut f, next_index).await;
+            assert_ne!(first.harness, next.harness);
+            assert_eq!(first.usage_source, next.usage_source);
             let mut tx = f.pool.begin().await.unwrap();
+            let Decision::Denied(Denial::NonPositiveHeadroom(facts)) =
+                native(&f, &mut tx, &next).await
+            else {
+                panic!("the other harness must see the same assignment");
+            };
+            assert_eq!(
+                (facts.workload.active_paid, facts.headroom.score),
+                (1, -2.0)
+            );
             quota_turns::cancel_turn_before_transmission_in_tx(
                 &mut tx,
                 f.scope().owner,
@@ -858,6 +878,10 @@ mod new_operation {
             )
             .await
             .unwrap();
+            assert!(matches!(
+                native(&f, &mut tx, &next).await,
+                Decision::Paid { .. }
+            ));
             tx.commit().await.unwrap();
         }
     }
@@ -905,7 +929,7 @@ mod new_operation {
                 "opencode",
                 "opencode/model",
                 MAIN.1,
-                true,
+                false,
                 false,
             ),
         ] {

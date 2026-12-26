@@ -1284,7 +1284,7 @@ pub async fn named_pair_free_block_facts_in_tx(
         harness,
         FreeBlockProviders {
             subscription: provider,
-            model_provider: None,
+            model_provider: provider,
         },
         account,
         now,
@@ -1292,8 +1292,7 @@ pub async fn named_pair_free_block_facts_in_tx(
     .await
 }
 
-/// Нативный Go учитывает и записи старого переноса подписки, и исчерпания,
-/// записанные по провайдеру модели. Область legacy принадлежит подписке.
+/// Исчерпание относится к провайдеру модели. Область legacy принадлежит подписке.
 pub(crate) async fn native_pair_free_block_facts_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
@@ -1310,7 +1309,7 @@ pub(crate) async fn native_pair_free_block_facts_in_tx(
         harness,
         FreeBlockProviders {
             subscription: GO_SUBSCRIPTION,
-            model_provider: Some(free_tier::provider_of(model)),
+            model_provider: free_tier::provider_of(model),
         },
         account,
         now,
@@ -1320,7 +1319,7 @@ pub(crate) async fn native_pair_free_block_facts_in_tx(
 
 struct FreeBlockProviders<'a> {
     subscription: &'a str,
-    model_provider: Option<&'a str>,
+    model_provider: &'a str,
 }
 
 async fn pair_free_block_facts_in_tx(
@@ -1333,9 +1332,7 @@ async fn pair_free_block_facts_in_tx(
     now: DateTime<Utc>,
 ) -> Result<FreeBlockFacts, sqlx::Error> {
     let applies = |row: &free_tier::FreeTierExhaustion| {
-        row.harness == harness
-            && (row.provider == providers.subscription
-                || providers.model_provider == Some(row.provider.as_str()))
+        row.harness == harness && row.provider == providers.model_provider
     };
     if owner_id.is_nil() || !valid_account(account) {
         return Err(sqlx::Error::InvalidArgument(
