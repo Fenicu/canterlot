@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { flushSync, mount, unmount } from "svelte";
+import { flushSync, mount, tick, unmount } from "svelte";
 import { mountAnnouncements } from "#lib/a11y/announce.js";
 import PauseCards from "#lib/screens/chat/PauseCards.svelte";
 import type { OpJournal } from "#lib/ops/journal.js";
@@ -11,6 +11,7 @@ import {
   cancelResumeAtReset,
   resumeAtReset,
 } from "#lib/screens/chat/controls.js";
+import * as timerControls from "#lib/screens/chat/controls.js";
 import { pauseHoldCards, type CardAction, type QueueView } from "#lib/screens/chat/pauseCards.js";
 import { sha256Hex } from "#lib/stores/blocks.js";
 import { ChatStore, type ChatApi, type SnapshotData } from "#lib/stores/chat.svelte.js";
@@ -736,6 +737,7 @@ describe("кнопки карточек ручной паузы", () => {
       instance = undefined;
       target?.remove();
       announcements?.destroy();
+      vi.restoreAllMocks();
       vi.unstubAllGlobals();
     }
   });
@@ -919,6 +921,7 @@ describe("кнопки карточек ручной паузы", () => {
   ])("525: запоздалый $method не помечает новую паузу", async ({ method, label, id }) => {
     const reply = Promise.withResolvers<Response>();
     const fetch = recordRequests().mockReturnValueOnce(reply.promise);
+    const timerRequest = vi.spyOn(timerControls, method === "POST" ? "resumeAtReset" : "cancelResumeAtReset");
     const store = chat(wakeConversation(id));
     const queue = {
       ...manualQueue,
@@ -936,20 +939,26 @@ describe("кнопки карточек ручной паузы", () => {
     flushSync();
     store.applier.applySnapshot({ queue }, "3");
     flushSync();
+    const previousRequest = timerRequest.mock.results[0]!.value;
     reply.resolve(new Response("Bad Gateway", { status: 502 }));
-    const alerts: Element[] = [];
-    await vi.waitFor(() => {
-      alerts.push(...target.querySelectorAll('[role="alert"]'));
-      buttons(label)[0]!.click();
-      expect(fetch).toHaveBeenCalledTimes(2);
-    });
-    expect(alerts).toEqual([]);
+    await expect(previousRequest).rejects.toBeInstanceOf(NetworkError);
+    await tick();
+    expect(target.querySelector('[role="alert"]')).toBeNull();
+    expect(fetch).toHaveBeenCalledTimes(1);
+
+    buttons(label)[0]!.click();
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+    const keys = fetch.mock.calls.map(([, request]) => new Headers(request.headers).get("Idempotency-Key"));
+    expect(keys[0]).toBeTruthy();
+    expect(keys[1]).toBeTruthy();
+    expect(keys[1]).not.toBe(keys[0]);
   });
 
   it("525: запоздалый отказ отмены в старом чате не меняет карточку в новом", async () => {
     const reply = Promise.withResolvers<Response>();
     const fetch = recordRequests().mockReturnValueOnce(reply.promise);
     const queue = { ...manualQueue, pause_reasons: [], hold_reasons: [quotaHold] };
+    const timerRequest = vi.spyOn(timerControls, "cancelResumeAtReset");
     const previous = chat(wakeConversation(5256));
     previous.applier.applySnapshot({ queue }, "1");
     render(previous);
@@ -961,13 +970,19 @@ describe("кнопки карточек ручной паузы", () => {
     const next = chat(wakeConversation(5257));
     next.applier.applySnapshot({ queue }, "1");
     render(next);
+    const previousRequest = timerRequest.mock.results[0]!.value;
     reply.resolve(new Response("Bad Gateway", { status: 502 }));
-    buttons("Не продолжать")[0]!.click();
-    await vi.waitFor(() => expect(fetch).toHaveBeenLastCalledWith(
-      `/api/v1/conversations/${next.id}/auto-resume`, expect.objectContaining({ method: "DELETE" }),
-    ));
+    await expect(previousRequest).rejects.toBeInstanceOf(NetworkError);
+    await tick();
     expect(target.querySelector('[role="alert"]')).toBeNull();
     expect(target.querySelector("h2")?.textContent).toMatch(/затем продолжу автоматически/);
+    expect(fetch).toHaveBeenCalledTimes(1);
+
+    buttons("Не продолжать")[0]!.click();
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+    expect(fetch).toHaveBeenLastCalledWith(
+      `/api/v1/conversations/${next.id}/auto-resume`, expect.objectContaining({ method: "DELETE" }),
+    );
   });
 
   it("ошибка таймера из хаба сохраняет конкретную причину", async () => {
