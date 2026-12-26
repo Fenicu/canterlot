@@ -31,7 +31,7 @@ insert into go_legacy_drain (owner_id, machine_id, account, untracked, historica
 select owner_id, machine_id, '', true, true
 from (
   select owner_id, id as machine_id from machines
-  where cj_journal_id is not null or reported_at is not null
+  where not pending_enrollment or cj_journal_id is not null or reported_at is not null
   union
   select owner_id, machine_id from quota_pair_legacy_scopes
   where provider = 'opencode'
