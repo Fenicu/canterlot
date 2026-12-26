@@ -5999,10 +5999,10 @@ async fn fable_full_window_keeps_other_model_grant_and_claim_usable(pool: PgPool
     Ok(())
 }
 
-async fn claimed_unknown_reset(
+async fn claimed_turn(
     pool: PgPool,
     provider: &str,
-) -> Result<Seed, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<(Seed, Uuid, Uuid, i64), Box<dyn std::error::Error + Send + Sync>> {
     let seed = testkit::seed(&pool).await;
     let model = if provider == "pi" {
         "openai-codex/gpt-6.1-sol"
@@ -6043,12 +6043,94 @@ async fn claimed_unknown_reset(
         .bind(execution_id)
         .fetch_one(&pool)
         .await?;
-    let assigned:bool=sqlx::query_scalar("select exists(select 1 from quota_dispatch_assignments
+    let assigned: bool = sqlx::query_scalar("select exists(select 1 from quota_dispatch_assignments
         where command_id=$1 and dispatch_attempt=$2 and execution_id=$3 and execution_generation=$4
         and conversation_id=$5 and harness=$6 and sent_model=$7 and subscription='codex' and account='owner')")
         .bind(command_id).bind(attempt).bind(execution_id).bind(generation).bind(seed.conversation_id)
         .bind(provider).bind(model).fetch_one(&pool).await?;
     assert!(assigned);
+    Ok((seed, command_id, execution_id, generation))
+}
+
+#[tokio::test]
+async fn pi_manual_stop_invalidates_offered_proof_during_lock_wait() -> TestResult {
+    let pool = canterlot_hub::testkit::db().await;
+    let (seed, command_id, execution_id, _) = claimed_turn(pool.clone(), "pi").await?;
+    let (owner, id) = (seed.owner_id, seed.conversation_id);
+    let now = persisted_time(&pool, id).await;
+    set_active_weekly_reserve(&pool, "codex", "owner", 960, now + TimeDelta::days(2), now).await;
+    run_weekly_rule(&pool, owner, "codex", "owner", now).await;
+    let proof = {
+        let mut conn = pool.acquire().await?;
+        crunch::reserve_hold_view_in_tx(&mut conn, owner, id, &LimitsConfig::default(), now)
+            .await?
+            .proof
+            .expect("valid offer before refusal")
+    };
+
+    // Отказ уже записан под замком, но до коммита ещё не виден читателю.
+    let mut barrier = pool.begin().await?;
+    let holder = pid(&mut barrier).await;
+    let effect = limits::on_limit_reached_in_tx(
+        &mut barrier,
+        owner,
+        &ExecutionRef {
+            execution_id,
+            conversation_id: id,
+            machine_id: seed.machine_id,
+        },
+        &LimitReached {
+            execution_id: execution_id.to_string(),
+            provider: "pi".into(),
+            account: "owner".into(),
+            window: LimitWindow::FiveHour as i32,
+            resets_at_ms: 0,
+            input_command_id: command_id.to_string(),
+            model: String::new(),
+        },
+        &LimitsConfig::default(),
+        now,
+        Uuid::now_v7(),
+    )
+    .await?;
+    assert_eq!(effect, crunch::LimitReachedEffect::Paused);
+    let spending = tokio::spawn({
+        let pool = pool.clone();
+        async move {
+            let mut tx = pool.begin().await?;
+            let result = crunch::spend_reserve_for_hold_in_tx(
+                &mut tx,
+                owner,
+                id,
+                &proof,
+                now,
+                Uuid::now_v7(),
+            )
+            .await;
+            if result.is_ok() {
+                tx.commit().await?;
+            } else {
+                tx.rollback().await?;
+            }
+            Ok::<_, sqlx::Error>(result)
+        }
+    });
+    waiting_behind(&pool, holder, 1).await;
+    barrier.commit().await?;
+    let result = spending.await??;
+    assert!(
+        matches!(result, Err(CrunchError::InvalidState)),
+        "stale proof: {result:?}"
+    );
+    assert_manual_stop(&pool, id).await;
+    Ok(())
+}
+
+async fn claimed_unknown_reset(
+    pool: PgPool,
+    provider: &str,
+) -> Result<Seed, Box<dyn std::error::Error + Send + Sync>> {
+    let (seed, command_id, execution_id, generation) = claimed_turn(pool.clone(), provider).await?;
     let journal = Uuid::now_v7();
     let records = vec![
         JournalRecord {
@@ -6113,7 +6195,7 @@ async fn assert_manual_stop(pool: &PgPool, id: Uuid) {
             model: None
         }]
     );
-    let protected:bool=sqlx::query_scalar("select exists(select 1 from go_pi_manual_pauses
+    let protected: bool = sqlx::query_scalar("select exists(select 1 from go_pi_manual_pauses
         where conversation_id=$1 and account='owner' and window_kind='five_hour' and model='')
         and not (select resume_pending from conversations where id=$1)
         and not exists(select 1 from scheduled_jobs where conversation_id=$1 and kind='wake' and state='pending')
