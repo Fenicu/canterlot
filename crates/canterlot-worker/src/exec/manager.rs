@@ -1628,9 +1628,12 @@ pub(super) fn settle_go_commands(
     lost::settle_commands(store, &commands, incomplete, reason, "generation_closed")
 }
 
-/// Исполнения нет, оно закрыто или потеряно: управляющая служба отвечает сама.
-/// Запись принадлежности подтверждена и не потеряна: у исполнения есть живое сопровождение.
-async fn live_owner(shared: &Shared, id: Option<Uuid>) -> Result<bool, ExecError> {
+/// Остановка остаётся ожидающей, пока её можно передать сопровождению.
+async fn stop_has_owner(
+    shared: &Shared,
+    id: Option<Uuid>,
+    generation: u64,
+) -> Result<bool, ExecError> {
     let Some(id) = id else {
         return Ok(false);
     };
@@ -1639,8 +1642,12 @@ async fn live_owner(shared: &Shared, id: Option<Uuid>) -> Result<bool, ExecError
         .call(move |store| {
             Ok(open(store)?.ownership().get(id).is_some_and(|record| {
                 record.phase == OwnershipPhase::Attached as i32
-                    && !is_reported(record)
-                    && !is_orphaned(record)
+                    && if record.go_native_binding.is_some() {
+                        // Наблюдатель ещё может вернуть то же сопровождение.
+                        record.generation == generation
+                    } else {
+                        !is_reported(record) && !is_orphaned(record)
+                    }
             }))
         })
         .await?)
@@ -1844,7 +1851,11 @@ pub(super) async fn answer_without_execution(
         }
         // Сопровождение живо, а актора нет: остановку ему никто не передал. Погасить её
         // значило бы потерять: команда остаётся в хранилище и доигрывается новым актором.
-        Some(Kind::StopExecution(_)) if live_owner(shared, id).await? => Ok(()),
+        Some(Kind::StopExecution(_))
+            if stop_has_owner(shared, id, command.execution_generation).await? =>
+        {
+            Ok(())
+        }
         Some(Kind::StopExecution(_)) if known.is_none() => {
             shared
                 .cj(
@@ -2006,6 +2017,7 @@ pub(super) struct Actor {
     native_received: HashSet<(Uuid, u32)>,
     native_unwritten: HashSet<(Uuid, u32)>,
     native_start_aborted: bool,
+    native_stops_sent: HashSet<(Uuid, u32)>,
 }
 
 impl Actor {
@@ -2066,6 +2078,7 @@ impl Actor {
             native_received: HashSet::new(),
             native_unwritten: HashSet::new(),
             native_start_aborted: false,
+            native_stops_sent: HashSet::new(),
         }
     }
 
@@ -2329,6 +2342,7 @@ impl Actor {
         self.journal_id = Uuid::parse_str(&attached.sj_journal_id).ok();
         self.last_seq = attached.last_sj_seq;
         self.acked_seq = attached.acked_sj_seq;
+        self.native_stops_sent.clear();
         self.native_received.clear();
         for input in &attached.received {
             if let Ok(id) = Uuid::parse_str(&input.command_id) {
@@ -2675,7 +2689,9 @@ impl Actor {
         self.relink(linked);
         self.drain_mailbox();
         if self.stop_pending() {
-            self.mark_start_terminal().await?;
+            if native.is_none() {
+                self.mark_start_terminal().await?;
+            }
         } else if let Some(native) = native {
             self.send_native_start(command, start, &workdir, native.dispatch)
                 .await?;
@@ -3159,6 +3175,15 @@ impl Actor {
                 let Some(mut record) = store.ownership().get(id).cloned() else {
                     return Ok(None);
                 };
+                if record.generation == generation && record.go_native_binding.is_some() {
+                    for command in store.stored_commands()?.into_iter().filter(|command| {
+                        command.execution_id == record.execution_id
+                            && command.execution_generation == generation
+                            && matches!(command.kind, Some(Kind::StopExecution(_)))
+                    }) {
+                        store.mark_terminal(&command.command_id, command.dispatch_attempt)?;
+                    }
+                }
                 record.phase = OwnershipPhase::Released as i32;
                 record.released_reason = outcome;
                 store.update_ownership(record.clone())?;
@@ -3901,7 +3926,7 @@ impl Actor {
         command: Command,
         dispatch: super::NativeDispatch,
     ) -> Result<(), ExecError> {
-        if !dispatch.is_live() {
+        if !dispatch.is_live() || !self.native_stops_sent.is_empty() {
             return Ok(());
         }
         if self.finished || self.journal_closed {
@@ -4177,7 +4202,6 @@ impl Actor {
             })
             .await?;
         if !stops.is_empty() {
-            self.mark_start_terminal().await?;
             for stop in stops.into_iter().rev() {
                 self.pending.push_front(Msg::Command(stop));
             }
@@ -4580,8 +4604,8 @@ impl Actor {
                 }
             }
             Some(Kind::StopExecution(stop)) => {
-                if self.native_binding.is_some() && command.execution_generation != self.generation {
-                    return self.shared.cj(vec![], self_terminal).await;
+                if self.native_binding.is_some() {
+                    return self.stop_native_execution(command, stop.force, live).await;
                 }
                 self.cancel_fetches().await?;
                 if !live && !self.finished {
@@ -4715,6 +4739,51 @@ impl Actor {
 
     /// Общий путь ввода и steer: вложения, пилот, доставка сопровождению.
     /// Вид команды (`deliver_input`/`steer_input`) едет дальше как есть:
+    async fn stop_native_execution(
+        &mut self,
+        command: Command,
+        force: bool,
+        live: bool,
+    ) -> Result<(), ExecError> {
+        if command.execution_generation != self.generation {
+            return self.shared.cj(vec![], terminal_self(&command)).await;
+        }
+        let key = native_key(&command)?;
+        if self.native_stops_sent.contains(&key) || self.finished {
+            return Ok(());
+        }
+        let checked = command.clone();
+        let current = self
+            .shared
+            .store
+            .call(move |slot| {
+                Ok(open(slot)?
+                    .inbox_command(&checked.command_id, checked.dispatch_attempt)?
+                    .as_ref()
+                    == Some(&checked))
+            })
+            .await?;
+        if !current {
+            return Ok(());
+        }
+        self.cancel_fetches().await?;
+        if live
+            && self
+                .send(down::Msg::Stop(StopRequest {
+                    command_id: command.command_id,
+                    dispatch_attempt: command.dispatch_attempt,
+                    force,
+                    ..Default::default()
+                }))
+                .await
+        {
+            // До подтверждённого закрытия Stop остаётся барьером запуска
+            // при переподключении. Один кадр на привязку IPC.
+            self.native_stops_sent.insert(key);
+        }
+        Ok(())
+    }
+
     /// сопровождение решает, открывать ход или вливать в идущий.
     async fn deliver_input_like(
         &mut self,
@@ -10374,7 +10443,8 @@ mod tests {
     async fn exercise_native_watch_handover(reported: bool, reclaim: bool, with_stop: bool) {
         use std::os::unix::fs::DirBuilderExt;
 
-        let (root, thread, manager, _relay) = catalog_environment().await;
+        use tokio::io::AsyncReadExt;
+        let (root, thread, manager, mut relay) = catalog_environment().await;
         let execution = Uuid::now_v7();
         let mut start = native_route_command(&Uuid::now_v7().to_string(), execution, 1);
         let Some(Kind::GoNativeStart(operation)) = &mut start.kind else {
@@ -10501,16 +10571,13 @@ usage_source = "reader-open"
         lost::drive_watch_handover(&manager.shared, owner, stop.clone(), linked)
             .await
             .unwrap();
+        let mut closure_stop = stop.clone();
         if let Some(peer) = &mut peer {
             let frame = read_catalog_down(peer).await;
             if let Some(stop) = stop.as_ref() {
                 assert!(
                     matches!(frame, down::Msg::Stop(request) if request.command_id == stop.command_id),
                     "matching durable Stop must reach the reclaimed supervisor before Start"
-                );
-                assert_eq!(
-                    peer.try_read(&mut [0]).unwrap_err().kind(),
-                    io::ErrorKind::WouldBlock
                 );
             } else {
                 assert!(
@@ -10533,31 +10600,66 @@ usage_source = "reader-open"
                     .await
                     .unwrap();
                 manager.handle(control.clone(), accepted).await.unwrap();
+                closure_stop = Some(control.clone());
                 assert!(
                     matches!(read_catalog_down(peer).await, down::Msg::Stop(request)
                     if request.command_id == control.command_id)
                 );
             }
+            write_catalog_up(
+                peer,
+                up::Msg::SjBatch(SjBatch {
+                    journal_id: journal.to_string(),
+                    records: vec![canterlot_proto::worker::v1::JournalRecord {
+                        seq: 1,
+                        body: Some(canterlot_proto::worker::v1::RecordBody {
+                            body: Some(Body::JournalClosed(
+                                canterlot_proto::worker::v1::JournalClosed {
+                                    execution_id: execution.to_string(),
+                                    generation: 1,
+                                    reason: "stopped".into(),
+                                },
+                            )),
+                        }),
+                    }],
+                }),
+            )
+            .await;
+            let relayed = tokio::time::timeout(Duration::from_secs(5), relay.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(relayed.journal_id, journal);
+            manager.on_sj_ack(journal, 1);
+            assert!(
+                matches!(read_catalog_down(peer).await, down::Msg::SjAck(ack) if ack.up_to_seq == 1)
+            );
+            let closed = tokio::time::timeout(Duration::from_secs(5), peer.read(&mut [0]))
+                .await
+                .expect("IPC closes after the acknowledged journal")
+                .unwrap();
+            assert_eq!(
+                closed, 0,
+                "no additional Start or Stop frame through closure"
+            );
         }
         let start_id = start.command_id;
         drop(link);
         manager.shutdown().await;
         thread.close().await.unwrap();
         let store = WorkerStore::open(&directory).unwrap();
-        if !reclaim {
-            assert_eq!(
-                store.ownership().get(execution).unwrap().phase,
-                OwnershipPhase::Released as i32
-            );
-            assert!(store.command_state(&start_id).unwrap().unwrap().terminal);
-            assert!(
-                store
-                    .command_state(&stop.unwrap().command_id)
-                    .unwrap()
-                    .unwrap()
-                    .terminal
-            );
-        }
+        assert_eq!(
+            store.ownership().get(execution).unwrap().phase,
+            OwnershipPhase::Released as i32
+        );
+        assert!(store.command_state(&start_id).unwrap().unwrap().terminal);
+        assert!(
+            store
+                .command_state(&closure_stop.unwrap().command_id)
+                .unwrap()
+                .unwrap()
+                .terminal
+        );
     }
 
     #[tokio::test]
@@ -10602,6 +10704,61 @@ usage_source = "reader-open"
         manager.shutdown().await;
         thread.close().await.unwrap();
         assert_eq!(pending, Some(command));
+    }
+
+    #[tokio::test]
+    async fn g2_353_restored_start_loses_unwritten_proof_on_uncertain_retry() {
+        let (root, thread, manager, _relay) = catalog_environment().await;
+        let command = native_route_command(&Uuid::now_v7().to_string(), Uuid::now_v7(), 1);
+        let (admission, _) = g2_352_attached_start(&thread, &command, Uuid::now_v7(), false).await;
+        let checked = command.clone();
+        thread
+            .client()
+            .call(move |slot| {
+                let store = open(slot)?;
+                let Some(crate::store::NativeHandoffReservation::FirstStart(proof)) =
+                    store.reserve_native_handoff(&checked, admission)?
+                else {
+                    panic!("first dispatch reservation")
+                };
+                assert!(store.restore_unwritten_native_start(proof)?);
+                store.on_cj_ack(store.cj_cursor()?.last_seq)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        manager.shutdown().await;
+        thread.close().await.unwrap();
+
+        let directory = root.path().join("store");
+        let mut reopened = WorkerStore::open(&directory).unwrap();
+        assert!(reopened.native_start_preparation_only(&command));
+        let admission = reopened
+            .activate_native_go_local_opt_in(crate::store::NativeGoLocalOptInAuthorized::for_test())
+            .unwrap()
+            .admission()
+            .unwrap();
+        assert!(matches!(
+            reopened
+                .reserve_native_handoff(&command, admission)
+                .unwrap(),
+            Some(crate::store::NativeHandoffReservation::FirstStart(_))
+        ));
+        // Потеря процесса после начала выдачи лишает следующий процесс доказательства.
+        drop(reopened);
+        let mut after_loss = WorkerStore::open(&directory).unwrap();
+        assert!(!after_loss.native_start_preparation_only(&command));
+        let admission = after_loss
+            .activate_native_go_local_opt_in(crate::store::NativeGoLocalOptInAuthorized::for_test())
+            .unwrap()
+            .admission()
+            .unwrap();
+        assert!(matches!(
+            after_loss
+                .reserve_native_handoff(&command, admission)
+                .unwrap(),
+            Some(crate::store::NativeHandoffReservation::Existing)
+        ));
     }
 
     #[tokio::test]
