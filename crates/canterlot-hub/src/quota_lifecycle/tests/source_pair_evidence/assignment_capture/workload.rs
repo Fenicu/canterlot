@@ -463,3 +463,5 @@ async fn workload_cohort_upgrade_preserves_populated_counters(pool: PgPool) -> T
     );
     Ok(())
 }
+
+mod historical;
