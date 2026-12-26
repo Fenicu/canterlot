@@ -5738,6 +5738,8 @@ pub(crate) fn install_probe_test_actor(
 #[cfg(test)]
 mod tests {
     mod native_input_control;
+    #[cfg(feature = "test-seams")]
+    mod native_input_readiness;
     mod native_stop_relink;
 
     use super::*;

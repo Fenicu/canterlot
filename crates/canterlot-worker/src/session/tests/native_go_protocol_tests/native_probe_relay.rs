@@ -568,15 +568,21 @@ async fn send_delivery(hub: &mut support::ProtocolHub, delivery: GoNativeInputDe
 }
 
 async fn next_ipc(peer: &mut tokio::net::UnixStream) -> control_to_supervisor::Msg {
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        read_message::<ControlToSupervisor, _>(peer),
-    )
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let frame = read_message::<ControlToSupervisor, _>(peer)
+                .await
+                .unwrap()
+                .msg
+                .unwrap();
+            // Закреплённый журнал может запросить повтор при подключении Control.
+            if !matches!(frame, control_to_supervisor::Msg::ShipFrom(_)) {
+                break frame;
+            }
+        }
+    })
     .await
     .expect("IPC progress barrier")
-    .unwrap()
-    .msg
-    .unwrap()
 }
 
 async fn seed_attached_owner(
