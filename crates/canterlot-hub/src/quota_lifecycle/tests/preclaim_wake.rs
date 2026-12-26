@@ -250,3 +250,6 @@ async fn named_reclaimed_wake_keeps_charge_despite_stale_unsent_prefix() -> Test
     let pool = crate::testkit::db().await;
     named_preclaim_control(&pool, Boundary::Reclaimed, false).await
 }
+
+#[path = "claimed_wake.rs"]
+mod claimed_wake;
