@@ -4356,6 +4356,360 @@ async fn real_go_input_paid_pi_model_less_refusal_ignores_old_execution() -> Tes
     Ok(())
 }
 
+async fn real_pi_refusal_journal(
+    pool: &PgPool,
+    turn: &RealNamedDelivery,
+) -> ValueResult<JournalRecords> {
+    let mut batch = journal_records(vec![(1, real_opened(turn)), (2, real_accepted(turn))]);
+    assert_eq!(
+        apply_sj(pool, turn.machine, batch.clone()).await?,
+        IngestOutcome::Committed { up_to_seq: 2 }
+    );
+    batch.records = vec![JournalRecord {
+        seq: 3,
+        body: Some(RecordBody {
+            body: Some(Body::LimitReached(LimitReached {
+                execution_id: turn.execution.to_string(),
+                provider: "pi".into(),
+                window: LimitWindow::FiveHour as i32,
+                resets_at_ms: 0,
+                input_command_id: turn.command.to_string(),
+                account: "owner".into(),
+                model: String::new(),
+            })),
+        }),
+    }];
+    Ok(batch)
+}
+
+async fn assert_named_pi_manual_pause(
+    pool: &PgPool,
+    turn: &RealNamedDelivery,
+    model: &str,
+) -> TestResult {
+    let (pauses, event): (serde_json::Value, serde_json::Value) = sqlx::query_as(
+        "select pause_reasons, coalesce(
+             (select payload from events where conversation_id=$1 and kind='limit_reached'
+                order by scope_seq desc limit 1), '{}'::jsonb)
+           from queue_state where conversation_id=$1",
+    )
+    .bind(turn.conversation)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(
+        pauses,
+        serde_json::json!([{
+            "reason":"limit_reached", "provider":"opencode", "account":"go-pi",
+            "window":"five_hour", "model":model
+        }]),
+        "model-less paid Pi needs a single pause with no deadline"
+    );
+    assert_eq!(
+        event,
+        serde_json::json!({
+            "provider":"opencode", "window":"five_hour", "model":model, "resets_at":null
+        })
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn real_go_input_paid_pi_model_less_refusal_keeps_frozen_price() -> TestResult {
+    let pool = crate::testkit::db().await;
+    const MODEL: &str = "opencode-go/fixture-unpriced-free";
+    assert!(real_price_book().price_of(MODEL).is_none());
+    let turn = real_named_delivery(&pool, "pi", "go-pi", MODEL, GoPricing::Paid, &[MODEL]).await?;
+    let (pricing, billing): (String, String) = sqlx::query_as(
+        "select b.pricing,a.billing from go_command_bindings b
+           join quota_turn_assignments a on a.turn_id=b.command_id where b.command_id=$1",
+    )
+    .bind(turn.command)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!((pricing.as_str(), billing.as_str()), ("paid", "paid"));
+    assert_eq!(
+        apply_sj(
+            &pool,
+            turn.machine,
+            real_pi_refusal_journal(&pool, &turn).await?
+        )
+        .await?,
+        IngestOutcome::Committed { up_to_seq: 3 }
+    );
+    let (episodes, pending, free): (i64, bool, i64) = sqlx::query_as(
+        "select (select count(*) from quota_episodes
+                   where owner_id=$1 and subscription='opencode' and account='go-pi'
+                     and kind='quota' and state='active' and resets_at is null),
+                (select pending_refresh from go_usage_poll_state
+                   where owner_id=$1 and provider='opencode' and account='go-pi'),
+                (select count(*) from free_tier_exhaustions where machine_id=$2)",
+    )
+    .bind(turn.owner)
+    .bind(turn.machine)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        (episodes, pending, free),
+        (1, true, 0),
+        "the frozen paid assignment controls attribution"
+    );
+    assert_named_pi_manual_pause(&pool, &turn, MODEL).await
+}
+
+#[tokio::test]
+async fn real_go_input_paid_pi_model_less_refusal_ignores_newer_projection() -> TestResult {
+    let pool = crate::testkit::db().await;
+    let turn = real_named_delivery(
+        &pool,
+        "pi",
+        "go-pi",
+        REAL_PAID_MODEL,
+        GoPricing::Paid,
+        &[REAL_PAID_MODEL],
+    )
+    .await?;
+    let delayed_refusal = real_pi_refusal_journal(&pool, &turn).await?;
+    sqlx::query("update conversations set crunch_enabled=true where id=$1")
+        .bind(turn.conversation)
+        .execute(&pool)
+        .await?;
+    let start = Utc::now();
+    real_publish_snapshot(
+        &pool,
+        turn.owner,
+        turn.machine,
+        "go-pi",
+        [15, 20, 25],
+        [
+            start + Duration::hours(4),
+            start + Duration::days(6),
+            start + Duration::days(20),
+        ],
+        start,
+        start,
+        start,
+    )
+    .await?;
+    assert_eq!(
+        apply_sj(&pool, turn.machine, delayed_refusal).await?,
+        IngestOutcome::Committed { up_to_seq: 3 }
+    );
+    assert_named_pi_manual_pause(&pool, &turn, REAL_PAID_MODEL).await?;
+    let (holds, wakes, resume_pending): (i32, i64, bool) = sqlx::query_as(
+        "select jsonb_array_length(q.hold_reasons),
+                (select count(*) from scheduled_jobs where conversation_id=c.id and kind='wake'),
+                c.resume_pending from queue_state q join conversations c on c.id=q.conversation_id
+          where c.id=$1",
+    )
+    .bind(turn.conversation)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!((holds, wakes, resume_pending), (0, 0, false));
+    Ok(())
+}
+
+#[tokio::test]
+async fn real_go_input_paid_pi_model_less_refusal_preserves_shared_episode_and_blocks_wake()
+-> TestResult {
+    use crate::blocks::ExecutionRef;
+    use crate::model::PauseReason;
+    use crate::quota_store::{EpisodeKind, ensure_active_episode_in_tx};
+
+    let pool = crate::testkit::db().await;
+    let turn = real_named_delivery(
+        &pool,
+        "pi",
+        "go-pi",
+        REAL_PAID_MODEL,
+        GoPricing::Paid,
+        &[REAL_PAID_MODEL],
+    )
+    .await?;
+    let mut delayed_refusal = real_pi_refusal_journal(&pool, &turn).await?;
+    let now = millis(Utc::now());
+    let shared_reset = now + Duration::minutes(10);
+    let pair = QuotaPair::new("opencode", "go-pi")?;
+    let mut tx = crate::db::begin(&pool).await?;
+    let source_change = go_usage::set_poll_source_in_tx(
+        &mut tx,
+        turn.owner,
+        &pair.account,
+        PollSource {
+            machine_id: turn.machine,
+            profile_id: REAL_PROFILE,
+            binding_revision: Uuid::now_v7(),
+        },
+        now,
+    )
+    .await?;
+    assert!(source_change.changed);
+    assert!(matches!(
+        current_go_snapshot_in_tx(
+            &mut tx,
+            turn.owner,
+            &pair.account,
+            now,
+            StdDuration::from_secs(300)
+        )
+        .await?,
+        Err(SnapshotReject::SourceMismatch)
+    ));
+    let shared = ensure_active_episode_in_tx(
+        &mut tx,
+        turn.owner,
+        &pair,
+        EpisodeKind::Quota,
+        Window::FiveHour,
+        Some(shared_reset),
+        now,
+    )
+    .await?;
+    sqlx::query("update conversations set crunch_enabled=true where id=$1")
+        .bind(turn.conversation)
+        .execute(&mut *tx)
+        .await?;
+    crate::crunch::hold_quota_assigned_in_tx(
+        &mut tx,
+        turn.owner,
+        &ExecutionRef {
+            machine_id: turn.machine,
+            execution_id: turn.execution,
+            conversation_id: turn.conversation,
+        },
+        &pair.subscription,
+        &pair.account,
+        Window::FiveHour,
+        Some(shared_reset),
+        false,
+        false,
+        &LimitsConfig::default(),
+        now,
+        Uuid::now_v7(),
+        None,
+    )
+    .await?;
+    sqlx::query(
+        "update scheduled_jobs set payload=payload || jsonb_build_object('one_shot',true)
+          where conversation_id=$1 and kind='wake'",
+    )
+    .bind(turn.conversation)
+    .execute(&mut *tx)
+    .await?;
+    // Пауза с прежним сроком уже лежит в очереди наряду с одноразовым заданием.
+    let timed_pause = PauseReason::LimitReached {
+        provider: Some(pair.subscription.clone()),
+        account: pair.account.clone(),
+        window: Some("five_hour".into()),
+        resets_at: Some(shared_reset),
+        model: Some(REAL_PAID_MODEL.into()),
+        unmetered: false,
+    };
+    sqlx::query("update queue_state set pause_reasons=$2 where conversation_id=$1")
+        .bind(turn.conversation)
+        .bind(sqlx::types::Json(vec![timed_pause]))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let job = real_pending_wake_job(&pool, &turn).await?;
+    assert_eq!(job.payload["one_shot"], true);
+
+    assert_eq!(
+        apply_sj(&pool, turn.machine, delayed_refusal.clone()).await?,
+        IngestOutcome::Committed { up_to_seq: 3 }
+    );
+    let shared_after: (Uuid, Option<DateTime<Utc>>, Option<DateTime<Utc>>) = sqlx::query_as(
+        "select id,resets_at,last_refusal_at from quota_episodes
+          where owner_id=$1 and subscription='opencode' and account='go-pi'
+            and kind='quota' and window_kind='five_hour' and state='active'",
+    )
+    .bind(turn.owner)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        (shared_after.0, shared_after.1),
+        (shared.id, Some(shared_reset)),
+        "model-less Pi refusal must preserve the shared episode deadline"
+    );
+    assert!(shared_after.2.is_some());
+    assert_named_pi_manual_pause(&pool, &turn, REAL_PAID_MODEL).await?;
+    assert_eq!(
+        real_pending_wake_job(&pool, &turn).await?.payload,
+        job.payload
+    );
+
+    delayed_refusal.records = journal_records(vec![(4, real_finished(&turn))]).records;
+    assert_eq!(
+        apply_sj(&pool, turn.machine, delayed_refusal).await?,
+        IngestOutcome::Committed { up_to_seq: 4 }
+    );
+    let proof_at = job.run_at + Duration::minutes(1);
+    real_publish_snapshot(
+        &pool,
+        turn.owner,
+        turn.machine,
+        "go-pi",
+        [10, 15, 20],
+        [
+            proof_at + Duration::hours(4),
+            proof_at + Duration::days(6),
+            proof_at + Duration::days(20),
+        ],
+        proof_at,
+        proof_at,
+        proof_at,
+    )
+    .await?;
+    let mut tx = crate::db::begin(&pool).await?;
+    assert_eq!(
+        check_named_go_reset_in_tx(
+            &mut tx,
+            turn.owner,
+            &pair.subscription,
+            &pair.account,
+            Window::FiveHour,
+            shared_reset,
+            proof_at,
+        )
+        .await?,
+        NamedResetCheck::Verified
+    );
+    let active_inputs: i64 = sqlx::query_scalar(
+        "select count(*) from inputs where conversation_id=$1
+           and state in ('queued','dispatched','on_machine','transmitting','acceptance_unconfirmed')",
+    )
+    .bind(turn.conversation)
+    .fetch_one(&mut *tx)
+    .await?;
+    assert_eq!(
+        active_inputs, 0,
+        "an owner input must not mask automatic continuation"
+    );
+    let outcome = crate::crunch::handle_wake_in_tx_with_named_context(
+        &mut tx,
+        &job,
+        &LimitsConfig::default(),
+        proof_at,
+        Uuid::now_v7(),
+        Some(&real_named_context()),
+    )
+    .await?;
+    assert!(matches!(
+        outcome,
+        crate::crunch::JobOutcome::Done(result)
+            if result["skipped"] == "paused" && result["input_id"].is_null()
+    ));
+    tx.commit().await?;
+    assert_named_pi_manual_pause(&pool, &turn, REAL_PAID_MODEL).await?;
+    let continuations: i64 = sqlx::query_scalar(
+        "select count(*) from inputs where conversation_id=$1 and idempotency_key like 'wake:%'",
+    )
+    .bind(turn.conversation)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(continuations, 0);
+    Ok(())
+}
+
 #[tokio::test]
 async fn real_go_input_pi_ambiguous_refusal_and_pi_only_offering() -> TestResult {
     let pool = crate::testkit::db().await;
