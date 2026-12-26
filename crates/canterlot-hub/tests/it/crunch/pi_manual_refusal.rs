@@ -47,7 +47,9 @@ impl RefusalState {
 impl Pi {
     async fn new(pool: PgPool, model: &str, crunch: bool) -> Self {
         let seed = testkit::seed(&pool).await;
-        sqlx::query("update machines set availability='available' where id=$1")
+        sqlx::query(
+            "update machines set availability='available',capabilities=array['pilot_v1'] where id=$1",
+        )
             .bind(seed.machine_id)
             .execute(&pool)
             .await
@@ -58,9 +60,9 @@ impl Pi {
         ]);
         // Каталог OpenCode и запуск Pi используют общую метку, но разные входы.
         sqlx::query(
-            "insert into machine_harnesses(machine_id,harness,provider,title,account,models)
-             values($1,'pi','pi','Synthetic Pi','owner',$2),
-                   ($1,'opencode','opencode','Synthetic OpenCode','owner',$3)",
+            "insert into machine_harnesses(machine_id,harness,provider,title,account,models,settings_midsession)
+             values($1,'pi','pi','Synthetic Pi','owner',$2,true),
+                   ($1,'opencode','opencode','Synthetic OpenCode','owner',$3,true)",
         )
         .bind(seed.machine_id)
         .bind(&models)
@@ -291,7 +293,7 @@ impl Pi {
     }
 
     async fn change_model(&self, model: &str) {
-        conversations::change_settings(
+        let settings = conversations::change_settings(
             &self.pool,
             self.seed.owner_id,
             self.id(),
@@ -306,6 +308,7 @@ impl Pi {
         )
         .await
         .unwrap();
+        assert_eq!(settings.pending["model"], model);
     }
 
     async fn continue_and_claim(&self, input: Uuid) {
@@ -346,7 +349,7 @@ async fn unmatched_kimi_deadline_stays_manual_after_poll_and_due_wake() {
     let final_state = pi.state().await;
     assert!(
         refused.manual_only() && measured.manual_only() && final_state.manual_only(),
-        "unknown Kimi deadline must stay manual; prior={prior:?}; refusal={refused:?};          later measurement={measured:?}; tick={tick:?}; final={final_state:?}"
+        "unknown Kimi deadline must stay manual; prior={prior:?}; refusal={refused:?}; later measurement={measured:?}; tick={tick:?}; final={final_state:?}"
     );
     let next = pi.submit("next", due).await;
     assert!(matches!(pi.dispatch().await, DispatchOutcome::Blocked(_)));
@@ -374,7 +377,7 @@ async fn unmatched_kimi_deadline_rejects_one_shot_after_poll() {
     let final_state = pi.state().await;
     assert!(
         matches!(arm, Err(crunch::CrunchError::InvalidState)) && final_state.manual_only(),
-        "later measurement must not authorize one-shot; refusal={refused:?};          later measurement={measured:?}; arm={arm:?}; final={final_state:?}"
+        "later measurement must not authorize one-shot; refusal={refused:?}; later measurement={measured:?}; arm={arm:?}; final={final_state:?}"
     );
 }
 
@@ -392,7 +395,7 @@ async fn same_label_opencode_deadline_cannot_time_independent_pi_go_refusal() {
     let refused = pi.state().await;
     assert!(
         refused.manual_only(),
-        "independent Pi Go needs Continue despite matching OpenCode label;          foreign reset={reset}; prior={prior:?}; refusal={refused:?}"
+        "independent Pi Go needs Continue despite matching OpenCode label; foreign reset={reset}; prior={prior:?}; refusal={refused:?}"
     );
 }
 
@@ -425,6 +428,7 @@ async fn settings_keep_manual_stop(pool: PgPool, switch_back: bool) {
         now + secs(10),
     )
     .await;
+    let measured = pi.state().await;
     pi.change_model(GO).await;
     let switched = pi.state().await;
     if switch_back {
@@ -439,7 +443,7 @@ async fn settings_keep_manual_stop(pool: PgPool, switch_back: bool) {
     };
     assert!(
         matches!(outcome, DispatchOutcome::Blocked(_)) && before_dispatch.manual_only(),
-        "settings must preserve manual stop; switch_back={switch_back}; refusal={refused:?};          Go={switched:?}; before dispatch={before_dispatch:?};          dispatch={outcome:?}; claimed={claimed:?}"
+        "settings must preserve manual stop; switch_back={switch_back}; refusal={refused:?}; measured={measured:?}; Go={switched:?}; before dispatch={before_dispatch:?}; dispatch={outcome:?}; claimed={claimed:?}"
     );
     pi.continue_and_claim(queued).await;
 }
