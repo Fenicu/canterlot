@@ -189,3 +189,49 @@ it("revalidates after a same-name snapshot and ignores a pending read from befor
   expectActivity();
   expect(scoped.mock.calls.filter(([account]) => account === primary)).toHaveLength(2);
 });
+
+it("discards a removed pair's pending reply and fetches fresh history when it is offered again", async () => {
+  const { list, scoped, reload } = await show();
+  const old = Promise.withResolvers<Reply>();
+  scoped.mockReturnValueOnce(old.promise);
+  invalidate(list, "2");
+  await settle();
+  expect(scoped).toHaveBeenCalledExactlyOnceWith(primary);
+  const oldSignal = history.mock.calls.at(-1)?.[1]?.signal;
+  expect(oldSignal?.aborted).toBe(false);
+  event(list, "limits_providers_changed", { providers: [provider], accounts: [row(secondary)] }, "3");
+  expect(oldSignal?.aborted).toBe(true);
+  flushSync();
+  expect(chart(primary)).toBeUndefined();
+  expect(chart(secondary)).toContain("60%");
+
+  scoped.mockResolvedValueOnce(reply([curve(primary, 700)]));
+  event(list, "limits_providers_changed", { providers: [provider], accounts: [row(primary), row(secondary)] }, "4");
+  await settle();
+  expect(chart(primary)).toContain("30%");
+  old.resolve(reply([curve(primary, 200)]));
+  await settle();
+  expect(chart(primary)).toContain("30%");
+  expect(chart(secondary)).toContain("60%");
+  expectActivity();
+
+  reload.mockRejectedValueOnce(new Error("synthetic current-row failure"));
+  invalidate(list, "5");
+  await settle();
+  expect(chart(primary)).toBeUndefined();
+  expect(scoped).toHaveBeenCalledTimes(2);
+
+  const pending = Promise.withResolvers<Reply>();
+  scoped.mockReturnValueOnce(pending.promise);
+  invalidate(list, "6");
+  await settle();
+  const pendingSignal = history.mock.calls.at(-1)?.[1]?.signal;
+  expect(pendingSignal?.aborted).toBe(false);
+  await unmount(screen!);
+  screen = undefined;
+  expect(pendingSignal?.aborted).toBe(true);
+  pending.resolve(reply([curve(primary, 200)]));
+  invalidate(list, "7");
+  await settle();
+  expect(scoped).toHaveBeenCalledTimes(3);
+});
