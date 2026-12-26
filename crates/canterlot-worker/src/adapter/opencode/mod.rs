@@ -735,6 +735,14 @@ impl Drop for Lookup {
     }
 }
 
+struct PendingCompaction {
+    session: String,
+    id: String,
+    command_anchor: Option<Uuid>,
+    /// Проекция дополняет живой поток только пока его состояние не ушло вперёд.
+    projection_effects_current: bool,
+}
+
 /// Чтение строки сжатия не должно задерживать поток и учёт токенов.
 struct CompactLookup {
     task: tokio::task::JoinHandle<Result<(), RunFailure>>,
@@ -1062,7 +1070,7 @@ pub struct OpenCodeAdapter {
     /// Отказы подряд: повтор предлагает сжатие.
     stuck: failure::StuckWatch,
     /// Сообщение ручного сжатия, чей итог ждёт супервизор.
-    compaction: Option<String>,
+    compaction: Option<PendingCompaction>,
     compact_lookup: Option<CompactLookup>,
     version: Option<CliVersion>,
     /// Момент, после которого хвост потока больше не ждём.
@@ -2538,6 +2546,10 @@ impl OpenCodeAdapter {
             // другой отказ (связь, вход, тело, правила) перефорк не разрешает.
             (Some(native), Some(fork)) => match self.resume_session(spec, native).await? {
                 Some(id) => (id, false),
+                // У принятого сжатия своя сессия; в форке его итог искать нельзя.
+                None if self.compaction.is_some() => {
+                    return Err(AdapterError::StartFailed("resume_failed"));
+                }
                 None => (self.fork_session(spec, &fork.parent_native_id).await?, true),
             },
             (Some(native), None) => match self.resume_session(spec, native).await? {
@@ -2602,6 +2614,8 @@ impl OpenCodeAdapter {
         } else if self.native_go.is_some() {
             self.go_profile_config_dir = Some(self.exec_dir.join("opencode-native-instructions"));
         }
+        // Перезапуск отменил чтение через прежний клиент; очередь сервера не менялась.
+        self.start_compact_lookup();
         Ok(fresh_fork)
     }
 
@@ -3355,15 +3369,32 @@ impl OpenCodeAdapter {
         follow
     }
 
+    fn pending_compaction(&self) -> Option<&PendingCompaction> {
+        self.compaction
+            .as_ref()
+            .filter(|pending| pending.session == self.session)
+    }
+
+    fn invalidate_compaction_projection_effects(&mut self) {
+        if let Some(pending) = self.compaction.as_mut() {
+            pending.projection_effects_current = false;
+        }
+    }
+
     fn observe_compaction_end(&mut self, failed: Option<&RunFailure>) {
-        self.overflowed |= failed.is_some_and(|failure| failure.overflow);
         if failed.is_none() {
             self.stuck.reset();
+            self.invalidate_compaction_projection_effects();
+        } else if failed.is_some_and(|failure| failure.overflow) {
+            self.overflowed = true;
+            self.invalidate_compaction_projection_effects();
         }
     }
 
     fn finish_compaction(&mut self, failed: Option<RunFailure>) {
-        self.compaction = None;
+        let Some(pending) = self.compaction.take() else {
+            return;
+        };
         self.compact_lookup = None;
         // Период сжатия кончается успешным терминалом: блока ошибки хода не будет, а отмена
         // владельцем ошибкой не считается.
@@ -3371,7 +3402,7 @@ impl OpenCodeAdapter {
             .as_ref()
             .filter(|failure| failure.kind != ABORTED && !failure.message.is_empty())
         {
-            self.error_block(failure, self.delivery.adopted.or(self.delivery.last));
+            self.error_block(failure, pending.command_anchor);
         }
         self.events.push_back(AdapterEvent::Compacted {
             ok: failed.is_none(),
@@ -3380,32 +3411,36 @@ impl OpenCodeAdapter {
 
     // Итог ручного сжатия мог выпасть в разрыв: сообщение сжатия лежит в проекции.
     fn settle_compaction(&mut self, snapshot: &Snapshot) {
-        let Some(id) = self.compaction.as_deref() else {
+        let Some(pending) = self.pending_compaction() else {
             return;
         };
         let result = snapshot
             .messages
             .iter()
-            .find_map(|message| compact_result(message, id));
+            .find_map(|message| compact_result(message, &pending.id));
         self.apply_compact_result(result);
     }
 
     fn apply_compact_result(&mut self, result: Option<Result<(), RunFailure>>) {
-        if let Some(result) = result {
-            let failed = result.err();
+        let (Some(result), Some(pending)) = (result, self.pending_compaction()) else {
+            return;
+        };
+        let failed = result.err();
+        if pending.projection_effects_current && !self.turn_running() {
             self.observe_compaction_end(failed.as_ref());
-            self.finish_compaction(failed);
         }
+        self.finish_compaction(failed);
     }
 
     fn start_compact_lookup(&mut self) {
-        let (Some(id), Some(http), None) = (&self.compaction, &self.http, &self.compact_lookup)
+        let (Some(pending), Some(http), None) =
+            (self.pending_compaction(), &self.http, &self.compact_lookup)
         else {
             return;
         };
-        let id = id.clone();
+        let id = pending.id.clone();
+        let path = format!("/api/session/{}/message/{id}", pending.session);
         let http = http.clone();
-        let path = format!("/api/session/{}/message/{id}", self.session);
         let task = tokio::spawn(async move {
             let mut delays = RECONNECT_DELAYS.into_iter();
             loop {
@@ -3443,6 +3478,8 @@ impl OpenCodeAdapter {
             self.schedule_db_resume(command, failure.clone());
             return;
         }
+        // Исход периода уже меняет историю отказов и снимает признак переполнения.
+        self.invalidate_compaction_projection_effects();
         let follow = self.judge(&outcome);
         let Some(command) = command else {
             // Запуск без единой команды: приписать некому, блоков хода нет.
@@ -3823,9 +3860,9 @@ impl OpenCodeAdapter {
                 input_id,
             } => {
                 self.observe_compaction_end(failed.as_ref());
-                if manual && let Some(pending) = self.compaction.as_deref() {
+                if manual && let Some(pending) = self.pending_compaction() {
                     match input_id.as_deref() {
-                        Some(id) if id == pending => self.finish_compaction(failed),
+                        Some(id) if id == pending.id => self.finish_compaction(failed),
                         None => self.start_compact_lookup(),
                         Some(_) => {}
                     }
@@ -5365,7 +5402,12 @@ impl Adapter for OpenCodeAdapter {
         };
         match posted {
             Ok(reply) if input::accepted_id(&reply) == Some(id.as_str()) => {
-                self.compaction = Some(id);
+                self.compaction = Some(PendingCompaction {
+                    session: self.session.clone(),
+                    id,
+                    command_anchor: self.delivery.last,
+                    projection_effects_current: true,
+                });
                 CompactOutcome::Accepted
             }
             _ => CompactOutcome::Failed,
@@ -5432,7 +5474,12 @@ mod tests {
         );
         adapter.session = "ses_test".into();
         adapter.translator = Some(Translator::new("ses_test", HashMap::new()));
-        adapter.compaction = Some("msg_a".into());
+        adapter.compaction = Some(PendingCompaction {
+            session: adapter.session.clone(),
+            id: "msg_a".into(),
+            command_anchor: None,
+            projection_effects_current: true,
+        });
         adapter
     }
 
@@ -5477,7 +5524,12 @@ mod tests {
                 }),
             );
             if id == "msg_b" {
-                assert_eq!(adapter.compaction.as_deref(), Some("msg_a"));
+                assert_eq!(
+                    adapter
+                        .pending_compaction()
+                        .map(|pending| pending.id.as_str()),
+                    Some("msg_a")
+                );
                 assert!(compact_results(&adapter).is_empty());
                 assert!(adapter.events.iter().any(|event| matches!(
                     event,
@@ -5503,7 +5555,12 @@ mod tests {
             json!({"sessionID": "ses_other", "reason": "manual", "inputID": "msg_a"}),
         ] {
             compaction_event(&mut adapter, "session.compaction.ended", data);
-            assert_eq!(adapter.compaction.as_deref(), Some("msg_a"));
+            assert_eq!(
+                adapter
+                    .pending_compaction()
+                    .map(|pending| pending.id.as_str()),
+                Some("msg_a")
+            );
             assert!(compact_results(&adapter).is_empty());
         }
         adapter.on_stream(Some(StreamItem::Event(json!({
@@ -5558,7 +5615,12 @@ mod tests {
                 "tokens": {"input": 70, "output": 15}
             }),
         );
-        assert_eq!(adapter.compaction.as_deref(), Some("msg_a"));
+        assert_eq!(
+            adapter
+                .pending_compaction()
+                .map(|pending| pending.id.as_str()),
+            Some("msg_a")
+        );
         assert!(compact_results(&adapter).is_empty());
         assert!(adapter.events.iter().any(|event| matches!(
             event,
@@ -5625,6 +5687,39 @@ mod tests {
         adapter.apply_compact_result(Some(Ok(())));
         assert_eq!(compact_results(&adapter), [true]);
         assert!(!adapter.stuck.on_failure(&failure));
+    }
+
+    #[test]
+    fn g2_397_compaction_projection_cannot_settle_across_sessions() {
+        let root = tempfile::tempdir().unwrap();
+        let mut adapter = pending_compaction(root.path());
+        adapter.session = "ses_other".into();
+        adapter.settle_compaction(&compact_snapshot(vec![json!({
+            "id": "msg_a", "type": "compaction", "reason": "manual", "status": "completed"
+        })]));
+        adapter.apply_compact_result(Some(Ok(())));
+        assert!(compact_results(&adapter).is_empty());
+        assert_eq!(adapter.compaction.unwrap().session, "ses_test");
+    }
+
+    #[test]
+    fn g2_397_projection_does_not_repeat_an_observed_compaction_effect() {
+        let root = tempfile::tempdir().unwrap();
+        let mut adapter = pending_compaction(root.path());
+        compaction_event(
+            &mut adapter,
+            "session.compaction.ended",
+            json!({
+                "sessionID": "ses_test", "reason": "manual"
+            }),
+        );
+        let newer = RunFailure::from_error(Some(&json!({
+            "type": "provider.invalid-request", "message": "Same refusal"
+        })));
+        assert!(!adapter.stuck.on_failure(&newer));
+        adapter.apply_compact_result(Some(Ok(())));
+        assert_eq!(compact_results(&adapter), [true]);
+        assert!(adapter.stuck.on_failure(&newer));
     }
 
     fn seen(providers: &[&str]) -> BTreeSet<(String, String)> {
