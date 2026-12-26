@@ -1,5 +1,7 @@
 //! «Продолжить при сбросе»: одноразовое продолжение по паузе лимита без «кранча».
 use crate::support::task7 as support;
+#[path = "resume_at_reset/stop_before_claim.rs"]
+mod stop_before_claim;
 
 use axum::http::Method;
 use canterlot_hub::{
