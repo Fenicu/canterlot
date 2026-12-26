@@ -995,6 +995,91 @@ mod new_operation {
     }
 
     #[tokio::test]
+    async fn free_converted_carryover_is_scoped_to_the_exact_model_provider() {
+        let pool = testkit::db().await;
+        let f = Fixture::new(pool).await;
+        let receipt = f.approve(MAIN.0).await;
+        let mut binding = active_binding(&f, &receipt).await;
+        binding.pricing = pb::GoPricing::Free as i32;
+        activate(&f).await;
+        let registry = free_price_registry(&f);
+        let scope = f.scope();
+        let now = f.now().await;
+        let mut tx = f.pool.begin().await.unwrap();
+        sqlx::query("update quota_pair_lifecycle set origin='converted'")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(
+            "insert into quota_pair_legacy_scopes(owner_id,provider,account,machine_id,harness)
+             values($1,'opencode',$2,$3,'opencode')",
+        )
+        .bind(scope.owner)
+        .bind(MAIN.1)
+        .bind(scope.machine)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        canterlot_hub::free_tier::record_in_tx(
+            &mut tx,
+            scope.machine,
+            "opencode",
+            "opencode/deepseek-v4.1-flash-free",
+            None,
+            now,
+        )
+        .await
+        .unwrap();
+        let copied = canterlot_hub::free_tier::carry_over_legacy_to_account_in_tx(
+            &mut tx,
+            scope.machine,
+            "opencode",
+            "opencode",
+            MAIN.1,
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(copied, 1, "control: converted pair has a carried v1 row");
+        let v1_facts = quota_lifecycle::named_pair_free_block_facts_in_tx(
+            &mut tx,
+            scope.owner,
+            scope.machine,
+            "opencode",
+            "opencode",
+            MAIN.1,
+            now,
+        )
+        .await
+        .unwrap();
+        assert!(v1_facts.blocked, "v1 still sees its own model provider");
+
+        let unrelated = check(&registry, scope, &mut tx, &binding).await;
+        canterlot_hub::free_tier::record_in_tx(
+            &mut tx,
+            scope.machine,
+            "opencode",
+            MODEL_SECOND,
+            None,
+            now,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                check(&registry, scope, &mut tx, &binding).await,
+                Decision::Denied(Denial::FreeBlocked(facts)) if facts.blocked && !facts.ambiguous_legacy
+            ),
+            "control: matching Go model provider must block through the legacy mapping"
+        );
+        assert!(
+            matches!(unrelated, Decision::Free(_)),
+            "carried exhaustion of a different model provider must not block native Go"
+        );
+        tx.rollback().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn paid_refuses_reserve_hard_hold_and_stale_measurement() {
         let pool = testkit::db().await;
         let (f, paid) = named_fixture(pool).await;
