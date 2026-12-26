@@ -681,6 +681,19 @@ describe("метки ручной паузы в очереди чата", () => 
     expect(store.queue.manual_pi_pauses).toBeUndefined();
     expect(resetCards(store)).toHaveLength(1);
   });
+
+  it.each([
+    ["переставились", [timedGo, paidGo]],
+    ["изменились", [{ ...paidGo, model: "opencode-go/other" }, timedGo]],
+  ] as const)("частичное событие убирает метку, если причины %s", (_change, pause_reasons) => {
+    const store = chat();
+    queueEvent(store, "queue_state_changed", {
+      ...manualQueueState, pause_reasons: [paidGo, timedGo], manual_pi_pauses: [reasonMarker],
+    }, "1");
+    queueEvent(store, "queue_resumed", { pause_reasons }, "2");
+    expect(store.queue.manual_pi_pauses).toBeUndefined();
+    expect(store.queue.pause_reasons).toEqual(pause_reasons);
+  });
 });
 
 describe("кнопки карточек ручной паузы", () => {
@@ -748,6 +761,36 @@ describe("кнопки карточек ручной паузы", () => {
     await vi.waitFor(() => expect(fetch).toHaveBeenCalledExactlyOnceWith(
       `/api/v1/conversations/${store.id}/auto-resume`, expect.objectContaining({ method: "POST" }),
     ));
+  });
+
+  it.each([
+    { name: "старый Pi", pause_reasons: [legacyPi], markers: [conversationMarker], armCount: 0 },
+    {
+      name: "именная подписка Go", pause_reasons: [paidGo, timedGo, paidGo],
+      markers: [reasonMarker, { ...reasonMarker, index: 2 }], armCount: 1,
+    },
+  ])("повтор очереди: сохраняет метки и кнопки после пробуждения ($name)", ({
+    pause_reasons, markers, armCount,
+  }) => {
+    const store = chat();
+    const hold_reasons: QueueView["hold_reasons"] = [{ reason: "execution_starting" }];
+    queueEvent(store, "queue_state_changed", {
+      ...manualQueueState, pause_reasons, hold_reasons, manual_pi_pauses: markers,
+    }, "1");
+    queueEvent(store, "execution_state_changed", { state: "created" }, "2");
+    render(store);
+    const availableArm = () => buttons("Продолжить при сбросе").map(
+      (button) => button.closest("section")?.getAttribute("aria-label"),
+    );
+    const before = availableArm();
+    expect(before).toHaveLength(armCount);
+    if (armCount) expect(before[0]).toContain("go-c");
+
+    queueEvent(store, "queue_resumed", { pause_reasons: pause_reasons.map((reason) => ({ ...reason })) }, "3");
+    flushSync();
+    expect(availableArm()).toEqual(before);
+    expect(store.queue.manual_pi_pauses).toEqual(markers);
+    expect(store.queue.hold_reasons).toEqual(hold_reasons);
   });
 
   it.each([
