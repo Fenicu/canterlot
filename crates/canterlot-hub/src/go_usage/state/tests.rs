@@ -1679,7 +1679,8 @@ async fn provenance_migration_seals_legacy_attempts_and_rejects_downgrade(
         .bind(mixed)
         .execute(&pool)
         .await?;
-    crate::db::MIGRATOR.run(&pool).await?;
+    let exclusion_schema = through(218);
+    exclusion_schema.run(&pool).await?;
     let preserved: Uuid =
         sqlx::query_scalar("select command_id from go_native_reservations where execution_id=$1")
             .bind(execution)
@@ -1701,6 +1702,25 @@ async fn provenance_migration_seals_legacy_attempts_and_rejects_downgrade(
     assert!(matches!(
         old.run(&pool).await,
         Err(sqlx::migrate::MigrateError::VersionMissing(_))
+    ));
+    through(219).run(&pool).await?;
+    let (preserved, proven): (Uuid, bool) = sqlx::query_as(
+        "select command_id, authority_actor is not null or authority_initiator is not null
+                            or authority_origin is not null or authority_selection is not null
+                            or authority_grant_id is not null
+           from go_native_reservations where execution_id=$1",
+    )
+    .bind(execution)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!((preserved, proven), (anchor, false));
+    assert_eq!(
+        crate::db::schema_newer_than(&pool, &exclusion_schema).await?,
+        Some(crate::db::SchemaNewer { from: 219, to: 218 })
+    );
+    assert!(matches!(
+        exclusion_schema.run(&pool).await,
+        Err(sqlx::migrate::MigrateError::VersionMissing(219))
     ));
     let (floor, provenance_attempt): (i64, Option<i64>) = sqlx::query_as(
         "select l.activation_attempt_floor, p.attempt_provenance_attempt

@@ -19,6 +19,7 @@ use uuid::Uuid;
 use crate::go_declarations::{self, NativeCatalogCandidate, SourceState};
 use crate::session::{EffectiveNativeSource, Registry};
 
+pub(crate) mod authority;
 mod eligibility;
 pub use eligibility::{
     NewOperationDecision, NewOperationDenial, PaidOperationFacts, check_new_operation_in_tx,
