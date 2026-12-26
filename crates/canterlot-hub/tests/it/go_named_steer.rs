@@ -822,10 +822,7 @@ async fn only_current_named_poll_retires_first_paid_completion() -> TestResult {
         (1, 1)
     );
 
-    let now = sqlx::query_scalar("select clock_timestamp()")
-        .fetch_one(&f.pool)
-        .await?;
-    f.publish_snapshot_started_at(now).await?;
+    f.publish_snapshot().await?;
     let mut tx = f.pool.begin().await?;
     go_usage::lock_poll_pair_in_tx(&mut tx, f.owner, ACC_A).await?;
     let current = go_usage::load_latest_snapshot_in_tx(&mut tx, f.owner, ACC_A)
