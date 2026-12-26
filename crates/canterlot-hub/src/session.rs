@@ -5288,6 +5288,12 @@ mod tests {
             (lease, commands, scope)
         }
 
+        fn attach_data(self, registry: &Registry) -> DataLease {
+            registry
+                .attach_data(self.machine, self.connection, b"fixture")
+                .unwrap()
+        }
+
         fn frame(self) -> ControlDown {
             use canterlot_proto::worker::v1::{
                 Command, GoNativeCompact, GoNativeExecutionBinding, GoPricing, command,
@@ -5343,8 +5349,10 @@ mod tests {
         let registry = Registry::new(HubTimers::default());
         let scope = NativeDeliveryFixture::new();
         let (old, mut old_commands, stale) = scope.connect(&registry).await;
+        let _old_data = scope.attach_data(&registry);
         registry.revoke(scope.machine, scope.connection);
         let (current, mut current_commands, fresh) = scope.connect(&registry).await;
+        let _current_data = scope.attach_data(&registry);
         assert_ne!(old.key, current.key);
         assert_eq!(old.connection_id, current.connection_id);
 
@@ -5381,6 +5389,7 @@ mod tests {
         let registry = Registry::new(HubTimers::default());
         let scope = NativeDeliveryFixture::new();
         let (_current, mut commands, fresh) = scope.connect(&registry).await;
+        let _data = scope.attach_data(&registry);
         let ordinary = ControlDown {
             msg: Some(control_down::Msg::Command(Command {
                 kind: Some(command::Kind::Interrupt(Default::default())),
@@ -5416,6 +5425,7 @@ mod tests {
         let registry = Registry::new(HubTimers::default());
         let fixture = NativeDeliveryFixture::new();
         let (_lease, mut commands, stale) = fixture.connect(&registry).await;
+        let _data = fixture.attach_data(&registry);
         let frame = fixture.frame();
         let token = registry
             .begin_report_apply(stale.machine, stale.connection)
@@ -5480,6 +5490,7 @@ mod tests {
         let registry = Registry::new(HubTimers::default());
         let fixture = NativeDeliveryFixture::new();
         let (lease, mut commands, scope) = fixture.connect(&registry).await;
+        let _data = fixture.attach_data(&registry);
         let frame = fixture.frame();
 
         assert_eq!(
@@ -5573,6 +5584,7 @@ mod tests {
         let registry = Registry::new(HubTimers::default());
         let fixture = NativeDeliveryFixture::new();
         let (lease, mut commands, scope) = fixture.connect(&registry).await;
+        let _data = fixture.attach_data(&registry);
         let frame = fixture.frame();
 
         let mut capabilities = native_caps();
@@ -5604,6 +5616,60 @@ mod tests {
             Ok(())
         );
         assert_eq!(commands.try_recv(), Ok(frame));
+    }
+
+    #[tokio::test]
+    async fn native_delivery_requires_available_data_at_enqueue() {
+        use NativeCommandEnqueueError::StaleScope;
+
+        let registry = Registry::new(HubTimers::default());
+        let fixture = NativeDeliveryFixture::new();
+        let (_lease, mut commands, scope) = fixture.connect(&registry).await;
+        let frame = fixture.frame();
+        let catalog = || {
+            registry
+                .native_catalog_snapshot(
+                    scope.owner,
+                    scope.machine,
+                    scope.connection,
+                    scope.restore,
+                )
+                .unwrap()
+        };
+
+        assert_eq!(registry.availability(scope.machine), Availability::Degraded);
+        assert_eq!(catalog().report_generation, scope.report_generation);
+        assert_eq!(
+            enqueue_native_for_test(&registry, scope, frame.clone()),
+            Err(StaleScope),
+            "live Control without Data admitted a fresh native command"
+        );
+        assert_eq!(commands.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+
+        let data = fixture.attach_data(&registry);
+        assert_eq!(
+            registry.availability(scope.machine),
+            Availability::Available
+        );
+        let before = catalog();
+        assert_eq!(before.incarnation, scope.incarnation);
+        assert_eq!(before.report_generation, scope.report_generation);
+        assert_eq!(
+            enqueue_native_for_test(&registry, scope, frame.clone()),
+            Ok(())
+        );
+        assert_eq!(commands.try_recv(), Ok(frame.clone()));
+
+        drop(data);
+        assert_eq!(registry.availability(scope.machine), Availability::Degraded);
+        let detached = catalog();
+        assert_eq!(detached.incarnation, before.incarnation);
+        assert_eq!(detached.report_generation, before.report_generation);
+        assert_eq!(
+            enqueue_native_for_test(&registry, scope, frame),
+            Err(StaleScope)
+        );
+        assert_eq!(commands.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     }
 
     #[tokio::test]
