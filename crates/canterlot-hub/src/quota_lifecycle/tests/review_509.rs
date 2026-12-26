@@ -152,10 +152,16 @@ async fn workload(pool: &PgPool, wake: &ClaimedWake) -> ValueResult<quota_turns:
 }
 
 async fn submit_owner(pool: &PgPool, wake: &ClaimedWake) -> ValueResult<Uuid> {
-    let turn = &wake.wake.turn;
+    owner_after_wake(pool, &wake.wake.turn, &wake.context).await
+}
+async fn owner_after_wake(
+    pool: &PgPool,
+    turn: &RealNamedDelivery,
+    context: &go_named::NamedValidationContext,
+) -> ValueResult<Uuid> {
     let mut tx = crate::db::begin(pool).await?;
     let (choice, policy) =
-        go_named::continuation_choice_in_tx(&mut tx, turn.owner, turn.conversation, &wake.context)
+        go_named::continuation_choice_in_tx(&mut tx, turn.owner, turn.conversation, context)
             .await?;
     let now = Utc::now();
     let submitted = go_named::submit_input_in_tx(
@@ -173,7 +179,7 @@ async fn submit_owner(pool: &PgPool, wake: &ClaimedWake) -> ValueResult<Uuid> {
         },
         &choice,
         now,
-        &wake.context.clone().with_turn(policy),
+        &context.clone().with_turn(policy),
     )
     .await?;
     tx.commit().await?;
@@ -449,20 +455,7 @@ async fn named_reclaimed_wake_keeps_charge_when_accepted_after_interrupt() -> Te
 
 async fn auto_wake(pool: &PgPool) -> ValueResult<ClaimedWake> {
     let wake = real_refused_wake(pool).await?;
-    // Исходный ход фикстуры явный. Продолжение должно унаследовать Авто.
-    sqlx::query(
-        "insert into go_account_permissions(owner_id,provider,account,auto_enabled)
-        values ($1,'opencode','go-primary',true) on conflict(owner_id,provider,account)
-        do update set auto_enabled=true",
-    )
-    .bind(wake.turn.owner)
-    .execute(pool)
-    .await?;
-    sqlx::query("update go_command_policies set intent='auto' where command_id=$1")
-        .bind(wake.turn.command)
-        .execute(pool)
-        .await?;
-    let (lease, context) = fire_named_wake_with_policy(pool, &wake).await?;
+    let (lease, context) = fire_auto(pool, &wake).await?;
     let result = ClaimedWake::dispatch(pool, wake.turn.conversation, &context).await?;
     let DispatchOutcome::Dispatched {
         command_id,
@@ -590,3 +583,26 @@ async fn auto_wake_withdrawal_refusal_then_revocation_before_next_claim() -> Tes
     }
     Ok(())
 }
+
+async fn fire_auto(
+    pool: &PgPool,
+    wake: &RealRefusedWake,
+) -> ValueResult<(crate::session::TestLease, go_named::NamedValidationContext)> {
+    // Исходный ход фикстуры явный. Продолжение должно унаследовать Авто.
+    sqlx::query(
+        "insert into go_account_permissions(owner_id,provider,account,auto_enabled)
+        values ($1,'opencode','go-primary',true) on conflict(owner_id,provider,account)
+        do update set auto_enabled=true",
+    )
+    .bind(wake.turn.owner)
+    .execute(pool)
+    .await?;
+    sqlx::query("update go_command_policies set intent='auto' where command_id=$1")
+        .bind(wake.turn.command)
+        .execute(pool)
+        .await?;
+    fire_named_wake_with_policy(pool, wake).await
+}
+
+#[path = "review_550.rs"]
+mod review_550;
