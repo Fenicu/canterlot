@@ -1,3 +1,5 @@
+mod terminal;
+
 use super::*;
 use canterlot_proto::{
     go_native_execution::valid_ipc_start,
@@ -20,6 +22,7 @@ use canterlot_worker::{
 };
 use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
 use std::{mem::MaybeUninit, os::unix::fs::PermissionsExt, process::Stdio};
+use tempfile::TempDir;
 use tokio::{
     io::unix::AsyncFd,
     net::{UnixListener, UnixStream},
@@ -197,16 +200,41 @@ enum Projection {
     Running,
 }
 
-async fn exercise(recovery: Option<(StreamDamage, Projection, bool)>) {
-    let (bench, local, log) = fixture_with_version("2.6.7");
-    let recovery_script = recovery.map(|(damage, projection, during)| {
-        (
-            damage_stream(&bench, damage, projection == Projection::Running),
-            projection,
-            during,
-        )
-    });
-    let binding = local.pins[TARGET].clone();
+const ATTACH_SECRET: &[u8] = b"synthetic-opencode-ipc";
+
+async fn attach(socket: &Path, execution: Uuid) -> UnixStream {
+    let mut stream = UnixStream::connect(socket).await.unwrap();
+    send(
+        &mut stream,
+        Down::Attach(ipc::Attach {
+            protocol_version: IPC_PROTOCOL_VERSION,
+            secret: ATTACH_SECRET.to_vec(),
+            execution_id: execution.to_string(),
+            generation: 1,
+        }),
+    )
+    .await;
+    assert!(matches!(recv(&mut stream).await, Up::Attached(_)));
+    stream
+}
+
+struct RunningSupervisor {
+    child: tokio::process::Child,
+    guard: crate::process_guard::ProcessGuard,
+    _runtime: TempDir,
+    exec: PathBuf,
+    socket: PathBuf,
+    execution: Uuid,
+    conversation: String,
+    started: ipc::CliStarted,
+}
+
+async fn start_supervisor(
+    bench: &Bench,
+    local: &Local,
+    send_now_v1: bool,
+) -> (RunningSupervisor, UnixStream) {
+    let binding = &local.pins[TARGET];
     let execution = Uuid::now_v7();
     let conversation = Uuid::now_v7().to_string();
     let data = &local.config.data_dir;
@@ -242,9 +270,8 @@ async fn exercise(recovery: Option<(StreamDamage, Projection, bool)>) {
         },
     )
     .unwrap();
-    let secret = b"synthetic-opencode-ipc";
     fs::write(exec.join("spec.toml"), spec).unwrap();
-    fs::write(exec.join("secret"), secret).unwrap();
+    fs::write(exec.join("secret"), ATTACH_SECRET).unwrap();
     fs::set_permissions(exec.join("secret"), fs::Permissions::from_mode(0o600)).unwrap();
     let inotify = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).unwrap();
     inotify::add_watch(&inotify, &exec, WatchFlags::MOVED_TO | WatchFlags::ATTRIB).unwrap();
@@ -258,7 +285,7 @@ async fn exercise(recovery: Option<(StreamDamage, Projection, bool)>) {
     let executable = Path::new(env!("CARGO_BIN_EXE_canterlot-worker"));
     let guard =
         crate::process_guard::ProcessGuard::for_executable(bench.fake.dir.path(), executable);
-    let mut child = tokio::process::Command::new(executable)
+    let child = tokio::process::Command::new(executable)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", bench.fake.dir.path().join("decoy-home"))
@@ -281,30 +308,11 @@ async fn exercise(recovery: Option<(StreamDamage, Projection, bool)>) {
     })
     .await
     .unwrap();
-    let mut stream = UnixStream::connect(&socket).await.unwrap();
-    send(
-        &mut stream,
-        Down::Attach(ipc::Attach {
-            protocol_version: IPC_PROTOCOL_VERSION,
-            secret: secret.to_vec(),
-            execution_id: execution.to_string(),
-            generation: 1,
-        }),
-    )
-    .await;
-    assert!(matches!(recv(&mut stream).await, Up::Attached(_)));
-
+    let mut stream = attach(&socket, execution).await;
     let instructions = Some(v1::Instructions {
         mode: "clean".into(),
         ..Default::default()
     });
-    let command = |kind| Command {
-        command_id: Uuid::now_v7().to_string(),
-        dispatch_attempt: 1,
-        execution_id: execution.to_string(),
-        execution_generation: 1,
-        kind: Some(kind),
-    };
     let start = v1::StartExecution {
         conversation_id: conversation.clone(),
         harness: "opencode".into(),
@@ -312,6 +320,10 @@ async fn exercise(recovery: Option<(StreamDamage, Projection, bool)>) {
         workdir: bench.spec.workdir.to_str().unwrap().into(),
         permission_mode: bench.spec.permission_mode.clone(),
         instructions: instructions.clone(),
+        capabilities: send_now_v1
+            .then(|| "send_now_v1".to_owned())
+            .into_iter()
+            .collect(),
         ..Default::default()
     };
     let frame = ipc::GoNativeStart {
@@ -322,12 +334,19 @@ async fn exercise(recovery: Option<(StreamDamage, Projection, bool)>) {
             workdir: start.workdir.clone(),
             permission_mode: start.permission_mode.clone(),
             instructions,
+            send_now_v1,
             ..Default::default()
         }),
-        command: Some(command(Kind::GoNativeStart(v1::GoNativeStart {
-            binding: Some(binding.clone()),
-            start: Some(start),
-        }))),
+        command: Some(Command {
+            command_id: Uuid::now_v7().to_string(),
+            dispatch_attempt: 1,
+            execution_id: execution.to_string(),
+            execution_generation: 1,
+            kind: Some(Kind::GoNativeStart(v1::GoNativeStart {
+                binding: Some(binding.clone()),
+                start: Some(start),
+            })),
+        }),
     };
     assert!(valid_ipc_start(&frame));
     send(&mut stream, Down::GoNativeStart(frame)).await;
@@ -335,33 +354,55 @@ async fn exercise(recovery: Option<(StreamDamage, Projection, bool)>) {
         panic!("native OpenCode did not start")
     };
 
-    let prompt = "synthetic readiness-bound OpenCode prompt";
-    let input = command(Kind::GoNativeInput(v1::GoNativeInput {
-        binding: Some(binding.clone()),
-        input: Some(v1::DeliverInput {
-            conversation_id: conversation,
-            input_id: Uuid::now_v7().to_string(),
-            content: vec![v1::ContentBlock {
-                block: Some(v1::content_block::Block::Text(v1::TextBlock {
-                    text: prompt.into(),
-                })),
-            }],
-            ..Default::default()
-        }),
-    }));
-    let mut correlation = v1::GoNativeInputProbe {
-        request_id: Uuid::now_v7().to_string(),
-        command_id: input.command_id.clone(),
+    (
+        RunningSupervisor {
+            child,
+            guard,
+            _runtime: runtime,
+            exec,
+            socket,
+            execution,
+            conversation,
+            started,
+        },
+        stream,
+    )
+}
+
+fn input_frame(
+    binding: GoNativeExecutionBinding,
+    execution: Uuid,
+    conversation: &str,
+    prompt: &str,
+) -> ipc::GoNativeInputDelivery {
+    let input = Command {
+        command_id: Uuid::now_v7().to_string(),
+        dispatch_attempt: 1,
         execution_id: execution.to_string(),
         execution_generation: 1,
-        dispatch_attempt: 1,
+        kind: Some(Kind::GoNativeInput(v1::GoNativeInput {
+            binding: Some(binding.clone()),
+            input: Some(v1::DeliverInput {
+                conversation_id: conversation.into(),
+                input_id: Uuid::now_v7().to_string(),
+                content: vec![v1::ContentBlock {
+                    block: Some(v1::content_block::Block::Text(v1::TextBlock {
+                        text: prompt.into(),
+                    })),
+                }],
+                ..Default::default()
+            }),
+        })),
     };
-    let mut facts = Vec::new();
-    let reply = probe(&mut stream, &correlation, &mut facts).await;
-    assert_eq!(reply.status, Status::ProbeReady as i32);
-    let mut frame = ipc::GoNativeInputDelivery {
-        correlation: Some(correlation.clone()),
-        offer_id: reply.offer_id,
+    ipc::GoNativeInputDelivery {
+        offer_id: String::new(),
+        correlation: Some(v1::GoNativeInputProbe {
+            request_id: Uuid::now_v7().to_string(),
+            command_id: input.command_id.clone(),
+            execution_id: execution.to_string(),
+            execution_generation: 1,
+            dispatch_attempt: 1,
+        }),
         delivery: Some(ipc::GoNativeDeliver {
             binding: Some(binding),
             deliver: Some(ipc::Deliver {
@@ -369,10 +410,34 @@ async fn exercise(recovery: Option<(StreamDamage, Projection, bool)>) {
                 files: Vec::new(),
             }),
         }),
-    };
+    }
+}
+
+async fn exercise(recovery: Option<(StreamDamage, Projection, bool)>) {
+    let (bench, local, log) = fixture_with_version("2.6.7");
+    let recovery_script = recovery.map(|(damage, projection, during)| {
+        (
+            damage_stream(&bench, damage, projection == Projection::Running),
+            projection,
+            during,
+        )
+    });
+    let (mut supervisor, mut stream) = start_supervisor(&bench, &local, false).await;
+    let prompt = "synthetic readiness-bound OpenCode prompt";
+    let mut frame = input_frame(
+        local.pins[TARGET].clone(),
+        supervisor.execution,
+        &supervisor.conversation,
+        prompt,
+    );
+    let mut correlation = frame.correlation.clone().unwrap();
+    let mut facts = Vec::new();
+    let reply = probe(&mut stream, &correlation, &mut facts).await;
+    assert_eq!(reply.status, Status::ProbeReady as i32);
+    frame.offer_id = reply.offer_id;
     assert!(valid_ipc_delivery(&frame));
     let run_prompt = if let Some((ref recovery, projection, during)) = recovery_script {
-        let checkpoint = canterlot_journal::Journal::open_read_only(&exec.join("sj"))
+        let checkpoint = canterlot_journal::Journal::open_read_only(&supervisor.exec.join("sj"))
             .unwrap()
             .last_seq();
         let listener = UnixListener::bind(&recovery.socket).unwrap();
@@ -401,7 +466,7 @@ async fn exercise(recovery: Option<(StreamDamage, Projection, bool)>) {
             }
             Body::AdapterDiagnostic(diagnostic) => {
                 projection == Projection::Running
-                    && diagnostic.kind == "autonomous_run_unattributed"
+                    && diagnostic.event_type == "autonomous_run_unattributed"
             }
             _ => false,
         };
@@ -502,9 +567,12 @@ async fn exercise(recovery: Option<(StreamDamage, Projection, bool)>) {
     } else {
         assert!(outcomes.is_empty());
     }
-    timeout(WAIT, child.wait()).await.unwrap().unwrap();
-    assert!(guard.members().is_empty());
-    assert!(!bench.fake.pids().contains(&started.pid));
+    timeout(WAIT, supervisor.child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(supervisor.guard.members().is_empty());
+    assert!(!bench.fake.pids().contains(&supervisor.started.pid));
     let requests = bench.fake.requests();
     let prompts: Vec<_> = requests
         .iter()
@@ -517,7 +585,9 @@ async fn exercise(recovery: Option<(StreamDamage, Projection, bool)>) {
     }
     let launches: Vec<_> = observations(&log)
         .into_iter()
-        .filter(|row| row["op"] == "serve" && row["pid"].as_u64() == Some(u64::from(started.pid)))
+        .filter(|row| {
+            row["op"] == "serve" && row["pid"].as_u64() == Some(u64::from(supervisor.started.pid))
+        })
         .collect();
     assert_eq!(launches.len(), 1);
     assert_receiver(&launches[0]);

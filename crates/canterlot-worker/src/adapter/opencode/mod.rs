@@ -720,6 +720,16 @@ struct Delivery {
     foreign: bool,
     /// Ход закрыт по проекции: терминал этого периода мог ещё идти по новому потоку.
     stale_terminal: bool,
+    /// Отправленные вливания именно текущего active. Даже при потере ответа их
+    /// доставку ещё должна подтвердить пользовательская запись в истории.
+    native_steers: HashSet<String>,
+}
+
+impl Delivery {
+    fn set_active(&mut self, command: Option<Uuid>) {
+        self.active = command;
+        self.native_steers.clear();
+    }
 }
 
 /// Чтение проекций после `Undetermined`. Отдельная задача: итог ждёт в `self`, а не на
@@ -862,7 +872,15 @@ async fn steers_done(lookups: &mut JoinSet<(Uuid, bool)>) -> Option<(Uuid, bool)
 
 /// Подписка и чтение проекций в отдельной задаче: `next_event` могут бросить в любой момент.
 struct Resync {
+    reason: ResyncReason,
     task: tokio::task::JoinHandle<Option<Resynced>>,
+}
+
+#[derive(Clone, Copy)]
+enum ResyncReason {
+    Reconnect,
+    LostEvent,
+    AmbiguousNativeTerminal { command: Uuid, steer_count: usize },
 }
 
 struct Resynced {
@@ -942,17 +960,37 @@ async fn resubscribe(http: Http, session: String, children: Vec<String>) -> Opti
 
 // Поток жив, поэтому сбой чтения (500, срок, замок базы) повторяется с теми же паузами,
 // что и подписка: потерянный кадр мог быть концом хода, и без проекции его не узнать.
-async fn reread(http: Http, session: String, children: Vec<String>) -> Option<Resynced> {
-    for delay in RECONNECT_DELAYS {
-        tokio::time::sleep(delay).await;
-        if let Ok(snapshot) = reconcile::read(&http, &session, children.clone()).await {
-            return Some(Resynced {
-                stream: None,
-                snapshot,
-            });
+async fn reread(
+    http: Http,
+    session: String,
+    children: Vec<String>,
+    terminal: Option<(String, HashSet<String>)>,
+) -> Option<Resynced> {
+    let read = async {
+        for delay in RECONNECT_DELAYS {
+            tokio::time::sleep(delay).await;
+            if let Ok(snapshot) = reconcile::read(&http, &session, children.clone()).await
+                && terminal
+                    .as_ref()
+                    .is_none_or(|(id, steers)| snapshot.input_terminal(id, steers).is_some())
+            {
+                return Some(Resynced {
+                    stream: None,
+                    snapshot,
+                });
+            }
         }
+        None
+    };
+    if terminal.is_some() {
+        // Поток жив. Для неоднозначного терминала не ждём проекцию бесконечно.
+        tokio::time::timeout(REQUEST_WAIT, read)
+            .await
+            .ok()
+            .flatten()
+    } else {
+        read.await
     }
-    None
 }
 
 /// Настройки сессии на случай отказа во вводе.
@@ -3522,7 +3560,7 @@ impl OpenCodeAdapter {
             self.events.extend(follow);
             return;
         }
-        self.delivery.active = None;
+        self.delivery.set_active(None);
         self.delivery.adopted = None;
         self.delivery.foreign = false;
         if self.delivery.unconfirmed == Some(command) {
@@ -3648,7 +3686,7 @@ impl OpenCodeAdapter {
     fn finish_failed_run(&mut self, command: Uuid, failure: RunFailure) {
         self.clear_settled();
         self.error_block(&failure, Some(command));
-        self.delivery.active = None;
+        self.delivery.set_active(None);
         self.delivery.adopted = None;
         self.delivery.foreign = false;
         if self.delivery.unconfirmed == Some(command) {
@@ -3708,7 +3746,7 @@ impl OpenCodeAdapter {
     // Ввод закрыт без хода: конца хода от сервера не будет.
     fn finish_without_turn(&mut self, command: Uuid) {
         self.clear_settled();
-        self.delivery.active = None;
+        self.delivery.set_active(None);
         self.events.push_back(AdapterEvent::RunFinished {
             input_command_id: command,
             usage: Vec::new(),
@@ -3876,7 +3914,17 @@ impl OpenCodeAdapter {
                 self.delivery.stale_terminal = false;
                 self.on_run_started();
             }
-            Translated::RunEnded(_) if std::mem::take(&mut self.delivery.stale_terminal) => {}
+            Translated::RunEnded(_) if self.delivery.stale_terminal => {
+                if self.native_go.is_some()
+                    && let Some(input) = self.delivery.active
+                {
+                    // Терминал может быть от прошлого хода или от ввода, чей старт
+                    // выпал из нового потока. Ждём итог именно этого ввода в истории.
+                    self.reconcile_ambiguous_terminal(input);
+                } else {
+                    self.delivery.stale_terminal = false;
+                }
+            }
             Translated::RunEnded(outcome) => {
                 // Терминал исполнения не содержит id сжатия. Он даёт повод перечитать итог.
                 self.start_compact_lookup();
@@ -3899,7 +3947,7 @@ impl OpenCodeAdapter {
             }
         }
         if projection_may_have_settled {
-            self.start_resync(false);
+            self.start_resync(ResyncReason::LostEvent);
         }
     }
 
@@ -3998,7 +4046,7 @@ impl OpenCodeAdapter {
     }
 
     // Единственный путь сверки на живом сервере: потерянное приходит теми же обработчиками.
-    fn apply_snapshot(&mut self, snapshot: Snapshot) {
+    fn apply_snapshot(&mut self, snapshot: Snapshot, confirmed_terminal: Option<RunOutcome>) {
         // Обработчики истории не должны запустить следующую сверку старого снимка.
         self.native_unsettled_projection = false;
         if snapshot.truncated {
@@ -4036,7 +4084,10 @@ impl OpenCodeAdapter {
         }
         self.reopen_requests(&snapshot);
         self.settle_compaction(&snapshot);
-        if self.turn_running() && !snapshot.running {
+        if let Some(outcome) = confirmed_terminal {
+            self.delivery.stale_terminal = true;
+            self.on_run_ended(outcome);
+        } else if self.turn_running() && !snapshot.running {
             self.close_by_projection(&snapshot);
         } else if self.turn_running() && !self.requests.has_open() {
             self.events.push_back(AdapterEvent::Phase {
@@ -4055,13 +4106,33 @@ impl OpenCodeAdapter {
     }
 
     fn on_resynced(&mut self, done: Option<Resynced>) {
-        self.resync = None;
+        let reason = self
+            .resync
+            .take()
+            .map_or(ResyncReason::LostEvent, |resync| resync.reason);
+        if let ResyncReason::AmbiguousNativeTerminal {
+            command,
+            steer_count,
+        } = reason
+        {
+            if self.delivery.active != Some(command) {
+                return;
+            }
+            if self.delivery.native_steers.len() != steer_count {
+                // Пока снимок читался, в этот же ход ушло новое вливание.
+                self.reconcile_ambiguous_terminal(command);
+                return;
+            }
+        }
         self.invalidate_live_catalog();
         // Сверка поверх удержанной фазы: доказательство снято, её события раньше снимка.
         if self.settled_finish.is_some() {
             self.clear_settled();
         }
-        let Some(done) = done else {
+        let Some(mut done) = done else {
+            if matches!(reason, ResyncReason::AmbiguousNativeTerminal { .. }) {
+                return;
+            }
             if self.stream.is_none() {
                 self.give_up_stream();
             } else {
@@ -4074,13 +4145,34 @@ impl OpenCodeAdapter {
         if let Some(stream) = done.stream {
             self.stream = Some(stream);
         }
-        self.apply_snapshot(done.snapshot);
+        let confirmed_terminal =
+            if let ResyncReason::AmbiguousNativeTerminal { command, .. } = reason {
+                let Some((period, outcome)) = done
+                    .snapshot
+                    .input_terminal(&input::message_id(command), &self.delivery.native_steers)
+                else {
+                    return;
+                };
+                // Расход берём только из периода доказанного ввода.
+                done.snapshot.messages = done.snapshot.messages.drain(period).collect();
+                Some(outcome)
+            } else {
+                None
+            };
+        self.apply_snapshot(done.snapshot, confirmed_terminal);
         if self.native_input_ready_epoch().is_some() {
             self.awaiting_input();
         }
     }
 
-    fn start_resync(&mut self, reconnect: bool) {
+    fn reconcile_ambiguous_terminal(&mut self, command: Uuid) {
+        self.start_resync(ResyncReason::AmbiguousNativeTerminal {
+            command,
+            steer_count: self.delivery.native_steers.len(),
+        });
+    }
+
+    fn start_resync(&mut self, reason: ResyncReason) {
         let Some(http) = self.http.clone() else {
             return;
         };
@@ -4093,15 +4185,21 @@ impl OpenCodeAdapter {
             .iter()
             .flat_map(|translator| translator.children().map(str::to_owned))
             .collect();
-        let task = if reconnect {
-            tokio::spawn(resubscribe(http, session, children))
-        } else {
-            tokio::spawn(reread(http, session, children))
+        let task = match reason {
+            ResyncReason::Reconnect => tokio::spawn(resubscribe(http, session, children)),
+            ResyncReason::LostEvent => tokio::spawn(reread(http, session, children, None)),
+            ResyncReason::AmbiguousNativeTerminal { command, .. } => {
+                let proof = (
+                    input::message_id(command),
+                    self.delivery.native_steers.clone(),
+                );
+                tokio::spawn(reread(http, session, children, Some(proof)))
+            }
         };
         // Чтение может закончиться в одном опросе next_event. Старое предложение
         // должно устареть и тогда, когда супервизор видел только два простоя.
         self.native_input_epoch += 1;
-        self.resync = Some(Resync { task });
+        self.resync = Some(Resync { reason, task });
     }
 
     // Сервер остался без потока и без проекций: конца хода не будет, поэтому он снимается,
@@ -4627,7 +4725,7 @@ impl OpenCodeAdapter {
         };
         // Супервизор не узнал о запуске без ввода раньше ввода: сервер сольёт их в один период.
         let adopted = self.delivery.adopted.take();
-        self.delivery.active = Some(command);
+        self.delivery.set_active(Some(command));
         self.delivery.enqueued = false;
         self.delivery.delivered = false;
         self.delivery.foreign = adopted.is_some();
@@ -4670,7 +4768,7 @@ impl OpenCodeAdapter {
             // Хаб новых настроек не применил: сервер возвращается к прежним.
             Err(HttpError::Status { status, tag, .. }) if input::is_rejection(status) => {
                 self.settled_pending = None;
-                self.delivery.active = None;
+                self.delivery.set_active(None);
                 self.delivery.adopted = adopted;
                 self.delivery.foreign = false;
                 let opened = match self.translator.as_mut() {
@@ -4753,7 +4851,7 @@ impl OpenCodeAdapter {
         if let Some(translator) = self.translator.as_mut() {
             translator.on_gap();
         }
-        self.start_resync(false);
+        self.start_resync(ResyncReason::LostEvent);
     }
 
     fn on_stream(&mut self, item: Option<StreamItem>) {
@@ -4808,7 +4906,7 @@ impl OpenCodeAdapter {
             translator.on_gap();
         }
         self.resync = None;
-        self.start_resync(true);
+        self.start_resync(ResyncReason::Reconnect);
     }
 
     fn finish_exit(&mut self, status: Option<ExitStatus>) {
@@ -4821,6 +4919,7 @@ impl OpenCodeAdapter {
         self.clear_settled();
         self.live_catalog.reset_process();
         self.exited = true;
+        self.delivery.native_steers.clear();
         self.db_retry = None;
         self.compact_lookup = None;
         self.reset_mcp_snapshot();
@@ -5104,7 +5203,7 @@ impl OpenCodeAdapter {
             input::post_with_lock_retry(&http, &path, &body, self.deadline, &self.db_lock_delays)
                 .await
         };
-        match posted {
+        let outcome = match posted {
             Ok(reply) if input::accepted_id(&reply) == Some(id.as_str()) => {
                 SteerOutcome::Accepted(Proof {
                     command_id: command,
@@ -5118,7 +5217,16 @@ impl OpenCodeAdapter {
                 self.start_steer_lookup(command);
                 SteerOutcome::Undetermined
             }
+        };
+        if self.native_go.is_some()
+            && matches!(
+                &outcome,
+                SteerOutcome::Accepted(_) | SteerOutcome::Undetermined
+            )
+        {
+            self.delivery.native_steers.insert(id);
         }
+        outcome
     }
 }
 
@@ -5528,6 +5636,18 @@ impl Adapter for OpenCodeAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_steer_evidence_is_cleared_between_active_inputs() {
+        let mut delivery = Delivery::default();
+        delivery.set_active(Some(Uuid::now_v7()));
+        delivery.native_steers.insert("steer_earlier".into());
+        delivery.set_active(Some(Uuid::now_v7()));
+        assert!(delivery.native_steers.is_empty());
+        delivery.native_steers.insert("steer_current".into());
+        delivery.set_active(None);
+        assert!(delivery.native_steers.is_empty());
+    }
 
     fn pending_compaction(root: &Path) -> OpenCodeAdapter {
         let mut adapter = OpenCodeAdapter::new(

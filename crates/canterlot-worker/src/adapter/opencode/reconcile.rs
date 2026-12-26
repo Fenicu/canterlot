@@ -10,10 +10,11 @@ pub mod prefix;
 
 use super::{
     PATCH_BATCH,
+    events::{RunFailure, RunOutcome},
     http::{Http, HttpError},
 };
 use serde_json::Value;
-use std::{collections::HashSet, time::Duration};
+use std::{collections::HashSet, ops::RangeInclusive, time::Duration};
 use tokio::task::JoinSet;
 
 const READ_WAIT: Duration = Duration::from_secs(10);
@@ -34,6 +35,51 @@ pub struct Snapshot {
     pub messages: Vec<Value>,
     /// Хвост оборван на сообщении, которое не прочитать; раньше него история неизвестна.
     pub truncated: bool,
+}
+
+impl Snapshot {
+    /// Терминал без идентификатора команды доказывает только читаемая история:
+    /// после ввода допустимы только явно влитые в его ход пользовательские сообщения.
+    pub(super) fn input_terminal(
+        &self,
+        id: &str,
+        steers: &HashSet<String>,
+    ) -> Option<(RangeInclusive<usize>, RunOutcome)> {
+        if self.running || self.truncated || self.inbox.iter().any(|entry| entry == id) {
+            return None;
+        }
+        let start = self
+            .messages
+            .iter()
+            .position(|message| kind(message) == "user" && id_of(message) == Some(id))?;
+        let mut delivered_steers = HashSet::new();
+        for (index, message) in self.messages.iter().enumerate().skip(start + 1) {
+            match kind(message) {
+                "user" => {
+                    let steer = id_of(message)?;
+                    if !steers.contains(steer)
+                        || !delivered_steers.insert(steer)
+                        || self.inbox.iter().any(|entry| entry == steer)
+                    {
+                        return None;
+                    }
+                }
+                "idle" => {
+                    let outcome = match message.get("outcome").and_then(Value::as_str)? {
+                        "succeeded" => RunOutcome::Succeeded,
+                        "failed" => {
+                            RunOutcome::Failed(RunFailure::from_error(message.get("error")))
+                        }
+                        "interrupted" => RunOutcome::Interrupted,
+                        _ => return None,
+                    };
+                    return Some((start..=index, outcome));
+                }
+                _ => {}
+            }
+        }
+        None
+    }
 }
 
 fn items(reply: &Value) -> Vec<Value> {
@@ -234,4 +280,82 @@ pub fn last_outcome<'a>(messages: &'a [Value], after: Option<&str>) -> Option<&'
 
 pub fn delivered(messages: &[Value], id: &str) -> bool {
     messages.iter().any(|item| id_of(item) == Some(id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn native_terminal_history_requires_the_exact_finished_input() {
+        let input = json!({"id": "msg_fixture", "type": "user"});
+        let idle = json!({"id": "idle_fixture", "type": "idle", "outcome": "succeeded"});
+        let later = json!({"id": "msg_later", "type": "user"});
+        let mut snapshot = Snapshot {
+            running: false,
+            inbox: Vec::new(),
+            children: Vec::new(),
+            permissions: Vec::new(),
+            forms: Vec::new(),
+            messages: vec![idle.clone(), input.clone()],
+            truncated: false,
+        };
+        let id = "msg_fixture";
+        let none = HashSet::new();
+        assert!(snapshot.input_terminal(id, &none).is_none());
+        snapshot.messages = vec![input.clone(), later, idle.clone()];
+        assert!(snapshot.input_terminal(id, &none).is_none());
+        snapshot.messages = vec![input, idle];
+        assert!(snapshot.input_terminal("msg_unknown", &none).is_none());
+        snapshot.running = true;
+        assert!(snapshot.input_terminal(id, &none).is_none());
+        snapshot.running = false;
+        snapshot.truncated = true;
+        assert!(snapshot.input_terminal(id, &none).is_none());
+        snapshot.truncated = false;
+        snapshot.inbox.push(id.into());
+        assert!(snapshot.input_terminal(id, &none).is_none());
+        snapshot.inbox.clear();
+        let (period, outcome) = snapshot.input_terminal(id, &none).unwrap();
+        assert_eq!(period, 0..=1);
+        assert!(matches!(outcome, RunOutcome::Succeeded));
+    }
+    #[test]
+    fn native_terminal_history_only_accepts_delivered_distinct_steers_for_the_current_input() {
+        let user = |id| json!({"id": id, "type": "user"});
+        let idle = json!({"id": "idle_fixture", "type": "idle", "outcome": "succeeded"});
+        let snapshot = Snapshot {
+            running: false,
+            inbox: Vec::new(),
+            children: Vec::new(),
+            permissions: Vec::new(),
+            forms: Vec::new(),
+            messages: vec![
+                user("older_steer"),
+                user("msg_fixture"),
+                user("steer_one"),
+                user("steer_two"),
+                idle.clone(),
+            ],
+            truncated: false,
+        };
+        let steers = ["steer_one".into(), "steer_two".into()]
+            .into_iter()
+            .collect();
+        let id = "msg_fixture";
+        let (period, _) = snapshot.input_terminal(id, &steers).unwrap();
+        assert_eq!(period, 1..=4);
+
+        let mut snapshot = snapshot;
+        snapshot.inbox.push("steer_two".into());
+        assert!(snapshot.input_terminal(id, &steers).is_none());
+        snapshot.inbox.clear();
+        snapshot.messages.insert(3, user("steer_one"));
+        assert!(snapshot.input_terminal(id, &steers).is_none());
+        snapshot.messages[3] = user("older_steer");
+        assert!(snapshot.input_terminal(id, &steers).is_none());
+        snapshot.messages[3] = user("unrelated");
+        assert!(snapshot.input_terminal(id, &steers).is_none());
+    }
 }
