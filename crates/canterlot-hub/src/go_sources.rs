@@ -176,33 +176,52 @@ pub enum GoPollFailureView {
     BindingConflict,
 }
 
+const POLL_FAILURE_CODES: &[(&str, GoPollFailureView)] = &[
+    ("wire_invalid_key", GoPollFailureView::NoKey),
+    ("wire_unauthorized", GoPollFailureView::Unauthorized),
+    (
+        "wire_access_not_confirmed",
+        GoPollFailureView::AccessNotConfirmed,
+    ),
+    ("wire_rate_limited", GoPollFailureView::RateLimited),
+    ("wire_invalid_response", GoPollFailureView::InvalidResponse),
+    ("invalid_result", GoPollFailureView::InvalidResponse),
+    ("invalid_timing", GoPollFailureView::InvalidResponse),
+    (
+        "fetched_before_poll_start",
+        GoPollFailureView::InvalidResponse,
+    ),
+    (
+        "fetched_after_hub_receipt",
+        GoPollFailureView::InvalidResponse,
+    ),
+    ("reset_not_future", GoPollFailureView::InvalidResponse),
+    (
+        "reset_expired_at_receipt",
+        GoPollFailureView::InvalidResponse,
+    ),
+    ("reset_horizon_too_far", GoPollFailureView::InvalidResponse),
+    ("wire_duplicate", GoPollFailureView::InvalidResponse),
+    ("wire_source_changed", GoPollFailureView::BindingConflict),
+    ("wire_source_linked", GoPollFailureView::BindingConflict),
+    (
+        "wire_source_overpermissive",
+        GoPollFailureView::BindingConflict,
+    ),
+    ("wire_profile_not_found", GoPollFailureView::BindingConflict),
+    ("wire_revision_stale", GoPollFailureView::BindingConflict),
+    ("wire_source_missing", GoPollFailureView::BindingConflict),
+    ("wire_account_invalid", GoPollFailureView::BindingConflict),
+    ("wire_state_invalid", GoPollFailureView::BindingConflict),
+    ("connection_replaced", GoPollFailureView::BindingConflict),
+    ("source_changed", GoPollFailureView::BindingConflict),
+];
+
 fn poll_failure(code: &str) -> GoPollFailureView {
-    match code {
-        "wire_invalid_key" => GoPollFailureView::NoKey,
-        "wire_unauthorized" => GoPollFailureView::Unauthorized,
-        "wire_access_not_confirmed" => GoPollFailureView::AccessNotConfirmed,
-        "wire_rate_limited" => GoPollFailureView::RateLimited,
-        "wire_invalid_response"
-        | "invalid_result"
-        | "invalid_timing"
-        | "fetched_before_poll_start"
-        | "fetched_after_hub_receipt"
-        | "reset_not_future"
-        | "reset_expired_at_receipt"
-        | "reset_horizon_too_far"
-        | "wire_duplicate" => GoPollFailureView::InvalidResponse,
-        "wire_source_changed"
-        | "wire_source_linked"
-        | "wire_source_overpermissive"
-        | "wire_profile_not_found"
-        | "wire_revision_stale"
-        | "wire_source_missing"
-        | "wire_account_invalid"
-        | "wire_state_invalid"
-        | "connection_replaced"
-        | "source_changed" => GoPollFailureView::BindingConflict,
-        _ => GoPollFailureView::Unavailable,
-    }
+    POLL_FAILURE_CODES
+        .iter()
+        .find_map(|&(known, failure)| (known == code).then_some(failure))
+        .unwrap_or(GoPollFailureView::Unavailable)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -1778,6 +1797,9 @@ pub async fn confirm_conversion_in_tx(
     }
     inventory_in_tx(&mut *conn, owner_id, now, limits).await
 }
+
+#[allow(dead_code, reason = "Читатели проекции появятся в следующем срезе")]
+pub(crate) mod subscription_readings;
 
 #[cfg(test)]
 mod subscription_readings_tests;

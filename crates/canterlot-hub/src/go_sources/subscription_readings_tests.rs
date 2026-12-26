@@ -162,27 +162,11 @@ impl Fixture {
         Ok(())
     }
 
-    // Сравнение с поведением действующего обзора до добавления новой проекции.
     async fn read(&self, owner: Uuid, now: DateTime<Utc>) -> Value {
-        let view = inventory(&self.pool, owner, now, &LimitsConfig::default())
+        let view = subscription_readings::read(&self.pool, owner, now, &LimitsConfig::default())
             .await
             .unwrap();
-        Value::Array(view.accounts.into_iter().filter(|a| a.lifecycle.mode == GoPairLifecycleMode::Named).map(|a| {
-            let window = |w: Option<GoWindowView>| w.map(|w| json!({
-                "remaining_percent": 100 - w.used_permille / 10,
-                "resets_at": w.resets_at,
-                "status": w.status,
-                "historical": w.resets_at.is_some_and(|reset| reset <= wire_time(now))
-            }));
-            let (five_hour, weekly, monthly) = a.windows.map_or((None, None, None), |w| (w.five_hour, w.weekly, w.monthly));
-            json!({
-                "account": a.account,
-                "five_hour": window(five_hour), "weekly": window(weekly), "monthly": window(monthly),
-                "observed_at": a.poll.started_at, "age_seconds": a.poll.age_seconds,
-                "last_failure": a.poll.last_failure, "last_failure_at": a.poll.last_failure_at,
-                "last_good_retained": a.poll.last_good_retained
-            })
-        }).collect())
+        serde_json::to_value(view).unwrap()
     }
 }
 
@@ -228,6 +212,17 @@ async fn named_controls_preserve_independent_readings_and_safe_failure() -> Test
         assert!(!output.contains(sentinel), "{sentinel}");
     }
     assert_eq!(fixture.read(fixture.other, now).await, json!([]));
+    sqlx::query(
+        "update go_usage_poll_state set last_failure_code='wire_rate_limited'
+                 where owner_id=$1 and account='alpha'",
+    )
+    .bind(fixture.owner)
+    .execute(&fixture.pool)
+    .await?;
+    let limited = fixture.read(fixture.owner, now).await;
+    assert_eq!(limited[0]["last_failure"], "rate_limited");
+    assert_eq!(limited[0]["last_good_retained"], true);
+
     Ok(())
 }
 
@@ -236,7 +231,17 @@ async fn trial_is_unknown_at_named_activation() -> TestResult {
     let fixture = Fixture::new().await;
     let start = DateTime::parse_from_rfc3339("2025-01-01T12:00:00Z")?.with_timezone(&Utc);
     fixture.observe("alpha", start, true, 32).await?;
-    let now = fixture.activate("alpha").await?;
+    fixture.activate("alpha").await?;
+    let now = start + Duration::seconds(1);
+    // Закрепляем время активации, чтобы окна пробного замера ещё не истекли.
+    sqlx::query(
+        "update quota_pair_lifecycle set activation_established_at=$2
+                 where owner_id=$1 and provider='opencode' and account='alpha'",
+    )
+    .bind(fixture.owner)
+    .bind(now)
+    .execute(&fixture.pool)
+    .await?;
     let view = fixture.read(fixture.owner, now).await;
     assert_eq!(view[0]["account"], "alpha");
     assert_eq!(
@@ -245,5 +250,118 @@ async fn trial_is_unknown_at_named_activation() -> TestResult {
         "trial must not appear as named"
     );
     assert_eq!(view[0]["observed_at"], Value::Null);
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_named_reading_keeps_its_date_and_missing_windows_stay_unknown() -> TestResult {
+    let fixture = Fixture::new().await;
+    let activated = fixture.activate("alpha").await?;
+    fixture.activate("empty").await?;
+    let start = activated + Duration::seconds(1);
+    let now = start + Duration::hours(1);
+    fixture.observe("alpha", start, false, 32).await?;
+    sqlx::query(
+        "update go_usage_snapshots set monthly_resets_at=hub_received_at where owner_id=$1",
+    )
+    .bind(fixture.owner)
+    .execute(&fixture.pool)
+    .await?;
+    let view = fixture.read(fixture.owner, now).await;
+    assert_eq!(view[0]["weekly"]["historical"], true);
+    assert_eq!(view[0]["weekly"]["remaining_percent"], 67);
+    assert_eq!(view[0]["weekly"]["status"], "rate_limited");
+    assert_eq!(view[0]["monthly"], Value::Null);
+    assert_eq!(view[0]["observed_at"], wire_time(start));
+    assert_eq!(view[0]["age_seconds"], 3600);
+    assert_eq!(
+        view[1],
+        json!({
+            "account":"empty", "five_hour":null, "weekly":null, "monthly":null,
+            "observed_at":null,"age_seconds":null, "last_failure":null, "last_failure_at":null,
+            "last_good_retained":false
+        })
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn replacement_and_return_do_not_restore_previous_reading_or_failure() -> TestResult {
+    let fixture = Fixture::new().await;
+    let activated = fixture.activate("alpha").await?;
+    let start = activated + Duration::seconds(1);
+    let now = start + Duration::seconds(20);
+    fixture.observe("alpha", start, false, 32).await?;
+    fixture.fail("alpha", start + Duration::seconds(10)).await?;
+    let original = fixture.read(fixture.owner, now).await;
+    assert_eq!(original[0]["five_hour"]["remaining_percent"], 68);
+    assert_eq!(original[0]["last_failure"], "unavailable");
+    let binding: Uuid = sqlx::query_scalar(
+        "select binding_revision from go_profile_sources where machine_id=$1 and account='alpha'",
+    )
+    .bind(fixture.machine)
+    .fetch_one(&fixture.pool)
+    .await?;
+    for (revision, binding) in [(732_i64, Uuid::now_v7()), (733, binding)] {
+        let mut tx = fixture.pool.begin().await?;
+        sqlx::query(
+            "update go_profile_sources set account_revision=$2,binding_revision=$3
+                     where machine_id=$1 and account='alpha'",
+        )
+        .bind(fixture.machine)
+        .bind(revision)
+        .bind(binding)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "update go_account_revisions set revision=$2
+                     where machine_id=$1 and account='alpha'",
+        )
+        .bind(fixture.machine)
+        .bind(revision)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "update go_usage_poll_state set source_binding_revision=$2
+                     where owner_id=$1 and account='alpha'",
+        )
+        .bind(fixture.owner)
+        .bind(binding)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let view = fixture.read(fixture.owner, now).await;
+        assert_eq!(view[0]["account"], "alpha");
+        assert_eq!(view[0]["five_hour"], Value::Null);
+        assert_eq!(view[0]["observed_at"], Value::Null);
+        assert_eq!(view[0]["last_failure"], Value::Null);
+        assert_eq!(view[0]["last_good_retained"], false);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reactivation_with_same_label_and_source_requires_new_evidence() -> TestResult {
+    let fixture = Fixture::new().await;
+    let activated = fixture.activate("alpha").await?;
+    let start = activated + Duration::seconds(1);
+    fixture.observe("alpha", start, false, 32).await?;
+    fixture.fail("alpha", start + Duration::seconds(10)).await?;
+    let now = start + Duration::seconds(20);
+    assert_eq!(
+        fixture.read(fixture.owner, now).await[0]["last_good_retained"],
+        true
+    );
+    sqlx::query(
+        "update quota_pair_lifecycle set confirmation_id=gen_random_uuid()
+                 where owner_id=$1 and provider='opencode' and account='alpha'",
+    )
+    .bind(fixture.owner)
+    .execute(&fixture.pool)
+    .await?;
+    let view = fixture.read(fixture.owner, now).await;
+    assert_eq!(view[0]["account"], "alpha");
+    assert_eq!(view[0]["five_hour"], Value::Null);
+    assert_eq!(view[0]["last_failure"], Value::Null);
     Ok(())
 }
