@@ -673,11 +673,16 @@ async fn lost_acks_do_not_duplicate_facts() {
     let pool = canterlot_hub::testkit::db().await;
     let hub = spawn_test_hub(pool.clone(), hub_timers()).await;
     let mut fixture = Fixture::new(&pool, &hub).await;
-    // Все подтверждения теряются: повтор диапазона и пересоздание сеанса идут по сроку
-    // подтверждения, и с 3 с тест высиживал их по два раза.
+    // Потеря подтверждений диапазона запускает повтор и новое рукопожатие.
     fixture.config.timers.range_ack = Duration::from_secs(1);
     hub.faults.drop_next_acks(usize::MAX);
+    let before_commit = hub.faults.pause_next(Point::BeforeCjCommit);
     let mut worker = fixture.start();
+    let resume = hit(before_commit).await;
+    let original = first_batch(&hub.faults);
+    fixture.assert_local(&fixture.snapshot(), 0);
+    assert!(hub.faults.acks().is_empty());
+    resume.send(()).unwrap();
     for count in 1..=3 {
         until(async || {
             fixture.committed().await == count
@@ -688,23 +693,49 @@ async fn lost_acks_do_not_duplicate_facts() {
                     .any(|ack| ack.range.up_to_seq == count && ack.dropped)
         })
         .await;
+        // До проверки БД дожидаемся курсора из Accepted, иначе результат зависит
+        // от того, успело ли пройти новое рукопожатие во время запросов.
+        fixture.settled().await;
+        let hellos = hub.faults.hellos();
+        assert!(hellos.iter().skip(1).any(|hello| {
+            hello.cj_journal_id == original.journal_id
+                && hello.connection_id != hellos[0].connection_id
+                && hello.cursors.iter().any(|cursor| {
+                    cursor.journal_id == original.journal_id
+                        && cursor.last_seq == count
+                        && cursor.acked_seq_known_to_worker == count - 1
+                })
+        }));
+        let grants = hub.faults.grants();
+        let grant = grants
+            .iter()
+            .find(|grant| grant.journal_id == original.journal_id && grant.up_to_seq == count)
+            .expect("reconnect did not carry the committed cursor");
+        assert_eq!(grant.committed_seq, count);
+        assert!(fixture.probe.snapshots().iter().any(|sample| {
+            sample.at < grant.at
+                && sample.cursor.journal_id == original.journal_id
+                && sample.cursor.last_seq == count
+                && sample.cursor.acked_seq_known_to_worker == count - 1
+                && sample.cj.iter().map(|record| record.seq).eq([count])
+        }));
+        assert!(hub.faults.acks().iter().all(|ack| ack.dropped));
+        if count == 1 {
+            assert_eq!(hub.faults.batches().get(1), Some(&original));
+        }
+        assert_acks(&hub.faults, &fixture);
         fixture
             .assert_db(&vec!["on_machine"; count as usize], count)
             .await;
-        fixture.assert_local(&fixture.snapshot(), 0);
+        fixture.assert_local(&fixture.snapshot(), count);
         if count < 3 {
             fixture.add_input().await;
         }
     }
-    // Первый диапазон повторяется по таймеру; второй таймаут пересоздаёт сеанс.
-    until(async || hub.faults.hellos().len() >= 2).await;
-    fixture.settled().await;
     worker.state(SessionState::Live).await;
     let acks = hub.faults.acks();
     assert!(acks.len() >= 4);
     assert!(acks.iter().all(|ack| ack.dropped));
-    let batches = hub.faults.batches();
-    assert!(batches.iter().filter(|batch| **batch == batches[0]).count() >= 2);
     fixture.assert_db(&["on_machine"; 3], 3).await;
     assert_acks(&hub.faults, &fixture);
     worker.stop().await;
