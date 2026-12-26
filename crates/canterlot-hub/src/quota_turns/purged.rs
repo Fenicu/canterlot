@@ -15,13 +15,16 @@ pub(crate) async fn archive_purged_workload_in_tx(
     // Отвод ввода не покрывает вливание. Уборка до передачи гасит первую
     // попытку без захвата, в том числе после отказа транспорта. При повторном
     // захвате префикс может остаться равным единице, но виден сам захват.
-    // У нативного резерва до включения нативной доставки нет пути выдачи.
+    // После замка очереди новый снимок видит уже записанное намерение
+    // и берёт из него профиль опроса независимо от смены привязки.
     sqlx::query(
         "with unresolved as (
-            select a.subscription, a.account, b.profile_id as source_profile_id
+            select a.subscription, a.account,
+                   coalesce(n.source_profile_id,b.profile_id) as source_profile_id
               from quota_turn_assignments a
               join commands c on c.id=a.turn_id
               join queue_state q on q.conversation_id=a.conversation_id
+              left join go_native_transfer_intents n on n.command_id=c.id
               left join inputs i on i.command_id=c.id
               left join go_command_bindings b on b.command_id=c.id
                 and b.kind='go_input' and b.account=a.account
@@ -30,7 +33,7 @@ pub(crate) async fn archive_purged_workload_in_tx(
                and not (
                  a.state='assigned' and a.transmission_started_at is null
                  and (
-                   ($3 and c.delivery_state='native_reserved'
+                   (c.delivery_state='native_reserved' and n.command_id is null
                        and c.dispatch_claimed_at is null and c.last_status is null
                        and c.last_status_rank=0 and c.stored_at is null
                        and c.machine_stored_at_ms is null and c.completed_at is null
@@ -91,7 +94,6 @@ pub(crate) async fn archive_purged_workload_in_tx(
     )
     .bind(conversation_id)
     .bind(owner_id)
-    .bind(!canterlot_proto::release::GO_NATIVE_EXECUTION_RELEASED)
     .execute(conn)
     .await?;
     Ok(())

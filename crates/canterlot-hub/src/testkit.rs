@@ -1432,6 +1432,7 @@ pub use crate::go_native_approval::reservation::{
 };
 
 pub use crate::go_native_approval::reservation::issuance::{
-    ReservedEligibility,
+    ReservedEligibility, TransferIntentResult,
     check_reserved_eligibility_in_tx as check_native_reserved_eligibility_in_tx,
+    record_transfer_intent_in_tx as record_native_transfer_intent_in_tx,
 };
