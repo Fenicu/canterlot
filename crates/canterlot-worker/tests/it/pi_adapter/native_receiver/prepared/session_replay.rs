@@ -21,7 +21,13 @@ use canterlot_worker::{
     store::WorkerStore,
 };
 use rustix::process::{Pid, PidfdFlags, pidfd_open};
-use tokio::{io::unix::AsyncFd, sync::watch, task::JoinHandle, time::timeout};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Interest, unix::AsyncFd},
+    net::UnixStream,
+    sync::watch,
+    task::JoinHandle,
+    time::timeout,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Case {

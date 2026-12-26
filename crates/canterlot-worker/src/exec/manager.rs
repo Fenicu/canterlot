@@ -9531,6 +9531,18 @@ mod tests {
             io::ErrorKind::WouldBlock
         );
         assert!(!actor.handed.contains(&delayed_key));
+        let pending = delayed.clone();
+        thread
+            .client()
+            .call(move |slot| {
+                assert_eq!(
+                    open(slot)?.inbox_command(&pending.command_id, pending.dispatch_attempt)?,
+                    Some(pending)
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
         actor.journal_closed = true;
         actor.release().await.unwrap();
         actor.release().await.unwrap();
@@ -9546,10 +9558,12 @@ mod tests {
                     .filter(|body| !matches!(body, Body::CommandStored(_)))
                     .collect();
                 assert_eq!(outcomes.len(), 2);
-                assert!(matches!(&outcomes[0], Body::CommandRejected(f)
-                if f.command_id == delayed.command_id && f.reason == "capability_missing"));
-                assert!(matches!(&outcomes[1], Body::DispatchDeferred(f)
-                if f.command_id == input.command_id && f.reason == "generation_closed"));
+                for command in [&input, &delayed] {
+                    assert!(outcomes.iter().any(|outcome| matches!(outcome,
+                        Body::DispatchDeferred(f) if f.command_id == command.command_id
+                            && f.dispatch_attempt == command.dispatch_attempt
+                            && f.reason == "generation_closed")));
+                }
                 Ok(())
             })
             .await
