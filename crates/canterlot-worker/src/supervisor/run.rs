@@ -12,7 +12,6 @@ use std::{
 };
 
 use canterlot_proto::{
-    go_native_execution as native,
     goals::{GoalAction, GoalState},
     limits::{
         BLOCK_FINAL_INLINE_MAX_BYTES, IPC_CAP_GO_EXECUTION_V1, IPC_CAP_GO_NATIVE_EXECUTION_V1,
@@ -224,6 +223,7 @@ struct Input {
     /// Предложенная привязка именованного ввода; действующей становится только
     /// после подтверждения приёма, а не при постановке в очередь.
     native_binding: Option<GoNativeExecutionBinding>,
+    native_steer: bool,
     go_binding: Option<canterlot_proto::worker::v1::GoExecutionBinding>,
 }
 
@@ -3512,6 +3512,7 @@ impl Supervisor {
                     merge_branches: Vec::new(),
                     direct_owner_input: false,
                     native_binding: None,
+                    native_steer: false,
                     go_binding: None,
                 },
             );
@@ -3537,6 +3538,7 @@ impl Supervisor {
                     merge_branches,
                     direct_owner_input,
                     native_binding: None,
+                    native_steer: false,
                     go_binding: proposed_go_binding,
                 },
             );
@@ -3683,6 +3685,7 @@ impl Supervisor {
                 merge_branches: Vec::new(),
                 direct_owner_input: false,
                 native_binding: None,
+                native_steer,
                 go_binding: None,
             },
         );
@@ -3853,6 +3856,7 @@ impl Supervisor {
                     merge_branches: Vec::new(),
                     direct_owner_input: false,
                     native_binding: None,
+                    native_steer: false,
                     go_binding: None,
                 },
             );
@@ -3894,6 +3898,7 @@ impl Supervisor {
                         merge_branches: Vec::new(),
                         direct_owner_input: false,
                         native_binding: None,
+                        native_steer: false,
                         go_binding: None,
                     },
                 );
@@ -4751,6 +4756,11 @@ impl Supervisor {
                         .and_then(|input| input.go_binding.clone());
                     if let Some(input) = self.inputs.get_mut(&key) {
                         input.accepted = true;
+                        // У нативного вливания не будет собственного RunFinished. Основной
+                        // ввод тоже может ждать доказательство, но его ход ещё продолжается.
+                        if input.native_steer {
+                            input.state = InputState::Done;
+                        }
                         if let Some(binding) = input.native_binding.clone() {
                             self.native_go.effective = Some(binding);
                             if self.native_go.switching == Some(key) {
@@ -6420,6 +6430,8 @@ mod tests {
         /// Прямой ввод вернётся адаптером как `Undetermined`: доказательство придёт позже событием.
         transmit_undetermined: bool,
         /// Адаптер держит переданный ввод за ходом CLI: доказательство придёт позже.
+        native_input_epoch: u64,
+        native_input_recovering: bool,
         transmit_queued: bool,
         decision_undetermined: bool,
         /// Запросы, по которым адаптер вернёт `Undetermined`, не трогая общий флаг.
@@ -6469,6 +6481,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Adapter for StubAdapter {
+        fn native_input_ready_epoch(&self) -> Option<u64> {
+            let state = self.state.lock().unwrap();
+            (!state.native_input_recovering).then_some(state.native_input_epoch)
+        }
+
         fn holds_input_during_compaction(&self) -> bool {
             self.hold_compaction
         }
@@ -7722,6 +7739,7 @@ mod tests {
                 merge_branches: Vec::new(),
                 direct_owner_input: false,
                 native_binding: None,
+                native_steer: false,
                 go_binding: None,
             },
         );
@@ -9729,6 +9747,7 @@ mod tests {
                 merge_branches: Vec::new(),
                 direct_owner_input: false,
                 native_binding: None,
+                native_steer: false,
                 go_binding: None,
             },
         );
@@ -9807,6 +9826,7 @@ mod tests {
                 merge_branches: Vec::new(),
                 direct_owner_input: false,
                 native_binding: None,
+                native_steer: false,
                 go_binding: None,
             },
         );

@@ -1494,6 +1494,12 @@ pub trait Adapter: Send {
         spec: &StartSpec,
         group: &dyn Containment,
     ) -> Result<Started, AdapterError>;
+    /// Текущее поколение готовности нативного ввода. Потеря готовности должна
+    /// менять поколение, даже если следующий опрос снова застанет простой.
+    fn native_input_ready_epoch(&self) -> Option<u64> {
+        Some(0)
+    }
+
     fn validate_transmission(&self, _input: &Transmission) -> Result<(), &'static str> {
         Ok(())
     }

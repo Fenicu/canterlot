@@ -6,27 +6,88 @@ use canterlot_proto::{
     worker::{
         ipc::{self, control_to_supervisor::Msg as Down, supervisor_to_control::Msg as Up},
         v1::{
-            self, Command, GoNativeInputReadinessStatus as Status, command::Kind,
-            record_body::Body,
+            self, Command, GoNativeInputReadinessStatus as Status, command::Kind, record_body::Body,
         },
     },
 };
 use canterlot_worker::{
     config::SupervisorTimers,
     exec::{SupervisorSpecParams, supervisor_spec_toml_with_native_go},
-    supervisor::{NativeGoSpec, ipc::{read_message, write_message}},
+    supervisor::{
+        NativeGoSpec,
+        ipc::{read_message, write_message},
+    },
 };
 use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
 use std::{mem::MaybeUninit, os::unix::fs::PermissionsExt, process::Stdio};
-use tokio::{io::unix::AsyncFd, net::{UnixListener, UnixStream}, time::timeout};
+use tokio::{
+    io::unix::AsyncFd,
+    net::{UnixListener, UnixStream},
+    time::timeout,
+};
 
 async fn send(stream: &mut UnixStream, message: Down) {
-    write_message(stream, &ipc::ControlToSupervisor { msg: Some(message) }).await.unwrap();
+    write_message(stream, &ipc::ControlToSupervisor { msg: Some(message) })
+        .await
+        .unwrap();
 }
 
 async fn recv(stream: &mut UnixStream) -> Up {
     timeout(WAIT, read_message::<ipc::SupervisorToControl, _>(stream))
-        .await.unwrap().unwrap().msg.unwrap()
+        .await
+        .unwrap()
+        .unwrap()
+        .msg
+        .unwrap()
+}
+
+async fn journal_batch(stream: &mut UnixStream, batch: ipc::SjBatch, facts: &mut Vec<Body>) {
+    let up_to_seq = batch.records.last().unwrap().seq;
+    facts.extend(
+        batch
+            .records
+            .into_iter()
+            .filter_map(|record| record.body?.body),
+    );
+    send(stream, Down::SjAck(ipc::SjAck { up_to_seq })).await;
+}
+
+async fn reply_with_journal(stream: &mut UnixStream, facts: &mut Vec<Body>) -> Up {
+    loop {
+        match recv(stream).await {
+            Up::SjBatch(batch) => journal_batch(stream, batch, facts).await,
+            reply => return reply,
+        }
+    }
+}
+
+async fn probe(
+    stream: &mut UnixStream,
+    correlation: &v1::GoNativeInputProbe,
+    facts: &mut Vec<Body>,
+) -> v1::GoNativeInputReadinessReply {
+    send(stream, Down::GoNativeInputProbe(correlation.clone())).await;
+    let Up::GoNativeInputReadinessReply(reply) = reply_with_journal(stream, facts).await else {
+        panic!("missing correlated probe reply");
+    };
+    assert!(valid_reply(&reply));
+    assert_eq!(reply.correlation.as_ref(), Some(correlation));
+    reply
+}
+
+async fn reject_old_offer(
+    stream: &mut UnixStream,
+    frame: &ipc::GoNativeInputDelivery,
+    facts: &mut Vec<Body>,
+) {
+    send(stream, Down::GoNativeInputDelivery(frame.clone())).await;
+    let reply = reply_with_journal(stream, facts).await;
+    let Up::GoNativeInputReadinessReply(stale) = reply else {
+        panic!("old offer was admitted during OpenCode recovery: {reply:?}");
+    };
+    assert_eq!(stale.status, Status::DeliveryStale as i32);
+    assert_eq!(stale.correlation, frame.correlation);
+    assert_eq!(stale.offer_id, frame.offer_id);
 }
 
 #[derive(Clone, Copy)]
@@ -112,22 +173,39 @@ async fn prepared_opencode_supervisor_sends_one_readiness_bound_prompt() {
 
 #[tokio::test]
 async fn native_opencode_readiness_rejects_old_offer_during_stream_end_recovery() {
-    exercise(Some((StreamDamage::End, false))).await;
+    exercise(Some((StreamDamage::End, Projection::Idle, true))).await;
 }
 
 #[tokio::test]
 async fn native_opencode_readiness_rejects_old_offer_during_unreadable_frame_recovery() {
-    exercise(Some((StreamDamage::Unreadable, true))).await;
+    exercise(Some((StreamDamage::Unreadable, Projection::Running, true))).await;
 }
 
 #[tokio::test]
 async fn native_opencode_readiness_rejects_old_offer_during_oversized_frame_recovery() {
-    exercise(Some((StreamDamage::Oversized, false))).await;
+    exercise(Some((StreamDamage::Oversized, Projection::Idle, true))).await;
 }
 
-async fn exercise(recovery: Option<(StreamDamage, bool)>) {
+#[tokio::test]
+async fn native_opencode_readiness_does_not_restore_offer_after_idle_recovery() {
+    exercise(Some((StreamDamage::End, Projection::Idle, false))).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Projection {
+    Idle,
+    Running,
+}
+
+async fn exercise(recovery: Option<(StreamDamage, Projection, bool)>) {
     let (bench, local, log) = fixture_with_version("2.6.7");
-    let recovery_script = recovery.map(|(damage, running)| damage_stream(&bench, damage, running));
+    let recovery_script = recovery.map(|(damage, projection, during)| {
+        (
+            damage_stream(&bench, damage, projection == Projection::Running),
+            projection,
+            during,
+        )
+    });
     let binding = local.pins[TARGET].clone();
     let execution = Uuid::now_v7();
     let conversation = Uuid::now_v7().to_string();
@@ -162,7 +240,8 @@ async fn exercise(recovery: Option<(StreamDamage, bool)>) {
             restore_generation: local.config.restore_generation,
             go_profiles: local.config.go_profiles.clone(),
         },
-    ).unwrap();
+    )
+    .unwrap();
     let secret = b"synthetic-opencode-ipc";
     fs::write(exec.join("spec.toml"), spec).unwrap();
     fs::write(exec.join("secret"), secret).unwrap();
@@ -171,10 +250,14 @@ async fn exercise(recovery: Option<(StreamDamage, bool)>) {
     inotify::add_watch(&inotify, &exec, WatchFlags::MOVED_TO | WatchFlags::ATTRIB).unwrap();
     #[expect(deprecated)]
     let watch = AsyncFd::new(inotify).unwrap();
-    let runtime = tempfile::Builder::new().prefix("cl-ready-").tempdir_in("/dev/shm").unwrap();
+    let runtime = tempfile::Builder::new()
+        .prefix("cl-ready-")
+        .tempdir_in("/dev/shm")
+        .unwrap();
     fs::set_permissions(runtime.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let executable = Path::new(env!("CARGO_BIN_EXE_canterlot-worker"));
-    let guard = crate::process_guard::ProcessGuard::for_executable(bench.fake.dir.path(), executable);
+    let guard =
+        crate::process_guard::ProcessGuard::for_executable(bench.fake.dir.path(), executable);
     let mut child = tokio::process::Command::new(executable)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
@@ -185,7 +268,8 @@ async fn exercise(recovery: Option<(StreamDamage, bool)>) {
         .arg(&exec)
         .stdin(Stdio::null())
         .kill_on_drop(true)
-        .spawn().unwrap();
+        .spawn()
+        .unwrap();
     timeout(WAIT, async {
         while !socket.exists() {
             let mut ready = watch.readable().await.unwrap();
@@ -194,17 +278,26 @@ async fn exercise(recovery: Option<(StreamDamage, bool)>) {
             while events.next().is_ok() {}
             ready.clear_ready();
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     let mut stream = UnixStream::connect(&socket).await.unwrap();
-    send(&mut stream, Down::Attach(ipc::Attach {
-        protocol_version: IPC_PROTOCOL_VERSION,
-        secret: secret.to_vec(),
-        execution_id: execution.to_string(),
-        generation: 1,
-    })).await;
+    send(
+        &mut stream,
+        Down::Attach(ipc::Attach {
+            protocol_version: IPC_PROTOCOL_VERSION,
+            secret: secret.to_vec(),
+            execution_id: execution.to_string(),
+            generation: 1,
+        }),
+    )
+    .await;
     assert!(matches!(recv(&mut stream).await, Up::Attached(_)));
 
-    let instructions = Some(v1::Instructions { mode: "clean".into(), ..Default::default() });
+    let instructions = Some(v1::Instructions {
+        mode: "clean".into(),
+        ..Default::default()
+    });
     let command = |kind| Command {
         command_id: Uuid::now_v7().to_string(),
         dispatch_attempt: 1,
@@ -238,7 +331,9 @@ async fn exercise(recovery: Option<(StreamDamage, bool)>) {
     };
     assert!(valid_ipc_start(&frame));
     send(&mut stream, Down::GoNativeStart(frame)).await;
-    let Up::CliStarted(started) = recv(&mut stream).await else { panic!("native OpenCode did not start") };
+    let Up::CliStarted(started) = recv(&mut stream).await else {
+        panic!("native OpenCode did not start")
+    };
 
     let prompt = "synthetic readiness-bound OpenCode prompt";
     let input = command(Kind::GoNativeInput(v1::GoNativeInput {
@@ -247,47 +342,81 @@ async fn exercise(recovery: Option<(StreamDamage, bool)>) {
             conversation_id: conversation,
             input_id: Uuid::now_v7().to_string(),
             content: vec![v1::ContentBlock {
-                block: Some(v1::content_block::Block::Text(v1::TextBlock { text: prompt.into() })),
+                block: Some(v1::content_block::Block::Text(v1::TextBlock {
+                    text: prompt.into(),
+                })),
             }],
             ..Default::default()
         }),
     }));
-    let probe = v1::GoNativeInputProbe {
+    let mut correlation = v1::GoNativeInputProbe {
         request_id: Uuid::now_v7().to_string(),
         command_id: input.command_id.clone(),
         execution_id: execution.to_string(),
         execution_generation: 1,
         dispatch_attempt: 1,
     };
-    send(&mut stream, Down::GoNativeInputProbe(probe.clone())).await;
-    let Up::GoNativeInputReadinessReply(reply) = recv(&mut stream).await else { panic!("missing Ready") };
-    assert!(valid_reply(&reply));
+    let mut facts = Vec::new();
+    let reply = probe(&mut stream, &correlation, &mut facts).await;
     assert_eq!(reply.status, Status::ProbeReady as i32);
-    assert_eq!(reply.correlation.as_ref(), Some(&probe));
-    let frame = ipc::GoNativeInputDelivery {
-        correlation: Some(probe.clone()),
+    let mut frame = ipc::GoNativeInputDelivery {
+        correlation: Some(correlation.clone()),
         offer_id: reply.offer_id,
         delivery: Some(ipc::GoNativeDeliver {
             binding: Some(binding),
-            deliver: Some(ipc::Deliver { command: Some(input), files: Vec::new() }),
+            deliver: Some(ipc::Deliver {
+                command: Some(input),
+                files: Vec::new(),
+            }),
         }),
     };
     assert!(valid_ipc_delivery(&frame));
-    if let Some(recovery) = recovery_script {
+    let run_prompt = if let Some((ref recovery, projection, during)) = recovery_script {
+        let checkpoint = canterlot_journal::Journal::open_read_only(&exec.join("sj"))
+            .unwrap()
+            .last_seq();
         let listener = UnixListener::bind(&recovery.socket).unwrap();
         fs::write(&recovery.trigger, []).unwrap();
         let (snapshot, _) = timeout(WAIT, listener.accept())
             .await
             .expect("OpenCode snapshot did not start")
             .unwrap();
-        send(&mut stream, Down::GoNativeInputDelivery(frame.clone())).await;
-        let reply = recv(&mut stream).await;
-        let Up::GoNativeInputReadinessReply(stale) = reply else {
-            panic!("old offer was admitted during OpenCode recovery: {reply:?}");
+        if during {
+            reject_old_offer(&mut stream, &frame, &mut facts).await;
+            let busy = probe(&mut stream, &correlation, &mut facts).await;
+            assert_eq!(busy.status, Status::ProbeBusy as i32);
+        }
+
+        send(
+            &mut stream,
+            Down::ShipFrom(ipc::ShipFrom {
+                committed_seq: checkpoint,
+            }),
+        )
+        .await;
+        drop(snapshot);
+        let reconciled = |fact: &Body| match fact {
+            Body::PhaseChanged(phase) => {
+                projection == Projection::Idle && phase.phase == "awaiting_input"
+            }
+            Body::AdapterDiagnostic(diagnostic) => {
+                projection == Projection::Running
+                    && diagnostic.kind == "autonomous_run_unattributed"
+            }
+            _ => false,
         };
-        assert_eq!(stale.status, Status::DeliveryStale as i32);
-        assert_eq!(stale.correlation.as_ref(), Some(&probe));
-        assert_eq!(stale.offer_id, frame.offer_id);
+        while !facts.iter().any(reconciled) {
+            let Up::SjBatch(batch) = recv(&mut stream).await else {
+                panic!("expected OpenCode reconciliation in SJ");
+            };
+            journal_batch(&mut stream, batch, &mut facts).await;
+        }
+        reject_old_offer(&mut stream, &frame, &mut facts).await;
+        assert!(
+            facts
+                .iter()
+                .all(|body| !matches!(body, Body::TransmissionStarted(_)))
+        );
         assert!(
             bench
                 .fake
@@ -295,96 +424,101 @@ async fn exercise(recovery: Option<(StreamDamage, bool)>) {
                 .iter()
                 .all(|row| !path_of(row).ends_with("/prompt"))
         );
-        drop(snapshot);
-        send(
-            &mut stream,
-            Down::Stop(ipc::StopRequest {
-                force: true,
-                ..Default::default()
-            }),
-        )
-        .await;
-        send(
-            &mut stream,
-            Down::ShipFrom(ipc::ShipFrom { committed_seq: 0 }),
-        )
-        .await;
-        loop {
-            match recv(&mut stream).await {
-                Up::SjBatch(batch) => {
-                    assert!(batch.records.iter().all(|entry| {
-                        !matches!(
-                            entry.body.as_ref().and_then(|record| record.body.as_ref()),
-                            Some(Body::TransmissionStarted(_))
-                        )
-                    }));
-                    send(
-                        &mut stream,
-                        Down::SjAck(ipc::SjAck {
-                            up_to_seq: batch.records.last().unwrap().seq,
-                        }),
-                    )
-                    .await;
-                }
-                Up::Exited(_) => break,
-                other => panic!("unexpected Stop reply: {other:?}"),
+        correlation.request_id = Uuid::now_v7().to_string();
+        let next = probe(&mut stream, &correlation, &mut facts).await;
+        match projection {
+            Projection::Running => {
+                assert_eq!(next.status, Status::ProbeBusy as i32);
+                false
+            }
+            Projection::Idle => {
+                assert_eq!(next.status, Status::ProbeReady as i32);
+                assert_ne!(next.offer_id, frame.offer_id);
+                frame.correlation = Some(correlation.clone());
+                frame.offer_id = next.offer_id;
+                true
             }
         }
-        timeout(WAIT, child.wait()).await.unwrap().unwrap();
-        return;
+    } else {
+        true
+    };
+    if run_prompt {
+        for result in ["accepted_for_gate", "duplicate"] {
+            send(&mut stream, Down::GoNativeInputDelivery(frame.clone())).await;
+            let Up::DeliverAck(ack) = reply_with_journal(&mut stream, &mut facts).await else {
+                panic!("missing acknowledgment");
+            };
+            assert_eq!(ack.command_id, correlation.command_id);
+            assert_eq!(ack.result, result);
+        }
+        if recovery_script.is_none() {
+            send(
+                &mut stream,
+                Down::ShipFrom(ipc::ShipFrom { committed_seq: 0 }),
+            )
+            .await;
+        }
+        while !facts.iter().any(|body| {
+            matches!(body, Body::RunFinished(fact)
+            if fact.input_command_id == correlation.command_id)
+        }) {
+            let Up::SjBatch(batch) = recv(&mut stream).await else {
+                panic!("expected SJ");
+            };
+            journal_batch(&mut stream, batch, &mut facts).await;
+        }
     }
-    for result in ["accepted_for_gate", "duplicate"] {
-        send(&mut stream, Down::GoNativeInputDelivery(frame.clone())).await;
-        let Up::DeliverAck(ack) = recv(&mut stream).await else { panic!("missing acknowledgment") };
-        assert_eq!(ack.command_id, probe.command_id);
-        assert_eq!(ack.result, result);
-    }
-    send(&mut stream, Down::ShipFrom(ipc::ShipFrom { committed_seq: 0 })).await;
-    let mut intent_seen = false;
-    let mut accepted = false;
-    let mut finished = false;
-    while !finished {
-        let Up::SjBatch(batch) = recv(&mut stream).await else { panic!("expected SJ") };
-        for entry in &batch.records {
-            match entry.body.as_ref().and_then(|record| record.body.as_ref()) {
-                Some(Body::TransmissionStarted(fact)) if fact.command_id == probe.command_id => {
-                    assert!(!intent_seen);
-                    intent_seen = true;
-                }
-                Some(Body::InputAccepted(fact)) if fact.command_id == probe.command_id => {
-                    assert!(intent_seen && !accepted);
-                    accepted = true;
-                }
-                Some(Body::RunFinished(fact)) if fact.input_command_id == probe.command_id => {
-                    assert!(accepted);
-                    assert_eq!(fact.end, v1::RunEnd::Completed as i32);
-                    finished = true;
-                }
-                _ => {}
+    send(
+        &mut stream,
+        Down::Stop(ipc::StopRequest {
+            force: true,
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert!(matches!(
+        reply_with_journal(&mut stream, &mut facts).await,
+        Up::Exited(_)
+    ));
+
+    let outcomes: Vec<_> = facts
+        .iter()
+        .filter_map(|body| match body {
+            Body::TransmissionStarted(fact) if fact.command_id == correlation.command_id => {
+                Some("intent")
             }
-        }
-        send(&mut stream, Down::SjAck(ipc::SjAck { up_to_seq: batch.records.last().unwrap().seq })).await;
-    }
-    send(&mut stream, Down::Stop(ipc::StopRequest { force: true, ..Default::default() })).await;
-    loop {
-        match recv(&mut stream).await {
-            Up::SjBatch(batch) => send(&mut stream, Down::SjAck(ipc::SjAck {
-                up_to_seq: batch.records.last().unwrap().seq,
-            })).await,
-            Up::Exited(_) => break,
-            other => panic!("unexpected Stop reply: {other:?}"),
-        }
+            Body::InputAccepted(fact) if fact.command_id == correlation.command_id => {
+                Some("accepted")
+            }
+            Body::RunFinished(fact) if fact.input_command_id == correlation.command_id => {
+                assert_eq!(fact.end, v1::RunEnd::Completed as i32);
+                Some("finished")
+            }
+            _ => None,
+        })
+        .collect();
+    if run_prompt {
+        assert_eq!(outcomes, ["intent", "accepted", "finished"]);
+    } else {
+        assert!(outcomes.is_empty());
     }
     timeout(WAIT, child.wait()).await.unwrap().unwrap();
     assert!(guard.members().is_empty());
     assert!(!bench.fake.pids().contains(&started.pid));
     let requests = bench.fake.requests();
-    let prompts: Vec<_> = requests.iter().filter(|row| row["method"] == "POST" && path_of(row).ends_with("/prompt")).collect();
-    assert_eq!(prompts.len(), 1);
-    assert_eq!(prompts[0]["body"]["text"], prompt);
-    assert_eq!(prompts[0]["authorized"], true);
-    let launches: Vec<_> = observations(&log).into_iter().filter(|row| row["op"] == "serve"
-        && row["pid"].as_u64() == Some(u64::from(started.pid))).collect();
+    let prompts: Vec<_> = requests
+        .iter()
+        .filter(|row| row["method"] == "POST" && path_of(row).ends_with("/prompt"))
+        .collect();
+    assert_eq!(prompts.len(), usize::from(run_prompt));
+    if let Some(effect) = prompts.first() {
+        assert_eq!(effect["body"]["text"], prompt);
+        assert_eq!(effect["authorized"], true);
+    }
+    let launches: Vec<_> = observations(&log)
+        .into_iter()
+        .filter(|row| row["op"] == "serve" && row["pid"].as_u64() == Some(u64::from(started.pid)))
+        .collect();
     assert_eq!(launches.len(), 1);
     assert_receiver(&launches[0]);
     local.assert_no_key_opens();

@@ -47,6 +47,7 @@ struct Offer {
     epoch: u64,
     correlation: GoNativeInputProbe,
     id: String,
+    adapter_epoch: u64,
 }
 
 struct Preparation {
@@ -141,6 +142,10 @@ impl Supervisor {
             && !self.faults.gate_held(&self.exec_dir)
     }
 
+    fn native_input_adapter_epoch(&self) -> Option<u64> {
+        self.adapter.as_ref()?.native_input_ready_epoch()
+    }
+
     fn live_native_input_adapter(&self) -> bool {
         self.started.as_ref().is_some_and(|started| {
             crate::containment::stat(started.pid).is_ok_and(|process| {
@@ -158,7 +163,9 @@ impl Supervisor {
         });
         if let Some(offer) = current
             && offer.epoch == self.input_readiness.epoch
-            && (!self.readiness_attachment(offer.attachment) || !self.eligible_native_input())
+            && (!self.readiness_attachment(offer.attachment)
+                || !self.eligible_native_input()
+                || self.native_input_adapter_epoch() != Some(offer.adapter_epoch))
         {
             self.input_readiness.retire();
         }
@@ -190,9 +197,11 @@ impl Supervisor {
             // Даже повтор того же запроса получает другое предложение.
             self.input_readiness.retire();
         }
+        let adapter_epoch = self.native_input_adapter_epoch();
         let status = if !scoped || self.obsolete_input_probe(&probe) {
             Status::ProbeStale
-        } else if self.input_readiness.preparation.is_none()
+        } else if adapter_epoch.is_some()
+            && self.input_readiness.preparation.is_none()
             && self.eligible_native_input()
             && self.live_native_input_adapter()
         {
@@ -205,7 +214,7 @@ impl Supervisor {
             status: status as i32,
             offer_id: String::new(),
         };
-        if status == Status::ProbeReady {
+        if let (Status::ProbeReady, Some(adapter_epoch)) = (status, adapter_epoch) {
             reply.offer_id = Uuid::new_v4().to_string();
             if !valid_reply(&reply) {
                 return;
@@ -215,6 +224,7 @@ impl Supervisor {
                 epoch: self.input_readiness.epoch,
                 correlation: probe,
                 id: reply.offer_id.clone(),
+                adapter_epoch,
             });
         }
         // Между проверкой прикрепления и отправкой нет точки ожидания.
@@ -395,7 +405,9 @@ impl Supervisor {
         else {
             return Ok(());
         };
-        if offer.epoch != self.input_readiness.epoch || !self.readiness_attachment(offer.attachment)
+        if offer.epoch != self.input_readiness.epoch
+            || !self.readiness_attachment(offer.attachment)
+            || self.native_input_adapter_epoch() != Some(offer.adapter_epoch)
         {
             return Ok(());
         }
@@ -450,6 +462,7 @@ impl Supervisor {
                 merge_branches: Vec::new(),
                 direct_owner_input: input.direct_owner_input,
                 native_binding: Some(input.binding.clone()),
+                native_steer: false,
                 go_binding: None,
             },
         );

@@ -3,6 +3,7 @@ use crate::{
     config::NativeGoProfileConfig, go_profiles::GoProfiles, machine::go_native::reconcile_profiles,
     supervisor::NativeGoSpec,
 };
+use canterlot_proto::go_native_execution as native;
 use canterlot_proto::worker::{
     ipc::{self, control_to_supervisor::Msg as Down},
     v1::{
@@ -1052,6 +1053,88 @@ async fn native_readiness_invalidation_discards_pending_preparation() {
             assert_eq!(f.effects.lock().unwrap().transmit_calls.len(), 1);
         }
     }
+}
+
+#[tokio::test]
+async fn native_readiness_discards_preparation_after_adapter_epoch_changes() {
+    for still_recovering in [false, true] {
+        let mut f = readiness_fixture().await;
+        let mut delivery = wrap_input(&f);
+        attach_offer(&mut f, &mut delivery).await;
+        f.send(Down::GoNativeInputDelivery(delivery.clone())).await;
+        let prepared =
+            native_input_readiness::native_input_prepared(&mut f.supervisor.input_readiness).await;
+        assert!(prepared.is_ok());
+        {
+            // Адаптер может пройти восстановление в одном опросе без события.
+            let mut state = f.effects.lock().unwrap();
+            state.native_input_epoch += 1;
+            state.native_input_recovering = still_recovering;
+        }
+        let before = f.supervisor.sj.next_seq();
+        f.supervisor
+            .on_native_input_prepared(prepared)
+            .await
+            .unwrap();
+        assert_eq!(f.supervisor.sj.next_seq(), before);
+        assert!(f.supervisor.received_table().is_empty());
+        assert!(f.replies.try_recv().is_err());
+        assert!(f.effects.lock().unwrap().transmit_calls.is_empty());
+
+        f.send(Down::GoNativeInputDelivery(delivery.clone())).await;
+        assert_eq!(
+            delivery_status(&mut f, &delivery),
+            Status::DeliveryStale as i32
+        );
+        if still_recovering {
+            let probe = delivery.correlation.clone().unwrap();
+            assert_eq!(
+                probe_reply(&mut f, probe).await.status,
+                Status::ProbeBusy as i32
+            );
+            f.effects.lock().unwrap().native_input_recovering = false;
+        }
+        attach_offer(&mut f, &mut delivery).await;
+        f.send(Down::GoNativeInputDelivery(delivery)).await;
+        prepare_input(&mut f).await.unwrap();
+        assert_eq!(f.ack(), "accepted_for_gate");
+        assert_eq!(f.effects.lock().unwrap().transmit_calls.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn native_readiness_primary_queued_input_keeps_transmitting_until_its_own_run_finishes() {
+    let mut f = readiness_fixture().await;
+    f.effects.lock().unwrap().transmit_queued = true;
+    let mut delivery = wrap_input(&f);
+    attach_offer(&mut f, &mut delivery).await;
+    let correlation = delivery.correlation.clone().unwrap();
+    let command = Uuid::parse_str(&correlation.command_id).unwrap();
+    let key = (command, correlation.dispatch_attempt);
+    f.send(Down::GoNativeInputDelivery(delivery)).await;
+    prepare_input(&mut f).await.unwrap();
+    assert_eq!(f.ack(), "accepted_for_gate");
+    assert!(f.supervisor.pending_steers.contains_key(&key));
+    f.supervisor
+        .on_adapter_event(AdapterEvent::InputAccepted {
+            command_id: command,
+        })
+        .await
+        .unwrap();
+    assert!(f.supervisor.inputs[&key].accepted);
+    assert!(f.supervisor.inputs[&key].state == InputState::Transmitting);
+    assert!(!f.supervisor.pending_steers.contains_key(&key));
+    assert_eq!(f.supervisor.active_turn, Some(command));
+    let probe = input_probe(&f);
+    assert_eq!(
+        probe_reply(&mut f, probe).await.status,
+        Status::ProbeBusy as i32
+    );
+    f.supervisor
+        .on_adapter_event(run_finished(command, crate::adapter::RunEnd::Completed))
+        .await
+        .unwrap();
+    assert!(f.supervisor.inputs[&key].state == InputState::Done);
 }
 
 #[tokio::test]
