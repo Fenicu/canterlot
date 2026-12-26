@@ -4092,6 +4092,183 @@ async fn real_go_input_free_turn_model_less_refusal_never_affects_paid() -> Test
 }
 
 #[tokio::test]
+async fn real_go_input_paid_pi_model_less_refusal_stops_bound_pair() -> TestResult {
+    use crate::delivery::dispatch::BlockReason;
+    use crate::model::PauseReason;
+
+    let pool = crate::testkit::db().await;
+    let turn = real_named_delivery(
+        &pool,
+        "pi",
+        "go-pi",
+        REAL_PAID_MODEL,
+        GoPricing::Paid,
+        &[REAL_PAID_MODEL, REAL_FREE_MODEL],
+    )
+    .await?;
+    let choice = real_choice_for(&pool, &turn, REAL_PAID_MODEL, GoPricing::Paid).await?;
+    let context =
+        real_named_context().with_turn(Some(crate::go_policy::NamedTurnContext::placement(
+            turn.owner,
+            go_selection::Actor::Owner,
+            crate::go_policy::NamedPolicyOrigin::Continuation,
+            &go_selection::AccountIntent::Explicit("go-pi".into()),
+            None,
+        )?));
+    let now = Utc::now();
+    let mut tx = crate::db::begin(&pool).await?;
+    let queued = go_named::submit_input_in_tx(
+        &mut tx,
+        &crate::delivery::SubmitInput {
+            owner_id: turn.owner,
+            conversation_id: turn.conversation,
+            idempotency_key: "after-refusal".into(),
+            content: vec![ContentBlock::Text {
+                text: "synthetic follow-up".into(),
+            }],
+            received_at: now,
+            correlation_id: Uuid::now_v7(),
+            origin: None,
+        },
+        &choice,
+        now,
+        &context,
+    )
+    .await?;
+    tx.commit().await?;
+
+    // После выдачи хода срок целевого окна неизвестен. Срок другой пары
+    // не подходит, даже если её метка пришла в поле account от Pi.
+    sqlx::query(
+        "update provider_limits set five_hour_resets_at=null
+          where provider='opencode' and account='go-pi'",
+    )
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "insert into provider_limits(provider,account,five_hour_used_permille,five_hour_resets_at)
+         values('opencode','other-pi',1000,$1)",
+    )
+    .bind(now + Duration::hours(2))
+    .execute(&pool)
+    .await?;
+
+    let fact = LimitReached {
+        execution_id: turn.execution.to_string(),
+        provider: "pi".into(),
+        window: LimitWindow::FiveHour as i32,
+        resets_at_ms: 0,
+        input_command_id: turn.command.to_string(),
+        account: "other-pi".into(),
+        model: String::new(),
+    };
+    let journal_id = Uuid::now_v7().to_string();
+    let batch = |records| JournalRecords {
+        journal_id: journal_id.clone(),
+        ..journal_records(records)
+    };
+    let wrong_model = LimitReached {
+        model: REAL_FREE_MODEL.into(),
+        ..fact.clone()
+    };
+    assert_eq!(
+        apply_sj(
+            &pool,
+            turn.machine,
+            batch(vec![
+                (1, real_opened(&turn)),
+                (2, real_accepted(&turn)),
+                (3, Body::LimitReached(wrong_model)),
+            ]),
+        )
+        .await?,
+        IngestOutcome::Committed { up_to_seq: 3 }
+    );
+    let episodes: i64 = sqlx::query_scalar("select count(*) from quota_episodes where owner_id=$1")
+        .bind(turn.owner)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(episodes, 0, "a different model has no authority");
+
+    assert_eq!(
+        apply_sj(
+            &pool,
+            turn.machine,
+            batch(vec![(4, Body::LimitReached(fact))]),
+        )
+        .await?,
+        IngestOutcome::Committed { up_to_seq: 4 }
+    );
+    let episodes: Vec<(String, String, String, Option<DateTime<Utc>>)> = sqlx::query_as(
+        "select subscription,account,window_kind,resets_at
+           from quota_episodes where owner_id=$1 and kind='quota' and state='active'",
+    )
+    .bind(turn.owner)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(
+        episodes,
+        vec![("opencode".into(), "go-pi".into(), "five_hour".into(), None)],
+        "model-less paid Pi refusal must open the episode for the bound pair"
+    );
+    let requested: Vec<(String, String)> = sqlx::query_as(
+        "select provider,account from go_usage_poll_state where owner_id=$1 and pending_refresh",
+    )
+    .bind(turn.owner)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(requested, vec![("opencode".into(), "go-pi".into())]);
+    assert_eq!(
+        apply_sj(
+            &pool,
+            turn.machine,
+            batch(vec![(
+                5,
+                Body::RunFinished(RunFinished {
+                    execution_id: turn.execution.to_string(),
+                    input_command_id: turn.command.to_string(),
+                    duration_ms: 1000,
+                    machine_time_ms: 1200,
+                    end: RunEnd::Failed as i32,
+                    error_category: "rate_limit".into(),
+                    ..Default::default()
+                })
+            )]),
+        )
+        .await?,
+        IngestOutcome::Committed { up_to_seq: 5 }
+    );
+    let outcome = crate::delivery::dispatch::dispatch_next_with_named_context(
+        &pool,
+        turn.conversation,
+        GateInputs {
+            machine_available: true,
+            machine_reconciled: true,
+            session_capabilities: vec!["pilot_v1".into(), "go_execution_v1".into()],
+        },
+        Some(context),
+        Uuid::now_v7(),
+    )
+    .await?;
+    assert!(matches!(
+        outcome,
+        DispatchOutcome::Blocked(reasons)
+            if matches!(reasons.as_slice(), [BlockReason::Paused(pauses)]
+                if pauses.iter().any(|pause| matches!(pause, PauseReason::LimitReached {
+                    provider: Some(provider), account, window: Some(window),
+                    model: Some(model), resets_at: None, unmetered: false,
+                } if provider == "opencode" && account == "go-pi" && window == "five_hour"
+                    && model == REAL_PAID_MODEL)))
+    ));
+    let state: String = sqlx::query_scalar("select state from inputs where id=$1")
+        .bind(queued.input_id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(state, "queued");
+    Ok(())
+}
+
+#[tokio::test]
 async fn real_go_input_pi_ambiguous_refusal_and_pi_only_offering() -> TestResult {
     let pool = crate::testkit::db().await;
     let turn = real_named_delivery(
@@ -5355,22 +5532,25 @@ async fn real_choice_for(
     pricing: GoPricing,
 ) -> ValueResult<AuthorizedGoChoice> {
     let mut conn = pool.acquire().await?;
+    let chat = go_named::chat_binding_in_tx(&mut conn, turn.conversation)
+        .await?
+        .expect("named chat binding");
     let launch = go_declarations::load_launch_set_in_tx(
         &mut conn,
         turn.owner,
         turn.machine,
         REAL_CONNECTION,
         REAL_RESTORE,
-        "opencode",
-        "go-primary",
+        &chat.harness,
+        &chat.account,
     )
     .await?
     .expect("named launch");
     Ok(AuthorizedGoChoice::new(
         turn.owner,
         turn.machine,
-        "opencode",
-        "go-primary",
+        &chat.harness,
+        &chat.account,
         REAL_PROFILE,
         REAL_REVISION,
         launch.account_revision,
