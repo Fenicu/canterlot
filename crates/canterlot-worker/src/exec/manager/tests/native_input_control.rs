@@ -166,7 +166,7 @@ async fn g2_438_unissued_control_reopened() {
 
 fn control_before_reservation(cancel: bool, stop: bool, matching: bool) {
     let root = tempfile::tempdir().unwrap();
-    let mut store = WorkerStore::open(root.path()).unwrap();
+    let mut store = WorkerStore::open(&root.path().join("store")).unwrap();
     let (input, mut control) = native_input(Uuid::now_v7(), cancel);
     if stop {
         control.kind = Some(Kind::StopExecution(StopExecution { force: false }));
