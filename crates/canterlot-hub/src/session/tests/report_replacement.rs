@@ -256,7 +256,7 @@ async fn stale_finish_preserves_replacement_publication() {
     let old_report = report("stale-a", Some("opencode-go/stale"));
     let fresh_report = report("fresh-b", Some("opencode-go/fresh"));
     // Замок задерживает A после выдачи токена и до записи отчёта.
-    let mut lock = f.pool.begin().await.unwrap();
+    let mut lock = crate::db::begin(&f.pool).await.unwrap();
     crate::conversations::lock_owner(&mut lock, f.owner)
         .await
         .unwrap();
@@ -297,7 +297,7 @@ async fn stale_abort_preserves_replacement_publication() {
     let (old, _commands) = f.connect().await;
     let old_report = report("aborted-a", Some("opencode-go/stale"));
     let fresh_report = report("fresh-b", Some("opencode-go/fresh"));
-    let mut lock = f.pool.begin().await.unwrap();
+    let mut lock = crate::db::begin(&f.pool).await.unwrap();
     crate::conversations::lock_owner(&mut lock, f.owner)
         .await
         .unwrap();
