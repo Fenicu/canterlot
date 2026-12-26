@@ -99,6 +99,8 @@ describe("исход команды в потоке событий", () => {
 });
 
 type WakeMethod = "POST" | "DELETE";
+type WakeRevisions = Pick<NonNullable<SnapshotData["queue"]>,
+  "auto_resume_arm_revision" | "auto_resume_cancel_revision">;
 
 const RESET_AT = "2026-10-28T13:00:00.000Z";
 const QUOTA = { provider: "claude", window: "five_hour" } as const;
@@ -109,6 +111,7 @@ function wakeConversation(suffix: number): string {
 
 function wakeServer(initial: ReadonlyArray<readonly [string, number | null]>) {
   const wakes = new Map(initial);
+  const outsidePauses = new Set<string>();
   const receipts = new Map<string, { id: string; method: WakeMethod; outcome: string }>();
   const calls: { id: string; method: WakeMethod; key: string }[] = [];
   let generation = 1;
@@ -132,10 +135,11 @@ function wakeServer(initial: ReadonlyArray<readonly [string, number | null]>) {
     let receipt = receipts.get(key);
     if (!receipt) {
       const wake = wakes.get(id);
+      const outsidePause = method === "POST" && outsidePauses.delete(id);
       const outcome = method === "POST"
-        ? (wake === null ? "armed" : "already_armed")
+        ? (wake === null || outsidePause ? "armed" : "already_armed")
         : (wake === null ? "not_pending" : "cancelled");
-      if (outcome === "armed") wakes.set(id, ++generation);
+      if (outcome === "armed" && !outsidePause) wakes.set(id, ++generation);
       if (outcome === "cancelled") wakes.set(id, null);
       receipt = { id, method, outcome };
       receipts.set(key, receipt);
@@ -149,10 +153,20 @@ function wakeServer(initial: ReadonlyArray<readonly [string, number | null]>) {
   return {
     calls,
     wakes,
+    outsidePauses,
+    observePartial(store: ChatStore) {
+      store.applier.applyEvents([{
+        event: ev("queue_resumed", { pause_reasons: store.queue.pause_reasons }, String(++seq), store.id),
+        overlap: false,
+      }]);
+    },
     replyWith(behavior: typeof reply) {
       reply = behavior;
     },
-    observe(store: ChatStore, action: CardAction["id"], fromSnapshot = false, unrelatedHold = false) {
+    observe(
+      store: ChatStore, action: CardAction["id"], fromSnapshot = false, unrelatedHold = false,
+      revisions: WakeRevisions = {}, duplicate = false,
+    ) {
       const armed = wakes.get(store.id) !== null;
       const pause = fromSnapshot
         ? { reason: "limit_reached", ...QUOTA, resets_at: RESET_AT, unmetered: true } as const
@@ -162,18 +176,22 @@ function wakeServer(initial: ReadonlyArray<readonly [string, number | null]>) {
         : { provider: QUOTA.provider, reason: "quota_exhausted", unmetered: true, wake_at: RESET_AT, window: QUOTA.window } as const;
       const queue: QueueView = {
         queued: 0,
-        pause_reasons: armed ? [] : [pause],
+        pause_reasons: armed && !outsidePauses.has(store.id) ? [] : [pause],
         hold_reasons: armed ? [hold] : [],
       };
+      if (duplicate) {
+        queue.pause_reasons.push(...queue.pause_reasons);
+        queue.hold_reasons.push(...queue.hold_reasons);
+      }
       if (unrelatedHold) queue.hold_reasons.push({ reason: "storage_low" });
       if (fromSnapshot) {
         const snapshot = {
-          queue: { ...queue, queued: [], run_slot: "free" },
+          queue: { ...queue, ...revisions, queued: [], run_slot: "free" },
         } satisfies SnapshotData;
         store.applier.applySnapshot(snapshot, String(++seq));
       } else {
         store.applier.applyEvents([{
-          event: ev("queue_state_changed", { ...queue, run_slot: "free" }, String(++seq), store.id),
+          event: ev("queue_state_changed", { ...queue, ...revisions, run_slot: "free" }, String(++seq), store.id),
           overlap: false,
         }]);
       }
@@ -349,6 +367,135 @@ describe("одноразовое продолжение в чате", () => {
     server.observe(reopened, action, true, true);
     expect((await request(id)).data).toBe(arm ? "armed" : "cancelled");
     expect(server.calls[1]!.key).toBe(server.calls[0]!.key);
+  });
+
+  it.each([
+    ["POST", false, 4951],
+    ["POST", true, 4952],
+    ["DELETE", false, 4953],
+    ["DELETE", true, 4954],
+  ] as const)("отделяет %s после пропущенной смены причин (обновление снимком: %s)", async (method, snapshot, suffix) => {
+    const id = wakeConversation(suffix);
+    const store = chat(id);
+    const arm = method === "POST";
+    const field = arm ? "auto_resume_arm_revision" : "auto_resume_cancel_revision";
+    const request = arm ? resumeAtReset : cancelResumeAtReset;
+    const opposite = arm ? cancelResumeAtReset : resumeAtReset;
+    const action = arm ? "auto_resume" : "cancel_resume";
+    const server = wakeServer([[id, arm ? null : 1]]);
+
+    server.observe(store, action, !snapshot, false, { [field]: "9007199254740995" });
+    server.replyWith("lose");
+    await expect(request(id)).rejects.toBeInstanceOf(NetworkError);
+    const lost = server.calls[0]!.key;
+    await opposite(id, "00000000-0000-4000-8000-000000000495");
+
+    if (snapshot) store.dispose();
+    const refreshed = snapshot ? chat(id) : store;
+    server.observe(refreshed, action, snapshot, false, { [field]: "9007199254740997" });
+    await request(id, lost);
+    expect(server.calls[2]!.key).toBe(lost);
+    expect(server.wakes.get(id)).toBe(arm ? null : 2);
+    expect((await request(id)).data).toBe(arm ? "armed" : "cancelled");
+    expect(server.calls[3]!.key).not.toBe(lost);
+    expect(server.wakes.get(id)).toBe(arm ? 3 : null);
+    refreshed.dispose();
+  });
+
+  it("повторная пауза Outside отделяет POST и сохраняет повторы DELETE", async () => {
+    const id = wakeConversation(4955);
+    const other = wakeConversation(4956);
+    const store = chat(id);
+    const otherStore = chat(other);
+    const server = wakeServer([[id, 1], [other, 1]]);
+    server.outsidePauses.add(id);
+    server.observe(store, "auto_resume", false, false, {
+      auto_resume_arm_revision: "0", auto_resume_cancel_revision: "9",
+    });
+    server.observe(otherStore, "cancel_resume", true, false, { auto_resume_cancel_revision: "9" });
+    for (const conversation of [id, other]) {
+      server.replyWith("offline");
+      await expect(cancelResumeAtReset(conversation)).rejects.toBeInstanceOf(NetworkError);
+    }
+
+    server.replyWith("lose");
+    await expect(resumeAtReset(id)).rejects.toBeInstanceOf(NetworkError);
+    expect(server.outsidePauses.has(id)).toBe(false);
+    server.outsidePauses.add(id);
+    server.observePartial(store);
+    server.observe(store, "auto_resume", false, true, { auto_resume_cancel_revision: "9" });
+    server.observe(store, "auto_resume", true, false, { auto_resume_arm_revision: "2" });
+
+    expect((await resumeAtReset(id)).data).toBe("armed");
+    expect(server.calls[3]!.key).not.toBe(server.calls[2]!.key);
+    expect(server.outsidePauses.has(id)).toBe(false);
+    expect(server.wakes.get(id)).toBe(1);
+
+    for (const [index, conversation] of [id, other].entries()) {
+      expect((await cancelResumeAtReset(conversation)).data).toBe("cancelled");
+      expect(server.calls[4 + index]!.key).toBe(server.calls[index]!.key);
+    }
+    store.dispose();
+    otherStore.dispose();
+  });
+
+  it("первая известная ревизия и прежние причины сохраняют ключ недоставленного POST", async () => {
+    const id = wakeConversation(4957);
+    const store = chat(id);
+    const server = wakeServer([[id, null]]);
+    server.observe(store, "auto_resume");
+    server.replyWith("offline");
+    await expect(resumeAtReset(id)).rejects.toBeInstanceOf(NetworkError);
+
+    server.observe(store, "auto_resume", true, false, {
+      auto_resume_arm_revision: "0", auto_resume_cancel_revision: "0",
+    });
+    server.observePartial(store);
+    server.observe(store, "auto_resume", false, true, { auto_resume_cancel_revision: "2" });
+    server.observe(store, "auto_resume", true, true, { auto_resume_arm_revision: "0" });
+
+    expect((await resumeAtReset(id)).data).toBe("armed");
+    expect(server.calls[1]!.key).toBe(server.calls[0]!.key);
+    store.dispose();
+  });
+
+  it("число одинаковых причин меняет ключ даже при прежней ревизии", async () => {
+    const id = wakeConversation(4958);
+    const store = chat(id);
+    const server = wakeServer([[id, null]]);
+    const revisions = { auto_resume_arm_revision: "0" };
+    server.observe(store, "auto_resume", true, false, revisions, true);
+    server.replyWith("offline");
+    await expect(resumeAtReset(id)).rejects.toBeInstanceOf(NetworkError);
+    server.observe(store, "auto_resume", false, false, revisions);
+
+    expect((await resumeAtReset(id)).data).toBe("armed");
+    expect(server.calls[1]!.key).not.toBe(server.calls[0]!.key);
+    store.dispose();
+  });
+
+  it("запоздавший DELETE не снимает повтор после смены одной ревизии", async () => {
+    const id = wakeConversation(4959);
+    const store = chat(id);
+    const server = wakeServer([[id, 1]]);
+    const reply = Promise.withResolvers<void>();
+    server.observe(store, "cancel_resume", true, false, { auto_resume_cancel_revision: "1" });
+    server.replyWith(reply.promise);
+    const old = cancelResumeAtReset(id);
+    await Promise.resolve();
+    await resumeAtReset(id, "00000000-0000-4000-8000-000000000495");
+    server.observe(store, "cancel_resume", false, false, { auto_resume_cancel_revision: "3" });
+    server.replyWith("lose");
+    const current = cancelResumeAtReset(id);
+    const results = Promise.allSettled([old, current]);
+    reply.resolve();
+    expect((await results).map(({ status }) => status)).toEqual(["fulfilled", "rejected"]);
+
+    expect(server.wakes.get(id)).toBeNull();
+    expect((await cancelResumeAtReset(id)).data).toBe("cancelled");
+    expect(server.calls[2]!.key).not.toBe(server.calls[0]!.key);
+    expect(server.calls[3]!.key).toBe(server.calls[2]!.key);
+    store.dispose();
   });
 
   it("отсчитывает окно повтора от последнего неопределённого ответа", async () => {
