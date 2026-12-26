@@ -6761,6 +6761,14 @@ async fn fire_named_wake_with_policy(
     pool: &PgPool,
     wake: &RealRefusedWake,
 ) -> ValueResult<(crate::session::TestLease, go_named::NamedValidationContext)> {
+    fire_named_wake_with_policy_at(pool, wake, Utc::now()).await
+}
+
+async fn fire_named_wake_with_policy_at(
+    pool: &PgPool,
+    wake: &RealRefusedWake,
+    started: DateTime<Utc>,
+) -> ValueResult<(crate::session::TestLease, go_named::NamedValidationContext)> {
     let registry = crate::session::Registry::new(crate::config::HubTimers::default());
     let lease = registry.connect_for_tests(
         wake.turn.machine,
@@ -6779,7 +6787,6 @@ async fn fire_named_wake_with_policy(
         .bind(connection)
         .execute(pool)
         .await?;
-    let started = Utc::now();
     real_publish_snapshot_on(
         pool,
         wake.turn.owner,

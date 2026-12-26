@@ -38,8 +38,12 @@ impl ClaimedWake {
     }
 
     async fn new(pool: &PgPool) -> ValueResult<Self> {
+        Self::new_with_reading_age(pool, Duration::zero()).await
+    }
+
+    async fn new_with_reading_age(pool: &PgPool, age: Duration) -> ValueResult<Self> {
         let wake = real_refused_wake(pool).await?;
-        let (lease, context) = fire_named_wake_with_policy(pool, &wake).await?;
+        let (lease, context) = fire_named_wake_with_policy_at(pool, &wake, Utc::now() - age).await?;
         let input_id: Uuid = sqlx::query_scalar(
             "select (result->>'input_id')::uuid from scheduled_jobs where id=$1 and state='fired'",
         )

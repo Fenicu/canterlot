@@ -173,12 +173,12 @@ async fn submit_owner(pool: &PgPool, wake: &ClaimedWake) -> ValueResult<Uuid> {
 }
 
 async fn retry_wake_revocation(pool: PgPool, close: bool) -> TestResult {
-    let wake = ClaimedWake::new(&pool).await?;
+    let wake = ClaimedWake::new_with_reading_age(&pool, Duration::seconds(20)).await?;
     let original_workload = workload(&pool, &wake).await?;
     let (tx, mut rx) = mpsc::channel(1);
     assert_eq!(wake.send(&pool, &tx).await, HandOff::Sent);
     wake.assert_frame(rx.try_recv()?);
-    let high_at = Utc::now() + Duration::seconds(2);
+    let high_at = Utc::now() - Duration::seconds(10);
     let reset = high_at + Duration::days(3);
     let entered = observe_weekly(&pool, &wake, 96, high_at, reset).await?;
     let turn = &wake.wake.turn;
