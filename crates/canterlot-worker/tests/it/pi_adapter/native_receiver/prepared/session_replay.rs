@@ -8,9 +8,10 @@ use canterlot_proto::{
     release::ReleaseGates,
     worker::ipc::OwnershipPhase,
     worker::v1::{
-        CancelInput, Command, ControlDown, GoNativeStart, Instructions, NativeGoCommandOutcome,
-        NativeGoCommandOutcomeKind as Outcome, StartExecution, StopExecution, StreamKind,
-        command::Kind, control_down, control_up, data_up, record_body::Body,
+        CancelInput, Command, ControlDown, GoNativeStart, HeartbeatAck, Instructions,
+        NativeGoCommandOutcome, NativeGoCommandOutcomeKind as Outcome, StartExecution,
+        StopExecution, StreamKind, command::Kind, control_down, control_up, data_up,
+        record_body::Body,
     },
 };
 use canterlot_worker::{
@@ -19,18 +20,15 @@ use canterlot_worker::{
     store::WorkerStore,
 };
 use rustix::process::{Pid, PidfdFlags, pidfd_open};
-use tokio::{
-    io::{Interest, unix::AsyncFd},
-    sync::watch,
-    task::JoinHandle,
-    time::timeout,
-};
+use tokio::{io::unix::AsyncFd, sync::watch, task::JoinHandle, time::timeout};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Case {
     Authorized,
     Withheld,
     IdenticalResend,
+    InvalidResend,
+    Heartbeat,
 }
 
 struct RunningWorker {
@@ -106,11 +104,23 @@ async fn outcome(hub: &mut ProtocolHub, command: &Command) -> NativeGoCommandOut
     .expect("correlated native admission outcome")
 }
 
-async fn wait_fact(hub: &mut ProtocolHub, mut matches: impl FnMut(Body) -> bool) {
+async fn wait_fact(hub: &mut ProtocolHub, matches: impl FnMut(Body) -> bool) {
+    wait_fact_with_heartbeat(hub, &mut None, matches).await;
+}
+
+async fn wait_fact_with_heartbeat(
+    hub: &mut ProtocolHub,
+    heartbeat: &mut Option<u64>,
+    mut matches: impl FnMut(Body) -> bool,
+) {
     loop {
         let records = match event(hub).await {
             Observed::Control(message) => match message.msg {
                 Some(control_up::Msg::CjRecords(batch)) => batch.records,
+                Some(control_up::Msg::Heartbeat(message)) => {
+                    *heartbeat = Some(message.seq);
+                    continue;
+                }
                 _ => continue,
             },
             Observed::Data(message) => match message.msg {
@@ -129,7 +139,7 @@ async fn wait_fact(hub: &mut ProtocolHub, mut matches: impl FnMut(Body) -> bool)
     }
 }
 
-async fn routing_fence(hub: &mut ProtocolHub) {
+async fn routing_fence(hub: &mut ProtocolHub, mut observe: impl FnMut(Body)) -> Option<u64> {
     let target_command_id = Uuid::now_v7().to_string();
     send(
         hub,
@@ -145,15 +155,20 @@ async fn routing_fence(hub: &mut ProtocolHub) {
         },
     )
     .await;
+    let mut heartbeat = None;
     timeout(
         WAIT,
-        wait_fact(
-            hub,
-            |body| matches!(body, Body::CancelWon(fact) if fact.command_id == target_command_id),
-        ),
+        wait_fact_with_heartbeat(hub, &mut heartbeat, |body| {
+            if matches!(&body, Body::CancelWon(fact) if fact.command_id == target_command_id) {
+                return true;
+            }
+            observe(body);
+            false
+        }),
     )
     .await
     .expect("ordinary command passed the same execution slot");
+    heartbeat
 }
 
 fn native_launches(log: &Path) -> Vec<Value> {
@@ -169,11 +184,7 @@ async fn stop_execution(hub: &mut ProtocolHub, start: &Command, guard: &ProcessG
         panic!("expected one synthetic supervisor: {members:?}");
     };
     let pid = Pid::from_raw(i32::try_from(*pid).unwrap()).unwrap();
-    let exit = AsyncFd::with_interest(
-        pidfd_open(pid, PidfdFlags::empty()).unwrap(),
-        Interest::READABLE,
-    )
-    .unwrap();
+    let exit = AsyncFd::new(pidfd_open(pid, PidfdFlags::empty()).unwrap()).unwrap();
     send(
         hub,
         Command {
@@ -220,6 +231,7 @@ async fn exercise(case: Case) {
     let (mut hub, unused_store) = ProtocolHub::start(Behavior {
         generation: local.config.restore_generation,
         capabilities: vec![CAP.into(), "exec_v1".into(), "pilot_v1".into()],
+        heartbeat_ack: false,
         ..Default::default()
     })
     .await;
@@ -230,7 +242,12 @@ async fn exercise(case: Case) {
     hub.config.pi = Some(bench.cfg.clone());
     hub.config.execution.allowed_workdir_roots = vec![bench.spec.workdir.clone()];
     // Отделяем повтор при входе и явный дубликат от повтора по пульсу.
-    hub.config.timers.heartbeat = WAIT * 10;
+    hub.config.timers.heartbeat = if case == Case::Heartbeat {
+        std::time::Duration::from_millis(100)
+    } else {
+        WAIT * 10
+    };
+    hub.config.timers.heartbeat_ack = WAIT * 10;
     hub.config.timers.backoff_min = WAIT * 10;
     hub.config.timers.backoff_max = WAIT * 10;
     let executable = PathBuf::from(env!("CARGO_BIN_EXE_canterlot-worker"));
@@ -271,11 +288,23 @@ async fn exercise(case: Case) {
     });
     send(&hub, start.clone()).await;
 
+    let mut running_at_fence = false;
+    let running = |body| match body {
+        Body::ExecutionState(fact) if fact.execution_id == start.execution_id => {
+            assert_ne!(fact.state, "failed", "{fact:?}");
+            fact.state == "running"
+        }
+        Body::CommandRejected(fact) if fact.command_id == start.command_id => {
+            panic!("unexpected native rejection: {fact:?}")
+        }
+        _ => false,
+    };
+
     if busy.is_some() {
         let admitted = outcome(&mut hub, &start).await;
         assert_eq!(admitted.kind, Outcome::Admitted as i32, "{admitted:?}");
         assert_eq!(admitted.connection_id, original);
-        routing_fence(&mut hub).await;
+        let _ = routing_fence(&mut hub, |body| running_at_fence |= running(body)).await;
         hub.fail(tonic::Status::unavailable("synthetic disconnect"))
             .await;
         timeout(
@@ -301,8 +330,31 @@ async fn exercise(case: Case) {
         worker = RunningWorker::start(&hub, &runtime);
         let replacement = worker.live(&mut hub).await;
         assert_ne!(replacement, original);
-        routing_fence(&mut hub).await;
-        if case == Case::IdenticalResend {
+        let heartbeat = routing_fence(&mut hub, |body| running_at_fence |= running(body)).await;
+        if case == Case::Heartbeat {
+            let seq = if let Some(seq) = heartbeat {
+                seq
+            } else {
+                timeout(WAIT, async {
+                    loop {
+                        if let Observed::Control(message) = event(&mut hub).await
+                            && let Some(control_up::Msg::Heartbeat(heartbeat)) = message.msg
+                        {
+                            return heartbeat.seq;
+                        }
+                    }
+                })
+                .await
+                .expect("replacement link sent a heartbeat")
+            };
+            drop(busy.take());
+            hub.send(ControlDown {
+                msg: Some(control_down::Msg::HeartbeatAck(HeartbeatAck { seq })),
+            })
+            .await;
+            let _ = routing_fence(&mut hub, |body| running_at_fence |= running(body)).await;
+        }
+        if case == Case::InvalidResend {
             drop(busy.take());
             let mut stale = start.clone();
             stale.dispatch_attempt -= 1;
@@ -318,43 +370,36 @@ async fn exercise(case: Case) {
                 outcome(&mut hub, &conflict).await.kind,
                 Outcome::Collision as i32
             );
-            routing_fence(&mut hub).await;
+            let _ = routing_fence(&mut hub, |body| running_at_fence |= running(body)).await;
+        }
+        if case == Case::IdenticalResend {
+            drop(busy.take());
             send(&hub, start.clone()).await;
             let duplicate = outcome(&mut hub, &start).await;
             assert_eq!(duplicate.kind, Outcome::Duplicate as i32, "{duplicate:?}");
             assert_eq!(duplicate.connection_id, replacement);
-            routing_fence(&mut hub).await;
+            let _ = routing_fence(&mut hub, |body| running_at_fence |= running(body)).await;
         }
     }
 
-    let observed = timeout(
-        WAIT,
-        wait_fact(&mut hub, |body| match body {
-            Body::ExecutionState(fact) if fact.execution_id == start.execution_id => {
-                assert_ne!(fact.state, "failed", "{fact:?}");
-                fact.state == "running"
-            }
-            Body::CommandRejected(fact) if fact.command_id == start.command_id => {
-                panic!("unexpected native rejection: {fact:?}")
-            }
-            _ => false,
-        }),
-    )
-    .await;
-    if observed.is_ok() {
+    let observed = running_at_fence || timeout(WAIT, wait_fact(&mut hub, running)).await.is_ok();
+    if observed {
         stop_execution(&mut hub, &start, &guard).await;
         send(&hub, start.clone()).await;
         assert_eq!(
             outcome(&mut hub, &start).await.kind,
             Outcome::Duplicate as i32
         );
-        routing_fence(&mut hub).await;
+        let _ = routing_fence(&mut hub, |body| {
+            assert!(!running(body), "terminal envelope launched again");
+        })
+        .await;
     }
     worker.shutdown().await;
     local.assert_no_key_opens();
     let launches = native_launches(&log);
     let store = WorkerStore::open(&hub.config.data_dir).unwrap();
-    if observed.is_ok() {
+    if observed {
         assert_eq!(
             store.ownership().get(execution_id).unwrap().phase,
             OwnershipPhase::Released as i32
@@ -364,11 +409,15 @@ async fn exercise(case: Case) {
 
     match case {
         Case::Authorized | Case::IdenticalResend => {
-            observed.expect("explicit pending envelope must start Pi");
+            assert!(observed, "explicit pending envelope must start Pi");
             assert_eq!(launches.len(), 1);
             assert_receiver(&launches[0]);
         }
-        Case::Withheld => {
+        Case::Withheld | Case::InvalidResend | Case::Heartbeat => {
+            assert!(
+                !observed,
+                "replacement link launched without an exact reissue ({case:?})"
+            );
             assert_pending_unowned(&store, &start);
             assert!(launches.is_empty());
         }
@@ -388,4 +437,14 @@ async fn g2_371_reconnect_without_reissue_must_not_launch_unissued_start() {
 #[tokio::test]
 async fn g2_396_identical_reissue_after_withholding_stays_duplicate_and_launches_once() {
     exercise(Case::IdenticalResend).await;
+}
+
+#[tokio::test]
+async fn g2_396_stale_and_conflicting_reissues_leave_start_pending() {
+    exercise(Case::InvalidResend).await;
+}
+
+#[tokio::test]
+async fn g2_396_heartbeat_without_reissue_leaves_start_pending() {
+    exercise(Case::Heartbeat).await;
 }
