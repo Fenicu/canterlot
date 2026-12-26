@@ -4584,11 +4584,13 @@ async fn broker_call_during_the_stats_wait_is_served_and_nothing_is_lost() {
             .any(|event| matches!(event, AdapterEvent::RunFinished { .. })),
         "the broker call must be served before the stats deadline"
     );
-    bench
-        .adapter
+    let adapter: &mut dyn Adapter = &mut bench.adapter;
+    adapter
         .agent_call_result(call_id, AgentCallResult::Ok(json!({"text": "found"})))
         .await;
-    let reply = read_json(&mut reader).await;
+    let reply = tokio::time::timeout(WAIT, read_json(&mut reader))
+        .await
+        .expect("broker reply through Adapter dispatch");
     assert_eq!(reply["id"], json!(7));
     assert!(
         reply["result"]["content"][0]["text"]

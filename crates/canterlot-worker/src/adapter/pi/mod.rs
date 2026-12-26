@@ -4670,30 +4670,6 @@ impl PiAdapter {
             payload: json!({"tool_call_id": tool_call_id}),
         })
     }
-}
-
-/// Путь команды из фактически отправленного текста Pi: `/имя`, дальше имя —
-/// до первого пробела. Подрезка по краям не делается: текст с ведущими
-/// пробелами команды не называет, и угадывать её нельзя. Длинное имя не
-/// наблюдаем: состояние ожидания должно оставаться ограниченным.
-fn command_extension_path(message: &str) -> Option<String> {
-    const MAX_COMMAND_NAME: usize = 128;
-    let name = message
-        .strip_prefix('/')?
-        .split(' ')
-        .next()
-        .filter(|name| !name.is_empty() && name.len() <= MAX_COMMAND_NAME)?;
-    Some(format!("command:{name}"))
-}
-
-/// Значение ответа для диалога Pi: одиночное — строкой, множественное — JSON.
-/// Гейт разбирает массив сам; `select` и `input` принимают любую строку.
-fn question_answer(question: &Value, answers: &BTreeMap<String, AnswerValue>) -> Option<String> {
-    let id = question.get("id").and_then(Value::as_str)?;
-    match answers.get(id)? {
-        AnswerValue::Single(value) => Some(value.clone()),
-        AnswerValue::Multiple(values) => serde_json::to_string(values).ok(),
-    }
 
     async fn transmit_checked(
         &mut self,
@@ -4829,6 +4805,30 @@ fn question_answer(question: &Value, answers: &BTreeMap<String, AnswerValue>) ->
         if let Some(broker) = self.broker.as_mut() {
             broker.answer_agent_tool(call_id, &result).await;
         }
+    }
+}
+
+/// Путь команды из фактически отправленного текста Pi: `/имя`, дальше имя —
+/// до первого пробела. Подрезка по краям не делается: текст с ведущими
+/// пробелами команды не называет, и угадывать её нельзя. Длинное имя не
+/// наблюдаем: состояние ожидания должно оставаться ограниченным.
+fn command_extension_path(message: &str) -> Option<String> {
+    const MAX_COMMAND_NAME: usize = 128;
+    let name = message
+        .strip_prefix('/')?
+        .split(' ')
+        .next()
+        .filter(|name| !name.is_empty() && name.len() <= MAX_COMMAND_NAME)?;
+    Some(format!("command:{name}"))
+}
+
+/// Значение ответа для диалога Pi: одиночное — строкой, множественное — JSON.
+/// Гейт разбирает массив сам; `select` и `input` принимают любую строку.
+fn question_answer(question: &Value, answers: &BTreeMap<String, AnswerValue>) -> Option<String> {
+    let id = question.get("id").and_then(Value::as_str)?;
+    match answers.get(id)? {
+        AnswerValue::Single(value) => Some(value.clone()),
+        AnswerValue::Multiple(values) => serde_json::to_string(values).ok(),
     }
 }
 

@@ -439,3 +439,100 @@ async fn review_336_pi_busy_without_switch_does_not_close_the_process() {
     assert!(prompt_position(&frames[mark..], "Retry after contention").is_some());
     local.assert_no_key_opens();
 }
+
+#[tokio::test]
+async fn review_338_native_instruction_restart_never_falls_back_to_rejected_model() {
+    const FREE: &str = "opencode-go/pi-fixture-second";
+    for fail_restart in [false, true] {
+        let root = TempDir::new().unwrap();
+        let marker = root.path().join("fail-next-start");
+        let (mut bench, local, _) = prepare_fixture(
+            Bench::with_root(
+                root,
+                &evidence_path("turn"),
+                &["--fail-once", marker.to_str().unwrap()],
+            ),
+            "pi",
+        );
+        configure(&mut bench, &local, local.pins[TARGET].clone());
+        fs::write(bench._root.path().join("second-probe-model"), b"fixture").unwrap();
+        let started = bench.start_ok().await;
+        let mut first = bench.input("Initial switch to free");
+        first.settings = Some(SettingsChange {
+            model: Some(FREE.into()),
+            effort: Some("high".into()),
+            ..Default::default()
+        });
+        assert!(matches!(
+            bench.transmit(&first).await,
+            TransmitOutcome::Accepted(_)
+        ));
+        bench.until_finished().await;
+        bench.expect_awaiting_input().await;
+
+        let mark = bench.log_frames().len();
+        if fail_restart {
+            fs::write(&marker, b"").unwrap();
+        }
+        let mut changed = bench.input("Instructions and paid model");
+        changed.settings = Some(SettingsChange {
+            model: Some(MODEL.into()),
+            effort: Some("low".into()),
+            instructions: Some(preset("REVIEW_338_PRESET")),
+            ..Default::default()
+        });
+        let result = bench.transmit(&changed).await;
+        if fail_restart {
+            assert!(
+                matches!(result, TransmitOutcome::Rejected(ref reason)
+                if reason == "instructions_change_failed"),
+                "{result:?}"
+            );
+            assert!(
+                !marker.exists(),
+                "the failed replacement must consume the one-shot marker"
+            );
+            let follow_up = bench.input("Follow-up with no override");
+            let outcome = bench.transmit(&follow_up).await;
+            let frames = bench.log_frames();
+            assert!(prompt_position(&frames[mark..], &changed.text).is_none());
+            if matches!(outcome, TransmitOutcome::Accepted(_)) {
+                let sent = prompt_position(&frames, &follow_up.text).expect("accepted follow-up");
+                let last_model = frames[mark..sent]
+                    .iter()
+                    .rfind(|frame| frame["type"] == "set_model")
+                    .unwrap();
+                assert_eq!(
+                    last_model["modelId"], "pi-fixture-second",
+                    "fallback prompt must use the previously effective model"
+                );
+                let last_effort = frames[mark..sent]
+                    .iter()
+                    .rfind(|frame| frame["type"] == "set_thinking_level")
+                    .unwrap();
+                assert_eq!(last_effort["level"], "high");
+                bench.until_finished().await;
+            } else {
+                assert!(prompt_position(&frames, &follow_up.text).is_none());
+            }
+        } else {
+            assert!(matches!(result, TransmitOutcome::Accepted(_)), "{result:?}");
+            let frames = bench.log_frames();
+            let starts = start_positions(&frames);
+            assert_eq!(starts.len(), 2);
+            let args = frames[starts[1]]["fake_pi_start"]["args"]
+                .as_array()
+                .unwrap();
+            assert_eq!(
+                arg_value(args, "--session").as_deref(),
+                Some(started.native_conversation_id.as_str())
+            );
+            assert!(arg_value(args, "--append-system-prompt").is_some());
+            assert!(prompt_position(&frames[mark..], &changed.text).is_some());
+            bench.until_finished().await;
+        }
+        bench.close().await;
+        assert_gone(&started);
+        local.assert_no_key_opens();
+    }
+}
