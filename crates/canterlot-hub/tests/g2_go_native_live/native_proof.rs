@@ -1189,6 +1189,20 @@ async fn reservation_schema_isolates_native_command_from_ordinary_pending() {
         .execute(&mut *tx)
         .await
         .expect("native command needs its own durable, non-dispatchable lifecycle state");
+    {
+        use sqlx::Acquire as _;
+        let mut promote = tx.begin().await.unwrap();
+        assert!(
+            sqlx::query(
+                "update commands set delivery_state='pending' where kind='go_native_input'"
+            )
+            .execute(&mut *promote)
+            .await
+            .is_err(),
+            "a reserved native command cannot enter the ordinary outbox"
+        );
+        promote.rollback().await.unwrap();
+    }
     let pending: i64 = sqlx::query_scalar(
         "select count(*) from commands where conversation_id=$1 and delivery_state='pending'",
     )

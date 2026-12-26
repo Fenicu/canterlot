@@ -14,6 +14,7 @@ use super::{
     prove_execution_in_tx,
 };
 use crate::config::LimitsConfig;
+use crate::delivery::submit::ContentBlock;
 use crate::quota_identity::QuotaPair;
 use crate::quota_turns::{
     self, TurnAssignment, TurnAssignmentError, TurnBilling, TurnRegistration,
@@ -95,6 +96,89 @@ impl<'a> Operation<'a> {
     }
 }
 
+// Перед вливанием сверяем команду, назначение и материализованный ввод под
+// замком очереди. В исходном вводе не должно быть эффектов вне тела вливания.
+async fn steer_target(
+    tx: &mut Transaction<'_, Postgres>,
+    proof: &super::ExecutionProof,
+    execution: Uuid,
+    binding: &GoNativeExecutionBinding,
+    steer: &canterlot_proto::worker::v1::SteerInput,
+) -> Result<Option<Uuid>, sqlx::Error> {
+    let (Ok(input_id), Ok(running)) = (
+        steer.input_id.parse::<Uuid>(),
+        steer.expected_running_command_id.parse::<Uuid>(),
+    ) else {
+        return Ok(None);
+    };
+    if steer.settings.as_ref().is_some_and(|settings| {
+        !settings.model.is_empty()
+            || !settings.effort.is_empty()
+            || !settings.permission_mode.is_empty()
+            || settings.instructions.is_some()
+    }) {
+        return Ok(None);
+    }
+    let row: Option<(Uuid, String, sqlx::types::Json<Vec<ContentBlock>>)> = sqlx::query_as(
+        "select t.command_id, tc.payload->>'native_command', ti.content
+           from go_native_reservations t
+           join commands tc on tc.id=t.command_id and tc.kind='go_native_input'
+           join inputs ti on ti.id=t.input_id and ti.command_id=t.command_id
+                         and ti.conversation_id=t.conversation_id and ti.owner_id=t.owner_id
+           join quota_turn_assignments a on a.turn_id=t.command_id and a.owner_id=t.owner_id
+                                        and a.conversation_id=t.conversation_id and a.harness=t.harness
+           join go_native_reservations r on r.execution_id=t.execution_id
+           join commands rc on rc.id=r.command_id and rc.kind='go_native_input'
+           join queue_state q on q.conversation_id=r.conversation_id
+           join quota_turn_assignments ra on ra.turn_id=r.command_id and ra.owner_id=r.owner_id
+                                         and ra.conversation_id=r.conversation_id and ra.harness=r.harness
+           join inputs i on i.id=q.run_slot_input_id and i.command_id=r.command_id
+                        and i.conversation_id=r.conversation_id and i.owner_id=r.owner_id
+          where t.execution_id=$1 and t.input_id=$2 and r.command_id=$4
+            and t.binding=$3 and r.binding=$3 and r.command_id<>t.command_id
+            and t.activation_epoch=$5 and r.activation_epoch=$5
+            and t.confirmation_id=$6 and r.confirmation_id=$6
+            and a.account=$7 and ra.account=$7 and a.subscription='opencode' and ra.subscription='opencode'
+            and a.billing='free' and a.state='assigned' and ra.billing='free' and ra.state='active'
+            and ti.state='queued' and not ti.cancel_requested and not ti.service_note
+            and i.state in ('accepted','acceptance_unconfirmed') and not i.cancel_requested
+            and r.input_id=i.id and q.run_slot='running' and q.run_slot_attempt=rc.dispatch_attempt",
+    )
+    .bind(execution)
+    .bind(input_id)
+    .bind(binding.encode_to_vec())
+    .bind(running)
+    .bind(proof.activation_epoch)
+    .bind(proof.confirmation_id)
+    .bind(&binding.usage_source)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some((id, payload, content)) = row else {
+        return Ok(None);
+    };
+    let target = STANDARD
+        .decode(payload)
+        .ok()
+        .and_then(|bytes| Command::decode(bytes.as_slice()).ok());
+    let Some(Kind::GoNativeInput(target)) = target.and_then(|command| command.kind) else {
+        return Ok(None);
+    };
+    let Some(target) = target.input else {
+        return Ok(None);
+    };
+    Ok((target.input_id == steer.input_id
+        && target.conversation_id == steer.conversation_id
+        && target.settings.is_none()
+        && target.merge_branches.is_empty()
+        && !target.direct_owner_input
+        && target.content == steer.content
+        && content
+            .iter()
+            .map(ContentBlock::to_proto)
+            .eq(target.content))
+    .then_some(id))
+}
+
 /// Резервировать точную операцию в транзакции READ COMMITTED до взятия
 /// замков вызывающим. Результат удостоверяет запись, но не право на выдачу.
 /// Отказ возвращает None и не оставляет частичных записей.
@@ -155,8 +239,8 @@ pub async fn reserve_in_tx(
     if open != Some(true) {
         return Ok(None);
     }
-    let state: Option<String> = sqlx::query_scalar(
-        "select e.state from executions e
+    let state: Option<(String, Option<String>, bool)> = sqlx::query_as(
+        "select e.state,e.native_conversation_id,e.fork_recipe is not null from executions e
           where e.id=$1 and e.conversation_id=$2 and e.generation=$3
             and e.state in ('created','starting','running')
             and not exists (select 1 from executions n
@@ -164,6 +248,9 @@ pub async fn reserve_in_tx(
             and not exists (select 1 from go_execution_bindings where execution_id=e.id)
             and not exists (select 1 from commands
                              where execution_id=e.id and kind in ('start_execution','go_start'))
+            and not exists (select 1 from commands
+                             where execution_id=e.id and kind='stop_execution'
+                               and delivery_state<>'completed')
           for update of e",
     )
     .bind(execution)
@@ -171,14 +258,32 @@ pub async fn reserve_in_tx(
     .bind(generation)
     .fetch_optional(&mut **tx)
     .await?;
-    let Some(state) = state else { return Ok(None) };
+    let Some((state, resume_id, has_fork_recipe)) = state else {
+        return Ok(None);
+    };
+    if crate::rewinds::model_work_blocked(tx, execution).await? {
+        return Ok(None);
+    }
     let binding = op.binding.encode_to_vec();
     let payload = json!({"native_command": STANDARD.encode(command.encode_to_vec())});
+    let mut target = None;
+    if let Some(Kind::GoNativeSteer(body)) = command.kind.as_ref() {
+        let Some(steer) = &body.steer else {
+            return Ok(None);
+        };
+        if state != "running" {
+            return Ok(None);
+        }
+        target = steer_target(tx, &proof, execution, op.binding, steer).await?;
+        if target.is_none() {
+            return Ok(None);
+        }
+    }
     let exact: Option<bool> = sqlx::query_scalar(
         "select r.command_id=$1 and c.kind=$2 and c.payload=$3 and c.dispatch_attempt=$4
                 and r.conversation_id=$5 and r.execution_id=$6 and r.execution_generation=$7
                 and r.machine_id=$8 and r.binding=$9 and r.activation_epoch=$10
-                and r.confirmation_id=$11
+                and r.confirmation_id=$11 and r.target_command_id is not distinct from $14
            from go_native_reservations r join commands c on c.id=r.command_id
           where r.owner_id=$12 and r.operation_id=$13",
     )
@@ -195,6 +300,7 @@ pub async fn reserve_in_tx(
     .bind(proof.confirmation_id)
     .bind(scope.owner)
     .bind(operation_id)
+    .bind(target)
     .fetch_optional(&mut **tx)
     .await?;
 
@@ -227,20 +333,38 @@ pub async fn reserve_in_tx(
     }
 
     let start = op.kind == "go_native_start";
-    if start {
-        if state != "created" {
+    if let Some(Kind::GoNativeStart(body)) = command.kind.as_ref() {
+        let Some(body) = &body.start else {
+            return Ok(None);
+        };
+        // Идентификатор после запуска обновляется журналом. Для повтора выше
+        // источником намерения остаётся неизменяемое тело первой команды.
+        if state != "created"
+            || body.native_conversation_id != resume_id.as_deref().unwrap_or("")
+            || has_fork_recipe
+            || body.fork_recipe.is_some()
+            || !body.fork_from_native.is_empty()
+            || body.fork_at
+        {
             return Ok(None);
         }
     } else {
         let anchor: Option<Vec<u8>> = sqlx::query_scalar(
-            "select binding from go_native_reservations
-              where execution_id=$1 and start_anchor and activation_epoch=$2 and confirmation_id=$3",
+            "select s.binding from go_native_reservations s
+              where s.execution_id=$1 and s.start_anchor and s.activation_epoch=$2 and s.confirmation_id=$3
+                and not exists (
+                    select 1 from go_native_reservations p join commands c on c.id=p.command_id
+                     where p.execution_id=s.execution_id and p.binding<>s.binding
+                       and c.kind='go_native_input'
+                )",
         )
         .bind(execution)
         .bind(proof.activation_epoch)
         .bind(proof.confirmation_id)
         .fetch_optional(&mut **tx)
         .await?;
+        // После первого запроса на смену модель неоднозначна до доверенного
+        // подтверждения эффективной привязки, которое вводится при выдаче.
         let Some(anchor) =
             anchor.and_then(|body| GoNativeExecutionBinding::decode(body.as_slice()).ok())
         else {
@@ -255,35 +379,9 @@ pub async fn reserve_in_tx(
             return Ok(None);
         }
     }
-    let mut target: Option<Uuid> = None;
-    if let Some(running) = op.running {
-        // Очередь и назначение должны подтверждать текущий ход; одного UUID
-        // из тела недостаточно. Вливание никогда не переносит платный резерв.
-        target = sqlx::query_scalar(
-            "select t.command_id
-               from go_native_reservations t
-               join quota_turn_assignments a on a.turn_id=t.command_id
-               join go_native_reservations r on r.execution_id=t.execution_id
-               join queue_state q on q.conversation_id=r.conversation_id
-               join quota_turn_assignments ra on ra.turn_id=r.command_id
-               join inputs i on i.id=q.run_slot_input_id and i.command_id=r.command_id
-                            and i.conversation_id=r.conversation_id and i.owner_id=r.owner_id
-              where t.execution_id=$1 and t.input_id=$2 and t.target_command_id is null
-                and t.binding=$3 and r.binding=$3 and r.command_id=$4
-                and r.command_id<>t.command_id and r.input_id=i.id
-                and a.billing='free' and a.state='assigned' and ra.state='active'
-                and q.run_slot='running'",
-        )
-        .bind(execution)
-        .bind(op.input)
-        .bind(&binding)
-        .bind(running)
-        .fetch_optional(&mut **tx)
-        .await?;
-        if target.is_none() {
-            return Ok(None);
-        }
-    } else if let Some(input) = op.input {
+    if target.is_none()
+        && let Some(input) = op.input
+    {
         let exists: bool = sqlx::query_scalar("select exists (select 1 from inputs where id=$1)")
             .bind(input)
             .fetch_one(&mut **tx)

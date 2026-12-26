@@ -351,8 +351,78 @@ async fn reservation_rolls_back_and_retains_revoked_evidence() {
     let winner = reserve(&f, &mut tx, conversation, operation, &input)
         .await
         .unwrap();
+    // Этот конфликт обнаруживается после вставки команды. Фиксация вызвавшего
+    // не должна оставить ни команду, ни назначение для проигравшего запроса.
+    let mut same_input = input.clone();
+    same_input.command_id = Uuid::now_v7().to_string();
+    let losing_id = same_input.command_id.parse::<Uuid>().unwrap();
+    assert!(
+        reserve(&f, &mut tx, conversation, Uuid::now_v7(), &same_input)
+            .await
+            .is_none()
+    );
+    let different_input = self::input(conversation, execution, &binding);
+    assert!(
+        reserve(&f, &mut tx, conversation, operation, &different_input)
+            .await
+            .is_none()
+    );
     tx.commit().await.unwrap();
     assert_eq!(workload(&f).await.free, 1);
+    assert!(
+        !sqlx::query_scalar::<_, bool>("select exists(select 1 from commands where id=$1)")
+            .bind(losing_id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap()
+    );
+    let mut changed_activation = f.pool.begin().await.unwrap();
+    sqlx::query(
+        "update quota_pair_lifecycle set confirmation_id=$1 where owner_id=$2 and account=$3",
+    )
+    .bind(Uuid::now_v7())
+    .bind(f.scope().owner)
+    .bind(MAIN.1)
+    .execute(&mut *changed_activation)
+    .await
+    .unwrap();
+    let registry = free_price_registry(&f);
+    let control = approval::ExecutionControl::capture(&registry, f.scope()).unwrap();
+    assert!(
+        approval::prove_execution_in_tx(
+            &mut changed_activation,
+            &registry,
+            control,
+            &binding,
+            &LimitsConfig::default()
+        )
+        .await
+        .unwrap()
+        .is_some(),
+        "control: free proof survives a synthetic change of activation"
+    );
+    assert!(
+        reserve(&f, &mut changed_activation, conversation, operation, &input)
+            .await
+            .is_none()
+    );
+    changed_activation.rollback().await.unwrap();
+
+    let mut cancelled = f.pool.begin().await.unwrap();
+    quota_turns::cancel_turn_before_transmission_in_tx(
+        &mut cancelled,
+        f.scope().owner,
+        winner.command_id,
+        f.now().await,
+    )
+    .await
+    .unwrap();
+    assert!(
+        reserve(&f, &mut cancelled, conversation, operation, &input)
+            .await
+            .is_none()
+    );
+    cancelled.rollback().await.unwrap();
     sqlx::query(
         "update go_native_owner_approvals set state='revoked', revoked_at=clock_timestamp()
           where request_id=$1",
@@ -641,7 +711,19 @@ async fn reservation_review_steer_checks_exact_ordered_target_content() {
         .bind(conversation).bind(running_id.parse::<Uuid>().unwrap()).execute(&mut *tx).await.unwrap();
     let mut queued = input(conversation, execution, &binding);
     let queued_body = input_body(&mut queued);
-    queued_body.content = vec![text_block("first"), text_block("second")];
+    queued_body.content = vec![
+        text_block("first"),
+        pb::ContentBlock {
+            block: Some(pb::content_block::Block::Attachment(pb::AttachmentRef {
+                attachment_id: Uuid::now_v7().to_string(),
+                name: "synthetic.txt".into(),
+                mime: "text/plain".into(),
+                size: 3,
+                sha256: format!("{:064x}", 1),
+                image: false,
+            })),
+        },
+    ];
     queued_body.settings = None;
     let target_input = queued_body.input_id.clone();
     let content = queued_body.content.clone();
@@ -675,12 +757,58 @@ async fn reservation_review_steer_checks_exact_ordered_target_content() {
         )
     };
     let mut tx = f.pool.begin().await.unwrap();
-    let altered = steer(vec![text_block("second"), text_block("first")]);
+    let mut reordered = content.clone();
+    reordered.reverse();
+    let altered = steer(reordered);
     let wrong = reserve(&f, &mut tx, conversation, Uuid::now_v7(), &altered).await;
     tx.rollback().await.unwrap();
 
     let mut tx = f.pool.begin().await.unwrap();
+    let mut changed_attachment = content.clone();
+    let Some(pb::content_block::Block::Attachment(attachment)) = &mut changed_attachment[1].block
+    else {
+        unreachable!()
+    };
+    attachment.attachment_id = Uuid::now_v7().to_string();
+    assert!(
+        reserve(
+            &f,
+            &mut tx,
+            conversation,
+            Uuid::now_v7(),
+            &steer(changed_attachment)
+        )
+        .await
+        .is_none()
+    );
+
     let exact = steer(content);
+    let mut paid = exact.clone();
+    let Some(pb::command::Kind::GoNativeSteer(body)) = &mut paid.kind else {
+        unreachable!()
+    };
+    body.binding.as_mut().unwrap().pricing = pb::GoPricing::Paid as i32;
+    assert!(
+        reserve(&f, &mut tx, conversation, Uuid::now_v7(), &paid)
+            .await
+            .is_none()
+    );
+
+    let target_id = target_input.parse::<Uuid>().unwrap();
+    sqlx::query("update inputs set content='[]' where id=$1")
+        .bind(target_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert!(
+        reserve(&f, &mut tx, conversation, Uuid::now_v7(), &exact)
+            .await
+            .is_none(),
+        "the materialized input must match independently of the reserved body"
+    );
+    tx.rollback().await.unwrap();
+
+    let mut tx = f.pool.begin().await.unwrap();
     let operation = Uuid::now_v7();
     let accepted = reserve(&f, &mut tx, conversation, operation, &exact)
         .await
@@ -689,6 +817,16 @@ async fn reservation_review_steer_checks_exact_ordered_target_content() {
     assert_eq!(
         reserve(&f, &mut tx, conversation, operation, &exact).await,
         Some(accepted)
+    );
+    sqlx::query("update inputs set cancel_requested=true where id=$1")
+        .bind(target_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert!(
+        reserve(&f, &mut tx, conversation, operation, &exact)
+            .await
+            .is_none()
     );
     tx.commit().await.unwrap();
     assert!(
@@ -821,4 +959,53 @@ async fn reservation_review_model_switch_blocks_implicit_input_and_ambiguous_com
         compacts.iter().all(Option::is_none),
         "compact assumed an effective binding without switch settlement"
     );
+}
+
+#[tokio::test]
+async fn reservation_denies_a_conversation_bound_to_v1() {
+    let pool = testkit::db().await;
+    let (f, binding) = named_fixture(pool).await;
+    let mut tx = f.pool.begin().await.unwrap();
+    let command = register(&f, &mut tx, &binding.harness, f.now().await).await;
+    mark_v1_input(&mut tx, command, &binding).await;
+    let conversation: Uuid = sqlx::query_scalar("select conversation_id from commands where id=$1")
+        .bind(command)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("insert into queue_state(conversation_id) values($1)")
+        .bind(conversation)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let execution = Uuid::now_v7();
+    sqlx::query(
+        "insert into executions(id,conversation_id,generation,state) values($1,$2,1,'created')",
+    )
+    .bind(execution)
+    .bind(conversation)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let start = command_for_v1_target(execution, conversation, &binding);
+    assert!(
+        reserve(&f, &mut tx, conversation, Uuid::now_v7(), &start)
+            .await
+            .is_none()
+    );
+    tx.commit().await.unwrap();
+    assert_eq!(workload(&f).await.active_paid, 1);
+}
+
+fn command_for_v1_target(
+    execution: Uuid,
+    conversation: Uuid,
+    binding: &pb::GoNativeExecutionBinding,
+) -> pb::Command {
+    let mut command = start_command(conversation, execution, binding, "");
+    let Some(pb::command::Kind::GoNativeStart(body)) = &mut command.kind else {
+        unreachable!()
+    };
+    body.start.as_mut().unwrap().workdir = "/tmp/w".into();
+    command
 }
