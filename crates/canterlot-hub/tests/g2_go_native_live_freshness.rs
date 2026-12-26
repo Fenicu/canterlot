@@ -253,10 +253,23 @@ struct Peer {
 
 impl Peer {
     async fn connect(hub: &TestHub, machine: &NewMachine, offers: &[&str]) -> Self {
-        Self::open(hub, machine, offers, Uuid::now_v7().to_string()).await
+        Self::open(
+            hub,
+            machine,
+            offers,
+            Uuid::now_v7().to_string(),
+            Uuid::now_v7(),
+        )
+        .await
     }
 
-    async fn open(hub: &TestHub, machine: &NewMachine, offers: &[&str], journal: String) -> Self {
+    async fn open(
+        hub: &TestHub,
+        machine: &NewMachine,
+        offers: &[&str],
+        journal: String,
+        connection: Uuid,
+    ) -> Self {
         timeout(WAIT, async {
             let channel = Endpoint::from_shared(format!("https://{}", hub.addr))
                 .unwrap()
@@ -269,7 +282,6 @@ impl Peer {
                 .connect()
                 .await
                 .unwrap();
-            let connection = Uuid::now_v7();
             let (tx, rx) = mpsc::channel(8);
             tx.send(pb::ControlUp {
                 msg: Some(Up::Hello(pb::Hello {
@@ -321,7 +333,12 @@ impl Peer {
         .expect("Control hello receipt")
     }
 
-    async fn reconnect(mut self, hub: &TestHub, machine: &NewMachine, offers: &[&str]) -> Self {
+    async fn reconnect_reusing_id(
+        mut self,
+        hub: &TestHub,
+        machine: &NewMachine,
+        offers: &[&str],
+    ) -> Self {
         drop(self.tx);
         timeout(WAIT, async {
             while self.down.message().await.unwrap().is_some() {}
@@ -329,7 +346,7 @@ impl Peer {
         .await
         .expect("retired Control stream ended");
         assert_eq!(hub.registry.connection_id(machine.machine_id), None);
-        Self::open(hub, machine, offers, self.journal).await
+        Self::open(hub, machine, offers, self.journal, self.connection).await
     }
 
     async fn commit(&mut self, report: pb::MachineReport) {
@@ -875,3 +892,6 @@ async fn trial_measurement_is_never_named_or_spendable_and_does_not_transfer_to_
     assert!(next.attempt > renewed.attempt_floor);
     assert_eq!(f.eligible(MAIN.0).await, Eligibility::Fresh(renewed));
 }
+
+#[path = "g2_go_native_live/native_proof.rs"]
+mod native_proof;
