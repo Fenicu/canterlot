@@ -350,7 +350,7 @@
     },
     "crates/canterlot-worker/tests/it/lease.rs": {
       "rust_clock": 6,
-      "rust_sleep": 10
+      "rust_sleep": 8
     },
     "crates/canterlot-worker/tests/it/machine.rs": {
       "rust_sleep": 3

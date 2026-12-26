@@ -44,6 +44,12 @@ agent = inside(flag("--agent-dir") or env.get("PI_CODING_AGENT_DIR"))
 login = marker(agent / "auth.json", ("opencode-go", "key")) if agent else None
 config = marker(agent / "models.json", ("marker",)) if agent else None
 probe = "--no-session" in args
+native = agent is not None and agent.parent.parent.name == "pi-native"
+private_settings = {}
+if native and not probe and agent is not None:
+    settings_file = agent / "settings.json"
+    if settings_file.is_file():
+        private_settings = json.loads(settings_file.read_text())
 record(
     op="probe" if probe else "exec", pid=os.getpid(), login=login, config=config,
     paths={name: relative(env.get(name)) for name in (
@@ -53,6 +59,11 @@ record(
     agent=relative(agent), sessions=relative(flag("--session-dir")),
     resume="--session" in args, api_key_present="OPENCODE_GO_API_KEY" in env,
     inherited="CANTERLOT_TEST_INHERITED" in env,
+    no_approve="--no-approve" in args,
+    private_settings={
+        "auto_compaction": private_settings.get("compaction", {}).get("enabled"),
+        "cache_warming": private_settings.get("cacheWarming"),
+    },
 )
 
 barrier = root / "probe.sock"
@@ -63,6 +74,24 @@ if probe and barrier.exists():
         assert channel.recv(1) == b"+"
 
 if not probe:
+    # Pi берёт значение из глобальных настроек с возможным перекрытием проектом.
+    if native:
+        enabled = private_settings.get("compaction", {}).get("enabled", True)
+        work = inside(os.getcwd())
+        project = work / ".pi/settings.json" if work is not None else None
+        if "--no-approve" not in args and project is not None and project.is_file():
+            enabled = json.loads(project.read_text()).get("compaction", {}).get("enabled", enabled)
+        fault = root / "fixture-compaction-state"
+        value = json.dumps(enabled)
+        if fault.is_file():
+            replacement, *fallback = fault.read_text().splitlines()
+            if fallback:
+                fault.write_text("\n".join(fallback))
+            else:
+                fault.unlink()
+            if replacement != "effective":
+                value = replacement
+        args += ["--fixture-auto-compaction", value]
     os.execv(replay, [replay, *args])
 
 # Та же форма ответов, что у двойника каталога. Пустой вход даёт пустой каталог.

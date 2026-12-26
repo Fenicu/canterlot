@@ -1420,7 +1420,13 @@ impl TestWs {
 }
 
 // Устойчивый резерв проверяется без подключения производственного отправителя.
+pub use crate::go_native_approval::authority::{
+    DelegationChange, DelegationState, OperationAuthority,
+    grant_in_tx as grant_native_delegation_in_tx, read_in_tx as read_native_delegation_in_tx,
+    revoke_in_tx as revoke_native_delegation_in_tx,
+};
 pub use crate::go_native_approval::reservation::{
-    Reservation as NativeReservation, ReservationError as NativeReservationError,
-    reserve_in_tx as reserve_native_in_tx,
+    OperationKey as NativeOperationKey, Reservation as NativeReservation,
+    ReservationError as NativeReservationError, reserve_in_tx as reserve_native_in_tx,
+    revalidate_authority_in_tx as revalidate_native_authority_in_tx,
 };

@@ -5302,6 +5302,8 @@ pub fn multiple_choice_root(start: &StartExecution) -> bool {
 
 #[cfg(test)]
 mod tests {
+    mod native_stop_relink;
+
     use super::*;
     use crate::{
         config::ExecutionConfig,
@@ -10440,21 +10442,17 @@ mod tests {
         exercise_native_watch_handover(true, false, true).await;
     }
 
-    async fn exercise_native_watch_handover(reported: bool, reclaim: bool, with_stop: bool) {
+    fn configure_watch_native_start(root: &Path, manager: &ExecutionManager, start: &mut Command) {
         use std::os::unix::fs::DirBuilderExt;
 
-        use tokio::io::AsyncReadExt;
-        let (root, thread, manager, mut relay) = catalog_environment().await;
-        let execution = Uuid::now_v7();
-        let mut start = native_route_command(&Uuid::now_v7().to_string(), execution, 1);
         let Some(Kind::GoNativeStart(operation)) = &mut start.kind else {
             unreachable!()
         };
         let binding = operation.binding.as_mut().unwrap();
-        operation.start.as_mut().unwrap().workdir = root.path().to_str().unwrap().to_owned();
-        let prepared = root.path().join("prepared");
+        operation.start.as_mut().unwrap().workdir = root.to_str().unwrap().to_owned();
+        let prepared = root.join("prepared");
         fs::DirBuilder::new().mode(0o700).create(&prepared).unwrap();
-        let directory = root.path().join("store");
+        let directory = root.join("store");
         let config: crate::config::WorkerConfig = toml::from_str(&format!(
             r#"
 hub_url = "https://hub.example.invalid"
@@ -10475,7 +10473,7 @@ usage_source = "reader-open"
             Uuid::now_v7(),
             binding.restore_generation,
             directory.display(),
-            root.path().display(),
+            root.display(),
             prepared.display(),
             binding.native_revision,
         ))
@@ -10494,6 +10492,16 @@ usage_source = "reader-open"
         binding.source_profile_id = quota.profile_id;
         binding.source_binding_revision = quota.binding_revision;
         manager.set_native_config(Arc::new(config), None);
+    }
+
+    async fn exercise_native_watch_handover(reported: bool, reclaim: bool, with_stop: bool) {
+        use tokio::io::AsyncReadExt;
+
+        let (root, thread, manager, mut relay) = catalog_environment().await;
+        let execution = Uuid::now_v7();
+        let mut start = native_route_command(&Uuid::now_v7().to_string(), execution, 1);
+        configure_watch_native_start(root.path(), &manager, &mut start);
+        let directory = root.path().join("store");
         let journal = Uuid::now_v7();
         let (admission, owner) = g2_352_attached_start(&thread, &start, journal, false).await;
         let link = manager.native_hub_link(Uuid::now_v7(), Some(admission));

@@ -9,6 +9,7 @@ mod local;
 mod mutation_boundary;
 mod mutation_matrix;
 mod regressions;
+mod spawned;
 use local::Local;
 
 const TARGET: usize = 0;
@@ -23,13 +24,17 @@ fn connections(connected: bool) -> Value {
     json!({"data": {"connections": list}})
 }
 
-fn native_script(mut script: Script) -> Script {
-    script.version = "opencode v2.6.3".into();
+fn native_script(script: Script) -> Script {
+    native_script_with_version(script, "2.6.3")
+}
+
+fn native_script_with_version(mut script: Script, version: &str) -> Script {
+    script.version = format!("opencode v{version}");
     script.set_route(
         "GET",
         "/api/info",
         vec![Reply {
-            body: Some(json!({"version": "2.6.3", "pid": "$PID"})),
+            body: Some(json!({"version": version, "pid": "$PID"})),
             ..Default::default()
         }],
     );
@@ -106,11 +111,12 @@ fn seed_root(root: &Path, marker: &str) {
 }
 
 fn fixture() -> (Bench, Local, PathBuf) {
-    let script = native_script(with_go_session_reply(
-        resumable(ready()).0,
-        PermissionMode::Bypass,
-    ));
-    let bench = Bench::new(script);
+    fixture_with_version("2.6.3")
+}
+
+fn fixture_with_version(version: &str) -> (Bench, Local, PathBuf) {
+    let script = with_go_session_reply(resumable(ready()).0, PermissionMode::Bypass);
+    let bench = Bench::new(native_script_with_version(script, version));
     let log = observe(&bench);
     let dir = bench.fake.dir.path();
     let local = Local::new(dir, "opencode", MODEL);
@@ -381,3 +387,6 @@ async fn prepared_main_session_cannot_resume_with_another_valid_pin() {
     assert_eq!(session_effects(&bench.since(mark)), 0);
     local.assert_no_key_opens();
 }
+
+#[path = "../../../../../src/adapter/opencode/failed_native_switch_tests.rs"]
+mod failed_native_switch_tests;
