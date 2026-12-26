@@ -12,9 +12,10 @@ impl PaidTurn {
     async fn begin(
         scenario: &Scenario,
         seed: Seed,
+        source: Source,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let env = Env {
-            choice: scenario.choice(scenario.primary, ORIGINAL).await?,
+            choice: scenario.choice(scenario.primary, source).await?,
             pool: scenario.pool.clone(),
             seed,
         };
@@ -103,7 +104,7 @@ impl PaidTurn {
             .expect("input binding");
         assert_eq!(
             (binding.profile_id, binding.binding_revision),
-            (PROFILE, REV_A)
+            (source.profile, source.revision)
         );
         assert_eq!(
             assignment_state(&env.pool, command).await?,
@@ -117,7 +118,7 @@ impl PaidTurn {
         })
     }
 
-    async fn finish(&self) -> TestResult {
+    async fn finish(&self, sequence: i64) -> TestResult {
         purge_test_journal(
             &self.env,
             self.journal,
@@ -133,7 +134,7 @@ impl PaidTurn {
         .await?;
         assert_eq!(
             assignment_state(&self.env.pool, self.command).await?,
-            Some(("completed".into(), Some(1))),
+            Some(("completed".into(), Some(sequence))),
             "old named input did not complete through the supervisor journal"
         );
         Ok(())
@@ -182,8 +183,8 @@ async fn replace(scenario: &Scenario) -> Result<Source, Box<dyn std::error::Erro
     Ok(replacement)
 }
 
-async fn publish(scenario: &Scenario, started: &go_usage::StartedPoll) -> TestResult {
-    let snapshot = scenario.publish_poll(started, 87).await?;
+async fn publish(scenario: &Scenario, started: &go_usage::StartedPoll, percent: u32) -> TestResult {
+    let snapshot = scenario.publish_poll(started, percent).await?;
     assert_eq!(snapshot.profile_id, started.request.profile_id);
     assert_eq!(snapshot.binding_revision, started.request.binding_revision);
     assert_eq!(snapshot.completion_boundary, started.completion_boundary);
@@ -197,6 +198,15 @@ async fn publish(scenario: &Scenario, started: &go_usage::StartedPoll) -> TestRe
     .fetch_one(&scenario.pool)
     .await?;
     assert_eq!(kind, "named");
+    assert!(
+        go_usage::has_current_named_provenance_in_tx(
+            &mut *scenario.pool.acquire().await?,
+            scenario.owner,
+            &started.request.account,
+            snapshot.attempt,
+        )
+        .await?
+    );
     Ok(())
 }
 
@@ -243,14 +253,14 @@ async fn observation(
 #[tokio::test]
 async fn replacement_poll_does_not_cover_live_predecessor_completion() -> TestResult {
     let (s, seed) = configured_pairs().await?;
-    let turn = PaidTurn::begin(&s, seed).await?;
-    turn.finish().await?;
+    let turn = PaidTurn::begin(&s, seed, ORIGINAL).await?;
+    turn.finish(1).await?;
     assert_eq!(observation(&s, &turn, ORIGINAL, None).await?, (0, 1, true));
 
     let replacement = replace(&s).await?;
     let poll = s.start_poll(s.primary, replacement).await?;
     assert_eq!(poll.completion_boundary, 1);
-    publish(&s, &poll).await?;
+    publish(&s, &poll, 87).await?;
     let live = observation(&s, &turn, replacement, Some(poll.request.attempt)).await?;
     turn.purge().await?;
     assert_eq!(s.live_assignments().await?, 0);
@@ -267,8 +277,8 @@ async fn replacement_poll_does_not_cover_live_predecessor_completion() -> TestRe
 #[tokio::test]
 async fn replacement_poll_does_not_cover_purged_predecessor_completion() -> TestResult {
     let (s, seed) = configured_pairs().await?;
-    let turn = PaidTurn::begin(&s, seed).await?;
-    turn.finish().await?;
+    let turn = PaidTurn::begin(&s, seed, ORIGINAL).await?;
+    turn.finish(1).await?;
     turn.purge().await?;
     assert_eq!(s.live_assignments().await?, 0);
     assert!(s.archive().await?.is_empty());
@@ -277,7 +287,7 @@ async fn replacement_poll_does_not_cover_purged_predecessor_completion() -> Test
     let replacement = replace(&s).await?;
     let poll = s.start_poll(s.primary, replacement).await?;
     assert_eq!(poll.completion_boundary, 1);
-    publish(&s, &poll).await?;
+    publish(&s, &poll, 87).await?;
     assert_eq!(
         observation(&s, &turn, replacement, Some(poll.request.attempt)).await?,
         (0, 1, true),
@@ -289,8 +299,8 @@ async fn replacement_poll_does_not_cover_purged_predecessor_completion() -> Test
 #[tokio::test]
 async fn continuous_rotation_covers_purged_completion() -> TestResult {
     let (s, seed) = configured_pairs().await?;
-    let turn = PaidTurn::begin(&s, seed).await?;
-    turn.finish().await?;
+    let turn = PaidTurn::begin(&s, seed, ORIGINAL).await?;
+    turn.finish(1).await?;
     turn.purge().await?;
     assert_eq!(observation(&s, &turn, ORIGINAL, None).await?, (0, 1, true));
 
@@ -304,7 +314,7 @@ async fn continuous_rotation_covers_purged_completion() -> TestResult {
         .await?;
     let poll = s.start_poll(s.primary, rotated).await?;
     assert_eq!(poll.completion_boundary, 1);
-    publish(&s, &poll).await?;
+    publish(&s, &poll, 87).await?;
     assert_eq!(
         observation(&s, &turn, rotated, Some(poll.request.attempt)).await?,
         (1, 0, false)
@@ -315,11 +325,11 @@ async fn continuous_rotation_covers_purged_completion() -> TestResult {
 #[tokio::test]
 async fn replacement_poll_started_before_old_completion_cannot_cover_it() -> TestResult {
     let (s, seed) = configured_pairs().await?;
-    let turn = PaidTurn::begin(&s, seed).await?;
+    let turn = PaidTurn::begin(&s, seed, ORIGINAL).await?;
     let replacement = replace(&s).await?;
     let poll = s.start_poll(s.primary, replacement).await?;
     assert_eq!(poll.completion_boundary, 0);
-    turn.finish().await?;
+    turn.finish(1).await?;
     let state = poll_state(&s, replacement).await?;
     assert!(state.pending_refresh);
     assert_eq!(
@@ -327,7 +337,7 @@ async fn replacement_poll_started_before_old_completion_cannot_cover_it() -> Tes
         0
     );
 
-    publish(&s, &poll).await?;
+    publish(&s, &poll, 87).await?;
     let attempt = Some(poll.request.attempt);
     assert_eq!(
         observation(&s, &turn, replacement, attempt).await?,
@@ -337,6 +347,114 @@ async fn replacement_poll_started_before_old_completion_cannot_cover_it() -> Tes
     assert_eq!(
         observation(&s, &turn, replacement, attempt).await?,
         (0, 1, true)
+    );
+    Ok(())
+}
+
+async fn new_chat(s: &Scenario) -> Seed {
+    Seed {
+        owner_id: s.owner,
+        machine_id: s.primary,
+        conversation_id: testkit::seed_conversation(&s.pool, s.owner, s.primary).await,
+    }
+}
+
+async fn score(
+    s: &Scenario,
+    source: Source,
+    margin: f64,
+) -> Result<f64, Box<dyn std::error::Error + Send + Sync>> {
+    let mut tx = crate::db::begin(&s.pool).await?;
+    let now = test_db_clock(&mut tx).await?;
+    let (thresholds, turn_cost) =
+        crate::go_accounts::load_choice_admission_in_tx(&mut tx, s.owner).await?;
+    let pair = QuotaPair::new(GO_SUBSCRIPTION, source.account).expect("synthetic pair");
+    let facts = quota_lifecycle::load_selector_account_facts_in_tx(
+        &mut tx,
+        &quota_lifecycle::SelectorFactsRequest {
+            owner_id: s.owner,
+            machine_id: s.primary,
+            harness: "opencode",
+            account: source.account,
+            pair: &pair,
+            billing: BillingEvidence::Paid,
+            thresholds,
+            expected_minutes: DEFAULT_EXPECTED_MINUTES,
+            stale_after: Duration::from_secs(300),
+            turn_cost,
+            now,
+        },
+    )
+    .await?;
+    tx.rollback().await?;
+    let headroom = facts.headroom.expect("current named score");
+    assert_eq!((headroom.margin, headroom.turn_cost), (margin, 5));
+    Ok(headroom.score)
+}
+
+#[tokio::test]
+async fn followup_replacement_poll_leaves_late_predecessor_uncovered() -> TestResult {
+    let (s, seed) = configured_pairs().await?;
+    let turn = PaidTurn::begin(&s, seed, ORIGINAL).await?;
+    let replacement = replace(&s).await?;
+    let first = s.start_poll(s.primary, replacement).await?;
+    assert_eq!(first.completion_boundary, 0);
+    turn.finish(1).await?;
+    publish(&s, &first, 87).await?;
+    s.enable(replacement.account).await?;
+    assert_eq!(score(&s, replacement, 8.0).await?, -2.0);
+    turn.purge().await?;
+
+    let followup = s.start_poll(s.primary, replacement).await?;
+    assert_eq!(followup.completion_boundary, 1);
+    publish(&s, &followup, 87).await?;
+    let result = observation(&s, &turn, replacement, Some(followup.request.attempt)).await?;
+    assert_eq!(
+        (result, score(&s, replacement, 8.0).await?),
+        ((0, 1, true), -2.0),
+        "follow-up poll retired the original source's late completion"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn matching_poll_retires_only_its_cohort_through_its_cutoff() -> TestResult {
+    let (s, seed) = configured_pairs().await?;
+    let first = PaidTurn::begin(&s, seed, ORIGINAL).await?;
+    first.finish(1).await?;
+    let third = PaidTurn::begin(&s, new_chat(&s).await, ORIGINAL).await?;
+    let replacement = replace(&s).await?;
+    let ready = s.start_poll(s.primary, replacement).await?;
+    publish(&s, &ready, 79).await?;
+    s.enable(replacement.account).await?;
+    let second = PaidTurn::begin(&s, new_chat(&s).await, replacement).await?;
+    second.finish(2).await?;
+
+    let cutoff = s.start_poll(s.primary, replacement).await?;
+    assert_eq!(cutoff.completion_boundary, 2);
+    third.finish(3).await?;
+    third.finish(3).await?;
+    first.purge().await?;
+    assert!(poll_state(&s, replacement).await?.pending_refresh);
+    publish(&s, &cutoff, 79).await?;
+    let state = poll_state(&s, replacement).await?;
+    assert!(state.pending_refresh);
+    assert_eq!(state.completion_seq, 3);
+    assert!(state.outstanding.is_none());
+    let workload = purge_test_workload(&third.env).await?;
+    let denied = score_denied(
+        s.submit_probe(s.primary, replacement, DELEGATE, AccountIntent::Auto)
+            .await,
+    );
+    assert_eq!(
+        (
+            state.covered_completion_seq,
+            workload.awaiting_reflection_paid,
+            score(&s, replacement, 16.0).await?,
+            denied
+        ),
+        (0, 2, 1.0, false),
+        "interleaved completion coverage and Auto score"
     );
     Ok(())
 }
