@@ -16,7 +16,7 @@ import { ChatStore, type ChatApi, type SnapshotData } from "#lib/stores/chat.sve
 import type { HubEvent } from "#lib/sync/wire.js";
 
 import {
-  confirmedKimi, conversationMarker, legacyPi, paidGo, quotaHold, reasonMarker,
+  timedGo, conversationMarker, legacyPi, paidGo, quotaHold, reasonMarker,
   NOW as MANUAL_PI_NOW,
 } from "../chat/support/manual-pi.js";
 
@@ -623,22 +623,22 @@ describe("метки ручной паузы в очереди чата", () => 
   it("505: снимок и переставленное событие привязывают метку к своей причине", () => {
     const store = chat();
     const queue = {
-      ...manualQueue, pause_reasons: [paidGo, confirmedKimi], manual_pi_pauses: [reasonMarker],
+      ...manualQueue, pause_reasons: [paidGo, timedGo], manual_pi_pauses: [reasonMarker],
     };
     store.applier.applySnapshot({ queue }, "1");
-    const kimiTitle = pauseHoldCards({
-      queued: 0, pause_reasons: [confirmedKimi], hold_reasons: [],
+    const timedGoTitle = pauseHoldCards({
+      queued: 0, pause_reasons: [timedGo], hold_reasons: [],
     }, {
       provider: "pi", crunch: false, resumeText: null, now: MANUAL_PI_NOW, liveExecution: true,
     })[0]!.title;
-    expect(resetCards(store).map((card) => card.title), "снимок").toEqual([kimiTitle]);
+    expect(resetCards(store).map((card) => card.title), "снимок").toEqual([timedGoTitle]);
 
     queueEvent(store, "queue_state_changed", {
       ...manualQueueState,
-      pause_reasons: [confirmedKimi, paidGo],
+      pause_reasons: [timedGo, paidGo],
       manual_pi_pauses: [{ ...reasonMarker, index: 1 }],
     }, "2");
-    expect(resetCards(store).map((card) => card.title), "событие").toEqual([kimiTitle]);
+    expect(resetCards(store).map((card) => card.title), "событие").toEqual([timedGoTitle]);
   });
 
   it.each(["снимок", "событие"])("505: пустой список меток очищает классификацию (%s)", (projection) => {
@@ -663,7 +663,7 @@ describe("метки ручной паузы в очереди чата", () => 
     expect(store.queue.hold_reasons).toEqual([quotaHold]);
     expect(resetCards(store)).toHaveLength(0);
 
-    const legacy = { ...manualQueue, pause_reasons: [confirmedKimi] };
+    const legacy = { ...manualQueue, pause_reasons: [timedGo] };
     store.applier.applySnapshot({ queue: legacy }, "3");
     expect([before, resetCards(store).length]).toEqual([0, 1]);
   });
@@ -721,7 +721,7 @@ describe("кнопки карточек ручной паузы", () => {
     const store = chat();
     const queue = {
       ...manualQueueState,
-      pause_reasons: reverse ? [confirmedKimi, confirmedKimi, paidGo] : [paidGo, confirmedKimi, confirmedKimi],
+      pause_reasons: reverse ? [timedGo, timedGo, paidGo] : [paidGo, timedGo, timedGo],
       hold_reasons: [quotaHold, quotaHold],
       manual_pi_pauses: [{ ...reasonMarker, index: reverse ? 2 : 0 }],
     };

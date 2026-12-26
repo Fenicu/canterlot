@@ -15,7 +15,7 @@ export const paidGo = {
   window: "weekly", model: "opencode-go/deepseek-v4.1-flash",
 } satisfies PauseReason;
 
-export const confirmedKimi = {
+export const timedGo = {
   reason: "limit_reached", provider: "opencode", account: "go-c",
   window: "weekly", resets_at: RESET,
 } satisfies PauseReason;
