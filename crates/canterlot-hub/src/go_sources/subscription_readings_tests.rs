@@ -365,3 +365,148 @@ async fn reactivation_with_same_label_and_source_requires_new_evidence() -> Test
     assert_eq!(view[0]["last_failure"], Value::Null);
     Ok(())
 }
+
+#[tokio::test]
+async fn failed_refresh_stays_visible_during_retry_until_new_success() -> TestResult {
+    use canterlot_proto::worker::v1::{
+        GoUsagePollFailure, GoUsagePollFailureCode, GoUsagePollResult, GoUsagePollSuccess,
+        GoUsagePollWindow, GoUsageWindowStatus,
+    };
+    use go_usage::{
+        AuthenticatedConnection, PollReplyTrust, PollStart, PollStartRequest, RecordedPollReply,
+        StartedPoll, record_reply_in_tx, request_poll_in_tx, start_poll_in_tx,
+    };
+
+    let fixture = Fixture::new().await;
+    let observed = fixture.activate("alpha").await? + Duration::seconds(1);
+    fixture.observe("alpha", observed, false, 32).await?;
+    let connection = AuthenticatedConnection {
+        machine_id: fixture.machine,
+        connection_id: sqlx::query_scalar(
+            "select connection_id from go_profile_sources where machine_id=$1 and account='alpha'",
+        )
+        .bind(fixture.machine)
+        .fetch_one(&fixture.pool)
+        .await?,
+    };
+    let start = |now| {
+        let fixture = &fixture;
+        async move {
+            let mut tx = fixture.pool.begin().await?;
+            request_poll_in_tx(&mut tx, fixture.owner, "alpha", now).await?;
+            let result = start_poll_in_tx(
+                &mut tx,
+                &PollStartRequest {
+                    owner_id: fixture.owner,
+                    account: "alpha".into(),
+                    connection,
+                    restore_generation: fixture.restore,
+                    reply_deadline: now + Duration::seconds(30),
+                },
+                now,
+            )
+            .await?;
+            tx.commit().await?;
+            let PollStart::Started(started) = result else {
+                panic!("expected poll start, got {result:?}");
+            };
+            Ok::<_, sqlx::Error>(started)
+        }
+    };
+    let reply = |poll: &StartedPoll| GoUsagePollResult {
+        account: poll.request.account.clone(),
+        profile_id: poll.request.profile_id.to_string(),
+        binding_revision: poll.request.binding_revision.to_string(),
+        attempt: poll.request.attempt,
+        restore_generation: poll.request.restore_generation.to_string(),
+        connection_id: poll.request.connection_id.to_string(),
+        success: None,
+        failure: None,
+    };
+    let record = |at, response| {
+        let fixture = &fixture;
+        async move {
+            let mut tx = fixture.pool.begin().await?;
+            let result = record_reply_in_tx(
+                &mut tx,
+                PollReplyTrust {
+                    owner_id: fixture.owner,
+                    connection,
+                    restore_generation: fixture.restore,
+                    hub_received_at: at,
+                    next_due_at: at + Duration::seconds(5),
+                },
+                &response,
+            )
+            .await?;
+            tx.commit().await?;
+            Ok::<_, sqlx::Error>(result)
+        }
+    };
+
+    let refresh = start(observed + Duration::seconds(5)).await?;
+    let failed_at = observed + Duration::seconds(7);
+    assert!(matches!(
+        record(
+            failed_at,
+            GoUsagePollResult {
+                failure: Some(GoUsagePollFailure {
+                    code: GoUsagePollFailureCode::RateLimited as i32,
+                    retry_after_seconds: None,
+                }),
+                ..reply(&refresh)
+            },
+        )
+        .await?,
+        RecordedPollReply::Failed { attempt: 2, .. }
+    ));
+    let before = fixture.read(fixture.owner, failed_at).await;
+    assert_eq!(before[0]["last_failure"], "rate_limited");
+    assert_eq!(before[0]["last_good_retained"], true);
+
+    let retry_at = failed_at + Duration::seconds(5);
+    let retry = start(retry_at).await?;
+    let during = fixture.read(fixture.owner, retry_at).await;
+    assert_eq!(during[0]["observed_at"], wire_time(observed));
+    assert_eq!(during[0]["five_hour"]["remaining_percent"], 68);
+
+    let fetched = retry_at + Duration::seconds(1);
+    let window = |delay: Duration| {
+        let reset = fetched + delay;
+        Some(GoUsagePollWindow {
+            status: GoUsageWindowStatus::Ok as i32,
+            percent: Some(35),
+            resets_at_seconds: u64::try_from(reset.timestamp()).unwrap(),
+            resets_at_nanos: reset.timestamp_subsec_nanos(),
+        })
+    };
+    let received = fetched + Duration::seconds(1);
+    assert!(matches!(
+        record(
+            received,
+            GoUsagePollResult {
+                success: Some(GoUsagePollSuccess {
+                    fetched_at_ms: u64::try_from(fetched.timestamp_millis()).unwrap(),
+                    rolling: window(Duration::hours(4)),
+                    weekly: window(Duration::days(6)),
+                    monthly: window(Duration::days(29)),
+                }),
+                ..reply(&retry)
+            },
+        )
+        .await?,
+        RecordedPollReply::Published { .. }
+    ));
+    let after = fixture.read(fixture.owner, received).await;
+    assert_eq!(after[0]["observed_at"], wire_time(retry_at));
+    assert_eq!(after[0]["five_hour"]["remaining_percent"], 65);
+    assert_eq!(after[0]["last_good_retained"], false);
+    assert_eq!(after[0]["last_failure"], Value::Null);
+    assert_eq!(
+        during[0]["last_good_retained"], true,
+        "failed refresh must stay visible during retry"
+    );
+    assert_eq!(during[0]["last_failure"], "unavailable");
+    assert_eq!(during[0]["last_failure_at"], wire_time(failed_at));
+    Ok(())
+}
