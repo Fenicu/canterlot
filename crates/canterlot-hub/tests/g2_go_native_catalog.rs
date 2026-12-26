@@ -336,6 +336,7 @@ async fn missing_offer_and_legacy_reconnect_do_not_inherit_v1_evidence() {
     assert_report(&pool, &hub, id, &v1, "v1-only", &source_pins()).await;
 
     let retired_control = v1.connection;
+    let retired_link = hub.registry.report_link(id, v1.connection).unwrap();
     let mut legacy = v1.reconnect(&hub, &machine, &[PILOT]).await;
     assert_eq!(legacy.accepted, [PILOT]);
     assert_ne!(legacy.connection, retired_control);
@@ -353,7 +354,7 @@ async fn missing_offer_and_legacy_reconnect_do_not_inherit_v1_evidence() {
     // Имитируем уже переданный на применение отчёт вытесненного потока.
     Ingest::new(pool.clone())
         .with_registry(hub.registry.clone())
-        .machine_report_commit(id, retired_control, report("retired", Some(catalog())))
+        .machine_report_commit(id, retired_link, report("retired", Some(catalog())))
         .await
         .unwrap();
     assert_report(&pool, &hub, id, &legacy, "legacy", &[]).await;

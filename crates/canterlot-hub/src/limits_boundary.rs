@@ -269,14 +269,14 @@ pub(crate) async fn push_machine_snapshot(
     pool: &PgPool,
     registry: &Registry,
     machine: Uuid,
+    link: crate::session::ReportLink,
 ) -> Result<(), sqlx::Error> {
-    let Some(channel) = registry.legacy_control_channel(machine) else {
+    let Some(channel) = registry.legacy_control_channel_for_connection(machine, link) else {
         return Ok(());
     };
     let Some(scopes) = channel.report_scopes.clone() else {
         return Ok(());
     };
-    let connection_id = channel.connection_id;
     let generation = channel.report_generation;
     let mut attempts = 0_u32;
     loop {
@@ -285,36 +285,24 @@ pub(crate) async fn push_machine_snapshot(
         let mut messages = Vec::new();
         let mut reload = false;
         while let Some((provider, account)) = pairs.pop_first() {
-            let Some(before) =
-                registry.legacy_control_channel_for_connection(machine, connection_id)
-            else {
+            let Some(before) = registry.legacy_control_channel_for_connection(machine, link) else {
                 return Ok(());
             };
             if before.report_generation != generation {
                 return Ok(());
             }
-            let Some(revision) = registry.report_pair_dirty_revision(
-                machine,
-                connection_id,
-                generation,
-                &provider,
-                &account,
-            ) else {
+            let Some(revision) =
+                registry.report_pair_dirty_revision(machine, link, generation, &provider, &account)
+            else {
                 return Ok(());
             };
-            let Some(meta) = registry.reserve_snapshot_order(
-                machine,
-                connection_id,
-                generation,
-                &provider,
-                &account,
-            ) else {
+            let Some(meta) =
+                registry.reserve_snapshot_order(machine, link, generation, &provider, &account)
+            else {
                 return Ok(());
             };
             let stored = limits::stored_provider(pool, &provider, &account).await?;
-            let Some(fresh) =
-                registry.legacy_control_channel_for_connection(machine, connection_id)
-            else {
+            let Some(fresh) = registry.legacy_control_channel_for_connection(machine, link) else {
                 return Ok(());
             };
             if fresh.report_generation != generation {
@@ -347,14 +335,9 @@ pub(crate) async fn push_machine_snapshot(
                 );
                 continue;
             }
-            match registry.commit_report_pair_load(
-                machine,
-                connection_id,
-                generation,
-                &provider,
-                &account,
-                revision,
-            ) {
+            match registry
+                .commit_report_pair_load(machine, link, generation, &provider, &account, revision)
+            {
                 crate::session::SnapshotLoad::Current => messages.push((meta, message)),
                 crate::session::SnapshotLoad::Dirty => {
                     reload = true;
@@ -372,13 +355,7 @@ pub(crate) async fn push_machine_snapshot(
             continue;
         }
         match registry
-            .finish_report_scope_update_and_send(
-                machine,
-                connection_id,
-                generation,
-                &scopes,
-                messages,
-            )
+            .finish_report_scope_update_and_send(machine, link, generation, &scopes, messages)
             .await
         {
             crate::session::SnapshotFinish::Sent(_) => return Ok(()),
@@ -400,46 +377,39 @@ pub(crate) async fn push_retry_snapshots(
     pool: &PgPool,
     registry: &Registry,
     machine: Uuid,
-    connection_id: Uuid,
+    link: crate::session::ReportLink,
 ) -> Result<(), sqlx::Error> {
-    let Some((generation, pairs)) = registry.take_snapshot_retry_targets(machine, connection_id)
-    else {
+    let Some((generation, pairs)) = registry.take_snapshot_retry_targets(machine, link) else {
         return Ok(());
     };
     for (provider, account) in pairs {
-        let Some(channel) = registry.legacy_control_channel_for_connection(machine, connection_id)
-        else {
+        let Some(channel) = registry.legacy_control_channel_for_connection(machine, link) else {
             break;
         };
         if channel.report_generation != generation {
             break;
         }
         if channel.report_apply_pending || channel.report_sync_pending {
-            registry.note_snapshot_retry(machine, connection_id, generation, &provider, &account);
+            registry.note_snapshot_retry(machine, link, generation, &provider, &account);
             continue;
         }
         if legacy_go_awaiting_status(&channel, &provider) {
             continue;
         }
-        let Some(meta) = registry.reserve_snapshot_order(
-            machine,
-            connection_id,
-            generation,
-            &provider,
-            &account,
-        ) else {
+        let Some(meta) =
+            registry.reserve_snapshot_order(machine, link, generation, &provider, &account)
+        else {
             break;
         };
         let stored = limits::stored_provider(pool, &provider, &account).await?;
-        let Some(fresh) = registry.legacy_control_channel_for_connection(machine, connection_id)
-        else {
+        let Some(fresh) = registry.legacy_control_channel_for_connection(machine, link) else {
             break;
         };
         if fresh.report_generation != generation {
             break;
         }
         if fresh.report_apply_pending || fresh.report_sync_pending {
-            registry.note_snapshot_retry(machine, connection_id, generation, &provider, &account);
+            registry.note_snapshot_retry(machine, link, generation, &provider, &account);
             continue;
         }
         if legacy_go_awaiting_status(&fresh, &provider) {
@@ -463,23 +433,12 @@ pub(crate) async fn push_retry_snapshots(
         if message.encoded_len() > MAX_MESSAGE_BYTES {
             continue;
         }
-        match registry.try_enqueue_snapshot_ordered(
-            machine,
-            connection_id,
-            meta,
-            &provider,
-            &account,
-            message,
-        ) {
+        match registry
+            .try_enqueue_snapshot_ordered(machine, link, meta, &provider, &account, message)
+        {
             crate::session::SnapshotEnqueue::Sent => {}
             crate::session::SnapshotEnqueue::Full => {
-                registry.note_snapshot_retry(
-                    machine,
-                    connection_id,
-                    generation,
-                    &provider,
-                    &account,
-                );
+                registry.note_snapshot_retry(machine, link, generation, &provider, &account);
             }
             crate::session::SnapshotEnqueue::Stale => {}
         }

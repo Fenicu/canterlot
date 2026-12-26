@@ -786,9 +786,9 @@ async fn stale_connection_report_is_discarded_before_any_write() -> TestResult {
         .expect("old session slot");
     registry.mark_accepted(MACHINE_A, old_conn, &capabilities);
     let test_report = report_with(Some(snapshot(false)));
-    let origin = crate::machine_info::ReportOrigin {
-        connection_id: Some(old_conn),
-        registry: Some(registry.clone()),
+    let origin = crate::machine_info::ReportOrigin::Control {
+        link: old_lease.report_link(),
+        registry: &registry,
     };
     crate::machine_info::apply_report_with_origin(
         &pool,
@@ -847,9 +847,9 @@ async fn stale_connection_report_is_discarded_before_any_write() -> TestResult {
     );
     drop(read_conn);
 
-    let fresh_origin = crate::machine_info::ReportOrigin {
-        connection_id: Some(new_conn),
-        registry: Some(registry),
+    let fresh_origin = crate::machine_info::ReportOrigin::Control {
+        link: new_lease.report_link(),
+        registry: &registry,
     };
     let fresh = report_with(Some(snapshot(false)));
     crate::machine_info::apply_report_with_origin(
@@ -908,9 +908,9 @@ async fn concurrent_report_write_serializes_and_queries_read_without_blocking() 
                     crate::session::CAPABILITY_GO_DECLARATIONS_V1.to_owned(),
                 ],
                 Uuid::now_v7(),
-                crate::machine_info::ReportOrigin {
-                    connection_id: Some(conn),
-                    registry: Some(registry),
+                crate::machine_info::ReportOrigin::Control {
+                    link: _lease.report_link(),
+                    registry: &registry,
                 },
             )
             .await
@@ -1227,9 +1227,9 @@ async fn native_reader_and_resolution_require_same_live_committed_report() -> Te
     ];
     let (_lease, _commands) = registry.register(MACHINE_A, CONN_A, Vec::new()).unwrap();
     registry.mark_accepted(MACHINE_A, CONN_A, &capabilities);
-    let origin = crate::machine_info::ReportOrigin {
-        connection_id: Some(CONN_A),
-        registry: Some(registry.clone()),
+    let origin = crate::machine_info::ReportOrigin::Control {
+        link: _lease.report_link(),
+        registry: &registry,
     };
     let native = native_test_catalog("native-main", "go-primary");
     assert!(canterlot_proto::go_native_catalog::valid_native_catalog(
@@ -1520,9 +1520,9 @@ async fn native_reader_and_resolution_require_same_live_committed_report() -> Te
         .await?
         .is_none()
     );
-    let stale_origin = crate::machine_info::ReportOrigin {
-        connection_id: Some(CONN_A),
-        registry: Some(registry.clone()),
+    let stale_origin = crate::machine_info::ReportOrigin::Control {
+        link: _lease.report_link(),
+        registry: &registry,
     };
     let released = crate::machine_info::apply_report_with_origin(
         &pool,
@@ -1547,9 +1547,9 @@ async fn native_reader_and_resolution_require_same_live_committed_report() -> Te
         .await?
         .is_none()
     );
-    let fresh_origin = crate::machine_info::ReportOrigin {
-        connection_id: Some(CONN_B),
-        registry: Some(registry.clone()),
+    let fresh_origin = crate::machine_info::ReportOrigin::Control {
+        link: _new_lease.report_link(),
+        registry: &registry,
     };
     crate::machine_info::apply_report_with_origin(
         &pool,

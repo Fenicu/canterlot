@@ -3125,17 +3125,18 @@ pub(crate) async fn push_machine_snapshot(
     pool: &PgPool,
     registry: &Registry,
     machine: Uuid,
+    link: crate::session::ReportLink,
 ) -> Result<(), sqlx::Error> {
-    crate::limits_boundary::push_machine_snapshot(pool, registry, machine).await
+    crate::limits_boundary::push_machine_snapshot(pool, registry, machine, link).await
 }
 
 pub(crate) async fn push_retry_snapshots(
     pool: &PgPool,
     registry: &Registry,
     machine: Uuid,
-    connection_id: Uuid,
+    link: crate::session::ReportLink,
 ) -> Result<(), sqlx::Error> {
-    crate::limits_boundary::push_retry_snapshots(pool, registry, machine, connection_id).await
+    crate::limits_boundary::push_retry_snapshots(pool, registry, machine, link).await
 }
 
 #[derive(Debug, sqlx::FromRow, Serialize, utoipa::ToSchema)]
