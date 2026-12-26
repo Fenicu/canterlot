@@ -187,6 +187,38 @@ fn named_go_outcome_message(
     })
 }
 
+fn native_go_outcome_message(
+    accept: &Accept,
+    command: &Command,
+    restore_generation: &str,
+    connection_id: Uuid,
+) -> Option<ControlUp> {
+    use NativeGoCommandOutcomeKind as Kind;
+    let (kind, reason) = match *accept {
+        Accept::Stored { .. } | Accept::Redelivered { .. } => (Kind::Admitted, ""),
+        Accept::Duplicate => (Kind::Duplicate, ""),
+        Accept::Stale => (Kind::Stale, ""),
+        Accept::Collision => (Kind::Collision, ""),
+        Accept::DroppedInvalidId => (Kind::DroppedInvalidId, ""),
+        Accept::Rejected { reason, .. } | Accept::NativeRetryBlocked { reason } => {
+            (Kind::Rejected, reason)
+        }
+    };
+    let outcome = NativeGoCommandOutcome {
+        command_id: command.command_id.clone(),
+        dispatch_attempt: command.dispatch_attempt,
+        restore_generation: restore_generation.to_owned(),
+        connection_id: connection_id.to_string(),
+        kind: kind as i32,
+        reason: reason.to_owned(),
+    };
+    canterlot_proto::go_native_execution::valid_native_go_command_outcome(&outcome).then_some(
+        ControlUp {
+            msg: Some(control_up::Msg::NativeGoCommandOutcome(outcome)),
+        },
+    )
+}
+
 /// Воркер передаёт хабу разовый запрос каталога навыков активного исполнения
 /// Codex. Объявляется только при настроенном `[codex]`; само чтение возможно
 /// лишь на живом сопровождении с согласованной возможностью IPC.
@@ -528,6 +560,7 @@ fn advertised_capabilities_with(
     opencode_login: bool,
     release: ReleaseGates,
     go_execution_active: bool,
+    native_go_active: bool,
 ) -> Vec<String> {
     let mut capabilities = advertised_capabilities(config, opencode_login);
     if release.project_skills_catalog() && config.codex.is_some() {
@@ -548,7 +581,7 @@ fn advertised_capabilities_with(
     if release.go_execution() && go_execution_active {
         capabilities.push(CAPABILITY_GO_EXECUTION_V1.to_owned());
     }
-    if release.go_native_execution() {
+    if release.go_native_execution() && native_go_active {
         capabilities.push(CAPABILITY_GO_NATIVE_EXECUTION_V1.to_owned());
     }
     if release.go_usage_poll() {
@@ -1125,6 +1158,7 @@ pub struct Worker {
     /// Выпускные рубильники: в бою всегда [`ReleaseGates::RELEASE`].
     release: ReleaseGates,
     config: WorkerConfig,
+    config_path: Option<PathBuf>,
     store: StoreThread,
     state: watch::Sender<SessionState>,
     runtime_dir: Option<PathBuf>,
@@ -1439,6 +1473,11 @@ fn scan_dead_journal(dir: &Path) -> Result<Option<DeadJournal>, canterlot_journa
 }
 
 impl Worker {
+    pub fn with_config_path(mut self, path: PathBuf) -> Self {
+        self.config_path = Some(path);
+        self
+    }
+
     pub fn new(config: WorkerConfig, store: WorkerStore) -> Worker {
         let profiles = crate::go_profiles::GoProfiles::new(config.data_dir.clone());
         let factory: go_poll::NamedGoPollPollerFactory = std::sync::Arc::new(move || {
@@ -1599,6 +1638,7 @@ impl Worker {
             }
         });
         Self {
+            config_path: None,
             runners,
             watchdog: std::sync::Arc::new(watchdog),
             systemd_watchdog: crate::watchdog::SystemdWatchdog::from_env(),
@@ -2005,6 +2045,10 @@ impl Worker {
             sender,
             self.config.attachments.clone(),
             runtime_dir.clone(),
+        );
+        manager.set_native_config(
+            std::sync::Arc::new(self.config.clone()),
+            self.config_path.clone(),
         );
         manager.set_usage_only_sources(self.config.usage_only_sources());
         if runtime_allowed {
@@ -2592,6 +2636,7 @@ impl Worker {
                 self.catalogs.opencode_login_capable(&self.config),
                 self.release,
                 self.named_go_authorization.is_some(),
+                false,
             ),
             truncated: candidates
                 .iter()
@@ -3030,11 +3075,30 @@ impl Worker {
             .ok(),
             None => None,
         };
+        let native_go_authorization = if self.release.go_native_execution() {
+            match self
+                .manager
+                .as_ref()
+                .unwrap()
+                .activate_local_native_go(self.release)
+                .await
+            {
+                Ok(authorization) => authorization,
+                Err(error) => {
+                    tracing::warn!(kind = "native_go_local_opt_in_error",
+                        error_kind = ?std::mem::discriminant(&error), "native Go local opt-in unavailable");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let mut optional_capabilities = advertised_capabilities_with(
             &self.config,
             self.catalogs.opencode_login_capable(&self.config),
             self.release,
             self.named_go_authorization.is_some(),
+            native_go_authorization.is_some(),
         );
         optional_capabilities.extend(fork_at_capabilities(
             &self.config,
@@ -3214,10 +3278,10 @@ impl Worker {
                 .any(|cap| cap == CAPABILITY_GO_NATIVE_EXECUTION_V1),
             &accepted.capabilities,
         );
-        self.manager
-            .as_ref()
-            .unwrap()
-            .set_hub_go_native_execution(native_go_enabled);
+        let native_hub_link = self.manager.as_ref().unwrap().native_hub_link(
+            connection_id,
+            native_go_authorization.filter(|_| native_go_enabled),
+        );
         let native_enabled = self.release.go_declarations()
             && !self.config.go_profiles.is_empty()
             && hello
@@ -3491,6 +3555,7 @@ impl Worker {
         // Непостоянные типизированные исходы именованных команд: ограничены,
         // пока не отправлены, приём новых команд приостанавливается.
         let mut named_go_outcomes: VecDeque<ControlUp> = VecDeque::new();
+        let mut native_go_outcomes: VecDeque<ControlUp> = VecDeque::new();
         let mut store_ack: Option<u64> = None;
         let mut dirty = true;
         let cj_grown = self.store.cj_grown();
@@ -3728,9 +3793,14 @@ impl Worker {
             .await?
             .into_iter()
             .filter(|command| {
-                exec_enabled || matches!(command.kind, Some(command::Kind::StartExecution(_)))
+                if canterlot_proto::go_native_execution::is_native_command(command) {
+                    native_go_enabled
+                } else {
+                    exec_enabled || matches!(command.kind, Some(command::Kind::StartExecution(_)))
+                }
             })
             .collect();
+        let mut native_retry_due = false;
         loop {
             self.systemd_watchdog.ping();
             if !legacy_go_gate.allows_legacy("opencode") || legacy_go_uncertain.is_some() {
@@ -4182,15 +4252,47 @@ impl Worker {
                         ))
                     })));
                     dirty = false;
+                } else if native_retry_due
+                    && execution_operation.is_none()
+                    && replay.is_empty()
+                    && commands.is_empty()
+                {
+                    native_retry_due = false;
+                    operation = Some(Box::pin(self.store.call(|slot| {
+                        let commands = store_mut(slot)?
+                            .stored_commands()?
+                            .into_iter()
+                            .filter(canterlot_proto::go_native_execution::is_native_command)
+                            .collect();
+                        Ok(StoreReply::NativeReplay(commands))
+                    })));
                 } else if execution_operation.is_none()
                     && named_go_outcomes.len() < 32
-                    && let Some(command) = replay.pop_front().or_else(|| commands.pop_front())
+                    && native_go_outcomes.len() < 32
+                    && let Some((command, replayed)) = replay
+                        .pop_front()
+                        .map(|command| (command, true))
+                        .or_else(|| commands.pop_front().map(|command| (command, false)))
                 {
+                    let native_dispatch = native_hub_link.dispatch.clone();
                     operation = Some(Box::pin(self.store.call(move |slot| {
                         let store = store_mut(slot)?;
                         let accept =
                             if canterlot_proto::go_native_execution::is_native_command(&command) {
-                                store.accept_native_command(&command, native_go_enabled)?
+                                if replayed {
+                                    Accept::Duplicate
+                                } else {
+                                    match native_dispatch {
+                                        Some(dispatch) if dispatch.is_live() => store
+                                            .accept_native_command_authorized(
+                                                &command,
+                                                dispatch.admission,
+                                                pilot,
+                                            )?,
+                                        Some(_) => return Err(WorkerError::Transport),
+                                        None => store.accept_native_command(&command, false)?,
+                                    }
+                                }
                             } else if crate::go_execution::named_kind(&command).is_some() {
                                 match named_go_authorization {
                                     Some(authorization) if named_go_enabled => store
@@ -4200,7 +4302,7 @@ impl Worker {
                             } else {
                                 store.accept_command_with_pilot(&command, pilot)?
                             };
-                        Ok(StoreReply::Command(Box::new(command), accept))
+                        Ok(StoreReply::Command(Box::new(command), accept, replayed))
                     })));
                 }
             }
@@ -4247,6 +4349,7 @@ impl Worker {
                 || watch_outbound.is_some()
                 || report_outbound.is_some()
                 || !named_go_outcomes.is_empty()
+                || !native_go_outcomes.is_empty()
                 || range_outbound.is_some()
                 || (ready_batch.is_some() && pending_batches.len() < 8);
             #[cfg(test)]
@@ -4527,6 +4630,9 @@ impl Worker {
                                 self.probe.ack(ack.seq);
                                 pending_heartbeat = None;
                                 heartbeat_outbound = None;
+                                // Повтор ждёт следующего подтверждённого пульса, чтобы
+                                // занятый профиль не задерживал остановку и другие команды.
+                                native_retry_due |= native_go_enabled;
                                 tracing::debug!(seq = ack.seq, "heartbeat acknowledged");
                             }
                         }
@@ -4611,8 +4717,34 @@ impl Worker {
                 result = async { operation.as_mut().unwrap().await }, if operation.is_some() => {
                     operation = None;
                     match result? {
-                        StoreReply::Command(command, accept) => {
+                        StoreReply::Command(command, accept, replayed) => {
                             dirty |= matches!(accept, Accept::Stored { .. } | Accept::Redelivered { .. } | Accept::Rejected { .. });
+                            let native = canterlot_proto::go_native_execution::is_native_command(&command);
+                            if native && native_go_enabled && !replayed
+                                && let Some(message) = native_go_outcome_message(
+                                    &accept, &command, &accepted.restore_generation, connection_id,
+                                )
+                            {
+                                native_go_outcomes.push_back(message);
+                            }
+                            if native {
+                                if let Some(dispatch) = native_hub_link.dispatch.clone()
+                                    && (replayed || matches!(accept, Accept::Stored { .. } | Accept::Redelivered { .. }))
+                                {
+                                    #[cfg(test)]
+                                    let gate = self.command_gate.clone();
+                                    execution_operation = Some(Box::pin(async move {
+                                        #[cfg(test)]
+                                        if let Some(gate) = gate {
+                                            gate.notified().await;
+                                        }
+                                        manager.route_durable_native(*command, dispatch).await
+                                            .map_err(|_| WorkerError::Execution)?;
+                                        Ok(None)
+                                    }));
+                                }
+                                continue;
+                            }
                             // Без exec_v1 сохраняется протокол воркеров 1.2a.
                             if exec_enabled || matches!(command.kind, Some(command::Kind::StartExecution(_))) {
                                 // Только для тестов: пауза перед передачей команды
@@ -4635,6 +4767,7 @@ impl Worker {
                                 }));
                             }
                         },
+                        StoreReply::NativeReplay(commands) => replay.extend(commands),
                         StoreReply::Ack(up_to) => {
                             acknowledged = acknowledged.max(up_to);
                             self.manager.as_ref().unwrap().on_cj_ack(up_to);
@@ -4690,6 +4823,7 @@ impl Worker {
                         })),
                     });}
                     else if let Some(message)=named_go_outcomes.pop_front() {selected=Some(message);}
+                    else if let Some(message)=native_go_outcomes.pop_front() {selected=Some(message);}
                     else if machine_dirty { machine_dirty = false; machine_lane=true; selected=None; }
                     else if let Some(message)=go_poll::take_named_or_legacy(&mut go_poll_lane, &mut limits_outbound, &mut go_poll_take_limits).or_else(|| legacy_limits_outbound.take()) {selected=Some(message);}
                     else if let Some(message)=suggest_outbound.take() {selected=Some(message);}
@@ -4933,7 +5067,8 @@ impl Worker {
 }
 
 enum StoreReply {
-    Command(Box<Command>, Accept),
+    NativeReplay(Vec<Command>),
+    Command(Box<Command>, Accept, bool),
     Ack(u64),
     Batch(u64, Option<Box<(ControlUp, u64)>>, bool),
 }

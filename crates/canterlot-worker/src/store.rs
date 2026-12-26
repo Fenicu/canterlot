@@ -49,6 +49,18 @@ pub enum Accept {
     Collision,
 }
 
+pub(crate) enum NativeHandoffReservation {
+    New,
+    Existing,
+    FirstStart(UnwrittenNativeStart),
+}
+
+/// Значение выдаётся только при первом разрешении записи Start и живёт до её первого опроса.
+pub(crate) struct UnwrittenNativeStart {
+    command: Box<Command>,
+    authorization: NativeGoAdmissionAuthorized,
+}
+
 /// Явное разрешение на приватный путь именованных команд. Вне тестов
 /// создаётся только локальным включением именованного Go после подтверждённого
 /// третьего барьера.
@@ -131,13 +143,19 @@ impl NamedGoLocalOptIn {
 }
 
 /// Исключительная аренда выдачи должна оставаться закрытой до записи обоих
-/// свидетельств. В этом срезе разрешение создаёт только тестовый шов.
+/// свидетельств.
 #[doc(hidden)]
 pub struct NativeGoLocalOptInAuthorized {
     _issuance: tokio::sync::OwnedRwLockWriteGuard<()>,
 }
 
 impl NativeGoLocalOptInAuthorized {
+    pub(crate) fn new(issuance: tokio::sync::OwnedRwLockWriteGuard<()>) -> Self {
+        Self {
+            _issuance: issuance,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test() -> Self {
         Self {
@@ -549,6 +567,13 @@ struct ReceiptEntry {
     terminal: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     transmitted: bool,
+    /// До попытки записи IPC фиксирует номер попытки. Сам факт передачи
+    /// следует только из SJ, поэтому закреплённый кадр можно доиграть.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    native_handoff: bool,
+    /// Доказательство, что сопровождению ещё не разрешали запись Start.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    native_start_unissued: bool,
     #[serde(default)]
     pilot_v1: bool,
     /// Исполнение, которому принадлежала команда: по нему `ForgetConversation` находит
@@ -715,6 +740,25 @@ fn validate_receipt_entry(entry: &ReceiptEntry) -> Result<(), StoreError> {
             .is_some_and(|identity| identity.valid_rejection_reason(reason))
     };
     let native_rejected = matches!(entry.identity, Some(ReceiptIdentity::NativeRejected(_)));
+    if entry.native_handoff
+        && (!matches!(entry.identity, Some(ReceiptIdentity::Native(_)))
+            || !matches!(entry.class, ReceiptClass::Stored)
+            || entry.forgotten)
+    {
+        return Err(StoreError::ReaderFloor(
+            "native handoff requires a stored assignment",
+        ));
+    }
+    if entry.native_start_unissued
+        && (!entry.native_handoff
+            || entry.transmitted
+            || !matches!(&entry.identity, Some(ReceiptIdentity::Native(assignment))
+            if assignment.kind == NativeCommandKind::Start))
+    {
+        return Err(StoreError::ReaderFloor(
+            "unissued native start lacks its reservation",
+        ));
+    }
     if entry.pending_rejection || native_rejected {
         if !matches!(entry.class, ReceiptClass::Rejected) || entry.forgotten || !entry.terminal {
             return Err(StoreError::ReaderFloor("invalid pending named rejection"));
@@ -873,6 +917,17 @@ fn validate_receipt_transition(
         if previous.inbox_seq.is_some() && previous.inbox_seq != next.inbox_seq {
             return Err(StoreError::ReaderFloor("named receipt inbox changed"));
         }
+        if next.native_start_unissued
+            && !previous.native_start_unissued
+            && (previous.terminal || previous.transmitted)
+        {
+            return Err(StoreError::ReaderFloor(
+                "unissued native start proof appeared on closed receipt",
+            ));
+        }
+        if previous.native_handoff && !next.native_handoff {
+            return Err(StoreError::ReaderFloor("native handoff evidence regressed"));
+        }
         if previous.transmitted && !next.transmitted {
             return Err(StoreError::ReaderFloor(
                 "named transmission evidence regressed",
@@ -919,6 +974,9 @@ fn validate_receipt_transition(
             ));
         }
     } else {
+        if previous.native_handoff || next.native_handoff {
+            return Err(StoreError::ReaderFloor("native handoff attempt changed"));
+        }
         if next.post_store_rejection.is_some() || next.pending_post_store_rejection {
             return Err(StoreError::ReaderFloor(
                 "named post-store rejection changed attempt",
@@ -1072,7 +1130,7 @@ pub struct WorkerStore {
     // Пока CJ не сверен, запись inbox без квитанции уже занимает ID команды.
     deferred_native: HashSet<String>,
     hub: HubState,
-    cancelled_starts: HashSet<Uuid>,
+    cancelled_starts: CancelledStarts,
     #[cfg(test)]
     crash_after: Option<tests::AppendPoint>,
     #[cfg(test)]
@@ -1182,8 +1240,8 @@ impl WorkerStore {
         let ownership =
             OwnershipStore::open_with_native(&data_dir.join("ownership"), native_generation)?;
         let cancelled_starts = match fs::read_to_string(data_dir.join("cancelled_starts.toml")) {
-            Ok(text) => toml::from_str::<CancelledStarts>(&text)?.executions,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => HashSet::new(),
+            Ok(text) => toml::from_str::<CancelledStarts>(&text)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => CancelledStarts::default(),
             Err(error) => return Err(error.into()),
         };
         let hub = disk.hub;
@@ -1434,7 +1492,8 @@ impl WorkerStore {
                 match RecordBody::decode(record.payload.as_slice())?.body {
                     Some(record_body::Body::ExecutionState(fact)) => {
                         if fact.state == "stopped" && fact.outcome == "start_cancelled" {
-                            cancelled_starts.push(Uuid::parse_str(&fact.execution_id)?);
+                            cancelled_starts
+                                .push((Uuid::parse_str(&fact.execution_id)?, fact.generation));
                         }
                         if fact.state == "owner_lost" && record.seq <= self.cj.acked_seq() {
                             owner_lost.push((fact.execution_id, record.seq));
@@ -1782,8 +1841,8 @@ impl WorkerStore {
             self.cj.resolve_truncation(TruncationDecision::Resume)?;
         }
 
-        for id in cancelled_starts {
-            self.remember_cancelled_start_uuid(id)?;
+        for (id, generation) in cancelled_starts {
+            self.remember_cancelled_start_uuid(id, generation)?;
         }
         for (execution, seq) in owner_lost {
             self.retire_owner_lost(&execution, seq)?;
@@ -1891,6 +1950,8 @@ impl WorkerStore {
                     pending_rejection: false,
                     rejection_reason: None,
                     post_store_rejection: None,
+                    native_handoff: false,
+                    native_start_unissued: false,
                     pending_post_store_rejection: false,
                 })?;
             }
@@ -1947,6 +2008,8 @@ impl WorkerStore {
                     pending_rejection: false,
                     rejection_reason: None,
                     post_store_rejection: None,
+                    native_handoff: false,
+                    native_start_unissued: false,
                     pending_post_store_rejection: false,
                 })?;
             } else if let Some(entry) = self.index.get(&command_id)
@@ -2062,6 +2125,8 @@ impl WorkerStore {
             pending_rejection: false,
             rejection_reason: None,
             post_store_rejection: None,
+            native_handoff: false,
+            native_start_unissued: false,
             pending_post_store_rejection: false,
         }
     }
@@ -2353,6 +2418,12 @@ impl WorkerStore {
             ) {
                 return Ok(Accept::Collision);
             }
+            if let Some(mut original) = self.inbox_command(&command_id, entry.attempt)? {
+                original.dispatch_attempt = cmd.dispatch_attempt;
+                if original != *cmd {
+                    return Ok(Accept::Collision);
+                }
+            }
             if cmd.dispatch_attempt <= entry.attempt {
                 return Ok(if cmd.dispatch_attempt == entry.attempt {
                     Accept::Duplicate
@@ -2367,6 +2438,11 @@ impl WorkerStore {
                     } else {
                         "already_terminal"
                     },
+                });
+            }
+            if entry.native_handoff {
+                return Ok(Accept::NativeRetryBlocked {
+                    reason: "local_native_busy",
                 });
             }
         }
@@ -2540,6 +2616,8 @@ impl WorkerStore {
             pending_rejection: true,
             rejection_reason: Some(reason.to_owned()),
             post_store_rejection: None,
+            native_handoff: false,
+            native_start_unissued: false,
             pending_post_store_rejection: false,
         })?;
         let cj_seq = self.cj.append(
@@ -2621,6 +2699,8 @@ impl WorkerStore {
             pending_rejection: false,
             rejection_reason: None,
             post_store_rejection: None,
+            native_handoff: false,
+            native_start_unissued: false,
             pending_post_store_rejection: false,
         })?;
         Ok(Accept::Rejected { cj_seq, reason })
@@ -2670,6 +2750,8 @@ impl WorkerStore {
             pending_rejection: false,
             rejection_reason: None,
             post_store_rejection: None,
+            native_handoff: false,
+            native_start_unissued: false,
             pending_post_store_rejection: false,
         })?;
         if pilot_v1 {
@@ -2700,6 +2782,215 @@ impl WorkerStore {
                 transmitted: entry.transmitted,
                 pilot_v1: entry.pilot_v1,
             }))
+    }
+
+    pub(crate) fn native_dispatch_allowed(
+        &self,
+        command: &Command,
+        authorization: NativeGoAdmissionAuthorized,
+    ) -> Result<bool, StoreError> {
+        self.ensure_open()?;
+        let _lock = self.lock_data_dir()?;
+        self.native_dispatch_allowed_locked(command, authorization)
+    }
+
+    fn native_dispatch_allowed_locked(
+        &self,
+        command: &Command,
+        authorization: NativeGoAdmissionAuthorized,
+    ) -> Result<bool, StoreError> {
+        match self.check_native_admission(authorization) {
+            Err(StoreError::ReaderFloorBlocked) => return Ok(false),
+            other => other?,
+        }
+        self.check_native_cj_writable()?;
+        let Some(entry) = self.index.get(&command.command_id) else {
+            return Ok(false);
+        };
+        Ok(!entry.transmitted
+            && matches!(entry.identity, Some(ReceiptIdentity::Native(_)))
+            && self
+                .inbox_command(&command.command_id, command.dispatch_attempt)?
+                .as_ref()
+                == Some(command))
+    }
+
+    pub(crate) fn reserve_native_start_preparation(
+        &mut self,
+        command: &Command,
+        authorization: NativeGoAdmissionAuthorized,
+    ) -> Result<bool, StoreError> {
+        if !matches!(command.kind, Some(command::Kind::GoNativeStart(_))) {
+            return Ok(false);
+        }
+        Ok(self
+            .reserve_native_handoff_inner(command, authorization, true)?
+            .is_some())
+    }
+
+    pub(crate) fn reserve_native_handoff(
+        &mut self,
+        command: &Command,
+        authorization: NativeGoAdmissionAuthorized,
+    ) -> Result<Option<NativeHandoffReservation>, StoreError> {
+        if matches!(command.kind, Some(command::Kind::GoNativeStart(_)))
+            && !self.owns_reserved_native_start(command)
+        {
+            return Ok(None);
+        }
+        self.reserve_native_handoff_inner(command, authorization, false)
+    }
+
+    fn reserve_native_handoff_inner(
+        &mut self,
+        command: &Command,
+        authorization: NativeGoAdmissionAuthorized,
+        preparing_start: bool,
+    ) -> Result<Option<NativeHandoffReservation>, StoreError> {
+        self.ensure_open()?;
+        let _lock = self.lock_data_dir()?;
+        if !self.native_dispatch_allowed_locked(command, authorization)? {
+            return Ok(None);
+        }
+        let mut entry = self
+            .index
+            .get(&command.command_id)
+            .expect("checked receipt")
+            .clone();
+        if entry.native_handoff && !entry.native_start_unissued {
+            return Ok((!preparing_start).then_some(NativeHandoffReservation::Existing));
+        }
+        if entry.native_start_unissued && preparing_start {
+            return Ok(Some(NativeHandoffReservation::Existing));
+        }
+        let first_start_write = entry.native_start_unissued && !preparing_start;
+        entry.native_handoff = true;
+        entry.native_start_unissued = preparing_start;
+        self.write_native_handoff(entry)?;
+        Ok(Some(if first_start_write {
+            NativeHandoffReservation::FirstStart(UnwrittenNativeStart {
+                command: Box::new(command.clone()),
+                authorization,
+            })
+        } else {
+            NativeHandoffReservation::New
+        }))
+    }
+
+    pub(crate) fn restore_unwritten_native_start(
+        &mut self,
+        proof: UnwrittenNativeStart,
+    ) -> Result<bool, StoreError> {
+        self.ensure_open()?;
+        let _lock = self.lock_data_dir()?;
+        if !self.native_dispatch_allowed_locked(&proof.command, proof.authorization)?
+            || !self.owns_reserved_native_start(&proof.command)
+        {
+            return Ok(false);
+        }
+        let mut entry = self
+            .index
+            .get(&proof.command.command_id)
+            .expect("checked receipt")
+            .clone();
+        if !entry.native_handoff || entry.native_start_unissued {
+            return Ok(false);
+        }
+        entry.native_start_unissued = true;
+        self.write_native_handoff(entry)?;
+        Ok(true)
+    }
+
+    fn write_native_handoff(&mut self, entry: ReceiptEntry) -> Result<(), StoreError> {
+        self.append_receipt(entry).inspect_err(|_| {
+            self.poisoned = true;
+        })
+    }
+
+    pub(crate) fn native_start_preparation_only(&self, command: &Command) -> bool {
+        self.index.get(&command.command_id).is_some_and(|entry| {
+            entry.native_start_unissued && entry.attempt == command.dispatch_attempt
+        })
+    }
+
+    pub(crate) fn native_start_without_ownership(&self, command: &Command) -> bool {
+        self.native_start_preparation_only(command)
+            && Uuid::parse_str(&command.execution_id)
+                .ok()
+                .is_some_and(|id| self.ownership.get(id).is_none())
+    }
+
+    pub(crate) fn native_handoff_reserved(&self, command_id: &str, attempt: u32) -> bool {
+        self.index
+            .get(command_id)
+            .is_some_and(|entry| entry.native_handoff && entry.attempt == attempt)
+    }
+
+    pub(crate) fn owns_reserved_native_start(&self, command: &Command) -> bool {
+        Uuid::parse_str(&command.execution_id)
+            .ok()
+            .and_then(|id| self.ownership.get(id))
+            .is_some_and(|owner| {
+                owner.phase == canterlot_proto::worker::ipc::OwnershipPhase::Attached as i32
+                    && self.native_start_matches_owner(command, owner)
+            })
+    }
+
+    pub(crate) fn native_start_matches_owner(
+        &self,
+        command: &Command,
+        owner: &canterlot_proto::worker::ipc::Ownership,
+    ) -> bool {
+        self.index.get(&command.command_id).is_some_and(|entry| {
+            entry.attempt == command.dispatch_attempt
+                && Self::native_start_receipt_matches(entry, owner)
+        })
+    }
+
+    fn native_start_receipt_matches(
+        entry: &ReceiptEntry,
+        owner: &canterlot_proto::worker::ipc::Ownership,
+    ) -> bool {
+        entry.native_handoff
+            && matches!(&entry.identity, Some(ReceiptIdentity::Native(assignment))
+            if assignment.kind == NativeCommandKind::Start && assignment.matches_ownership(owner))
+    }
+
+    /// После подтверждённого запуска или закрытия владелец больше не ждёт ответа на Start.
+    pub(crate) fn settle_native_owner_start(
+        &mut self,
+        execution: Uuid,
+        generation: u64,
+    ) -> Result<(), StoreError> {
+        let Some(owner) = self
+            .ownership
+            .get(execution)
+            .filter(|owner| owner.generation == generation && owner.go_native_binding.is_some())
+        else {
+            return Ok(());
+        };
+        let matching: Vec<_> = self
+            .index
+            .values()
+            .filter(|entry| !entry.terminal && Self::native_start_receipt_matches(entry, owner))
+            .map(|entry| (entry.command_id.clone(), entry.attempt))
+            .collect();
+        for (command_id, attempt) in matching {
+            self.mark_terminal(&command_id, attempt)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn native_start_abort_pending(
+        &self,
+        owner: &canterlot_proto::worker::ipc::Ownership,
+    ) -> bool {
+        owner.cli_pid == 0 && owner.go_native_binding.is_some()
+            && self.index.values().any(|entry| {
+                entry.native_start_unissued && entry.post_store_rejection.is_some()
+                    && matches!(&entry.identity, Some(ReceiptIdentity::Native(assignment))
+                        if assignment.kind == NativeCommandKind::Start && assignment.matches_ownership(owner))
+            })
     }
 
     pub(crate) fn attachment_delivery_allowed(
@@ -3025,6 +3316,8 @@ impl WorkerStore {
                     pending_rejection: false,
                     rejection_reason: None,
                     post_store_rejection: None,
+                    native_handoff: false,
+                    native_start_unissued: false,
                     pending_post_store_rejection: false,
                 })?;
             }
@@ -3238,7 +3531,29 @@ impl WorkerStore {
     }
 
     pub fn start_cancelled(&self, execution: Uuid) -> bool {
-        self.cancelled_starts.contains(&execution)
+        self.cancelled_starts.executions.contains(&execution)
+    }
+
+    pub(crate) fn native_start_cancelled(&self, execution: Uuid, generation: u64) -> bool {
+        self.cancelled_starts
+            .generations
+            .get(&execution)
+            .is_some_and(|generations| generations.contains(&generation.to_string()))
+    }
+
+    pub(crate) fn pending_start_stops(
+        &self,
+        command: &Command,
+    ) -> Result<Vec<Command>, StoreError> {
+        Ok(self
+            .stored_commands()?
+            .into_iter()
+            .filter(|pending| {
+                pending.execution_id == command.execution_id
+                    && pending.execution_generation == command.execution_generation
+                    && matches!(pending.kind, Some(command::Kind::StopExecution(_)))
+            })
+            .collect())
     }
 
     fn remember_cancelled_start(
@@ -3247,19 +3562,27 @@ impl WorkerStore {
     ) -> Result<(), StoreError> {
         if fact.state == "stopped" && fact.outcome == "start_cancelled" {
             let id = Uuid::parse_str(&fact.execution_id)?;
-            self.remember_cancelled_start_uuid(id)?;
+            self.remember_cancelled_start_uuid(id, fact.generation)?;
         }
         Ok(())
     }
 
-    fn remember_cancelled_start_uuid(&mut self, id: Uuid) -> Result<(), StoreError> {
-        if self.cancelled_starts.insert(id) {
+    fn remember_cancelled_start_uuid(
+        &mut self,
+        id: Uuid,
+        generation: u64,
+    ) -> Result<(), StoreError> {
+        let added = self.cancelled_starts.executions.insert(id);
+        let exact = self
+            .cancelled_starts
+            .generations
+            .entry(id)
+            .or_default()
+            .insert(generation.to_string());
+        if added || exact {
             write_private_atomic(
                 &self.data_dir.join("cancelled_starts.toml"),
-                toml::to_string(&CancelledStarts {
-                    executions: self.cancelled_starts.clone(),
-                })?
-                .as_bytes(),
+                toml::to_string(&self.cancelled_starts)?.as_bytes(),
             )?;
         }
         Ok(())
@@ -4399,9 +4722,11 @@ fn append_receipt_batch(journal: &mut Journal, batch: &mut Vec<Vec<u8>>) -> Resu
     Ok(())
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 struct CancelledStarts {
     executions: HashSet<Uuid>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    generations: HashMap<Uuid, HashSet<String>>,
 }
 
 pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {

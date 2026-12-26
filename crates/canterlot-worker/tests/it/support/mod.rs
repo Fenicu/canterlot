@@ -39,6 +39,7 @@ type DataDownstream = Arc<Mutex<Option<mpsc::Sender<Result<DataDown, Status>>>>>
 pub struct Behavior {
     pub generation: Uuid,
     pub capabilities: Vec<String>,
+    pub unsolicited_capability: Option<String>,
     pub committed: u64,
     pub heartbeat_ack: bool,
     pub range_ack: bool,
@@ -68,6 +69,7 @@ impl Default for Behavior {
         Self {
             generation: Uuid::now_v7(),
             capabilities: vec![],
+            unsolicited_capability: None,
             committed: 0,
             heartbeat_ack: true,
             range_ack: true,
@@ -136,6 +138,7 @@ impl Service {
                     .iter()
                     .filter(|c| hello.optional_capabilities.contains(c))
                     .cloned()
+                    .chain(self.behavior.unsolicited_capability.iter().cloned())
                     .collect(),
                 restore_generation: self.behavior.generation.to_string(),
                 hub_version: String::new(),

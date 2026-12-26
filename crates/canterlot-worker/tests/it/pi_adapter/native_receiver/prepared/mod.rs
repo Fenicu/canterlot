@@ -235,3 +235,348 @@ async fn prepared_secondary_file_cannot_resume_with_another_valid_pin() {
     );
     local.assert_no_key_opens();
 }
+
+#[tokio::test]
+async fn g2_347_spawned_supervisor_starts_synthetic_native_pi_once() {
+    native_supervisor_negotiation(NativeSpawnCase::Ready).await;
+}
+
+#[tokio::test]
+async fn g2_347_old_supervisor_releases_native_start_without_cli() {
+    native_supervisor_negotiation(NativeSpawnCase::OldPeer).await;
+}
+
+#[tokio::test]
+async fn g2_349_profile_drift_during_attach_stops_unstarted_supervisor() {
+    native_supervisor_negotiation(NativeSpawnCase::DriftDuringAttach).await;
+}
+
+#[tokio::test]
+async fn g2_347_busy_start_retries_on_same_hub_connection() {
+    native_supervisor_negotiation(NativeSpawnCase::BusyBeforeStart).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NativeSpawnCase {
+    Ready,
+    BusyBeforeStart,
+    OldPeer,
+    DriftDuringAttach,
+}
+
+async fn native_supervisor_negotiation(case: NativeSpawnCase) {
+    use crate::{
+        process_guard::ProcessGuard,
+        support::{Behavior, Observed, ProtocolHub},
+    };
+    use canterlot_proto::{
+        go_native_execution::CAPABILITY_GO_NATIVE_EXECUTION_V1,
+        release::ReleaseGates,
+        worker::v1::{
+            CancelInput, Command, ControlDown, GoNativeStart, Instructions, StartExecution,
+            StopExecution, command::Kind, control_down, control_up, data_up, record_body::Body,
+        },
+    };
+    use canterlot_worker::{
+        session::{SessionState, Worker},
+        store::WorkerStore,
+    };
+    use tokio::{sync::watch, time::timeout};
+
+    let (bench, local, log) = fixture();
+    let (mut hub, unused_store) = ProtocolHub::start(Behavior {
+        generation: local.config.restore_generation,
+        capabilities: vec![
+            CAPABILITY_GO_NATIVE_EXECUTION_V1.into(),
+            "exec_v1".into(),
+            "pilot_v1".into(),
+        ],
+        ..Default::default()
+    })
+    .await;
+    drop(unused_store);
+    hub.config.machine_id = local.config.machine_id;
+    hub.config.data_dir = local.config.data_dir.clone();
+    hub.config.go_profiles = local.config.go_profiles.clone();
+    hub.config.pi = Some(bench.cfg.clone());
+    hub.config.execution.allowed_workdir_roots = vec![bench.spec.workdir.clone()];
+    let executable = PathBuf::from(env!("CARGO_BIN_EXE_canterlot-worker"));
+    let guard = ProcessGuard::for_executable(bench._root.path(), &executable);
+    let mut before_attach = None;
+    let supervisor = match case {
+        NativeSpawnCase::Ready | NativeSpawnCase::BusyBeforeStart => executable,
+        NativeSpawnCase::OldPeer => {
+            let path = bench._root.path().join("old-supervisor");
+            fs::write(
+                &path,
+                format!(
+                    "#!/bin/sh
+exec env -u CANTERLOT_TEST_SEAMS_GO_NATIVE_EXECUTION '{}' \"$@\"
+",
+                    executable.display(),
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            path
+        }
+        NativeSpawnCase::DriftDuringAttach => {
+            let path = bench._root.path().join("held-supervisor");
+            let socket = bench._root.path().join("held.sock");
+            let script = bench._root.path().join("hold-supervisor.py");
+            fs::write(
+                &script,
+                r#"
+import os
+import socket
+import sys
+address, real, *args = sys.argv[1:]
+with socket.socket(socket.AF_UNIX) as barrier:
+    barrier.connect(address)
+    assert barrier.recv(1) == b"+"
+os.execv(real, [real, *args])
+"#,
+            )
+            .unwrap();
+            fs::write(
+                &path,
+                format!(
+                    "#!/bin/sh
+exec /usr/bin/python3 '{}' '{}' '{}' \"$@\"
+",
+                    script.display(),
+                    socket.display(),
+                    executable.display(),
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            before_attach = Some(tokio::net::UnixListener::bind(socket).unwrap());
+            path
+        }
+    };
+    hub.config.execution.supervisor_exe = Some(supervisor);
+    let store = WorkerStore::open(&hub.config.data_dir).unwrap();
+    let worker = Worker::new(hub.config.clone(), store)
+        .with_runtime_dir(bench._root.path().join("rt"))
+        .with_release_gates(ReleaseGates::tests_with_go_native_execution());
+    let mut state = worker.state();
+    let (stop, shutdown) = watch::channel(false);
+    let join = tokio::spawn(worker.run(shutdown));
+    timeout(WAIT, state.wait_for(|state| *state == SessionState::Live))
+        .await
+        .unwrap()
+        .unwrap();
+    let execution_id = Uuid::now_v7().to_string();
+    let command = Command {
+        command_id: Uuid::now_v7().to_string(),
+        dispatch_attempt: 1,
+        execution_id: execution_id.clone(),
+        execution_generation: 1,
+        kind: Some(Kind::GoNativeStart(GoNativeStart {
+            binding: Some(local.pins[TARGET].clone()),
+            start: Some(StartExecution {
+                conversation_id: Uuid::now_v7().to_string(),
+                harness: "pi".into(),
+                model: MODEL.into(),
+                effort: bench.spec.effort.clone(),
+                permission_mode: bench.spec.permission_mode.clone(),
+                workdir: bench.spec.workdir.to_str().unwrap().into(),
+                instructions: Some(Instructions {
+                    mode: "clean".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        })),
+    };
+    assert!(canterlot_proto::go_native_execution::valid_command(
+        &command
+    ));
+    let busy_profile = (case == NativeSpawnCase::BusyBeforeStart).then(|| {
+        canterlot_worker::machine::go_native::acquire_profile_lease(
+            &hub.config.data_dir,
+            &local.pins[TARGET].native_profile_id,
+        )
+        .expect("fixture holds the exclusive native profile lock")
+    });
+    let command_id = command.command_id.clone();
+    hub.send(ControlDown {
+        msg: Some(control_down::Msg::Command(command.clone())),
+    })
+    .await;
+    if let Some(busy_profile) = busy_profile {
+        let target = Uuid::now_v7().to_string();
+        hub.send(ControlDown {
+            msg: Some(control_down::Msg::Command(Command {
+                command_id: Uuid::now_v7().to_string(),
+                dispatch_attempt: 1,
+                execution_id: Uuid::now_v7().to_string(),
+                execution_generation: 1,
+                kind: Some(Kind::CancelInput(CancelInput {
+                    target_command_id: target.clone(),
+                    target_dispatch_attempt: 1,
+                })),
+            })),
+        })
+        .await;
+        // Обе команды проходят один слот выдачи. Ответ отмены означает, что
+        // попытка выдачи Start уже вернулась при удерживаемой аренде.
+        timeout(WAIT, async {
+            let mut stored = false;
+            loop {
+                if let Observed::Control(message) = hub.event().await
+                    && let Some(control_up::Msg::CjRecords(batch)) = message.msg
+                {
+                    for fact in batch
+                        .records
+                        .into_iter()
+                        .filter_map(|record| record.body.and_then(|body| body.body))
+                    {
+                        match fact {
+                            Body::CommandStored(fact) if fact.command_id == command_id => {
+                                stored = true
+                            }
+                            Body::CancelWon(fact) if fact.command_id == target => {
+                                assert!(stored);
+                                return;
+                            }
+                            Body::CommandRejected(fact) if fact.command_id == command_id => {
+                                panic!("busy input was rejected")
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("ordinary control passes an admitted busy Start");
+        assert!(
+            observations(&log)
+                .iter()
+                .all(|row| row["op"] != "exec" || row["paths"]["HOME"] != "native-secondary")
+        );
+        drop(busy_profile);
+    }
+    if let Some(barrier) = before_attach {
+        let (mut child, _) = timeout(WAIT, barrier.accept()).await.unwrap().unwrap();
+        local.rotate_source(TARGET);
+        child.write_all(b"+").await.unwrap();
+    }
+    let mut journal_closed = false;
+    let outcome = timeout(WAIT, async {
+        let mut diagnostic = None;
+        loop {
+            let records = match hub.event().await {
+                Observed::Data(message) => match message.msg {
+                    Some(data_up::Msg::SjRecords(batch)) => batch.records,
+                    _ => continue,
+                },
+                Observed::Control(message) => match message.msg {
+                    Some(control_up::Msg::CjRecords(batch)) => batch.records,
+                    _ => continue,
+                },
+                Observed::Hello(_, _) if case == NativeSpawnCase::BusyBeforeStart => {
+                    panic!("busy Start retried on a new hub connection");
+                }
+                _ => continue,
+            };
+            for record in records {
+                match record.body.and_then(|body| body.body) {
+                    Some(Body::JournalClosed(closed)) if closed.execution_id == execution_id => {
+                        journal_closed = true;
+                    }
+                    Some(Body::CommandRejected(fact)) if fact.command_id == command_id => {
+                        return Err(fact.reason);
+                    }
+                    Some(Body::AdapterDiagnostic(fact))
+                        if fact.execution_id == execution_id && fact.kind == "start_failed" =>
+                    {
+                        diagnostic = Some(fact.event_type);
+                    }
+                    Some(Body::ExecutionState(fact)) if fact.execution_id == execution_id => {
+                        if fact.state == "running" {
+                            return Ok(());
+                        }
+                        if fact.state == "failed" {
+                            return Err(diagnostic.unwrap_or(fact.outcome));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    })
+    .await;
+    if matches!(outcome, Ok(Ok(()))) {
+        hub.send(ControlDown {
+            msg: Some(control_down::Msg::Command(command)),
+        })
+        .await;
+        hub.send(ControlDown {
+            msg: Some(control_down::Msg::Command(Command {
+                command_id: Uuid::now_v7().to_string(),
+                dispatch_attempt: 1,
+                execution_id: execution_id.clone(),
+                execution_generation: 1,
+                kind: Some(Kind::StopExecution(StopExecution { force: true })),
+            })),
+        })
+        .await;
+    }
+    let closed = if case != NativeSpawnCase::OldPeer && !journal_closed {
+        timeout(WAIT, async {
+            loop {
+                if let Observed::Data(message) = hub.event().await
+                    && let Some(data_up::Msg::SjRecords(batch)) = message.msg
+                    && batch.records.into_iter().any(|entry| {
+                        matches!(entry.body.and_then(|body| body.body),
+                        Some(Body::JournalClosed(closed)) if closed.execution_id == execution_id)
+                    })
+                {
+                    break;
+                }
+            }
+        })
+        .await
+    } else {
+        Ok(())
+    };
+    stop.send_replace(true);
+    timeout(WAIT, join).await.unwrap().unwrap().unwrap();
+    let observed = outcome.expect("native startup must reach a terminal observation");
+    let observations = observations(&log);
+    let launches: Vec<_> = observations
+        .iter()
+        .filter(|row| {
+            row["op"] == "exec"
+                && (case != NativeSpawnCase::BusyBeforeStart
+                    || row["paths"]["HOME"] == "native-secondary")
+        })
+        .collect();
+    if case == NativeSpawnCase::OldPeer {
+        assert_eq!(observed, Err("capability_missing".into()));
+        assert!(launches.is_empty());
+        assert!(guard.members().is_empty());
+        let store = WorkerStore::open(&hub.config.data_dir).unwrap();
+        let ownership = store
+            .ownership()
+            .get(execution_id.parse().unwrap())
+            .unwrap();
+        assert_eq!(
+            ownership.phase,
+            canterlot_proto::worker::ipc::OwnershipPhase::Released as i32
+        );
+    } else if case == NativeSpawnCase::DriftDuringAttach {
+        assert_eq!(observed, Err("local_native_source_changed".into()));
+        assert!(launches.is_empty());
+        closed.expect("the unstarted supervisor must close its journal after refusal");
+    } else {
+        closed.expect("the running supervisor must close its journal after Stop");
+        assert_eq!(observed, Ok(()));
+        assert_eq!(launches.len(), 1);
+        assert_receiver(launches[0]);
+    }
+    local.assert_no_key_opens();
+}

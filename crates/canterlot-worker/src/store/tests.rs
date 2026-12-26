@@ -745,6 +745,8 @@ fn an_old_receipt_is_mapped_through_its_inbox_record() {
         pending_rejection: false,
         rejection_reason: None,
         post_store_rejection: None,
+        native_handoff: false,
+        native_start_unissued: false,
         pending_post_store_rejection: false,
     };
     store
@@ -788,6 +790,8 @@ fn an_old_receipt_without_its_inbox_record_is_kept() {
         pending_rejection: false,
         rejection_reason: None,
         post_store_rejection: None,
+        native_handoff: false,
+        native_start_unissued: false,
         pending_post_store_rejection: false,
     };
     store
@@ -935,6 +939,8 @@ fn synthetic_receipts(count: u64) -> Vec<ReceiptEntry> {
             pending_rejection: false,
             rejection_reason: None,
             post_store_rejection: None,
+            native_handoff: false,
+            native_start_unissued: false,
             pending_post_store_rejection: false,
         })
         .collect()
@@ -3029,6 +3035,8 @@ mod named_go_assignment_red {
             pending_rejection: false,
             rejection_reason: None,
             post_store_rejection: None,
+            native_handoff: false,
+            native_start_unissued: false,
             pending_post_store_rejection: false,
         }
     }

@@ -641,7 +641,11 @@ pub(super) async fn run(exec_dir: PathBuf) -> Result<ExitCode, SupervisorError> 
     let pid = std::process::id();
     let start_ticks = crate::containment::start_ticks(pid)?;
     #[cfg(feature = "test-seams")]
-    let release = if std::env::var_os("CANTERLOT_TEST_SEAMS_GO_EXECUTION").as_deref()
+    let release = if std::env::var_os("CANTERLOT_TEST_SEAMS_GO_NATIVE_EXECUTION").as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+    {
+        ReleaseGates::tests_with_go_native_execution()
+    } else if std::env::var_os("CANTERLOT_TEST_SEAMS_GO_EXECUTION").as_deref()
         == Some(std::ffi::OsStr::new("1"))
     {
         ReleaseGates::tests_with_go_execution()

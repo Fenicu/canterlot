@@ -123,19 +123,7 @@ pub(super) fn watch(shared: &Arc<Shared>, record: Ownership, exit: Option<Exit>)
         .lock()
         .expect("actors lock")
         .insert(id, sender);
-    let watch = Watch {
-        shared: shared.clone(),
-        id,
-        record,
-        rx,
-        hub_rx: shared.hub.subscribe(),
-        shutdown: shared.shutdown.clone(),
-        exit,
-        drain: None,
-        journal_incomplete: false,
-        outbox: VecDeque::new(),
-        done: false,
-    };
+    let watch = Watch::new(shared, id, record, rx, exit);
     let task = tokio::spawn(watch.run());
     shared.tasks.lock().expect("tasks lock").push(task);
     true
@@ -346,7 +334,70 @@ pub(super) fn settle_commands(
     Ok(())
 }
 
+#[cfg(test)]
+pub(super) async fn drive_watch_handover(
+    shared: &Arc<Shared>,
+    record: Ownership,
+    stop: Option<Command>,
+    linked: Option<super::spawn::Linked>,
+) -> Result<(), ExecError> {
+    let (sender, rx) = mpsc::unbounded_channel();
+    let id = Uuid::parse_str(&record.execution_id).map_err(|_| ExecError::Verify("id"))?;
+    let generation = record.generation;
+    let mut watch = Watch::new(shared, id, record, rx, None);
+    shared
+        .actors
+        .lock()
+        .expect("actors lock")
+        .insert(id, sender);
+    if let Some(stop) = stop {
+        watch.on_command(stop).await?;
+    }
+    if let Some(linked) = linked {
+        let resolve = Command {
+            command_id: Uuid::now_v7().to_string(),
+            dispatch_attempt: 1,
+            execution_id: id.to_string(),
+            execution_generation: generation,
+            kind: Some(Kind::ResolveOwnerLost(Default::default())),
+        };
+        let stored = resolve.clone();
+        shared
+            .store
+            .call(move |slot| {
+                open(slot)?.accept_command(&stored)?;
+                Ok(())
+            })
+            .await?;
+        watch.adopt(linked, resolve).await
+    } else {
+        watch.begin_exit(SUPERVISOR_DIED).await
+    }
+}
+
 impl Watch {
+    fn new(
+        shared: &Arc<Shared>,
+        id: Uuid,
+        record: Ownership,
+        rx: mpsc::UnboundedReceiver<Msg>,
+        exit: Option<Exit>,
+    ) -> Self {
+        Self {
+            shared: shared.clone(),
+            id,
+            record,
+            rx,
+            hub_rx: shared.hub.subscribe(),
+            shutdown: shared.shutdown.clone(),
+            exit,
+            drain: None,
+            journal_incomplete: false,
+            outbox: VecDeque::new(),
+            done: false,
+        }
+    }
+
     async fn run(mut self) {
         if let Err(error) = self.run_inner().await {
             tracing::warn!(execution_id = %self.id, error_kind = ?std::mem::discriminant(&error), "lost execution watch stopped");
@@ -375,6 +426,8 @@ impl Watch {
                     }
                 }
                 message = self.rx.recv() => match message {
+                    Some(Msg::NativeCommand(command, dispatch)) if dispatch.is_live() =>
+                        self.on_command(command).await?,
                     Some(Msg::Command(command)) => self.on_command(command).await?,
                     Some(Msg::SjAck(up_to)) => self.on_ack(up_to).await?,
                     Some(Msg::Replay(committed)) => self.restart_from(committed).await?,
@@ -503,10 +556,9 @@ impl Watch {
             .await?;
         if let Some(sender) = sender {
             for command in stored {
-                if super::waits_for_native_handshake(&self.shared, &command) {
-                    continue;
+                if let Some(message) = self.shared.execution_replay_message(command) {
+                    let _ = sender.send(message);
                 }
-                let _ = sender.send(Msg::Command(command));
             }
         }
         self.done = true;
@@ -647,6 +699,7 @@ impl Watch {
                     .filter(|command| {
                         command.execution_id == execution
                             && command.execution_generation == generation
+                            && !matches!(command.kind, Some(Kind::GoNativeStart(_)))
                     })
                     .collect();
                 settle_commands(
@@ -668,6 +721,7 @@ impl Watch {
                     interrupted_git: None,
                 };
                 let seq = store.append_cj_fact(Body::ExecutionState(state.clone()))?;
+                store.settle_native_owner_start(id, generation)?;
                 let mut record = store
                     .ownership()
                     .get(id)
