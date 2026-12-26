@@ -223,7 +223,61 @@ function claudeError(text: string, provider: ProviderId | null): Found | null {
   return { provider, kind, status: null };
 }
 
-/** Тексты ошибок хода Codex собирает `turn_error_text` и `on_turn_error`. */
+// Разбираем только закрытую сводку. Неизвестные поля и текст ответа
+// провайдера не становятся ни заголовком, ни содержимым «Подробнее».
+const CODEX_REASONS = new Map([
+  ['other', 'Ошибка Codex, причина недоступна'],
+  ['responseStreamConnectionFailed', 'Не удалось подключиться к потоку ответа Codex'],
+  ['responseStreamDisconnected', 'Соединение прервалось во время ответа Codex'],
+  ['httpConnectionFailed', 'Не удалось установить HTTP-соединение с Codex'],
+  ['responseTooManyFailedAttempts', 'Codex исчерпал попытки получить ответ'],
+  ['serverOverloaded', 'Сервер перегружен'],
+  ['internalServerError', 'Внутренняя ошибка сервера Codex'],
+  ['modelNotFound', 'Модель не найдена в Codex'],
+  ['badRequest', 'Некорректный запрос к Codex'],
+  ['unauthorized', 'Codex требует входа: выполните codex login на машине'],
+  ['contextWindowExceeded', 'Заполнено окно контекста Codex'],
+  ['usageLimitExceeded', 'Исчерпан лимит Codex'],
+  ['rateLimitExceeded', 'Codex ограничил частоту запросов'],
+  ['sessionBudgetExceeded', 'Исчерпан бюджет сессии Codex'],
+  ['apiKeySpendLimitExceeded', 'Исчерпан бюджет ключа API Codex'],
+  ['projectSpendLimitExceeded', 'Исчерпан бюджет проекта Codex'],
+  ['organizationSpendLimitExceeded', 'Исчерпан бюджет организации Codex'],
+  ['gatewaySpendLimitExceeded', 'Исчерпан бюджет шлюза Codex'],
+  ['flexUnavailable', 'Режим Flex в Codex недоступен'],
+  ['policyCapacityUnavailable', 'Недоступны ресурсы для проверки правил Codex'],
+  ['cyberPolicy', 'Запрос отклонён по правилам кибербезопасности Codex'],
+  ['bioPolicy', 'Запрос отклонён по правилам биобезопасности Codex'],
+  ['misalignmentPolicyViolation', 'Codex остановил ход из-за нарушения правил поведения модели'],
+  ['tooManyDenials', 'Слишком много отказов в разрешениях Codex'],
+  ['inferenceHookDenied', 'Обработчик рабочей среды запретил запрос к модели Codex'],
+  ['sandboxError', 'Ошибка изолированной среды Codex'],
+  ['threadRollbackFailed', 'Не удалось откатить диалог Codex'],
+  ['activeTurnNotSteerable', 'Текущий ход Codex не принимает дополнительные сообщения'],
+]);
+
+export function codexDiagnosis(
+  block: { text: string; summary?: string | null },
+  provider: ProviderId | null
+): { title: string; details: string } | null {
+  if (provider && provider !== 'codex') return null;
+  const text = block.text.trim();
+  const summary = block.summary ?? '';
+  const legacy = /^Ошибка Codex(?: \(HTTP ([1-5]\d{2})\))?$/u.exec(text);
+  if (!summary.startsWith('codex:') && !legacy) return null;
+  const match = /^codex:v1:([a-zA-Z]+)(?::([1-5]\d{2}))?$/u.exec(summary);
+  const code = match?.[1];
+  const title = code && code !== 'other' ? CODEX_REASONS.get(code) : null;
+  if (!title) {
+    return {
+      title: 'Ошибка Codex, причина недоступна',
+      details: !summary && legacy?.[1] ? `HTTP ${legacy[1]}` : 'Нет сведений о причине отказа.'
+    };
+  }
+  return { title, details: match?.[2] ? `HTTP ${match[2]} · ${code}` : `Код ошибки Codex · ${code}` };
+}
+
+/** История до появления версионной сводки. */
 const CODEX_TEXT: [RegExp, ApiErrorKind][] = [
   [/^Сервер перегружен(?: \(HTTP (\d{3})\))?$/u, 'overloaded'],
   [/^Внутренняя ошибка сервера(?: \(HTTP (\d{3})\))?$/u, 'server'],

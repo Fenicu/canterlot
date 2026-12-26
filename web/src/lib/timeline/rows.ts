@@ -7,7 +7,7 @@ import { isSecretRequestDocked, type SecretRequestView } from "#lib/requests/sec
 import type { InputView } from "#lib/stores/inputs.js";
 import type { BranchModel, CompactionModel, ModelChangeModel, TimelineEntry } from "#lib/stores/timeline.js";
 import type { RewindModel } from "#lib/stores/rewinds.svelte.js";
-import { providerApiError, providerOf, type ProviderId } from "./apiError";
+import { codexDiagnosis, providerApiError, providerOf, type ProviderId } from "./apiError";
 import { isMainAgent } from "./present";
 import { isEventOrigin } from "./hubEvent";
 import { toolId } from "./cards/toolId";
@@ -314,7 +314,7 @@ function shapeOf(entry: TimelineEntry, provider: ProviderId | null = null): stri
       block.inputCommandId,
       block.toolName,
       block.agent,
-      block.kind === "error" && providerApiError(block.text, provider) ? "api" : "",
+      block.kind === "error" && (codexDiagnosis(block, provider) || providerApiError(block.text, provider)) ? "api" : "",
     ].join("|");
   }
   if (entry.kind === "request") {
@@ -443,7 +443,7 @@ class RowAccumulator {
     if (
       entry.kind === "block" &&
       entry.block.kind === "error" &&
-      providerApiError(entry.block.text, this.provider)
+      (codexDiagnosis(entry.block, this.provider) || providerApiError(entry.block.text, this.provider))
     ) {
       this.card = null;
       this.#push({ key: `system:${entry.key}`, kind: "system", entries: [entry] }, fork);
