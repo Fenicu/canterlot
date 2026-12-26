@@ -5999,30 +5999,36 @@ async fn fable_full_window_keeps_other_model_grant_and_claim_usable(pool: PgPool
     Ok(())
 }
 
-/// Текстовый факт Pi без времени сброса и без показания не доказывает конец
-/// удержания: до проверки/штатного снятия ручной расход резерва недоступен.
-async fn pi_unknown_reset_hold_blocks_reserve_until_verified_release(pool: PgPool) -> TestResult {
+async fn claimed_unknown_reset(
+    pool: PgPool,
+    provider: &str,
+) -> Result<Seed, Box<dyn std::error::Error + Send + Sync>> {
     let seed = testkit::seed(&pool).await;
-    let model = "openai-codex/gpt-6.1-sol";
+    let model = if provider == "pi" {
+        "openai-codex/gpt-6.1-sol"
+    } else {
+        "gpt-6.1"
+    };
     report(
         &pool,
         seed.owner_id,
         seed.machine_id,
-        vec![harness("pi", "pi", "owner", &[model, "kimi-coding/k3"])],
+        vec![harness(provider, provider, "owner", &[model])],
     )
     .await;
     sqlx::query(
         "update conversations
-            set harness='pi', model=$2, effort='low', crunch_enabled=true
+            set harness=$3, model=$2, effort='low', crunch_enabled=true
           where id=$1",
     )
     .bind(seed.conversation_id)
     .bind(model)
+    .bind(provider)
     .execute(&pool)
     .await?;
     start_live(&pool, seed.owner_id, seed.conversation_id).await;
     let _input = submit(&pool, &seed).await;
-    let (command_id, _) = dispatch(&pool, seed.conversation_id).await;
+    let (command_id, attempt) = dispatch(&pool, seed.conversation_id).await;
     let claimed = outbox::claim_for_send(&pool, &command_row(&pool, command_id).await)
         .await?
         .expect("first claim before the reserve");
@@ -6037,7 +6043,12 @@ async fn pi_unknown_reset_hold_blocks_reserve_until_verified_release(pool: PgPoo
         .bind(execution_id)
         .fetch_one(&pool)
         .await?;
-    let now = persisted_time(&pool, seed.conversation_id).await;
+    let assigned:bool=sqlx::query_scalar("select exists(select 1 from quota_dispatch_assignments
+        where command_id=$1 and dispatch_attempt=$2 and execution_id=$3 and execution_generation=$4
+        and conversation_id=$5 and harness=$6 and sent_model=$7 and subscription='codex' and account='owner')")
+        .bind(command_id).bind(attempt).bind(execution_id).bind(generation).bind(seed.conversation_id)
+        .bind(provider).bind(model).fetch_one(&pool).await?;
+    assert!(assigned);
     let journal = Uuid::now_v7();
     let records = vec![
         JournalRecord {
@@ -6055,7 +6066,7 @@ async fn pi_unknown_reset_hold_blocks_reserve_until_verified_release(pool: PgPoo
             body: Some(RecordBody {
                 body: Some(Body::LimitReached(LimitReached {
                     execution_id: execution_id.to_string(),
-                    provider: "pi".into(),
+                    provider: provider.into(),
                     window: LimitWindow::FiveHour as i32,
                     resets_at_ms: 0,
                     input_command_id: command_id.to_string(),
@@ -6080,6 +6091,141 @@ async fn pi_unknown_reset_hold_blocks_reserve_until_verified_release(pool: PgPoo
             .await?,
         IngestOutcome::Committed { up_to_seq: 2 }
     );
+    Ok(seed)
+}
+
+async fn assert_manual_stop(pool: &PgPool, id: Uuid) {
+    use canterlot_hub::model::PauseReason;
+    let pauses: Json<Vec<PauseReason>> =
+        sqlx::query_scalar("select pause_reasons from queue_state where conversation_id=$1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        pauses.0,
+        vec![PauseReason::LimitReached {
+            provider: Some("pi".into()),
+            account: "owner".into(),
+            window: Some("five_hour".into()),
+            resets_at: None,
+            unmetered: false,
+            model: None
+        }]
+    );
+    let protected:bool=sqlx::query_scalar("select exists(select 1 from go_pi_manual_pauses
+        where conversation_id=$1 and account='owner' and window_kind='five_hour' and model='')
+        and not (select resume_pending from conversations where id=$1)
+        and not exists(select 1 from scheduled_jobs where conversation_id=$1 and kind='wake' and state='pending')
+        and not exists(select 1 from quota_reserve_grants where conversation_id=$1)
+        and (select count(*) from inputs where conversation_id=$1)=1").bind(id).fetch_one(pool).await.unwrap();
+    assert!(protected);
+}
+
+async fn pi_manual_stop_blocks_weekly_spend_until_continue(pool: PgPool) -> TestResult {
+    let seed = claimed_unknown_reset(pool.clone(), "pi").await?;
+    let (owner, id) = (seed.owner_id, seed.conversation_id);
+    assert_manual_stop(&pool, id).await;
+    assert!(queue_holds(&pool, id).await.is_empty());
+    let episodes: i64 = sqlx::query_scalar("select count(*) from quota_episodes where owner_id=$1")
+        .bind(owner)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(episodes, 0);
+    let peer = testkit::seed_conversation(&pool, owner, seed.machine_id).await;
+    sqlx::query("update conversations set harness='pi',model='openai-codex/gpt-6.1-sol',effort='low',crunch_enabled=true where id=$1").bind(peer).execute(&pool).await?;
+    start_live(&pool, owner, peer).await;
+    let now = persisted_time(&pool, id).await;
+    let reset = now + TimeDelta::days(2);
+    set_active_weekly_reserve(&pool, "codex", "owner", 960, reset, now).await;
+    run_weekly_rule(&pool, seed.owner_id, "codex", "owner", now).await;
+    let episode_id: Uuid = sqlx::query_scalar(
+        "select id from quota_episodes
+          where owner_id=$1 and subscription='codex' and account='owner'
+            and kind='weekly_reserve' and window_kind='weekly' and state='active'
+          order by opened_at desc, id desc limit 1",
+    )
+    .bind(seed.owner_id)
+    .fetch_one(&pool)
+    .await?;
+
+    let later = now + TimeDelta::hours(6);
+    let view = |chat| {
+        let pool = pool.clone();
+        async move {
+            let mut conn = pool.acquire().await.unwrap();
+            crunch::reserve_hold_view_in_tx(&mut conn, owner, chat, &LimitsConfig::default(), later)
+                .await
+                .unwrap()
+        }
+    };
+    let offered = view(peer).await.proof.expect("independent peer can spend");
+    assert_eq!(offered.episode_id, episode_id);
+    assert_eq!(
+        spend_proof(&pool, owner, peer, &offered, later).await,
+        SpendOutcome::Continued
+    );
+
+    // Внутренний снимок удержания ещё не даёт права показывать кнопку.
+    let proof = reserve_proof_for(&pool, owner, id).await;
+    let blocked = view(id).await;
+    let mut tx = pool.begin().await?;
+    let by_proof =
+        crunch::spend_reserve_for_hold_in_tx(&mut tx, owner, id, &proof, later, Uuid::now_v7())
+            .await;
+    tx.rollback().await?;
+    let mut tx = pool.begin().await?;
+    let by_episode = crunch::spend_reserve_for_episode_in_tx(
+        &mut tx,
+        owner,
+        id,
+        episode_id,
+        later,
+        Uuid::now_v7(),
+    )
+    .await;
+    tx.rollback().await?;
+    assert!(
+        blocked.state == crunch::ReserveHoldState::NotHeld
+            && blocked.proof.is_none()
+            && matches!(by_proof, Err(CrunchError::InvalidState))
+            && matches!(by_episode, Ok(SpendOutcome::NotHeld)),
+        "view={:?} offered={} proof={by_proof:?} episode={by_episode:?}",
+        blocked.state,
+        blocked.proof.is_some()
+    );
+    assert_manual_stop(&pool, id).await;
+    let mut tx = pool.begin().await?;
+    let continued =
+        canterlot_hub::delivery::control::continue_queue_in_tx(&mut tx, owner, id, Uuid::now_v7())
+            .await
+            .unwrap();
+    assert_eq!(continued.removed.len(), 1);
+    tx.commit().await?;
+    let cleared: bool = sqlx::query_scalar(
+        "select not exists(select 1 from go_pi_manual_pauses where conversation_id=$1)",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await?;
+    assert!(cleared);
+    assert!(has_weekly(&queue_holds(&pool, id).await, "codex", "owner"));
+    assert_eq!(active_grant_id(&pool, owner, id).await, None);
+    let fresh = view(id).await.proof.expect("continue preserves reserve");
+    assert_eq!(fresh.episode_id, episode_id);
+    assert_eq!(
+        spend_proof(&pool, owner, id, &fresh, later).await,
+        SpendOutcome::Continued
+    );
+    Ok(())
+}
+
+/// При ошибке чтения лимитов после отказа Codex может не знать срок сброса.
+async fn codex_unknown_reset_hold_blocks_reserve_until_verified_release(
+    pool: PgPool,
+) -> TestResult {
+    let seed = claimed_unknown_reset(pool.clone(), "codex").await?;
+    let now = persisted_time(&pool, seed.conversation_id).await;
     let retry_at = queue_holds(&pool, seed.conversation_id)
         .await
         .iter()
@@ -6095,7 +6241,7 @@ async fn pi_unknown_reset_hold_blocks_reserve_until_verified_release(pool: PgPoo
             }
             _ => None,
         })
-        .expect("text-only Pi stop creates a five-hour hold");
+        .expect("Codex stop creates a five-hour hold");
 
     let reset = now + TimeDelta::days(2);
     set_active_weekly_reserve(&pool, "codex", "owner", 960, reset, now).await;
@@ -6931,7 +7077,8 @@ async fn quota_lifecycle_cases() {
         manual_full_stale_windows_keep_owner_input,
         fable_full_window_keeps_other_model_grant_and_claim_usable,
         fable_hold_is_removed_on_same_account_model_switch_to_opus,
-        pi_unknown_reset_hold_blocks_reserve_until_verified_release,
+        codex_unknown_reset_hold_blocks_reserve_until_verified_release,
+        pi_manual_stop_blocks_weekly_spend_until_continue,
         prepare_rejects_bootstrap_expired_after_lock_wait,
     );
 }
