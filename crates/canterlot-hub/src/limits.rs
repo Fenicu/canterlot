@@ -1390,6 +1390,34 @@ async fn on_assigned_limit_reached_in_tx(
             Ok(LimitReachedEffect::Paused)
         }
         crate::quota_identity::BindingTarget::Pair(pair) => {
+            let fact_resets = if assignment.harness == "pi"
+                && model.is_none()
+                && matches!(window, Window::FiveHour | Window::Weekly | Window::Monthly)
+            {
+                let mut reset = fact_resets.filter(|at| *at > now);
+                // Автопривязка Kimi относится к подписке Pi. Метка другой подписки
+                // того же имени не подтверждает, каким входом пользуется Pi.
+                if reset.is_none()
+                    && pair.subscription == "kimi"
+                    && pair.account == assignment.physical_account
+                    && matches!(
+                        resolved.identity,
+                        crate::quota_identity::QuotaIdentity::Subscription {
+                            origin: crate::quota_identity::ResolutionOrigin::Auto,
+                            ..
+                        }
+                    )
+                {
+                    reset =
+                        confirmed_kimi_refusal_reset_in_tx(conn, pair, window, config, now).await?;
+                }
+                let Some(reset) = reset else {
+                    return pause_legacy_pi_refusal_in_tx(conn, run, window, correlation_id).await;
+                };
+                Some(reset)
+            } else {
+                fact_resets
+            };
             return apply_pair_limit_reached_in_tx(
                 conn,
                 owner_id,
@@ -1408,6 +1436,82 @@ async fn on_assigned_limit_reached_in_tx(
             .await;
         }
     }
+}
+
+/// Срок подтверждают только точные и ещё действительные окна Kimi, известные
+/// хабу при обработке отказа. Срок действующего эпизода сюда не подставляется.
+async fn confirmed_kimi_refusal_reset_in_tx(
+    conn: &mut PgConnection,
+    pair: &QuotaPair,
+    window: Window,
+    config: &LimitsConfig,
+    now: DateTime<Utc>,
+) -> Result<Option<DateTime<Utc>>, sqlx::Error> {
+    let stale_after = chrono::TimeDelta::from_std(config.stale_after)
+        .map_err(|_| sqlx::Error::InvalidArgument("limit observation age overflow".into()))?;
+    sqlx::query_scalar(
+        "select coalesce(
+             max(w.resets_at) filter (where w.used_permille >= 1000),
+             max(w.resets_at) filter (where w.kind=$3)
+         )
+         from provider_limits p
+         cross join lateral (values
+             ('five_hour', p.five_hour_used_permille, p.five_hour_resets_at, p.five_hour_observed_at),
+             ('monthly', p.monthly_used_permille, p.monthly_resets_at, p.monthly_observed_at)
+         ) w(kind, used_permille, resets_at, observed_at)
+         where p.provider=$1 and p.account=$2 and p.data_confidence='exact'
+           and w.resets_at>$4 and w.observed_at between $5 and $4",
+    )
+    .bind(&pair.subscription)
+    .bind(&pair.account)
+    .bind(window.as_str())
+    .bind(now)
+    .bind(now - stale_after)
+    .fetch_one(conn)
+    .await
+}
+
+async fn pause_legacy_pi_refusal_in_tx(
+    conn: &mut PgConnection,
+    run: &ExecutionRef,
+    window: Window,
+    correlation_id: Uuid,
+) -> Result<LimitReachedEffect, sqlx::Error> {
+    let mut queue: LockedQueue =
+        sqlx::query_as("select * from queue_state where conversation_id=$1 for update")
+            .bind(run.conversation_id)
+            .fetch_one(&mut *conn)
+            .await?;
+    let account = canterlot_proto::limits::OWNER_ACCOUNT;
+    // Отказ останавливает один разговор. У общего эпизода нет доказанного срока
+    // для этого хода, а создавать бессрочный запрет для всей пары нельзя.
+    crate::quota_lifecycle::record_manual_pi_pause_in_tx(
+        &mut *conn,
+        run.conversation_id,
+        account,
+        window,
+        "",
+    )
+    .await?;
+    let pause = PauseReason::LimitReached {
+        provider: Some("pi".into()),
+        account: account.into(),
+        window: Some(window.as_str().into()),
+        resets_at: None,
+        unmetered: false,
+        model: None,
+    };
+    if !queue.pause_reasons.0.contains(&pause) {
+        queue.pause_reasons.0.push(pause);
+        let slot = queue.slot()?;
+        queue
+            .save(conn, &slot, Some(run.execution_id), correlation_id)
+            .await?;
+    }
+    crate::crunch::clear_resume_in_tx(&mut *conn, run.conversation_id, None, correlation_id)
+        .await?;
+    limit_reached_event(conn, run, "pi", window, None, None, correlation_id).await?;
+    Ok(LimitReachedEffect::Paused)
 }
 
 async fn model_confirmed_free_in_tx(
