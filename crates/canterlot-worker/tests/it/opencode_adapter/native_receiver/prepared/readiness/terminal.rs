@@ -205,6 +205,28 @@ fn message_id(frame: &ipc::GoNativeInputDelivery) -> String {
     )
 }
 
+fn assistant_message(id: &str, input_tokens: u64, output_tokens: u64) -> Value {
+    json!({
+        "id": id, "type": "assistant", "time": {"completed": 1},
+        "model": {"providerID": "opencode-go", "id": "deepseek-v4.1-flash"},
+        "tokens": {"input": input_tokens, "output": output_tokens}
+    })
+}
+
+fn usage(facts: &[Body], command: &str) -> (u64, u64) {
+    facts
+        .iter()
+        .find_map(|body| match body {
+            Body::RunFinished(fact) if fact.input_command_id == command => {
+                Some(fact.usage.iter().fold((0, 0), |(input, output), row| {
+                    (input + row.input_tokens, output + row.output_tokens)
+                }))
+            }
+            _ => None,
+        })
+        .unwrap()
+}
+
 fn finished(facts: &[Body], command: &str) -> usize {
     facts
         .iter()
@@ -240,7 +262,13 @@ async fn exercise_terminal_recovery(delayed: DelayedTerminal) {
     grant_and_send(&mut stream, &mut facts, &mut a).await;
     let idle_a = json!({"id": "idle_fixture_a", "type": "idle", "outcome": "succeeded"});
     let input_a = json!({"id": message_id(&a), "type": "user"});
-    projection(&bench, false, &[idle_a.clone(), input_a.clone()], None);
+    let assistant_a = assistant_message("assistant_fixture_a", 11, 2);
+    projection(
+        &bench,
+        false,
+        &[idle_a.clone(), assistant_a.clone(), input_a.clone()],
+        None,
+    );
     fs::write(&barriers.first_cut, []).unwrap();
     read_marker(&mut stream, &mut facts, AFTER_A).await;
     assert_eq!(subscriptions(&bench), 2);
@@ -253,11 +281,12 @@ async fn exercise_terminal_recovery(delayed: DelayedTerminal) {
     let before_b = facts.len();
     grant_and_send(&mut stream, &mut facts, &mut b).await;
     let input_b = json!({"id": message_id(&b), "type": "user"});
-    let mut active_history = vec![idle_a, input_a];
+    let assistant_b = assistant_message("assistant_fixture_b", 19, 4);
+    let mut active_history = vec![idle_a, assistant_a, input_a];
     let b_message = message_id(&b);
     let queued = (delayed == DelayedTerminal::WhileQueued).then_some(b_message.as_str());
     if queued.is_none() {
-        active_history.insert(0, input_b.clone());
+        active_history.splice(0..0, [assistant_b.clone(), input_b.clone()]);
     }
     projection(&bench, true, &active_history, queued);
     fs::write(&barriers.second_cut, []).unwrap();
@@ -278,6 +307,9 @@ async fn exercise_terminal_recovery(delayed: DelayedTerminal) {
     );
 
     if delayed != DelayedTerminal::None {
+        if queued.is_some() {
+            projection(&bench, false, &active_history, queued);
+        }
         fs::write(&barriers.delayed, []).unwrap();
         read_marker(&mut stream, &mut facts, AFTER_DELAYED).await;
         assert!(
@@ -296,7 +328,7 @@ async fn exercise_terminal_recovery(delayed: DelayedTerminal) {
     }
 
     if queued.is_some() {
-        active_history.insert(0, input_b);
+        active_history.splice(0..0, [assistant_b, input_b]);
     }
     active_history.insert(
         0,
@@ -310,6 +342,9 @@ async fn exercise_terminal_recovery(delayed: DelayedTerminal) {
         1,
         "genuine B terminal was lost after the second recovery"
     );
+
+    assert_eq!(usage(&facts, command_id(&a)), (11, 2));
+    assert_eq!(usage(&facts, command_id(&b)), (19, 4));
 
     let checkpoint = canterlot_journal::Journal::open_read_only(&supervisor.exec.join("sj"))
         .unwrap()
@@ -364,6 +399,13 @@ async fn exercise_terminal_recovery(delayed: DelayedTerminal) {
             (B, message_id(&b).as_str()),
             (C, message_id(&c).as_str())
         ]
+    );
+    assert_eq!(
+        facts
+            .iter()
+            .filter(|body| matches!(body, Body::TransmissionStarted(_)))
+            .count(),
+        3
     );
     for frame in [&a, &b, &c] {
         assert_eq!(finished(&facts, command_id(frame)), 1);
