@@ -3,7 +3,7 @@ import type { OpJournal } from "#lib/ops/journal.js";
 import type { DraftStore } from "#lib/drafts/store.js";
 import type { ConnectionManager } from "#lib/sync/connection.js";
 import { NetworkError } from "#lib/api/http.js";
-import { intents } from "#lib/ops/intent.js";
+import { intents, RETRY_WINDOW_MS } from "#lib/ops/intent.js";
 import {
   cancelResumeAtReset,
   resumeAtReset,
@@ -115,7 +115,8 @@ function wakeServer(initial: ReadonlyArray<readonly [string, number | null]>) {
   let seq = 0;
   let reply: "lose" | "offline" | Promise<void> | undefined;
 
-  vi.spyOn(Date, "now").mockReturnValue(0);
+  vi.useFakeTimers();
+  vi.setSystemTime(0);
   vi.stubGlobal("fetch", async (path: string, init: RequestInit) => {
     const id = /^\/api\/v1\/conversations\/([^/]+)\/auto-resume$/.exec(path)?.[1];
     const method = init.method;
@@ -190,6 +191,7 @@ function wakeServer(initial: ReadonlyArray<readonly [string, number | null]>) {
 
 describe("одноразовое продолжение в чате", () => {
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
@@ -347,6 +349,29 @@ describe("одноразовое продолжение в чате", () => {
     server.observe(reopened, action, true, true);
     expect((await request(id)).data).toBe(arm ? "armed" : "cancelled");
     expect(server.calls[1]!.key).toBe(server.calls[0]!.key);
+  });
+
+  it("отсчитывает окно повтора от последнего неопределённого ответа", async () => {
+    const id = wakeConversation(4865);
+    const store = chat(id);
+    const server = wakeServer([[id, 1]]);
+    server.observe(store, "cancel_resume");
+    server.replyWith("offline");
+    await expect(cancelResumeAtReset(id)).rejects.toBeInstanceOf(NetworkError);
+
+    vi.advanceTimersByTime(RETRY_WINDOW_MS / 2);
+    server.replyWith("offline");
+    await expect(cancelResumeAtReset(id)).rejects.toBeInstanceOf(NetworkError);
+    expect(server.calls[1]!.key).toBe(server.calls[0]!.key);
+
+    vi.advanceTimersByTime(RETRY_WINDOW_MS / 2);
+    server.replyWith("offline");
+    await expect(cancelResumeAtReset(id)).rejects.toBeInstanceOf(NetworkError);
+    expect(server.calls[2]!.key).toBe(server.calls[1]!.key);
+
+    vi.advanceTimersByTime(RETRY_WINDOW_MS);
+    expect((await cancelResumeAtReset(id)).data).toBe("cancelled");
+    expect(server.calls[3]!.key).not.toBe(server.calls[2]!.key);
   });
 
   it("запоздавший ответ отмены не забирает ключ повтора новой отмены", async () => {

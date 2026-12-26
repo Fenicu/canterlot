@@ -72,7 +72,7 @@ import {
   type InlineSuggestionView,
 } from "#lib/composer/inlineSuggestion.js";
 import { isMainAgent } from "#lib/timeline/present.js";
-import { retireAutoResumeIntent } from "#lib/screens/chat/controls.js";
+import { trackAutoResumeQueue } from "#lib/screens/chat/controls.js";
 
 export interface HistoryBlock {
   kind: "block";
@@ -397,17 +397,6 @@ function reasonOf(hold: unknown): string {
     : "";
 }
 
-function quotaReasonsChanged(before: unknown[], after: unknown[], reason: string): boolean {
-  if (before === after) return false;
-  const previous = before.filter((item) => reasonOf(item) === reason);
-  if (previous.length === 0) return false;
-  const next = after.filter((item) => reasonOf(item) === reason);
-  if (previous.length !== next.length) return true;
-  const previousReasons = previous.map((item) => JSON.stringify(item)).sort();
-  const nextReasons = next.map((item) => JSON.stringify(item)).sort();
-  return previousReasons.some((item, index) => item !== nextReasons[index]);
-}
-
 function textOf(content: HistoryInput["content"]): string {
   return content
     .filter((block) => block.type === "text")
@@ -476,6 +465,7 @@ export class ChatStore {
   readonly routineReports = new RoutineReportsModel();
   readonly rewinds = new RewindsModel();
   readonly diagnostics: unknown[] = [];
+  readonly #autoResumeQueue: ReturnType<typeof trackAutoResumeQueue>;
   readonly queue = $state({
     pause_reasons: [] as unknown[],
     hold_reasons: [] as unknown[],
@@ -764,6 +754,7 @@ export class ChatStore {
     });
     this.requests = new RequestsModel(this.id);
     this.secretRequests = new SecretRequestsModel(this.id);
+    this.#autoResumeQueue = trackAutoResumeQueue(this.id);
   }
 
   get status(): ScopeStatus {
@@ -847,6 +838,7 @@ export class ChatStore {
 
   dispose(): void {
     this.close();
+    this.#autoResumeQueue.dispose();
     this.#stopRefused?.();
     this.#stopRefused = null;
     this.#releaseConsent?.();
@@ -1699,14 +1691,13 @@ export class ChatStore {
     }
   }
 
-  #setQueueReasons(pauseReasons: unknown[], holdReasons: unknown[]): void {
-    // У каждой кнопки своя причина в очереди. Повтор того же состояния сохраняет ключ.
-    if (quotaReasonsChanged(this.queue.pause_reasons, pauseReasons, "limit_reached"))
-      retireAutoResumeIntent(this.id, "arm");
-    if (quotaReasonsChanged(this.queue.hold_reasons, holdReasons, "quota_exhausted"))
-      retireAutoResumeIntent(this.id, "cancel");
+  #setQueueReasons(pauseReasons: unknown[], holdReasons?: unknown[]): void {
+    this.#autoResumeQueue.observe("arm", pauseReasons);
     this.queue.pause_reasons = pauseReasons;
-    this.queue.hold_reasons = holdReasons;
+    if (holdReasons !== undefined) {
+      this.#autoResumeQueue.observe("cancel", holdReasons);
+      this.queue.hold_reasons = holdReasons;
+    }
   }
 
   #applyBatch(batch: AppliedEvent[]): void {
@@ -2061,7 +2052,7 @@ export class ChatStore {
       case "queue_resumed":
         intents.forget(`continue:${this.id}`);
         if (event.kind === "queue_resumed") {
-          this.#setQueueReasons(event.payload.pause_reasons, this.queue.hold_reasons);
+          this.#setQueueReasons(event.payload.pause_reasons);
           this.#demoteWaiting();
         }
         return;
