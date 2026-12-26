@@ -50,11 +50,15 @@ async fn reserve(
     operation: Uuid,
     command: &pb::Command,
 ) -> Option<testkit::NativeReservation> {
-    let registry = if matches!(&command.kind, Some(pb::command::Kind::GoNativeStart(body))
-        if body.binding.as_ref().is_some_and(|binding| binding.pricing == pb::GoPricing::Free as i32))
-        || matches!(&command.kind, Some(pb::command::Kind::GoNativeInput(body))
-        if body.binding.as_ref().is_some_and(|binding| binding.pricing == pb::GoPricing::Free as i32))
-    {
+    use pb::command::Kind;
+    let binding = match command.kind.as_ref().unwrap() {
+        Kind::GoNativeStart(body) => body.binding.as_ref(),
+        Kind::GoNativeInput(body) => body.binding.as_ref(),
+        Kind::GoNativeSteer(body) => body.binding.as_ref(),
+        Kind::GoNativeCompact(body) => body.binding.as_ref(),
+        _ => None,
+    };
+    let registry = if binding.is_some_and(|binding| binding.pricing == pb::GoPricing::Free as i32) {
         free_price_registry(f)
     } else {
         f.hub.registry.clone()
@@ -73,14 +77,13 @@ async fn reserve(
     .unwrap()
 }
 
-async fn start(
-    f: &Fixture,
-    tx: &mut Transaction<'_, Postgres>,
+fn start_command(
     conversation: Uuid,
     execution: Uuid,
     binding: &pb::GoNativeExecutionBinding,
-) {
-    let start = command(
+    native_id: &str,
+) -> pb::Command {
+    command(
         execution,
         pb::command::Kind::GoNativeStart(pb::GoNativeStart {
             binding: Some(binding.clone()),
@@ -89,10 +92,21 @@ async fn start(
                 harness: binding.harness.clone(),
                 model: binding.model.clone(),
                 workdir: "/tmp/synthetic".into(),
+                native_conversation_id: native_id.into(),
                 ..Default::default()
             }),
         }),
-    );
+    )
+}
+
+async fn start(
+    f: &Fixture,
+    tx: &mut Transaction<'_, Postgres>,
+    conversation: Uuid,
+    execution: Uuid,
+    binding: &pb::GoNativeExecutionBinding,
+) {
+    let start = start_command(conversation, execution, binding, "");
     assert!(
         reserve(f, tx, conversation, Uuid::now_v7(), &start)
             .await
@@ -194,7 +208,7 @@ async fn reservation_races_distinct_and_exact_at_last_paid_slot() {
     };
     let (denied, same, ()) = tokio::join!(race, duplicate, publish);
     assert!(denied.is_none());
-    assert_eq!(same, Some(winner.clone()));
+    assert_eq!(same.as_ref(), Some(&winner));
 
     let mut replay = f.pool.begin().await.unwrap();
     let mut changed = input.clone();
@@ -349,4 +363,313 @@ async fn reservation_rolls_back_and_retains_revoked_evidence() {
         winner.assignment
     );
     tx.commit().await.unwrap();
+}
+
+fn compact(execution: Uuid, binding: &pb::GoNativeExecutionBinding) -> pb::Command {
+    command(
+        execution,
+        pb::command::Kind::GoNativeCompact(pb::GoNativeCompact {
+            binding: Some(binding.clone()),
+            compact: Some(pb::CompactSession {}),
+        }),
+    )
+}
+
+#[tokio::test]
+async fn reservation_review_start_pins_fresh_and_resume_intent() {
+    let pool = testkit::db().await;
+    let (f, binding) = named_fixture(pool).await;
+    let (fresh_chat, fresh_execution) = target(&f, &binding).await;
+    let (resumed_chat, resumed_execution) = target(&f, &binding).await;
+    sqlx::query("update executions set native_conversation_id='ses_intended' where id=$1")
+        .bind(resumed_execution)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
+    let mut tx = f.pool.begin().await.unwrap();
+    let wrong = start_command(fresh_chat, fresh_execution, &binding, "ses_other");
+    let wrong_fresh = reserve(&f, &mut tx, fresh_chat, Uuid::now_v7(), &wrong).await;
+    tx.rollback().await.unwrap();
+    let mut tx = f.pool.begin().await.unwrap();
+    let wrong = start_command(resumed_chat, resumed_execution, &binding, "");
+    let wrong_resume = reserve(&f, &mut tx, resumed_chat, Uuid::now_v7(), &wrong).await;
+    tx.rollback().await.unwrap();
+
+    let mut tx = f.pool.begin().await.unwrap();
+    let good = start_command(fresh_chat, fresh_execution, &binding, "");
+    let op = Uuid::now_v7();
+    let first = reserve(&f, &mut tx, fresh_chat, op, &good)
+        .await
+        .expect("fresh start");
+    let good_resume = start_command(resumed_chat, resumed_execution, &binding, "ses_intended");
+    assert!(
+        reserve(&f, &mut tx, resumed_chat, Uuid::now_v7(), &good_resume)
+            .await
+            .is_some()
+    );
+    sqlx::query(
+        "update executions set native_conversation_id='ses_assigned',state='running' where id=$1",
+    )
+    .bind(fresh_execution)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(
+        reserve(&f, &mut tx, fresh_chat, op, &good).await,
+        Some(first)
+    );
+    tx.commit().await.unwrap();
+    assert!(
+        wrong_fresh.is_none(),
+        "fresh execution accepted an unrelated resume"
+    );
+    assert!(
+        wrong_resume.is_none(),
+        "resume execution accepted a fresh start"
+    );
+}
+
+#[tokio::test]
+async fn reservation_review_pending_switch_cannot_become_effective_binding() {
+    let pool = testkit::db().await;
+    let (f, binding) = named_fixture(pool).await;
+    let (conversation, execution) = target(&f, &binding).await;
+    let mut tx = f.pool.begin().await.unwrap();
+    start(&f, &mut tx, conversation, execution, &binding).await;
+    let first = compact(execution, &binding);
+    assert!(
+        reserve(&f, &mut tx, conversation, Uuid::now_v7(), &first)
+            .await
+            .is_some()
+    );
+
+    let mut switched = binding.clone();
+    switched.pricing = pb::GoPricing::Free as i32;
+    let change = input(conversation, execution, &switched);
+    let operation = Uuid::now_v7();
+    let recorded = reserve(&f, &mut tx, conversation, operation, &change)
+        .await
+        .expect("explicit queued switch");
+    assert_eq!(
+        reserve(&f, &mut tx, conversation, operation, &change).await,
+        Some(recorded)
+    );
+    let old_model = reserve(
+        &f,
+        &mut tx,
+        conversation,
+        Uuid::now_v7(),
+        &compact(execution, &binding),
+    )
+    .await;
+    let new_model = reserve(
+        &f,
+        &mut tx,
+        conversation,
+        Uuid::now_v7(),
+        &compact(execution, &switched),
+    )
+    .await;
+    let implicit = reserve(
+        &f,
+        &mut tx,
+        conversation,
+        Uuid::now_v7(),
+        &input(conversation, execution, &binding),
+    )
+    .await;
+    tx.commit().await.unwrap();
+    assert!(
+        old_model.is_none(),
+        "queued switch left the original price usable by compact"
+    );
+    assert!(
+        new_model.is_none(),
+        "queued switch made its price effective without acceptance"
+    );
+    assert!(
+        implicit.is_none(),
+        "queued switch left the original binding usable by input"
+    );
+}
+
+#[tokio::test]
+async fn reservation_review_retirement_blocks_new_work_before_stop_ack() {
+    let pool = testkit::db().await;
+    let (f, binding) = named_fixture(pool).await;
+    let (conversation, execution) = target(&f, &binding).await;
+    let mut tx = f.pool.begin().await.unwrap();
+    start(&f, &mut tx, conversation, execution, &binding).await;
+    sqlx::query("update executions set state='running' where id=$1")
+        .bind(execution)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert!(
+        reserve(
+            &f,
+            &mut tx,
+            conversation,
+            Uuid::now_v7(),
+            &compact(execution, &binding)
+        )
+        .await
+        .is_some()
+    );
+    sqlx::query("update executions set retired_reason='rewound' where id=$1")
+        .bind(execution)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let denied = reserve(
+        &f,
+        &mut tx,
+        conversation,
+        Uuid::now_v7(),
+        &compact(execution, &binding),
+    )
+    .await;
+    tx.commit().await.unwrap();
+    assert!(
+        denied.is_none(),
+        "retired generation still consumed a paid slot"
+    );
+    assert_eq!(workload(&f).await.active_paid, 1);
+}
+
+fn text_block(text: &str) -> pb::ContentBlock {
+    pb::ContentBlock {
+        block: Some(pb::content_block::Block::Text(pb::TextBlock {
+            text: text.into(),
+        })),
+    }
+}
+
+fn input_body(command: &mut pb::Command) -> &mut pb::DeliverInput {
+    let Some(pb::command::Kind::GoNativeInput(body)) = &mut command.kind else {
+        panic!("expected input")
+    };
+    body.input.as_mut().unwrap()
+}
+
+async fn materialize_input(
+    f: &Fixture,
+    tx: &mut Transaction<'_, Postgres>,
+    conversation: Uuid,
+    id: &str,
+    command: Uuid,
+    seq: i64,
+    state: &str,
+) {
+    sqlx::query(
+        "insert into inputs(id,conversation_id,owner_id,input_seq,idempotency_key,content,state,command_id,received_at)
+         values($1,$2,$3,$4,$5,'[]',$6,$7,clock_timestamp())",
+    )
+    .bind(id.parse::<Uuid>().unwrap())
+    .bind(conversation)
+    .bind(f.scope().owner)
+    .bind(seq)
+    .bind(id)
+    .bind(state)
+    .bind(command)
+    .execute(&mut **tx).await.unwrap();
+}
+
+#[tokio::test]
+async fn reservation_review_steer_checks_exact_ordered_target_content() {
+    let pool = testkit::db().await;
+    let (f, mut binding) = named_fixture(pool).await;
+    binding.pricing = pb::GoPricing::Free as i32;
+    let (conversation, execution) = target(&f, &binding).await;
+    let mut tx = f.pool.begin().await.unwrap();
+    start(&f, &mut tx, conversation, execution, &binding).await;
+    let mut running = input(conversation, execution, &binding);
+    let running_id = input_body(&mut running).input_id.clone();
+    let running_res = reserve(&f, &mut tx, conversation, Uuid::now_v7(), &running)
+        .await
+        .unwrap();
+    materialize_input(
+        &f,
+        &mut tx,
+        conversation,
+        &running_id,
+        running_res.command_id,
+        1,
+        "accepted",
+    )
+    .await;
+    quota_turns::mark_turn_transmission_started_in_tx(
+        &mut tx,
+        f.scope().owner,
+        running_res.command_id,
+        f.now().await,
+    )
+    .await
+    .unwrap();
+    sqlx::query("update executions set state='running' where id=$1")
+        .bind(execution)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("update queue_state set run_slot='running',run_slot_input_id=$2,run_slot_attempt=1 where conversation_id=$1")
+        .bind(conversation).bind(running_id.parse::<Uuid>().unwrap()).execute(&mut *tx).await.unwrap();
+    let mut queued = input(conversation, execution, &binding);
+    let queued_body = input_body(&mut queued);
+    queued_body.content = vec![text_block("first"), text_block("second")];
+    queued_body.settings = None;
+    let target_input = queued_body.input_id.clone();
+    let content = queued_body.content.clone();
+    let queued_res = reserve(&f, &mut tx, conversation, Uuid::now_v7(), &queued)
+        .await
+        .unwrap();
+    materialize_input(
+        &f,
+        &mut tx,
+        conversation,
+        &target_input,
+        queued_res.command_id,
+        2,
+        "queued",
+    )
+    .await;
+    tx.commit().await.unwrap();
+
+    let steer = |content| {
+        command(
+            execution,
+            pb::command::Kind::GoNativeSteer(pb::GoNativeSteer {
+                binding: Some(binding.clone()),
+                steer: Some(pb::SteerInput {
+                    conversation_id: conversation.to_string(),
+                    input_id: target_input.clone(),
+                    expected_running_command_id: running.command_id.clone(),
+                    content,
+                    settings: None,
+                }),
+            }),
+        )
+    };
+    let mut tx = f.pool.begin().await.unwrap();
+    let altered = steer(vec![text_block("second"), text_block("first")]);
+    let wrong = reserve(&f, &mut tx, conversation, Uuid::now_v7(), &altered).await;
+    tx.rollback().await.unwrap();
+
+    let mut tx = f.pool.begin().await.unwrap();
+    let exact = steer(content);
+    let operation = Uuid::now_v7();
+    let accepted = reserve(&f, &mut tx, conversation, operation, &exact)
+        .await
+        .expect("exact content is representable");
+    assert!(accepted.assignment.is_none());
+    assert_eq!(
+        reserve(&f, &mut tx, conversation, operation, &exact).await,
+        Some(accepted)
+    );
+    tx.commit().await.unwrap();
+    assert!(
+        wrong.is_none(),
+        "reordered target content occupied the steering slot"
+    );
+    assert_eq!(workload(&f).await.free, 2);
 }
