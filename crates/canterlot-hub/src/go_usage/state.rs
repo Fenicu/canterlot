@@ -1876,22 +1876,27 @@ pub async fn reconcile_declared_sources_in_tx(
         if existing_source == desired {
             continue;
         }
-        if named_machine.is_some() {
+        // Для пробной пары замену подтверждает выбор нового источника.
+        // У именованной пары гасим также права замены, исчезнувшей до опроса.
+        let candidate = if named_machine.is_some() {
+            desired.or(existing_source)
+        } else {
+            desired
+        };
+        if let Some(candidate) = candidate {
             let previous_profile = match (existing_source, desired) {
                 (Some(source), Some(_)) => Some(source.profile_id),
+                // Последний успешный опрос хранит UUID после исчезновения источника.
                 _ => load_latest_snapshot_in_tx(&mut *conn, owner_id, &account)
                     .await?
                     .map(|snapshot| snapshot.profile_id),
             };
-            // При отсутствии источника последний успешный опрос сохраняет
-            // UUID. Если замена исчезла раньше первого опроса, гасим выданные
-            // ей права до потери её UUID из состояния текущего источника.
-            if let Some((previous, candidate)) = previous_profile.zip(desired.or(existing_source))
-                && previous != candidate.profile_id
-            {
+            if previous_profile.is_some_and(|profile| profile != candidate.profile_id) {
                 // Исчезновение конфликта на другой машине не подтверждает
                 // сохранённое объявление о замене на штатном опросчике.
-                if desired.is_some_and(|source| source.machine_id != machine_id) {
+                if named_machine.is_some()
+                    && desired.is_some_and(|source| source.machine_id != machine_id)
+                {
                     continue;
                 }
                 replacements.push(account.clone());
