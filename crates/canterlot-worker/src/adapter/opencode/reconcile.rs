@@ -39,8 +39,12 @@ pub struct Snapshot {
 
 impl Snapshot {
     /// Терминал без идентификатора команды доказывает только читаемая история:
-    /// нужен доставленный ввод и его итог до следующего пользовательского сообщения.
-    pub(super) fn input_terminal(&self, id: &str) -> Option<(RangeInclusive<usize>, RunOutcome)> {
+    /// после ввода допустимы только явно влитые в его ход пользовательские сообщения.
+    pub(super) fn input_terminal(
+        &self,
+        id: &str,
+        steers: &HashSet<String>,
+    ) -> Option<(RangeInclusive<usize>, RunOutcome)> {
         if self.running || self.truncated || self.inbox.iter().any(|entry| entry == id) {
             return None;
         }
@@ -48,20 +52,33 @@ impl Snapshot {
             .messages
             .iter()
             .position(|message| kind(message) == "user" && id_of(message) == Some(id))?;
-        let (offset, idle) = self.messages[start + 1..]
-            .iter()
-            .enumerate()
-            .find(|(_, message)| matches!(kind(message), "idle" | "user"))?;
-        if kind(idle) != "idle" {
-            return None;
+        let mut delivered_steers = HashSet::new();
+        for (index, message) in self.messages.iter().enumerate().skip(start + 1) {
+            match kind(message) {
+                "user" => {
+                    let steer = id_of(message)?;
+                    if !steers.contains(steer)
+                        || !delivered_steers.insert(steer)
+                        || self.inbox.iter().any(|entry| entry == steer)
+                    {
+                        return None;
+                    }
+                }
+                "idle" => {
+                    let outcome = match message.get("outcome").and_then(Value::as_str)? {
+                        "succeeded" => RunOutcome::Succeeded,
+                        "failed" => {
+                            RunOutcome::Failed(RunFailure::from_error(message.get("error")))
+                        }
+                        "interrupted" => RunOutcome::Interrupted,
+                        _ => return None,
+                    };
+                    return Some((start..=index, outcome));
+                }
+                _ => {}
+            }
         }
-        let outcome = match idle.get("outcome").and_then(Value::as_str)? {
-            "succeeded" => RunOutcome::Succeeded,
-            "failed" => RunOutcome::Failed(RunFailure::from_error(idle.get("error"))),
-            "interrupted" => RunOutcome::Interrupted,
-            _ => return None,
-        };
-        Some((start..=start + 1 + offset, outcome))
+        None
     }
 }
 
@@ -285,22 +302,60 @@ mod tests {
             truncated: false,
         };
         let id = "msg_fixture";
-        assert!(snapshot.input_terminal(id).is_none());
+        let none = HashSet::new();
+        assert!(snapshot.input_terminal(id, &none).is_none());
         snapshot.messages = vec![input.clone(), later, idle.clone()];
-        assert!(snapshot.input_terminal(id).is_none());
+        assert!(snapshot.input_terminal(id, &none).is_none());
         snapshot.messages = vec![input, idle];
-        assert!(snapshot.input_terminal("msg_unknown").is_none());
+        assert!(snapshot.input_terminal("msg_unknown", &none).is_none());
         snapshot.running = true;
-        assert!(snapshot.input_terminal(id).is_none());
+        assert!(snapshot.input_terminal(id, &none).is_none());
         snapshot.running = false;
         snapshot.truncated = true;
-        assert!(snapshot.input_terminal(id).is_none());
+        assert!(snapshot.input_terminal(id, &none).is_none());
         snapshot.truncated = false;
         snapshot.inbox.push(id.into());
-        assert!(snapshot.input_terminal(id).is_none());
+        assert!(snapshot.input_terminal(id, &none).is_none());
         snapshot.inbox.clear();
-        let (period, outcome) = snapshot.input_terminal(id).unwrap();
+        let (period, outcome) = snapshot.input_terminal(id, &none).unwrap();
         assert_eq!(period, 0..=1);
         assert!(matches!(outcome, RunOutcome::Succeeded));
+    }
+    #[test]
+    fn native_terminal_history_only_accepts_delivered_distinct_steers_for_the_current_input() {
+        let user = |id| json!({"id": id, "type": "user"});
+        let idle = json!({"id": "idle_fixture", "type": "idle", "outcome": "succeeded"});
+        let snapshot = Snapshot {
+            running: false,
+            inbox: Vec::new(),
+            children: Vec::new(),
+            permissions: Vec::new(),
+            forms: Vec::new(),
+            messages: vec![
+                user("older_steer"),
+                user("msg_fixture"),
+                user("steer_one"),
+                user("steer_two"),
+                idle.clone(),
+            ],
+            truncated: false,
+        };
+        let steers = ["steer_one".into(), "steer_two".into()]
+            .into_iter()
+            .collect();
+        let id = "msg_fixture";
+        let (period, _) = snapshot.input_terminal(id, &steers).unwrap();
+        assert_eq!(period, 1..=4);
+
+        let mut snapshot = snapshot;
+        snapshot.inbox.push("steer_two".into());
+        assert!(snapshot.input_terminal(id, &steers).is_none());
+        snapshot.inbox.clear();
+        snapshot.messages.insert(3, user("steer_one"));
+        assert!(snapshot.input_terminal(id, &steers).is_none());
+        snapshot.messages[3] = user("older_steer");
+        assert!(snapshot.input_terminal(id, &steers).is_none());
+        snapshot.messages[3] = user("unrelated");
+        assert!(snapshot.input_terminal(id, &steers).is_none());
     }
 }

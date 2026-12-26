@@ -3,6 +3,7 @@ use super::*;
 const A: &str = "Fixture prompt A";
 const B: &str = "Fixture prompt B";
 const S: &str = "Fixture steer S";
+const T: &str = "Fixture steer T with lost reply";
 const AFTER_STEER: &str = "fixture_after_steer_delivery";
 const C: &str = "Fixture prompt C";
 const AFTER_A: &str = "fixture_after_first_recovery";
@@ -15,6 +16,13 @@ enum DelayedTerminal {
     None,
     WhileRunning,
     WhileQueued,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Steers {
+    None,
+    Accepted,
+    WithDelayedProof,
 }
 
 struct TerminalBarriers {
@@ -41,7 +49,7 @@ fn expect_prompt(session: &str, recorded_id: &str) -> Step {
 fn double_recovery_script(
     bench: &Bench,
     delayed: DelayedTerminal,
-    steer: bool,
+    steers: Steers,
 ) -> TerminalBarriers {
     let (script, session) = resumable(session_only());
     let mut script = native_script_with_version(
@@ -81,7 +89,7 @@ fn double_recovery_script(
             events: vec![marker(AFTER_B_START)],
         },
     ]);
-    if steer {
+    if steers != Steers::None {
         script.steps.extend([
             expect_prompt(&session, "msg_fixture_steer"),
             Step::Emit {
@@ -92,6 +100,20 @@ fn double_recovery_script(
                 ],
             },
         ]);
+    }
+    if steers == Steers::WithDelayedProof {
+        script.steps.push(Step::Expect {
+            method: "POST".into(),
+            path: format!("/api/session/{session}/prompt"),
+            reply: Reply {
+                status: 500,
+                body: Some(json!({"_tag": "UnknownError"})),
+                ..Default::default()
+            },
+            bind: [("msg_fixture_delayed_steer".into(), "/id".into())]
+                .into_iter()
+                .collect(),
+        });
     }
     if delayed != DelayedTerminal::None {
         script.steps.extend([
@@ -271,6 +293,7 @@ async fn send_steer(
     facts: &mut Vec<Body>,
     frame: &ipc::GoNativeInputDelivery,
     parent: &str,
+    expected: &str,
 ) {
     let mut delivery = frame.delivery.clone().unwrap();
     let command = delivery.deliver.as_mut().unwrap().command.as_mut().unwrap();
@@ -292,15 +315,16 @@ async fn send_steer(
         &delivery
     ));
     send(stream, Down::GoNativeDeliver(delivery)).await;
-    expect_ack(stream, facts, frame, "steer_accepted").await;
+    expect_ack(stream, facts, frame, expected).await;
 }
 
-async fn exercise_terminal_recovery(delayed: DelayedTerminal, steer: bool) {
+async fn exercise_terminal_recovery(delayed: DelayedTerminal, steers: Steers) {
+    let steer = steers != Steers::None;
     let (bench, mut local, _) = fixture_with_version("2.6.7");
     if steer {
         local.pins[TARGET].pricing = v1::GoPricing::Free as i32;
     }
-    let barriers = double_recovery_script(&bench, delayed, steer);
+    let barriers = double_recovery_script(&bench, delayed, steers);
     let (mut supervisor, mut stream) = start_supervisor(&bench, &local, steer).await;
     let make_input = |prompt| {
         input_frame(
@@ -312,6 +336,7 @@ async fn exercise_terminal_recovery(delayed: DelayedTerminal, steer: bool) {
     };
     let (mut a, mut b, mut c) = (make_input(A), make_input(B), make_input(C));
     let steer_frame = steer.then(|| make_input(S));
+    let delayed_steer = (steers == Steers::WithDelayedProof).then(|| make_input(T));
     let mut facts = Vec::new();
     send(
         &mut stream,
@@ -367,7 +392,14 @@ async fn exercise_terminal_recovery(delayed: DelayedTerminal, steer: bool) {
     );
 
     if let Some(frame) = &steer_frame {
-        send_steer(&mut stream, &mut facts, frame, command_id(&b)).await;
+        send_steer(
+            &mut stream,
+            &mut facts,
+            frame,
+            command_id(&b),
+            "steer_accepted",
+        )
+        .await;
         read_marker(&mut stream, &mut facts, AFTER_STEER).await;
         assert!(facts.iter().any(|body| matches!(
             body, Body::InputAccepted(fact) if fact.command_id == command_id(frame)
@@ -376,6 +408,27 @@ async fn exercise_terminal_recovery(delayed: DelayedTerminal, steer: bool) {
             0..0,
             [
                 assistant_message("assistant_fixture_steer", 7, 3),
+                json!({"id": message_id(frame), "type": "user"}),
+            ],
+        );
+    }
+
+    if let Some(frame) = &delayed_steer {
+        send_steer(
+            &mut stream,
+            &mut facts,
+            frame,
+            command_id(&b),
+            "steer_unconfirmed",
+        )
+        .await;
+        assert!(facts.iter().all(|body| !matches!(
+            body, Body::InputAccepted(fact) if fact.command_id == command_id(frame)
+        )));
+        active_history.splice(
+            0..0,
+            [
+                assistant_message("assistant_fixture_delayed_steer", 5, 2),
                 json!({"id": message_id(frame), "type": "user"}),
             ],
         );
@@ -421,7 +474,11 @@ async fn exercise_terminal_recovery(delayed: DelayedTerminal, steer: bool) {
     assert_eq!(usage(&facts, command_id(&a)), (11, 2));
     assert_eq!(
         usage(&facts, command_id(&b)),
-        if steer { (26, 7) } else { (19, 4) }
+        match steers {
+            Steers::None => (19, 4),
+            Steers::Accepted => (26, 7),
+            Steers::WithDelayedProof => (31, 9),
+        }
     );
 
     let checkpoint = canterlot_journal::Journal::open_read_only(&supervisor.exec.join("sj"))
@@ -460,11 +517,21 @@ async fn exercise_terminal_recovery(delayed: DelayedTerminal, steer: bool) {
         .unwrap();
 
     let mut expected = vec![(A, message_id(&a), "queue"), (B, message_id(&b), "queue")];
-    if let Some(frame) = &steer_frame {
-        expected.push((S, message_id(frame), "steer"));
+    for (text, frame) in [(S, steer_frame.as_ref()), (T, delayed_steer.as_ref())] {
+        let Some(frame) = frame else { continue };
+        expected.push((text, message_id(frame), "steer"));
         assert!(facts.iter().all(|body| !matches!(
             body, Body::RunFinished(fact) if fact.input_command_id == command_id(frame)
         )));
+        assert_eq!(
+            facts
+                .iter()
+                .filter(|body| matches!(
+                    body, Body::InputAccepted(fact) if fact.command_id == command_id(frame)
+                ))
+                .count(),
+            1
+        );
     }
     expected.push((C, message_id(&c), "queue"));
     let requests = bench.fake.requests();
@@ -495,20 +562,25 @@ async fn exercise_terminal_recovery(delayed: DelayedTerminal, steer: bool) {
 
 #[tokio::test]
 async fn native_opencode_genuine_terminal_after_two_recoveries_finishes_b() {
-    exercise_terminal_recovery(DelayedTerminal::None, false).await;
+    exercise_terminal_recovery(DelayedTerminal::None, Steers::None).await;
 }
 
 #[tokio::test]
 async fn native_opencode_late_first_terminal_does_not_finish_running_b() {
-    exercise_terminal_recovery(DelayedTerminal::WhileRunning, false).await;
+    exercise_terminal_recovery(DelayedTerminal::WhileRunning, Steers::None).await;
 }
 
 #[tokio::test]
 async fn native_opencode_late_first_terminal_does_not_finish_queued_b() {
-    exercise_terminal_recovery(DelayedTerminal::WhileQueued, false).await;
+    exercise_terminal_recovery(DelayedTerminal::WhileQueued, Steers::None).await;
 }
 
 #[tokio::test]
 async fn native_opencode_same_turn_steer_preserves_terminal_after_two_recoveries() {
-    exercise_terminal_recovery(DelayedTerminal::None, true).await;
+    exercise_terminal_recovery(DelayedTerminal::None, Steers::Accepted).await;
+}
+
+#[tokio::test]
+async fn native_opencode_same_turn_steers_include_delayed_proof_in_terminal_usage() {
+    exercise_terminal_recovery(DelayedTerminal::None, Steers::WithDelayedProof).await;
 }
