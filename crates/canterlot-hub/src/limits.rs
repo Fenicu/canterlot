@@ -1444,47 +1444,55 @@ async fn apply_pair_limit_reached_in_tx(
     model: Option<&str>,
     input_command_id: &str,
     legacy_binding: Option<crate::quota_identity::BindingIdentity>,
-    pause_without_reset: bool,
+    manual_pause: bool,
     config: &LimitsConfig,
     now: DateTime<Utc>,
     correlation_id: Uuid,
 ) -> Result<LimitReachedEffect, sqlx::Error> {
-    let resets_at =
-        crate::crunch::pair_reset_in_tx(&mut *conn, pair, window, fact_resets, now).await?;
-    // Текстовый останов без известного срока не должен затирать уже известный
-    // срок общего активного эпизода пары: иначе чужой таймер и окно теряют
-    // привязку к конкретному сбросу. Новый срок из показаний выше главнее.
-    let resets_at = match resets_at {
-        Some(at) => Some(at),
-        None => {
-            let active: Option<Option<DateTime<Utc>>> =
-                sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
-                    "select resets_at from quota_episodes
-                      where owner_id=$1 and subscription=$2 and account=$3
-                        and kind='quota' and window_kind=$4 and state='active'",
-                )
-                .bind(owner_id)
-                .bind(&pair.subscription)
-                .bind(&pair.account)
-                .bind(window.as_str())
-                .fetch_optional(&mut *conn)
-                .await?;
-            active
-                .flatten()
-                .filter(|at| !pause_without_reset || *at > now)
-        }
+    let projected_reset = if manual_pause {
+        None
+    } else {
+        crate::crunch::pair_reset_in_tx(&mut *conn, pair, window, fact_resets, now).await?
     };
-    let episode = crate::quota_store::ensure_active_episode_in_tx(
-        &mut *conn,
-        owner_id,
-        pair,
-        crate::quota_store::EpisodeKind::Quota,
-        window,
-        resets_at,
-        now,
-    )
-    .await
-    .map_err(quota_store_error)?;
+    let active_reset: Option<Option<DateTime<Utc>>> = if projected_reset.is_none() {
+        sqlx::query_scalar(
+            "select resets_at from quota_episodes
+              where owner_id=$1 and subscription=$2 and account=$3
+                and kind='quota' and window_kind=$4 and state='active'",
+        )
+        .bind(owner_id)
+        .bind(&pair.subscription)
+        .bind(&pair.account)
+        .bind(window.as_str())
+        .fetch_optional(&mut *conn)
+        .await?
+    } else {
+        None
+    };
+    // У отказа Pi без срока нет временной метки для сверки с опросом. Срок
+    // общего эпизода сохраняется для других чатов, но не попадает в эту паузу.
+    let resets_at = if manual_pause {
+        None
+    } else {
+        projected_reset.or(active_reset.flatten())
+    };
+    let episode = if manual_pause && active_reset.is_some() {
+        None
+    } else {
+        Some(
+            crate::quota_store::ensure_active_episode_in_tx(
+                &mut *conn,
+                owner_id,
+                pair,
+                crate::quota_store::EpisodeKind::Quota,
+                window,
+                resets_at,
+                now,
+            )
+            .await
+            .map_err(quota_store_error)?,
+        )
+    };
     crate::quota_lifecycle::record_episode_refusal_in_tx(&mut *conn, owner_id, pair, window, now)
         .await?;
     let (crunch, _harness): (bool, String) =
@@ -1495,16 +1503,15 @@ async fn apply_pair_limit_reached_in_tx(
     let input_command = Uuid::parse_str(input_command_id).ok();
     let owner_stopped: bool = sqlx::query_scalar("select owner_stop_requested or (owner_stop_input_seq is not null and ($2::uuid is null or coalesce((select input_seq from inputs where command_id=$2 and conversation_id=$3),0)<=owner_stop_input_seq)) from executions where id=$1")
         .bind(run.execution_id).bind(input_command).bind(run.conversation_id).fetch_one(&mut *conn).await?;
-    // Для отказа Pi без срока используем обычную паузу очереди. Ветка
-    // пробуждения может подставить срок другой подписки по настройкам чата.
-    let manual_pause = pause_without_reset && resets_at.is_none();
     if crunch && !manual_pause {
-        let context = legacy_binding.map(|binding| crate::crunch::QuotaEpisodeBinding {
-            pair: pair.clone(),
-            binding,
-            episode_id: episode.id,
-            episode_kind: crate::quota_store::EpisodeKind::Quota,
-            window,
+        let context = legacy_binding.zip(episode).map(|(binding, episode)| {
+            crate::crunch::QuotaEpisodeBinding {
+                pair: pair.clone(),
+                binding,
+                episode_id: episode.id,
+                episode_kind: crate::quota_store::EpisodeKind::Quota,
+                window,
+            }
         });
         let effect = crate::crunch::hold_quota_assigned_in_tx(
             conn,
@@ -1554,21 +1561,28 @@ async fn apply_pair_limit_reached_in_tx(
             return Ok(LimitReachedEffect::Paused);
         }
     }
-    if queue.pause_reasons.0.iter().any(|reason| {
-        matches!(reason, PauseReason::LimitReached { provider, account: stored_account, window: stored, model: stored_model, .. }
+    let existing = queue.pause_reasons.0.iter_mut().find(|reason| {
+        matches!(reason, PauseReason::LimitReached { provider, account: stored_account, window: stored, model: stored_model, unmetered, .. }
             if provider.as_deref() == Some(pair.subscription.as_str()) && stored_account == &pair.account && stored.as_deref() == Some(window.as_str())
-                && stored_model.as_deref() == model)
-    }) {
-        return Ok(LimitReachedEffect::Paused);
-    }
-    queue.pause_reasons.0.push(PauseReason::LimitReached {
+                && stored_model.as_deref() == model && (!manual_pause || !*unmetered))
+    });
+    let pause = PauseReason::LimitReached {
         provider: Some(pair.subscription.clone()),
         account: pair.account.clone(),
         window: Some(window.as_str().into()),
         resets_at,
         unmetered: false,
         model: model.map(str::to_owned),
-    });
+    };
+    if let Some(existing) = existing {
+        // Отказ без срока заменяет прежнюю паузу с тем же основанием.
+        if !manual_pause || *existing == pause {
+            return Ok(LimitReachedEffect::Paused);
+        }
+        *existing = pause;
+    } else {
+        queue.pause_reasons.0.push(pause);
+    }
     let slot = queue.slot()?;
     queue
         .save(conn, &slot, Some(run.execution_id), correlation_id)
@@ -1650,7 +1664,8 @@ pub(crate) async fn on_named_limit_reached_in_tx(
         }
     }
     let model = fact_model.or(inferred_pi_model);
-    let catalog_free = match model {
+    // Для модели из платного назначения тариф уже проверен при выдаче.
+    let catalog_free = match fact_model {
         Some(model) => {
             model_confirmed_free_in_tx(&mut *conn, run.machine_id, &harness, model).await?
         }
@@ -1658,9 +1673,9 @@ pub(crate) async fn on_named_limit_reached_in_tx(
     };
     let confirmed_free_model = if authority.binding.billing == crate::quota_turns::TurnBilling::Free
     {
-        model.or(authority.model.as_deref())
+        fact_model.or(authority.model.as_deref())
     } else if catalog_free {
-        model
+        fact_model
     } else {
         None
     };
