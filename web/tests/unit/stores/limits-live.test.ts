@@ -461,7 +461,7 @@ describe("subscription invalidation", () => {
     const reload = vi.fn().mockReturnValueOnce(pending).mockResolvedValueOnce([converted]);
     const list = store([row(same, { direct: undefined }), named("go-other", 61)], reload);
     const now = Date.parse(NOW_AT);
-    const before = currentBlocks(list.limits, now, DEFAULT_LIMIT_THRESHOLDS)[0]!;
+    const before = currentBlocks(list.limits, now, DEFAULT_LIMIT_THRESHOLDS).find((block) => block.account === same)!;
     expect(before.windows.find((reading) => reading.key === "week")?.value).toBe("осталось 80%");
 
     list.applier.applyEvents([
