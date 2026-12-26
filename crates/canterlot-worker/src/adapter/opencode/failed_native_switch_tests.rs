@@ -132,8 +132,11 @@ async fn failed_instruction_switch(fail_restore: bool) {
         let mut restarts = Vec::new();
         loop {
             match bench.raw_event().await {
-                AdapterEvent::CliRestarted { cli_pid, .. } => {
-                    restarts.push(cli_pid);
+                AdapterEvent::CliRestarted {
+                    cli_pid,
+                    cli_start_ticks,
+                } => {
+                    restarts.push((cli_pid, cli_start_ticks));
                     if !fail_restore && restarts.len() == 2 {
                         return restarts;
                     }
@@ -149,16 +152,18 @@ async fn failed_instruction_switch(fail_restore: bool) {
     .await
     .expect("restart or exit events");
 
+    let (switched_pid, switched_ticks) = terminal[0];
+    assert_ne!(start_ticks(switched_pid).ok(), Some(switched_ticks));
     let followup = "Followup with original instructions";
     let expected_prompts = if fail_restore {
         assert_eq!(terminal.len(), 1);
-        assert!(bench.fake.pids().is_empty());
         let next = bench.input(followup);
         assert!(matches!(bench.transmit(&next).await, TransmitOutcome::Undetermined));
         vec![input.text.as_str()]
     } else {
         assert_ne!(terminal[0], terminal[1]);
-        assert_eq!(bench.fake.pids(), vec![terminal[1]]);
+        let (pid, ticks) = terminal[1];
+        assert_eq!(start_ticks(pid).ok(), Some(ticks));
         prompt(&mut bench, session, followup).await;
         vec![input.text.as_str(), followup]
     };
@@ -179,5 +184,8 @@ async fn failed_instruction_switch(fail_restore: bool) {
             && request["body"]["model"]["providerID"] == "opencode-go"
     }));
     bench.close(CloseMode::Graceful).await;
+    for (pid, ticks) in terminal {
+        assert_ne!(start_ticks(pid).ok(), Some(ticks));
+    }
     local.assert_no_key_opens();
 }
