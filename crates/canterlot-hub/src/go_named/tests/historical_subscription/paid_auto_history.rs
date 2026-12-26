@@ -19,9 +19,54 @@ async fn archived_predecessor()
         seed,
     };
     open_code_chat(&env.pool, env.seed.conversation_id).await?;
-    bind(&env, &env.choice).await?;
-    let started = start(&env, &env.choice).await?;
-    let input = submit(&env, &env.choice, "historical-paid", CANARY).await?;
+    // Источник уже измерен реальным писателем. Время операций берём после замера.
+    let mut tx = crate::db::begin(&s.pool).await?;
+    let now = test_db_clock(&mut tx).await?;
+    bind_chat_in_tx(
+        &mut tx,
+        s.owner,
+        env.seed.conversation_id,
+        &env.choice,
+        now,
+        &validation_context(),
+    )
+    .await
+    .expect("bind A after its named measurement");
+    let started = start_execution_in_tx(
+        &mut tx,
+        s.owner,
+        env.seed.conversation_id,
+        &env.choice,
+        Uuid::now_v7(),
+        now,
+        &validation_context(),
+    )
+    .await
+    .expect("start A after its named measurement");
+    tx.commit().await?;
+    crate::executions::set_state(
+        &s.pool,
+        started.execution_id,
+        ExecutionState::Starting,
+        None,
+        Uuid::now_v7(),
+    )
+    .await?;
+    let mut tx = crate::db::begin(&s.pool).await?;
+    crate::executions::set_state_in_tx_with_start_receipt(
+        &mut tx,
+        started.execution_id,
+        ExecutionState::Running,
+        None,
+        Uuid::now_v7(),
+        s.primary,
+    )
+    .await?;
+    tx.commit().await?;
+    let now = test_db_clock(&mut *s.pool.acquire().await?).await?;
+    let input = submit_with_effort_at(&env, &env.choice, "historical-paid", CANARY, None, now)
+        .await
+        .expect("assign paid A after both initial confirmations");
     claim_purge_test_input(&env, input.command_id).await?;
     for receipt in [
         InputReceipt::Stored,
