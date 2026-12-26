@@ -11,6 +11,7 @@ use canterlot_hub::{
             ApplyOutcome, Ignored, InputReceipt, apply_input_receipt, apply_input_receipt_in_tx,
         },
     },
+    go_usage,
     model::{InputState, RunSlot},
     quota_identity::QuotaPair,
     quota_lifecycle::GO_SUBSCRIPTION,
@@ -744,6 +745,106 @@ async fn finish_and_cover_purge_first_input(f: &Fixture, turn: &Reserved) -> Tes
     assert_eq!(
         (covered.active_paid, covered.awaiting_reflection_paid),
         (1, 0)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_current_named_poll_retires_first_paid_completion() -> TestResult {
+    let f = Fixture::new().await?;
+    let turn = reserved_second_input(&f, "coverage-provenance").await?;
+    finish_first_turn(&f, &turn).await?;
+    assert_eq!(
+        assignment(&f, turn.first_command).await?,
+        ("completed".into(), Some(1))
+    );
+    let activation: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+        "select activation_established_at from quota_pair_lifecycle
+          where owner_id=$1 and provider='opencode' and account=$2",
+    )
+    .bind(f.owner)
+    .bind(ACC_A)
+    .fetch_one(&f.pool)
+    .await?;
+    f.publish_snapshot_started_at(activation - chrono::Duration::microseconds(1))
+        .await?;
+
+    let mut tx = f.pool.begin().await?;
+    go_usage::lock_poll_pair_in_tx(&mut tx, f.owner, ACC_A).await?;
+    let early = go_usage::load_latest_snapshot_in_tx(&mut tx, f.owner, ACC_A)
+        .await?
+        .expect("published preactivation poll");
+    assert_eq!(early.attempt, 2);
+    assert_eq!(early.completion_boundary, 1);
+    assert!(early.hub_started_at < activation);
+    assert!(
+        !go_usage::has_current_named_provenance_in_tx(&mut tx, f.owner, ACC_A, early.attempt)
+            .await?
+    );
+    let matches_paid_source: bool = sqlx::query_scalar(
+        "select exists (
+           select 1 from quota_turn_assignments a
+           join go_command_bindings b on b.command_id=a.turn_id
+           join go_completed_paid_workload w on w.owner_id=a.owner_id and w.account=a.account
+           join go_usage_snapshots s on (s.owner_id,s.provider,s.account)=(w.owner_id,w.provider,w.account)
+           join quota_pair_lifecycle l on (l.owner_id,l.provider,l.account)=(s.owner_id,s.provider,s.account)
+           where a.turn_id=$1 and b.kind='go_input' and b.pricing='paid'
+             and a.billing='paid' and a.completion_seq=w.earliest_seq
+             and w.outstanding_paid=1 and not w.synthetic and w.post_attempt is null
+             and (w.confirmed_source_pin_id,w.through_pin_id)
+                 is not distinct from (a.confirmed_source_pin_id,a.through_pin_id)
+             and a.completion_machine_id=b.machine_id and b.machine_id=w.source_machine_id
+             and w.source_machine_id=s.source_machine_id
+             and a.completion_profile_id=b.profile_id and b.profile_id=w.source_profile_id
+             and w.source_profile_id=s.profile_id
+             and a.completion_binding_revision=b.binding_revision and b.binding_revision=s.binding_revision
+             and a.completion_account_revision=b.account_revision and b.account_revision=s.source_revision
+             and a.completion_activation_epoch=w.activation_epoch and w.activation_epoch=s.activation_epoch
+             and s.activation_epoch=l.activation_epoch and s.confirmation_id=l.confirmation_id
+             and s.attempt>l.activation_attempt_floor
+             and a.completion_restore_generation=w.restore_generation and w.restore_generation=s.restore_generation
+             and s.restore_generation=$2 and s.connection_id=$3
+         )",
+    )
+    .bind(turn.first_command)
+    .bind(f.restore)
+    .bind(f.connection)
+    .fetch_one(&mut *tx)
+    .await?;
+    assert!(
+        matches_paid_source,
+        "the completion and poll share real source evidence"
+    );
+    tx.commit().await?;
+    let pending = workload(&f).await?;
+    assert_eq!(
+        (pending.active_paid, pending.awaiting_reflection_paid),
+        (1, 1)
+    );
+
+    f.publish_snapshot().await?;
+    let mut tx = f.pool.begin().await?;
+    go_usage::lock_poll_pair_in_tx(&mut tx, f.owner, ACC_A).await?;
+    let current = go_usage::load_latest_snapshot_in_tx(&mut tx, f.owner, ACC_A)
+        .await?
+        .expect("published current poll");
+    assert_eq!(current.attempt, early.attempt + 1);
+    assert_eq!(current.completion_boundary, early.completion_boundary);
+    assert!(current.hub_started_at >= activation);
+    assert!(current.hub_started_at >= early.hub_received_at);
+    assert!(
+        go_usage::has_current_named_provenance_in_tx(&mut tx, f.owner, ACC_A, current.attempt)
+            .await?
+    );
+    tx.commit().await?;
+    let covered = workload(&f).await?;
+    assert_eq!(
+        (covered.active_paid, covered.awaiting_reflection_paid),
+        (1, 0)
+    );
+    assert_eq!(
+        assignment(&f, turn.second_command).await?,
+        ("assigned".into(), None)
     );
     Ok(())
 }
