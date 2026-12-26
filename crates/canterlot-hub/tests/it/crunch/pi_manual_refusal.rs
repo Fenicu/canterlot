@@ -591,12 +591,15 @@ async fn resume_without_continue_keeps_refusal() {
         now + secs(10),
     )
     .await;
-    for state in [ExecutionState::Stopping, ExecutionState::Stopped] {
+    for (state, outcome) in [
+        (ExecutionState::Stopping, None),
+        (ExecutionState::Stopped, Some("user_stop")),
+    ] {
         executions::set_state(
             &pi.pool,
             pi.execution.execution_id,
             state,
-            None,
+            outcome,
             Uuid::now_v7(),
         )
         .await
