@@ -412,3 +412,30 @@ async fn review_336_pi_verified_switch_cannot_leak_into_the_next_prompt() {
         local.assert_no_key_opens();
     }
 }
+
+#[tokio::test]
+async fn review_336_pi_busy_without_switch_does_not_close_the_process() {
+    let (mut bench, local, _) = fixture();
+    configure(&mut bench, &local, local.pins[TARGET].clone());
+    let started = bench.start_ok().await;
+    let mark = bench.log_frames().len();
+    let pin = &local.pins[TARGET];
+    let held = canterlot_worker::machine::go_native::acquire_profile_lease(
+        &local.config.data_dir,
+        &pin.native_profile_id,
+    )
+    .unwrap();
+    let blocked = bench.input("Busy prompt");
+    assert!(matches!(
+        bench.transmit(&blocked).await,
+        TransmitOutcome::Rejected(_)
+    ));
+    drop(held);
+    bench.turn("Retry after contention").await;
+    bench.close().await;
+    assert_gone(&started);
+    let frames = bench.log_frames();
+    assert!(prompt_position(&frames[mark..], &blocked.text).is_none());
+    assert!(prompt_position(&frames[mark..], "Retry after contention").is_some());
+    local.assert_no_key_opens();
+}

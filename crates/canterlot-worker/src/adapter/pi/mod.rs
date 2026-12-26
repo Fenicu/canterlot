@@ -2467,6 +2467,15 @@ impl PiAdapter {
         if self.go_switch_unusable {
             return false;
         }
+        let authorized = match self.native_go_gate() {
+            Ok(Some(gate)) => gate.revalidate().await.is_ok(),
+            Ok(None) => true,
+            Err(_) => false,
+        };
+        if !authorized {
+            self.fail_named_switch_closed();
+            return false;
+        }
         let Ok(state) = self.get_state().await else {
             self.fail_named_switch_closed();
             return false;
@@ -2865,14 +2874,22 @@ impl PiAdapter {
                 return TransmitOutcome::Rejected(reason.into());
             }
         };
-        match self.native_go_gate() {
-            Ok(Some(gate)) => {
-                if let Err(reason) = gate.revalidate().await {
-                    return TransmitOutcome::Rejected(reason.into());
-                }
+        let authorized = match self.native_go_gate() {
+            Ok(Some(gate)) => gate.revalidate().await,
+            Ok(None) => Ok(()),
+            Err(reason) => Err(reason),
+        };
+        if let Err(reason) = authorized {
+            // До этого места модель уже могла измениться. Профиль больше
+            // не доказывает право даже на RPC отката; закрываем процесс
+            // до того, как следующий ввод сможет уйти под старой привязкой.
+            if self.model != previous_model_for_switch
+                || self.effort != previous_effort_for_switch
+                || self.model_images != previous_images_for_switch
+            {
+                self.fail_named_switch_closed();
             }
-            Ok(None) => {}
-            Err(reason) => return TransmitOutcome::Rejected(reason.into()),
+            return TransmitOutcome::Rejected(reason.into());
         }
         let id = input::proof_id(input.command_id, input.attempt);
         // Имя команды берётся из отправляемого кадра, а не из исходного текста:
@@ -5032,7 +5049,7 @@ impl Adapter for PiAdapter {
     /// долгую генерацию суммы: ответ разбирает насос событий. Pi не принимает
     /// ввод во время сжатия, поэтому `NotApplicable` для хода и уже идущего сжатия.
     async fn compact(&mut self, command: Uuid) -> CompactOutcome {
-        if self.proc.is_none() || self.exited {
+        if self.proc.is_none() || self.exited || self.go_switch_unusable {
             return CompactOutcome::Failed;
         }
         match self.native_go_gate() {
