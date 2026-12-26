@@ -151,17 +151,21 @@ function wakeServer(initial: ReadonlyArray<readonly [string, number | null]>) {
     replyWith(behavior: typeof reply) {
       reply = behavior;
     },
-    observe(store: ChatStore, action: CardAction["id"]) {
+    observe(store: ChatStore, action: CardAction["id"], fromSnapshot = false) {
       const armed = wakes.get(store.id) !== null;
       const queue: QueueView = {
         queued: 0,
         pause_reasons: armed ? [] : [{ ...QUOTA, reason: "limit_reached", resets_at: RESET_AT }],
         hold_reasons: armed ? [{ ...QUOTA, reason: "quota_exhausted", wake_at: RESET_AT }] : [],
       };
-      store.applier.applyEvents([{
-        event: ev("queue_state_changed", { ...queue, run_slot: "free" }, String(++seq), store.id),
-        overlap: false,
-      }]);
+      if (fromSnapshot) {
+        store.applier.applySnapshot({ queue: { ...queue, run_slot: "free" } }, String(++seq));
+      } else {
+        store.applier.applyEvents([{
+          event: ev("queue_state_changed", { ...queue, run_slot: "free" }, String(++seq), store.id),
+          overlap: false,
+        }]);
+      }
       const cards = pauseHoldCards(store.queue as QueueView, {
         provider: "claude",
         crunch: false,
@@ -189,7 +193,7 @@ describe("одноразовое продолжение в чате", () => {
     await expect(cancelResumeAtReset(id)).rejects.toBeInstanceOf(NetworkError);
     expect(server.wakes.get(id)).toBeNull();
 
-    server.observe(store, "auto_resume");
+    server.observe(store, "auto_resume", losePost);
     if (losePost) {
       server.replyWith("lose");
       await expect(resumeAtReset(id)).rejects.toBeInstanceOf(NetworkError);

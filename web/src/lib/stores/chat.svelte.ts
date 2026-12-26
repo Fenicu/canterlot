@@ -72,6 +72,7 @@ import {
   type InlineSuggestionView,
 } from "#lib/composer/inlineSuggestion.js";
 import { isMainAgent } from "#lib/timeline/present.js";
+import { retireAutoResumeIntent } from "#lib/screens/chat/controls.js";
 
 export interface HistoryBlock {
   kind: "block";
@@ -394,6 +395,17 @@ function reasonOf(hold: unknown): string {
   return typeof hold === "object" && hold !== null
     ? String((hold as { reason?: unknown }).reason ?? "")
     : "";
+}
+
+function quotaReasonsChanged(before: unknown[], after: unknown[], reason: string): boolean {
+  if (before === after) return false;
+  const previous = before.filter((item) => reasonOf(item) === reason);
+  if (previous.length === 0) return false;
+  const next = after.filter((item) => reasonOf(item) === reason);
+  if (previous.length !== next.length) return true;
+  const previousReasons = previous.map((item) => JSON.stringify(item)).sort();
+  const nextReasons = next.map((item) => JSON.stringify(item)).sort();
+  return previousReasons.some((item, index) => item !== nextReasons[index]);
 }
 
 function textOf(content: HistoryInput["content"]): string {
@@ -1687,6 +1699,16 @@ export class ChatStore {
     }
   }
 
+  #setQueueReasons(pauseReasons: unknown[], holdReasons: unknown[]): void {
+    // У каждой кнопки своя причина в очереди. Повтор того же состояния сохраняет ключ.
+    if (quotaReasonsChanged(this.queue.pause_reasons, pauseReasons, "limit_reached"))
+      retireAutoResumeIntent(this.id, "arm");
+    if (quotaReasonsChanged(this.queue.hold_reasons, holdReasons, "quota_exhausted"))
+      retireAutoResumeIntent(this.id, "cancel");
+    this.queue.pause_reasons = pauseReasons;
+    this.queue.hold_reasons = holdReasons;
+  }
+
   #applyBatch(batch: AppliedEvent[]): void {
     for (const item of batch) this.#take(item.event);
   }
@@ -2018,8 +2040,7 @@ export class ChatStore {
         return;
       case "queue_state_changed":
         if (event.kind === "queue_state_changed") {
-          this.queue.pause_reasons = event.payload.pause_reasons;
-          this.queue.hold_reasons = event.payload.hold_reasons;
+          this.#setQueueReasons(event.payload.pause_reasons, event.payload.hold_reasons);
           this.queue.run_slot = event.payload.run_slot;
           this.#demoteWaiting();
           const blocked =
@@ -2040,7 +2061,7 @@ export class ChatStore {
       case "queue_resumed":
         intents.forget(`continue:${this.id}`);
         if (event.kind === "queue_resumed") {
-          this.queue.pause_reasons = event.payload.pause_reasons;
+          this.#setQueueReasons(event.payload.pause_reasons, this.queue.hold_reasons);
           this.#demoteWaiting();
         }
         return;
@@ -2882,8 +2903,7 @@ export class ChatStore {
       }
     }
     if (data.queue) {
-      this.queue.pause_reasons = data.queue.pause_reasons ?? [];
-      this.queue.hold_reasons = data.queue.hold_reasons ?? [];
+      this.#setQueueReasons(data.queue.pause_reasons ?? [], data.queue.hold_reasons ?? []);
       if (data.queue.run_slot) this.queue.run_slot = data.queue.run_slot;
     }
     if (data.scheduled) this.scheduled = data.scheduled;

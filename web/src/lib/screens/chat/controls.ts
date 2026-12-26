@@ -159,14 +159,48 @@ export async function setNotificationsMuted(
   );
 }
 
+type AutoResumeAction = "arm" | "cancel";
+
+const autoResumeScopes = new Map<string, string>();
+let autoResumeGeneration = 0;
+
+function autoResumeScopeId(conversationId: string, action: AutoResumeAction): string {
+  return JSON.stringify([conversationId, action]);
+}
+
+function onceAutoResume<T>(
+  conversationId: string,
+  action: AutoResumeAction,
+  key: string | undefined,
+  call: (key: string) => Promise<T>,
+): Promise<T> {
+  if (key) return call(key);
+  const id = autoResumeScopeId(conversationId, action);
+  let scope = autoResumeScopes.get(id);
+  if (scope === undefined) {
+    scope = `one-shot-wake:${id}:${++autoResumeGeneration}:`;
+    autoResumeScopes.set(id, scope);
+  }
+  return intents.run(scope, call);
+}
+
+/** После смены карточки старый запрос может ещё ждать ответа. Новому нужна своя область. */
+export function retireAutoResumeIntent(conversationId: string, action: AutoResumeAction): void {
+  const id = autoResumeScopeId(conversationId, action);
+  const scope = autoResumeScopes.get(id);
+  if (scope === undefined) return;
+  autoResumeScopes.delete(id);
+  intents.forget(scope);
+}
+
 export async function resumeAtReset(conversationId: string, key?: string) {
-  return once(`auto-resume:${conversationId}`, key, (used) =>
+  return onceAutoResume(conversationId, "arm", key, (used) =>
     client.resumeAtReset(conversationId, used),
   );
 }
 
 export async function cancelResumeAtReset(conversationId: string, key?: string) {
-  return once(`cancel-auto-resume:${conversationId}`, key, (used) =>
+  return onceAutoResume(conversationId, "cancel", key, (used) =>
     client.cancelResumeAtReset(conversationId, used),
   );
 }
