@@ -511,6 +511,19 @@ impl Unpinned {
         }
     }
 
+    async fn publish_usage(&self, usage: (u32, u32, u32)) {
+        publish_named_go_snapshot(
+            &self.f.pool,
+            self.f.owner,
+            self.f.machine,
+            self.connection,
+            self.restore,
+            GO_ACC_B,
+            usage,
+        )
+        .await;
+    }
+
     async fn preview(&self, manual: bool) -> canterlot_hub::go_accounts::GoRoutePreview {
         let f = &self.f;
         let context = NamedValidationContext::with_authority(
@@ -572,7 +585,7 @@ async fn positive_unpinned_paid_auto_http_start_now_launches_after_parallel_cap_
 }
 
 #[tokio::test]
-async fn nonpositive_unpinned_paid_auto_http_start_now_loses_bypass_at_placement() {
+async fn nonpositive_unpinned_paid_auto_http_start_now_places_exactly_once() {
     let q = Unpinned::enqueue().await;
     let f = &q.f;
     let positive = q.preview(false).await;
@@ -585,16 +598,7 @@ async fn nonpositive_unpinned_paid_auto_http_start_now_loses_bypass_at_placement
         positive.selected_basis,
         Some(SelectionBasis::AutoPaid(score(80.0, 70.0)))
     );
-    publish_named_go_snapshot(
-        &f.pool,
-        f.owner,
-        f.machine,
-        q.connection,
-        q.restore,
-        GO_ACC_B,
-        (LOW_USAGE, LOW_USAGE, LOW_USAGE),
-    )
-    .await;
+    q.publish_usage((LOW_USAGE, LOW_USAGE, LOW_USAGE)).await;
     let ordinary = q.preview(false).await;
     let trace = ordinary
         .candidate("pi", GO_MODEL)
@@ -612,22 +616,93 @@ async fn nonpositive_unpinned_paid_auto_http_start_now_loses_bypass_at_placement
 
     let before = named_work_counts(&f.pool, f.parent, f.owner).await;
     let (status, body) = post_start_now(f, q.id).await;
-    // Ручной выбор проходит предпросмотр, но повторная проверка при размещении
-    // теряет разрешение и оставляет закреплённый вариант без дочерней сессии.
-    assert_eq!(status, 409, "{body}");
-    assert_structured_refusal(&body, "no_executor_available", "failed");
-    assert!(
-        body["error"]["details"]["spawn_refusal"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("NoPositiveAutoScore"),
-        "{body}"
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["status"], "started", "{body}");
+    assert_eq!(body["go_account"], GO_ACC_B);
+    let child = serde_json::from_value(body["session_id"].clone()).unwrap();
+    let pin = Queued::read_pin(&f.pool, q.id).await;
+    assert_eq!(pin["choice"], serde_json::to_value(&choice).unwrap());
+    assert_eq!(pin["basis"], serde_json::to_value(basis).unwrap());
+    assert_eq!(pin["bypass_soft_threshold"], false);
+    let (children, requests, queue, inputs, commands, assignments) = before;
+    let after = named_work_counts(&f.pool, f.parent, f.owner).await;
+    assert_eq!(
+        after,
+        (
+            children + 1,
+            requests,
+            queue,
+            inputs + 1,
+            commands + 2,
+            assignments + 1
+        )
     );
-    let (state, _, _, child, _) = queue_row(&f.pool, q.id).await;
+    let (repeat_status, repeat_body) = post_start_now(f, q.id).await;
+    assert_eq!(repeat_status, 200, "{repeat_body}");
+    assert_eq!(repeat_body["session_id"], json!(child));
+    assert_eq!(named_work_counts(&f.pool, f.parent, f.owner).await, after);
+    Queued {
+        f: q.f,
+        connection: q.connection,
+        restore: q.restore,
+        id: q.id,
+        pin,
+        choice,
+    }
+    .launch_rows(child)
+    .await;
+}
+
+#[tokio::test]
+async fn nonpositive_unpinned_paid_auto_cannot_dequeue() {
+    let q = Unpinned::enqueue().await;
+    let due = queue_row(&q.f.pool, q.id).await.4;
+    q.publish_usage((LOW_USAGE, LOW_USAGE, LOW_USAGE)).await;
+    let preview = q.preview(false).await;
+    let account = preview
+        .candidate("pi", GO_MODEL)
+        .unwrap()
+        .accounts
+        .iter()
+        .find(|a| a.account == GO_ACC_B)
+        .unwrap();
+    assert_eq!(account.refusal, Some(Refusal::ScoreNotPositive));
+    assert_eq!(account.score, Some(score(9.0, -1.0)));
+    let before = named_work_counts(&q.f.pool, q.f.parent, q.f.owner).await;
+    let outcome = q.f.run_dequeue(q.id, due.max(Utc::now())).await;
+    assert!(matches!(outcome, JobOutcome::Done(_)), "{outcome:?}");
+    let (state, _, _, child, _) = queue_row(&q.f.pool, q.id).await;
     assert_eq!(state, "failed");
     assert_eq!(child, None);
-    assert_eq!(named_work_counts(&f.pool, f.parent, f.owner).await, before);
-    let pin = Queued::read_pin(&f.pool, q.id).await;
-    assert_eq!(pin["choice"], serde_json::to_value(choice).unwrap());
-    assert_eq!(pin["basis"], serde_json::to_value(basis).unwrap());
+    assert_eq!(
+        named_work_counts(&q.f.pool, q.f.parent, q.f.owner).await,
+        before
+    );
+}
+
+#[tokio::test]
+async fn exhausted_unpinned_paid_auto_refuses_http_start_now() {
+    let q = Unpinned::enqueue().await;
+    q.publish_usage((100, LOW_USAGE, LOW_USAGE)).await;
+    let preview = q.preview(true).await;
+    let account = preview
+        .candidate("pi", GO_MODEL)
+        .unwrap()
+        .accounts
+        .iter()
+        .find(|a| a.account == GO_ACC_B)
+        .unwrap();
+    assert!(
+        matches!(account.refusal, Some(Refusal::WindowExhausted(_))),
+        "{account:?}"
+    );
+    let before = named_work_counts(&q.f.pool, q.f.parent, q.f.owner).await;
+    let (status, body) = post_start_now(&q.f, q.id).await;
+    assert_eq!(status, 409, "{body}");
+    assert_structured_refusal(&body, "no_executor_available", "failed");
+    assert_eq!(queue_row(&q.f.pool, q.id).await.3, None);
+    assert_eq!(
+        named_work_counts(&q.f.pool, q.f.parent, q.f.owner).await,
+        before
+    );
 }
