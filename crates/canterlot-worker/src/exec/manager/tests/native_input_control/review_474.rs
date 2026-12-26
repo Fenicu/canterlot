@@ -129,10 +129,13 @@ async fn process_old_sj(rejection: bool, cancel: bool) {
         );
         later.dispatch_attempt += 1;
     }
-    assert!(matches!(
-        store.accept_command(&later).unwrap(),
-        crate::store::Accept::Stored { .. }
-    ));
+    store.accept_command(&later).unwrap();
+    assert_eq!(
+        store
+            .inbox_command(&later.command_id, later.dispatch_attempt)
+            .unwrap(),
+        Some(later.clone())
+    );
     let thread = StoreThread::new(store);
     let manager = manager_for(root.path(), &thread);
     let (mut actor, peer) = actor_with_peer(&manager, &input, vec![], cursor);
@@ -248,10 +251,14 @@ async fn g2_474_superseded_control_preserves_attachment_fetch() {
         target_dispatch_attempt: other.dispatch_attempt,
     }));
     for request in [&control, &newer] {
-        assert!(matches!(
-            store.accept_command(request).unwrap(),
-            crate::store::Accept::Stored { .. }
-        ));
+        store.accept_command(request).unwrap();
+        assert_eq!(
+            store
+                .inbox_command(&request.command_id, request.dispatch_attempt)
+                .unwrap()
+                .as_ref(),
+            Some(request)
+        );
     }
     let thread = StoreThread::new(store);
     let manager = manager_for(root.path(), &thread);

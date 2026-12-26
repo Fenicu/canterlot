@@ -393,10 +393,14 @@ fn g2_438_torn_local_cancel_loss_settles_only_newer_control() {
         ..control.clone()
     };
     for request in [&control, &newer, &stale] {
-        assert!(matches!(
-            store.accept_command(request).unwrap(),
-            crate::store::Accept::Stored { .. }
-        ));
+        store.accept_command(request).unwrap();
+        assert_eq!(
+            store
+                .inbox_command(&request.command_id, request.dispatch_attempt)
+                .unwrap()
+                .as_ref(),
+            Some(request)
+        );
     }
     let seq = store
         .append_cj_fact(Body::CancelLost(InputCancelLost {
