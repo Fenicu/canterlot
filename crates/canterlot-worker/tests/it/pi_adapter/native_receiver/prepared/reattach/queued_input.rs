@@ -25,8 +25,10 @@ fn fixture(steer: bool) -> (Bench, Local, UnixListener) {
         if steer && message == FIRST {
             writeln!(
                 script,
-                "{}\n> {}\n{}\n{}",
+                "{}\n{}\n> {}\n{}\n{}",
                 json!({"type": "turn_start"}),
+                json!({"type": "message_start", "message": {"role": "user",
+                       "content": [{"type": "text", "text": FIRST}]}}),
                 json!({"type": "steer", "message": STEER}),
                 json!({"type": "response", "command": "steer", "success": true,
                        "data": {"disposition": "queued"}}),
