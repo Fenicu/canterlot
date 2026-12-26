@@ -1758,6 +1758,71 @@ async fn provenance_migration_seals_legacy_attempts_and_rejects_downgrade(
         authority_schema.run(&pool).await,
         Err(sqlx::migrate::MigrateError::VersionMissing(220))
     ));
+
+    let legacy_rows = async || {
+        sqlx::query_as::<_, (serde_json::Value, bool)>(
+            "select jsonb_build_object('reservation', to_jsonb(r), 'command', to_jsonb(c),
+                                      'lifecycle', to_jsonb(l), 'poll_state', to_jsonb(p)),
+                    c.delivery_state = 'native_reserved' and c.dispatch_claimed_at is null
+                      and c.last_status is null and c.last_status_rank = 0 and c.stored_at is null
+                      and c.machine_stored_at_ms is null and c.completed_at is null and c.result is null
+               from go_native_reservations r join commands c on c.id=r.command_id
+              cross join (quota_pair_lifecycle l join go_usage_poll_state p using(owner_id, provider, account))
+              where r.command_id=$1 and l.owner_id=$2 and l.provider='opencode' and l.account=$3",
+        )
+        .bind(anchor)
+        .bind(OWNER)
+        .bind(account)
+        .fetch_one(&pool)
+        .await
+    };
+    let before_upgrade = legacy_rows().await?;
+    assert_eq!(before_upgrade.0["reservation"], reservation_before);
+    assert!(before_upgrade.1);
+
+    let authority_and_pairs_empty = async || {
+        sqlx::query_scalar::<_, bool>(
+            "select not exists (select from go_native_owner_approvals)
+                and not exists (select from go_confirmed_source_pins)
+                and not exists (select from go_confirmed_source_edges)",
+        )
+        .fetch_one(&pool)
+        .await
+    };
+    let pair_schema = through(224);
+    pair_schema.run(&pool).await?;
+    assert_eq!(legacy_rows().await?, before_upgrade);
+    assert!(authority_and_pairs_empty().await?);
+    assert_eq!(
+        crate::db::schema_newer_than(&pool, &pair_schema).await?,
+        None
+    );
+
+    let intents_empty = async || {
+        sqlx::query_scalar::<_, bool>("select not exists (select from go_native_transfer_intents)")
+            .fetch_one(&pool)
+            .await
+    };
+    let intent_schema = through(225);
+    intent_schema.run(&pool).await?;
+    assert_eq!(legacy_rows().await?, before_upgrade);
+    assert!(authority_and_pairs_empty().await?);
+    assert!(intents_empty().await?);
+    assert_eq!(
+        crate::db::schema_newer_than(&pool, &pair_schema).await?,
+        Some(crate::db::SchemaNewer { from: 225, to: 224 })
+    );
+    assert!(matches!(
+        pair_schema.run(&pool).await,
+        Err(sqlx::migrate::MigrateError::VersionMissing(225))
+    ));
+    assert_eq!(
+        crate::db::schema_newer_than(&pool, &pair_schema).await?,
+        Some(crate::db::SchemaNewer { from: 225, to: 224 })
+    );
+    assert_eq!(legacy_rows().await?, before_upgrade);
+    assert!(authority_and_pairs_empty().await?);
+    assert!(intents_empty().await?);
     Ok(())
 }
 
