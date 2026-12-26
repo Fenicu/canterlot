@@ -1912,7 +1912,7 @@ mod legacy_go_suppression_tests {
     use std::{path::PathBuf, sync::Arc, time::Duration};
     use tokio::sync::{mpsc, watch};
 
-    type Call = (String, bool);
+    type Call = (String, bool, bool);
 
     struct SpySource {
         calls: mpsc::UnboundedSender<Call>,
@@ -1922,20 +1922,20 @@ mod legacy_go_suppression_tests {
     #[async_trait::async_trait]
     impl LimitsSource for SpySource {
         async fn poll(&self, provider: &str) -> Vec<LimitObservation> {
-            let _ = self.calls.send((provider.to_owned(), false));
+            let _ = self.calls.send((provider.to_owned(), false, false));
             Vec::new()
         }
 
         async fn poll_report(&self, provider: &str, idle: bool) -> LimitsFetch {
-            let _ = self.calls.send((provider.to_owned(), idle));
-            if provider == "claude" {
-                let _guard = self.gate.lock().await;
-            }
+            let _ = self.calls.send((provider.to_owned(), idle, false));
+            let _guard = self.gate.lock().await;
             LimitsFetch::default()
         }
 
         async fn poll_refresh(&self, provider: &str) -> LimitsFetch {
-            self.poll_report(provider, false).await
+            let _ = self.calls.send((provider.to_owned(), false, true));
+            let _guard = self.gate.lock().await;
+            LimitsFetch::default()
         }
     }
 
@@ -2263,6 +2263,198 @@ mod legacy_go_suppression_tests {
             "queued legacy opencode must be dropped when suppression arrives first"
         );
         stop(worker).await;
+    }
+
+    #[tokio::test]
+    async fn direct_poll_waits_for_legacy_drain() {
+        use canterlot_proto::{
+            limits::CAPABILITY_GO_LEGACY_SUPPRESSION_ACK_V1,
+            worker::v1::{GoLegacyDrain, GoUsagePollFailureCode},
+        };
+
+        let (start, mut started) = counted_start();
+        let mut caps = both_caps();
+        caps.push(CAPABILITY_GO_LEGACY_SUPPRESSION_ACK_V1.into());
+        let (mut worker, mut calls, gate, mut status) =
+            live_worker_with_start(caps, ReleaseMode::GoUsagePollSeam, Some(start)).await;
+        let hello = next_hello(&mut worker.hub).await;
+        assert!(
+            hello
+                .optional_capabilities
+                .iter()
+                .any(|cap| cap == CAPABILITY_GO_LEGACY_SUPPRESSION_ACK_V1)
+        );
+        send_status(&worker.hub, "legacy-a", false).await;
+        wait_status(&mut status, false).await;
+
+        let held = gate.lock().await;
+        send_poll(&worker.hub, "opencode", "legacy-a").await;
+        assert_eq!(next_call(&mut calls).await.0, "opencode");
+        for _ in 0..8 {
+            send_poll(&worker.hub, "opencode", "legacy-a").await;
+        }
+        worker
+            .hub
+            .send(ControlDown {
+                msg: Some(control_down::Msg::PollLimits(PollLimits {
+                    provider: "claude".into(),
+                    owner_refresh: true,
+                    account: "legacy-a".into(),
+                })),
+            })
+            .await;
+        assert_eq!(next_call(&mut calls).await, ("claude".into(), false, true));
+        let drain = GoLegacyDrain {
+            account: "legacy-a".into(),
+            connection_id: hello.connection_id.clone(),
+            request_id: uuid::Uuid::now_v7().to_string(),
+        };
+        worker
+            .hub
+            .send(ControlDown {
+                msg: Some(control_down::Msg::GoLegacyDrain(drain.clone())),
+            })
+            .await;
+        wait_status(&mut status, true).await;
+
+        let mut poll = GoUsagePoll {
+            account: "legacy-a".into(),
+            profile_id: "00000000-0000-4a00-8000-000000000005".into(),
+            binding_revision: "00000000-0000-4000-8000-000000000006".into(),
+            attempt: 7,
+            restore_generation: hello.restore_generation,
+            connection_id: hello.connection_id,
+        };
+        worker
+            .hub
+            .send(ControlDown {
+                msg: Some(control_down::Msg::GoUsagePoll(poll.clone())),
+            })
+            .await;
+        let busy = next_direct_result(&mut worker.hub).await;
+        assert_poll_reply(&poll, &busy);
+        assert_eq!(
+            busy.failure.expect("busy reply").code,
+            GoUsagePollFailureCode::Busy as i32
+        );
+        assert!(
+            started.try_recv().is_err(),
+            "direct source started before drain"
+        );
+
+        let sibling = GoUsagePoll {
+            account: "sibling".into(),
+            ..poll.clone()
+        };
+        worker
+            .hub
+            .send(ControlDown {
+                msg: Some(control_down::Msg::GoUsagePoll(sibling.clone())),
+            })
+            .await;
+        let reply = next_direct_result(&mut worker.hub).await;
+        assert_poll_reply(&sibling, &reply);
+        assert_eq!(
+            reply.failure.expect("fake direct result").code,
+            GoUsagePollFailureCode::Unavailable as i32
+        );
+        assert_eq!(
+            started.try_recv(),
+            Ok(()),
+            "the sibling starts before legacy drain completes"
+        );
+        drop(held);
+        let ack = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let support::Observed::Control(message) = worker.hub.event().await
+                    && let Some(control_up::Msg::GoLegacySuppressionAck(ack)) = message.msg
+                {
+                    break ack;
+                }
+            }
+        })
+        .await
+        .expect("ACK after legacy source completes");
+        assert_eq!(ack.request, Some(drain));
+        assert!(
+            calls.try_recv().is_err(),
+            "queued legacy refresh survived suppression"
+        );
+
+        worker
+            .hub
+            .send(ControlDown {
+                msg: Some(control_down::Msg::GoUsagePoll(poll.clone())),
+            })
+            .await;
+        poll.attempt += 1;
+        worker
+            .hub
+            .send(ControlDown {
+                msg: Some(control_down::Msg::GoUsagePoll(poll.clone())),
+            })
+            .await;
+        let completed = next_direct_result(&mut worker.hub).await;
+        assert_poll_reply(&poll, &completed);
+        assert_eq!(
+            completed.failure.expect("fake direct result").code,
+            GoUsagePollFailureCode::Unavailable as i32
+        );
+        assert_eq!(started.try_recv(), Ok(()), "one post-drain direct start");
+        assert!(
+            started.try_recv().is_err(),
+            "replayed rejected attempt reached the direct source"
+        );
+        stop(worker).await;
+    }
+
+    async fn next_direct_result(
+        hub: &mut support::ProtocolHub,
+    ) -> canterlot_proto::worker::v1::GoUsagePollResult {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let support::Observed::Control(message) = hub.event().await {
+                    match message.msg {
+                        Some(control_up::Msg::GoUsagePollResult(result)) => break result,
+                        Some(control_up::Msg::GoLegacySuppressionAck(_)) => {
+                            panic!("unexpected drain ACK before direct reply")
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        })
+        .await
+        .expect("direct reply must arrive")
+    }
+
+    fn assert_poll_reply(
+        poll: &GoUsagePoll,
+        result: &canterlot_proto::worker::v1::GoUsagePollResult,
+    ) {
+        assert_eq!(result.account, poll.account);
+        assert_eq!(result.profile_id, poll.profile_id);
+        assert_eq!(result.binding_revision, poll.binding_revision);
+        assert_eq!(result.attempt, poll.attempt);
+        assert_eq!(result.restore_generation, poll.restore_generation);
+        assert_eq!(result.connection_id, poll.connection_id);
+    }
+
+    #[test]
+    fn restart_marker_fences_only_the_recorded_legacy_account() {
+        use crate::session::{LEGACY_GO_IN_FLIGHT, LegacyGoUncertain};
+
+        let root = tempfile::tempdir().unwrap();
+        assert!(LegacyGoUncertain::load(root.path()).is_none());
+        let marker = root.path().join(LEGACY_GO_IN_FLIGHT);
+        std::fs::write(&marker, "legacy-a").unwrap();
+        let recovered = LegacyGoUncertain::load(root.path()).expect("interrupted legacy work");
+        assert!(recovered.concerns("legacy-a"));
+        assert!(!recovered.concerns("sibling"));
+        std::fs::write(&marker, "").unwrap();
+        let uncertain = LegacyGoUncertain::load(root.path()).expect("unreadable exposure scope");
+        assert!(uncertain.concerns("legacy-a"));
+        assert!(uncertain.concerns("sibling"));
     }
 
     #[tokio::test]

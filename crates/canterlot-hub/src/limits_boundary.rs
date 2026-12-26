@@ -502,6 +502,11 @@ pub(crate) async fn dispatch_poll_limits(
     direct_requested: bool,
 ) -> Result<crate::crunch::PollRequest, sqlx::Error> {
     use crate::crunch::PollRequest;
+    let account = if account.is_empty() {
+        canterlot_proto::limits::OWNER_ACCOUNT
+    } else {
+        account
+    };
     let Ok(permit) = channel.sender.try_reserve() else {
         return Ok(if direct_requested {
             PollRequest::Sent
@@ -511,7 +516,7 @@ pub(crate) async fn dispatch_poll_limits(
     };
     let Some(meta) = registry.reserve_poll_order(
         channel.machine_id,
-        channel.connection_id,
+        channel.incarnation,
         channel.report_generation,
         provider,
         account,
@@ -546,6 +551,7 @@ pub(crate) async fn dispatch_poll_limits(
         registry,
         channel.machine_id,
         channel.connection_id,
+        channel.incarnation,
         provider,
         account,
     )
@@ -553,7 +559,7 @@ pub(crate) async fn dispatch_poll_limits(
     if !allowed
         || !registry.poll_order_current(
             channel.machine_id,
-            channel.connection_id,
+            channel.incarnation,
             meta,
             provider,
             account,
@@ -576,7 +582,7 @@ pub(crate) async fn dispatch_poll_limits(
     };
     if !registry.send_reserved_poll(
         channel.machine_id,
-        channel.connection_id,
+        channel.incarnation,
         meta,
         provider,
         account,

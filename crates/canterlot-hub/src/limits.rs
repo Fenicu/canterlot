@@ -3013,6 +3013,7 @@ pub(crate) async fn legacy_queued_channel_allowed_in_tx(
     registry: &Registry,
     machine_id: Uuid,
     connection_id: Uuid,
+    incarnation: Uuid,
     provider: &str,
     account: &str,
 ) -> Result<bool, sqlx::Error> {
@@ -3020,7 +3021,8 @@ pub(crate) async fn legacy_queued_channel_allowed_in_tx(
     else {
         return Ok(false);
     };
-    if channel.availability != Availability::Available
+    if channel.incarnation != incarnation
+        || channel.availability != Availability::Available
         || !legacy_channel_structure_allowed(&channel, provider, account)
     {
         return Ok(false);
@@ -3053,6 +3055,25 @@ pub(crate) async fn legacy_queued_channel_allowed_in_tx(
     sqlx::query("set local lock_timeout = '20ms'")
         .execute(&mut *conn)
         .await?;
+    let Some(owner_id) =
+        sqlx::query_scalar("select owner_id from machines where id=$1 for no key update")
+            .bind(machine_id)
+            .fetch_optional(&mut *conn)
+            .await?
+    else {
+        return Ok(false);
+    };
+    if let Err(error) = crate::go_usage::lock_poll_pair_in_tx(&mut *conn, owner_id, account).await {
+        if error
+            .as_database_error()
+            .and_then(|error| error.code())
+            .as_deref()
+            == Some("55P03")
+        {
+            return Ok(false);
+        }
+        return Err(error);
+    }
     let suppressed_or_named: bool = match sqlx::query_scalar(
         "select exists(
            select 1 from machines m
@@ -3086,7 +3107,20 @@ pub(crate) async fn legacy_queued_channel_allowed_in_tx(
     else {
         return Ok(false);
     };
-    Ok(legacy_channel_structure_allowed(&fresh, provider, account))
+    if fresh.incarnation != incarnation
+        || !legacy_channel_structure_allowed(&fresh, provider, account)
+    {
+        return Ok(false);
+    }
+    let untracked = !fresh
+        .capabilities
+        .iter()
+        .any(|cap| cap == canterlot_proto::limits::CAPABILITY_GO_LEGACY_SUPPRESSION_ACK_V1);
+    crate::go_usage::legacy_drain::record_exposure_in_tx(
+        conn, owner_id, machine_id, account, untracked,
+    )
+    .await?;
+    Ok(true)
 }
 
 /// Снимает резерв опроса, если кадр так и не был передан потоку: отменённый

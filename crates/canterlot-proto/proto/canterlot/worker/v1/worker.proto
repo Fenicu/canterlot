@@ -173,6 +173,8 @@ message ControlUp {
     // журнал не пишется и после переподключения не повторяется. Сейчас
     // выключено: получатель отказывает такому сообщению без обработки.
     NativeGoCommandOutcome native_go_command_outcome = 32;
+    // Только при согласованной возможности go_legacy_suppression_ack_v1.
+    GoLegacySuppressionAck go_legacy_suppression_ack = 33;
   }
 }
 
@@ -524,6 +526,8 @@ message ControlDown {
     // Только при согласованной возможности `go_legacy_suppression_v1`: полный
     // снимок подтверждённых именованных пар OpenCode Go владельца машины.
     GoLegacySuppression go_legacy_suppression = 29;
+    // Только при согласованной возможности go_legacy_suppression_ack_v1.
+    GoLegacyDrain go_legacy_drain = 30;
   }
 }
 
@@ -2041,6 +2045,17 @@ message GoLegacySuppression {
   string account = 1;
   // true — пара подтверждена как именованная владельцем; старый опрос закрыт.
   bool suppressed = 2;
+}
+
+// Закрыть старый опрос одной пары OpenCode и дождаться его завершения.
+message GoLegacyDrain {
+  string account = 1;
+  string connection_id = 2;
+  string request_id = 3;
+}
+
+message GoLegacySuppressionAck {
+  GoLegacyDrain request = 1;
 }
 
 // Отдельный именованный опрос Go. Личность машины и владельца берётся из
