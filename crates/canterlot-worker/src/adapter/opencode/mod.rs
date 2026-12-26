@@ -2444,12 +2444,14 @@ impl OpenCodeAdapter {
                 native_go::prepare_instruction_file(self.exec_dir.clone(), instructions.clone())
                     .await
                     .map_err(AdapterError::StartFailed)?;
+            let mut value: Value = serde_json::from_str(&content)
+                .map_err(|_| AdapterError::StartFailed("instructions_failed"))?;
+            let object = value
+                .as_object_mut()
+                .ok_or(AdapterError::StartFailed("instructions_failed"))?;
+            // Автосжатие может вызвать модель без разрешения воркера на мутацию.
+            object.insert("compaction".into(), json!({"auto": false}));
             if let Some(path) = instruction_file {
-                let mut value: Value = serde_json::from_str(&content)
-                    .map_err(|_| AdapterError::StartFailed("instructions_failed"))?;
-                let object = value
-                    .as_object_mut()
-                    .ok_or(AdapterError::StartFailed("instructions_failed"))?;
                 let mut list = object
                     .get("instructions")
                     .and_then(Value::as_array)
@@ -2457,8 +2459,8 @@ impl OpenCodeAdapter {
                     .unwrap_or_default();
                 list.push(Value::String(path.to_string_lossy().into_owned()));
                 object.insert("instructions".into(), Value::Array(list));
-                content = value.to_string();
             }
+            content = value.to_string();
         }
         env.push(("OPENCODE_CONFIG_CONTENT".into(), content.into()));
         Ok((env, password))
