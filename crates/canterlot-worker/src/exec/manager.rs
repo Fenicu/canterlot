@@ -3333,6 +3333,25 @@ impl Actor {
         let terminal = vec![(ack.command_id.clone(), ack.dispatch_attempt)];
         let fact = match ack.result.as_str() {
             "generation_mismatch" | "execution_stopped" | "execution_closed" => {
+                if let Ok(id) = Uuid::parse_str(&ack.command_id) {
+                    let key = (id, ack.dispatch_attempt);
+                    if self.handed.contains(&key) {
+                        let command_id = ack.command_id.clone();
+                        let ordinary_delivery = self
+                            .shared
+                            .store
+                            .call(move |slot| {
+                                Ok(open(slot)?.inbox_command(&command_id, key.1)?.is_some_and(
+                                    |command| matches!(command.kind, Some(Kind::DeliverInput(_))),
+                                ))
+                            })
+                            .await?;
+                        // Обычная доставка получает этот ответ только до приёма в очередь.
+                        if ordinary_delivery {
+                            self.handed.remove(&key);
+                        }
+                    }
+                }
                 Body::DispatchDeferred(InputDispatchDeferred {
                     command_id: ack.command_id,
                     dispatch_attempt: ack.dispatch_attempt,
