@@ -27,7 +27,9 @@ async fn conversations(
     State(s): State<AppState>,
     o: Owner,
 ) -> Result<Json<Snapshot<ListSnapshot>>, ApiError> {
-    Ok(Json(snapshot::conversations(&s.pool, o.owner_id).await?))
+    Ok(Json(
+        snapshot::conversations_with_limits(&s.pool, o.owner_id, &s.limits).await?,
+    ))
 }
 #[utoipa::path(get,path="/api/v1/snapshot/machines",tag="snapshots",responses((status=200,description="Снимок машин и граница журнала",body=Snapshot<MachinesSnapshot>)))]
 async fn machines(

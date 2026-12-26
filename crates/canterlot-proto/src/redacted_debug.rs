@@ -1398,3 +1398,42 @@ impl fmt::Debug for crate::worker::v1::McpConfigRequest {
             .finish()
     }
 }
+
+impl fmt::Debug for crate::worker::v1::GoNativeInputProbe {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GoNativeInputProbe")
+            .field("dispatch_attempt", &self.dispatch_attempt)
+            .field("execution_generation", &self.execution_generation)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for crate::worker::v1::GoNativeInputReadinessReply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GoNativeInputReadinessReply")
+            .field("correlation_present", &self.correlation.is_some())
+            .field("status", &self.status)
+            .field("offer_present", &!self.offer_id.is_empty())
+            .finish()
+    }
+}
+
+impl fmt::Debug for crate::worker::v1::GoNativeInputDelivery {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GoNativeInputDelivery")
+            .field("correlation_present", &self.correlation.is_some())
+            .field("offer_present", &!self.offer_id.is_empty())
+            .field("command_present", &self.command.is_some())
+            .finish()
+    }
+}
+
+impl fmt::Debug for crate::worker::ipc::GoNativeInputDelivery {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GoNativeInputDelivery")
+            .field("correlation_present", &self.correlation.is_some())
+            .field("offer_present", &!self.offer_id.is_empty())
+            .field("delivery_present", &self.delivery.is_some())
+            .finish()
+    }
+}

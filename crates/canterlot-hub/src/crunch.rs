@@ -1618,7 +1618,16 @@ pub async fn release_relabelled_in_tx(
         let had_hold = queue.hold_reasons.0.len() != before;
         // Обычная пауза лимита без «кранча» тоже принадлежит прежней записи.
         let pauses_before = queue.pause_reasons.0.len();
+        let protected = crate::quota_lifecycle::manual_pi_pause_keys_in_tx(
+            &mut *conn,
+            id,
+            &queue.pause_reasons.0,
+        )
+        .await?;
         queue.pause_reasons.0.retain(|pause| {
+            if crate::quota_lifecycle::is_manual_pi_pause(pause, &protected) {
+                return true;
+            }
             !matches!(pause, PauseReason::LimitReached { provider: p, account: a, .. }
                 if a == old_account && p.as_deref().is_none_or(|p| p == provider))
         });
@@ -2068,7 +2077,16 @@ async fn reconcile_queue_with_snapshot_in_tx(
                 QuotaIdentity::Conflict { .. } => true,
             }
         });
+        let protected = crate::quota_lifecycle::manual_pi_pause_keys_in_tx(
+            &mut *conn,
+            conversation_id,
+            &queue.pause_reasons.0,
+        )
+        .await?;
         queue.pause_reasons.0.retain(|pause| {
+            if crate::quota_lifecycle::is_manual_pi_pause(pause, &protected) {
+                return true;
+            }
             let PauseReason::LimitReached {
                 provider,
                 account,
@@ -7102,18 +7120,29 @@ async fn resume_at_reset_in_tx(
             .bind(id)
             .fetch_optional(&mut *conn)
             .await?;
+    let protected = crate::quota_lifecycle::manual_pi_pause_keys_in_tx(
+        &mut *conn,
+        id,
+        pauses.as_ref().map_or(&[], |pauses| pauses.0.as_slice()),
+    )
+    .await?;
     let pause_before = pauses.and_then(|p| {
-        p.0.into_iter().find(|reason| match reason {
-            PauseReason::LimitReached {
-                provider: Some(provider),
-                window: Some(window),
-                ..
-            } => {
-                window_from_wire(window).is_some()
-                    && (limits::known_provider(provider)
-                        || subscription_registry::by_id(provider).is_some())
+        p.0.into_iter().find(|reason| {
+            if crate::quota_lifecycle::is_manual_pi_pause(reason, &protected) {
+                return false;
             }
-            _ => false,
+            match reason {
+                PauseReason::LimitReached {
+                    provider: Some(provider),
+                    window: Some(window),
+                    ..
+                } => {
+                    window_from_wire(window).is_some()
+                        && (limits::known_provider(provider)
+                            || subscription_registry::by_id(provider).is_some())
+                }
+                _ => false,
+            }
         })
     });
     let Some(pause_reason) = pause_before else {
@@ -7256,6 +7285,15 @@ async fn resume_at_reset_in_tx(
     else {
         return Err(CrunchError::InvalidState);
     };
+    let protected = crate::quota_lifecycle::manual_pi_pause_keys_in_tx(
+        &mut *conn,
+        id,
+        std::slice::from_ref(&pause_reason),
+    )
+    .await?;
+    if crate::quota_lifecycle::is_manual_pi_pause(&pause_reason, &protected) {
+        return Err(CrunchError::InvalidState);
+    }
     if expected_subscription.is_some()
         || expected_legacy_model.is_some()
         || expected_outside_model.is_some()

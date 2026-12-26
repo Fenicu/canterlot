@@ -70,14 +70,14 @@ pub(crate) enum Msg {
     Replay(u64),
     AttachmentProgress {
         key: (Uuid, u32),
-        native_connection: Option<Uuid>,
+        native_link: Option<super::NativeDispatch>,
         attachment_id: String,
         result: Result<(), FetchError>,
         retryable: bool,
     },
     FetchFinished {
         key: (Uuid, u32),
-        native_connection: Option<Uuid>,
+        native_link: Option<super::NativeDispatch>,
         files: Result<Vec<LocalFile>, FetchError>,
     },
     MediaFinished {
@@ -376,12 +376,13 @@ pub(super) fn spawn_actor(shared: &Arc<Shared>, id: Uuid, start: Start) {
         .get(&id)
         .map_or(0, |info| info.generation);
     let (sender, receiver) = mpsc::unbounded_channel();
+    let mut actor = Actor::new(shared.clone(), id, generation, receiver);
+    actor.registration = Some(sender.downgrade());
     shared
         .actors
         .lock()
         .expect("actors lock")
         .insert(id, sender);
-    let actor = Actor::new(shared.clone(), id, generation, receiver);
     let task = tokio::spawn(actor.run(start));
     shared.track_task(task);
 }
@@ -1390,7 +1391,7 @@ async fn reject_native_before_write(
             let store = open(slot)?;
             let owns_start = actor_start && store.owns_reserved_native_start(&command);
             let unissued = owns_start && store.native_start_preparation_only(&command);
-            if !dispatch.is_live()
+            if !dispatch.permits_receipt(store, &command)
                 || !store.native_dispatch_allowed(&command, dispatch.admission)?
                 || (!proven_unwritten
                     && !unissued
@@ -1707,6 +1708,19 @@ pub(super) async fn answer_without_execution(
         return answer_native_start_without_actor(shared, command).await;
     }
     let id = Uuid::parse_str(&command.execution_id).ok();
+    if let Some(id) = id
+        && matches!(command.kind, Some(Kind::StopExecution(_)))
+    {
+        let stop = command.clone();
+        let states = shared
+            .store
+            .call(move |slot| Ok(open(slot)?.stop_unowned_native_start(id, &stop)?))
+            .await?;
+        if let Some(states) = states {
+            shared.remember_cj_states(states);
+            return Ok(());
+        }
+    }
     let known = match id {
         Some(id) => known_generation(shared, id).await?,
         None => None,
@@ -2016,6 +2030,8 @@ pub(super) struct Actor {
     native_fetch_dispatch: HashMap<(Uuid, u32), super::NativeDispatch>,
     native_received: HashSet<(Uuid, u32)>,
     native_unwritten: HashSet<(Uuid, u32)>,
+    registration: Option<mpsc::WeakUnboundedSender<Msg>>,
+    retry_unprepared_native: bool,
     native_start_aborted: bool,
     native_stops_sent: HashSet<(Uuid, u32)>,
 }
@@ -2077,6 +2093,8 @@ impl Actor {
             native_fetch_dispatch: HashMap::new(),
             native_received: HashSet::new(),
             native_unwritten: HashSet::new(),
+            registration: None,
+            retry_unprepared_native: false,
             native_start_aborted: false,
             native_stops_sent: HashSet::new(),
         }
@@ -2090,6 +2108,12 @@ impl Actor {
         }
         if let Err(error) = &result {
             tracing::warn!(execution_id = %self.id, error_kind = ?std::mem::discriminant(error), "execution actor stopped");
+        }
+        if self.retry_unprepared_native {
+            if let Err(error) = self.retry_unprepared_start().await {
+                tracing::warn!(execution_id = %self.id, error = %error, "could not retry unprepared native start");
+            }
+            return;
         }
         let id = self.id;
         if result.is_err()
@@ -2142,6 +2166,71 @@ impl Actor {
         }
     }
 
+    async fn retry_unprepared_start(&mut self) -> Result<(), ExecError> {
+        let _route = self.shared.route_lock.lock().await;
+        self.rx.close();
+        // Закрытый приёмник принадлежит старому актору. Если регистрация
+        // уже сменилась, сохраняем и нового актора, и его снимок.
+        {
+            let mut actors = self.shared.actors.lock().expect("actors lock");
+            if actors.get(&self.id).is_none_or(|sender| {
+                self.registration
+                    .as_ref()
+                    .and_then(mpsc::WeakUnboundedSender::upgrade)
+                    .is_some_and(|registration| sender.same_channel(&registration))
+            }) {
+                actors.remove(&self.id);
+                let mut infos = self.shared.infos.lock().expect("infos lock");
+                if infos.get(&self.id).is_some_and(|info| {
+                    info.generation == self.generation && info.state == "starting" && !info.attached
+                }) {
+                    infos.remove(&self.id);
+                }
+            }
+        }
+        if *self.shutdown.borrow() {
+            return Ok(());
+        }
+        // Пока старый актор выходил, маршрут мог уже записать новую выдачу
+        // или Stop и поставить их в его очередь. Источник истины — inbox.
+        let execution = self.id.to_string();
+        let commands = self
+            .shared
+            .store
+            .call(move |slot| {
+                Ok(open(slot)?
+                    .stored_commands()?
+                    .into_iter()
+                    .filter(|command| command.execution_id == execution)
+                    .collect::<Vec<_>>())
+            })
+            .await?;
+        for stop in commands
+            .iter()
+            .filter(|command| matches!(command.kind, Some(Kind::StopExecution(_))))
+        {
+            let actor = self
+                .shared
+                .actors
+                .lock()
+                .expect("actors lock")
+                .get(&self.id)
+                .cloned();
+            if actor.is_none_or(|sender| sender.send(Msg::Command(stop.clone())).is_err()) {
+                answer_without_execution(&self.shared, stop).await?;
+            }
+        }
+        for command in commands {
+            if canterlot_proto::go_native_execution::is_native_command(&command)
+                && let Some(Msg::NativeCommand(command, dispatch)) =
+                    self.shared.execution_replay_message(command)
+            {
+                self.shared.route_native(command, dispatch).await?;
+            }
+        }
+        Ok(())
+    }
+
     async fn retire_commands(&mut self) {
         self.rx.close();
         let mut rest: VecDeque<Msg> = self.waiting.drain(..).map(Msg::Command).collect();
@@ -2167,7 +2256,17 @@ impl Actor {
             };
             let command = match message {
                 Msg::Command(command) => command,
-                Msg::NativeCommand(command, dispatch) if dispatch.is_live() => command,
+                Msg::NativeCommand(command, dispatch) => {
+                    if !self
+                        .shared
+                        .native_receipt_current(&command, &dispatch)
+                        .await
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    command
+                }
                 _ => continue,
             };
             let _ = answer_without_execution(&self.shared, &command).await;
@@ -2413,9 +2512,28 @@ impl Actor {
             self.cancel_start().await?;
             return Ok(false);
         }
+        #[cfg(test)]
+        if native.is_some() {
+            let barrier = self.shared.native_receipt_barrier.lock().unwrap().take();
+            if let Some((reached, resume)) = barrier {
+                let _ = reached.send(());
+                let _ = resume.await;
+            }
+        }
+        if let Some(native) = &native
+            && !self
+                .shared
+                .native_receipt_current(&command, &native.dispatch)
+                .await?
+        {
+            self.retry_unprepared_native = true;
+            return Ok(false);
+        }
         let data_dir = self.shared.data_dir().await?.clone();
         if let Err(rejection) = super::storage_preflight(&data_dir) {
-            return self.spawn_failed(&command, false, rejection.reason()).await;
+            return self
+                .preparation_failed(&command, native.as_ref(), rejection.reason())
+                .await;
         }
         // Продолжать можно только записанную беседу этого рабочего каталога: хаб
         // присылает идентификатор, а не путь, и файл ищется в каталоге проекта CLI.
@@ -2511,7 +2629,9 @@ impl Actor {
                 } else {
                     "supervisor_start_failed"
                 };
-                return self.spawn_failed(&command, false, reason).await;
+                return self
+                    .preparation_failed(&command, native.as_ref(), reason)
+                    .await;
             }
         };
         #[cfg(test)]
@@ -2566,7 +2686,7 @@ impl Actor {
                     if !stops.is_empty() {
                         return Ok((false, stops));
                     }
-                    if !dispatch.is_live()
+                    if !dispatch.permits_receipt(store, &checked_start)
                         || !store
                             .reserve_native_start_preparation(&checked_start, dispatch.admission)?
                     {
@@ -2586,11 +2706,7 @@ impl Actor {
             return Ok(false);
         }
         if !owned {
-            self.shared
-                .infos
-                .lock()
-                .expect("infos lock")
-                .remove(&self.id);
+            self.retry_unprepared_native = true;
             return Ok(false);
         }
         // Сопровождение идёт из того же бинарника, что воркер; детям для аренды отдаётся
@@ -2765,6 +2881,20 @@ impl Actor {
         Ok(())
     }
 
+    async fn preparation_failed(
+        &mut self,
+        command: &Command,
+        native: Option<&NativeSpawn>,
+        reason: &str,
+    ) -> Result<bool, ExecError> {
+        if let Some(native) = native {
+            reject_pending_native(&self.shared, command, &native.dispatch, reason).await?;
+            self.retry_unprepared_native = true;
+            return Ok(false);
+        }
+        self.spawn_failed(command, false, reason).await
+    }
+
     async fn spawn_failed(
         &mut self,
         command: &Command,
@@ -2813,59 +2943,44 @@ impl Actor {
             record.released_reason = "start_cancelled".into();
         })
         .await?;
-        let mut terminal: Vec<(String, u32)> = self
-            .start_command
-            .iter()
-            .map(|command| (command.command_id.clone(), command.dispatch_attempt))
-            .collect();
-        let native = self.native_binding.is_some();
         let generation = self.generation;
-        self.pending.retain(|message| {
-            if let Msg::Command(command) = message
-                && matches!(command.kind, Some(Kind::StopExecution(_)))
-                && (!native || command.execution_generation == generation)
-            {
-                terminal.push((command.command_id.clone(), command.dispatch_attempt));
-                return false;
-            }
-            true
-        });
-        if native {
-            let execution = self.id.to_string();
-            let starts = self
+        if self.native_binding.is_some() {
+            let execution = self.id;
+            let states = self
                 .shared
                 .store
-                .call(move |slot| {
-                    Ok(open(slot)?
-                        .stored_commands()?
-                        .into_iter()
-                        .filter(|command| {
-                            command.execution_id == execution
-                                && command.execution_generation == generation
-                                && matches!(command.kind, Some(Kind::GoNativeStart(_)))
-                        })
-                        .map(|command| (command.command_id, command.dispatch_attempt))
-                        .collect::<Vec<_>>())
-                })
+                .call(move |slot| Ok(open(slot)?.cancel_native_start(execution, generation)?))
                 .await?;
-            terminal.extend(starts);
+            self.shared.remember_cj_states(states);
+            self.pending.retain(|message| {
+                !matches!(message, Msg::Command(command)
+                    if matches!(command.kind, Some(Kind::StopExecution(_)))
+                        && command.execution_generation == generation)
+            });
+        } else {
+            let mut terminal: Vec<_> = self.start_command.iter().flat_map(terminal_self).collect();
+            self.pending.retain(|message| {
+                if let Msg::Command(command) = message
+                    && matches!(command.kind, Some(Kind::StopExecution(_)))
+                {
+                    terminal.push((command.command_id.clone(), command.dispatch_attempt));
+                    return false;
+                }
+                true
+            });
+            self.shared
+                .cj(
+                    vec![Body::ExecutionState(ExecutionState {
+                        execution_id: self.id.to_string(),
+                        generation,
+                        state: "stopped".into(),
+                        outcome: "start_cancelled".into(),
+                        ..Default::default()
+                    })],
+                    terminal,
+                )
+                .await?;
         }
-        self.shared
-            .cj(
-                vec![Body::ExecutionState(ExecutionState {
-                    execution_id: self.id.to_string(),
-                    generation: self.generation,
-                    state: "stopped".into(),
-                    outcome: "start_cancelled".into(),
-                    native_conversation_id: String::new(),
-                    fresh_fork: false,
-                    canonical_workdir: String::new(),
-                    canonical_source: String::new(),
-                    interrupted_git: None,
-                })],
-                terminal,
-            )
-            .await?;
         self.shared.with_info(self.id, |info| {
             info.state = "stopped".into();
             info.outcome = "start_cancelled".into();
@@ -3331,12 +3446,12 @@ impl Actor {
             }
             Msg::AttachmentProgress {
                 key,
-                native_connection,
+                native_link,
                 attachment_id,
                 result,
                 retryable,
             } => {
-                if !self.fetch_authority_current(key, native_connection) {
+                if !self.fetch_authority_current(key, native_link) {
                     return Ok(());
                 }
                 let discarded = self.discard_inactive_fetch(key).await?;
@@ -3376,7 +3491,7 @@ impl Actor {
                             .store
                             .call(move |slot| {
                                 let store = open(slot)?;
-                                if dispatch.is_live()
+                                if dispatch.permits_receipt(store, &command)
                                     && store
                                         .native_dispatch_allowed(&command, dispatch.admission)?
                                 {
@@ -3431,9 +3546,9 @@ impl Actor {
             Msg::FetchFinished {
                 key,
                 files,
-                native_connection,
+                native_link,
             } => {
-                if !self.fetch_authority_current(key, native_connection)
+                if !self.fetch_authority_current(key, native_link)
                     || self.discard_inactive_fetch(key).await?
                 {
                     return Ok(());
@@ -3450,7 +3565,7 @@ impl Actor {
                 if self
                     .native_fetch_dispatch
                     .get(&key)
-                    .is_some_and(|dispatch| !dispatch.is_live())
+                    .is_some_and(|dispatch| !dispatch.permits(&fetch.command))
                 {
                     self.native_fetch_dispatch.remove(&key);
                     return Ok(());
@@ -3657,20 +3772,39 @@ impl Actor {
 
     async fn on_cli_started(&mut self, started: CliStarted) -> Result<(), ExecError> {
         let first = !self.cli_started;
-        self.cli_started = true;
         let (pid, ticks) = (started.pid, started.start_ticks);
+        if self.native_binding.is_some() && !first && (pid == 0 || ticks == 0) {
+            return Ok(());
+        }
+        self.cli_started = true;
         ownership_update(&self.shared, self.id, move |record| {
             record.cli_pid = pid;
             record.cli_start_ticks = ticks;
         })
         .await?;
+        #[cfg(feature = "test-seams")]
+        if self.native_binding.is_some() {
+            let checkpoint = self
+                .shared
+                .native_cli_identity_checkpoint
+                .lock()
+                .unwrap()
+                .take();
+            if let Some(reached) = checkpoint {
+                let _ = reached.send(());
+                if !*self.shutdown.borrow() {
+                    let _ = self.shutdown.changed().await;
+                }
+                return Ok(());
+            }
+        }
         self.shared.with_info(self.id, |info| {
             if info.state == "starting" {
                 info.state = "running".into();
             }
         });
         self.mark_start_terminal().await?;
-        if first && self.native_binding.is_some() {
+        if self.native_binding.is_some() {
             let execution = self.id;
             let id = execution.to_string();
             let generation = self.generation;
@@ -3680,6 +3814,9 @@ impl Actor {
                 .call(move |slot| {
                     let store = open(slot)?;
                     store.settle_native_owner_start(execution, generation)?;
+                    if !first {
+                        return Ok(Vec::new());
+                    }
                     Ok(store
                         .stored_commands()?
                         .into_iter()
@@ -3908,7 +4045,7 @@ impl Actor {
             return Ok(false);
         }
         let checked = self.shared.verify_native_profile(command).await?;
-        if !dispatch.is_live() {
+        if !dispatch.permits(command) {
             return Ok(false);
         }
         if let Err(error) = checked {
@@ -3926,11 +4063,18 @@ impl Actor {
         command: Command,
         dispatch: super::NativeDispatch,
     ) -> Result<(), ExecError> {
-        if !dispatch.is_live() || !self.native_stops_sent.is_empty() {
+        if !dispatch.permits(&command) || !self.native_stops_sent.is_empty() {
             return Ok(());
         }
         if self.finished || self.journal_closed {
-            return answer_without_execution(&self.shared, &command).await;
+            if self
+                .shared
+                .native_receipt_current(&command, &dispatch)
+                .await?
+            {
+                return answer_without_execution(&self.shared, &command).await;
+            }
+            return Ok(());
         }
         let key = native_key(&command)?;
         // Сопровождение уже приняло этот ввод. Ждём итог SJ даже после потери
@@ -3939,6 +4083,9 @@ impl Actor {
             || self.link.is_none()
             || !self.check_native_dispatch(&command, &dispatch).await?
         {
+            return Ok(());
+        }
+        if self.cli_started && matches!(command.kind, Some(Kind::GoNativeStart(_))) {
             return Ok(());
         }
         if let Some((frame, epoch)) = self.native_frames.get(&key).cloned() {
@@ -3979,9 +4126,6 @@ impl Actor {
                     return self
                         .reject_native_before_write(&command, &dispatch, "execution_closed")
                         .await;
-                }
-                if self.cli_started && dispatch.is_live() {
-                    return self.shared.cj(vec![], terminal_self(&command)).await;
                 }
                 let Some(start) = operation.start else {
                     return Ok(());
@@ -4114,12 +4258,12 @@ impl Actor {
             return Ok(());
         }
         if let Some(previous) = self.native_fetch_dispatch.get(&key) {
-            if previous.is_live() && previous.connection_id == dispatch.connection_id {
+            if previous.permits(&command) && previous.same_link(&dispatch) {
                 return Ok(());
             }
             self.cancel_fetch(key).await;
         }
-        if !dispatch.is_live() {
+        if !dispatch.permits(&command) {
             return Ok(());
         }
         self.native_fetch_dispatch.insert(key, dispatch);
@@ -4172,7 +4316,7 @@ impl Actor {
         key: (Uuid, u32),
         msg: down::Msg,
     ) -> Result<bool, ExecError> {
-        if !dispatch.is_live() || self.link.is_none() {
+        if !dispatch.permits(command) || self.link.is_none() {
             return Ok(false);
         }
         let start = matches!(msg, down::Msg::GoNativeStart(_));
@@ -4192,7 +4336,7 @@ impl Actor {
                         return Ok((None, stops));
                     }
                 }
-                if !authority.is_live() {
+                if !authority.permits_receipt(store, &checked) {
                     return Ok((None, Vec::new()));
                 }
                 Ok((
@@ -4229,20 +4373,25 @@ impl Actor {
         if !start && !self.check_native_dispatch(command, dispatch).await? {
             return Ok(false);
         }
+        let current = self.shared.native_receipt_current(command, dispatch).await;
         let mut polled = false;
-        let sent = tokio::select! {
-            biased;
-            () = dispatch.live.cancelled() => false,
-            sent = async {
-                if !dispatch.is_live() {
-                    return false;
-                }
-                polled = true;
-                self.native_unwritten.remove(&key);
-                self.native_frames.insert(key, (msg.clone(), None));
-                self.handed.insert(key);
-                self.send(msg).await
-            } => sent,
+        let sent = if matches!(current, Ok(true)) {
+            tokio::select! {
+                biased;
+                () = dispatch.live.cancelled() => false,
+                sent = async {
+                    if !dispatch.permits(command) {
+                        return false;
+                    }
+                    polled = true;
+                    self.native_unwritten.remove(&key);
+                    self.native_frames.insert(key, (msg.clone(), None));
+                    self.handed.insert(key);
+                    self.send(msg).await
+                } => sent,
+            }
+        } else {
+            false
         };
         if !polled {
             if let Some(proof) = unwritten_start {
@@ -4255,7 +4404,7 @@ impl Actor {
                     self.native_unwritten.insert(key);
                 }
             }
-            return Ok(false);
+            return current.map(|_| false);
         }
         if sent {
             if let Some((_, epoch)) = self.native_frames.get_mut(&key) {
@@ -4797,9 +4946,9 @@ impl Actor {
                 .get(&native_key(&command)?)
                 .cloned()
             else {
-                return self.reject_native(&command).await;
+                return Ok(());
             };
-            if !dispatch.is_live() {
+            if !dispatch.permits(&command) {
                 return Ok(());
             }
             Some(dispatch)
@@ -4882,7 +5031,7 @@ impl Actor {
             .call(move |slot| Ok(open(slot)?.attachment_delivery_allowed(&stored)?))
             .await?;
         if let Some(dispatch) = &native_dispatch {
-            if !dispatch.is_live() || self.shared.attachment_source.borrow().is_none() {
+            if !dispatch.permits(&command) || self.shared.attachment_source.borrow().is_none() {
                 return Ok(());
             }
             if !allowed {
@@ -4918,7 +5067,7 @@ impl Actor {
                 .native_fetch_dispatch
                 .remove(&(id, command.dispatch_attempt))
             else {
-                return self.reject_native(&command).await;
+                return Ok(());
             };
             return self.send_native_deliver(command, files, dispatch).await;
         }
@@ -5055,7 +5204,7 @@ impl Actor {
         );
         let store = self.attachments.as_ref().expect("attachment store").clone();
         let dispatch = self.native_fetch_dispatch.get(&key);
-        let native_connection = dispatch.map(|dispatch| dispatch.connection_id);
+        let native_link = dispatch.cloned();
         let (pinned_source, source) = if dispatch.is_some() {
             let current = self.shared.attachment_source.borrow().clone();
             let (sender, receiver) = watch::channel(current);
@@ -5090,6 +5239,7 @@ impl Actor {
             let _pinned_source = pinned_source;
             let mut tasks = tokio::task::JoinSet::new();
             for (position, reference) in refs.into_iter().enumerate() {
+                let native_link = native_link.clone();
                 let (store, source, policy, cancel, sender) = (
                     store.clone(),
                     source.clone(),
@@ -5102,7 +5252,7 @@ impl Actor {
                     let report = |error, retryable| {
                         let _ = sender.send(Msg::AttachmentProgress {
                             key,
-                            native_connection,
+                            native_link: native_link.clone(),
                             attachment_id: attachment_id.clone(),
                             result: Err(error),
                             retryable,
@@ -5116,7 +5266,7 @@ impl Actor {
                     }
                     let message = Msg::AttachmentProgress {
                         key,
-                        native_connection,
+                        native_link,
                         attachment_id,
                         result: result.as_ref().map(|_| ()).map_err(|e| *e),
                         retryable: false,
@@ -5165,7 +5315,7 @@ impl Actor {
             let _ = sender.send(Msg::FetchFinished {
                 key,
                 files: result,
-                native_connection,
+                native_link,
             });
         });
         self.fetching.insert(
@@ -5180,12 +5330,14 @@ impl Actor {
         );
     }
 
-    fn fetch_authority_current(&self, key: (Uuid, u32), native_connection: Option<Uuid>) -> bool {
-        match (self.native_fetch_dispatch.get(&key), native_connection) {
+    fn fetch_authority_current(
+        &self,
+        key: (Uuid, u32),
+        native_link: Option<super::NativeDispatch>,
+    ) -> bool {
+        match (self.native_fetch_dispatch.get(&key), native_link) {
             (None, None) => true,
-            (Some(dispatch), Some(connection)) => {
-                dispatch.is_live() && dispatch.connection_id == connection
-            }
+            (Some(dispatch), Some(link)) => dispatch.is_live() && dispatch.same_link(&link),
             _ => false,
         }
     }
@@ -6252,7 +6404,7 @@ mod tests {
         actor
             .on_msg(Msg::FetchFinished {
                 key: (cid, 1),
-                native_connection: None,
+                native_link: None,
                 files: Err(FetchError::NotFound),
             })
             .await
@@ -9128,6 +9280,122 @@ mod tests {
         }
     }
 
+    async fn explicitly_reissue_native(
+        thread: &StoreThread,
+        dispatch: &super::super::NativeDispatch,
+        command: &Command,
+    ) {
+        let issued = command.clone();
+        let authority = dispatch.clone();
+        thread
+            .client()
+            .call(move |slot| {
+                assert_eq!(
+                    authority.admit(open(slot)?, &issued, true)?,
+                    crate::store::Accept::Duplicate
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(dispatch.permits(command));
+    }
+
+    #[tokio::test]
+    async fn g2_396_actor_replay_cannot_authorize_pending_or_ambiguous_compact() {
+        use canterlot_proto::worker::v1::{CompactSession, GoNativeCompact};
+
+        let (_root, thread, manager, _relay) = catalog_environment().await;
+        let mut compact = native_route_command(&Uuid::now_v7().to_string(), Uuid::now_v7(), 1);
+        let Some(Kind::GoNativeStart(start)) = compact.kind.take() else {
+            unreachable!()
+        };
+        let binding = start.binding.unwrap();
+        let generation = binding.restore_generation.parse().unwrap();
+        compact.kind = Some(Kind::GoNativeCompact(GoNativeCompact {
+            binding: Some(binding),
+            compact: Some(CompactSession {}),
+        }));
+        let command = compact.clone();
+        let (admission, pending) = thread
+            .client()
+            .call(move |slot| {
+                let store = open(slot)?;
+                store.set_restore_generation(generation)?;
+                let admission = store
+                    .activate_native_go_local_opt_in(
+                        crate::store::NativeGoLocalOptInAuthorized::for_test(),
+                    )?
+                    .admission()
+                    .unwrap();
+                assert!(matches!(
+                    store.accept_native_command_authorized(&command, admission, false)?,
+                    crate::store::Accept::Stored { .. }
+                ));
+                Ok((
+                    admission,
+                    store.inbox_command(&command.command_id, 1)?.unwrap(),
+                ))
+            })
+            .await
+            .unwrap();
+        let connection = Uuid::now_v7();
+        let original = manager.native_hub_link(connection, Some(admission));
+        let ordinary_pending = manager
+            .shared
+            .execution_replay_message(pending.clone())
+            .is_some();
+        let original_dispatch = original.dispatch.as_ref().unwrap();
+        explicitly_reissue_native(&thread, original_dispatch, &compact).await;
+        assert!(
+            manager
+                .shared
+                .execution_replay_message(pending.clone())
+                .is_some()
+        );
+        let command = compact.clone();
+        thread
+            .client()
+            .call(move |slot| {
+                assert!(matches!(
+                    open(slot)?.reserve_native_handoff(&command, admission)?,
+                    Some(crate::store::NativeHandoffReservation::New)
+                ));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let replacement = manager.native_hub_link(connection, Some(admission));
+        let ambiguous_pending = manager
+            .shared
+            .execution_replay_message(pending.clone())
+            .is_some();
+        assert!(!original_dispatch.permits(&compact));
+        let current = replacement.dispatch.as_ref().unwrap();
+        explicitly_reissue_native(&thread, current, &compact).await;
+        drop(original);
+        assert!(current.permits(&compact));
+        assert!(manager.shared.execution_replay_message(pending).is_some());
+        let command = compact.clone();
+        let remaining = thread
+            .client()
+            .call(move |slot| {
+                let store = open(slot)?;
+                assert!(
+                    store.native_handoff_reserved(&command.command_id, command.dispatch_attempt)
+                );
+                Ok(store.inbox_command(&command.command_id, command.dispatch_attempt)?)
+            })
+            .await
+            .unwrap();
+        drop(replacement);
+        manager.shutdown().await;
+        thread.close().await.unwrap();
+
+        assert_eq!(remaining, Some(compact));
+        assert_eq!((ordinary_pending, ambiguous_pending), (false, false));
+    }
+
     #[tokio::test]
     async fn g2_313_startup_settles_spawning_and_leaves_other_native_starts_for_handshake() {
         use crate::store::NativeGoLocalOptInAuthorized;
@@ -9264,7 +9532,7 @@ mod tests {
             actor
                 .on_msg(Msg::FetchFinished {
                     key: (id, 1),
-                    native_connection: None,
+                    native_link: None,
                     files: Ok(vec![file.clone()]),
                 })
                 .await
@@ -9356,7 +9624,7 @@ mod tests {
         actor
             .on_msg(Msg::FetchFinished {
                 key: delayed_key,
-                native_connection: None,
+                native_link: None,
                 files: Ok(vec![]),
             })
             .await
@@ -9367,6 +9635,18 @@ mod tests {
             io::ErrorKind::WouldBlock
         );
         assert!(!actor.handed.contains(&delayed_key));
+        let pending = delayed.clone();
+        thread
+            .client()
+            .call(move |slot| {
+                assert_eq!(
+                    open(slot)?.inbox_command(&pending.command_id, pending.dispatch_attempt)?,
+                    Some(pending)
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
         actor.journal_closed = true;
         actor.release().await.unwrap();
         actor.release().await.unwrap();
@@ -9382,10 +9662,12 @@ mod tests {
                     .filter(|body| !matches!(body, Body::CommandStored(_)))
                     .collect();
                 assert_eq!(outcomes.len(), 2);
-                assert!(matches!(&outcomes[0], Body::CommandRejected(f)
-                if f.command_id == delayed.command_id && f.reason == "capability_missing"));
-                assert!(matches!(&outcomes[1], Body::DispatchDeferred(f)
-                if f.command_id == input.command_id && f.reason == "generation_closed"));
+                for command in [&input, &delayed] {
+                    assert!(outcomes.iter().any(|outcome| matches!(outcome,
+                        Body::DispatchDeferred(f) if f.command_id == command.command_id
+                            && f.dispatch_attempt == command.dispatch_attempt
+                            && f.reason == "generation_closed")));
+                }
                 Ok(())
             })
             .await
@@ -10029,6 +10311,549 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn g2_425_interrupted_initial_route_clears_phantom_start() {
+        for (superseded, stop_queued) in [(false, false), (true, false), (true, true)] {
+            let (root, thread, manager, _relay) = catalog_environment().await;
+            manager.configure_adapters(
+                None,
+                None,
+                Some(crate::config::OpenCodeConfig::default()),
+                None,
+            );
+            let execution = Uuid::now_v7();
+            let mut first = native_route_command(&Uuid::now_v7().to_string(), execution, 1);
+            configure_watch_native_start(root.path(), &manager, &mut first);
+            let Some(Kind::GoNativeStart(operation)) = first.kind.clone() else {
+                unreachable!()
+            };
+            let binding = operation.binding.unwrap();
+            let profile = crate::machine::go_native::acquire_profile_lease(
+                &root.path().join("store"),
+                &binding.native_profile_id,
+            )
+            .unwrap();
+            let start = operation.start.unwrap();
+            let generation = binding.restore_generation.parse().unwrap();
+            let conversation = start.conversation_id.parse().unwrap();
+            let roots = [root.path().to_path_buf()];
+            if let Err(reason) =
+                validate_with_roots(&manager.shared, &first, &start, conversation, &roots)
+                    .await
+                    .unwrap()
+            {
+                panic!("initial Start fixture failed validation: {reason}");
+            }
+            let admission = thread
+                .client()
+                .call(move |slot| {
+                    let store = open(slot)?;
+                    store.set_restore_generation(generation)?;
+                    Ok(store
+                        .activate_native_go_local_opt_in(
+                            crate::store::NativeGoLocalOptInAuthorized::for_test(),
+                        )?
+                        .admission()
+                        .unwrap())
+                })
+                .await
+                .unwrap();
+            let connection = Uuid::now_v7();
+            let original = manager.native_hub_link(connection, Some(admission));
+            let dispatch = original.dispatch.clone().unwrap();
+            let issued = first.clone();
+            thread
+                .client()
+                .call(move |slot| {
+                    assert!(matches!(
+                        dispatch.admit(open(slot)?, &issued, true)?,
+                        crate::store::Accept::Stored { .. }
+                    ));
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let (reached, entered) = tokio::sync::oneshot::channel();
+            let (resume, wait) = tokio::sync::oneshot::channel();
+            *manager.shared.native_receipt_barrier.lock().unwrap() = Some((reached, wait));
+            catalog_execution(&manager.shared, execution, conversation, 1);
+            manager.shared.with_info(execution, |info| {
+                info.state = "starting".into();
+                info.attached = false;
+            });
+            let actor_shared = manager.shared.clone();
+            let request = SpawnRequest {
+                command: first.clone(),
+                start: start.clone(),
+                workdir: root.path().to_path_buf(),
+                source: None,
+                conversation_id: conversation,
+                named: None,
+                native: Some(NativeSpawn {
+                    spec: crate::supervisor::NativeGoSpec {
+                        machine_id: binding.target_machine_id.parse().unwrap(),
+                        restore_generation: generation,
+                        go_profiles: Default::default(),
+                    },
+                    binding,
+                    dispatch: original.dispatch.clone().unwrap(),
+                }),
+            };
+            let (tx, rx) = mpsc::unbounded_channel();
+            let mut actor = Actor::new(actor_shared, execution, 1, rx);
+            actor.registration = Some(tx.downgrade());
+            manager.shared.actors.lock().unwrap().insert(execution, tx);
+            let task = tokio::spawn(actor.run(Start::Spawn(Box::new(request))));
+            tokio::time::timeout(Duration::from_secs(5), entered)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut reissue = first.clone();
+            let replacement = if superseded {
+                reissue.dispatch_attempt += 1;
+                None
+            } else {
+                Some(manager.native_hub_link(connection, Some(admission)))
+            };
+            let current = replacement
+                .as_ref()
+                .unwrap_or(&original)
+                .dispatch
+                .clone()
+                .unwrap();
+            let received = reissue.clone();
+            let authority = current.clone();
+            thread
+                .client()
+                .call(move |slot| {
+                    let accept = authority.admit(open(slot)?, &received, true)?;
+                    if superseded {
+                        assert!(matches!(accept, crate::store::Accept::Redelivered { .. }));
+                    } else {
+                        assert_eq!(accept, crate::store::Accept::Duplicate);
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let mut stop_ids = Vec::new();
+            if stop_queued {
+                for execution_generation in [2, 1] {
+                    let stop = Command {
+                        command_id: Uuid::now_v7().to_string(),
+                        dispatch_attempt: 1,
+                        execution_id: execution.to_string(),
+                        execution_generation,
+                        kind: Some(Kind::StopExecution(Default::default())),
+                    };
+                    let stored = stop.clone();
+                    let accept = thread
+                        .client()
+                        .call(move |slot| Ok(open(slot)?.accept_command(&stored)?))
+                        .await
+                        .unwrap();
+                    stop_ids.push(stop.command_id.clone());
+                    manager.handle(stop, accept).await.unwrap();
+                }
+            }
+            resume.send(()).unwrap();
+            task.await.unwrap();
+            drop(profile);
+            assert_eq!(
+                manager
+                    .shared
+                    .native_receipt_current(&reissue, &current)
+                    .await
+                    .unwrap(),
+                !stop_queued
+            );
+            if stop_queued {
+                drop(replacement);
+                drop(original);
+                manager.shutdown().await;
+                thread.close().await.unwrap();
+                let reopened = WorkerStore::open(&root.path().join("store")).unwrap();
+                assert!(reopened.native_start_cancelled(execution, 1));
+                assert!(!reopened.native_start_cancelled(execution, 2));
+                assert!(
+                    reopened
+                        .command_state(&reissue.command_id)
+                        .unwrap()
+                        .unwrap()
+                        .terminal
+                );
+                for id in stop_ids {
+                    assert!(reopened.command_state(&id).unwrap().unwrap().terminal);
+                }
+                assert!(reopened.ownership().get(execution).is_none());
+                continue;
+            }
+            let validation = validate_with_roots(
+                &manager.shared,
+                &reissue,
+                &start,
+                conversation,
+                &[root.path().to_path_buf()],
+            )
+            .await
+            .unwrap();
+            drop(replacement);
+            drop(original);
+            manager.shutdown().await;
+            thread.close().await.unwrap();
+            let reopened = WorkerStore::open(&root.path().join("store")).unwrap();
+            assert_eq!(
+                reopened
+                    .inbox_command(&reissue.command_id, reissue.dispatch_attempt)
+                    .unwrap(),
+                Some(reissue)
+            );
+            assert!(reopened.ownership().get(execution).is_none());
+            if let Err(reason) = validation {
+                panic!("interrupted Start failed reissue validation: {reason}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn g2_425_retry_preserves_replacement_actor_and_forwards_stop() {
+        let (_root, thread, manager, _relay) = catalog_environment().await;
+        let execution = Uuid::now_v7();
+        let conversation = Uuid::now_v7();
+        catalog_execution(&manager.shared, execution, conversation, 1);
+        let (old_tx, old_rx) = mpsc::unbounded_channel();
+        let mut old = Actor::new(manager.shared.clone(), execution, 1, old_rx);
+        old.registration = Some(old_tx.downgrade());
+        let (replacement, mut incoming) = mpsc::unbounded_channel();
+        manager
+            .shared
+            .actors
+            .lock()
+            .unwrap()
+            .insert(execution, replacement.clone());
+        manager.shared.with_info(execution, |info| {
+            info.state = "starting".into();
+            info.attached = false;
+        });
+        let stop = Command {
+            command_id: Uuid::now_v7().to_string(),
+            dispatch_attempt: 1,
+            execution_id: execution.to_string(),
+            execution_generation: 1,
+            kind: Some(Kind::StopExecution(Default::default())),
+        };
+        let stored = stop.clone();
+        thread
+            .client()
+            .call(move |slot| {
+                assert!(matches!(
+                    open(slot)?.accept_command(&stored)?,
+                    crate::store::Accept::Stored { .. }
+                ));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        old.retry_unprepared_start().await.unwrap();
+        let kept = manager
+            .shared
+            .actors
+            .lock()
+            .unwrap()
+            .get(&execution)
+            .is_some_and(|sender| sender.same_channel(&replacement));
+        let snapshot = manager
+            .shared
+            .infos
+            .lock()
+            .unwrap()
+            .contains_key(&execution);
+        let forwarded = matches!(incoming.try_recv(), Ok(Msg::Command(command)) if command == stop);
+        drop(old);
+        manager.shared.actors.lock().unwrap().remove(&execution);
+        manager.shutdown().await;
+        thread.close().await.unwrap();
+        assert!(kept && snapshot && forwarded);
+    }
+
+    #[tokio::test]
+    async fn g2_425_unowned_start_settles_only_on_matching_stop() {
+        let (root, thread, manager, _relay) = catalog_environment().await;
+        let execution = Uuid::now_v7();
+        let start = native_route_command(&Uuid::now_v7().to_string(), execution, 1);
+        let generation = crate::go_execution::native_command_binding(&start)
+            .unwrap()
+            .restore_generation
+            .parse()
+            .unwrap();
+        let admitted = start.clone();
+        thread
+            .client()
+            .call(move |slot| {
+                let store = open(slot)?;
+                store.set_restore_generation(generation)?;
+                let admission = store
+                    .activate_native_go_local_opt_in(
+                        crate::store::NativeGoLocalOptInAuthorized::for_test(),
+                    )?
+                    .admission()
+                    .unwrap();
+                assert!(matches!(
+                    store.accept_native_command_authorized(&admitted, admission, false)?,
+                    crate::store::Accept::Stored { .. }
+                ));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let mut stops = Vec::new();
+        for execution_generation in [2, 1] {
+            let stop = Command {
+                command_id: Uuid::now_v7().to_string(),
+                dispatch_attempt: 1,
+                execution_id: start.execution_id.clone(),
+                execution_generation,
+                kind: Some(Kind::StopExecution(Default::default())),
+            };
+            let stored = stop.clone();
+            let accept = thread
+                .client()
+                .call(move |slot| Ok(open(slot)?.accept_command(&stored)?))
+                .await
+                .unwrap();
+            manager.handle(stop.clone(), accept).await.unwrap();
+            stops.push(stop);
+            if execution_generation == 2 {
+                let pending = start.clone();
+                thread
+                    .client()
+                    .call(move |slot| {
+                        let store = open(slot)?;
+                        assert_eq!(
+                            store.inbox_command(&pending.command_id, pending.dispatch_attempt)?,
+                            Some(pending)
+                        );
+                        assert!(!store.native_start_cancelled(execution, 1));
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+            }
+        }
+        manager.shutdown().await;
+        thread.close().await.unwrap();
+        let reopened = WorkerStore::open(&root.path().join("store")).unwrap();
+        assert!(reopened.ownership().get(execution).is_none());
+        for stop in stops {
+            assert!(
+                reopened
+                    .command_state(&stop.command_id)
+                    .unwrap()
+                    .unwrap()
+                    .terminal
+            );
+        }
+        assert!(reopened.native_start_cancelled(execution, 1));
+        assert!(!reopened.native_start_cancelled(execution, 2));
+        assert!(
+            reopened
+                .command_state(&start.command_id)
+                .unwrap()
+                .unwrap()
+                .terminal,
+            "matching Stop left unowned Start pending"
+        );
+    }
+
+    #[tokio::test]
+    async fn g2_452_released_start_recovers_missing_cancellation_fact() {
+        exercise_interrupted_native_cancellation(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn g2_452_terminal_stop_recovers_superseding_start() {
+        exercise_interrupted_native_cancellation(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn g2_452_acknowledged_cancellation_recovers_without_duplicate() {
+        exercise_interrupted_native_cancellation(true, true).await;
+        exercise_interrupted_native_cancellation(false, true).await;
+    }
+
+    async fn exercise_interrupted_native_cancellation(owned: bool, fact_acked: bool) {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("store");
+        let execution = Uuid::now_v7();
+        let mut start = native_route_command(&Uuid::now_v7().to_string(), execution, 1);
+        let mut stop = Command {
+            command_id: Uuid::now_v7().to_string(),
+            kind: Some(Kind::StopExecution(Default::default())),
+            ..start.clone()
+        };
+        let stale_stop = Command {
+            command_id: Uuid::now_v7().to_string(),
+            execution_generation: 2,
+            ..stop.clone()
+        };
+        let before = {
+            let mut store = WorkerStore::open(&data).unwrap();
+            let binding = crate::go_execution::native_command_binding(&start)
+                .unwrap()
+                .clone();
+            store
+                .set_restore_generation(binding.restore_generation.parse().unwrap())
+                .unwrap();
+            let admission = store
+                .activate_native_go_local_opt_in(
+                    crate::store::NativeGoLocalOptInAuthorized::for_test(),
+                )
+                .unwrap()
+                .admission()
+                .unwrap();
+            assert!(matches!(
+                store
+                    .accept_native_command_authorized(&start, admission, false)
+                    .unwrap(),
+                crate::store::Accept::Stored { .. }
+            ));
+            if owned {
+                let Some(Kind::GoNativeStart(operation)) = &start.kind else {
+                    unreachable!()
+                };
+                let mut owner = Ownership {
+                    execution_id: start.execution_id.clone(),
+                    generation: start.execution_generation,
+                    conversation_id: operation.start.as_ref().unwrap().conversation_id.clone(),
+                    phase: OwnershipPhase::Spawning as i32,
+                    go_native_binding: Some(binding),
+                    ..Default::default()
+                };
+                assert!(
+                    store
+                        .reserve_native_start_preparation(&start, admission)
+                        .unwrap()
+                );
+                store
+                    .append_native_ownership_authorized(owner.clone(), admission)
+                    .unwrap();
+                owner.phase = OwnershipPhase::Released as i32;
+                owner.released_reason = "start_cancelled".into();
+                store.update_ownership(owner).unwrap();
+            } else {
+                start.dispatch_attempt += 1;
+                assert!(matches!(
+                    store
+                        .accept_native_command_authorized(&start, admission, false)
+                        .unwrap(),
+                    crate::store::Accept::Redelivered { .. }
+                ));
+            }
+            assert!(matches!(
+                store.accept_command(&stop).unwrap(),
+                crate::store::Accept::Stored { .. }
+            ));
+            stop.dispatch_attempt += 1;
+            assert!(matches!(
+                store.accept_command(&stop).unwrap(),
+                crate::store::Accept::Redelivered { .. }
+            ));
+            store.mark_terminal(&stop.command_id, 1).unwrap();
+            assert!(matches!(
+                store.inbox_command(&stop.command_id, stop.dispatch_attempt),
+                Ok(Some(ref pending)) if pending == &stop
+            ));
+            assert!(matches!(
+                store.accept_command(&stale_stop).unwrap(),
+                crate::store::Accept::Stored { .. }
+            ));
+            if !owned || fact_acked {
+                store
+                    .append_cj_fact(Body::ExecutionState(ExecutionState {
+                        execution_id: execution.to_string(),
+                        generation: 1,
+                        state: "stopped".into(),
+                        outcome: "start_cancelled".into(),
+                        ..Default::default()
+                    }))
+                    .unwrap();
+            }
+            if !owned {
+                // Старый актор погасил Stop между попытками погасить первую и вторую выдачи.
+                store.mark_terminal(&start.command_id, 1).unwrap();
+                store
+                    .mark_terminal(&stop.command_id, stop.dispatch_attempt)
+                    .unwrap();
+            }
+            let before = store.cj_last_seq();
+            if fact_acked {
+                store.on_cj_ack(before).unwrap();
+            }
+            before
+        };
+        for replay in 0..3 {
+            let thread = StoreThread::new(WorkerStore::open(&data).unwrap());
+            let (relay, _rx) = mpsc::channel(1);
+            let manager = ExecutionManager::new_with_runtime_dir(
+                ExecutionConfig::default(),
+                thread.client(),
+                relay,
+                Some(root.path().join("runtime")),
+            );
+            assert!(manager.startup_verify().await.unwrap().is_empty());
+            manager.shutdown().await;
+            thread.close().await.unwrap();
+            let mut store = WorkerStore::open(&data).unwrap();
+            assert!(
+                store.native_start_cancelled(execution, 1),
+                "released Start lost its cancellation fact"
+            );
+            let current = store.command_state(&start.command_id).unwrap().unwrap();
+            assert_eq!(current.attempt, start.dispatch_attempt);
+            assert!(
+                current.terminal,
+                "superseding Start was left pending after Stop"
+            );
+            assert!(!current.transmitted);
+            let stop_receipt = store.command_state(&stop.command_id).unwrap().unwrap();
+            assert_eq!(stop_receipt.attempt, stop.dispatch_attempt);
+            assert!(stop_receipt.terminal);
+            assert!(
+                store
+                    .command_state(&stale_stop.command_id)
+                    .unwrap()
+                    .unwrap()
+                    .terminal
+            );
+            assert!(!store.native_start_cancelled(execution, 2));
+            let last = before + u64::from(owned && !fact_acked);
+            assert_eq!(store.cj_last_seq(), last);
+            let acked = store.cj_cursor().unwrap().acked_seq_known_to_worker;
+            let facts = store
+                .cj_records_from(acked + 1, usize::MAX)
+                .unwrap()
+                .into_iter()
+                .filter_map(|record| match record.body.and_then(|body| body.body) {
+                    Some(Body::ExecutionState(fact)) => Some(fact),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            if fact_acked || replay == 2 {
+                assert!(facts.is_empty());
+            } else {
+                assert_eq!(facts.len(), 1);
+                assert_eq!(facts[0].execution_id, execution.to_string());
+                assert_eq!(facts[0].generation, 1);
+                assert_eq!(facts[0].state, "stopped");
+                assert_eq!(facts[0].outcome, "start_cancelled");
+            }
+            if replay == 1 {
+                store.on_cj_ack(last).unwrap();
+            }
+            assert!(!data.join("executions").join(execution.to_string()).exists());
+        }
+    }
+
+    #[tokio::test]
     async fn g2_349_durable_stop_fences_replacement_start_during_preparation() {
         let (root, thread, manager, _relay) = catalog_environment().await;
         let execution = Uuid::now_v7();
@@ -10067,6 +10892,7 @@ mod tests {
         let mut actor = Actor::new(manager.shared.clone(), execution, 1, rx);
         let first = command.clone();
         let dispatch = link.dispatch.clone().unwrap();
+        explicitly_reissue_native(&thread, &dispatch, &command).await;
         let workdir = root.path().to_path_buf();
         let task = tokio::spawn(async move {
             actor
@@ -10212,6 +11038,7 @@ mod tests {
         let (relay, _rx) = mpsc::channel(1);
         let manager = ExecutionManager::new(ExecutionConfig::default(), thread.client(), relay);
         let link = manager.native_hub_link(Uuid::now_v7(), Some(admission));
+        explicitly_reissue_native(&thread, link.dispatch.as_ref().unwrap(), &command).await;
         reject_pending_native(
             &manager.shared,
             &command,
@@ -10309,8 +11136,10 @@ mod tests {
         let first = Arc::new(PausedSource::default());
         let next = Arc::new(PausedSource::default());
         manager.set_attachment_source(Some(first.clone()));
-        let link = manager.native_hub_link(Uuid::now_v7(), Some(admission));
+        let connection = Uuid::now_v7();
+        let link = manager.native_hub_link(connection, Some(admission));
         let dispatch = link.dispatch.clone().unwrap();
+        explicitly_reissue_native(&thread, &dispatch, &command).await;
         actor.native_fetch_dispatch.insert(key, dispatch.clone());
         actor.start_fetch(command.clone(), vec![reference.clone()]);
         tokio::time::timeout(Duration::from_secs(5), first.entered.notified())
@@ -10331,7 +11160,8 @@ mod tests {
             .unwrap();
         assert_eq!(next.opened.load(Ordering::SeqCst), 0);
         actor.fetching.remove(&key);
-        let reconnected = manager.native_hub_link(Uuid::now_v7(), Some(admission));
+        let reconnected = manager.native_hub_link(connection, Some(admission));
+        explicitly_reissue_native(&thread, reconnected.dispatch.as_ref().unwrap(), &command).await;
         actor
             .native_fetch_dispatch
             .insert(key, reconnected.dispatch.clone().unwrap());
@@ -10342,7 +11172,7 @@ mod tests {
         actor
             .on_msg(Msg::AttachmentProgress {
                 key,
-                native_connection: Some(dispatch.connection_id),
+                native_link: Some(dispatch.clone()),
                 attachment_id: reference.attachment_id,
                 result: Ok(()),
                 retryable: false,
@@ -10352,7 +11182,7 @@ mod tests {
         actor
             .on_msg(Msg::FetchFinished {
                 key,
-                native_connection: Some(dispatch.connection_id),
+                native_link: Some(dispatch.clone()),
                 files: Err(FetchError::NotFound),
             })
             .await
@@ -10505,6 +11335,9 @@ usage_source = "reader-open"
         let journal = Uuid::now_v7();
         let (admission, owner) = g2_352_attached_start(&thread, &start, journal, false).await;
         let link = manager.native_hub_link(Uuid::now_v7(), Some(admission));
+        if reclaim && !with_stop {
+            explicitly_reissue_native(&thread, link.dispatch.as_ref().unwrap(), &start).await;
+        }
         catalog_execution(
             &manager.shared,
             execution,
@@ -11044,13 +11877,14 @@ usage_source = "reader-open"
             ambiguous.clone(),
             queued.clone(),
         ];
+        let authority = live.clone();
         thread
             .client()
             .call(move |slot| {
                 let store = open(slot)?;
                 for command in check {
                     assert!(matches!(
-                        store.accept_native_command_authorized(&command, admission, true)?,
+                        authority.admit(store, &command, true)?,
                         crate::store::Accept::Stored { .. }
                     ));
                 }
@@ -11097,6 +11931,23 @@ usage_source = "reader-open"
         );
         let link = manager.native_hub_link(Uuid::now_v7(), Some(admission));
         let live = link.dispatch.clone().unwrap();
+        actor
+            .on_native_command(start.clone(), live.clone())
+            .await
+            .unwrap();
+        actor
+            .on_native_command(compact.clone(), live.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            peer.try_read(&mut [0]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        for command in [
+            &start, &prompt, &steer, &compact, &old_peer, &drifted, &ambiguous, &queued,
+        ] {
+            explicitly_reissue_native(&thread, &live, command).await;
+        }
         if drift_before_retry {
             let changed = Uuid::now_v7().to_string();
             fs::write(

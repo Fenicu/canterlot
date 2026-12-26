@@ -821,16 +821,7 @@ pub async fn save_account_permissions_in_tx(
         .await?
     };
     if revoke_delegates {
-        sqlx::query(
-            "update go_explicit_approvals
-                set state='revoked', decided_at=coalesce(decided_at,$3), updated_at=$3
-              where owner_id=$1 and account=$2 and state in ('pending','granted')",
-        )
-        .bind(owner_id)
-        .bind(account)
-        .bind(now)
-        .execute(&mut *conn)
-        .await?;
+        revoke_explicit_approvals_in_tx(&mut *conn, owner_id, account, now).await?;
     }
     invalidate_unissued_operations_in_tx(
         &mut *conn,
@@ -845,6 +836,53 @@ pub async fn save_account_permissions_in_tx(
         delegates_allowed,
         revision,
     })
+}
+
+async fn revoke_explicit_approvals_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    account: &str,
+    now: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "update go_explicit_approvals
+            set state='revoked', decided_at=coalesce(decided_at,$3), updated_at=$3
+          where owner_id=$1 and account=$2 and state in ('pending','granted')",
+    )
+    .bind(owner_id)
+    .bind(account)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Под замками владельца и пары отделяет права прежнего профиля. Даже
+/// выключенный флаг может иметь старые запросы или разовые одобрения.
+pub(crate) async fn retire_replaced_profile_permissions_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    account: &str,
+    now: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "insert into go_account_permissions
+           (owner_id, provider, account, updated_at, auto_epoch, delegate_epoch)
+         values ($1,$2,$3,$4,1,1)
+         on conflict (owner_id, provider, account) do update
+            set auto_enabled=false, delegates_allowed=false,
+                revision=go_account_permissions.revision+1, updated_at=excluded.updated_at,
+                auto_epoch=go_account_permissions.auto_epoch+1,
+                delegate_epoch=go_account_permissions.delegate_epoch+1",
+    )
+    .bind(owner_id)
+    .bind(GO_PROVIDER)
+    .bind(account)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
+    revoke_explicit_approvals_in_tx(&mut *conn, owner_id, account, now).await?;
+    invalidate_unissued_operations_in_tx(&mut *conn, owner_id, account, true, true).await
 }
 
 pub async fn load_turn_cost_in_tx(

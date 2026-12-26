@@ -1,3 +1,6 @@
+#[path = "issuance/current_workload.rs"]
+mod current_workload;
+
 use super::*;
 
 struct ReservedPaid {

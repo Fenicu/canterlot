@@ -1,12 +1,18 @@
-//! `limits.report`: провайдеры, которые PWA показывает владельцу (`limits::shown`: харнесс
-//! есть в каталоге хотя бы одной его машины), с окнами, процентом расхода, временем сброса
-//! и свежестью наблюдения. Ответ только читает снимки.
+//! `limits.report`: те же пары и показания Go, что в снимке списка PWA.
+//! Ответ только читает снимки.
 
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{Caller, ToolContext, ToolError, parse_arguments};
+use crate::{
+    go_sources::{
+        GoPollFailureView, GoSubscriptionReading, GoWindowStatusView, subscription_readings,
+    },
+    limits::ProviderLimits,
+    limits_forecast::Forecast,
+};
 
 /// Наблюдение старше этого срока считается несвежим: воркер всё равно показывает его,
 /// но владелец видит возраст данных.
@@ -37,8 +43,13 @@ fn staleness(
     stale_after: std::time::Duration,
 ) -> Staleness {
     let reset_passed = state.resets_at.is_some_and(|at| at <= now);
-    let too_old = (now - state.observed_at).num_seconds()
-        > i64::try_from(stale_after.as_secs()).unwrap_or(i64::MAX);
+    // Статус окна есть у именованного Go. Прежний отчёт округляет возраст до секунд.
+    let too_old = if state.status.is_some() {
+        subscription_readings::reading_is_stale(state.observed_at, now, stale_after)
+    } else {
+        (now - state.observed_at).num_seconds()
+            > i64::try_from(stale_after.as_secs()).unwrap_or(i64::MAX)
+    };
     Staleness {
         stale: reset_passed || too_old,
         reset_passed,
@@ -130,7 +141,7 @@ fn rate_percent(permille_per_hour: f64) -> String {
 
 /// Название строки: у провайдера с одной учётной записью оно прежнее, у провайдера с
 /// несколькими за названием идёт метка учётной записи. Известный тариф дописывается следом.
-fn row_label(row: &crate::limits::ProviderLimits, several_accounts: bool) -> String {
+fn row_label(row: &ProviderLimits, several_accounts: bool) -> String {
     let name = if several_accounts {
         format!("{} ({})", label(&row.provider), row.account)
     } else {
@@ -142,12 +153,92 @@ fn row_label(row: &crate::limits::ProviderLimits, several_accounts: bool) -> Str
     }
 }
 
+fn forecast_text(forecast: &Forecast, now: chrono::DateTime<Utc>) -> String {
+    let pace = rate_percent(forecast.rate_permille_per_hour);
+    match forecast.exhausts_at {
+        Some(at) if forecast.before_reset && at <= now => {
+            format!("; at the average pace ({pace}%/h) runs out now, before the reset")
+        }
+        Some(at) if forecast.before_reset => format!(
+            "; at the average pace ({pace}%/h) runs out in {}, before the reset",
+            countdown(at - now)
+        ),
+        _ => format!("; at the average pace ({pace}%/h) lasts until the reset"),
+    }
+}
+
+fn subscription_line(
+    row: &ProviderLimits,
+    reading: &GoSubscriptionReading,
+    now: chrono::DateTime<Utc>,
+) -> String {
+    use GoPollFailureView::*;
+
+    let mut parts = Vec::new();
+    for (name, window, state) in [
+        ("five-hour", &reading.five_hour, &row.five_hour),
+        ("weekly", &reading.weekly, &row.weekly),
+        ("monthly", &reading.monthly, &row.monthly),
+    ] {
+        parts.push(match window {
+            Some(window) => {
+                let historical = if window.historical {
+                    " (historical)"
+                } else {
+                    ""
+                };
+                let restriction = if window.status == GoWindowStatusView::RateLimited {
+                    ", rate limited"
+                } else {
+                    ""
+                };
+                let forecast = state
+                    .as_ref()
+                    .and_then(|state| state.forecast.as_ref())
+                    .filter(|_| !window.historical)
+                    .map(|forecast| forecast_text(forecast, now))
+                    .unwrap_or_default();
+                format!(
+                    "{name} window {}% remaining{historical}, reset at {}{restriction}{forecast}",
+                    window.remaining_percent, window.resets_at
+                )
+            }
+            None => format!("{name} window: no reading"),
+        });
+    }
+    if let Some(at) = &reading.observed_at {
+        parts.push(format!("observed at {at}"));
+    }
+    if !reading.source_available {
+        parts.push("source unavailable".to_owned());
+    }
+    if let Some((failure, at)) = reading.last_failure.zip(reading.last_failure_at.as_deref()) {
+        let reason = match failure {
+            NoKey => "no key",
+            Unauthorized => "unauthorized",
+            AccessNotConfirmed => "access not confirmed",
+            RateLimited => "rate limited",
+            Unavailable => "unavailable",
+            InvalidResponse => "invalid response",
+            BindingConflict => "binding conflict",
+        };
+        parts.push(format!("refresh failed at {at} ({reason})"));
+    }
+    if reading.last_good_retained {
+        parts.push("last good reading retained".to_owned());
+    }
+    format!("Go · {}: {}.", reading.account, parts.join("; "))
+}
+
 fn line(
-    row: &crate::limits::ProviderLimits,
+    row: &ProviderLimits,
     several_accounts: bool,
     now: chrono::DateTime<Utc>,
     stale_after: std::time::Duration,
 ) -> String {
+    if let Some(reading) = &row.subscription {
+        return subscription_line(row, reading, now);
+    }
     let mut parts = Vec::new();
     for (name, state) in [
         ("five-hour", row.five_hour.as_ref()),
@@ -183,19 +274,7 @@ fn line(
                 .forecast
                 .as_ref()
                 .filter(|_| !stale)
-                .map(|forecast| {
-                    let pace = rate_percent(forecast.rate_permille_per_hour);
-                    match forecast.exhausts_at {
-                        Some(at) if forecast.before_reset && at <= now => format!(
-                            "; at the average pace ({pace}%/h) runs out now, before the reset"
-                        ),
-                        Some(at) if forecast.before_reset => format!(
-                            "; at the average pace ({pace}%/h) runs out in {}, before the reset",
-                            countdown(at - now)
-                        ),
-                        _ => format!("; at the average pace ({pace}%/h) lasts until the reset"),
-                    }
-                })
+                .map(|forecast| forecast_text(forecast, now))
                 .unwrap_or_default();
             let data_age = if stale {
                 format!(" (stale, {})", data_from(state.observed_at, now))
@@ -221,7 +300,7 @@ fn line(
 }
 
 /// Строка статуса провайдера, когда он не в порядке; при `ok` и `unknown` ничего.
-fn status_line(row: &crate::limits::ProviderLimits) -> Option<String> {
+fn status_line(row: &ProviderLimits) -> Option<String> {
     let status = row
         .status
         .as_ref()
@@ -257,14 +336,21 @@ pub async fn report(
 ) -> Result<Value, ToolError> {
     let args: Args = parse_arguments("canterlot_limits", arguments)?;
     let mut tx = crate::snapshot::begin(&context.pool).await?;
-    // То же правило видимости, что у полосы и экрана лимитов в PWA, включая
-    // сокрытие пустой строки Pi (`limits::shown`).
-    let mut rows = crate::limits::shown(&mut tx, caller.owner_id).await?;
+    let now = Utc::now();
+    let mut rows = crate::limits::shown_with_readings(
+        &mut tx,
+        caller.owner_id,
+        None,
+        None,
+        now,
+        &context.limits,
+    )
+    .await?;
     tx.commit().await?;
     let stale_after = context.limits.stale_after;
     rows.sort_by(|a, b| {
         let first = args.provider.as_deref();
-        let rank = |row: &crate::limits::ProviderLimits| {
+        let rank = |row: &ProviderLimits| {
             (
                 Some(row.provider.as_str()) != first,
                 row.provider.clone(),
@@ -286,11 +372,10 @@ pub async fn report(
             .map(|(provider, _)| provider.to_owned())
             .collect()
     };
-    let now = Utc::now();
     let providers: Vec<Value> = rows
         .iter()
         .map(|row| {
-            json!({
+            let mut provider = json!({
                 "provider": row.provider,
                 "account": row.account,
                 "windows": [
@@ -302,7 +387,11 @@ pub async fn report(
                 "five_hour_absent": row.five_hour_absent,
                 "weekly_reserve_active": row.weekly_reserve_active,
                 "status": row.status.as_ref().map(crate::provider_status::ProviderStatusView::from),
-            })
+            });
+            if let Some(reading) = &row.subscription {
+                provider["subscription"] = json!(reading);
+            }
+            provider
         })
         .collect();
     tracing::info!(
@@ -363,4 +452,34 @@ pub async fn report(
         "text": text,
         "hint": "Fresh means observed within the last ten minutes."
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{DateTime, TimeDelta};
+    use std::time::Duration;
+
+    #[test]
+    fn report_marks_fractional_expiry_and_exact_reset_without_changing_fresh() {
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let stale_after = Duration::from_secs(30);
+        for (age_ms, reset_ms, stale, reset_passed) in [
+            (30_000, 1, false, false),
+            (30_001, 1, true, false),
+            (29_999, 0, true, true),
+        ] {
+            let state = crate::limits::WindowState {
+                used_permille: 500,
+                resets_at: Some(now + TimeDelta::milliseconds(reset_ms)),
+                observed_at: now - TimeDelta::milliseconds(age_ms),
+                forecast: None,
+                status: Some(crate::go_usage::WindowStatus::Ok),
+            };
+            let report = window("weekly", Some(&state), now, stale_after);
+            assert_eq!(report["stale"], stale, "{age_ms} ms");
+            assert_eq!(report["reset_passed"], reset_passed, "{reset_ms} ms");
+            assert_eq!(report["fresh"], true);
+        }
+    }
 }

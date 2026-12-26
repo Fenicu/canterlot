@@ -25742,6 +25742,138 @@
           "binding_conflict"
         ]
       },
+      "GoRemainingWindow": {
+        "type": "object",
+        "required": [
+          "remaining_percent",
+          "resets_at",
+          "status",
+          "historical"
+        ],
+        "properties": {
+          "historical": {
+            "type": "boolean",
+            "description": "Замер устарел по настройке хаба или его срок сброса уже прошёл."
+          },
+          "remaining_percent": {
+            "type": "integer",
+            "format": "int32",
+            "maximum": 100,
+            "minimum": 0
+          },
+          "resets_at": {
+            "type": "string",
+            "description": "Срок сброса этого замера, UTC."
+          },
+          "status": {
+            "$ref": "#/components/schemas/GoWindowStatusView"
+          }
+        }
+      },
+      "GoSubscriptionHarness": {
+        "type": "string",
+        "enum": [
+          "opencode",
+          "pi"
+        ]
+      },
+      "GoSubscriptionReading": {
+        "type": "object",
+        "required": [
+          "account",
+          "harnesses",
+          "source_available",
+          "five_hour",
+          "weekly",
+          "monthly",
+          "observed_at",
+          "age_seconds",
+          "last_failure",
+          "last_failure_at",
+          "last_good_retained"
+        ],
+        "properties": {
+          "account": {
+            "type": "string",
+            "description": "Публичная метка строки лимитов."
+          },
+          "age_seconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "five_hour": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GoRemainingWindow"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "harnesses": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GoSubscriptionHarness"
+            },
+            "description": "Объявленные потребители, в порядке имён харнессов."
+          },
+          "last_failure": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GoPollFailureView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "last_failure_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_good_retained": {
+            "type": "boolean"
+          },
+          "monthly": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GoRemainingWindow"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "observed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Начало замера на хабе, UTC."
+          },
+          "source_available": {
+            "type": "boolean",
+            "description": "Есть единственный текущий назначенный источник в состоянии ready."
+          },
+          "weekly": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GoRemainingWindow"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
       "GoTurnCostBody": {
         "type": "object",
         "required": [
@@ -33990,6 +34122,10 @@
                 "type": "null"
               }
             ]
+          },
+          "subscription": {
+            "$ref": "#/components/schemas/GoSubscriptionReading",
+            "description": "Показания видимой именованной подписки Go."
           },
           "weekly": {
             "oneOf": [

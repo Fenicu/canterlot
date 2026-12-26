@@ -397,19 +397,6 @@ pub async fn request_stop_guarded_in_tx(
     }
 }
 
-fn set_compaction(queue: &mut LockedQueue, wanted: Option<CompactionProgress>) -> bool {
-    let mut found = false;
-    for reason in &mut queue.pause_reasons.0 {
-        if let PauseReason::SessionStuck { compaction }
-        | PauseReason::ContextExhausted { compaction } = reason
-        {
-            *compaction = wanted;
-            found = true;
-        }
-    }
-    found
-}
-
 /// Сжатие тратит токены, поэтому только по действию владельца: между ходами живого
 /// исполнения. В паузах, которые оно лечит, прогресс помечается в причине.
 pub async fn request_compaction(
@@ -462,8 +449,6 @@ pub async fn request_compaction(
                     reason: "rewind_unseeded",
                 });
             }
-            // Кнопка доступна и вне этих пауз; в них помечаем прогресс в причине.
-            set_compaction(&mut queue, Some(CompactionProgress::Requested));
             let existing: Option<Uuid> = sqlx::query_scalar(
                 "select id from commands where conversation_id = $1 and kind = 'compact_session'
                  and execution_id = $2 and execution_generation = $3
@@ -477,6 +462,14 @@ pub async fn request_compaction(
             let outcome = if let Some(command_id) = existing {
                 CompactOutcome::AlreadyRequested { command_id }
             } else {
+                // Только новая команда помечает паузы, существующие на момент запроса.
+                for reason in &mut queue.pause_reasons.0 {
+                    if let PauseReason::SessionStuck { compaction }
+                    | PauseReason::ContextExhausted { compaction } = reason
+                    {
+                        *compaction = Some(CompactionProgress::Requested);
+                    }
+                }
                 let command_id = Uuid::now_v7();
                 let machine_id: Uuid = sqlx::query_scalar(
                     "insert into commands (id, machine_id, conversation_id, execution_id,
@@ -717,30 +710,51 @@ pub async fn on_session_stuck_in_tx(
     Ok(())
 }
 
-/// Итог сжатия: удача снимает паузу застрявшей сессии или переполнения и очередь идёт
-/// дальше, отказ оставляет карточку. Вне паузы очередь не трогаем: лишнее `queue_resumed` дёрнуло бы ленту.
-pub async fn on_compaction_done_in_tx(
+/// Запрос помечает только затронутые паузы. Метка принадлежит единственной
+/// незавершённой команде сжатия живого поколения, пока паузу не заменили или не сняли.
+pub(crate) async fn on_compaction_done_in_tx(
     conn: &mut PgConnection,
     run: &ExecutionRef,
+    generation: i64,
     ok: bool,
     correlation_id: Uuid,
 ) -> Result<(), sqlx::Error> {
     let mut queue = lock_run(conn, run).await?;
-    let overflow = |reason: &PauseReason| matches!(reason, PauseReason::ContextExhausted { .. });
-    let curable = |reason: &PauseReason| {
-        overflow(reason) || matches!(reason, PauseReason::SessionStuck { .. })
-    };
-    if !queue.pause_reasons.0.iter().any(curable) {
+    if !executions::live(conn, run.conversation_id)
+        .await?
+        .is_some_and(|(id, live_generation, _)| {
+            id == run.execution_id && live_generation == generation
+        })
+    {
         return Ok(());
     }
-    if ok {
-        // `fatal_error` рядом с переполнением — тот же отказ и снимается вместе с ним.
-        let overflowed = queue.pause_reasons.0.iter().any(overflow);
-        queue.pause_reasons.0.retain(|reason| {
-            !curable(reason) && !(overflowed && *reason == PauseReason::FatalError)
-        });
-    } else {
-        set_compaction(&mut queue, Some(CompactionProgress::Failed));
+
+    let mut changed = false;
+    let mut overflow_cleared = false;
+    queue.pause_reasons.0.retain_mut(|reason| {
+        let overflow = matches!(reason, PauseReason::ContextExhausted { .. });
+        if let PauseReason::SessionStuck { compaction }
+        | PauseReason::ContextExhausted { compaction } = reason
+            && *compaction == Some(CompactionProgress::Requested)
+        {
+            changed = true;
+            if ok {
+                overflow_cleared |= overflow;
+                return false;
+            }
+            *compaction = Some(CompactionProgress::Failed);
+        }
+        true
+    });
+    if !changed {
+        return Ok(());
+    }
+    if overflow_cleared && !queue.journal_fatal_pause {
+        // Общую ошибку переполнения можно снять, пока она не нужна из-за отказа журнала.
+        queue
+            .pause_reasons
+            .0
+            .retain(|reason| *reason != PauseReason::FatalError);
     }
     let slot = queue.slot()?;
     queue
@@ -1034,6 +1048,7 @@ pub async fn continue_queue_in_tx(
         });
     let outcome = ContinueOutcome { removed, remaining };
     queue.pause_reasons.0 = outcome.remaining.clone();
+    crate::quota_lifecycle::clear_manual_pi_pauses_in_tx(&mut *conn, conversation_id).await?;
     crate::delivery::repeated_failure::reset_streak_in_tx(conn, &mut queue).await?;
     queue
         .save(conn, &queue.slot()?, None, correlation_id)
@@ -1185,6 +1200,12 @@ pub(crate) async fn stop_after_refused_record_in_tx(
             queue_event(&queue, "queue_paused", Some(execution_id), correlation_id),
         )
         .await?;
+    }
+    if !queue.journal_fatal_pause {
+        sqlx::query("update queue_state set journal_fatal_pause = true where conversation_id = $1")
+            .bind(conversation_id)
+            .execute(&mut *conn)
+            .await?;
     }
     enqueue_stop(conn, conversation_id, execution_id, generation, true).await?;
     Ok(())

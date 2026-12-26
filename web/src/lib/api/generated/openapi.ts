@@ -4770,6 +4770,35 @@ export interface components {
         };
         /** @enum {string} */
         GoPollFailureView: "no_key" | "unauthorized" | "access_not_confirmed" | "rate_limited" | "unavailable" | "invalid_response" | "binding_conflict";
+        GoRemainingWindow: {
+            /** @description Замер устарел по настройке хаба или его срок сброса уже прошёл. */
+            historical: boolean;
+            /** Format: int32 */
+            remaining_percent: number;
+            /** @description Срок сброса этого замера, UTC. */
+            resets_at: string;
+            status: components["schemas"]["GoWindowStatusView"];
+        };
+        /** @enum {string} */
+        GoSubscriptionHarness: "opencode" | "pi";
+        GoSubscriptionReading: {
+            /** @description Публичная метка строки лимитов. */
+            account: string;
+            /** Format: int64 */
+            age_seconds: number | null;
+            five_hour: components["schemas"]["GoRemainingWindow"] | null;
+            /** @description Объявленные потребители, в порядке имён харнессов. */
+            harnesses: components["schemas"]["GoSubscriptionHarness"][];
+            last_failure: components["schemas"]["GoPollFailureView"] | null;
+            last_failure_at: string | null;
+            last_good_retained: boolean;
+            monthly: components["schemas"]["GoRemainingWindow"] | null;
+            /** @description Начало замера на хабе, UTC. */
+            observed_at: string | null;
+            /** @description Есть единственный текущий назначенный источник в состоянии ready. */
+            source_available: boolean;
+            weekly: components["schemas"]["GoRemainingWindow"] | null;
+        };
         GoTurnCostBody: {
             /** Format: int64 */
             base_revision: number;
@@ -7287,6 +7316,8 @@ export interface components {
             plan?: string | null;
             provider: string;
             status?: components["schemas"]["ProviderStatusView"] | null;
+            /** @description Показания видимой именованной подписки Go. */
+            subscription?: components["schemas"]["GoSubscriptionReading"];
             weekly?: components["schemas"]["WindowView"] | null;
             weekly_fable?: components["schemas"]["WindowView"] | null;
             weekly_reserve_active: boolean;

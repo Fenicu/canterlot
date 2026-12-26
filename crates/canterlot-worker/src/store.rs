@@ -2784,6 +2784,19 @@ impl WorkerStore {
             }))
     }
 
+    pub(crate) fn native_pending_inbox_seq(&self, command_id: &str, attempt: u32) -> Option<u64> {
+        let entry = self.index.get(command_id)?;
+        if entry.attempt != attempt
+            || entry.class != ReceiptClass::Stored
+            || entry.terminal
+            || entry.transmitted
+            || !matches!(entry.identity, Some(ReceiptIdentity::Native(_)))
+        {
+            return None;
+        }
+        entry.inbox_seq
+    }
+
     pub(crate) fn native_dispatch_allowed(
         &self,
         command: &Command,
@@ -2804,11 +2817,9 @@ impl WorkerStore {
             other => other?,
         }
         self.check_native_cj_writable()?;
-        let Some(entry) = self.index.get(&command.command_id) else {
-            return Ok(false);
-        };
-        Ok(!entry.transmitted
-            && matches!(entry.identity, Some(ReceiptIdentity::Native(_)))
+        Ok(self
+            .native_pending_inbox_seq(&command.command_id, command.dispatch_attempt)
+            .is_some()
             && self
                 .inbox_command(&command.command_id, command.dispatch_attempt)?
                 .as_ref()
@@ -3539,6 +3550,131 @@ impl WorkerStore {
             .generations
             .get(&execution)
             .is_some_and(|generations| generations.contains(&generation.to_string()))
+    }
+
+    pub(crate) fn cancel_native_start(
+        &mut self,
+        execution: Uuid,
+        generation: u64,
+    ) -> Result<Vec<(u64, canterlot_proto::worker::v1::ExecutionState)>, StoreError> {
+        use canterlot_proto::worker::v1::ExecutionState;
+
+        let execution_id = execution.to_string();
+        let mut states = Vec::new();
+        if !self.native_start_cancelled(execution, generation) {
+            let state = ExecutionState {
+                execution_id: execution_id.clone(),
+                generation,
+                state: "stopped".into(),
+                outcome: "start_cancelled".into(),
+                ..Default::default()
+            };
+            let seq = self.append_cj_fact(record_body::Body::ExecutionState(state.clone()))?;
+            states.push((seq, state));
+        }
+        let (starts, stops): (Vec<_>, Vec<_>) = self
+            .stored_commands()?
+            .into_iter()
+            .filter(|command| {
+                command.execution_id == execution_id
+                    && command.execution_generation == generation
+                    && matches!(
+                        command.kind,
+                        Some(command::Kind::GoNativeStart(_) | command::Kind::StopExecution(_))
+                    )
+            })
+            .partition(|command| matches!(command.kind, Some(command::Kind::GoNativeStart(_))));
+        // Stop может быть погашен после сбоя только если факт уже записан
+        // и текущие выдачи Start погашены, включая заменившие выдачу актора.
+        for command in starts.into_iter().chain(stops) {
+            self.mark_terminal(&command.command_id, command.dispatch_attempt)?;
+        }
+        Ok(states)
+    }
+
+    pub(crate) fn recover_native_start_cancellations(&mut self) -> Result<(), StoreError> {
+        let mut released = HashSet::new();
+        let mut recover = HashSet::new();
+        for owner in self.ownership.released() {
+            if owner.go_native_binding.is_some() && owner.released_reason == "start_cancelled" {
+                let execution = Uuid::parse_str(&owner.execution_id)?;
+                released.insert((execution, owner.generation));
+                if !self.native_start_cancelled(execution, owner.generation) {
+                    recover.insert((execution, owner.generation));
+                }
+            }
+        }
+        // Маркер живёт после подтверждения CJ. Он позволяет погасить текущую
+        // выдачу даже если Stop успел погаситься до обрыва.
+        for command in self.stored_commands()? {
+            let Ok(execution) = Uuid::parse_str(&command.execution_id) else {
+                continue;
+            };
+            let generation = command.execution_generation;
+            let key = (execution, generation);
+            if (matches!(command.kind, Some(command::Kind::GoNativeStart(_)))
+                && self.native_start_cancelled(execution, generation))
+                || (matches!(command.kind, Some(command::Kind::StopExecution(_)))
+                    && released.contains(&key))
+            {
+                recover.insert(key);
+            }
+        }
+        for (execution, generation) in recover {
+            self.cancel_native_start(execution, generation)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn stop_unowned_native_start(
+        &mut self,
+        execution: Uuid,
+        command: &Command,
+    ) -> Result<Option<Vec<(u64, canterlot_proto::worker::v1::ExecutionState)>>, StoreError> {
+        if self.ownership.get(execution).is_some() {
+            return Ok(None);
+        }
+        let generation = command.execution_generation.to_string();
+        let cancelled = self.native_start_cancelled(execution, command.execution_generation);
+        let mut has_native_start = false;
+        let mut has_matching_start = false;
+        for entry in self.index.values() {
+            if let Some(ReceiptIdentity::Native(assignment)) = &entry.identity
+                && assignment.kind == NativeCommandKind::Start
+                && assignment.execution_id == command.execution_id
+            {
+                if !entry.terminal {
+                    has_native_start = true;
+                    has_matching_start |= assignment.execution_generation == generation;
+                } else if self
+                    .cancelled_starts
+                    .generations
+                    .get(&execution)
+                    .is_some_and(|generations| {
+                        generations.contains(&assignment.execution_generation)
+                    })
+                {
+                    has_native_start = true;
+                }
+            }
+        }
+        if !cancelled && !has_native_start {
+            return Ok(None);
+        }
+        if self
+            .inbox_command(&command.command_id, command.dispatch_attempt)?
+            .as_ref()
+            != Some(command)
+        {
+            return Ok(Some(Vec::new()));
+        }
+        if cancelled || has_matching_start {
+            return self
+                .cancel_native_start(execution, command.execution_generation)
+                .map(Some);
+        }
+        self.mark_terminal(&command.command_id, command.dispatch_attempt)?;
+        Ok(Some(Vec::new()))
     }
 
     pub(crate) fn pending_start_stops(

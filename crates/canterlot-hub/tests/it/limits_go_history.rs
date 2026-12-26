@@ -89,10 +89,7 @@ async fn report(f: &Fixture, connection: Uuid, bindings: &[Binding]) -> TestResu
         &report,
         &[CAPABILITY_GO_DECLARATIONS_V1.to_owned()],
         Uuid::now_v7(),
-        ReportOrigin {
-            connection_id: Some(connection),
-            registry: None,
-        },
+        ReportOrigin::Direct(Some(connection)),
     )
     .await?;
     Ok(())
