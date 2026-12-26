@@ -30388,6 +30388,30 @@
           }
         }
       },
+      "ManualPiPauseScope": {
+        "type": "string",
+        "enum": [
+          "conversation",
+          "reason"
+        ]
+      },
+      "ManualPiPauseView": {
+        "type": "object",
+        "required": [
+          "index",
+          "scope"
+        ],
+        "properties": {
+          "index": {
+            "type": "integer",
+            "description": "Индекс с нуля в массиве pause_reasons этого снимка или события.",
+            "minimum": 0
+          },
+          "scope": {
+            "$ref": "#/components/schemas/ManualPiPauseScope"
+          }
+        }
+      },
       "McpCliView": {
         "type": "object",
         "required": [
@@ -37139,6 +37163,13 @@
             "items": {
               "$ref": "#/components/schemas/HoldView"
             }
+          },
+          "manual_pi_pauses": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ManualPiPauseView"
+            },
+            "description": "Причины, требующие ручного продолжения Pi. У старых снимков поле отсутствует."
           },
           "pause_reasons": {
             "type": "array",

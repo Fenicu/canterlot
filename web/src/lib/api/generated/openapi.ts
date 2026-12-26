@@ -6160,6 +6160,13 @@ export interface components {
             /** Format: int64 */
             metrics_stale_after_secs: number;
         };
+        /** @enum {string} */
+        ManualPiPauseScope: "conversation" | "reason";
+        ManualPiPauseView: {
+            /** @description Индекс с нуля в массиве pause_reasons этого снимка или события. */
+            index: number;
+            scope: components["schemas"]["ManualPiPauseScope"];
+        };
         McpCliView: {
             digest: string;
             error: string;
@@ -8305,6 +8312,8 @@ export interface components {
             /** @description Ревизия удержаний по исчерпанной квоте для действия «Не продолжать». */
             auto_resume_cancel_revision?: string;
             hold_reasons: components["schemas"]["HoldView"][];
+            /** @description Причины, требующие ручного продолжения Pi. У старых снимков поле отсутствует. */
+            manual_pi_pauses?: components["schemas"]["ManualPiPauseView"][];
             pause_reasons: components["schemas"]["PauseReason"][];
             queued: components["schemas"]["InputView"][];
             run_slot: components["schemas"]["RunSlot"];
