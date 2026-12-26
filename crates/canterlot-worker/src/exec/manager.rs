@@ -5680,6 +5680,7 @@ pub(crate) fn install_probe_test_actor(
     start: Command,
     socket: tokio::net::UnixStream,
     caps: Vec<String>,
+    started: bool,
 ) {
     let Some(Kind::GoNativeStart(operation)) = start.kind else {
         panic!("probe fixture requires native start");
@@ -5689,6 +5690,11 @@ pub(crate) fn install_probe_test_actor(
     let shared = manager.shared();
     let mut actor = Actor::new(shared.clone(), id, start.execution_generation, receiver);
     actor.native_binding = operation.binding;
+    if started {
+        let conversation = operation.start.unwrap().conversation_id.parse().unwrap();
+        tests::catalog_execution(&shared, id, conversation, start.execution_generation);
+        actor.cli_started = true;
+    }
     actor.registration = Some(sender.downgrade());
     shared.actors.lock().unwrap().insert(id, sender);
     let (read, write) = socket.into_split();
@@ -7862,7 +7868,12 @@ mod tests {
         (root, thread, manager, relay_rx)
     }
 
-    fn catalog_execution(shared: &Arc<Shared>, id: Uuid, conversation: Uuid, generation: u64) {
+    pub(super) fn catalog_execution(
+        shared: &Arc<Shared>,
+        id: Uuid,
+        conversation: Uuid,
+        generation: u64,
+    ) {
         shared.infos.lock().expect("infos lock").insert(
             id,
             ExecInfo {
@@ -11952,15 +11963,27 @@ usage_source = "reader-open"
 
     #[tokio::test]
     async fn g2_314_actor_native_frames_are_pinned_to_receipts_and_live_links() {
-        exercise_native_actor_after_cancelled_reservation(false).await;
+        exercise_native_actor_after_cancelled_reservation(NativeActorCase::LegacyFrames).await;
     }
 
     #[tokio::test]
     async fn g2_352_unwritten_start_can_stop_on_drift_after_cancellation() {
-        exercise_native_actor_after_cancelled_reservation(true).await;
+        exercise_native_actor_after_cancelled_reservation(NativeActorCase::DriftedStart).await;
     }
 
-    async fn exercise_native_actor_after_cancelled_reservation(drift_before_retry: bool) {
+    #[tokio::test]
+    async fn g2_498_bare_native_input_never_writes_after_cli_start_or_replacement() {
+        exercise_native_actor_after_cancelled_reservation(NativeActorCase::BareInputRecovery).await;
+    }
+
+    #[derive(PartialEq)]
+    enum NativeActorCase {
+        LegacyFrames,
+        DriftedStart,
+        BareInputRecovery,
+    }
+
+    async fn exercise_native_actor_after_cancelled_reservation(case: NativeActorCase) {
         use canterlot_proto::worker::v1::{
             CompactSession, GoNativeCompact, GoNativeInput, GoNativeSteer, SteerInput,
         };
@@ -12208,7 +12231,7 @@ usage_source = "reader-open"
         ] {
             explicitly_reissue_native(&thread, &live, command).await;
         }
-        if drift_before_retry {
+        if case == NativeActorCase::DriftedStart {
             let changed = Uuid::now_v7().to_string();
             fs::write(
                 &config_path,
@@ -12378,6 +12401,88 @@ usage_source = "reader-open"
             panic!("missing CliStarted reply")
         };
         actor.on_up(ack).await.unwrap();
+        if case == NativeActorCase::BareInputRecovery {
+            let pending = std::mem::take(&mut actor.pending);
+            for message in pending {
+                if matches!(&message, Msg::NativeCommand(command, _) if command == &prompt) {
+                    actor.on_msg(message).await.unwrap();
+                }
+            }
+            // Вливание служит границей чтения после обработки старого ввода.
+            actor
+                .on_native_command(steer.clone(), live.clone())
+                .await
+                .unwrap();
+            let first = read_catalog_down(&mut peer).await;
+            let (after_started, boundary) = match &first {
+                down::Msg::GoNativeDeliver(frame)
+                    if frame
+                        .deliver
+                        .as_ref()
+                        .and_then(|item| item.command.as_ref())
+                        == Some(&prompt) =>
+                {
+                    (true, read_catalog_down(&mut peer).await)
+                }
+                _ => (false, first),
+            };
+            assert!(matches!(boundary, down::Msg::GoNativeDeliver(frame)
+                if frame.deliver.as_ref().and_then(|item| item.command.as_ref()) == Some(&steer)));
+
+            let replacement = manager.native_hub_link(live.connection_id, Some(admission));
+            let dispatch = replacement.dispatch.as_ref().unwrap();
+            let (local, peer) = tokio::net::UnixStream::pair().unwrap();
+            let (read, write) = local.into_split();
+            actor.relink(spawn::Linked {
+                read,
+                write,
+                attached: canterlot_proto::worker::ipc::Attached {
+                    sj_journal_id: journal.to_string(),
+                    ipc_capabilities: vec![IPC_CAP_GO_NATIVE_EXECUTION_V1.into()],
+                    ..Default::default()
+                },
+            });
+            let command = prompt.clone();
+            let authority = dispatch.clone();
+            let granted = thread
+                .client()
+                .call(move |slot| {
+                    let _outcome = authority.admit(open(slot)?, &command, true)?;
+                    Ok(authority.permits(&command))
+                })
+                .await
+                .unwrap();
+            actor
+                .on_native_command(prompt.clone(), dispatch.clone())
+                .await
+                .unwrap();
+            let mut peer = peer.into_std().unwrap();
+            let after_replacement = match std::io::Read::read(&mut peer, &mut [0]) {
+                Ok(1) => true,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => false,
+                result => panic!("unexpected IPC state after replay: {result:?}"),
+            };
+            let reserved = thread
+                .client()
+                .call(move |slot| {
+                    Ok(open(slot)?
+                        .native_handoff_reserved(&prompt.command_id, prompt.dispatch_attempt))
+                })
+                .await
+                .unwrap();
+            drop(actor);
+            drop(link);
+            drop(replacement);
+            manager.shutdown().await;
+            thread.close().await.unwrap();
+
+            assert_eq!(
+                (after_started, granted, after_replacement, reserved),
+                (false, false, false, false),
+                "bare pending Input acquired authority (CliStarted, grant, replacement, handoff)"
+            );
+            return;
+        }
         let pending = actor
             .pending
             .pop_front()

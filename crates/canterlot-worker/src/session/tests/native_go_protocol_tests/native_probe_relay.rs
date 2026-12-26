@@ -6,7 +6,11 @@ use canterlot_proto::{
         ipc::{
             ControlToSupervisor, SupervisorToControl, control_to_supervisor, supervisor_to_control,
         },
-        v1::{GoNativeInputProbe, GoNativeInputReadinessReply, GoNativeInputReadinessStatus},
+        v1::{
+            ContentBlock, DeliverInput, GoNativeInput, GoNativeInputDelivery, GoNativeInputProbe,
+            GoNativeInputReadinessReply, GoNativeInputReadinessStatus, StopExecution, TextBlock,
+            content_block,
+        },
     },
 };
 
@@ -42,6 +46,7 @@ async fn negotiated_probe_round_trips_through_current_worker_links() {
             start,
             socket,
             vec![CAP.into(), READY.into()],
+            false,
         );
     }));
     let mut state = worker.state();
@@ -155,6 +160,7 @@ async fn readiness_probe_requires_both_capabilities_on_accepted_control() {
                 start,
                 socket,
                 vec![CAP.into(), READY.into()],
+                false,
             );
         }));
         let mut state = worker.state();
@@ -182,4 +188,262 @@ async fn readiness_probe_requires_both_capabilities_on_accepted_control() {
                 .is_err()
         );
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn g2_498_exact_ready_offer_delivers_immutable_input_once() {
+    exercise_input_ingress(InputIngress::ExactOffer).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn g2_498_wrong_offer_and_stale_generation_have_no_effect() {
+    exercise_input_ingress(InputIngress::ForeignOffer).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn g2_498_bare_native_input_cannot_acquire_a_receipt_on_control() {
+    exercise_input_ingress(InputIngress::Bare).await;
+}
+
+enum InputIngress {
+    ExactOffer,
+    ForeignOffer,
+    Bare,
+}
+
+async fn exercise_input_ingress(case: InputIngress) {
+    use canterlot_proto::go_native_input_readiness::{valid_control_delivery, valid_ipc_delivery};
+
+    let (mut hub, store) = support::ProtocolHub::start(support::Behavior {
+        generation: Uuid::parse_str(&id(0x14)).unwrap(),
+        capabilities: vec![
+            CAP.into(),
+            READY.into(),
+            CAPABILITY_DATA_INCARNATION_V1.into(),
+        ],
+        ..Default::default()
+    })
+    .await;
+    let _profile = configure_native(&mut hub.config);
+    let data_dir = hub.config.data_dir.clone();
+    let mut start = native_command();
+    let Some(command::Kind::GoNativeStart(operation)) = &mut start.kind else {
+        unreachable!();
+    };
+    let binding = operation.binding.as_mut().unwrap();
+    binding.target_machine_id = hub.config.machine_id.to_string();
+    binding.restore_generation = hub.config.restore_generation.to_string();
+    binding.native_profile_id =
+        crate::machine::go_native::read_persisted_native_identity(&data_dir, "open-launch")
+            .unwrap()
+            .native_profile_id;
+    {
+        let source = crate::go_profiles::GoProfiles::new(&data_dir)
+            .acquire("reader-open")
+            .unwrap();
+        binding.source_profile_id = source.profile_id().into();
+        binding.source_binding_revision = source.binding_revision().into();
+    }
+    let input = Command {
+        command_id: id(0x78),
+        kind: Some(command::Kind::GoNativeInput(GoNativeInput {
+            binding: Some(binding.clone()),
+            input: Some(DeliverInput {
+                conversation_id: operation.start.as_ref().unwrap().conversation_id.clone(),
+                input_id: id(0x76),
+                content: vec![ContentBlock {
+                    block: Some(content_block::Block::Text(TextBlock {
+                        text: "Synthetic readiness payload".into(),
+                    })),
+                }],
+                ..Default::default()
+            }),
+        })),
+        ..start.clone()
+    };
+    let probe = GoNativeInputProbe {
+        request_id: id(0x77),
+        command_id: input.command_id.clone(),
+        dispatch_attempt: input.dispatch_attempt,
+        execution_id: input.execution_id.clone(),
+        execution_generation: input.execution_generation,
+    };
+    let delivery = GoNativeInputDelivery {
+        correlation: Some(probe.clone()),
+        offer_id: id(0x79),
+        command: Some(input.clone()),
+    };
+    assert!(valid_control_delivery(&delivery));
+
+    let (socket, mut peer) = tokio::net::UnixStream::pair().unwrap();
+    socket.writable().await.unwrap();
+    let mut worker = Worker::new(hub.config.clone(), store)
+        .with_release_gates(ReleaseGates::tests_with_go_native_execution());
+    worker.install_test_actor = Some(Box::new(move |manager| {
+        crate::exec::install_probe_test_actor(
+            manager,
+            start,
+            socket,
+            vec![CAP.into(), READY.into()],
+            true,
+        );
+    }));
+    let mut state = worker.state();
+    let (stop, shutdown) = watch::channel(false);
+    let join = tokio::spawn(worker.run(shutdown));
+    wait_live(&mut state).await;
+    let hello = next_hello(&mut hub).await;
+    assert!(hello.optional_capabilities.iter().any(|cap| cap == READY));
+
+    if matches!(case, InputIngress::Bare) {
+        hub.send(ControlDown {
+            msg: Some(control_down::Msg::Command(input.clone())),
+        })
+        .await;
+        // Следующая команда проходит через ту же упорядоченную очередь Control.
+        let barrier = Command {
+            command_id: id(0x81),
+            execution_id: id(0x82),
+            kind: Some(command::Kind::StopExecution(StopExecution::default())),
+            ..input.clone()
+        };
+        let barrier_id = barrier.command_id.clone();
+        hub.send(ControlDown {
+            msg: Some(control_down::Msg::Command(barrier)),
+        })
+        .await;
+        super::super::wait_command_stored(&mut hub, &barrier_id).await;
+    } else {
+        send_probe(&mut hub, probe.clone()).await;
+        assert_eq!(
+            next_ipc(&mut peer).await,
+            control_to_supervisor::Msg::GoNativeInputProbe(probe.clone())
+        );
+        let ready = GoNativeInputReadinessReply {
+            correlation: Some(probe.clone()),
+            status: GoNativeInputReadinessStatus::ProbeReady as i32,
+            offer_id: delivery.offer_id.clone(),
+        };
+        write_message(
+            &mut peer,
+            &SupervisorToControl {
+                msg: Some(supervisor_to_control::Msg::GoNativeInputReadinessReply(
+                    ready.clone(),
+                )),
+            },
+        )
+        .await
+        .unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let support::Observed::Control(message) = hub.event().await
+                    && let Some(control_up::Msg::GoNativeInputReadinessReply(reply)) = message.msg
+                {
+                    break reply;
+                }
+            }
+        })
+        .await
+        .expect("exact IPC Ready must reach Control before delivery");
+        assert_eq!(reply, ready);
+
+        let other_offer = GoNativeInputDelivery {
+            offer_id: id(0x7a),
+            ..delivery.clone()
+        };
+        let other_generation = GoNativeInputDelivery {
+            correlation: Some(GoNativeInputProbe {
+                execution_generation: probe.execution_generation + 1,
+                ..probe.clone()
+            }),
+            command: Some(Command {
+                execution_generation: input.execution_generation + 1,
+                ..input.clone()
+            }),
+            ..delivery.clone()
+        };
+        for foreign in [other_offer, other_generation] {
+            assert!(valid_control_delivery(&foreign));
+            send_delivery(&mut hub, foreign).await;
+        }
+        if matches!(case, InputIngress::ExactOffer) {
+            send_delivery(&mut hub, delivery.clone()).await;
+            send_delivery(&mut hub, delivery.clone()).await;
+        }
+    }
+
+    // Следующая проба подтверждает продвижение того же Control и IPC.
+    let barrier = GoNativeInputProbe {
+        request_id: id(0x7b),
+        command_id: id(0x7c),
+        ..probe
+    };
+    send_probe(&mut hub, barrier.clone()).await;
+    let mut deliveries = Vec::new();
+    let mut unwrapped = Vec::new();
+    loop {
+        match next_ipc(&mut peer).await {
+            control_to_supervisor::Msg::GoNativeInputProbe(observed) => {
+                assert_eq!(observed, barrier);
+                break;
+            }
+            control_to_supervisor::Msg::GoNativeInputDelivery(frame) => deliveries.push(frame),
+            control_to_supervisor::Msg::GoNativeDeliver(frame) => unwrapped.push(frame),
+            other => panic!("unexpected IPC frame before barrier: {other:?}"),
+        }
+    }
+
+    stop.send_replace(true);
+    join.await.unwrap().unwrap();
+    let store = WorkerStore::open(&data_dir).unwrap();
+    if matches!(case, InputIngress::ExactOffer) {
+        assert!(unwrapped.is_empty());
+        assert_eq!(deliveries.len(), 1, "one wrapped Input before IPC barrier");
+        let frame = deliveries.pop().unwrap();
+        assert!(valid_ipc_delivery(&frame));
+        assert_eq!(frame.correlation, delivery.correlation);
+        assert_eq!(frame.offer_id, delivery.offer_id);
+        let inner = frame.delivery.unwrap().deliver.unwrap();
+        assert_eq!(inner.command, Some(input));
+        assert!(inner.files.is_empty());
+    } else {
+        let receipt = store.inbox_command(&input.command_id, ATTEMPT).unwrap();
+        let handoff = store.native_handoff_reserved(&input.command_id, ATTEMPT);
+        assert_eq!(
+            (
+                deliveries.len(),
+                unwrapped.len(),
+                receipt.is_some(),
+                handoff
+            ),
+            (0, 0, false, false),
+            "unissued Input reached worker effects (wrapped, unwrapped, receipt, handoff)"
+        );
+    }
+}
+
+async fn send_probe(hub: &mut support::ProtocolHub, probe: GoNativeInputProbe) {
+    hub.send(ControlDown {
+        msg: Some(control_down::Msg::GoNativeInputProbe(probe)),
+    })
+    .await;
+}
+
+async fn send_delivery(hub: &mut support::ProtocolHub, delivery: GoNativeInputDelivery) {
+    hub.send(ControlDown {
+        msg: Some(control_down::Msg::GoNativeInputDelivery(delivery)),
+    })
+    .await;
+}
+
+async fn next_ipc(peer: &mut tokio::net::UnixStream) -> control_to_supervisor::Msg {
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        read_message::<ControlToSupervisor, _>(peer),
+    )
+    .await
+    .expect("IPC progress barrier")
+    .unwrap()
+    .msg
+    .unwrap()
 }
