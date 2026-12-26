@@ -463,3 +463,126 @@ async fn editing_queued_wake_does_not_make_it_an_owner_input() {
     eprintln!("after dispatch: {:?}", dispatch(&f).await);
     assert_no_first_claim(&f, &wake, &input).await;
 }
+
+async fn interrupt_while_wake_is_steered(pool: PgPool, claimed: bool) {
+    use canterlot_hub::{
+        delivery::{
+            control::{SendNowOutcome, request_send_now},
+            receipts::{InputReceipt, apply_input_receipt},
+        },
+        model::RunSlot,
+        session::CAPABILITY_SEND_NOW_V1,
+    };
+
+    let f = Fixture::new(pool).await;
+    let execution = live(&f).await;
+    let running = f.input("running-before-wake").await;
+    let status = input_status(&f, running.input_id).await;
+    assert_dispatched(&f, &status).await;
+    for receipt in [
+        InputReceipt::Stored,
+        InputReceipt::TransmissionStarted,
+        InputReceipt::Accepted,
+    ] {
+        apply_input_receipt(&f.pool, running.command_id, 1, receipt, Uuid::now_v7())
+            .await
+            .unwrap();
+    }
+    let wake = arm_wake(&f, execution).await;
+    let input = fire_wake(&f, &wake).await;
+    // Тестовый харнесс не объявляет Send Now. Проверяем его обычный путь
+    // на поддерживаемом харнессе без запуска процесса.
+    sqlx::query("update conversations set harness='codex' where id=$1")
+        .bind(f.seed.conversation_id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let SendNowOutcome::Requested { steer_command_id } = request_send_now(
+        &f.pool,
+        f.seed.owner_id,
+        f.seed.conversation_id,
+        input.id,
+        "steer-queued-wake",
+        Uuid::now_v7(),
+        &[CAPABILITY_SEND_NOW_V1.to_owned()],
+    )
+    .await
+    .unwrap() else {
+        panic!("expected a new steer");
+    };
+    let row: CommandRow = sqlx::query_as(
+        "select id, machine_id, conversation_id, execution_id, execution_generation,
+                    kind, payload, dispatch_attempt from commands where id=$1",
+    )
+    .bind(steer_command_id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    let before = if claimed {
+        let claim = outbox::claim_for_send(&f.pool, &row)
+            .await
+            .unwrap()
+            .expect("steer claim");
+        assert!(claim.newly_claimed);
+        sqlx::query_scalar("select dispatch_claimed_at from commands where id=$1")
+            .bind(steer_command_id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap()
+    } else {
+        None
+    };
+    assert_eq!(interrupt(&f).await, None);
+    let after: (String, Option<DateTime<Utc>>) =
+        sqlx::query_as("select delivery_state, dispatch_claimed_at from commands where id=$1")
+            .bind(steer_command_id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    let current = input_status(&f, input.id).await;
+    if claimed {
+        assert!(before.is_some());
+        assert_eq!(after, ("pending".into(), before));
+        assert_eq!(current.state, "queued");
+        assert_eq!(current.delivery_state, "held");
+    } else {
+        assert_eq!(after, ("completed".into(), None));
+        assert_eq!(current.state, "cancelled");
+        assert_eq!(current.delivery_state, "completed");
+        assert!(
+            outbox::claim_for_send(&f.pool, &row)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    let (slot, slot_input, attempt): (String, Option<Uuid>, Option<i32>) = sqlx::query_as(
+            "select run_slot,run_slot_input_id,run_slot_attempt from queue_state where conversation_id=$1",
+        )
+        .bind(f.seed.conversation_id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        RunSlot::from_columns(&slot, slot_input, attempt).unwrap(),
+        RunSlot::Running {
+            input_id: running.input_id
+        }
+    );
+    eprintln!(
+        "wake={} steer={} claim={claimed} delivery={after:?} input={current:?}",
+        wake.id, steer_command_id
+    );
+}
+
+#[tokio::test]
+async fn interrupt_settles_unissued_wake_steer() {
+    let pool = canterlot_hub::testkit::db().await;
+    interrupt_while_wake_is_steered(pool, false).await;
+}
+
+#[tokio::test]
+async fn interrupt_preserves_claimed_wake_steer() {
+    let pool = canterlot_hub::testkit::db().await;
+    interrupt_while_wake_is_steered(pool, true).await;
+}

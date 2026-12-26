@@ -1,3 +1,5 @@
+mod wake;
+
 use chrono::Utc;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -5,13 +7,16 @@ use sqlx::{PgConnection, PgPool};
 use thiserror::Error;
 use uuid::Uuid;
 
-use super::{LockedQueue, receipts::complete_held_deliver_in_tx};
+use super::{LockedQueue, receipts::complete_deliver_in_tx};
 use crate::{
     blocks::ExecutionRef,
     events::{self, NewEvent, Scope},
     executions,
     idempotency::{self, Begin},
-    model::{CompactionProgress, ExecutionState, HoldReason, InputState, PauseReason, RunSlot},
+    model::{
+        CompactionProgress, DeliveryState, ExecutionState, HoldReason, InputState, PauseReason,
+        RunSlot,
+    },
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -180,28 +185,14 @@ pub async fn cancel_input(
                 .execute(&mut *conn)
                 .await?;
             }
-            sqlx::query(
-                "update inputs set state = 'cancelled', cancel_requested = false where id = $1",
-            )
-            .bind(input_id)
-            .execute(&mut *conn)
-            .await?;
-            crate::go_named::cancel_named_turn_for_command_in_tx(&mut *conn, command_id).await?;
-            // Отменённый ввод не оставляет удержанную выдачу висеть: она
-            // завершается в той же транзакции вместе с вводом.
-            complete_held_deliver_in_tx(&mut *conn, command_id, InputState::Cancelled).await?;
-            events::append(
-                &mut *conn,
-                NewEvent {
-                    scope: Scope::Conversation {
-                        id: queue.conversation_id,
-                    },
-                    kind: "input_state_changed",
-                    conversation_id: Some(queue.conversation_id),
-                    execution_id,
-                    payload: json!({"input_id": input_id, "state": "cancelled"}),
-                    correlation_id,
-                },
+            cancel_local_input(
+                conn,
+                queue.conversation_id,
+                input_id,
+                command_id,
+                execution_id,
+                DeliveryState::Held,
+                correlation_id,
             )
             .await?;
             CancelOutcome::Cancelled
@@ -245,6 +236,38 @@ pub async fn cancel_input(
         })
     })
     .await
+}
+
+async fn cancel_local_input(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+    input_id: Uuid,
+    command_id: Uuid,
+    execution_id: Option<Uuid>,
+    delivery: DeliveryState,
+    correlation_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("update inputs set state = 'cancelled', cancel_requested = false where id = $1")
+        .bind(input_id)
+        .execute(&mut *conn)
+        .await?;
+    crate::go_named::cancel_named_turn_for_command_in_tx(conn, command_id).await?;
+    complete_deliver_in_tx(conn, command_id, delivery, InputState::Cancelled).await?;
+    events::append(
+        conn,
+        NewEvent {
+            scope: Scope::Conversation {
+                id: conversation_id,
+            },
+            kind: "input_state_changed",
+            conversation_id: Some(conversation_id),
+            execution_id,
+            payload: json!({"input_id": input_id, "state": "cancelled"}),
+            correlation_id,
+        },
+    )
+    .await?;
+    Ok(())
 }
 
 pub async fn request_stop(
@@ -322,7 +345,12 @@ pub async fn request_stop_guarded_in_tx(
         ),
     };
     {
-        let queue = lock_conversation(&mut *conn, owner_id, conversation_id).await?;
+        let manual_wake = if guard.is_none() {
+            Some(wake::prelock(conn, owner_id, conversation_id).await?)
+        } else {
+            None
+        };
+        let mut queue = lock_conversation(&mut *conn, owner_id, conversation_id).await?;
         if let Some(outcome) =
             lookup(&mut *conn, owner_id, idempotency_key, OPERATION, &hash).await?
         {
@@ -333,6 +361,9 @@ pub async fn request_stop_guarded_in_tx(
         mark_owner_stop(&mut *conn, conversation_id, false).await?;
         crate::crunch::clear_resume_in_tx(&mut *conn, conversation_id, None, correlation_id)
             .await?;
+        if let Some(prelocked) = &manual_wake {
+            wake::cancel_unissued(conn, &mut queue, prelocked, correlation_id).await?;
+        }
         let slot = queue.slot()?;
         let live = executions::live(&mut *conn, conversation_id).await?;
         let interrupt_command_id = if let Some((execution_id, generation, _)) = live {
@@ -795,15 +826,22 @@ pub async fn request_stop_execution(
     let idempotency_key = idempotency_key.to_owned();
     crate::db::in_tx(pool, move |conn| {
         Box::pin(async move {
+            let manual_wake = wake::prelock(conn, owner_id, conversation_id).await?;
             let queue = lock_conversation(&mut *conn, owner_id, conversation_id).await?;
             if let Some(outcome) =
                 lookup(&mut *conn, owner_id, &idempotency_key, OPERATION, &hash).await?
             {
                 return Ok(outcome);
             }
-            let outcome =
-                stop_locked_in_tx(&mut *conn, queue, conversation_id, force, correlation_id)
-                    .await?;
+            let outcome = stop_locked_in_tx(
+                &mut *conn,
+                queue,
+                conversation_id,
+                force,
+                correlation_id,
+                Some(&manual_wake),
+            )
+            .await?;
             record(
                 &mut *conn,
                 owner_id,
@@ -829,7 +867,7 @@ pub(crate) async fn stop_in_tx(
     correlation_id: Uuid,
 ) -> Result<StopExecutionOutcome, ControlError> {
     let queue = lock_conversation(&mut *conn, owner_id, conversation_id).await?;
-    stop_locked_in_tx(conn, queue, conversation_id, force, correlation_id).await
+    stop_locked_in_tx(conn, queue, conversation_id, force, correlation_id, None).await
 }
 
 async fn stop_locked_in_tx(
@@ -838,6 +876,7 @@ async fn stop_locked_in_tx(
     conversation_id: Uuid,
     force: bool,
     correlation_id: Uuid,
+    manual_wake: Option<&wake::PrelockedWake>,
 ) -> Result<StopExecutionOutcome, ControlError> {
     if let Some((_, _, ExecutionState::OwnerLost)) =
         executions::live(&mut *conn, conversation_id).await?
@@ -865,6 +904,9 @@ async fn stop_locked_in_tx(
     crate::crunch::clear_resume_in_tx(&mut *conn, conversation_id, None, correlation_id).await?;
     if !queue.pause_reasons.0.contains(&PauseReason::UserStop) {
         queue.pause_reasons.0.push(PauseReason::UserStop);
+    }
+    if let Some(prelocked) = manual_wake {
+        wake::cancel_unissued(conn, &mut queue, prelocked, correlation_id).await?;
     }
     let slot = queue.slot()?;
     queue.save(&mut *conn, &slot, None, correlation_id).await?;
