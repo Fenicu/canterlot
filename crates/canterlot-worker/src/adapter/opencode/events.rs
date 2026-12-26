@@ -334,8 +334,8 @@ pub struct Translator {
     finished: HashSet<Uuid>,
     /// Шаги в расходе, по той же причине.
     counted: HashSet<String>,
-    /// Повтор терминального кадра после подписки не добавляет расход второй раз.
-    compaction_terminals: HashSet<u64>,
+    /// Повтор после подписки не открывает эпизод заново и не добавляет расход.
+    compaction_frames: HashSet<u64>,
     /// Был разрыв: блок, начало которого не видели, потерял и часть дельт.
     gap: bool,
     /// `id` вызова уникален только в шаге, поэтому ключ — пара с сообщением.
@@ -632,7 +632,7 @@ impl Translator {
             open: HashMap::new(),
             finished: HashSet::new(),
             counted: HashSet::new(),
-            compaction_terminals: HashSet::new(),
+            compaction_frames: HashSet::new(),
             gap: false,
             tools: HashMap::new(),
             tool_seq: 0,
@@ -1065,6 +1065,23 @@ impl Translator {
         if session.is_some_and(|session| session != self.root) {
             return Vec::new();
         }
+        if matches!(
+            kind,
+            "session.compaction.started" | "session.compaction.ended" | "session.compaction.failed"
+        ) {
+            let aggregate = event.pointer("/durable/aggregateID");
+            if session != Some(self.root.as_str())
+                || aggregate.is_some_and(|id| id.as_str() != session)
+            {
+                return Vec::new();
+            }
+            if aggregate.is_some()
+                && let Some(seq) = event.pointer("/durable/seq").and_then(Value::as_u64)
+                && !self.compaction_frames.insert(seq)
+            {
+                return Vec::new();
+            }
+        }
         match kind {
             "session.execution.succeeded" => {
                 vec![Translated::RunEnded(RunOutcome::Succeeded)]
@@ -1094,18 +1111,6 @@ impl Translator {
                 ]
             }
             "session.compaction.ended" | "session.compaction.failed" => {
-                let aggregate = event.pointer("/durable/aggregateID");
-                if session != Some(self.root.as_str())
-                    || aggregate.is_some_and(|id| id.as_str() != session)
-                {
-                    return Vec::new();
-                }
-                if aggregate.is_some()
-                    && let Some(seq) = event.pointer("/durable/seq").and_then(Value::as_u64)
-                    && !self.compaction_terminals.insert(seq)
-                {
-                    return Vec::new();
-                }
                 self.on_compaction_ended(kind, data)
             }
             "shell.created" => vec![Translated::ShellStarted],

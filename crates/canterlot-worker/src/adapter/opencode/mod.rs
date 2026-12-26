@@ -117,6 +117,8 @@ const RECONNECT_DELAYS: [Duration; 4] = [
     Duration::from_secs(1),
     Duration::from_secs(3),
 ];
+/// После первых пауз проекция может всё ещё отставать от потока.
+const COMPACT_LOOKUP_INTERVAL: Duration = Duration::from_secs(5);
 /// Хвост событий после выхода сервера.
 const EXIT_DRAIN: Duration = Duration::from_millis(500);
 const SESSION_TITLE: &str = "canterlot";
@@ -735,7 +737,7 @@ impl Drop for Lookup {
 
 /// Чтение строки сжатия не должно задерживать поток и учёт токенов.
 struct CompactLookup {
-    task: tokio::task::JoinHandle<Option<Result<(), RunFailure>>>,
+    task: tokio::task::JoinHandle<Result<(), RunFailure>>,
 }
 
 impl Drop for CompactLookup {
@@ -746,7 +748,7 @@ impl Drop for CompactLookup {
 
 async fn compact_lookup_done(lookup: &mut Option<CompactLookup>) -> Option<Result<(), RunFailure>> {
     match lookup {
-        Some(pending) => (&mut pending.task).await.ok().flatten(),
+        Some(pending) => (&mut pending.task).await.ok(),
         None => std::future::pending().await,
     }
 }
@@ -3405,15 +3407,15 @@ impl OpenCodeAdapter {
         let http = http.clone();
         let path = format!("/api/session/{}/message/{id}", self.session);
         let task = tokio::spawn(async move {
-            for delay in RECONNECT_DELAYS {
-                tokio::time::sleep(delay).await;
+            let mut delays = RECONNECT_DELAYS.into_iter();
+            loop {
+                tokio::time::sleep(delays.next().unwrap_or(COMPACT_LOOKUP_INTERVAL)).await;
                 if let Ok(reply) = http.get(&path, REQUEST_WAIT).await
                     && let Some(result) = compact_result(&reply["data"], &id)
                 {
-                    return Some(result);
+                    break result;
                 }
             }
-            None
         });
         self.compact_lookup = Some(CompactLookup { task });
     }

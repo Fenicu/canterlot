@@ -9078,7 +9078,7 @@ async fn retry_of_the_server_sends_no_second_prompt() {
 #[tokio::test]
 async fn same_refusal_twice_offers_compaction_and_compaction_clears_it() {
     let mut bench = Bench::new(opencode::stuck_compaction_script());
-    bench.start_ok().await;
+    let started = bench.start_ok().await;
     let one = bench.input("one");
     bench.accepted(&one).await;
     let first = bench.until_finished(one.command_id).await;
@@ -9093,13 +9093,47 @@ async fn same_refusal_twice_offers_compaction_and_compaction_clears_it() {
     bench
         .until(|event| matches!(event, AdapterEvent::SessionStuck))
         .await;
-    assert_eq!(
-        bench.compact(Uuid::now_v7()).await,
-        CompactOutcome::Accepted
+    let command = Uuid::now_v7();
+    let id = format!("msg_{}", command.simple());
+    let path = format!(
+        "/api/session/{}/message/{id}",
+        started.native_conversation_id
     );
-    let compaction = bench
-        .until(|event| matches!(event, AdapterEvent::Compacted { .. }))
-        .await;
+    let projection = |status| {
+        json!({"data": {
+            "id": id, "type": "compaction", "reason": "manual", "status": status
+        }})
+    };
+    // Проекция становится окончательной только после того, как тест получил итог периода.
+    bench
+        .fake
+        .set_override("GET", &path, &projection("running"));
+    assert_eq!(bench.compact(command).await, CompactOutcome::Accepted);
+    let mut adopted_finished = false;
+    let mut compacted = false;
+    let mut compaction = Vec::new();
+    while !adopted_finished || !compacted {
+        let event = bench.event().await;
+        match &event {
+            AdapterEvent::RunFinished {
+                input_command_id,
+                end,
+                ..
+            } if *input_command_id == two.command_id => {
+                assert!(matches!(end, RunEnd::Completed));
+                adopted_finished = true;
+                bench
+                    .fake
+                    .set_override("GET", &path, &projection("completed"));
+            }
+            AdapterEvent::Compacted { ok } => {
+                assert!(*ok);
+                compacted = true;
+            }
+            _ => {}
+        }
+        compaction.push(event);
+    }
     assert!(matches!(
         compaction.last(),
         Some(AdapterEvent::Compacted { ok: true })
@@ -9111,7 +9145,6 @@ async fn same_refusal_twice_offers_compaction_and_compaction_clears_it() {
             ..
         }
     )));
-    bench.until_finished(two.command_id).await;
     let three = bench.input("three");
     bench.accepted(&three).await;
     let events = bench.until_finished(three.command_id).await;
@@ -9119,11 +9152,7 @@ async fn same_refusal_twice_offers_compaction_and_compaction_clears_it() {
     let requests = bench.fake.requests();
     let compact = find(&requests, "POST", "/compact").expect("compaction request");
     assert_eq!(compact["body"]["delivery"], "queue");
-    assert!(
-        compact["body"]["id"]
-            .as_str()
-            .is_some_and(|id| id.starts_with("msg_"))
-    );
+    assert_eq!(compact["body"]["id"], id);
     bench.close(CloseMode::Graceful).await;
 }
 
@@ -9189,7 +9218,11 @@ async fn g2_377_idless_terminal_rereads_on_live_stream_and_settles_once() {
             start,
             terminal,
             json!({"type": "session.compaction.started",
-            "data": {"sessionID": session, "reason": "auto"}}),
+                "durable": {"aggregateID": session, "seq": 27, "version": 1},
+                "data": {"sessionID": session, "reason": "auto"}}),
+            json!({"type": "session.compaction.ended",
+                "durable": {"aggregateID": session, "seq": 28, "version": 1},
+                "data": {"sessionID": session, "reason": "auto"}}),
         ],
     });
 
@@ -9221,7 +9254,16 @@ async fn g2_377_idless_terminal_rereads_on_live_stream_and_settles_once() {
     bench.adapter.cut_stream();
     events.extend(
         bench
-            .until(|event| matches!(event, AdapterEvent::CompactionStarted { manual: false }))
+            .until(|event| {
+                matches!(
+                    event,
+                    AdapterEvent::CompactionFinished {
+                        manual: false,
+                        ok: true,
+                        ..
+                    }
+                )
+            })
             .await,
     );
     assert_eq!(
