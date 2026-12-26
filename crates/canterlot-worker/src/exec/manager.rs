@@ -1308,6 +1308,8 @@ pub(super) async fn reject(
     let id = Uuid::parse_str(&command.execution_id).ok();
     let reason = if crate::go_execution::named_kind(command).is_some() {
         crate::store::normalize_named_rejection_reason(reason)
+    } else if canterlot_proto::go_native_execution::is_native_command(command) {
+        canterlot_proto::go_native_execution::normalize_native_rejection_reason(reason)
     } else {
         reason
     };
@@ -1337,7 +1339,7 @@ pub(super) async fn reject(
         })
         .await?;
     if let (Some(id), Some(seq)) = (id, seq)
-        && matches!(command.kind, Some(Kind::StartExecution(_)))
+        && matches!(command.kind, Some(Kind::StartExecution(_) | Kind::GoNativeStart(_)))
     {
         log_start_failure(id, reason);
         shared.with_info(id, |info| {
@@ -2617,6 +2619,14 @@ impl Actor {
         reason: &str,
     ) -> Result<bool, ExecError> {
         // Причина отказа — короткий код; строку журнала пишет `reject` вместе с CJ.
+        let reason = if canterlot_proto::go_native_execution::is_native_command(command)
+            && !canterlot_proto::go_native_execution::valid_native_rejection_reason(reason)
+        {
+            tracing::warn!(execution_id = %self.id, reason, "native supervisor launch failed");
+            "supervisor_start_failed"
+        } else {
+            reason
+        };
         reject(&self.shared, command, reason).await?;
         if owned {
             ownership_update(&self.shared, self.id, |record| {
