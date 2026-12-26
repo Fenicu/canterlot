@@ -985,6 +985,73 @@ describe("кнопки карточек ручной паузы", () => {
     );
   });
 
+  it.each([
+    { method: "POST", delayed: false, id: 5331 },
+    { method: "POST", delayed: true, id: 5332 },
+    { method: "DELETE", delayed: false, id: 5333 },
+  ])("533: $method сохраняет предупреждение при смене другой ревизии (поздний ответ: $delayed)", async ({
+    method, delayed, id,
+  }) => {
+    const arm = method === "POST";
+    const label = arm ? "Продолжить при сбросе" : "Не продолжать";
+    const message = arm
+      ? "Включение таймера не подтверждено. Проверьте его состояние."
+      : "Отмена таймера не подтверждена. Проверьте его состояние.";
+    const otherRevision = arm ? "auto_resume_cancel_revision" : "auto_resume_arm_revision";
+    const ownRevision = arm ? "auto_resume_arm_revision" : "auto_resume_cancel_revision";
+    const firstReply = Promise.withResolvers<Response>();
+    const retryReply = Promise.withResolvers<Response>();
+    const fetch = recordRequests().mockReturnValueOnce(firstReply.promise).mockReturnValueOnce(retryReply.promise);
+    const timerRequest = vi.spyOn(timerControls, arm ? "resumeAtReset" : "cancelResumeAtReset");
+    const store = chat(wakeConversation(id));
+    const queue = {
+      ...manualQueue,
+      pause_reasons: [paidGo, timedGo],
+      hold_reasons: [quotaHold, { ...quotaHold, account: "go-d" }],
+      manual_pi_pauses: [reasonMarker],
+    };
+    store.applier.applySnapshot({ queue }, "1");
+    render(store);
+    const button = buttons(label).at(-1)!;
+    const card = button.closest("section")!;
+    button.click();
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
+
+    async function fail(reply: typeof firstReply, call: number) {
+      reply.resolve(new Response("Bad Gateway", { status: 502 }));
+      await expect(timerRequest.mock.results[call]!.value).rejects.toBeInstanceOf(NetworkError);
+      await tick();
+    }
+
+    if (!delayed) {
+      await fail(firstReply, 0);
+      expect(card.querySelector('[role="alert"]')?.textContent?.trim()).toBe(message);
+    }
+    const refreshed = { ...queue, [otherRevision]: "12" };
+    queueEvent(store, "queue_state_changed", refreshed, "2");
+    flushSync();
+    if (delayed) await fail(firstReply, 0);
+
+    const warning = card.querySelector('[role="alert"]');
+    expect(warning?.textContent?.trim()).toBe(message);
+    expect([...target.querySelectorAll('[role="alert"]')]).toEqual([warning]);
+    expect(buttons(label).at(-1)).toBe(button);
+    expect(fetch).toHaveBeenCalledTimes(1);
+
+    button.click();
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+    const keys = fetch.mock.calls.map(([, request]) => new Headers(request.headers).get("Idempotency-Key"));
+    expect(keys[0]).toBeTruthy();
+    expect(keys[1]).toBe(keys[0]);
+    await fail(retryReply, 1);
+
+    queueEvent(store, "queue_state_changed", { ...refreshed, [ownRevision]: "13" }, "3");
+    flushSync();
+    expect(buttons(label).at(-1)).toBe(button);
+    expect(target.querySelector('[role="alert"]')).toBeNull();
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
   it("ошибка таймера из хаба сохраняет конкретную причину", async () => {
     const fetch = recordRequests().mockResolvedValueOnce(Response.json({
       error: {
