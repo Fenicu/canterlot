@@ -474,6 +474,48 @@ impl Pi {
         assert_eq!(settings.pending["model"], model);
     }
 
+    async fn restart_without_continue(&self) -> executions::StartedExecution {
+        for (state, outcome) in [
+            (ExecutionState::Stopping, None),
+            (ExecutionState::Stopped, Some("user_stop")),
+        ] {
+            executions::set_state(
+                &self.pool,
+                self.execution.execution_id,
+                state,
+                outcome,
+                Uuid::now_v7(),
+            )
+            .await
+            .unwrap();
+        }
+        let resumed = executions::start_with_key(
+            &self.pool,
+            self.seed.owner_id,
+            self.id(),
+            "resume-without-continue",
+            (true, false),
+            Uuid::now_v7(),
+            #[cfg(feature = "fault-injection")]
+            &canterlot_hub::fault_injection::Faults::default(),
+        )
+        .await
+        .unwrap();
+        assert_ne!(resumed.execution_id, self.execution.execution_id);
+        for state in [ExecutionState::Starting, ExecutionState::Running] {
+            executions::set_state(
+                &self.pool,
+                resumed.execution_id,
+                state,
+                None,
+                Uuid::now_v7(),
+            )
+            .await
+            .unwrap();
+        }
+        resumed
+    }
+
     async fn continue_and_claim(&self, input: Uuid) {
         control::continue_queue(
             &self.pool,
@@ -756,38 +798,7 @@ async fn resume_without_continue_keeps_refusal() {
         now + secs(10),
     )
     .await;
-    for (state, outcome) in [
-        (ExecutionState::Stopping, None),
-        (ExecutionState::Stopped, Some("user_stop")),
-    ] {
-        executions::set_state(
-            &pi.pool,
-            pi.execution.execution_id,
-            state,
-            outcome,
-            Uuid::now_v7(),
-        )
-        .await
-        .unwrap();
-    }
-    let resumed = executions::start_with_key(
-        &pi.pool,
-        pi.seed.owner_id,
-        pi.id(),
-        "resume-without-continue",
-        (true, false),
-        Uuid::now_v7(),
-        #[cfg(feature = "fault-injection")]
-        &canterlot_hub::fault_injection::Faults::default(),
-    )
-    .await
-    .unwrap();
-    assert_ne!(resumed.execution_id, pi.execution.execution_id);
-    for state in [ExecutionState::Starting, ExecutionState::Running] {
-        executions::set_state(&pi.pool, resumed.execution_id, state, None, Uuid::now_v7())
-            .await
-            .unwrap();
-    }
+    pi.restart_without_continue().await;
     let state = pi.state().await;
     assert!(state.manual_only(), "{state:?}");
     let outcome = pi.dispatch().await;
@@ -1297,6 +1308,150 @@ async fn identical_refresh_after_dispatch_cannot_revalidate_old_snapshot() {
     let (_, received) = deduplicated_projection(&pi, Window::FiveHour, 990, reset, now).await;
     assert!(dispatch < received);
     pi.ingest_refusal(&batch).await;
+    let state = pi.state().await;
+    assert!(state.manual_only(), "{state:?}");
+}
+
+async fn old_refusal_cannot_pause_new_input(pool: PgPool, replace_execution: bool) {
+    let pi = Pi::new(pool, KIMI, true).await;
+    let now = start();
+    let input = pi.submit("first", now).await;
+    let (command, attempt) = pi.claim(pi.dispatch().await, input).await;
+    let mut batch = pi.refusal_batch(command, attempt, Window::FiveHour, now, 0);
+    let mut late = batch.records.remove(2);
+    batch.records[2].seq = 3;
+    assert_eq!(
+        pi.ingest(&batch).await,
+        IngestOutcome::Committed { up_to_seq: 3 }
+    );
+    if replace_execution {
+        pi.restart_without_continue().await;
+    }
+    let next = pi.submit("next", now).await;
+    let new_assignment = pi.claim(pi.dispatch().await, next).await;
+    let before = pi.state().await;
+    pi.bind_kimi("kimi-coding", now).await;
+    late.seq = 4;
+    batch.records = vec![late];
+    assert_eq!(
+        pi.ingest(&batch).await,
+        IngestOutcome::Committed { up_to_seq: 4 }
+    );
+    let after = pi.state().await;
+    assert_eq!(after.queue, before.queue, "{new_assignment:?}; {after:?}");
+    assert!(!after.resume && after.pending_wakes.is_empty());
+    assert!(
+        events_of(&pi.pool, pi.id(), "limit_reached")
+            .await
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn stale_execution_refusal_cannot_pause_new_input() {
+    old_refusal_cannot_pause_new_input(canterlot_hub::testkit::db().await, true).await;
+}
+
+#[tokio::test]
+async fn resolved_command_refusal_cannot_pause_new_input() {
+    old_refusal_cannot_pause_new_input(canterlot_hub::testkit::db().await, false).await;
+}
+
+#[tokio::test]
+async fn wrong_pi_account_cannot_pause_current_turn_after_binding_edit() {
+    let pi = Pi::new(canterlot_hub::testkit::db().await, KIMI, true).await;
+    let now = start();
+    let input = pi.submit("first", now).await;
+    let (command, attempt) = pi.claim(pi.dispatch().await, input).await;
+    let mut batch = pi.refusal_batch(command, attempt, Window::FiveHour, now, 0);
+    let Some(Body::LimitReached(fact)) = batch.records[2].body.as_mut().unwrap().body.as_mut()
+    else {
+        panic!("fixture must emit a quota refusal");
+    };
+    fact.account = "unrelated".into();
+    pi.bind_kimi("kimi-coding", now).await;
+    assert_eq!(
+        pi.ingest(&batch).await,
+        IngestOutcome::Committed { up_to_seq: 4 }
+    );
+    assert!(
+        events_of(&pi.pool, pi.id(), "limit_reached")
+            .await
+            .is_empty()
+    );
+    let next = pi.submit("next", now).await;
+    pi.claim(pi.dispatch().await, next).await;
+}
+
+#[tokio::test]
+async fn stale_exact_kimi_report_cannot_time_refusal() {
+    let mut pi = Pi::new(canterlot_hub::testkit::db().await, KIMI, true).await;
+    pi.config.stale_after = Duration::from_secs(60);
+    let now = start();
+    pi.report_kimi(Window::FiveHour, 990, now + secs(7200), now - secs(90))
+        .await;
+    let input = pi.submit("first", now).await;
+    let (command, attempt) = pi.claim(pi.dispatch().await, input).await;
+    pi.refuse(command, attempt, Window::FiveHour, now).await;
+    let state = pi.state().await;
+    assert!(state.manual_only(), "{state:?}");
+}
+
+#[tokio::test]
+async fn estimated_identical_kimi_refresh_cannot_time_refusal() {
+    let pi = Pi::new(canterlot_hub::testkit::db().await, KIMI, true).await;
+    let now = start();
+    let reset = now + secs(7200);
+    pi.report_kimi(Window::FiveHour, 990, reset, now - secs(90))
+        .await;
+    pi.publish_kimi(
+        Window::FiveHour,
+        990,
+        reset,
+        now - secs(30),
+        LimitDataConfidence::Estimated,
+    )
+    .await;
+    let input = pi.submit("first", now).await;
+    let (command, attempt) = pi.claim(pi.dispatch().await, input).await;
+    pi.refuse(command, attempt, Window::FiveHour, now).await;
+    let state = pi.state().await;
+    assert!(state.manual_only(), "{state:?}");
+}
+
+#[tokio::test]
+async fn identical_kimi_session_observation_cannot_refresh_poll_provenance() {
+    let pi = Pi::new(canterlot_hub::testkit::db().await, KIMI, true).await;
+    let now = start();
+    let reset = now + secs(7200);
+    pi.report_kimi(Window::FiveHour, 990, reset, now - secs(90))
+        .await;
+    let mut tx = pi.pool.begin().await.unwrap();
+    limits::record_observation_in_tx(
+        &mut tx,
+        pi.seed.owner_id,
+        &Observation {
+            provider: "kimi".into(),
+            account: "owner".into(),
+            window: Window::FiveHour,
+            used_permille: 990,
+            resets_at: Some(reset),
+            observed_at: now - secs(30),
+            source: ObservationSource::Session,
+            data_confidence: DataConfidence::Exact,
+            machine_id: pi.seed.machine_id,
+            execution_id: Some(pi.execution.execution_id),
+        },
+        now,
+        &pi.config,
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let input = pi.submit("first", now).await;
+    let (command, attempt) = pi.claim(pi.dispatch().await, input).await;
+    pi.refuse(command, attempt, Window::FiveHour, now).await;
     let state = pi.state().await;
     assert!(state.manual_only(), "{state:?}");
 }

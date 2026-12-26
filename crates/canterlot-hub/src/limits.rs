@@ -699,12 +699,28 @@ async fn record_in_tx_mode(
             .filter(|absent| *absent <= future)
             .is_none_or(|absent| absent < observed_at);
     if newer {
-        sqlx::query(match o.window {
+        let exact_kimi_poll = o.provider == "kimi"
+            && o.source == ObservationSource::Poll
+            && o.data_confidence == DataConfidence::Exact;
+        let mut update = sqlx::query(match o.window {
             Window::Weekly => "update provider_limits set weekly_used_permille=$2,weekly_resets_at=$3,weekly_observed_at=$4,data_confidence=$5,updated_at=$6 where provider=$1 and account=$7",
-            Window::FiveHour => "update provider_limits set five_hour_used_permille=$2,five_hour_resets_at=$3,five_hour_observed_at=$4,five_hour_absent_at=null,data_confidence=$5,updated_at=$6 where provider=$1 and account=$7",
-            Window::Monthly => "update provider_limits set monthly_used_permille=$2,monthly_resets_at=$3,monthly_observed_at=$4,data_confidence=$5,updated_at=$6 where provider=$1 and account=$7",
+            Window::FiveHour => "update provider_limits set five_hour_used_permille=$2,five_hour_resets_at=$3,five_hour_observed_at=$4,five_hour_absent_at=null,data_confidence=$5,updated_at=$6,
+                kimi_five_hour_exact_poll_written_at=case when $8 then clock_timestamp() end where provider=$1 and account=$7",
+            Window::Monthly => "update provider_limits set monthly_used_permille=$2,monthly_resets_at=$3,monthly_observed_at=$4,data_confidence=$5,updated_at=$6,
+                kimi_monthly_exact_poll_written_at=case when $8 then clock_timestamp() end where provider=$1 and account=$7",
             Window::WeeklyFable => "update provider_limits set weekly_fable_used_permille=$2,weekly_fable_resets_at=$3,weekly_fable_observed_at=$4,data_confidence=$5,updated_at=$6 where provider=$1 and account=$7",
-        }).bind(&o.provider).bind(i32::from(o.used_permille)).bind(o.resets_at).bind(observed_at).bind(o.data_confidence.as_str()).bind(now).bind(&o.account).execute(&mut *conn).await?;
+        })
+        .bind(&o.provider)
+        .bind(i32::from(o.used_permille))
+        .bind(o.resets_at)
+        .bind(observed_at)
+        .bind(o.data_confidence.as_str())
+        .bind(now)
+        .bind(&o.account);
+        if matches!(o.window, Window::FiveHour | Window::Monthly) {
+            update = update.bind(exact_kimi_poll);
+        }
+        update.execute(&mut *conn).await?;
     }
     if newer && o.window == Window::Weekly {
         // Узкая синхронизация с решением о недельном резерве: per-pair advisory
@@ -1142,7 +1158,7 @@ pub async fn record_absence_in_tx(
     {
         return Ok(false);
     }
-    sqlx::query("update provider_limits set five_hour_used_permille=null,five_hour_resets_at=null,five_hour_observed_at=null,five_hour_absent_at=$2,updated_at=clock_timestamp() where provider=$1 and account=$3")
+    sqlx::query("update provider_limits set five_hour_used_permille=null,five_hour_resets_at=null,five_hour_observed_at=null,five_hour_absent_at=$2,kimi_five_hour_exact_poll_written_at=null,updated_at=clock_timestamp() where provider=$1 and account=$3")
         .bind(provider)
         .bind(observed_at)
         .bind(account)
@@ -1289,19 +1305,29 @@ async fn on_assigned_limit_reached_in_tx(
         ) => true,
         _ => false,
     };
-    if !same_binding || !same_target {
-        tracing::info!(
-            kind = "limit_reached_stale_binding",
-            provider = fact.provider.as_str(),
-            "late limit fact no longer matches the current binding"
-        );
-        return Ok(LimitReachedEffect::Stale);
-    }
     if !crate::quota_snapshot::snapshot_still_current_in_tx(&mut *conn, &snapshot).await? {
         tracing::info!(
             kind = "limit_reached_stale_snapshot",
             provider = fact.provider.as_str(),
             "snapshot changed while judging a late limit fact"
+        );
+        return Ok(LimitReachedEffect::Stale);
+    }
+    let legacy_pi_refusal = assignment.harness == "pi"
+        && fact.model.is_empty()
+        && matches!(window, Window::FiveHour | Window::Weekly | Window::Monthly)
+        && assignment.target.pair().is_some();
+    if !same_binding || !same_target {
+        // Устаревшая привязка не может менять квоту. Текущий ход всё ещё может
+        // остановить свой разговор, если отказ относится именно к его вводу.
+        if legacy_pi_refusal && fact.resets_at_ms == 0 {
+            return pause_legacy_pi_refusal_in_tx(conn, run, assignment, window, correlation_id)
+                .await;
+        }
+        tracing::info!(
+            kind = "limit_reached_stale_binding",
+            provider = fact.provider.as_str(),
+            "late limit fact no longer matches the current binding"
         );
         return Ok(LimitReachedEffect::Stale);
     }
@@ -1390,10 +1416,7 @@ async fn on_assigned_limit_reached_in_tx(
             Ok(LimitReachedEffect::Paused)
         }
         crate::quota_identity::BindingTarget::Pair(pair) => {
-            let (window, fact_resets) = if assignment.harness == "pi"
-                && model.is_none()
-                && matches!(window, Window::FiveHour | Window::Weekly | Window::Monthly)
-            {
+            let (window, fact_resets) = if legacy_pi_refusal {
                 let supported = crate::subscription_registry::by_id(&pair.subscription)
                     .is_some_and(|subscription| subscription.windows.contains(&window));
                 let mut timing = fact_resets
@@ -1416,7 +1439,14 @@ async fn on_assigned_limit_reached_in_tx(
                     .await?;
                 }
                 let Some((verified_window, reset)) = timing else {
-                    return pause_legacy_pi_refusal_in_tx(conn, run, window, correlation_id).await;
+                    return pause_legacy_pi_refusal_in_tx(
+                        conn,
+                        run,
+                        assignment,
+                        window,
+                        correlation_id,
+                    )
+                    .await;
                 };
                 (verified_window, Some(reset))
             } else {
@@ -1454,26 +1484,22 @@ async fn confirmed_kimi_refusal_reset_in_tx(
 ) -> Result<Option<(Window, DateTime<Utc>)>, sqlx::Error> {
     let stale_after = chrono::TimeDelta::from_std(config.stale_after)
         .map_err(|_| sqlx::Error::InvalidArgument("limit observation age overflow".into()))?;
-    // История не хранит точность. Если проекция уже перезаписана после выдачи,
-    // один старый снимок не позволяет восстановить её точность задним числом.
+    // Часы PostgreSQL общие с назначением. Момент записи отмечен под замком
+    // проекции, поэтому опрос, ждавший выдачу, не получает более раннее время.
     let timing: Option<(String, DateTime<Utc>)> = sqlx::query_as(
         "select w.kind, w.resets_at
          from quota_dispatch_assignments d
          join provider_limits p on p.provider=$3 and p.account=$4
          cross join lateral (values
-             ('five_hour', p.five_hour_used_permille, p.five_hour_resets_at, p.five_hour_observed_at),
-             ('monthly', p.monthly_used_permille, p.monthly_resets_at, p.monthly_observed_at)
-         ) w(kind, used_permille, resets_at, observed_at)
+             ('five_hour', p.five_hour_used_permille, p.five_hour_resets_at, p.five_hour_observed_at,
+              p.kimi_five_hour_exact_poll_written_at),
+             ('monthly', p.monthly_used_permille, p.monthly_resets_at, p.monthly_observed_at,
+              p.kimi_monthly_exact_poll_written_at)
+         ) w(kind, used_permille, resets_at, observed_at, written_at)
          where d.command_id=$1 and d.dispatch_attempt=$2
-           and p.data_confidence='exact' and p.updated_at < d.created_at
-           and w.resets_at>$6 and w.observed_at between $7 and d.created_at
+           and w.written_at < d.created_at
+           and w.resets_at>$6 and w.observed_at between $7 and w.written_at
            and (w.used_permille >= 1000 or w.kind=$5)
-           and exists (
-               select 1 from limit_snapshots s
-                where s.provider=p.provider and s.account=p.account and s.window_kind=w.kind
-                  and s.source='poll' and s.used_permille=w.used_permille and s.resets_at=w.resets_at
-                  and s.observed_at between $7 and w.observed_at and s.received_at < d.created_at
-           )
          order by (w.used_permille >= 1000) desc, w.resets_at desc, (w.kind=$5) desc
          limit 1",
     )
@@ -1499,6 +1525,7 @@ async fn confirmed_kimi_refusal_reset_in_tx(
 async fn pause_legacy_pi_refusal_in_tx(
     conn: &mut PgConnection,
     run: &ExecutionRef,
+    assignment: &crate::quota_store::DispatchAssignment,
     window: Window,
     correlation_id: Uuid,
 ) -> Result<LimitReachedEffect, sqlx::Error> {
@@ -1507,6 +1534,36 @@ async fn pause_legacy_pi_refusal_in_tx(
             .bind(run.conversation_id)
             .fetch_one(&mut *conn)
             .await?;
+    let slot = queue.slot()?;
+    let input_id = match slot {
+        crate::model::RunSlot::Running { input_id } => input_id,
+        crate::model::RunSlot::Dispatching { input_id, attempt }
+            if attempt == assignment.dispatch_attempt =>
+        {
+            input_id
+        }
+        _ => return Ok(LimitReachedEffect::Stale),
+    };
+    let current: bool = sqlx::query_scalar(
+        "select exists(
+           select 1 from commands c join inputs i on i.command_id=c.id
+             join executions e on e.id=c.execution_id
+            where c.id=$1 and c.dispatch_attempt=$2 and c.dispatch_claimed_at is not null
+              and i.id=$3 and i.conversation_id=$4
+              and e.id=$5 and e.generation=$6 and e.state='running'
+         )",
+    )
+    .bind(assignment.command_id)
+    .bind(assignment.dispatch_attempt)
+    .bind(input_id)
+    .bind(run.conversation_id)
+    .bind(run.execution_id)
+    .bind(assignment.execution_generation)
+    .fetch_one(&mut *conn)
+    .await?;
+    if !current || crate::rewinds::fenced(&mut *conn, run.execution_id).await? {
+        return Ok(LimitReachedEffect::Stale);
+    }
     let account = canterlot_proto::limits::OWNER_ACCOUNT;
     // Отказ останавливает один разговор. У общего эпизода нет доказанного срока
     // для этого хода, а создавать бессрочный запрет для всей пары нельзя.
@@ -1528,7 +1585,6 @@ async fn pause_legacy_pi_refusal_in_tx(
     };
     if !queue.pause_reasons.0.contains(&pause) {
         queue.pause_reasons.0.push(pause);
-        let slot = queue.slot()?;
         queue
             .save(conn, &slot, Some(run.execution_id), correlation_id)
             .await?;
