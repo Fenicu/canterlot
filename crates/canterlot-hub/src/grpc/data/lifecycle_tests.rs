@@ -47,7 +47,11 @@ impl Drop for Fixture {
 }
 
 impl Fixture {
-    async fn start(pool: PgPool, barrier: Option<Arc<CursorBarrier>>) -> Self {
+    async fn start(
+        pool: PgPool,
+        barrier: Option<Arc<CursorBarrier>>,
+        native_execution: bool,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let installation = installation::init(&pool, &dir.path().join("manifest"))
             .await
@@ -84,9 +88,9 @@ impl Fixture {
         };
         let registry = Registry::new(timers.clone());
         let control = HubGrpc::new(pool, registry.clone(), installation, timers.clone())
-            .with_test_go_native_execution(true);
+            .with_test_go_native_execution(native_execution);
         let data = HubGrpc::new(rpc_pool, registry.clone(), installation, timers)
-            .with_test_go_native_execution(true);
+            .with_test_go_native_execution(native_execution);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(
@@ -336,7 +340,7 @@ async fn assert_genuine_enables_enqueue(
 }
 
 async fn reproduce(pool: PgPool, barrier: Option<Arc<CursorBarrier>>) {
-    let fx = Fixture::start(pool, barrier.clone()).await;
+    let fx = Fixture::start(pool, barrier.clone(), true).await;
     let hello_a = fx.hello();
     let hello_b = hello_a.clone();
     let (_a_tx, mut a_control, accepted_a) = fx.control(&hello_a).await;
@@ -423,7 +427,7 @@ async fn delayed_data_arrives_after_same_hello_replacement() {
 #[tokio::test]
 async fn distinct_hello_rejects_old_data_and_genuine_data_enables_native_enqueue() {
     let pool = crate::testkit::db().await;
-    let fx = Fixture::start(pool, None).await;
+    let fx = Fixture::start(pool, None, true).await;
     let hello_a = fx.hello();
     let (_a_tx, _a_control, accepted_a) = fx.control(&hello_a).await;
     let scope_a = fx.native_scope(&hello_a).await;
@@ -467,7 +471,7 @@ async fn distinct_hello_rejects_old_data_and_genuine_data_enables_native_enqueue
 #[tokio::test]
 async fn negotiated_data_requires_proof_and_matching_offers() {
     let pool = crate::testkit::db().await;
-    let fx = Fixture::start(pool, None).await;
+    let fx = Fixture::start(pool, None, true).await;
     let hello = fx.hello();
     let (_ct, mut commands, accepted) = fx.control(&hello).await;
     let scope = fx.native_scope(&hello).await;
@@ -497,7 +501,7 @@ async fn negotiated_data_requires_proof_and_matching_offers() {
 #[tokio::test]
 async fn unnegotiated_data_requires_control_acceptance_and_no_proof() {
     let pool = crate::testkit::db().await;
-    let fx = Fixture::start(pool, None).await;
+    let fx = Fixture::start(pool, None, true).await;
     let mut hello = fx.hello();
     hello
         .optional_capabilities
@@ -541,5 +545,229 @@ async fn unnegotiated_data_requires_control_acceptance_and_no_proof() {
     assert_eq!(
         fx.enqueue(scope).0,
         Err(NativeCommandEnqueueError::StaleScope)
+    );
+}
+
+fn legacy_truncation_hello(fx: &Fixture) -> wire::Hello {
+    let mut hello = fx.hello();
+    hello.optional_capabilities = vec![CAPABILITY_JOURNAL_SEAL_V1.into()];
+    hello.truncated.push(wire::JournalTruncation {
+        journal_id: hello.cj_journal_id.clone(),
+        last_intact_seq: 0,
+    });
+    hello
+}
+
+fn first_record(journal_id: &str) -> wire::JournalRecords {
+    wire::JournalRecords {
+        journal_id: journal_id.into(),
+        records: vec![wire::JournalRecord {
+            seq: 1,
+            body: Some(wire::RecordBody {
+                body: Some(wire::record_body::Body::CommandStored(
+                    wire::CommandStored {
+                        command_id: Uuid::now_v7().to_string(),
+                        dispatch_attempt: 0,
+                        machine_time_ms: 0,
+                    },
+                )),
+            }),
+        }],
+    }
+}
+
+async fn advance_cj(
+    tx: &mpsc::Sender<wire::ControlUp>,
+    rx: &mut Streaming<wire::ControlDown>,
+    journal_id: &str,
+) {
+    tx.send(wire::ControlUp {
+        msg: Some(wire::control_up::Msg::CjRecords(first_record(journal_id))),
+    })
+    .await
+    .unwrap();
+    let Some(control_down::Msg::CjAck(ack)) = rx.message().await.unwrap().unwrap().msg else {
+        panic!("expected CJ ACK after committing record");
+    };
+    assert_eq!(ack.journal_id, journal_id);
+    assert_eq!(ack.up_to_seq, 1);
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct JournalLoss {
+    report: Option<(i64, i64)>,
+    stop: Option<(String, i64, String)>,
+}
+
+async fn journal_loss(pool: &PgPool, journal_id: &str) -> JournalLoss {
+    let id: Uuid = journal_id.parse().unwrap();
+    let report = sqlx::query_as(
+        "select last_intact_seq, committed_seq from journal_losses where journal_id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+    .unwrap();
+    let stop = sqlx::query_as("select kind, seq, reason from journal_stops where journal_id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .unwrap();
+    JournalLoss { report, stop }
+}
+
+#[tokio::test]
+async fn stale_unnegotiated_data_does_not_record_initial_cj_truncation_after_replacement() {
+    let pool = crate::testkit::db().await;
+    let barrier = Arc::new(CursorBarrier::default());
+    let fx = Fixture::start(pool.clone(), Some(barrier.clone()), false).await;
+    let hello_a = legacy_truncation_hello(&fx);
+    let (_a_tx, _a_control, accepted) = fx.control(&hello_a).await;
+    assert_eq!(accepted.capabilities, [CAPABILITY_JOURNAL_SEAL_V1]);
+    let before = journal_loss(&pool, &hello_a.cj_journal_id).await;
+    assert_eq!(
+        before,
+        JournalLoss {
+            report: Some((0, 0)),
+            stop: None
+        }
+    );
+
+    let mut rpc = Box::pin(fx.data(&hello_a));
+    let pending = tokio::select! {
+        result = &mut rpc => {
+            barrier.entered.notified().await;
+            Some(result)
+        }
+        () = barrier.entered.notified() => None,
+    };
+    fx.registry.expire_control_for_tests(fx.machine.machine_id);
+    let hello_b = wire::Hello {
+        truncated: Vec::new(),
+        ..hello_a.clone()
+    };
+    let (b_tx, mut b_control, _) = fx.control(&hello_b).await;
+    advance_cj(&b_tx, &mut b_control, &hello_b.cj_journal_id).await;
+    barrier.resume.notify_one();
+
+    let (_stale_tx, mut stale) = match pending {
+        Some(stream) => stream,
+        None => rpc.await,
+    };
+    assert_binding_rejected(&mut stale).await;
+    let (_genuine_tx, mut genuine) = fx.data(&hello_b).await;
+    assert_data_accepted(&mut genuine).await;
+    assert_eq!(fx.availability(), Availability::Available);
+    assert_eq!(
+        journal_loss(&pool, &hello_b.cj_journal_id).await,
+        before,
+        "stale Data must not record a CJ loss or stop"
+    );
+}
+
+#[tokio::test]
+async fn unnegotiated_data_only_reconnect_does_not_record_initial_cj_truncation() {
+    let pool = crate::testkit::db().await;
+    let fx = Fixture::start(pool.clone(), None, false).await;
+    let hello = legacy_truncation_hello(&fx);
+    let (control_tx, mut control, _) = fx.control(&hello).await;
+    let (data_tx, mut data) = fx.data(&hello).await;
+    assert_data_accepted(&mut data).await;
+    let before = journal_loss(&pool, &hello.cj_journal_id).await;
+    assert_eq!(
+        before,
+        JournalLoss {
+            report: Some((0, 0)),
+            stop: None
+        }
+    );
+    advance_cj(&control_tx, &mut control, &hello.cj_journal_id).await;
+    drop(data_tx);
+    assert!(data.message().await.unwrap().is_none());
+
+    let (_data_tx, mut reattached) = fx.data(&hello).await;
+    let wire::hello_reply::Result::Accepted(accepted) = hello_result(&mut reattached).await else {
+        panic!("expected reattached Data Accepted");
+    };
+    assert_eq!(
+        accepted.committed,
+        [wire::JournalCommitted {
+            journal_id: hello.cj_journal_id.clone(),
+            committed_seq: 1,
+        }]
+    );
+    assert_eq!(fx.availability(), Availability::Available);
+    assert_eq!(
+        journal_loss(&pool, &hello.cj_journal_id).await,
+        before,
+        "Data reattachment must not record a CJ loss or stop"
+    );
+}
+
+#[tokio::test]
+async fn control_only_truncation_records_lost_cj_and_resumable_sj() {
+    let pool = crate::testkit::db().await;
+    let fx = Fixture::start(pool.clone(), None, false).await;
+    let mut hello = legacy_truncation_hello(&fx);
+    hello.truncated.clear();
+    let (tx, mut control, _) = fx.control(&hello).await;
+    advance_cj(&tx, &mut control, &hello.cj_journal_id).await;
+    let (data_tx, mut data) = fx.data(&hello).await;
+    assert_data_accepted(&mut data).await;
+
+    let sj = Uuid::now_v7().to_string();
+    data_tx
+        .send(wire::DataUp {
+            msg: Some(wire::data_up::Msg::SjRecords(first_record(&sj))),
+        })
+        .await
+        .unwrap();
+    let Some(wire::data_down::Msg::SjAck(ack)) = data.message().await.unwrap().unwrap().msg else {
+        panic!("expected SJ ACK after committing record");
+    };
+    assert_eq!(ack.journal_id, sj);
+    assert_eq!(ack.up_to_seq, 1);
+    fx.registry.expire_control_for_tests(fx.machine.machine_id);
+
+    let recovery = wire::Hello {
+        connection_id: Uuid::now_v7().to_string(),
+        cursors: vec![wire::JournalCursor {
+            journal_id: sj.clone(),
+            ..Default::default()
+        }],
+        truncated: vec![
+            wire::JournalTruncation {
+                journal_id: hello.cj_journal_id.clone(),
+                last_intact_seq: 0,
+            },
+            wire::JournalTruncation {
+                journal_id: sj.clone(),
+                last_intact_seq: 1,
+            },
+        ],
+        ..hello
+    };
+    let (_recovery_tx, _recovery_control, accepted) = fx.control(&recovery).await;
+    assert_eq!(fx.availability(), Availability::Degraded);
+    assert_eq!(accepted.committed.len(), 2);
+    assert!(
+        accepted
+            .committed
+            .iter()
+            .all(|cursor| cursor.committed_seq == 1)
+    );
+    assert_eq!(
+        journal_loss(&pool, &recovery.cj_journal_id).await,
+        JournalLoss {
+            report: Some((0, 1)),
+            stop: Some(("cj".into(), 2, crate::ingest::STORAGE_LOST_DATA.into())),
+        }
+    );
+    assert_eq!(
+        journal_loss(&pool, &sj).await,
+        JournalLoss {
+            report: Some((1, 1)),
+            stop: None,
+        }
     );
 }
