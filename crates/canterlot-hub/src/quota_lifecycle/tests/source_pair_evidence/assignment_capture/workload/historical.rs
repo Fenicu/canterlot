@@ -38,6 +38,8 @@ async fn historical_workload_controls_exclude_independent_free_cancelled_and_for
     fixture.confirm(&b, false, true).await?;
     let independent = fixture.workload_turn(&a, "private-independent").await?;
     let c = fixture.endpoint("go-gamma").await?;
+    fixture.prepare(&c).await?;
+    fixture.confirm(&c, false, true).await?;
     let free = fixture
         .assignment_command(&c, TurnBilling::Free, false)
         .await?;
