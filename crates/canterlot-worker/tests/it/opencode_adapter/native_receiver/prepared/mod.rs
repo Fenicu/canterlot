@@ -387,3 +387,6 @@ async fn prepared_main_session_cannot_resume_with_another_valid_pin() {
     assert_eq!(session_effects(&bench.since(mark)), 0);
     local.assert_no_key_opens();
 }
+
+#[path = "../../../../../src/adapter/opencode/failed_native_switch_tests.rs"]
+mod failed_native_switch_tests;
