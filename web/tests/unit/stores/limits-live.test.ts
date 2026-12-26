@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { ListStore } from "#lib/stores/list.svelte.js";
+import { BUILTIN_SUBSCRIPTIONS, DEFAULT_DISPLAY } from "#lib/limits/api.js";
+import { buildOverview, limitsSheet } from "#lib/limits/subscriptions.js";
+import { limitStrip } from "#lib/screens/sessions/limitsText.js";
 import { currentBlocks } from "#lib/screens/limits/model.js";
 import { DEFAULT_LIMIT_THRESHOLDS, limitKey, type GoSubscriptionReading, type ProviderLimits } from "#lib/stores/limits.js";
 import type { HubEvent } from "#lib/sync/wire.js";
@@ -449,4 +452,78 @@ describe("subscription invalidation", () => {
     await flushMicrotasks();
     expect(list.limits[0]!.subscription?.weekly?.remaining_percent).toBe(35);
   });
+  it("quarantines the exact legacy label during conversion even when the pair read fails", async () => {
+    const same = "go-shared";
+    let reject!: (error: Error) => void;
+    const pending = new Promise<ProviderLimits[]>((_resolve, fail) => { reject = fail; });
+    const converted = named(same, 45);
+    converted.subscription!.weekly!.status = "rate_limited";
+    const reload = vi.fn().mockReturnValueOnce(pending).mockResolvedValueOnce([converted]);
+    const list = store([row(same, { direct: undefined }), named("go-other", 61)], reload);
+    const now = Date.parse(NOW_AT);
+    const before = currentBlocks(list.limits, now, DEFAULT_LIMIT_THRESHOLDS)[0]!;
+    expect(before.windows.find((reading) => reading.key === "week")?.value).toBe("осталось 80%");
+
+    list.applier.applyEvents([
+      legacyWeekly("opencode", same, 300, NOW_AT, "2"),
+      invalidated("opencode", same, "3"),
+      legacyWeekly("opencode", same, 990, NOW_AT, "4"),
+    ]);
+    const visible = () => limitStrip(list.limits, now, DEFAULT_LIMIT_THRESHOLDS).rows.find((item) => item.account === same)!;
+    expect(visible().week.known, "unverified legacy value during conversion").toBe(false);
+    expect(visible().label).toBe("OpenCode · go-shared");
+    expect(visible().subscription).toBeNull();
+    await flushMicrotasks();
+    reject(new Error("offline"));
+    await flushMicrotasks();
+    list.applier.applyEvents([legacyWeekly("opencode", same, 800, NOW_AT, "5")]);
+    expect(visible().week.known).toBe(false);
+    expect(visible().poll).toBeNull();
+    const overview = buildOverview({
+      registry: BUILTIN_SUBSCRIPTIONS, limits: list.limits, billing: null, thresholds: DEFAULT_LIMIT_THRESHOLDS, display: DEFAULT_DISPLAY, now,
+    });
+    const [opening] = limitsSheet(overview, "opencode@go-shared").pairs;
+    expect(opening?.windows.every((window) => window.state === "unknown")).toBe(true);
+    expect(overview.main.find((pair) => pair.account === "go-other")?.tight?.meter.text).toBe("61%");
+
+    list.applier.applyEvents([invalidated("opencode", same, "6")]);
+    await flushMicrotasks();
+    expect(visible().label).toBe("Go · go-shared");
+    expect(visible().week).toMatchObject({ text: "45%", limited: true });
+  });
+
+  it("does not revive a removed legacy label before authoritative re-offer", async () => {
+    const same = "go-shared";
+    let release!: (rows: ProviderLimits[]) => void;
+    const pending = new Promise<ProviderLimits[]>((resolve) => { release = resolve; });
+    const reload = vi.fn().mockReturnValueOnce(pending).mockResolvedValueOnce([named(same, 35)]);
+    const list = store([row(same, { direct: undefined })], reload);
+    list.applier.applyEvents([invalidated("opencode", same, "2")]);
+    await flushMicrotasks();
+    list.applier.applyEvents([
+      { event: ev("limits_providers_changed", { providers: [], accounts: [] }, "3"), overlap: false },
+      legacyWeekly("opencode", same, 100, NOW_AT, "4"),
+    ]);
+    expect(list.limits, "numeric revival after legacy removal").toEqual([]);
+    list.applier.applyEvents([{
+      event: ev("limits_providers_changed", {
+        providers: ["opencode"], accounts: [{ provider: "opencode", account: same }],
+      }, "5"),
+      overlap: false,
+    }]);
+    release([row(same, { direct: undefined })]);
+    await flushMicrotasks();
+    expect(list.limits[0]!.subscription?.weekly?.remaining_percent).toBe(35);
+  });
+
+  it("applies an exact old-hub re-read and resumes legacy numeric events", async () => {
+    const reread = row("go-legacy", { weekly: windowView(350), direct: undefined });
+    const list = store([row("go-legacy", { direct: undefined })], vi.fn().mockResolvedValue([reread]));
+    list.applier.applyEvents([invalidated("opencode", "go-legacy", "2")]);
+    await flushMicrotasks();
+    expect(list.limits[0]).toEqual(reread);
+    list.applier.applyEvents([legacyWeekly("opencode", "go-legacy", 610, NOW_AT, "3")]);
+    expect(list.limits[0]!.weekly?.used_permille).toBe(610);
+  });
+
 });

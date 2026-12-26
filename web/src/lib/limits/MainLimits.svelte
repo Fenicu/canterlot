@@ -9,7 +9,7 @@
   import type SubscriptionSheet from './SubscriptionSheet.svelte';
   import { loadLazy } from '#lib/pwa/lazy.js';
   import { limitDisplay, loadLimitDisplay } from './store.svelte.js';
-  import { buildOverview } from './subscriptions.js';
+  import { buildOverview, limitsSheet } from './subscriptions.js';
   import type { MachineCatalogSource } from './warnings.js';
 
   let {
@@ -41,13 +41,7 @@
   const named = $derived(view.main.filter((pair) => pair.subscription));
   const legacy = $derived(view.main.filter((pair) => !pair.subscription));
   const kind = $derived(limitDisplay.display.view);
-  const sheetPairs = $derived(open === 'all' ? view.pairs : view.pairs.filter((pair) => pair.key === open));
-  const sheetWarnings = $derived(
-    open === 'all'
-      ? view.warnings
-      : view.warnings.filter((warning) => warning.pairKey === open
-        || (!warning.pairKey && warning.subscription === sheetPairs[0]?.id))
-  );
+  const sheet = $derived(limitsSheet(view, open));
   function show(key: string) {
     open = key;
     if (!Sheet) void loadLazy(() => import('./SubscriptionSheet.svelte'), (value) => { Sheet = value; });
@@ -73,7 +67,7 @@
   {:else if legacy.length || view.note || view.warnings.length}
     <LimitsIcons pairs={legacy} note={view.note} onopen={show} />
   {/if}
-  {#if open && Sheet && (sheetPairs.length || sheetWarnings.length)}
-    <Sheet pairs={sheetPairs} warnings={sheetWarnings} single={open !== 'all'} updated={view.updated} updatedAt={view.updatedAt} onclose={() => { open = ''; }} />
+  {#if open && Sheet && (sheet.pairs.length || sheet.warnings.length)}
+    <Sheet {...sheet} onclose={() => { open = ''; }} />
   {/if}
 {/if}

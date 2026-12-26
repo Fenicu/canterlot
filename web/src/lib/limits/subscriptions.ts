@@ -401,3 +401,12 @@ export function cardWindows(pair: Pair): WindowView[] {
   if (pair.tight && !picked.some((item) => item.id === pair.tight!.id)) picked.splice(picked.length - 1, 1, pair.tight);
   return picked;
 }
+
+/** Пары и предупреждения для листа, который открыт с главного экрана. */
+export function limitsSheet(view: Overview, open: string) {
+  const single = open !== 'all';
+  const pairs = single ? view.pairs.filter((pair) => pair.key === open) : view.pairs;
+  const warnings = single ? view.warnings.filter((warning) => warning.pairKey === open
+    || (!warning.pairKey && warning.subscription === pairs[0]?.id)) : view.warnings;
+  return { single, pairs, warnings, updated: view.updated, updatedAt: view.updatedAt };
+}

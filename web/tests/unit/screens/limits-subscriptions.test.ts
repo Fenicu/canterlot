@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { components } from "#lib/api/generated/openapi.js";
 import { BUILTIN_SUBSCRIPTIONS, DEFAULT_DISPLAY } from "#lib/limits/api.js";
-import { buildOverview, cardWindows } from "#lib/limits/subscriptions.js";
+import { buildOverview, cardWindows, limitsSheet } from "#lib/limits/subscriptions.js";
 import { criticalLimit } from "#lib/screens/chat/criticalLimit.js";
 import { currentBlocks } from "#lib/screens/limits/model.js";
 import { limitStrip } from "#lib/screens/sessions/limitsText.js";
@@ -107,5 +107,52 @@ describe("named Go limits", () => {
     const [block] = currentBlocks([row("owner")], NOW, cfg);
     expect(block!.label).toBe("OpenCode");
     expect(block!.windows.map((reading) => reading.value)).toEqual(["осталось 80%"]);
+  });
+});
+
+describe("subscription strip and details scope", () => {
+  function overview(items: ProviderLimits[], machineWarnings = false) {
+    return buildOverview({
+      registry: BUILTIN_SUBSCRIPTIONS, limits: items, billing: null, thresholds: cfg, display: DEFAULT_DISPLAY, now: NOW,
+      machines: machineWarnings ? [{ id: "catalog-only", name: "unrelated-machine", warnings: ["opencode_go_missing"] }] : [],
+    });
+  }
+
+  it("keeps an unrelated machine warning out of the named sheet", () => {
+    const view = overview([named("pi-only", { harnesses: ["pi"], weekly: remaining(75) })], true);
+    expect(limitsSheet(view, "all").warnings).toMatchObject([{ kind: "catalog" }]);
+    expect(limitsSheet(view, "opencode@pi-only").warnings, "unassociated catalog warning").toEqual([]);
+    const legacy = overview([row("owner")], true);
+    expect(limitsSheet(legacy, "opencode").warnings).toMatchObject([{ kind: "catalog" }]);
+  });
+
+  it("uses the selected subscription observation for its refresh baseline and feedback", () => {
+    const pi = named("pi-only", { harnesses: ["pi"], weekly: remaining(75) });
+    const first = overview([pi, named("shared")]);
+    const refreshedOther = overview([pi, named("shared", { observed_at: "2026-11-20T10:00:45Z" })]);
+    const refreshedTarget = overview([named("pi-only", { observed_at: "2026-11-20T10:00:50Z" }), named("shared")]);
+    const baseline = limitsSheet(first, "opencode@pi-only").updatedAt;
+    expect(limitsSheet(refreshedOther, "opencode@pi-only").updatedAt, "feedback after unrelated update").toBe(baseline);
+    expect(limitsSheet(refreshedOther, "all").updatedAt).toBeGreaterThan(baseline);
+    expect(limitsSheet(refreshedTarget, "opencode@pi-only").updatedAt).toBeGreaterThan(baseline);
+  });
+
+  it.each([
+    ["restricted", named("shared")],
+    ["historical", named("shared", { weekly: remaining(64, { historical: true }) })],
+    ["unavailable", named("shared", { source_available: false })],
+    ["pending", { ...named("shared"), subscriptionReload: "pending" as const }],
+    ["failed", { ...named("shared"), subscriptionReload: "failed" as const }],
+  ])("scopes the line summary with a %s Go subscription", (_state, go) => {
+    const claude = { ...row("owner"), provider: "claude" };
+    const view = overview([claude, go]);
+    expect(view.summary?.text ?? "", "unqualified reassurance").not.toContain("Лимиты в норме");
+    expect(view.main).toHaveLength(2);
+  });
+
+  it("preserves the provider-only legacy line and its global feedback", () => {
+    const view = overview([{ ...row("owner"), provider: "claude" }]);
+    expect(view.summary?.text).toContain("Лимиты в норме");
+    expect(limitsSheet(view, "all").updatedAt).toBe(Date.parse(AT));
   });
 });
