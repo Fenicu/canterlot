@@ -37,6 +37,10 @@ impl ExecutionControl {
         })
     }
 
+    pub(super) fn scope(self) -> Scope {
+        self.scope
+    }
+
     pub fn incarnation(self) -> Uuid {
         self.incarnation
     }

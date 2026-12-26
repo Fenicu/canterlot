@@ -1277,6 +1277,63 @@ pub async fn named_pair_free_block_facts_in_tx(
     account: &str,
     now: DateTime<Utc>,
 ) -> Result<FreeBlockFacts, sqlx::Error> {
+    pair_free_block_facts_in_tx(
+        conn,
+        owner_id,
+        machine_id,
+        harness,
+        FreeBlockProviders {
+            subscription: provider,
+            model_provider: provider,
+        },
+        account,
+        now,
+    )
+    .await
+}
+
+/// Исчерпание относится к провайдеру модели. Область legacy принадлежит подписке.
+pub(crate) async fn native_pair_free_block_facts_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    machine_id: Uuid,
+    harness: &str,
+    model: &str,
+    account: &str,
+    now: DateTime<Utc>,
+) -> Result<FreeBlockFacts, sqlx::Error> {
+    pair_free_block_facts_in_tx(
+        conn,
+        owner_id,
+        machine_id,
+        harness,
+        FreeBlockProviders {
+            subscription: GO_SUBSCRIPTION,
+            model_provider: free_tier::provider_of(model),
+        },
+        account,
+        now,
+    )
+    .await
+}
+
+struct FreeBlockProviders<'a> {
+    subscription: &'a str,
+    model_provider: &'a str,
+}
+
+async fn pair_free_block_facts_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    machine_id: Uuid,
+    harness: &str,
+    providers: FreeBlockProviders<'_>,
+    account: &str,
+    now: DateTime<Utc>,
+) -> Result<FreeBlockFacts, sqlx::Error> {
+    let applies = |row: &free_tier::FreeTierExhaustion| {
+        row.harness == harness && row.provider == providers.model_provider
+    };
     if owner_id.is_nil() || !valid_account(account) {
         return Err(sqlx::Error::InvalidArgument(
             "invalid free block query".into(),
@@ -1288,10 +1345,7 @@ pub async fn named_pair_free_block_facts_in_tx(
         ambiguous_legacy: false,
     };
     let scoped = free_tier::active_scoped_in_tx(&mut *conn, machine_id, account, now).await?;
-    for row in scoped
-        .into_iter()
-        .filter(|row| row.harness == harness && row.provider == provider)
-    {
+    for row in scoped.into_iter().filter(applies) {
         facts.blocked = true;
         facts.resets_at = Some(
             facts
@@ -1299,7 +1353,7 @@ pub async fn named_pair_free_block_facts_in_tx(
                 .map_or(row.resets_at, |known| known.max(row.resets_at)),
         );
     }
-    if provider != GO_SUBSCRIPTION {
+    if providers.subscription != GO_SUBSCRIPTION {
         return Ok(facts);
     }
     let origin: Option<String> = sqlx::query_scalar(
@@ -1318,7 +1372,7 @@ pub async fn named_pair_free_block_facts_in_tx(
         free_tier::active_scoped_in_tx(&mut *conn, machine_id, free_tier::LEGACY_ACCOUNT, now)
             .await?
             .into_iter()
-            .filter(|row| row.harness == harness && row.provider == provider)
+            .filter(applies)
             .collect();
     if legacy.is_empty() {
         return Ok(facts);
@@ -1685,7 +1739,7 @@ pub struct SelectorFactsRequest<'a> {
     pub now: DateTime<Utc>,
 }
 
-fn forecast_verdict(
+pub(crate) fn forecast_verdict(
     forecast: Option<crate::limits_forecast::Forecast>,
     used_percent: f64,
     resets_at: DateTime<Utc>,

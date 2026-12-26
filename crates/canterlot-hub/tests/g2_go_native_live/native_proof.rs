@@ -1,6 +1,14 @@
 use super::*;
 
 async fn active_binding(f: &Fixture, receipt: &ApprovalReceipt) -> pb::GoNativeExecutionBinding {
+    binding_for_profile(f, receipt, MAIN.0).await
+}
+
+async fn binding_for_profile(
+    f: &Fixture,
+    receipt: &ApprovalReceipt,
+    profile: &str,
+) -> pb::GoNativeExecutionBinding {
     let candidate = resolve(
         &f.pool,
         &f.hub,
@@ -8,7 +16,7 @@ async fn active_binding(f: &Fixture, receipt: &ApprovalReceipt) -> pb::GoNativeE
         f.scope().machine,
         f.scope().control,
         f.scope().restore,
-        MAIN.0,
+        profile,
     )
     .await
     .unwrap();
@@ -493,4 +501,650 @@ async fn writer_first_invalidates_proof_after_waiting_for_new_non_ready_declarat
     held.commit().await.unwrap();
     writer.await.unwrap();
     assert!(!proof.await.unwrap());
+}
+
+mod new_operation {
+    use super::*;
+    use approval::{NewOperationDecision as Decision, NewOperationDenial as Denial};
+    use canterlot_hub::limits::Window;
+    use canterlot_hub::limits_forecast::{self, Reading};
+    use canterlot_hub::quota_turns::{self, TurnBilling, TurnRegistration};
+    use sqlx::{Postgres, Transaction};
+
+    async fn policy(f: &Fixture, weekly: f64, monthly: f64, cost: i16) {
+        sqlx::query("update owners set routing_policy=$2 where id=$1")
+            .bind(f.scope().owner)
+            .bind(serde_json::json!({"providers": {"opencode": {
+                "max_weekly_percent": weekly, "max_monthly_percent": monthly
+            }}}))
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        let mut tx = f.pool.begin().await.unwrap();
+        canterlot_hub::go_policy::save_turn_cost_in_tx(
+            &mut tx,
+            f.scope().owner,
+            cost,
+            0,
+            f.now().await,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    async fn check(
+        registry: &canterlot_hub::session::Registry,
+        scope: Scope,
+        tx: &mut Transaction<'_, Postgres>,
+        binding: &pb::GoNativeExecutionBinding,
+    ) -> Decision {
+        let control = approval::ExecutionControl::capture(registry, scope).unwrap();
+        approval::check_new_operation_in_tx(
+            tx,
+            registry,
+            control,
+            binding,
+            &LimitsConfig::default(),
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn native(
+        f: &Fixture,
+        tx: &mut Transaction<'_, Postgres>,
+        binding: &pb::GoNativeExecutionBinding,
+    ) -> Decision {
+        check(&f.hub.registry, f.scope(), tx, binding).await
+    }
+
+    #[tokio::test]
+    async fn native_forecast_ignores_same_reset_unstamped_history() {
+        let pool = testkit::db().await;
+        let f = Fixture::new(pool).await;
+        let receipt = f.approve(MAIN.0).await;
+        let binding = active_binding(&f, &receipt).await;
+        activate(&f).await;
+        policy(&f, 26.0, 100.0, 0).await;
+
+        let now = f.now().await;
+        let past = now - TimeDelta::hours(3);
+        sqlx::query("update quota_pair_lifecycle set activation_established_at=$1")
+            .bind(past - TimeDelta::minutes(1))
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        let historic = f.begin_at(MAIN.1, past, past + TimeDelta::minutes(1)).await;
+        let mut reply = success(&historic, past);
+        reply.success.as_mut().unwrap().weekly = Some(wire_window(24, now + TimeDelta::days(6)));
+        assert!(matches!(
+            f.record(&reply, past).await,
+            RecordedPollReply::Published { .. }
+        ));
+        let present = f.reading_at(MAIN.1, now, now).await;
+        let current = Reading {
+            used_permille: 250,
+            resets_at: Some(present.weekly.resets_at),
+            observed_at: present.worker_fetched_at,
+        };
+        let baseline = limits_forecast::forecast(Window::Weekly, current, &[], now).unwrap();
+        assert!(baseline.before_reset);
+
+        let mut tx = f.pool.begin().await.unwrap();
+        let Decision::Paid { facts, .. } = native(&f, &mut tx, &binding).await else {
+            panic!("control: same-epoch causal history must support admission");
+        };
+        assert!(!facts.forecasts[1].as_ref().unwrap().before_reset);
+        assert_eq!(
+            facts.headroom.score, 1.0,
+            "K=0 still requires positive margin"
+        );
+        tx.commit().await.unwrap();
+
+        macro_rules! mutate_history {
+            ($assignment:literal) => {
+                (
+                    concat!(
+                        "update go_usage_snapshots set ",
+                        $assignment,
+                        " where attempt=$1"
+                    ),
+                    $assignment,
+                )
+            };
+        }
+        for (statement, mutation) in [
+            mutate_history!("poll_kind='trial'"),
+            mutate_history!(
+                "poll_kind=null, activation_epoch=null, confirmation_id=null, source_revision=null"
+            ),
+            mutate_history!("activation_epoch=gen_random_uuid()"),
+            mutate_history!("confirmation_id=gen_random_uuid()"),
+            mutate_history!("profile_id=gen_random_uuid()"),
+            mutate_history!("account='usage-pi'"),
+            mutate_history!("source_machine_id=gen_random_uuid()"),
+            mutate_history!("binding_revision=gen_random_uuid()"),
+            mutate_history!("restore_generation=gen_random_uuid()"),
+            mutate_history!("source_revision=source_revision+1"),
+            mutate_history!("hub_started_at=hub_started_at-interval '2 minutes'"),
+            mutate_history!("hub_received_at=hub_received_at+interval '4 hours'"),
+            mutate_history!("weekly_resets_at=weekly_resets_at+interval '3 minutes'"),
+        ] {
+            let mut tx = f.pool.begin().await.unwrap();
+            sqlx::query(statement)
+                .bind(i64::try_from(historic.request.attempt).unwrap())
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            // Проекция v1 сохраняет тот же сброс и темп, даже когда отметка уже негодна.
+            sqlx::query(
+                "insert into limit_snapshots(provider,account,window_kind,used_permille,resets_at,observed_at,source)
+                 values('opencode',$1,'weekly',240,$2,$3,'poll')",
+            )
+            .bind(MAIN.1)
+            .bind(current.resets_at)
+            .bind(past)
+            .execute(&mut *tx).await.unwrap();
+            let Decision::Denied(Denial::ForecastBlocked {
+                window: Window::Weekly,
+                facts,
+            }) = native(&f, &mut tx, &binding).await
+            else {
+                panic!("{mutation}: unusable history must leave the cold-start projection");
+            };
+            assert_eq!(facts.forecasts[1].as_ref(), Some(&baseline), "{mutation}");
+            tx.rollback().await.unwrap();
+        }
+    }
+
+    async fn register(
+        f: &Fixture,
+        tx: &mut Transaction<'_, Postgres>,
+        harness: &str,
+        now: DateTime<Utc>,
+    ) -> Uuid {
+        let conversation = Uuid::now_v7();
+        let turn_id = Uuid::now_v7();
+        let scope = f.scope();
+        sqlx::query(
+            "insert into conversations(id,owner_id,machine_id,harness,model,workdir,title)
+             values($1,$2,$3,$4,$5,'/tmp/w','synthetic turn')",
+        )
+        .bind(conversation)
+        .bind(scope.owner)
+        .bind(scope.machine)
+        .bind(harness)
+        .bind(MODEL)
+        .execute(&mut **tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "insert into commands(id,machine_id,conversation_id,kind,payload,delivery_state)
+             values($1,$2,$3,'deliver_input','{}'::jsonb,'pending')",
+        )
+        .bind(turn_id)
+        .bind(scope.machine)
+        .bind(conversation)
+        .execute(&mut **tx)
+        .await
+        .unwrap();
+        quota_turns::register_turn_assignment_in_tx(
+            tx,
+            &TurnRegistration {
+                turn_id,
+                owner_id: scope.owner,
+                conversation_id: conversation,
+                harness: harness.into(),
+                pair: QuotaPair::new("opencode", MAIN.1).unwrap(),
+                billing: TurnBilling::Paid,
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        turn_id
+    }
+
+    async fn mark_v1_input(
+        tx: &mut Transaction<'_, Postgres>,
+        turn: Uuid,
+        binding: &pb::GoNativeExecutionBinding,
+    ) {
+        let profile = Uuid::parse_str(&binding.source_profile_id).unwrap();
+        let revision = Uuid::parse_str(&binding.source_binding_revision).unwrap();
+        sqlx::query(
+            "insert into go_chat_bindings
+               (conversation_id,owner_id,machine_id,harness,account,profile_id,
+                current_binding_revision,last_account_revision,last_catalog_generation)
+             select c.id,c.owner_id,c.machine_id,c.harness,$2,$3,$4,$5,1
+               from commands cmd join conversations c on c.id=cmd.conversation_id
+              where cmd.id=$1",
+        )
+        .bind(turn)
+        .bind(MAIN.1)
+        .bind(profile)
+        .bind(revision)
+        .bind(binding.account_revision)
+        .execute(&mut **tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "with command as (
+                 update commands set kind='go_input' where id=$1 returning *
+             )
+             insert into go_command_bindings
+               (command_id,conversation_id,machine_id,harness,account,profile_id,
+                binding_revision,account_revision,catalog_generation,model,pricing,kind)
+             select cmd.id,c.id,c.machine_id,c.harness,$2,$3,$4,$5,1,c.model,'paid','go_input'
+               from command cmd join conversations c on c.id=cmd.conversation_id",
+        )
+        .bind(turn)
+        .bind(MAIN.1)
+        .bind(profile)
+        .bind(revision)
+        .bind(binding.account_revision)
+        .execute(&mut **tx)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_explicit_operation_requires_workload_adjusted_headroom() {
+        let pool = testkit::db().await;
+        let (f, binding) = named_fixture(pool).await;
+        policy(&f, 100.0, 63.5, 5).await;
+        let mut tx = f.pool.begin().await.unwrap();
+        let Decision::Paid { proof, facts } = native(&f, &mut tx, &binding).await else {
+            panic!("control: one slot remains");
+        };
+        assert_eq!(facts.headroom.score, 3.5);
+        let turn = register(&f, &mut tx, "opencode", proof.checked_at).await;
+        mark_v1_input(&mut tx, turn, &binding).await;
+        quota_turns::mark_turn_transmission_started_in_tx(
+            &mut tx,
+            f.scope().owner,
+            turn,
+            proof.checked_at,
+        )
+        .await
+        .unwrap();
+        quota_turns::mark_turn_uncertain_in_tx(&mut tx, f.scope().owner, turn, proof.checked_at)
+            .await
+            .unwrap();
+        let Decision::Denied(Denial::NonPositiveHeadroom(facts)) =
+            native(&f, &mut tx, &binding).await
+        else {
+            panic!("new operation must be refused after the last slot is assigned");
+        };
+        assert_eq!(facts.workload.uncertain_paid, 1);
+        assert_eq!((facts.headroom.unobserved, facts.headroom.score), (1, -1.5));
+        quota_turns::complete_turn_in_tx(&mut tx, f.scope().owner, turn, proof.checked_at)
+            .await
+            .unwrap();
+        let Decision::Denied(Denial::NonPositiveHeadroom(facts)) =
+            native(&f, &mut tx, &binding).await
+        else {
+            panic!("completion must await reflection in a covering poll");
+        };
+        assert_eq!(
+            (
+                facts.workload.active_paid,
+                facts.workload.awaiting_reflection_paid
+            ),
+            (0, 1)
+        );
+        assert_eq!(facts.headroom.score, -1.5);
+        tx.commit().await.unwrap();
+        reading_now(&f).await;
+        let mut tx = f.pool.begin().await.unwrap();
+        assert!(matches!(
+            native(&f, &mut tx, &binding).await,
+            Decision::Paid { .. }
+        ));
+        tx.commit().await.unwrap();
+    }
+
+    async fn bind_shared_source(f: &mut Fixture, index: usize) -> pb::GoNativeExecutionBinding {
+        // Протокол допускает лишь один профиль на источник в живом каталоге.
+        let mut single = catalog();
+        let mut entry = single.entries.remove(index);
+        entry.usage_source = MAIN.1.into();
+        entry.models = vec![model(MODEL, &["low"], "low")];
+        let profile = entry.profile_name.clone();
+        single.entries = vec![entry];
+        f.report("shared-source", declarations(), single).await;
+        let receipt = f.approve(&profile).await;
+        let binding = binding_for_profile(f, &receipt, &profile).await;
+        reading_now(f).await;
+        binding
+    }
+
+    #[tokio::test]
+    async fn native_last_paid_slot_serializes_and_survives_switching_harnesses() {
+        let pool = testkit::db().await;
+        let mut f = Fixture::new(pool).await;
+        activate(&f).await;
+        policy(&f, 100.0, 63.0, 5).await;
+        for (first_index, next_index) in [(0, 1), (1, 0)] {
+            let first = bind_shared_source(&mut f, first_index).await;
+            let mut held = f.pool.begin().await.unwrap();
+            let pid = sqlx::query_scalar("select pg_backend_pid()")
+                .fetch_one(&mut *held)
+                .await
+                .unwrap();
+            let Decision::Paid { proof, .. } = native(&f, &mut held, &first).await else {
+                panic!("{} must have the remaining slot", first.harness);
+            };
+            let pool = f.pool.clone();
+            let registry = f.hub.registry.clone();
+            let scope = f.scope();
+            let second_operation = first.clone();
+            let waiter = tokio::spawn(async move {
+                let mut tx = pool.begin().await.unwrap();
+                let decision = check(&registry, scope, &mut tx, &second_operation).await;
+                tx.commit().await.unwrap();
+                decision
+            });
+            wait_blocking_query(&f.pool, pid, "select pg_advisory_xact_lock%").await;
+            let turn = register(&f, &mut held, &first.harness, proof.checked_at).await;
+            held.commit().await.unwrap();
+            let Decision::Denied(Denial::NonPositiveHeadroom(facts)) = waiter.await.unwrap() else {
+                panic!("the waiter must see the winner's assignment");
+            };
+            assert_eq!(
+                (facts.workload.active_paid, facts.headroom.score),
+                (1, -2.0)
+            );
+
+            let next = bind_shared_source(&mut f, next_index).await;
+            assert_ne!(first.harness, next.harness);
+            assert_eq!(first.usage_source, next.usage_source);
+            let mut tx = f.pool.begin().await.unwrap();
+            let Decision::Denied(Denial::NonPositiveHeadroom(facts)) =
+                native(&f, &mut tx, &next).await
+            else {
+                panic!("the other harness must see the same assignment");
+            };
+            assert_eq!(
+                (facts.workload.active_paid, facts.headroom.score),
+                (1, -2.0)
+            );
+            quota_turns::cancel_turn_before_transmission_in_tx(
+                &mut tx,
+                f.scope().owner,
+                turn,
+                f.now().await,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                native(&f, &mut tx, &next).await,
+                Decision::Paid { .. }
+            ));
+            tx.commit().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn free_requires_binding_price_access_and_free_pair_rules_only() {
+        let pool = testkit::db().await;
+        let f = Fixture::new(pool).await;
+        let receipt = f.approve(MAIN.0).await;
+        let mut binding = active_binding(&f, &receipt).await;
+        binding.pricing = pb::GoPricing::Free as i32;
+        activate(&f).await;
+        let registry = free_price_registry(&f);
+        let mut tx = f.pool.begin().await.unwrap();
+        assert!(matches!(
+            native(&f, &mut tx, &binding).await,
+            Decision::Denied(Denial::ProofUnavailable)
+        ));
+        assert!(matches!(
+            check(&registry, f.scope(), &mut tx, &binding).await,
+            Decision::Free(_)
+        ));
+        tx.commit().await.unwrap();
+
+        let legacy = canterlot_hub::free_tier::LEGACY_ACCOUNT;
+        for (converted, mapping, harness, model, account, blocked, ambiguous) in [
+            (false, None, "opencode", MODEL, MAIN.1, true, false),
+            (false, None, "opencode", MODEL, legacy, false, false),
+            (true, None, "opencode", MODEL, legacy, true, true),
+            (true, Some(MAIN.1), "opencode", MODEL, legacy, true, false),
+            (true, Some(PI.1), "opencode", MODEL, legacy, false, false),
+            (true, None, "pi", MODEL, legacy, false, false),
+            (
+                true,
+                None,
+                "opencode",
+                "synthetic/model",
+                legacy,
+                false,
+                false,
+            ),
+            (
+                true,
+                None,
+                "opencode",
+                "opencode/model",
+                MAIN.1,
+                false,
+                false,
+            ),
+        ] {
+            let mut tx = f.pool.begin().await.unwrap();
+            if converted {
+                sqlx::query("update quota_pair_lifecycle set origin='converted'")
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+            }
+            if let Some(mapped_account) = mapping {
+                if mapped_account != MAIN.1 {
+                    sqlx::query(
+                        "insert into quota_pair_lifecycle
+                           (owner_id,provider,account,mode,origin)
+                         values($1,'opencode',$2,'legacy','converted')",
+                    )
+                    .bind(f.scope().owner)
+                    .bind(mapped_account)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                }
+                sqlx::query(
+                    "insert into quota_pair_legacy_scopes(owner_id,provider,account,machine_id,harness)
+                     values($1,'opencode',$2,$3,'opencode')",
+                )
+                .bind(f.scope().owner).bind(mapped_account).bind(f.scope().machine)
+                .execute(&mut *tx).await.unwrap();
+            }
+            canterlot_hub::free_tier::record_scoped_in_tx(
+                &mut tx,
+                f.scope().machine,
+                harness,
+                model,
+                account,
+                None,
+                f.now().await,
+            )
+            .await
+            .unwrap();
+            let decision = check(&registry, f.scope(), &mut tx, &binding).await;
+            match decision {
+                Decision::Denied(Denial::FreeBlocked(facts)) => {
+                    assert!(blocked);
+                    assert_eq!(facts.ambiguous_legacy, ambiguous);
+                }
+                Decision::Free(_) => assert!(!blocked, "free pair restriction must be enforced"),
+                other => panic!("unexpected free decision: {other:?}"),
+            }
+            tx.rollback().await.unwrap();
+        }
+
+        reading_now(&f).await;
+        let mut tx = f.pool.begin().await.unwrap();
+        canterlot_hub::free_tier::record_scoped_in_tx(
+            &mut tx,
+            f.scope().machine,
+            "opencode",
+            MODEL,
+            MAIN.1,
+            None,
+            f.now().await,
+        )
+        .await
+        .unwrap();
+        let mut paid = binding.clone();
+        paid.pricing = pb::GoPricing::Paid as i32;
+        assert!(matches!(
+            native(&f, &mut tx, &paid).await,
+            Decision::Paid { .. }
+        ));
+        tx.rollback().await.unwrap();
+
+        let mut tx = f.pool.begin().await.unwrap();
+        sqlx::query("update go_usage_poll_state set hard_failure_code='wire_access_not_confirmed'")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        assert!(matches!(
+            check(&registry, f.scope(), &mut tx, &binding).await,
+            Decision::Denied(Denial::HardAccess(
+                go_selection::HardAccessBlock::AccessDenied
+            ))
+        ));
+        tx.rollback().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn free_converted_carryover_is_scoped_to_the_exact_model_provider() {
+        let pool = testkit::db().await;
+        let f = Fixture::new(pool).await;
+        let receipt = f.approve(MAIN.0).await;
+        let mut binding = active_binding(&f, &receipt).await;
+        binding.pricing = pb::GoPricing::Free as i32;
+        activate(&f).await;
+        let registry = free_price_registry(&f);
+        let scope = f.scope();
+        let now = f.now().await;
+        let mut tx = f.pool.begin().await.unwrap();
+        sqlx::query("update quota_pair_lifecycle set origin='converted'")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(
+            "insert into quota_pair_legacy_scopes(owner_id,provider,account,machine_id,harness)
+             values($1,'opencode',$2,$3,'opencode')",
+        )
+        .bind(scope.owner)
+        .bind(MAIN.1)
+        .bind(scope.machine)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        canterlot_hub::free_tier::record_in_tx(
+            &mut tx,
+            scope.machine,
+            "opencode",
+            "opencode/deepseek-v4.1-flash-free",
+            None,
+            now,
+        )
+        .await
+        .unwrap();
+        let copied = canterlot_hub::free_tier::carry_over_legacy_to_account_in_tx(
+            &mut tx,
+            scope.machine,
+            "opencode",
+            "opencode",
+            MAIN.1,
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(copied, 1, "control: converted pair has a carried v1 row");
+        let v1_facts = quota_lifecycle::named_pair_free_block_facts_in_tx(
+            &mut tx,
+            scope.owner,
+            scope.machine,
+            "opencode",
+            "opencode",
+            MAIN.1,
+            now,
+        )
+        .await
+        .unwrap();
+        assert!(v1_facts.blocked, "v1 still sees its own model provider");
+
+        let unrelated = check(&registry, scope, &mut tx, &binding).await;
+        canterlot_hub::free_tier::record_in_tx(
+            &mut tx,
+            scope.machine,
+            "opencode",
+            MODEL_SECOND,
+            None,
+            now,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                check(&registry, scope, &mut tx, &binding).await,
+                Decision::Denied(Denial::FreeBlocked(facts)) if facts.blocked && !facts.ambiguous_legacy
+            ),
+            "control: matching Go model provider must block through the legacy mapping"
+        );
+        assert!(
+            matches!(unrelated, Decision::Free(_)),
+            "carried exhaustion of a different model provider must not block native Go"
+        );
+        tx.rollback().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn paid_refuses_reserve_hard_hold_and_stale_measurement() {
+        let pool = testkit::db().await;
+        let (f, paid) = named_fixture(pool).await;
+        let mut tx = f.pool.begin().await.unwrap();
+        sqlx::query("update provider_limits set weekly_reserve_active=true where provider='opencode' and account=$1")
+            .bind(MAIN.1).execute(&mut *tx).await.unwrap();
+        assert!(matches!(
+            native(&f, &mut tx, &paid).await,
+            Decision::Denied(Denial::ReserveActive)
+        ));
+        tx.rollback().await.unwrap();
+
+        let mut tx = f.pool.begin().await.unwrap();
+        sqlx::query(
+            "insert into quota_episodes
+               (id,owner_id,subscription,account,kind,window_kind,config_generation,state,opened_at)
+             values($1,$2,'opencode',$3,'quota','weekly',0,'active',clock_timestamp())",
+        )
+        .bind(Uuid::now_v7())
+        .bind(f.scope().owner)
+        .bind(MAIN.1)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        assert!(matches!(
+            native(&f, &mut tx, &paid).await,
+            Decision::Denied(Denial::PaidHardHold)
+        ));
+        tx.rollback().await.unwrap();
+
+        let mut tx = f.pool.begin().await.unwrap();
+        sqlx::query(
+            "update go_usage_snapshots set hub_started_at=clock_timestamp()-interval '6 minutes'",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        assert!(matches!(
+            native(&f, &mut tx, &paid).await,
+            Decision::Denied(Denial::ProofUnavailable)
+        ));
+        tx.rollback().await.unwrap();
+    }
 }

@@ -19,6 +19,10 @@ use uuid::Uuid;
 use crate::go_declarations::{self, NativeCatalogCandidate, SourceState};
 use crate::session::{EffectiveNativeSource, Registry};
 
+mod eligibility;
+pub use eligibility::{
+    NewOperationDecision, NewOperationDenial, PaidOperationFacts, check_new_operation_in_tx,
+};
 mod proof;
 pub use proof::{ExecutionControl, ExecutionMeasurement, ExecutionProof, prove_execution_in_tx};
 
