@@ -9,9 +9,9 @@ use sqlx::{Acquire, Postgres, Transaction};
 use uuid::Uuid;
 
 use super::authority::{self, OperationAuthority};
-use super::eligibility::check_proved_operation_in_tx;
+use super::eligibility::{PaidProjection, check_proved_operation_in_tx};
 use super::{
-    ApprovalError, ExecutionControl, ExecutionMeasurement, NewOperationDecision,
+    ApprovalError, ExecutionControl, ExecutionMeasurement, ExecutionProof, NewOperationDecision,
     prove_execution_in_tx,
 };
 use crate::config::LimitsConfig;
@@ -22,6 +22,8 @@ use crate::quota_turns::{
     TurnRegistrationOutcome, TurnState,
 };
 use crate::session::Registry;
+
+pub(crate) mod issuance;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Reservation {
@@ -247,11 +249,7 @@ pub async fn revalidate_authority_in_tx(
     key: OperationKey<'_>,
     limits: &LimitsConfig,
 ) -> Result<bool, ApprovalError> {
-    let OperationKey {
-        conversation,
-        operation_id,
-        command,
-    } = key;
+    let command = key.command;
     let Some(op) = Operation::parse(command).filter(|_| valid_command(command)) else {
         return Ok(false);
     };
@@ -265,7 +263,22 @@ pub async fn revalidate_authority_in_tx(
     else {
         return Ok(false);
     };
-    let scope = control.scope();
+    revalidate_proved_authority_in_tx(tx, key, &op, command_id, &proof).await
+}
+
+async fn revalidate_proved_authority_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    key: OperationKey<'_>,
+    op: &Operation<'_>,
+    command_id: Uuid,
+    proof: &ExecutionProof,
+) -> Result<bool, ApprovalError> {
+    let OperationKey {
+        conversation,
+        operation_id,
+        command,
+    } = key;
+    let scope = proof.control.scope();
     let row: Option<(Option<Uuid>,)> = sqlx::query_as(
         "select r.target_command_id from go_native_reservations r
            join commands c on c.id=r.command_id
@@ -556,7 +569,15 @@ pub async fn reserve_in_tx(
         }
     }
     if !start {
-        proof = match check_proved_operation_in_tx(tx, control, op.binding, proof).await? {
+        proof = match check_proved_operation_in_tx(
+            tx,
+            control,
+            op.binding,
+            proof,
+            PaidProjection::NewTurn,
+        )
+        .await?
+        {
             NewOperationDecision::Free(proof) | NewOperationDecision::Paid { proof, .. } => proof,
             NewOperationDecision::Denied(_) => return Ok(None),
         };

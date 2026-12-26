@@ -13,13 +13,14 @@ use crate::config::LimitsConfig;
 use crate::go_named::{GoPricing, NamedError};
 use crate::go_usage::{self, PublishedSnapshot, legacy_drain};
 use crate::quota_lifecycle;
-use crate::session::Registry;
+use crate::session::{NativeCommandScope, Registry};
 
 /// Область доверенного соединения, закреплённая за воплощением реестра.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExecutionControl {
     scope: Scope,
     incarnation: Uuid,
+    pub(super) report_generation: u64,
 }
 
 impl ExecutionControl {
@@ -34,6 +35,7 @@ impl ExecutionControl {
         Some(Self {
             scope,
             incarnation: live.incarnation,
+            report_generation: live.report_generation,
         })
     }
 
@@ -61,6 +63,7 @@ pub struct ExecutionProof {
     pub confirmation_id: Uuid,
     pub checked_at: DateTime<Utc>,
     pub measurement: ExecutionMeasurement,
+    pub(super) control: ExecutionControl,
 }
 
 /// Получить точную привязку и, для платной модели, текущий именованный замер.
@@ -244,5 +247,25 @@ pub async fn prove_execution_in_tx(
         confirmation_id: confirmation,
         checked_at,
         measurement,
+        control: ExecutionControl {
+            scope,
+            incarnation: before.incarnation,
+            report_generation: before.report_generation,
+        },
     }))
+}
+
+impl ExecutionProof {
+    #[cfg_attr(not(any(test, feature = "testkit")), allow(dead_code))]
+    pub(super) fn command_scope(&self) -> NativeCommandScope {
+        let control = self.control;
+        NativeCommandScope {
+            owner: control.scope.owner,
+            machine: control.scope.machine,
+            connection: control.scope.control,
+            restore: control.scope.restore,
+            incarnation: control.incarnation,
+            report_generation: control.report_generation,
+        }
+    }
 }

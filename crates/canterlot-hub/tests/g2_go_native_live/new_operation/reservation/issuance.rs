@@ -50,22 +50,39 @@ impl ReservedPaid {
         let registry = &f.hub.registry;
         let control = approval::ExecutionControl::capture(registry, f.scope()).unwrap();
         let mut tx = f.pool.begin().await.unwrap();
-        let allowed = testkit::revalidate_native_authority_in_tx(
-            &mut tx,
-            registry,
-            control,
-            testkit::NativeOperationKey {
-                conversation: self.conversation,
-                operation_id: self.operation,
-                command: &self.command,
-            },
-            &LimitsConfig::default(),
-        )
-        .await
-        .unwrap();
+        let eligible = current(&mut tx, registry, control, self.key()).await;
         tx.rollback().await.unwrap();
-        allowed
+        eligible.is_some()
     }
+
+    fn key(&self) -> testkit::NativeOperationKey<'_> {
+        testkit::NativeOperationKey {
+            conversation: self.conversation,
+            operation_id: self.operation,
+            command: &self.command,
+        }
+    }
+
+    fn command_id(&self) -> Uuid {
+        self.command.command_id.parse().unwrap()
+    }
+}
+
+async fn current(
+    tx: &mut Transaction<'_, Postgres>,
+    registry: &canterlot_hub::session::Registry,
+    control: approval::ExecutionControl,
+    key: testkit::NativeOperationKey<'_>,
+) -> Option<testkit::ReservedEligibility> {
+    testkit::check_native_reserved_eligibility_in_tx(
+        tx,
+        registry,
+        control,
+        key,
+        &LimitsConfig::default(),
+    )
+    .await
+    .unwrap()
 }
 
 #[tokio::test]
@@ -132,4 +149,367 @@ async fn issuance_denies_reduced_headroom_for_an_exact_reservation() {
         !reserved.current_eligibility().await,
         "reduced headroom must block an exact reservation"
     );
+}
+
+#[tokio::test]
+async fn issuance_requires_the_current_named_measurement() {
+    let reserved = ReservedPaid::new(testkit::db().await, false).await;
+    let f = &reserved.fixture;
+    let control = approval::ExecutionControl::capture(&f.hub.registry, f.scope()).unwrap();
+    assert!(reserved.current_eligibility().await);
+    for mutation in [
+        "update go_usage_snapshots set hub_started_at=clock_timestamp()-interval '6 minutes'
+          where owner_id=$1",
+        "update go_usage_poll_state set latest_attempt=latest_attempt+1,
+            last_failure_attempt=latest_attempt+1,last_failure_at=clock_timestamp(),
+            last_failure_code='wire_server_error' where owner_id=$1",
+    ] {
+        let mut tx = f.pool.begin().await.unwrap();
+        sqlx::query(mutation)
+            .bind(f.scope().owner)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        assert!(
+            current(&mut tx, &f.hub.registry, control, reserved.key())
+                .await
+                .is_none()
+        );
+        tx.rollback().await.unwrap();
+    }
+    reading_now(f).await;
+    assert!(
+        reserved.current_eligibility().await,
+        "a new valid reading may cover the same reservation"
+    );
+}
+
+#[tokio::test]
+async fn issuance_requires_the_exact_assigned_turn_and_envelope() {
+    let reserved = ReservedPaid::new(testkit::db().await, true).await;
+    let f = &reserved.fixture;
+    let control = approval::ExecutionControl::capture(&f.hub.registry, f.scope()).unwrap();
+    let mut changed_attempt = reserved.command.clone();
+    changed_attempt.dispatch_attempt += 1;
+    let wrong = testkit::NativeOperationKey {
+        command: &changed_attempt,
+        ..reserved.key()
+    };
+    let mut tx = f.pool.begin().await.unwrap();
+    assert!(
+        current(&mut tx, &f.hub.registry, control, wrong)
+            .await
+            .is_none()
+    );
+    assert!(
+        current(
+            &mut tx,
+            &f.hub.registry,
+            control,
+            operation_key(reserved.conversation, &reserved.command)
+        )
+        .await
+        .is_none()
+    );
+    tx.rollback().await.unwrap();
+
+    for mutation in [
+        "delete from quota_turn_assignments where turn_id=$1",
+        "update quota_turn_assignments set billing='free' where turn_id=$1",
+        "update quota_turn_assignments set account='unrelated' where turn_id=$1",
+        "update quota_turn_assignments set harness='unrelated' where turn_id=$1",
+        "update quota_turn_assignments set state='uncertain', transmission_started_at=clock_timestamp() where turn_id=$1",
+        "update quota_turn_assignments set state='cancelled', cancelled_at=clock_timestamp() where turn_id=$1",
+        "update quota_turn_assignments set state='completed', transmission_started_at=clock_timestamp(),
+            completed_at=clock_timestamp(), completion_seq=1 where turn_id=$1",
+    ] {
+        let mut tx = f.pool.begin().await.unwrap();
+        let changed = sqlx::query(mutation)
+            .bind(reserved.command_id())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+        assert!(current(&mut tx, &f.hub.registry, control, reserved.key()).await.is_none(), "{mutation}");
+        tx.rollback().await.unwrap();
+    }
+    assert!(reserved.current_eligibility().await);
+}
+
+#[tokio::test]
+async fn issuance_observes_assignment_transition_after_lock_wait() {
+    let reserved = ReservedPaid::new(testkit::db().await, false).await;
+    let f = &reserved.fixture;
+    let mut writer = f.pool.begin().await.unwrap();
+    let pid = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *writer)
+        .await
+        .unwrap();
+    quota_turns::mark_turn_transmission_started_in_tx(
+        &mut writer,
+        f.scope().owner,
+        reserved.command_id(),
+        f.now().await,
+    )
+    .await
+    .unwrap();
+    let release = async {
+        wait_blocking_query(&f.pool, pid, "select turn_id from quota_turn_assignments%").await;
+        writer.commit().await.unwrap();
+    };
+    let (eligible, ()) = tokio::join!(reserved.current_eligibility(), release);
+    assert!(!eligible);
+    let mut tx = f.pool.begin().await.unwrap();
+    let control = approval::ExecutionControl::capture(&f.hub.registry, f.scope()).unwrap();
+    assert!(
+        testkit::revalidate_native_authority_in_tx(
+            &mut tx,
+            &f.hub.registry,
+            control,
+            reserved.key(),
+            &LimitsConfig::default(),
+        )
+        .await
+        .unwrap(),
+        "historical authority remains independently verifiable"
+    );
+    tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn issuance_rechecks_exact_free_exhaustion_and_delegation() {
+    let (f, mut binding) = named_fixture(testkit::db().await).await;
+    binding.pricing = pb::GoPricing::Free as i32;
+    let registry = free_price_registry(&f);
+    let control = approval::ExecutionControl::capture(&registry, f.scope()).unwrap();
+    let (conversation, execution) = target(&f, &binding).await;
+    let start = start_command(conversation, execution, &binding, "");
+    let start_key = operation_key(conversation, &start);
+    let input = input(conversation, execution, &binding);
+    let key = operation_key(conversation, &input);
+    let grant_id = set_grant(&f, &binding, 0).await;
+    let mut tx = f.pool.begin().await.unwrap();
+    let owner = f.scope().owner;
+    assert!(
+        reserve_as(
+            &f,
+            &mut tx,
+            start_key,
+            testkit::OperationAuthority::DirectOwner { owner }
+        )
+        .await
+        .unwrap()
+        .assignment
+        .is_none()
+    );
+    assert!(
+        reserve_as(
+            &f,
+            &mut tx,
+            key,
+            testkit::OperationAuthority::DirectDelegate {
+                owner,
+                sender: Uuid::now_v7(),
+                grant_id,
+            }
+        )
+        .await
+        .is_some()
+    );
+    tx.commit().await.unwrap();
+
+    for (model, expected) in [("synthetic-other/model", true), (MODEL, false)] {
+        let mut tx = f.pool.begin().await.unwrap();
+        canterlot_hub::free_tier::record_scoped_in_tx(
+            &mut tx,
+            f.scope().machine,
+            &binding.harness,
+            model,
+            MAIN.1,
+            None,
+            f.now().await,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            current(&mut tx, &registry, control, key).await.is_some(),
+            expected
+        );
+        tx.rollback().await.unwrap();
+    }
+
+    let mut tx = f.pool.begin().await.unwrap();
+    assert!(
+        testkit::revoke_native_delegation_in_tx(&mut tx, delegation(&f, &binding, 1))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    tx.commit().await.unwrap();
+    let mut tx = f.pool.begin().await.unwrap();
+    assert!(current(&mut tx, &registry, control, key).await.is_none());
+    assert!(
+        current(&mut tx, &registry, control, start_key)
+            .await
+            .is_some()
+    );
+    tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn issuance_preserves_proven_report_and_control_incarnation() {
+    let (mut f, mut binding) = named_fixture(testkit::db().await).await;
+    binding.pricing = pb::GoPricing::Free as i32;
+    let registry = free_price_registry(&f);
+    let (conversation, execution) = target(&f, &binding).await;
+    let command = start_command(conversation, execution, &binding, "");
+    let key = operation_key(conversation, &command);
+    let mut tx = f.pool.begin().await.unwrap();
+    assert!(
+        reserve_as(
+            &f,
+            &mut tx,
+            key,
+            testkit::OperationAuthority::DirectOwner {
+                owner: f.scope().owner
+            }
+        )
+        .await
+        .is_some()
+    );
+    tx.commit().await.unwrap();
+
+    let original = approval::ExecutionControl::capture(&registry, f.scope()).unwrap();
+    let mut tx = f.pool.begin().await.unwrap();
+    let first = current(&mut tx, &registry, original, key)
+        .await
+        .unwrap()
+        .scope;
+    tx.rollback().await.unwrap();
+    f.report("refreshed", declarations(), catalog()).await;
+    let refreshed = approval::ExecutionControl::capture(&registry, f.scope()).unwrap();
+    let mut tx = f.pool.begin().await.unwrap();
+    assert!(current(&mut tx, &registry, original, key).await.is_none());
+    let second = current(&mut tx, &registry, refreshed, key)
+        .await
+        .unwrap()
+        .scope;
+    assert_eq!(first.incarnation, second.incarnation);
+    assert!(second.report_generation > first.report_generation);
+    tx.rollback().await.unwrap();
+
+    f.peer = f
+        .peer
+        .reconnect_reusing_id(&f.hub, &f.machine, &[PILOT, V1, NATIVE])
+        .await;
+    f.report("replacement", declarations(), catalog()).await;
+    let replacement = approval::ExecutionControl::capture(&registry, f.scope()).unwrap();
+    let mut tx = f.pool.begin().await.unwrap();
+    assert!(current(&mut tx, &registry, refreshed, key).await.is_none());
+    let third = current(&mut tx, &registry, replacement, key)
+        .await
+        .unwrap()
+        .scope;
+    assert_eq!(second.connection, third.connection);
+    assert_ne!(second.incarnation, third.incarnation);
+    assert_eq!(third.incarnation, replacement.incarnation());
+    tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn issuance_free_steer_requires_its_persisted_target() {
+    let (f, mut binding) = named_fixture(testkit::db().await).await;
+    binding.pricing = pb::GoPricing::Free as i32;
+    let (conversation, execution) = target(&f, &binding).await;
+    let registry = free_price_registry(&f);
+    let control = approval::ExecutionControl::capture(&registry, f.scope()).unwrap();
+    let mut tx = f.pool.begin().await.unwrap();
+    start(&f, &mut tx, conversation, execution, &binding).await;
+
+    let mut running = input(conversation, execution, &binding);
+    let running_id = reserve(&f, &mut tx, conversation, Uuid::now_v7(), &running)
+        .await
+        .unwrap()
+        .command_id;
+    let running_input = input_body(&mut running);
+    materialize_input(&f, &mut tx, running_input, running_id, 1, "accepted").await;
+    quota_turns::mark_turn_transmission_started_in_tx(
+        &mut tx,
+        f.scope().owner,
+        running_id,
+        f.now().await,
+    )
+    .await
+    .unwrap();
+    sqlx::query("update executions set state='running' where id=$1")
+        .bind(execution)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "update queue_state set run_slot='running',run_slot_input_id=$2 where conversation_id=$1",
+    )
+    .bind(conversation)
+    .bind(running_input.input_id.parse::<Uuid>().unwrap())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+
+    let mut queued = input(conversation, execution, &binding);
+    let body = input_body(&mut queued);
+    body.settings = None;
+    body.content = vec![text_block("synthetic steer target")];
+    let steer = command(
+        execution,
+        pb::command::Kind::GoNativeSteer(pb::GoNativeSteer {
+            binding: Some(binding),
+            steer: Some(pb::SteerInput {
+                conversation_id: conversation.to_string(),
+                input_id: body.input_id.clone(),
+                expected_running_command_id: running_id.to_string(),
+                content: body.content.clone(),
+                ..Default::default()
+            }),
+        }),
+    );
+    let queued_id = reserve(&f, &mut tx, conversation, Uuid::now_v7(), &queued)
+        .await
+        .unwrap()
+        .command_id;
+    materialize_input(&f, &mut tx, input_body(&mut queued), queued_id, 2, "queued").await;
+    let key = operation_key(conversation, &steer);
+    assert!(
+        reserve(&f, &mut tx, conversation, key.operation_id, &steer)
+            .await
+            .is_some()
+    );
+    tx.commit().await.unwrap();
+
+    let mut tx = f.pool.begin().await.unwrap();
+    assert!(current(&mut tx, &registry, control, key).await.is_some());
+    let mut paid = steer.clone();
+    let Some(pb::command::Kind::GoNativeSteer(body)) = paid.kind.as_mut() else {
+        unreachable!()
+    };
+    body.binding.as_mut().unwrap().pricing = pb::GoPricing::Paid as i32;
+    assert!(
+        current(
+            &mut tx,
+            &registry,
+            control,
+            testkit::NativeOperationKey {
+                command: &paid,
+                ..key
+            }
+        )
+        .await
+        .is_none()
+    );
+    sqlx::query("delete from go_native_reservations where command_id=$1")
+        .bind(queued_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert!(current(&mut tx, &registry, control, key).await.is_none());
+    tx.rollback().await.unwrap();
 }
