@@ -128,6 +128,7 @@ struct ReceiptTarget {
     input_id: Uuid,
     state: String,
     cancel_requested: bool,
+    verified_wake: bool,
     wake_revoked: bool,
     dispatch_attempt: i32,
     last_status_rank: i32,
@@ -220,6 +221,7 @@ pub async fn apply_input_receipt_in_tx(
     .await?;
     let target: Option<ReceiptTarget> = sqlx::query_as(
         "select i.id as input_id, i.state, i.cancel_requested,
+                i.quota_wake_job_id is not null as verified_wake,
                 i.quota_wake_revoked_at is not null as wake_revoked, c.dispatch_attempt, c.last_status_rank,
                 c.delivery_state, c.execution_id, e.state as execution_state, c.kind as command_kind,
                 case when c.kind in ('steer_input','go_steer') then c.target_command_id else c.id end as deliver_command_id
@@ -395,7 +397,7 @@ pub async fn apply_input_receipt_in_tx(
         return Ok(ApplyOutcome::Ignored(ignored));
     }
     let mut slot = queue.slot()?;
-    let revoked_base_receipt = target.wake_revoked
+    let base_no_transmission_receipt = target.verified_wake
         && !steer
         && matches!(
             receipt,
@@ -403,27 +405,27 @@ pub async fn apply_input_receipt_in_tx(
                 | InputReceipt::DispatchDeferred { .. }
                 | InputReceipt::DispatchBlocked { .. }
         );
-    if revoked_base_receipt
-        && slot
-            != (RunSlot::Dispatching {
+    let settle_revoked = if base_no_transmission_receipt {
+        let proof = if slot
+            == (RunSlot::Dispatching {
                 input_id: target.input_id,
                 attempt,
-            })
-    {
-        return Ok(ApplyOutcome::Ignored(Ignored::NotMonotonic));
-    }
-    let settle_revoked = if revoked_base_receipt {
-        let Some(settle) = super::control::wake::base_receipt_proof(
-            conn,
-            command_id,
-            target.input_id,
-            receipt == InputReceipt::Withdrawn,
-        )
-        .await?
-        else {
-            return Ok(ApplyOutcome::Ignored(Ignored::NotMonotonic));
+            }) {
+            super::control::wake::record_base_receipt_proof(
+                conn,
+                command_id,
+                target.input_id,
+                attempt,
+                receipt == InputReceipt::Withdrawn,
+            )
+            .await?
+        } else {
+            None
         };
-        settle
+        if target.wake_revoked && proof.is_none() {
+            return Ok(ApplyOutcome::Ignored(Ignored::NotMonotonic));
+        }
+        target.wake_revoked && proof == Some(true)
     } else {
         false
     };
@@ -626,6 +628,13 @@ pub async fn apply_input_receipt_in_tx(
         .await?;
         if steer {
             release_steer_notes_in_tx(&mut *conn, command_id, target.input_id, input_state).await?;
+        } else if target.verified_wake
+            && matches!(
+                receipt,
+                InputReceipt::TransmissionStarted | InputReceipt::Accepted
+            )
+        {
+            super::control::wake::retire_obsolete_controls(conn, command_id, attempt).await?;
         }
         // Ввод, дошедший до агента вливанием, или отменённый владельцем, больше
         // не ждёт обычной выдачи: его удержанная команда завершается здесь же,

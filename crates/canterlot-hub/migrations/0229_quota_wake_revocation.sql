@@ -1,8 +1,11 @@
 alter table inputs
     add column quota_wake_job_id uuid,
     add column quota_wake_revoked_at timestamptz,
+    add column quota_wake_no_transmit_through int not null default 0,
     add constraint inputs_quota_wake_revocation_has_provenance
-        check (quota_wake_revoked_at is null or quota_wake_job_id is not null);
+        check (quota_wake_no_transmit_through >= 0 and
+               (quota_wake_job_id is not null or
+                (quota_wake_revoked_at is null and quota_wake_no_transmit_through = 0)));
 
 -- Идентификатор остаётся у ввода после уборки истории таймера.
 update inputs i

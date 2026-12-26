@@ -125,6 +125,7 @@ pub(crate) async fn settle_unissued(
             and (
                 (i.state='queued' and c.delivery_state='held'
                  and c.last_status in ('withdrawn','dispatch_deferred') and c.last_status_rank=3
+                 and i.quota_wake_no_transmit_through=c.dispatch_attempt
                  and not exists (select 1 from commands s where s.target_command_id=c.id
                                   and s.kind in ('steer_input','go_steer','go_native_steer')))
                 or
@@ -134,8 +135,9 @@ pub(crate) async fn settle_unissued(
                  and c.proven_unsent_through between 0 and c.dispatch_attempt
                  and ((i.state='queued' and c.delivery_state='held' and c.dispatch_attempt=0)
                       or (i.state='dispatched' and c.delivery_state='pending'
-                          and (c.dispatch_attempt=1 or ($2 is not null and c.dispatch_attempt>1
-                               and c.proven_unsent_through=c.dispatch_attempt)))))
+                          and c.dispatch_attempt>0
+                          and greatest(i.quota_wake_no_transmit_through,c.proven_unsent_through)
+                              >= c.dispatch_attempt-1)))
             )
           order by i.input_seq for update of i,c",
     )
@@ -145,9 +147,8 @@ pub(crate) async fn settle_unissued(
     .await?;
     let mut slot = queue.slot()?;
     for wake in wakes {
-        // Первый незахваченный dispatch безопасен и после доказанного отказа
-        // транспорта. После повторной выдачи пустая отметка не доказывает
-        // отсутствие передачи предыдущей попытки.
+        // Захват текущей попытки отсутствует. Для предыдущих нужно непрерывное
+        // доказательство: локальный невыход или подтверждение от воркера.
         let delivery = match (wake.queued, &slot) {
             (false, RunSlot::Dispatching { input_id, attempt })
                 if *input_id == wake.input_id && wake.dispatch_attempt == *attempt =>
@@ -279,20 +280,25 @@ async fn complete_unissued_controls(
 
 /// Квитанция базовой попытки не доказывает исход вливания. Отказ точного
 /// выданного отзыва является встречным доказательством даже до начала передачи в БД.
-pub(crate) async fn base_receipt_proof(
+pub(crate) async fn record_base_receipt_proof(
     conn: &mut PgConnection,
     command_id: Uuid,
     input_id: Uuid,
+    attempt: i32,
     withdrawn: bool,
 ) -> Result<Option<bool>, sqlx::Error> {
-    sqlx::query_scalar(
+    let proof: Option<bool> = sqlx::query_scalar(
         "select not exists (
             select 1 from commands s where s.target_command_id=c.id
              and s.kind in ('steer_input','go_steer','go_native_steer')
            )
            from inputs i join commands c on c.id=i.command_id
           where i.id=$1 and c.id=$2 and c.conversation_id=i.conversation_id
-            and c.dispatch_claimed_at is not null and c.last_status_rank<2
+            and c.dispatch_attempt=$4 and c.dispatch_attempt>0 and c.last_status_rank<2
+            and i.quota_wake_job_id is not null
+            and greatest(i.quota_wake_no_transmit_through,c.proven_unsent_through)
+                >= c.dispatch_attempt-1
+            and ($3 or c.dispatch_claimed_at is not null)
             and i.transmitted_machine_ms is null and i.agent_confirmed_machine_ms is null
             and i.agent_confirmed_at is null
             and (c.kind<>'go_input' or exists (
@@ -312,8 +318,22 @@ pub(crate) async fn base_receipt_proof(
     .bind(input_id)
     .bind(command_id)
     .bind(withdrawn)
-    .fetch_optional(conn)
-    .await
+    .bind(attempt)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if proof == Some(true) {
+        // Отзыв доказывает отсутствие передачи агенту. Кадр мог попасть на
+        // машину, поэтому локальный префикс proven_unsent_through не меняется.
+        sqlx::query(
+            "update inputs set quota_wake_no_transmit_through=$2
+              where id=$1 and quota_wake_no_transmit_through<$2",
+        )
+        .bind(input_id)
+        .bind(attempt)
+        .execute(conn)
+        .await?;
+    }
+    Ok(proof)
 }
 
 pub(crate) struct DeferredSteer {
@@ -406,4 +426,38 @@ pub(crate) async fn settle_deferred_steer(
     )
     .await?;
     Ok(true)
+}
+
+/// После подтверждения передачи точные отзыв и отмена уже не могут её предотвратить.
+pub(crate) async fn retire_obsolete_controls(
+    conn: &mut PgConnection,
+    base: Uuid,
+    attempt: i32,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "with obsolete as (
+            update commands w set delivery_state='completed', completed_at=coalesce(w.completed_at,now()),
+                   result=coalesce(w.result,jsonb_build_object('status','superseded','reason',c.last_status))
+             from commands c join inputs i on i.command_id=c.id and i.conversation_id=c.conversation_id
+            where c.id=$1 and c.dispatch_attempt=$2 and c.kind in ('deliver_input','go_input')
+              and i.quota_wake_job_id is not null
+              and ((i.state='transmitting' and c.last_status='transmission_started')
+                    or (i.state='accepted' and c.last_status='accepted'))
+              and w.target_command_id=c.id and w.kind in ('withdraw_input','cancel_input')
+              and w.conversation_id=c.conversation_id and w.machine_id=c.machine_id
+              and w.execution_id=c.execution_id and w.execution_generation=c.execution_generation
+              and w.payload->>'target_command_id'=c.id::text
+              and w.payload->>'target_dispatch_attempt'=$2::text
+              and w.delivery_state in ('pending','stored_on_machine')
+            returning w.kind
+         )
+         update inputs i set cancel_requested=false
+          where i.command_id=$1 and i.cancel_requested
+            and exists(select 1 from obsolete where kind='cancel_input')",
+    )
+    .bind(base)
+    .bind(attempt)
+    .execute(conn)
+    .await?;
+    Ok(())
 }

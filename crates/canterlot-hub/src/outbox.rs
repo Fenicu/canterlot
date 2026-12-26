@@ -2003,10 +2003,10 @@ async fn hand_off_wake(
     sender: &mpsc::Sender<ControlDown>,
     session: Option<(&Registry, Uuid)>,
 ) -> Result<HandOff, sqlx::Error> {
-    let Some(target) = wake_target(&mut *pool.acquire().await?, row.id).await? else {
+    let Some(wake) = wake_target(&mut *pool.acquire().await?, row.id).await? else {
         return Ok(HandOff::Suppressed);
     };
-    if !target.verified {
+    if !wake.verified {
         return Ok(try_send(sender, command));
     }
     let Some(conversation_id) = row.conversation_id else {
@@ -2025,12 +2025,27 @@ async fn hand_off_wake(
     let slot = queue.slot()?;
     let steer = matches!(row.kind.as_str(), "steer_input" | "go_steer");
     let protective = matches!(row.kind.as_str(), "withdraw_input" | "cancel_input");
+    if protective
+        && let Ok((id, attempt)) = target(&row.payload)
+        && Uuid::parse_str(&id).ok() == Some(wake.base_command)
+        && let Ok(attempt) = i32::try_from(attempt)
+    {
+        crate::delivery::control::wake::retire_obsolete_controls(
+            &mut tx,
+            wake.base_command,
+            attempt,
+        )
+        .await?;
+    }
     let (slot_input, slot_attempt) = match slot {
         crate::model::RunSlot::Running { input_id } if steer => (input_id, None),
         crate::model::RunSlot::Dispatching { input_id, attempt } if !steer => {
             (input_id, Some(attempt))
         }
-        _ => return Ok(HandOff::Suppressed),
+        _ => {
+            tx.commit().await?;
+            return Ok(HandOff::Suppressed);
+        }
     };
     let eligible: bool = sqlx::query_scalar(
         "select exists (
@@ -2067,7 +2082,7 @@ async fn hand_off_wake(
     .bind(row.execution_generation)
     .bind(&row.kind)
     .bind(&row.payload)
-    .bind(target.base_command)
+    .bind(wake.base_command)
     .bind(slot_input)
     .bind(steer)
     .bind(slot_attempt)
