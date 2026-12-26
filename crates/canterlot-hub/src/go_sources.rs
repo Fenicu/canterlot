@@ -1778,3 +1778,6 @@ pub async fn confirm_conversion_in_tx(
     }
     inventory_in_tx(&mut *conn, owner_id, now, limits).await
 }
+
+#[cfg(test)]
+mod subscription_readings_tests;
