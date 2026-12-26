@@ -8,6 +8,7 @@ use serde_json::json;
 use sqlx::{Acquire, Postgres, Transaction};
 use uuid::Uuid;
 
+use super::authority::{self, OperationAuthority};
 use super::eligibility::check_proved_operation_in_tx;
 use super::{
     ApprovalError, ExecutionControl, ExecutionMeasurement, NewOperationDecision,
@@ -209,6 +210,106 @@ async fn steer_target(
     .then_some(row.command_id))
 }
 
+/// Личность операции и исходный конверт, сохранённый в резерве.
+#[derive(Clone, Copy)]
+pub struct OperationKey<'a> {
+    pub conversation: Uuid,
+    pub operation_id: Uuid,
+    pub command: &'a Command,
+}
+
+fn policy_matches_command(authority: OperationAuthority, command: &Command) -> bool {
+    !matches!((authority, &command.kind),
+        (OperationAuthority::DirectDelegate { .. }, Some(Kind::GoNativeInput(body)))
+            if body.input.as_ref().is_some_and(|input| input.direct_owner_input))
+}
+
+async fn stored_authority_matches(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    command_id: Uuid,
+    authority: OperationAuthority,
+) -> Result<bool, sqlx::Error> {
+    Ok(authority::load_in_tx(tx, command_id)
+        .await?
+        .and_then(|row| row.for_owner(owner))
+        == Some(authority))
+}
+
+/// Повторно доказать полномочия сохранённой операции под замками живого
+/// доказательства. Вызывающий сохраняет транзакцию до решения о выдаче.
+/// Проверка не меняет резерв, состояние команды или учёт передачи.
+#[cfg_attr(not(any(test, feature = "testkit")), allow(dead_code))]
+pub async fn revalidate_authority_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    registry: &Registry,
+    control: ExecutionControl,
+    key: OperationKey<'_>,
+    limits: &LimitsConfig,
+) -> Result<bool, ApprovalError> {
+    let OperationKey {
+        conversation,
+        operation_id,
+        command,
+    } = key;
+    let Some(op) = Operation::parse(command).filter(|_| valid_command(command)) else {
+        return Ok(false);
+    };
+    if op.running.is_some() && op.binding.pricing != GoPricing::Free as i32 {
+        return Ok(false);
+    }
+    let Ok(command_id) = command.command_id.parse::<Uuid>() else {
+        return Ok(false);
+    };
+    let Some(proof) = prove_execution_in_tx(tx, registry, control, op.binding, limits).await?
+    else {
+        return Ok(false);
+    };
+    let scope = control.scope();
+    let row: Option<(Option<Uuid>,)> = sqlx::query_as(
+        "select r.target_command_id from go_native_reservations r
+           join commands c on c.id=r.command_id
+          where r.command_id=$1 and r.owner_id=$2 and r.machine_id=$3 and r.conversation_id=$4
+            and r.operation_id=$5 and r.binding=$6 and r.activation_epoch=$7
+            and r.confirmation_id=$8 and c.kind=$9 and c.payload=$10",
+    )
+    .bind(command_id)
+    .bind(scope.owner)
+    .bind(scope.machine)
+    .bind(conversation)
+    .bind(operation_id)
+    .bind(op.binding.encode_to_vec())
+    .bind(proof.activation_epoch)
+    .bind(proof.confirmation_id)
+    .bind(op.kind)
+    .bind(json!({"native_command": STANDARD.encode(command.encode_to_vec())}))
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some((target,)) = row else {
+        return Ok(false);
+    };
+    let Some(authority) = authority::load_in_tx(tx, command_id)
+        .await?
+        .and_then(|row| row.for_owner(scope.owner))
+    else {
+        return Ok(false);
+    };
+    if !policy_matches_command(authority, command)
+        || !authority
+            .valid_in_tx(tx, scope.owner, proof.approval.request_id, op.kind)
+            .await?
+    {
+        return Ok(false);
+    }
+    match (op.running, target) {
+        (Some(_), Some(target)) => {
+            Ok(stored_authority_matches(tx, scope.owner, target, authority).await?)
+        }
+        (None, None) => Ok(true),
+        _ => Ok(false),
+    }
+}
+
 /// Резервировать точную операцию в транзакции READ COMMITTED до взятия
 /// замков вызывающим. Результат удостоверяет запись, но не право на выдачу.
 /// Отказ возвращает None и не оставляет частичных записей.
@@ -217,11 +318,15 @@ pub async fn reserve_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     registry: &Registry,
     control: ExecutionControl,
-    conversation: Uuid,
-    operation_id: Uuid,
-    command: &Command,
+    key: OperationKey<'_>,
+    authority: OperationAuthority,
     limits: &LimitsConfig,
 ) -> Result<Option<Reservation>, ReservationError> {
+    let OperationKey {
+        conversation,
+        operation_id,
+        command,
+    } = key;
     if !valid_command(command) || conversation.is_nil() || operation_id.is_nil() {
         return Ok(None);
     }
@@ -247,6 +352,13 @@ pub async fn reserve_in_tx(
         return Ok(None);
     };
     let scope = control.scope();
+    if !policy_matches_command(authority, command)
+        || !authority
+            .valid_in_tx(tx, scope.owner, proof.approval.request_id, op.kind)
+            .await?
+    {
+        return Ok(None);
+    }
     // Очередь берётся после доказательства и до строк исполнения и команд.
     let open: Option<bool> = sqlx::query_scalar(
         "select not closed from queue_state where conversation_id=$1 for update",
@@ -324,7 +436,10 @@ pub async fn reserve_in_tx(
             return Ok(None);
         }
         target = steer_target(tx, &proof, execution, op.binding, steer).await?;
-        if target.is_none() {
+        let Some(target_id) = target else {
+            return Ok(None);
+        };
+        if !stored_authority_matches(tx, scope.owner, target_id, authority).await? {
             return Ok(None);
         }
     }
@@ -360,7 +475,7 @@ pub async fn reserve_in_tx(
     let pair = QuotaPair::new("opencode", &op.binding.usage_source)
         .map_err(|_| TurnAssignmentError::Invalid("invalid native reservation pair"))?;
     if let Some(exact) = exact {
-        if !exact {
+        if !exact || !stored_authority_matches(tx, scope.owner, command_id, authority).await? {
             return Ok(None);
         }
         let assignment = quota_turns::turn_assignment_in_tx(tx, scope.owner, command_id).await?;
@@ -401,6 +516,7 @@ pub async fn reserve_in_tx(
         let anchor: Option<Vec<u8>> = sqlx::query_scalar(
             "select s.binding from go_native_reservations s
               where s.execution_id=$1 and s.start_anchor and s.activation_epoch=$2 and s.confirmation_id=$3
+                and s.authority_actor is not null
                 and not exists (
                     select 1 from go_native_reservations p join commands c on c.id=p.command_id
                      where p.execution_id=s.execution_id and p.binding<>s.binding
@@ -459,6 +575,7 @@ pub async fn reserve_in_tx(
         "attempt_floor": proof.approval.attempt_floor,
         "checked_at": proof.checked_at, "measurement": measurement,
     });
+    let (actor, initiator, grant_id) = authority.columns();
     let mut write = tx.begin().await?; // db::begin: savepoint
     let result: Result<_, ReservationError> = async {
         let inserted = sqlx::query(
@@ -486,8 +603,10 @@ pub async fn reserve_in_tx(
             "insert into go_native_reservations
                (command_id,owner_id,operation_id,conversation_id,execution_id,execution_generation,
                 machine_id,harness,binding,activation_epoch,confirmation_id,provenance,
-                start_anchor,input_id,target_command_id,running_command_id)
-             values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+                start_anchor,input_id,target_command_id,running_command_id,
+                authority_actor,authority_initiator,authority_origin,authority_selection,authority_grant_id)
+             values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,
+                     $17,$18,'direct','explicit',$19)
              on conflict do nothing",
         )
         .bind(command_id)
@@ -506,6 +625,9 @@ pub async fn reserve_in_tx(
         .bind(op.input)
         .bind(target)
         .bind(op.running)
+        .bind(actor)
+        .bind(initiator)
+        .bind(grant_id)
         .execute(&mut *write)
         .await?;
         if inserted.rows_affected() != 1 {

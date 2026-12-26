@@ -79,9 +79,14 @@ async fn reserve_with_registry(
         tx,
         registry,
         control,
-        conversation,
-        operation,
-        command,
+        testkit::NativeOperationKey {
+            conversation,
+            operation_id: operation,
+            command,
+        },
+        testkit::OperationAuthority::DirectOwner {
+            owner: f.scope().owner,
+        },
         &LimitsConfig::default(),
     )
     .await
@@ -827,8 +832,70 @@ async fn reservation_review_steer_checks_exact_ordered_target_content() {
     );
     tx.rollback().await.unwrap();
 
-    let mut tx = f.pool.begin().await.unwrap();
     let operation = Uuid::now_v7();
+    let grant_id = set_grant(&f, &binding, 0).await;
+    let mut tx = f.pool.begin().await.unwrap();
+    let delegated = testkit::OperationAuthority::DirectDelegate {
+        owner: f.scope().owner,
+        sender: Uuid::now_v7(),
+        grant_id,
+    };
+    assert!(
+        reserve_as(&f, &mut tx, operation_key(conversation, &exact), delegated)
+            .await
+            .is_none(),
+        "a delegate grant cannot promote the owner's queued input"
+    );
+    let mut delegate_input = queued.clone();
+    delegate_input.command_id = Uuid::now_v7().to_string();
+    let delegate_input_id = Uuid::now_v7().to_string();
+    input_body(&mut delegate_input).input_id = delegate_input_id.clone();
+    let delegate_res = reserve_as(
+        &f,
+        &mut tx,
+        operation_key(conversation, &delegate_input),
+        delegated,
+    )
+    .await
+    .unwrap();
+    materialize_input(
+        &f,
+        &mut tx,
+        input_body(&mut delegate_input),
+        delegate_res.command_id,
+        3,
+        "queued",
+    )
+    .await;
+    let mut delegate_steer = exact.clone();
+    delegate_steer.command_id = Uuid::now_v7().to_string();
+    let Some(pb::command::Kind::GoNativeSteer(body)) = delegate_steer.kind.as_mut() else {
+        unreachable!()
+    };
+    body.steer.as_mut().unwrap().input_id = delegate_input_id;
+    let delegate_key = operation_key(conversation, &delegate_steer);
+    let another_sender = testkit::OperationAuthority::DirectDelegate {
+        owner: f.scope().owner,
+        sender: Uuid::now_v7(),
+        grant_id,
+    };
+    assert!(
+        reserve_as(&f, &mut tx, delegate_key, another_sender)
+            .await
+            .is_none()
+    );
+    assert!(
+        reserve_as(&f, &mut tx, delegate_key, delegated)
+            .await
+            .unwrap()
+            .assignment
+            .is_none()
+    );
+    assert!(revalidate(&f, &mut tx, delegate_key).await);
+
+    tx.rollback().await.unwrap();
+
+    let mut tx = f.pool.begin().await.unwrap();
     let accepted = reserve(&f, &mut tx, conversation, operation, &exact)
         .await
         .expect("exact content is representable");
@@ -1615,4 +1682,394 @@ async fn exclusion_request_decision_cannot_resume_model_work_on_native_execution
         .unwrap();
         assert_eq!(count, i64::from(!native));
     }
+}
+
+#[tokio::test]
+async fn authority_refuses_legacy_reservation_replay() {
+    let (f, mut binding) = named_fixture(testkit::db().await).await;
+    binding.pricing = pb::GoPricing::Free as i32;
+    let (conversation, execution) = target(&f, &binding).await;
+    let command = start_command(conversation, execution, &binding, "");
+    let operation = Uuid::now_v7();
+    let mut tx = f.pool.begin().await.unwrap();
+    let saved = reserve(&f, &mut tx, conversation, operation, &command)
+        .await
+        .expect("live native reserve");
+    let row: serde_json::Value = sqlx::query_scalar(
+        "delete from go_native_reservations where command_id=$1
+         returning to_jsonb(go_native_reservations)-'authority_actor'-'authority_origin'
+                   -'authority_selection'-'authority_grant_id'-'authority_initiator'",
+    )
+    .bind(saved.command_id)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into go_native_reservations
+         select * from jsonb_populate_record(null::go_native_reservations,$1)",
+    )
+    .bind(row)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let mut tx = f.pool.begin().await.unwrap();
+    assert!(
+        reserve(&f, &mut tx, conversation, operation, &command)
+            .await
+            .is_none(),
+        "a legacy receipt cannot establish explicit operation authority"
+    );
+}
+
+fn operation_key<'a>(
+    conversation: Uuid,
+    command: &'a pb::Command,
+) -> testkit::NativeOperationKey<'a> {
+    testkit::NativeOperationKey {
+        conversation,
+        operation_id: Uuid::now_v7(),
+        command,
+    }
+}
+
+fn delegation(
+    f: &Fixture,
+    binding: &pb::GoNativeExecutionBinding,
+    revision: i64,
+) -> testkit::DelegationChange {
+    testkit::DelegationChange {
+        owner: f.scope().owner,
+        approval_id: binding.approval_request_id.parse().unwrap(),
+        expected_revision: revision,
+    }
+}
+
+async fn grant_preview(f: &Fixture, profile: &str) -> approval::Preview {
+    approval::preview(&f.pool, &f.hub.registry, f.scope(), profile)
+        .await
+        .unwrap()
+        .expect("ready pair")
+}
+
+async fn set_grant(f: &Fixture, binding: &pb::GoNativeExecutionBinding, revision: i64) -> Uuid {
+    let preview = grant_preview(f, &binding.profile_name).await;
+    let mut tx = f.pool.begin().await.unwrap();
+    let grant = testkit::grant_native_delegation_in_tx(
+        &mut tx,
+        &f.hub.registry,
+        &preview,
+        delegation(f, binding, revision),
+    )
+    .await
+    .unwrap()
+    .expect("grant applied");
+    assert_eq!(grant.revision, revision + 1);
+    tx.commit().await.unwrap();
+    grant.grant_id.unwrap()
+}
+
+async fn reserve_as(
+    f: &Fixture,
+    tx: &mut Transaction<'_, Postgres>,
+    key: testkit::NativeOperationKey<'_>,
+    authority: testkit::OperationAuthority,
+) -> Option<testkit::NativeReservation> {
+    let registry = free_price_registry(f);
+    let control = approval::ExecutionControl::capture(&registry, f.scope()).unwrap();
+    testkit::reserve_native_in_tx(
+        tx,
+        &registry,
+        control,
+        key,
+        authority,
+        &LimitsConfig::default(),
+    )
+    .await
+    .unwrap()
+}
+
+async fn revalidate(
+    f: &Fixture,
+    tx: &mut Transaction<'_, Postgres>,
+    key: testkit::NativeOperationKey<'_>,
+) -> bool {
+    let registry = free_price_registry(f);
+    let control = approval::ExecutionControl::capture(&registry, f.scope()).unwrap();
+    testkit::revalidate_native_authority_in_tx(
+        tx,
+        &registry,
+        control,
+        key,
+        &LimitsConfig::default(),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn authority_pins_direct_actor_and_approval_across_revocation() {
+    use testkit::OperationAuthority::*;
+    let (mut f, mut binding) = named_fixture(testkit::db().await).await;
+    binding.pricing = pb::GoPricing::Free as i32;
+    let (conversation, execution) = target(&f, &binding).await;
+    let sender = Uuid::now_v7();
+    let owner = f.scope().owner;
+    let delegated = |grant_id| DirectDelegate {
+        owner,
+        sender,
+        grant_id,
+    };
+    let msg = input(conversation, execution, &binding);
+    let key = operation_key(conversation, &msg);
+    let compact_cmd = compact(execution, &binding);
+    let compact_key = operation_key(conversation, &compact_cmd);
+    let mut tx = f.pool.begin().await.unwrap();
+    start(&f, &mut tx, conversation, execution, &binding).await;
+    assert!(
+        reserve_as(&f, &mut tx, key, delegated(Uuid::now_v7()))
+            .await
+            .is_none()
+    );
+    tx.commit().await.unwrap();
+
+    let preview = grant_preview(&f, MAIN.0).await;
+    let other_pair = grant_preview(&f, PI.0).await;
+    let mut tx = f.pool.begin().await.unwrap();
+    let mut foreign = delegation(&f, &binding, 0);
+    foreign.owner = Uuid::now_v7();
+    assert!(
+        testkit::grant_native_delegation_in_tx(&mut tx, &f.hub.registry, &preview, foreign)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        testkit::grant_native_delegation_in_tx(
+            &mut tx,
+            &f.hub.registry,
+            &other_pair,
+            delegation(&f, &binding, 0)
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    tx.rollback().await.unwrap();
+
+    let grant_id = set_grant(&f, &binding, 0).await;
+    let actor = delegated(grant_id);
+    let mut tx = f.pool.begin().await.unwrap();
+    let reserved = reserve_as(&f, &mut tx, key, actor).await.unwrap();
+    assert_eq!(
+        reserve_as(&f, &mut tx, key, actor).await.as_ref(),
+        Some(&reserved)
+    );
+    assert!(
+        reserve_as(&f, &mut tx, key, DirectOwner { owner })
+            .await
+            .is_none()
+    );
+    assert!(
+        reserve_as(
+            &f,
+            &mut tx,
+            key,
+            DirectDelegate {
+                owner,
+                sender: Uuid::now_v7(),
+                grant_id
+            }
+        )
+        .await
+        .is_none()
+    );
+    assert!(reserve_as(&f, &mut tx, compact_key, actor).await.is_none());
+    assert!(
+        reserve_as(&f, &mut tx, compact_key, DirectOwner { owner })
+            .await
+            .is_some()
+    );
+    assert!(revalidate(&f, &mut tx, key).await);
+    assert!(!revalidate(&f, &mut tx, operation_key(conversation, &msg)).await);
+    quota_turns::mark_turn_uncertain_in_tx(&mut tx, owner, reserved.command_id, f.now().await)
+        .await
+        .unwrap();
+    assert!(revalidate(&f, &mut tx, key).await);
+    tx.commit().await.unwrap();
+
+    // У отзыва есть только сохранённая квитанция, реестр ему не нужен.
+    let mut tx = f.pool.begin().await.unwrap();
+    assert_eq!(
+        testkit::revoke_native_delegation_in_tx(&mut tx, delegation(&f, &binding, 1))
+            .await
+            .unwrap(),
+        Some(testkit::DelegationState {
+            revision: 2,
+            grant_id: None
+        }),
+    );
+    assert_eq!(
+        testkit::read_native_delegation_in_tx(
+            &mut tx,
+            owner,
+            delegation(&f, &binding, 0).approval_id
+        )
+        .await
+        .unwrap(),
+        Some(testkit::DelegationState {
+            revision: 2,
+            grant_id: None
+        }),
+    );
+    assert!(!revalidate(&f, &mut tx, key).await);
+    assert!(revalidate(&f, &mut tx, compact_key).await);
+    let assignment = quota_turns::turn_assignment_in_tx(&mut tx, owner, reserved.command_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(assignment.state, quota_turns::TurnState::Uncertain);
+    assert!(
+        testkit::grant_native_delegation_in_tx(
+            &mut tx,
+            &f.hub.registry,
+            &preview,
+            delegation(&f, &binding, 0)
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    tx.commit().await.unwrap();
+
+    let replacement = set_grant(&f, &binding, 2).await;
+    assert_ne!(replacement, grant_id);
+    let mut tx = f.pool.begin().await.unwrap();
+    assert!(
+        testkit::revoke_native_delegation_in_tx(&mut tx, delegation(&f, &binding, 1))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(!revalidate(&f, &mut tx, key).await);
+    assert!(
+        reserve_as(&f, &mut tx, key, delegated(replacement))
+            .await
+            .is_none()
+    );
+    let fresh = input(conversation, execution, &binding);
+    assert!(
+        reserve_as(
+            &f,
+            &mut tx,
+            operation_key(conversation, &fresh),
+            delegated(replacement)
+        )
+        .await
+        .is_some()
+    );
+    tx.commit().await.unwrap();
+
+    let mut changed = catalog();
+    changed.entries[0].native_revision = Uuid::now_v7().to_string();
+    f.report("changed", declarations(), changed).await;
+    f.report("restored", declarations(), catalog()).await;
+    let receipt = f.approve(MAIN.0).await;
+    let mut restored = active_binding(&f, &receipt).await;
+    restored.pricing = pb::GoPricing::Free as i32;
+    assert_ne!(binding.pair_generation, restored.pair_generation);
+    let (conversation, execution) = target(&f, &restored).await;
+    let native_start = start_command(conversation, execution, &restored, "");
+    let start_key = operation_key(conversation, &native_start);
+    let mut tx = f.pool.begin().await.unwrap();
+    assert!(
+        reserve_as(&f, &mut tx, start_key, delegated(replacement))
+            .await
+            .is_none()
+    );
+    assert!(
+        reserve_as(&f, &mut tx, start_key, DirectOwner { owner })
+            .await
+            .is_some()
+    );
+    tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn authority_serializes_reservation_and_issuance_with_revoke() {
+    use testkit::OperationAuthority::DirectDelegate;
+    let (f, mut binding) = named_fixture(testkit::db().await).await;
+    binding.pricing = pb::GoPricing::Free as i32;
+    let (conversation, execution) = target(&f, &binding).await;
+    let actor = DirectDelegate {
+        owner: f.scope().owner,
+        sender: Uuid::now_v7(),
+        grant_id: set_grant(&f, &binding, 0).await,
+    };
+    let msg = start_command(conversation, execution, &binding, "");
+    let key = operation_key(conversation, &msg);
+    let mut tx = f.pool.begin().await.unwrap();
+    let pid = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert!(reserve_as(&f, &mut tx, key, actor).await.is_some());
+    assert!(revalidate(&f, &mut tx, key).await);
+    let revoke = async {
+        let mut tx = f.pool.begin().await.unwrap();
+        assert!(
+            testkit::revoke_native_delegation_in_tx(&mut tx, delegation(&f, &binding, 1))
+                .await
+                .unwrap()
+                .is_some()
+        );
+        tx.commit().await.unwrap();
+    };
+    let release = async {
+        wait_blocking_query(&f.pool, pid, "select pg_advisory_xact_lock%").await;
+        tx.commit().await.unwrap();
+    };
+    tokio::join!(revoke, release);
+    let mut tx = f.pool.begin().await.unwrap();
+    assert!(!revalidate(&f, &mut tx, key).await);
+    tx.rollback().await.unwrap();
+
+    let replacement = set_grant(&f, &binding, 2).await;
+    let current = DirectDelegate {
+        owner: f.scope().owner,
+        sender: Uuid::now_v7(),
+        grant_id: replacement,
+    };
+    let saved = input(conversation, execution, &binding);
+    let issued_key = operation_key(conversation, &saved);
+    let msg = input(conversation, execution, &binding);
+    let key = operation_key(conversation, &msg);
+    let mut tx = f.pool.begin().await.unwrap();
+    assert!(reserve_as(&f, &mut tx, issued_key, current).await.is_some());
+    assert!(revalidate(&f, &mut tx, issued_key).await);
+    tx.commit().await.unwrap();
+
+    let mut tx = f.pool.begin().await.unwrap();
+    let pid = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert!(
+        testkit::revoke_native_delegation_in_tx(&mut tx, delegation(&f, &binding, 3))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let reserve = async {
+        let mut tx = f.pool.begin().await.unwrap();
+        assert!(!revalidate(&f, &mut tx, issued_key).await);
+        assert!(reserve_as(&f, &mut tx, key, current).await.is_none());
+        tx.commit().await.unwrap();
+    };
+    let release = async {
+        wait_blocking_query(&f.pool, pid, "select pg_advisory_xact_lock%").await;
+        tx.commit().await.unwrap();
+    };
+    tokio::join!(reserve, release);
 }
