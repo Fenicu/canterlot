@@ -3562,7 +3562,6 @@ mod native_go_protocol_tests {
     }
 
     #[cfg(feature = "test-seams")]
-    #[path = "../native_probe_relay.rs"]
     mod native_probe_relay;
 
     #[tokio::test(flavor = "current_thread")]
