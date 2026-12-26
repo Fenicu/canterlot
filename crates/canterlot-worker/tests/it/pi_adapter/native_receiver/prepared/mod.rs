@@ -581,3 +581,5 @@ exec /usr/bin/python3 '{}' '{}' '{}' \"$@\"
     }
     local.assert_no_key_opens();
 }
+
+mod reattach;
