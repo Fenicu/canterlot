@@ -66,12 +66,24 @@ pub async fn check_new_operation_in_tx(
     proposed: &GoNativeExecutionBinding,
     limits: &LimitsConfig,
 ) -> Result<NewOperationDecision, ApprovalError> {
+    let Some(proof) = prove_execution_in_tx(tx, registry, control, proposed, limits).await? else {
+        return Ok(NewOperationDecision::Denied(
+            NewOperationDenial::ProofUnavailable,
+        ));
+    };
+    check_proved_operation_in_tx(tx, control, proposed, proof).await
+}
+
+// Повтор резерва проверяет живое доказательство, но не прибавляет новый ход.
+pub(super) async fn check_proved_operation_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    control: ExecutionControl,
+    proposed: &GoNativeExecutionBinding,
+    proof: ExecutionProof,
+) -> Result<NewOperationDecision, ApprovalError> {
     use NewOperationDecision::Denied;
     use NewOperationDenial as Denial;
 
-    let Some(proof) = prove_execution_in_tx(tx, registry, control, proposed, limits).await? else {
-        return Ok(Denied(Denial::ProofUnavailable));
-    };
     let scope = control.scope();
     let account = &proposed.usage_source;
     let now = proof.checked_at;

@@ -1608,10 +1608,20 @@ async fn provenance_migration_seals_legacy_attempts_and_rejects_downgrade(
     .execute(&pool)
     .await?;
     through(214).run(&pool).await?;
+    let previous = through(216);
+    previous.run(&pool).await?;
     crate::db::MIGRATOR.run(&pool).await?;
     assert_eq!(
+        crate::db::schema_newer_than(&pool, &previous).await?,
+        Some(crate::db::SchemaNewer { from: 217, to: 216 })
+    );
+    assert!(matches!(
+        previous.run(&pool).await,
+        Err(sqlx::migrate::MigrateError::VersionMissing(217))
+    ));
+    assert_eq!(
         crate::db::schema_newer_than(&pool, &old).await?,
-        Some(crate::db::SchemaNewer { from: 216, to: 213 })
+        Some(crate::db::SchemaNewer { from: 217, to: 213 })
     );
     assert!(matches!(
         old.run(&pool).await,

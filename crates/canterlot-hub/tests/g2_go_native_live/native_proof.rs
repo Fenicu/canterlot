@@ -504,6 +504,8 @@ async fn writer_first_invalidates_proof_after_waiting_for_new_non_ready_declarat
 }
 
 mod new_operation {
+    #[path = "reservation.rs"]
+    mod reservation;
     use super::*;
     use approval::{NewOperationDecision as Decision, NewOperationDenial as Denial};
     use canterlot_hub::limits::Window;
@@ -1147,4 +1149,67 @@ mod new_operation {
         ));
         tx.rollback().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn reservation_schema_isolates_native_command_from_ordinary_pending() {
+    let pool = testkit::db().await;
+    let (f, binding) = named_fixture(pool).await;
+    let scope = f.scope();
+    let mut tx = f.pool.begin().await.unwrap();
+    let conversation = Uuid::now_v7();
+    sqlx::query(
+        "insert into conversations(id,owner_id,machine_id,harness,model,workdir)
+         values($1,$2,$3,$4,$5,'/tmp/synthetic')",
+    )
+    .bind(conversation)
+    .bind(scope.owner)
+    .bind(scope.machine)
+    .bind(&binding.harness)
+    .bind(&binding.model)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let insert = |kind: &'static str, state: &'static str| {
+        sqlx::query(
+            "insert into commands(id,machine_id,conversation_id,kind,payload,delivery_state)
+             values($1,$2,$3,$4,'{}'::jsonb,$5)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(scope.machine)
+        .bind(conversation)
+        .bind(kind)
+        .bind(state)
+    };
+    insert("go_input", "pending")
+        .execute(&mut *tx)
+        .await
+        .expect("control: v1 commands still use the ordinary outbox");
+    insert("go_native_input", "native_reserved")
+        .execute(&mut *tx)
+        .await
+        .expect("native command needs its own durable, non-dispatchable lifecycle state");
+    {
+        use sqlx::Acquire as _;
+        let mut promote = tx.begin().await.unwrap();
+        assert!(
+            sqlx::query(
+                "update commands set delivery_state='pending' where kind='go_native_input'"
+            )
+            .execute(&mut *promote)
+            .await
+            .is_err(),
+            "a reserved native command cannot enter the ordinary outbox"
+        );
+        promote.rollback().await.unwrap();
+    }
+    let pending: i64 = sqlx::query_scalar(
+        "select count(*) from commands where conversation_id=$1 and delivery_state='pending'",
+    )
+    .bind(conversation)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(pending, 1);
+    tx.rollback().await.unwrap();
 }

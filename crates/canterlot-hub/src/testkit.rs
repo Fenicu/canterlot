@@ -1418,3 +1418,9 @@ impl TestWs {
         let _ = self.stream.close(None).await;
     }
 }
+
+// Устойчивый резерв проверяется без подключения производственного отправителя.
+pub use crate::go_native_approval::reservation::{
+    Reservation as NativeReservation, ReservationError as NativeReservationError,
+    reserve_in_tx as reserve_native_in_tx,
+};
