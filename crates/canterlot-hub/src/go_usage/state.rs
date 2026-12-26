@@ -1887,6 +1887,7 @@ async fn publish_snapshot_in_tx(
             limits,
             received_at,
             correlation_id,
+            crate::limits::PollPublication::Refresh,
         )
         .await?;
         crate::limits::emit_pair_invalidated(&mut *conn, owner_id, account, correlation_id).await?;
@@ -1914,6 +1915,7 @@ pub(crate) async fn publish_transition_snapshot_in_tx(
         limits,
         now,
         correlation_id,
+        crate::limits::PollPublication::NamedTransition,
     )
     .await
 }
