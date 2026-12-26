@@ -4194,20 +4194,45 @@ impl Actor {
                 let _ = resume.await;
             }
         }
-        if reservation == crate::store::NativeHandoffReservation::New {
-            self.native_unwritten.insert(key);
-        }
+        let unwritten_start = match reservation {
+            crate::store::NativeHandoffReservation::FirstStart(proof) => Some(proof),
+            crate::store::NativeHandoffReservation::New => {
+                self.native_unwritten.insert(key);
+                None
+            }
+            crate::store::NativeHandoffReservation::Existing => None,
+        };
         if !start && !self.check_native_dispatch(command, dispatch).await? {
             return Ok(false);
         }
-        self.native_unwritten.remove(&key);
-        self.native_frames.insert(key, (msg.clone(), None));
-        self.handed.insert(key);
+        let mut polled = false;
         let sent = tokio::select! {
             biased;
             () = dispatch.live.cancelled() => false,
-            sent = self.send(msg) => sent,
+            sent = async {
+                if !dispatch.is_live() {
+                    return false;
+                }
+                polled = true;
+                self.native_unwritten.remove(&key);
+                self.native_frames.insert(key, (msg.clone(), None));
+                self.handed.insert(key);
+                self.send(msg).await
+            } => sent,
         };
+        if !polled {
+            if let Some(proof) = unwritten_start {
+                let restored = self
+                    .shared
+                    .store
+                    .call(move |slot| Ok(open(slot)?.restore_unwritten_native_start(proof)?))
+                    .await?;
+                if !restored {
+                    self.native_unwritten.insert(key);
+                }
+            }
+            return Ok(false);
+        }
         if sent {
             if let Some((_, epoch)) = self.native_frames.get_mut(&key) {
                 *epoch = Some(self.attachment_epoch);
@@ -10677,10 +10702,10 @@ usage_source = "reader-open"
             .call(move |slot| {
                 let store = open(slot)?;
                 for command in reserved {
-                    assert!(
-                        store.reserve_native_handoff(&command, admission)?
-                            == Some(crate::store::NativeHandoffReservation::New)
-                    );
+                    assert!(matches!(
+                        store.reserve_native_handoff(&command, admission)?,
+                        Some(crate::store::NativeHandoffReservation::New)
+                    ));
                 }
                 Ok(())
             })

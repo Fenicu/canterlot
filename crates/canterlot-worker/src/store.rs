@@ -49,10 +49,16 @@ pub enum Accept {
     Collision,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NativeHandoffReservation {
     New,
     Existing,
+    FirstStart(UnwrittenNativeStart),
+}
+
+/// Значение выдаётся только при первом разрешении записи Start и живёт до её первого опроса.
+pub(crate) struct UnwrittenNativeStart {
+    command: Box<Command>,
+    authorization: NativeGoAdmissionAuthorized,
 }
 
 /// Явное разрешение на приватный путь именованных команд. Вне тестов
@@ -911,10 +917,12 @@ fn validate_receipt_transition(
         if previous.inbox_seq.is_some() && previous.inbox_seq != next.inbox_seq {
             return Err(StoreError::ReaderFloor("named receipt inbox changed"));
         }
-        if previous.native_handoff && !previous.native_start_unissued && next.native_start_unissued
+        if next.native_start_unissued
+            && !previous.native_start_unissued
+            && (previous.terminal || previous.transmitted)
         {
             return Err(StoreError::ReaderFloor(
-                "unissued native start proof reappeared",
+                "unissued native start proof appeared on closed receipt",
             ));
         }
         if previous.native_handoff && !next.native_handoff {
@@ -2855,13 +2863,48 @@ impl WorkerStore {
         if entry.native_start_unissued && preparing_start {
             return Ok(Some(NativeHandoffReservation::Existing));
         }
+        let first_start_write = entry.native_start_unissued && !preparing_start;
         entry.native_handoff = true;
         entry.native_start_unissued = preparing_start;
-        if let Err(error) = self.append_receipt(entry) {
-            self.poisoned = true;
-            return Err(error);
+        self.write_native_handoff(entry)?;
+        Ok(Some(if first_start_write {
+            NativeHandoffReservation::FirstStart(UnwrittenNativeStart {
+                command: Box::new(command.clone()),
+                authorization,
+            })
+        } else {
+            NativeHandoffReservation::New
+        }))
+    }
+
+    pub(crate) fn restore_unwritten_native_start(
+        &mut self,
+        proof: UnwrittenNativeStart,
+    ) -> Result<bool, StoreError> {
+        self.ensure_open()?;
+        let _lock = self.lock_data_dir()?;
+        if !self.native_dispatch_allowed_locked(&proof.command, proof.authorization)?
+            || !self.owns_reserved_native_start(&proof.command)
+        {
+            return Ok(false);
         }
-        Ok(Some(NativeHandoffReservation::New))
+        let mut entry = self
+            .index
+            .get(&proof.command.command_id)
+            .expect("checked receipt")
+            .clone();
+        if !entry.native_handoff || entry.native_start_unissued {
+            return Ok(false);
+        }
+        entry.native_start_unissued = true;
+        self.write_native_handoff(entry)?;
+        Ok(true)
+    }
+
+    fn write_native_handoff(&mut self, entry: ReceiptEntry) -> Result<(), StoreError> {
+        self.append_receipt(entry).inspect_err(|_| {
+            self.poisoned = true;
+        })
     }
 
     pub(crate) fn native_start_preparation_only(&self, command: &Command) -> bool {
