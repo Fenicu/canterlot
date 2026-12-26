@@ -229,7 +229,11 @@ struct RunningSupervisor {
     started: ipc::CliStarted,
 }
 
-async fn start_supervisor(bench: &Bench, local: &Local) -> (RunningSupervisor, UnixStream) {
+async fn start_supervisor(
+    bench: &Bench,
+    local: &Local,
+    send_now_v1: bool,
+) -> (RunningSupervisor, UnixStream) {
     let binding = &local.pins[TARGET];
     let execution = Uuid::now_v7();
     let conversation = Uuid::now_v7().to_string();
@@ -316,6 +320,10 @@ async fn start_supervisor(bench: &Bench, local: &Local) -> (RunningSupervisor, U
         workdir: bench.spec.workdir.to_str().unwrap().into(),
         permission_mode: bench.spec.permission_mode.clone(),
         instructions: instructions.clone(),
+        capabilities: send_now_v1
+            .then(|| "send_now_v1".to_owned())
+            .into_iter()
+            .collect(),
         ..Default::default()
     };
     let frame = ipc::GoNativeStart {
@@ -326,6 +334,7 @@ async fn start_supervisor(bench: &Bench, local: &Local) -> (RunningSupervisor, U
             workdir: start.workdir.clone(),
             permission_mode: start.permission_mode.clone(),
             instructions,
+            send_now_v1,
             ..Default::default()
         }),
         command: Some(Command {
@@ -413,7 +422,7 @@ async fn exercise(recovery: Option<(StreamDamage, Projection, bool)>) {
             during,
         )
     });
-    let (mut supervisor, mut stream) = start_supervisor(&bench, &local).await;
+    let (mut supervisor, mut stream) = start_supervisor(&bench, &local, false).await;
     let prompt = "synthetic readiness-bound OpenCode prompt";
     let mut frame = input_frame(
         local.pins[TARGET].clone(),
