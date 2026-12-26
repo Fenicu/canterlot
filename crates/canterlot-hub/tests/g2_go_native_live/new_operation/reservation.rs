@@ -63,10 +63,21 @@ async fn reserve(
     } else {
         f.hub.registry.clone()
     };
-    let control = approval::ExecutionControl::capture(&registry, f.scope()).unwrap();
+    reserve_with_registry(f, &registry, tx, conversation, operation, command).await
+}
+
+async fn reserve_with_registry(
+    f: &Fixture,
+    registry: &canterlot_hub::session::Registry,
+    tx: &mut Transaction<'_, Postgres>,
+    conversation: Uuid,
+    operation: Uuid,
+    command: &pb::Command,
+) -> Option<testkit::NativeReservation> {
+    let control = approval::ExecutionControl::capture(registry, f.scope()).unwrap();
     testkit::reserve_native_in_tx(
         tx,
-        &registry,
+        registry,
         control,
         conversation,
         operation,
@@ -556,21 +567,36 @@ fn input_body(command: &mut pb::Command) -> &mut pb::DeliverInput {
 async fn materialize_input(
     f: &Fixture,
     tx: &mut Transaction<'_, Postgres>,
-    conversation: Uuid,
-    id: &str,
+    input: &pb::DeliverInput,
     command: Uuid,
     seq: i64,
     state: &str,
 ) {
+    let content: Vec<_> = input
+        .content
+        .iter()
+        .map(|block| {
+            use canterlot_hub::delivery::submit::ContentBlock;
+            match block.block.as_ref().unwrap() {
+                pb::content_block::Block::Text(text) => ContentBlock::Text {
+                    text: text.text.clone(),
+                },
+                pb::content_block::Block::Attachment(reference) => {
+                    ContentBlock::from_ref(reference).unwrap()
+                }
+            }
+        })
+        .collect();
     sqlx::query(
         "insert into inputs(id,conversation_id,owner_id,input_seq,idempotency_key,content,state,command_id,received_at)
-         values($1,$2,$3,$4,$5,'[]',$6,$7,clock_timestamp())",
+         values($1,$2,$3,$4,$5,$6,$7,$8,clock_timestamp())",
     )
-    .bind(id.parse::<Uuid>().unwrap())
-    .bind(conversation)
+    .bind(input.input_id.parse::<Uuid>().unwrap())
+    .bind(input.conversation_id.parse::<Uuid>().unwrap())
     .bind(f.scope().owner)
     .bind(seq)
-    .bind(id)
+    .bind(&input.input_id)
+    .bind(serde_json::to_value(content).unwrap())
     .bind(state)
     .bind(command)
     .execute(&mut **tx).await.unwrap();
@@ -592,8 +618,7 @@ async fn reservation_review_steer_checks_exact_ordered_target_content() {
     materialize_input(
         &f,
         &mut tx,
-        conversation,
-        &running_id,
+        input_body(&mut running),
         running_res.command_id,
         1,
         "accepted",
@@ -626,8 +651,7 @@ async fn reservation_review_steer_checks_exact_ordered_target_content() {
     materialize_input(
         &f,
         &mut tx,
-        conversation,
-        &target_input,
+        input_body(&mut queued),
         queued_res.command_id,
         2,
         "queued",
@@ -672,4 +696,129 @@ async fn reservation_review_steer_checks_exact_ordered_target_content() {
         "reordered target content occupied the steering slot"
     );
     assert_eq!(workload(&f).await.free, 2);
+}
+
+#[tokio::test]
+async fn reservation_review_model_switch_blocks_implicit_input_and_ambiguous_compact() {
+    let pool = testkit::db().await;
+    let mut f = Fixture::new(pool).await;
+    let mut two_models = catalog();
+    two_models.entries[0]
+        .models
+        .push(model(MODEL_SECOND, &["low"], "low"));
+    f.report("two-model-control", declarations(), two_models)
+        .await;
+    let receipt = f.approve(MAIN.0).await;
+    let a = active_binding(&f, &receipt).await;
+    let mut b = a.clone();
+    b.model = MODEL_SECOND.into();
+    b.pricing = pb::GoPricing::Free as i32;
+    activate(&f).await;
+    reading_now(&f).await;
+    let prices =
+        canterlot_hub::pricing::PriceBook::with_overrides(&std::collections::BTreeMap::from([
+            (
+                MODEL.into(),
+                canterlot_hub::config::PriceConfig {
+                    input: 1.0,
+                    output: 1.0,
+                    cache_read: None,
+                    cache_write: None,
+                },
+            ),
+            (
+                MODEL_SECOND.into(),
+                canterlot_hub::config::PriceConfig {
+                    input: 0.0,
+                    output: 0.0,
+                    cache_read: None,
+                    cache_write: None,
+                },
+            ),
+        ]));
+    let registry = f
+        .hub
+        .registry
+        .clone()
+        .with_named_authority(std::sync::Arc::new(
+            canterlot_hub::go_policy::PolicyNamedAuthority::new(prices),
+        ));
+    let (conversation, execution) = target(&f, &a).await;
+    let mut tx = f.pool.begin().await.unwrap();
+    let control = approval::ExecutionControl::capture(&registry, f.scope()).unwrap();
+    for binding in [&a, &b] {
+        assert!(
+            approval::prove_execution_in_tx(
+                &mut tx,
+                &registry,
+                control,
+                binding,
+                &LimitsConfig::default()
+            )
+            .await
+            .unwrap()
+            .is_some(),
+            "both catalog models must prove under the same price book"
+        );
+    }
+    let initial = start_command(conversation, execution, &a, "");
+    assert!(
+        reserve_with_registry(
+            &f,
+            &registry,
+            &mut tx,
+            conversation,
+            Uuid::now_v7(),
+            &initial
+        )
+        .await
+        .is_some()
+    );
+    let switch = input(conversation, execution, &b);
+    assert!(
+        reserve_with_registry(
+            &f,
+            &registry,
+            &mut tx,
+            conversation,
+            Uuid::now_v7(),
+            &switch
+        )
+        .await
+        .is_some()
+    );
+    let mut implicit = input(conversation, execution, &a);
+    input_body(&mut implicit).settings = None;
+    let implicit = reserve_with_registry(
+        &f,
+        &registry,
+        &mut tx,
+        conversation,
+        Uuid::now_v7(),
+        &implicit,
+    )
+    .await;
+    let mut compacts = Vec::new();
+    for binding in [&a, &b] {
+        compacts.push(
+            reserve_with_registry(
+                &f,
+                &registry,
+                &mut tx,
+                conversation,
+                Uuid::now_v7(),
+                &compact(execution, binding),
+            )
+            .await,
+        );
+    }
+    tx.commit().await.unwrap();
+    assert!(
+        implicit.is_none(),
+        "implicit input assumed the original model after a queued switch"
+    );
+    assert!(
+        compacts.iter().all(Option::is_none),
+        "compact assumed an effective binding without switch settlement"
+    );
 }
