@@ -3801,6 +3801,7 @@ impl Worker {
                 }
             })
             .collect();
+        let mut native_retry_due = false;
         loop {
             self.systemd_watchdog.ping();
             if !legacy_go_gate.allows_legacy("opencode") || legacy_go_uncertain.is_some() {
@@ -4252,6 +4253,20 @@ impl Worker {
                         ))
                     })));
                     dirty = false;
+                } else if native_retry_due
+                    && execution_operation.is_none()
+                    && replay.is_empty()
+                    && commands.is_empty()
+                {
+                    native_retry_due = false;
+                    operation = Some(Box::pin(self.store.call(|slot| {
+                        let commands = store_mut(slot)?
+                            .stored_commands()?
+                            .into_iter()
+                            .filter(canterlot_proto::go_native_execution::is_native_command)
+                            .collect();
+                        Ok(StoreReply::NativeReplay(commands))
+                    })));
                 } else if execution_operation.is_none()
                     && named_go_outcomes.len() < 32
                     && native_go_outcomes.len() < 32
@@ -4616,6 +4631,9 @@ impl Worker {
                                 self.probe.ack(ack.seq);
                                 pending_heartbeat = None;
                                 heartbeat_outbound = None;
+                                // Повтор ждёт следующего подтверждённого пульса, чтобы
+                                // занятый профиль не задерживал остановку и другие команды.
+                                native_retry_due |= native_go_enabled;
                                 tracing::debug!(seq = ack.seq, "heartbeat acknowledged");
                             }
                         }
@@ -4750,6 +4768,7 @@ impl Worker {
                                 }));
                             }
                         },
+                        StoreReply::NativeReplay(commands) => replay.extend(commands),
                         StoreReply::Ack(up_to) => {
                             acknowledged = acknowledged.max(up_to);
                             self.manager.as_ref().unwrap().on_cj_ack(up_to);
@@ -5049,6 +5068,7 @@ impl Worker {
 }
 
 enum StoreReply {
+    NativeReplay(Vec<Command>),
     Command(Box<Command>, Accept, bool),
     Ack(u64),
     Batch(u64, Option<Box<(ControlUp, u64)>>, bool),
