@@ -69,6 +69,24 @@ pub struct GoRemainingWindow {
 
 const WINDOWS: [Window; 3] = [Window::FiveHour, Window::Weekly, Window::Monthly];
 
+pub(crate) fn reading_is_stale(
+    observed_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+    stale_after: std::time::Duration,
+) -> bool {
+    (now - observed_at)
+        .to_std()
+        .is_ok_and(|age| age > stale_after)
+}
+
+#[derive(sqlx::FromRow)]
+pub(crate) struct DeclaredConsumer {
+    pub(crate) machine_id: Uuid,
+    pub(crate) machine_name: String,
+    pub(crate) harness: String,
+    pub(crate) ready: bool,
+}
+
 #[derive(sqlx::FromRow)]
 pub(crate) struct ReadingRow {
     pub(crate) account: String,
@@ -155,19 +173,46 @@ impl ReadingRow {
         ]
     }
 
+    pub(crate) async fn consumers(
+        &self,
+        conn: &mut PgConnection,
+        owner_id: Uuid,
+    ) -> Result<Vec<DeclaredConsumer>, sqlx::Error> {
+        sqlx::query_as(
+            "select l.machine_id, m.name as machine_name, l.harness,
+                    (l.catalog_state='ready') as ready
+               from go_launch_declarations l
+               join machines m on m.id=l.machine_id
+               join go_profile_sources s
+                 on s.machine_id=l.machine_id and s.account=l.account
+                and s.profile_id=l.profile_id and s.binding_revision=l.binding_revision
+              where m.owner_id=$1 and l.account=$2
+              order by m.name, l.machine_id, l.harness",
+        )
+        .bind(owner_id)
+        .bind(&self.account)
+        .fetch_all(conn)
+        .await
+    }
+
     fn is_stale(&self, now: DateTime<Utc>, limits: &LimitsConfig) -> bool {
-        self.observed_at.is_some_and(|started| {
-            (now - started)
-                .to_std()
-                .is_ok_and(|age| age > limits.stale_after)
-        })
+        self.observed_at
+            .is_some_and(|at| reading_is_stale(at, now, limits.stale_after))
     }
 
     pub(crate) fn project(
         &self,
         now: DateTime<Utc>,
         limits: &LimitsConfig,
+        consumers: &[DeclaredConsumer],
     ) -> GoSubscriptionReading {
+        let mut harnesses: Vec<_> = consumers
+            .iter()
+            .filter_map(|consumer| GoSubscriptionHarness::declared(&consumer.harness))
+            .collect();
+        harnesses.sort_unstable();
+        harnesses.dedup();
+
         let age = self.observed_at.map(|started| now - started);
         let stale = self.is_stale(now, limits);
         let [five_hour, weekly, monthly] = self.windows().map(|window| {
@@ -188,7 +233,7 @@ impl ReadingRow {
         });
         GoSubscriptionReading {
             account: self.account.clone(),
-            harnesses: Vec::new(),
+            harnesses,
             source_available: self.source_machine_id.is_some(),
             last_good_retained: last_failure.is_some()
                 && (five_hour.is_some() || weekly.is_some() || monthly.is_some()),
@@ -256,8 +301,13 @@ pub(crate) async fn read(
     let mut tx =
         crate::db::begin_with(pool, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await?;
     let rows = read_rows(&mut tx, owner_id, None, now).await?;
+    let mut readings = Vec::with_capacity(rows.len());
+    for row in rows {
+        let consumers = row.consumers(&mut tx, owner_id).await?;
+        readings.push(row.project(now, limits, &consumers));
+    }
     tx.commit().await?;
-    Ok(rows.iter().map(|row| row.project(now, limits)).collect())
+    Ok(readings)
 }
 
 /// Один снимок происхождения для обеих форм показа. Список пар уже отобран

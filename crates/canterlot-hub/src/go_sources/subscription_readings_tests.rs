@@ -187,6 +187,7 @@ async fn named_controls_preserve_independent_readings_and_safe_failure() -> Test
         rows[0],
         json!({
             "account": "alpha",
+            "harnesses": ["opencode", "pi"], "source_available": true,
             "five_hour": {"remaining_percent":68,"resets_at":wire_time(start+Duration::minutes(2)),"status":"ok","historical":true},
             "weekly": {"remaining_percent":67,"resets_at":wire_time(start+Duration::days(6)),"status":"rate_limited","historical":false},
             "monthly": {"remaining_percent":66,"resets_at":wire_time(start+Duration::days(29)),"status":"ok","historical":false},
@@ -277,7 +278,8 @@ async fn stale_named_reading_keeps_its_date_and_missing_windows_stay_unknown() -
     assert_eq!(
         view[1],
         json!({
-            "account":"empty", "five_hour":null, "weekly":null, "monthly":null,
+            "account":"empty", "harnesses":[], "source_available":false,
+            "five_hour":null, "weekly":null, "monthly":null,
             "observed_at":null,"age_seconds":null, "last_failure":null, "last_failure_at":null,
             "last_good_retained":false
         })
@@ -508,5 +510,29 @@ async fn failed_refresh_stays_visible_during_retry_until_new_success() -> TestRe
     );
     assert_eq!(during[0]["last_failure"], "unavailable");
     assert_eq!(during[0]["last_failure_at"], wire_time(failed_at));
+    Ok(())
+}
+
+#[tokio::test]
+async fn named_projection_marks_fractional_expiry_and_exact_reset() -> TestResult {
+    let fixture = Fixture::new().await;
+    let activated = fixture.activate("alpha").await?;
+    let start = activated + Duration::seconds(1);
+    fixture.observe("alpha", start, false, 32).await?;
+    let cutoff = Duration::from_std(LimitsConfig::default().stale_after)?;
+    for (elapsed, five_hour, weekly) in [
+        (
+            Duration::minutes(2) - Duration::milliseconds(1),
+            false,
+            false,
+        ),
+        (Duration::minutes(2), true, false),
+        (cutoff, true, false),
+        (cutoff + Duration::milliseconds(1), true, true),
+    ] {
+        let rows = fixture.read(fixture.owner, start + elapsed).await;
+        assert_eq!(rows[0]["five_hour"]["historical"], five_hour);
+        assert_eq!(rows[0]["weekly"]["historical"], weekly);
+    }
     Ok(())
 }

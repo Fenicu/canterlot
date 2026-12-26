@@ -6,7 +6,13 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{Caller, ToolContext, ToolError, parse_arguments};
-use crate::go_sources::{GoPollFailureView, GoSubscriptionReading, GoWindowStatusView};
+use crate::{
+    go_sources::{
+        GoPollFailureView, GoSubscriptionReading, GoWindowStatusView, subscription_readings,
+    },
+    limits::ProviderLimits,
+    limits_forecast::Forecast,
+};
 
 /// Наблюдение старше этого срока считается несвежим: воркер всё равно показывает его,
 /// но владелец видит возраст данных.
@@ -37,8 +43,13 @@ fn staleness(
     stale_after: std::time::Duration,
 ) -> Staleness {
     let reset_passed = state.resets_at.is_some_and(|at| at <= now);
-    let too_old = (now - state.observed_at).num_seconds()
-        > i64::try_from(stale_after.as_secs()).unwrap_or(i64::MAX);
+    // Статус окна есть у именованного Go. Прежний отчёт округляет возраст до секунд.
+    let too_old = if state.status.is_some() {
+        subscription_readings::reading_is_stale(state.observed_at, now, stale_after)
+    } else {
+        (now - state.observed_at).num_seconds()
+            > i64::try_from(stale_after.as_secs()).unwrap_or(i64::MAX)
+    };
     Staleness {
         stale: reset_passed || too_old,
         reset_passed,
@@ -130,7 +141,7 @@ fn rate_percent(permille_per_hour: f64) -> String {
 
 /// Название строки: у провайдера с одной учётной записью оно прежнее, у провайдера с
 /// несколькими за названием идёт метка учётной записи. Известный тариф дописывается следом.
-fn row_label(row: &crate::limits::ProviderLimits, several_accounts: bool) -> String {
+fn row_label(row: &ProviderLimits, several_accounts: bool) -> String {
     let name = if several_accounts {
         format!("{} ({})", label(&row.provider), row.account)
     } else {
@@ -142,14 +153,32 @@ fn row_label(row: &crate::limits::ProviderLimits, several_accounts: bool) -> Str
     }
 }
 
-fn subscription_line(reading: &GoSubscriptionReading) -> String {
+fn forecast_text(forecast: &Forecast, now: chrono::DateTime<Utc>) -> String {
+    let pace = rate_percent(forecast.rate_permille_per_hour);
+    match forecast.exhausts_at {
+        Some(at) if forecast.before_reset && at <= now => {
+            format!("; at the average pace ({pace}%/h) runs out now, before the reset")
+        }
+        Some(at) if forecast.before_reset => format!(
+            "; at the average pace ({pace}%/h) runs out in {}, before the reset",
+            countdown(at - now)
+        ),
+        _ => format!("; at the average pace ({pace}%/h) lasts until the reset"),
+    }
+}
+
+fn subscription_line(
+    row: &ProviderLimits,
+    reading: &GoSubscriptionReading,
+    now: chrono::DateTime<Utc>,
+) -> String {
     use GoPollFailureView::*;
 
     let mut parts = Vec::new();
-    for (name, window) in [
-        ("five-hour", &reading.five_hour),
-        ("weekly", &reading.weekly),
-        ("monthly", &reading.monthly),
+    for (name, window, state) in [
+        ("five-hour", &reading.five_hour, &row.five_hour),
+        ("weekly", &reading.weekly, &row.weekly),
+        ("monthly", &reading.monthly, &row.monthly),
     ] {
         parts.push(match window {
             Some(window) => {
@@ -163,8 +192,14 @@ fn subscription_line(reading: &GoSubscriptionReading) -> String {
                 } else {
                     ""
                 };
+                let forecast = state
+                    .as_ref()
+                    .and_then(|state| state.forecast.as_ref())
+                    .filter(|_| !window.historical)
+                    .map(|forecast| forecast_text(forecast, now))
+                    .unwrap_or_default();
                 format!(
-                    "{name} window {}% remaining{historical}, reset at {}{restriction}",
+                    "{name} window {}% remaining{historical}, reset at {}{restriction}{forecast}",
                     window.remaining_percent, window.resets_at
                 )
             }
@@ -196,13 +231,13 @@ fn subscription_line(reading: &GoSubscriptionReading) -> String {
 }
 
 fn line(
-    row: &crate::limits::ProviderLimits,
+    row: &ProviderLimits,
     several_accounts: bool,
     now: chrono::DateTime<Utc>,
     stale_after: std::time::Duration,
 ) -> String {
     if let Some(reading) = &row.subscription {
-        return subscription_line(reading);
+        return subscription_line(row, reading, now);
     }
     let mut parts = Vec::new();
     for (name, state) in [
@@ -239,19 +274,7 @@ fn line(
                 .forecast
                 .as_ref()
                 .filter(|_| !stale)
-                .map(|forecast| {
-                    let pace = rate_percent(forecast.rate_permille_per_hour);
-                    match forecast.exhausts_at {
-                        Some(at) if forecast.before_reset && at <= now => format!(
-                            "; at the average pace ({pace}%/h) runs out now, before the reset"
-                        ),
-                        Some(at) if forecast.before_reset => format!(
-                            "; at the average pace ({pace}%/h) runs out in {}, before the reset",
-                            countdown(at - now)
-                        ),
-                        _ => format!("; at the average pace ({pace}%/h) lasts until the reset"),
-                    }
-                })
+                .map(|forecast| forecast_text(forecast, now))
                 .unwrap_or_default();
             let data_age = if stale {
                 format!(" (stale, {})", data_from(state.observed_at, now))
@@ -277,7 +300,7 @@ fn line(
 }
 
 /// Строка статуса провайдера, когда он не в порядке; при `ok` и `unknown` ничего.
-fn status_line(row: &crate::limits::ProviderLimits) -> Option<String> {
+fn status_line(row: &ProviderLimits) -> Option<String> {
     let status = row
         .status
         .as_ref()
@@ -327,7 +350,7 @@ pub async fn report(
     let stale_after = context.limits.stale_after;
     rows.sort_by(|a, b| {
         let first = args.provider.as_deref();
-        let rank = |row: &crate::limits::ProviderLimits| {
+        let rank = |row: &ProviderLimits| {
             (
                 Some(row.provider.as_str()) != first,
                 row.provider.clone(),

@@ -2319,32 +2319,8 @@ pub(crate) async fn shown_with_readings(
             continue;
         };
         let poller = reading.poller();
-        let consumers: Vec<(Uuid, String, String)> = {
-            sqlx::query_as(
-                "select l.machine_id, m.name, l.harness
-                   from go_launch_declarations l
-                   join machines m on m.id=l.machine_id
-                   join go_profile_sources s
-                     on s.machine_id=l.machine_id and s.account=l.account
-                    and s.profile_id=l.profile_id
-                    and s.binding_revision=l.binding_revision
-                  where m.owner_id=$1 and l.account=$2 and l.catalog_state='ready'
-                  order by m.name, l.machine_id, l.harness",
-            )
-            .bind(owner_id)
-            .bind(&reading.account)
-            .fetch_all(&mut *conn)
-            .await?
-        };
-        let mut subscription = reading.project(now, limits);
-        subscription.harnesses = consumers
-            .iter()
-            .filter_map(|(_, _, harness)| {
-                crate::go_sources::GoSubscriptionHarness::declared(harness)
-            })
-            .collect();
-        subscription.harnesses.sort_unstable();
-        subscription.harnesses.dedup();
+        let consumers = reading.consumers(&mut *conn, owner_id).await?;
+        let subscription = reading.project(now, limits, &consumers);
 
         let windows = reading.windows();
         let forecasts = reading
@@ -2374,10 +2350,11 @@ pub(crate) async fn shown_with_readings(
             consumers: if poller.is_some() {
                 consumers
                     .into_iter()
-                    .map(|(machine_id, machine_name, harness)| DirectConsumer {
-                        machine_id,
-                        machine_name,
-                        harness,
+                    .filter(|consumer| consumer.ready)
+                    .map(|consumer| DirectConsumer {
+                        machine_id: consumer.machine_id,
+                        machine_name: consumer.machine_name,
+                        harness: consumer.harness,
                     })
                     .collect()
             } else {
