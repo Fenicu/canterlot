@@ -10,7 +10,7 @@ import {
 } from "#lib/screens/chat/controls.js";
 import { pauseHoldCards, type CardAction, type QueueView } from "#lib/screens/chat/pauseCards.js";
 import { sha256Hex } from "#lib/stores/blocks.js";
-import { ChatStore, type ChatApi } from "#lib/stores/chat.svelte.js";
+import { ChatStore, type ChatApi, type SnapshotData } from "#lib/stores/chat.svelte.js";
 import type { HubEvent } from "#lib/sync/wire.js";
 
 const CONV = "00000000-0000-4000-8000-0000000000ab";
@@ -159,7 +159,10 @@ function wakeServer(initial: ReadonlyArray<readonly [string, number | null]>) {
         hold_reasons: armed ? [{ ...QUOTA, reason: "quota_exhausted", wake_at: RESET_AT }] : [],
       };
       if (fromSnapshot) {
-        store.applier.applySnapshot({ queue: { ...queue, run_slot: "free" } }, String(++seq));
+        const snapshot = {
+          queue: { ...queue, queued: [], run_slot: "free" },
+        } satisfies SnapshotData;
+        store.applier.applySnapshot(snapshot, String(++seq));
       } else {
         store.applier.applyEvents([{
           event: ev("queue_state_changed", { ...queue, run_slot: "free" }, String(++seq), store.id),
