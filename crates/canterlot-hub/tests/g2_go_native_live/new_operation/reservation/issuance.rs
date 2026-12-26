@@ -587,21 +587,70 @@ async fn trash_reserved_chat(f: &Fixture, conversation: Uuid) {
         .unwrap();
 }
 
+#[path = "issuance/locks.rs"]
+mod locks;
+
 async fn purge_reserved_chat(f: &Fixture, conversation: Uuid) {
+    purge_on(&f.pool, f.scope().owner, conversation, f.now().await).await;
+}
+
+async fn purge_on(pool: &PgPool, owner: Uuid, conversation: Uuid, cutoff: DateTime<Utc>) {
     use canterlot_hub::deletion;
     let dir = tempfile::tempdir().unwrap();
     let (_, blobs) = testkit::test_blob_store(dir.path());
     deletion::purge(
-        &f.pool,
+        pool,
         blobs.as_ref(),
-        f.scope().owner,
+        owner,
         conversation,
-        f.now().await,
+        cutoff,
         "intent-purge",
         Uuid::now_v7(),
     )
     .await
     .unwrap();
+}
+
+// Уборка сама открывает транзакцию. В отдельном пуле только один известный процесс.
+async fn purge_backend(f: &Fixture) -> (PgPool, i32) {
+    let pool = locks::dedicated_pool(&f.pool, 1).await;
+    let pid = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    (pool, pid)
+}
+
+async fn assert_chat_removed(r: &ReservedPaid) {
+    let retained: bool = sqlx::query_scalar(
+        "select exists(select from conversations where id=$1)
+             or exists(select from queue_state where conversation_id=$1)
+             or exists(select from executions where conversation_id=$1)
+             or exists(select from commands where conversation_id=$1)
+             or exists(select from quota_turn_assignments where conversation_id=$1)
+             or exists(select from go_native_reservations where conversation_id=$1)
+             or exists(select from go_native_transfer_intents where command_id=$2)",
+    )
+    .bind(r.conversation)
+    .bind(r.command_id())
+    .fetch_one(&r.fixture.pool)
+    .await
+    .unwrap();
+    assert!(!retained, "purge retained chat or issuance data");
+    let archive: Vec<String> =
+        sqlx::query_scalar("select to_jsonb(w)::text from go_purged_paid_workload w")
+            .fetch_all(&r.fixture.pool)
+            .await
+            .unwrap();
+    for id in [
+        r.conversation,
+        r.operation,
+        r.command_id(),
+        r.command.execution_id.parse().unwrap(),
+        r.binding.native_profile_id.parse().unwrap(),
+    ] {
+        assert!(archive.iter().all(|row| !row.contains(&id.to_string())));
+    }
 }
 
 async fn archived_intent_workload(f: &Fixture) -> Vec<(String, Option<Uuid>, i64)> {
@@ -752,25 +801,24 @@ async fn transfer_intent_rolls_back_and_serializes_exact_replay() {
     writer.rollback().await.unwrap();
 
     let mut writer = f.pool.begin().await.unwrap();
-    let holder: i32 = sqlx::query_scalar("select pg_backend_pid()")
-        .fetch_one(&mut *writer)
-        .await
-        .unwrap();
+    let holder = locks::pid(&mut writer).await;
+    let mut reader = f.pool.begin().await.unwrap();
+    let waiter = locks::pid(&mut reader).await;
+    let mut observer = f.pool.acquire().await.unwrap();
     assert_eq!(
         record_intent(f, &mut writer, control, reserved.key(), issuance).await,
         Some(Recorded)
     );
-    let replay = async {
-        let mut tx = f.pool.begin().await.unwrap();
-        let result = record_intent(f, &mut tx, control, reserved.key(), issuance).await;
-        tx.commit().await.unwrap();
-        result
-    };
-    let commit = async {
-        wait_blocking_query(&f.pool, holder, "select pg_advisory_xact_lock%").await;
+    let result = {
+        let replay = record_intent(f, &mut reader, control, reserved.key(), issuance);
+        tokio::pin!(replay);
+        locks::wait(&mut observer, waiter, holder, "owner", &mut replay)
+            .await
+            .expect("replay completed before the owner lock");
         writer.commit().await.unwrap();
+        timeout(WAIT, replay).await.expect("replay after commit")
     };
-    let (result, ()) = tokio::join!(replay, commit);
+    reader.commit().await.unwrap();
     assert_eq!(result, Some(AlreadyRecorded));
     let mut tx = f.pool.begin().await.unwrap();
     assert_eq!(
@@ -846,10 +894,9 @@ async fn transfer_intent_committed_while_permanent_purge_waits_is_archived() {
     let f = &reserved.fixture;
     let control = approval::ExecutionControl::capture(&f.hub.registry, f.scope()).unwrap();
     let mut writer = f.pool.begin().await.unwrap();
-    let holder: i32 = sqlx::query_scalar("select pg_backend_pid()")
-        .fetch_one(&mut *writer)
-        .await
-        .unwrap();
+    let holder = locks::pid(&mut writer).await;
+    let (pool, purge_pid) = purge_backend(f).await;
+    let mut observer = f.pool.acquire().await.unwrap();
     assert_eq!(
         record_intent(f, &mut writer, control, reserved.key(), Uuid::now_v7()).await,
         Some(testkit::TransferIntentResult::Recorded)
@@ -868,11 +915,17 @@ async fn transfer_intent_committed_while_permanent_purge_waits_is_archived() {
         .await
         .unwrap();
 
-    let commit = async {
-        wait_blocking_query(&f.pool, holder, "select pg_advisory_xact_lock%").await;
-        writer.commit().await.unwrap();
-    };
-    tokio::join!(purge_reserved_chat(f, reserved.conversation), commit);
+    let purge = purge_on(&pool, f.scope().owner, reserved.conversation, f.now().await);
+    tokio::pin!(purge);
+    locks::wait(&mut observer, purge_pid, holder, "owner", &mut purge)
+        .await
+        .expect("purge completed before the owner lock");
+    writer.commit().await.unwrap();
+    timeout(WAIT, purge)
+        .await
+        .expect("purge after intent commit");
+    assert_chat_removed(&reserved).await;
+    assert_eq!(workload(f).await.unobserved_paid(), 2);
     assert_eq!(
         archived_intent_workload(f).await,
         [(
@@ -912,37 +965,37 @@ async fn transfer_intent_refuses_purge_winner_and_unavailable_queue() {
     );
     tx.rollback().await.unwrap();
 
+    let (pool, purge_pid) = purge_backend(f).await;
     let mut blocker = f.pool.begin().await.unwrap();
-    let holder: i32 = sqlx::query_scalar("select pg_backend_pid()")
-        .fetch_one(&mut *blocker)
+    let mut tx = f.pool.begin().await.unwrap();
+    let waiter = locks::pid(&mut tx).await;
+    let mut observer = f.pool.acquire().await.unwrap();
+    let holder = locks::hold_queue(&mut blocker, reserved.conversation).await;
+    let purge = purge_on(&pool, f.scope().owner, reserved.conversation, f.now().await);
+    tokio::pin!(purge);
+    locks::wait(&mut observer, purge_pid, holder, "purge_queue", &mut purge)
         .await
-        .unwrap();
-    sqlx::query("select conversation_id from queue_state where conversation_id=$1 for update")
-        .bind(reserved.conversation)
-        .execute(&mut *blocker)
-        .await
-        .unwrap();
-    let release = async {
-        let purge_pid = wait_blocking_query(
-            &f.pool,
-            holder,
-            "select q.conversation_id from queue_state q%",
-        )
-        .await;
-        let record = async {
-            let mut tx = f.pool.begin().await.unwrap();
-            let result = record_intent(f, &mut tx, control, reserved.key(), Uuid::now_v7()).await;
-            tx.rollback().await.unwrap();
-            result
-        };
-        let resume_purge = async {
-            wait_blocking_query(&f.pool, purge_pid, "select pg_advisory_xact_lock%").await;
-            blocker.commit().await.unwrap();
-        };
-        let (result, ()) = tokio::join!(record, resume_purge);
-        assert_eq!(result, None);
+        .expect("purge completed before the queue lock");
+
+    let record = async {
+        let result = record_intent(f, &mut tx, control, reserved.key(), Uuid::now_v7()).await;
+        tx.commit().await.unwrap();
+        result
     };
-    tokio::join!(purge_reserved_chat(f, reserved.conversation), release);
+    tokio::pin!(record);
+    tokio::select! {
+        () = &mut purge => panic!("purge completed while the queue was held"),
+        lock = locks::wait(&mut observer, waiter, purge_pid, "owner", &mut record) => {
+            lock.expect("intent completed before the purge owner lock");
+        }
+    }
+    blocker.commit().await.unwrap();
+    let ((), result) = timeout(WAIT, async { tokio::join!(purge, record) })
+        .await
+        .expect("purge and intent after queue release");
+    assert_eq!(result, None);
+    assert_chat_removed(&reserved).await;
+    assert_eq!(workload(f).await.unobserved_paid(), 1);
     assert!(archived_intent_workload(f).await.is_empty());
 }
 
@@ -962,38 +1015,39 @@ async fn check_reservation_after_queue_wait(commit_deletion: bool) {
     let f = &reserved.fixture;
     let control = approval::ExecutionControl::capture(&f.hub.registry, f.scope()).unwrap();
     assert!(reserved.current_eligibility().await);
-    let mut blocker = f.pool.begin().await.unwrap();
-    let holder: i32 = sqlx::query_scalar("select pg_backend_pid()")
-        .fetch_one(&mut *blocker)
-        .await
-        .unwrap();
-    sqlx::query("select conversation_id from queue_state where conversation_id=$1 for update")
-        .bind(reserved.conversation)
-        .execute(&mut *blocker)
-        .await
-        .unwrap();
+    // Все места заняты участниками и наблюдателем. Пока очередь заперта,
+    // повторное получение соединения здесь не сможет продвинуть проверку.
+    let pool = locks::dedicated_pool(&f.pool, 3).await;
+    let mut blocker = pool.begin().await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    let waiter = locks::pid(&mut tx).await;
+    let mut observer = pool.acquire().await.unwrap();
+    assert_eq!((pool.size(), pool.num_idle()), (3, 0));
+    let holder = locks::hold_queue(&mut blocker, reserved.conversation).await;
     let issuance = Uuid::now_v7();
     let record = async {
-        let mut tx = f.pool.begin().await.unwrap();
         let result = record_intent(f, &mut tx, control, reserved.key(), issuance).await;
         tx.commit().await.unwrap();
         result
     };
-    let remove = async {
-        wait_blocking_query(&f.pool, holder, "select not closed from queue_state%").await;
-        let deleted = sqlx::query("delete from go_native_reservations where command_id=$1")
-            .bind(reserved.command_id())
-            .execute(&mut *blocker)
-            .await
-            .unwrap();
-        assert_eq!(deleted.rows_affected(), 1);
-        if commit_deletion {
-            blocker.commit().await.unwrap();
-        } else {
-            blocker.rollback().await.unwrap();
-        }
-    };
-    let (result, ()) = tokio::join!(record, remove);
+    tokio::pin!(record);
+    locks::wait(&mut observer, waiter, holder, "queue", &mut record)
+        .await
+        .expect("intent completed before the queue lock");
+    let deleted = sqlx::query("delete from go_native_reservations where command_id=$1")
+        .bind(reserved.command_id())
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    assert_eq!(deleted.rows_affected(), 1);
+    if commit_deletion {
+        blocker.commit().await.unwrap();
+    } else {
+        blocker.rollback().await.unwrap();
+    }
+    let result = timeout(WAIT, record)
+        .await
+        .expect("intent after queue release");
     assert_eq!(result, (!commit_deletion).then_some(Recorded));
     let mut tx = f.pool.begin().await.unwrap();
     assert_eq!(
@@ -1027,31 +1081,23 @@ async fn transfer_intent_stale_proof_does_not_inherit_another_queue_wait() {
     let f = &reserved.fixture;
     let control = approval::ExecutionControl::capture(&f.hub.registry, f.scope()).unwrap();
     assert!(reserved.current_eligibility().await);
-    sqlx::query("update go_usage_snapshots set hub_started_at=clock_timestamp()-interval '6 minutes' where owner_id=$1")
-        .bind(f.scope().owner)
-        .execute(&f.pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "update go_usage_snapshots set hub_started_at=clock_timestamp()-interval '6 minutes'
+          where owner_id=$1",
+    )
+    .bind(f.scope().owner)
+    .execute(&f.pool)
+    .await
+    .unwrap();
     assert!(!reserved.current_eligibility().await);
 
     let mut blocker = f.pool.begin().await.unwrap();
-    let holder: i32 = sqlx::query_scalar(
-        "select pg_backend_pid() from queue_state where conversation_id=$1 for update",
-    )
-    .bind(reserved.conversation)
-    .fetch_one(&mut *blocker)
-    .await
-    .unwrap();
     let mut other = f.pool.begin().await.unwrap();
-    let other_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
-        .fetch_one(&mut *other)
-        .await
-        .unwrap();
+    let other_pid = locks::pid(&mut other).await;
     let mut tx = f.pool.begin().await.unwrap();
-    let waiter: i32 = sqlx::query_scalar("select pg_backend_pid()")
-        .fetch_one(&mut *tx)
-        .await
-        .unwrap();
+    let waiter = locks::pid(&mut tx).await;
+    let mut observer = f.pool.acquire().await.unwrap();
+    let holder = locks::hold_queue(&mut blocker, reserved.conversation).await;
     // Другой участник уже ждёт тем же запросом на той же строке.
     let competing = sqlx::query_scalar::<_, bool>(
         "select not closed from queue_state where conversation_id=$1 for update",
@@ -1059,21 +1105,31 @@ async fn transfer_intent_stale_proof_does_not_inherit_another_queue_wait() {
     .bind(reserved.conversation)
     .fetch_one(&mut *other);
     tokio::pin!(competing);
-    let prefix = "select not closed from queue_state%";
-    tokio::select! {
-        _ = &mut competing => panic!("competing queue reader finished before release"),
-        pid = wait_blocking_query(&f.pool, holder, prefix) => assert_eq!(pid, other_pid),
-    }
-    let (result, observed) = tokio::join!(
-        record_intent(f, &mut tx, control, reserved.key(), Uuid::now_v7()),
-        wait_blocking_query(&f.pool, holder, prefix)
-    );
-    assert_eq!(result, None);
-    assert_ne!(
-        observed, other_pid,
+    locks::wait(&mut observer, other_pid, holder, "queue", &mut competing)
+        .await
+        .unwrap_or_else(|_| panic!("competing queue reader finished before release"));
+    locks::assert_no_queue_wait(&mut observer, waiter, holder).await;
+    let record = record_intent(f, &mut tx, control, reserved.key(), Uuid::now_v7());
+    let observed = locks::wait(&mut observer, waiter, holder, "queue", record).await;
+    assert_eq!(
+        observed,
+        Err(None),
         "refused waiter {waiter} credited with another queue wait"
     );
     tx.commit().await.unwrap();
     blocker.rollback().await.unwrap();
-    assert!(competing.await.unwrap());
+    assert!(
+        timeout(WAIT, competing)
+            .await
+            .expect("queue release")
+            .unwrap()
+    );
+    let recorded: bool = sqlx::query_scalar(
+        "select exists(select from go_native_transfer_intents where command_id=$1)",
+    )
+    .bind(reserved.command_id())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert!(!recorded);
 }

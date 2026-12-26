@@ -310,29 +310,31 @@ async fn restore_during_queue_wait_invalidates_new_charge() {
     tx.commit().await.unwrap();
 
     let mut blocker = f.pool.begin().await.unwrap();
-    let holder = sqlx::query_scalar(
-        "select pg_backend_pid() from queue_state where conversation_id=$1 for update",
-    )
-    .bind(conversation)
-    .fetch_one(&mut *blocker)
-    .await
-    .unwrap();
+    let mut tx = f.pool.begin().await.unwrap();
+    let waiter = locks::pid(&mut tx).await;
+    let mut observer = f.pool.acquire().await.unwrap();
+    let holder = locks::hold_queue(&mut blocker, conversation).await;
     let admission = async {
         let cmd = input(conversation, execution, &binding);
-        let mut tx = f.pool.begin().await.unwrap();
         let result = reserve(&f, &mut tx, conversation, Uuid::now_v7(), &cmd).await;
         tx.commit().await.unwrap();
         result
     };
-    let restore = async {
-        wait_blocking_query(&f.pool, holder, "select not closed from queue_state%").await;
-        sqlx::query("update installation set restore_generation=gen_random_uuid()")
-            .execute(&mut *blocker)
-            .await
-            .unwrap();
-        blocker.commit().await.unwrap();
-    };
-    let (result, ()) = tokio::join!(admission, restore);
+    tokio::pin!(admission);
+    if let Err(result) = locks::wait(&mut observer, waiter, holder, "queue", &mut admission).await {
+        panic!(
+            "admission completed before the queue lock (reserved={})",
+            result.is_some()
+        );
+    }
+    sqlx::query("update installation set restore_generation=gen_random_uuid()")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    blocker.commit().await.unwrap();
+    let result = timeout(WAIT, admission)
+        .await
+        .expect("admission after restore");
     assert!(result.is_none(), "proof belongs to the previous restore");
     assert_eq!(counters(&f).await, (0, 0, 0, 0, 0));
     let count: i64 = sqlx::query_scalar("select count(*) from commands where conversation_id=$1")
