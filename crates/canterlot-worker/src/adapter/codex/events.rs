@@ -66,7 +66,6 @@ pub struct TurnErrorInfo {
 impl fmt::Debug for TurnErrorInfo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TurnErrorInfo")
-            .field("kind", &self.kind)
             .field("http_status", &self.http_status)
             .finish_non_exhaustive()
     }
@@ -173,48 +172,17 @@ impl fmt::Debug for Translated {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Translated::Event(event) => f.debug_tuple("Event").field(event).finish(),
-            Translated::UserMessage {
-                thread_id,
-                turn_id,
-                client_id,
-            } => f
-                .debug_struct("UserMessage")
-                .field("thread_id", thread_id)
-                .field("turn_id", turn_id)
-                .field("has_client_id", &client_id.is_some())
-                .finish(),
-            Translated::TurnStarted { turn_id } => f
-                .debug_struct("TurnStarted")
-                .field("turn_id", turn_id)
-                .finish(),
-            Translated::TurnCompleted {
-                turn_id,
-                status,
-                error,
-            } => f
+            Translated::UserMessage { .. } => f.write_str("UserMessage"),
+            Translated::TurnStarted { .. } => f.write_str("TurnStarted"),
+            Translated::TurnCompleted { status, error, .. } => f
                 .debug_struct("TurnCompleted")
-                .field("turn_id", turn_id)
                 .field("status", status)
                 .field("has_error", &error.is_some())
-                .finish(),
+                .finish_non_exhaustive(),
             Translated::UntrackedTurnEnded => f.write_str("UntrackedTurnEnded"),
             Translated::RateLimits(_) => f.write_str("RateLimits"),
-            Translated::ServerRequestResolved { request_id } => f
-                .debug_struct("ServerRequestResolved")
-                .field("request_id", request_id)
-                .finish(),
-            Translated::ItemCompleted {
-                item_id,
-                item_type,
-                status,
-                approved_by_cli,
-            } => f
-                .debug_struct("ItemCompleted")
-                .field("item_id", item_id)
-                .field("item_type", item_type)
-                .field("status", status)
-                .field("approved_by_cli", approved_by_cli)
-                .finish(),
+            Translated::ServerRequestResolved { .. } => f.write_str("ServerRequestResolved"),
+            Translated::ItemCompleted { .. } => f.write_str("ItemCompleted"),
             Translated::SettingsUpdated(_) => f.write_str("SettingsUpdated"),
             Translated::Goal { goal } => f
                 .debug_struct("Goal")
@@ -306,7 +274,6 @@ pub struct Translator {
 impl fmt::Debug for Translator {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Translator")
-            .field("main_thread_id", &self.main_thread_id)
             .field("open_blocks", &self.open.len())
             .field("children", &self.children.len())
             .field("has_active_turn", &self.active_turn.is_some())
@@ -479,10 +446,24 @@ impl Translator {
         if self.active_turn.is_none() || self.orphan_frames >= MAX_ORPHAN_FRAMES {
             return Some(self.unattributed(method, params));
         }
+        // Для позднего объявления потомка достаточно статуса и ответа.
+        // В буфер не попадают ошибка провайдера и произвольные поля кадра.
+        let held = if method == "turn/completed" {
+            let turn = &params["turn"];
+            let status = match turn["status"].as_str() {
+                Some("failed") => "failed",
+                Some("interrupted") => "interrupted",
+                _ => "completed",
+            };
+            serde_json::json!({"threadId":thread,"turn":{"status":status,
+                "items":[{"type":"agentMessage","text":final_message(turn)}]}})
+        } else {
+            params.clone()
+        };
         self.orphans
             .entry(thread.to_owned())
             .or_default()
-            .push((method.to_owned(), params.clone()));
+            .push((method.to_owned(), held));
         self.orphan_frames += 1;
         Some(vec![Translated::Ignored])
     }
@@ -498,7 +479,11 @@ impl Translator {
             kind: "unattributed_thread_frame",
             event_type: name,
             required: false,
-            field_names: object_field_names(params),
+            field_names: if method == "turn/completed" {
+                Vec::new()
+            } else {
+                object_field_names(params)
+            },
         })]
     }
 
@@ -2611,11 +2596,6 @@ fn final_message(turn: &Value) -> String {
         .rev()
         .find(|item| item.get("type").and_then(Value::as_str) == Some("agentMessage"))
         .and_then(|item| item.get("text").and_then(Value::as_str))
-        .or_else(|| {
-            turn.get("error")
-                .and_then(|error| error.get("message"))
-                .and_then(Value::as_str)
-        })
         .unwrap_or_default()
         .to_owned()
 }
