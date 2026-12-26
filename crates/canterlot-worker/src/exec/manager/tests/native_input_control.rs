@@ -1,3 +1,5 @@
+mod review_474;
+
 use super::*;
 use canterlot_proto::worker::{
     ipc::Attached,
@@ -233,7 +235,7 @@ fn control_before_reservation(cancel: bool, stop: bool, mismatch: Option<&str>) 
     let _ = store.reserve_native_handoff(&input, admission).unwrap();
     assert_eq!(
         store.native_handoff_reserved(&input.command_id, input.dispatch_attempt),
-        !matching,
+        mismatch.is_some(),
         "pending control precedes native Input reservation"
     );
     assert_eq!(
