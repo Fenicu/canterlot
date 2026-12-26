@@ -1,4 +1,4 @@
-mod review_535;
+mod partial_write;
 
 use super::*;
 use crate::{
@@ -91,19 +91,8 @@ impl Fixture {
             })),
             ..start
         };
-        let (sender, receiver) = mpsc::unbounded_channel();
-        let mut actor = Actor::new(manager.shared.clone(), execution, 1, receiver);
-        actor.native_binding = owner.go_native_binding;
-        actor.cli_started = true;
-        actor.exec_dir = Some(root.path().join("execution"));
+        let mut actor = Self::registered_actor(root.path(), &manager, &input);
         fs::create_dir(actor.exec_dir.as_ref().unwrap()).unwrap();
-        actor.registration = Some(sender.downgrade());
-        manager
-            .shared
-            .actors
-            .lock()
-            .unwrap()
-            .insert(execution, sender);
         let peer = relink(&mut actor, journal).await;
         Self {
             _root: root,
@@ -116,6 +105,28 @@ impl Fixture {
             input,
             reference,
         }
+    }
+
+    fn registered_actor(root: &Path, manager: &ExecutionManager, input: &Command) -> Actor {
+        let execution = input.execution_id.parse().unwrap();
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let mut actor = Actor::new(
+            manager.shared.clone(),
+            execution,
+            input.execution_generation,
+            receiver,
+        );
+        actor.native_binding = crate::go_execution::native_command_binding(input).cloned();
+        actor.cli_started = true;
+        actor.exec_dir = Some(root.join("execution"));
+        actor.registration = Some(sender.downgrade());
+        manager
+            .shared
+            .actors
+            .lock()
+            .unwrap()
+            .insert(execution, sender);
+        actor
     }
 
     fn pause_fetch(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {

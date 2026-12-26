@@ -1,4 +1,5 @@
 use super::*;
+use canterlot_proto::worker::v1::TextBlock;
 use canterlot_proto::{
     limits::{IPC_MAX_MESSAGE_BYTES, MAX_INPUT_TEXT_BYTES},
     worker::ipc::{GoNativeDeliver, GoNativeInputDelivery as IpcDelivery},
@@ -59,7 +60,7 @@ async fn send_and_read(fixture: &mut Fixture, offer: GoNativeInputDelivery) -> d
 }
 
 #[tokio::test]
-async fn g2_535_live_control_completes_bounded_wrapped_input() {
+async fn g2_543_live_control_completes_bounded_wrapped_input() {
     let (mut fixture, _) = bounded_fixture().await;
     let offer = fixture.ready().await;
     assert_eq!(fixture.receipt().await, (None, false));
@@ -69,8 +70,7 @@ async fn g2_535_live_control_completes_bounded_wrapped_input() {
     );
     let (seq, reserved) = fixture.receipt().await;
     assert!(seq.is_some() && reserved);
-    fixture.control.try_input_delivery(offer, true);
-    assert_socket_empty(&fixture.peer);
+    assert_no_replay(&mut fixture, offer).await;
     fixture.close().await;
 }
 
@@ -82,12 +82,64 @@ fn assert_socket_empty(peer: &UnixStream) {
     );
 }
 
-#[tokio::test]
-async fn g2_535_control_replacement_retires_partial_input_and_requires_fresh_offer() {
-    let (mut fixture, capacity) = bounded_fixture().await;
-    let offer = fixture.ready().await;
+async fn assert_no_replay(fixture: &mut Fixture, offer: GoNativeInputDelivery) {
+    fixture.control.try_input_delivery(offer, true);
+    // Следующая проба проходит через ту же очередь. Повтор перед ней
+    // обнаружится при чтении очереди или первого кадра.
+    fixture.ready().await;
+    assert_socket_empty(&fixture.peer);
+}
+
+async fn reopen(mut fixture: Fixture) -> Fixture {
+    let (config, path) = fixture.manager.shared.native_config.get().unwrap().clone();
+    let admission = fixture.control.dispatch.as_ref().unwrap().admission;
+    drop(fixture.actor);
+    drop(fixture.control);
+    fixture.manager.shutdown().await;
+    fixture.store.close().await.unwrap();
+
+    let root = fixture._root.path();
+    let store = WorkerStore::open(&root.join("store")).unwrap();
+    assert!(store.native_input_owner_current(&fixture.input, fixture.journal));
+    fixture.store = StoreThread::new(store);
+    let (relay, _rx) = mpsc::channel(1);
+    fixture.manager = ExecutionManager::new_with_runtime_dir(
+        ExecutionConfig::default(),
+        fixture.store.client(),
+        relay,
+        Some(root.join("runtime")),
+    );
+    fixture.manager.set_native_config(config, path);
+    fixture.control = fixture
+        .manager
+        .native_hub_link(Uuid::now_v7(), Some(admission));
+    let Some(Kind::GoNativeInput(operation)) = &fixture.input.kind else {
+        unreachable!()
+    };
+    catalog_execution(
+        &fixture.manager.shared,
+        fixture.input.execution_id.parse().unwrap(),
+        operation
+            .input
+            .as_ref()
+            .unwrap()
+            .conversation_id
+            .parse()
+            .unwrap(),
+        fixture.input.execution_generation,
+    );
+    fixture.actor = Fixture::registered_actor(root, &fixture.manager, &fixture.input);
+    fixture.peer = relink(&mut fixture.actor, fixture.journal).await;
+    fixture
+}
+
+async fn revoke_during_write(
+    fixture: &mut Fixture,
+    capacity: usize,
+    offer: &GoNativeInputDelivery,
+) {
     let message = ControlToSupervisor {
-        msg: Some(expected_delivery(&offer)),
+        msg: Some(expected_delivery(offer)),
     };
     let payload = message.encode_to_vec();
     let mut expected = u32::try_from(payload.len()).unwrap().to_be_bytes().to_vec();
@@ -144,16 +196,16 @@ async fn g2_535_control_replacement_retires_partial_input_and_requires_fresh_off
         replacement
     };
 
-    let reserved = fixture.receipt().await;
-    assert!(reserved.0.is_some() && reserved.1);
     assert!(fixture.actor.link.is_none());
     assert!(fixture.actor.native_probe.is_none());
+    let probe = fixture.correlation();
     assert!(
         !fixture
             .actor
-            .send(down::Msg::GoNativeInputProbe(fixture.correlation()))
+            .send(down::Msg::GoNativeInputProbe(probe))
             .await
     );
+    fixture.control = replacement;
     let mut bytes = prefix.to_vec();
     timeout(BOUND, fixture.peer.read_to_end(&mut bytes))
         .await
@@ -168,12 +220,33 @@ async fn g2_535_control_replacement_retires_partial_input_and_requires_fresh_off
         expected[..bytes.len()],
         "retired stream contains a non-prefix"
     );
-    fixture.control = replacement;
+}
+
+#[tokio::test]
+async fn g2_543_control_replacement_retires_partial_input_and_requires_fresh_offer() {
+    let (mut fixture, capacity) = bounded_fixture().await;
+    let offer = fixture.ready().await;
+    revoke_during_write(&mut fixture, capacity, &offer).await;
+    let reserved = fixture.receipt().await;
+    assert!(reserved.0.is_some() && reserved.1);
     fixture.peer = relink(&mut fixture.actor, fixture.journal).await;
     fixture.control.try_input_delivery(offer.clone(), true);
     assert_socket_empty(&fixture.peer);
     assert_eq!(fixture.receipt().await, reserved);
 
+    fixture.ready().await;
+    let mut fixture = timeout(BOUND, reopen(fixture)).await.expect("store reopen");
+    assert_eq!(fixture.receipt().await, reserved);
+    let replay = fixture.actor.read_replay().await.unwrap();
+    assert!(replay.contains(&fixture.input));
+    assert!(
+        fixture
+            .manager
+            .shared
+            .execution_replay_message(fixture.input.clone())
+            .is_none()
+    );
+    fixture.control.try_input_delivery(offer.clone(), true);
     let fresh = fixture.ready().await;
     assert_ne!(fresh.offer_id, offer.offer_id);
     fixture.control.try_input_delivery(offer, true);
@@ -184,7 +257,6 @@ async fn g2_535_control_replacement_retires_partial_input_and_requires_fresh_off
     );
     assert_eq!(fixture.receipt().await, reserved);
 
-    fixture.control.try_input_delivery(fresh, true);
-    assert_socket_empty(&fixture.peer);
+    assert_no_replay(&mut fixture, fresh).await;
     fixture.close().await;
 }
