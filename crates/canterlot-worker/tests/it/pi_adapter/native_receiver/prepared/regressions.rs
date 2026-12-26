@@ -632,3 +632,27 @@ async fn review_340_refused_model_cannot_leave_new_instructions_active() {
 async fn review_340_refused_prompt_cannot_leave_new_instructions_active() {
     instruction_replacement_case("prompt refusal").await;
 }
+
+#[tokio::test]
+async fn review_340_refusal_with_unchanged_instructions_keeps_the_process() {
+    let (mut bench, local, _) = prepare_fixture(
+        Bench::new(&evidence_path("turn"), &["--prompt-refused-once"]),
+        "pi",
+    );
+    configure(&mut bench, &local, local.pins[TARGET].clone());
+    let started = bench.start_ok().await;
+    let mut same = bench.input("Refused input with current instructions");
+    same.settings = Some(SettingsChange {
+        instructions: Some(bench.spec.instructions.clone()),
+        ..Default::default()
+    });
+    assert!(matches!(
+        bench.transmit(&same).await,
+        TransmitOutcome::Rejected(_)
+    ));
+    bench.turn("Retry with current instructions").await;
+    assert_eq!(start_positions(&bench.log_frames()).len(), 1);
+    bench.close().await;
+    assert_gone(&started);
+    local.assert_no_key_opens();
+}

@@ -4767,7 +4767,29 @@ impl PiAdapter {
         }
         // Начало хода делает снимок каталога чужим ещё до первого кадра Pi.
         self.invalidate_live_catalog();
-        self.transmit_inner(input, attachments, group).await
+        let previous = if self.native_go.is_some()
+            && let Some(wanted) = input
+                .settings
+                .as_ref()
+                .and_then(|change| change.instructions.as_ref())
+            && let Some(spec) = self.spec.as_ref()
+            && !spec.instructions.same_effect(wanted)
+        {
+            Some(spec.instructions.clone())
+        } else {
+            None
+        };
+        let outcome = self.transmit_inner(input, attachments, group).await;
+        // Успешный перезапуск ещё не доказывает приём ввода. После точного
+        // отказа новый пресет не должен достаться следующему ходу.
+        if matches!(outcome, TransmitOutcome::Rejected(_))
+            && let (Some(previous), Some(current)) = (&previous, &self.spec)
+            && !previous.same_effect(&current.instructions)
+        {
+            self.fail_named_switch_closed();
+            let _ = self.close(CloseMode::Force, group).await;
+        }
+        outcome
     }
 
     /// Влить ввод в идущий ход. Pi ставит его в очередь и отдаёт на границе
