@@ -73,9 +73,12 @@ async fn prepare_trial(
     };
     confirm_trial(&s, s.primary, source).await?;
 
-    // Отсчитываем новый опрос от отметки PostgreSQL, которую ставит триггер активации.
+    // Опрос должен начинаться после активации и в срок следующей попытки.
     s.clock = sqlx::query_scalar(
-        "select max(activation_established_at) from quota_pair_lifecycle where owner_id=$1",
+        "select max(greatest(l.activation_established_at, p.next_due_at))
+           from quota_pair_lifecycle l
+           join go_usage_poll_state p using (owner_id, provider, account)
+          where l.owner_id=$1",
     )
     .bind(s.owner)
     .fetch_one(&s.pool)
