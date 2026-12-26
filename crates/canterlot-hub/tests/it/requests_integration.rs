@@ -384,20 +384,34 @@ async fn ingest_request_opened_inserts_request_row_and_emits_wss_event(pool: PgP
     assert_eq!(ev.payload["kind"], "question");
     assert_eq!(ev.payload["payload"], question_payload);
 
-    let queue_event: Value = sqlx::query_scalar(
-        "select payload from events where conversation_id=$1 and kind='queue_state_changed'
-         and payload->'hold_reasons' @> '[{\"reason\":\"awaiting_user_request\"}]'::jsonb
-         order by scope_seq desc limit 1",
+    let queue_events: Vec<(Value, bool)> = sqlx::query_as(
+        "select e.payload, e.xmin = q.xmin from events e
+         join queue_state q on q.conversation_id = e.conversation_id
+         where e.conversation_id=$1 and e.correlation_id=$2 and e.kind='queue_state_changed'",
     )
     .bind(seed.conversation_id)
-    .fetch_one(&pool)
+    .bind(ev.correlation_id)
+    .fetch_all(&pool)
     .await?;
+    assert_eq!(queue_events.len(), 1, "exactly one queue event per request");
+    let (payload, same_tx) = &queue_events[0];
+    assert!(*same_tx, "queue event must commit with the hold");
+    assert_eq!(
+        payload,
+        &json!({
+            "pause_reasons": [],
+            "manual_pi_pauses": [],
+            "hold_reasons": [{"reason":"awaiting_user_request"}],
+            "run_slot": "free",
+            "auto_resume_arm_revision": "17",
+            "auto_resume_cancel_revision": "29",
+        })
+    );
     let snapshot =
         canterlot_hub::snapshot::conversation(&pool, seed.owner_id, seed.conversation_id, 10)
             .await?
             .expect("own conversation");
-    assert_eq!(queue_event["auto_resume_arm_revision"], "17");
-    assert_eq!(queue_event["auto_resume_cancel_revision"], "29");
+    assert!(snapshot.data.queue.manual_pi_pauses.is_empty());
     assert_eq!(snapshot.data.queue.auto_resume_arm_revision, "17");
     assert_eq!(snapshot.data.queue.auto_resume_cancel_revision, "29");
 

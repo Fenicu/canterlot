@@ -496,37 +496,51 @@ async fn dead_process_evidence_and_malformed_queue_reasons_are_unavailable() {
     .await
     .unwrap();
 
-    // Битый вид причин очереди — не пустота.
-    for (column, value) in [
-        ("pause_reasons", "{\"reason\":\"user_stop\"}"),
-        ("hold_reasons", "[1]"),
-    ] {
-        let before = fx.request_count();
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "update queue_state set {column}='{value}' where conversation_id=$1"
-        )))
+    // Триггер ревизий отклоняет UPDATE с объектом вместо массива пауз.
+    let object = json!({"reason":"user_stop"});
+    let error = sqlx::query("update queue_state set pause_reasons=$2 where conversation_id=$1")
         .bind(fx.conversation)
+        .bind(&object)
         .execute(&pool)
         .await
-        .unwrap();
-        assert_eq!(fx.get().await["status"], "unavailable", "{column}");
-        assert_eq!(fx.request_count(), before, "{column}");
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "update queue_state set {column}='[]' where conversation_id=$1"
-        )))
+        .unwrap_err();
+    assert_eq!(
+        error.as_database_error().unwrap().code().as_deref(),
+        Some("22023")
+    );
+
+    // Триггер читает и прежние причины. Для проверки уже повреждённых данных
+    // заменяем строку целиком за один запрос, сохраняя остальные поля очереди.
+    for (pauses, holds) in [(object, json!([])), (json!([]), json!([1]))] {
+        let stored: (Value, Value) = sqlx::query_as(
+            "with previous as (
+                 delete from queue_state q where conversation_id=$1 returning q as saved
+             )
+             insert into queue_state
+             select (jsonb_populate_record(saved, $2)).* from previous
+             returning pause_reasons, hold_reasons",
+        )
         .bind(fx.conversation)
-        .execute(&pool)
+        .bind(json!({"pause_reasons": pauses, "hold_reasons": holds}))
+        .fetch_one(&pool)
         .await
         .unwrap();
+        assert_eq!(stored, (pauses, holds));
+        assert_eq!(fx.get().await["status"], "unavailable", "{stored:?}");
+        assert_eq!(fx.request_count(), 0, "{stored:?}");
     }
 
     // А вот честная пауза по-прежнему занятость, а не недоступность.
-    sqlx::query("update queue_state set pause_reasons='[{\"reason\":\"user_stop\"}]' where conversation_id=$1")
-        .bind(fx.conversation)
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "update queue_state set pause_reasons='[{\"reason\":\"user_stop\"}]', hold_reasons='[]'
+         where conversation_id=$1",
+    )
+    .bind(fx.conversation)
+    .execute(&pool)
+    .await
+    .unwrap();
     assert_eq!(fx.get().await["status"], "busy");
+    assert_eq!(fx.request_count(), 0);
 }
 
 /// Один круг через ворота: запрос уходит воркеру, тест правит БД, ворота открываются.

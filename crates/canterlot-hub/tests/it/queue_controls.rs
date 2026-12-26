@@ -109,6 +109,14 @@ async fn controls(pool: &PgPool, seed: &Seed, input: &SubmittedInput) -> (Uuid, 
     (cancel_command_id, withdraw)
 }
 async fn assert_queue_event(pool: &PgPool, seed: &Seed, correlation: Uuid) -> TestResult {
+    assert_queue_event_with_manual_pauses(pool, seed, correlation, json!([])).await
+}
+async fn assert_queue_event_with_manual_pauses(
+    pool: &PgPool,
+    seed: &Seed,
+    correlation: Uuid,
+    manual_pi_pauses: Value,
+) -> TestResult {
     let rows: Vec<(Value, String)> = sqlx::query_as("select payload, xmin::text from events where correlation_id = $1 and kind = 'queue_state_changed'").bind(correlation).fetch_all(pool).await?;
     assert_eq!(rows.len(), 1, "exactly one queue event per change");
     let (pauses, holds, slot, input, attempt, tx): (Value, Value, String, Option<Uuid>, Option<i32>, String) = sqlx::query_as("select pause_reasons, hold_reasons, run_slot, run_slot_input_id, run_slot_attempt, xmin::text from queue_state where conversation_id = $1").bind(seed.conversation_id).fetch_one(pool).await?;
@@ -129,6 +137,7 @@ async fn assert_queue_event(pool: &PgPool, seed: &Seed, correlation: Uuid) -> Te
         rows[0].0,
         json!({
             "pause_reasons": pauses,
+            "manual_pi_pauses": manual_pi_pauses,
             "hold_reasons": holds,
             "run_slot": slot,
             "auto_resume_arm_revision": arm,
@@ -138,6 +147,72 @@ async fn assert_queue_event(pool: &PgPool, seed: &Seed, correlation: Uuid) -> Te
     assert_eq!(rows[0].1, tx);
     Ok(())
 }
+
+#[tokio::test]
+async fn queue_event_and_snapshot_mark_each_matching_pause_index() -> TestResult {
+    let pool = canterlot_hub::testkit::db().await;
+    let seed = testkit::seed(&pool).await;
+    let execution =
+        executions::start(&pool, seed.owner_id, seed.conversation_id, Uuid::now_v7()).await?;
+    state(
+        &pool,
+        execution.execution_id,
+        ExecutionState::Starting,
+        None,
+    )
+    .await;
+
+    // Одна метка подписки относится к обоим вхождениям причины, но не к соседней модели.
+    let named = json!({
+        "reason":"limit_reached","provider":"opencode","account":"go-fixture",
+        "window":"five_hour","model":"opencode-go/fixture-paid"
+    });
+    let mut other = named.clone();
+    other["model"] = json!("opencode-go/other");
+    let pauses = json!([
+        other,
+        named,
+        {"reason":"limit_reached","provider":"pi","window":"weekly"},
+        named
+    ]);
+    sqlx::query("update queue_state set pause_reasons=$2 where conversation_id=$1")
+        .bind(seed.conversation_id)
+        .bind(&pauses)
+        .execute(&pool)
+        .await?;
+    sqlx::query(
+        "insert into go_pi_manual_pauses(conversation_id, account, window_kind, model)
+         values ($1,'owner','weekly',''), ($1,'go-fixture','five_hour','opencode-go/fixture-paid')",
+    )
+    .bind(seed.conversation_id)
+    .execute(&pool)
+    .await?;
+
+    let correlation = Uuid::now_v7();
+    executions::set_state(
+        &pool,
+        execution.execution_id,
+        ExecutionState::Running,
+        None,
+        correlation,
+    )
+    .await?;
+    let markers = json!([
+        {"index":1,"scope":"reason"},
+        {"index":2,"scope":"conversation"},
+        {"index":3,"scope":"reason"}
+    ]);
+    assert_queue_event_with_manual_pauses(&pool, &seed, correlation, markers.clone()).await?;
+    let snapshot =
+        canterlot_hub::snapshot::conversation(&pool, seed.owner_id, seed.conversation_id, 10)
+            .await?
+            .expect("own conversation");
+    let queue = serde_json::to_value(snapshot.data.queue)?;
+    assert_eq!(queue["pause_reasons"], pauses);
+    assert_eq!(queue["manual_pi_pauses"], markers);
+    Ok(())
+}
+
 #[tokio::test]
 async fn resolved_owner_lost_is_removed_but_restore_pending_stays() -> TestResult {
     let pool = canterlot_hub::testkit::db().await;
