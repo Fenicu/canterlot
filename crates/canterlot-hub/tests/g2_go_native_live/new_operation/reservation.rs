@@ -1,6 +1,9 @@
+#[path = "reservation/issuance.rs"]
+mod issuance;
+
 use super::*;
 
-async fn target(f: &Fixture, binding: &pb::GoNativeExecutionBinding) -> (Uuid, Uuid) {
+pub(super) async fn target(f: &Fixture, binding: &pb::GoNativeExecutionBinding) -> (Uuid, Uuid) {
     let conversation = Uuid::now_v7();
     let execution = Uuid::now_v7();
     let mut tx = f.pool.begin().await.unwrap();
@@ -115,7 +118,7 @@ fn start_command(
     )
 }
 
-async fn start(
+pub(super) async fn start(
     f: &Fixture,
     tx: &mut Transaction<'_, Postgres>,
     conversation: Uuid,
@@ -2073,3 +2076,6 @@ async fn authority_serializes_reservation_and_issuance_with_revoke() {
     };
     tokio::join!(reserve, release);
 }
+
+#[path = "reservation/paid_authority.rs"]
+mod paid_authority;

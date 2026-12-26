@@ -448,7 +448,7 @@ pub async fn request_compaction(
             };
             if crate::go_native_approval::execution_pinned(&mut *conn, execution_id).await? {
                 return Err(ControlError::InvalidRequest {
-                    reason: "native_execution",
+                    reason: "named_conversation",
                 });
             }
             if crate::rewinds::live_fenced(&mut *conn, conversation_id).await? {
@@ -1362,7 +1362,7 @@ pub(crate) async fn request_send_now_in_tx(
         })?;
         if crate::go_native_approval::execution_pinned(&mut *conn, execution_id).await? {
             return Err(ControlError::InvalidRequest {
-                reason: "native_execution",
+                reason: "named_conversation",
             });
         }
         if crate::rewinds::fenced(&mut *conn, execution_id).await? {

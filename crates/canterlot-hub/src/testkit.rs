@@ -1430,3 +1430,8 @@ pub use crate::go_native_approval::reservation::{
     ReservationError as NativeReservationError, reserve_in_tx as reserve_native_in_tx,
     revalidate_authority_in_tx as revalidate_native_authority_in_tx,
 };
+
+pub use crate::go_native_approval::reservation::issuance::{
+    ReservedEligibility,
+    check_reserved_eligibility_in_tx as check_native_reserved_eligibility_in_tx,
+};

@@ -256,10 +256,11 @@ pub async fn report(
     arguments: Value,
 ) -> Result<Value, ToolError> {
     let args: Args = parse_arguments("canterlot_limits", arguments)?;
-    let mut conn = context.pool.acquire().await?;
+    let mut tx = crate::snapshot::begin(&context.pool).await?;
     // То же правило видимости, что у полосы и экрана лимитов в PWA, включая
     // сокрытие пустой строки Pi (`limits::shown`).
-    let mut rows = crate::limits::shown(&mut conn, caller.owner_id).await?;
+    let mut rows = crate::limits::shown(&mut tx, caller.owner_id).await?;
+    tx.commit().await?;
     let stale_after = context.limits.stale_after;
     rows.sort_by(|a, b| {
         let first = args.provider.as_deref();

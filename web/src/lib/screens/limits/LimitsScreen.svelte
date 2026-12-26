@@ -1,6 +1,7 @@
 <script lang="ts">
   import { fmt } from '#lib/format/ru.js';
   import { onDestroy, onMount } from 'svelte';
+  import { SvelteMap, SvelteSet } from 'svelte/reactivity';
   import { browserRuntime } from '#lib/app/browser.js';
   import type { Runtime } from '#lib/app/runtime.js';
   import { limitsHistory } from '#lib/api/client.js';
@@ -19,13 +20,17 @@
   import Button from '#lib/ui/Button.svelte';
   import Icon from '#lib/ui/Icon.svelte';
   import { limitStrip } from '../sessions/limitsText.js';
-  import { multiAccountProviders } from '#lib/stores/limits.js';
+  import { accountOf, limitKey, multiAccountProviders } from '#lib/stores/limits.js';
+  import type { LimitPair, LimitsHistoryChange } from '#lib/stores/list.svelte.js';
   import { LimitsRefresh } from '#lib/stores/limitsRefresh.svelte.js';
   import { limitsSubtitle, sevenDays, usageRows, usageGroups, historyRange, speedRows, currentBlocks, historyCharts, alignCharts, providersWithWeekly } from './model.js';
   import { goMissingMachines, GO_MISSING_HINT } from '#lib/limits/warnings.js';
   import '../secondary.css';
   let runtime = $state<Runtime | null>(null);
-  let series = $state<components['schemas']['ProviderSeries'][]>([]);
+  type Series = components['schemas']['ProviderSeries'];
+  const historyProviders = ['claude', 'codex', 'opencode'];
+  const seriesKey = (item: Series | LimitPair) => limitKey(item.provider, item.account);
+  let series = $state<Series[]>([]);
   let usage = $state<components['schemas']['UsageDay'][]>([]);
   let speed = $state<components['schemas']['ModelSpeedSummary'][]>([]);
   let days = $state<string[]>([]); let zone = $state(''); let error = $state(''); let loading = $state(true);
@@ -42,22 +47,112 @@
   const strip = $derived(limitStrip(runtime?.list.limits ?? [], now, limitThresholds));
   const refresher = new LimitsRefresh();
   $effect(() => refresher.observe(strip.updatedAt));
-  onDestroy(() => refresher.dispose());
+  const lifetime = new AbortController();
+  const scoped = new SvelteMap<string, { pair: LimitPair; request: AbortController }>();
+  const invalidated = new SvelteSet<string>();
+  type AcceptsPair = Extract<LimitsHistoryChange, { kind: 'providers' }>['accepts'];
+  let offered: AcceptsPair | undefined;
+  let offersDuringLoad: AcceptsPair[] | undefined;
+  let snapshotSeen = false;
+  let stopHistory: (() => void) | undefined;
+  let range: ReturnType<typeof historyRange>;
+  onDestroy(() => {
+    refresher.dispose();
+    stopHistory?.();
+    lifetime.abort();
+    for (const { request } of scoped.values()) request.abort();
+    scoped.clear();
+  });
   // Пока ждём показания, кнопка остаётся в порядке табуляции и объясняет себя подписью.
   const refreshState = $derived(refresher.pending ? { 'aria-disabled': true } : {});
+
+  function hidePair(key: string) {
+    invalidated.add(key);
+    scoped.get(key)?.request.abort();
+    scoped.delete(key);
+    series = series.filter(item => seriesKey(item) !== key);
+  }
+
+  async function loadPair(pair: LimitPair) {
+    if (!historyProviders.includes(pair.provider) || offered?.(pair) === false) return;
+    const key = seriesKey(pair);
+    hidePair(key);
+    const request = new AbortController();
+    scoped.set(key, { pair, request });
+    try {
+      const { data } = await limitsHistory({ ...pair, ...range, tz: zone }, { signal: request.signal });
+      if (!request.signal.aborted) {
+        series = [...series, ...data.series.filter(item => seriesKey(item) === key)];
+      }
+    } catch {
+      // После ошибки график остаётся скрытым до следующего авторитетного чтения.
+    } finally {
+      if (scoped.get(key)?.request === request) scoped.delete(key);
+    }
+  }
+
+  function historyChanged(change: LimitsHistoryChange) {
+    switch (change.kind) {
+      case 'invalidated':
+        hidePair(seriesKey(change.pair));
+        break;
+      case 'ready':
+        void loadPair(change.pair);
+        break;
+      case 'providers':
+        offered = change.accepts;
+        offersDuringLoad?.push(offered);
+        series = series.filter(offered);
+        for (const [key, { pair }] of scoped) {
+          if (!offered(pair)) hidePair(key);
+        }
+        break;
+      case 'snapshot':
+        // Снимок не сообщает, принадлежит ли прежнее имя той же подписке.
+        snapshotSeen = true;
+        offered = undefined;
+        series = [];
+        for (const { request } of scoped.values()) request.abort();
+        scoped.clear();
+        for (const row of runtime?.list.limits ?? []) {
+          void loadPair({ provider: row.provider, account: accountOf(row) });
+        }
+        break;
+    }
+  }
+
   async function load() {
     loading = true; error = '';
     try {
       const [rt] = await Promise.all([browserRuntime(), loadConfig()]);
+      if (lifetime.signal.aborted) return;
       runtime = rt;
-      zone = Intl.DateTimeFormat().resolvedOptions().timeZone; days = sevenDays(new Date(clock.serverNow()));
-      const range = historyRange(new Date(clock.serverNow()));
+      if (!stopHistory) {
+        const date = new Date(clock.serverNow());
+        zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+        days = sevenDays(date);
+        range = historyRange(date);
+        stopHistory = rt.list.onLimitsHistoryChanged(historyChanged);
+      }
+      const offers = offered ? [offered] : [];
+      offersDuringLoad = offers;
       // История, расход и скорость — по всем провайдерам.
-      const replies = await Promise.all(['claude', 'codex', 'opencode'].map(provider => limitsHistory({ provider, ...range, tz: zone })));
-      series = replies.flatMap(r => r.data.series); usage = replies.flatMap(r => r.data.usage);
+      const replies = await Promise.all(historyProviders.map(provider =>
+        limitsHistory({ provider, ...range, tz: zone }, { signal: lifetime.signal })));
+      if (lifetime.signal.aborted) return;
+      if (!snapshotSeen) {
+        const fresh = replies.flatMap(r => r.data.series).filter(item =>
+          !invalidated.has(seriesKey(item)) && offers.every(accepts => accepts(item)));
+        series = [...series, ...fresh];
+      }
+      usage = replies.flatMap(r => r.data.usage);
       speed = replies.flatMap(r => r.data.speed ?? []);
-    } catch (err) { error = err instanceof ApiError ? `История недоступна: ${err.message}` : 'История недоступна: нет связи с хабом'; }
-    finally { loading = false; }
+    } catch (err) {
+      if (!lifetime.signal.aborted) error = err instanceof ApiError ? `История недоступна: ${err.message}` : 'История недоступна: нет связи с хабом';
+    } finally {
+      offersDuringLoad = undefined;
+      if (!lifetime.signal.aborted) loading = false;
+    }
   }
   onMount(() => { void load(); return ticker.retain(); });
 </script>

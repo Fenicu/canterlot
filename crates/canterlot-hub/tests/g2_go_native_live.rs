@@ -813,6 +813,7 @@ async fn retired_control_report_does_not_publish_native_snapshot() {
         .await;
     wait_synced(&hub, id, old.connection).await;
     let retired = old.connection;
+    let retired_link = hub.registry.report_link(id, old.connection).unwrap();
     let mut current = old.reconnect(&hub, &machine, &[PILOT, V1, NATIVE]).await;
     current
         .commit(report("current", Some(declarations()), Some(full.clone())))
@@ -827,7 +828,7 @@ async fn retired_control_report_does_not_publish_native_snapshot() {
         .with_registry(hub.registry.clone())
         .machine_report_commit(
             id,
-            retired,
+            retired_link,
             report("retired-late", Some(declarations()), Some(replacement)),
         )
         .await
