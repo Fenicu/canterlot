@@ -826,6 +826,57 @@ async fn native_readiness_does_not_upgrade_an_old_attachment() {
     assert!(f.replies.try_recv().is_err());
 }
 
+fn wrap_input(f: &Fixture) -> ipc::GoNativeInputDelivery {
+    let delivery = f.input(&f.binding, false);
+    let command = delivery.deliver.as_ref().unwrap().command.as_ref().unwrap();
+    let mut correlation = input_probe(f);
+    correlation.command_id.clone_from(&command.command_id);
+    ipc::GoNativeInputDelivery {
+        correlation: Some(correlation),
+        offer_id: Uuid::now_v7().to_string(),
+        delivery: Some(delivery),
+    }
+}
+
+#[tokio::test]
+async fn native_readiness_delivery_replies_stale_to_superseded_or_cancelled_offer() {
+    use canterlot_proto::go_native_input_readiness::{valid_ipc_delivery, valid_reply};
+
+    for cancelled in [false, true] {
+        let mut f = readiness_fixture().await;
+        let mut wrapper = wrap_input(&f);
+        let correlation = wrapper.correlation.clone().unwrap();
+        wrapper.offer_id = probe_reply(&mut f, correlation.clone()).await.offer_id;
+        if cancelled {
+            f.send(Down::Cancel(CancelInput {
+                target_command_id: correlation.command_id.clone(),
+                target_dispatch_attempt: correlation.dispatch_attempt,
+            }))
+            .await;
+        } else {
+            let fresh = probe_reply(&mut f, correlation.clone()).await;
+            assert_ne!(wrapper.offer_id, fresh.offer_id);
+        }
+        let before = f.supervisor.sj.next_seq();
+        let received = f.supervisor.received_table();
+        assert!(valid_ipc_delivery(&wrapper));
+        f.send(Down::GoNativeInputDelivery(wrapper.clone())).await;
+        f.supervisor.try_transmit().await.unwrap();
+        assert_eq!(f.supervisor.sj.next_seq(), before);
+        assert_eq!(f.supervisor.received_table(), received);
+        assert!(f.effects.lock().unwrap().transmit_calls.is_empty());
+        let Some(up::Msg::GoNativeInputReadinessReply(reply)) =
+            f.replies.try_recv().ok().and_then(|frame| frame.msg)
+        else {
+            panic!("missing stale delivery reply");
+        };
+        assert!(valid_reply(&reply));
+        assert_eq!(reply.status, Status::DeliveryStale as i32);
+        assert_eq!(reply.correlation, wrapper.correlation);
+        assert_eq!(reply.offer_id, wrapper.offer_id);
+    }
+}
+
 #[tokio::test]
 async fn unsolicited_ipc_readiness_keeps_ordinary_stop_and_attach_fence() {
     let mut f = Fixture::new();
