@@ -1,3 +1,5 @@
+#[path = "issuance/completion.rs"]
+mod completion;
 #[path = "issuance/current_workload.rs"]
 mod current_workload;
 
@@ -218,7 +220,13 @@ async fn issuance_requires_the_exact_assigned_turn_and_envelope() {
 
     for mutation in [
         "delete from quota_turn_assignments where turn_id=$1",
-        "update quota_turn_assignments set billing='free' where turn_id=$1",
+        // Бесплатная строка не может хранить свидетельство платного хода.
+        // Отказ в выдаче должен дать проверяющий код уже после успешной подмены.
+        "update quota_turn_assignments set billing='free',
+            completion_machine_id=null, completion_profile_id=null, completion_binding_revision=null,
+            completion_account_revision=null, completion_activation_epoch=null,
+            completion_restore_generation=null, confirmed_source_pin_id=null, through_pin_id=null
+          where turn_id=$1",
         "update quota_turn_assignments set account='unrelated' where turn_id=$1",
         "update quota_turn_assignments set harness='unrelated' where turn_id=$1",
         "update quota_turn_assignments set state='uncertain', transmission_started_at=clock_timestamp() where turn_id=$1",
