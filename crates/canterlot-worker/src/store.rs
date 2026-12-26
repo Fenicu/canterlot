@@ -53,6 +53,29 @@ pub(crate) enum NativeHandoffReservation {
     New,
     Existing,
     FirstStart(UnwrittenNativeStart),
+    PendingInputControls(Vec<Command>),
+}
+
+pub(crate) struct NativeInputReceipt<'a> {
+    pub execution_id: &'a str,
+    pub generation: u64,
+    pub attempt: u32,
+    pub handoff: bool,
+    outcome: NativeInputControlOutcome,
+}
+
+impl NativeInputReceipt<'_> {
+    pub(crate) fn control_outcome(&self, cancel: bool) -> Option<bool> {
+        if self.outcome.prevented {
+            return Some(true);
+        }
+        let refused = if cancel {
+            self.outcome.cancel_lost
+        } else {
+            self.outcome.withdraw_refused
+        };
+        (refused || self.outcome.input_rejected).then_some(false)
+    }
 }
 
 /// Значение выдаётся только при первом разрешении записи Start и живёт до её первого опроса.
@@ -556,6 +579,32 @@ pub(crate) fn normalize_named_rejection_reason(reason: &str) -> &'static str {
     limits::normalize_named_go_rejection_reason(reason)
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct NativeInputControlOutcome {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    prevented: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    cancel_lost: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    withdraw_refused: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    input_rejected: bool,
+}
+
+impl NativeInputControlOutcome {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn includes(&self, previous: Self) -> bool {
+        (!previous.prevented || self.prevented)
+            && (!previous.cancel_lost || self.cancel_lost)
+            && (!previous.withdraw_refused || self.withdraw_refused)
+            && (!previous.input_rejected || self.input_rejected)
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct ReceiptEntry {
     command_id: String,
@@ -571,6 +620,9 @@ struct ReceiptEntry {
     /// следует только из SJ, поэтому закреплённый кадр можно доиграть.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     native_handoff: bool,
+    /// Итоги сопровождения на текущей попытке остаются после подтверждения SJ.
+    #[serde(default, skip_serializing_if = "NativeInputControlOutcome::is_empty")]
+    native_input_control: NativeInputControlOutcome,
     /// Доказательство, что сопровождению ещё не разрешали запись Start.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     native_start_unissued: bool,
@@ -747,6 +799,15 @@ fn validate_receipt_entry(entry: &ReceiptEntry) -> Result<(), StoreError> {
     {
         return Err(StoreError::ReaderFloor(
             "native handoff requires a stored assignment",
+        ));
+    }
+    if !entry.native_input_control.is_empty()
+        && (!entry.native_handoff
+            || !matches!(&entry.identity, Some(ReceiptIdentity::Native(assignment))
+                if assignment.kind == NativeCommandKind::Input))
+    {
+        return Err(StoreError::ReaderFloor(
+            "native control outcome requires an Input handoff",
         ));
     }
     if entry.native_start_unissued
@@ -927,6 +988,12 @@ fn validate_receipt_transition(
         }
         if previous.native_handoff && !next.native_handoff {
             return Err(StoreError::ReaderFloor("native handoff evidence regressed"));
+        }
+        if !next
+            .native_input_control
+            .includes(previous.native_input_control)
+        {
+            return Err(StoreError::ReaderFloor("native control outcome regressed"));
         }
         if previous.transmitted && !next.transmitted {
             return Err(StoreError::ReaderFloor(
@@ -1557,6 +1624,7 @@ impl WorkerStore {
                     }
                     Some(body) => {
                         if let Some((id, attempt)) = delivery_outcome_key(&body)
+                            && !self.is_native_local_cancel_loss(&body)
                             && self.index.get(id).is_some_and(|entry| {
                                 !entry.terminal
                                     && entry.attempt == attempt
@@ -1951,6 +2019,7 @@ impl WorkerStore {
                     rejection_reason: None,
                     post_store_rejection: None,
                     native_handoff: false,
+                    native_input_control: NativeInputControlOutcome::default(),
                     native_start_unissued: false,
                     pending_post_store_rejection: false,
                 })?;
@@ -2009,6 +2078,7 @@ impl WorkerStore {
                     rejection_reason: None,
                     post_store_rejection: None,
                     native_handoff: false,
+                    native_input_control: NativeInputControlOutcome::default(),
                     native_start_unissued: false,
                     pending_post_store_rejection: false,
                 })?;
@@ -2042,6 +2112,16 @@ impl WorkerStore {
             // сохраняем маркеры вложений и надгробия до решения по CJ.
             return Ok(());
         }
+        closed_go_operations.extend(
+            self.index
+                .values()
+                .filter(|entry| {
+                    !entry.terminal
+                        && (entry.native_input_control.prevented
+                            || entry.native_input_control.input_rejected)
+                })
+                .map(|entry| (entry.command_id.clone(), entry.attempt)),
+        );
         for (command_id, attempt) in closed_go_operations {
             if let Some(entry) = self.index.get(&command_id)
                 && entry.attempt == attempt
@@ -2126,6 +2206,7 @@ impl WorkerStore {
             rejection_reason: None,
             post_store_rejection: None,
             native_handoff: false,
+            native_input_control: NativeInputControlOutcome::default(),
             native_start_unissued: false,
             pending_post_store_rejection: false,
         }
@@ -2617,6 +2698,7 @@ impl WorkerStore {
             rejection_reason: Some(reason.to_owned()),
             post_store_rejection: None,
             native_handoff: false,
+            native_input_control: NativeInputControlOutcome::default(),
             native_start_unissued: false,
             pending_post_store_rejection: false,
         })?;
@@ -2700,6 +2782,7 @@ impl WorkerStore {
             rejection_reason: None,
             post_store_rejection: None,
             native_handoff: false,
+            native_input_control: NativeInputControlOutcome::default(),
             native_start_unissued: false,
             pending_post_store_rejection: false,
         })?;
@@ -2751,6 +2834,7 @@ impl WorkerStore {
             rejection_reason: None,
             post_store_rejection: None,
             native_handoff: false,
+            native_input_control: NativeInputControlOutcome::default(),
             native_start_unissued: false,
             pending_post_store_rejection: false,
         })?;
@@ -2790,6 +2874,8 @@ impl WorkerStore {
             || entry.class != ReceiptClass::Stored
             || entry.terminal
             || entry.transmitted
+            || entry.native_input_control.prevented
+            || entry.native_input_control.input_rejected
             || !matches!(entry.identity, Some(ReceiptIdentity::Native(_)))
         {
             return None;
@@ -2868,6 +2954,26 @@ impl WorkerStore {
             .get(&command.command_id)
             .expect("checked receipt")
             .clone();
+        // Порядок задаётся приёмом в inbox, даже если актор ещё не обработал управление.
+        if matches!(command.kind, Some(command::Kind::GoNativeInput(_))) {
+            let controls = self
+                .stored_commands()?
+                .into_iter()
+                .filter(|pending| {
+                    pending.execution_id == command.execution_id
+                        && pending.execution_generation == command.execution_generation
+                        && (matches!(pending.kind, Some(command::Kind::StopExecution(_)))
+                            || input_control_target(pending).is_some_and(|(target, attempt, _)| {
+                                target == command.command_id && attempt == command.dispatch_attempt
+                            }))
+                })
+                .collect::<Vec<_>>();
+            if !controls.is_empty() {
+                return Ok(Some(NativeHandoffReservation::PendingInputControls(
+                    controls,
+                )));
+            }
+        }
         if entry.native_handoff && !entry.native_start_unissued {
             return Ok((!preparing_start).then_some(NativeHandoffReservation::Existing));
         }
@@ -2929,6 +3035,131 @@ impl WorkerStore {
             && Uuid::parse_str(&command.execution_id)
                 .ok()
                 .is_some_and(|id| self.ownership.get(id).is_none())
+    }
+
+    pub(crate) fn native_input_receipt(&self, command_id: &str) -> Option<NativeInputReceipt<'_>> {
+        let entry = self.index.get(&receipt_id(command_id))?;
+        let Some(ReceiptIdentity::Native(assignment)) = &entry.identity else {
+            return None;
+        };
+        (assignment.kind == NativeCommandKind::Input).then_some(NativeInputReceipt {
+            execution_id: &assignment.execution_id,
+            generation: assignment.execution_generation.parse().ok()?,
+            attempt: entry.attempt,
+            handoff: entry.native_handoff,
+            outcome: entry.native_input_control,
+        })
+    }
+
+    pub(crate) fn native_input_receipt_matches(
+        &self,
+        id: &str,
+        attempt: u32,
+        execution: &str,
+        generation: u64,
+    ) -> bool {
+        self.native_input_receipt(id).is_none_or(|receipt| {
+            receipt.attempt == attempt
+                && receipt.execution_id == execution
+                && receipt.generation == generation
+        })
+    }
+
+    pub(crate) fn remember_native_input_handoff(
+        &mut self,
+        command_id: &str,
+    ) -> Result<(), StoreError> {
+        // Вызывающий сверил попытку и поколение до переноса доказательства из Attached.
+        let mut entry = self.index[&receipt_id(command_id)].clone();
+        if !entry.native_handoff {
+            entry.native_handoff = true;
+            self.write_native_handoff(entry)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn settle_native_input_controls(
+        &mut self,
+        execution: &str,
+        generation: u64,
+        facts: Vec<record_body::Body>,
+    ) -> Result<(), StoreError> {
+        let mut targets = HashSet::new();
+        for fact in facts {
+            use record_body::Body;
+            let (target, attempt, outcome) = match fact {
+                Body::InputRejected(fact) => (
+                    fact.command_id,
+                    fact.dispatch_attempt,
+                    NativeInputOutcome::Rejected,
+                ),
+                other => {
+                    let Some((id, attempt, kind, won)) = input_control_fact(other) else {
+                        continue;
+                    };
+                    (id, attempt, NativeInputOutcome::Control { kind, won })
+                }
+            };
+            if !self.native_input_receipt(&target).is_some_and(|receipt| {
+                receipt.execution_id == execution
+                    && receipt.generation == generation
+                    && receipt.attempt == attempt
+            }) {
+                continue;
+            }
+            let key = receipt_id(&target);
+            let mut entry = self.index[&key].clone();
+            let previous = entry.native_input_control;
+            match outcome {
+                NativeInputOutcome::Rejected => entry.native_input_control.input_rejected = true,
+                NativeInputOutcome::Control { won: true, .. } => {
+                    entry.native_input_control.prevented = true
+                }
+                NativeInputOutcome::Control {
+                    kind: InputControl::Cancel,
+                    won: false,
+                } => {
+                    entry.native_input_control.cancel_lost = true;
+                }
+                NativeInputOutcome::Control {
+                    kind: InputControl::Withdraw,
+                    won: false,
+                } => {
+                    entry.native_input_control.withdraw_refused = true;
+                }
+            }
+            // Факт SJ доказывает вручение даже для восстановленной старой квитанции.
+            entry.native_handoff = true;
+            if entry.native_input_control != previous {
+                self.write_native_handoff(entry)?;
+            }
+            targets.insert((key, attempt));
+        }
+        if !targets.is_empty() {
+            for command in self.stored_commands()? {
+                if command.execution_id == execution
+                    && command.execution_generation == generation
+                    && input_control_target(&command).is_some_and(|(target, attempt, kind)| {
+                        targets.contains(&(receipt_id(target), attempt))
+                            && self.native_input_receipt(target).is_some_and(|receipt| {
+                                receipt
+                                    .control_outcome(kind == InputControl::Cancel)
+                                    .is_some()
+                            })
+                    })
+                {
+                    self.mark_terminal(&command.command_id, command.dispatch_attempt)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn is_native_local_cancel_loss(&self, body: &record_body::Body) -> bool {
+        matches!(body, record_body::Body::CancelLost(fact)
+            if fact.reason == "too_late"
+                && self.native_input_receipt(&fact.command_id)
+                    .is_some_and(|receipt| receipt.handoff && receipt.attempt == fact.dispatch_attempt))
     }
 
     pub(crate) fn native_handoff_reserved(&self, command_id: &str, attempt: u32) -> bool {
@@ -3040,6 +3271,15 @@ impl WorkerStore {
         {
             return Ok(true);
         }
+        if self
+            .native_input_receipt(command_id)
+            .is_some_and(|receipt| {
+                receipt.attempt == attempt
+                    && (receipt.outcome.prevented || receipt.outcome.input_rejected)
+            })
+        {
+            return Ok(true);
+        }
         let mut from = self.cj.first_seq();
         while from <= self.cj.last_seq() {
             for record in self.cj_records_from(from, MAX_MESSAGE_BYTES)? {
@@ -3048,6 +3288,7 @@ impl WorkerStore {
                     .body
                     .and_then(|b| b.body)
                     .as_ref()
+                    .filter(|body| !self.is_native_local_cancel_loss(body))
                     .and_then(delivery_outcome_key)
                     == Some((command_id, attempt))
                 {
@@ -3328,6 +3569,7 @@ impl WorkerStore {
                     rejection_reason: None,
                     post_store_rejection: None,
                     native_handoff: false,
+                    native_input_control: NativeInputControlOutcome::default(),
                     native_start_unissued: false,
                     pending_post_store_rejection: false,
                 })?;
@@ -3940,6 +4182,12 @@ impl WorkerStore {
                     };
                     let key = (receipt_id(&target), attempt, kind);
                     if let Some(&prevents_delivery) = controls.get(&key)
+                        && self.native_input_receipt_matches(
+                            &target,
+                            attempt,
+                            &request.execution_id,
+                            request.execution_generation,
+                        )
                         && self
                             .index
                             .get(&key.0)
@@ -4901,6 +5149,27 @@ fn machine_time_ms() -> u64 {
 enum InputControl {
     Cancel,
     Withdraw,
+}
+
+enum NativeInputOutcome {
+    Rejected,
+    Control { kind: InputControl, won: bool },
+}
+
+fn input_control_target(command: &Command) -> Option<(&str, u32, InputControl)> {
+    match command.kind.as_ref()? {
+        command::Kind::CancelInput(control) => Some((
+            &control.target_command_id,
+            control.target_dispatch_attempt,
+            InputControl::Cancel,
+        )),
+        command::Kind::WithdrawInput(control) => Some((
+            &control.target_command_id,
+            control.target_dispatch_attempt,
+            InputControl::Withdraw,
+        )),
+        _ => None,
+    }
 }
 
 fn input_control_fact(body: record_body::Body) -> Option<(String, u32, InputControl, bool)> {
