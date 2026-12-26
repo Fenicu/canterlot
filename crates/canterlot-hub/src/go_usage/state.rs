@@ -1717,6 +1717,7 @@ async fn record_reply_locked_in_tx(
                 trust.owner_id,
                 &reply.account,
                 &snapshot,
+                cfg!(test) && row.completion_seq > 0,
                 trust.hub_received_at,
                 next_due_at,
                 limits,
@@ -1737,6 +1738,7 @@ async fn publish_snapshot_in_tx(
     owner_id: Uuid,
     account: &str,
     snapshot: &PublishedSnapshot,
+    allow_synthetic_coverage: bool,
     received_at: DateTime<Utc>,
     next_due_at: DateTime<Utc>,
     limits: &crate::config::LimitsConfig,
@@ -1822,7 +1824,7 @@ async fn publish_snapshot_in_tx(
     let proven = named
         && has_current_named_provenance_in_tx(&mut *conn, owner_id, account, snapshot.attempt)
             .await?;
-    if proven || cfg!(test) {
+    if proven || allow_synthetic_coverage {
         // Удаление и перенос затрагивают непересекающиеся строки одного снимка.
         // Успех другой попытки не может использовать старую долю после границы.
         sqlx::query(
@@ -1861,7 +1863,7 @@ async fn publish_snapshot_in_tx(
         .bind(PROVIDER)
         .bind(account)
         .bind(attempt)
-        .bind(cfg!(test))
+        .bind(allow_synthetic_coverage)
         .bind(proven)
         .execute(&mut *conn)
         .await?;
