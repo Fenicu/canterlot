@@ -553,51 +553,63 @@ async fn kimi_receipts_upgrade_preserves_limits_and_rejects_downgrade(
         Err(MigrateError::VersionMissing(KIMI_RECEIPTS))
     ));
 
-    let publish = async |provider: &'static str, window, source, confidence, offset| {
-        let mut tx = pool.begin().await?;
-        let observed_at = at + TimeDelta::seconds(offset);
-        limits::record_observation_in_tx(
-            &mut tx,
-            seed.owner_id,
-            &Observation {
-                provider: provider.into(),
-                account: "owner".into(),
-                window,
-                used_permille: 410,
-                resets_at: Some(reset),
+    let publish =
+        async |provider: &'static str, window, source, confidence, used_permille, offset| {
+            let mut tx = pool.begin().await?;
+            let observed_at = at + TimeDelta::seconds(offset);
+            limits::record_observation_in_tx(
+                &mut tx,
+                seed.owner_id,
+                &Observation {
+                    provider: provider.into(),
+                    account: "owner".into(),
+                    window,
+                    used_permille,
+                    resets_at: Some(reset),
+                    observed_at,
+                    source,
+                    data_confidence: confidence,
+                    machine_id: seed.machine_id,
+                    execution_id: None,
+                },
                 observed_at,
-                source,
-                data_confidence: confidence,
-                machine_id: seed.machine_id,
-                execution_id: None,
-            },
-            observed_at,
-            &LimitsConfig::default(),
-            Uuid::now_v7(),
-        )
-        .await?;
-        tx.commit().await
-    };
+                &LimitsConfig::default(),
+                Uuid::now_v7(),
+            )
+            .await?;
+            tx.commit().await
+        };
     let exact = DataConfidence::Exact;
     let estimated = DataConfidence::Estimated;
     let poll = ObservationSource::Poll;
     let session = ObservationSource::Session;
-    publish("kimi", Window::FiveHour, poll, exact, 10).await?;
+    publish("kimi", Window::FiveHour, poll, exact, 410, 10).await?;
     let five_hour = read_proofs("kimi")
         .await?
         .0
         .expect("exact five-hour receipt");
     assert_eq!(read_proofs("kimi").await?, (Some(five_hour), None));
-    publish("kimi", Window::Monthly, poll, estimated, 20).await?;
+    publish("kimi", Window::Monthly, poll, estimated, 410, 20).await?;
     assert_eq!(read_proofs("kimi").await?, (Some(five_hour), None));
-    publish("kimi", Window::Monthly, poll, exact, 30).await?;
+    publish("kimi", Window::Monthly, poll, exact, 410, 30).await?;
     let monthly = read_proofs("kimi").await?.1.expect("exact monthly receipt");
     assert!(five_hour < monthly);
     assert_eq!(read_proofs("kimi").await?, (Some(five_hour), Some(monthly)));
-    publish("kimi", Window::FiveHour, session, exact, 40).await?;
+    publish("kimi", Window::FiveHour, session, exact, 410, 40).await?;
     assert_eq!(read_proofs("kimi").await?, (None, Some(monthly)));
-    publish("kimi", Window::FiveHour, poll, exact, 50).await?;
+    publish("kimi", Window::FiveHour, poll, exact, 1000, 50).await?;
 
+    let selection_changed = async || {
+        sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
+            "select kimi_exhaustion_selection_changed_at from provider_limits
+               where provider='kimi' and account='owner'",
+        )
+        .fetch_one(&pool)
+        .await
+    };
+    let before_absence = selection_changed()
+        .await?
+        .expect("exhausted five-hour window");
     let mut tx = pool.begin().await?;
     assert!(
         limits::record_absence_in_tx(
@@ -613,8 +625,13 @@ async fn kimi_receipts_upgrade_preserves_limits_and_rejects_downgrade(
     );
     tx.commit().await?;
     assert_eq!(read_proofs("kimi").await?, (None, Some(monthly)));
+    assert!(
+        selection_changed()
+            .await?
+            .is_some_and(|at| at > before_absence)
+    );
 
-    publish("claude", Window::FiveHour, poll, exact, 10).await?;
+    publish("claude", Window::FiveHour, poll, exact, 410, 10).await?;
     assert_eq!(read_proofs("claude").await?, (None, None));
     let claude: (i32, DateTime<Utc>, DateTime<Utc>, String) = sqlx::query_as(
         "select five_hour_used_permille,five_hour_resets_at,five_hour_observed_at,data_confidence

@@ -1180,12 +1180,14 @@ pub async fn record_absence_in_tx(
     if crate::quota_lifecycle::is_named_pair_in_tx(&mut *conn, owner_id, provider, account).await? {
         return Ok(false);
     }
-    let (seen, absent, used, reset): (
-        Option<DateTime<Utc>>,
-        Option<DateTime<Utc>>,
-        Option<i32>,
-        Option<DateTime<Utc>>,
-    ) = sqlx::query_as(
+    #[derive(sqlx::FromRow)]
+    struct FiveHourReading {
+        five_hour_observed_at: Option<DateTime<Utc>>,
+        five_hour_absent_at: Option<DateTime<Utc>>,
+        five_hour_used_permille: Option<i32>,
+        five_hour_resets_at: Option<DateTime<Utc>>,
+    }
+    let previous: FiveHourReading = sqlx::query_as(
         "select five_hour_observed_at,five_hour_absent_at,five_hour_used_permille,five_hour_resets_at
            from provider_limits where provider=$1 and account=$2",
     )
@@ -1196,10 +1198,12 @@ pub async fn record_absence_in_tx(
     // Более позднее показание окна сильнее устаревшего отчёта об отсутствии.
     // Отметка из будущего недействительна и не блокирует верный отчёт.
     let future = Utc::now() + FUTURE_TOLERANCE;
-    if seen
+    if previous
+        .five_hour_observed_at
         .filter(|seen| *seen <= future)
         .is_some_and(|seen| seen >= observed_at)
-        || absent
+        || previous
+            .five_hour_absent_at
             .filter(|at| *at <= future)
             .is_some_and(|at| at >= observed_at)
     {
@@ -1210,17 +1214,21 @@ pub async fn record_absence_in_tx(
             conn,
             account,
             window,
-            (used, reset),
+            (
+                previous.five_hour_used_permille,
+                previous.five_hour_resets_at,
+            ),
             (None, None),
         )
         .await?;
     sqlx::query("update provider_limits set five_hour_used_permille=null,five_hour_resets_at=null,five_hour_observed_at=null,five_hour_absent_at=$2,kimi_five_hour_exact_poll_written_at=null,kimi_exhaustion_selection_changed_at=case when $4 then clock_timestamp() else kimi_exhaustion_selection_changed_at end,updated_at=clock_timestamp() where provider=$1 and account=$3")
         .bind(provider)
-        .bind(observed_at).bind(selection_changed)
+        .bind(observed_at)
         .bind(account)
+        .bind(selection_changed)
         .execute(&mut *conn)
         .await?;
-    let first = absent.is_none();
+    let first = previous.five_hour_absent_at.is_none();
     if first {
         emit_changed(conn, owner_id, provider, account, window, correlation_id).await?;
     }
