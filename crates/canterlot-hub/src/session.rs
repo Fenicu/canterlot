@@ -2047,6 +2047,23 @@ impl Registry {
         })
     }
 
+    /// Проверка токена по базе должна относиться к тому же воплощению,
+    /// даже если клиент повторно назвал UUID управляющего соединения.
+    pub(crate) fn control_credential_for_incarnation(
+        &self,
+        machine_id: Uuid,
+        connection_id: Uuid,
+        incarnation: Uuid,
+    ) -> Option<Vec<u8>> {
+        let entries = self.entries.lock().expect("session registry lock");
+        let entry = entries.get(&machine_id)?;
+        (entry.key == incarnation
+            && entry.info.connection_id == connection_id
+            && !entry.revoked.load(Ordering::Acquire)
+            && !entry.cancel.is_cancelled())
+        .then(|| entry.credential.clone())
+    }
+
     /// Управляющий канал именованного опроса Go вместе с соединением: отправитель
     /// и текущий идентификатор берутся под одним замком реестра.
     pub(crate) fn go_usage_poll_channel(

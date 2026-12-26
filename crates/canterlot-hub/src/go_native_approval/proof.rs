@@ -115,15 +115,15 @@ pub async fn prove_execution_in_tx(
         return Ok(None);
     };
     {
-        // Один UUID Control может быть принят повторно. Чтение реквизита
-        // окружено проверками воплощения реестра, а отзыв и смена реквизита
-        // сериализованы уже взятым замком машины.
-        let Some((_, connection, credential)) = registry.command_session(scope.machine) else {
+        // Отзыв и смена реквизита сериализованы уже взятым замком машины.
+        let Some(credential) = registry.control_credential_for_incarnation(
+            scope.machine,
+            scope.control,
+            control.incarnation,
+        ) else {
             return Ok(None);
         };
-        if connection != scope.control
-            || !crate::machines::credential_active(tx, scope.machine, &credential).await?
-        {
+        if !crate::machines::credential_active(tx, scope.machine, &credential).await? {
             return Ok(None);
         }
     }
