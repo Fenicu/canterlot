@@ -1812,6 +1812,17 @@ pub(crate) async fn assert_purged_clean(
     command: Uuid,
     canary: &str,
 ) -> TestResult {
+    assert_purged_clean_with_rollup(pool, conversation, execution, command, canary, None).await
+}
+
+pub(crate) async fn assert_purged_clean_with_rollup(
+    pool: &PgPool,
+    conversation: Uuid,
+    execution: Uuid,
+    command: Uuid,
+    canary: &str,
+    parent: Option<Uuid>,
+) -> TestResult {
     let needles = [
         conversation.to_string(),
         execution.to_string(),
@@ -1825,6 +1836,13 @@ pub(crate) async fn assert_purged_clean(
         "secret_revocations",
     ] {
         left.remove(allowed);
+    }
+    if let Some(parent) = parent {
+        let expected = format!("({parent},{conversation},");
+        let rollup = left.remove("conversation_usage_rollup").unwrap_or_default();
+        assert_eq!(rollup.len(), 1);
+        assert!(rollup[0].starts_with(&expected));
+        assert!(!rollup[0].contains(&needles[1]) && !rollup[0].contains(&needles[2]));
     }
     assert!(
         left.is_empty(),

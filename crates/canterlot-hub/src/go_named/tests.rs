@@ -4541,7 +4541,15 @@ async fn named_purge_failed_side_input_survives_rollback_and_source_changes() ->
     );
 
     crate::deletion::trash(pool, owner, parent, "parent-trash", Uuid::now_v7()).await?;
-    quota_turns::tests::assert_purged_clean(pool, conversation, execution, command, CANARY).await?;
+    quota_turns::tests::assert_purged_clean_with_rollup(
+        pool,
+        conversation,
+        execution,
+        command,
+        CANARY,
+        Some(parent),
+    )
+    .await?;
     let after_purge = purge_test_workload(&env).await?;
     assert_eq!(
         (after_purge.active_paid, after_purge.uncertain_paid),
