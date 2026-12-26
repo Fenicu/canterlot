@@ -119,6 +119,27 @@ async fn counters(f: &Fixture) -> (i64, i64, i64, u64, u64) {
     )
 }
 
+async fn current_poll(f: &Fixture) -> PublishedSnapshot {
+    let poll = reading_now(f).await;
+    assert_eq!(poll.completion_boundary, 1);
+    let mut tx = f.pool.begin().await.unwrap();
+    go_usage::lock_poll_pair_in_tx(&mut tx, f.scope().owner, MAIN.1)
+        .await
+        .unwrap();
+    assert!(
+        go_usage::has_current_named_provenance_in_tx(
+            &mut tx,
+            f.scope().owner,
+            MAIN.1,
+            poll.attempt
+        )
+        .await
+        .unwrap()
+    );
+    tx.commit().await.unwrap();
+    poll
+}
+
 async fn assert_retirement(manual_compact: bool) {
     let (f, binding) = named_fixture(testkit::db().await).await;
     let r = single_turn(f, binding, manual_compact).await;
@@ -151,23 +172,7 @@ async fn assert_retirement(manual_compact: bool) {
     ));
     assert_eq!(counters(f).await, (1, 0, 1, 0, 1));
 
-    let poll = reading_now(f).await;
-    assert_eq!(poll.completion_boundary, 1);
-    let mut tx = f.pool.begin().await.unwrap();
-    go_usage::lock_poll_pair_in_tx(&mut tx, f.scope().owner, MAIN.1)
-        .await
-        .unwrap();
-    assert!(
-        go_usage::has_current_named_provenance_in_tx(
-            &mut tx,
-            f.scope().owner,
-            MAIN.1,
-            poll.attempt
-        )
-        .await
-        .unwrap()
-    );
-    tx.commit().await.unwrap();
+    current_poll(f).await;
     assert_eq!(
         counters(f).await,
         (1, 1, 0, 0, 0),
@@ -272,8 +277,12 @@ async fn free_assignment_has_no_paid_source_or_completion_charge() {
     let fields: i32 = sqlx::query_scalar(
         "select num_nonnulls(completion_machine_id,completion_profile_id,completion_binding_revision,
           completion_account_revision,completion_activation_epoch,completion_restore_generation,
-          confirmed_source_pin_id,through_pin_id) from quota_turn_assignments where turn_id=$1"
-    ).bind(turn).fetch_one(&f.pool).await.unwrap();
+          confirmed_source_pin_id,through_pin_id) from quota_turn_assignments where turn_id=$1",
+    )
+    .bind(turn)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
     assert_eq!(fields, 0);
     let mut tx = f.pool.begin().await.unwrap();
     assert!(matches!(
@@ -427,4 +436,99 @@ async fn replay_does_not_attest_a_historical_unknown_assignment() {
     assert_eq!(reading_now(f).await.completion_boundary, 1);
     assert_eq!(counters(f).await, (1, 0, 1, 0, 1));
     assert!(saved(&r).await["completion_profile_id"].is_null());
+}
+
+#[tokio::test]
+async fn rotation_covers_only_the_original_profile() {
+    let (f, binding) = named_fixture(testkit::db().await).await;
+    let mut r = single_turn(f, binding, false).await;
+    replay_and_record(&r).await;
+    let mut changed = declarations();
+    changed.sources[0].profile_id = Uuid::now_v7().to_string();
+    changed.sources[0].binding_revision = Uuid::now_v7().to_string();
+    r.fixture.report("replacement", changed, catalog()).await;
+    // Между выдачей и завершением метка перешла другому профилю.
+    complete_directly(&r).await;
+    let other = current_poll(&r.fixture).await;
+    assert_ne!(other.profile_id.to_string(), r.binding.source_profile_id);
+    assert_eq!(counters(&r.fixture).await, (1, 0, 1, 0, 1));
+
+    let mut rotated = declarations();
+    rotated.sources[0].binding_revision = Uuid::now_v7().to_string();
+    r.fixture.report("rotated", rotated, catalog()).await;
+    let poll = current_poll(&r.fixture).await;
+    assert_eq!(poll.profile_id.to_string(), r.binding.source_profile_id);
+    assert_ne!(
+        poll.binding_revision.to_string(),
+        r.binding.source_binding_revision
+    );
+    assert_eq!(counters(&r.fixture).await, (1, 1, 0, 0, 0));
+    let assigned = saved(&r).await;
+    assert_eq!(
+        assigned["completion_binding_revision"],
+        r.binding.source_binding_revision
+    );
+    assert_eq!(
+        assigned["completion_account_revision"],
+        r.binding.account_revision
+    );
+}
+
+#[tokio::test]
+async fn replacement_cannot_borrow_a_same_label_confirmation() {
+    let mut f = Fixture::new(testkit::db().await).await;
+    confirm_source(&f, MAIN.1).await;
+    let mut replacement = declarations();
+    replacement.sources[0].profile_id = Uuid::now_v7().to_string();
+    replacement.sources[0].binding_revision = Uuid::now_v7().to_string();
+    f.report("replacement", replacement, catalog()).await;
+    let binding = active_binding(&f, &f.approve(MAIN.0).await).await;
+    reading_now(&f).await;
+    let r = single_turn(f, binding, true).await;
+    let row = saved(&r).await;
+    assert_eq!(row["completion_profile_id"], r.binding.source_profile_id);
+    assert!(row["confirmed_source_pin_id"].is_null());
+    assert!(row["through_pin_id"].is_null());
+}
+
+#[tokio::test]
+async fn new_activation_cannot_cover_prior_completion() {
+    let (f, binding) = named_fixture(testkit::db().await).await;
+    let r = single_turn(f, binding, false).await;
+    complete_directly(&r).await;
+    let f = &r.fixture;
+    let epoch: Uuid = sqlx::query_scalar(
+        "update quota_pair_lifecycle set converted_at=converted_at+interval '1 second'
+          where account=$1 returning activation_epoch",
+    )
+    .bind(MAIN.1)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_ne!(
+        saved(&r).await["completion_activation_epoch"],
+        epoch.to_string()
+    );
+    current_poll(f).await;
+    assert_eq!(counters(f).await, (1, 0, 1, 0, 1));
+}
+
+#[tokio::test]
+async fn new_restore_cannot_cover_prior_completion() {
+    let (f, binding) = named_fixture(testkit::db().await).await;
+    let mut r = single_turn(f, binding, true).await;
+    complete_directly(&r).await;
+    let f = &mut r.fixture;
+    let restore = Uuid::now_v7();
+    sqlx::query("update installation set restore_generation=$1")
+        .bind(restore)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    f.hub.installation.restore_generation = restore;
+    f.report("restore", declarations(), catalog()).await;
+    let poll = current_poll(f).await;
+    assert_eq!(poll.restore_generation, restore);
+    assert_ne!(restore.to_string(), r.binding.restore_generation);
+    assert_eq!(counters(f).await, (1, 0, 1, 0, 1));
 }

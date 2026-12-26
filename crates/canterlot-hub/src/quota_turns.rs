@@ -584,6 +584,23 @@ pub async fn register_turn_assignment_in_tx(
     request: &TurnRegistration,
     now: DateTime<Utc>,
 ) -> Result<TurnRegistrationOutcome, TurnAssignmentError> {
+    register_turn_with_source_in_tx(conn, request, now, RegistrationSource::Command).await
+}
+
+/// Нативный резерв уже проверил источник опроса под замками владельца и пары.
+/// У него нет управляемой привязки команды, по которой можно восстановить источник.
+pub(crate) enum RegistrationSource<'a> {
+    Command,
+    NativeFree,
+    NativePaid(AssignmentSource<'a>),
+}
+
+pub(crate) async fn register_turn_with_source_in_tx(
+    conn: &mut PgConnection,
+    request: &TurnRegistration,
+    now: DateTime<Utc>,
+    origin: RegistrationSource<'_>,
+) -> Result<TurnRegistrationOutcome, TurnAssignmentError> {
     if request.turn_id.is_nil()
         || request.owner_id.is_nil()
         || request.conversation_id.is_nil()
@@ -633,10 +650,17 @@ pub async fn register_turn_assignment_in_tx(
         };
     }
     // Повтор никогда не дополняет свидетельство текущим объявлением.
-    let source = if request.billing == TurnBilling::Paid {
-        paid_completion_source_in_tx(conn, request).await?
-    } else {
-        None
+    let source = match (request.billing, origin) {
+        (TurnBilling::Free, RegistrationSource::Command | RegistrationSource::NativeFree) => None,
+        (TurnBilling::Paid, RegistrationSource::Command) => {
+            paid_completion_source_in_tx(conn, request).await?
+        }
+        (TurnBilling::Paid, RegistrationSource::NativePaid(source))
+            if source.owner_id == request.owner_id && source.account == request.pair.account =>
+        {
+            Some(source)
+        }
+        _ => return Err(TurnAssignmentError::Invalid("native turn source mismatch")),
     };
     let evidence = match &source {
         Some(source) => assignment_evidence_in_tx(conn, source).await?,

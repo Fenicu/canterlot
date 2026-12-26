@@ -16,9 +16,11 @@ use super::{
 };
 use crate::config::LimitsConfig;
 use crate::delivery::submit::ContentBlock;
+use crate::go_usage;
 use crate::quota_identity::QuotaPair;
+use crate::quota_lifecycle::{self, source_pair_evidence::AssignmentSource};
 use crate::quota_turns::{
-    self, TurnAssignment, TurnAssignmentError, TurnBilling, TurnRegistration,
+    self, RegistrationSource, TurnAssignment, TurnAssignmentError, TurnBilling, TurnRegistration,
     TurnRegistrationOutcome, TurnState,
 };
 use crate::session::Registry;
@@ -321,6 +323,52 @@ async fn revalidate_proved_authority_in_tx(
         (None, None) => Ok(true),
         _ => Ok(false),
     }
+}
+
+// Замки владельца и пары уже взяты до очереди. После ожидания сверяем
+// тот же замер, включая срок и поколение восстановления, без новых замков.
+async fn registration_source_in_tx<'a>(
+    conn: &mut sqlx::PgConnection,
+    registry: &Registry,
+    proof: &'a ExecutionProof,
+    binding: &GoNativeExecutionBinding,
+    limits: &LimitsConfig,
+) -> Result<Option<RegistrationSource<'a>>, sqlx::Error> {
+    let ExecutionMeasurement::Paid(sample) = &proof.measurement else {
+        return Ok(Some(RegistrationSource::NativeFree));
+    };
+    let scope = proof.control.scope();
+    let account = &binding.usage_source;
+    let now = sqlx::query_scalar("select clock_timestamp()")
+        .fetch_one(&mut *conn)
+        .await?;
+    let current = quota_lifecycle::current_go_snapshot_in_tx(
+        conn,
+        scope.owner,
+        account,
+        now,
+        quota_lifecycle::snapshot_max_age(limits),
+    )
+    .await?;
+    if !current.is_ok_and(|current| current.snapshot == **sample)
+        || !go_usage::has_current_named_provenance_in_tx(conn, scope.owner, account, sample.attempt)
+            .await?
+        || ExecutionControl::capture(registry, scope) != Some(proof.control)
+    {
+        return Ok(None);
+    }
+    // Ревизия учётной записи сверена с объявлением при доказательстве.
+    // Профиль входа исполнителя не определяет источник расхода.
+    Ok(Some(RegistrationSource::NativePaid(AssignmentSource {
+        owner_id: sample.owner_id,
+        account: &sample.pair.account,
+        machine_id: sample.machine_id,
+        profile_id: sample.profile_id,
+        binding_revision: sample.binding_revision,
+        account_revision: binding.account_revision,
+        activation_epoch: proof.activation_epoch,
+        restore_generation: sample.restore_generation,
+    })))
 }
 
 /// Резервировать точную операцию в транзакции READ COMMITTED до взятия
@@ -655,7 +703,12 @@ pub async fn reserve_in_tx(
             return Ok(None);
         }
         let assignment = if op.charges_turn() {
-            let outcome = quota_turns::register_turn_assignment_in_tx(
+            let Some(source) = registration_source_in_tx(
+                &mut write, registry, &proof, op.binding, limits,
+            ).await? else {
+                return Ok(None);
+            };
+            let outcome = quota_turns::register_turn_with_source_in_tx(
                 &mut write,
                 &TurnRegistration {
                     turn_id: command_id,
@@ -666,6 +719,7 @@ pub async fn reserve_in_tx(
                     billing,
                 },
                 proof.checked_at,
+                source,
             )
             .await?;
             Some(match outcome {
