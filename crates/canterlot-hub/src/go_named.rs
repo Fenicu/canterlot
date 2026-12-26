@@ -759,7 +759,7 @@ async fn validate_choice_for_admission_in_tx(
                     }
                     // В нагрузке селектора уже есть назначенный ход. Только
                     // старый путь без назначения добавляет будущую единицу.
-                    if !facts.headroom.is_some_and(|h| {
+                    if !facts.headroom.as_ref().is_some_and(|h| {
                         if assigned {
                             h.margin > f64::from(h.turn_cost) * h.unobserved as f64
                         } else {
