@@ -1,6 +1,7 @@
 use super::*;
 
 mod paid_auto_history;
+mod paid_handoff;
 mod replacement_coverage;
 
 use crate::config::LimitsConfig;
