@@ -6063,3 +6063,6 @@ async fn named_wake_rejects_stale_earlier_execution_command() -> TestResult {
     );
     Ok(())
 }
+
+#[cfg(test)]
+mod source_pair_evidence;
