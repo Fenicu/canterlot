@@ -70,19 +70,25 @@ impl ReservedPaid {
 
 #[tokio::test]
 async fn issuance_allows_only_the_exact_assignment_at_the_last_paid_slot() {
-    let pool = testkit::db().await;
-    for manual_compact in [false, true] {
-        let reserved = ReservedPaid::new(pool.clone(), manual_compact).await;
-        let f = &reserved.fixture;
-        assert!(reserved.current_eligibility().await);
-        assert_eq!(workload(f).await.active_paid, 2);
-        let mut tx = f.pool.begin().await.unwrap();
-        assert!(matches!(
-            native(f, &mut tx, &reserved.binding).await,
-            Decision::Denied(Denial::NonPositiveHeadroom(_))
-        ));
-        tx.rollback().await.unwrap();
-    }
+    assert_last_slot(false).await;
+}
+
+#[tokio::test]
+async fn issuance_allows_manual_compact_at_the_last_paid_slot() {
+    assert_last_slot(true).await;
+}
+
+async fn assert_last_slot(manual_compact: bool) {
+    let reserved = ReservedPaid::new(testkit::db().await, manual_compact).await;
+    let f = &reserved.fixture;
+    assert!(reserved.current_eligibility().await);
+    assert_eq!(workload(f).await.active_paid, 2);
+    let mut tx = f.pool.begin().await.unwrap();
+    assert!(matches!(
+        native(f, &mut tx, &reserved.binding).await,
+        Decision::Denied(Denial::NonPositiveHeadroom(_))
+    ));
+    tx.rollback().await.unwrap();
 }
 
 #[tokio::test]
@@ -113,7 +119,15 @@ async fn issuance_denies_reduced_headroom_for_an_exact_reservation() {
     let pool = testkit::db().await;
     let reserved = ReservedPaid::new(pool, true).await;
     assert!(reserved.current_eligibility().await);
-    policy(&reserved.fixture, 100.0, 63.0, 5).await;
+    let f = &reserved.fixture;
+    sqlx::query(
+        "update owners set routing_policy=jsonb_set(routing_policy,'{providers,opencode,max_monthly_percent}','63')
+          where id=$1",
+    )
+    .bind(f.scope().owner)
+    .execute(&f.pool)
+    .await
+    .unwrap();
     assert!(
         !reserved.current_eligibility().await,
         "reduced headroom must block an exact reservation"
