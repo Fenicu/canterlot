@@ -238,6 +238,15 @@ async fn prepared_secondary_file_cannot_resume_with_another_valid_pin() {
 
 #[tokio::test]
 async fn g2_347_spawned_supervisor_starts_synthetic_native_pi_once() {
+    native_supervisor_negotiation(false).await;
+}
+
+#[tokio::test]
+async fn g2_347_old_supervisor_releases_native_start_without_cli() {
+    native_supervisor_negotiation(true).await;
+}
+
+async fn native_supervisor_negotiation(old_peer: bool) {
     use crate::{
         process_guard::ProcessGuard,
         support::{Behavior, Observed, ProtocolHub},
@@ -274,8 +283,25 @@ async fn g2_347_spawned_supervisor_starts_synthetic_native_pi_once() {
     hub.config.pi = Some(bench.cfg.clone());
     hub.config.execution.allowed_workdir_roots = vec![bench.spec.workdir.clone()];
     let executable = PathBuf::from(env!("CARGO_BIN_EXE_canterlot-worker"));
-    hub.config.execution.supervisor_exe = Some(executable.clone());
-    let _guard = ProcessGuard::for_executable(bench._root.path(), &executable);
+    let guard = ProcessGuard::for_executable(bench._root.path(), &executable);
+    let supervisor = if old_peer {
+        let path = bench._root.path().join("old-supervisor");
+        fs::write(
+            &path,
+            format!(
+                "#!/bin/sh
+exec env -u CANTERLOT_TEST_SEAMS_GO_NATIVE_EXECUTION '{}' \"$@\"
+",
+                executable.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    } else {
+        executable
+    };
+    hub.config.execution.supervisor_exe = Some(supervisor);
     let store = WorkerStore::open(&hub.config.data_dir).unwrap();
     let worker = Worker::new(hub.config.clone(), store)
         .with_runtime_dir(bench._root.path().join("rt"))
@@ -384,16 +410,29 @@ async fn g2_347_spawned_supervisor_starts_synthetic_native_pi_once() {
     }
     stop.send_replace(true);
     timeout(WAIT, join).await.unwrap().unwrap().unwrap();
-    assert_eq!(
-        outcome.expect("native startup must reach a terminal observation"),
-        Ok(())
-    );
+    let observed = outcome.expect("native startup must reach a terminal observation");
     let observations = observations(&log);
     let launches: Vec<_> = observations
         .iter()
         .filter(|row| row["op"] == "exec")
         .collect();
-    assert_eq!(launches.len(), 1);
-    assert_receiver(launches[0]);
+    if old_peer {
+        assert_eq!(observed, Err("capability_missing".into()));
+        assert!(launches.is_empty());
+        assert!(guard.members().is_empty());
+        let store = WorkerStore::open(&hub.config.data_dir).unwrap();
+        let ownership = store
+            .ownership()
+            .get(execution_id.parse().unwrap())
+            .unwrap();
+        assert_eq!(
+            ownership.phase,
+            canterlot_proto::worker::ipc::OwnershipPhase::Released as i32
+        );
+    } else {
+        assert_eq!(observed, Ok(()));
+        assert_eq!(launches.len(), 1);
+        assert_receiver(launches[0]);
+    }
     local.assert_no_key_opens();
 }
