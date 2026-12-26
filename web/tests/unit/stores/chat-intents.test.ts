@@ -151,13 +151,20 @@ function wakeServer(initial: ReadonlyArray<readonly [string, number | null]>) {
     replyWith(behavior: typeof reply) {
       reply = behavior;
     },
-    observe(store: ChatStore, action: CardAction["id"], fromSnapshot = false) {
+    observe(store: ChatStore, action: CardAction["id"], fromSnapshot = false, unrelatedHold = false) {
       const armed = wakes.get(store.id) !== null;
+      const pause = fromSnapshot
+        ? { reason: "limit_reached", ...QUOTA, resets_at: RESET_AT, unmetered: true } as const
+        : { provider: QUOTA.provider, reason: "limit_reached", resets_at: RESET_AT, unmetered: true, window: QUOTA.window } as const;
+      const hold = fromSnapshot
+        ? { reason: "quota_exhausted", ...QUOTA, wake_at: RESET_AT } as const
+        : { provider: QUOTA.provider, reason: "quota_exhausted", unmetered: true, wake_at: RESET_AT, window: QUOTA.window } as const;
       const queue: QueueView = {
         queued: 0,
-        pause_reasons: armed ? [] : [{ ...QUOTA, reason: "limit_reached", resets_at: RESET_AT }],
-        hold_reasons: armed ? [{ ...QUOTA, reason: "quota_exhausted", wake_at: RESET_AT }] : [],
+        pause_reasons: armed ? [] : [pause],
+        hold_reasons: armed ? [hold] : [],
       };
+      if (unrelatedHold) queue.hold_reasons.push({ reason: "storage_low" });
       if (fromSnapshot) {
         const snapshot = {
           queue: { ...queue, queued: [], run_slot: "free" },
@@ -276,6 +283,72 @@ describe("одноразовое продолжение в чате", () => {
     expect(server.wakes.get(id)).toBe(2);
   });
 
+  it.each([
+    ["POST", false, 4851],
+    ["POST", true, 4852],
+    ["DELETE", false, 4853],
+    ["DELETE", true, 4854],
+  ] as const)("сохраняет ключ %s при смене формата очереди (сначала снимок: %s)", async (method, snapshotFirst, suffix) => {
+    const id = wakeConversation(suffix);
+    const store = chat(id);
+    const arm = method === "POST";
+    const request = arm ? resumeAtReset : cancelResumeAtReset;
+    const action = arm ? "auto_resume" : "cancel_resume";
+    const server = wakeServer([[id, arm ? null : 1]]);
+
+    server.observe(store, action, snapshotFirst);
+    server.replyWith("offline");
+    await expect(request(id)).rejects.toBeInstanceOf(NetworkError);
+    server.observe(store, action, !snapshotFirst, true);
+
+    expect((await request(id)).data).toBe(arm ? "armed" : "cancelled");
+    expect(server.calls[1]!.key).toBe(server.calls[0]!.key);
+  });
+
+  it.each(["POST", "DELETE"] as const)("смена состояния после пересоздания чата отделяет новый %s", async (method) => {
+    const arm = method === "POST";
+    const id = wakeConversation(arm ? 4861 : 4862);
+    const store = chat(id);
+    const request = arm ? resumeAtReset : cancelResumeAtReset;
+    const opposite = arm ? cancelResumeAtReset : resumeAtReset;
+    const action = arm ? "auto_resume" : "cancel_resume";
+    const oppositeAction = arm ? "cancel_resume" : "auto_resume";
+    const server = wakeServer([[id, arm ? null : 1]]);
+
+    server.observe(store, action);
+    server.replyWith("lose");
+    await expect(request(id)).rejects.toBeInstanceOf(NetworkError);
+    store.dispose();
+
+    const reopened = chat(id);
+    server.observe(reopened, oppositeAction, true);
+    await opposite(id);
+    server.observe(reopened, action);
+
+    expect((await request(id)).data).toBe(arm ? "armed" : "cancelled");
+    expect(server.wakes.get(id)).toBe(arm ? 3 : null);
+    expect(server.calls[2]!.key).not.toBe(server.calls[0]!.key);
+  });
+
+  it.each(["POST", "DELETE"] as const)("неизменный снимок после пересоздания чата сохраняет ключ %s", async (method) => {
+    const arm = method === "POST";
+    const id = wakeConversation(arm ? 4863 : 4864);
+    const store = chat(id);
+    const request = arm ? resumeAtReset : cancelResumeAtReset;
+    const action = arm ? "auto_resume" : "cancel_resume";
+    const server = wakeServer([[id, arm ? null : 1]]);
+
+    server.observe(store, action);
+    server.replyWith("offline");
+    await expect(request(id)).rejects.toBeInstanceOf(NetworkError);
+    store.dispose();
+
+    const reopened = chat(id);
+    server.observe(reopened, action, true, true);
+    expect((await request(id)).data).toBe(arm ? "armed" : "cancelled");
+    expect(server.calls[1]!.key).toBe(server.calls[0]!.key);
+  });
+
   it("запоздавший ответ отмены не забирает ключ повтора новой отмены", async () => {
     const id = wakeConversation(4841);
     const store = chat(id);
@@ -300,6 +373,36 @@ describe("одноразовое продолжение в чате", () => {
     expect(server.wakes.get(id)).toBeNull();
 
     expect((await cancelResumeAtReset(id)).data).toBe("cancelled");
+    expect(server.calls[3]!.key).toBe(server.calls[2]!.key);
+    expect(server.calls[2]!.key).not.toBe(server.calls[0]!.key);
+  });
+
+  it("запоздавший ответ взведения не забирает ключ повтора нового взведения", async () => {
+    const id = wakeConversation(4871);
+    const store = chat(id);
+    const server = wakeServer([[id, null]]);
+    const oldReply = Promise.withResolvers<void>();
+    server.observe(store, "auto_resume");
+    server.replyWith(oldReply.promise);
+    const old = resumeAtReset(id);
+    await Promise.resolve();
+    store.dispose();
+
+    const reopened = chat(id);
+    server.observe(reopened, "cancel_resume", true);
+    await cancelResumeAtReset(id);
+    server.observe(reopened, "auto_resume");
+    server.replyWith("lose");
+    const current = resumeAtReset(id);
+    const result = Promise.allSettled([old, current]);
+    await Promise.resolve();
+    oldReply.resolve();
+    const [oldResult, currentResult] = await result;
+    expect(oldResult?.status).toBe("fulfilled");
+    expect(currentResult).toEqual({ status: "rejected", reason: expect.any(NetworkError) });
+    expect(server.wakes.get(id)).toBe(3);
+
+    expect((await resumeAtReset(id)).data).toBe("armed");
     expect(server.calls[3]!.key).toBe(server.calls[2]!.key);
     expect(server.calls[2]!.key).not.toBe(server.calls[0]!.key);
   });
