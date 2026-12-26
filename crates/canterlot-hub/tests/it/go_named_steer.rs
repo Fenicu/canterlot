@@ -1097,7 +1097,11 @@ enum WorkerSteerOutcome {
 }
 
 async fn purge_after_authenticated_steer_outcome(outcome: WorkerSteerOutcome) -> TestResult {
-    use canterlot_proto::worker::v1::{InputDispatchDeferred, InputRejected, JournalOpened};
+    use canterlot_hub::ingest::{Ingest, IngestOutcome, JournalKind};
+    use canterlot_proto::worker::v1::{
+        CommandStored, InputDispatchDeferred, InputRejected, JournalOpened, JournalRecord,
+        JournalRecords, RecordBody,
+    };
 
     let f = Fixture::new().await?;
     let turn = reserved_second_input(&f, "worker-deferred-steer").await?;
@@ -1123,6 +1127,28 @@ async fn purge_after_authenticated_steer_outcome(outcome: WorkerSteerOutcome) ->
             .expected_running_command_id,
         turn.first_command.to_string()
     );
+    let stored = Ingest::new(f.pool.clone())
+        .apply_batch(
+            f.machine,
+            &f.credential,
+            JournalKind::Cj,
+            &JournalRecords {
+                journal_id: Uuid::now_v7().to_string(),
+                records: vec![JournalRecord {
+                    seq: 1,
+                    body: Some(RecordBody {
+                        body: Some(Body::CommandStored(CommandStored {
+                            command_id: command.command_id.clone(),
+                            dispatch_attempt: command.dispatch_attempt,
+                            machine_time_ms: 1000,
+                        })),
+                    }),
+                }],
+            },
+        )
+        .await?;
+    assert_eq!(stored, IngestOutcome::Committed { up_to_seq: 1 });
+    assert_eq!(command_delivery(&f, steer).await?.0, "stored_on_machine");
     finish_and_cover_purge_first_input(&f, &turn).await?;
     let reason = "steer_no_turn";
     let (fact, status) = match outcome {
