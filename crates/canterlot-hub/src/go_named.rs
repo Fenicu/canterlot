@@ -607,8 +607,24 @@ async fn validate_choice_for_admission_in_tx(
         GoPricing::Free => BillingEvidence::Free,
         GoPricing::Paid => BillingEvidence::Paid,
     };
+    let paid_auto_forecast = matches!(admission, ChoiceAdmission::NewTurn)
+        && choice.pricing == GoPricing::Paid
+        && !context.bypass_soft_threshold
+        && context
+            .turn
+            .as_ref()
+            .is_some_and(|turn| matches!(turn.intent, crate::go_policy::NamedPolicyIntent::Auto));
     let (thresholds, turn_cost) =
         crate::go_accounts::load_choice_admission_in_tx(&mut *conn, choice.owner_id).await?;
+    let now = if paid_auto_forecast {
+        // Пара уже закреплена вызывающим; при ожидании замка возраст замера проверяем заново.
+        go_usage::lock_poll_pair_in_tx(&mut *conn, choice.owner_id, &choice.account).await?;
+        sqlx::query_scalar("select clock_timestamp()")
+            .fetch_one(&mut *conn)
+            .await?
+    } else {
+        now
+    };
     let request = quota_lifecycle::SelectorFactsRequest {
         owner_id: choice.owner_id,
         machine_id: choice.machine_id,
@@ -622,12 +638,13 @@ async fn validate_choice_for_admission_in_tx(
         turn_cost,
         now,
     };
-    let facts = quota_lifecycle::load_selector_account_facts_in_tx(&mut *conn, &request)
-        .await
-        .map_err(|error| match error {
-            quota_lifecycle::QuotaLifecycleError::Db(error) => NamedError::Db(error),
-            _ => NamedError::Invalid("selector_facts"),
-        })?;
+    let facts =
+        quota_lifecycle::load_named_selector_facts_in_tx(&mut *conn, &request, paid_auto_forecast)
+            .await
+            .map_err(|error| match error {
+                quota_lifecycle::QuotaLifecycleError::Db(error) => NamedError::Db(error),
+                _ => NamedError::Invalid("selector_facts"),
+            })?;
     if facts.source_mode != quota_lifecycle::PairSourceMode::Named {
         return Err(NamedError::PairNotNamed);
     }
@@ -692,10 +709,7 @@ async fn validate_choice_for_admission_in_tx(
                 if !context.bypass_soft_threshold {
                     validate_paid_windows_for_new_turn(&facts.windows, thresholds)?;
                 }
-                let is_auto = context.turn.as_ref().is_some_and(|turn| {
-                    matches!(turn.intent, crate::go_policy::NamedPolicyIntent::Auto)
-                });
-                if is_auto && !context.bypass_soft_threshold {
+                if paid_auto_forecast {
                     let positive = facts
                         .headroom
                         .as_ref()

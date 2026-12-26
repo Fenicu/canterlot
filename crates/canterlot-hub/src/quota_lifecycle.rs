@@ -1937,6 +1937,7 @@ pub struct SelectorAccountFacts {
     pub reserve_active: bool,
     pub reserve_resets_at: Option<DateTime<Utc>>,
     pub workload: crate::quota_turns::TurnWorkload,
+    pub(crate) historical_paid: u64,
     pub headroom: Option<HeadroomFacts>,
     pub snapshot_age_seconds: Option<i64>,
     pub snapshot_current: bool,
@@ -2110,6 +2111,14 @@ pub async fn load_selector_account_facts_in_tx(
     conn: &mut PgConnection,
     request: &SelectorFactsRequest<'_>,
 ) -> Result<SelectorAccountFacts, QuotaLifecycleError> {
+    load_named_selector_facts_in_tx(conn, request, false).await
+}
+
+pub(crate) async fn load_named_selector_facts_in_tx(
+    conn: &mut PgConnection,
+    request: &SelectorFactsRequest<'_>,
+    include_paid_history: bool,
+) -> Result<SelectorAccountFacts, QuotaLifecycleError> {
     if request.owner_id.is_nil()
         || request.machine_id.is_nil()
         || !crate::quota_identity::valid_harness(request.harness)
@@ -2156,8 +2165,30 @@ pub async fn load_selector_account_facts_in_tx(
     .fetch_optional(&mut *conn)
     .await?;
     let (reserve_active, reserve_resets_at) = reserve.unwrap_or((false, None));
-    let workload =
-        crate::quota_turns::turn_workload_in_tx(&mut *conn, request.owner_id, request.pair).await?;
+    let (workload, historical_paid) = if include_paid_history
+        && mode == PairSourceMode::Named
+        && request.billing == go_selection::BillingEvidence::Paid
+    {
+        let snapshot = crate::quota_turns::history::historical_workload_in_tx(
+            &mut *conn,
+            request.owner_id,
+            request.pair,
+        )
+        .await?;
+        let historical_paid = snapshot.additional.iter().fold(0_u64, |total, source| {
+            total
+                .saturating_add(source.live_paid)
+                .saturating_add(source.unreflected_paid)
+                .saturating_add(source.purged_paid)
+        });
+        (snapshot.base, historical_paid)
+    } else {
+        (
+            crate::quota_turns::turn_workload_in_tx(&mut *conn, request.owner_id, request.pair)
+                .await?,
+            0,
+        )
+    };
 
     let strict_limit = request.stale_after.min(StdDuration::from_secs(5 * 60));
     let strict = current_go_snapshot_in_tx(
@@ -2254,7 +2285,13 @@ pub async fn load_selector_account_facts_in_tx(
         },
     };
     let headroom = if strict.is_ok() {
-        headroom_facts(request.thresholds, &windows, workload, request.turn_cost)
+        headroom_with_history(
+            request.thresholds,
+            &windows,
+            workload,
+            request.turn_cost,
+            historical_paid,
+        )
     } else {
         None
     };
@@ -2270,6 +2307,7 @@ pub async fn load_selector_account_facts_in_tx(
         reserve_active,
         reserve_resets_at,
         workload,
+        historical_paid,
         headroom,
         snapshot_age_seconds,
         snapshot_current,
@@ -2287,6 +2325,16 @@ pub fn headroom_facts(
     workload: crate::quota_turns::TurnWorkload,
     turn_cost: go_selection::TurnCost,
 ) -> Option<HeadroomFacts> {
+    headroom_with_history(thresholds, windows, workload, turn_cost, 0)
+}
+
+fn headroom_with_history(
+    thresholds: go_selection::EffectiveThresholds,
+    windows: &go_selection::PaidWindows,
+    workload: crate::quota_turns::TurnWorkload,
+    turn_cost: go_selection::TurnCost,
+    historical_paid: u64,
+) -> Option<HeadroomFacts> {
     let values = [
         (thresholds.five_hour, windows.five_hour.as_ref()?),
         (thresholds.weekly, windows.weekly.as_ref()?),
@@ -2303,18 +2351,25 @@ pub fn headroom_facts(
         margins[index] = threshold - reading.used_percent;
     }
     let margin = margins.iter().copied().fold(f64::INFINITY, f64::min);
-    let unobserved = workload.unobserved_paid();
-    let k = turn_cost.get();
-    let score = margin - f64::from(k) * (unobserved as f64 + 1.0);
+    let facts = go_selection::paid_score(
+        margin,
+        turn_cost,
+        go_selection::Workload {
+            active_paid: workload.active_paid,
+            awaiting_reflection_paid: workload.awaiting_reflection_paid,
+            free: workload.free,
+        },
+        historical_paid,
+    );
     Some(HeadroomFacts {
         margins,
         margin,
-        turn_cost: k,
-        active_paid: workload.active_paid,
-        awaiting_reflection_paid: workload.awaiting_reflection_paid,
-        unobserved,
-        score,
-        positive: score > 0.0,
+        turn_cost: facts.k,
+        active_paid: facts.active_paid,
+        awaiting_reflection_paid: facts.awaiting_reflection_paid,
+        unobserved: facts.unobserved,
+        score: facts.score,
+        positive: facts.score > 0.0,
     })
 }
 

@@ -207,6 +207,8 @@ pub struct AccountInput {
     pub reserve_active: bool,
     pub parallel: ParallelCapacity,
     pub workload: Workload,
+    /// Возможная платная нагрузка вне пары, используемая только в прогнозе Авто.
+    pub historical_paid: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -229,6 +231,8 @@ pub struct ScoreFacts {
     pub k: u8,
     pub active_paid: u64,
     pub awaiting_reflection_paid: u64,
+    #[serde(default)]
+    pub historical_paid: u64,
     pub unobserved: u64,
     pub score: f64,
 }
@@ -552,23 +556,30 @@ fn evaluate_paid_auto(
             margin = window_margin;
         }
     }
-    let workload = account.workload;
-    let unobserved = workload.unobserved_paid();
+    let facts = paid_score(margin, turn_cost, account.workload, account.historical_paid);
+    if !bypass_soft_threshold && facts.score <= 0.0 {
+        return Err((Refusal::ScoreNotPositive, Some(facts)));
+    }
+    Ok(facts)
+}
+
+pub(crate) fn paid_score(
+    margin: f64,
+    turn_cost: TurnCost,
+    workload: Workload,
+    historical_paid: u64,
+) -> ScoreFacts {
+    let unobserved = workload.unobserved_paid().saturating_add(historical_paid);
     let k = turn_cost.get();
-    let steps = unobserved as f64 + 1.0;
-    let score = margin - f64::from(k) * steps;
-    let facts = ScoreFacts {
+    ScoreFacts {
         margin,
         k,
         active_paid: workload.active_paid,
         awaiting_reflection_paid: workload.awaiting_reflection_paid,
+        historical_paid,
         unobserved,
-        score,
-    };
-    if !bypass_soft_threshold && score <= 0.0 {
-        return Err((Refusal::ScoreNotPositive, Some(facts)));
+        score: margin - f64::from(k) * (unobserved as f64 + 1.0),
     }
-    Ok(facts)
 }
 
 fn explicit_paid_block(account: &AccountInput, bypass_soft_threshold: bool) -> Option<Refusal> {
@@ -600,8 +611,13 @@ fn explicit_paid_block(account: &AccountInput, bypass_soft_threshold: bool) -> O
 }
 
 fn facts_reason(prefix: &str, facts: &ScoreFacts) -> String {
+    let history = if facts.historical_paid == 0 {
+        String::new()
+    } else {
+        format!(", historical_paid={}", facts.historical_paid)
+    };
     format!(
-        "{prefix}: M={}, K={}, active={}, awaiting={}, unobserved={}, score={}",
+        "{prefix}: M={}, K={}, active={}, awaiting={}{history}, unobserved={}, score={}",
         facts.margin,
         facts.k,
         facts.active_paid,
@@ -1035,6 +1051,7 @@ mod tests {
                 limit: None,
             },
             workload: Workload::default(),
+            historical_paid: 0,
         }
     }
 
@@ -1070,6 +1087,7 @@ mod tests {
             k,
             active_paid,
             awaiting_reflection_paid,
+            historical_paid: 0,
             unobserved,
             score,
         }

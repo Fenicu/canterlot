@@ -81,10 +81,6 @@ pub async fn turn_workload_in_tx(
     Ok(base_workload(row))
 }
 
-#[allow(
-    dead_code,
-    reason = "Платный автовыбор будет подключён отдельным изменением"
-)]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct HistoricalSource {
     pub(crate) account: String,
@@ -95,10 +91,6 @@ pub(crate) struct HistoricalSource {
     pub(crate) purged_paid: u64,
 }
 
-#[allow(
-    dead_code,
-    reason = "Платный автовыбор будет подключён отдельным изменением"
-)]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct WorkloadSnapshot {
     pub(crate) base: TurnWorkload,
@@ -122,10 +114,6 @@ struct SnapshotRow {
 
 /// Читает базу и возможную платную нагрузку других источников одним снимком.
 /// Доказательство независимости привязано к исходной границе назначения.
-#[allow(
-    dead_code,
-    reason = "Платный автовыбор будет подключён отдельным изменением"
-)]
 pub(crate) async fn historical_workload_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
