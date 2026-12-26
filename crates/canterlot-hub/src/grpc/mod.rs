@@ -2,6 +2,7 @@ use std::{future::Future, net::SocketAddr, pin::Pin, sync::Arc};
 
 use canterlot_proto::{
     enroll::v1::worker_enroll_server::WorkerEnrollServer,
+    go_native_input_readiness::CAPABILITY_GO_NATIVE_INPUT_READY_V1,
     limits::MAX_MESSAGE_BYTES,
     worker::v1::{
         worker_control_server::WorkerControlServer, worker_data_server::WorkerDataServer, *,
@@ -1052,6 +1053,14 @@ impl HubGrpc {
             })
             .map(|capability| (*capability).to_owned())
             .collect();
+        if go_native_execution::offers_data_incarnation(&capabilities)
+            && hello
+                .optional_capabilities
+                .iter()
+                .any(|capability| capability == CAPABILITY_GO_NATIVE_INPUT_READY_V1)
+        {
+            capabilities.push(CAPABILITY_GO_NATIVE_INPUT_READY_V1.to_owned());
+        }
         if !capabilities
             .iter()
             .any(|capability| capability == crate::session::CAPABILITY_GO_DECLARATIONS_V1)
@@ -1383,6 +1392,84 @@ mod tests {
             optional_capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
             ..Default::default()
         }
+    }
+
+    const READY: &str =
+        canterlot_proto::go_native_input_readiness::CAPABILITY_GO_NATIVE_INPUT_READY_V1;
+    const NATIVE: &str = CAPABILITY_GO_NATIVE_EXECUTION_V1;
+    const DATA: &str = CAPABILITY_DATA_INCARNATION_V1;
+
+    fn accepted_control_offer(grpc: &HubGrpc, capabilities: &[&str]) -> Vec<String> {
+        let machine = Uuid::from_u128(1);
+        let connection = Uuid::from_u128(2);
+        let hello = Hello {
+            installation_id: grpc.installation.installation_id.to_string(),
+            restore_generation: grpc.installation.restore_generation.to_string(),
+            machine_id: machine.to_string(),
+            connection_id: connection.to_string(),
+            cj_journal_id: Uuid::from_u128(3).to_string(),
+            boot_id: Uuid::from_u128(4).to_string(),
+            protocol_version: PROTOCOL_VERSION,
+            stream_kind: StreamKind::Control as i32,
+            ..offer(capabilities)
+        };
+        assert_eq!(
+            grpc.validate_hello(&hello, machine, StreamKind::Control)
+                .unwrap(),
+            connection
+        );
+        grpc.accepted_capabilities(&hello)
+    }
+
+    #[tokio::test]
+    async fn hub_accepts_explicit_native_input_readiness_once() {
+        let grpc = grpc(true);
+        for offered in [
+            &[NATIVE, DATA, READY][..],
+            &[READY, DATA, NATIVE, READY, NATIVE, DATA],
+        ] {
+            let accepted = accepted_control_offer(&grpc, offered);
+            assert!(accepted.iter().any(|cap| cap == NATIVE));
+            assert!(accepted.iter().any(|cap| cap == DATA));
+            assert_eq!(
+                accepted.iter().filter(|cap| *cap == READY).count(),
+                1,
+                "explicit readiness with negotiated native execution and data incarnation"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn hub_native_input_readiness_requires_all_offers_and_test_gate() {
+        let enabled = grpc(true);
+        for incomplete in [
+            &[READY][..],
+            &[READY, NATIVE],
+            &[READY, DATA],
+            &[
+                READY,
+                CAPABILITY_GO_EXECUTION_V1,
+                CAPABILITY_GO_NATIVE_CATALOG_V1,
+            ],
+        ] {
+            let accepted = accepted_control_offer(&enabled, incomplete);
+            assert!(
+                !accepted
+                    .iter()
+                    .any(|cap| [READY, NATIVE, DATA].contains(&cap.as_str()))
+            );
+        }
+
+        let accepted =
+            accepted_control_offer(&enabled, &[NATIVE, DATA, "go_native_input_ready_v0"]);
+        assert_eq!(accepted.len(), 2);
+        assert!(accepted.iter().any(|cap| cap == NATIVE));
+        assert!(accepted.iter().any(|cap| cap == DATA));
+
+        assert_eq!(
+            accepted_control_offer(&grpc(false), &[READY, NATIVE, DATA, CAPABILITY_EXEC_V1]),
+            [CAPABILITY_EXEC_V1]
+        );
     }
 
     #[tokio::test]
