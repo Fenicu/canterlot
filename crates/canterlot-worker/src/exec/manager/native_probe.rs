@@ -15,7 +15,7 @@ use canterlot_proto::{
         },
     },
 };
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, Weak, atomic::Ordering};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -146,7 +146,8 @@ impl NativeHubLink {
         let Some(dispatch) = self.dispatch.as_ref().filter(|dispatch| dispatch.is_live()) else {
             return;
         };
-        if !valid_control_delivery(&wrapper) {
+        if self.shared.machine_shutdown.load(Ordering::SeqCst) || !valid_control_delivery(&wrapper)
+        {
             return;
         }
         let correlation = wrapper.correlation.expect("validated correlation");
@@ -352,6 +353,7 @@ impl Actor {
             || self.released
             || self.orphaned
             || *self.shutdown.borrow()
+            || self.shared.machine_shutdown.load(Ordering::SeqCst)
             || attachment.epoch != self.attachment_epoch
             || probe.request.execution_generation != self.generation
             || attachment.last_request.as_ref() == Some(&probe.request.request_id)
@@ -409,6 +411,7 @@ impl Actor {
             || self.released
             || self.orphaned
             || *self.shutdown.borrow()
+            || self.shared.machine_shutdown.load(Ordering::SeqCst)
             || !self.native_stops_sent.is_empty()
         {
             return;
@@ -461,6 +464,7 @@ impl Actor {
             || self.orphaned
             || self.journal_closed
             || *self.shutdown.borrow()
+            || self.shared.machine_shutdown.load(Ordering::SeqCst)
             || self.link.is_none()
             || !self.native_stops_sent.is_empty()
             || attachment.epoch != self.attachment_epoch
@@ -528,10 +532,16 @@ impl Actor {
         let dispatch = original.dispatch.for_input_offer();
         let issued = command.clone();
         let authority = dispatch.clone();
+        let shared = self.shared.clone();
         if !self
             .shared
             .store
-            .call(move |slot| authority.admit_input_offer(open(slot)?, &issued, journal, pilot))
+            .call(move |slot| {
+                if shared.machine_shutdown.load(Ordering::SeqCst) {
+                    return Ok(false);
+                }
+                authority.admit_input_offer(open(slot)?, &issued, journal, pilot)
+            })
             .await?
         {
             return Ok(());
@@ -631,12 +641,14 @@ impl Actor {
         key: (Uuid, u32),
     ) -> Result<bool, ExecError> {
         let authority = dispatch.clone();
+        let shared = self.shared.clone();
         let reservation = self
             .shared
             .store
             .call(move |slot| {
                 let store = open(slot)?;
-                if !authority.permits_receipt(store, &command)
+                if shared.machine_shutdown.load(Ordering::SeqCst)
+                    || !authority.permits_receipt(store, &command)
                     || !store.native_input_owner_current(&command, journal)
                 {
                     return Ok(None);

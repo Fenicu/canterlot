@@ -2585,12 +2585,16 @@ impl Actor {
         for input in &attached.received {
             if let Ok(id) = Uuid::parse_str(&input.command_id) {
                 let key = (id, input.dispatch_attempt);
-                if matches!(input.state.as_str(), "cancelled" | "withdrawn") {
+                if self.native_binding.is_none()
+                    && matches!(input.state.as_str(), "cancelled" | "withdrawn")
+                {
                     self.handed.remove(&key);
                     self.cancelled_local.insert(key);
                 } else {
                     self.handed.insert(key);
                     if self.native_binding.is_some() {
+                        // Нативный снимок подтверждает вручение. Исход отмены или
+                        // отзыва подтверждает типизированная запись SJ.
                         self.native_received.insert(key);
                     }
                 }
@@ -3510,6 +3514,8 @@ impl Actor {
     async fn on_msg(&mut self, message: Msg) -> Result<(), ExecError> {
         match message {
             Msg::MachineShutdown { deadline, reply } => {
+                // Отзываем право загрузки сразу, не ждём её завершения перед Stop.
+                self.invalidate_input_offer(None);
                 let live = self.link.is_some() && !self.finished;
                 let sent = live
                     && self.ipc_caps.contains(IPC_CAP_SHUTDOWN_STOP)
