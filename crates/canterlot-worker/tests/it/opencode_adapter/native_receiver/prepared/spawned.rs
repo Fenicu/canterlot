@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 
 use canterlot_proto::{
     go_native_execution::{CAPABILITY_GO_NATIVE_EXECUTION_V1, valid_command},
@@ -7,7 +7,7 @@ use canterlot_proto::{
         ipc::OwnershipPhase,
         v1::{
             Command, ContentBlock, ControlDown, DeliverInput, GoNativeInput, GoNativeStart, Hello,
-            Instructions, NativeGoCommandOutcome, NativeGoCommandOutcomeKind, RunEnd,
+            Instructions, JournalRecords, NativeGoCommandOutcome, NativeGoCommandOutcomeKind, RecordBody, RunEnd,
             StartExecution, StopExecution, TextBlock, command::Kind, content_block, control_down,
             control_up, data_up, record_body::Body,
         },
@@ -17,7 +17,8 @@ use canterlot_worker::{
     session::{SessionState, Worker},
     store::WorkerStore,
 };
-use tokio::{sync::watch, time::timeout};
+use rustix::process::{Pid, PidfdFlags, pidfd_open};
+use tokio::{io::unix::AsyncFd, sync::watch, time::timeout};
 
 use crate::{
     process_guard::ProcessGuard,
@@ -26,13 +27,43 @@ use crate::{
 
 use super::*;
 
+type Records = BTreeMap<(String, u64), Option<RecordBody>>;
+
 #[derive(Default)]
 struct Journals {
-    cj: BTreeMap<u64, Body>,
-    sj: BTreeMap<u64, Body>,
+    cj: Records,
+    sj: Records,
 }
 
 impl Journals {
+    fn observe(&mut self, event: &Observed) {
+        let (batch, journal): (&JournalRecords, &mut Records) = match event {
+            Observed::Control(message) => match &message.msg {
+                Some(control_up::Msg::CjRecords(batch)) => (batch, &mut self.cj),
+                _ => return,
+            },
+            Observed::Data(message) => match &message.msg {
+                Some(data_up::Msg::SjRecords(batch)) => (batch, &mut self.sj),
+                _ => return,
+            },
+            _ => return,
+        };
+        for record in &batch.records {
+            match journal.entry((batch.journal_id.clone(), record.seq)) {
+                Entry::Vacant(slot) => {
+                    slot.insert(record.body.clone());
+                }
+                Entry::Occupied(slot) => {
+                    assert_eq!(slot.get(), &record.body, "journal replay at {:?}", slot.key());
+                }
+            }
+        }
+    }
+
+    fn session_bodies(&self) -> impl Iterator<Item = &Body> {
+        self.sj.values().filter_map(|record| record.as_ref()?.body.as_ref())
+    }
+
     async fn until<T>(
         &mut self,
         hub: &mut ProtocolHub,
@@ -42,24 +73,7 @@ impl Journals {
         timeout(WAIT, async {
             loop {
                 let event = hub.events.recv().await.expect("protocol hub closed");
-                let batch = match &event {
-                    Observed::Control(message) => match &message.msg {
-                        Some(control_up::Msg::CjRecords(batch)) => Some((&batch.records, &mut self.cj)),
-                        _ => None,
-                    },
-                    Observed::Data(message) => match &message.msg {
-                        Some(data_up::Msg::SjRecords(batch)) => Some((&batch.records, &mut self.sj)),
-                        _ => None,
-                    },
-                    _ => None,
-                };
-                if let Some((records, journal)) = batch {
-                    for record in records {
-                        if let Some(body) = record.body.as_ref().and_then(|body| body.body.as_ref()) {
-                            journal.entry(record.seq).or_insert_with(|| body.clone());
-                        }
-                    }
-                }
+                self.observe(&event);
                 if let Some(value) = matched(event, self) {
                     return value;
                 }
@@ -118,10 +132,10 @@ impl Journals {
         label: &str,
         mut matched: impl FnMut(&Body) -> Option<T>,
     ) -> T {
-        if let Some(value) = self.sj.values().find_map(&mut matched) {
+        if let Some(value) = self.session_bodies().find_map(&mut matched) {
             return value;
         }
-        self.until(hub, label, |_, journals| journals.sj.values().find_map(&mut matched))
+        self.until(hub, label, |_, journals| journals.session_bodies().find_map(&mut matched))
             .await
     }
 }
@@ -135,7 +149,8 @@ async fn send(hub: &ProtocolHub, command: &Command) {
 
 #[tokio::test]
 async fn g2_360_spawned_native_opencode_replays_once_and_stops_after_login_drift() {
-    let (bench, local, log) = fixture();
+    // Синтетические ответы --version и /api/info совпадают с пином CLI.
+    let (bench, local, log) = fixture_with_version("2.6.7");
     let pin = &local.pins[TARGET];
     let (mut hub, unused_store) = ProtocolHub::start(Behavior {
         generation: local.config.restore_generation,
@@ -233,6 +248,10 @@ async fn g2_360_spawned_native_opencode_replays_once_and_stops_after_login_drift
     assert!(bench.fake.pids().contains(&cli_pid));
     let supervisors = guard.members();
     assert_eq!(supervisors.len(), 1);
+    let supervisor_pid = Pid::from_raw(i32::try_from(supervisors[0].0).unwrap()).unwrap();
+    // Дескриптор отличает завершение этого процесса от повторного использования PID.
+    #[expect(deprecated)]
+    let supervisor_exit = AsyncFd::new(pidfd_open(supervisor_pid, PidfdFlags::empty()).unwrap()).unwrap();
 
     send(&hub, &good).await;
     journals.outcome(&mut hub, &good, &first, NativeGoCommandOutcomeKind::Admitted).await;
@@ -247,7 +266,7 @@ async fn g2_360_spawned_native_opencode_replays_once_and_stops_after_login_drift
         }
         _ => None,
     }).await;
-    assert!(journals.sj.values().any(|body| matches!(body, Body::InputAccepted(fact)
+    assert!(journals.session_bodies().any(|body| matches!(body, Body::InputAccepted(fact)
         if fact.command_id == good.command_id && fact.dispatch_attempt == good.dispatch_attempt)));
     local.assert_no_key_opens();
 
@@ -279,15 +298,30 @@ async fn g2_360_spawned_native_opencode_replays_once_and_stops_after_login_drift
     journals.sj(&mut hub, "session journal closed after Stop", |body| match body {
         Body::JournalClosed(fact) if fact.execution_id == id => {
             assert_eq!(fact.generation, stop.execution_generation);
+            assert_eq!(fact.reason, "force_stopped");
             Some(())
         }
         _ => None,
     }).await;
-    assert!(journals.sj.values().any(|body| matches!(body, Body::ExecutionState(fact)
+    assert!(journals.session_bodies().any(|body| matches!(body, Body::ExecutionState(fact)
         if fact.execution_id == id && fact.state == "stopped")));
+    // Закрытие журнала предшествует подтверждению и выходу сопровождения.
+    timeout(WAIT, supervisor_exit.readable())
+        .await
+        .expect("supervisor exited after the hub acknowledged JournalClosed")
+        .unwrap();
     shutdown.send_replace(true);
     timeout(WAIT, worker).await.unwrap().unwrap().unwrap();
-    bench.fake.wait_gone().await;
+    while let Ok(event) = hub.events.try_recv() {
+        journals.observe(&event);
+    }
+    let accepted: Vec<_> = journals.session_bodies().filter_map(|body| match body {
+        Body::InputAccepted(fact) => Some((fact.command_id.as_str(), fact.dispatch_attempt)),
+        _ => None,
+    }).collect();
+    assert_eq!(accepted, [(good.command_id.as_str(), good.dispatch_attempt)]);
+    assert_eq!(journals.session_bodies().filter(|body| matches!(body, Body::RunFinished(_))).count(), 1);
+    assert!(bench.fake.pids().is_empty());
     assert!(guard.members().is_empty());
     assert_eq!(serving(), launches);
     local.assert_no_key_opens();
