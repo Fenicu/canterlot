@@ -27,6 +27,7 @@ async fn queued_ids(f: &Fixture) -> Vec<Uuid> {
         .unwrap()
         .unwrap()
         .data
+        .queue
         .queued
         .into_iter()
         .map(|input| input.id)
