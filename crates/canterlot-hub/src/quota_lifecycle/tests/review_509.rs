@@ -116,8 +116,8 @@ async fn observe_weekly(
             percents: [10, percent, 20],
             resets: [at + Duration::hours(4), reset, at + Duration::days(20)],
             started_at: at,
-            fetched_at: at,
-            received_at: at,
+            fetched_at: at + Duration::seconds(1),
+            received_at: at + Duration::seconds(2),
         },
         wake.context.connection_id,
     )
@@ -179,7 +179,7 @@ async fn retry_wake_revocation(pool: PgPool, close: bool) -> TestResult {
     assert_eq!(wake.send(&pool, &tx).await, HandOff::Sent);
     wake.assert_frame(rx.try_recv()?);
     let high_at = Utc::now() + Duration::seconds(2);
-    let reset = high_at + Duration::days(7);
+    let reset = high_at + Duration::days(3);
     let entered = observe_weekly(&pool, &wake, 96, high_at, reset).await?;
     let turn = &wake.wake.turn;
     assert!(
@@ -207,8 +207,8 @@ async fn retry_wake_revocation(pool: PgPool, close: bool) -> TestResult {
         &pool,
         &wake,
         10,
-        high_at + Duration::seconds(2),
-        reset + Duration::days(7),
+        high_at + Duration::seconds(4),
+        reset + Duration::days(1),
     )
     .await?;
     assert!(left.left.contains(&turn.conversation), "{:?}", left.left);

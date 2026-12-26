@@ -70,12 +70,6 @@ async fn withdraw(
 async fn retry_wake_revocation(pool: PgPool, full: bool) {
     let f = Fixture::new(pool).await;
     let credential = synthetic_credential(&f).await;
-    canterlot_hub::testkit::offer_provider(&f.pool, f.seed.machine_id, "claude").await;
-    sqlx::query("update conversations set harness='claude' where id=$1")
-        .bind(f.seed.conversation_id)
-        .execute(&f.pool)
-        .await
-        .unwrap();
     let execution = live(&f).await;
     let wake = arm_wake(&f, execution).await;
     let input = fire_wake(&f, &wake).await;
