@@ -1383,6 +1383,31 @@ fn incompatible_version_alone_requires_rewarming() {
     drop(older_admission);
 }
 
+struct LifetimeWaitProbe {
+    executor: FakeWarmup,
+    marker_path: PathBuf,
+    entered: Mutex<Option<mpsc::Sender<()>>>,
+}
+
+impl WarmupExecutor for LifetimeWaitProbe {
+    fn warmup(&self, request: &WarmupRequest) -> WarmupOutcome {
+        self.executor.warmup(request)
+    }
+
+    fn cancelled(&self) -> bool {
+        // После удаления маркера первая проверка отмены происходит в ожидании lifetime-аренды.
+        // К этому моменту завершена сверка источника под замком реестра.
+        let mut entered = self.entered.lock().expect("lock lifetime wait probe");
+        if let Some(entered) = entered.take_if(|_| {
+            fs::symlink_metadata(&self.marker_path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        }) {
+            entered.send(()).expect("signal lifetime wait");
+        }
+        false
+    }
+}
+
 #[test]
 fn held_generation_blocks_changed_binary_admission_across_processes() {
     let (fixture, lease, identity, lifecycle) = lifecycle_fixture();
@@ -1436,7 +1461,12 @@ fn held_generation_blocks_changed_binary_admission_across_processes() {
         identity.version(),
         identity.database().to_path_buf(),
     );
-    let waiter_executor = Arc::new(FakeWarmup::clean());
+    let (waiting_tx, waiting_rx) = mpsc::channel();
+    let waiter_executor = Arc::new(LifetimeWaitProbe {
+        executor: FakeWarmup::clean(),
+        marker_path: marker_path.clone(),
+        entered: Mutex::new(Some(waiting_tx)),
+    });
     let executor_for_thread = waiter_executor.clone();
     let (done_tx, done_rx) = mpsc::channel();
     let waiter = std::thread::spawn(move || {
@@ -1447,15 +1477,13 @@ fn held_generation_blocks_changed_binary_admission_across_processes() {
         );
         let _ = done_tx.send(result);
     });
-    wait_for_condition(
-        || {
-            fs::symlink_metadata(&marker_path).is_err()
-                && lock_is_exclusively_held(&warmup_probe)
-                && lock_is_exclusively_held(&gate_probe)
-        },
-        "changed-binary contender did not invalidate marker and hold warmup/gate locks",
-    );
-    assert_eq!(waiter_executor.calls(), 0);
+    waiting_rx
+        .recv_timeout(CHILD_DEADLINE)
+        .expect("changed-binary contender did not reach lifetime wait");
+    assert!(!marker_path.exists());
+    assert!(lock_is_exclusively_held(&warmup_probe));
+    assert!(lock_is_exclusively_held(&gate_probe));
+    assert_eq!(waiter_executor.executor.calls(), 0);
     match done_rx.try_recv() {
         Err(mpsc::TryRecvError::Empty) => {}
         Ok(Ok(_)) => panic!("changed-binary admission succeeded while old holder was alive"),
@@ -1511,7 +1539,7 @@ fn held_generation_blocks_changed_binary_admission_across_processes() {
     };
     let admission = expect_lifecycle_ok(result, "changed-binary admission after holder exited");
     waiter.join().expect("join changed-binary admission thread");
-    assert_eq!(waiter_executor.calls(), 1);
+    assert_eq!(waiter_executor.executor.calls(), 1);
     let expected_sha = sha256_hex(replacement);
     assert_eq!(admission.marker().executable_sha256(), expected_sha);
     assert_ne!(
