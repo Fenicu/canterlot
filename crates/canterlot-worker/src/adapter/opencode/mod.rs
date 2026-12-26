@@ -5595,6 +5595,38 @@ mod tests {
         assert_eq!(compact_results(&adapter), [true]);
     }
 
+    #[test]
+    fn g2_397_delayed_failed_projection_cannot_poison_newer_overflow_state() {
+        let root = tempfile::tempdir().unwrap();
+        let mut adapter = pending_compaction(root.path());
+        let newer = Uuid::now_v7();
+        adapter.delivery.active = Some(newer);
+        adapter.on_run_ended(RunOutcome::Succeeded);
+        let failure = RunFailure::from_error(Some(&json!({
+            "type": "provider.invalid-request", "message": "prompt is too long"
+        })));
+        assert!(failure.overflow);
+        adapter.apply_compact_result(Some(Err(failure)));
+        assert_eq!(compact_results(&adapter), [false]);
+        assert!(
+            !adapter.overflowed,
+            "a late projection poisoned the newer overflow state"
+        );
+    }
+
+    #[test]
+    fn g2_397_on_time_authoritative_success_clears_previous_failure_streak() {
+        let root = tempfile::tempdir().unwrap();
+        let mut adapter = pending_compaction(root.path());
+        let failure = RunFailure::from_error(Some(&json!({
+            "type": "provider.invalid-request", "message": "Same refusal"
+        })));
+        assert!(!adapter.stuck.on_failure(&failure));
+        adapter.apply_compact_result(Some(Ok(())));
+        assert_eq!(compact_results(&adapter), [true]);
+        assert!(!adapter.stuck.on_failure(&failure));
+    }
+
     fn seen(providers: &[&str]) -> BTreeSet<(String, String)> {
         providers
             .iter()
