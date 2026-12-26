@@ -591,15 +591,17 @@ async fn resume_without_continue_keeps_refusal() {
         now + secs(10),
     )
     .await;
-    executions::set_state(
-        &pi.pool,
-        pi.execution.execution_id,
-        ExecutionState::Failed,
-        None,
-        Uuid::now_v7(),
-    )
-    .await
-    .unwrap();
+    for state in [ExecutionState::Stopping, ExecutionState::Stopped] {
+        executions::set_state(
+            &pi.pool,
+            pi.execution.execution_id,
+            state,
+            None,
+            Uuid::now_v7(),
+        )
+        .await
+        .unwrap();
+    }
     let resumed = executions::start_with_key(
         &pi.pool,
         pi.seed.owner_id,
@@ -612,10 +614,23 @@ async fn resume_without_continue_keeps_refusal() {
     )
     .await
     .unwrap();
-    let state = pi.state().await;
     assert_ne!(resumed.execution_id, pi.execution.execution_id);
+    for state in [ExecutionState::Starting, ExecutionState::Running] {
+        executions::set_state(&pi.pool, resumed.execution_id, state, None, Uuid::now_v7())
+            .await
+            .unwrap();
+    }
+    let state = pi.state().await;
     assert!(state.manual_only(), "{state:?}");
-    assert!(matches!(pi.dispatch().await, DispatchOutcome::Blocked(_)));
+    let outcome = pi.dispatch().await;
+    assert!(
+        matches!(&outcome, DispatchOutcome::Blocked(reasons) if reasons.iter().any(|reason| {
+            matches!(reason, BlockReason::Paused(pauses) if pauses.iter().any(|pause| {
+                matches!(pause, PauseReason::LimitReached { resets_at: None, .. })
+            }))
+        })),
+        "{outcome:?}"
+    );
     assert_eq!(inputs(&pi.pool, pi.id()).await, 2);
     assert_ne!(input, queued);
 }
