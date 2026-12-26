@@ -504,6 +504,8 @@ impl RpcChannel {
 
 #[cfg(test)]
 mod tests {
+    mod compact_boundary;
+
     use super::*;
     use std::io;
     use tokio::io::{AsyncWriteExt, duplex};
