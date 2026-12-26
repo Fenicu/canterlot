@@ -16,6 +16,7 @@ export function sevenDays(now: Date): string[] {
   return Array.from({ length: 7 }, (_, index) => { const day = new Date(now); day.setDate(day.getDate() - 6 + index); return localDay(day); });
 }
 type WindowKey = 'five' | 'week' | 'fable' | 'month';
+const GO_WINDOW_LABEL = { five: '5 часов', week: 'Неделя', month: 'Месяц', fable: 'Fable, неделя' };
 const WINDOW_LABEL: Record<WindowKey, string> = { five: '5 часов', week: 'неделя', fable: 'Fable, неделя', month: 'месяц' };
 
 export interface WindowRow {
@@ -41,6 +42,7 @@ export interface WindowRow {
   pct: string;
   /** Провайдер явно пометил окно как ограниченное (`rate_limited`). */
   limited: boolean;
+  known: boolean;
 }
 
 /** Сброс лимитов на полном экране: заголовок и, если срок есть, когда он сгорит. */
@@ -82,25 +84,27 @@ export function currentBlocks(
   const catalog = goMissingMachines(machines);
   let catalogAttached = false;
   return limitStrip(providers, now, cfg).rows.map(row => {
-    const attachCatalog = row.provider === 'opencode' && !catalogAttached;
+    const attachCatalog = row.provider === 'opencode' && !row.subscription && !catalogAttached;
     if (attachCatalog) catalogAttached = true;
     const meters: [WindowKey, MeterView | null][] = [['five', row.five], ['week', row.week], ['fable', row.fable], ['month', row.month]];
     const windows: WindowRow[] = meters
-      .filter((entry): entry is [WindowKey, MeterView] => Boolean(entry[1]?.known))
+      .filter((entry): entry is [WindowKey, MeterView] => entry[1] !== null && (Boolean(row.subscription) || entry[1].known))
       .map(([key, meter]) => ({
-        key, label: WINDOW_LABEL[key], fill: meter.fill,
-        value: meter.stale ? meter.text : `осталось ${meter.text}`,
+        key, label: (row.subscription ? GO_WINDOW_LABEL : WINDOW_LABEL)[key], fill: meter.fill,
+        value: !meter.known || (meter.stale && !row.subscription) ? meter.text : `осталось ${meter.text}`,
         tone: meter.tone, stale: meter.stale, pct: meter.text,
-        reset: resetPhrase(meter.reset), resetShort: meter.resetShort, resetAt: meter.resetAt,
-        resetLong: meter.resetLong ? `сброс ${meter.resetLong}` : '', forecast: meter.forecast,
-        limited: meter.limited
+        reset: row.subscription ? meter.resetLong : resetPhrase(meter.reset),
+        resetShort: row.subscription ? meter.resetLong : meter.resetShort, resetAt: meter.resetAt,
+        resetLong: row.subscription ? meter.resetLong : meter.resetLong ? `сброс ${meter.resetLong}` : '',
+        forecast: meter.forecast,
+        limited: meter.limited, known: meter.known
       }));
     const markers = [
       row.estimated ? 'оценка' : '',
       row.reserve ? 'резерв недели' : '',
       row.poll?.failure ? 'ошибка опроса' : ''
     ].filter(Boolean);
-    const lead = leadWindow(windows);
+    const lead = leadWindow(windows.filter(window => window.known));
     const started = row.poll?.startedAt ?? Number.NaN;
     const pollStale = Number.isFinite(started) && now - started > cfg.stale_after_secs * 1000;
     const unhealthy = Boolean(row.poll?.failure) || pollStale;
@@ -109,9 +113,10 @@ export function currentBlocks(
     return {
       provider: row.provider, account: row.account, key: row.key, named: row.named, label: row.label, windows, empty: windows.length === 0, markers, reserve: row.reserve, lead, tone,
       /** Все окна устарели: крупного числа нет, вместо него время последнего показания. */
-      stale: windows.length > 0 && !lead,
+      stale: windows.some(window => window.known) && !lead,
       seen: Number.isFinite(seenAt) ? `показание ${dayClock(seenAt, now)}` : '',
-      status: lead ? TONE_WORD[lead.tone] : '',
+      status: lead && !row.subscription ? TONE_WORD[lead.tone] : '',
+      subscription: row.subscription,
       /** Статус провайдера словом, когда он не в порядке. */
       providerStatus: row.status,
       /** Отдельный сбой Console API, не смешанный с поколением Go. */

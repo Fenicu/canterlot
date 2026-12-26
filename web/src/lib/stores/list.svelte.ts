@@ -9,7 +9,7 @@ import type {
 import type { ConnectionManager } from "#lib/sync/connection.js";
 import type { HubEvent } from "#lib/sync/wire.js";
 import type { BookmarkChange } from "#lib/bookmarks/model.js";
-import { limitKey, type LimitWindow, type ProviderLimits, type ProviderStatus, type WindowForecast } from "./limits";
+import { accountOf, limitKey, type LimitWindow, type ProviderLimits, type ProviderStatus, type WindowForecast } from "./limits";
 import { PlanModel, type PlanTask } from "./plan.svelte";
 
 /**
@@ -189,6 +189,7 @@ export class ListStore {
   #limitReloadQueue = new SvelteMap<string, { provider: string; account: string }>();
   #limitReloadScheduled = false;
   #limitKeyVersions = new SvelteMap<string, number>();
+  #subscriptionKeys = new Set<string>();
   #removedLimitKeys = new SvelteSet<string>();
   #providerStatusVersions = new SvelteMap<string, number>();
 
@@ -313,18 +314,22 @@ export class ListStore {
     const epoch = this.#limitsEpoch;
     const version = this.#limitKeyVersion(key);
     const statusVersion = this.#providerStatusVersions.get(provider) ?? 0;
-    let rows: ProviderLimits[];
+    let rows: ProviderLimits[] | null;
     try {
       rows = (await this.deps.reloadLimits?.(provider, account)) ?? [];
     } catch {
-      return;
+      rows = null;
     }
     if (epoch !== this.#limitsEpoch || version !== this.#limitKeyVersion(key)) return;
-    const row = rows.find((item) => limitKey(item.provider, item.account) === key);
+    const row = rows?.find((item) => item.provider === provider && accountOf(item) === account
+      && (!item.subscription || item.subscription.account === account));
+    if (!row && (rows === null || rows.length > 0)) {
+      // Ошибка или чужая пара не подтверждает прежние показания.
+      this.#markSubscriptionReload(key, "failed");
+      return;
+    }
     if (!row) {
-      // Чужая строка не меняет ни эту пару, ни статус провайдера.
       // Только пустой ответ означает, что пара больше недоступна.
-      if (rows.length > 0) return;
       const next = this.limits.filter((item) => limitKey(item.provider, item.account) !== key);
       if (next.length !== this.limits.length) this.limits = next;
       return;
@@ -339,10 +344,19 @@ export class ListStore {
     else next.push(applied);
     this.limits = next;
     this.#removedLimitKeys.delete(key);
+    if (row.subscription) this.#subscriptionKeys.add(key);
+    else this.#subscriptionKeys.delete(key);
     if (!statusChanged && row.status) {
       this.providerStatus = { ...this.providerStatus, [provider]: row.status };
     }
     this.#notifyLimitsHistory({ kind: "ready", pair: { provider, account } });
+  }
+
+  #markSubscriptionReload(key: string, subscriptionReload: "pending" | "failed"): void {
+    const index = this.limits.findIndex((item) => item.subscription && limitKey(item.provider, item.account) === key);
+    const row = this.limits[index];
+    if (!row) return;
+    this.limits = this.limits.with(index, { ...row, subscriptionReload });
   }
 
   #markDeleted(id: string): void {
@@ -392,6 +406,8 @@ export class ListStore {
     this.counts = data.counts ?? this.counts;
     this.limits = data.limits ?? [];
     this.#limitsEpoch += 1;
+    this.#limitReloadQueue.clear();
+    this.#subscriptionKeys = new Set(this.limits.flatMap((row) => row.subscription ? [limitKey(row.provider, row.account)] : []));
     this.#removedLimitKeys.clear();
     this.providerStatus = Object.fromEntries(
       this.limits.flatMap((item) => (item.status ? [[item.provider, item.status]] : [])),
@@ -502,7 +518,9 @@ export class ListStore {
     }
     if (kind === "limits_pair_invalidated" && event.kind === "limits_pair_invalidated") {
       const { provider, account } = event.payload;
-      this.#bumpLimitKey(limitKey(provider, account));
+      const key = limitKey(provider, account);
+      this.#bumpLimitKey(key);
+      this.#markSubscriptionReload(key, this.deps.reloadLimits ? "pending" : "failed");
       this.#notifyLimitsHistory({ kind: "invalidated", pair: { provider, account } });
       this.#queueLimitReload(provider, account);
       return;
@@ -515,7 +533,7 @@ export class ListStore {
       let provider = next.find((item) => limitKey(item.provider, item.account) === key);
       // Числовая проекция не должна перетирать известную прямую пару: статус окна,
       // возраст хаба и сбой обновляет только авторитетное перечитывание пары.
-      if (provider?.direct) return;
+      if (provider?.direct || this.#subscriptionKeys.has(key)) return;
       if (!provider) {
         provider = {
           provider: payload.provider,
@@ -581,6 +599,9 @@ export class ListStore {
       const offered = accounts ? new SvelteSet(accounts.map((pair) => limitKey(pair.provider, pair.account))) : null;
       const accepts = ({ provider, account }: { provider: string; account?: string | null }) =>
         offered ? offered.has(limitKey(provider, account)) : providers.includes(provider);
+      for (const [key, pair] of this.#limitReloadQueue) {
+        if (!accepts(pair)) this.#limitReloadQueue.delete(key);
+      }
       if (offered) {
         const known = new SvelteSet([
           ...this.limits.map((item) => limitKey(item.provider, item.account)),

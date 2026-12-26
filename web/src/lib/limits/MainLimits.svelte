@@ -38,6 +38,8 @@
     now,
     machines
   }));
+  const named = $derived(view.main.filter((pair) => pair.subscription));
+  const legacy = $derived(view.main.filter((pair) => !pair.subscription));
   const kind = $derived(limitDisplay.display.view);
   const sheetPairs = $derived(open === 'all' ? view.pairs : view.pairs.filter((pair) => pair.key === open));
   const sheetWarnings = $derived(
@@ -61,12 +63,15 @@
   {#if view.warnings.length}
     <LimitsWarnings warnings={view.warnings} onopen={() => show('all')} />
   {/if}
+  {#if kind !== 'cards' && named.length}
+    <LimitsCards pairs={named} orphans={[]} onopen={show} />
+  {/if}
   {#if kind === 'line'}
-    {#if view.summary}<LimitsLine pairs={view.main} summary={view.summary} onopen={() => show('all')} />{/if}
+    {#if view.summary}<LimitsLine pairs={legacy} summary={view.summary} onopen={() => show('all')} />{/if}
   {:else if kind === 'cards'}
     {#if view.main.length || view.orphanNotes.length}<LimitsCards pairs={view.main} orphans={view.orphanNotes.slice(0, 1)} onopen={show} />{/if}
-  {:else if view.main.length || view.note || view.warnings.length}
-    <LimitsIcons pairs={view.main} note={view.note} onopen={show} />
+  {:else if legacy.length || view.note || view.warnings.length}
+    <LimitsIcons pairs={legacy} note={view.note} onopen={show} />
   {/if}
   {#if open && Sheet && (sheetPairs.length || sheetWarnings.length)}
     <Sheet pairs={sheetPairs} warnings={sheetWarnings} single={open !== 'all'} updated={view.updated} updatedAt={view.updatedAt} onclose={() => { open = ''; }} />

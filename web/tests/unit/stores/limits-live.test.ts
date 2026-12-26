@@ -1,8 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { ListStore } from "#lib/stores/list.svelte.js";
-import type { components } from "#lib/api/generated/openapi.js";
 import { currentBlocks } from "#lib/screens/limits/model.js";
-import { DEFAULT_LIMIT_THRESHOLDS, limitKey, type ProviderLimits } from "#lib/stores/limits.js";
+import { DEFAULT_LIMIT_THRESHOLDS, limitKey, type GoSubscriptionReading, type ProviderLimits } from "#lib/stores/limits.js";
 import type { HubEvent } from "#lib/sync/wire.js";
 import type { ConnectionManager } from "#lib/sync/connection.js";
 
@@ -363,14 +362,14 @@ describe("limits pair invalidation refreshes authoritative read", () => {
 
 describe("subscription invalidation", () => {
   function named(account: string, remaining_percent: number): ProviderLimits {
-    const subscription: components["schemas"]["GoSubscriptionReading"] = {
+    const subscription: GoSubscriptionReading = {
       account, observed_at: AT, age_seconds: 60, source_available: true, harnesses: ["pi"],
       five_hour: null, monthly: null, weekly: { remaining_percent, status: "ok",
         resets_at: "2026-11-25T10:00:00.000Z", historical: false },
       last_failure: null, last_failure_at: null, last_good_retained: false,
     };
     const limits = row(account, { direct: undefined });
-    return { ...limits, ...{ subscription } };
+    return { ...limits, subscription };
   }
 
   it("ignores numeric events for a subscription without a direct compatibility view", () => {
@@ -396,9 +395,11 @@ describe("subscription invalidation", () => {
     list.applier.applyEvents([invalidated("opencode", "go-pi", "2")]);
     expect(weekly("go-pi"), "unconfirmed subscription window").toBe("нет данных");
     expect(weekly("go-other")).toBe("осталось 61%");
+    expect(list.limits[0]!.subscriptionReload).toBe("pending");
     await flushMicrotasks();
     rejectRead(new Error("offline"));
     await flushMicrotasks();
+    expect(list.limits[0]!.subscriptionReload).toBe("failed");
     expect(weekly("go-pi")).toBe("нет данных");
     list.applier.applyEvents([invalidated("opencode", "go-pi", "3")]);
     await flushMicrotasks();
@@ -407,5 +408,45 @@ describe("subscription invalidation", () => {
     list.applier.applyEvents([invalidated("opencode", "go-pi", "4")]);
     await flushMicrotasks();
     expect(weekly("go-pi")).toBe("осталось 45%");
+    expect(list.limits[0]!.subscriptionReload).toBeUndefined();
+  });
+
+  it("discards queued and in-flight reads from before a subscription snapshot", async () => {
+    let release!: (rows: ProviderLimits[]) => void;
+    const pending = new Promise<ProviderLimits[]>((resolve) => { release = resolve; });
+    const reload = vi.fn().mockReturnValueOnce(pending);
+    const list = store([named("go-pi", 80)], reload);
+    list.applier.applyEvents([invalidated("opencode", "go-pi", "2")]);
+    await flushMicrotasks();
+    list.applier.applyEvents([invalidated("opencode", "go-pi", "3")]);
+    list.applier.applySnapshot({
+      items: [], groups: [], counts: {}, limits: [named("go-pi", 25)], presets: [], truncated: false,
+    }, "4");
+    release([named("go-pi", 90)]);
+    await flushMicrotasks();
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(list.limits[0]!.subscription?.weekly?.remaining_percent).toBe(25);
+    expect(list.limits[0]!.subscriptionReload).toBeUndefined();
+  });
+
+  it("does not revive a removed subscription before a new authoritative read", async () => {
+    const reload = vi.fn().mockResolvedValue([named("go-pi", 35)]);
+    const list = store([named("go-pi", 80)], reload);
+    list.applier.applyEvents([
+      invalidated("opencode", "go-pi", "2"),
+      { event: ev("limits_providers_changed", { providers: [], accounts: [] }, "3"), overlap: false },
+      legacyWeekly("opencode", "go-pi", 100, NOW_AT, "4"),
+    ]);
+    await flushMicrotasks();
+    expect(reload).not.toHaveBeenCalled();
+    expect(list.limits).toEqual([]);
+    list.applier.applyEvents([{
+      event: ev("limits_providers_changed", {
+        providers: ["opencode"], accounts: [{ provider: "opencode", account: "go-pi" }],
+      }, "5"),
+      overlap: false,
+    }]);
+    await flushMicrotasks();
+    expect(list.limits[0]!.subscription?.weekly?.remaining_percent).toBe(35);
   });
 });

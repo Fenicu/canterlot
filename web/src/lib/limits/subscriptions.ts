@@ -25,6 +25,7 @@ import { fmt } from '#lib/format/ru.js';
 import type { LimitDisplay, Subscription, WindowId } from './api.js';
 import { orderedSubscriptions } from './display.js';
 import { directPollStale, directPollView, type PairPoll } from './direct.js';
+import { goSubscription, type GoSubscriptionView } from './goSubscription.js';
 import { displayName, subscriptionPlan } from './names.js';
 import {
   catalogWarnings,
@@ -112,6 +113,7 @@ export interface Pair {
   updatedAt: number;
   /** Прямой опрос OpenCode Go; `null` у прежнего канала и без именованных профилей. */
   poll: PairPoll | null;
+  subscription?: GoSubscriptionView | null;
 }
 
 export interface Summary {
@@ -152,7 +154,8 @@ const urgency = (a: Note, b: Note) => NOTE_RANK[a.kind] - NOTE_RANK[b.kind] || a
 function windowViews(subscription: Subscription, row: ProviderLimits | null, now: number, cfg: LimitThresholds): WindowView[] {
   const view = row ? limitView(row, now, cfg) : null;
   return WINDOW_IDS.flatMap((id) => {
-    const listed = subscription.windows.includes(id);
+    if (row?.subscription && id === 'weekly_fable') return [];
+    const listed = Boolean(row?.subscription) || subscription.windows.includes(id);
     const seen = view?.[METER[id]] ?? null;
     if (!listed && !seen?.known) return [];
     const meter: MeterView = seen ?? {
@@ -209,7 +212,7 @@ function notesOf(pair: Pair, row: ProviderLimits | null, input: OverviewInput): 
     const raw = row?.[item.id]?.forecast?.exhausts_at;
     notes.push(note('forecast', forecast.text, item.tone === 'danger' ? 'danger' : 'warning', raw ? Date.parse(raw) : now));
   }
-  if (!row) return notes.sort(urgency);
+  if (!row || pair.subscription) return notes.sort(urgency);
   if (display.notes.login.enabled) {
     for (const login of logins(row)) {
       if (login.at - now > display.notes.login.days * DAY_MS) continue;
@@ -308,13 +311,15 @@ export function buildOverview(input: OverviewInput): Overview {
       const key = limitKey(subscription.id, row?.account);
       const account = accountOf(row ?? {});
       const suffix = multi.has(subscription.id) ? ` · ${account}` : '';
-      const name = `${displayName(subscription, display.names, row?.plan)}${suffix}`;
+      const reading = row ? goSubscription(row, now) : null;
+      const name = reading?.label ?? `${displayName(subscription, display.names, row?.plan)}${suffix}`;
       const windows = windowViews(subscription, row, now, thresholds);
       const tight = tightest(windows);
       const seen = windows.map((item) => item.meter.observedAt).filter((stamp) => Number.isFinite(stamp));
-      const updatedAt = seen.length ? Math.max(...seen) : 0;
+      const observedAt = reading?.observed ? Date.parse(row?.subscription?.observed_at ?? '') : 0;
+      const updatedAt = observedAt || (seen.length ? Math.max(...seen) : 0);
       if (row) rowOf.set(key, row);
-      const attachCatalog = subscription.id === 'opencode' && !catalogAttached;
+      const attachCatalog = subscription.id === 'opencode' && !reading && !catalogAttached;
       if (attachCatalog) catalogAttached = true;
       return {
         key,
@@ -328,18 +333,19 @@ export function buildOverview(input: OverviewInput): Overview {
         stale: tight === null && windows.some((item) => item.state === 'stale'),
         tight,
         tone: tight?.tone ?? 'normal',
-        reserve: row?.weekly_reserve_active ?? false,
-        estimated: row?.data_confidence === 'estimated',
+        reserve: !reading && (row?.weekly_reserve_active ?? false),
+        estimated: !reading && row?.data_confidence === 'estimated',
         status: statusBadge(subscription.id, row?.status),
         consoleStatus: subscription.id === 'opencode' ? consoleBadge(row?.status) : null,
         catalogWarnings: attachCatalog ? missingMachines : [],
         notes: [],
-        credentials: row ? accountCredentialLines(row, name, now) : [],
-        credits: row ? accountCreditEntries(row) : [],
+        credentials: row && !reading ? accountCredentialLines(row, name, now) : [],
+        credits: row && !reading ? accountCreditEntries(row) : [],
         payment: null,
         updated: updatedAt ? `обновлено ${dayClock(updatedAt, now)}` : '',
         updatedAt,
-        poll: directPollView(row?.direct, now)
+        poll: reading ? null : directPollView(row?.direct, now),
+        subscription: reading
       };
     });
     for (const pair of built) {
@@ -347,7 +353,7 @@ export function buildOverview(input: OverviewInput): Overview {
       pair.notes = notesOf(pair, row, input);
       for (const warning of pairWarnings(pair, row, input)) addWarning(warning);
       addWarning(consoleWarning(pair.id, statusLabel, row?.status));
-      if ((pair.poll?.failure || pair.stale
+      if ((pair.poll?.failure || pair.subscription?.failure || pair.stale
         || directPollStale(pair.poll, now, thresholds.stale_after_secs * 1000)) && pair.tone === 'normal') {
         pair.tone = 'warning';
       }
@@ -370,17 +376,17 @@ export function buildOverview(input: OverviewInput): Overview {
   for (const warning of catalog) addWarning(warning);
 
   const open = pairs.filter((pair) => !pair.hidden);
-  const main = open.filter((pair) => pair.hasData);
+  const main = open.filter((pair) => pair.hasData || pair.subscription);
   const notes = open.flatMap((pair) => pair.notes).sort(urgency);
   const shown = new Set(main.map((pair) => pair.id));
-  const note = notes[0] ?? null;
+  const note = notes.find((item) => !rowOf.get(item.key)?.subscription) ?? null;
   const updatedAt = Math.max(0, ...pairs.map((pair) => pair.updatedAt));
   return {
     pairs,
     main,
     note,
     orphanNotes: notes.filter((item) => !shown.has(item.subscription)),
-    summary: summaryOf(main, note),
+    summary: summaryOf(main.filter((pair) => !pair.subscription), note),
     warnings,
     updated: updatedAt ? `обновлено ${dayClock(updatedAt, now)}` : '',
     updatedAt
@@ -389,6 +395,7 @@ export function buildOverview(input: OverviewInput): Overview {
 
 /** Два окна карточки: первые по порядку, самое тесное среди них всегда. */
 export function cardWindows(pair: Pair): WindowView[] {
+  if (pair.subscription) return pair.windows;
   const present = pair.windows.filter((item) => item.state === 'live' || item.state === 'stale');
   const picked = present.slice(0, 2);
   if (pair.tight && !picked.some((item) => item.id === pair.tight!.id)) picked.splice(picked.length - 1, 1, pair.tight);
