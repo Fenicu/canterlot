@@ -6197,7 +6197,7 @@ async fn assert_manual_stop(pool: &PgPool, id: Uuid) {
     );
     let protected: bool = sqlx::query_scalar("select exists(select 1 from go_pi_manual_pauses
         where conversation_id=$1 and account='owner' and window_kind='five_hour' and model='')
-        and not (select resume_pending from conversations where id=$1)
+        and (select not resume_pending and reserve_override_until is null from conversations where id=$1)
         and not exists(select 1 from scheduled_jobs where conversation_id=$1 and kind='wake' and state='pending')
         and not exists(select 1 from quota_reserve_grants where conversation_id=$1)
         and (select count(*) from inputs where conversation_id=$1)=1").bind(id).fetch_one(pool).await.unwrap();
@@ -6266,7 +6266,7 @@ async fn pi_manual_stop_blocks_weekly_spend_until_continue(pool: PgPool) -> Test
         Uuid::now_v7(),
     )
     .await;
-    tx.rollback().await?;
+    tx.commit().await?;
     assert!(
         blocked.state == crunch::ReserveHoldState::NotHeld
             && blocked.proof.is_none()
