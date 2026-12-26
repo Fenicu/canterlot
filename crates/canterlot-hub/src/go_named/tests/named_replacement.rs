@@ -87,6 +87,7 @@ impl Scenario {
                 .collect(),
         };
         let mut tx = crate::db::begin(&self.pool).await?;
+        crate::conversations::lock_owner(&mut tx, self.owner).await?;
         let outcome = go_declarations::apply_report_declarations_in_tx(
             &mut tx,
             self.owner,
@@ -227,23 +228,28 @@ impl Scenario {
         Ok(())
     }
 
-    async fn enable(&self, account: &str) -> TestResult {
+    async fn save_rights(
+        &self,
+        account: &str,
+        enabled: bool,
+        base_revision: i64,
+    ) -> Result<go_sources::GoAccountPermissionsView, go_sources::GoSourcesError> {
         let mut tx = crate::db::begin(&self.pool).await?;
-        go_sources::save_permissions_in_tx(
+        let saved = go_sources::save_permissions_in_tx(
             &mut tx,
             self.owner,
             account,
             &GoAccountPermissionsBody {
-                auto_enabled: true,
-                delegates_allowed: true,
-                base_revision: 0,
+                auto_enabled: enabled,
+                delegates_allowed: enabled,
+                base_revision,
             },
             Utc::now(),
             Uuid::now_v7(),
         )
         .await?;
         tx.commit().await?;
-        Ok(())
+        Ok(saved)
     }
 
     async fn choice(
@@ -283,6 +289,19 @@ impl Scenario {
         actor: Actor,
         intent: AccountIntent,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.submit_with_policy(machine, source, actor, intent, false)
+            .await?;
+        Ok(())
+    }
+
+    async fn submit_with_policy(
+        &self,
+        machine: Uuid,
+        source: Source,
+        actor: Actor,
+        intent: AccountIntent,
+        commit: bool,
+    ) -> Result<SubmittedInput, Box<dyn std::error::Error + Send + Sync>> {
         let choice = self.choice(machine, source).await?;
         let conversation = testkit::seed_conversation(&self.pool, self.owner, machine).await;
         open_code_chat(&self.pool, conversation).await?;
@@ -323,9 +342,13 @@ impl Scenario {
             .await
         }
         .await;
-        tx.rollback().await?;
-        result?;
-        Ok(())
+        let submitted = result?;
+        if commit {
+            tx.commit().await?;
+        } else {
+            tx.rollback().await?;
+        }
+        Ok(submitted)
     }
 
     async fn assert_workload(&self, source: Source, paid: u64) -> TestResult {
@@ -424,7 +447,7 @@ async fn scenario() -> Result<Scenario, Box<dyn std::error::Error + Send + Sync>
     for (machine, source) in [(scenario.primary, ORIGINAL), (other, scenario.independent)] {
         scenario.poll(machine, source, 1, 87).await?;
         scenario.confirm(machine, source.account).await?;
-        scenario.enable(source.account).await?;
+        scenario.save_rights(source.account, true, 0).await?;
     }
     // Запас 8 покрывает один ход (K=5), но не два.
     scenario
@@ -561,5 +584,139 @@ async fn replacement_under_same_label_requires_fresh_delegate_and_auto_rights() 
     s.submit_probe(s.other, s.independent, DELEGATE, AccountIntent::Auto)
         .await?;
     assert_eq!(s.archive().await?, [(ACCOUNT.into(), Some(PROFILE), 1)]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn replacement_and_return_retire_old_rights_and_pending_input() -> TestResult {
+    let s = scenario().await?;
+    let old = s
+        .submit_with_policy(s.primary, ORIGINAL, DELEGATE, explicit(ORIGINAL), true)
+        .await?;
+    let requester = testkit::seed_conversation(&s.pool, s.owner, s.primary).await;
+    let choice = s.choice(s.primary, ORIGINAL).await?;
+    let mut tx = crate::db::begin(&s.pool).await?;
+    let approval = crate::go_policy::request_explicit_approval_in_tx(
+        &mut tx,
+        s.owner,
+        &crate::go_policy::ExplicitApprovalRequest {
+            requester_conversation_id: requester,
+            target_conversation_id: None,
+            operation_key: "before-profile-replacement".into(),
+        },
+        &choice,
+        s.time(9),
+    )
+    .await?;
+    let pin =
+        crate::go_policy::stamp_pinned_permission_in_tx(&mut tx, s.owner, ACCOUNT, true, true)
+            .await?;
+    tx.commit().await?;
+
+    let replacement = Source::fresh(ACCOUNT);
+    s.report(s.primary, &[ACCOUNT], &[replacement], 10).await?;
+    s.poll(s.primary, replacement, 11, 84).await?;
+    let rights = crate::go_policy::load_account_permissions_in_tx(
+        &mut *s.pool.acquire().await?,
+        s.owner,
+        ACCOUNT,
+    )
+    .await?;
+    assert_eq!(
+        (
+            rights.auto_enabled,
+            rights.delegates_allowed,
+            rights.revision
+        ),
+        (false, false, 2)
+    );
+    assert!(matches!(
+        s.save_rights(ACCOUNT, true, 1).await,
+        Err(go_sources::GoSourcesError::RevisionConflict(2))
+    ));
+    let replacement_rights = s.save_rights(ACCOUNT, true, 2).await?;
+    assert_eq!(replacement_rights.revision, 3);
+    s.submit_probe(s.primary, replacement, DELEGATE, AccountIntent::Auto)
+        .await?;
+    s.report(s.primary, &[ACCOUNT], &[], 19).await?;
+    s.report(s.primary, &[], &[ORIGINAL], 20).await?;
+    s.poll(s.primary, ORIGINAL, 21, 84).await?;
+    assert!(matches!(
+        s.save_rights(ACCOUNT, true, 3).await,
+        Err(go_sources::GoSourcesError::RevisionConflict(4))
+    ));
+    assert!(is_denied(
+        s.submit_probe(s.primary, ORIGINAL, DELEGATE, explicit(ORIGINAL))
+            .await,
+        |error| matches!(error, NamedError::PolicyDenied("delegates_disabled"))
+    ));
+    s.save_rights(ACCOUNT, true, 4).await?;
+    s.submit_probe(s.primary, ORIGINAL, DELEGATE, AccountIntent::Auto)
+        .await?;
+    let delivery: String = sqlx::query_scalar("select delivery_state from commands where id=$1")
+        .bind(old.command_id)
+        .fetch_one(&s.pool)
+        .await?;
+    assert_eq!(delivery, "completed");
+    let mut tx = crate::db::begin(&s.pool).await?;
+    assert!(
+        !crate::go_policy::verify_pinned_permission_in_tx(&mut tx, s.owner, ACCOUNT, &pin,).await?
+    );
+    assert!(matches!(
+        crate::go_policy::decide_explicit_approval_in_tx(
+            &mut tx,
+            s.owner,
+            approval.approval_id,
+            true,
+            s.time(24),
+        )
+        .await,
+        Err(crate::go_policy::GoPolicyError::ApprovalConflict(_))
+    ));
+    tx.rollback().await?;
+    assert_eq!(s.archive().await?, [(ACCOUNT.into(), Some(PROFILE), 1)]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn absence_and_same_profile_reconnect_preserve_approved_rights() -> TestResult {
+    let s = scenario().await?;
+    s.report(s.primary, &[ACCOUNT], &[], 10).await?;
+    s.snapshot_reject(ORIGINAL, SnapshotReject::SourceMissing)
+        .await?;
+    s.report(s.primary, &[], &[ORIGINAL], 11).await?;
+    s.poll(s.primary, ORIGINAL, 12, 84).await?;
+    s.submit_probe(s.primary, ORIGINAL, DELEGATE, AccountIntent::Auto)
+        .await?;
+    let disabled = s.save_rights(ACCOUNT, false, 1).await?;
+    assert_eq!(disabled.revision, 2);
+    assert!(is_denied(
+        s.submit_probe(s.primary, ORIGINAL, DELEGATE, explicit(ORIGINAL))
+            .await,
+        |error| matches!(error, NamedError::PolicyDenied("delegates_disabled"))
+    ));
+    s.submit_probe(s.primary, ORIGINAL, Actor::Owner, explicit(ORIGINAL))
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn rights_given_to_unpolled_replacement_do_not_survive_its_disappearance() -> TestResult {
+    let s = scenario().await?;
+    let replacement = Source::fresh(ACCOUNT);
+    s.report(s.primary, &[ACCOUNT], &[replacement], 10).await?;
+    s.save_rights(ACCOUNT, true, 2).await?;
+    s.report(s.primary, &[ACCOUNT], &[], 11).await?;
+    s.report(s.primary, &[], &[ORIGINAL], 12).await?;
+    s.poll(s.primary, ORIGINAL, 13, 84).await?;
+    assert!(matches!(
+        s.save_rights(ACCOUNT, true, 3).await,
+        Err(go_sources::GoSourcesError::RevisionConflict(4))
+    ));
+    assert!(is_denied(
+        s.submit_probe(s.primary, ORIGINAL, Actor::Owner, AccountIntent::Auto)
+            .await,
+        |error| matches!(error, NamedError::PolicyDenied("auto_disabled"))
+    ));
     Ok(())
 }
