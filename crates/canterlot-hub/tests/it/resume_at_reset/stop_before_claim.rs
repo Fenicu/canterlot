@@ -315,20 +315,23 @@ async fn stop_before_wake_prevents_creating_an_input() {
 }
 
 #[tokio::test]
-async fn independent_owner_input_with_wake_prefix_can_claim_after_interrupt() {
+async fn owner_cannot_submit_wake_key_and_normal_input_can_claim_after_interrupt() {
     let pool = canterlot_hub::testkit::db().await;
     let f = Fixture::new(pool).await;
     live(&f).await;
-    let key = "wake:00000000-0000-0000-0000-000000000000";
-    let submitted: SubmittedInput = post(
+    let body = json!({"content":[{"type":"text","text":"Новый ввод владельца"}]});
+    let rejected = post(
         &f,
         "/inputs",
-        key,
-        Some(json!({"content":[{"type":"text","text":"Новый ввод владельца"}]})),
-        201,
+        "wake:00000000-0000-0000-0000-000000000000",
+        Some(body.clone()),
+        400,
     )
-    .await
-    .json();
+    .await;
+    assert_eq!(rejected.json::<Value>()["error"]["code"], "invalid_request");
+
+    let key = "independent-owner-input";
+    let submitted: SubmittedInput = post(&f, "/inputs", key, Some(body), 201).await.json();
     let input = input_status(&f, submitted.input_id).await;
     assert_eq!(input.idempotency_key, key);
     assert_eq!(input.origin, None);
