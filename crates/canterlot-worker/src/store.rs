@@ -3552,6 +3552,67 @@ impl WorkerStore {
             .is_some_and(|generations| generations.contains(&generation.to_string()))
     }
 
+    pub(crate) fn stop_unowned_native_start(
+        &mut self,
+        execution: Uuid,
+        command: &Command,
+    ) -> Result<Option<Vec<(u64, canterlot_proto::worker::v1::ExecutionState)>>, StoreError> {
+        use canterlot_proto::worker::v1::ExecutionState;
+
+        if self.ownership.get(execution).is_some() {
+            return Ok(None);
+        }
+        let generation = command.execution_generation.to_string();
+        let mut starts = self
+            .index
+            .values()
+            .filter(|entry| {
+                !entry.terminal
+                    && matches!(&entry.identity, Some(ReceiptIdentity::Native(assignment))
+                if assignment.kind == NativeCommandKind::Start
+                    && assignment.execution_id == command.execution_id)
+            })
+            .peekable();
+        let cancelled = self.native_start_cancelled(execution, command.execution_generation);
+        if !cancelled && starts.peek().is_none() {
+            return Ok(None);
+        }
+        if self
+            .inbox_command(&command.command_id, command.dispatch_attempt)?
+            .as_ref()
+            != Some(command)
+        {
+            return Ok(Some(Vec::new()));
+        }
+        let matching: Vec<_> = starts
+            .filter(|entry| {
+                matches!(&entry.identity, Some(ReceiptIdentity::Native(assignment))
+                if assignment.execution_generation == generation)
+            })
+            .map(|entry| (entry.command_id.clone(), entry.attempt))
+            .collect();
+
+        let mut states = Vec::new();
+        if !matching.is_empty() && !cancelled {
+            let state = ExecutionState {
+                execution_id: command.execution_id.clone(),
+                generation: command.execution_generation,
+                state: "stopped".into(),
+                outcome: "start_cancelled".into(),
+                ..Default::default()
+            };
+            // Факт сохраняет запрет запуска до погашения квитанций. После
+            // обрыва ожидающая остановка завершит погашение без нового факта.
+            let seq = self.append_cj_fact(record_body::Body::ExecutionState(state.clone()))?;
+            states.push((seq, state));
+        }
+        for (command_id, attempt) in matching {
+            self.mark_terminal(&command_id, attempt)?;
+        }
+        self.mark_terminal(&command.command_id, command.dispatch_attempt)?;
+        Ok(Some(states))
+    }
+
     pub(crate) fn pending_start_stops(
         &self,
         command: &Command,

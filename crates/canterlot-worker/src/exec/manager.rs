@@ -376,12 +376,13 @@ pub(super) fn spawn_actor(shared: &Arc<Shared>, id: Uuid, start: Start) {
         .get(&id)
         .map_or(0, |info| info.generation);
     let (sender, receiver) = mpsc::unbounded_channel();
+    let mut actor = Actor::new(shared.clone(), id, generation, receiver);
+    actor.registration = Some(sender.downgrade());
     shared
         .actors
         .lock()
         .expect("actors lock")
         .insert(id, sender);
-    let actor = Actor::new(shared.clone(), id, generation, receiver);
     let task = tokio::spawn(actor.run(start));
     shared.track_task(task);
 }
@@ -1707,6 +1708,19 @@ pub(super) async fn answer_without_execution(
         return answer_native_start_without_actor(shared, command).await;
     }
     let id = Uuid::parse_str(&command.execution_id).ok();
+    if let Some(id) = id
+        && matches!(command.kind, Some(Kind::StopExecution(_)))
+    {
+        let stop = command.clone();
+        let states = shared
+            .store
+            .call(move |slot| Ok(open(slot)?.stop_unowned_native_start(id, &stop)?))
+            .await?;
+        if let Some(states) = states {
+            shared.remember_cj_states(states);
+            return Ok(());
+        }
+    }
     let known = match id {
         Some(id) => known_generation(shared, id).await?,
         None => None,
@@ -2016,6 +2030,8 @@ pub(super) struct Actor {
     native_fetch_dispatch: HashMap<(Uuid, u32), super::NativeDispatch>,
     native_received: HashSet<(Uuid, u32)>,
     native_unwritten: HashSet<(Uuid, u32)>,
+    registration: Option<mpsc::WeakUnboundedSender<Msg>>,
+    retry_unprepared_native: bool,
     native_start_aborted: bool,
     native_stops_sent: HashSet<(Uuid, u32)>,
 }
@@ -2077,6 +2093,8 @@ impl Actor {
             native_fetch_dispatch: HashMap::new(),
             native_received: HashSet::new(),
             native_unwritten: HashSet::new(),
+            registration: None,
+            retry_unprepared_native: false,
             native_start_aborted: false,
             native_stops_sent: HashSet::new(),
         }
@@ -2090,6 +2108,12 @@ impl Actor {
         }
         if let Err(error) = &result {
             tracing::warn!(execution_id = %self.id, error_kind = ?std::mem::discriminant(error), "execution actor stopped");
+        }
+        if self.retry_unprepared_native {
+            if let Err(error) = self.retry_unprepared_start().await {
+                tracing::warn!(execution_id = %self.id, error = %error, "could not retry unprepared native start");
+            }
+            return;
         }
         let id = self.id;
         if result.is_err()
@@ -2140,6 +2164,71 @@ impl Actor {
         if self.orphaned || self.released {
             self.retire_commands().await;
         }
+    }
+
+    async fn retry_unprepared_start(&mut self) -> Result<(), ExecError> {
+        let _route = self.shared.route_lock.lock().await;
+        self.rx.close();
+        // Закрытый приёмник принадлежит старому актору. Если регистрация
+        // уже сменилась, сохраняем и нового актора, и его снимок.
+        {
+            let mut actors = self.shared.actors.lock().expect("actors lock");
+            if actors.get(&self.id).is_none_or(|sender| {
+                self.registration
+                    .as_ref()
+                    .and_then(mpsc::WeakUnboundedSender::upgrade)
+                    .is_some_and(|registration| sender.same_channel(&registration))
+            }) {
+                actors.remove(&self.id);
+                let mut infos = self.shared.infos.lock().expect("infos lock");
+                if infos.get(&self.id).is_some_and(|info| {
+                    info.generation == self.generation && info.state == "starting" && !info.attached
+                }) {
+                    infos.remove(&self.id);
+                }
+            }
+        }
+        if *self.shutdown.borrow() {
+            return Ok(());
+        }
+        // Пока старый актор выходил, маршрут мог уже записать новую выдачу
+        // или Stop и поставить их в его очередь. Источник истины — inbox.
+        let execution = self.id.to_string();
+        let commands = self
+            .shared
+            .store
+            .call(move |slot| {
+                Ok(open(slot)?
+                    .stored_commands()?
+                    .into_iter()
+                    .filter(|command| command.execution_id == execution)
+                    .collect::<Vec<_>>())
+            })
+            .await?;
+        for stop in commands
+            .iter()
+            .filter(|command| matches!(command.kind, Some(Kind::StopExecution(_))))
+        {
+            let actor = self
+                .shared
+                .actors
+                .lock()
+                .expect("actors lock")
+                .get(&self.id)
+                .cloned();
+            if actor.is_none_or(|sender| sender.send(Msg::Command(stop.clone())).is_err()) {
+                answer_without_execution(&self.shared, stop).await?;
+            }
+        }
+        for command in commands {
+            if canterlot_proto::go_native_execution::is_native_command(&command)
+                && let Some(Msg::NativeCommand(command, dispatch)) =
+                    self.shared.execution_replay_message(command)
+            {
+                self.shared.route_native(command, dispatch).await?;
+            }
+        }
+        Ok(())
     }
 
     async fn retire_commands(&mut self) {
@@ -2437,6 +2526,7 @@ impl Actor {
                 .native_receipt_current(&command, &native.dispatch)
                 .await?
         {
+            self.retry_unprepared_native = true;
             return Ok(false);
         }
         let data_dir = self.shared.data_dir().await?.clone();
@@ -2616,11 +2706,7 @@ impl Actor {
             return Ok(false);
         }
         if !owned {
-            self.shared
-                .infos
-                .lock()
-                .expect("infos lock")
-                .remove(&self.id);
+            self.retry_unprepared_native = true;
             return Ok(false);
         }
         // Сопровождение идёт из того же бинарника, что воркер; детям для аренды отдаётся
@@ -2803,6 +2889,7 @@ impl Actor {
     ) -> Result<bool, ExecError> {
         if let Some(native) = native {
             reject_pending_native(&self.shared, command, &native.dispatch, reason).await?;
+            self.retry_unprepared_native = true;
             return Ok(false);
         }
         self.spawn_failed(command, false, reason).await
@@ -3700,8 +3787,11 @@ impl Actor {
 
     async fn on_cli_started(&mut self, started: CliStarted) -> Result<(), ExecError> {
         let first = !self.cli_started;
-        self.cli_started = true;
         let (pid, ticks) = (started.pid, started.start_ticks);
+        if self.native_binding.is_some() && !first && (pid == 0 || ticks == 0) {
+            return Ok(());
+        }
+        self.cli_started = true;
         ownership_update(&self.shared, self.id, move |record| {
             record.cli_pid = pid;
             record.cli_start_ticks = ticks;
@@ -3729,7 +3819,7 @@ impl Actor {
             }
         });
         self.mark_start_terminal().await?;
-        if first && self.native_binding.is_some() {
+        if self.native_binding.is_some() {
             let execution = self.id;
             let id = execution.to_string();
             let generation = self.generation;
@@ -3739,6 +3829,9 @@ impl Actor {
                 .call(move |slot| {
                     let store = open(slot)?;
                     store.settle_native_owner_start(execution, generation)?;
+                    if !first {
+                        return Ok(Vec::new());
+                    }
                     Ok(store
                         .stored_commands()?
                         .into_iter()
@@ -4007,6 +4100,9 @@ impl Actor {
         {
             return Ok(());
         }
+        if self.cli_started && matches!(command.kind, Some(Kind::GoNativeStart(_))) {
+            return Ok(());
+        }
         if let Some((frame, epoch)) = self.native_frames.get(&key).cloned() {
             if epoch != Some(self.attachment_epoch) {
                 self.send_native_frame(&dispatch, &command, key, frame)
@@ -4045,9 +4141,6 @@ impl Actor {
                     return self
                         .reject_native_before_write(&command, &dispatch, "execution_closed")
                         .await;
-                }
-                if self.cli_started && dispatch.is_live() {
-                    return self.shared.cj(vec![], terminal_self(&command)).await;
                 }
                 let Some(start) = operation.start else {
                     return Ok(());
@@ -10234,7 +10327,7 @@ mod tests {
 
     #[tokio::test]
     async fn g2_425_interrupted_initial_route_clears_phantom_start() {
-        for superseded in [false, true] {
+        for (superseded, stop_queued) in [(false, false), (true, false), (true, true)] {
             let (root, thread, manager, _relay) = catalog_environment().await;
             let execution = Uuid::now_v7();
             let mut first = native_route_command(&Uuid::now_v7().to_string(), execution, 1);
@@ -10243,6 +10336,11 @@ mod tests {
                 unreachable!()
             };
             let binding = operation.binding.unwrap();
+            let profile = crate::machine::go_native::acquire_profile_lease(
+                &root.path().join("store"),
+                &binding.native_profile_id,
+            )
+            .unwrap();
             let start = operation.start.unwrap();
             let generation = binding.restore_generation.parse().unwrap();
             let conversation = start.conversation_id.parse().unwrap();
@@ -10301,10 +10399,11 @@ mod tests {
                     dispatch: original.dispatch.clone().unwrap(),
                 }),
             };
-            let (_tx, rx) = mpsc::unbounded_channel();
-            let task = tokio::spawn(
-                Actor::new(actor_shared, execution, 1, rx).run(Start::Spawn(Box::new(request))),
-            );
+            let (tx, rx) = mpsc::unbounded_channel();
+            let mut actor = Actor::new(actor_shared, execution, 1, rx);
+            actor.registration = Some(tx.downgrade());
+            manager.shared.actors.lock().unwrap().insert(execution, tx);
+            let task = tokio::spawn(actor.run(Start::Spawn(Box::new(request))));
             tokio::time::timeout(Duration::from_secs(5), entered)
                 .await
                 .unwrap()
@@ -10337,15 +10436,58 @@ mod tests {
                 })
                 .await
                 .unwrap();
+            let mut stop_ids = Vec::new();
+            if stop_queued {
+                for execution_generation in [2, 1] {
+                    let stop = Command {
+                        command_id: Uuid::now_v7().to_string(),
+                        dispatch_attempt: 1,
+                        execution_id: execution.to_string(),
+                        execution_generation,
+                        kind: Some(Kind::StopExecution(Default::default())),
+                    };
+                    let stored = stop.clone();
+                    let accept = thread
+                        .client()
+                        .call(move |slot| Ok(open(slot)?.accept_command(&stored)?))
+                        .await
+                        .unwrap();
+                    stop_ids.push(stop.command_id.clone());
+                    manager.handle(stop, accept).await.unwrap();
+                }
+            }
             resume.send(()).unwrap();
             task.await.unwrap();
-            assert!(
+            drop(profile);
+            assert_eq!(
                 manager
                     .shared
                     .native_receipt_current(&reissue, &current)
                     .await
-                    .unwrap()
+                    .unwrap(),
+                !stop_queued
             );
+            if stop_queued {
+                drop(replacement);
+                drop(original);
+                manager.shutdown().await;
+                thread.close().await.unwrap();
+                let reopened = WorkerStore::open(&root.path().join("store")).unwrap();
+                assert!(reopened.native_start_cancelled(execution, 1));
+                assert!(!reopened.native_start_cancelled(execution, 2));
+                assert!(
+                    reopened
+                        .command_state(&reissue.command_id)
+                        .unwrap()
+                        .unwrap()
+                        .terminal
+                );
+                for id in stop_ids {
+                    assert!(reopened.command_state(&id).unwrap().unwrap().terminal);
+                }
+                assert!(reopened.ownership().get(execution).is_none());
+                continue;
+            }
             let validation = validate_with_roots(
                 &manager.shared,
                 &reissue,
@@ -10372,6 +10514,67 @@ mod tests {
                 "interrupted Start left a phantom generation"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn g2_425_retry_preserves_replacement_actor_and_forwards_stop() {
+        let (_root, thread, manager, _relay) = catalog_environment().await;
+        let execution = Uuid::now_v7();
+        let conversation = Uuid::now_v7();
+        catalog_execution(&manager.shared, execution, conversation, 1);
+        let (old_tx, old_rx) = mpsc::unbounded_channel();
+        let mut old = Actor::new(manager.shared.clone(), execution, 1, old_rx);
+        old.registration = Some(old_tx.downgrade());
+        let (replacement, mut incoming) = mpsc::unbounded_channel();
+        manager
+            .shared
+            .actors
+            .lock()
+            .unwrap()
+            .insert(execution, replacement.clone());
+        manager.shared.with_info(execution, |info| {
+            info.state = "starting".into();
+            info.attached = false;
+        });
+        let stop = Command {
+            command_id: Uuid::now_v7().to_string(),
+            dispatch_attempt: 1,
+            execution_id: execution.to_string(),
+            execution_generation: 1,
+            kind: Some(Kind::StopExecution(Default::default())),
+        };
+        let stored = stop.clone();
+        thread
+            .client()
+            .call(move |slot| {
+                assert!(matches!(
+                    open(slot)?.accept_command(&stored)?,
+                    crate::store::Accept::Stored { .. }
+                ));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        old.retry_unprepared_start().await.unwrap();
+        let kept = manager
+            .shared
+            .actors
+            .lock()
+            .unwrap()
+            .get(&execution)
+            .is_some_and(|sender| sender.same_channel(&replacement));
+        let snapshot = manager
+            .shared
+            .infos
+            .lock()
+            .unwrap()
+            .contains_key(&execution);
+        let forwarded = matches!(incoming.try_recv(), Ok(Msg::Command(command)) if command == stop);
+        drop(old);
+        manager.shared.actors.lock().unwrap().remove(&execution);
+        manager.shutdown().await;
+        thread.close().await.unwrap();
+        assert!(kept && snapshot && forwarded);
     }
 
     #[tokio::test]
@@ -10452,6 +10655,7 @@ mod tests {
             );
         }
         assert!(reopened.native_start_cancelled(execution, 1));
+        assert!(!reopened.native_start_cancelled(execution, 2));
         assert!(
             reopened
                 .command_state(&start.command_id)

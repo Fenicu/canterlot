@@ -996,6 +996,173 @@ impl Shared {
         Some(Msg::Command(command))
     }
 
+    // Актор, созданный маршрутом, может вернуть ему невыданные команды.
+    fn route_native(
+        self: &Arc<Self>,
+        command: Command,
+        dispatch: NativeDispatch,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ExecError>> + Send + '_>>
+    {
+        Box::pin(async move {
+            if !self.native_receipt_current(&command, &dispatch).await? {
+                return Ok(());
+            }
+            let Ok(id) = Uuid::parse_str(&command.execution_id) else {
+                return Ok(());
+            };
+            let sender = self.actors.lock().expect("actors lock").get(&id).cloned();
+            if let Some(sender) = sender
+                && sender
+                    .send(Msg::NativeCommand(command.clone(), dispatch.clone()))
+                    .is_ok()
+            {
+                return Ok(());
+            }
+            if let Kind::GoNativeStart(start) = command.kind.clone().expect("native receipt") {
+                let config = match self.verify_native_profile(&command).await? {
+                    Ok(config) => config,
+                    Err(error)
+                        if error == crate::go_execution::LocalNativeBindingError::Busy.code() =>
+                    {
+                        return Ok(());
+                    }
+                    Err(error) if dispatch.permits(&command) => {
+                        return manager::reject_pending_native(self, &command, &dispatch, error)
+                            .await;
+                    }
+                    Err(_) => return Ok(()),
+                };
+                if !dispatch.permits(&command) {
+                    return Ok(());
+                }
+                return self.start_native(command, start, config, dispatch).await;
+            }
+            if !dispatch.permits(&command) {
+                return Ok(());
+            }
+            manager::answer_without_execution(self, &command).await
+        })
+    }
+
+    async fn start_native(
+        self: &Arc<Self>,
+        command: Command,
+        operation: canterlot_proto::worker::v1::GoNativeStart,
+        config: Arc<crate::config::WorkerConfig>,
+        dispatch: NativeDispatch,
+    ) -> Result<(), ExecError> {
+        let shared = self;
+        let (Some(binding), Some(start)) = (operation.binding, operation.start) else {
+            return Ok(());
+        };
+        let (Ok(id), Ok(conversation_id)) = (
+            Uuid::parse_str(&command.execution_id),
+            Uuid::parse_str(&start.conversation_id),
+        ) else {
+            return Ok(());
+        };
+        if shared.machine_shutdown.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let existing = shared.actors.lock().expect("actors lock").get(&id).cloned();
+        if let Some(sender) = existing {
+            let _ = sender.send(Msg::NativeCommand(command, dispatch));
+            return Ok(());
+        }
+        let execution_generation = command.execution_generation;
+        let (known, cancelled) = shared
+            .store
+            .call(move |slot| {
+                let store = open(slot)?;
+                Ok((
+                    store.ownership().get(id).is_some(),
+                    store.native_start_cancelled(id, execution_generation),
+                ))
+            })
+            .await?;
+        if !dispatch.permits(&command) {
+            return Ok(());
+        }
+        if cancelled {
+            return shared
+                .cj(vec![], vec![(command.command_id, command.dispatch_attempt)])
+                .await;
+        }
+        if known {
+            return manager::answer_without_execution(shared, &command).await;
+        }
+        let validated = match manager::validate_with_roots(
+            shared,
+            &command,
+            &start,
+            conversation_id,
+            &config.execution.allowed_workdir_roots,
+        )
+        .await?
+        {
+            Ok(validated) => validated,
+            Err(reason) => {
+                return manager::reject_pending_native(shared, &command, &dispatch, reason).await;
+            }
+        };
+        if !dispatch.permits(&command) {
+            return Ok(());
+        }
+        if start.worktree.is_some()
+            || validated.source.is_some()
+            || validated.workdir.as_os_str() != std::ffi::OsStr::new(&start.workdir)
+        {
+            return manager::reject_pending_native(
+                shared,
+                &command,
+                &dispatch,
+                "workdir_not_canonical",
+            )
+            .await;
+        }
+        shared.infos.lock().expect("infos lock").insert(
+            id,
+            ExecInfo {
+                conversation_id,
+                generation: command.execution_generation,
+                state: "starting".into(),
+                outcome: String::new(),
+                attached: false,
+                attachment_epoch: 0,
+                sj_journal_id: None,
+                last_seq: 0,
+                acked_seq: 0,
+                retired: false,
+                cj_terminal_seq: None,
+                native_conversation_id: (!start.native_conversation_id.is_empty())
+                    .then(|| start.native_conversation_id.clone()),
+                lost_journal: false,
+            },
+        );
+        manager::spawn_actor(
+            shared,
+            id,
+            Start::Spawn(Box::new(manager::SpawnRequest {
+                command,
+                start,
+                workdir: validated.workdir,
+                source: None,
+                conversation_id,
+                named: None,
+                native: Some(manager::NativeSpawn {
+                    spec: crate::supervisor::NativeGoSpec {
+                        machine_id: config.machine_id,
+                        restore_generation: config.restore_generation,
+                        go_profiles: config.go_profiles.clone(),
+                    },
+                    binding,
+                    dispatch,
+                }),
+            })),
+        );
+        Ok(())
+    }
+
     fn load_native_config(
         (initial, path): &(Arc<crate::config::WorkerConfig>, Option<PathBuf>),
     ) -> Option<Arc<crate::config::WorkerConfig>> {
@@ -1708,58 +1875,7 @@ impl ExecutionManager {
         dispatch: NativeDispatch,
     ) -> Result<(), ExecError> {
         let _route = self.shared.route_lock.lock().await;
-        if !self
-            .shared
-            .native_receipt_current(&command, &dispatch)
-            .await?
-        {
-            return Ok(());
-        }
-        let Ok(id) = Uuid::parse_str(&command.execution_id) else {
-            return Ok(());
-        };
-        let sender = self
-            .shared
-            .actors
-            .lock()
-            .expect("actors lock")
-            .get(&id)
-            .cloned();
-        if let Some(sender) = sender
-            && sender
-                .send(Msg::NativeCommand(command.clone(), dispatch.clone()))
-                .is_ok()
-        {
-            return Ok(());
-        }
-        if let Kind::GoNativeStart(start) = command.kind.clone().expect("native receipt") {
-            let config = match self.shared.verify_native_profile(&command).await? {
-                Ok(config) => config,
-                Err(error)
-                    if error == crate::go_execution::LocalNativeBindingError::Busy.code() =>
-                {
-                    return Ok(());
-                }
-                Err(error) if dispatch.permits(&command) => {
-                    return manager::reject_pending_native(
-                        &self.shared,
-                        &command,
-                        &dispatch,
-                        error,
-                    )
-                    .await;
-                }
-                Err(_) => return Ok(()),
-            };
-            if !dispatch.permits(&command) {
-                return Ok(());
-            }
-            return self.start_native(command, start, config, dispatch).await;
-        }
-        if !dispatch.permits(&command) {
-            return Ok(());
-        }
-        manager::answer_without_execution(&self.shared, &command).await
+        self.shared.route_native(command, dispatch).await
     }
 
     pub(crate) fn set_native_config(
@@ -2815,124 +2931,6 @@ impl ExecutionManager {
                 conversation_id,
                 named: None,
                 native: None,
-            })),
-        );
-        Ok(())
-    }
-
-    async fn start_native(
-        &self,
-        command: Command,
-        operation: canterlot_proto::worker::v1::GoNativeStart,
-        config: Arc<crate::config::WorkerConfig>,
-        dispatch: NativeDispatch,
-    ) -> Result<(), ExecError> {
-        let shared = &self.shared;
-        let (Some(binding), Some(start)) = (operation.binding, operation.start) else {
-            return Ok(());
-        };
-        let (Ok(id), Ok(conversation_id)) = (
-            Uuid::parse_str(&command.execution_id),
-            Uuid::parse_str(&start.conversation_id),
-        ) else {
-            return Ok(());
-        };
-        if shared.machine_shutdown.load(Ordering::SeqCst) {
-            return Ok(());
-        }
-        let existing = shared.actors.lock().expect("actors lock").get(&id).cloned();
-        if let Some(sender) = existing {
-            let _ = sender.send(Msg::NativeCommand(command, dispatch));
-            return Ok(());
-        }
-        let execution_generation = command.execution_generation;
-        let (known, cancelled) = shared
-            .store
-            .call(move |slot| {
-                let store = open(slot)?;
-                Ok((
-                    store.ownership().get(id).is_some(),
-                    store.native_start_cancelled(id, execution_generation),
-                ))
-            })
-            .await?;
-        if !dispatch.permits(&command) {
-            return Ok(());
-        }
-        if cancelled {
-            return shared
-                .cj(vec![], vec![(command.command_id, command.dispatch_attempt)])
-                .await;
-        }
-        if known {
-            return manager::answer_without_execution(shared, &command).await;
-        }
-        let validated = match manager::validate_with_roots(
-            shared,
-            &command,
-            &start,
-            conversation_id,
-            &config.execution.allowed_workdir_roots,
-        )
-        .await?
-        {
-            Ok(validated) => validated,
-            Err(reason) => {
-                return manager::reject_pending_native(shared, &command, &dispatch, reason).await;
-            }
-        };
-        if !dispatch.permits(&command) {
-            return Ok(());
-        }
-        if start.worktree.is_some()
-            || validated.source.is_some()
-            || validated.workdir.as_os_str() != std::ffi::OsStr::new(&start.workdir)
-        {
-            return manager::reject_pending_native(
-                shared,
-                &command,
-                &dispatch,
-                "workdir_not_canonical",
-            )
-            .await;
-        }
-        shared.infos.lock().expect("infos lock").insert(
-            id,
-            ExecInfo {
-                conversation_id,
-                generation: command.execution_generation,
-                state: "starting".into(),
-                outcome: String::new(),
-                attached: false,
-                attachment_epoch: 0,
-                sj_journal_id: None,
-                last_seq: 0,
-                acked_seq: 0,
-                retired: false,
-                cj_terminal_seq: None,
-                native_conversation_id: (!start.native_conversation_id.is_empty())
-                    .then(|| start.native_conversation_id.clone()),
-                lost_journal: false,
-            },
-        );
-        self.spawn_actor(
-            id,
-            Start::Spawn(Box::new(manager::SpawnRequest {
-                command,
-                start,
-                workdir: validated.workdir,
-                source: None,
-                conversation_id,
-                named: None,
-                native: Some(manager::NativeSpawn {
-                    spec: crate::supervisor::NativeGoSpec {
-                        machine_id: config.machine_id,
-                        restore_generation: config.restore_generation,
-                        go_profiles: config.go_profiles.clone(),
-                    },
-                    binding,
-                    dispatch,
-                }),
             })),
         );
         Ok(())
