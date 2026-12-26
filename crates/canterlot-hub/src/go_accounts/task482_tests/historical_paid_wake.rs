@@ -413,11 +413,13 @@ impl WakeCase {
             facts.score,
             f64::from(margin) - if historical_paid == 1 { 10.0 } else { 5.0 }
         );
-        assert_eq!(
-            trace.refusal,
-            (facts.score == 0.0)
-                .then_some(crate::session_tools::go_selection::Refusal::ScoreNotPositive),
-        );
+        use crate::session_tools::go_selection::Refusal;
+        let expected = if facts.score == 0.0 {
+            Refusal::ScoreNotPositive
+        } else {
+            Refusal::Outranked
+        };
+        assert_eq!(trace.refusal, Some(expected));
         Ok(())
     }
 
