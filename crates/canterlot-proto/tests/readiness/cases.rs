@@ -4,9 +4,13 @@ use canterlot_proto::{
         CAPABILITY_GO_NATIVE_INPUT_READY_V1, input_readiness_capability, valid_control_delivery,
         valid_ipc_delivery, valid_probe, valid_reply,
     },
-    worker::v1::{
-        GoNativeInputDelivery, GoNativeInputProbe, GoNativeInputReadinessReply,
-        GoNativeInputReadinessStatus as Status,
+    worker::{
+        ipc::{ControlToSupervisor, SupervisorToControl, supervisor_to_control},
+        v1::{
+            ControlDown, ControlUp, GoNativeInputDelivery, GoNativeInputProbe,
+            GoNativeInputReadinessReply, GoNativeInputReadinessStatus as Status, control_down,
+            control_up,
+        },
     },
 };
 
@@ -390,7 +394,30 @@ fn readiness_renewal_preserves_inner_wire_bytes_and_redacts_correlation() {
             status: Status::ProbeReady as i32,
             offer_id: id(offer),
         };
-        let debug = format!("{correlation:?} {reply:?} {control:?} {ipc:?}");
+        let control_probe = ControlDown {
+            msg: Some(control_down::Msg::GoNativeInputProbe(correlation.clone())),
+        };
+        let ipc_probe = ControlToSupervisor {
+            msg: Some(control_to_supervisor::Msg::GoNativeInputProbe(correlation)),
+        };
+        let control_reply = ControlUp {
+            msg: Some(control_up::Msg::GoNativeInputReadinessReply(reply.clone())),
+        };
+        let ipc_reply = SupervisorToControl {
+            msg: Some(supervisor_to_control::Msg::GoNativeInputReadinessReply(
+                reply,
+            )),
+        };
+        let control_frame = ControlDown {
+            msg: Some(control_down::Msg::GoNativeInputDelivery(control)),
+        };
+        let ipc_frame = ControlToSupervisor {
+            msg: Some(control_to_supervisor::Msg::GoNativeInputDelivery(ipc)),
+        };
+        let debug = format!(
+            "{control_probe:?} {ipc_probe:?} {control_reply:?} {ipc_reply:?} {control_frame:?} {ipc_frame:?}"
+        );
+        assert!(debug.contains("GoNativeInputDelivery"));
         for hidden in [
             id(request).as_str(),
             id(offer).as_str(),

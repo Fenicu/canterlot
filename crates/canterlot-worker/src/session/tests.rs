@@ -3559,6 +3559,48 @@ mod native_go_protocol_tests {
             !hello.optional_capabilities.iter().any(|cap| cap == CAP),
             "released worker must not advertise {CAP}"
         );
+        use canterlot_proto::{
+            go_native_input_readiness::CAPABILITY_GO_NATIVE_INPUT_READY_V1,
+            worker::v1::{DeliverInput, GoNativeInput, GoNativeInputDelivery, GoNativeInputProbe},
+        };
+
+        assert!(
+            !hello
+                .optional_capabilities
+                .iter()
+                .any(|cap| cap == CAPABILITY_GO_NATIVE_INPUT_READY_V1)
+        );
+        let mut nested = native_command();
+        nested.command_id = id(0x71);
+        let Some(command::Kind::GoNativeStart(start)) = nested.kind.take() else {
+            unreachable!();
+        };
+        nested.kind = Some(command::Kind::GoNativeInput(GoNativeInput {
+            binding: start.binding,
+            input: Some(DeliverInput::default()),
+        }));
+        let probe = GoNativeInputProbe {
+            request_id: id(0x72),
+            command_id: nested.command_id.clone(),
+            dispatch_attempt: nested.dispatch_attempt,
+            execution_id: nested.execution_id.clone(),
+            execution_generation: nested.execution_generation,
+        };
+        hub.send(ControlDown {
+            msg: Some(control_down::Msg::GoNativeInputProbe(probe.clone())),
+        })
+        .await;
+        hub.send(ControlDown {
+            msg: Some(control_down::Msg::GoNativeInputDelivery(
+                GoNativeInputDelivery {
+                    correlation: Some(probe),
+                    offer_id: id(0x73),
+                    command: Some(nested.clone()),
+                },
+            )),
+        })
+        .await;
+
         let command = native_command();
         let command_id = command.command_id.clone();
         hub.send(ControlDown {
@@ -3575,6 +3617,24 @@ mod native_go_protocol_tests {
             .expect("worker task")
             .expect("worker result");
         let store = WorkerStore::open(&data_dir).unwrap();
+        assert!(
+            store
+                .inbox_command(&nested.command_id, ATTEMPT)
+                .unwrap()
+                .is_none()
+        );
+        for record in store.cj_records_from(1, usize::MAX).unwrap() {
+            let body = record.body.and_then(|body| body.body);
+            match body {
+                Some(record_body::Body::CommandStored(fact)) => {
+                    assert_ne!(fact.command_id, nested.command_id)
+                }
+                Some(record_body::Body::CommandRejected(fact)) => {
+                    assert_ne!(fact.command_id, nested.command_id)
+                }
+                _ => {}
+            }
+        }
         assert!(store.inbox_command(&command_id, ATTEMPT).unwrap().is_none());
     }
 

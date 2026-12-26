@@ -403,6 +403,52 @@ async fn g2_330_native_compaction_records_terminal_once_across_reconnect() {
 }
 
 #[tokio::test]
+async fn unsolicited_ipc_readiness_keeps_ordinary_stop_and_attach_fence() {
+    let mut f = Fixture::new();
+    f.supervisor.release = ReleaseGates::RELEASE;
+    f.supervisor.lifecycle = Lifecycle::Starting;
+    let probe = canterlot_proto::worker::v1::GoNativeInputProbe::default();
+    let delivery = ipc::GoNativeInputDelivery {
+        correlation: Some(probe.clone()),
+        delivery: Some(f.input(&f.binding, false)),
+        ..Default::default()
+    };
+    let before = f.supervisor.sj.next_seq();
+
+    let (tx, mut unattached) = mpsc::channel(1);
+    f.supervisor.conns.insert(
+        1,
+        Conn {
+            tx,
+            attached: false,
+        },
+    );
+    f.supervisor
+        .on_control(Control::Message(
+            1,
+            ControlToSupervisor {
+                msg: Some(Down::GoNativeInputDelivery(delivery.clone())),
+            },
+        ))
+        .await
+        .unwrap();
+    assert!(unattached.try_recv().is_err());
+    assert!(!f.supervisor.conns.contains_key(&1));
+
+    f.send(Down::GoNativeInputProbe(probe)).await;
+    f.send(Down::GoNativeInputDelivery(delivery)).await;
+    assert_eq!(f.supervisor.attached, Some(f.conn_id));
+    assert_eq!(f.supervisor.sj.next_seq(), before);
+    assert!(f.supervisor.received_table().is_empty());
+    assert!(f.replies.try_recv().is_err());
+    assert!(!f.supervisor.start_attempted);
+
+    f.send(Down::Stop(ipc::StopRequest::default())).await;
+    assert!(f.supervisor.start_attempted);
+    assert!(!matches!(f.supervisor.lifecycle, Lifecycle::Starting));
+}
+
+#[tokio::test]
 async fn g2_330_native_start_rejects_worktree_and_release_closed() {
     let mut f = Fixture::new();
     f.supervisor.lifecycle = Lifecycle::Starting;

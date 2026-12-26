@@ -175,6 +175,8 @@ message ControlUp {
     NativeGoCommandOutcome native_go_command_outcome = 32;
     // Только при согласованной возможности go_legacy_suppression_ack_v1.
     GoLegacySuppressionAck go_legacy_suppression_ack = 33;
+    // Только формат сообщения. Получатель пока игнорирует этот вариант.
+    GoNativeInputReadinessReply go_native_input_readiness_reply = 34;
   }
 }
 
@@ -528,6 +530,9 @@ message ControlDown {
     GoLegacySuppression go_legacy_suppression = 29;
     // Только при согласованной возможности go_legacy_suppression_ack_v1.
     GoLegacyDrain go_legacy_drain = 30;
+    // Только формат сообщения. Получатель пока игнорирует этот вариант.
+    GoNativeInputProbe go_native_input_probe = 31;
+    GoNativeInputDelivery go_native_input_delivery = 32;
   }
 }
 

@@ -4370,6 +4370,8 @@ impl Worker {
                 message = inbound.message(), if commands.len() < 32 => {
                     let message = message.map_err(status_error)?.ok_or(WorkerError::Transport)?;
                     match message.msg {
+                        Some(control_down::Msg::GoNativeInputProbe(_)
+                            | control_down::Msg::GoNativeInputDelivery(_)) => {}
                         // Корректная просьба старого формата не по адресу этой машины
                         // отбрасывается без вызова источника и без разрыва связи.
                         Some(control_down::Msg::PollLimits(request)) => {

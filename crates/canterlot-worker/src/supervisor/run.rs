@@ -1463,7 +1463,14 @@ impl Supervisor {
         };
         // Команда — не дельта: накопленный текст блока уходит раньше неё. Подтверждение
         // пакета блоков не трогает, поэтому сброса не требует.
-        if !matches!(&message.msg, Some(down::Msg::SjAck(_))) {
+        if !matches!(
+            &message.msg,
+            Some(
+                down::Msg::SjAck(_)
+                    | down::Msg::GoNativeInputProbe(_)
+                    | down::Msg::GoNativeInputDelivery(_)
+            )
+        ) {
             self.flush_deltas()?;
         }
         let Some(conn) = self.conns.get(&id) else {
@@ -1584,6 +1591,8 @@ impl Supervisor {
             match message {
                 down::Msg::Attach(_)
                 | down::Msg::Stop(_)
+                | down::Msg::GoNativeInputProbe(_)
+                | down::Msg::GoNativeInputDelivery(_)
                 | down::Msg::ShipFrom(_)
                 | down::Msg::SjAck(_) => {}
                 message => {
@@ -1594,6 +1603,7 @@ impl Supervisor {
         }
         match message {
             down::Msg::Attach(_) => self.drop_connection(id),
+            down::Msg::GoNativeInputProbe(_) | down::Msg::GoNativeInputDelivery(_) => {}
             down::Msg::StartCli(start) => {
                 // Именованный процесс не запускает обычный CLI даже подсунутым
                 // конвертом; без именованного запуска прежний путь не меняется.
