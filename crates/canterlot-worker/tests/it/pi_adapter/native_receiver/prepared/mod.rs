@@ -5,6 +5,7 @@ use canterlot_worker::containment::start_ticks;
 mod concurrent;
 mod local;
 mod regressions;
+mod session_replay;
 use local::Local;
 
 const TARGET: usize = 1;

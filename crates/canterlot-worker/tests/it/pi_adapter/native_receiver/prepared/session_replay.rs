@@ -1,0 +1,339 @@
+use super::*;
+use crate::{
+    process_guard::ProcessGuard,
+    support::{Behavior, Observed, ProtocolHub},
+};
+use canterlot_proto::{
+    go_native_execution::{CAPABILITY_GO_NATIVE_EXECUTION_V1 as CAP, valid_command},
+    release::ReleaseGates,
+    worker::v1::{
+        CancelInput, Command, ControlDown, GoNativeStart, Instructions, NativeGoCommandOutcome,
+        NativeGoCommandOutcomeKind as Outcome, StartExecution, StopExecution, StreamKind,
+        command::Kind, control_down, control_up, data_up, record_body::Body,
+    },
+};
+use canterlot_worker::{
+    machine::go_native::acquire_profile_lease,
+    session::{SessionState, Worker, WorkerError},
+    store::WorkerStore,
+};
+use tokio::{sync::watch, task::JoinHandle, time::timeout};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Case {
+    Authorized,
+    Withheld,
+    IdenticalResend,
+}
+
+struct RunningWorker {
+    state: watch::Receiver<SessionState>,
+    stop: watch::Sender<bool>,
+    join: JoinHandle<Result<(), WorkerError>>,
+}
+
+impl RunningWorker {
+    fn start(hub: &ProtocolHub, runtime: &Path) -> Self {
+        let store = WorkerStore::open(&hub.config.data_dir).unwrap();
+        let worker = Worker::new(hub.config.clone(), store)
+            .with_runtime_dir(runtime.to_owned())
+            .with_release_gates(ReleaseGates::tests_with_go_native_execution());
+        let state = worker.state();
+        let (stop, shutdown) = watch::channel(false);
+        let join = tokio::spawn(worker.run(shutdown));
+        Self { state, stop, join }
+    }
+
+    async fn live(&mut self, hub: &mut ProtocolHub) -> String {
+        timeout(
+            WAIT,
+            self.state.wait_for(|state| *state == SessionState::Live),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        timeout(WAIT, async {
+            loop {
+                if let Observed::Hello(hello, _) = event(hub).await
+                    && hello.stream_kind == StreamKind::Control as i32
+                {
+                    assert!(hello.optional_capabilities.iter().any(|cap| cap == CAP));
+                    return hello.connection_id;
+                }
+            }
+        })
+        .await
+        .expect("negotiated Control hello")
+    }
+
+    async fn shutdown(self) {
+        self.stop.send_replace(true);
+        timeout(WAIT, self.join).await.unwrap().unwrap().unwrap();
+    }
+}
+
+async fn event(hub: &mut ProtocolHub) -> Observed {
+    hub.events.recv().await.expect("protocol hub event stream")
+}
+
+async fn send(hub: &ProtocolHub, command: Command) {
+    hub.send(ControlDown {
+        msg: Some(control_down::Msg::Command(command)),
+    })
+    .await;
+}
+
+async fn outcome(hub: &mut ProtocolHub, command: &Command) -> NativeGoCommandOutcome {
+    timeout(WAIT, async {
+        loop {
+            if let Observed::Control(message) = event(hub).await
+                && let Some(control_up::Msg::NativeGoCommandOutcome(outcome)) = message.msg
+                && outcome.command_id == command.command_id
+            {
+                assert_eq!(outcome.dispatch_attempt, command.dispatch_attempt);
+                return outcome;
+            }
+        }
+    })
+    .await
+    .expect("correlated native admission outcome")
+}
+
+async fn wait_fact(hub: &mut ProtocolHub, mut matches: impl FnMut(Body) -> bool) {
+    loop {
+        let records = match event(hub).await {
+            Observed::Control(message) => match message.msg {
+                Some(control_up::Msg::CjRecords(batch)) => batch.records,
+                _ => continue,
+            },
+            Observed::Data(message) => match message.msg {
+                Some(data_up::Msg::SjRecords(batch)) => batch.records,
+                _ => continue,
+            },
+            Observed::Hello(..) => continue,
+        };
+        if records
+            .into_iter()
+            .filter_map(|record| record.body.and_then(|body| body.body))
+            .any(&mut matches)
+        {
+            return;
+        }
+    }
+}
+
+async fn routing_fence(hub: &mut ProtocolHub) {
+    let target_command_id = Uuid::now_v7().to_string();
+    send(
+        hub,
+        Command {
+            command_id: Uuid::now_v7().to_string(),
+            dispatch_attempt: 1,
+            execution_id: Uuid::now_v7().to_string(),
+            execution_generation: 1,
+            kind: Some(Kind::CancelInput(CancelInput {
+                target_command_id: target_command_id.clone(),
+                target_dispatch_attempt: 1,
+            })),
+        },
+    )
+    .await;
+    timeout(
+        WAIT,
+        wait_fact(
+            hub,
+            |body| matches!(body, Body::CancelWon(fact) if fact.command_id == target_command_id),
+        ),
+    )
+    .await
+    .expect("ordinary command passed the same execution slot");
+}
+
+fn native_launches(log: &Path) -> Vec<Value> {
+    observations(log)
+        .into_iter()
+        .filter(|row| row["op"] == "exec" && row["paths"]["HOME"] == "native-secondary")
+        .collect()
+}
+
+async fn stop_execution(hub: &mut ProtocolHub, start: &Command) {
+    send(
+        hub,
+        Command {
+            command_id: Uuid::now_v7().to_string(),
+            dispatch_attempt: 1,
+            execution_id: start.execution_id.clone(),
+            execution_generation: start.execution_generation,
+            kind: Some(Kind::StopExecution(StopExecution { force: true })),
+        },
+    )
+    .await;
+    timeout(
+        WAIT,
+        wait_fact(hub, |body| {
+            matches!(body, Body::JournalClosed(closed) if closed.execution_id == start.execution_id)
+        }),
+    )
+    .await
+    .expect("ordinary Stop closed the synthetic execution journal");
+}
+
+async fn exercise(case: Case) {
+    let (bench, local, log) = fixture();
+    let (mut hub, unused_store) = ProtocolHub::start(Behavior {
+        generation: local.config.restore_generation,
+        capabilities: vec![CAP.into(), "exec_v1".into(), "pilot_v1".into()],
+        ..Default::default()
+    })
+    .await;
+    drop(unused_store);
+    hub.config.machine_id = local.config.machine_id;
+    hub.config.data_dir = local.config.data_dir.clone();
+    hub.config.go_profiles = local.config.go_profiles.clone();
+    hub.config.pi = Some(bench.cfg.clone());
+    hub.config.execution.allowed_workdir_roots = vec![bench.spec.workdir.clone()];
+    // Отделяем повтор при входе и явный дубликат от повтора по пульсу.
+    hub.config.timers.heartbeat = WAIT * 10;
+    hub.config.timers.backoff_min = WAIT * 10;
+    hub.config.timers.backoff_max = WAIT * 10;
+    let executable = PathBuf::from(env!("CARGO_BIN_EXE_canterlot-worker"));
+    let guard = ProcessGuard::for_executable(bench._root.path(), &executable);
+    hub.config.execution.supervisor_exe = Some(executable);
+    let runtime = bench._root.path().join("rt");
+
+    let execution_id = Uuid::now_v7();
+    let start = Command {
+        command_id: Uuid::now_v7().to_string(),
+        dispatch_attempt: 1,
+        execution_id: execution_id.to_string(),
+        execution_generation: 1,
+        kind: Some(Kind::GoNativeStart(GoNativeStart {
+            binding: Some(local.pins[TARGET].clone()),
+            start: Some(StartExecution {
+                conversation_id: Uuid::now_v7().to_string(),
+                harness: "pi".into(),
+                model: MODEL.into(),
+                effort: bench.spec.effort.clone(),
+                permission_mode: bench.spec.permission_mode.clone(),
+                workdir: bench.spec.workdir.to_str().unwrap().into(),
+                instructions: Some(Instructions {
+                    mode: "clean".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        })),
+    };
+    assert!(valid_command(&start));
+
+    let mut worker = RunningWorker::start(&hub, &runtime);
+    let original = worker.live(&mut hub).await;
+    let mut busy = (case != Case::Authorized).then(|| {
+        acquire_profile_lease(&hub.config.data_dir, &local.pins[TARGET].native_profile_id)
+            .expect("fixture holds an exclusive profile lease before first dispatch")
+    });
+    send(&hub, start.clone()).await;
+
+    if busy.is_some() {
+        let admitted = outcome(&mut hub, &start).await;
+        assert_eq!(admitted.kind, Outcome::Admitted as i32, "{admitted:?}");
+        assert_eq!(admitted.connection_id, original);
+        routing_fence(&mut hub).await;
+        hub.fail(tonic::Status::unavailable("synthetic disconnect"))
+            .await;
+        timeout(
+            WAIT,
+            worker
+                .state
+                .wait_for(|state| matches!(state, SessionState::Backoff { .. })),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        worker.shutdown().await;
+        {
+            let store = WorkerStore::open(&hub.config.data_dir).unwrap();
+            assert!(store.stored_commands().unwrap().contains(&start));
+            assert!(store.ownership().get(execution_id).is_none());
+        }
+        assert!(native_launches(&log).is_empty());
+        assert!(guard.members().is_empty());
+
+        if case == Case::Withheld {
+            drop(busy.take());
+        }
+        worker = RunningWorker::start(&hub, &runtime);
+        let replacement = worker.live(&mut hub).await;
+        assert_ne!(replacement, original);
+        if case == Case::IdenticalResend {
+            routing_fence(&mut hub).await;
+            // Первый повтор на новом соединении тоже встретил занятый профиль.
+            drop(busy.take());
+            send(&hub, start.clone()).await;
+            let duplicate = outcome(&mut hub, &start).await;
+            assert_eq!(duplicate.kind, Outcome::Duplicate as i32, "{duplicate:?}");
+            assert_eq!(duplicate.connection_id, replacement);
+            routing_fence(&mut hub).await;
+            worker.shutdown().await;
+            let store = WorkerStore::open(&hub.config.data_dir).unwrap();
+            assert!(store.stored_commands().unwrap().contains(&start));
+            assert!(store.ownership().get(execution_id).is_none());
+            assert!(native_launches(&log).is_empty());
+            assert!(guard.members().is_empty());
+            local.assert_no_key_opens();
+            return;
+        }
+    }
+
+    let observed = timeout(
+        WAIT,
+        wait_fact(&mut hub, |body| match body {
+            Body::ExecutionState(fact) if fact.execution_id == start.execution_id => {
+                assert_ne!(fact.state, "failed", "{fact:?}");
+                fact.state == "running"
+            }
+            Body::CommandRejected(fact) if fact.command_id == start.command_id => {
+                panic!("unexpected native rejection: {fact:?}")
+            }
+            _ => false,
+        }),
+    )
+    .await;
+    if observed.is_ok() {
+        stop_execution(&mut hub, &start).await;
+    }
+    worker.shutdown().await;
+    assert!(guard.members().is_empty());
+    local.assert_no_key_opens();
+    let launches = native_launches(&log);
+
+    match case {
+        Case::Authorized => {
+            observed.expect("fresh explicit admission must start Pi");
+            assert_eq!(launches.len(), 1);
+            assert_receiver(&launches[0]);
+        }
+        Case::Withheld => assert_eq!(
+            launches.len(),
+            0,
+            "a newly negotiated link launched synthetic Pi for an unissued stored Start without a fresh reissue (running={}, Stop verified if running)",
+            observed.is_ok()
+        ),
+        Case::IdenticalResend => unreachable!(),
+    }
+}
+
+#[tokio::test]
+async fn g2_371_explicit_authorization_starts_pi_and_stop_closes_it() {
+    exercise(Case::Authorized).await;
+}
+
+#[tokio::test]
+async fn g2_371_reconnect_without_reissue_must_not_launch_unissued_start() {
+    exercise(Case::Withheld).await;
+}
+
+#[tokio::test]
+async fn g2_371_identical_reissue_after_deferred_replay_returns_only_duplicate() {
+    exercise(Case::IdenticalResend).await;
+}
