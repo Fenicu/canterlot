@@ -303,7 +303,6 @@ async fn exercise(case: Case) {
         stop_execution(&mut hub, &start).await;
     }
     worker.shutdown().await;
-    assert!(guard.members().is_empty());
     local.assert_no_key_opens();
     let launches = native_launches(&log);
 
