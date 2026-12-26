@@ -1585,7 +1585,7 @@ async fn check_native_start_waits_for_v1_chat(pool: PgPool, commit_v1_binding: b
         (decision, waiter_tx)
     };
     tokio::pin!(waiting);
-    let mut last = None;
+    let mut last_unexpected = None;
     let lock = tokio::select! {
         (decision, _) = &mut waiting => {
             panic!("native reservation completed before the conversation lock was observed (reserved={})",
@@ -1611,16 +1611,24 @@ async fn check_native_start_waits_for_v1_chat(pool: PgPool, commit_v1_binding: b
             .fetch_one(&mut *observer)
             .await
             .unwrap();
-            let blocked = !observed.0.is_empty();
-            last = Some(observed);
-            blocked.then_some(())
+            // Состояние запроса и список блокировщиков могут обновиться между чтениями.
+            if observed.0 == [holder]
+                && observed.1 == "conversation"
+                && observed.2.as_deref() == Some("Lock")
+            {
+                return Some(observed);
+            }
+            if !observed.0.is_empty() {
+                last_unexpected = Some(observed);
+            }
+            None
         }) => lock,
     };
-    assert!(
-        lock.is_some(),
-        "waiter {waiter} never blocked; holder {holder}; last observation {last:?}"
-    );
-    let (blockers, stage, event_type, event) = last.unwrap();
+    let (blockers, stage, event_type, event) = lock.unwrap_or_else(|| {
+        panic!(
+            "waiter {waiter} did not reach the conversation lock held by {holder}; last unexpected lock observation: {last_unexpected:?}"
+        )
+    });
     assert!(
         blockers == [holder] && stage == "conversation" && event_type.as_deref() == Some("Lock"),
         "waiter {waiter} reached an unexpected lock: stage={stage}, event={event_type:?}/{event:?}, blockers={blockers:?}, expected holder={holder}"
