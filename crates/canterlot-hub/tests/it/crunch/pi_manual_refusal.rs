@@ -351,6 +351,18 @@ async fn unmatched_kimi_deadline_stays_manual_after_poll_and_due_wake() {
         refused.manual_only() && measured.manual_only() && final_state.manual_only(),
         "unknown Kimi deadline must stay manual; prior={prior:?}; refusal={refused:?}; later measurement={measured:?}; tick={tick:?}; final={final_state:?}"
     );
+    let shared_unknown: bool = sqlx::query_scalar(
+        "select exists(select 1 from quota_episodes
+          where owner_id=$1 and subscription='kimi' and state='active' and resets_at is null)",
+    )
+    .bind(pi.seed.owner_id)
+    .fetch_one(&pi.pool)
+    .await
+    .unwrap();
+    assert!(
+        !shared_unknown,
+        "the local refusal must not block other Kimi conversations"
+    );
     let next = pi.submit("next", due).await;
     assert!(matches!(pi.dispatch().await, DispatchOutcome::Blocked(_)));
     pi.continue_and_claim(next).await;
@@ -561,4 +573,94 @@ async fn explicit_continue_rolls_back_and_preserves_independent_hold() {
     )
     .await;
     pi.claim(pi.dispatch().await, queued).await;
+}
+
+#[tokio::test]
+async fn resume_without_continue_keeps_refusal() {
+    let pi = Pi::new(canterlot_hub::testkit::db().await, KIMI, true).await;
+    let now = start();
+    let input = pi.submit("first", now).await;
+    let (command, attempt) = pi.claim(pi.dispatch().await, input).await;
+    pi.refuse(command, attempt, Window::FiveHour, now).await;
+    let queued = pi.submit("queued-behind-refusal", now).await;
+    pi.observe(
+        "kimi",
+        Window::FiveHour,
+        120,
+        now + secs(7200),
+        now + secs(10),
+    )
+    .await;
+    executions::set_state(
+        &pi.pool,
+        pi.execution.execution_id,
+        ExecutionState::Failed,
+        None,
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    let resumed = executions::start_with_key(
+        &pi.pool,
+        pi.seed.owner_id,
+        pi.id(),
+        "resume-without-continue",
+        (true, false),
+        Uuid::now_v7(),
+        #[cfg(feature = "fault-injection")]
+        &canterlot_hub::fault_injection::Faults::default(),
+    )
+    .await
+    .unwrap();
+    let state = pi.state().await;
+    assert_ne!(resumed.execution_id, pi.execution.execution_id);
+    assert!(state.manual_only(), "{state:?}");
+    assert!(matches!(pi.dispatch().await, DispatchOutcome::Blocked(_)));
+    assert_eq!(inputs(&pi.pool, pi.id()).await, 2);
+    assert_ne!(input, queued);
+}
+
+#[tokio::test]
+async fn pending_weekly_wake_cannot_resume_after_manual_refusal() {
+    let pi = Pi::new(canterlot_hub::testkit::db().await, KIMI, true).await;
+    let now = start();
+    let input = pi.submit("first", now).await;
+    let (command, attempt) = pi.claim(pi.dispatch().await, input).await;
+
+    // Старое пробуждение уже было поставлено до нового отказа.
+    let wake = Uuid::now_v7();
+    sqlx::query(
+        "insert into scheduled_jobs
+           (id,kind,owner_id,conversation_id,run_at,state,payload,created_at,updated_at)
+         values($1,'wake',$2,$3,$4,'pending',$5,$6,$6)",
+    )
+    .bind(wake)
+    .bind(pi.seed.owner_id)
+    .bind(pi.id())
+    .bind(now + secs(30))
+    .bind(json!({"provider":"kimi","window":"weekly","verified":true,"one_shot":true}))
+    .bind(now)
+    .execute(&pi.pool)
+    .await
+    .unwrap();
+    set_resume_pending(&pi.pool, &[pi.id()]).await;
+    pi.refuse(command, attempt, Window::FiveHour, now).await;
+    assert!(!resume_pending(&pi.pool, pi.id()).await);
+    assert!(matches!(
+        pi.arm(now + secs(10)).await,
+        Err(crunch::CrunchError::InvalidState)
+    ));
+
+    let tick = pi.tick(now + secs(60)).await;
+    let state = pi.state().await;
+    assert_eq!(tick.cancelled, 1, "{tick:?}; {state:?}");
+    assert!(state.manual_only(), "{state:?}");
+    let terminal: (String, Value) =
+        sqlx::query_as("select state,result from scheduled_jobs where id=$1")
+            .bind(wake)
+            .fetch_one(&pi.pool)
+            .await
+            .unwrap();
+    assert_eq!(terminal.0, "cancelled");
+    assert_eq!(terminal.1["reason"], "stale_epoch");
 }
