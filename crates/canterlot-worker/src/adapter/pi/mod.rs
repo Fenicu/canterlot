@@ -821,7 +821,24 @@ impl PiAdapter {
     }
 
     async fn get_state(&mut self) -> Result<Value, rpc::RpcError> {
-        self.request("get_state", json!({})).await
+        let state = self.request("get_state", json!({})).await?;
+        if self.native_go.is_some()
+            && state.get("autoCompactionEnabled").and_then(Value::as_bool) != Some(false)
+        {
+            return Err(rpc::RpcError::UnverifiedAutoCompaction);
+        }
+        Ok(state)
+    }
+
+    async fn startup_state(&mut self) -> Result<Value, AdapterError> {
+        self.get_state().await.map_err(|error| {
+            AdapterError::StartFailed(match error {
+                rpc::RpcError::UnverifiedAutoCompaction => {
+                    "go_native_pi_auto_compaction_unverified"
+                }
+                _ => "pi_not_ready",
+            })
+        })
     }
 
     async fn handshake(&mut self, nonce: &str) -> Result<(), AdapterError> {
@@ -936,16 +953,10 @@ impl PiAdapter {
             self.request("set_thinking_level", json!({"level": spec.effort}))
                 .await
                 .map_err(|_| AdapterError::StartFailed("settings_not_applied"))?;
-            state = self
-                .get_state()
-                .await
-                .map_err(|_| AdapterError::StartFailed("pi_not_ready"))?;
+            state = self.startup_state().await?;
         }
         if model_moved {
-            state = self
-                .get_state()
-                .await
-                .map_err(|_| AdapterError::StartFailed("pi_not_ready"))?;
+            state = self.startup_state().await?;
         }
         // Успех `set_model` не доказывает модель: подтверждением служит только
         // финальное состояние. Несовпадение — отказ старта до записи в кэш,
@@ -1336,8 +1347,6 @@ impl PiAdapter {
 
         let started_at = Instant::now();
         let isolated = spec.isolate_mcp;
-        let owner_trust =
-            spec.instructions.mode == crate::adapter::InstructionMode::Owner && !isolated;
         let dil_hint = crate::adapter::dil_guidance::eligible(spec);
         let inline_revision = crate::adapter::inline_next_guidance::revision(spec);
         gate.revalidate().await.map_err(AdapterError::StartFailed)?;
@@ -1468,10 +1477,10 @@ impl PiAdapter {
             session_root.clone().into_os_string(),
             OsString::from("-e"),
             assets.first_gate.clone().into_os_string(),
+            // Проектные настройки и расширения могли бы снять запрет
+            // фоновых запросов, в том числе в продолженной сессии.
+            OsString::from("--no-approve"),
         ];
-        if !owner_trust {
-            args.push(OsString::from("--no-approve"));
-        }
         if spec.instructions.mode != crate::adapter::InstructionMode::Owner {
             args.push(OsString::from("--no-context-files"));
             if let Some(path) = &prompt_path {
@@ -1539,17 +1548,12 @@ impl PiAdapter {
                 })));
         }
         let outcome: Result<Started, AdapterError> = async {
-            let state = self
-                .get_state()
-                .await
-                .map_err(|_| AdapterError::StartFailed("pi_not_ready"))?;
+            let state = self.startup_state().await?;
             self.handshake(&nonce).await?;
             self.wait_relay(started_at, &nonce, true).await?;
             let state = self.apply_start_settings(spec, state, Some(gate)).await?;
             let state = if state.get("sessionFile").is_none() {
-                self.get_state()
-                    .await
-                    .map_err(|_| AdapterError::StartFailed("pi_not_ready"))?
+                self.startup_state().await?
             } else {
                 state
             };
