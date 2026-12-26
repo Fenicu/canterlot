@@ -194,6 +194,7 @@ pub struct PollState {
     pub provider: String,
     pub account: String,
     pub source: Option<PollSource>,
+    last_selected_profile_id: Option<Uuid>,
     pub completion_seq: i64,
     pub latest_attempt: u64,
     pub outstanding: Option<StoredAttempt>,
@@ -215,6 +216,9 @@ struct StateRow {
     source_machine_id: Option<Uuid>,
     source_profile_id: Option<Uuid>,
     source_binding_revision: Option<Uuid>,
+    // Некоторые тесты запускают обработчики на схеме до миграции 0226.
+    #[cfg_attr(test, sqlx(default))]
+    last_selected_profile_id: Option<Uuid>,
     completion_seq: i64,
     latest_attempt: i64,
     outstanding_attempt: Option<i64>,
@@ -576,6 +580,7 @@ fn row_state(row: StateRow) -> Result<PollState, sqlx::Error> {
         provider: row.provider,
         account: row.account,
         source,
+        last_selected_profile_id: row.last_selected_profile_id,
         completion_seq: row.completion_seq,
         latest_attempt: u64::try_from(row.latest_attempt)
             .map_err(|_| invalid("invalid latest attempt"))?,
@@ -628,6 +633,18 @@ pub async fn set_poll_source_in_tx(
         && row.source_profile_id == Some(source.profile_id)
         && row.source_binding_revision == Some(source.binding_revision);
     if same {
+        if row.last_selected_profile_id != Some(source.profile_id) {
+            // Триггер сохранит подтверждённый выбор без перепланирования опроса.
+            sqlx::query(
+                "update go_usage_poll_state set source_profile_id=source_profile_id
+                  where owner_id=$1 and provider=$2 and account=$3",
+            )
+            .bind(owner_id)
+            .bind(PROVIDER)
+            .bind(account)
+            .execute(&mut *conn)
+            .await?;
+        }
         return Ok(SourceUpdate {
             changed: false,
             invalidated_attempt: None,
@@ -1988,10 +2005,17 @@ pub async fn reconcile_declared_sources_in_tx(
         } else {
             None
         };
-        let existing_source = load_poll_state_in_tx(&mut *conn, owner_id, &account)
-            .await?
-            .and_then(|state| state.source);
+        let state = load_poll_state_in_tx(&mut *conn, owner_id, &account).await?;
+        let existing_source = state.as_ref().and_then(|state| state.source);
+        let last_selected = state.and_then(|state| state.last_selected_profile_id);
         if existing_source == desired {
+            // После обновления схемы новое доверенное объявление может впервые
+            // подтвердить уже выбранный источник без изменения его привязки.
+            if let Some(source) = desired
+                && last_selected != Some(source.profile_id)
+            {
+                set_poll_source_in_tx(&mut *conn, owner_id, &account, source, now).await?;
+            }
             continue;
         }
         // Для пробной пары замену подтверждает выбор нового источника.
@@ -2004,7 +2028,11 @@ pub async fn reconcile_declared_sources_in_tx(
         if let Some(candidate) = candidate {
             let previous_profile = match (existing_source, desired) {
                 (Some(source), Some(_)) => Some(source.profile_id),
-                // Последний успешный опрос хранит UUID после исчезновения источника.
+                (None, Some(_)) if named_machine.is_none() && last_selected.is_some() => {
+                    last_selected
+                }
+                // Для старых пробных пар без сохранённого выбора остаётся
+                // успешный снимок. У именованных пар действуют прежние правила.
                 _ => load_latest_snapshot_in_tx(&mut *conn, owner_id, &account)
                     .await?
                     .map(|snapshot| snapshot.profile_id),

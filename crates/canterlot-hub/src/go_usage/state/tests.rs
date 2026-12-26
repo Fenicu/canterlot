@@ -1942,3 +1942,131 @@ async fn provenance_upgrade_fences_token_reset_before_first_report(pool: PgPool)
     );
     Ok(())
 }
+
+#[sqlx::test(migrations = false)]
+async fn last_selected_profile_upgrade_seeds_trusted_current_source_and_rejects_downgrade(
+    pool: PgPool,
+) -> TestResult {
+    let through = |version| sqlx::migrate::Migrator {
+        migrations: crate::db::MIGRATOR
+            .iter()
+            .filter(|migration| migration.version <= version)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into(),
+        ..sqlx::migrate::Migrator::DEFAULT
+    };
+    let old = through(225);
+    old.run(&pool).await?;
+    seed(&pool).await?;
+    sqlx::query(
+        "insert into installation(installation_id, restore_generation, owner_id)
+         values (gen_random_uuid(), $1, $2)",
+    )
+    .bind(RESTORE)
+    .bind(OWNER)
+    .execute(&pool)
+    .await?;
+    for (account, restore, conflict) in [
+        ("trusted", RESTORE, false),
+        ("foreign-restore", Uuid::now_v7(), false),
+        ("conflict", RESTORE, true),
+    ] {
+        sqlx::query(
+            "insert into go_usage_poll_state
+                (owner_id, account, source_machine_id, source_profile_id, source_binding_revision)
+             values ($1,$2,$3,$4,$5)",
+        )
+        .bind(OWNER)
+        .bind(account)
+        .bind(MACHINE_A)
+        .bind(PROFILE_A)
+        .bind(REVISION_A)
+        .execute(&pool)
+        .await?;
+        for machine in [MACHINE_A, MACHINE_B]
+            .into_iter()
+            .take(if conflict { 2 } else { 1 })
+        {
+            sqlx::query(
+                "insert into go_account_revisions(machine_id, account, revision) values ($1,$2,1)",
+            )
+            .bind(machine)
+            .bind(account)
+            .execute(&pool)
+            .await?;
+            sqlx::query(
+                "insert into go_profile_sources
+                    (machine_id, account, profile_id, binding_revision, source_state,
+                     account_revision, connection_id, restore_generation)
+                 values ($1,$2,gen_random_uuid(),gen_random_uuid(),'ready',1,$3,$4)",
+            )
+            .bind(machine)
+            .bind(account)
+            .bind(CONN_A)
+            .bind(restore)
+            .execute(&pool)
+            .await?;
+        }
+    }
+    sqlx::query(
+        "update go_usage_poll_state p
+            set (source_profile_id, source_binding_revision)=(s.profile_id,s.binding_revision)
+           from go_profile_sources s
+          where s.machine_id=p.source_machine_id and s.account=p.account",
+    )
+    .execute(&pool)
+    .await?;
+    sqlx::query("insert into go_usage_poll_state (owner_id, account) values ($1,'absent')")
+        .bind(OWNER)
+        .execute(&pool)
+        .await?;
+    sqlx::query(
+        "insert into go_usage_poll_state
+            (owner_id, account, source_machine_id, source_profile_id, source_binding_revision)
+         select $1, account, source_machine_id, source_profile_id, source_binding_revision
+           from go_usage_poll_state where owner_id=$2 and account='trusted'",
+    )
+    .bind(OWNER_B)
+    .bind(OWNER)
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "insert into go_account_permissions
+            (owner_id, provider, account, auto_enabled, delegates_allowed)
+         values ($1,'opencode','absent',true,true)",
+    )
+    .bind(OWNER)
+    .execute(&pool)
+    .await?;
+    let before: serde_json::Value = sqlx::query_scalar(
+        "select jsonb_agg(to_jsonb(p) order by owner_id, account) from go_usage_poll_state p",
+    )
+    .fetch_one(&pool)
+    .await?;
+
+    through(226).run(&pool).await?;
+    let after: serde_json::Value = sqlx::query_scalar(
+        "select jsonb_agg(to_jsonb(p) - 'last_selected_profile_id' order by owner_id, account)
+           from go_usage_poll_state p",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(before, after);
+    let known: Vec<(Uuid, String, bool)> = sqlx::query_as(
+        "select owner_id, account, last_selected_profile_id=source_profile_id
+           from go_usage_poll_state where last_selected_profile_id is not null",
+    )
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(known, [(OWNER, "trusted".to_owned(), true)]);
+    assert_eq!(
+        crate::db::schema_newer_than(&pool, &old).await?,
+        Some(crate::db::SchemaNewer { from: 226, to: 225 })
+    );
+    assert!(matches!(
+        old.run(&pool).await,
+        Err(sqlx::migrate::MigrateError::VersionMissing(226))
+    ));
+    Ok(())
+}

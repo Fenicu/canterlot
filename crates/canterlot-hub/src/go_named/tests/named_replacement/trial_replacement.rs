@@ -492,3 +492,26 @@ async fn returning_unpolled_trial_retains_rights_despite_older_snapshot() -> Tes
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn withdrawn_pre_upgrade_trial_uses_successful_snapshot_for_replacement() -> TestResult {
+    let (mut s, _) = empty_scenario().await?;
+    s.clock -= ChronoDuration::seconds(600);
+    s.report(s.primary, &[], &[ORIGINAL], 0).await?;
+    s.poll(s.primary, ORIGINAL, 1, 50).await?;
+    let granted = s.save_rights(ACCOUNT, true, 0).await?;
+    s.report(s.primary, &[ACCOUNT], &[], 4).await?;
+
+    // На момент обновления выбранный источник уже исчез, остался лишь замер.
+    sqlx::query(
+        "update go_usage_poll_state set last_selected_profile_id=null
+          where owner_id=$1 and provider='opencode' and account=$2",
+    )
+    .bind(s.owner)
+    .bind(ACCOUNT)
+    .execute(&s.pool)
+    .await?;
+    let replacement = Source::fresh(ACCOUNT);
+    s.report(s.other, &[], &[replacement], 5).await?;
+    assert_trial_permissions_retired(&s, granted.revision, 6).await
+}
