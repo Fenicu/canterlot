@@ -1658,14 +1658,12 @@ async fn provenance_migration_seals_legacy_attempts_and_rejects_downgrade(
     .bind(execution)
     .execute(&pool)
     .await?;
-    let mode_migration = crate::db::MIGRATOR
-        .iter()
-        .find(|migration| migration.version == 218)
-        .unwrap();
-    let mut migration = pool.begin().await?;
-    let denied = sqlx::raw_sql(&mode_migration.sql)
-        .execute(&mut *migration)
-        .await;
+    let mut migration = crate::db::begin(&pool).await?;
+    let denied = sqlx::raw_sql(include_str!(
+        "../../../migrations/0218_go_native_execution_exclusion.sql"
+    ))
+    .execute(&mut *migration)
+    .await;
     assert!(
         matches!(&denied, Err(sqlx::Error::Database(err))
             if err.is_check_violation() && err.constraint() == Some("go_native_mode_conflict")),
