@@ -4348,7 +4348,13 @@ impl Worker {
                     operation = Some(Box::pin(self.store.call(move |slot| {
                         let store = store_mut(slot)?;
                         let accept =
-                            if canterlot_proto::go_native_execution::is_native_command(&command) {
+                            if matches!(command.kind, Some(command::Kind::GoNativeInput(_))) {
+                                Accept::NativeRetryBlocked {
+                                    reason: "unsupported_command",
+                                }
+                            } else if canterlot_proto::go_native_execution::is_native_command(
+                                &command,
+                            ) {
                                 if replayed {
                                     Accept::Duplicate
                                 } else {
@@ -4439,7 +4445,11 @@ impl Worker {
                                 native_hub_link.try_probe(probe, &tx);
                             }
                         }
-                        Some(control_down::Msg::GoNativeInputDelivery(_)) => {}
+                        Some(control_down::Msg::GoNativeInputDelivery(delivery)) => {
+                            if native_probe_enabled {
+                                native_hub_link.try_input_delivery(delivery, pilot);
+                            }
+                        }
                         // Корректная просьба старого формата не по адресу этой машины
                         // отбрасывается без вызова источника и без разрыва связи.
                         Some(control_down::Msg::PollLimits(request)) => {

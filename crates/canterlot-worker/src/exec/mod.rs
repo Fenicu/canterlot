@@ -945,6 +945,11 @@ impl NativeDispatch {
         command: &Command,
         pilot: bool,
     ) -> Result<Accept, WorkerError> {
+        if matches!(command.kind, Some(Kind::GoNativeInput(_))) {
+            return Ok(Accept::NativeRetryBlocked {
+                reason: "unsupported_command",
+            });
+        }
         if !self.is_live() {
             return Err(WorkerError::Transport);
         }
@@ -970,6 +975,46 @@ impl NativeDispatch {
         Ok(accept)
     }
 
+    fn for_input_offer(&self) -> Self {
+        Self {
+            connection_id: self.connection_id,
+            admission: self.admission,
+            live: self.live.child_token(),
+            grants: Arc::default(),
+        }
+    }
+
+    fn admit_input_offer(
+        &self,
+        store: &mut WorkerStore,
+        command: &Command,
+        journal: Uuid,
+        pilot: bool,
+    ) -> Result<bool, WorkerError> {
+        if !self.is_live()
+            || !store.admit_native_input_offer(command, journal, self.admission, pilot)?
+        {
+            return Ok(false);
+        }
+        let Some(inbox_seq) =
+            store.native_pending_inbox_seq(&command.command_id, command.dispatch_attempt)
+        else {
+            return Ok(false);
+        };
+        let mut grants = self.grants.lock().expect("native grants lock");
+        if !self.is_live() {
+            return Ok(false);
+        }
+        grants.insert(
+            command.command_id.clone(),
+            NativeGrant {
+                attempt: command.dispatch_attempt,
+                inbox_seq,
+            },
+        );
+        Ok(true)
+    }
+
     pub(crate) fn prune(&self, store: &WorkerStore) {
         self.grants
             .lock()
@@ -987,6 +1032,9 @@ impl NativeDispatch {
 
 impl Shared {
     fn execution_replay_message(&self, command: Command) -> Option<Msg> {
+        if matches!(command.kind, Some(Kind::GoNativeInput(_))) {
+            return None;
+        }
         if canterlot_proto::go_native_execution::is_native_command(&command) {
             let dispatch = self
                 .native_dispatch
@@ -1008,7 +1056,9 @@ impl Shared {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ExecError>> + Send + '_>>
     {
         Box::pin(async move {
-            if !self.native_receipt_current(&command, &dispatch).await? {
+            if matches!(command.kind, Some(Kind::GoNativeInput(_)))
+                || !self.native_receipt_current(&command, &dispatch).await?
+            {
                 return Ok(());
             }
             let Ok(id) = Uuid::parse_str(&command.execution_id) else {

@@ -205,10 +205,16 @@ async fn g2_498_bare_native_input_cannot_acquire_a_receipt_on_control() {
     exercise_input_ingress(InputIngress::Bare).await;
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn g2_498_renewal_ignores_old_replies_and_preserves_receipt() {
+    exercise_input_ingress(InputIngress::Renewal).await;
+}
+
 enum InputIngress {
     ExactOffer,
     ForeignOffer,
     Bare,
+    Renewal,
 }
 
 async fn exercise_input_ingress(case: InputIngress) {
@@ -297,7 +303,8 @@ async fn exercise_input_ingress(case: InputIngress) {
     let (stop, shutdown) = watch::channel(false);
     let join = tokio::spawn(worker.run(shutdown));
     wait_live(&mut state).await;
-    seed_attached_owner(retained_store.await.unwrap(), owned_start, journal).await;
+    let retained_store = retained_store.await.unwrap();
+    seed_attached_owner(retained_store.clone(), owned_start, journal).await;
     let hello = next_hello(&mut hub).await;
     assert!(hello.optional_capabilities.iter().any(|cap| cap == READY));
 
@@ -320,38 +327,7 @@ async fn exercise_input_ingress(case: InputIngress) {
         .await;
         super::super::wait_command_stored(&mut hub, &barrier_id).await;
     } else {
-        send_probe(&mut hub, probe.clone()).await;
-        assert_eq!(
-            next_ipc(&mut peer).await,
-            control_to_supervisor::Msg::GoNativeInputProbe(probe.clone())
-        );
-        let ready = GoNativeInputReadinessReply {
-            correlation: Some(probe.clone()),
-            status: GoNativeInputReadinessStatus::ProbeReady as i32,
-            offer_id: delivery.offer_id.clone(),
-        };
-        write_message(
-            &mut peer,
-            &SupervisorToControl {
-                msg: Some(supervisor_to_control::Msg::GoNativeInputReadinessReply(
-                    ready.clone(),
-                )),
-            },
-        )
-        .await
-        .unwrap();
-        let reply = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if let support::Observed::Control(message) = hub.event().await
-                    && let Some(control_up::Msg::GoNativeInputReadinessReply(reply)) = message.msg
-                {
-                    break reply;
-                }
-            }
-        })
-        .await
-        .expect("exact IPC Ready must reach Control before delivery");
-        assert_eq!(reply, ready);
+        ready_offer(&mut hub, &mut peer, &delivery).await;
 
         let other_offer = GoNativeInputDelivery {
             offer_id: id(0x7a),
@@ -375,22 +351,64 @@ async fn exercise_input_ingress(case: InputIngress) {
     }
 
     let mut deliveries = Vec::new();
-    if matches!(case, InputIngress::ExactOffer) {
+    if matches!(case, InputIngress::ExactOffer | InputIngress::Renewal) {
         send_delivery(&mut hub, delivery.clone()).await;
         // Следующая проба может отозвать предложение, поэтому сначала читаем выдачу.
-        if let Ok(frame) = tokio::time::timeout(Duration::from_secs(3), async {
-            read_message::<ControlToSupervisor, _>(&mut peer)
-                .await
-                .unwrap()
-        })
-        .await
-        {
-            let Some(control_to_supervisor::Msg::GoNativeInputDelivery(frame)) = frame.msg else {
-                panic!("unexpected IPC frame for the live offer: {:?}", frame.msg);
-            };
-            deliveries.push(frame);
-        }
+        deliveries.push(expect_delivery(&mut peer, &delivery).await);
         send_delivery(&mut hub, delivery.clone()).await;
+    }
+    if matches!(case, InputIngress::Renewal) {
+        let first = read_receipt(&retained_store, &input).await;
+        assert!(first.is_some());
+        // Первый ответ потерян. Новое предложение даёт право только на сверку
+        // той же команды с прежней квитанцией, сохраняя признак возможной передачи.
+        let renewal = GoNativeInputDelivery {
+            correlation: Some(GoNativeInputProbe {
+                request_id: id(0x84),
+                ..probe.clone()
+            }),
+            offer_id: id(0x85),
+            ..delivery.clone()
+        };
+        ready_offer(&mut hub, &mut peer, &renewal).await;
+        send_delivery(&mut hub, delivery.clone()).await;
+        send_delivery(&mut hub, renewal.clone()).await;
+        expect_delivery(&mut peer, &renewal).await;
+        reply_to_offer(
+            &mut peer,
+            &delivery,
+            GoNativeInputReadinessStatus::DeliveryStale,
+        )
+        .await;
+        reply_to_offer(
+            &mut peer,
+            &renewal,
+            GoNativeInputReadinessStatus::DeliveryBusy,
+        )
+        .await;
+        assert_eq!(
+            next_readiness_reply(&mut hub).await,
+            readiness_reply(&renewal, GoNativeInputReadinessStatus::DeliveryBusy)
+        );
+        assert_eq!(read_receipt(&retained_store, &input).await, first);
+        let command_id = input.command_id.clone();
+        retained_store
+            .call(move |slot| {
+                crate::exec::open(slot)?.mark_terminal(&command_id, ATTEMPT)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let historical = GoNativeInputDelivery {
+            correlation: Some(GoNativeInputProbe {
+                request_id: id(0x86),
+                ..probe.clone()
+            }),
+            offer_id: id(0x87),
+            ..delivery.clone()
+        };
+        ready_offer(&mut hub, &mut peer, &historical).await;
+        send_delivery(&mut hub, historical).await;
     }
 
     // Следующая проба подтверждает продвижение того же Control и IPC.
@@ -416,7 +434,7 @@ async fn exercise_input_ingress(case: InputIngress) {
     stop.send_replace(true);
     join.await.unwrap().unwrap();
     let store = WorkerStore::open(&data_dir).unwrap();
-    if matches!(case, InputIngress::ExactOffer) {
+    if matches!(case, InputIngress::ExactOffer | InputIngress::Renewal) {
         assert!(unwrapped.is_empty());
         assert_eq!(deliveries.len(), 1, "one wrapped Input before IPC barrier");
         let frame = deliveries.pop().unwrap();
@@ -440,6 +458,99 @@ async fn exercise_input_ingress(case: InputIngress) {
             "unissued Input reached worker effects (wrapped, unwrapped, receipt, handoff)"
         );
     }
+}
+
+async fn expect_delivery(
+    peer: &mut tokio::net::UnixStream,
+    expected: &GoNativeInputDelivery,
+) -> canterlot_proto::worker::ipc::GoNativeInputDelivery {
+    let control_to_supervisor::Msg::GoNativeInputDelivery(frame) = next_ipc(peer).await else {
+        panic!("live offer did not deliver a wrapped Input");
+    };
+    assert_eq!(frame.correlation, expected.correlation);
+    assert_eq!(frame.offer_id, expected.offer_id);
+    assert_eq!(
+        frame
+            .delivery
+            .as_ref()
+            .and_then(|frame| frame.deliver.as_ref())
+            .and_then(|frame| frame.command.as_ref()),
+        expected.command.as_ref()
+    );
+    frame
+}
+
+async fn read_receipt(store: &crate::session_store::StoreClient, input: &Command) -> Option<u64> {
+    let command = input.clone();
+    store
+        .call(move |slot| {
+            let store = crate::exec::open(slot)?;
+            assert!(store.native_handoff_reserved(&command.command_id, command.dispatch_attempt));
+            Ok(store.native_pending_inbox_seq(&command.command_id, command.dispatch_attempt))
+        })
+        .await
+        .unwrap()
+}
+
+fn readiness_reply(
+    delivery: &GoNativeInputDelivery,
+    status: GoNativeInputReadinessStatus,
+) -> GoNativeInputReadinessReply {
+    GoNativeInputReadinessReply {
+        correlation: delivery.correlation.clone(),
+        status: status as i32,
+        offer_id: delivery.offer_id.clone(),
+    }
+}
+
+async fn reply_to_offer(
+    peer: &mut tokio::net::UnixStream,
+    delivery: &GoNativeInputDelivery,
+    status: GoNativeInputReadinessStatus,
+) {
+    write_message(
+        peer,
+        &SupervisorToControl {
+            msg: Some(supervisor_to_control::Msg::GoNativeInputReadinessReply(
+                readiness_reply(delivery, status),
+            )),
+        },
+    )
+    .await
+    .unwrap();
+}
+
+async fn next_readiness_reply(hub: &mut support::ProtocolHub) -> GoNativeInputReadinessReply {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let support::Observed::Control(message) = hub.event().await
+                && let Some(control_up::Msg::GoNativeInputReadinessReply(reply)) = message.msg
+            {
+                return reply;
+            }
+        }
+    })
+    .await
+    .expect("exact IPC readiness reply must reach Control")
+}
+
+async fn ready_offer(
+    hub: &mut support::ProtocolHub,
+    peer: &mut tokio::net::UnixStream,
+    delivery: &GoNativeInputDelivery,
+) {
+    let probe = delivery.correlation.clone().unwrap();
+    send_probe(hub, probe.clone()).await;
+    assert_eq!(
+        next_ipc(peer).await,
+        control_to_supervisor::Msg::GoNativeInputProbe(probe)
+    );
+    let status = GoNativeInputReadinessStatus::ProbeReady;
+    reply_to_offer(peer, delivery, status).await;
+    assert_eq!(
+        next_readiness_reply(hub).await,
+        readiness_reply(delivery, status)
+    );
 }
 
 async fn send_probe(hub: &mut support::ProtocolHub, probe: GoNativeInputProbe) {
@@ -503,6 +614,7 @@ async fn seed_attached_owner(
             owner.phase = OwnershipPhase::Attached as i32;
             owner.sj_journal_id = journal.to_string();
             store.update_ownership(owner)?;
+            assert!(store.reserve_native_handoff(&start, admission)?.is_some());
             store.mark_terminal(&start.command_id, start.dispatch_attempt)?;
             Ok(())
         })

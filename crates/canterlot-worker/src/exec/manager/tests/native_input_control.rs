@@ -281,15 +281,12 @@ async fn g2_438_actor_processes_controls_that_precede_reservation() {
         if stop {
             control.kind = Some(Kind::StopExecution(StopExecution { force: false }));
         }
-        let admitted = input.clone();
-        let admission = thread
-            .client()
-            .call(move |slot| Ok(admit(open(slot)?, &admitted)))
-            .await
-            .unwrap();
+        let journal = Uuid::now_v7();
+        let launch = native_route_command(&Uuid::now_v7().to_string(), execution, 1);
+        let (admission, _) = g2_352_attached_start(&thread, &launch, journal, true).await;
         let link = manager.native_hub_link(Uuid::now_v7(), Some(admission));
-        let dispatch = link.dispatch.as_ref().unwrap();
-        explicitly_reissue_native(&thread, dispatch, &input).await;
+        let dispatch = link.dispatch.as_ref().unwrap().for_input_offer();
+        admit_test_input_offer(&thread, &dispatch, &input, journal).await;
         let pending = control.clone();
         thread
             .client()
@@ -314,26 +311,19 @@ async fn g2_438_actor_processes_controls_that_precede_reservation() {
             read,
             write,
             attached: Attached {
-                sj_journal_id: Uuid::now_v7().to_string(),
+                sj_journal_id: journal.to_string(),
                 ipc_capabilities: vec![IPC_CAP_GO_NATIVE_EXECUTION_V1.into()],
                 ..Default::default()
             },
         });
 
-        let frame = canterlot_proto::worker::ipc::GoNativeDeliver {
-            binding: actor.native_binding.clone(),
-            deliver: Some(Deliver {
-                command: Some(input.clone()),
-                files: vec![],
-            }),
-        };
         assert!(
             !actor
-                .send_native_frame(
-                    dispatch,
-                    &input,
-                    native_key(&input).unwrap(),
-                    down::Msg::GoNativeDeliver(frame),
+                .reserve_offered_input(
+                    input.clone(),
+                    journal,
+                    &dispatch,
+                    native_key(&input).unwrap()
                 )
                 .await
                 .unwrap()

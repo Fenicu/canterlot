@@ -1,11 +1,18 @@
-use super::{Actor, down, try_send_frame};
+use super::{Actor, Deliver, ExecError, LocalFile, Msg, down, native_key, open, try_send_frame};
 use crate::exec::{NativeDispatch, NativeHubLink, Shared};
 use canterlot_proto::{
-    go_native_input_readiness::{CAPABILITY_GO_NATIVE_INPUT_READY_V1, valid_probe, valid_reply},
+    go_native_input_readiness::{
+        CAPABILITY_GO_NATIVE_INPUT_READY_V1, valid_control_delivery, valid_ipc_delivery,
+        valid_probe, valid_reply,
+    },
     limits::IPC_CAP_GO_NATIVE_EXECUTION_V1,
-    worker::v1::{
-        ControlUp, GoNativeInputProbe, GoNativeInputReadinessReply,
-        GoNativeInputReadinessStatus as Status, control_up,
+    worker::{
+        ipc,
+        v1::{
+            Command, ControlUp, GoNativeInputDelivery, GoNativeInputProbe,
+            GoNativeInputReadinessReply, GoNativeInputReadinessStatus as Status, command::Kind,
+            control_up,
+        },
     },
 };
 use std::sync::{Arc, Mutex, Weak};
@@ -15,43 +22,91 @@ use uuid::Uuid;
 pub(in crate::exec) struct ProbeRoute {
     epoch: u64,
     generation: u64,
-    send: mpsc::Sender<Probe>,
+    send: mpsc::Sender<Ingress>,
+    probes: Arc<tokio::sync::Semaphore>,
+    ready: SharedOffer,
 }
 
 pub(super) struct ProbeAttachment {
     shared: Arc<Shared>,
     id: Uuid,
     epoch: u64,
-    receive: mpsc::Receiver<Probe>,
+    receive: mpsc::Receiver<Ingress>,
     // Последний UUID сохраняется на этой IPC-привязке после ответа и смены Control.
     last_request: Option<String>,
     pending: Option<Arc<Probe>>,
     replies: ReplyGate,
+    ready: SharedOffer,
+    offer: Option<Offer>,
+}
+
+type SharedOffer = Arc<Mutex<Option<(Arc<Probe>, String)>>>;
+
+pub(super) struct OfferedInput {
+    original: Arc<Probe>,
+    command: Command,
+    offer_id: String,
+    pilot: bool,
+}
+
+struct Offer {
+    original: Arc<Probe>,
+    id: String,
+    dispatch: NativeDispatch,
+    key: (Uuid, u32),
+    attempted: bool,
+}
+
+impl Drop for Offer {
+    fn drop(&mut self) {
+        self.dispatch.revoke();
+    }
 }
 
 pub(super) struct Probe {
     request: GoNativeInputProbe,
     dispatch: NativeDispatch,
     reply_to: mpsc::Sender<ControlUp>,
+    ingress: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
-pub(super) type ReplyGate = Arc<Mutex<Option<Weak<Probe>>>>;
+pub(super) type ReplyGate = Arc<Mutex<Option<ReplyExpectation>>>;
+
+pub(super) struct ReplyExpectation {
+    probe: Weak<Probe>,
+    offer_id: Option<String>,
+}
 
 /// Сопоставление выполняется до очереди актора, пока ответ ещё на своём IPC.
 pub(super) fn take_for_reply(
     gate: &ReplyGate,
     reply: &GoNativeInputReadinessReply,
 ) -> Option<Arc<Probe>> {
-    if !probe_reply(reply) {
+    if !valid_reply(reply) {
         return None;
     }
     let mut slot = gate.lock().expect("probe reply lock");
-    let probe = slot.as_ref()?.upgrade()?;
-    if reply.correlation.as_ref() != Some(&probe.request) || !probe.dispatch.is_live() {
+    let expected = slot.as_ref()?;
+    let probe = expected.probe.upgrade()?;
+    let matching_phase = match &expected.offer_id {
+        None => probe_reply(reply),
+        Some(offer) => offer == &reply.offer_id && delivery_reply(reply),
+    };
+    if !matching_phase
+        || reply.correlation.as_ref() != Some(&probe.request)
+        || !probe.dispatch.is_live()
+    {
         return None;
     }
     *slot = None;
     Some(probe)
+}
+
+fn delivery_reply(reply: &GoNativeInputReadinessReply) -> bool {
+    matches!(
+        Status::try_from(reply.status),
+        Ok(Status::DeliveryBusy | Status::DeliveryStale)
+    )
 }
 
 impl NativeHubLink {
@@ -76,12 +131,51 @@ impl NativeHubLink {
             .expect("probe routes lock");
         if let Some(route) = routes.get(&id)
             && route.generation == request.execution_generation
+            && let Ok(permit) = route.probes.clone().try_acquire_owned()
         {
-            let _ = route.send.try_send(Probe {
+            let _ = route.send.try_send(Ingress::Probe(Probe {
                 request,
                 dispatch: dispatch.clone(),
                 reply_to: reply_to.clone(),
-            });
+                ingress: Some(permit),
+            }));
+        }
+    }
+
+    pub(crate) fn try_input_delivery(&self, wrapper: GoNativeInputDelivery, pilot: bool) {
+        let Some(dispatch) = self.dispatch.as_ref().filter(|dispatch| dispatch.is_live()) else {
+            return;
+        };
+        if !valid_control_delivery(&wrapper) {
+            return;
+        }
+        let correlation = wrapper.correlation.expect("validated correlation");
+        let id = Uuid::parse_str(&correlation.execution_id).expect("validated execution");
+        let routes = self
+            .shared
+            .native_probe_routes
+            .lock()
+            .expect("probe routes lock");
+        let Some(route) = routes
+            .get(&id)
+            .filter(|route| route.generation == correlation.execution_generation)
+        else {
+            return;
+        };
+        let ready = route.ready.lock().expect("offer lock");
+        if let Some((original, offer_id)) = ready.as_ref()
+            && original.dispatch.same_link(dispatch)
+            && original.request == correlation
+            && offer_id == &wrapper.offer_id
+        {
+            let _ = route
+                .send
+                .try_send(Ingress::Delivery(Box::new(OfferedInput {
+                    original: original.clone(),
+                    command: wrapper.command.expect("validated command"),
+                    offer_id: wrapper.offer_id,
+                    pilot,
+                })));
         }
     }
 }
@@ -98,7 +192,8 @@ pub(super) fn attached_capable(explicit_capabilities: &[String]) -> bool {
 
 impl ProbeAttachment {
     pub(super) fn attach(actor: &Actor, replies: ReplyGate) -> Option<Self> {
-        let (send, receive) = mpsc::channel(1);
+        let (send, receive) = mpsc::channel(2);
+        let ready = SharedOffer::default();
         let actors = actor.shared.actors.lock().expect("actors lock");
         if !actor.is_registered(&actors) {
             return None;
@@ -114,6 +209,8 @@ impl ProbeAttachment {
                     epoch: actor.attachment_epoch,
                     generation: actor.generation,
                     send,
+                    probes: Arc::new(tokio::sync::Semaphore::new(1)),
+                    ready: ready.clone(),
                 },
             );
         Some(Self {
@@ -124,11 +221,32 @@ impl ProbeAttachment {
             last_request: None,
             pending: None,
             replies,
+            ready,
+            offer: None,
         })
     }
 
     pub(super) fn pending_dispatch(&self) -> Option<NativeDispatch> {
-        self.pending.as_ref().map(|probe| probe.dispatch.clone())
+        self.pending
+            .as_ref()
+            .map(|probe| probe.dispatch.clone())
+            .or_else(|| {
+                self.offer
+                    .as_ref()
+                    .map(|offer| offer.original.dispatch.clone())
+            })
+            .or_else(|| {
+                self.ready
+                    .lock()
+                    .expect("offer lock")
+                    .as_ref()
+                    .map(|(probe, _)| probe.dispatch.clone())
+            })
+    }
+
+    fn retire_offer(&mut self) {
+        self.ready.lock().expect("offer lock").take();
+        self.offer = None;
     }
 }
 
@@ -148,11 +266,16 @@ impl Drop for ProbeAttachment {
     }
 }
 
-pub(super) async fn next_probe(attachment: &mut Option<ProbeAttachment>) -> Probe {
+pub(super) enum Ingress {
+    Probe(Probe),
+    Delivery(Box<OfferedInput>),
+}
+
+pub(super) async fn next_ingress(attachment: &mut Option<ProbeAttachment>) -> Ingress {
     if let Some(attachment) = attachment
-        && let Some(probe) = attachment.receive.recv().await
+        && let Some(message) = attachment.receive.recv().await
     {
-        return probe;
+        return message;
     }
     std::future::pending().await
 }
@@ -187,15 +310,41 @@ impl Actor {
     pub(super) fn clear_revoked_probe(&mut self) {
         if let Some(attachment) = &mut self.native_probe
             && attachment
-                .pending
-                .as_ref()
-                .is_some_and(|p| !p.dispatch.is_live())
+                .pending_dispatch()
+                .is_some_and(|dispatch| !dispatch.is_live())
         {
             attachment.pending = None;
+            attachment.retire_offer();
+            *attachment.replies.lock().expect("probe reply lock") = None;
         }
     }
 
-    pub(super) fn on_native_probe(&mut self, probe: Probe) {
+    pub(super) fn invalidate_input_offer(&mut self, target: Option<(Uuid, u32)>) {
+        if let Some(attachment) = &mut self.native_probe {
+            let matches_target = target.is_none_or(|(id, attempt)| {
+                let ready = attachment.ready.lock().expect("offer lock");
+                ready.as_ref().is_some_and(|(probe, _)| {
+                    Uuid::parse_str(&probe.request.command_id) == Ok(id)
+                        && probe.request.dispatch_attempt == attempt
+                }) || attachment
+                    .offer
+                    .as_ref()
+                    .is_some_and(|offer| offer.key == (id, attempt))
+                    || attachment.pending.as_ref().is_some_and(|probe| {
+                        Uuid::parse_str(&probe.request.command_id) == Ok(id)
+                            && probe.request.dispatch_attempt == attempt
+                    })
+            });
+            if matches_target {
+                attachment.pending = None;
+                attachment.retire_offer();
+                *attachment.replies.lock().expect("probe reply lock") = None;
+            }
+        }
+    }
+
+    pub(super) fn on_native_probe(&mut self, mut probe: Probe) {
+        drop(probe.ingress.take());
         let Some(attachment) = self.native_probe.as_ref() else {
             return;
         };
@@ -221,6 +370,7 @@ impl Actor {
         let (Some(attachment), Some(link)) = (&mut self.native_probe, &mut self.link) else {
             return;
         };
+        attachment.retire_offer();
         let mut gate = attachment.replies.lock().expect("probe reply lock");
         *gate = None;
         attachment.pending = None;
@@ -228,7 +378,10 @@ impl Actor {
         let sent = try_send_frame(link, down::Msg::GoNativeInputProbe(probe.request.clone()));
         if sent == Ok(true) {
             let probe = Arc::new(probe);
-            *gate = Some(Arc::downgrade(&probe));
+            *gate = Some(ReplyExpectation {
+                probe: Arc::downgrade(&probe),
+                offer_id: None,
+            });
             attachment.pending = Some(probe);
         }
         drop(gate);
@@ -244,36 +397,268 @@ impl Actor {
         original: Arc<Probe>,
         reply: GoNativeInputReadinessReply,
     ) {
-        let Some(attachment) = &mut self.native_probe else {
-            return;
-        };
-        if attachment.epoch != self.attachment_epoch
-            || !attachment
-                .pending
-                .as_ref()
-                .is_some_and(|probe| Arc::ptr_eq(probe, &original))
-        {
-            return;
-        }
-        // Даже при заполненном Control ответ завершает ожидание.
-        attachment.pending = None;
         let actors = self.shared.actors.lock().expect("actors lock");
         let current = self
             .shared
             .native_dispatch
             .lock()
             .expect("native dispatch lock");
-        if self.is_registered(&actors)
-            && current_dispatch(current.as_ref(), &original.dispatch)
-            && !self.finished
-            && !self.released
-            && !self.orphaned
-            && !*self.shutdown.borrow()
+        if !self.is_registered(&actors)
+            || !current_dispatch(current.as_ref(), &original.dispatch)
+            || self.finished
+            || self.released
+            || self.orphaned
+            || *self.shutdown.borrow()
+            || !self.native_stops_sent.is_empty()
         {
-            let _ = original.reply_to.try_send(ControlUp {
-                msg: Some(control_up::Msg::GoNativeInputReadinessReply(reply)),
-            });
+            return;
         }
+        let Some(attachment) = &mut self.native_probe else {
+            return;
+        };
+        if attachment.epoch != self.attachment_epoch {
+            return;
+        }
+        if delivery_reply(&reply) {
+            if !attachment.offer.as_ref().is_some_and(|offer| {
+                offer.attempted
+                    && Arc::ptr_eq(&offer.original, &original)
+                    && offer.id == reply.offer_id
+            }) {
+                return;
+            }
+            attachment.retire_offer();
+        } else {
+            if !attachment
+                .pending
+                .as_ref()
+                .is_some_and(|probe| Arc::ptr_eq(probe, &original))
+            {
+                return;
+            }
+            attachment.pending = None;
+        }
+
+        let ready = (reply.status == Status::ProbeReady as i32).then(|| reply.offer_id.clone());
+        // При ответе Ready публикация и проверка предложения синхронизированы.
+        let mut available = attachment.ready.lock().expect("offer lock");
+        if original
+            .reply_to
+            .try_send(ControlUp {
+                msg: Some(control_up::Msg::GoNativeInputReadinessReply(reply)),
+            })
+            .is_ok()
+            && let Some(id) = ready
+        {
+            *available = Some((original.clone(), id));
+        }
+    }
+
+    fn input_link_current(&self, attachment: &ProbeAttachment, original: &Probe) -> bool {
+        if !self.cli_started
+            || self.finished
+            || self.released
+            || self.orphaned
+            || self.journal_closed
+            || *self.shutdown.borrow()
+            || self.link.is_none()
+            || !self.native_stops_sent.is_empty()
+            || attachment.epoch != self.attachment_epoch
+        {
+            return false;
+        }
+        let actors = self.shared.actors.lock().expect("actors lock");
+        let current = self
+            .shared
+            .native_dispatch
+            .lock()
+            .expect("native dispatch lock");
+        self.is_registered(&actors) && current_dispatch(current.as_ref(), &original.dispatch)
+    }
+
+    pub(super) async fn on_offered_input(
+        &mut self,
+        delivery: OfferedInput,
+    ) -> Result<(), ExecError> {
+        let (Some(attachment), Some(journal)) = (self.native_probe.as_ref(), self.journal_id)
+        else {
+            return Ok(());
+        };
+        let OfferedInput {
+            original,
+            command,
+            offer_id,
+            pilot,
+        } = delivery;
+        let key = native_key(&command)?;
+        if !self.input_link_current(attachment, &original)
+            || self.cancelled_local.contains(&key)
+            || self.native_received.contains(&key)
+            || !attachment
+                .ready
+                .lock()
+                .expect("offer lock")
+                .as_ref()
+                .is_some_and(|(probe, id)| Arc::ptr_eq(probe, &original) && *id == offer_id)
+        {
+            return Ok(());
+        }
+        let Some(Kind::GoNativeInput(operation)) = command.kind.as_ref() else {
+            return Ok(());
+        };
+        if !operation
+            .binding
+            .as_ref()
+            .zip(self.native_binding.as_ref())
+            .is_some_and(|(incoming, owner)| {
+                canterlot_proto::go_native_execution::same_native_execution_identity(
+                    owner, incoming,
+                )
+            })
+            || self.shared.verify_native_profile(&command).await?.is_err()
+        {
+            return Ok(());
+        }
+        let content = operation
+            .input
+            .as_ref()
+            .expect("validated input")
+            .content
+            .clone();
+        let dispatch = original.dispatch.for_input_offer();
+        let issued = command.clone();
+        let authority = dispatch.clone();
+        if !self
+            .shared
+            .store
+            .call(move |slot| authority.admit_input_offer(open(slot)?, &issued, journal, pilot))
+            .await?
+        {
+            return Ok(());
+        }
+        let Some(attachment) = self.native_probe.as_ref() else {
+            return Ok(());
+        };
+        if !self.input_link_current(attachment, &original) {
+            return Ok(());
+        }
+        self.cancel_fetch(key).await;
+        let attachment = self.native_probe.as_mut().expect("current attachment");
+        attachment.ready.lock().expect("offer lock").take();
+        attachment.offer = Some(Offer {
+            original,
+            id: offer_id,
+            key,
+            dispatch: dispatch.clone(),
+            attempted: false,
+        });
+        self.deliver_native_input(command, content, key, dispatch)
+            .await
+    }
+
+    fn current_input_offer(&self, dispatch: &NativeDispatch) -> Option<&Offer> {
+        let attachment = self.native_probe.as_ref()?;
+        let offer = attachment.offer.as_ref()?;
+        (!offer.attempted
+            && offer.dispatch.same_link(dispatch)
+            && dispatch.is_live()
+            && self.input_link_current(attachment, &offer.original))
+        .then_some(offer)
+    }
+
+    pub(super) async fn send_offered_input(
+        &mut self,
+        command: Command,
+        files: Vec<LocalFile>,
+        dispatch: NativeDispatch,
+    ) -> Result<(), ExecError> {
+        let (Some(offer), Some(journal)) = (self.current_input_offer(&dispatch), self.journal_id)
+        else {
+            return Ok(());
+        };
+        let key = offer.key;
+        if self.cancelled_local.contains(&key) || self.native_received.contains(&key) {
+            return Ok(());
+        }
+        let original = offer.original.clone();
+        let frame = ipc::GoNativeInputDelivery {
+            correlation: Some(original.request.clone()),
+            offer_id: offer.id.clone(),
+            delivery: Some(ipc::GoNativeDeliver {
+                binding: crate::go_execution::native_command_binding(&command).cloned(),
+                deliver: Some(Deliver {
+                    command: Some(command.clone()),
+                    files,
+                }),
+            }),
+        };
+        if !valid_ipc_delivery(&frame)
+            || self.shared.verify_native_profile(&command).await?.is_err()
+        {
+            return Ok(());
+        }
+        if !self
+            .reserve_offered_input(command, journal, &dispatch, key)
+            .await?
+        {
+            return Ok(());
+        }
+        if self.current_input_offer(&dispatch).is_none() {
+            return Ok(());
+        }
+        let attachment = self.native_probe.as_mut().expect("current attachment");
+        attachment.offer.as_mut().expect("current offer").attempted = true;
+        *attachment.replies.lock().expect("probe reply lock") = Some(ReplyExpectation {
+            probe: Arc::downgrade(&original),
+            offer_id: Some(frame.offer_id.clone()),
+        });
+        self.handed.insert(key);
+        // Погашение и квитанция предшествуют любому байту. При обрыве записи
+        // закрываем поток целиком и сохраняем возможную передачу в квитанции.
+        tokio::select! {
+            biased;
+            () = dispatch.live.cancelled() => self.link_lost(),
+            _ = self.send(down::Msg::GoNativeInputDelivery(frame)) => {}
+        }
+        Ok(())
+    }
+
+    pub(super) async fn reserve_offered_input(
+        &mut self,
+        command: Command,
+        journal: Uuid,
+        dispatch: &NativeDispatch,
+        key: (Uuid, u32),
+    ) -> Result<bool, ExecError> {
+        let authority = dispatch.clone();
+        let reservation = self
+            .shared
+            .store
+            .call(move |slot| {
+                let store = open(slot)?;
+                if !authority.permits_receipt(store, &command)
+                    || !store.native_input_owner_current(&command, journal)
+                {
+                    return Ok(None);
+                }
+                Ok(store.reserve_native_handoff(&command, authority.admission)?)
+            })
+            .await?;
+        match reservation {
+            Some(crate::store::NativeHandoffReservation::PendingInputControls(controls)) => {
+                self.invalidate_input_offer(Some(key));
+                for control in controls.into_iter().rev() {
+                    self.pending.push_front(Msg::Command(control));
+                }
+                return Ok(false);
+            }
+            Some(
+                crate::store::NativeHandoffReservation::New
+                | crate::store::NativeHandoffReservation::Existing,
+            ) => {}
+            _ => return Ok(false),
+        }
+        Ok(true)
     }
 }
 
@@ -354,13 +739,17 @@ mod tests {
     }
 
     fn queued(actor: &mut Actor) -> Probe {
-        actor
+        let Ingress::Probe(probe) = actor
             .native_probe
             .as_mut()
             .unwrap()
             .receive
             .try_recv()
             .unwrap()
+        else {
+            panic!("expected probe ingress");
+        };
+        probe
     }
 
     fn correlate(actor: &mut Actor, reply: GoNativeInputReadinessReply) -> bool {

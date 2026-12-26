@@ -3161,6 +3161,21 @@ impl Actor {
             if *self.shutdown.borrow() {
                 return Ok(());
             }
+            let revoked: Vec<_> = self
+                .fetching
+                .iter()
+                .filter_map(|(key, fetch)| {
+                    (matches!(fetch.command.kind, Some(Kind::GoNativeInput(_)))
+                        && self
+                            .native_fetch_dispatch
+                            .get(key)
+                            .is_none_or(|dispatch| !dispatch.is_live()))
+                    .then_some(*key)
+                })
+                .collect();
+            for key in revoked {
+                self.cancel_fetch(key).await;
+            }
             while let Some(message) = self.pending.pop_front() {
                 self.on_msg(message).await?;
             }
@@ -3181,7 +3196,10 @@ impl Actor {
                     None => return Ok(()),
                 },
                 () = native_probe::control_closed(probe_dispatch) => self.clear_revoked_probe(),
-                probe = native_probe::next_probe(&mut self.native_probe) => self.on_native_probe(probe),
+                ingress = native_probe::next_ingress(&mut self.native_probe) => match ingress {
+                    native_probe::Ingress::Probe(probe) => self.on_native_probe(probe),
+                    native_probe::Ingress::Delivery(delivery) => self.on_offered_input(*delivery).await?,
+                },
                 up = recv_up(&mut self.link) => match up {
                     Some(Up::Msg(message)) => self.on_up(message).await?,
                     Some(Up::ProbeReply(original, reply, _permit)) => self.on_native_probe_reply(original, reply),
@@ -3726,6 +3744,11 @@ impl Actor {
                 }
                 match files {
                     Ok(files) => self.deliver(fetch.command.clone(), files).await,
+                    Err(_) if matches!(fetch.command.kind, Some(Kind::GoNativeInput(_))) => {
+                        self.native_fetch_dispatch.remove(&key);
+                        self.invalidate_input_offer(Some(key));
+                        Ok(())
+                    }
                     Err(_) => {
                         if let Some(dispatch) = self.native_fetch_dispatch.remove(&key) {
                             reject_pending_native(
@@ -4273,7 +4296,10 @@ impl Actor {
         command: Command,
         dispatch: super::NativeDispatch,
     ) -> Result<(), ExecError> {
-        if !dispatch.permits(&command) || !self.native_stops_sent.is_empty() {
+        if matches!(command.kind, Some(Kind::GoNativeInput(_)))
+            || !dispatch.permits(&command)
+            || !self.native_stops_sent.is_empty()
+        {
             return Ok(());
         }
         if self.finished || self.journal_closed {
@@ -4357,25 +4383,6 @@ impl Actor {
                 self.start_command = Some(command.clone());
                 let workdir = PathBuf::from(&start.workdir);
                 self.send_native_start(command, start, &workdir, dispatch)
-                    .await?;
-            }
-            Some(Kind::GoNativeInput(operation)) => {
-                let Some(input) = operation.input else {
-                    return Ok(());
-                };
-                if !self.cli_started {
-                    return Ok(());
-                }
-                if conversation.as_ref() != Some(&input.conversation_id) {
-                    return reject_pending_native(
-                        &self.shared,
-                        &command,
-                        &dispatch,
-                        "execution_closed",
-                    )
-                    .await;
-                }
-                self.deliver_native_input(command, input.content, key, dispatch)
                     .await?;
             }
             Some(Kind::GoNativeSteer(operation)) => {
@@ -4490,6 +4497,9 @@ impl Actor {
         files: Vec<LocalFile>,
         dispatch: super::NativeDispatch,
     ) -> Result<(), ExecError> {
+        if matches!(command.kind, Some(Kind::GoNativeInput(_))) {
+            return Ok(());
+        }
         if !self.check_native_dispatch(&command, &dispatch).await? {
             return Ok(());
         }
@@ -5015,11 +5025,11 @@ impl Actor {
             }
             // Защищённые и нативные команды пока не поддерживаются: отказ без
             // запуска, передачи или молчаливого успеха.
+            Some(Kind::GoNativeInput(_)) => Ok(()),
             Some(
                 Kind::GuardedStart(_)
                 | Kind::GuardedInput(_)
                 | Kind::GoNativeStart(_)
-                | Kind::GoNativeInput(_)
                 | Kind::GoNativeSteer(_)
                 | Kind::GoNativeCompact(_),
             ) => reject_invalid(&self.shared, &command).await,
@@ -5078,12 +5088,14 @@ impl Actor {
         {
             ControlResolution::Complete => return Ok(()),
             ControlResolution::PreventDelivery => {
+                self.invalidate_input_offer(Some(key));
                 self.cancel_fetch(key).await;
                 self.cancelled_local.insert(key);
                 return Ok(());
             }
             ControlResolution::Supervisor { await_outcome } => await_outcome,
         };
+        self.invalidate_input_offer(Some(key));
         self.cancel_fetch(key).await;
         if await_outcome && self.waiting.contains(command) {
             return Ok(());
@@ -5137,6 +5149,7 @@ impl Actor {
         if !current {
             return Ok(());
         }
+        self.invalidate_input_offer(None);
         self.cancel_fetches().await?;
         if live
             && self
@@ -5257,6 +5270,10 @@ impl Actor {
                 return Ok(());
             }
             if !allowed {
+                if matches!(command.kind, Some(Kind::GoNativeInput(_))) {
+                    self.invalidate_input_offer(Some((cid, attempt)));
+                    return Ok(());
+                }
                 return reject_pending_native(
                     &self.shared,
                     &command,
@@ -5291,6 +5308,9 @@ impl Actor {
             else {
                 return Ok(());
             };
+            if matches!(command.kind, Some(Kind::GoNativeInput(_))) {
+                return self.send_offered_input(command, files, dispatch).await;
+            }
             return self.send_native_deliver(command, files, dispatch).await;
         }
         let message = if matches!(command.kind, Some(Kind::GoInput(_) | Kind::GoSteer(_))) {
@@ -9555,6 +9575,24 @@ mod tests {
         }
     }
 
+    async fn admit_test_input_offer(
+        thread: &StoreThread,
+        dispatch: &super::super::NativeDispatch,
+        command: &Command,
+        journal: Uuid,
+    ) {
+        let issued = command.clone();
+        let authority = dispatch.clone();
+        thread
+            .client()
+            .call(move |slot| {
+                assert!(authority.admit_input_offer(open(slot)?, &issued, journal, true)?);
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
     async fn explicitly_reissue_native(
         thread: &StoreThread,
         dispatch: &super::super::NativeDispatch,
@@ -11363,8 +11401,8 @@ mod tests {
         let (root, thread, manager, _relay) = catalog_environment().await;
         let execution = Uuid::now_v7();
         let launch = native_route_command(&Uuid::now_v7().to_string(), execution, 1);
-        let (admission, owner) =
-            g2_352_attached_start(&thread, &launch, Uuid::now_v7(), true).await;
+        let journal = Uuid::now_v7();
+        let (admission, owner) = g2_352_attached_start(&thread, &launch, journal, true).await;
         let block = review_326_attachment();
         let Some(content_block::Block::Attachment(reference)) = block.block.clone() else {
             unreachable!()
@@ -11413,8 +11451,8 @@ mod tests {
         manager.set_attachment_source(Some(first.clone()));
         let connection = Uuid::now_v7();
         let link = manager.native_hub_link(connection, Some(admission));
-        let dispatch = link.dispatch.clone().unwrap();
-        explicitly_reissue_native(&thread, &dispatch, &command).await;
+        let dispatch = link.dispatch.as_ref().unwrap().for_input_offer();
+        admit_test_input_offer(&thread, &dispatch, &command, journal).await;
         actor.native_fetch_dispatch.insert(key, dispatch.clone());
         actor.start_fetch(command.clone(), vec![reference.clone()]);
         tokio::time::timeout(Duration::from_secs(5), first.entered.notified())
@@ -11436,10 +11474,9 @@ mod tests {
         assert_eq!(next.opened.load(Ordering::SeqCst), 0);
         actor.fetching.remove(&key);
         let reconnected = manager.native_hub_link(connection, Some(admission));
-        explicitly_reissue_native(&thread, reconnected.dispatch.as_ref().unwrap(), &command).await;
-        actor
-            .native_fetch_dispatch
-            .insert(key, reconnected.dispatch.clone().unwrap());
+        let replacement = reconnected.dispatch.as_ref().unwrap().for_input_offer();
+        admit_test_input_offer(&thread, &replacement, &command, journal).await;
+        actor.native_fetch_dispatch.insert(key, replacement);
         actor.start_fetch(command, vec![reference.clone()]);
         tokio::time::timeout(Duration::from_secs(5), next.entered.notified())
             .await
@@ -12125,8 +12162,8 @@ usage_source = "reader-open"
             binding: Some(binding.clone()),
             compact: Some(CompactSession {}),
         }));
-        let old_peer = input(prompt.kind.clone().unwrap());
-        let drifted = input(prompt.kind.clone().unwrap());
+        let old_peer = input(steer.kind.clone().unwrap());
+        let drifted = input(steer.kind.clone().unwrap());
         let ambiguous = input(prompt.kind.clone().unwrap());
         let mut queued = input(prompt.kind.clone().unwrap());
         let Some(Kind::GoNativeInput(operation)) = &mut queued.kind else {
@@ -12170,10 +12207,13 @@ usage_source = "reader-open"
             .call(move |slot| {
                 let store = open(slot)?;
                 for command in check {
-                    assert!(matches!(
-                        authority.admit(store, &command, true)?,
-                        crate::store::Accept::Stored { .. }
-                    ));
+                    let acceptance = if matches!(command.kind, Some(Kind::GoNativeInput(_))) {
+                        // Исторические записи, созданные до обязательного предложения.
+                        store.accept_native_command_authorized(&command, admission, true)?
+                    } else {
+                        authority.admit(store, &command, true)?
+                    };
+                    assert!(matches!(acceptance, crate::store::Accept::Stored { .. }));
                 }
                 assert!(store.reserve_native_start_preparation(&owned_start, admission)?);
                 store.append_native_ownership_authorized(owner, admission)?;
@@ -12230,9 +12270,7 @@ usage_source = "reader-open"
             peer.try_read(&mut [0]).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
-        for command in [
-            &start, &prompt, &steer, &compact, &old_peer, &drifted, &ambiguous, &queued,
-        ] {
+        for command in [&start, &steer, &compact, &old_peer, &drifted] {
             explicitly_reissue_native(&thread, &live, command).await;
         }
         if case == NativeActorCase::DriftedStart {
@@ -12487,14 +12525,16 @@ usage_source = "reader-open"
             );
             return;
         }
-        let pending = actor
-            .pending
-            .pop_front()
-            .expect("ready reply wakes durable input");
-        actor.on_msg(pending).await.unwrap();
         assert!(
-            matches!(read_catalog_down(&mut peer).await, down::Msg::GoNativeDeliver(frame)
-            if frame.deliver.as_ref().and_then(|delivery| delivery.command.as_ref()) == Some(&prompt))
+            !actor.pending.iter().any(|message| {
+                matches!(message, Msg::NativeCommand(command, _) if command == &prompt)
+            }),
+            "CliStarted cannot wake historical bare Input"
+        );
+        let mut byte = [0];
+        assert_eq!(
+            peer.try_read(&mut byte).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
         );
         actor
             .on_native_command(steer.clone(), live.clone())
@@ -12536,6 +12576,7 @@ usage_source = "reader-open"
                     store.accept_native_command_authorized(&conflicting, admission, true)?,
                     crate::store::Accept::Collision
                 );
+                assert!(store.reserve_native_handoff(&prompt, admission)?.is_some());
                 let mut advanced = prompt;
                 advanced.dispatch_attempt += 1;
                 assert_eq!(

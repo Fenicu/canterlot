@@ -2449,6 +2449,57 @@ impl WorkerStore {
         result
     }
 
+    pub(crate) fn admit_native_input_offer(
+        &mut self,
+        command: &Command,
+        journal: Uuid,
+        authorization: NativeGoAdmissionAuthorized,
+        pilot: bool,
+    ) -> Result<bool, StoreError> {
+        if !self.native_input_owner_current(command, journal)
+            || self.delivery_is_closed(&command.command_id, command.dispatch_attempt)?
+        {
+            return Ok(false);
+        }
+        // Новое предложение не меняет попытку. Старую квитанцию можно
+        // использовать только вместе с её неизменённым содержимым.
+        if self.index.contains_key(&receipt_id(&command.command_id))
+            || self
+                .forgotten
+                .contains_key(&receipt_id(&command.command_id))
+        {
+            return self.native_dispatch_allowed(command, authorization);
+        }
+        Ok(matches!(
+            self.accept_native_command_authorized(command, authorization, pilot)?,
+            Accept::Stored { .. }
+        ))
+    }
+
+    pub(crate) fn native_input_owner_current(&self, command: &Command, journal: Uuid) -> bool {
+        let Some(command::Kind::GoNativeInput(operation)) = &command.kind else {
+            return false;
+        };
+        let (Ok(execution), Some(binding), Some(input)) = (
+            Uuid::parse_str(&command.execution_id),
+            operation.binding.as_ref(),
+            operation.input.as_ref(),
+        ) else {
+            return false;
+        };
+        self.ownership.get(execution).is_some_and(|owner| {
+            owner.phase == canterlot_proto::worker::ipc::OwnershipPhase::Attached as i32
+                && owner.generation == command.execution_generation
+                && owner.conversation_id == input.conversation_id
+                && owner.sj_journal_id == journal.to_string()
+                && owner.go_native_binding.as_ref().is_some_and(|active| {
+                    canterlot_proto::go_native_execution::same_native_execution_identity(
+                        active, binding,
+                    )
+                })
+        })
+    }
+
     fn check_native_cj_writable(&self) -> Result<(), StoreError> {
         if self.cj.is_sealed().is_some() {
             return Err(StoreError::CjSealed);

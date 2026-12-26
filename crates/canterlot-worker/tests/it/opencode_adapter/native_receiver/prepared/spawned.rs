@@ -2,11 +2,13 @@ use std::collections::{BTreeMap, btree_map::Entry};
 
 use canterlot_proto::{
     go_native_execution::{CAPABILITY_DATA_INCARNATION_V1, CAPABILITY_GO_NATIVE_EXECUTION_V1, valid_command},
+    go_native_input_readiness::{CAPABILITY_GO_NATIVE_INPUT_READY_V1, valid_reply},
     release::ReleaseGates,
     worker::{
         ipc::OwnershipPhase,
         v1::{
-            Command, ContentBlock, ControlDown, DeliverInput, GoNativeInput, GoNativeStart, Hello,
+            Command, ContentBlock, ControlDown, DeliverInput, GoNativeInput, GoNativeInputDelivery,
+            GoNativeInputProbe, GoNativeInputReadinessReply, GoNativeInputReadinessStatus, GoNativeStart, Hello,
             Instructions, JournalRecords, NativeGoCommandOutcome, NativeGoCommandOutcomeKind, RecordBody, RunEnd,
             StartExecution, StopExecution, TextBlock, command::Kind, content_block, control_down,
             control_up, data_up, record_body::Body,
@@ -121,9 +123,56 @@ impl Journals {
                 restore_generation: hello.restore_generation.clone(),
                 connection_id: hello.connection_id.clone(),
                 kind: kind as i32,
-                reason: String::new(),
+                reason: if kind == NativeGoCommandOutcomeKind::Rejected {
+                    "unsupported_command".into()
+                } else {
+                    String::new()
+                },
             }
         );
+    }
+
+    async fn probe(
+        &mut self,
+        hub: &mut ProtocolHub,
+        command: &Command,
+        status: GoNativeInputReadinessStatus,
+    ) -> GoNativeInputReadinessReply {
+        let probe = GoNativeInputProbe {
+            request_id: Uuid::now_v7().to_string(),
+            command_id: command.command_id.clone(),
+            dispatch_attempt: command.dispatch_attempt,
+            execution_id: command.execution_id.clone(),
+            execution_generation: command.execution_generation,
+        };
+        hub.send(ControlDown {
+            msg: Some(control_down::Msg::GoNativeInputProbe(probe.clone())),
+        }).await;
+        let reply = self.until(hub, "native readiness reply", |event, _| {
+            let Observed::Control(message) = event else { return None };
+            match message.msg {
+                Some(control_up::Msg::GoNativeInputReadinessReply(reply))
+                    if reply.correlation.as_ref() == Some(&probe) => Some(reply),
+                _ => None,
+            }
+        }).await;
+        assert!(valid_reply(&reply));
+        assert_eq!(reply.status, status as i32);
+        reply
+    }
+
+    fn idle_phases(&self) -> usize {
+        self.session_bodies().filter(|body| matches!(
+            body, Body::PhaseChanged(fact) if fact.phase == "awaiting_input"
+        )).count()
+    }
+
+    async fn wait_idle_after(&mut self, hub: &mut ProtocolHub, previous: usize) {
+        if self.idle_phases() <= previous {
+            self.until(hub, "adapter awaiting input", |_, journals| {
+                (journals.idle_phases() > previous).then_some(())
+            }).await;
+        }
     }
 
     async fn sj<T>(
@@ -147,6 +196,16 @@ async fn send(hub: &ProtocolHub, command: &Command) {
     .await;
 }
 
+async fn deliver(hub: &ProtocolHub, command: &Command, ready: &GoNativeInputReadinessReply) {
+    hub.send(ControlDown {
+        msg: Some(control_down::Msg::GoNativeInputDelivery(GoNativeInputDelivery {
+            correlation: ready.correlation.clone(),
+            offer_id: ready.offer_id.clone(),
+            command: Some(command.clone()),
+        })),
+    }).await;
+}
+
 #[tokio::test]
 async fn g2_360_spawned_native_opencode_replays_once_and_stops_after_login_drift() {
     // Синтетические ответы --version и /api/info совпадают с пином CLI.
@@ -154,7 +213,7 @@ async fn g2_360_spawned_native_opencode_replays_once_and_stops_after_login_drift
     let pin = &local.pins[TARGET];
     let (mut hub, unused_store) = ProtocolHub::start(Behavior {
         generation: local.config.restore_generation,
-        capabilities: vec![CAPABILITY_DATA_INCARNATION_V1.into(), CAPABILITY_GO_NATIVE_EXECUTION_V1.into(), "exec_v1".into(), "pilot_v1".into()],
+        capabilities: vec![CAPABILITY_DATA_INCARNATION_V1.into(), CAPABILITY_GO_NATIVE_EXECUTION_V1.into(), CAPABILITY_GO_NATIVE_INPUT_READY_V1.into(), "exec_v1".into(), "pilot_v1".into()],
         ..Default::default()
     })
     .await;
@@ -254,7 +313,11 @@ async fn g2_360_spawned_native_opencode_replays_once_and_stops_after_login_drift
     let supervisor_exit = AsyncFd::new(pidfd_open(supervisor_pid, PidfdFlags::empty()).unwrap()).unwrap();
 
     send(&hub, &good).await;
-    journals.outcome(&mut hub, &good, &first, NativeGoCommandOutcomeKind::Admitted).await;
+    journals.outcome(&mut hub, &good, &first, NativeGoCommandOutcomeKind::Rejected).await;
+    journals.wait_idle_after(&mut hub, 0).await;
+    let initial_idle = journals.idle_phases();
+    let good_ready = journals.probe(&mut hub, &good, GoNativeInputReadinessStatus::ProbeReady).await;
+    deliver(&hub, &good, &good_ready).await;
     journals.sj(&mut hub, "accepted synthetic turn completed", |body| match body {
         Body::RunFinished(fact) if fact.input_command_id == good.command_id => {
             assert_eq!(fact.execution_id, id);
@@ -275,16 +338,17 @@ async fn g2_360_spawned_native_opencode_replays_once_and_stops_after_login_drift
     assert_ne!(second.connection_id, first.connection_id);
     timeout(WAIT, state.wait_for(|state| *state == SessionState::Live))
         .await.unwrap().unwrap();
-    for command in [&start, &good] {
-        send(&hub, command).await;
-        journals.outcome(&mut hub, command, &second, NativeGoCommandOutcomeKind::Duplicate).await;
-    }
+    send(&hub, &start).await;
+    journals.outcome(&mut hub, &start, &second, NativeGoCommandOutcomeKind::Duplicate).await;
+    deliver(&hub, &good, &good_ready).await;
+    journals.probe(&mut hub, &good, GoNativeInputReadinessStatus::ProbeStale).await;
     assert_eq!(guard.members(), supervisors);
 
     // Модель и ответ о подключении не меняются, но метка входа больше не совпадает.
+    journals.wait_idle_after(&mut hub, initial_idle).await;
+    let drift_ready = journals.probe(&mut hub, &drifted, GoNativeInputReadinessStatus::ProbeReady).await;
     fs::write(local.roots[TARGET].join(STAMP), "changed synthetic login").unwrap();
-    send(&hub, &drifted).await;
-    journals.outcome(&mut hub, &drifted, &second, NativeGoCommandOutcomeKind::Admitted).await;
+    deliver(&hub, &drifted, &drift_ready).await;
     journals.sj(&mut hub, "adapter rejected drift before prompt", |body| match body {
         Body::InputRejected(fact) if fact.command_id == drifted.command_id => {
             assert_eq!(fact.dispatch_attempt, drifted.dispatch_attempt);
