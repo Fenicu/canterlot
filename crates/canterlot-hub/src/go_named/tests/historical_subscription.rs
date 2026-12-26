@@ -1,5 +1,6 @@
 use super::*;
 
+mod paid_auto_history;
 mod replacement_coverage;
 
 use crate::config::LimitsConfig;
@@ -68,12 +69,15 @@ impl Scenario {
                     profile_id: s.profile.to_string(),
                     binding_revision: s.revision.to_string(),
                     catalog_state: GoCatalogState::Ready as i32,
-                    models: vec![MODEL_PAID.into()],
-                    model_details: vec![canterlot_proto::worker::v1::GoLaunchModel {
-                        model: MODEL_PAID.into(),
-                        efforts: vec!["medium".into()],
-                        default_effort: "medium".into(),
-                    }],
+                    models: vec![MODEL_PAID.into(), MODEL_FREE.into()],
+                    model_details: [MODEL_PAID, MODEL_FREE]
+                        .into_iter()
+                        .map(|model| canterlot_proto::worker::v1::GoLaunchModel {
+                            model: model.into(),
+                            efforts: vec!["medium".into()],
+                            default_effort: "medium".into(),
+                        })
+                        .collect(),
                 })
                 .collect(),
         };
@@ -298,17 +302,26 @@ impl Scenario {
         intent: AccountIntent,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let choice = self.choice(machine, source).await?;
-        let conversation = testkit::seed_conversation(&self.pool, self.owner, machine).await;
+        self.submit_choice_probe(&choice, actor, intent).await
+    }
+
+    async fn submit_choice_probe(
+        &self,
+        choice: &AuthorizedGoChoice,
+        actor: Actor,
+        intent: AccountIntent,
+    ) -> TestResult {
+        let conversation =
+            testkit::seed_conversation(&self.pool, self.owner, choice.machine_id).await;
         open_code_chat(&self.pool, conversation).await?;
-        let context = NamedValidationContext::with_authority(
-            CONNECTION,
-            RESTORE,
-            Duration::from_secs(300),
-            std::sync::Arc::new(PolicyNamedAuthority::new(
-                crate::pricing::PriceBook::default(),
-            )),
-        )
-        .with_turn(Some(NamedTurnContext::placement(
+        if choice.model != MODEL_PAID {
+            sqlx::query("update conversations set model=$2 where id=$1")
+                .bind(conversation)
+                .bind(&choice.model)
+                .execute(&self.pool)
+                .await?;
+        }
+        let context = policy_context().with_turn(Some(NamedTurnContext::placement(
             self.owner,
             actor,
             NamedPolicyOrigin::NewChat,
@@ -318,7 +331,7 @@ impl Scenario {
         let now = test_db_clock(&mut *self.pool.acquire().await?).await?;
         let mut tx = crate::db::begin(&self.pool).await?;
         let result = async {
-            bind_chat_in_tx(&mut tx, self.owner, conversation, &choice, now, &context).await?;
+            bind_chat_in_tx(&mut tx, self.owner, conversation, choice, now, &context).await?;
             submit_input_in_tx(
                 &mut tx,
                 &SubmitInput {
@@ -330,7 +343,7 @@ impl Scenario {
                     correlation_id: Uuid::now_v7(),
                     origin: None,
                 },
-                &choice,
+                choice,
                 now,
                 &context,
             )
@@ -393,6 +406,17 @@ impl Scenario {
         .fetch_all(&self.pool)
         .await
     }
+}
+
+fn policy_context() -> NamedValidationContext {
+    NamedValidationContext::with_authority(
+        CONNECTION,
+        RESTORE,
+        Duration::from_secs(300),
+        std::sync::Arc::new(PolicyNamedAuthority::new(
+            crate::pricing::PriceBook::default(),
+        )),
+    )
 }
 
 async fn test_db_clock(conn: &mut sqlx::PgConnection) -> Result<DateTime<Utc>, sqlx::Error> {
