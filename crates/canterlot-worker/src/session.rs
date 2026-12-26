@@ -3278,11 +3278,10 @@ impl Worker {
                 .any(|cap| cap == CAPABILITY_GO_NATIVE_EXECUTION_V1),
             &accepted.capabilities,
         );
-        let native_hub_link = self
-            .manager
-            .as_ref()
-            .unwrap()
-            .native_hub_link(native_go_authorization.filter(|_| native_go_enabled));
+        let native_hub_link = self.manager.as_ref().unwrap().native_hub_link(
+            connection_id,
+            native_go_authorization.filter(|_| native_go_enabled),
+        );
         let native_enabled = self.release.go_declarations()
             && !self.config.go_profiles.is_empty()
             && hello

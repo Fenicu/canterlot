@@ -70,12 +70,14 @@ pub(crate) enum Msg {
     Replay(u64),
     AttachmentProgress {
         key: (Uuid, u32),
+        native_connection: Option<Uuid>,
         attachment_id: String,
         result: Result<(), FetchError>,
         retryable: bool,
     },
     FetchFinished {
         key: (Uuid, u32),
+        native_connection: Option<Uuid>,
         files: Result<Vec<LocalFile>, FetchError>,
     },
     MediaFinished {
@@ -3159,10 +3161,14 @@ impl Actor {
             }
             Msg::AttachmentProgress {
                 key,
+                native_connection,
                 attachment_id,
                 result,
                 retryable,
             } => {
+                if !self.fetch_authority_current(key, native_connection) {
+                    return Ok(());
+                }
                 let discarded = self.discard_inactive_fetch(key).await?;
                 tracing::debug!(
                     execution_id = %self.id,
@@ -3194,7 +3200,24 @@ impl Actor {
                             retryable,
                         }),
                     };
-                    self.shared.cj(vec![fact], vec![]).await?;
+                    if let Some(dispatch) = self.native_fetch_dispatch.get(&key).cloned() {
+                        let command = fetch.command.clone();
+                        self.shared
+                            .store
+                            .call(move |slot| {
+                                let store = open(slot)?;
+                                if dispatch.is_live()
+                                    && store
+                                        .native_dispatch_allowed(&command, dispatch.admission)?
+                                {
+                                    store.append_cj_fact(fact)?;
+                                }
+                                Ok(())
+                            })
+                            .await?;
+                    } else {
+                        self.shared.cj(vec![fact], vec![]).await?;
+                    }
                 }
                 Ok(())
             }
@@ -3235,8 +3258,14 @@ impl Actor {
                 .await;
                 Ok(())
             }
-            Msg::FetchFinished { key, files } => {
-                if self.discard_inactive_fetch(key).await? {
+            Msg::FetchFinished {
+                key,
+                files,
+                native_connection,
+            } => {
+                if !self.fetch_authority_current(key, native_connection)
+                    || self.discard_inactive_fetch(key).await?
+                {
                     return Ok(());
                 }
                 let Some(fetch) = self.fetching.remove(&key) else {
@@ -3258,7 +3287,19 @@ impl Actor {
                 }
                 match files {
                     Ok(files) => self.deliver(fetch.command.clone(), files).await,
-                    Err(_) => reject(&self.shared, &fetch.command, "attachment_unavailable").await,
+                    Err(_) => {
+                        if let Some(dispatch) = self.native_fetch_dispatch.remove(&key) {
+                            reject_pending_native(
+                                &self.shared,
+                                &fetch.command,
+                                &dispatch,
+                                "attachment_unavailable",
+                            )
+                            .await
+                        } else {
+                            reject(&self.shared, &fetch.command, "attachment_unavailable").await
+                        }
+                    }
                 }
             }
             Msg::AgentCallDone { call_id, result } => {
@@ -3804,6 +3845,15 @@ impl Actor {
         dispatch: super::NativeDispatch,
     ) -> Result<(), ExecError> {
         if self.cancelled_local.contains(&key) {
+            return Ok(());
+        }
+        if let Some(previous) = self.native_fetch_dispatch.get(&key) {
+            if previous.is_live() && previous.connection_id == dispatch.connection_id {
+                return Ok(());
+            }
+            self.cancel_fetch(key).await;
+        }
+        if !dispatch.is_live() {
             return Ok(());
         }
         self.native_fetch_dispatch.insert(key, dispatch);
@@ -4367,13 +4417,21 @@ impl Actor {
         content: Vec<ContentBlock>,
         live: bool,
     ) -> Result<(), ExecError> {
-        if canterlot_proto::go_native_execution::is_native_command(&command)
-            && !self
+        let native_dispatch = if canterlot_proto::go_native_execution::is_native_command(&command) {
+            let Some(dispatch) = self
                 .native_fetch_dispatch
-                .contains_key(&native_key(&command)?)
-        {
-            return self.reject_native(&command).await;
-        }
+                .get(&native_key(&command)?)
+                .cloned()
+            else {
+                return self.reject_native(&command).await;
+            };
+            if !dispatch.is_live() {
+                return Ok(());
+            }
+            Some(dispatch)
+        } else {
+            None
+        };
         let (cid_text, attempt) = (command.command_id.clone(), command.dispatch_attempt);
         if matches!(command.kind, Some(Kind::GoInput(_) | Kind::GoSteer(_))) {
             let Some(binding) = crate::go_execution::command_binding(&command).cloned() else {
@@ -4449,7 +4507,20 @@ impl Actor {
             .store
             .call(move |slot| Ok(open(slot)?.attachment_delivery_allowed(&stored)?))
             .await?;
-        if !allowed {
+        if let Some(dispatch) = &native_dispatch {
+            if !dispatch.is_live() || self.shared.attachment_source.borrow().is_none() {
+                return Ok(());
+            }
+            if !allowed {
+                return reject_pending_native(
+                    &self.shared,
+                    &command,
+                    dispatch,
+                    "attachment_unavailable",
+                )
+                .await;
+            }
+        } else if !allowed {
             return reject(&self.shared, &command, "attachment_unavailable").await;
         }
         if self.attachments.is_none() {
@@ -4609,7 +4680,15 @@ impl Actor {
             "attachment fetch task starts"
         );
         let store = self.attachments.as_ref().expect("attachment store").clone();
-        let source = self.shared.attachment_source.subscribe();
+        let dispatch = self.native_fetch_dispatch.get(&key);
+        let native_connection = dispatch.map(|dispatch| dispatch.connection_id);
+        let (pinned_source, source) = if dispatch.is_some() {
+            let current = self.shared.attachment_source.borrow().clone();
+            let (sender, receiver) = watch::channel(current);
+            (Some(sender), receiver)
+        } else {
+            (None, self.shared.attachment_source.subscribe())
+        };
         let config = &self.shared.attachment_config;
         let policy = RetryPolicy {
             content_attempts: config.fetch_attempts,
@@ -4624,12 +4703,17 @@ impl Actor {
             .get(&self.id)
             .expect("actor sender")
             .clone();
-        let cancel = CancellationToken::new();
+        let cancel = dispatch.map_or_else(CancellationToken::new, |dispatch| {
+            dispatch.live.child_token()
+        });
         let token = cancel.clone();
-        let shutdown = CancellationToken::new();
+        let shutdown = dispatch.map_or_else(CancellationToken::new, |dispatch| {
+            dispatch.live.child_token()
+        });
         let shutdown_rx = shutdown.clone();
         let refs = references.clone();
         let task = tokio::spawn(async move {
+            let _pinned_source = pinned_source;
             let mut tasks = tokio::task::JoinSet::new();
             for (position, reference) in refs.into_iter().enumerate() {
                 let (store, source, policy, cancel, sender) = (
@@ -4644,6 +4728,7 @@ impl Actor {
                     let report = |error, retryable| {
                         let _ = sender.send(Msg::AttachmentProgress {
                             key,
+                            native_connection,
                             attachment_id: attachment_id.clone(),
                             result: Err(error),
                             retryable,
@@ -4657,6 +4742,7 @@ impl Actor {
                     }
                     let message = Msg::AttachmentProgress {
                         key,
+                        native_connection,
                         attachment_id,
                         result: result.as_ref().map(|_| ()).map_err(|e| *e),
                         retryable: false,
@@ -4702,7 +4788,11 @@ impl Actor {
                 || Ok(files.into_iter().map(|(_, file)| file).collect()),
                 Err,
             );
-            let _ = sender.send(Msg::FetchFinished { key, files: result });
+            let _ = sender.send(Msg::FetchFinished {
+                key,
+                files: result,
+                native_connection,
+            });
         });
         self.fetching.insert(
             key,
@@ -4714,6 +4804,16 @@ impl Actor {
                 task,
             },
         );
+    }
+
+    fn fetch_authority_current(&self, key: (Uuid, u32), native_connection: Option<Uuid>) -> bool {
+        match (self.native_fetch_dispatch.get(&key), native_connection) {
+            (None, None) => true,
+            (Some(dispatch), Some(connection)) => {
+                dispatch.is_live() && dispatch.connection_id == connection
+            }
+            _ => false,
+        }
     }
 
     async fn cancel_fetch(&mut self, key: (Uuid, u32)) {
@@ -5776,6 +5876,7 @@ mod tests {
         actor
             .on_msg(Msg::FetchFinished {
                 key: (cid, 1),
+                native_connection: None,
                 files: Err(FetchError::NotFound),
             })
             .await
@@ -8787,6 +8888,7 @@ mod tests {
             actor
                 .on_msg(Msg::FetchFinished {
                     key: (id, 1),
+                    native_connection: None,
                     files: Ok(vec![file.clone()]),
                 })
                 .await
@@ -9633,10 +9735,10 @@ usage_source = "reader-open"
             .await
             .unwrap()
             .unwrap();
-        let first = manager.native_hub_link(Some(admission));
+        let first = manager.native_hub_link(Uuid::now_v7(), Some(admission));
         let stale = first.dispatch.clone().unwrap();
         drop(first);
-        let link = manager.native_hub_link(Some(admission));
+        let link = manager.native_hub_link(Uuid::now_v7(), Some(admission));
         let live = link.dispatch.clone().unwrap();
         catalog_execution(
             &manager.shared,

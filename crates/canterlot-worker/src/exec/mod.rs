@@ -877,6 +877,7 @@ fn best_effort_cleanup(error: ExecError, step: &'static str) -> Result<(), ExecE
 
 #[derive(Clone)]
 pub(crate) struct NativeDispatch {
+    pub connection_id: Uuid,
     pub admission: crate::store::NativeGoAdmissionAuthorized,
     live: tokio_util::sync::CancellationToken,
 }
@@ -1567,9 +1568,11 @@ impl ExecutionManager {
 
     pub(crate) fn native_hub_link(
         &self,
+        connection_id: Uuid,
         admission: Option<crate::store::NativeGoAdmissionAuthorized>,
     ) -> NativeHubLink {
         let dispatch = admission.map(|admission| NativeDispatch {
+            connection_id,
             admission,
             live: tokio_util::sync::CancellationToken::new(),
         });
