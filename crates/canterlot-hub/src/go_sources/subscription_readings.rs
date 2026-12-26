@@ -135,8 +135,9 @@ async fn read_rows(
     owner_id: Uuid,
 ) -> Result<Vec<ReadingRow>, sqlx::Error> {
     let safe_codes: Vec<&str> = POLL_FAILURE_CODES.iter().map(|&(code, _)| code).collect();
-    // Отказ более позднего опроса сохраняет замер текущей активации. Если
-    // происхождение отказа уже вытеснено следующей попыткой, скрываем его.
+    // При повторном опросе происхождение предыдущего сбоя уже вытеснено.
+    // Дату сбоя сохраняем, пока текущие замер и повтор относятся к той же
+    // активации и источнику. Без происхождения код сбоя скрываем.
     sqlx::query_as(
         "select l.account, s.hub_started_at as observed_at, s.hub_received_at as received_at,
                 s.rolling_percent, s.rolling_resets_at, s.rolling_status,
@@ -149,7 +150,13 @@ async fn read_rows(
                       p.latest_attempt, p.last_success_attempt, p.last_failure_attempt,
                       p.last_failure_at, p.last_failure_code, p.attempt_provenance_attempt,
                       p.attempt_poll_kind, p.attempt_activation_epoch, p.attempt_confirmation_id,
-                      p.attempt_source_revision, d.account_revision, d.restore_generation
+                      p.attempt_source_revision, d.account_revision, d.restore_generation,
+                      case when p.outstanding_attempt=p.latest_attempt
+                             and p.attempt_machine_id=p.source_machine_id
+                             and p.attempt_profile_id=p.source_profile_id
+                             and p.attempt_binding_revision=p.source_binding_revision
+                             and p.attempt_restore_generation=d.restore_generation
+                           then p.attempt_started_at end as retry_started_at
                  from go_usage_poll_state p
                  join go_profile_sources d on d.machine_id=l.polling_machine_id
                        and d.account=l.account and d.machine_id=p.source_machine_id
@@ -178,9 +185,15 @@ async fn read_rows(
             and s.restore_generation=p.restore_generation
            left join lateral (
                select p.last_failure_at as failure_at,
-                      case when p.last_failure_code=any($2) then p.last_failure_code end as failure_code
-                where p.last_failure_attempt=p.attempt_provenance_attempt
-                  and p.last_failure_attempt=p.latest_attempt
+                      case when p.last_failure_attempt=p.attempt_provenance_attempt
+                             and p.last_failure_code=any($2)
+                           then p.last_failure_code end as failure_code
+                where p.attempt_provenance_attempt=p.latest_attempt
+                  and (
+                      p.last_failure_attempt=p.latest_attempt
+                      or (p.last_failure_attempt<p.latest_attempt
+                          and p.last_failure_at between s.hub_received_at and p.retry_started_at)
+                  )
                   and p.last_failure_attempt>l.activation_attempt_floor
                   and (p.last_success_attempt is null or p.last_failure_attempt>p.last_success_attempt)
                   and p.last_failure_at>=l.activation_established_at
