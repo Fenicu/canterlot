@@ -229,6 +229,22 @@ async fn wait_for(what: &str, mut check: impl FnMut() -> bool) {
     }
 }
 
+async fn after_release(snapshots: &mut watch::Receiver<Snapshot>, lease_id: &str) -> Snapshot {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            {
+                let snapshot = snapshots.borrow_and_update();
+                if snapshot.holders.iter().all(|h| h.lease_id != lease_id) {
+                    return snapshot.clone();
+                }
+            }
+            snapshots.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("lease {lease_id} still held: {:?}", snapshots.borrow()))
+}
+
 /// Порядок FIFO, исключительность гейта и преимущество ожидающего гейта перед поздней
 /// сборкой; ограничения ресурсов по формуле аренды.
 #[tokio::test(flavor = "multi_thread")]
@@ -238,7 +254,7 @@ async fn two_builds_then_gate_respect_order_and_writer_preference() {
     let b1 = fixture.job("build", "b1");
     let b1_env = b1.wait_granted().await;
     let b2 = fixture.job("build", "b2");
-    b2.wait_granted().await;
+    let b2_env = b2.wait_granted().await;
     let budget = lease::budget(nproc, 1, 2).to_string();
     let pw = lease::playwright_workers(nproc, 1, 2).to_string();
     assert_eq!(b1_env[1..], [budget.clone(), budget.clone(), pw, budget]);
@@ -248,29 +264,54 @@ async fn two_builds_then_gate_respect_order_and_writer_preference() {
     fixture.waiters(1).await;
     let b3 = fixture.job("build", "b3");
     fixture.waiters(2).await;
-    let waiters: Vec<_> = fixture
-        .snapshot()
+    let mut snapshots = fixture.server.as_ref().unwrap().snapshot();
+    let queued = snapshots.borrow_and_update().clone();
+    let holders = |snapshot: &Snapshot| {
+        snapshot
+            .holders
+            .iter()
+            .map(|h| h.lease_id.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(holders(&queued), [b1_env[0].clone(), b2_env[0].clone()]);
+    let waiters: Vec<_> = queued
         .waiters
         .iter()
-        .map(|w| (w.kind.clone(), w.position))
+        .map(|w| (w.kind.as_str(), w.position, w.wrapper_pid))
         .collect();
     assert_eq!(
         waiters,
-        [("gate".into(), Some(1)), ("build".into(), Some(2))]
+        [
+            ("gate", Some(1), gate.child.id()),
+            ("build", Some(2), b3.child.id()),
+        ]
     );
 
-    // Освободился слот, но первым ждёт гейт: поздняя сборка его не обгоняет.
+    // Выход обёртки может опередить публикацию. Ждём только снятия первой аренды,
+    // чтобы проверка очереди не могла пропустить ошибочную выдачу.
     assert!(b1.finish().await.success());
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    let one_slot_free = after_release(&mut snapshots, &b1_env[0]).await;
+    assert_eq!(holders(&one_slot_free).as_slice(), &b2_env[..1]);
+    assert_eq!(one_slot_free.waiters, queued.waiters);
     assert!(!gate.granted() && !b3.granted());
-    assert_eq!(fixture.snapshot().holders.len(), 1);
+    assert!(!gate.command_pid.exists() && !b3.command_pid.exists());
 
     assert!(b2.finish().await.success());
+    let gate_only = after_release(&mut snapshots, &b2_env[0]).await;
+    let gate_id = &queued.waiters[0].lease_id;
+    assert_eq!(
+        holders(&gate_only).as_slice(),
+        std::slice::from_ref(gate_id)
+    );
+    let mut last_waiter = queued.waiters[1].clone();
+    last_waiter.position = Some(1);
+    assert_eq!(gate_only.waiters, [last_waiter]);
     let gate_env = gate.wait_granted().await;
+    assert_eq!(&gate_env[0], gate_id);
     let full = lease::budget(nproc, 2, 2).to_string();
     assert_eq!(gate_env[1], full);
-    tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!b3.granted(), "build started next to a gate");
+    assert!(!b3.command_pid.exists(), "build ran next to a gate");
 
     assert!(gate.finish().await.success());
     b3.wait_granted().await;

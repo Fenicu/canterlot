@@ -4163,3 +4163,147 @@ async fn alarm_ignores_a_settled_target_that_left_the_domain() {
     assert_eq!(fired_reason, None);
     assert_eq!(f.event_jobs().await, 0);
 }
+
+#[tokio::test]
+async fn ordinary_assignment_and_machine_alarm_commit_in_counter_order() {
+    use crate::support::locks::{pid, waiting_behind};
+    use canterlot_hub::delivery::{
+        dispatch::{DispatchOutcome, GateInputs, dispatch_next},
+        submit::{SubmitInput, submit_input},
+    };
+
+    let pool = testkit::db().await;
+    let f = Fx::new(pool).await;
+    sqlx::query(
+        "insert into executions(id,conversation_id,generation,state,cpu_busy_streak)
+         values($1,$2,1,'running',1)",
+    )
+    .bind(f.execution)
+    .bind(f.orchestrator)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query("update queue_state set hold_reasons='[]' where conversation_id=$1")
+        .bind(f.orchestrator)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let input = submit_input(
+        &f.pool,
+        SubmitInput {
+            owner_id: f.owner,
+            conversation_id: f.orchestrator,
+            idempotency_key: Uuid::now_v7().to_string(),
+            content: vec![ContentBlock::Text {
+                text: "synthetic input".into(),
+            }],
+            received_at: sqlx::query_scalar("select clock_timestamp()")
+                .fetch_one(&f.pool)
+                .await
+                .unwrap(),
+            correlation_id: Uuid::now_v7(),
+            origin: None,
+        },
+    )
+    .await
+    .unwrap();
+    let armed = f
+        .arm_machine("assignment-race", Some(40.0), Some(2.0), Some(10.0))
+        .await
+        .unwrap();
+    let alarm = alarm_id(&armed);
+    assert_eq!(alarm_state(&f.pool, alarm).await.0, "armed");
+
+    sqlx::query("update conversations set pending_settings=$2 where id=$1")
+        .bind(f.orchestrator)
+        .bind(json!({"instruction_profile": Uuid::now_v7()}))
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
+    // Остановить диспетчер после события настроек, пока он держит счётчик.
+    sqlx::raw_sql(
+        "create function test_hold_dispatch_settings_event() returns trigger
+           language plpgsql as $$
+           begin perform pg_advisory_xact_lock(756358); return new; end;
+           $$;
+         create trigger test_hold_dispatch_settings_event after insert on events for each row
+           when (new.kind='conversation_settings_changed'
+             and new.payload->'rejected'->'keys' ? 'instruction_profile')
+           execute function test_hold_dispatch_settings_event();",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let mut barrier = f.pool.begin().await.unwrap();
+    let holder = pid(&mut barrier).await;
+    sqlx::query("select pg_advisory_xact_lock(756358)")
+        .execute(&mut *barrier)
+        .await
+        .unwrap();
+    let dispatch_correlation = Uuid::now_v7();
+    let metrics_correlation = Uuid::now_v7();
+    let report = metrics_with(1, 50.0, 0.5, 20.0);
+    let deliver = dispatch_next(
+        &f.pool,
+        f.orchestrator,
+        GateInputs {
+            machine_available: true,
+            machine_reconciled: true,
+            session_capabilities: vec![],
+        },
+        dispatch_correlation,
+    );
+    let report_and_release = async {
+        waiting_behind(&f.pool, holder, 1).await;
+        let release = async {
+            // Отчёт уже обнулил серию CPU на исполнении и ждёт счётчик будильника.
+            waiting_behind(&f.pool, holder, 2).await;
+            barrier.commit().await.unwrap();
+        };
+        let report =
+            machine_info::apply_metrics(&f.pool, f.owner, f.machine, &report, metrics_correlation);
+        let (report, ()) = tokio::join!(report, release);
+        report
+    };
+    let (delivery, report) = tokio::join!(deliver, report_and_release);
+    assert!(
+        matches!(&delivery, Ok(DispatchOutcome::Dispatched { command_id, .. }) if *command_id == input.command_id)
+            && matches!(&report, Ok(machine_info::MetricsOutcome::Stored)),
+        "both writers must commit: dispatch={delivery:?}, metrics={report:?}"
+    );
+    assert_eq!(alarm_state(&f.pool, alarm).await.0, "fired");
+    let streak: i32 = sqlx::query_scalar("select cpu_busy_streak from executions where id=$1")
+        .bind(f.execution)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(streak, 0);
+    let row: (Uuid, String, i32) = sqlx::query_as(
+        "select execution_id,delivery_state,dispatch_attempt from commands where id=$1",
+    )
+    .bind(input.command_id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(row, (f.execution, "pending".into(), 1));
+
+    let kinds: Vec<String> = sqlx::query_scalar(
+        "select kind from events where conversation_id=$1 and correlation_id=any($2)
+          and kind in ('conversation_settings_changed','input_state_changed','alarm_changed')
+          order by scope_seq",
+    )
+    .bind(f.orchestrator)
+    .bind([dispatch_correlation, metrics_correlation])
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        kinds,
+        [
+            "conversation_settings_changed",
+            "input_state_changed",
+            "alarm_changed"
+        ]
+    );
+}
