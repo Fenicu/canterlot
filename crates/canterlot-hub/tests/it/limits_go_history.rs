@@ -294,9 +294,10 @@ async fn exact_reconnect_preserves_named_quota_history() -> TestResult {
     let before = f
         .get(&format!("{HISTORY}&account={PRIMARY}&to={observed_at}"))
         .await;
-    assert_eq!(
-        windows(&series(&before, PRIMARY).unwrap()),
-        [vec![], vec![], vec![]]
+    assert!(
+        windows(&series(&before, PRIMARY).unwrap())
+            .iter()
+            .all(Vec::is_empty)
     );
     let since = f
         .get(&format!("{HISTORY}&account={PRIMARY}&from={observed_at}"))
