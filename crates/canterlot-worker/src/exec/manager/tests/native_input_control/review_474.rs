@@ -10,6 +10,16 @@ pub(super) fn actor_with_peer(
     received: Vec<ReceivedInput>,
     acked: u64,
 ) -> (Actor, tokio::net::UnixStream) {
+    actor_on_journal(manager, input, received, acked, Uuid::now_v7())
+}
+
+fn actor_on_journal(
+    manager: &ExecutionManager,
+    input: &Command,
+    received: Vec<ReceivedInput>,
+    acked: u64,
+    journal: Uuid,
+) -> (Actor, tokio::net::UnixStream) {
     let (_tx, rx) = mpsc::unbounded_channel();
     let mut actor = Actor::new(
         manager.shared.clone(),
@@ -24,7 +34,7 @@ pub(super) fn actor_with_peer(
         read,
         write,
         attached: Attached {
-            sj_journal_id: Uuid::now_v7().to_string(),
+            sj_journal_id: journal.to_string(),
             ipc_capabilities: vec![IPC_CAP_GO_NATIVE_EXECUTION_V1.into()],
             received,
             acked_sj_seq: acked,
@@ -443,6 +453,7 @@ async fn attached_prevention_waits_for_sj(cancel: bool) {
     });
     reattached.unwrap();
     assert!(actor.link.is_some());
+    assert_eq!(actor.journal_id, Some(journal));
     let mut replayed = false;
     while let Some(message) = actor.pending.pop_front() {
         replayed |= matches!(&message, Msg::Command(command) if *command == control);
@@ -475,7 +486,8 @@ async fn attached_prevention_waits_for_sj(cancel: bool) {
 
     let thread = StoreThread::new(store);
     let manager = manager_for(root.path(), &thread);
-    let (mut actor, mut peer) = actor_with_peer(&manager, &input, vec![], 0);
+    let (mut actor, mut peer) = actor_on_journal(&manager, &input, vec![], 0, journal);
+    assert_eq!(actor.journal_id, Some(journal));
     let body = if cancel {
         Body::CancelWon(InputCancelWon {
             command_id: input.command_id.clone(),
@@ -488,7 +500,7 @@ async fn attached_prevention_waits_for_sj(cancel: bool) {
         })
     };
     let batch = SjBatch {
-        journal_id: actor.journal_id.unwrap().to_string(),
+        journal_id: journal.to_string(),
         records: vec![JournalRecord {
             seq: 1,
             body: Some(RecordBody { body: Some(body) }),
