@@ -8549,6 +8549,107 @@ mod tests {
         review_326_ordinary_attachment(false).await;
     }
 
+    async fn g2_334_terminal_delivery_control(transmitted: bool) {
+        for cancel in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let mut store = WorkerStore::open(&root.path().join("store")).unwrap();
+            let execution = Uuid::now_v7();
+            let target = Uuid::now_v7();
+            let input = Command {
+                command_id: target.to_string(),
+                dispatch_attempt: 1,
+                execution_id: execution.to_string(),
+                execution_generation: 1,
+                kind: Some(Kind::DeliverInput(DeliverInput::default())),
+            };
+            let request = Command {
+                command_id: Uuid::now_v7().to_string(),
+                kind: Some(if cancel {
+                    Kind::CancelInput(CancelInput {
+                        target_command_id: input.command_id.clone(),
+                        target_dispatch_attempt: 1,
+                    })
+                } else {
+                    Kind::WithdrawInput(WithdrawInput {
+                        target_command_id: input.command_id.clone(),
+                        target_dispatch_attempt: 1,
+                    })
+                }),
+                ..input.clone()
+            };
+            store.accept_command(&input).unwrap();
+            store.accept_command(&request).unwrap();
+            if transmitted {
+                store.note_transmitted(&input.command_id).unwrap();
+            } else {
+                store
+                    .append_cj_fact(Body::DispatchDeferred(InputDispatchDeferred {
+                        command_id: input.command_id.clone(),
+                        dispatch_attempt: 1,
+                        reason: "generation_closed".into(),
+                    }))
+                    .unwrap();
+            }
+            store.mark_terminal(&input.command_id, 1).unwrap();
+            let thread = StoreThread::new(store);
+            let (relay, _rx) = mpsc::channel(1);
+            let manager = ExecutionManager::new_with_runtime_dir(
+                ExecutionConfig::default(),
+                thread.client(),
+                relay,
+                Some(root.path().join("runtime")),
+            );
+            let (_tx, rx) = mpsc::unbounded_channel();
+            let mut actor = Actor::new(manager.shared.clone(), execution, 1, rx);
+            actor.finished = !transmitted;
+            actor.on_command(request.clone()).await.unwrap();
+            let queued = actor.waiting.pop_front();
+            drop(actor);
+            let (terminal, facts) = thread
+                .client()
+                .call(move |slot| {
+                    let store = open(slot)?;
+                    let terminal = store.command_state(&request.command_id)?.unwrap().terminal;
+                    let facts = store
+                        .cj_records_from(1, usize::MAX)?
+                        .into_iter()
+                        .filter_map(|record| record.body.and_then(|body| body.body))
+                        .filter(|body| match body {
+                            Body::CancelWon(fact) => {
+                                cancel
+                                    && fact.command_id == input.command_id
+                                    && fact.dispatch_attempt == 1
+                            }
+                            Body::InputWithdrawn(fact) => {
+                                !cancel
+                                    && fact.command_id == input.command_id
+                                    && fact.dispatch_attempt == 1
+                            }
+                            _ => false,
+                        })
+                        .count();
+                    Ok((terminal, facts))
+                })
+                .await
+                .unwrap();
+            manager.shutdown().await;
+            thread.close().await.unwrap();
+            assert_eq!(queued.is_some(), transmitted);
+            assert_ne!(terminal, transmitted);
+            assert_eq!(facts, usize::from(!transmitted));
+        }
+    }
+
+    #[tokio::test]
+    async fn g2_334_deferred_delivery_still_owes_control_outcome() {
+        g2_334_terminal_delivery_control(false).await;
+    }
+
+    #[tokio::test]
+    async fn g2_334_transmitted_delivery_still_needs_supervisor_control() {
+        g2_334_terminal_delivery_control(true).await;
+    }
+
     async fn review_326_managed_cancellation(cancel: bool, torn: bool, newer: bool) {
         use crate::store::NamedGoLocalOptInAuthorized;
         use canterlot_proto::worker::v1::{GoInput, GoPricing};
