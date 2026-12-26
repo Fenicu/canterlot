@@ -325,6 +325,8 @@ exec env -u CANTERLOT_TEST_SEAMS_GO_NATIVE_EXECUTION '{}' \"$@\"
                 conversation_id: Uuid::now_v7().to_string(),
                 harness: "pi".into(),
                 model: MODEL.into(),
+                effort: bench.spec.effort.clone(),
+                permission_mode: bench.spec.permission_mode.clone(),
                 workdir: bench.spec.workdir.to_str().unwrap().into(),
                 instructions: Some(Instructions {
                     mode: "clean".into(),
@@ -343,6 +345,7 @@ exec env -u CANTERLOT_TEST_SEAMS_GO_NATIVE_EXECUTION '{}' \"$@\"
     })
     .await;
     let outcome = timeout(WAIT, async {
+        let mut diagnostic = None;
         loop {
             let records = match hub.event().await {
                 Observed::Data(message) => match message.msg {
@@ -360,12 +363,17 @@ exec env -u CANTERLOT_TEST_SEAMS_GO_NATIVE_EXECUTION '{}' \"$@\"
                     Some(Body::CommandRejected(fact)) if fact.command_id == command_id => {
                         return Err(fact.reason);
                     }
+                    Some(Body::AdapterDiagnostic(fact))
+                        if fact.execution_id == execution_id && fact.kind == "start_failed" =>
+                    {
+                        diagnostic = Some(fact.event_type);
+                    }
                     Some(Body::ExecutionState(fact)) if fact.execution_id == execution_id => {
                         if fact.state == "running" {
                             return Ok(());
                         }
                         if fact.state == "failed" {
-                            return Err(fact.outcome);
+                            return Err(diagnostic.unwrap_or(fact.outcome));
                         }
                     }
                     _ => {}
@@ -385,10 +393,7 @@ exec env -u CANTERLOT_TEST_SEAMS_GO_NATIVE_EXECUTION '{}' \"$@\"
                 dispatch_attempt: 1,
                 execution_id: execution_id.clone(),
                 execution_generation: 1,
-                kind: Some(Kind::StopExecution(StopExecution {
-                    force: true,
-                    ..Default::default()
-                })),
+                kind: Some(Kind::StopExecution(StopExecution { force: true })),
             })),
         })
         .await;
