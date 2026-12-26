@@ -1,4 +1,5 @@
 use super::*;
+mod historical_paid_wake;
 
 use std::sync::Arc;
 use std::time::Duration;
