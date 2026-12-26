@@ -63,10 +63,26 @@ async fn archived_predecessor()
     )
     .await?;
     tx.commit().await?;
-    let now = test_db_clock(&mut *s.pool.acquire().await?).await?;
-    let input = submit_with_effort_at(&env, &env.choice, "historical-paid", CANARY, None, now)
-        .await
-        .expect("assign paid A after both initial confirmations");
+    let mut tx = crate::db::begin(&s.pool).await?;
+    let now = test_db_clock(&mut tx).await?;
+    let input = submit_input_in_tx(
+        &mut tx,
+        &SubmitInput {
+            owner_id: s.owner,
+            conversation_id: env.seed.conversation_id,
+            idempotency_key: "historical-paid".into(),
+            content: text(CANARY),
+            received_at: now,
+            correlation_id: Uuid::now_v7(),
+            origin: None,
+        },
+        &env.choice,
+        now,
+        &validation_context(),
+    )
+    .await
+    .expect("submit paid A after both initial confirmations");
+    tx.commit().await?;
     claim_purge_test_input(&env, input.command_id).await?;
     for receipt in [
         InputReceipt::Stored,
