@@ -228,6 +228,21 @@ async fn open_control(
     journal_id: Uuid,
     capabilities: &[&str],
 ) -> (Worker, HelloReply) {
+    let mut worker = begin_control(hub, machine, connection, journal_id, capabilities).await;
+    let reply = match worker.next().await {
+        control_down::Msg::HelloReply(reply) => reply,
+        other => panic!("expected hello reply, got {other:?}"),
+    };
+    (worker, reply)
+}
+
+async fn begin_control(
+    hub: &TestHub,
+    machine: &NewMachine,
+    connection: Uuid,
+    journal_id: Uuid,
+    capabilities: &[&str],
+) -> Worker {
     let (tx, rx) = mpsc::channel(16);
     let hello = Hello {
         installation_id: hub.installation.installation_id.to_string(),
@@ -267,18 +282,8 @@ async fn open_control(
         .unwrap();
     credential.set_sensitive(true);
     request.metadata_mut().insert("authorization", credential);
-    let mut stream = client.control(request).await.unwrap().into_inner();
-    let reply = match timeout(WAIT, stream.message())
-        .await
-        .expect("hello reply deadline")
-        .expect("hello reply transport")
-        .expect("hello reply present")
-        .msg
-    {
-        Some(control_down::Msg::HelloReply(reply)) => reply,
-        other => panic!("expected hello reply, got {other:?}"),
-    };
-    (Worker { tx, stream }, reply)
+    let stream = client.control(request).await.unwrap().into_inner();
+    Worker { tx, stream }
 }
 
 fn window(status: GoUsageWindowStatus, percent: u32, reset: DateTime<Utc>) -> GoUsagePollWindow {
@@ -1068,6 +1073,96 @@ async fn named_poll_blocks_on_unreported_old_worker() -> TestResult {
     hub.shutdown.send(()).unwrap();
     hub.join.await??;
     Ok(())
+}
+
+#[cfg(feature = "fault-injection")]
+async fn stale_hello_publication_case(old_has_ack: bool) -> TestResult {
+    use canterlot_hub::fault_injection::Point;
+    use canterlot_proto::limits::CAPABILITY_GO_LEGACY_SUPPRESSION_ACK_V1;
+
+    let pool = testkit::db().await;
+    let hub = testkit::spawn_test_hub_with(
+        pool.clone(),
+        TestHubOptions {
+            go_usage_poll: Some(config()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let owner = hub.installation.owner_id;
+    let machine = machines::add(&pool, owner, "synthetic-reused-hello").await?;
+    let sibling = machines::add(&pool, owner, "synthetic-independent-worker").await?;
+    let connection = Uuid::now_v7();
+    let journal = Uuid::now_v7();
+    let legacy = ["pilot_v1", CAPABILITY_GO_LEGACY_SUPPRESSION_V1];
+    let ack = [
+        "pilot_v1",
+        "exec_v1",
+        CAPABILITY_GO_LEGACY_SUPPRESSION_V1,
+        CAPABILITY_GO_LEGACY_SUPPRESSION_ACK_V1,
+    ];
+    let (old_caps, current_caps) = if old_has_ack {
+        (ack.as_slice(), legacy.as_slice())
+    } else {
+        (legacy.as_slice(), ack.as_slice())
+    };
+    let (other, other_caps) = connect(&hub, &sibling, Uuid::now_v7(), Uuid::now_v7(), &ack).await;
+    let paused = hub
+        .faults
+        .pause_next(Point::BeforeControlAcceptedPublication);
+    let mut old = begin_control(&hub, &machine, connection, journal, old_caps).await;
+    let release = timeout(WAIT, paused)
+        .await
+        .expect("old accepted publication is paused")?;
+    hub.registry.expire_control_for_tests(machine.machine_id);
+    let (current, accepted) = connect(&hub, &machine, connection, journal, current_caps).await;
+    assert_eq!(hub.registry.capabilities(machine.machine_id), accepted);
+    assert_eq!(hub.registry.is_reconciled(machine.machine_id), old_has_ack);
+
+    release.send(()).expect("old publication is still paused");
+    let old_reply = timeout(WAIT, old.stream.message())
+        .await
+        .expect("old publication ended");
+    let replacement = (
+        hub.registry.capabilities(machine.machine_id),
+        hub.registry.is_reconciled(machine.machine_id),
+    );
+    assert_eq!(
+        replacement,
+        (accepted, old_has_ack),
+        "stale acceptance changed the replacement"
+    );
+    assert_eq!(hub.registry.capabilities(sibling.machine_id), other_caps);
+    assert!(!hub.registry.is_reconciled(sibling.machine_id));
+    assert!(
+        !matches!(
+            old_reply,
+            Ok(Some(ControlDown {
+                msg: Some(control_down::Msg::HelloReply(HelloReply {
+                    result: Some(hello_reply::Result::Accepted(_)),
+                })),
+            }))
+        ),
+        "replaced stream received a late acceptance"
+    );
+
+    drop(current);
+    drop(other);
+    hub.shutdown.send(()).unwrap();
+    hub.join.await??;
+    Ok(())
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn stale_hello_cannot_remove_replacement_drain_capability() -> TestResult {
+    stale_hello_publication_case(false).await
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn stale_hello_cannot_grant_replacement_drain_capability() -> TestResult {
+    stale_hello_publication_case(true).await
 }
 
 #[cfg(feature = "fault-injection")]

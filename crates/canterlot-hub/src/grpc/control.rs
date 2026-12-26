@@ -659,6 +659,9 @@ impl WorkerControl for HubGrpc {
                 }
             };
             let reply = state.accepted(machine_id, &hello).await?;
+            #[cfg(feature = "fault-injection")]
+            state.faults.pause(crate::fault_injection::Point::BeforeControlAcceptedPublication).await;
+
             if let Some(hello_reply::Result::Accepted(accepted)) = &reply.result {
                 state.registry.mark_accepted(machine_id, connection_id, &accepted.capabilities);
             }

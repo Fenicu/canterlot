@@ -1631,3 +1631,98 @@ async fn provenance_migration_seals_legacy_attempts_and_rejects_downgrade(
     assert!(!strict_provenance(&pool, OWNER, account, 7).await?);
     Ok(())
 }
+
+#[sqlx::test(migrations = false)]
+async fn provenance_upgrade_fences_former_legacy_scopes(pool: PgPool) -> TestResult {
+    let old = sqlx::migrate::Migrator {
+        migrations: crate::db::MIGRATOR
+            .iter()
+            .filter(|migration| migration.version <= 215)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into(),
+        ..sqlx::migrate::Migrator::DEFAULT
+    };
+    old.run(&pool).await?;
+    seed(&pool).await?;
+    let clean = Uuid::now_v7();
+    sqlx::query("insert into owners(id) values($1)")
+        .bind(clean)
+        .execute(&pool)
+        .await?;
+    sqlx::query(
+        "update machines set cj_journal_id=gen_random_uuid(),
+         owner_id=case when id=$2 then $1 else owner_id end",
+    )
+    .bind(OWNER_B)
+    .bind(MACHINE_B)
+    .execute(&pool)
+    .await?;
+    for (machine, harness, provider, account) in [
+        (MACHINE_A, "opencode", "opencode", "new-account"),
+        (MACHINE_B, "claude_code", "claude", "owner"),
+    ] {
+        sqlx::query(
+            "insert into machine_harnesses(machine_id,harness,provider,title,account)
+             values($1,$2,$3,'Synthetic',$4)",
+        )
+        .bind(machine)
+        .bind(harness)
+        .bind(provider)
+        .bind(account)
+        .execute(&pool)
+        .await?;
+    }
+    for owner in [OWNER, OWNER_B, clean] {
+        mark_named(&pool, owner, "former-account").await?;
+    }
+    sqlx::query(
+        "insert into quota_pair_legacy_scopes(owner_id,provider,account,machine_id,harness)
+         values($1,'opencode','former-account',$2,'opencode')",
+    )
+    .bind(OWNER)
+    .bind(MACHINE_A)
+    .execute(&pool)
+    .await?;
+
+    crate::db::MIGRATOR.run(&pool).await?;
+    let mut tx = crate::db::begin(&pool).await?;
+    let mut readiness = Vec::new();
+    for owner in [clean, OWNER, OWNER_B] {
+        lock_poll_pair_in_tx(&mut tx, owner, "former-account").await?;
+        let epoch = sqlx::query_scalar(
+            "select activation_epoch from quota_pair_lifecycle
+             where owner_id=$1 and provider='opencode' and account='former-account'",
+        )
+        .bind(owner)
+        .fetch_one(&mut *tx)
+        .await?;
+        let candidate = PollScanCandidate {
+            owner_id: owner,
+            account: "former-account".into(),
+            source_machine_id: Some(MACHINE_A),
+            activation_epoch: Some(epoch),
+            named: true,
+        };
+        readiness
+            .push(crate::go_usage::legacy_drain::cutover_ready_in_tx(&mut tx, &candidate).await?);
+    }
+    assert_eq!(
+        readiness,
+        [true, false, false],
+        "clean, changed account, removed OpenCode"
+    );
+    let known: bool = sqlx::query_scalar(
+        "select exists(select 1 from go_legacy_drain
+          where owner_id=$1 and machine_id=$2 and account='former-account' and untracked)",
+    )
+    .bind(OWNER)
+    .bind(MACHINE_A)
+    .fetch_one(&mut *tx)
+    .await?;
+    assert!(
+        known,
+        "preserve a specifically recorded old scope alongside the unknown scope"
+    );
+    Ok(())
+}
