@@ -1953,11 +1953,10 @@ async fn hand_off_inner(
     fresh: bool,
     session: Option<(&Registry, Uuid)>,
 ) -> HandOff {
-    let frame = envelope(command);
     let outcome = if wake_delivery(&row.kind)
         || matches!(row.kind.as_str(), "withdraw_input" | "cancel_input")
     {
-        match hand_off_wake(pool, row, frame, sender, session).await {
+        match hand_off_wake(pool, row, command, sender, session).await {
             Ok(outcome) => outcome,
             Err(_) => {
                 // Ошибка проверки не даёт нового доказательства для снятия захвата.
@@ -1966,7 +1965,7 @@ async fn hand_off_inner(
             }
         }
     } else {
-        try_send(sender, frame)
+        try_send(sender, command)
     };
     if fresh && outcome != HandOff::Sent {
         release_claim(pool, row).await;
@@ -1974,8 +1973,8 @@ async fn hand_off_inner(
     outcome
 }
 
-fn try_send(sender: &mpsc::Sender<ControlDown>, frame: ControlDown) -> HandOff {
-    send_result(sender.try_send(frame))
+fn try_send(sender: &mpsc::Sender<ControlDown>, command: Command) -> HandOff {
+    send_result(sender.try_send(envelope(command)))
 }
 
 fn send_result(result: Result<(), mpsc::error::TrySendError<ControlDown>>) -> HandOff {
@@ -1994,13 +1993,13 @@ pub async fn test_hand_off_before_release(
     sender: &mpsc::Sender<ControlDown>,
     session: Option<(&Registry, Uuid)>,
 ) -> Result<HandOff, sqlx::Error> {
-    hand_off_wake(pool, row, envelope(command), sender, session).await
+    hand_off_wake(pool, row, command, sender, session).await
 }
 
 async fn hand_off_wake(
     pool: &PgPool,
     row: &CommandRow,
-    frame: ControlDown,
+    command: Command,
     sender: &mpsc::Sender<ControlDown>,
     session: Option<(&Registry, Uuid)>,
 ) -> Result<HandOff, sqlx::Error> {
@@ -2008,7 +2007,7 @@ async fn hand_off_wake(
         return Ok(HandOff::Suppressed);
     };
     if !target.verified {
-        return Ok(try_send(sender, frame));
+        return Ok(try_send(sender, command));
     }
     let Some(conversation_id) = row.conversation_id else {
         return Ok(HandOff::Suppressed);
@@ -2079,10 +2078,10 @@ async fn hand_off_wake(
         HandOff::Suppressed
     } else if let Some((registry, connection)) = session {
         registry
-            .try_send_current_command(row.machine_id, connection, sender, frame)
+            .try_send_current_command(row.machine_id, connection, sender, command)
             .map_or(HandOff::Suppressed, send_result)
     } else {
-        try_send(sender, frame)
+        try_send(sender, command)
     };
     // После успешного try_send ошибка закрытия транзакции не отзывает кадр.
     if tx.commit().await.is_err() {

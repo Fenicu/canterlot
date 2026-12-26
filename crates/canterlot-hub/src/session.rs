@@ -2165,7 +2165,7 @@ impl Registry {
         machine_id: Uuid,
         connection_id: Uuid,
         sender: &mpsc::Sender<ControlDown>,
-        frame: ControlDown,
+        command: canterlot_proto::worker::v1::Command,
     ) -> Option<Result<(), mpsc::error::TrySendError<ControlDown>>> {
         let entries = self.entries.lock().expect("session registry lock");
         let entry = entries.get(&machine_id)?;
@@ -2173,7 +2173,11 @@ impl Registry {
             && entry.commands.same_channel(sender)
             && !entry.revoked.load(Ordering::Acquire)
             && !entry.cancel.is_cancelled())
-        .then(|| entry.commands.try_send(frame))
+        .then(|| {
+            entry.commands.try_send(ControlDown {
+                msg: Some(control_down::Msg::Command(command)),
+            })
+        })
     }
 
     /// Перед вызовом проверяют право выдачи именно этой команды и реквизит
