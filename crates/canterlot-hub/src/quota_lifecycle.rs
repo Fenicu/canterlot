@@ -1685,7 +1685,7 @@ pub struct SelectorFactsRequest<'a> {
     pub now: DateTime<Utc>,
 }
 
-fn forecast_verdict(
+pub(crate) fn forecast_verdict(
     forecast: Option<crate::limits_forecast::Forecast>,
     used_percent: f64,
     resets_at: DateTime<Utc>,

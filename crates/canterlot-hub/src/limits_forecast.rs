@@ -13,7 +13,7 @@ use sqlx::{PgConnection, Row};
 use crate::limits::Window;
 
 /// Допуск сравнения времени сброса: провайдеры дрожат в пределах пары минут.
-const RESET_TOLERANCE: TimeDelta = TimeDelta::minutes(2);
+pub(crate) const RESET_TOLERANCE: TimeDelta = TimeDelta::minutes(2);
 /// Ниже этого расхода прогноз не строится: шум раннего окна слишком велик.
 const MIN_USED_PERMILLE: u16 = 20;
 /// Минимальный промежуток между снимками для темпа по приросту расхода.
