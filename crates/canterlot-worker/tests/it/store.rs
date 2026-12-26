@@ -1534,6 +1534,10 @@ fn floor_three_hub_text(generation: Uuid) -> String {
     format!("restore_generation = {{ version = 3, uuid = \"{generation}\" }}\n")
 }
 
+fn floor_four_hub_text(generation: Uuid) -> String {
+    format!("restore_generation = {{ version = 4, uuid = \"{generation}\" }}\n")
+}
+
 #[test]
 fn reader_floor_transition_matches_versioned_shape_and_survives_old_reader_reopen() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -1655,9 +1659,9 @@ fn invalid_or_contradictory_reader_floor_metadata_fails_before_reconcile() {
     let versioned = versioned_hub_text(generation);
     let cases: Vec<(&str, Option<String>, Option<String>)> = vec![
         (
-            "unknown version",
+            "unknown primary version",
             Some(format!(
-                "restore_generation = {{ version = 4, uuid = \"{generation}\" }}\n"
+                "restore_generation = {{ version = 5, uuid = \"{generation}\" }}\n"
             )),
             None,
         ),
@@ -1726,14 +1730,29 @@ fn invalid_or_contradictory_reader_floor_metadata_fails_before_reconcile() {
             Some("version = 3\n".into()),
         ),
         (
-            "unknown witness version",
+            "v2 primary plus v4 witness",
             Some(versioned.clone()),
             Some("version = 4\n".into()),
         ),
         (
-            "floor three primary plus unknown witness version",
+            "v3 primary plus v4 witness",
             Some(floor_three_hub_text(generation)),
             Some("version = 4\n".into()),
+        ),
+        (
+            "v2 primary plus unknown witness version",
+            Some(versioned.clone()),
+            Some("version = 5\n".into()),
+        ),
+        (
+            "v3 primary plus unknown witness version",
+            Some(floor_three_hub_text(generation)),
+            Some("version = 5\n".into()),
+        ),
+        (
+            "v4 primary plus unknown witness version",
+            Some(floor_four_hub_text(generation)),
+            Some("version = 5\n".into()),
         ),
         (
             "witness unknown field",
@@ -1773,6 +1792,23 @@ fn invalid_or_contradictory_reader_floor_metadata_fails_before_reconcile() {
             "{name}: reconcile wrote receipts after metadata failure"
         );
         assert_eq!(records(dir.path(), "inbox").len(), 1, "{name}");
+    }
+}
+
+#[test]
+fn floor_four_primary_without_witness_reopens_without_finishing_promotion() {
+    let dir = private_dir();
+    let generation = Uuid::now_v7();
+    let hub = floor_four_hub_text(generation);
+    let hub_path = dir.path().join("hub.toml");
+    let witness_path = dir.path().join(READER_FLOOR_WITNESS);
+    fs::write(&hub_path, &hub).unwrap();
+
+    for _ in 0..2 {
+        let store = WorkerStore::open(dir.path()).expect("floor four primary must open");
+        assert_eq!(store.restore_generation().unwrap(), Some(generation));
+        assert_eq!(fs::read_to_string(&hub_path).unwrap(), hub);
+        assert!(!witness_path.exists(), "open must not complete promotion");
     }
 }
 
