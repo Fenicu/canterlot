@@ -2420,8 +2420,11 @@ async fn readiness_delivery_orders_raw_copies_stop_renewal_and_cancellation() {
     };
     let mut data_tx = Some(data_tx);
     let mut previous: Option<GoNativeInputDelivery> = None;
-    for seq in 1..=3 {
-        let pending = start(enabled, &original).unwrap();
+    let mut successor = None;
+    for seq in 1..=4 {
+        let pending = successor
+            .take()
+            .unwrap_or_else(|| start(enabled, &original).unwrap());
         let Some(control_down::Msg::GoNativeInputProbe(probe)) = next(&mut control).await.msg
         else {
             panic!("expected probe")
@@ -2507,7 +2510,12 @@ async fn readiness_delivery_orders_raw_copies_stop_renewal_and_cancellation() {
             if seq == 2 {
                 ticket.cancel();
             }
+            commands.try_send(stop.clone()).unwrap();
             if seq == 3 {
+                // Новая проба стоит после Stop и отзывает уже извлечённый ввод.
+                successor = Some(start(enabled, &original).unwrap());
+            }
+            if seq == 4 {
                 drop(data_tx.take());
                 assert!(
                     timeout(WAIT, data.message())
@@ -2517,11 +2525,12 @@ async fn readiness_delivery_orders_raw_copies_stop_renewal_and_cancellation() {
                         .is_none()
                 );
             }
-            commands.try_send(stop.clone()).unwrap();
             release.send(()).unwrap();
             assert_eq!(next(&mut control).await, stop);
         }
-        heartbeat(&tx, &mut control, seq * 10 + 1).await;
+        if successor.is_none() {
+            heartbeat(&tx, &mut control, seq * 10 + 1).await;
+        }
         previous = Some(delivery);
     }
 }

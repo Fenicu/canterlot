@@ -48,10 +48,14 @@ impl Queue {
     pub(super) fn enqueue(
         entry: &SessionEntry,
         frame: ControlDown,
+        deadline: tokio::time::Instant,
     ) -> Result<Option<Waker>, NativeCommandEnqueueError> {
         use NativeCommandEnqueueError::{Closed, Full};
         let queue = entry.queue.upgrade().ok_or(Closed)?;
         let mut queue = queue.lock().expect("control queue lock");
+        if deadline <= tokio::time::Instant::now() {
+            return Err(NativeCommandEnqueueError::StaleScope);
+        }
         let permit = entry
             .commands
             .clone()
@@ -74,8 +78,7 @@ impl CommandQueue {
     pub(crate) async fn recv(&mut self) -> Option<(ControlDown, bool)> {
         std::future::poll_fn(|cx| {
             let mut queue = self.0.lock().expect("control queue lock");
-            if queue.private.front().is_some_and(|item| item.ahead == 0) {
-                let item = queue.private.pop_front().expect("private command");
+            if let Some(item) = queue.private.pop_front_if(|item| item.ahead == 0) {
                 return Poll::Ready(Some((item.frame, true)));
             }
             match queue.ordinary.poll_recv(cx) {

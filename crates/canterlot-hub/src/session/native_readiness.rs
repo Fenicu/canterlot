@@ -179,7 +179,7 @@ impl ReadyReadinessTicket {
         let frame = ControlDown {
             msg: Some(control_down::Msg::GoNativeInputDelivery(delivery)),
         };
-        match native_queue::Queue::enqueue(entry, frame) {
+        match native_queue::Queue::enqueue(entry, frame, slot.deadline) {
             Ok(waiter) => {
                 entry
                     .readiness
