@@ -4,15 +4,21 @@
 //! итог сжатия снимает паузу. Переполнение контекста идёт тем же путём после возобновления.
 
 use canterlot_hub::{
-    delivery::control::{self, CompactOutcome, ControlError},
+    delivery::{
+        control::{self, CompactOutcome, ControlError},
+        dispatch::{BlockReason, DispatchOutcome, GateInputs, dispatch_next},
+        submit::{ContentBlock, SubmitInput, submit_input},
+    },
     executions,
     ingest::{Ingest, IngestOutcome, JournalKind},
     model::{CompactionProgress, ExecutionState, PauseReason},
+    outbox::{self, CommandRow},
     testkit::{self, Seed},
 };
 use canterlot_proto::worker::v1::{
-    CompactionEvent, CompactionState, CompactionStatus, ContextProgress, JournalOpened,
-    JournalRecord, JournalRecords, RecordBody, SessionStuck, record_body::Body,
+    CommandStored, CompactionEvent, CompactionState, CompactionStatus, ContextProgress,
+    InputAccepted, JournalOpened, JournalRecord, JournalRecords, RecordBody, RunEnd, RunFinished,
+    SessionStuck, command, record_body::Body,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -389,6 +395,305 @@ async fn failed_compaction_of_an_overflow_keeps_the_pause() {
         run.pauses(&pool).await,
         overflowed(Some(CompactionProgress::Failed))
     );
+}
+
+async fn claim(pool: &PgPool, id: Uuid) -> canterlot_proto::worker::v1::Command {
+    let row: CommandRow = sqlx::query_as(
+        "select id, machine_id, conversation_id, execution_id, execution_generation,
+                kind, payload, dispatch_attempt from commands where id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let claim = outbox::claim_for_send(pool, &row).await.unwrap().unwrap();
+    outbox::to_proto(&claim.row).unwrap()
+}
+
+async fn dispatched_compact(run: &mut Run, pool: &PgPool, key: &str) -> Uuid {
+    let id = id_of(run.compact(pool, key).await.unwrap());
+    let command = claim(pool, id).await;
+    assert!(matches!(
+        command.kind,
+        Some(command::Kind::CompactSession(_))
+    ));
+    assert_eq!(command.execution_id, run.execution.execution_id.to_string());
+    assert_eq!(
+        command.execution_generation,
+        run.execution.generation as u64
+    );
+    let stored = records(
+        Uuid::now_v7(),
+        1,
+        vec![Body::CommandStored(CommandStored {
+            command_id: command.command_id,
+            dispatch_attempt: command.dispatch_attempt,
+            machine_time_ms: 0,
+        })],
+    );
+    assert_eq!(
+        Ingest::new(pool.clone())
+            .apply_batch(
+                run.seed.machine_id,
+                &run.seed.credential_digest(),
+                JournalKind::Cj,
+                &stored
+            )
+            .await
+            .unwrap(),
+        IngestOutcome::Committed { up_to_seq: 1 }
+    );
+    run.status(pool, id, CompactionState::SentToAgent).await;
+    id
+}
+
+async fn submit(run: &Run, pool: &PgPool) {
+    submit_input(
+        pool,
+        SubmitInput {
+            owner_id: run.seed.owner_id,
+            conversation_id: run.seed.conversation_id,
+            idempotency_key: Uuid::now_v7().to_string(),
+            content: vec![ContentBlock::Text {
+                text: "synthetic input".into(),
+            }],
+            received_at: chrono::Utc::now(),
+            correlation_id: Uuid::now_v7(),
+            origin: None,
+        },
+    )
+    .await
+    .unwrap();
+}
+
+async fn dispatch(run: &Run, pool: &PgPool) -> DispatchOutcome {
+    dispatch_next(
+        pool,
+        run.seed.conversation_id,
+        GateInputs {
+            machine_available: true,
+            machine_reconciled: true,
+            session_capabilities: vec!["pilot_v1".into()],
+        },
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap()
+}
+
+async fn failed_turn(run: &mut Run, pool: &PgPool) {
+    submit(run, pool).await;
+    let DispatchOutcome::Dispatched { command_id, .. } = dispatch(run, pool).await else {
+        panic!("ordinary input must dispatch while compact is pending");
+    };
+    let command = claim(pool, command_id).await;
+    run.send(
+        pool,
+        Body::InputAccepted(InputAccepted {
+            command_id: command.command_id.clone(),
+            dispatch_attempt: command.dispatch_attempt,
+            ..Default::default()
+        }),
+    )
+    .await;
+    run.send(
+        pool,
+        Body::RunFinished(RunFinished {
+            execution_id: command.execution_id,
+            input_command_id: command.command_id,
+            end: RunEnd::Failed.into(),
+            error_category: "invalid_request".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+}
+
+async fn assert_compact_result(pool: &PgPool, id: Uuid, status: &str) {
+    let row: (String, String, String, bool) = sqlx::query_as(
+        "select delivery_state, last_status, result->>'status', completed_at is not null
+         from commands where id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        row,
+        ("completed".into(), status.into(), status.into(), true)
+    );
+}
+
+#[tokio::test]
+async fn late_compact_success_leaves_new_stuck_pause_and_blocks_dispatch() {
+    let pool = canterlot_hub::testkit::db().await;
+    let mut run = Run::start(&pool).await;
+    let command = dispatched_compact(&mut run, &pool, KEY).await;
+    failed_turn(&mut run, &pool).await;
+    failed_turn(&mut run, &pool).await;
+    // Повтор отказа распознаёт адаптер. Хаб получает его отдельным фактом.
+    run.stuck(&pool).await;
+    assert_eq!(run.pauses(&pool).await, vec![stuck(None)]);
+    submit(&run, &pool).await;
+
+    run.status(&pool, command, CompactionState::Completed).await;
+    assert_compact_result(&pool, command, "completed").await;
+    assert_eq!(run.pauses(&pool).await, vec![stuck(None)]);
+    assert!(matches!(
+        dispatch(&run, &pool).await,
+        DispatchOutcome::Blocked(reasons) if reasons.contains(&BlockReason::Paused(vec![stuck(None)]))
+    ));
+    control::continue_queue(
+        &pool,
+        run.seed.owner_id,
+        run.seed.conversation_id,
+        OTHER_KEY,
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        dispatch(&run, &pool).await,
+        DispatchOutcome::Dispatched { .. }
+    ));
+}
+
+#[tokio::test]
+async fn late_compact_failure_leaves_new_stuck_progress_unset() {
+    let pool = canterlot_hub::testkit::db().await;
+    let mut run = Run::start(&pool).await;
+    let command = dispatched_compact(&mut run, &pool, KEY).await;
+    run.stuck(&pool).await;
+    assert_eq!(
+        run.compact(&pool, OTHER_KEY).await.unwrap(),
+        CompactOutcome::AlreadyRequested {
+            command_id: command
+        }
+    );
+    run.status(&pool, command, CompactionState::Failed).await;
+    assert_compact_result(&pool, command, "failed").await;
+    assert_eq!(run.pauses(&pool).await, vec![stuck(None)]);
+}
+
+#[tokio::test]
+async fn old_execution_compact_settles_without_touching_new_generation_progress() {
+    let pool = canterlot_hub::testkit::db().await;
+    let mut old = Run::start(&pool).await;
+    let old_command = dispatched_compact(&mut old, &pool, KEY).await;
+    for (state, outcome) in [("stopping", ""), ("failed", "context_exhausted")] {
+        old.send(
+            &pool,
+            Body::ExecutionState(canterlot_proto::worker::v1::ExecutionState {
+                execution_id: old.execution.execution_id.to_string(),
+                generation: old.execution.generation as u64,
+                state: state.into(),
+                outcome: outcome.into(),
+                ..Default::default()
+            }),
+        )
+        .await;
+    }
+    assert_eq!(old.pauses(&pool).await, overflowed(None));
+    let mut current = Run {
+        seed: Seed { ..old.seed },
+        execution: executions::StartedExecution {
+            execution_id: old.execution.execution_id,
+            generation: old.execution.generation,
+            command_id: old.execution.command_id,
+        },
+        journal: old.journal,
+        seq: old.seq,
+    };
+    current.resume(&pool).await;
+    let new_command = dispatched_compact(&mut current, &pool, OTHER_KEY).await;
+
+    old.status(&pool, old_command, CompactionState::Completed)
+        .await;
+    assert_compact_result(&pool, old_command, "completed").await;
+    assert_eq!(
+        current.pauses(&pool).await,
+        overflowed(Some(CompactionProgress::Requested))
+    );
+    current
+        .status(&pool, new_command, CompactionState::Completed)
+        .await;
+    assert!(current.pauses(&pool).await.is_empty());
+}
+
+#[tokio::test]
+async fn compact_success_clears_only_the_pause_marked_at_request() {
+    let pool = canterlot_hub::testkit::db().await;
+    let mut run = Run::start(&pool).await;
+    run.overflow(&pool).await;
+    run.resume(&pool).await;
+    let command = dispatched_compact(&mut run, &pool, KEY).await;
+    run.stuck(&pool).await;
+    run.status(&pool, command, CompactionState::Completed).await;
+    assert_compact_result(&pool, command, "completed").await;
+    assert_eq!(run.pauses(&pool).await, vec![stuck(None)]);
+}
+
+#[tokio::test]
+async fn duplicate_and_nonterminal_compact_receipts_preserve_first_result() {
+    let pool = canterlot_hub::testkit::db().await;
+    let mut run = Run::start(&pool).await;
+    let old = dispatched_compact(&mut run, &pool, KEY).await;
+    run.status(&pool, old, CompactionState::Completed).await;
+    assert_compact_result(&pool, old, "completed").await;
+    assert!(run.pauses(&pool).await.is_empty());
+
+    run.stuck(&pool).await;
+    let current = dispatched_compact(&mut run, &pool, OTHER_KEY).await;
+    for state in [
+        CompactionState::Completed,
+        CompactionState::Failed,
+        CompactionState::SentToAgent,
+    ] {
+        run.status(&pool, old, state).await;
+        assert_compact_result(&pool, old, "completed").await;
+        assert_eq!(
+            run.pauses(&pool).await,
+            vec![stuck(Some(CompactionProgress::Requested))]
+        );
+    }
+    run.status(&pool, current, CompactionState::Failed).await;
+    assert_compact_result(&pool, current, "failed").await;
+    assert_eq!(
+        run.pauses(&pool).await,
+        vec![stuck(Some(CompactionProgress::Failed))]
+    );
+}
+
+#[tokio::test]
+async fn superseded_compact_attempt_cannot_settle_current_attempt() {
+    let pool = canterlot_hub::testkit::db().await;
+    let mut run = Run::start(&pool).await;
+    run.stuck(&pool).await;
+    let id = id_of(run.compact(&pool, KEY).await.unwrap());
+    // Подменяем только номер попытки, чтобы проверить запоздалый факт с прежним номером.
+    sqlx::query("update commands set dispatch_attempt = 1 where id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let command = claim(&pool, id).await;
+    assert_eq!(command.dispatch_attempt, 1);
+    run.status(&pool, id, CompactionState::Superseded).await;
+    assert_eq!(
+        run.pauses(&pool).await,
+        vec![stuck(Some(CompactionProgress::Requested))]
+    );
+    run.send(
+        &pool,
+        Body::CompactionStatus(CompactionStatus {
+            command_id: command.command_id,
+            dispatch_attempt: command.dispatch_attempt,
+            state: CompactionState::Completed.into(),
+        }),
+    )
+    .await;
+    assert_compact_result(&pool, id, "completed").await;
+    assert!(run.pauses(&pool).await.is_empty());
 }
 
 /// Новое измерение без окна: окно неизвестно, а не прежнее окно другой модели.
