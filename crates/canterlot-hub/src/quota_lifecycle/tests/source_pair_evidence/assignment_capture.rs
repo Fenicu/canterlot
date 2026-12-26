@@ -111,7 +111,15 @@ async fn ordering(pool: PgPool, confirmation_first: bool) -> TestResult {
     assert_eq!(a_pin.source.pin_id, a_pin.through_pin_id);
 
     fixture.confirm(&b, false, confirmation_first).await?;
-    assert_eq!(fixture.capture(&b).await?.is_some(), confirmation_first);
+    if confirmation_first {
+        assert!(fixture.capture(&b).await?.is_some());
+    } else {
+        assert_eq!(
+            fixture.pins().await?,
+            [(a_pin.source.pin_id, a.account.into())]
+        );
+        assert_eq!(fixture.named().await?, [a.account.to_owned()]);
+    }
     let (other_owner, _) = seed_machine(&fixture.pool, "opencode", "owner").await;
     let other = Fixture {
         pool: fixture.pool.clone(),
