@@ -56,6 +56,7 @@ use crate::adapter::{
     RunEnd, SessionCatalogHandle, SettingsChange, StartSpec, Started, SteerOutcome, Support,
     Transmission, TransmitOutcome,
 };
+use crate::attachments::NativeAttachments;
 use crate::config::PiConfig;
 use crate::containment::Containment;
 use canterlot_proto::requests::{AnswerValue, DecisionPayload, PermissionBehavior};
@@ -1224,6 +1225,7 @@ impl PiAdapter {
         &mut self,
         spec: &StartSpec,
         group: &dyn Containment,
+        restart: Option<(&str, &native_go::NativeGate)>,
     ) -> Result<Started, AdapterError> {
         if self.go_profile.is_some() {
             return Err(AdapterError::StartFailed("go_native_pi_conflict"));
@@ -1245,8 +1247,19 @@ impl PiAdapter {
         if binding.harness != "pi" {
             return Err(AdapterError::StartFailed("go_native_pi_harness_mismatch"));
         }
-        if spec.model != binding.model {
-            return Err(AdapterError::StartFailed(go_profile::MODEL_DISALLOWED));
+        match restart {
+            None if spec.model != binding.model => {
+                return Err(AdapterError::StartFailed(go_profile::MODEL_DISALLOWED));
+            }
+            Some((session, gate)) => {
+                if spec.native_conversation_id.as_deref() != Some(session)
+                    || !mode.allows_model(&spec.model)
+                {
+                    return Err(AdapterError::StartFailed(go_profile::MODEL_DISALLOWED));
+                }
+                gate.revalidate().await.map_err(AdapterError::StartFailed)?;
+            }
+            None => {}
         }
         let data_root = self.data_root();
         // Владение файлом продолжения проверяется до пробы и любых записей.
@@ -1293,12 +1306,13 @@ impl PiAdapter {
         .await;
         drop(lease);
         let models = probe_result.map_err(|error| AdapterError::StartFailed(error.code()))?;
-        let gate = native_go::NativeGate::new(
+        let launch_gate = native_go::NativeGate::new(
             config.clone(),
             binding.clone(),
             root.clone(),
             baseline.clone(),
         );
+        let gate = restart.map_or(&launch_gate, |(_, gate)| gate);
         gate.revalidate().await.map_err(AdapterError::StartFailed)?;
         let Some(declared) = models.iter().find(|model| model.model == spec.model) else {
             return Err(AdapterError::StartFailed(go_profile::MODEL_DISALLOWED));
@@ -1531,7 +1545,7 @@ impl PiAdapter {
                 .map_err(|_| AdapterError::StartFailed("pi_not_ready"))?;
             self.handshake(&nonce).await?;
             self.wait_relay(started_at, &nonce, true).await?;
-            let state = self.apply_start_settings(spec, state, Some(&gate)).await?;
+            let state = self.apply_start_settings(spec, state, Some(gate)).await?;
             let state = if state.get("sessionFile").is_none() {
                 self.get_state()
                     .await
@@ -1540,6 +1554,11 @@ impl PiAdapter {
                 state
             };
             if !spec.model.is_empty() && Self::state_model(&state) != spec.model {
+                return Err(AdapterError::StartFailed("settings_not_applied"));
+            }
+            if restart.is_some()
+                && state.get("thinkingLevel").and_then(Value::as_str) != Some(spec.effort.as_str())
+            {
                 return Err(AdapterError::StartFailed("settings_not_applied"));
             }
             let session =
@@ -1585,7 +1604,13 @@ impl PiAdapter {
             self.spec = Some(spec.clone());
             self.inline_installed = inline_installed;
             if let Some(mode) = self.native_go.as_mut() {
-                mode.commit_session(root.clone(), baseline.clone(), models.clone());
+                let baseline = if restart.is_some() {
+                    mode.login_baseline()
+                        .ok_or(AdapterError::StartFailed("go_native_pi_not_started"))?
+                } else {
+                    baseline.clone()
+                };
+                mode.commit_session(root.clone(), baseline, models.clone());
             }
             Ok(Started {
                 native_conversation_id: session,
@@ -1644,7 +1669,7 @@ impl PiAdapter {
         group: &dyn Containment,
     ) -> Result<Started, AdapterError> {
         if self.native_go.is_some() {
-            return self.spawn_native_process(spec, group).await;
+            return self.spawn_native_process(spec, group, None).await;
         }
         let named_binding = self.go_profile.clone();
         if let Some(binding) = &named_binding
@@ -2235,26 +2260,42 @@ impl PiAdapter {
             .instructions
             .clone()
             .ok_or("instructions_change_failed")?;
-        let mut spec = self.spec.clone().ok_or("instructions_change_failed")?;
+        let mut previous = self.spec.clone().ok_or("instructions_change_failed")?;
         let session = self
             .translator
             .as_ref()
             .map(|translator| translator.session().to_owned())
             .ok_or("instructions_change_failed")?;
-        spec.native_conversation_id = Some(session.clone());
+        previous.native_conversation_id = Some(session.clone());
+        previous.permission_mode = self.mode.as_str().to_owned();
+        let native_gate = self.native_go_gate()?;
+        let native_restart = native_gate.as_ref().map(|gate| (session.as_str(), gate));
+        let previous_images = self.model_images;
+        let mut spec = previous.clone();
         spec.instructions = next;
-        spec.model = change.model.clone().unwrap_or_else(|| self.model.clone());
-        spec.effort = change.effort.clone().unwrap_or_else(|| self.effort.clone());
-        spec.permission_mode = self.mode.as_str().to_owned();
-        let previous = self
-            .spec
-            .as_ref()
-            .map(|spec| spec.instructions.clone())
-            .ok_or("instructions_change_failed")?;
+        if native_restart.is_some() {
+            // После перезапуска смену модели проведёт обычная проверка
+            // настроек ввода. Оба запуска начинают с подтверждённых настроек.
+            previous.model = self.model.clone();
+            previous.effort = self.effort.clone();
+            spec.model = previous.model.clone();
+            spec.effort = previous.effort.clone();
+        } else {
+            spec.model = change.model.clone().unwrap_or_else(|| self.model.clone());
+            spec.effort = change.effort.clone().unwrap_or_else(|| self.effort.clone());
+            previous.model = spec.model.clone();
+            previous.effort = spec.effort.clone();
+        }
 
         self.stop_for_restart().await;
-        match self.spawn_process(&spec, group).await {
-            Ok(started) if Self::same_native_session(&started, &session) => {
+        match self
+            .spawn_instruction_restart(&spec, group, native_restart)
+            .await
+        {
+            Ok(started)
+                if Self::same_native_session(&started, &session)
+                    && (native_restart.is_none() || self.model_images == previous_images) =>
+            {
                 self.events.push_back(AdapterEvent::CliRestarted {
                     cli_pid: started.cli_pid,
                     cli_start_ticks: started.cli_start_ticks,
@@ -2263,10 +2304,16 @@ impl PiAdapter {
             }
             Ok(_) | Err(_) => {
                 self.stop_for_restart().await;
-                let mut fallback = spec;
-                fallback.instructions = previous;
-                match self.spawn_process(&fallback, group).await {
-                    Ok(started) if Self::same_native_session(&started, &session) => {
+                match self
+                    .spawn_instruction_restart(&previous, group, native_restart)
+                    .await
+                {
+                    Ok(started)
+                        if Self::same_native_session(&started, &session)
+                            && (native_restart.is_none()
+                                || (previous_images.is_some()
+                                    && self.model_images == previous_images)) =>
+                    {
                         self.events.push_back(AdapterEvent::CliRestarted {
                             cli_pid: started.cli_pid,
                             cli_start_ticks: started.cli_start_ticks,
@@ -2281,6 +2328,19 @@ impl PiAdapter {
                     }
                 }
             }
+        }
+    }
+
+    async fn spawn_instruction_restart(
+        &mut self,
+        spec: &StartSpec,
+        group: &dyn Containment,
+        native_restart: Option<(&str, &native_go::NativeGate)>,
+    ) -> Result<Started, AdapterError> {
+        if let Some(restart) = native_restart {
+            self.spawn_native_process(spec, group, Some(restart)).await
+        } else {
+            self.spawn_process(spec, group).await
         }
     }
 
@@ -2386,6 +2446,18 @@ impl PiAdapter {
         native.gate().map(Some).ok_or("go_native_pi_not_started")
     }
 
+    fn revalidate_native_pin(
+        &self,
+    ) -> impl std::future::Future<Output = Result<(), &'static str>> + use<> {
+        let gate = self.native_go_gate();
+        async move {
+            if let Some(gate) = gate? {
+                gate.revalidate().await?;
+            }
+            Ok(())
+        }
+    }
+
     fn named_state_matches(state: &Value, model: &str, effort: &str) -> bool {
         Self::state_model(state) == model
             && (effort.is_empty()
@@ -2465,6 +2537,10 @@ impl PiAdapter {
         previous_images: Option<bool>,
     ) -> bool {
         if self.go_switch_unusable {
+            return false;
+        }
+        if self.revalidate_native_pin().await.is_err() {
+            self.fail_named_switch_closed();
             return false;
         }
         let Ok(state) = self.get_state().await else {
@@ -2606,6 +2682,17 @@ impl PiAdapter {
                 .is_some_and(|current| current.same_effect(change_instructions));
             if !applied {
                 self.restart_for_instructions(change, group).await?;
+                if self.native_go.is_some() {
+                    let model = change.model.as_deref().unwrap_or(&self.model);
+                    if !self.model_allowed(model) {
+                        return Err(go_profile::MODEL_DISALLOWED);
+                    }
+                    if let Some(effort) = change.effort.as_deref()
+                        && !self.native_effort_allowed(model, effort)
+                    {
+                        return Err("settings_not_applied");
+                    }
+                }
             }
         }
         let requested_model = change.model.clone().filter(|model| !model.is_empty());
@@ -2833,6 +2920,7 @@ impl PiAdapter {
     async fn transmit_inner(
         &mut self,
         input: &Transmission,
+        attachments: Option<&NativeAttachments>,
         group: &dyn Containment,
     ) -> TransmitOutcome {
         // Новый ввод отравляет удержание прежнего: два доказательства в одном
@@ -2847,7 +2935,13 @@ impl PiAdapter {
             return TransmitOutcome::Rejected(reason.into());
         }
         let named_go = self.is_named_go();
-        let body = match input::prompt_frame(input, self.attach_images()) {
+        let frame = match attachments {
+            Some(attachments) => {
+                input::native_frame(input, self.attach_images(), attachments).await
+            }
+            None => input::prompt_frame(input, self.attach_images()),
+        };
+        let body = match frame {
             Ok(body) => body,
             Err(reason) => {
                 if named_go
@@ -2865,14 +2959,17 @@ impl PiAdapter {
                 return TransmitOutcome::Rejected(reason.into());
             }
         };
-        match self.native_go_gate() {
-            Ok(Some(gate)) => {
-                if let Err(reason) = gate.revalidate().await {
-                    return TransmitOutcome::Rejected(reason.into());
-                }
+        if let Err(reason) = self.revalidate_native_pin().await {
+            // До этого места модель уже могла измениться. Профиль больше
+            // не доказывает право даже на RPC отката; закрываем процесс
+            // до того, как следующий ввод сможет уйти под старой привязкой.
+            if self.model != previous_model_for_switch
+                || self.effort != previous_effort_for_switch
+                || self.model_images != previous_images_for_switch
+            {
+                self.fail_named_switch_closed();
             }
-            Ok(None) => {}
-            Err(reason) => return TransmitOutcome::Rejected(reason.into()),
+            return TransmitOutcome::Rejected(reason.into());
         }
         let id = input::proof_id(input.command_id, input.attempt);
         // Имя команды берётся из отправляемого кадра, а не из исходного текста:
@@ -4643,6 +4740,156 @@ impl PiAdapter {
             payload: json!({"tool_call_id": tool_call_id}),
         })
     }
+
+    async fn transmit_checked(
+        &mut self,
+        input: &Transmission,
+        attachments: Option<&NativeAttachments>,
+        group: &dyn Containment,
+    ) -> TransmitOutcome {
+        if self.native_go.is_some() && attachments.is_none() && !input.files.is_empty() {
+            return TransmitOutcome::Rejected("attachment_unreadable".into());
+        }
+        if self.proc.is_none() || self.exited {
+            return TransmitOutcome::Undetermined;
+        }
+        if self.is_named_go() && self.go_switch_unusable {
+            return TransmitOutcome::Rejected("settings_not_applied".into());
+        }
+        match self.native_go_gate() {
+            Ok(Some(gate)) => {
+                if let Err(reason) = gate.revalidate().await {
+                    return TransmitOutcome::Rejected(reason.into());
+                }
+            }
+            Ok(None) => {}
+            Err(reason) => return TransmitOutcome::Rejected(reason.into()),
+        }
+        // Начало хода делает снимок каталога чужим ещё до первого кадра Pi.
+        self.invalidate_live_catalog();
+        let previous = if self.native_go.is_some()
+            && let Some(wanted) = input
+                .settings
+                .as_ref()
+                .and_then(|change| change.instructions.as_ref())
+            && let Some(spec) = self.spec.as_ref()
+            && !spec.instructions.same_effect(wanted)
+        {
+            Some(spec.instructions.clone())
+        } else {
+            None
+        };
+        let outcome = self.transmit_inner(input, attachments, group).await;
+        // Успешный перезапуск ещё не доказывает приём ввода. После точного
+        // отказа новый пресет не должен достаться следующему ходу.
+        if matches!(outcome, TransmitOutcome::Rejected(_))
+            && let (Some(previous), Some(current)) = (&previous, &self.spec)
+            && !previous.same_effect(&current.instructions)
+        {
+            self.fail_named_switch_closed();
+            let _ = self.close(CloseMode::Force, group).await;
+        }
+        outcome
+    }
+
+    /// Влить ввод в идущий ход. Pi ставит его в очередь и отдаёт на границе
+    /// шага; ответ `queued` доказывает только запись, не доставку.
+    async fn steer_checked(
+        &mut self,
+        input: &Transmission,
+        attachments: Option<&NativeAttachments>,
+    ) -> SteerOutcome {
+        if self.native_go.is_some() && attachments.is_none() && !input.files.is_empty() {
+            return SteerOutcome::Rejected("attachment_unreadable".into());
+        }
+        if self.proc.is_none() || self.exited {
+            return SteerOutcome::Undetermined;
+        }
+        if self.is_named_go() && self.go_switch_unusable {
+            return SteerOutcome::Rejected("settings_not_applied".into());
+        }
+        match self.native_go_gate() {
+            Ok(Some(gate)) => {
+                if let Err(reason) = gate.revalidate().await {
+                    return SteerOutcome::Rejected(reason.into());
+                }
+            }
+            Ok(None) => {}
+            Err(reason) => return SteerOutcome::Rejected(reason.into()),
+        }
+        // Вливание в ход несовместимо со снимком каталога по построению.
+        self.invalidate_live_catalog();
+        if self.is_idle() {
+            return SteerOutcome::NotApplicable("no_turn".into());
+        }
+        if self.aborting.load(Ordering::Relaxed) {
+            return SteerOutcome::NotApplicable("aborting".into());
+        }
+        if self.compacting {
+            return SteerOutcome::NotApplicable("compacting".into());
+        }
+        if self.gate.has_open() {
+            return SteerOutcome::NotApplicable("request_open".into());
+        }
+        // Любое вливание делает ход не единственным обычным: доказательство
+        // умирает, сама передача идёт обычным путём.
+        self.spoil_settled();
+        let frame = match attachments {
+            Some(attachments) => {
+                input::native_frame(input, self.attach_images(), attachments).await
+            }
+            None => input::steer_frame(input, self.attach_images()),
+        };
+        let body = match frame {
+            Ok(body) => body,
+            Err(reason) => return SteerOutcome::Rejected(reason.into()),
+        };
+        if attachments.is_some()
+            && let Err(reason) = self.revalidate_native_pin().await
+        {
+            return SteerOutcome::Rejected(reason.into());
+        }
+        let message = input::visible_text(&body);
+        let id = input::steer_id(input.command_id, input.attempt);
+        if let Some(translator) = self.translator.as_mut() {
+            // До записи: пользовательское сообщение могло обогнать ответ.
+            translator.steer_queued(input.command_id, &message);
+        }
+        match self.request_with_id(&id, "steer", body).await {
+            Ok(reply) => {
+                let disposition = reply
+                    .get("disposition")
+                    .and_then(Value::as_str)
+                    .unwrap_or("queued");
+                match disposition {
+                    "queued" => SteerOutcome::Transmitting,
+                    "handled" => {
+                        // Обработчик расширения поглотил ввод: сообщения не будет.
+                        if let Some(translator) = self.translator.as_mut() {
+                            translator.steer_dropped(input.command_id);
+                        }
+                        SteerOutcome::Accepted(Proof {
+                            command_id: input.command_id,
+                            kind: "pi_steer_handled",
+                        })
+                    }
+                    _ => {
+                        if let Some(translator) = self.translator.as_mut() {
+                            translator.steer_dropped(input.command_id);
+                        }
+                        SteerOutcome::Undetermined
+                    }
+                }
+            }
+            Err(rpc::RpcError::Refused(text)) => {
+                if let Some(translator) = self.translator.as_mut() {
+                    translator.steer_dropped(input.command_id);
+                }
+                SteerOutcome::Rejected(text)
+            }
+            Err(_) => SteerOutcome::Undetermined,
+        }
+    }
 }
 
 /// Путь команды из фактически отправленного текста Pi: `/имя`, дальше имя —
@@ -4671,6 +4918,14 @@ fn question_answer(question: &Value, answers: &BTreeMap<String, AnswerValue>) ->
 
 #[async_trait::async_trait]
 impl Adapter for PiAdapter {
+    /// Ответ хаба на вызов инструмента canterlot уходит в relay; чужой итог брокер отбросит.
+    async fn agent_call_result(&mut self, call_id: Uuid, result: AgentCallResult) {
+        let result = crate::adapter::limits_fallback(&mut self.limits_calls, call_id, result);
+        if let Some(broker) = self.broker.as_mut() {
+            broker.answer_agent_tool(call_id, &result).await;
+        }
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             streaming: Support::Supported,
@@ -4766,7 +5021,7 @@ impl Adapter for PiAdapter {
                 return Err("settings_not_applied");
             }
         }
-        input::prompt_frame(input, self.attach_images()).map(|_| ())
+        input::prompt_frame(input, self.native_go.is_none() && self.attach_images()).map(|_| ())
     }
 
     async fn start(
@@ -4788,24 +5043,16 @@ impl Adapter for PiAdapter {
     }
 
     async fn transmit(&mut self, input: &Transmission, group: &dyn Containment) -> TransmitOutcome {
-        if self.proc.is_none() || self.exited {
-            return TransmitOutcome::Undetermined;
-        }
-        if self.is_named_go() && self.go_switch_unusable {
-            return TransmitOutcome::Rejected("settings_not_applied".into());
-        }
-        match self.native_go_gate() {
-            Ok(Some(gate)) => {
-                if let Err(reason) = gate.revalidate().await {
-                    return TransmitOutcome::Rejected(reason.into());
-                }
-            }
-            Ok(None) => {}
-            Err(reason) => return TransmitOutcome::Rejected(reason.into()),
-        }
-        // Начало хода делает снимок каталога чужим ещё до первого кадра Pi.
-        self.invalidate_live_catalog();
-        self.transmit_inner(input, group).await
+        self.transmit_checked(input, None, group).await
+    }
+
+    async fn transmit_native(
+        &mut self,
+        input: &Transmission,
+        attachments: &NativeAttachments,
+        group: &dyn Containment,
+    ) -> TransmitOutcome {
+        self.transmit_checked(input, Some(attachments), group).await
     }
 
     async fn deliver_decision(
@@ -4939,100 +5186,23 @@ impl Adapter for PiAdapter {
         }
     }
 
-    /// Влить ввод в идущий ход. Pi ставит его в очередь и отдаёт на границе
-    /// шага; ответ `queued` доказывает только запись, не доставку.
     async fn steer(&mut self, input: &Transmission) -> SteerOutcome {
-        if self.proc.is_none() || self.exited {
-            return SteerOutcome::Undetermined;
-        }
-        if self.is_named_go() && self.go_switch_unusable {
-            return SteerOutcome::Rejected("settings_not_applied".into());
-        }
-        match self.native_go_gate() {
-            Ok(Some(gate)) => {
-                if let Err(reason) = gate.revalidate().await {
-                    return SteerOutcome::Rejected(reason.into());
-                }
-            }
-            Ok(None) => {}
-            Err(reason) => return SteerOutcome::Rejected(reason.into()),
-        }
-        // Вливание в ход несовместимо со снимком каталога по построению.
-        self.invalidate_live_catalog();
-        if self.is_idle() {
-            return SteerOutcome::NotApplicable("no_turn".into());
-        }
-        if self.aborting.load(Ordering::Relaxed) {
-            return SteerOutcome::NotApplicable("aborting".into());
-        }
-        if self.compacting {
-            return SteerOutcome::NotApplicable("compacting".into());
-        }
-        if self.gate.has_open() {
-            return SteerOutcome::NotApplicable("request_open".into());
-        }
-        // Любое вливание делает ход не единственным обычным: доказательство
-        // умирает, сама передача идёт обычным путём.
-        self.spoil_settled();
-        let body = match input::steer_frame(input, self.attach_images()) {
-            Ok(body) => body,
-            Err(reason) => return SteerOutcome::Rejected(reason.into()),
-        };
-        let message = input::visible_text(&body);
-        let id = input::steer_id(input.command_id, input.attempt);
-        if let Some(translator) = self.translator.as_mut() {
-            // До записи: пользовательское сообщение могло обогнать ответ.
-            translator.steer_queued(input.command_id, &message);
-        }
-        match self.request_with_id(&id, "steer", body).await {
-            Ok(reply) => {
-                let disposition = reply
-                    .get("disposition")
-                    .and_then(Value::as_str)
-                    .unwrap_or("queued");
-                match disposition {
-                    "queued" => SteerOutcome::Transmitting,
-                    "handled" => {
-                        // Обработчик расширения поглотил ввод: сообщения не будет.
-                        if let Some(translator) = self.translator.as_mut() {
-                            translator.steer_dropped(input.command_id);
-                        }
-                        SteerOutcome::Accepted(Proof {
-                            command_id: input.command_id,
-                            kind: "pi_steer_handled",
-                        })
-                    }
-                    _ => {
-                        if let Some(translator) = self.translator.as_mut() {
-                            translator.steer_dropped(input.command_id);
-                        }
-                        SteerOutcome::Undetermined
-                    }
-                }
-            }
-            Err(rpc::RpcError::Refused(text)) => {
-                if let Some(translator) = self.translator.as_mut() {
-                    translator.steer_dropped(input.command_id);
-                }
-                SteerOutcome::Rejected(text)
-            }
-            Err(_) => SteerOutcome::Undetermined,
-        }
+        self.steer_checked(input, None).await
     }
 
-    /// Ответ хаба на вызов инструмента canterlot уходит в relay; чужой итог брокер отбросит.
-    async fn agent_call_result(&mut self, call_id: Uuid, result: AgentCallResult) {
-        let result = crate::adapter::limits_fallback(&mut self.limits_calls, call_id, result);
-        if let Some(broker) = self.broker.as_mut() {
-            broker.answer_agent_tool(call_id, &result).await;
-        }
+    async fn steer_native(
+        &mut self,
+        input: &Transmission,
+        attachments: &NativeAttachments,
+    ) -> SteerOutcome {
+        self.steer_checked(input, Some(attachments)).await
     }
 
     /// Сжать контекст. Команда только отправляет запрос с уникальным id и не ждёт
     /// долгую генерацию суммы: ответ разбирает насос событий. Pi не принимает
     /// ввод во время сжатия, поэтому `NotApplicable` для хода и уже идущего сжатия.
     async fn compact(&mut self, command: Uuid) -> CompactOutcome {
-        if self.proc.is_none() || self.exited {
+        if self.proc.is_none() || self.exited || self.go_switch_unusable {
             return CompactOutcome::Failed;
         }
         match self.native_go_gate() {

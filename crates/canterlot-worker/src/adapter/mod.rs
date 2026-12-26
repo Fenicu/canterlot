@@ -1498,6 +1498,18 @@ pub trait Adapter: Send {
         Ok(())
     }
     async fn transmit(&mut self, input: &Transmission, group: &dyn Containment) -> TransmitOutcome;
+
+    async fn transmit_native(
+        &mut self,
+        input: &Transmission,
+        attachments: &crate::attachments::NativeAttachments,
+        group: &dyn Containment,
+    ) -> TransmitOutcome {
+        if let Err(reason) = attachments.verify(&input.files).await {
+            return TransmitOutcome::Rejected(reason.into());
+        }
+        self.transmit(input, group).await
+    }
     async fn deliver_decision(
         &mut self,
         request_id: &str,
@@ -1518,6 +1530,17 @@ pub trait Adapter: Send {
     /// только когда ход идёт; новый ход не открывается, слот хода не трогается.
     /// Отказ — через `NotApplicable` с причиной для подписи в очереди.
     async fn steer(&mut self, input: &Transmission) -> SteerOutcome;
+
+    async fn steer_native(
+        &mut self,
+        input: &Transmission,
+        attachments: &crate::attachments::NativeAttachments,
+    ) -> SteerOutcome {
+        if let Err(reason) = attachments.verify(&input.files).await {
+            return SteerOutcome::Rejected(reason.into());
+        }
+        self.steer(input).await
+    }
     /// Сжать контекст по действию владельца. Сжимает только адаптер, который это умеет.
     async fn compact(&mut self, _command: Uuid) -> CompactOutcome {
         CompactOutcome::NotApplicable
@@ -1699,6 +1722,33 @@ pub(crate) fn registry_with_named_go(
             Ok(Some(Box::new(adapter)))
         }
         _ => Err("go_profile_harness_disabled"),
+    }
+}
+
+/// Подготовленные корни выбираются только нативными адаптерами.
+pub(crate) fn registry_with_native_go(
+    ctx: &AdapterContext,
+    config: std::sync::Arc<crate::config::WorkerConfig>,
+    binding: &canterlot_proto::worker::v1::GoNativeExecutionBinding,
+) -> Option<Box<dyn Adapter>> {
+    match binding.harness.as_str() {
+        "pi" => ctx.pi.clone().map(|cfg| {
+            Box::new(
+                pi::PiAdapter::new(cfg, ctx.exec_dir.clone(), ctx.transmit_deadline)
+                    .with_ready_wait(ctx.ready_deadline)
+                    .with_delegate_mcp_servers(&ctx.delegate_mcp_servers)
+                    .with_data_dir(config.data_dir.clone())
+                    .with_native_go_profile(config, binding.clone()),
+            ) as Box<dyn Adapter>
+        }),
+        "opencode" => ctx.opencode.clone().map(|cfg| {
+            Box::new(
+                opencode::OpenCodeAdapter::new(cfg, ctx.exec_dir.clone(), ctx.transmit_deadline)
+                    .with_delegate_mcp_servers(&ctx.delegate_mcp_servers)
+                    .with_native_go_profile(config, binding.clone()),
+            ) as Box<dyn Adapter>
+        }),
+        _ => None,
     }
 }
 

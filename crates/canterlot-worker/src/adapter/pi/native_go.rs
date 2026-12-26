@@ -83,6 +83,7 @@ impl NativeGoMode {
         self.scratch.take()
     }
 
+    #[cfg(feature = "test-seams")]
     pub(crate) fn set_inherited_env(&mut self, env: Vec<(OsString, OsString)>) {
         self.inherited_env = Some(env);
     }

@@ -38,7 +38,7 @@ use self::{
     requests::{Intake, Reply, Requests, Settled},
     sse::StreamItem,
 };
-use crate::adapter::RunEnd;
+use crate::{adapter::RunEnd, attachments::NativeAttachments};
 use crate::{
     adapter::{
         Adapter, AdapterError, AdapterEvent, AgentCallResult, BlockKind, Capabilities, CloseMode,
@@ -1416,6 +1416,15 @@ impl OpenCodeAdapter {
         &mut self,
         resume_session: Option<&str>,
     ) -> Result<native_go::NativeMutationPermit, &'static str> {
+        self.native_authorize_mutation_checked(resume_session, None)
+            .await
+    }
+
+    async fn native_authorize_mutation_checked(
+        &mut self,
+        resume_session: Option<&str>,
+        attachments: Option<(&NativeAttachments, &[crate::adapter::LocalFile])>,
+    ) -> Result<native_go::NativeMutationPermit, &'static str> {
         let ctx = match self.native_check_context(resume_session) {
             Ok(ctx) => ctx,
             Err(refusal) => return Err(self.apply_native_refusal(refusal)),
@@ -1443,6 +1452,11 @@ impl OpenCodeAdapter {
             Ok(verified) => verified,
             Err(refusal) => return Err(self.apply_native_refusal(refusal)),
         };
+        // Проверяем пути после запросов к серверу и до финальной выдачи
+        // допуска, чтобы не удерживать замок профиля при чтении файлов.
+        if let Some((attachments, files)) = attachments {
+            attachments.verify(files).await?;
+        }
         let (permit, confirmed) =
             match native_go::finalize_mutation_permit(ctx, precheck, verified).await {
                 Ok(pair) => pair,
@@ -4258,9 +4272,22 @@ impl OpenCodeAdapter {
         self.instructions = previous.instructions;
     }
 
+    async fn native_prompt_permit(
+        &mut self,
+        input: &Transmission,
+        attachments: Option<&NativeAttachments>,
+    ) -> Result<native_go::NativeMutationPermit, &'static str> {
+        self.native_authorize_mutation_checked(
+            None,
+            attachments.map(|attachments| (attachments, input.files.as_slice())),
+        )
+        .await
+    }
+
     async fn transmit_inner(
         &mut self,
         input: &Transmission,
+        attachments: Option<&NativeAttachments>,
         group: &dyn Containment,
     ) -> TransmitOutcome {
         let command = input.command_id;
@@ -4415,7 +4442,7 @@ impl OpenCodeAdapter {
         }
         let path = format!("/api/session/{}/prompt", self.session);
         let native_permit = if self.native_go.is_some() {
-            match self.native_authorize_mutation(None).await {
+            match self.native_prompt_permit(input, attachments).await {
                 Ok(permit) => Some(permit),
                 Err(reason) => {
                     self.settled_pending = None;
@@ -4813,6 +4840,119 @@ impl OpenCodeAdapter {
             }
         }
     }
+
+    async fn transmit_checked(
+        &mut self,
+        input: &Transmission,
+        attachments: Option<&NativeAttachments>,
+        group: &dyn Containment,
+    ) -> TransmitOutcome {
+        if self.native_go.is_some() && attachments.is_none() && !input.files.is_empty() {
+            return TransmitOutcome::Rejected("attachment_unreadable".into());
+        }
+        self.invalidate_live_catalog();
+        // Без потока, пока идёт подписка заново, ввод допустим: сервер жив, а что не придёт
+        // событием, покажет сверка.
+        if self.exited || self.exit.is_some() || (self.stream.is_none() && self.resync.is_none()) {
+            return TransmitOutcome::Undetermined;
+        }
+        if let Some(reason) = self.native_invalidated() {
+            return TransmitOutcome::Rejected(reason.into());
+        }
+        // Ход упал на входе, а вход с тех пор сменился (из приложения или терминала):
+        // один перезапуск процесса, чтобы новый ввод пошёл на свежие учётные данные.
+        if self.native_go.is_none() && self.login_relaunch {
+            self.login_relaunch = false;
+            let current = self
+                .login_stamp
+                .as_ref()
+                .and_then(|stamp| std::fs::read_to_string(stamp).ok());
+            if current != self.login_identity {
+                let previous = self.applied.clone();
+                if self.relaunch(&previous, group).await.is_ok() {
+                    tracing::info!(
+                        kind = "opencode_login_relaunch",
+                        "OpenCode restarted after the sign-in changed"
+                    );
+                }
+            }
+        }
+        self.transmit_inner(input, attachments, group).await
+    }
+
+    /// Влить ожидающее сообщение в идущий период (`delivery: "steer"`): сервер
+    /// прерывает текущий шаг и перенаправляет сессию сразу. Живой прогон:
+    /// сессия цела, очередь сервера согласована, влитое сообщение применяется
+    /// следующим шагом; вливка между шагами ложится мягко, в шаг — с обрывом
+    /// шага (`step.failed(aborted)` + `execution.interrupted`). Отсюда подпись
+    /// в PWA: действие прерывает текущий шаг.
+    async fn steer_checked(
+        &mut self,
+        input: &Transmission,
+        attachments: Option<&NativeAttachments>,
+    ) -> SteerOutcome {
+        if self.native_go.is_some() && attachments.is_none() && !input.files.is_empty() {
+            return SteerOutcome::Rejected("attachment_unreadable".into());
+        }
+        self.invalidate_live_catalog();
+        let command = input.command_id;
+        if self.delivery.active.is_none() {
+            return SteerOutcome::NotApplicable("no_turn".into());
+        }
+        // Вливание в ход делает его смешанным: готовящееся доказательство снято.
+        self.clear_settled();
+        if let Some(reason) = input
+            .settings
+            .as_ref()
+            .and_then(|change| self.settings_error(change))
+        {
+            return SteerOutcome::Rejected(reason.into());
+        }
+        let model = input
+            .settings
+            .as_ref()
+            .and_then(|change| change.model.as_deref())
+            .unwrap_or(&self.model);
+        let images = self.image_models.get(model).copied().unwrap_or(false);
+        let body = match input::prompt_body_steer(input, images) {
+            Ok(body) => body,
+            Err(reason) => return SteerOutcome::Rejected(reason.into()),
+        };
+        let native_permit = if self.native_go.is_some() {
+            match self.native_prompt_permit(input, attachments).await {
+                Ok(permit) => Some(permit),
+                Err(reason) => return SteerOutcome::Rejected(reason.into()),
+            }
+        } else {
+            None
+        };
+        let Some(http) = self.http.clone() else {
+            return SteerOutcome::Undetermined;
+        };
+        let id = input::message_id(command);
+        let path = format!("/api/session/{}/prompt", self.session);
+        let posted = if let Some(permit) = native_permit {
+            permit.post_once(&http, &path, &body, self.deadline).await
+        } else {
+            input::post_with_lock_retry(&http, &path, &body, self.deadline, &self.db_lock_delays)
+                .await
+        };
+        match posted {
+            Ok(reply) if input::accepted_id(&reply) == Some(id.as_str()) => {
+                SteerOutcome::Accepted(Proof {
+                    command_id: command,
+                    kind: input::PROOF_KIND,
+                })
+            }
+            Err(HttpError::Status { status, tag, .. }) if input::is_rejection(status) => {
+                SteerOutcome::Rejected(tag)
+            }
+            _ => {
+                self.start_steer_lookup(command);
+                SteerOutcome::Undetermined
+            }
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -4958,34 +5098,16 @@ impl Adapter for OpenCodeAdapter {
     }
 
     async fn transmit(&mut self, input: &Transmission, group: &dyn Containment) -> TransmitOutcome {
-        self.invalidate_live_catalog();
-        // Без потока, пока идёт подписка заново, ввод допустим: сервер жив, а что не придёт
-        // событием, покажет сверка.
-        if self.exited || self.exit.is_some() || (self.stream.is_none() && self.resync.is_none()) {
-            return TransmitOutcome::Undetermined;
-        }
-        if let Some(reason) = self.native_invalidated() {
-            return TransmitOutcome::Rejected(reason.into());
-        }
-        // Ход упал на входе, а вход с тех пор сменился (из приложения или терминала):
-        // один перезапуск процесса, чтобы новый ввод пошёл на свежие учётные данные.
-        if self.native_go.is_none() && self.login_relaunch {
-            self.login_relaunch = false;
-            let current = self
-                .login_stamp
-                .as_ref()
-                .and_then(|stamp| std::fs::read_to_string(stamp).ok());
-            if current != self.login_identity {
-                let previous = self.applied.clone();
-                if self.relaunch(&previous, group).await.is_ok() {
-                    tracing::info!(
-                        kind = "opencode_login_relaunch",
-                        "OpenCode restarted after the sign-in changed"
-                    );
-                }
-            }
-        }
-        self.transmit_inner(input, group).await
+        self.transmit_checked(input, None, group).await
+    }
+
+    async fn transmit_native(
+        &mut self,
+        input: &Transmission,
+        attachments: &NativeAttachments,
+        group: &dyn Containment,
+    ) -> TransmitOutcome {
+        self.transmit_checked(input, Some(attachments), group).await
     }
 
     // Статус ответа и есть доказательство: запрос живёт в памяти сервера, отвечает он
@@ -5081,71 +5203,17 @@ impl Adapter for OpenCodeAdapter {
 
     // Карточки супервизор уже закрыл. Сервер снимает потомков вместе с родителем, а всё,
     // что он не снял, получает отказ: иначе вызовы ждали бы ответа вечно.
-    /// Влить ожидающее сообщение в идущий период (`delivery: "steer"`): сервер
-    /// прерывает текущий шаг и перенаправляет сессию сразу. Живой прогон:
-    /// сессия цела, очередь сервера согласована, влитое сообщение применяется
-    /// следующим шагом; вливка между шагами ложится мягко, в шаг — с обрывом
-    /// шага (`step.failed(aborted)` + `execution.interrupted`). Отсюда подпись
-    /// в PWA: действие прерывает текущий шаг.
+    /// Влить ожидающее сообщение в идущий период.
     async fn steer(&mut self, input: &Transmission) -> SteerOutcome {
-        self.invalidate_live_catalog();
-        let command = input.command_id;
-        if self.delivery.active.is_none() {
-            return SteerOutcome::NotApplicable("no_turn".into());
-        }
-        // Вливание в ход делает его смешанным: готовящееся доказательство снято.
-        self.clear_settled();
-        if let Some(reason) = input
-            .settings
-            .as_ref()
-            .and_then(|change| self.settings_error(change))
-        {
-            return SteerOutcome::Rejected(reason.into());
-        }
-        let model = input
-            .settings
-            .as_ref()
-            .and_then(|change| change.model.as_deref())
-            .unwrap_or(&self.model);
-        let images = self.image_models.get(model).copied().unwrap_or(false);
-        let body = match input::prompt_body_steer(input, images) {
-            Ok(body) => body,
-            Err(reason) => return SteerOutcome::Rejected(reason.into()),
-        };
-        let native_permit = if self.native_go.is_some() {
-            match self.native_authorize_mutation(None).await {
-                Ok(permit) => Some(permit),
-                Err(reason) => return SteerOutcome::Rejected(reason.into()),
-            }
-        } else {
-            None
-        };
-        let Some(http) = self.http.clone() else {
-            return SteerOutcome::Undetermined;
-        };
-        let id = input::message_id(command);
-        let path = format!("/api/session/{}/prompt", self.session);
-        let posted = if let Some(permit) = native_permit {
-            permit.post_once(&http, &path, &body, self.deadline).await
-        } else {
-            input::post_with_lock_retry(&http, &path, &body, self.deadline, &self.db_lock_delays)
-                .await
-        };
-        match posted {
-            Ok(reply) if input::accepted_id(&reply) == Some(id.as_str()) => {
-                SteerOutcome::Accepted(Proof {
-                    command_id: command,
-                    kind: input::PROOF_KIND,
-                })
-            }
-            Err(HttpError::Status { status, tag, .. }) if input::is_rejection(status) => {
-                SteerOutcome::Rejected(tag)
-            }
-            _ => {
-                self.start_steer_lookup(command);
-                SteerOutcome::Undetermined
-            }
-        }
+        self.steer_checked(input, None).await
+    }
+
+    async fn steer_native(
+        &mut self,
+        input: &Transmission,
+        attachments: &NativeAttachments,
+    ) -> SteerOutcome {
+        self.steer_checked(input, Some(attachments)).await
     }
 
     async fn interrupt(&mut self) -> InterruptOutcome {

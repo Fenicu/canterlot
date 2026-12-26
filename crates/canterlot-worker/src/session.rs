@@ -1775,22 +1775,27 @@ impl Worker {
     }
 
     async fn start_go_declarations(&mut self, shutdown: watch::Receiver<bool>) {
+        let default_prober =
+            || -> std::sync::Arc<dyn crate::machine::go_catalog::GoCatalogProber> {
+                std::sync::Arc::new(go_catalog::RealGoCatalogProber::new(self.config.clone()))
+            };
         #[cfg(feature = "test-seams")]
-        let prober = self.go_catalog_prober.clone();
+        let prober = self
+            .go_catalog_prober
+            .clone()
+            .unwrap_or_else(default_prober);
         #[cfg(not(feature = "test-seams"))]
-        let prober: Option<
-            std::sync::Arc<dyn crate::machine::go_catalog::GoCatalogProber>,
-        > = None;
-        let prober = prober.unwrap_or_else(|| {
-            std::sync::Arc::new(go_catalog::RealGoCatalogProber::new(self.config.clone()))
-        });
+        let prober = default_prober();
+
+        let default_schedule =
+            || crate::machine::go_catalog::GoCatalogSchedule::for_config(&self.config);
         #[cfg(feature = "test-seams")]
-        let schedule = self.go_catalog_schedule.clone();
+        let schedule = self
+            .go_catalog_schedule
+            .clone()
+            .unwrap_or_else(default_schedule);
         #[cfg(not(feature = "test-seams"))]
-        let schedule: Option<crate::machine::go_catalog::GoCatalogSchedule> = None;
-        let schedule = schedule.unwrap_or_else(|| {
-            crate::machine::go_catalog::GoCatalogSchedule::for_config(&self.config)
-        });
+        let schedule = default_schedule();
         let pipeline = std::sync::Arc::new(
             crate::machine::go_catalog::GoCatalogPipeline::new(prober)
                 .with_schedule(schedule.clone())
