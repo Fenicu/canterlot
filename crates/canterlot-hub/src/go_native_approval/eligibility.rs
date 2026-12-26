@@ -71,15 +71,21 @@ pub async fn check_new_operation_in_tx(
             NewOperationDenial::ProofUnavailable,
         ));
     };
-    check_proved_operation_in_tx(tx, control, proposed, proof).await
+    check_proved_operation_in_tx(tx, control, proposed, proof, PaidProjection::NewTurn).await
 }
 
-// Повтор резерва проверяет живое доказательство, но не прибавляет новый ход.
+pub(super) enum PaidProjection {
+    NewTurn,
+    // Существующее платное назначение уже входит в нагрузку. Запуск без
+    // назначения также не создаёт новый ход.
+    CurrentWorkload,
+}
 pub(super) async fn check_proved_operation_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     control: ExecutionControl,
     proposed: &GoNativeExecutionBinding,
     proof: ExecutionProof,
+    projection: PaidProjection,
 ) -> Result<NewOperationDecision, ApprovalError> {
     use NewOperationDecision::Denied;
     use NewOperationDenial as Denial;
@@ -149,10 +155,16 @@ pub(super) async fn check_proved_operation_in_tx(
         weekly,
         monthly,
     };
-    let Some(headroom) = quota_lifecycle::headroom_facts(thresholds, &windows, workload, turn_cost)
+    let Some(mut headroom) =
+        quota_lifecycle::headroom_facts(thresholds, &windows, workload, turn_cost)
     else {
         return Ok(Denied(Denial::InvalidThreshold));
     };
+    if matches!(projection, PaidProjection::CurrentWorkload) {
+        headroom.score =
+            headroom.margin - f64::from(headroom.turn_cost) * headroom.unobserved as f64;
+        headroom.positive = headroom.score > 0.0;
+    }
     let forecast_blocked = [
         (Window::FiveHour, windows.five_hour.as_ref()),
         (Window::Weekly, windows.weekly.as_ref()),

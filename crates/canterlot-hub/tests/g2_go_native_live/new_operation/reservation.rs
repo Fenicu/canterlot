@@ -1,3 +1,6 @@
+#[path = "reservation/issuance.rs"]
+mod issuance;
+
 use super::*;
 
 pub(super) async fn target(f: &Fixture, binding: &pb::GoNativeExecutionBinding) -> (Uuid, Uuid) {
