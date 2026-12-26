@@ -453,3 +453,100 @@ async fn upgrade_preserves_issued_history_without_inventing_receipts(pool: PgPoo
         .await;
     assert_eq!(h.facts(&input).await, [("stored".into(), h.cj, 1)]);
 }
+
+fn opened(execution: Uuid) -> Body {
+    Body::JournalOpened(pb::JournalOpened {
+        execution_id: execution.to_string(),
+        generation: 1,
+        supervisor_protocol_version: canterlot_proto::limits::IPC_PROTOCOL_VERSION,
+    })
+}
+
+fn state(execution: Uuid, value: &str) -> Body {
+    Body::ExecutionState(pb::ExecutionState {
+        execution_id: execution.to_string(),
+        generation: 1,
+        state: value.into(),
+        ..Default::default()
+    })
+}
+
+fn launch(execution: Uuid) -> Vec<Body> {
+    vec![
+        opened(execution),
+        state(execution, "starting"),
+        state(execution, "running"),
+    ]
+}
+
+impl History {
+    async fn stored_start(&self) {
+        self.commit(
+            JournalKind::Cj,
+            self.cj,
+            1,
+            vec![stored(&self.start.command_id, 1)],
+        )
+        .await;
+    }
+
+    async fn execution_state(&self) -> String {
+        sqlx::query_scalar("select state from executions where id=$1")
+            .bind(self.execution)
+            .fetch_one(&self.f.pool)
+            .await
+            .unwrap()
+    }
+}
+
+async fn check_launch(h: &History, cj_first: bool) {
+    let sj = Uuid::now_v7();
+    let before = h.image().await;
+    if cj_first {
+        h.stored_start().await;
+    }
+    h.commit(JournalKind::Sj, sj, 1, launch(h.execution)).await;
+    assert_eq!(h.execution_state().await, "running");
+    if !cj_first {
+        h.stored_start().await;
+    }
+    h.commit(JournalKind::Sj, sj, 1, launch(h.execution)).await;
+    h.commit(JournalKind::Sj, sj, 4, vec![state(h.execution, "running")])
+        .await;
+    assert_eq!(h.image().await, before);
+    assert_eq!(
+        h.facts(&h.start).await,
+        [
+            ("opened".into(), sj, 1),
+            ("running".into(), sj, 3),
+            ("starting".into(), sj, 2),
+            ("stored".into(), h.cj, 1)
+        ],
+        "missing authenticated Start history"
+    );
+}
+
+#[tokio::test]
+async fn cj_before_sj_establishes_one_start_history() {
+    let pool = testkit::db().await;
+    let h = History::new(pool, true).await;
+    check_launch(&h, true).await;
+}
+
+#[tokio::test]
+async fn sj_before_cj_establishes_one_start_history() {
+    let pool = testkit::db().await;
+    let h = History::new(pool, true).await;
+    check_launch(&h, false).await;
+}
+
+#[tokio::test]
+async fn running_without_original_intent_has_no_launch_evidence() {
+    let pool = testkit::db().await;
+    let h = History::new(pool, false).await;
+    h.stored_start().await;
+    h.commit(JournalKind::Sj, Uuid::now_v7(), 1, launch(h.execution))
+        .await;
+    assert_eq!(h.execution_state().await, "running");
+    assert_eq!(h.facts(&h.start).await, [("unissued".into(), h.cj, 1)]);
+}
