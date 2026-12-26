@@ -3684,8 +3684,6 @@ async fn real_named_delivery(
 ) -> ValueResult<RealNamedDelivery> {
     let seed = crate::testkit::seed(pool).await;
     let owner = seed.owner_id;
-    let machine = seed.machine_id;
-    let conversation = seed.conversation_id;
     let base = Utc::now() - Duration::seconds(30);
     sqlx::query(
         "insert into installation(installation_id,restore_generation,owner_id)
@@ -3696,12 +3694,20 @@ async fn real_named_delivery(
     .bind(owner)
     .execute(pool)
     .await?;
-    sqlx::query("update conversations set harness=$2, model=$3, effort='medium', workdir='/tmp/w' where id=$1")
-        .bind(conversation)
-        .bind(harness)
-        .bind(model)
-        .execute(pool)
-        .await?;
+    real_named_pair_for_delivery(pool, &seed, harness, account, models, base).await?;
+    real_named_delivery_for_chat(pool, &seed, harness, account, model, pricing, base).await
+}
+
+async fn real_named_pair_for_delivery(
+    pool: &PgPool,
+    seed: &crate::testkit::Seed,
+    harness: &str,
+    account: &str,
+    models: &[&str],
+    base: DateTime<Utc>,
+) -> TestResult {
+    let owner = seed.owner_id;
+    let machine = seed.machine_id;
     real_declarations(pool, owner, machine, harness, account, models, base).await?;
     sqlx::query(
         "insert into quota_pair_lifecycle
@@ -3732,6 +3738,27 @@ async fn real_named_delivery(
         base + Duration::seconds(2),
     )
     .await?;
+    Ok(())
+}
+
+async fn real_named_delivery_for_chat(
+    pool: &PgPool,
+    seed: &crate::testkit::Seed,
+    harness: &str,
+    account: &str,
+    model: &str,
+    pricing: GoPricing,
+    base: DateTime<Utc>,
+) -> ValueResult<RealNamedDelivery> {
+    let owner = seed.owner_id;
+    let machine = seed.machine_id;
+    let conversation = seed.conversation_id;
+    sqlx::query("update conversations set harness=$2, model=$3, effort='medium' where id=$1")
+        .bind(conversation)
+        .bind(harness)
+        .bind(model)
+        .execute(pool)
+        .await?;
     let choice = {
         let mut conn = pool.acquire().await?;
         let launch = go_declarations::load_launch_set_in_tx(
@@ -4707,6 +4734,435 @@ async fn real_go_input_paid_pi_model_less_refusal_preserves_shared_episode_and_b
     .fetch_one(&pool)
     .await?;
     assert_eq!(continuations, 0);
+    Ok(())
+}
+
+async fn queue_named_continue_probe(
+    pool: &PgPool,
+    turn: &RealNamedDelivery,
+    account: &str,
+    key: &str,
+) -> ValueResult<crate::delivery::submit::SubmittedInput> {
+    let choice = real_choice_for(pool, turn, REAL_PAID_MODEL, GoPricing::Paid).await?;
+    let policy = crate::go_policy::NamedTurnContext::placement(
+        turn.owner,
+        go_selection::Actor::Owner,
+        crate::go_policy::NamedPolicyOrigin::Continuation,
+        &go_selection::AccountIntent::Explicit(account.to_owned()),
+        None,
+    )?;
+    let now = Utc::now();
+    let mut tx = crate::db::begin(pool).await?;
+    let queued = go_named::submit_input_in_tx(
+        &mut tx,
+        &crate::delivery::SubmitInput {
+            owner_id: turn.owner,
+            conversation_id: turn.conversation,
+            idempotency_key: key.into(),
+            content: vec![ContentBlock::Text {
+                text: "synthetic follow-up".into(),
+            }],
+            received_at: now,
+            correlation_id: Uuid::now_v7(),
+            origin: None,
+        },
+        &choice,
+        now,
+        &real_named_context().with_turn(Some(policy)),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(queued)
+}
+
+#[tokio::test]
+async fn real_go_input_paid_pi_model_less_refusal_diagnoses_continue_hard_hold() -> TestResult {
+    use crate::delivery::control::continue_queue;
+    use crate::delivery::dispatch::{BlockReason, dispatch_next_with_named_context};
+    use crate::model::PauseReason;
+    use crate::quota_store::{
+        EpisodeKind, close_active_episode_in_tx, ensure_active_episode_in_tx,
+    };
+
+    let pool = crate::testkit::db().await;
+    let turn = real_named_delivery(
+        &pool,
+        "pi",
+        "go-pi",
+        REAL_PAID_MODEL,
+        GoPricing::Paid,
+        &[REAL_PAID_MODEL],
+    )
+    .await?;
+    let pair = QuotaPair::new("opencode", "go-pi")?;
+    let context = real_named_context();
+    let gate = GateInputs {
+        machine_available: true,
+        machine_reconciled: true,
+        session_capabilities: vec!["pilot_v1".into(), "go_execution_v1".into()],
+    };
+    let other_chat = crate::testkit::Seed {
+        owner_id: turn.owner,
+        machine_id: turn.machine,
+        conversation_id: crate::testkit::seed_conversation(&pool, turn.owner, turn.machine).await,
+    };
+    sqlx::query("update conversations set workdir='/tmp/peer' where id=$1")
+        .bind(other_chat.conversation_id)
+        .execute(&pool)
+        .await?;
+    let peer = real_named_delivery_for_chat(
+        &pool,
+        &other_chat,
+        "pi",
+        "go-pi",
+        REAL_PAID_MODEL,
+        GoPricing::Paid,
+        Utc::now() - Duration::seconds(15),
+    )
+    .await?;
+    assert_eq!(
+        apply_sj(
+            &pool,
+            peer.machine,
+            journal_records(vec![
+                (1, real_opened(&peer)),
+                (2, real_accepted(&peer)),
+                (3, real_finished(&peer))
+            ]),
+        )
+        .await?,
+        IngestOutcome::Committed { up_to_seq: 3 }
+    );
+    let peer_next = queue_named_continue_probe(&pool, &peer, "go-pi", "peer-next").await?;
+    let next = queue_named_continue_probe(&pool, &turn, "go-pi", "refused-next").await?;
+    sqlx::query("update conversations set crunch_enabled=true where id=$1")
+        .bind(turn.conversation)
+        .execute(&pool)
+        .await?;
+
+    let mut conn = pool.acquire().await?;
+    let before = current_go_snapshot_in_tx(
+        &mut conn,
+        turn.owner,
+        &pair.account,
+        Utc::now(),
+        StdDuration::from_secs(300),
+    )
+    .await?
+    .expect("pre-refusal snapshot is eligible by age and windows");
+    assert!(!paid_hard_hold_active_in_tx(&mut conn, turn.owner, &pair, Utc::now()).await?);
+    let active_episodes: i64 = sqlx::query_scalar(
+        "select count(*) from quota_episodes where owner_id=$1 and state='active'",
+    )
+    .bind(turn.owner)
+    .fetch_one(&mut *conn)
+    .await?;
+    assert_eq!(
+        active_episodes, 0,
+        "the diagnostic starts without a prior episode"
+    );
+    drop(conn);
+
+    let mut refusal = real_pi_refusal_journal(&pool, &turn).await?;
+    assert_eq!(
+        apply_sj(&pool, turn.machine, refusal.clone()).await?,
+        IngestOutcome::Committed { up_to_seq: 3 }
+    );
+    refusal.records = journal_records(vec![(4, real_finished(&turn))]).records;
+    assert_eq!(
+        apply_sj(&pool, turn.machine, refusal).await?,
+        IngestOutcome::Committed { up_to_seq: 4 }
+    );
+    type ActiveEpisode = (Uuid, Option<DateTime<Utc>>, DateTime<Utc>);
+    let read_episode = "select id,resets_at,last_refusal_at from quota_episodes
+          where owner_id=$1 and subscription='opencode' and account='go-pi'
+            and kind='quota' and window_kind='five_hour' and state='active'";
+    let episode: ActiveEpisode = sqlx::query_as(read_episode)
+        .bind(turn.owner)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(episode.1, None);
+    assert!(episode.2 > before.snapshot.hub_started_at);
+    let mut conn = pool.acquire().await?;
+    assert!(matches!(
+        current_go_snapshot_in_tx(
+            &mut conn,
+            turn.owner,
+            &pair.account,
+            episode.2 + Duration::minutes(6),
+            StdDuration::from_secs(300),
+        )
+        .await?,
+        Err(SnapshotReject::StaleAge)
+    ));
+    assert!(paid_hard_hold_active_in_tx(&mut conn, turn.owner, &pair, episode.2).await?);
+    drop(conn);
+
+    // Если отказаться от создания эпизода и только снять паузу, ещё свежий
+    // допороговый снимок до отказа может разрешить повтор без нового опроса.
+    let mut early = crate::db::begin(&pool).await?;
+    assert!(
+        close_active_episode_in_tx(
+            &mut early,
+            turn.owner,
+            &pair,
+            EpisodeKind::Quota,
+            Window::FiveHour,
+            Utc::now(),
+        )
+        .await?
+    );
+    crate::delivery::control::continue_queue_in_tx(
+        &mut early,
+        turn.owner,
+        turn.conversation,
+        Uuid::now_v7(),
+    )
+    .await?;
+    let old = current_go_snapshot_in_tx(
+        &mut early,
+        turn.owner,
+        &pair.account,
+        Utc::now(),
+        StdDuration::from_secs(300),
+    )
+    .await?
+    .expect("pre-refusal snapshot is still fresh by age");
+    assert!(old.snapshot.hub_started_at < episode.2);
+    assert!(matches!(
+        go_named::dispatch_named_next_in_tx(
+            &mut early, turn.conversation, gate.clone(), Some(&context), Uuid::now_v7(),
+        )
+        .await?,
+        Some(DispatchOutcome::Dispatched { command_id, .. }) if command_id == next.command_id
+    ));
+    early.rollback().await?;
+
+    let fresh_at = Utc::now();
+    real_publish_snapshot(
+        &pool,
+        turn.owner,
+        turn.machine,
+        "go-pi",
+        [10, 15, 20],
+        [
+            fresh_at + Duration::hours(4),
+            fresh_at + Duration::days(6),
+            fresh_at + Duration::days(20),
+        ],
+        fresh_at,
+        fresh_at,
+        fresh_at,
+    )
+    .await?;
+    assert_named_pi_manual_pause(&pool, &turn, REAL_PAID_MODEL).await?;
+    let (wake_jobs, wake_inputs, resume_pending): (i64, i64, bool) = sqlx::query_as(
+        "select (select count(*) from scheduled_jobs where conversation_id=$1 and kind='wake'),
+                (select count(*) from inputs where conversation_id=$1 and idempotency_key like 'wake:%'),
+                resume_pending from conversations where id=$1",
+    )
+    .bind(turn.conversation)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!((wake_jobs, wake_inputs, resume_pending), (0, 0, false));
+    let mut probe = crate::db::begin(&pool).await?;
+    go_usage::lock_poll_pair_in_tx(&mut probe, turn.owner, &pair.account).await?;
+    let fresh = current_go_snapshot_in_tx(
+        &mut probe,
+        turn.owner,
+        &pair.account,
+        Utc::now(),
+        StdDuration::from_secs(300),
+    )
+    .await?
+    .expect("post-refusal snapshot is valid for all three windows");
+    assert!(fresh.snapshot.hub_started_at >= episode.2);
+    assert_eq!(
+        [
+            fresh.snapshot.rolling.percent,
+            fresh.snapshot.weekly.percent,
+            fresh.snapshot.monthly.percent
+        ],
+        [10, 15, 20]
+    );
+    // Без нового эпизода сама пауза отказавшего чата закрывает всю пару.
+    assert!(
+        close_active_episode_in_tx(
+            &mut probe,
+            turn.owner,
+            &pair,
+            EpisodeKind::Quota,
+            Window::FiveHour,
+            Utc::now(),
+        )
+        .await?
+    );
+    assert!(paid_hard_hold_active_in_tx(&mut probe, turn.owner, &pair, Utc::now()).await?);
+    probe.rollback().await?;
+
+    // Вызываем тот же сервис, что и HTTP Continue. Проверяем блокировку пары через
+    // захваченный замок и лимит времени самой транзакции, без ожидания по таймеру.
+    let mut pair_lock = crate::db::begin(&pool).await?;
+    go_usage::lock_poll_pair_in_tx(&mut pair_lock, turn.owner, &pair.account).await?;
+    let mut continue_probe = crate::db::begin(&pool).await?;
+    sqlx::query("set local lock_timeout='500ms'")
+        .execute(&mut *continue_probe)
+        .await?;
+    let lock_result = crate::delivery::control::continue_queue_in_tx(
+        &mut continue_probe,
+        turn.owner,
+        turn.conversation,
+        Uuid::now_v7(),
+    )
+    .await?;
+    assert_eq!(lock_result.removed.len(), 1);
+    continue_probe.rollback().await?;
+    pair_lock.rollback().await?;
+    let continued = continue_queue(
+        &pool,
+        turn.owner,
+        turn.conversation,
+        "manual-continue-probe",
+        Uuid::now_v7(),
+    )
+    .await?;
+    assert!(continued.remaining.is_empty());
+    assert!(matches!(
+        continued.removed.as_slice(),
+        [PauseReason::LimitReached {
+            resets_at: None,
+            ..
+        }]
+    ));
+
+    for (chat, queued) in [(&turn, &next), (&peer, &peer_next)] {
+        let outcome = dispatch_next_with_named_context(
+            &pool,
+            chat.conversation,
+            gate.clone(),
+            Some(context.clone()),
+            Uuid::now_v7(),
+        )
+        .await?;
+        assert_eq!(
+            outcome,
+            DispatchOutcome::Blocked(vec![BlockReason::NamedBinding("quota_unavailable")]),
+            "the deadline-less episode still blocks named dispatch after Continue"
+        );
+        let state: String = sqlx::query_scalar("select state from inputs where id=$1")
+            .bind(queued.input_id)
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(state, "queued");
+    }
+    let unchanged: ActiveEpisode = sqlx::query_as(read_episode)
+        .bind(turn.owner)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(unchanged, episode);
+
+    let unrelated_machine = Uuid::now_v7();
+    sqlx::query("insert into machines(id,owner_id,name) values($1,$2,'synthetic-other')")
+        .bind(unrelated_machine)
+        .bind(turn.owner)
+        .execute(&pool)
+        .await?;
+    let unrelated = crate::testkit::Seed {
+        owner_id: turn.owner,
+        machine_id: unrelated_machine,
+        conversation_id: crate::testkit::seed_conversation(&pool, turn.owner, unrelated_machine)
+            .await,
+    };
+    let seed_at = Utc::now() - Duration::seconds(15);
+    real_named_pair_for_delivery(
+        &pool,
+        &unrelated,
+        "pi",
+        "go-other",
+        &[REAL_PAID_MODEL],
+        seed_at,
+    )
+    .await?;
+    real_named_delivery_for_chat(
+        &pool,
+        &unrelated,
+        "pi",
+        "go-other",
+        REAL_PAID_MODEL,
+        GoPricing::Paid,
+        seed_at,
+    )
+    .await?;
+
+    // Контроль под откатом: снимаем только исследуемый эпизод и прогоняем допуск.
+    // Самостоятельный эпизод другого окна по-прежнему должен остановить обе беседы.
+    let mut probe = crate::db::begin(&pool).await?;
+    crate::conversations::lock_owner(&mut probe, turn.owner).await?;
+    go_usage::lock_poll_pair_in_tx(&mut probe, turn.owner, &pair.account).await?;
+    assert!(paid_hard_hold_active_in_tx(&mut probe, turn.owner, &pair, Utc::now()).await?);
+    assert!(
+        close_active_episode_in_tx(
+            &mut probe,
+            turn.owner,
+            &pair,
+            EpisodeKind::Quota,
+            Window::FiveHour,
+            Utc::now(),
+        )
+        .await?
+    );
+    let weekly = ensure_active_episode_in_tx(
+        &mut probe,
+        turn.owner,
+        &pair,
+        EpisodeKind::Quota,
+        Window::Weekly,
+        Some(Utc::now() + Duration::days(1)),
+        Utc::now(),
+    )
+    .await?;
+    for chat in [&turn, &peer] {
+        assert_eq!(
+            go_named::dispatch_named_next_in_tx(
+                &mut probe,
+                chat.conversation,
+                gate.clone(),
+                Some(&context),
+                Uuid::now_v7(),
+            )
+            .await?,
+            Some(DispatchOutcome::Blocked(vec![BlockReason::NamedBinding(
+                "quota_unavailable"
+            )]))
+        );
+    }
+    assert!(
+        crate::quota_store::episode_in_tx(&mut probe, turn.owner, weekly.id)
+            .await?
+            .unwrap()
+            .active
+    );
+    assert!(
+        close_active_episode_in_tx(
+            &mut probe,
+            turn.owner,
+            &pair,
+            EpisodeKind::Quota,
+            Window::Weekly,
+            Utc::now(),
+        )
+        .await?
+    );
+    for (chat, queued) in [(&turn, &next), (&peer, &peer_next)] {
+        assert!(matches!(
+            go_named::dispatch_named_next_in_tx(
+                &mut probe, chat.conversation, gate.clone(), Some(&context), Uuid::now_v7(),
+            )
+            .await?,
+            Some(DispatchOutcome::Dispatched { command_id, .. }) if command_id == queued.command_id
+        ));
+    }
+    probe.rollback().await?;
     Ok(())
 }
 
