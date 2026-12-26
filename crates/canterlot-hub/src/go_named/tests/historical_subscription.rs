@@ -164,7 +164,8 @@ impl Scenario {
             connection_id: CONNECTION.to_string(),
             success: Some(GoUsagePollSuccess {
                 fetched_at_ms: u64::try_from(fetched.timestamp_millis())?,
-                rolling: Some(window(percent, 14_400)),
+                // Пятичасовое окно сбрасывается до конца обычного хода.
+                rolling: Some(window(percent, 1_800)),
                 weekly: Some(window(40, 518_400)),
                 monthly: Some(window(20, 1_728_000)),
             }),
@@ -498,7 +499,8 @@ fn is_denied(result: TestResult, check: impl FnOnce(&NamedError) -> bool) -> boo
             let Some(named) = error.downcast_ref::<NamedError>() else {
                 panic!("unexpected probe error: {error:?}");
             };
-            check(named)
+            assert!(check(named), "unexpected named admission error: {named:?}");
+            true
         }
         Ok(()) => false,
     }
@@ -556,7 +558,8 @@ async fn rotation_and_independent_pair_keep_their_own_workload() -> TestResult {
 async fn replacement_under_same_label_inherits_workload_and_retains_history() -> TestResult {
     let s = scenario().await?;
     let replacement = Source::fresh(ACCOUNT);
-    s.report(s.primary, &[ACCOUNT], &[replacement], 10).await?;
+    s.report(s.primary, &[ACCOUNT], &[], 9).await?;
+    s.report(s.primary, &[], &[replacement], 10).await?;
     s.snapshot_reject(replacement, SnapshotReject::SourceMismatch)
         .await?;
     assert_eq!(s.history(replacement).await?, [PROFILE]);
@@ -641,7 +644,8 @@ async fn unreconciled_fresh_label_does_not_gain_automatic_headroom_from_purge() 
 async fn replacement_under_same_label_requires_fresh_delegate_and_auto_rights() -> TestResult {
     let s = scenario().await?;
     let replacement = Source::fresh(ACCOUNT);
-    s.report(s.primary, &[ACCOUNT], &[replacement], 10).await?;
+    s.report(s.primary, &[ACCOUNT], &[], 9).await?;
+    s.report(s.primary, &[], &[replacement], 10).await?;
     // Запаса хватает даже с перенесённым ходом: проверка прав независима от штрафа.
     s.poll(s.primary, replacement, 11, 84).await?;
     let owner = s
