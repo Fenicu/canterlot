@@ -4457,7 +4457,36 @@ async fn named_purge_excludes_unclaimed_first_attempt() -> TestResult {
         Uuid::now_v7(),
     )
     .await?;
-    purge_test_conversation(&env, started.execution_id, input.command_id).await?;
+    let row = command_row(&env.pool, input.command_id).await?;
+    let mut tx = crate::db::begin(&env.pool).await?;
+    let pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *tx)
+        .await?;
+    crate::deletion::delete_side_in_tx(
+        &mut tx,
+        env.seed.owner_id,
+        env.seed.conversation_id,
+        Uuid::now_v7(),
+    )
+    .await?;
+    let pool = env.pool.clone();
+    let claim = tokio::spawn(async move {
+        let capabilities = vec!["pilot_v1".into(), "go_execution_v1".into()];
+        outbox::claim_for_send_for_named_context(&pool, &row, &capabilities, validation_context())
+            .await
+    });
+    let blocked = wait_backends_blocked(&env.pool, pid).await;
+    tx.commit().await?;
+    assert!(claim.await??.is_none());
+    blocked?;
+    quota_turns::tests::assert_purged_clean(
+        &env.pool,
+        env.seed.conversation_id,
+        started.execution_id,
+        input.command_id,
+        CANARY,
+    )
+    .await?;
     assert_eq!(purge_test_workload(&env).await?.unobserved_paid(), 0);
     Ok(())
 }
@@ -4678,5 +4707,95 @@ async fn named_purge_keeps_prior_attempt_without_continuous_unsent_proof() -> Te
     .await?;
     purge_test_conversation(&env, started.execution_id, command).await?;
     assert_eq!(purge_test_workload(&env).await?.unobserved_paid(), 1);
+    Ok(())
+}
+
+async fn stopped_paid_input_for_purge()
+-> Result<(Env, Uuid), Box<dyn std::error::Error + Send + Sync>> {
+    let env = setup(MODEL_PAID, GoPricing::Paid).await?;
+    bind(&env, &env.choice).await?;
+    let started = start(&env, &env.choice).await?;
+    let input = submit(&env, &env.choice, "settlement-race", CANARY).await?;
+    let command = input.command_id;
+    claim_purge_test_input(&env, command).await?;
+    apply_input_receipt(
+        &env.pool,
+        command,
+        1,
+        InputReceipt::TransmissionStarted,
+        Uuid::now_v7(),
+    )
+    .await?;
+    stop_execution(&env, started.execution_id).await?;
+    Ok((env, command))
+}
+
+#[tokio::test]
+async fn named_purge_waits_for_completion_before_archiving() -> TestResult {
+    let (env, command) = stopped_paid_input_for_purge().await?;
+    let owner = env.seed.owner_id;
+    let conversation = env.seed.conversation_id;
+    let mut completion = crate::db::begin(&env.pool).await?;
+    let pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *completion)
+        .await?;
+    let result = quota_turns::complete_turn_in_tx(&mut completion, owner, command, at(10)).await?;
+    assert!(result.advanced_completion());
+    let pool = env.pool.clone();
+    let purge = tokio::spawn(async move {
+        let mut tx = crate::db::begin(&pool).await?;
+        crate::deletion::delete_side_in_tx(&mut tx, owner, conversation, Uuid::now_v7()).await?;
+        tx.commit().await?;
+        Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+    });
+    let blocked = wait_backends_blocked(&env.pool, pid).await;
+    completion.commit().await?;
+    purge.await??;
+    blocked?;
+    let after = purge_test_workload(&env).await?;
+    assert_eq!(
+        (
+            after.active_paid,
+            after.uncertain_paid,
+            after.awaiting_reflection_paid
+        ),
+        (0, 0, 1)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn named_purge_serializes_before_late_completion() -> TestResult {
+    let (env, command) = stopped_paid_input_for_purge().await?;
+    let owner = env.seed.owner_id;
+    let mut purge = crate::db::begin(&env.pool).await?;
+    let pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *purge)
+        .await?;
+    crate::deletion::delete_side_in_tx(&mut purge, owner, env.seed.conversation_id, Uuid::now_v7())
+        .await?;
+    let pool = env.pool.clone();
+    let completion = tokio::spawn(async move {
+        let mut tx = crate::db::begin(&pool).await?;
+        let result = quota_turns::complete_turn_in_tx(&mut tx, owner, command, at(10)).await?;
+        tx.commit().await?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(result)
+    });
+    let blocked = wait_backends_blocked(&env.pool, pid).await;
+    // До фиксации уборки видна ровно одна живая строка; после — только перенос.
+    let before_commit = purge_test_workload(&env).await;
+    purge.commit().await?;
+    assert!(matches!(completion.await??, TurnCompletion::NoAssignment));
+    blocked?;
+    assert_eq!(before_commit?.unobserved_paid(), 1);
+    let after = purge_test_workload(&env).await?;
+    assert_eq!(
+        (
+            after.active_paid,
+            after.uncertain_paid,
+            after.awaiting_reflection_paid
+        ),
+        (1, 1, 0)
+    );
     Ok(())
 }
