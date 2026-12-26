@@ -1366,26 +1366,48 @@ pub(super) async fn reject_pending_native(
     dispatch: &super::NativeDispatch,
     reason: &str,
 ) -> Result<(), ExecError> {
+    reject_native_before_write(shared, command, dispatch, reason, false).await
+}
+
+async fn reject_native_before_write(
+    shared: &Shared,
+    command: &Command,
+    dispatch: &super::NativeDispatch,
+    reason: &str,
+    proven_unwritten: bool,
+) -> Result<(), ExecError> {
     let command = command.clone();
     let dispatch = dispatch.clone();
     let reason = canterlot_proto::go_native_execution::normalize_native_rejection_reason(reason);
-    shared
+    let id = Uuid::parse_str(&command.execution_id).ok();
+    let start = matches!(command.kind, Some(Kind::GoNativeStart(_)));
+    let rejected = shared
         .store
         .call(move |slot| {
             let store = open(slot)?;
-            if dispatch.is_live()
-                && store.native_dispatch_allowed(&command, dispatch.admission)?
-                && !store.native_handoff_reserved(&command.command_id, command.dispatch_attempt)
+            if !dispatch.is_live()
+                || !store.native_dispatch_allowed(&command, dispatch.admission)?
+                || (!proven_unwritten
+                    && store.native_handoff_reserved(&command.command_id, command.dispatch_attempt))
             {
-                store.append_cj_fact(Body::CommandRejected(CommandRejected {
-                    command_id: command.command_id.clone(),
-                    dispatch_attempt: command.dispatch_attempt,
-                    reason: reason.into(),
-                }))?;
+                return Ok(None);
             }
-            Ok(())
+            let seq = store.append_cj_fact(Body::CommandRejected(CommandRejected {
+                command_id: command.command_id,
+                dispatch_attempt: command.dispatch_attempt,
+                reason: reason.into(),
+            }))?;
+            Ok(Some(seq))
         })
         .await?;
+    if let (true, Some(id), Some(seq)) = (start, id, rejected) {
+        shared.with_info(id, |info| {
+            info.state = "failed".into();
+            info.outcome = "start_rejected".into();
+            info.cj_terminal_seq = Some(seq);
+            info.retired = seq <= shared.cj_acked.load(Ordering::Relaxed);
+        });
+    }
     Ok(())
 }
 
@@ -1923,6 +1945,7 @@ pub(super) struct Actor {
     native_frames: HashMap<(Uuid, u32), (down::Msg, Option<u64>)>,
     native_fetch_dispatch: HashMap<(Uuid, u32), super::NativeDispatch>,
     native_received: HashSet<(Uuid, u32)>,
+    native_unwritten: HashSet<(Uuid, u32)>,
 }
 
 impl Actor {
@@ -1981,6 +2004,7 @@ impl Actor {
             native_frames: HashMap::new(),
             native_fetch_dispatch: HashMap::new(),
             native_received: HashSet::new(),
+            native_unwritten: HashSet::new(),
         }
     }
 
@@ -2052,11 +2076,6 @@ impl Actor {
             rest.push_back(message);
         }
         for message in rest {
-            let command = match &message {
-                Msg::Command(command) => command,
-                Msg::NativeCommand(command, dispatch) if dispatch.is_live() => command,
-                _ => continue,
-            };
             let watcher = self
                 .shared
                 .actors
@@ -2064,13 +2083,20 @@ impl Actor {
                 .expect("actors lock")
                 .get(&self.id)
                 .cloned();
-            if let Some(sender) = watcher {
-                if sender.send(message).is_ok() {
-                    continue;
+            let message = if let Some(sender) = watcher {
+                match sender.send(message) {
+                    Ok(()) => continue,
+                    Err(error) => error.0,
                 }
             } else {
-                let _ = answer_without_execution(&self.shared, command).await;
-            }
+                message
+            };
+            let command = match message {
+                Msg::Command(command) => command,
+                Msg::NativeCommand(command, dispatch) if dispatch.is_live() => command,
+                _ => continue,
+            };
+            let _ = answer_without_execution(&self.shared, &command).await;
         }
     }
 
@@ -2434,22 +2460,27 @@ impl Actor {
         let issuance_guard = self.shared.issuance.clone().read_owned().await;
         let native_dispatch = native.as_ref().map(|native| native.dispatch.clone());
         let checked_start = command.clone();
-        let owned = self
+        let (owned, reservation) = self
             .shared
             .store
             .call(move |store| {
                 let store = open(store)?;
-                if let Some(dispatch) = native_dispatch {
-                    if !dispatch.is_live()
-                        || !store.native_dispatch_allowed(&checked_start, dispatch.admission)?
-                    {
-                        return Ok(false);
+                let reservation = if let Some(dispatch) = native_dispatch {
+                    if !dispatch.is_live() {
+                        return Ok((false, None));
                     }
+                    let Some(reservation) =
+                        store.reserve_native_handoff(&checked_start, dispatch.admission)?
+                    else {
+                        return Ok((false, None));
+                    };
                     store.append_native_ownership_authorized(record, dispatch.admission)?;
+                    Some(reservation)
                 } else {
                     store.ownership_mut()?.append(record)?;
-                }
-                Ok(true)
+                    None
+                };
+                Ok((true, reservation))
             })
             .await?;
         if !owned {
@@ -2459,6 +2490,9 @@ impl Actor {
                 .expect("infos lock")
                 .remove(&self.id);
             return Ok(false);
+        }
+        if reservation == Some(crate::store::NativeHandoffReservation::New) {
+            self.native_unwritten.insert(native_key(&command)?);
         }
         // Сопровождение идёт из того же бинарника, что воркер; детям для аренды отдаётся
         // путь, который переживёт выкатку (`current/bin`, если воркер запущен по нему).
@@ -3632,6 +3666,22 @@ impl Actor {
         Ok(())
     }
 
+    async fn reject_native_before_write(
+        &self,
+        command: &Command,
+        dispatch: &super::NativeDispatch,
+        reason: &str,
+    ) -> Result<(), ExecError> {
+        reject_native_before_write(
+            &self.shared,
+            command,
+            dispatch,
+            reason,
+            self.native_unwritten.contains(&native_key(command)?),
+        )
+        .await
+    }
+
     async fn check_native_dispatch(
         &self,
         command: &Command,
@@ -3665,7 +3715,8 @@ impl Actor {
             };
         if let Some(reason) = reason {
             if dispatch.is_live() {
-                reject_pending_native(&self.shared, command, dispatch, reason).await?;
+                self.reject_native_before_write(command, dispatch, reason)
+                    .await?;
             }
             return Ok(false);
         }
@@ -3675,7 +3726,8 @@ impl Actor {
         }
         if let Err(error) = checked {
             if error != crate::go_execution::LocalNativeBindingError::Busy.code() {
-                reject_pending_native(&self.shared, command, dispatch, error).await?;
+                self.reject_native_before_write(command, dispatch, error)
+                    .await?;
             }
             return Ok(false);
         }
@@ -3727,7 +3779,21 @@ impl Actor {
                     )
                     .await;
                 }
-                if self.cli_started {
+                let owned_start = if let Some(known) = &self.start_command {
+                    known == &command
+                } else {
+                    let checked = command.clone();
+                    self.shared
+                        .store
+                        .call(move |slot| Ok(open(slot)?.owns_reserved_native_start(&checked)))
+                        .await?
+                };
+                if !owned_start {
+                    return self
+                        .reject_native_before_write(&command, &dispatch, "execution_closed")
+                        .await;
+                }
+                if self.cli_started && dispatch.is_live() {
                     return self.shared.cj(vec![], terminal_self(&command)).await;
                 }
                 let Some(start) = operation.start else {
@@ -3835,7 +3901,8 @@ impl Actor {
             command: Some(command.clone()),
         };
         if !canterlot_proto::go_native_execution::valid_ipc_start(&frame) {
-            return reject_pending_native(&self.shared, &command, &dispatch, "unsupported_command")
+            return self
+                .reject_native_before_write(&command, &dispatch, "unsupported_command")
                 .await;
         }
         self.start_cli_sent = self
@@ -3923,19 +3990,26 @@ impl Actor {
         }
         let checked = command.clone();
         let authority = dispatch.clone();
-        let reserved = self
+        let reservation = self
             .shared
             .store
             .call(move |slot| {
                 if !authority.is_live() {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 Ok(open(slot)?.reserve_native_handoff(&checked, authority.admission)?)
             })
             .await?;
-        if !reserved || !self.check_native_dispatch(command, dispatch).await? {
+        let Some(reservation) = reservation else {
+            return Ok(false);
+        };
+        if reservation == crate::store::NativeHandoffReservation::New {
+            self.native_unwritten.insert(key);
+        }
+        if !self.check_native_dispatch(command, dispatch).await? {
             return Ok(false);
         }
+        self.native_unwritten.remove(&key);
         self.native_frames.insert(key, (msg.clone(), None));
         self.handed.insert(key);
         let sent = tokio::select! {
@@ -8992,6 +9066,7 @@ mod tests {
         actor
             .on_msg(Msg::FetchFinished {
                 key: delayed_key,
+                native_connection: None,
                 files: Ok(vec![]),
             })
             .await
@@ -9761,6 +9836,7 @@ usage_source = "reader-open"
         let (_tx, rx) = mpsc::unbounded_channel();
         let mut actor = Actor::new(manager.shared.clone(), execution, 1, rx);
         actor.native_binding = Some(binding.clone());
+        actor.start_command = Some(start.clone());
         let (local, mut peer) = tokio::net::UnixStream::pair().unwrap();
         let (read, write) = local.into_split();
         let journal = Uuid::now_v7();
@@ -9803,6 +9879,19 @@ usage_source = "reader-open"
         }));
         let old_peer = input(prompt.kind.clone().unwrap());
         let drifted = input(prompt.kind.clone().unwrap());
+        let ambiguous = input(prompt.kind.clone().unwrap());
+        let mut queued = input(prompt.kind.clone().unwrap());
+        let Some(Kind::GoNativeInput(operation)) = &mut queued.kind else {
+            unreachable!()
+        };
+        operation
+            .input
+            .as_mut()
+            .unwrap()
+            .content
+            .push(review_326_attachment());
+        let queued_key = native_key(&queued).unwrap();
+
         let check = [
             start.clone(),
             prompt.clone(),
@@ -9810,6 +9899,8 @@ usage_source = "reader-open"
             compact.clone(),
             old_peer.clone(),
             drifted.clone(),
+            ambiguous.clone(),
+            queued.clone(),
         ];
         thread
             .client()
@@ -9934,17 +10025,73 @@ usage_source = "reader-open"
             .await
             .unwrap();
 
+        let reserved = [drifted.clone(), ambiguous.clone(), queued.clone()];
+        thread
+            .client()
+            .call(move |slot| {
+                let store = open(slot)?;
+                for command in reserved {
+                    assert!(
+                        store.reserve_native_handoff(&command, admission)?
+                            == Some(crate::store::NativeHandoffReservation::New)
+                    );
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        actor.native_unwritten.insert(native_key(&drifted).unwrap());
+        let (local, peer) = tokio::net::UnixStream::pair().unwrap();
+        let (read, write) = local.into_split();
+        actor.relink(spawn::Linked {
+            read,
+            write,
+            attached: canterlot_proto::worker::ipc::Attached {
+                sj_journal_id: journal.to_string(),
+                ipc_capabilities: vec![IPC_CAP_GO_NATIVE_EXECUTION_V1.into()],
+                received: vec![canterlot_proto::worker::ipc::ReceivedInput {
+                    command_id: queued.command_id.clone(),
+                    dispatch_attempt: 1,
+                    state: "queued".into(),
+                }],
+                ..Default::default()
+            },
+        });
         let changed = Uuid::now_v7().to_string();
         fs::write(
             &config_path,
             text.replace(&binding.native_revision, &changed),
         )
         .unwrap();
-        actor.on_native_command(drifted, live).await.unwrap();
+        let [drifted_id, ambiguous_id, queued_id] =
+            [&drifted, &ambiguous, &queued].map(|command| command.command_id.clone());
+        actor
+            .on_native_command(drifted, live.clone())
+            .await
+            .unwrap();
+        actor
+            .on_native_command(ambiguous, live.clone())
+            .await
+            .unwrap();
+        actor.on_native_command(queued, live).await.unwrap();
         assert_eq!(
             peer.try_read(&mut [0]).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
+        assert!(actor.native_received.contains(&queued_key));
+        assert!(!actor.fetching.contains_key(&queued_key));
+        thread
+            .client()
+            .call(move |slot| {
+                let store = open(slot)?;
+                assert!(store.command_state(&drifted_id)?.unwrap().terminal);
+                for id in [ambiguous_id, queued_id] {
+                    assert!(!store.command_state(&id)?.unwrap().terminal);
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
         let mut buffer = [MaybeUninit::uninit(); 1024];
         let mut reader = inotify::Reader::new(&watcher, &mut buffer);
         assert!(matches!(reader.next(), Err(rustix::io::Errno::AGAIN)));

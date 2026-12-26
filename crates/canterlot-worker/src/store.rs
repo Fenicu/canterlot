@@ -49,6 +49,12 @@ pub enum Accept {
     Collision,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NativeHandoffReservation {
+    New,
+    Existing,
+}
+
 /// Явное разрешение на приватный путь именованных команд. Вне тестов
 /// создаётся только локальным включением именованного Go после подтверждённого
 /// третьего барьера.
@@ -2779,31 +2785,47 @@ impl WorkerStore {
         &mut self,
         command: &Command,
         authorization: NativeGoAdmissionAuthorized,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<Option<NativeHandoffReservation>, StoreError> {
         self.ensure_open()?;
         let _lock = self.lock_data_dir()?;
         if !self.native_dispatch_allowed_locked(command, authorization)? {
-            return Ok(false);
+            return Ok(None);
         }
         let mut entry = self
             .index
             .get(&command.command_id)
             .expect("checked receipt")
             .clone();
-        if !entry.native_handoff {
-            entry.native_handoff = true;
-            if let Err(error) = self.append_receipt(entry) {
-                self.poisoned = true;
-                return Err(error);
-            }
+        if entry.native_handoff {
+            return Ok(Some(NativeHandoffReservation::Existing));
         }
-        Ok(true)
+        entry.native_handoff = true;
+        if let Err(error) = self.append_receipt(entry) {
+            self.poisoned = true;
+            return Err(error);
+        }
+        Ok(Some(NativeHandoffReservation::New))
     }
 
     pub(crate) fn native_handoff_reserved(&self, command_id: &str, attempt: u32) -> bool {
         self.index
             .get(command_id)
             .is_some_and(|entry| entry.native_handoff && entry.attempt == attempt)
+    }
+
+    pub(crate) fn owns_reserved_native_start(&self, command: &Command) -> bool {
+        let Some(id) = Uuid::parse_str(&command.execution_id).ok() else {
+            return false;
+        };
+        let Some(owner) = self.ownership.get(id) else {
+            return false;
+        };
+        owner.phase == canterlot_proto::worker::ipc::OwnershipPhase::Attached as i32
+            && self.index.get(&command.command_id).is_some_and(|entry| {
+                entry.native_handoff && entry.attempt == command.dispatch_attempt
+                    && matches!(&entry.identity, Some(ReceiptIdentity::Native(assignment))
+                        if assignment.kind == NativeCommandKind::Start && assignment.matches_ownership(owner))
+            })
     }
 
     pub(crate) fn attachment_delivery_allowed(

@@ -1601,6 +1601,23 @@ impl ExecutionManager {
         {
             return Ok(());
         }
+        let Ok(id) = Uuid::parse_str(&command.execution_id) else {
+            return Ok(());
+        };
+        let sender = self
+            .shared
+            .actors
+            .lock()
+            .expect("actors lock")
+            .get(&id)
+            .cloned();
+        if let Some(sender) = sender
+            && sender
+                .send(Msg::NativeCommand(command.clone(), dispatch.clone()))
+                .is_ok()
+        {
+            return Ok(());
+        }
         if let Kind::GoNativeStart(start) = command.kind.clone().expect("native receipt") {
             let config = match self.shared.verify_native_profile(&command).await? {
                 Ok(config) => config,
@@ -1624,23 +1641,6 @@ impl ExecutionManager {
                 return Ok(());
             }
             return self.start_native(command, start, config, dispatch).await;
-        }
-        let Ok(id) = Uuid::parse_str(&command.execution_id) else {
-            return Ok(());
-        };
-        let sender = self
-            .shared
-            .actors
-            .lock()
-            .expect("actors lock")
-            .get(&id)
-            .cloned();
-        if let Some(sender) = sender
-            && sender
-                .send(Msg::NativeCommand(command.clone(), dispatch.clone()))
-                .is_ok()
-        {
-            return Ok(());
         }
         if !dispatch.is_live() {
             return Ok(());
