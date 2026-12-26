@@ -157,15 +157,15 @@ async fn fixture(
     let c = Source::fresh(C);
     s.report(s.other, &[INDEPENDENT], &[s.independent, c])
         .await?;
-    let reading = s.start_poll(s.other, c).await?;
-    let snapshot = s.publish_poll(&reading, 84).await?;
+    s.poll(s.other, c, 84).await?;
     s.confirm(s.other, c.account).await?;
     s.enable(c.account).await?;
     let mut tx = crate::db::begin(&s.pool).await?;
     let now = test_db_clock(&mut tx).await?;
     go_usage::request_poll_in_tx(&mut tx, s.owner, c.account, now).await?;
     tx.commit().await?;
-    s.poll(s.other, c, 84).await?;
+    let reading = s.start_poll(s.other, c).await?;
+    let snapshot = s.publish_poll(&reading, 84).await?;
 
     let conversation = testkit::seed_conversation(&s.pool, s.owner, s.other).await;
     let intent = if auto {
