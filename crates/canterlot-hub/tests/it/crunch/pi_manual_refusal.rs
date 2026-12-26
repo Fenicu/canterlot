@@ -952,7 +952,7 @@ async fn manual_pi_projection_tracks_marker_only_changes_and_continue() {
         serde_json::to_value(snapshot.data.queue).unwrap()
     };
     let queue_events = || events_of(&pi.pool, pi.id(), "queue_state_changed");
-    let refuse = async |provider: &'static str, resets_at_ms, input_command_id| {
+    let refuse = async |window: Window, resets_at_ms, input_command_id| {
         let mut tx = pi.pool.begin().await.unwrap();
         limits::on_limit_reached_in_tx(
             &mut tx,
@@ -963,8 +963,8 @@ async fn manual_pi_projection_tracks_marker_only_changes_and_continue() {
                 machine_id: pi.seed.machine_id,
             },
             &LimitReached {
-                provider: provider.into(),
-                window: proto_window(Window::FiveHour),
+                provider: "pi".into(),
+                window: proto_window(window),
                 resets_at_ms,
                 input_command_id,
                 ..Default::default()
@@ -978,17 +978,17 @@ async fn manual_pi_projection_tracks_marker_only_changes_and_continue() {
         tx.commit().await.unwrap();
     };
     refuse(
-        "kimi",
+        Window::Weekly,
         (now + secs(7200)).timestamp_millis() as u64,
         String::new(),
     )
     .await;
-    refuse("pi", 0, String::new()).await;
+    refuse(Window::FiveHour, 0, String::new()).await;
     let untagged = snapshot().await;
     assert_eq!(
         untagged["pause_reasons"],
         json!([
-            {"reason":"limit_reached","provider":"kimi","window":"five_hour","resets_at":(now + secs(7200)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)},
+            {"reason":"limit_reached","provider":"pi","window":"weekly","resets_at":(now + secs(7200)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)},
             {"reason":"limit_reached","provider":"pi","window":"five_hour"}
         ])
     );
@@ -1018,7 +1018,7 @@ async fn manual_pi_projection_tracks_marker_only_changes_and_continue() {
         })
         .collect(),
     };
-    refuse("pi", 0, command.to_string()).await;
+    refuse(Window::FiveHour, 0, command.to_string()).await;
     let tagged = snapshot().await;
     let tagged_events = queue_events().await;
     for key in [
@@ -1031,7 +1031,7 @@ async fn manual_pi_projection_tracks_marker_only_changes_and_continue() {
         assert_eq!(tagged[key], untagged[key], "{key}");
         assert_eq!(tagged_events.last().unwrap()[key], old_event[key], "{key}");
     }
-    refuse("pi", 0, command.to_string()).await;
+    refuse(Window::FiveHour, 0, command.to_string()).await;
     assert_eq!(queue_events().await, tagged_events);
     assert_eq!(
         Ingest::new(pi.pool.clone())

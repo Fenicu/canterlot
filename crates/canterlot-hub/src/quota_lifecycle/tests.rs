@@ -7948,7 +7948,6 @@ async fn named_manual_pi_projection_refreshes_an_existing_paid_pause() -> TestRe
     assert_eq!(tagged["pause_reasons"], pauses);
     for key in ["auto_resume_arm_revision", "auto_resume_cancel_revision"] {
         assert_eq!(tagged[key], untagged[key], "{key}");
-        assert_eq!(new.last().unwrap()[key], untagged[key], "{key}");
     }
     assert_eq!(&new[..old.len()], old);
     let mut repeated = batch;
@@ -7968,6 +7967,9 @@ async fn named_manual_pi_projection_refreshes_an_existing_paid_pause() -> TestRe
         [&serde_json::json!([]), &manual, &manual]
     );
     assert_eq!(new.len(), old.len() + 1);
+    for key in ["auto_resume_arm_revision", "auto_resume_cancel_revision"] {
+        assert_eq!(new.last().unwrap()[key], untagged[key], "{key}");
+    }
     assert_eq!(new.last().unwrap()["pause_reasons"], pauses);
     Ok(())
 }
