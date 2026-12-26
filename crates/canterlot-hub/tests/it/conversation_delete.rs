@@ -3,6 +3,7 @@ use crate::support::task9 as support;
 use std::collections::{BTreeMap, BTreeSet};
 
 use axum::http::Method;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use canterlot_hub::{
     delivery::{ContentBlock, SubmitInput, submit_input},
     events::{self, NewEvent, Scope},
@@ -14,6 +15,7 @@ use canterlot_hub::{
     testkit::{self, TestResponse},
 };
 use canterlot_proto::worker::v1::*;
+use prost::Message as _;
 use serde_json::{Value, json};
 use sha2::Digest as _;
 use sqlx::PgPool;
@@ -44,7 +46,119 @@ async fn exec(pool: &PgPool, sql: &'static str, ids: &[Uuid]) {
     query.execute(pool).await.unwrap();
 }
 
-async fn seed_everything(f: &Fixture, conversation: Uuid, machine: Uuid, group: Uuid) -> Seeded {
+async fn seed_native_start(
+    f: &Fixture,
+    conversation: Uuid,
+    machine: Uuid,
+) -> impl IntoIterator<Item = String> {
+    let ids = std::array::from_fn(|_| Uuid::now_v7());
+    let [
+        execution,
+        command,
+        operation,
+        epoch,
+        confirmation,
+        profile,
+        revision,
+        source_profile,
+        source_revision,
+        approval,
+        restore,
+        control,
+        incarnation,
+    ] = ids;
+    let binding = GoNativeExecutionBinding {
+        profile_name: "seed-native-profile".into(),
+        harness: "opencode".into(),
+        native_profile_id: profile.to_string(),
+        native_revision: revision.to_string(),
+        usage_source: "seed-native-source".into(),
+        source_profile_id: source_profile.to_string(),
+        source_binding_revision: source_revision.to_string(),
+        account_revision: 1,
+        pair_generation: 1,
+        approval_request_id: approval.to_string(),
+        restore_generation: restore.to_string(),
+        target_machine_id: machine.to_string(),
+        model: "opencode-go/seed-model".into(),
+        pricing: GoPricing::Free as i32,
+    };
+    let start = GoNativeStart {
+        start: Some(StartExecution {
+            conversation_id: conversation.to_string(),
+            harness: binding.harness.clone(),
+            model: binding.model.clone(),
+            workdir: "/tmp/synthetic".into(),
+            ..Default::default()
+        }),
+        binding: Some(binding.clone()),
+    };
+    assert!(canterlot_proto::go_native_execution::valid_start(&start));
+    let payload = STANDARD.encode(
+        Command {
+            command_id: command.to_string(),
+            execution_id: execution.to_string(),
+            execution_generation: 2,
+            dispatch_attempt: 1,
+            kind: Some(command::Kind::GoNativeStart(start)),
+        }
+        .encode_to_vec(),
+    );
+
+    // Остановленное нативное исполнение предшествует привязке Go v1.
+    exec(
+        &f.pool,
+        "insert into executions(id,conversation_id,generation,state,outcome)
+         values($1,$2,2,'stopped','user_stop')",
+        &[execution, conversation],
+    )
+    .await;
+    sqlx::query(
+        "insert into commands(id,machine_id,conversation_id,execution_id,execution_generation,
+                              kind,payload,delivery_state,dispatch_attempt)
+         values($1,$2,$3,$4,2,'go_native_start',$5,'native_reserved',1)",
+    )
+    .bind(command)
+    .bind(machine)
+    .bind(conversation)
+    .bind(execution)
+    .bind(json!({"native_command": &payload}))
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into go_native_reservations
+           (command_id,owner_id,operation_id,conversation_id,execution_id,execution_generation,
+            machine_id,harness,binding,activation_epoch,confirmation_id,provenance,start_anchor)
+         values($1,$2,$3,$4,$5,2,$6,'opencode',$7,$8,$9,$10,true)",
+    )
+    .bind(command)
+    .bind(f.owner)
+    .bind(operation)
+    .bind(conversation)
+    .bind(execution)
+    .bind(machine)
+    .bind(binding.encode_to_vec())
+    .bind(epoch)
+    .bind(confirmation)
+    .bind(json!({
+        "control": control, "incarnation": incarnation, "attempt_floor": 0,
+        "checked_at": "2026-01-01T00:00:00Z", "measurement": null,
+    }))
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
+    ids.into_iter().map(|id| id.to_string()).chain([payload])
+}
+
+async fn seed_everything(
+    f: &Fixture,
+    conversation: Uuid,
+    machine: Uuid,
+    group: Uuid,
+    with_native_start: bool,
+) -> Seeded {
     let (pool, owner) = (&f.pool, f.owner);
     let (execution, journal, command, stored_command) = (
         Uuid::now_v7(),
@@ -165,6 +279,10 @@ async fn seed_everything(f: &Fixture, conversation: Uuid, machine: Uuid, group: 
         &[conversation],
     )
     .await;
+    let mut native_needles = Vec::new();
+    if with_native_start {
+        native_needles.extend(seed_native_start(f, conversation, machine).await);
+    }
     exec(
         pool,
         "insert into go_chat_bindings
@@ -716,6 +834,7 @@ async fn seed_everything(f: &Fixture, conversation: Uuid, machine: Uuid, group: 
         format!("goal-{conversation}"),
         format!("секретный заголовок {conversation}"),
     ])
+    .chain(native_needles)
     .collect();
     Seeded {
         conversation,
@@ -845,9 +964,9 @@ async fn live_in(f: &Fixture, conversation: Uuid, state: &str) -> Uuid {
 async fn delete_leaves_no_row_in_any_table_that_references_the_conversation(pool: PgPool) {
     let f = Fixture::new(pool).await;
     let groups = group(&f).await;
-    let victim = seed_everything(&f, f.conversation, f.machine, groups).await;
+    let victim = seed_everything(&f, f.conversation, f.machine, groups, true).await;
     let other = f.conversation().await;
-    let bystander = seed_everything(&f, other, f.machine, groups).await;
+    let bystander = seed_everything(&f, other, f.machine, groups, true).await;
 
     let seeded = mentions(&f.pool, &victim.needles).await;
     for table in fk_chain(&f.pool).await {
@@ -1265,9 +1384,9 @@ async fn a_delegate_result_keeps_its_text_in_the_parent_after_any_delete(pool: P
 async fn delete_frees_the_files_of_the_session_and_no_others(pool: PgPool) {
     let f = Fixture::new(pool).await;
     let groups = group(&f).await;
-    let victim = seed_everything(&f, f.conversation, f.machine, groups).await;
+    let victim = seed_everything(&f, f.conversation, f.machine, groups, false).await;
     let other = f.conversation().await;
-    let bystander = seed_everything(&f, other, f.machine, groups).await;
+    let bystander = seed_everything(&f, other, f.machine, groups, false).await;
     let staged = {
         let bytes = content(64, 3);
         let response = f
@@ -1382,9 +1501,9 @@ async fn a_conversation_of_another_owner_is_invisible(pool: PgPool) {
 async fn a_reference_from_a_neighbour_hands_the_attachment_over(pool: PgPool) {
     let f = Fixture::new(pool).await;
     let groups = group(&f).await;
-    let victim = seed_everything(&f, f.conversation, f.machine, groups).await;
+    let victim = seed_everything(&f, f.conversation, f.machine, groups, false).await;
     let other = f.conversation().await;
-    let neighbour = seed_everything(&f, other, f.machine, groups).await;
+    let neighbour = seed_everything(&f, other, f.machine, groups, false).await;
     let input: Uuid = sqlx::query_scalar("select id from inputs where command_id=$1")
         .bind(neighbour.command)
         .fetch_one(&f.pool)
@@ -1457,7 +1576,7 @@ async fn a_reference_from_a_neighbour_hands_the_attachment_over(pool: PgPool) {
 async fn other_devices_learn_through_the_event_flow(pool: PgPool) {
     let f = Fixture::new(pool).await;
     let groups = group(&f).await;
-    let victim = seed_everything(&f, f.conversation, f.machine, groups).await;
+    let victim = seed_everything(&f, f.conversation, f.machine, groups, false).await;
     let other = f.conversation().await;
     let scope = Scope::Conversations { owner_id: f.owner }.key();
     let head: i64 = sqlx::query_scalar("select last_seq from scope_counters where scope=$1")
@@ -1595,7 +1714,7 @@ async fn machine_with_session(f: &Fixture) -> (machines::NewMachine, Vec<u8>, Se
     let digest = sha2::Sha256::digest(machine.token.as_bytes()).to_vec();
     let conversation = testkit::seed_conversation(&f.pool, f.owner, machine.machine_id).await;
     let groups = group(f).await;
-    let seeded = seed_everything(f, conversation, machine.machine_id, groups).await;
+    let seeded = seed_everything(f, conversation, machine.machine_id, groups, false).await;
     (machine, digest, seeded)
 }
 
