@@ -633,3 +633,244 @@ async fn ambiguous_and_late_accepted_steer_keeps_reservation_until_proof() -> Te
     assert_eq!(workload(&f).await?.active_paid, 1);
     Ok(())
 }
+
+async fn expire_purge_steer(f: &Fixture, steer: Uuid) -> TestResult {
+    // Срок команды уже истёк к проходу диспетчера. Квитанцию пишет сама уборка.
+    sqlx::query("update commands set created_at='2000-01-01 UTC' where id=$1")
+        .bind(steer)
+        .execute(&f.pool)
+        .await?;
+    assert_eq!(
+        canterlot_hub::delivery::receipts::expire_steers(
+            &f.pool,
+            canterlot_hub::config::HubTimers::default().steer_outcome,
+        )
+        .await?,
+        1
+    );
+    Ok(())
+}
+
+async fn claim_purge_command(f: &Fixture, command: Uuid) -> TestResult {
+    let row = sqlx::query_as(
+        "select id,machine_id,conversation_id,execution_id,execution_generation,
+                kind,payload,dispatch_attempt from commands where id=$1",
+    )
+    .bind(command)
+    .fetch_one(&f.pool)
+    .await?;
+    assert!(
+        canterlot_hub::outbox::claim_for_send_for_named_context(
+            &f.pool,
+            &row,
+            &gate().session_capabilities,
+            f.named_context(),
+        )
+        .await?
+        .is_some()
+    );
+    Ok(())
+}
+
+async fn dispatch_purge_second_input(f: &Fixture, turn: &Reserved) -> TestResult {
+    let dispatched = dispatch_next_with_named_context(
+        &f.pool,
+        turn.conversation,
+        gate(),
+        Some(f.named_context()),
+        Uuid::now_v7(),
+    )
+    .await?;
+    assert!(
+        matches!(
+            dispatched,
+            DispatchOutcome::Dispatched { command_id, attempt: 1, .. }
+                if command_id == turn.second_command
+        ),
+        "{dispatched:?}"
+    );
+    assert_eq!(
+        slot(f, turn.conversation).await?,
+        RunSlot::Dispatching {
+            input_id: turn.second_input,
+            attempt: 1
+        }
+    );
+    Ok(())
+}
+
+async fn finish_and_cover_purge_first_input(f: &Fixture, turn: &Reserved) -> TestResult {
+    finish_first_turn(f, turn).await?;
+    assert_eq!(
+        assignment(f, turn.first_command).await?,
+        ("completed".into(), Some(1))
+    );
+    assert_eq!(workload(f).await?.awaiting_reflection_paid, 1);
+    f.publish_snapshot().await?;
+    let covered = workload(f).await?;
+    assert_eq!(
+        (covered.active_paid, covered.awaiting_reflection_paid),
+        (1, 0)
+    );
+    Ok(())
+}
+
+async fn purge_steer_test_chat(f: &Fixture, turn: &Reserved, expected_paid: u64) -> TestResult {
+    use canterlot_hub::model::ExecutionState;
+
+    assert_eq!(
+        assignment(f, turn.second_command).await?,
+        ("assigned".into(), None)
+    );
+    for (state, outcome) in [
+        (ExecutionState::Stopping, None),
+        (ExecutionState::Stopped, Some("user_stop")),
+    ] {
+        canterlot_hub::executions::set_state(
+            &f.pool,
+            turn.execution,
+            state,
+            outcome,
+            Uuid::now_v7(),
+        )
+        .await?;
+    }
+    let path = format!("/api/v1/conversations/{}", turn.conversation);
+    for (path, key) in [
+        (path.clone(), "steer-test-trash"),
+        (format!("{path}/trash"), "steer-test-purge"),
+    ] {
+        let response = f.client.send(Method::DELETE, &path, Some(key), None).await;
+        assert_eq!(
+            response.status.as_u16(),
+            204,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+    }
+    let original: bool = sqlx::query_scalar(
+        "select exists(select 1 from commands where conversation_id=$1
+           and kind in ('go_steer','go_input'))",
+    )
+    .bind(turn.conversation)
+    .fetch_one(&f.pool)
+    .await?;
+    assert!(
+        !original,
+        "permanent purge must remove the input and steer commands"
+    );
+    let (completed, covered): (i64, i64) = sqlx::query_as(
+        "select completion_seq,covered_completion_seq
+           from go_usage_poll_state where owner_id=$1 and account=$2",
+    )
+    .bind(f.owner)
+    .bind(ACC_A)
+    .fetch_one(&f.pool)
+    .await?;
+    assert_eq!(
+        (completed, covered),
+        (1, 1),
+        "only the first input was completed"
+    );
+    let after = workload(f).await?;
+    assert_eq!(after.awaiting_reflection_paid, 0);
+    assert_eq!(
+        (after.active_paid, after.uncertain_paid),
+        (expected_paid, expected_paid)
+    );
+    Ok(())
+}
+
+async fn purge_after_unclaimed_steer(withdraw: bool) -> TestResult {
+    let f = Fixture::new().await?;
+    let turn = reserved_second_input(&f, "expired-unclaimed").await?;
+    let steer = send_now(&f, turn.conversation, turn.second_input, "expire-unclaimed").await?;
+    finish_and_cover_purge_first_input(&f, &turn).await?;
+    expire_purge_steer(&f, steer).await?;
+    assert_eq!(
+        command_delivery(&f, steer).await?,
+        (
+            "completed".into(),
+            Some("dispatch_deferred".into()),
+            1,
+            Some(json!({"reason":"steer_expired"}))
+        )
+    );
+    assert_eq!(input_state(&f, turn.second_input).await?, "queued");
+    dispatch_purge_second_input(&f, &turn).await?;
+    if withdraw {
+        claim_purge_command(&f, turn.second_command).await?;
+        apply_input_receipt(
+            &f.pool,
+            turn.second_command,
+            1,
+            InputReceipt::Stored,
+            Uuid::now_v7(),
+        )
+        .await?;
+        assert_eq!(
+            apply_input_receipt(
+                &f.pool,
+                turn.second_command,
+                1,
+                InputReceipt::Withdrawn,
+                Uuid::now_v7()
+            )
+            .await?,
+            ApplyOutcome::Applied {
+                input_state: InputState::Queued
+            }
+        );
+    }
+    purge_steer_test_chat(&f, &turn, 0).await
+}
+
+#[tokio::test]
+async fn expired_unclaimed_steer_allows_purge_of_unclaimed_ordinary_input() -> TestResult {
+    purge_after_unclaimed_steer(false).await
+}
+
+#[tokio::test]
+async fn expired_unclaimed_steer_allows_purge_of_withdrawn_ordinary_input() -> TestResult {
+    purge_after_unclaimed_steer(true).await
+}
+
+#[tokio::test]
+async fn expired_claimed_steer_keeps_possible_paid_work_after_purge() -> TestResult {
+    let f = Fixture::new().await?;
+    let turn = reserved_second_input(&f, "expired-claimed").await?;
+    let steer = send_now(&f, turn.conversation, turn.second_input, "expire-claimed").await?;
+    claim_purge_command(&f, steer).await?;
+    finish_and_cover_purge_first_input(&f, &turn).await?;
+    expire_purge_steer(&f, steer).await?;
+    assert_eq!(
+        input_state(&f, turn.second_input).await?,
+        "acceptance_unconfirmed"
+    );
+    assert_eq!(command_delivery(&f, turn.second_command).await?.2, 0);
+    purge_steer_test_chat(&f, &turn, 1).await
+}
+
+#[tokio::test]
+async fn one_possibly_issued_steer_among_completed_steers_keeps_paid_work_after_purge() -> TestResult
+{
+    let f = Fixture::new().await?;
+    let turn = reserved_second_input(&f, "multiple-steers").await?;
+    let unclaimed = send_now(&f, turn.conversation, turn.second_input, "expire-first").await?;
+    expire_purge_steer(&f, unclaimed).await?;
+    let claimed = send_now(&f, turn.conversation, turn.second_input, "claim-second").await?;
+    assert_ne!(unclaimed, claimed);
+    claim_purge_command(&f, claimed).await?;
+    for receipt in [
+        InputReceipt::TransmissionStarted,
+        InputReceipt::ExplicitRejection {
+            reason: "adapter_rejected".into(),
+        },
+    ] {
+        apply_input_receipt(&f.pool, claimed, 1, receipt, Uuid::now_v7()).await?;
+    }
+    assert_eq!(input_state(&f, turn.second_input).await?, "queued");
+    finish_and_cover_purge_first_input(&f, &turn).await?;
+    dispatch_purge_second_input(&f, &turn).await?;
+    purge_steer_test_chat(&f, &turn, 1).await
+}
