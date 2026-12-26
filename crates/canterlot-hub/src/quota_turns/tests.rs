@@ -2317,15 +2317,16 @@ async fn purged_native_reservation_without_issuance_creates_no_workload() -> Tes
 
 #[sqlx::test(migrations = false)]
 async fn completed_workload_upgrade_preserves_gaps_and_inflight_cutoff(pool: PgPool) -> TestResult {
-    let old = sqlx::migrate::Migrator {
+    let through = |version| sqlx::migrate::Migrator {
         migrations: crate::db::MIGRATOR
             .iter()
-            .filter(|migration| migration.version <= 220)
+            .filter(|migration| migration.version <= version)
             .cloned()
             .collect::<Vec<_>>()
             .into(),
         ..sqlx::migrate::Migrator::DEFAULT
     };
+    let old = through(222);
     old.run(&pool).await?;
     let seed = crate::testkit::seed(&pool).await;
     let other = crate::testkit::seed(&pool).await;
@@ -2422,8 +2423,9 @@ async fn completed_workload_upgrade_preserves_gaps_and_inflight_cutoff(pool: PgP
     .execute(&pool)
     .await?;
 
-    crate::db::MIGRATOR.run(&pool).await?;
-    let rows: Vec<(Option<Uuid>, i64, i64, Option<i64>, i64, Option<i64>)> = sqlx::query_as(
+    through(223).run(&pool).await?;
+    type Cohort = (Option<Uuid>, i64, i64, Option<i64>, i64, Option<i64>);
+    let rows: Vec<Cohort> = sqlx::query_as(
         "select source_profile_id,outstanding_paid,earliest_seq,post_attempt,post_paid,
                 post_earliest_seq
            from go_completed_paid_workload
@@ -2466,7 +2468,7 @@ async fn completed_workload_upgrade_preserves_gaps_and_inflight_cutoff(pool: PgP
     );
     assert_eq!(
         crate::db::schema_newer_than(&pool, &old).await?,
-        Some(crate::db::SchemaNewer { from: 223, to: 220 })
+        Some(crate::db::SchemaNewer { from: 223, to: 222 })
     );
     assert!(matches!(
         old.run(&pool).await,

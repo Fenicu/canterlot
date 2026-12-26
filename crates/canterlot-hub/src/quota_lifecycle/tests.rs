@@ -5336,15 +5336,16 @@ async fn manual_pi_provenance_upgrade_preserves_ordinary_episodes_and_rejects_do
 ) -> TestResult {
     use crate::quota_store::{EpisodeKind, ensure_active_episode_in_tx};
 
-    let old = sqlx::migrate::Migrator {
+    let through = |version| sqlx::migrate::Migrator {
         migrations: crate::db::MIGRATOR
             .iter()
-            .filter(|migration| migration.version <= 220)
+            .filter(|migration| migration.version <= version)
             .cloned()
             .collect::<Vec<_>>()
             .into(),
         ..sqlx::migrate::Migrator::DEFAULT
     };
+    let old = through(220);
     old.run(&pool).await?;
     let seed = crate::testkit::seed(&pool).await;
     let pair = QuotaPair::new("opencode", "go-pi")?;
@@ -5372,7 +5373,7 @@ async fn manual_pi_provenance_upgrade_preserves_ordinary_episodes_and_rejects_do
         .bind(seed.owner_id)
         .fetch_all(&pool)
         .await?;
-    crate::db::MIGRATOR.run(&pool).await?;
+    through(221).run(&pool).await?;
     let after: Vec<serde_json::Value> = sqlx::query_scalar(rows)
         .bind(seed.owner_id)
         .fetch_all(&pool)
