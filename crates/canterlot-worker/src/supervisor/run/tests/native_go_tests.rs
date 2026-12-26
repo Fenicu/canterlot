@@ -308,17 +308,19 @@ fn key_open_count(watch: &rustix::fd::OwnedFd) -> usize {
 
 #[tokio::test]
 async fn g2_330_native_switch_late_acceptance_and_reconnect() {
-    let mut f = Fixture::new();
-    f.set_running();
+    let mut f = readiness_fixture().await;
     let mut switched = f.binding.clone();
     switched.model = "opencode-go/fixture-new".into();
     switched.pricing = GoPricing::Free as i32;
-    let input = f.input(&switched, true);
-    let command = input.deliver.as_ref().unwrap().command.as_ref().unwrap();
-    let id = Uuid::parse_str(&command.command_id).unwrap();
-    let next = f.input(&switched, false);
+    let mut input = wrap_frame(&f, f.input(&switched, true));
+    let correlation = input.correlation.clone().unwrap();
+    let id = Uuid::parse_str(&correlation.command_id).unwrap();
+    let mut next = wrap_frame(&f, f.input(&switched, false));
     let mut conflict = input.clone();
     conflict
+        .delivery
+        .as_mut()
+        .unwrap()
         .deliver
         .as_mut()
         .unwrap()
@@ -326,26 +328,37 @@ async fn g2_330_native_switch_late_acceptance_and_reconnect() {
         .as_mut()
         .unwrap()
         .dispatch_attempt += 1;
+    conflict.correlation.as_mut().unwrap().dispatch_attempt += 1;
 
     f.effects.lock().unwrap().transmit_undetermined = true;
-    f.send(Down::GoNativeDeliver(input.clone())).await;
+    attach_offer(&mut f, &mut input).await;
+    f.send(Down::GoNativeInputDelivery(input.clone())).await;
+    prepare_input(&mut f).await.unwrap();
     assert_eq!(f.ack(), "accepted_for_gate");
-    f.supervisor.try_transmit().await.unwrap();
     assert_eq!(f.effects.lock().unwrap().transmit_calls, [id]);
     assert_eq!(f.supervisor.native_go.effective.as_ref(), Some(&f.binding));
 
     f.reconnect().await;
-    f.send(Down::GoNativeDeliver(conflict)).await;
+    assert!(matches!(
+        f.replies.try_recv().unwrap().msg,
+        Some(up::Msg::CliStarted(_))
+    ));
+    f.send(Down::GoNativeInputDelivery(conflict)).await;
     assert_eq!(f.ack(), "invalid");
-    f.send(Down::GoNativeDeliver(input)).await;
+    f.send(Down::GoNativeInputDelivery(input)).await;
     assert_eq!(f.ack(), "duplicate");
-    f.send(Down::GoNativeDeliver(next)).await;
-    assert_eq!(f.ack(), "accepted_for_gate");
+    f.send(Down::GoNativeInputDelivery(next.clone())).await;
+    assert_eq!(delivery_status(&mut f, &next), Status::DeliveryStale as i32);
     f.supervisor
         .on_adapter_event(run_finished(id, crate::adapter::RunEnd::Completed))
         .await
         .unwrap();
     f.supervisor.ready = true;
+    let probe = next.correlation.clone().unwrap();
+    assert_eq!(
+        probe_reply(&mut f, probe).await.status,
+        Status::ProbeBusy as i32
+    );
     f.supervisor.try_transmit().await.unwrap();
     assert_eq!(f.effects.lock().unwrap().transmit_calls, [id]);
 
@@ -361,8 +374,14 @@ async fn g2_330_native_switch_late_acceptance_and_reconnect() {
                 body, Body::InputAccepted(fact) if fact.command_id == id.to_string()
             ))
     );
+    f.supervisor.sj.disable_ship();
     f.effects.lock().unwrap().transmit_undetermined = false;
     f.supervisor.try_transmit().await.unwrap();
+    assert_eq!(f.effects.lock().unwrap().transmit_calls, [id]);
+    attach_offer(&mut f, &mut next).await;
+    f.send(Down::GoNativeInputDelivery(next)).await;
+    prepare_input(&mut f).await.unwrap();
+    assert_eq!(f.ack(), "accepted_for_gate");
     assert_eq!(f.effects.lock().unwrap().transmit_calls.len(), 2);
     assert_eq!(key_open_count(&f.key_watch), 0);
 }
@@ -444,19 +463,20 @@ async fn probe_reply(f: &mut Fixture, probe: GoNativeInputProbe) -> GoNativeInpu
     assert!(readiness::valid_probe(&probe));
     let before = f.supervisor.sj.next_seq();
     let received = f.supervisor.received_table();
-    let adapter_calls = f.effects.lock().unwrap().calls.clone();
+    let (adapter_calls, transmissions) = {
+        let state = f.effects.lock().unwrap();
+        (state.calls.clone(), state.transmit_calls.clone())
+    };
+    let id = Uuid::parse_str(&probe.command_id).unwrap();
+    let known = f.supervisor.native_go.has_frame(id);
     f.send(Down::GoNativeInputProbe(probe.clone())).await;
     f.supervisor.try_transmit().await.unwrap();
     assert_eq!(f.supervisor.sj.next_seq(), before);
     assert_eq!(f.supervisor.received_table(), received);
     let state = f.effects.lock().unwrap();
-    assert!(state.transmit_calls.is_empty());
+    assert_eq!(state.transmit_calls, transmissions);
     assert_eq!(state.calls, adapter_calls);
-    assert!(
-        !f.supervisor
-            .native_go
-            .has_frame(Uuid::parse_str(&probe.command_id).unwrap())
-    );
+    assert_eq!(f.supervisor.native_go.has_frame(id), known);
     drop(state);
     assert_eq!(key_open_count(&f.key_watch), 0);
     let Some(up::Msg::GoNativeInputReadinessReply(reply)) =
@@ -566,9 +586,7 @@ async fn native_readiness_discards_malformed_and_replies_stale_to_foreign_scope(
     let probe = input_probe(&f);
     let ready = probe_reply(&mut f, probe.clone()).await;
     let before = f.supervisor.sj.next_seq();
-    let mut nested = f.input(&f.binding, false);
-    let command = nested.deliver.as_mut().unwrap().command.as_mut().unwrap();
-    command.command_id.clone_from(&probe.command_id);
+    let nested = f.input(&f.binding, false);
     f.send(Down::GoNativeInputDelivery(ipc::GoNativeInputDelivery {
         correlation: Some(probe.clone()),
         offer_id: ready.offer_id.clone(),
@@ -827,15 +845,45 @@ async fn native_readiness_does_not_upgrade_an_old_attachment() {
 }
 
 fn wrap_input(f: &Fixture) -> ipc::GoNativeInputDelivery {
-    let delivery = f.input(&f.binding, false);
+    wrap_frame(f, f.input(&f.binding, false))
+}
+
+fn wrap_frame(f: &Fixture, delivery: ipc::GoNativeDeliver) -> ipc::GoNativeInputDelivery {
     let command = delivery.deliver.as_ref().unwrap().command.as_ref().unwrap();
     let mut correlation = input_probe(f);
     correlation.command_id.clone_from(&command.command_id);
+    correlation.dispatch_attempt = command.dispatch_attempt;
     ipc::GoNativeInputDelivery {
         correlation: Some(correlation),
         offer_id: Uuid::now_v7().to_string(),
         delivery: Some(delivery),
     }
+}
+
+async fn attach_offer(f: &mut Fixture, delivery: &mut ipc::GoNativeInputDelivery) {
+    let reply = probe_reply(f, delivery.correlation.clone().unwrap()).await;
+    assert_eq!(reply.status, Status::ProbeReady as i32);
+    delivery.offer_id = reply.offer_id;
+}
+
+async fn prepare_input(f: &mut Fixture) -> Result<(), SupervisorError> {
+    let result =
+        native_input_readiness::native_input_prepared(&mut f.supervisor.input_readiness).await;
+    f.supervisor.on_native_input_prepared(result).await
+}
+
+fn delivery_status(f: &mut Fixture, delivery: &ipc::GoNativeInputDelivery) -> i32 {
+    let Some(up::Msg::GoNativeInputReadinessReply(reply)) =
+        f.replies.try_recv().ok().and_then(|frame| frame.msg)
+    else {
+        panic!("missing correlated delivery reply");
+    };
+    assert!(canterlot_proto::go_native_input_readiness::valid_reply(
+        &reply
+    ));
+    assert_eq!(reply.correlation, delivery.correlation);
+    assert_eq!(reply.offer_id, delivery.offer_id);
+    reply.status
 }
 
 #[tokio::test]
@@ -875,6 +923,155 @@ async fn native_readiness_delivery_replies_stale_to_superseded_or_cancelled_offe
         assert_eq!(reply.correlation, wrapper.correlation);
         assert_eq!(reply.offer_id, wrapper.offer_id);
     }
+}
+
+#[tokio::test]
+async fn native_readiness_invalidation_discards_pending_preparation() {
+    use std::{future::Future as _, task::Poll};
+
+    for invalidation in [
+        "cancel", "withdraw", "stop", "detach", "replace", "renew", "busy", "restart",
+    ] {
+        let mut f = readiness_fixture().await;
+        let mut delivery = wrap_input(&f);
+        let correlation = delivery.correlation.clone().unwrap();
+        attach_offer(&mut f, &mut delivery).await;
+        let (resume, gate) = tokio::sync::oneshot::channel();
+        f.supervisor.input_readiness.before_verification = Some(gate);
+        let before = f.supervisor.sj.next_seq();
+        f.send(Down::GoNativeInputDelivery(delivery.clone())).await;
+        {
+            let mut verification = std::pin::pin!(native_input_readiness::native_input_prepared(
+                &mut f.supervisor.input_readiness
+            ));
+            std::future::poll_fn(|cx| {
+                assert!(verification.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+        }
+        f.send(Down::GoNativeInputDelivery(delivery.clone())).await;
+        assert!(f.replies.try_recv().is_err(), "{invalidation}");
+        assert_eq!(f.supervisor.sj.next_seq(), before);
+        assert!(f.supervisor.received_table().is_empty());
+
+        match invalidation {
+            "cancel" => {
+                f.send(Down::Cancel(CancelInput {
+                    target_command_id: correlation.command_id.clone(),
+                    target_dispatch_attempt: correlation.dispatch_attempt,
+                }))
+                .await
+            }
+            "withdraw" => {
+                f.send(Down::Withdraw(canterlot_proto::worker::v1::WithdrawInput {
+                    target_command_id: correlation.command_id.clone(),
+                    target_dispatch_attempt: correlation.dispatch_attempt,
+                }))
+                .await
+            }
+            "stop" => f.send(Down::Stop(ipc::StopRequest::default())).await,
+            "detach" => f
+                .supervisor
+                .on_control(Control::Closed(f.conn_id))
+                .await
+                .unwrap(),
+            "replace" => {
+                let attached = f.attach_next().await;
+                assert!(attached.received.is_empty());
+                assert!(matches!(
+                    f.replies.try_recv().unwrap().msg,
+                    Some(up::Msg::CliStarted(_))
+                ));
+            }
+            "renew" => {
+                let reply = probe_reply(&mut f, correlation.clone()).await;
+                assert_eq!(reply.status, Status::ProbeBusy as i32);
+            }
+            "busy" => {
+                for phase in [Phase::Generating, Phase::AwaitingInput] {
+                    f.supervisor
+                        .on_adapter_event(AdapterEvent::Phase {
+                            phase,
+                            tool_name: None,
+                            summary: None,
+                        })
+                        .await
+                        .unwrap();
+                }
+            }
+            "restart" => {
+                let started = f.supervisor.started.as_ref().unwrap();
+                f.supervisor
+                    .on_adapter_event(AdapterEvent::CliRestarted {
+                        cli_pid: started.pid,
+                        cli_start_ticks: started.start_ticks,
+                    })
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    f.replies.try_recv().unwrap().msg,
+                    Some(up::Msg::CliStarted(_))
+                ));
+            }
+            _ => unreachable!(),
+        }
+
+        let before_completion = f.supervisor.sj.next_seq();
+        let received = f.supervisor.received_table();
+        resume.send(()).unwrap();
+        prepare_input(&mut f).await.unwrap();
+        f.supervisor.try_transmit().await.unwrap();
+        assert_eq!(
+            f.supervisor.sj.next_seq(),
+            before_completion,
+            "{invalidation}"
+        );
+        assert_eq!(f.supervisor.received_table(), received, "{invalidation}");
+        assert!(f.replies.try_recv().is_err(), "{invalidation}");
+        assert!(
+            f.effects.lock().unwrap().transmit_calls.is_empty(),
+            "{invalidation}"
+        );
+        assert!(f.effects.lock().unwrap().calls.is_empty(), "{invalidation}");
+
+        if invalidation == "replace" {
+            f.send(Down::GoNativeInputDelivery(delivery.clone())).await;
+            assert_eq!(
+                delivery_status(&mut f, &delivery),
+                Status::DeliveryStale as i32
+            );
+            attach_offer(&mut f, &mut delivery).await;
+            f.send(Down::GoNativeInputDelivery(delivery.clone())).await;
+            prepare_input(&mut f).await.unwrap();
+            assert_eq!(f.ack(), "accepted_for_gate");
+            let after = f.supervisor.sj.next_seq();
+            f.send(Down::GoNativeInputDelivery(delivery)).await;
+            assert_eq!(f.ack(), "duplicate");
+            assert_eq!(f.supervisor.sj.next_seq(), after);
+            assert_eq!(f.effects.lock().unwrap().transmit_calls.len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_readiness_failed_sj_intent_cannot_reach_the_adapter() {
+    let mut f = readiness_fixture().await;
+    let mut delivery = wrap_input(&f);
+    attach_offer(&mut f, &mut delivery).await;
+    f.supervisor.fork_workdir_note = true;
+    f.send(Down::GoNativeInputDelivery(delivery)).await;
+    set_sj_writable(f._dir.path(), false);
+    let response = prepare_input(&mut f).await;
+    set_sj_writable(f._dir.path(), true);
+    assert!(response.is_err_and(|error| error.is_storage_failure()));
+    assert!(f.supervisor.fork_workdir_note);
+    assert!(f.supervisor.received_table().is_empty());
+    assert!(f.supervisor.transmitted.is_empty());
+    assert!(f.replies.try_recv().is_err());
+    let state = f.effects.lock().unwrap();
+    assert!(state.calls.is_empty());
+    assert!(state.transmit_calls.is_empty());
 }
 
 #[tokio::test]
@@ -944,8 +1141,7 @@ async fn g2_330_native_start_rejects_worktree_and_release_closed() {
 async fn g2_330_native_attachment_accepts_only_the_execution_path() {
     use canterlot_proto::worker::v1::AttachmentRef;
 
-    let mut f = Fixture::new();
-    f.set_running();
+    let mut f = readiness_fixture().await;
     let mut frame = f.input(&f.binding, false);
     let deliver = frame.deliver.as_mut().unwrap();
     let Some(Kind::GoNativeInput(go)) = &mut deliver.command.as_mut().unwrap().kind else {
@@ -979,16 +1175,31 @@ async fn g2_330_native_attachment_accepts_only_the_execution_path() {
     });
     let mut wrong_path = frame.clone();
     wrong_path.deliver.as_mut().unwrap().files[0].path = "/srv/example/fixture.txt".into();
-    f.send(Down::GoNativeDeliver(wrong_path.clone())).await;
-    assert_eq!(f.ack(), "invalid");
-    f.send(Down::GoNativeDeliver(frame.clone())).await;
+    let mut wrong_path = wrap_frame(&f, wrong_path);
+    attach_offer(&mut f, &mut wrong_path).await;
+    f.send(Down::GoNativeInputDelivery(wrong_path.clone()))
+        .await;
+    prepare_input(&mut f).await.unwrap();
+    assert_eq!(
+        delivery_status(&mut f, &wrong_path),
+        Status::DeliveryStale as i32
+    );
+    assert!(f.supervisor.received_table().is_empty());
+
+    let mut frame = wrap_frame(&f, frame);
+    attach_offer(&mut f, &mut frame).await;
+    f.send(Down::GoNativeInputDelivery(frame.clone())).await;
+    prepare_input(&mut f).await.unwrap();
     assert_eq!(f.ack(), "accepted_for_gate");
-    f.supervisor.try_transmit().await.unwrap();
 
     f.reconnect().await;
-    f.send(Down::GoNativeDeliver(wrong_path)).await;
+    assert!(matches!(
+        f.replies.try_recv().unwrap().msg,
+        Some(up::Msg::CliStarted(_))
+    ));
+    f.send(Down::GoNativeInputDelivery(wrong_path)).await;
     assert_eq!(f.ack(), "invalid");
-    f.send(Down::GoNativeDeliver(frame)).await;
+    f.send(Down::GoNativeInputDelivery(frame)).await;
     assert_eq!(f.ack(), "duplicate");
     f.supervisor.try_transmit().await.unwrap();
     assert_eq!(f.effects.lock().unwrap().transmit_calls.len(), 1);
@@ -1109,8 +1320,7 @@ async fn review_336_native_queued_image_must_match_the_admitted_digest() {
     use canterlot_proto::worker::v1::AttachmentRef;
 
     for replacement in [false, true] {
-        let mut f = Fixture::new();
-        f.set_running();
+        let mut f = readiness_fixture().await;
         let mut frame = f.input(&f.binding, false);
         let deliver = frame.deliver.as_mut().unwrap();
         let Some(Kind::GoNativeInput(go)) = &mut deliver.command.as_mut().unwrap().kind else {
@@ -1142,16 +1352,23 @@ async fn review_336_native_queued_image_must_match_the_admitted_digest() {
             image: true,
         });
 
-        f.supervisor.ready = false;
-        f.send(Down::GoNativeDeliver(frame)).await;
-        assert_eq!(f.ack(), "accepted_for_gate");
-        f.supervisor.try_transmit().await.unwrap();
+        let mut frame = wrap_frame(&f, frame);
+        attach_offer(&mut f, &mut frame).await;
+        f.send(Down::GoNativeInputDelivery(frame.clone())).await;
+        assert!(f.supervisor.received_table().is_empty());
         assert!(f.effects.lock().unwrap().transmit_calls.is_empty());
         if replacement {
             std::fs::write(&path, "changed").unwrap();
         }
-        f.supervisor.ready = true;
-        f.supervisor.try_transmit().await.unwrap();
+        prepare_input(&mut f).await.unwrap();
+        if replacement {
+            assert_eq!(
+                delivery_status(&mut f, &frame),
+                Status::DeliveryStale as i32
+            );
+        } else {
+            assert_eq!(f.ack(), "accepted_for_gate");
+        }
         assert_eq!(
             f.effects.lock().unwrap().transmit_calls.len(),
             usize::from(!replacement)

@@ -22,7 +22,7 @@ pub(super) struct NativeGo {
     pub(super) config: Option<Arc<WorkerConfig>>,
     // Очередь может очистить текст и пути до переподключения; сравниваем
     // полный исходный конверт, включая попытку и представление вложений.
-    frames: HashMap<Uuid, [u8; 32]>,
+    pub(super) frames: HashMap<Uuid, [u8; 32]>,
 }
 
 impl NativeGo {
@@ -31,7 +31,7 @@ impl NativeGo {
     }
 }
 
-fn fingerprint(frame: &impl prost::Message) -> [u8; 32] {
+pub(super) fn fingerprint(frame: &impl prost::Message) -> [u8; 32] {
     Sha256::digest(frame.encode_to_vec()).into()
 }
 
@@ -163,7 +163,7 @@ impl Supervisor {
         &mut self,
         frame: ipc::GoNativeDeliver,
     ) -> Result<(), SupervisorError> {
-        let valid = self.select_native() && native::valid_ipc_deliver(&frame);
+        let valid_frame = native::valid_ipc_deliver(&frame);
         let Some(deliver) = &frame.deliver else {
             return Ok(());
         };
@@ -177,6 +177,20 @@ impl Supervisor {
                 result: result.into(),
             })
         };
+        if let Some(Kind::GoNativeInput(go)) = &command.kind {
+            // Старый конверт сохраняет только сверку уже записанного ввода.
+            let duplicate = self.release.go_native_execution()
+                && valid_frame
+                && go.input.as_ref().is_some_and(|input| {
+                    input.conversation_id == self.spec.conversation_id.to_string()
+                })
+                && self
+                    .native_command_id(command)
+                    .is_some_and(|id| self.native_go.frames.get(&id) == Some(&fingerprint(&frame)));
+            self.send(ack(if duplicate { "duplicate" } else { "invalid" }));
+            return Ok(());
+        }
+        let valid = self.select_native() && valid_frame;
         let (Some(binding), Some(effective), Some(config), Some(id)) = (
             &frame.binding,
             self.native_go.effective.clone(),
@@ -190,19 +204,8 @@ impl Supervisor {
             self.send(ack("invalid"));
             return Ok(());
         }
-        let (conversation, blocks, steer, settings_model) = match &command.kind {
-            Some(Kind::GoNativeInput(go)) => {
-                let input = go.input.as_ref().unwrap();
-                (
-                    &input.conversation_id,
-                    &input.content,
-                    false,
-                    input
-                        .settings
-                        .as_ref()
-                        .map(|settings| settings.model.as_str()),
-                )
-            }
+        let digest = fingerprint(&frame);
+        let (conversation, blocks) = match &command.kind {
             Some(Kind::GoNativeSteer(go)) => {
                 let steer = go.steer.as_ref().unwrap();
                 let changes = steer.settings.as_ref().is_some_and(|settings| {
@@ -215,7 +218,7 @@ impl Supervisor {
                     self.send(ack("invalid"));
                     return Ok(());
                 }
-                (&steer.conversation_id, &steer.content, true, None)
+                (&steer.conversation_id, &steer.content)
             }
             _ => return Ok(()),
         };
@@ -223,14 +226,11 @@ impl Supervisor {
             self.send(ack("invalid"));
             return Ok(());
         }
-        let digest = fingerprint(&frame);
         if let Some(previous) = self.native_go.frames.get(&id) {
             self.send(ack(if *previous != digest {
                 "invalid"
-            } else if steer {
-                "steer_duplicate"
             } else {
-                "duplicate"
+                "steer_duplicate"
             }));
             return Ok(());
         }
@@ -249,19 +249,8 @@ impl Supervisor {
             }
             Lifecycle::Running => {}
         }
-        let switching = self.native_go.switching;
-        let allowed = if steer {
-            switching.is_none() && native::valid_native_fixed_operation(&effective, binding)
-        } else {
-            native::valid_native_input_switch(&effective, binding, settings_model)
-                || switching
-                    .and_then(|key| self.inputs.get(&key))
-                    .and_then(|input| input.native_binding.as_ref())
-                    .is_some_and(|pending| {
-                        native::valid_native_input_switch(pending, binding, settings_model)
-                    })
-        };
-        if !allowed
+        if self.native_go.switching.is_some()
+            || !native::valid_native_fixed_operation(&effective, binding)
             || super::input_settings(command).is_err()
             || !local_files_match(&self.exec_dir, &deliver.files, blocks).await
         {
@@ -277,17 +266,12 @@ impl Supervisor {
         self.native_go.frames.insert(id, digest);
         if let Err(reason) = Self::recheck_native_binding(config, binding).await {
             self.reject_native_input((id, command.dispatch_attempt), reason)?;
-            self.send(ack(if steer { "steer_rejected" } else { "rejected" }));
+            self.send(ack("steer_rejected"));
             return Ok(());
         }
         let deliver = frame.deliver.unwrap();
         let command = deliver.command.unwrap();
-        if steer {
-            self.on_steer_command(command, deliver.files).await
-        } else {
-            self.accept_deliver_command(command, deliver.files);
-            Ok(())
-        }
+        self.on_steer_command(command, deliver.files).await
     }
 
     pub(super) async fn on_native_compact(
