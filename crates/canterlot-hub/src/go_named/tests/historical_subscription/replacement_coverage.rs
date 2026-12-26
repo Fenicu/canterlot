@@ -82,7 +82,7 @@ impl PaidTurn {
             &SubmitInput {
                 owner_id: scenario.owner,
                 conversation_id: env.seed.conversation_id,
-                idempotency_key: "coverage-paid".into(),
+                idempotency_key: format!("coverage-paid-{}", env.seed.conversation_id),
                 content: text(CANARY),
                 received_at: now,
                 correlation_id: Uuid::now_v7(),
