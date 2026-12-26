@@ -732,10 +732,32 @@ pub async fn request_poll_in_tx(
     request_poll_with_interval_in_tx(conn, owner_id, account, StdDuration::ZERO, now).await
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct CompletedSource {
+    pub machine_id: Option<Uuid>,
+    pub profile_id: Option<Uuid>,
+    pub activation_epoch: Option<Uuid>,
+    pub restore_generation: Option<Uuid>,
+    pub synthetic: bool,
+}
+
+#[cfg(test)]
+const SYNTHETIC_COMPLETION: CompletedSource = CompletedSource {
+    machine_id: None,
+    profile_id: None,
+    activation_epoch: None,
+    restore_generation: None,
+    synthetic: true,
+};
+
+/// Под теми же замками сохраняем последовательность, остаток источника и
+/// потребность. При смене попытки старая доля после её границы остаётся
+/// частью общего остатка, но не долей после новой границы.
 async fn advance_completion_with_due_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
     account: &str,
+    source: CompletedSource,
     min_interval: StdDuration,
     now: DateTime<Utc>,
 ) -> Result<(CompletionAdvance, Option<DateTime<Utc>>), sqlx::Error> {
@@ -744,15 +766,41 @@ async fn advance_completion_with_due_in_tx(
     let row = ensure_state_row_in_tx(&mut *conn, owner_id, account, now).await?;
     let (completion_seq, pending_refresh, active_attempt): (i64, bool, Option<i64>) =
         sqlx::query_as(
-            "update go_usage_poll_state
-                set completion_seq=completion_seq+1, pending_refresh=true, updated_at=$3
-              where owner_id=$1 and provider=$2 and account=$4
-              returning completion_seq, pending_refresh, outstanding_attempt",
+            "with advanced as (
+               update go_usage_poll_state
+                  set completion_seq=completion_seq+1, pending_refresh=true, updated_at=$3
+                where owner_id=$1 and provider=$2 and account=$4
+                returning completion_seq, pending_refresh, outstanding_attempt
+             ), added as (
+               insert into go_completed_paid_workload as w (
+                 owner_id, provider, account, source_machine_id, source_profile_id,
+                 activation_epoch, restore_generation, synthetic,
+                 outstanding_paid, earliest_seq, post_attempt, post_paid, post_earliest_seq)
+               select $1,$2,$4,$5,$6,$7,$8,$9,1,completion_seq,outstanding_attempt,
+                      case when outstanding_attempt is null then 0 else 1 end,
+                      case when outstanding_attempt is not null then completion_seq end
+                 from advanced
+               on conflict (owner_id, provider, account, source_machine_id, source_profile_id,
+                            activation_epoch, restore_generation, synthetic)
+               do update set
+                 outstanding_paid=w.outstanding_paid+1,
+                 post_attempt=excluded.post_attempt,
+                 post_paid=case when w.post_attempt=excluded.post_attempt then w.post_paid+1
+                                else excluded.post_paid end,
+                 post_earliest_seq=case when w.post_attempt=excluded.post_attempt
+                                        then w.post_earliest_seq else excluded.post_earliest_seq end
+             )
+             select completion_seq, pending_refresh, outstanding_attempt from advanced",
         )
         .bind(owner_id)
         .bind(PROVIDER)
         .bind(now)
         .bind(account)
+        .bind(source.machine_id)
+        .bind(source.profile_id)
+        .bind(source.activation_epoch)
+        .bind(source.restore_generation)
+        .bind(source.synthetic)
         .fetch_one(&mut *conn)
         .await?;
     let due = effective_due_for_row(&row, min_interval, now);
@@ -768,32 +816,46 @@ async fn advance_completion_with_due_in_tx(
     ))
 }
 
-/// Помощник #421: за одну транзакцию с фактом настоящего различного завершения
-/// продвинуть живой `completion_seq` пары ровно на единицу и сохранить
-/// объединённую потребность в опросе. Строка пары и строка опроса берутся в
-/// утверждённом порядке; активная попытка и её cutoff не меняются. Вызывающий
-/// будит цикл только после COMMIT, а сохранённая потребность служит запасным сканом.
-pub async fn advance_completion_and_request_poll_in_tx(
+pub(crate) async fn record_paid_completion_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    account: &str,
+    source: CompletedSource,
+    now: DateTime<Utc>,
+) -> Result<CompletionAdvance, sqlx::Error> {
+    let (advance, _) =
+        advance_completion_with_due_in_tx(conn, owner_id, account, source, StdDuration::ZERO, now)
+            .await?;
+    Ok(advance)
+}
+
+#[cfg(test)]
+pub(crate) async fn advance_completion_and_request_poll_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
     account: &str,
     now: DateTime<Utc>,
 ) -> Result<CompletionAdvance, sqlx::Error> {
-    let (advance, _) =
-        advance_completion_with_due_in_tx(conn, owner_id, account, StdDuration::ZERO, now).await?;
-    Ok(advance)
+    record_paid_completion_in_tx(conn, owner_id, account, SYNTHETIC_COMPLETION, now).await
 }
 
-/// Вариант завершения для планировщика: вместе с продвижением возвращает
-/// эффективный срок следующей потребности с учётом обязательного интервала.
-pub async fn advance_completion_and_request_poll_with_interval_in_tx(
+#[cfg(test)]
+pub(crate) async fn advance_completion_and_request_poll_with_interval_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
     account: &str,
     min_interval: StdDuration,
     now: DateTime<Utc>,
 ) -> Result<(CompletionAdvance, Option<DateTime<Utc>>), sqlx::Error> {
-    advance_completion_with_due_in_tx(conn, owner_id, account, min_interval, now).await
+    advance_completion_with_due_in_tx(
+        conn,
+        owner_id,
+        account,
+        SYNTHETIC_COMPLETION,
+        min_interval,
+        now,
+    )
+    .await
 }
 
 /// Прочитать кандидатов на опрос без блокировки строк опроса. Срок следующего
@@ -1732,26 +1794,82 @@ async fn publish_snapshot_in_tx(
                 attempt_binding_revision=null, attempt_connection_id=null,
                 attempt_restore_generation=null, attempt_started_at=null,
                 attempt_reply_deadline=null, attempt_cutoff=null,
-                covered_completion_seq=greatest(covered_completion_seq, $3),
                 last_success_attempt=$4, last_success_fetched_at=$5,
                 last_success_received_at=$6, last_failure_at=null,
                 last_failure_attempt=null, last_failure_code=null,
                 last_failure_retry_after_seconds=null, hard_failure_code=null,
                 next_due_at=$7, updated_at=$6
-          where owner_id=$1 and provider=$2 and account=$8 and outstanding_attempt=$4",
+          where owner_id=$1 and provider=$2 and account=$3 and outstanding_attempt=$4",
     )
     .bind(owner_id)
     .bind(PROVIDER)
-    .bind(snapshot.completion_boundary)
+    .bind(account)
     .bind(attempt)
     .bind(snapshot.worker_fetched_at)
     .bind(received_at)
     .bind(next_due_at)
-    .bind(account)
     .execute(&mut *conn)
     .await?;
     if result.rows_affected() != 1 {
         return Err(invalid("poll attempt changed during publication"));
+    }
+    let proven = named
+        && has_current_named_provenance_in_tx(&mut *conn, owner_id, account, snapshot.attempt)
+            .await?;
+    if proven || cfg!(test) {
+        // Удаление и перенос затрагивают непересекающиеся строки одного снимка.
+        // Успех другой попытки не может использовать старую долю после границы.
+        sqlx::query(
+            "with matching as (
+               select w.*
+                 from go_completed_paid_workload w
+                 join go_usage_snapshots s using(owner_id, provider, account)
+                where w.owner_id=$1 and w.provider=$2 and w.account=$3 and s.attempt=$4
+                  and (($5 and w.synthetic) or
+                       ($6 and not w.synthetic and w.source_machine_id=s.source_machine_id
+                        and w.source_profile_id=s.profile_id and w.activation_epoch=s.activation_epoch
+                        and w.restore_generation=s.restore_generation))
+             ), retired as (
+               delete from go_completed_paid_workload w using matching m
+                where (w.owner_id,w.provider,w.account)=(m.owner_id,m.provider,m.account)
+                  and (w.source_machine_id,w.source_profile_id,w.activation_epoch,
+                       w.restore_generation,w.synthetic) is not distinct from
+                      (m.source_machine_id,m.source_profile_id,m.activation_epoch,
+                       m.restore_generation,m.synthetic)
+                  and m.post_attempt is distinct from $4
+             )
+             update go_completed_paid_workload w
+                set outstanding_paid=m.post_paid, earliest_seq=m.post_earliest_seq,
+                    post_attempt=null, post_paid=0, post_earliest_seq=null
+               from matching m
+              where (w.owner_id,w.provider,w.account)=(m.owner_id,m.provider,m.account)
+                and (w.source_machine_id,w.source_profile_id,w.activation_epoch,
+                     w.restore_generation,w.synthetic) is not distinct from
+                    (m.source_machine_id,m.source_profile_id,m.activation_epoch,
+                     m.restore_generation,m.synthetic)
+                and m.post_attempt=$4",
+        )
+        .bind(owner_id)
+        .bind(PROVIDER)
+        .bind(account)
+        .bind(attempt)
+        .bind(cfg!(test))
+        .bind(proven)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(
+            "update go_usage_poll_state p
+                set covered_completion_seq=coalesce((
+                    select min(w.earliest_seq)-1 from go_completed_paid_workload w
+                     where (w.owner_id,w.provider,w.account)=(p.owner_id,p.provider,p.account)
+                ),p.completion_seq)
+              where p.owner_id=$1 and p.provider=$2 and p.account=$3",
+        )
+        .bind(owner_id)
+        .bind(PROVIDER)
+        .bind(account)
+        .execute(&mut *conn)
+        .await?;
     }
     if named {
         crate::quota_lifecycle::resolve_manual_pi_refusals_in_tx(
