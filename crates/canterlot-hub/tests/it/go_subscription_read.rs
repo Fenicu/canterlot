@@ -68,13 +68,14 @@ async fn declare(
     .unwrap();
 }
 
-async fn seed_reading(pool: &PgPool, owner: Uuid, now: DateTime<Utc>) {
+async fn seed_reading(pool: &PgPool, owner: Uuid, account: &str, now: DateTime<Utc>) {
     sqlx::query(
         "update quota_pair_lifecycle set activation_established_at=$2 - interval '1 day'
-         where owner_id=$1 and account='go-main'",
+         where owner_id=$1 and account=$3",
     )
     .bind(owner)
     .bind(now)
+    .bind(account)
     .execute(pool)
     .await
     .unwrap();
@@ -92,10 +93,11 @@ async fn seed_reading(pool: &PgPool, owner: Uuid, now: DateTime<Utc>) {
                 'named',l.activation_epoch,l.confirmation_id,s.account_revision
            from quota_pair_lifecycle l join go_profile_sources s
              on s.machine_id=l.polling_machine_id and s.account=l.account
-          where l.owner_id=$1 and l.account='go-main'",
+          where l.owner_id=$1 and l.account=$3",
     )
     .bind(owner)
     .bind(now)
+    .bind(account)
     .execute(pool)
     .await
     .unwrap();
@@ -108,10 +110,11 @@ async fn seed_reading(pool: &PgPool, owner: Uuid, now: DateTime<Utc>) {
          select owner_id,account,source_machine_id,profile_id,binding_revision,2,1,worker_fetched_at,
                 hub_received_at,$2 - interval '1 min',2,'wire_unauthorized',2,'named',
                 activation_epoch,confirmation_id,source_revision
-           from go_usage_snapshots where owner_id=$1 and account='go-main'",
+           from go_usage_snapshots where owner_id=$1 and account=$3",
     )
     .bind(owner)
     .bind(now)
+    .bind(account)
     .execute(pool)
     .await
     .unwrap();
@@ -141,8 +144,17 @@ fn stable_reading(row: &Value) -> Value {
     Value::Object(reading)
 }
 
-#[tokio::test]
-async fn named_subscription_uses_one_read_contract_on_http_snapshot_and_agent_report() {
+struct ReadFixture {
+    pool: PgPool,
+    hub: HubGrpc,
+    client: testkit::TestClient,
+    owner: Uuid,
+    machine: machines::NewMachine,
+    execution: Uuid,
+    _dir: tempfile::TempDir,
+}
+
+async fn fixture(stale_after: Duration) -> ReadFixture {
     let pool = testkit::db().await;
     let pool = PgPoolOptions::new()
         .max_connections(1)
@@ -152,7 +164,7 @@ async fn named_subscription_uses_one_read_contract_on_http_snapshot_and_agent_re
     let (mut deps, _dir) =
         testkit::test_app_deps(pool.clone(), testkit::test_http_config(), None).await;
     let limits = LimitsConfig {
-        stale_after: Duration::from_secs(30),
+        stale_after,
         ..Default::default()
     };
     deps.limits = limits.clone();
@@ -184,6 +196,47 @@ async fn named_subscription_uses_one_read_contract_on_http_snapshot_and_agent_re
     .execute(&pool)
     .await
     .unwrap();
+    ReadFixture {
+        pool,
+        hub,
+        client,
+        owner,
+        machine,
+        execution,
+        _dir,
+    }
+}
+
+async fn agent_report(hub: &HubGrpc, execution: Uuid, token: &str) -> Value {
+    let mut request = Request::new(AgentCallRequest {
+        execution_id: execution.to_string(),
+        generation: 1,
+        call_id: Uuid::now_v7().to_string(),
+        tool: "limits.report".into(),
+        arguments_json: json!({"provider":"opencode"}).to_string(),
+    });
+    request
+        .metadata_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    let response = WorkerData::agent_call(hub, request)
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(response.error_code, "", "{}", response.error_message);
+    serde_json::from_str(&response.result_json).unwrap()
+}
+
+#[tokio::test]
+async fn named_subscription_uses_one_read_contract_on_http_snapshot_and_agent_report() {
+    let ReadFixture {
+        pool,
+        hub,
+        client,
+        owner,
+        machine,
+        execution,
+        _dir,
+    } = fixture(Duration::from_secs(30)).await;
     declare(
         &pool,
         owner,
@@ -223,7 +276,7 @@ async fn named_subscription_uses_one_read_contract_on_http_snapshot_and_agent_re
     .await;
 
     let now = Utc::now();
-    seed_reading(&pool, owner, now).await;
+    seed_reading(&pool, owner, "go-main", now).await;
     let all = get(&client, "/api/v1/limits").await;
     let filtered = get(&client, "/api/v1/limits?provider=opencode&account=go-main").await;
     assert_eq!(filtered.as_array().unwrap().len(), 1);
@@ -232,23 +285,7 @@ async fn named_subscription_uses_one_read_contract_on_http_snapshot_and_agent_re
     let provider_only = get(&client, "/api/v1/limits?provider=opencode").await;
     assert_eq!(provider_only.as_array().unwrap().len(), 3);
     let snapshot = get(&client, "/api/v1/snapshot/conversations").await;
-    let mut request = Request::new(AgentCallRequest {
-        execution_id: execution.to_string(),
-        generation: 1,
-        call_id: Uuid::now_v7().to_string(),
-        tool: "limits.report".into(),
-        arguments_json: json!({"provider":"opencode"}).to_string(),
-    });
-    request.metadata_mut().insert(
-        "authorization",
-        format!("Bearer {}", machine.token).parse().unwrap(),
-    );
-    let response = WorkerData::agent_call(&hub, request)
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(response.error_code, "", "{}", response.error_message);
-    let report: Value = serde_json::from_str(&response.result_json).unwrap();
+    let report = agent_report(&hub, execution, &machine.token).await;
 
     let main = row(&all, "go-main");
     let secondary = row(&all, "go-secondary");
@@ -357,4 +394,95 @@ async fn named_subscription_uses_one_read_contract_on_http_snapshot_and_agent_re
     let secondary = &row(&updated, "go-secondary")["subscription"];
     assert_eq!(secondary["source_available"], true);
     assert!(secondary["observed_at"].is_null());
+}
+
+#[tokio::test]
+async fn subscription_harnesses_include_unavailable_catalogs_but_not_unmatched_declarations() {
+    let f = fixture(Duration::from_secs(30)).await;
+    let machine = f.machine.machine_id;
+    declare(
+        &f.pool,
+        f.owner,
+        machine,
+        "go-pi",
+        "ready",
+        &["pi", "opencode"],
+    )
+    .await;
+    declare(&f.pool, f.owner, machine, "go-usage-only", "ready", &[]).await;
+    sqlx::query("update go_launch_declarations set catalog_state='stale' where machine_id=$1 and account='go-pi' and harness='pi'")
+        .bind(machine)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("update go_launch_declarations set binding_revision=gen_random_uuid() where machine_id=$1 and account='go-pi' and harness='opencode'")
+        .bind(machine)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let http = get(&f.client, "/api/v1/limits").await;
+    let report = agent_report(&f.hub, f.execution, &f.machine.token).await;
+    assert_eq!(row(&http, "go-pi")["direct"]["consumers"], json!([]));
+    assert_eq!(
+        row(&http, "go-pi")["subscription"]["source_available"],
+        true
+    );
+    for rows in [&http, &report["providers"]] {
+        assert_eq!(
+            row(rows, "go-usage-only")["subscription"]["harnesses"],
+            json!([])
+        );
+        assert_eq!(
+            row(rows, "go-pi")["subscription"]["harnesses"],
+            json!(["pi"])
+        );
+    }
+}
+
+#[tokio::test]
+async fn named_report_renders_only_eligible_forecasts_for_each_pair_and_window() {
+    let f = fixture(Duration::from_secs(600)).await;
+    for account in ["go-fresh", "go-stale"] {
+        declare(
+            &f.pool,
+            f.owner,
+            f.machine.machine_id,
+            account,
+            "ready",
+            &["pi"],
+        )
+        .await;
+    }
+    let now = Utc::now();
+    seed_reading(&f.pool, f.owner, "go-fresh", now).await;
+    seed_reading(&f.pool, f.owner, "go-stale", now - TimeDelta::hours(1)).await;
+
+    let http = get(&f.client, "/api/v1/limits").await;
+    let report = agent_report(&f.hub, f.execution, &f.machine.token).await;
+    let fresh = row(&http, "go-fresh");
+    let stale = row(&http, "go-stale");
+    assert_eq!(fresh["subscription"]["weekly"]["historical"], false);
+    assert_eq!(stale["subscription"]["weekly"]["historical"], true);
+    assert!(fresh["weekly"]["forecast"].is_object());
+    assert!(fresh["monthly"]["forecast"].is_object());
+    assert!(fresh["five_hour"]["forecast"].is_null());
+    assert!(stale["weekly"]["forecast"].is_null());
+    for (account, eligible) in [("go-fresh", true), ("go-stale", false)] {
+        let windows = &row(&report["providers"], account)["windows"];
+        assert!(windows[0]["forecast"].is_null());
+        assert_eq!(windows[1]["forecast"].is_object(), eligible);
+        assert_eq!(windows[3]["forecast"].is_object(), eligible);
+        let budget = report["text"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .find(|line| line.starts_with(&format!("Go · {account}:")))
+            .unwrap();
+        assert_eq!(
+            budget.matches("at the average pace").count(),
+            if eligible { 2 } else { 0 },
+            "{budget}"
+        );
+        assert!(budget.split(';').next().unwrap().contains("historical"));
+    }
 }

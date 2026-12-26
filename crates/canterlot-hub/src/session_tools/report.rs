@@ -430,3 +430,33 @@ pub async fn report(
         "hint": "Fresh means observed within the last ten minutes."
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{DateTime, TimeDelta};
+    use std::time::Duration;
+
+    #[test]
+    fn report_marks_fractional_expiry_and_exact_reset_without_changing_fresh() {
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let stale_after = Duration::from_secs(30);
+        for (age_ms, reset_ms, stale, reset_passed) in [
+            (30_000, 1, false, false),
+            (30_001, 1, true, false),
+            (29_999, 0, true, true),
+        ] {
+            let state = crate::limits::WindowState {
+                used_permille: 500,
+                resets_at: Some(now + TimeDelta::milliseconds(reset_ms)),
+                observed_at: now - TimeDelta::milliseconds(age_ms),
+                forecast: None,
+                status: Some(crate::go_usage::WindowStatus::Ok),
+            };
+            let report = window("weekly", Some(&state), now, stale_after);
+            assert_eq!(report["stale"], stale, "{age_ms} ms");
+            assert_eq!(report["reset_passed"], reset_passed, "{reset_ms} ms");
+            assert_eq!(report["fresh"], true);
+        }
+    }
+}
