@@ -1,3 +1,5 @@
+mod history;
+
 use super::{
     AppState,
     auth::Owner,
@@ -430,102 +432,7 @@ async fn history(
         p.tz.as_deref().unwrap_or("UTC"),
     )
     .await?;
-    // Ряды по парам (провайдер, учётная запись): подписки разных учётных записей не смешиваются.
-    let pairs: Vec<(String, String)> =
-        limits::offered_accounts(&mut *s.pool.acquire().await?, o.owner_id)
-            .await?
-            .into_iter()
-            .filter(|(provider, account)| {
-                p.provider.as_ref().is_none_or(|wanted| wanted == provider)
-                    && p.account.as_ref().is_none_or(|wanted| wanted == account)
-            })
-            .collect();
-    let pairs = if pairs.is_empty() {
-        // Запрошенный провайдер без харнесса в каталоге: ряд по `owner`, как раньше.
-        p.provider
-            .clone()
-            .map(|provider| {
-                vec![(
-                    provider,
-                    p.account
-                        .clone()
-                        .unwrap_or_else(crate::model::owner_account),
-                )]
-            })
-            .unwrap_or_default()
-    } else {
-        pairs
-    };
-    let mut series = Vec::new();
-    // История недельная: у подписки без недельного окна кривой нет.
-    let weekless = |provider: &str| {
-        crate::subscription_registry::by_id(provider)
-            .is_some_and(|s| !s.windows.contains(&limits::Window::Weekly))
-    };
-    for (provider, account) in pairs.into_iter().filter(|(p, _)| !weekless(p)) {
-        let points = |items: Vec<(DateTime<Utc>, u16)>| {
-            items
-                .into_iter()
-                .map(|(at, used)| Point {
-                    observed_at: time(at),
-                    used_permille: used,
-                    used_pct: f64::from(used) / 10.0,
-                })
-                .collect()
-        };
-        let five_hour = points(
-            limits::series(
-                &s.pool,
-                &provider,
-                &account,
-                limits::Window::FiveHour,
-                from,
-                to,
-            )
-            .await?,
-        );
-        let weekly = points(
-            limits::series(
-                &s.pool,
-                &provider,
-                &account,
-                limits::Window::Weekly,
-                from,
-                to,
-            )
-            .await?,
-        );
-        let weekly_fable = points(
-            limits::series(
-                &s.pool,
-                &provider,
-                &account,
-                limits::Window::WeeklyFable,
-                from,
-                to,
-            )
-            .await?,
-        );
-        let monthly = points(
-            limits::series(
-                &s.pool,
-                &provider,
-                &account,
-                limits::Window::Monthly,
-                from,
-                to,
-            )
-            .await?,
-        );
-        series.push(ProviderSeries {
-            provider,
-            account,
-            five_hour,
-            weekly,
-            weekly_fable,
-            monthly: Some(monthly),
-        });
-    }
+    let series = history::read(&s.pool, o.owner_id, &p, from, to, s.limits.history_days).await?;
     Ok(Json(History {
         usage,
         series,

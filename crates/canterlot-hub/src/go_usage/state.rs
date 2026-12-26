@@ -1799,6 +1799,7 @@ pub(crate) async fn publish_transition_snapshot_in_tx(
 /// Сверить выбранные источники после отчёта объявлений машины: готовое
 /// единственное объявление пары становится опросчиком (или обновляет ревизию),
 /// исчезнувшее объявление снимает источник без живости старого опроса.
+/// Владелец запирается до объявления, пары и очередей.
 pub async fn reconcile_declared_sources_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
@@ -1820,43 +1821,44 @@ pub async fn reconcile_declared_sources_in_tx(
     .bind(machine_id)
     .fetch_all(&mut *conn)
     .await?;
-    let mut affected: std::collections::BTreeSet<String> = previous_accounts
+    let affected: std::collections::BTreeSet<String> = previous_accounts
         .iter()
         .chain(current.iter())
         .filter(|account| valid_account(account))
         .cloned()
         .collect();
     let mut changed = false;
-    for account in std::mem::take(&mut affected) {
+    let mut replacements = Vec::new();
+    for account in affected {
         lock_poll_pair_in_tx(&mut *conn, owner_id, &account).await?;
         let declarations: Vec<(Uuid, Uuid, Uuid, String)> = sqlx::query_as(
             "select s.machine_id, s.profile_id, s.binding_revision, s.source_state
                from go_profile_sources s
                join machines m on m.id=s.machine_id
+               join go_account_revisions ar on ar.machine_id=s.machine_id
+                and ar.account=s.account and ar.revision=s.account_revision
               where m.owner_id=$1 and s.account=$2
+                and s.restore_generation=(select restore_generation from installation)
               order by s.machine_id",
         )
         .bind(owner_id)
         .bind(&account)
         .fetch_all(&mut *conn)
         .await?;
+        let named_machine: Option<Option<Uuid>> = sqlx::query_scalar(
+            "select polling_machine_id from quota_pair_lifecycle
+              where owner_id=$1 and provider=$2 and account=$3 and mode='named'",
+        )
+        .bind(owner_id)
+        .bind(PROVIDER)
+        .bind(&account)
+        .fetch_optional(&mut *conn)
+        .await?;
         let desired = if let [(machine, profile, binding, state)] = declarations.as_slice()
             && state == "ready"
+            && named_machine.is_none_or(|polling| polling == Some(*machine))
         {
-            let lifecycle: Option<(String, Option<Uuid>)> = sqlx::query_as(
-                "select mode, polling_machine_id from quota_pair_lifecycle
-                  where owner_id=$1 and provider=$2 and account=$3",
-            )
-            .bind(owner_id)
-            .bind(PROVIDER)
-            .bind(&account)
-            .fetch_optional(&mut *conn)
-            .await?;
-            let allowed = match lifecycle {
-                Some((mode, polling)) if mode == "named" => polling == Some(*machine),
-                _ => true,
-            };
-            allowed.then_some(PollSource {
+            Some(PollSource {
                 machine_id: *machine,
                 profile_id: *profile,
                 binding_revision: *binding,
@@ -1869,6 +1871,27 @@ pub async fn reconcile_declared_sources_in_tx(
             .and_then(|state| state.source);
         if existing_source == desired {
             continue;
+        }
+        if named_machine.is_some() {
+            let previous_profile = match (existing_source, desired) {
+                (Some(source), Some(_)) => Some(source.profile_id),
+                _ => load_latest_snapshot_in_tx(&mut *conn, owner_id, &account)
+                    .await?
+                    .map(|snapshot| snapshot.profile_id),
+            };
+            // При отсутствии источника последний успешный опрос сохраняет
+            // UUID. Если замена исчезла раньше первого опроса, гасим выданные
+            // ей права до потери её UUID из состояния текущего источника.
+            if let Some((previous, candidate)) = previous_profile.zip(desired.or(existing_source))
+                && previous != candidate.profile_id
+            {
+                // Исчезновение конфликта на другой машине не подтверждает
+                // сохранённое объявление о замене на штатном опросчике.
+                if desired.is_some_and(|source| source.machine_id != machine_id) {
+                    continue;
+                }
+                replacements.push(account.clone());
+            }
         }
         match desired {
             Some(source) => {
@@ -1932,6 +1955,12 @@ pub async fn reconcile_declared_sources_in_tx(
                 changed = true;
             }
         }
+    }
+    for account in replacements {
+        crate::go_policy::retire_replaced_profile_permissions_in_tx(
+            &mut *conn, owner_id, &account, now,
+        )
+        .await?;
     }
     Ok(changed)
 }

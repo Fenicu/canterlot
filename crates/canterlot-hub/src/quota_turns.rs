@@ -8,6 +8,10 @@
 //! дополнительно берёт состояние опроса 0202 через
 //! [`go_usage::advance_completion_and_request_poll_in_tx`] ровно один раз.
 
+mod purged;
+
+pub(crate) use purged::archive_purged_workload_in_tx;
+
 use chrono::{DateTime, Utc};
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -844,44 +848,52 @@ pub async fn turn_workload_in_tx(
             "invalid turn workload pair".into(),
         ));
     }
-    // Завершённые платные ходы считаются по устойчивым границам пары: строки
-    // назначений исчезают при уборке разговора, а разница счётчиков сохраняет
-    // неотражённую нагрузку до покрывающего снимка без двойного учёта.
-    let counters: (i64, i64) = sqlx::query_as(
-        "select completion_seq, covered_completion_seq from go_usage_poll_state
-          where owner_id=$1 and provider=$2 and account=$3",
-    )
-    .bind(owner_id)
-    .bind(&pair.subscription)
-    .bind(&pair.account)
-    .fetch_optional(&mut *conn)
-    .await?
-    .unwrap_or((0, 0));
-    let row: (i64, i64, i64) = sqlx::query_as(
-        "select
-           count(*) filter (
-             where billing='paid' and state in ('assigned','active','uncertain')
-           )::bigint,
-           count(*) filter (
-             where billing='free' and state in ('assigned','active','uncertain')
-           )::bigint,
-           count(*) filter (
-             where billing='paid' and state='uncertain'
-           )::bigint
-         from quota_turn_assignments
-         where owner_id=$1 and subscription=$2 and account=$3",
+    // Читаем живые назначения, перенос и границы опроса из одного снимка.
+    // Перенесённый ход добавляет единицу платной нагрузки и помечен как
+    // неопределённый. Покрытие опроса применяется только к завершённым ходам.
+    // Готовность профиля не доказывает смену подписки на прежней метке.
+    // Совпавший UUID сохраняет нагрузку и при смене метки.
+    let row: (i64, i64, i64, i64, i64) = sqlx::query_as(
+        "with poll as (
+            select completion_seq, covered_completion_seq, source_profile_id
+              from go_usage_poll_state
+             where owner_id=$1 and provider=$2 and account=$3
+         ), live as (
+            select count(*) filter (
+                     where billing='paid' and state in ('assigned','active','uncertain')
+                   ) as paid,
+                   count(*) filter (
+                     where billing='free' and state in ('assigned','active','uncertain')
+                   ) as free,
+                   count(*) filter (where billing='paid' and state='uncertain') as uncertain
+              from quota_turn_assignments
+             where owner_id=$1 and subscription=$2 and account=$3
+         ), purged as (
+            select coalesce(sum(a.unresolved_paid),0)::bigint as paid
+              from go_purged_paid_workload a
+              left join poll p on true
+             where a.owner_id=$1 and a.subscription=$2
+               and (a.account=$3 or a.source_profile_id=p.source_profile_id)
+         )
+         select live.paid, live.free, live.uncertain, purged.paid,
+                coalesce(poll.completion_seq-poll.covered_completion_seq,0)
+           from live cross join purged left join poll on true",
     )
     .bind(owner_id)
     .bind(&pair.subscription)
     .bind(&pair.account)
     .fetch_one(&mut *conn)
     .await?;
-    let awaiting_reflection = counters.0.saturating_sub(counters.1);
+    let purged_paid = u64::try_from(row.3).unwrap_or(u64::MAX);
     Ok(TurnWorkload {
-        active_paid: u64::try_from(row.0).unwrap_or(u64::MAX),
-        awaiting_reflection_paid: u64::try_from(awaiting_reflection).unwrap_or(u64::MAX),
+        active_paid: u64::try_from(row.0)
+            .unwrap_or(u64::MAX)
+            .saturating_add(purged_paid),
+        awaiting_reflection_paid: u64::try_from(row.4).unwrap_or(0),
         free: u64::try_from(row.1).unwrap_or(u64::MAX),
-        uncertain_paid: u64::try_from(row.2).unwrap_or(u64::MAX),
+        uncertain_paid: u64::try_from(row.2)
+            .unwrap_or(u64::MAX)
+            .saturating_add(purged_paid),
     })
 }
 
@@ -914,4 +926,4 @@ pub(crate) fn notify_poll_demand_after_commit() {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
