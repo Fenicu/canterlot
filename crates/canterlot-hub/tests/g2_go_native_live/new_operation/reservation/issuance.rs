@@ -948,9 +948,20 @@ async fn transfer_intent_refuses_purge_winner_and_unavailable_queue() {
 
 #[tokio::test]
 async fn transfer_intent_rechecks_reservation_after_queue_wait() {
+    check_reservation_after_queue_wait(true).await;
+}
+
+#[tokio::test]
+async fn transfer_intent_survives_rolled_back_deletion_after_queue_wait() {
+    check_reservation_after_queue_wait(false).await;
+}
+
+async fn check_reservation_after_queue_wait(commit_deletion: bool) {
+    use testkit::TransferIntentResult::{AlreadyRecorded, Recorded};
     let reserved = ReservedPaid::new(testkit::db().await, false).await;
     let f = &reserved.fixture;
     let control = approval::ExecutionControl::capture(&f.hub.registry, f.scope()).unwrap();
+    assert!(reserved.current_eligibility().await);
     let mut blocker = f.pool.begin().await.unwrap();
     let holder: i32 = sqlx::query_scalar("select pg_backend_pid()")
         .fetch_one(&mut *blocker)
@@ -961,21 +972,108 @@ async fn transfer_intent_rechecks_reservation_after_queue_wait() {
         .execute(&mut *blocker)
         .await
         .unwrap();
+    let issuance = Uuid::now_v7();
     let record = async {
         let mut tx = f.pool.begin().await.unwrap();
-        let result = record_intent(f, &mut tx, control, reserved.key(), Uuid::now_v7()).await;
+        let result = record_intent(f, &mut tx, control, reserved.key(), issuance).await;
         tx.commit().await.unwrap();
         result
     };
     let remove = async {
         wait_blocking_query(&f.pool, holder, "select not closed from queue_state%").await;
-        sqlx::query("delete from go_native_reservations where command_id=$1")
+        let deleted = sqlx::query("delete from go_native_reservations where command_id=$1")
             .bind(reserved.command_id())
             .execute(&mut *blocker)
             .await
             .unwrap();
-        blocker.commit().await.unwrap();
+        assert_eq!(deleted.rows_affected(), 1);
+        if commit_deletion {
+            blocker.commit().await.unwrap();
+        } else {
+            blocker.rollback().await.unwrap();
+        }
     };
     let (result, ()) = tokio::join!(record, remove);
+    assert_eq!(result, (!commit_deletion).then_some(Recorded));
+    let mut tx = f.pool.begin().await.unwrap();
+    assert_eq!(
+        record_intent(f, &mut tx, control, reserved.key(), issuance).await,
+        (!commit_deletion).then_some(AlreadyRecorded)
+    );
+    tx.commit().await.unwrap();
+    let stored: (bool, i64, bool) = sqlx::query_as(
+        "select exists(select from go_native_reservations where command_id=$1),
+                count(*), coalesce(bool_and(issuance_id=$2),false)
+           from go_native_transfer_intents where command_id=$1",
+    )
+    .bind(reserved.command_id())
+    .bind(issuance)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        stored,
+        (
+            !commit_deletion,
+            i64::from(!commit_deletion),
+            !commit_deletion
+        )
+    );
+}
+
+#[tokio::test]
+async fn transfer_intent_stale_proof_does_not_inherit_another_queue_wait() {
+    let reserved = ReservedPaid::new(testkit::db().await, false).await;
+    let f = &reserved.fixture;
+    let control = approval::ExecutionControl::capture(&f.hub.registry, f.scope()).unwrap();
+    assert!(reserved.current_eligibility().await);
+    sqlx::query("update go_usage_snapshots set hub_started_at=clock_timestamp()-interval '6 minutes' where owner_id=$1")
+        .bind(f.scope().owner)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert!(!reserved.current_eligibility().await);
+
+    let mut blocker = f.pool.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar(
+        "select pg_backend_pid() from queue_state where conversation_id=$1 for update",
+    )
+    .bind(reserved.conversation)
+    .fetch_one(&mut *blocker)
+    .await
+    .unwrap();
+    let mut other = f.pool.begin().await.unwrap();
+    let other_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *other)
+        .await
+        .unwrap();
+    let mut tx = f.pool.begin().await.unwrap();
+    let waiter: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    // Другой участник уже ждёт тем же запросом на той же строке.
+    let competing = sqlx::query_scalar::<_, bool>(
+        "select not closed from queue_state where conversation_id=$1 for update",
+    )
+    .bind(reserved.conversation)
+    .fetch_one(&mut *other);
+    tokio::pin!(competing);
+    let prefix = "select not closed from queue_state%";
+    tokio::select! {
+        _ = &mut competing => panic!("competing queue reader finished before release"),
+        pid = wait_blocking_query(&f.pool, holder, prefix) => assert_eq!(pid, other_pid),
+    }
+    let (result, observed) = tokio::join!(
+        record_intent(f, &mut tx, control, reserved.key(), Uuid::now_v7()),
+        wait_blocking_query(&f.pool, holder, prefix)
+    );
     assert_eq!(result, None);
+    assert_ne!(
+        observed, other_pid,
+        "refused waiter {waiter} credited with another queue wait"
+    );
+    tx.commit().await.unwrap();
+    blocker.rollback().await.unwrap();
+    assert!(competing.await.unwrap());
 }
