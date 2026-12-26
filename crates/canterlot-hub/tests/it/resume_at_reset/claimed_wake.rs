@@ -229,3 +229,66 @@ async fn claimed_wake_withdrawal_after_interrupt_cannot_requeue() {
     assert_eq!(after.delivery_state, "completed");
     assert!(matches!(next, DispatchOutcome::Empty), "{next:?}");
 }
+
+#[tokio::test]
+async fn wake_sent_before_stop_keeps_failed_replay_and_late_acceptance_evidence() {
+    use canterlot_hub::{
+        delivery::receipts::{ApplyOutcome, InputReceipt, apply_input_receipt},
+        model::InputState,
+    };
+
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fixture::new(pool).await;
+    let (input, first) = claimed_wake(&f).await;
+    let (tx, mut rx) = mpsc::channel(1);
+    assert_eq!(send(&f, &first, &tx).await, HandOff::Sent);
+    let sent = frame(rx.try_recv().unwrap());
+    assert_eq!(sent.command_id, input.command_id.to_string());
+    assert_eq!(sent.dispatch_attempt, 1);
+    let before = input_status(&f, input.id).await;
+    assert!(before.dispatch_claimed_at.is_some());
+
+    // Повтор возможен на новом подключении до квитанции о хранении.
+    let replay = claim(&f, &input).await.expect("pending prior claim");
+    assert!(!replay.newly_claimed);
+    assert_eq!(replay.row.id, first.row.id);
+    assert_eq!(replay.row.dispatch_attempt, first.row.dispatch_attempt);
+    drop(rx);
+    assert_eq!(send(&f, &replay, &tx).await, HandOff::Closed);
+
+    stop(&f).await;
+    let after = input_status(&f, input.id).await;
+    assert_eq!(after.dispatch_claimed_at, before.dispatch_claimed_at);
+    assert_eq!(after.state, "dispatched");
+    assert_eq!(after.delivery_state, "pending");
+    let prefix: i32 = sqlx::query_scalar("select proven_unsent_through from commands where id=$1")
+        .bind(input.command_id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(prefix, 0);
+
+    for (receipt, input_state) in [
+        (
+            InputReceipt::AcceptanceUndetermined,
+            InputState::AcceptanceUnconfirmed,
+        ),
+        (InputReceipt::Accepted, InputState::Accepted),
+    ] {
+        assert_eq!(
+            apply_input_receipt(
+                &f.pool,
+                input.command_id,
+                after.dispatch_attempt,
+                receipt,
+                Uuid::now_v7(),
+            )
+            .await
+            .unwrap(),
+            ApplyOutcome::Applied { input_state }
+        );
+    }
+    let accepted = input_status(&f, input.id).await;
+    assert_eq!(accepted.state, "accepted");
+    assert_eq!(accepted.delivery_state, "completed");
+}
