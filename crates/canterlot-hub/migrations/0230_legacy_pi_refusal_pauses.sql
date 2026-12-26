@@ -129,6 +129,7 @@ with legacy_reasons as materialized (
      and r.window_kind in ('five_hour', 'monthly')
      and r.refusal_model is null and r.refusal_reset is not null
      and x.created_at < r.committed_at
+     and coalesce(d.created_at, x.created_at) > r.committed_at - interval '2100 seconds'
      and (o.revision is null or (o.target_kind = 'pair' and o.target_subscription = 'kimi'
                                and o.target_account = r.account))
      and (
@@ -161,20 +162,63 @@ with legacy_reasons as materialized (
   select n.*, reading.resets_at
     from native_evidence n
     cross join lateral (
-      select recent.*
-        from (
-          select distinct on (s.window_kind) s.*
-            from limit_snapshots s
-           where s.provider = 'kimi' and s.account = n.account
-             and s.window_kind in ('five_hour', 'monthly')
-             and s.received_at <= n.committed_at
-           order by s.window_kind, s.observed_at desc, s.received_at desc, s.id desc
-        ) recent
-       where recent.resets_at > n.committed_at
-         and (recent.used_permille = 1000 or recent.window_kind = n.window_kind)
-       order by (recent.used_permille = 1000) desc, recent.resets_at desc,
-                (recent.window_kind = n.window_kind) desc
-       limit 1
+      -- Сначала восстанавливаем оба окна до выдачи. Показание после
+      -- выдачи годится только для проверки непрерывности прежнего срока.
+      with before_turn as materialized (
+        select distinct on (s.window_kind) s.*
+          from limit_snapshots s
+         where s.provider = 'kimi' and s.account = n.account
+           and s.window_kind in ('five_hour', 'monthly') and s.received_at < n.turn_bound
+         order by s.window_kind, s.observed_at desc, s.received_at, s.id
+      ), during_turn as materialized (
+        select s.*
+          from limit_snapshots s
+         where s.provider = 'kimi' and s.account = n.account
+           and s.window_kind in ('five_hour', 'monthly')
+           and s.received_at between n.turn_bound and n.committed_at
+      ), history as materialized (
+        select * from before_turn
+        union all
+        select * from during_turn
+      ), checkpoints as (
+        select n.committed_at as instant
+        union
+        select received_at from during_turn
+        union
+        select resets_at from history where resets_at between n.turn_bound and n.committed_at
+      ), initial_winner as (
+        select s.*
+          from before_turn s
+         where s.resets_at > n.turn_bound
+           and (s.used_permille = 1000 or s.window_kind = n.window_kind)
+         order by (s.used_permille = 1000) desc, s.resets_at desc,
+                  (s.window_kind = n.window_kind) desc
+         limit 1
+      )
+      select initial.*
+        from initial_winner initial
+       where not exists (
+         -- Проверяем каждый приём показаний и истечение срока. Возврат
+         -- к прежнему окну после смены не восстанавливает доказательство.
+         select
+           from checkpoints p
+           left join lateral (
+             select recent.window_kind, recent.resets_at
+               from (
+                 select distinct on (s.window_kind) s.*
+                   from history s
+                  where s.received_at <= p.instant
+                  order by s.window_kind, s.observed_at desc, s.received_at, s.id
+               ) recent
+              where recent.resets_at > p.instant
+                and (recent.used_permille = 1000 or recent.window_kind = n.window_kind)
+              order by (recent.used_permille = 1000) desc, recent.resets_at desc,
+                       (recent.window_kind = n.window_kind) desc
+              limit 1
+           ) chosen on true
+          where (chosen.window_kind, chosen.resets_at)
+                  is distinct from (initial.window_kind, initial.resets_at)
+       )
     ) reading
    where reading.window_kind = n.window_kind
      and reading.source = 'poll' and reading.machine_id = n.machine_id
@@ -193,7 +237,9 @@ with legacy_reasons as materialized (
     join quota_episodes e on e.owner_id = t.owner_id and e.subscription = 'kimi'
       and e.account = t.account and e.kind = 'quota' and e.window_kind = t.window_kind
       and e.state = 'active' and e.config_generation = t.config_generation
-      and e.resets_at = t.resets_at and e.last_refusal_at between t.turn_bound and t.committed_at
+      -- Последний отказ общего эпизода относится к любому разговору этой пары.
+      -- Для таймера ниже проверяется его точная ссылка на уже открытый эпизод.
+      and e.resets_at = t.resets_at and e.opened_at <= t.committed_at
 ), proven_holds as materialized (
   select distinct on (t.conversation_id, t.reason_key)
          t.conversation_id, t.reason_key, t.position, w.id
