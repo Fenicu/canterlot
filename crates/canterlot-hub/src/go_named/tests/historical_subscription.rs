@@ -186,7 +186,9 @@ impl Scenario {
                 connection,
                 restore_generation: RESTORE,
                 hub_received_at: fetched,
-                next_due_at: fetched + ChronoDuration::seconds(300),
+                // Тесты запускают следующий замер сразу, сохраняя проверку
+                // сроков в обычном писателе опроса.
+                next_due_at: fetched,
             },
             &reply,
         )
@@ -441,6 +443,10 @@ async fn configured_pairs() -> Result<(Scenario, Seed), Box<dyn std::error::Erro
         scenario.confirm(machine, source.account).await?;
         scenario.enable(source.account).await?;
         // Активация использует часы БД. Проверяем замер, начатый после неё.
+        let mut tx = crate::db::begin(&scenario.pool).await?;
+        let now = test_db_clock(&mut tx).await?;
+        go_usage::request_poll_in_tx(&mut tx, scenario.owner, source.account, now).await?;
+        tx.commit().await?;
         let named = scenario.start_poll(machine, source).await?;
         scenario.publish_poll(&named, 87).await?;
         assert!(
