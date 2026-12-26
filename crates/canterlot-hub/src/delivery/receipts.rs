@@ -6,7 +6,7 @@ use super::LockedQueue;
 use crate::{
     events::{self, NewEvent, Scope},
     executions,
-    model::{HoldReason, InputState, PauseReason, RunSlot},
+    model::{DeliveryState, HoldReason, InputState, PauseReason, RunSlot},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -663,6 +663,15 @@ pub(crate) async fn complete_held_deliver_in_tx(
     deliver_command_id: Uuid,
     input_state: InputState,
 ) -> Result<(), sqlx::Error> {
+    complete_deliver_in_tx(conn, deliver_command_id, DeliveryState::Held, input_state).await
+}
+
+pub(super) async fn complete_deliver_in_tx(
+    conn: &mut PgConnection,
+    deliver_command_id: Uuid,
+    delivery_state: DeliveryState,
+    input_state: InputState,
+) -> Result<(), sqlx::Error> {
     let (last_status, result) = match input_state {
         InputState::Accepted => ("accepted", json!({"superseded": "accepted"})),
         InputState::Rejected => ("explicit_rejection", json!({"superseded": "rejected"})),
@@ -673,11 +682,12 @@ pub(crate) async fn complete_held_deliver_in_tx(
         "update commands set delivery_state = 'completed',
                 completed_at = coalesce(completed_at, now()),
                 last_status = $2, last_status_rank = 3, result = $3
-         where id = $1 and kind in ('deliver_input','go_input') and delivery_state = 'held'",
+         where id = $1 and kind in ('deliver_input','go_input') and delivery_state = $4",
     )
     .bind(deliver_command_id)
     .bind(last_status)
     .bind(result)
+    .bind(delivery_state.as_str())
     .execute(conn)
     .await?;
     Ok(())

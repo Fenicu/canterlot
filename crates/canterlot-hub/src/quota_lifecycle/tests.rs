@@ -6755,12 +6755,14 @@ async fn named_wake_after_refusal_proven_reset_delivers_one_named_continuation()
     Ok(())
 }
 
-#[tokio::test]
-async fn named_wake_scheduler_with_policy_authority_issues_exact_once_and_claims() -> TestResult {
-    let pool = crate::testkit::db().await;
-    let wake = real_refused_wake(&pool).await?;
+mod preclaim_wake;
+
+async fn fire_named_wake_with_policy(
+    pool: &PgPool,
+    wake: &RealRefusedWake,
+) -> ValueResult<(crate::session::TestLease, go_named::NamedValidationContext)> {
     let registry = crate::session::Registry::new(crate::config::HubTimers::default());
-    let _lease = registry.connect_for_tests(
+    let lease = registry.connect_for_tests(
         wake.turn.machine,
         &["pilot_v1".to_owned(), "go_execution_v1".to_owned()],
     );
@@ -6770,16 +6772,16 @@ async fn named_wake_scheduler_with_policy_authority_issues_exact_once_and_claims
     sqlx::query("update go_profile_sources set connection_id=$2 where machine_id=$1")
         .bind(wake.turn.machine)
         .bind(connection)
-        .execute(&pool)
+        .execute(pool)
         .await?;
     sqlx::query("update go_launch_declarations set connection_id=$2 where machine_id=$1")
         .bind(wake.turn.machine)
         .bind(connection)
-        .execute(&pool)
+        .execute(pool)
         .await?;
     let started = Utc::now();
     real_publish_snapshot_on(
-        &pool,
+        pool,
         wake.turn.owner,
         wake.turn.machine,
         "go-primary",
@@ -6805,6 +6807,20 @@ async fn named_wake_scheduler_with_policy_authority_issues_exact_once_and_claims
         )));
     let now = wake.job.run_at.max(Utc::now() + Duration::seconds(1));
     let _report = scheduler.tick(now).await?;
+    let context = go_named::NamedValidationContext::with_authority(
+        connection,
+        REAL_RESTORE,
+        StdDuration::from_secs(300),
+        std::sync::Arc::new(PolicyNamedAuthority::new(real_price_book())),
+    );
+    Ok((lease, context))
+}
+
+#[tokio::test]
+async fn named_wake_scheduler_with_policy_authority_issues_exact_once_and_claims() -> TestResult {
+    let pool = crate::testkit::db().await;
+    let wake = real_refused_wake(&pool).await?;
+    let (_lease, context) = fire_named_wake_with_policy(&pool, &wake).await?;
     let wake_input = sqlx::query_as::<_, (Uuid, String, Uuid)>(
         "select i.id, i.state, i.command_id from inputs i
           where i.conversation_id=$1 and i.idempotency_key=$2",
@@ -6830,12 +6846,6 @@ async fn named_wake_scheduler_with_policy_authority_issues_exact_once_and_claims
             "explicit".into(),
             None
         )
-    );
-    let context = go_named::NamedValidationContext::with_authority(
-        connection,
-        REAL_RESTORE,
-        StdDuration::from_secs(300),
-        std::sync::Arc::new(PolicyNamedAuthority::new(real_price_book())),
     );
     let dispatched = crate::delivery::dispatch::dispatch_next_with_named_context(
         &pool,
