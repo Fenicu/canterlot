@@ -2943,59 +2943,44 @@ impl Actor {
             record.released_reason = "start_cancelled".into();
         })
         .await?;
-        let mut terminal: Vec<(String, u32)> = self
-            .start_command
-            .iter()
-            .map(|command| (command.command_id.clone(), command.dispatch_attempt))
-            .collect();
-        let native = self.native_binding.is_some();
         let generation = self.generation;
-        self.pending.retain(|message| {
-            if let Msg::Command(command) = message
-                && matches!(command.kind, Some(Kind::StopExecution(_)))
-                && (!native || command.execution_generation == generation)
-            {
-                terminal.push((command.command_id.clone(), command.dispatch_attempt));
-                return false;
-            }
-            true
-        });
-        if native {
-            let execution = self.id.to_string();
-            let starts = self
+        if self.native_binding.is_some() {
+            let execution = self.id;
+            let states = self
                 .shared
                 .store
-                .call(move |slot| {
-                    Ok(open(slot)?
-                        .stored_commands()?
-                        .into_iter()
-                        .filter(|command| {
-                            command.execution_id == execution
-                                && command.execution_generation == generation
-                                && matches!(command.kind, Some(Kind::GoNativeStart(_)))
-                        })
-                        .map(|command| (command.command_id, command.dispatch_attempt))
-                        .collect::<Vec<_>>())
-                })
+                .call(move |slot| Ok(open(slot)?.cancel_native_start(execution, generation)?))
                 .await?;
-            terminal.extend(starts);
+            self.shared.remember_cj_states(states);
+            self.pending.retain(|message| {
+                !matches!(message, Msg::Command(command)
+                    if matches!(command.kind, Some(Kind::StopExecution(_)))
+                        && command.execution_generation == generation)
+            });
+        } else {
+            let mut terminal: Vec<_> = self.start_command.iter().flat_map(terminal_self).collect();
+            self.pending.retain(|message| {
+                if let Msg::Command(command) = message
+                    && matches!(command.kind, Some(Kind::StopExecution(_)))
+                {
+                    terminal.push((command.command_id.clone(), command.dispatch_attempt));
+                    return false;
+                }
+                true
+            });
+            self.shared
+                .cj(
+                    vec![Body::ExecutionState(ExecutionState {
+                        execution_id: self.id.to_string(),
+                        generation,
+                        state: "stopped".into(),
+                        outcome: "start_cancelled".into(),
+                        ..Default::default()
+                    })],
+                    terminal,
+                )
+                .await?;
         }
-        self.shared
-            .cj(
-                vec![Body::ExecutionState(ExecutionState {
-                    execution_id: self.id.to_string(),
-                    generation: self.generation,
-                    state: "stopped".into(),
-                    outcome: "start_cancelled".into(),
-                    native_conversation_id: String::new(),
-                    fresh_fork: false,
-                    canonical_workdir: String::new(),
-                    canonical_source: String::new(),
-                    interrupted_git: None,
-                })],
-                terminal,
-            )
-            .await?;
         self.shared.with_info(self.id, |info| {
             info.state = "stopped".into();
             info.outcome = "start_cancelled".into();
@@ -10700,7 +10685,7 @@ mod tests {
         let data = root.path().join("store");
         let execution = Uuid::now_v7();
         let mut start = native_route_command(&Uuid::now_v7().to_string(), execution, 1);
-        let stop = Command {
+        let mut stop = Command {
             command_id: Uuid::now_v7().to_string(),
             kind: Some(Kind::StopExecution(Default::default())),
             ..start.clone()
@@ -10767,6 +10752,16 @@ mod tests {
                 store.accept_command(&stop).unwrap(),
                 crate::store::Accept::Stored { .. }
             ));
+            stop.dispatch_attempt += 1;
+            assert!(matches!(
+                store.accept_command(&stop).unwrap(),
+                crate::store::Accept::Redelivered { .. }
+            ));
+            store.mark_terminal(&stop.command_id, 1).unwrap();
+            assert!(matches!(
+                store.inbox_command(&stop.command_id, stop.dispatch_attempt),
+                Ok(Some(ref pending)) if pending == &stop
+            ));
             assert!(matches!(
                 store.accept_command(&stale_stop).unwrap(),
                 crate::store::Accept::Stored { .. }
@@ -10785,7 +10780,9 @@ mod tests {
             if !owned {
                 // Старый актор погасил Stop между попытками погасить первую и вторую выдачи.
                 store.mark_terminal(&start.command_id, 1).unwrap();
-                store.mark_terminal(&stop.command_id, 1).unwrap();
+                store
+                    .mark_terminal(&stop.command_id, stop.dispatch_attempt)
+                    .unwrap();
             }
             let before = store.cj_last_seq();
             if fact_acked {
@@ -10793,7 +10790,7 @@ mod tests {
             }
             before
         };
-        for _ in 0..2 {
+        for replay in 0..3 {
             let thread = StoreThread::new(WorkerStore::open(&data).unwrap());
             let (relay, _rx) = mpsc::channel(1);
             let manager = ExecutionManager::new_with_runtime_dir(
@@ -10805,7 +10802,7 @@ mod tests {
             assert!(manager.startup_verify().await.unwrap().is_empty());
             manager.shutdown().await;
             thread.close().await.unwrap();
-            let store = WorkerStore::open(&data).unwrap();
+            let mut store = WorkerStore::open(&data).unwrap();
             assert!(
                 store.native_start_cancelled(execution, 1),
                 "released Start lost its cancellation fact"
@@ -10816,18 +10813,42 @@ mod tests {
                 current.terminal,
                 "superseding Start was left pending after Stop"
             );
+            assert!(!current.transmitted);
+            let stop_receipt = store.command_state(&stop.command_id).unwrap().unwrap();
+            assert_eq!(stop_receipt.attempt, stop.dispatch_attempt);
+            assert!(stop_receipt.terminal);
             assert!(
                 store
-                    .command_state(&stop.command_id)
+                    .command_state(&stale_stop.command_id)
                     .unwrap()
                     .unwrap()
                     .terminal
             );
             assert!(!store.native_start_cancelled(execution, 2));
-            assert_eq!(
-                store.cj_last_seq(),
-                before + u64::from(owned && !fact_acked)
-            );
+            let last = before + u64::from(owned && !fact_acked);
+            assert_eq!(store.cj_last_seq(), last);
+            let acked = store.cj_cursor().unwrap().acked_seq_known_to_worker;
+            let facts = store
+                .cj_records_from(acked + 1, usize::MAX)
+                .unwrap()
+                .into_iter()
+                .filter_map(|record| match record.body.and_then(|body| body.body) {
+                    Some(Body::ExecutionState(fact)) => Some(fact),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            if fact_acked || replay == 2 {
+                assert!(facts.is_empty());
+            } else {
+                assert_eq!(facts.len(), 1);
+                assert_eq!(facts[0].execution_id, execution.to_string());
+                assert_eq!(facts[0].generation, 1);
+                assert_eq!(facts[0].state, "stopped");
+                assert_eq!(facts[0].outcome, "start_cancelled");
+            }
+            if replay == 1 {
+                store.on_cj_ack(last).unwrap();
+            }
             assert!(!data.join("executions").join(execution.to_string()).exists());
         }
     }

@@ -2343,6 +2343,7 @@ impl ExecutionManager {
             .store
             .call(|store| {
                 let store = open(store)?;
+                store.recover_native_start_cancellations()?;
                 let cursor = store.cj_cursor()?;
                 Ok(store
                     .cj_records_from(cursor.acked_seq_known_to_worker + 1, usize::MAX)?
