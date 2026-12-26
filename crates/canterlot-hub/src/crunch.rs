@@ -5122,13 +5122,17 @@ pub async fn handle_wake_in_tx_with_named_context(
             .await?;
     // Старое пробуждение может снять своё подтверждённое удержание, но ручная
     // пауза запрещает ему создавать ввод или новое намерение продолжить.
-    let resume_allowed = (crunch || payload.one_shot)
-        && !crate::quota_lifecycle::has_legacy_manual_pi_pause(&queue.pause_reasons.0, &protected);
+    let manual_pi_refusal =
+        crate::quota_lifecycle::has_legacy_manual_pi_pause(&queue.pause_reasons.0, &protected);
+    let resume_allowed = crunch || payload.one_shot;
     let named_conversation =
         named && crate::go_named::is_named_conversation_in_tx(&mut *conn, id).await?;
     let mut deferred_hold = false;
     if payload.verified {
         // Пробуждение после сброса недели создано правилом, уже снявшим удержание `weekly_reserve`.
+        if manual_pi_refusal {
+            return Ok(JobOutcome::Cancelled("manual_pi_refusal"));
+        }
         if !resume_allowed || !resume_pending {
             return Ok(JobOutcome::Cancelled("not_resumable"));
         }
@@ -5169,6 +5173,8 @@ pub async fn handle_wake_in_tx_with_named_context(
     .await?;
     let skipped = if queue.closed {
         Some("closed")
+    } else if manual_pi_refusal {
+        Some("manual_pi_refusal")
     } else if !resume_allowed {
         Some("crunch_disabled")
     } else if !live {
@@ -5191,7 +5197,10 @@ pub async fn handle_wake_in_tx_with_named_context(
     } else {
         None
     };
-    if matches!(skipped, Some("closed" | "crunch_disabled" | "paused")) {
+    if matches!(
+        skipped,
+        Some("closed" | "crunch_disabled" | "paused" | "manual_pi_refusal")
+    ) {
         resume_pending = false;
     }
     let text = resume_text

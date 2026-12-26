@@ -621,12 +621,14 @@ async fn kimi_to_go_and_back_cannot_dispatch_queued_input_before_continue() {
 async fn confirmed_kimi_timing_still_wakes_on_unchanged_binding() {
     let pi = Pi::new(canterlot_hub::testkit::db().await, KIMI, true).await;
     let now = start();
+    let reset = now + secs(7200);
+    let (_, received) = pi.report_kimi(Window::FiveHour, 1000, reset, now).await;
     let input = pi.submit("first", now).await;
     let (command, attempt) = pi.claim(pi.dispatch().await, input).await;
-    let reset = now + secs(7200);
-    pi.observe("kimi", Window::FiveHour, 1000, reset, now - secs(10))
+    let dispatch = pi.assignment_time(command).await;
+    assert!(received < dispatch);
+    pi.refuse(command, attempt, Window::FiveHour, dispatch)
         .await;
-    pi.refuse(command, attempt, Window::FiveHour, now).await;
     let refused = pi.state().await;
     assert!(refused.resume, "{refused:?}");
     assert!(
@@ -830,7 +832,7 @@ async fn pending_weekly_wake_cannot_resume_after_manual_refusal() {
     assert_eq!(terminal.1["reason"], "stale_epoch");
 }
 
-async fn delayed_kimi_refusal(pool: PgPool, crunch: bool) {
+async fn delayed_kimi_refusal(pool: PgPool, crunch: bool, late_receipt: bool) {
     let pi = Pi::new(pool, KIMI, crunch).await;
     let now = start();
     let input = pi.submit("first", now).await;
@@ -839,9 +841,14 @@ async fn delayed_kimi_refusal(pool: PgPool, crunch: bool) {
     // Отказ уже находится в очереди SJ. До передачи пакета опрос идёт по другому каналу.
     let refusal = pi.refusal_batch(command, attempt, Window::FiveHour, dispatch, 0);
     let reset = now + secs(7200);
-    let (observed, received) = pi.report_kimi(Window::FiveHour, 990, reset, start()).await;
+    let poll_at = if late_receipt {
+        now - secs(10)
+    } else {
+        DateTime::from_timestamp_millis(dispatch.timestamp_millis() + 1).unwrap()
+    };
+    let (observed, received) = pi.report_kimi(Window::FiveHour, 990, reset, poll_at).await;
     assert!(
-        dispatch < observed && dispatch < received,
+        dispatch < received && (observed < dispatch) == late_receipt,
         "{dispatch} / {observed} / {received}"
     );
     pi.ingest_refusal(&refusal).await;
@@ -871,12 +878,17 @@ async fn delayed_kimi_refusal(pool: PgPool, crunch: bool) {
 
 #[tokio::test]
 async fn delayed_kimi_refusal_cannot_arm_automatic_wake() {
-    delayed_kimi_refusal(canterlot_hub::testkit::db().await, true).await;
+    delayed_kimi_refusal(canterlot_hub::testkit::db().await, true, false).await;
 }
 
 #[tokio::test]
 async fn delayed_kimi_refusal_cannot_arm_one_shot() {
-    delayed_kimi_refusal(canterlot_hub::testkit::db().await, false).await;
+    delayed_kimi_refusal(canterlot_hub::testkit::db().await, false, false).await;
+}
+
+#[tokio::test]
+async fn late_received_kimi_report_cannot_backdate_automatic_wake() {
+    delayed_kimi_refusal(canterlot_hub::testkit::db().await, true, true).await;
 }
 
 async fn kimi_timing_before_dispatch(pool: PgPool, explicit: bool) {
