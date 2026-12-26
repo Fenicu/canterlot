@@ -331,4 +331,30 @@ async fn named_subscription_uses_one_read_contract_on_http_snapshot_and_agent_re
         report["hint"],
         "Fresh means observed within the last ten minutes."
     );
+
+    sqlx::query("update go_profile_sources set source_state='ready' where machine_id=$1 and account='go-secondary'")
+        .bind(machine.machine_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("update go_usage_snapshots set monthly_resets_at=hub_received_at where owner_id=$1 and account='go-main'")
+        .bind(owner)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("update go_usage_poll_state set last_failure_code='synthetic-internal-detail' where owner_id=$1 and account='go-main'")
+        .bind(owner)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let updated = get(&client, "/api/v1/limits").await;
+    let main = &row(&updated, "go-main")["subscription"];
+    assert!(main["monthly"].is_null());
+    assert_eq!(main["weekly"]["remaining_percent"], 1);
+    assert_eq!(main["last_failure"], "unavailable");
+    assert_eq!(main["last_good_retained"], true);
+    assert!(!main.to_string().contains("synthetic-internal-detail"));
+    let secondary = &row(&updated, "go-secondary")["subscription"];
+    assert_eq!(secondary["source_available"], true);
+    assert!(secondary["observed_at"].is_null());
 }

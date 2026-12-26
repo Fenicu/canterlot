@@ -256,6 +256,9 @@ pub struct ProviderView {
     /// Прямой опрос OpenCode Go; поля нет у прежнего режима без именованных профилей.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub direct: Option<DirectPollView>,
+    /// Показания видимой именованной подписки Go.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subscription: Option<crate::go_sources::GoSubscriptionReading>,
 }
 impl From<limits::ProviderLimits> for ProviderView {
     fn from(p: limits::ProviderLimits) -> Self {
@@ -296,6 +299,7 @@ impl From<limits::ProviderLimits> for ProviderView {
                 .as_ref()
                 .map(crate::provider_status::ProviderStatusView::from),
             direct: p.direct.map(DirectPollView::from),
+            subscription: p.subscription,
         }
     }
 }
@@ -373,11 +377,13 @@ async fn current(
         return Err(ApiError::new(ErrorCode::InvalidRequest));
     }
     let mut tx = crate::snapshot::begin(&s.pool).await?;
-    let rows = limits::shown_filtered(
+    let rows = limits::shown_with_readings(
         &mut tx,
         o.owner_id,
         p.provider.as_deref(),
         p.account.as_deref(),
+        chrono::Utc::now(),
+        &s.limits,
     )
     .await?;
     tx.commit().await?;

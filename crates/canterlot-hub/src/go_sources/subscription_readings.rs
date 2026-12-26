@@ -13,24 +13,57 @@ use crate::go_usage::{self, WindowSnapshot, WindowStatus};
 use crate::limits::{DirectFailure, DirectMachine, Window};
 use crate::limits_forecast::{self, Forecast, RESET_TOLERANCE, Reading};
 
-#[derive(Debug, Serialize)]
-pub(crate) struct SubscriptionReading {
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct GoSubscriptionReading {
+    /// Публичная метка строки лимитов.
     pub(crate) account: String,
-    pub(crate) five_hour: Option<RemainingWindow>,
-    pub(crate) weekly: Option<RemainingWindow>,
-    pub(crate) monthly: Option<RemainingWindow>,
+    /// Объявленные потребители, в порядке имён харнессов.
+    pub(crate) harnesses: Vec<GoSubscriptionHarness>,
+    /// Есть единственный текущий назначенный источник в состоянии ready.
+    pub(crate) source_available: bool,
+    #[schema(required = true)]
+    pub(crate) five_hour: Option<GoRemainingWindow>,
+    #[schema(required = true)]
+    pub(crate) weekly: Option<GoRemainingWindow>,
+    #[schema(required = true)]
+    pub(crate) monthly: Option<GoRemainingWindow>,
+    /// Начало замера на хабе, UTC.
+    #[schema(required = true)]
     pub(crate) observed_at: Option<String>,
+    #[schema(required = true, minimum = 0)]
     pub(crate) age_seconds: Option<i64>,
+    #[schema(required = true)]
     pub(crate) last_failure: Option<GoPollFailureView>,
+    #[schema(required = true)]
     pub(crate) last_failure_at: Option<String>,
     pub(crate) last_good_retained: bool,
 }
 
-#[derive(Debug, Serialize)]
-pub(crate) struct RemainingWindow {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GoSubscriptionHarness {
+    Opencode,
+    Pi,
+}
+
+impl GoSubscriptionHarness {
+    pub(crate) fn declared(harness: &str) -> Option<Self> {
+        match harness {
+            "opencode" => Some(Self::Opencode),
+            "pi" => Some(Self::Pi),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct GoRemainingWindow {
+    #[schema(minimum = 0, maximum = 100)]
     pub(crate) remaining_percent: u8,
+    /// Срок сброса этого замера, UTC.
     pub(crate) resets_at: String,
     pub(crate) status: GoWindowStatusView,
+    /// Замер устарел по настройке хаба или его срок сброса уже прошёл.
     pub(crate) historical: bool,
 }
 
@@ -122,11 +155,23 @@ impl ReadingRow {
         ]
     }
 
-    pub(crate) fn project(self, now: DateTime<Utc>, limits: &LimitsConfig) -> SubscriptionReading {
+    fn is_stale(&self, now: DateTime<Utc>, limits: &LimitsConfig) -> bool {
+        self.observed_at.is_some_and(|started| {
+            (now - started)
+                .to_std()
+                .is_ok_and(|age| age > limits.stale_after)
+        })
+    }
+
+    pub(crate) fn project(
+        &self,
+        now: DateTime<Utc>,
+        limits: &LimitsConfig,
+    ) -> GoSubscriptionReading {
         let age = self.observed_at.map(|started| now - started);
-        let stale = age.is_some_and(|age| age.to_std().is_ok_and(|age| age > limits.stale_after));
+        let stale = self.is_stale(now, limits);
         let [five_hour, weekly, monthly] = self.windows().map(|window| {
-            window.map(|window| RemainingWindow {
+            window.map(|window| GoRemainingWindow {
                 remaining_percent: 100 - window.percent,
                 resets_at: wire_time(window.resets_at),
                 status: match window.status {
@@ -141,15 +186,17 @@ impl ReadingRow {
                 .as_deref()
                 .map_or(GoPollFailureView::Unavailable, poll_failure)
         });
-        SubscriptionReading {
-            account: self.account,
+        GoSubscriptionReading {
+            account: self.account.clone(),
+            harnesses: Vec::new(),
+            source_available: self.source_machine_id.is_some(),
             last_good_retained: last_failure.is_some()
                 && (five_hour.is_some() || weekly.is_some() || monthly.is_some()),
             five_hour,
             weekly,
             monthly,
             observed_at: self.observed_at.map(wire_time),
-            age_seconds: age.map(|age| age.num_seconds()),
+            age_seconds: age.map(|age| age.num_seconds().max(0)),
             last_failure,
             last_failure_at: self.failure_at.map(wire_time),
         }
@@ -179,8 +226,12 @@ impl ReadingRow {
         owner_id: Uuid,
         windows: &[Option<WindowSnapshot>; 3],
         now: DateTime<Utc>,
+        limits: &LimitsConfig,
     ) -> Result<[Option<Forecast>; 3], sqlx::Error> {
-        let Some(anchor) = self.history_anchor(owner_id) else {
+        let Some(anchor) = self
+            .history_anchor(owner_id)
+            .filter(|_| !self.is_stale(now, limits))
+        else {
             return Ok([None, None, None]);
         };
         let windows = windows
@@ -198,7 +249,7 @@ pub(crate) async fn read(
     owner_id: Uuid,
     now: DateTime<Utc>,
     limits: &LimitsConfig,
-) -> Result<Vec<SubscriptionReading>, GoSourcesError> {
+) -> Result<Vec<GoSubscriptionReading>, GoSourcesError> {
     if owner_id.is_nil() {
         return Err(GoSourcesError::Invalid("owner_id"));
     }
@@ -206,10 +257,7 @@ pub(crate) async fn read(
         crate::db::begin_with(pool, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await?;
     let rows = read_rows(&mut tx, owner_id, None, now).await?;
     tx.commit().await?;
-    Ok(rows
-        .into_iter()
-        .map(|row| row.project(now, limits))
-        .collect())
+    Ok(rows.iter().map(|row| row.project(now, limits)).collect())
 }
 
 /// Один снимок происхождения для обеих форм показа. Список пар уже отобран

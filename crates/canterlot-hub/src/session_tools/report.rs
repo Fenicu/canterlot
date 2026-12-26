@@ -1,12 +1,12 @@
-//! `limits.report`: провайдеры, которые PWA показывает владельцу (`limits::shown`: харнесс
-//! есть в каталоге хотя бы одной его машины), с окнами, процентом расхода, временем сброса
-//! и свежестью наблюдения. Ответ только читает снимки.
+//! `limits.report`: те же пары и показания Go, что в снимке списка PWA.
+//! Ответ только читает снимки.
 
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{Caller, ToolContext, ToolError, parse_arguments};
+use crate::go_sources::{GoPollFailureView, GoSubscriptionReading, GoWindowStatusView};
 
 /// Наблюдение старше этого срока считается несвежим: воркер всё равно показывает его,
 /// но владелец видит возраст данных.
@@ -142,12 +142,68 @@ fn row_label(row: &crate::limits::ProviderLimits, several_accounts: bool) -> Str
     }
 }
 
+fn subscription_line(reading: &GoSubscriptionReading) -> String {
+    use GoPollFailureView::*;
+
+    let mut parts = Vec::new();
+    for (name, window) in [
+        ("five-hour", &reading.five_hour),
+        ("weekly", &reading.weekly),
+        ("monthly", &reading.monthly),
+    ] {
+        parts.push(match window {
+            Some(window) => {
+                let historical = if window.historical {
+                    " (historical)"
+                } else {
+                    ""
+                };
+                let restriction = if window.status == GoWindowStatusView::RateLimited {
+                    ", rate limited"
+                } else {
+                    ""
+                };
+                format!(
+                    "{name} window {}% remaining{historical}, reset at {}{restriction}",
+                    window.remaining_percent, window.resets_at
+                )
+            }
+            None => format!("{name} window: no reading"),
+        });
+    }
+    if let Some(at) = &reading.observed_at {
+        parts.push(format!("observed at {at}"));
+    }
+    if !reading.source_available {
+        parts.push("source unavailable".to_owned());
+    }
+    if let Some((failure, at)) = reading.last_failure.zip(reading.last_failure_at.as_deref()) {
+        let reason = match failure {
+            NoKey => "no key",
+            Unauthorized => "unauthorized",
+            AccessNotConfirmed => "access not confirmed",
+            RateLimited => "rate limited",
+            Unavailable => "unavailable",
+            InvalidResponse => "invalid response",
+            BindingConflict => "binding conflict",
+        };
+        parts.push(format!("refresh failed at {at} ({reason})"));
+    }
+    if reading.last_good_retained {
+        parts.push("last good reading retained".to_owned());
+    }
+    format!("Go · {}: {}.", reading.account, parts.join("; "))
+}
+
 fn line(
     row: &crate::limits::ProviderLimits,
     several_accounts: bool,
     now: chrono::DateTime<Utc>,
     stale_after: std::time::Duration,
 ) -> String {
+    if let Some(reading) = &row.subscription {
+        return subscription_line(reading);
+    }
     let mut parts = Vec::new();
     for (name, state) in [
         ("five-hour", row.five_hour.as_ref()),
@@ -257,9 +313,16 @@ pub async fn report(
 ) -> Result<Value, ToolError> {
     let args: Args = parse_arguments("canterlot_limits", arguments)?;
     let mut tx = crate::snapshot::begin(&context.pool).await?;
-    // То же правило видимости, что у полосы и экрана лимитов в PWA, включая
-    // сокрытие пустой строки Pi (`limits::shown`).
-    let mut rows = crate::limits::shown(&mut tx, caller.owner_id).await?;
+    let now = Utc::now();
+    let mut rows = crate::limits::shown_with_readings(
+        &mut tx,
+        caller.owner_id,
+        None,
+        None,
+        now,
+        &context.limits,
+    )
+    .await?;
     tx.commit().await?;
     let stale_after = context.limits.stale_after;
     rows.sort_by(|a, b| {
@@ -286,11 +349,10 @@ pub async fn report(
             .map(|(provider, _)| provider.to_owned())
             .collect()
     };
-    let now = Utc::now();
     let providers: Vec<Value> = rows
         .iter()
         .map(|row| {
-            json!({
+            let mut provider = json!({
                 "provider": row.provider,
                 "account": row.account,
                 "windows": [
@@ -302,7 +364,11 @@ pub async fn report(
                 "five_hour_absent": row.five_hour_absent,
                 "weekly_reserve_active": row.weekly_reserve_active,
                 "status": row.status.as_ref().map(crate::provider_status::ProviderStatusView::from),
-            })
+            });
+            if let Some(reading) = &row.subscription {
+                provider["subscription"] = json!(reading);
+            }
+            provider
         })
         .collect();
     tracing::info!(
