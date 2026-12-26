@@ -24,11 +24,15 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::for_harness("pi")
+    }
+
+    fn for_harness(harness: &str) -> Self {
         use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
 
         let (dir, mut supervisor, effects) = test_supervisor();
         let data = dir.path().join("data");
-        let home = dir.path().join("pi-home");
+        let home = dir.path().join("prepared-home");
         for path in [&data, &home] {
             std::fs::DirBuilder::new().mode(0o700).create(path).unwrap();
         }
@@ -40,7 +44,7 @@ impl Fixture {
         let source = profiles
             .create(
                 "usage-test",
-                &["pi".into()],
+                &[harness.into()],
                 true,
                 true,
                 b"synthetic-poll-secret",
@@ -58,8 +62,8 @@ impl Fixture {
             go_profiles: BTreeMap::from([(
                 "prepared-test".into(),
                 NativeGoProfileConfig {
-                    pi_home: Some(home),
-                    opencode_home: None,
+                    pi_home: (harness == "pi").then(|| home.clone()),
+                    opencode_home: (harness == "opencode").then_some(home),
                     revision: Uuid::now_v7().to_string(),
                     usage_source: source.account.clone(),
                 },
@@ -116,6 +120,79 @@ impl Fixture {
             execution_generation: self.supervisor.spec.generation,
             kind: Some(kind),
         }
+    }
+
+    fn start_frame(&self) -> ipc::GoNativeStart {
+        use canterlot_proto::worker::v1::Instructions;
+
+        let start = StartExecution {
+            conversation_id: self.supervisor.spec.conversation_id.to_string(),
+            harness: self.binding.harness.clone(),
+            model: self.binding.model.clone(),
+            workdir: self._dir.path().to_str().unwrap().into(),
+            capabilities: vec!["compact_v1".into(), "send_now_v1".into()],
+            instructions: Some(Instructions {
+                mode: "clean".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        ipc::GoNativeStart {
+            binding: Some(self.binding.clone()),
+            start: Some(ipc::StartCli {
+                profile: start.harness.clone(),
+                model: start.model.clone(),
+                workdir: start.workdir.clone(),
+                instructions: start.instructions.clone(),
+                compact_v1: true,
+                send_now_v1: true,
+                ..Default::default()
+            }),
+            command: Some(self.command(Kind::GoNativeStart(GoNativeStart {
+                binding: Some(self.binding.clone()),
+                start: Some(start),
+            }))),
+        }
+    }
+
+    fn load_serialized_spec(&mut self) {
+        use crate::exec::{SupervisorSpecParams, supervisor_spec_toml_with_native_go};
+        use std::os::unix::fs::PermissionsExt;
+
+        let spec = &self.supervisor.spec;
+        let native = spec.native_go.as_ref().unwrap();
+        let data_dir = self._dir.path().join("data");
+        let text = supervisor_spec_toml_with_native_go(
+            &SupervisorSpecParams {
+                execution_id: spec.execution_id,
+                generation: spec.generation,
+                conversation_id: spec.conversation_id,
+                agent_nice: 0,
+                timers: &spec.timers,
+                data_dir: &data_dir,
+                runtime_dir: None,
+                claude_code: None,
+                codex: None,
+                pi: Some(Default::default()),
+                opencode: Some(Default::default()),
+                delegate_mcp_servers: &[],
+                usage_only_go_sources: &BTreeSet::new(),
+            },
+            native,
+        )
+        .unwrap();
+        let exec_dir = &self.supervisor.exec_dir;
+        std::fs::write(exec_dir.join("spec.toml"), &text).unwrap();
+        let secret = exec_dir.join("secret");
+        std::fs::write(&secret, b"synthetic-ipc-secret").unwrap();
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let (parsed, secret) = crate::supervisor::load(exec_dir).unwrap();
+        let persisted: crate::supervisor::PersistedSpec = toml::from_str(&text).unwrap();
+        assert_eq!(persisted.execution_id, parsed.execution_id);
+        assert!(parsed.native_go.is_some());
+        self.supervisor.spec = parsed;
+        self.supervisor.secret = secret;
+        self.supervisor.lifecycle = Lifecycle::Starting;
     }
 
     fn input(&self, binding: &GoNativeExecutionBinding, switch: bool) -> ipc::GoNativeDeliver {
@@ -186,7 +263,7 @@ impl Fixture {
         );
         self.send(Down::Attach(ipc::Attach {
             protocol_version: IPC_PROTOCOL_VERSION,
-            secret: vec![],
+            secret: self.supervisor.secret.clone(),
             execution_id: self.supervisor.spec.execution_id.to_string(),
             generation: self.supervisor.spec.generation,
         }))
@@ -326,26 +403,7 @@ async fn g2_330_native_compaction_records_terminal_once_across_reconnect() {
 async fn g2_330_native_start_rejects_worktree_and_release_closed() {
     let mut f = Fixture::new();
     f.supervisor.lifecycle = Lifecycle::Starting;
-    let start = StartExecution {
-        conversation_id: f.supervisor.spec.conversation_id.to_string(),
-        harness: "pi".into(),
-        model: f.binding.model.clone(),
-        workdir: f._dir.path().to_str().unwrap().into(),
-        ..Default::default()
-    };
-    let frame = ipc::GoNativeStart {
-        binding: Some(f.binding.clone()),
-        start: Some(ipc::StartCli {
-            profile: start.harness.clone(),
-            model: start.model.clone(),
-            workdir: start.workdir.clone(),
-            ..Default::default()
-        }),
-        command: Some(f.command(Kind::GoNativeStart(GoNativeStart {
-            binding: Some(f.binding.clone()),
-            start: Some(start),
-        }))),
-    };
+    let frame = f.start_frame();
     assert!(native::valid_ipc_start(&frame));
     let mut worktree = frame.clone();
     worktree.start.as_mut().unwrap().source_workdir = "/srv/example".into();
@@ -370,7 +428,7 @@ async fn g2_330_native_attachment_accepts_only_the_execution_path() {
         unreachable!();
     };
     let attachment_id = Uuid::now_v7();
-    let sha256 = format!("{:x}", Sha256::digest(b"fixture"));
+    let sha256 = checksum("fixture");
     go.input.as_mut().unwrap().content.push(ContentBlock {
         block: Some(content_block::Block::Attachment(AttachmentRef {
             attachment_id: attachment_id.to_string(),
@@ -410,5 +468,114 @@ async fn g2_330_native_attachment_accepts_only_the_execution_path() {
     assert_eq!(f.ack(), "duplicate");
     f.supervisor.try_transmit().await.unwrap();
     assert_eq!(f.effects.lock().unwrap().transmit_calls.len(), 1);
+    assert_eq!(key_open_count(&f.key_watch), 0);
+}
+
+#[tokio::test]
+async fn g2_330_native_start_round_trips_spec_and_replays_only_identical_frame() {
+    use crate::adapter::Support;
+    for (harness, background_work) in [
+        ("pi", Support::Unsupported),
+        ("opencode", Support::Supported),
+    ] {
+        let mut f = Fixture::for_harness(harness);
+        f.load_serialized_spec();
+        f.supervisor.native_test_adapter =
+            Some((f.supervisor.adapter.take().unwrap(), background_work));
+        f.reconnect().await;
+        let frame = f.start_frame();
+
+        f.send(Down::StartCli(frame.start.clone().unwrap())).await;
+        assert_eq!(f.effects.lock().unwrap().start_calls, 0);
+        f.send(Down::GoNativeStart(frame.clone())).await;
+        let Some(up::Msg::CliStarted(started)) = f.replies.try_recv().unwrap().msg else {
+            panic!("expected successful native startup");
+        };
+        assert_eq!(f.effects.lock().unwrap().start_calls, 1);
+        assert!(f.replies.try_recv().is_err());
+
+        f.reconnect().await;
+        let mut conflict = frame.clone();
+        conflict.command.as_mut().unwrap().dispatch_attempt = 2;
+        f.send(Down::GoNativeStart(conflict)).await;
+        assert!(f.replies.try_recv().is_err());
+        f.send(Down::GoNativeStart(frame)).await;
+        assert_eq!(
+            f.replies.try_recv().unwrap().msg,
+            Some(up::Msg::CliStarted(started))
+        );
+        assert_eq!(f.effects.lock().unwrap().start_calls, 1);
+        assert_eq!(key_open_count(&f.key_watch), 0);
+    }
+}
+
+#[tokio::test]
+async fn g2_330_foreign_native_frame_cannot_poison_running_ordinary_execution() {
+    let mut f = Fixture::new();
+    f.supervisor.spec.native_go = None;
+    f.supervisor.start_attempted = true;
+    f.send(Down::GoNativeStart(f.start_frame())).await;
+    assert!(!f.supervisor.native_only());
+    let ordinary_compact = f.compact(&f.binding).compact.unwrap();
+    f.send(Down::Compact(ordinary_compact)).await;
+    assert_eq!(f.effects.lock().unwrap().compact_calls, 1);
+    assert_eq!(key_open_count(&f.key_watch), 0);
+}
+
+#[tokio::test]
+async fn g2_330_native_steer_once_across_reconnect_and_conflict() {
+    use canterlot_proto::worker::v1::{GoNativeSteer, SteerInput};
+
+    let mut f = Fixture::new();
+    f.set_running();
+    let turn = Uuid::now_v7();
+    f.supervisor.active_turn = Some(turn);
+    f.effects.lock().unwrap().steer_accept = true;
+    let command = f.command(Kind::GoNativeSteer(GoNativeSteer {
+        binding: Some(f.binding.clone()),
+        steer: Some(SteerInput {
+            conversation_id: f.supervisor.spec.conversation_id.to_string(),
+            input_id: Uuid::now_v7().to_string(),
+            expected_running_command_id: turn.to_string(),
+            content: vec![ContentBlock {
+                block: Some(content_block::Block::Text(TextBlock {
+                    text: "steer".into(),
+                })),
+            }],
+            ..Default::default()
+        }),
+    }));
+    let id = Uuid::parse_str(&command.command_id).unwrap();
+    let frame = ipc::GoNativeDeliver {
+        binding: Some(f.binding.clone()),
+        deliver: Some(ipc::Deliver {
+            command: Some(command),
+            files: vec![],
+        }),
+    };
+    f.send(Down::GoNativeDeliver(frame.clone())).await;
+    assert_eq!(f.ack(), "steer_accepted");
+
+    f.reconnect().await;
+    let mut conflict = frame.clone();
+    let Some(Kind::GoNativeSteer(go)) = &mut conflict
+        .deliver
+        .as_mut()
+        .unwrap()
+        .command
+        .as_mut()
+        .unwrap()
+        .kind
+    else {
+        unreachable!();
+    };
+    go.steer.as_mut().unwrap().content[0].block = Some(content_block::Block::Text(TextBlock {
+        text: "different payload".into(),
+    }));
+    f.send(Down::GoNativeDeliver(conflict)).await;
+    assert_eq!(f.ack(), "invalid");
+    f.send(Down::GoNativeDeliver(frame)).await;
+    assert_eq!(f.ack(), "steer_duplicate");
+    assert_eq!(f.effects.lock().unwrap().steer_calls, [id]);
     assert_eq!(key_open_count(&f.key_watch), 0);
 }

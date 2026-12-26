@@ -391,6 +391,8 @@ struct Supervisor {
     /// в него не принимаются даже при повреждённых или подсунутых конвертах.
     named_only: bool,
     native_go: native_go::NativeGo,
+    #[cfg(test)]
+    native_test_adapter: Option<(Box<dyn Adapter>, crate::adapter::Support)>,
     /// Единственный принятый запрос каталога исполнения, ждущий адаптера.
     pending_catalog: Option<PendingSessionCatalog>,
     /// Срок этого запроса: в бою всегда [`SESSION_CATALOG_TIMEOUT`].
@@ -732,6 +734,8 @@ pub(super) async fn run(exec_dir: PathBuf) -> Result<ExitCode, SupervisorError> 
         go_start_command: None,
         named_only: false,
         native_go: Default::default(),
+        #[cfg(test)]
+        native_test_adapter: None,
         pending_catalog: None,
         session_catalog_timeout: SESSION_CATALOG_TIMEOUT,
         // Продуктивная привязка контекста появится с доверенным launch
@@ -2973,6 +2977,13 @@ impl Supervisor {
             };
             adapter
         };
+        #[cfg(test)]
+        if self.native_only()
+            && let Some((replacement, background_work)) = self.native_test_adapter.take()
+        {
+            assert_eq!(adapter.capabilities().background_work, background_work);
+            adapter = replacement;
+        }
         adapter.set_cli_version_probe(timers.cli_version_probe);
         adapter.set_cli_version_cache(self.spec.version_cache.clone().or_else(|| {
             self.exec_dir
@@ -6232,6 +6243,8 @@ mod tests {
 
     #[derive(Default)]
     struct StubState {
+        start_calls: usize,
+        steer_calls: Vec<Uuid>,
         transmit_calls: Vec<Uuid>,
         agent_call_errors: Vec<(Uuid, String)>,
         ack_interrupt: bool,
@@ -6343,6 +6356,7 @@ mod tests {
             _spec: &StartSpec,
             _group: &dyn Containment,
         ) -> Result<crate::adapter::Started, crate::adapter::AdapterError> {
+            self.state.lock().unwrap().start_calls += 1;
             Ok(crate::adapter::Started {
                 native_conversation_id: "stub".into(),
                 cli_pid: 0,
@@ -6462,7 +6476,8 @@ mod tests {
         }
 
         async fn steer(&mut self, input: &Transmission) -> SteerOutcome {
-            let state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
+            state.steer_calls.push(input.command_id);
             if state.steer_accept {
                 SteerOutcome::Accepted(crate::adapter::Proof {
                     command_id: input.command_id,
@@ -6631,6 +6646,8 @@ mod tests {
             go_start_command: None,
             named_only: false,
             native_go: Default::default(),
+            #[cfg(test)]
+            native_test_adapter: None,
             pending_catalog: None,
             session_catalog_timeout: SESSION_CATALOG_TIMEOUT,
             late_fork: None,
