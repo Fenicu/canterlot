@@ -88,6 +88,16 @@ impl Scenario {
                 })
                 .collect(),
         };
+        self.apply_report(machine, previous, &report, seconds).await
+    }
+
+    async fn apply_report(
+        &self,
+        machine: Uuid,
+        previous: &[&str],
+        report: &GoDeclarations,
+        seconds: i64,
+    ) -> TestResult {
         let mut tx = crate::db::begin(&self.pool).await?;
         crate::conversations::lock_owner(&mut tx, self.owner).await?;
         let outcome = go_declarations::apply_report_declarations_in_tx(
@@ -97,11 +107,11 @@ impl Scenario {
             CONNECTION,
             RESTORE,
             true,
-            Some(&report),
+            Some(report),
             self.time(seconds),
         )
         .await?;
-        if sources.is_empty() {
+        if report.sources.is_empty() {
             assert!(matches!(outcome, DeclarationOutcome::Cleared));
         } else {
             assert!(matches!(outcome, DeclarationOutcome::Applied { .. }));
@@ -470,7 +480,12 @@ async fn open_code_chat(pool: &PgPool, conversation: Uuid) -> TestResult {
 
 async fn empty_scenario()
 -> Result<(Scenario, testkit::Seed), Box<dyn std::error::Error + Send + Sync>> {
-    let pool = testkit::db().await;
+    empty_scenario_in_pool(testkit::db().await).await
+}
+
+async fn empty_scenario_in_pool(
+    pool: PgPool,
+) -> Result<(Scenario, testkit::Seed), Box<dyn std::error::Error + Send + Sync>> {
     let seed = testkit::seed(&pool).await;
     let other = Uuid::now_v7();
     sqlx::query("insert into machines (id, owner_id, name) values ($1,$2,'synthetic-second')")

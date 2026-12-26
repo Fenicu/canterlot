@@ -1970,6 +1970,7 @@ async fn last_selected_profile_upgrade_seeds_trusted_current_source_and_rejects_
     for (account, restore, conflict) in [
         ("trusted", RESTORE, false),
         ("foreign-restore", Uuid::now_v7(), false),
+        ("stale-revision", RESTORE, false),
         ("conflict", RESTORE, true),
     ] {
         sqlx::query(
@@ -2009,6 +2010,11 @@ async fn last_selected_profile_upgrade_seeds_trusted_current_source_and_rejects_
             .await?;
         }
     }
+    sqlx::query(
+        "update go_account_revisions set revision=revision+1 where account='stale-revision'",
+    )
+    .execute(&pool)
+    .await?;
     sqlx::query(
         "update go_usage_poll_state p
             set (source_profile_id, source_binding_revision)=(s.profile_id,s.binding_revision)

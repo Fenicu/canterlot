@@ -515,3 +515,83 @@ async fn withdrawn_pre_upgrade_trial_uses_successful_snapshot_for_replacement() 
     s.report(s.other, &[], &[replacement], 5).await?;
     assert_trial_permissions_retired(&s, granted.revision, 6).await
 }
+
+#[sqlx::test(migrations = false)]
+async fn upgrade_keeps_selected_trial_with_non_ready_competitor(pool: PgPool) -> TestResult {
+    let through = |version| sqlx::migrate::Migrator {
+        migrations: crate::db::MIGRATOR
+            .iter()
+            .filter(|migration| migration.version <= version)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into(),
+        ..sqlx::migrate::Migrator::DEFAULT
+    };
+    through(213).run(&pool).await?;
+    let (s, _) = empty_scenario_in_pool(pool).await?;
+    s.report(s.primary, &[], &[ORIGINAL], 0).await?;
+    grant(&s, ACCOUNT, 0).await?;
+    let granted = s.save_rights(ACCOUNT, true, 2).await?;
+    let replacement = Source::fresh(ACCOUNT);
+    s.apply_report(
+        s.other,
+        &[],
+        &GoDeclarations {
+            schema_version: SCHEMA_VERSION,
+            sources: vec![GoSourceDeclaration {
+                account: ACCOUNT.into(),
+                profile_id: replacement.profile.to_string(),
+                binding_revision: replacement.revision.to_string(),
+                source_state: GoSourceState::Overpermissive as i32,
+            }],
+            launches: vec![],
+        },
+        3,
+    )
+    .await?;
+    through(225).run(&s.pool).await?;
+    let selected: (Uuid, Uuid, Uuid, Option<i64>) = sqlx::query_as(
+        "select source_machine_id, source_profile_id, source_binding_revision, last_success_attempt
+           from go_usage_poll_state where owner_id=$1 and provider='opencode' and account=$2",
+    )
+    .bind(s.owner)
+    .bind(ACCOUNT)
+    .fetch_one(&s.pool)
+    .await?;
+    assert_eq!(
+        selected,
+        (s.primary, ORIGINAL.profile, ORIGINAL.revision, None)
+    );
+    let mut conn = s.pool.acquire().await?;
+    assert!(
+        go_usage::load_latest_snapshot_in_tx(&mut conn, s.owner, ACCOUNT)
+            .await?
+            .is_none()
+    );
+    drop(conn);
+
+    through(226).run(&s.pool).await?;
+    let retained: Option<Uuid> = sqlx::query_scalar(
+        "select last_selected_profile_id from go_usage_poll_state
+          where owner_id=$1 and provider='opencode' and account=$2",
+    )
+    .bind(s.owner)
+    .bind(ACCOUNT)
+    .fetch_one(&s.pool)
+    .await?;
+    assert_eq!(card(&s, ACCOUNT, 4).await?.permissions, granted);
+    s.report(s.primary, &[ACCOUNT], &[], 5).await?;
+    s.report(s.other, &[ACCOUNT], &[replacement], 6).await?;
+
+    let current = card(&s, ACCOUNT, 7).await?.permissions;
+    let stale = s.save_rights(ACCOUNT, true, granted.revision).await;
+    let retained_p = retained == Some(ORIGINAL.profile);
+    let rights_closed = !current.auto_enabled && !current.delegates_allowed;
+    let stale_rejected = matches!(stale, Err(go_sources::GoSourcesError::RevisionConflict(revision))
+        if revision == current.revision && revision > granted.revision);
+    assert!(
+        retained_p && rights_closed && stale_rejected,
+        "upgrade lost selected trial: retained_p={retained_p}, rights_closed={rights_closed}, stale_rejected={stale_rejected}"
+    );
+    Ok(())
+}
