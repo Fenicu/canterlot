@@ -474,6 +474,8 @@ async fn paid_auto_claim_rechecks_proven_unsent_reissue() -> TestResult {
 
 #[tokio::test]
 async fn paid_auto_claim_preserves_possible_transmission_replay() -> TestResult {
+    use canterlot_proto::worker::v1::{JournalOpened, RunEnd, RunFinished, record_body::Body};
+
     let (s, c, input) = fixture(true, true).await?;
     assert_dispatch(&dispatch(&s, &input).await?, &s, &input);
     let row = command_row(&s.pool, input.command).await?;
@@ -515,15 +517,71 @@ async fn paid_auto_claim_preserves_possible_transmission_replay() -> TestResult 
         assignment_state(&s.pool, input.command).await?,
         Some(("uncertain".into(), None))
     );
-    apply_input_receipt(
-        &s.pool,
-        input.command,
+    assert_eq!(
+        apply_input_receipt(
+            &s.pool,
+            input.command,
+            1,
+            InputReceipt::Accepted,
+            Uuid::now_v7(),
+        )
+        .await?,
+        ApplyOutcome::Applied {
+            input_state: InputState::Accepted,
+        }
+    );
+    let accepted = state(&s, &input, true).await?;
+    assert_eq!(
+        (&*accepted.input_state, &*accepted.slot),
+        ("accepted", "running")
+    );
+    assert_eq!(accepted.slot_input, Some(input.id));
+
+    let env = Env {
+        choice: s.choice(s.other, c).await?,
+        pool: s.pool.clone(),
+        seed: Seed {
+            owner_id: s.owner,
+            machine_id: s.other,
+            conversation_id: input.conversation,
+        },
+    };
+    sqlx::query("insert into machine_credentials (machine_id, token_sha256) values ($1, $2)")
+        .bind(s.other)
+        .bind(env.seed.credential_digest())
+        .execute(&s.pool)
+        .await?;
+    // Платный ход завершает запись журнала воркера. Освобождения слота недостаточно.
+    let journal = Uuid::now_v7();
+    purge_test_journal(
+        &env,
+        journal,
         1,
-        InputReceipt::Accepted,
-        Uuid::now_v7(),
+        Body::JournalOpened(JournalOpened {
+            execution_id: input.execution.to_string(),
+            generation: replay
+                .row
+                .execution_generation
+                .expect("execution generation")
+                .try_into()?,
+            supervisor_protocol_version: 1,
+        }),
     )
     .await?;
-    apply_run_finished(&s.pool, input.execution, input.command, Uuid::now_v7()).await?;
+    purge_test_journal(
+        &env,
+        journal,
+        2,
+        Body::RunFinished(RunFinished {
+            execution_id: input.execution.to_string(),
+            input_command_id: input.command.to_string(),
+            duration_ms: 1000,
+            end: RunEnd::Completed as i32,
+            ..Default::default()
+        }),
+    )
+    .await?;
+    assert_eq!(state(&s, &input, true).await?.slot, "free");
     assert_eq!(
         assignment_state(&s.pool, input.command).await?,
         Some(("completed".into(), Some(1)))
