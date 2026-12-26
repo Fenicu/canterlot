@@ -586,6 +586,7 @@ pub(crate) struct Shared {
     /// Нативная возможность согласована текущим соединением с хабом отдельно.
     pub hub_go_native_execution: AtomicBool,
     native_dispatch: Mutex<Option<NativeDispatch>>,
+    native_probe_routes: Mutex<HashMap<Uuid, manager::native_probe::ProbeRoute>>,
     #[cfg(test)]
     native_receipt_barrier: Mutex<Option<NativePreparationBarrier>>,
     #[cfg(feature = "test-seams")]
@@ -1803,6 +1804,7 @@ impl ExecutionManager {
                 hub_go_native_execution: AtomicBool::new(false),
                 native_config: OnceCell::new(),
                 native_dispatch: Mutex::default(),
+                native_probe_routes: Mutex::default(),
                 #[cfg(test)]
                 native_receipt_barrier: Mutex::default(),
                 #[cfg(feature = "test-seams")]

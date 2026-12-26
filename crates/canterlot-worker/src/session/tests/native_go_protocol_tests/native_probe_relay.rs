@@ -75,16 +75,35 @@ async fn negotiated_probe_round_trips_through_current_worker_links() {
         status: GoNativeInputReadinessStatus::ProbeReady as i32,
         offer_id: id(0x79),
     };
-    write_message(
-        &mut peer,
-        &SupervisorToControl {
-            msg: Some(supervisor_to_control::Msg::GoNativeInputReadinessReply(
-                reply.clone(),
-            )),
+    for frame in [
+        GoNativeInputReadinessReply {
+            correlation: None,
+            ..reply.clone()
         },
-    )
-    .await
-    .unwrap();
+        GoNativeInputReadinessReply {
+            status: GoNativeInputReadinessStatus::DeliveryBusy as i32,
+            ..reply.clone()
+        },
+        GoNativeInputReadinessReply {
+            correlation: Some(GoNativeInputProbe {
+                execution_generation: probe.execution_generation + 1,
+                ..probe.clone()
+            }),
+            ..reply.clone()
+        },
+        reply.clone(),
+    ] {
+        write_message(
+            &mut peer,
+            &SupervisorToControl {
+                msg: Some(supervisor_to_control::Msg::GoNativeInputReadinessReply(
+                    frame,
+                )),
+            },
+        )
+        .await
+        .unwrap();
+    }
     let observed = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if let support::Observed::Control(message) = hub.event().await
@@ -106,4 +125,61 @@ async fn negotiated_probe_round_trips_through_current_worker_links() {
             .unwrap()
             .is_none()
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn readiness_probe_requires_both_capabilities_on_accepted_control() {
+    for accepted in [CAP, READY] {
+        let (mut hub, store) = support::ProtocolHub::start(support::Behavior {
+            generation: Uuid::parse_str(&id(0x14)).unwrap(),
+            capabilities: vec![accepted.into(), CAPABILITY_DATA_INCARNATION_V1.into()],
+            ..Default::default()
+        })
+        .await;
+        let _profile = configure_native(&mut hub.config);
+        let (socket, mut peer) = tokio::net::UnixStream::pair().unwrap();
+        socket.writable().await.unwrap();
+        let start = native_command();
+        let probe = GoNativeInputProbe {
+            request_id: id(0x77),
+            command_id: id(0x78),
+            dispatch_attempt: ATTEMPT,
+            execution_id: start.execution_id.clone(),
+            execution_generation: start.execution_generation,
+        };
+        let mut worker = Worker::new(hub.config.clone(), store)
+            .with_release_gates(ReleaseGates::tests_with_go_native_execution());
+        worker.install_test_actor = Some(Box::new(move |manager| {
+            crate::exec::install_probe_test_actor(
+                manager,
+                start,
+                socket,
+                vec![CAP.into(), READY.into()],
+            );
+        }));
+        let mut state = worker.state();
+        let (stop, shutdown) = watch::channel(false);
+        let join = tokio::spawn(worker.run(shutdown));
+        wait_live(&mut state).await;
+        let hello = next_hello(&mut hub).await;
+        assert!(hello.optional_capabilities.iter().any(|cap| cap == READY));
+        hub.send(ControlDown {
+            msg: Some(control_down::Msg::GoNativeInputProbe(probe)),
+        })
+        .await;
+        let command = native_command();
+        let command_id = command.command_id.clone();
+        hub.send(ControlDown {
+            msg: Some(control_down::Msg::Command(command)),
+        })
+        .await;
+        assert!(!rejection(&mut hub, &command_id, ATTEMPT).await.0);
+        stop.send_replace(true);
+        join.await.unwrap().unwrap();
+        assert!(
+            read_message::<ControlToSupervisor, _>(&mut peer)
+                .await
+                .is_err()
+        );
+    }
 }
