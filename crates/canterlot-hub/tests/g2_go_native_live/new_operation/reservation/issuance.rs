@@ -1,3 +1,6 @@
+#[path = "issuance/journal.rs"]
+mod journal;
+
 #[path = "issuance/current_workload.rs"]
 mod current_workload;
 
