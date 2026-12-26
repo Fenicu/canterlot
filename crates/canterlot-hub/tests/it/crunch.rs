@@ -3742,6 +3742,7 @@ mod limit_accounts;
 // Конец паузы Pi + Kimi берётся из сохранённых показаний подписки.
 #[path = "crunch/kimi_reset.rs"]
 mod kimi_reset;
+mod pi_manual_refusal;
 
 // Модель вне подписки харнесса не держится лимитом этой подписки.
 #[path = "crunch/exemption.rs"]

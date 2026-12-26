@@ -1,0 +1,503 @@
+//! Отказ Pi без подтверждённого срока требует ручного продолжения.
+
+use super::*;
+use canterlot_hub::{
+    ingest::{IngestOutcome, JournalKind},
+    model::ExecutionState,
+    outbox,
+};
+use canterlot_proto::worker::v1::{
+    JournalOpened, JournalRecord, JournalRecords, RecordBody, RunEnd, RunFinished,
+};
+
+const KIMI: &str = "kimi-coding/k3";
+const GO: &str = "opencode-go/deepseek-v4.1-flash";
+
+struct Pi {
+    seed: testkit::Seed,
+    execution: executions::StartedExecution,
+    pool: PgPool,
+    config: LimitsConfig,
+}
+
+#[derive(Debug)]
+struct RefusalState {
+    queue: (Vec<PauseReason>, Vec<HoldReason>, RunSlot),
+    resume: bool,
+    pending_wakes: Vec<Job>,
+    wake_inputs: Vec<String>,
+}
+
+impl RefusalState {
+    fn manual_only(&self) -> bool {
+        self.queue.0.iter().any(|pause| {
+            matches!(
+                pause,
+                PauseReason::LimitReached {
+                    resets_at: None,
+                    ..
+                }
+            )
+        }) && !self.resume
+            && self.pending_wakes.is_empty()
+            && self.wake_inputs.is_empty()
+    }
+}
+
+impl Pi {
+    async fn new(pool: PgPool, model: &str, crunch: bool) -> Self {
+        let seed = testkit::seed(&pool).await;
+        sqlx::query("update machines set availability='available' where id=$1")
+            .bind(seed.machine_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let models = json!([
+            {"id": KIMI, "title": "Synthetic Kimi", "efforts": ["low"]},
+            {"id": GO, "title": "Synthetic Go", "efforts": ["low"]}
+        ]);
+        // Каталог OpenCode и запуск Pi используют общую метку, но разные входы.
+        sqlx::query(
+            "insert into machine_harnesses(machine_id,harness,provider,title,account,models)
+             values($1,'pi','pi','Synthetic Pi','owner',$2),
+                   ($1,'opencode','opencode','Synthetic OpenCode','owner',$3)",
+        )
+        .bind(seed.machine_id)
+        .bind(&models)
+        .bind(json!([{"id": GO, "title": "Synthetic Go", "efforts": ["low"]}]))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "update conversations set harness='pi',model=$2,effort='low',crunch_enabled=$3
+              where id=$1",
+        )
+        .bind(seed.conversation_id)
+        .bind(model)
+        .bind(crunch)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let execution =
+            executions::start(&pool, seed.owner_id, seed.conversation_id, Uuid::now_v7())
+                .await
+                .unwrap();
+        for state in [ExecutionState::Starting, ExecutionState::Running] {
+            executions::set_state(&pool, execution.execution_id, state, None, Uuid::now_v7())
+                .await
+                .unwrap();
+        }
+        sqlx::query("update queue_state set hold_reasons='[]' where conversation_id=$1")
+            .bind(seed.conversation_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        Self {
+            seed,
+            execution,
+            pool,
+            config: LimitsConfig::default(),
+        }
+    }
+
+    fn id(&self) -> Uuid {
+        self.seed.conversation_id
+    }
+
+    async fn submit(&self, key: &str, now: DateTime<Utc>) -> Uuid {
+        submit_input(
+            &self.pool,
+            SubmitInput {
+                owner_id: self.seed.owner_id,
+                conversation_id: self.id(),
+                idempotency_key: key.into(),
+                content: text("synthetic owner input"),
+                received_at: now,
+                correlation_id: Uuid::now_v7(),
+                origin: None,
+            },
+        )
+        .await
+        .unwrap()
+        .input_id
+    }
+
+    async fn dispatch(&self) -> DispatchOutcome {
+        let mut gate = gate();
+        gate.session_capabilities.push("instructions_v1".into());
+        dispatch_next(&self.pool, self.id(), gate, Uuid::now_v7())
+            .await
+            .unwrap()
+    }
+
+    async fn claim(&self, outcome: DispatchOutcome, expected_input: Uuid) -> (Uuid, i32) {
+        let DispatchOutcome::Dispatched {
+            input_id,
+            command_id,
+            attempt,
+            ..
+        } = outcome
+        else {
+            panic!("expected assigned Input {expected_input}, got {outcome:?}");
+        };
+        assert_eq!(input_id, expected_input);
+        let row: outbox::CommandRow = sqlx::query_as(
+            "select id,machine_id,conversation_id,execution_id,execution_generation,
+                    kind,payload,dispatch_attempt from commands where id=$1",
+        )
+        .bind(command_id)
+        .fetch_one(&self.pool)
+        .await
+        .unwrap();
+        assert_eq!(row.kind, "deliver_input");
+        assert!(
+            outbox::claim_for_send(&self.pool, &row)
+                .await
+                .unwrap()
+                .expect("synthetic Input is claimable")
+                .newly_claimed
+        );
+        (command_id, attempt)
+    }
+
+    async fn refuse(&self, command: Uuid, attempt: i32, window: Window, now: DateTime<Utc>) {
+        let execution_id = self.execution.execution_id.to_string();
+        let ms = now.timestamp_millis();
+        let records = [
+            Body::JournalOpened(JournalOpened {
+                execution_id: execution_id.clone(),
+                generation: self.execution.generation as u64,
+                supervisor_protocol_version: 1,
+            }),
+            Body::InputAccepted(canterlot_proto::worker::v1::InputAccepted {
+                command_id: command.to_string(),
+                dispatch_attempt: u32::try_from(attempt).unwrap(),
+                machine_time_ms: ms as u64,
+                fork_cut: None,
+            }),
+            Body::LimitReached(LimitReached {
+                execution_id: execution_id.clone(),
+                provider: "pi".into(),
+                window: proto_window(window),
+                input_command_id: command.to_string(),
+                account: "owner".into(),
+                model: String::new(),
+                resets_at_ms: 0,
+            }),
+            Body::RunFinished(RunFinished {
+                execution_id,
+                input_command_id: command.to_string(),
+                machine_time_ms: (ms + 1000) as u64,
+                duration_ms: 1000,
+                end: RunEnd::Failed as i32,
+                error_category: "rate_limit".into(),
+                ..Default::default()
+            }),
+        ];
+        let result = Ingest::new(self.pool.clone())
+            .with_limits(self.config.clone())
+            .apply_batch(
+                self.seed.machine_id,
+                &self.seed.credential_digest(),
+                JournalKind::Sj,
+                &JournalRecords {
+                    journal_id: Uuid::now_v7().to_string(),
+                    records: records
+                        .into_iter()
+                        .zip(1..)
+                        .map(|(body, seq)| JournalRecord {
+                            seq,
+                            body: Some(RecordBody { body: Some(body) }),
+                        })
+                        .collect(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(result, IngestOutcome::Committed { up_to_seq: 4 });
+        assert_eq!(
+            events_of(&self.pool, self.id(), "limit_reached")
+                .await
+                .len(),
+            1
+        );
+    }
+
+    async fn observe(
+        &self,
+        provider: &str,
+        window: Window,
+        used: u16,
+        reset: DateTime<Utc>,
+        at: DateTime<Utc>,
+    ) {
+        let mut tx = self.pool.begin().await.unwrap();
+        limits::record_observation_in_tx(
+            &mut tx,
+            self.seed.owner_id,
+            &Observation {
+                provider: provider.into(),
+                account: "owner".into(),
+                window,
+                used_permille: used,
+                resets_at: Some(reset),
+                observed_at: at,
+                source: ObservationSource::Poll,
+                data_confidence: DataConfidence::Exact,
+                machine_id: self.seed.machine_id,
+                execution_id: None,
+            },
+            at,
+            &self.config,
+            Uuid::now_v7(),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    async fn state(&self) -> RefusalState {
+        RefusalState {
+            queue: queue(&self.pool, self.id()).await,
+            resume: resume_pending(&self.pool, self.id()).await,
+            pending_wakes: pending(&self.pool, "wake").await,
+            wake_inputs: wake_texts(&self.pool, self.id()).await,
+        }
+    }
+
+    async fn tick(&self, now: DateTime<Utc>) -> TickReport {
+        let (dispatcher, _triggers) = Dispatcher::channel();
+        Scheduler::new(self.pool.clone(), dispatcher, Default::default())
+            .with_limits(Registry::new(timers()), self.config.clone())
+            .tick(now)
+            .await
+            .unwrap()
+    }
+
+    async fn arm(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<crunch::ResumeAtResetOutcome, crunch::CrunchError> {
+        crunch::resume_at_reset(
+            &self.pool,
+            self.seed.owner_id,
+            self.id(),
+            "one-shot",
+            &self.config,
+            now,
+            Uuid::now_v7(),
+        )
+        .await
+    }
+
+    async fn change_model(&self, model: &str) {
+        conversations::change_settings(
+            &self.pool,
+            self.seed.owner_id,
+            self.id(),
+            model,
+            SettingsPatch {
+                model: Some(model.into()),
+                effort: None,
+                permission_mode: None,
+                instruction_profile: None,
+            },
+            Uuid::now_v7(),
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn continue_and_claim(&self, input: Uuid) {
+        control::continue_queue(
+            &self.pool,
+            self.seed.owner_id,
+            self.id(),
+            "owner-continue",
+            Uuid::now_v7(),
+        )
+        .await
+        .unwrap();
+        self.claim(self.dispatch().await, input).await;
+    }
+}
+
+#[tokio::test]
+async fn unmatched_kimi_deadline_stays_manual_after_poll_and_due_wake() {
+    let pi = Pi::new(canterlot_hub::testkit::db().await, KIMI, true).await;
+    let now = start();
+    let input = pi.submit("first", now).await;
+    let (command, attempt) = pi.claim(pi.dispatch().await, input).await;
+    let prior = pi.state().await;
+    assert!(prior.queue.0.is_empty() && prior.pending_wakes.is_empty());
+    pi.refuse(command, attempt, Window::FiveHour, now).await;
+    let refused = pi.state().await;
+    let due = now + secs(1900);
+    pi.observe(
+        "kimi",
+        Window::FiveHour,
+        120,
+        due + secs(18000),
+        due - secs(10),
+    )
+    .await;
+    let measured = pi.state().await;
+    let tick = pi.tick(due).await;
+    let final_state = pi.state().await;
+    assert!(
+        refused.manual_only() && measured.manual_only() && final_state.manual_only(),
+        "unknown Kimi deadline must stay manual; prior={prior:?}; refusal={refused:?};          later measurement={measured:?}; tick={tick:?}; final={final_state:?}"
+    );
+    let next = pi.submit("next", due).await;
+    assert!(matches!(pi.dispatch().await, DispatchOutcome::Blocked(_)));
+    pi.continue_and_claim(next).await;
+}
+
+#[tokio::test]
+async fn unmatched_kimi_deadline_rejects_one_shot_after_poll() {
+    let pi = Pi::new(canterlot_hub::testkit::db().await, KIMI, false).await;
+    let now = start();
+    let input = pi.submit("first", now).await;
+    let (command, attempt) = pi.claim(pi.dispatch().await, input).await;
+    pi.refuse(command, attempt, Window::FiveHour, now).await;
+    let refused = pi.state().await;
+    pi.observe(
+        "kimi",
+        Window::FiveHour,
+        1000,
+        now + secs(3600),
+        now + secs(15),
+    )
+    .await;
+    let measured = pi.state().await;
+    let arm = pi.arm(now + secs(20)).await;
+    let final_state = pi.state().await;
+    assert!(
+        matches!(arm, Err(crunch::CrunchError::InvalidState)) && final_state.manual_only(),
+        "later measurement must not authorize one-shot; refusal={refused:?};          later measurement={measured:?}; arm={arm:?}; final={final_state:?}"
+    );
+}
+
+#[tokio::test]
+async fn same_label_opencode_deadline_cannot_time_independent_pi_go_refusal() {
+    let pi = Pi::new(canterlot_hub::testkit::db().await, GO, true).await;
+    let now = start();
+    let input = pi.submit("first", now).await;
+    let (command, attempt) = pi.claim(pi.dispatch().await, input).await;
+    let reset = now + secs(7200);
+    pi.observe("opencode", Window::Weekly, 1000, reset, now - secs(10))
+        .await;
+    let prior = pi.state().await;
+    pi.refuse(command, attempt, Window::Weekly, now).await;
+    let refused = pi.state().await;
+    assert!(
+        refused.manual_only(),
+        "independent Pi Go needs Continue despite matching OpenCode label;          foreign reset={reset}; prior={prior:?}; refusal={refused:?}"
+    );
+}
+
+async fn settings_keep_manual_stop(pool: PgPool, switch_back: bool) {
+    let pi = Pi::new(pool, KIMI, true).await;
+    let now = start();
+    let input = pi.submit("first", now).await;
+    let (command, attempt) = pi.claim(pi.dispatch().await, input).await;
+    pi.refuse(command, attempt, Window::FiveHour, now).await;
+    let queued = pi.submit("queued-behind-refusal", now).await;
+    let prior_dispatch = pi.dispatch().await;
+    assert!(
+        matches!(prior_dispatch, DispatchOutcome::Blocked(_)),
+        "{prior_dispatch:?}"
+    );
+    let refused = pi.state().await;
+    pi.observe(
+        "opencode",
+        Window::Weekly,
+        120,
+        now + secs(7200),
+        now + secs(10),
+    )
+    .await;
+    pi.observe(
+        "kimi",
+        Window::FiveHour,
+        120,
+        now + secs(7200),
+        now + secs(10),
+    )
+    .await;
+    pi.change_model(GO).await;
+    let switched = pi.state().await;
+    if switch_back {
+        pi.change_model(KIMI).await;
+    }
+    let before_dispatch = pi.state().await;
+    let outcome = pi.dispatch().await;
+    let claimed = if matches!(outcome, DispatchOutcome::Dispatched { .. }) {
+        Some(pi.claim(outcome.clone(), queued).await)
+    } else {
+        None
+    };
+    assert!(
+        matches!(outcome, DispatchOutcome::Blocked(_)) && before_dispatch.manual_only(),
+        "settings must preserve manual stop; switch_back={switch_back}; refusal={refused:?};          Go={switched:?}; before dispatch={before_dispatch:?};          dispatch={outcome:?}; claimed={claimed:?}"
+    );
+    pi.continue_and_claim(queued).await;
+}
+
+#[tokio::test]
+async fn kimi_to_go_cannot_dispatch_queued_input_before_continue() {
+    settings_keep_manual_stop(canterlot_hub::testkit::db().await, false).await;
+}
+
+#[tokio::test]
+async fn kimi_to_go_and_back_cannot_dispatch_queued_input_before_continue() {
+    settings_keep_manual_stop(canterlot_hub::testkit::db().await, true).await;
+}
+
+#[tokio::test]
+async fn confirmed_kimi_timing_still_wakes_on_unchanged_binding() {
+    let pi = Pi::new(canterlot_hub::testkit::db().await, KIMI, true).await;
+    let now = start();
+    let input = pi.submit("first", now).await;
+    let (command, attempt) = pi.claim(pi.dispatch().await, input).await;
+    let reset = now + secs(7200);
+    pi.observe("kimi", Window::FiveHour, 1000, reset, now - secs(10))
+        .await;
+    pi.refuse(command, attempt, Window::FiveHour, now).await;
+    let refused = pi.state().await;
+    assert!(refused.resume, "{refused:?}");
+    assert!(
+        matches!(refused.pending_wakes.as_slice(), [job] if job.run_at == reset + secs(20)),
+        "{refused:?}"
+    );
+    let due = reset + secs(40);
+    pi.observe(
+        "kimi",
+        Window::FiveHour,
+        120,
+        due + secs(18000),
+        due - secs(5),
+    )
+    .await;
+    let tick = pi.tick(due).await;
+    let final_state = pi.state().await;
+    assert_eq!(tick.fired, 1, "{tick:?}; {final_state:?}");
+    assert_eq!(final_state.wake_inputs, vec![pi.config.default_resume_text]);
+}
+
+#[tokio::test]
+async fn unpaused_kimi_to_go_dispatches_owner_input() {
+    let pi = Pi::new(canterlot_hub::testkit::db().await, KIMI, true).await;
+    let now = start();
+    pi.observe(
+        "opencode",
+        Window::Weekly,
+        120,
+        now + secs(7200),
+        now - secs(10),
+    )
+    .await;
+    let queued = pi.submit("unpaused", now).await;
+    pi.change_model(GO).await;
+    pi.claim(pi.dispatch().await, queued).await;
+}
