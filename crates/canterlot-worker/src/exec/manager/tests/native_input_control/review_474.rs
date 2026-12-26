@@ -4,7 +4,7 @@ use canterlot_proto::worker::{
     v1::{InputRejected, InputTransmissionStarted, JournalRecord, RecordBody},
 };
 
-fn actor_with_peer(
+pub(super) fn actor_with_peer(
     manager: &ExecutionManager,
     input: &Command,
     received: Vec<ReceivedInput>,
@@ -35,7 +35,7 @@ fn actor_with_peer(
     (actor, peer)
 }
 
-fn manager_for(root: &Path, thread: &StoreThread) -> ExecutionManager {
+pub(super) fn manager_for(root: &Path, thread: &StoreThread) -> ExecutionManager {
     let (relay, _rx) = mpsc::channel(1);
     ExecutionManager::new_with_runtime_dir(
         ExecutionConfig::default(),
