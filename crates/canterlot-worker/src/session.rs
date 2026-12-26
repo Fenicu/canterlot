@@ -3200,9 +3200,7 @@ impl Worker {
                 None if !bind_data => None,
                 _ => return Err(WorkerError::Protocol),
             };
-            if bind_data {
-                hello.truncated.clear();
-            }
+            hello.truncated.clear();
             hello.stream_kind = StreamKind::Data as i32;
             hello.machine_time_ms = crate::machine::now_ms();
             send(

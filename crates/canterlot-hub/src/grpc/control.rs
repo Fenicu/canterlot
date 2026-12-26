@@ -665,6 +665,13 @@ impl WorkerControl for HubGrpc {
                 return;
             }
             let mut accepted = reply?;
+            // Старый воркер копирует эту точку в Data и повторяет её при
+            // переподключении. Её учитывает только управляющий поток.
+            if !hello.truncated.is_empty() {
+                crate::ingest::note_truncated_journals(&state.pool, machine_id, &hello, &accepted.committed)
+                    .await
+                    .map_err(|error| Status::internal(error.to_string()))?;
+            }
             let Some(acceptance) = state.registry.accept_control(&lease, &accepted.capabilities) else {
                 return;
             };

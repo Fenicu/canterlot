@@ -1119,18 +1119,6 @@ impl HubGrpc {
             .collect::<Result<Vec<_>, Status>>()?;
         #[cfg(feature = "fault-injection")]
         self.faults.accepted(&committed);
-        // При связке Go обрезку уже обработал Control. Устаревший Data
-        // может закончить чтение курсоров после замены и не должен менять отметки.
-        let handles_truncation = hello.stream_kind != StreamKind::Data as i32
-            || !go_native_execution::offers_data_incarnation(&capabilities);
-        if handles_truncation
-            && !hello.truncated.is_empty()
-            && let Err(error) =
-                crate::ingest::note_truncated_journals(&self.pool, machine_id, hello, &committed)
-                    .await
-        {
-            return Err(Status::internal(error.to_string()));
-        }
         Ok(Accepted {
             capabilities,
             restore_generation: self.installation.restore_generation.to_string(),
