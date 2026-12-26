@@ -258,6 +258,7 @@ pub struct ProviderView {
     pub direct: Option<DirectPollView>,
     /// Показания видимой именованной подписки Go.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub subscription: Option<crate::go_sources::GoSubscriptionReading>,
 }
 impl From<limits::ProviderLimits> for ProviderView {
