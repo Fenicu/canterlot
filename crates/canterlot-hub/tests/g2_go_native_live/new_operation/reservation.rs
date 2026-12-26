@@ -1616,3 +1616,42 @@ async fn exclusion_request_decision_cannot_resume_model_work_on_native_execution
         assert_eq!(count, i64::from(!native));
     }
 }
+
+#[tokio::test]
+async fn authority_refuses_legacy_reservation_replay() {
+    let (f, mut binding) = named_fixture(testkit::db().await).await;
+    binding.pricing = pb::GoPricing::Free as i32;
+    let (conversation, execution) = target(&f, &binding).await;
+    let command = start_command(conversation, execution, &binding, "");
+    let operation = Uuid::now_v7();
+    let mut tx = f.pool.begin().await.unwrap();
+    let saved = reserve(&f, &mut tx, conversation, operation, &command)
+        .await
+        .expect("live native reserve");
+    let row: serde_json::Value = sqlx::query_scalar(
+        "delete from go_native_reservations where command_id=$1
+         returning to_jsonb(go_native_reservations)-'authority_actor'-'authority_origin'
+                   -'authority_selection'-'authority_grant_id'-'authority_initiator'",
+    )
+    .bind(saved.command_id)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into go_native_reservations
+         select * from jsonb_populate_record(null::go_native_reservations,$1)",
+    )
+    .bind(row)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let mut tx = f.pool.begin().await.unwrap();
+    assert!(
+        reserve(&f, &mut tx, conversation, operation, &command)
+            .await
+            .is_none(),
+        "a legacy receipt cannot establish explicit operation authority"
+    );
+}
