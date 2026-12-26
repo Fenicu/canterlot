@@ -239,7 +239,17 @@ async fn assignment_capture_controls_leave_unknown_sources_unattested() -> TestR
     let stale = fixture
         .assignment_command(&a, TurnBilling::Paid, true)
         .await?;
-    for turn in [&free, &ordinary] {
+    let native = fixture
+        .assignment_command(&a, TurnBilling::Paid, false)
+        .await?;
+    sqlx::query(
+        "update commands set kind='go_native_compact', delivery_state='native_reserved',
+                             dispatch_attempt=1 where id=$1",
+    )
+    .bind(native.turn_id)
+    .execute(&fixture.pool)
+    .await?;
+    for turn in [&free, &ordinary, &native] {
         fixture.register(turn, true).await?;
         assert_eq!(fixture.saved(turn).await?, Some((None, None, None)));
     }
@@ -326,6 +336,35 @@ async fn assignment_capture_upgrade_preserves_unknown_and_rejects_downgrade(
         fixture.register(&turn, true).await?,
         TurnRegistrationOutcome::Replayed(_)
     ));
+    let pin = fixture
+        .capture(&a)
+        .await?
+        .expect("A remains confirmed")
+        .source
+        .pin_id;
+    for (source_pin, through_pin) in [
+        (Some(pin), None),
+        (None, Some(pin)),
+        (Some(0), Some(pin)),
+        (Some(pin), Some(pin - 1)),
+    ] {
+        let error = sqlx::query(
+            "update quota_turn_assignments set confirmed_source_pin_id=$2, through_pin_id=$3
+              where turn_id=$1",
+        )
+        .bind(turn.turn_id)
+        .bind(source_pin)
+        .bind(through_pin)
+        .execute(&fixture.pool)
+        .await
+        .expect_err("incomplete or inverted pin pair");
+        assert!(matches!(
+            error,
+            sqlx::Error::Database(error)
+                if error.is_check_violation()
+                    && error.constraint() == Some("quota_turn_confirmed_source_complete")
+        ));
+    }
     assert_eq!(
         fixture.saved(&turn).await?,
         Some((Some(a.source.profile_id), None, None))

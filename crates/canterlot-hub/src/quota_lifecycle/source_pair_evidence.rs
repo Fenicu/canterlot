@@ -147,6 +147,10 @@ pub(crate) async fn assignment_evidence_in_tx(
 /// Симметрично проверяет прямое ребро на сохранённой границе назначения.
 /// Читает только свидетельство и поколение установки. Старый источник может
 /// уже исчезнуть. Для текущего кандидата требуется отдельное точное сопоставление.
+#[allow(
+    dead_code,
+    reason = "Проверка исторической нагрузки появится в следующем срезе"
+)]
 pub(crate) async fn separated_at_assignment_in_tx(
     conn: &mut PgConnection,
     assigned: AssignmentEvidence,

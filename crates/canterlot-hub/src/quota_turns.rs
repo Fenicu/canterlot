@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use crate::go_usage;
 use crate::quota_identity::QuotaPair;
+use crate::quota_lifecycle::source_pair_evidence::{AssignmentSource, assignment_evidence_in_tx};
 use crate::quota_lifecycle::{self, GO_SUBSCRIPTION};
 
 #[derive(Debug, thiserror::Error)]
@@ -570,7 +571,9 @@ pub(crate) async fn execution_is_named_turn_in_tx(
 
 /// Явная регистрация хода именованной паре. Повтор с тем же содержимым —
 /// идемпотентный replay, другое содержимое того же хода отклоняется: пара и
-/// тарификация неизменяемы с момента назначения.
+/// тарификация неизменяемы с момента назначения. Писатель именованного Go v1
+/// заранее берёт замок владельца и использует READ COMMITTED, чтобы чтение
+/// свидетельства увидело подтверждения, завершившиеся до взятия замка.
 pub async fn register_turn_assignment_in_tx(
     conn: &mut PgConnection,
     request: &TurnRegistration,
@@ -624,38 +627,24 @@ pub async fn register_turn_assignment_in_tx(
             Err(TurnAssignmentError::Conflict)
         };
     }
-    // Все обычные именованные писатели сходятся здесь после проверки выбора.
-    // Повтор выше никогда не дополняет пины текущим объявлением.
+    // Повтор никогда не дополняет свидетельство текущим объявлением.
+    let source = if request.billing == TurnBilling::Paid {
+        paid_completion_source_in_tx(conn, request).await?
+    } else {
+        None
+    };
+    let evidence = match &source {
+        Some(source) => assignment_evidence_in_tx(conn, source).await?,
+        None => None,
+    };
     let row = sqlx::query_as::<_, TurnRow>(
         "insert into quota_turn_assignments
            (turn_id, owner_id, conversation_id, harness, subscription, account,
             billing, state, registered_at, updated_at, completion_machine_id,
             completion_profile_id, completion_binding_revision, completion_account_revision,
-            completion_activation_epoch, completion_restore_generation)
-         select $1,$2,$3,$4,$5,$6,$7,'assigned',$8,$8,
-                source.machine_id,source.profile_id,source.binding_revision,source.account_revision,
-                source.activation_epoch,source.restore_generation
-           from (values (1)) as registration(dummy)
-           left join lateral (
-             select b.machine_id, b.profile_id, b.binding_revision, b.account_revision,
-                    l.activation_epoch, d.restore_generation
-               from go_command_bindings b
-               join commands c on c.id=b.command_id and c.machine_id=b.machine_id
-               join go_chat_bindings h on h.conversation_id=b.conversation_id and h.owner_id=$2
-               join machines m on m.id=b.machine_id and m.owner_id=$2
-               join quota_pair_lifecycle l on l.owner_id=$2 and l.provider=$5 and l.account=$6
-               join go_profile_sources d on d.machine_id=b.machine_id and d.account=b.account
-               join go_account_revisions r on r.machine_id=d.machine_id and r.account=d.account
-               join installation i on i.restore_generation=d.restore_generation
-              where b.command_id=$1 and b.conversation_id=$3 and c.conversation_id=$3
-                and c.kind='go_input' and b.kind='go_input' and b.pricing='paid' and $7='paid'
-                and b.harness=$4 and b.account=$6
-                and l.mode='named' and l.polling_machine_id=b.machine_id
-                and l.activation_epoch is not null and l.activation_established_at <= b.created_at
-                and d.source_state='ready' and d.profile_id=b.profile_id
-                and d.binding_revision=b.binding_revision and d.account_revision=b.account_revision
-                and r.revision=d.account_revision
-           ) source on true
+            completion_activation_epoch, completion_restore_generation,
+            confirmed_source_pin_id, through_pin_id)
+         values ($1,$2,$3,$4,$5,$6,$7,'assigned',$8,$8,$9,$10,$11,$12,$13,$14,$15,$16)
          returning *",
     )
     .bind(request.turn_id)
@@ -666,9 +655,73 @@ pub async fn register_turn_assignment_in_tx(
     .bind(&request.pair.account)
     .bind(request.billing.as_str())
     .bind(now)
+    .bind(source.as_ref().map(|s| s.machine_id))
+    .bind(source.as_ref().map(|s| s.profile_id))
+    .bind(source.as_ref().map(|s| s.binding_revision))
+    .bind(source.as_ref().map(|s| s.account_revision))
+    .bind(source.as_ref().map(|s| s.activation_epoch))
+    .bind(source.as_ref().map(|s| s.restore_generation))
+    .bind(evidence.map(|e| e.source.pin_id))
+    .bind(evidence.map(|e| e.through_pin_id))
     .fetch_one(&mut *conn)
     .await?;
     Ok(TurnRegistrationOutcome::Created(row.into_assignment()?))
+}
+
+/// Одна проверенная привязка для полей завершения и сопоставления с пином.
+async fn paid_completion_source_in_tx<'a>(
+    conn: &mut PgConnection,
+    request: &'a TurnRegistration,
+) -> Result<Option<AssignmentSource<'a>>, sqlx::Error> {
+    let source: Option<(Uuid, Uuid, Uuid, i64, Uuid, Uuid)> = sqlx::query_as(
+        "select b.machine_id, b.profile_id, b.binding_revision, b.account_revision,
+                 l.activation_epoch, d.restore_generation
+            from go_command_bindings b
+            join commands c on c.id=b.command_id and c.machine_id=b.machine_id
+            join go_chat_bindings h on h.conversation_id=b.conversation_id and h.owner_id=$2
+            join machines m on m.id=b.machine_id and m.owner_id=$2
+            join quota_pair_lifecycle l on l.owner_id=$2 and l.provider=$5 and l.account=$6
+            join go_profile_sources d on d.machine_id=b.machine_id and d.account=b.account
+            join go_account_revisions r on r.machine_id=d.machine_id and r.account=d.account
+            join installation i on i.restore_generation=d.restore_generation
+           where b.command_id=$1 and b.conversation_id=$3 and c.conversation_id=$3
+             and c.kind='go_input' and b.kind='go_input' and b.pricing='paid'
+             and b.harness=$4 and b.account=$6
+             and l.mode='named' and l.polling_machine_id=b.machine_id
+             and l.activation_epoch is not null and l.activation_established_at <= b.created_at
+             and d.source_state='ready' and d.profile_id=b.profile_id
+             and d.binding_revision=b.binding_revision and d.account_revision=b.account_revision
+             and r.revision=d.account_revision",
+    )
+    .bind(request.turn_id)
+    .bind(request.owner_id)
+    .bind(request.conversation_id)
+    .bind(&request.harness)
+    .bind(&request.pair.subscription)
+    .bind(&request.pair.account)
+    .fetch_optional(conn)
+    .await?;
+    Ok(source.map(
+        |(
+            machine_id,
+            profile_id,
+            binding_revision,
+            account_revision,
+            activation_epoch,
+            restore_generation,
+        )| {
+            AssignmentSource {
+                owner_id: request.owner_id,
+                account: &request.pair.account,
+                machine_id,
+                profile_id,
+                binding_revision,
+                account_revision,
+                activation_epoch,
+                restore_generation,
+            }
+        },
+    ))
 }
 
 /// Возможная передача воркеру началась. Повтор не создаёт вторую попытку, а

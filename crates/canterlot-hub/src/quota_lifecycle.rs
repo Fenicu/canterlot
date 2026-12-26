@@ -19,7 +19,6 @@ use crate::limits::Window;
 use crate::quota_identity::QuotaPair;
 use crate::session_tools::go_selection;
 
-#[allow(dead_code, reason = "Читатель назначений появится в следующем срезе")]
 pub(crate) mod source_pair_evidence;
 
 pub const GO_SUBSCRIPTION: &str = "opencode";
