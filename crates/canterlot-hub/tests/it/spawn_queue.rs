@@ -44,6 +44,8 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::support::locks::{assert_free, pid, waiting_behind};
+#[path = "spawn_queue/paid_auto_start_now.rs"]
+mod paid_auto_start_now;
 
 const CAPABILITIES: [&str; 3] = ["pilot_v1", "instructions_v1", "session_tools_v1"];
 
