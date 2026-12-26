@@ -3247,3 +3247,36 @@ fn untrusted_child_completion_without_turn_still_finalizes() {
         "{events:?}"
     );
 }
+
+#[test]
+fn codex548_pending_cannot_cross_turn_boundaries_or_override_success() {
+    let mut tr = Translator::new("main", "model");
+    for status in ["completed", "interrupted", "failed"] {
+        tr.begin_turn("one", command_id());
+        tr.feed(
+            "error",
+            &json!({"threadId":"main","turnId":"one","willRetry":false,
+          "error":{"codexErrorInfo":"contextWindowExceeded","message":"CANARY"}}),
+        );
+        let turn = if status == "failed" {
+            tr.begin_turn("two", command_id());
+            "two"
+        } else {
+            "one"
+        };
+        let out = tr.feed(
+            "turn/completed",
+            &json!({"threadId":"main","turn":{"status":status,"id":turn}}),
+        );
+        assert!(!format!("{out:?}").contains("CANARY"));
+        assert!(
+            !out.iter()
+                .any(|e| matches!(e, Translated::Event(AdapterEvent::ContextExhausted)))
+        );
+        assert!(
+            out.iter()
+                .any(|e| matches!(e,Translated::TurnCompleted{error,..}
+            if error.as_ref().map(|e|e.kind.as_str())==(status=="failed").then_some("other")))
+        );
+    }
+}

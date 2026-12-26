@@ -72,31 +72,63 @@ impl fmt::Debug for TurnErrorInfo {
     }
 }
 
-fn parse_turn_error(error: &Value) -> TurnErrorInfo {
-    let info = error.get("codexErrorInfo").unwrap_or(&Value::Null);
-    let (kind, http_status) = match info {
-        Value::String(tag) => (tag.clone(), None),
-        Value::Object(map) => {
-            let kind = map.keys().next().cloned().unwrap_or_default();
-            let http_status = map
-                .values()
-                .next()
-                .and_then(|v| v.get("httpStatusCode"))
-                .and_then(Value::as_u64)
-                .and_then(|n| u16::try_from(n).ok());
-            (kind, http_status)
+impl TurnErrorInfo {
+    pub(super) fn code(&self) -> &str {
+        if self.kind == "other" && self.message == "model_not_found" {
+            "modelNotFound"
+        } else {
+            &self.kind
         }
-        _ => (String::new(), None),
-    };
-    TurnErrorInfo {
-        kind,
-        http_status,
-        message: error
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
     }
+
+    fn unknown() -> Self {
+        Self {
+            kind: "other".into(),
+            http_status: None,
+            message: String::new(),
+        }
+    }
+}
+
+// Неизвестный тег или испорченный статус противоречит запасной причине.
+// Только отсутствие сведений и явный other допускают подстановку.
+fn parse_turn_error(error: &Value) -> Option<TurnErrorInfo> {
+    let info = error
+        .as_object()?
+        .get("codexErrorInfo")
+        .unwrap_or(&Value::Null);
+    let (kind, http_status) = match info {
+        Value::Null => ("other", None),
+        Value::String(tag) => (tag.as_str(), None),
+        Value::Object(map) if map.len() == 1 => {
+            let (tag, data) = map.iter().next()?;
+            let status = match data.as_object()?.get("httpStatusCode") {
+                None | Some(Value::Null) => None,
+                Some(n) => Some(u16::try_from(n.as_u64()?).ok()?),
+            };
+            (tag.as_str(), status)
+        }
+        _ => return None,
+    };
+    let diagnosis = canterlot_proto::codex_failure::Diagnosis::new(kind, http_status)?;
+    let mut result = TurnErrorInfo {
+        kind: diagnosis.code.into(),
+        http_status,
+        message: String::new(),
+    };
+    // Старый CLI вкладывал в message JSON. Сохраняем только известный код.
+    if kind == "other"
+        && let Some(message) = error.get("message").and_then(Value::as_str)
+        && (message == "model_not_found"
+            || serde_json::from_str::<Value>(message)
+                .ok()
+                .is_some_and(|v| {
+                    v.pointer("/error/code").and_then(Value::as_str) == Some("model_not_found")
+                }))
+    {
+        result.message = "model_not_found".into();
+    }
+    Some(result)
 }
 
 /// Шаг живого расхода контекста между записями `ContextProgress`.
@@ -267,6 +299,7 @@ pub struct Translator {
     /// Сжатие главного потока началось и ещё не закрыто своим `item/completed`.
     open_compaction: bool,
     /// Категория финальной ошибки хода: hub решает по ней, продолжать ли сам.
+    pending_error: Option<TurnErrorInfo>,
     error_category: Option<&'static str>,
 }
 
@@ -328,6 +361,7 @@ impl Translator {
             late_usage_noted: false,
             last_compaction_item: None,
             open_compaction: false,
+            pending_error: None,
             error_category: None,
         }
     }
@@ -339,6 +373,8 @@ impl Translator {
 
     // Задача 3 зовёт после ответа turn/start.
     pub fn begin_turn(&mut self, turn_id: &str, command_id: Uuid) {
+        self.pending_error = None;
+        self.error_category = None;
         self.active_turn = Some((turn_id.to_owned(), command_id));
         self.usage.clear();
         self.last_context_tokens = 0;
@@ -378,6 +414,7 @@ impl Translator {
 
     // RunFinished с расходом и контекстом; зовут на TurnCompleted главного хода.
     pub fn finish_turn(&mut self, end: RunEnd) -> AdapterEvent {
+        self.pending_error = None;
         let command_id = self
             .active_turn
             .take()
@@ -417,6 +454,9 @@ impl Translator {
     }
 
     pub fn feed(&mut self, method: &str, params: &Value) -> Vec<Translated> {
+        if method == "error" {
+            return self.on_error(params);
+        }
         if let Some(held) = self.hold_orphan(method, params) {
             return held;
         }
@@ -518,7 +558,6 @@ impl Translator {
                 params.get("rateLimits").cloned().unwrap_or(Value::Null),
             )],
             "mcpServer/startupStatus/updated" => vec![Translated::Ignored],
-            "error" => self.on_error(params),
             "warning" => self.on_warning(params),
             "configWarning" => vec![self.optional("codex_config_warning")],
             "deprecationNotice" => vec![self.optional("codex_deprecation")],
@@ -709,10 +748,20 @@ impl Translator {
         self.open
             .retain(|_, block| block.command_id != active_command);
         let status = parse_turn_status(turn.get("status").and_then(Value::as_str).unwrap_or(""));
-        let error = turn
-            .get("error")
-            .filter(|e| !e.is_null())
-            .map(parse_turn_error);
+        let pending = self.pending_error.take();
+        let error = if status == TurnStatus::Failed {
+            let final_error = match turn.get("error") {
+                None | Some(Value::Null) => Some(TurnErrorInfo::unknown()),
+                Some(value) => parse_turn_error(value),
+            };
+            Some(match final_error {
+                Some(e) if e.code() == "other" => pending.unwrap_or(e),
+                Some(e) => e,
+                None => TurnErrorInfo::unknown(),
+            })
+        } else {
+            None
+        };
         let context_exhausted = error
             .as_ref()
             .is_some_and(|e| e.kind == "contextWindowExceeded");
@@ -2231,13 +2280,21 @@ impl Translator {
     }
 
     fn on_error(&mut self, params: &Value) -> Vec<Translated> {
-        let will_retry = params
-            .get("willRetry")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if !will_retry {
-            // Запомнили; supersede придёт с turn/completed.turn.error.
+        if !self.is_main(params)
+            || !self.active_turn.as_ref().is_some_and(|(id, _)| {
+                !id.trim().is_empty()
+                    && params.get("turnId").and_then(Value::as_str) == Some(id.as_str())
+            })
+        {
             return vec![Translated::Ignored];
+        }
+        match params.get("willRetry").and_then(Value::as_bool) {
+            Some(false) => {
+                self.pending_error = params.get("error").and_then(parse_turn_error);
+                return vec![Translated::Ignored];
+            }
+            None => return vec![Translated::Ignored],
+            Some(true) => {}
         }
         self.retry_count += 1;
         let n = self.retry_count;

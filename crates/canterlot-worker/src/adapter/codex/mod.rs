@@ -360,7 +360,6 @@ impl fmt::Debug for DynamicCallKey {
 /// `next_event`, который супервизор бросает.
 struct PendingCrunch {
     ctx: CrunchContext,
-    command: Option<Uuid>,
     task: tokio::task::JoinHandle<Result<Value, probe::ProbeError>>,
     finish: Vec<AdapterEvent>,
 }
@@ -968,7 +967,11 @@ impl CodexAdapter {
         self.events.push_back(event);
     }
 
-    fn error_block(&mut self, text: String, command_id: Option<Uuid>) {
+    fn error_block(
+        &mut self,
+        diagnosis: canterlot_proto::codex_failure::Diagnosis,
+        command_id: Option<Uuid>,
+    ) {
         let block_id = Uuid::now_v7();
         let model = self
             .effective
@@ -984,13 +987,13 @@ impl CodexAdapter {
             agent: "orchestrator".into(),
             model,
             tool_name: None,
-            summary: None,
+            summary: Some(diagnosis.summary()),
             approved_by: None,
         });
         self.events.push_back(AdapterEvent::BlockFinal {
             block_id,
-            text,
-            summary: None,
+            text: diagnosis.text(),
+            summary: Some(diagnosis.summary()),
         });
     }
 
@@ -1956,7 +1959,7 @@ impl CodexAdapter {
         let mut finish = Vec::new();
         if let Some(translator) = self.translator.as_mut() {
             if let Some(error) = error.as_ref() {
-                translator.note_error_category(&error.kind, error.http_status);
+                translator.note_error_category(error.code(), error.http_status);
             }
             finish.push(translator.finish_turn(match status {
                 TurnStatus::Completed if error.is_none() => RunEnd::Completed,
@@ -1971,14 +1974,13 @@ impl CodexAdapter {
         });
         match (status, error) {
             (TurnStatus::Interrupted, _) => {}
-            (_, None) if status != TurnStatus::Failed => {}
+            (_, None) => {}
             (_, Some(error)) => {
                 if let Some(ctx) = self.on_turn_error(error, command) {
-                    self.start_fresh_read(ctx, command, finish);
+                    self.start_fresh_read(ctx, finish);
                     return;
                 }
             }
-            (_, None) => self.error_block("Ошибка Codex".into(), command),
         }
         self.events.extend(finish);
     }
@@ -1989,54 +1991,33 @@ impl CodexAdapter {
         error: TurnErrorInfo,
         command: Option<Uuid>,
     ) -> Option<CrunchContext> {
-        match error.kind.as_str() {
-            "unauthorized" => {
-                self.error_block(
-                    "Codex требует входа: выполните codex login на машине".into(),
-                    command,
-                );
-                self.diagnostic("auth_required", false);
-            }
-            "contextWindowExceeded" => {}
+        let diagnosis =
+            canterlot_proto::codex_failure::Diagnosis::new(error.code(), error.http_status)?;
+        self.error_block(diagnosis, command);
+        match diagnosis.code {
+            "unauthorized" => self.diagnostic("auth_required", false),
             "usageLimitExceeded" | "rateLimitExceeded" => {
-                let decision = self.limits.on_turn_failed(
+                match self.limits.on_turn_failed(
                     &limits::TurnErrorInfo {
-                        codex_error_info: Some(error.kind.clone()),
+                        codex_error_info: Some(error.kind),
                     },
                     limits::now_ms(),
-                );
-                let usage = error.kind == "usageLimitExceeded";
-                let fresh = match decision {
+                ) {
                     ReachedDecision::Reached(fact) => {
-                        self.events.push_back(AdapterEvent::Limit(fact));
-                        None
+                        self.events.push_back(AdapterEvent::Limit(fact))
                     }
-                    ReachedDecision::NeedFreshRead(ctx) => Some(ctx),
-                    ReachedDecision::NotALimit => None,
-                };
-                if usage {
-                    self.error_block("Исчерпан лимит Codex".into(), command);
+                    ReachedDecision::NeedFreshRead(ctx) => return Some(ctx),
+                    ReachedDecision::NotALimit => {}
                 }
-                return fresh;
             }
-            "other" if error.message.contains("model_not_found") => {
-                self.error_block("Модель не найдена".into(), command);
-            }
-            kind => {
-                self.error_block(turn_error_text(kind, error.http_status), command);
-            }
+            _ => {}
         }
         None
     }
 
     // Свежие окна без запроса к модели: короткий probe account/rateLimits/read
     // отдельной задачей; конец хода (`finish`) ждёт его завершения.
-    fn start_fresh_read(
-        &mut self,
-        ctx: CrunchContext,
-        command: Option<Uuid>,
-        finish: Vec<AdapterEvent>,
-    ) {
+    fn start_fresh_read(&mut self, ctx: CrunchContext, finish: Vec<AdapterEvent>) {
         let executable = self.cfg.executable.clone();
         let task = tokio::spawn(async move {
             probe::probe(
@@ -2047,12 +2028,7 @@ impl CodexAdapter {
             )
             .await
         });
-        self.crunch = Some(PendingCrunch {
-            ctx,
-            command,
-            task,
-            finish,
-        });
+        self.crunch = Some(PendingCrunch { ctx, task, finish });
     }
 
     fn finish_crunch(&mut self, result: CrunchResult) {
@@ -2065,14 +2041,8 @@ impl CodexAdapter {
                 .on_fresh_read(&response, pending.ctx, limits::now_ms()),
             _ => self.limits.on_read_failed(pending.ctx, limits::now_ms()),
         };
-        let reached = facts
-            .iter()
-            .any(|fact| matches!(fact, crate::adapter::LimitFact::Reached { .. }));
         self.events
             .extend(facts.into_iter().map(AdapterEvent::Limit));
-        if pending.ctx == CrunchContext::RateLimitExceeded && !reached {
-            self.error_block("Codex ограничил частоту запросов".into(), pending.command);
-        }
         self.events.extend(pending.finish);
     }
 
@@ -4049,22 +4019,6 @@ fn owner_env(cfg: &CodexConfig) -> Vec<(std::ffi::OsString, std::ffi::OsString)>
         ));
     }
     env
-}
-
-fn turn_error_text(kind: &str, http_status: Option<u16>) -> String {
-    let name = match kind {
-        "gatewaySpendLimitExceeded" => "Исчерпан бюджет шлюза Codex",
-        "serverOverloaded" => "Сервер перегружен",
-        "internalServerError" => "Внутренняя ошибка сервера",
-        "responseTooManyFailedAttempts" => "Слишком много неудачных попыток",
-        "httpConnectionFailed" => "Ошибка соединения",
-        "badRequest" => "Некорректный запрос",
-        _ => "Ошибка Codex",
-    };
-    match http_status {
-        Some(status) => format!("{name} (HTTP {status})"),
-        None => name.to_owned(),
-    }
 }
 
 fn exit_event(status: std::process::ExitStatus) -> AdapterEvent {

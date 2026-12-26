@@ -66,15 +66,12 @@ pub(crate) fn from_opencode_failure_evidence(
 
 /// Категория финального отказа Codex: `codexErrorInfo`, иначе HTTP-статус.
 pub(crate) fn from_codex_failure(kind: &str, status: Option<u16>) -> Option<&'static str> {
-    match kind {
-        "unauthorized" => Some("authentication_failed"),
-        "usageLimitExceeded" | "rateLimitExceeded" => Some("rate_limit"),
-        "serverOverloaded" => Some("overloaded"),
-        "internalServerError" => Some("server_error"),
-        "contextWindowExceeded" => Some("max_output_tokens"),
-        "badRequest" => Some("invalid_request"),
-        _ => status.and_then(category_for_status),
+    // Отдельный статус старого вызова. В протоколе other со статусом
+    // недопустим и отсекается при разборе до вызова классификатора.
+    if kind == "other" && status.is_some() {
+        return status.and_then(category_for_status);
     }
+    Some(canterlot_proto::codex_failure::Diagnosis::new(kind, status)?.category)
 }
 
 fn count(value: &Value) -> u32 {

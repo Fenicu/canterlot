@@ -45,6 +45,7 @@ pub fn retry_category(raw: &str) -> &'static str {
         .unwrap_or("unknown")
 }
 
+pub mod codex_failure;
 pub mod go_declarations;
 pub mod go_native_catalog;
 pub mod go_native_execution;
