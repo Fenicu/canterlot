@@ -349,3 +349,56 @@ fn readiness_requires_both_capabilities_on_each_current_channel() {
         ));
     }
 }
+
+#[test]
+fn readiness_renewal_preserves_inner_wire_bytes_and_redacts_correlation() {
+    let command = native_input(&binding("opencode"));
+    let original = command.encode_to_vec();
+    let (mut control, mut ipc) = deliveries(command);
+    let mut previous_bytes = Vec::new();
+    for (request, offer) in [(0xaa, 0xbb), (0xcc, 0xdd)] {
+        let correlation = GoNativeInputProbe {
+            request_id: id(request),
+            ..probe()
+        };
+        control.correlation = Some(correlation.clone());
+        control.offer_id = id(offer);
+        ipc.correlation = Some(correlation.clone());
+        ipc.offer_id = id(offer);
+        let control_bytes = control.encode_to_vec();
+        assert_ne!(control_bytes, previous_bytes);
+        previous_bytes = control_bytes.clone();
+        let decoded = GoNativeInputDelivery::decode(control_bytes.as_slice()).unwrap();
+        assert!(valid_control_delivery(&decoded));
+        assert_eq!(decoded.command.unwrap().encode_to_vec(), original);
+        let decoded = ipc::GoNativeInputDelivery::decode(ipc.encode_to_vec().as_slice()).unwrap();
+        assert!(valid_ipc_delivery(&decoded));
+        assert_eq!(
+            decoded
+                .delivery
+                .unwrap()
+                .deliver
+                .unwrap()
+                .command
+                .unwrap()
+                .encode_to_vec(),
+            original
+        );
+
+        let reply = GoNativeInputReadinessReply {
+            correlation: Some(correlation.clone()),
+            status: Status::ProbeReady as i32,
+            offer_id: id(offer),
+        };
+        let debug = format!("{correlation:?} {reply:?} {control:?} {ipc:?}");
+        for hidden in [
+            id(request).as_str(),
+            id(offer).as_str(),
+            COMMAND,
+            EXECUTION,
+            "Synthetic input",
+        ] {
+            assert!(!debug.contains(hidden));
+        }
+    }
+}

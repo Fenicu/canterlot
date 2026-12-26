@@ -383,17 +383,17 @@ fn varint_len(mut value: u64) -> usize {
     len
 }
 
-/// Длина внешнего `ControlToSupervisor` с одним length-delimited полем:
+/// Длина внешнего сообщения с одним length-delimited полем:
 /// ключ oneof-варианта, длина вложенного сообщения и само сообщение. Нужна,
 /// чтобы предел IPC считался по точному кадру без клонирования большого тела.
-fn outer_ipc_len<M: Message>(tag: u32, value: &M) -> usize {
+pub(crate) fn length_delimited_field_len<M: Message>(tag: u32, value: &M) -> usize {
     let inner = value.encoded_len();
     let key = (u64::from(tag) << 3) | 2;
     varint_len(key) + varint_len(inner as u64) + inner
 }
 
 fn outer_ipc_fits<M: Message>(tag: u32, value: &M) -> bool {
-    outer_ipc_len(tag, value) <= IPC_MAX_MESSAGE_BYTES
+    length_delimited_field_len(tag, value) <= IPC_MAX_MESSAGE_BYTES
 }
 
 /// Тип без параметров, нормализованный в нижний регистр, из символов токена RFC 6838.
