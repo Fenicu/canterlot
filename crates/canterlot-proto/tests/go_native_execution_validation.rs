@@ -854,3 +854,6 @@ fn native_capability_requires_both_current_links_and_is_default_off() {
     ));
     assert!(execution_capability(native_only, true, &native, &native));
 }
+
+#[path = "readiness/cases.rs"]
+mod readiness;

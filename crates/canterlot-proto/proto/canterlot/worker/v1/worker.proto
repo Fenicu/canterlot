@@ -787,6 +787,38 @@ message GoNativeInput {
   DeliverInput input = 2;
 }
 
+// Непостоянная корреляция запроса готовности с личностью исходной команды.
+message GoNativeInputProbe {
+  string request_id = 1;
+  string command_id = 2;
+  uint32 dispatch_attempt = 3;
+  string execution_id = 4;
+  uint64 execution_generation = 5;
+}
+
+enum GoNativeInputReadinessStatus {
+  GO_NATIVE_INPUT_READINESS_STATUS_UNSPECIFIED = 0;
+  GO_NATIVE_INPUT_READINESS_STATUS_PROBE_READY = 1;
+  GO_NATIVE_INPUT_READINESS_STATUS_PROBE_BUSY = 2;
+  GO_NATIVE_INPUT_READINESS_STATUS_PROBE_STALE = 3;
+  GO_NATIVE_INPUT_READINESS_STATUS_DELIVERY_BUSY = 4;
+  GO_NATIVE_INPUT_READINESS_STATUS_DELIVERY_STALE = 5;
+}
+
+// Общий ответ для обоих каналов. Подтверждение доставки идёт отдельно.
+message GoNativeInputReadinessReply {
+  GoNativeInputProbe correlation = 1;
+  GoNativeInputReadinessStatus status = 2;
+  string offer_id = 3;
+}
+
+// Одноразовое предложение оборачивает неизменённую команду.
+message GoNativeInputDelivery {
+  GoNativeInputProbe correlation = 1;
+  string offer_id = 2;
+  Command command = 3;
+}
+
 // Нативное вливание Go. Сейчас не поддерживается: только контракт и проверка.
 message GoNativeSteer {
   GoNativeExecutionBinding binding = 1;
