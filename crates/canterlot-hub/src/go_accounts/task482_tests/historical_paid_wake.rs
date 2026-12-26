@@ -202,7 +202,8 @@ impl WakeCase {
 
         let mut tx = crate::db::begin(&self.env.pool).await?;
         let received = db_clock(&mut tx).await?;
-        let reset = received + ChronoDuration::hours(2);
+        // Сброс укладывается в часовой горизонт, поэтому прогноз темпа не скрывает оценку нагрузки.
+        let reset = received + ChronoDuration::minutes(10);
         let make_window = || GoUsagePollWindow {
             status: GoUsageWindowStatus::Ok as i32,
             percent: Some(100 - margin),
@@ -400,7 +401,9 @@ impl WakeCase {
             .iter()
             .find(|row| row.account == CURRENT)
             .expect("pinned account was considered");
-        let facts = trace.score.as_ref().expect("paid Auto score");
+        let Some(facts) = trace.score.as_ref() else {
+            panic!("expected paid Auto score for the pinned account: {trace:?}");
+        };
         assert_eq!(facts.margin, f64::from(margin));
         assert_eq!(facts.k, 5);
         assert_eq!((facts.active_paid, facts.awaiting_reflection_paid), (0, 0));
