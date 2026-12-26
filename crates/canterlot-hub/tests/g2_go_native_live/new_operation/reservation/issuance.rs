@@ -1,3 +1,5 @@
+#[path = "issuance/completion.rs"]
+mod completion;
 #[path = "issuance/current_workload.rs"]
 mod current_workload;
 
