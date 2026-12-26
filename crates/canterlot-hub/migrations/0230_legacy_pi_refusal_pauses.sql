@@ -1,12 +1,12 @@
--- В 1.79 срок удержания и время запуска задания могли быть рассчитаны
--- по задержке повтора. Срок эпизода мог измениться после отказа.
--- Свидетельство для старой Kimi — срок в самом отказе и показание
--- той же машины, уже принятое к моменту отказа при прежней привязке.
-with pi_reasons as materialized (
-  select c.id as conversation_id, c.owner_id, c.machine_id, c.harness, c.model,
-         r.is_hold, r.position, r.reason,
-         r.reason->>'provider' as provider, r.reason->>'window' as window_kind,
-         'quota:' || (r.reason->>'provider') || ':' || (r.reason->>'window') as reason_key
+-- Срок удержания в 1.79 мог быть задержкой повтора, срок эпизода мог
+-- измениться позднее, а время события относится к записи журнала хабом.
+-- Пауза без доказанного срока должна пережить опрос и смену настроек.
+with legacy_reasons as materialized (
+  select c.id as conversation_id, c.owner_id, c.machine_id, c.model,
+         r.is_hold, r.position, r.reason, pair.*,
+         'quota:' || pair.provider ||
+           case when pair.account = 'owner' then '' else '@' || pair.account end ||
+           ':' || pair.window_kind as reason_key
     from conversations c
     join queue_state q on q.conversation_id = c.id
     cross join lateral (
@@ -18,38 +18,30 @@ with pi_reasons as materialized (
         from jsonb_array_elements(q.pause_reasons) with ordinality p(reason, position)
        where p.reason->>'reason' = 'limit_reached'
     ) r
+    cross join lateral (
+      select r.reason->>'provider' as provider, r.reason->>'window' as window_kind,
+             coalesce(r.reason->>'account', 'owner') as account
+    ) pair
    where c.harness = 'pi' and not q.closed
-     and coalesce(r.reason->>'account', 'owner') = 'owner'
      and coalesce(r.reason->>'unmetered', 'false') = 'false'
      and r.reason->>'model' is null
-     and r.reason->>'window' in ('five_hour', 'weekly', 'monthly')
-     and (r.reason->>'provider' in ('pi', 'kimi')
-       or (r.reason->>'provider' = 'opencode' and c.model like 'opencode-go/_%')
-       or (r.reason->>'provider' = 'codex' and c.model like 'openai-codex/_%'))
+     and pair.provider is not null and pair.account ~ '^[a-z0-9-]{1,40}$'
+     and pair.window_kind in ('five_hour', 'weekly', 'monthly')
      and not exists (
        select from go_chat_bindings b where b.conversation_id = c.id
      )
      and not exists (
        select from quota_pair_lifecycle l
-        where l.owner_id = c.owner_id and l.provider = r.reason->>'provider'
-          and l.account = 'owner' and l.mode = 'named'
+        where l.owner_id = c.owner_id and l.provider = pair.provider
+          and l.account = pair.account and l.mode = 'named'
      )
-), pending_wakes as materialized (
-  select distinct r.conversation_id, r.reason_key, j.id, j.payload
-    from pi_reasons r
-    join scheduled_jobs j on j.conversation_id = r.conversation_id and j.owner_id = r.owner_id
-   where j.kind = 'wake' and j.state = 'pending'
-     and j.payload->>'provider' = r.provider
-     and j.payload->>'window' = r.window_kind
-     and coalesce(j.payload->>'account', 'owner') = 'owner'
-     and coalesce(j.payload->>'hold_key', r.reason_key) = r.reason_key
-     and coalesce(j.payload->>'unmetered', 'false') = 'false'
-     and coalesce(j.payload->>'verified', 'false') = 'false'
-), unproven as materialized (
-  select r.*
-    from pi_reasons r
+), pi_reasons as materialized (
+  select r.*, refusal.scope, refusal.scope_seq, refusal.execution_id,
+         refusal.committed_at, refusal.payload->>'resets_at' as refusal_reset,
+         refusal.payload->>'model' as refusal_model
+    from legacy_reasons r
     left join lateral (
-      select e.scope, e.scope_seq, e.committed_at, e.payload
+      select e.scope, e.scope_seq, e.committed_at, e.execution_id, e.payload
         from events e
        where e.scope = 'conversation:' || r.conversation_id::text
          and e.conversation_id = r.conversation_id and e.kind = 'limit_reached'
@@ -57,48 +49,187 @@ with pi_reasons as materialized (
        order by e.scope_seq desc
        limit 1
     ) refusal on true
-   where not exists (
-     select
-       from (
-         select distinct on (s.window_kind) s.*
-           from limit_snapshots s
-          where s.provider = 'kimi' and s.account = 'owner'
-            and s.window_kind in ('five_hour', 'monthly')
-            and s.observed_at <= s.received_at and s.received_at <= refusal.committed_at
-          order by s.window_kind, s.observed_at desc, s.received_at desc, s.id desc
-       ) reading
-       join machine_harnesses h on h.machine_id = r.machine_id
-                              and h.harness = r.harness and h.account = 'owner'
-      where r.provider in ('pi', 'kimi') and r.model like 'kimi-coding/_%'
-        and r.window_kind in ('five_hour', 'monthly')
-        and refusal.payload->>'model' is null
-        and reading.source = 'poll' and reading.machine_id = r.machine_id
-        and reading.execution_id is null
-        and (reading.window_kind = r.window_kind or reading.used_permille = 1000)
-        and reading.resets_at > refusal.committed_at
-        and to_char(reading.resets_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
-              = refusal.payload->>'resets_at'
-        and not exists (
-          select from quota_binding_generations g
-           where g.owner_id = r.owner_id and g.machine_id = r.machine_id and g.harness = r.harness
-             and g.group_kind = 'prefix' and g.provider_group = 'kimi-coding'
-             and g.updated_at >= reading.observed_at
-        )
-        and not exists (
-          select from events settings
-           where settings.scope = refusal.scope and settings.scope_seq > refusal.scope_seq
-             and settings.kind = 'conversation_settings_changed'
-             and settings.payload #>> '{effective,model}' <> r.model
-        )
-        and (
-          (not r.is_hold and r.reason->>'resets_at' = refusal.payload->>'resets_at')
-          or (r.is_hold and r.reason->>'wake_at' = refusal.payload->>'resets_at' and exists (
-            select from pending_wakes j
-             where j.conversation_id = r.conversation_id and j.reason_key = r.reason_key
-               and j.payload->>'resets_at' = refusal.payload->>'resets_at'
-          ))
-        )
+   where refusal.payload->>'model' is null and (
+       r.provider in ('pi', 'kimi')
+       or (r.provider = 'opencode' and r.model like 'opencode-go/_%')
+       or (r.provider = 'codex' and r.model like 'openai-codex/_%')
+       or exists (
+         -- У явной привязки имя подписки не обязано совпадать с префиксом модели.
+         select from quota_dispatch_assignments d
+          where d.owner_id = r.owner_id and d.conversation_id = r.conversation_id
+            and d.execution_id = refusal.execution_id and d.machine_id = r.machine_id
+            and d.harness = 'pi' and d.target_kind = 'pair'
+            and d.subscription = r.provider and d.account = r.account
+            and d.created_at <= refusal.committed_at
+       )
+       or exists (
+         select from quota_binding_overrides o
+          where o.owner_id = r.owner_id and o.machine_id = r.machine_id and o.harness = 'pi'
+            and o.group_kind = 'prefix' and o.provider_group = split_part(r.model, '/', 1)
+            and o.target_kind = 'pair' and o.target_subscription = r.provider
+            and o.target_account = r.account
+       )
+       or exists (
+         select from quota_wake_rechecks w
+         join scheduled_jobs j on j.id = w.job_id
+          where w.owner_id = r.owner_id and w.conversation_id = r.conversation_id
+            and w.binding_harness = 'pi' and w.binding_machine_id = r.machine_id
+            and w.subscription = r.provider and w.account = r.account
+            and w.episode_kind = 'quota' and w.window_kind = r.window_kind
+            and j.kind = 'wake' and j.payload->>'hold_key' = r.reason_key
+            and (j.state = 'pending' or (not r.is_hold and j.state = 'cancelled'))
+       )
    )
+), pending_wakes as materialized (
+  select distinct r.conversation_id, r.reason_key, j.id, j.payload,
+         e.job_id is not null and e.hold_generation = coalesce(h.generation, 0)
+                              and e.conversation_generation = coalesce(c.hold_generation, 0)
+           as current_epoch
+    from pi_reasons r
+    join scheduled_jobs j on j.conversation_id = r.conversation_id and j.owner_id = r.owner_id
+    left join quota_wake_epochs e on e.job_id = j.id and e.owner_id = r.owner_id
+                                 and e.conversation_id = r.conversation_id
+                                 and e.reason_key = r.reason_key
+    left join quota_hold_epochs h on h.owner_id = r.owner_id and h.conversation_id = r.conversation_id
+                                 and h.reason_key = r.reason_key
+    left join quota_conversation_state c on c.owner_id = r.owner_id
+                                        and c.conversation_id = r.conversation_id
+   where j.kind = 'wake' and j.state = 'pending'
+     and j.payload->>'provider' = r.provider and j.payload->>'window' = r.window_kind
+     and coalesce(j.payload->>'account', 'owner') = r.account
+     and coalesce(j.payload->>'hold_key', r.reason_key) = r.reason_key
+     and coalesce(j.payload->>'unmetered', 'false') = 'false'
+     and coalesce(j.payload->>'verified', 'false') = 'false'
+), native_evidence as (
+  select r.*, d.command_id, d.binding_generation, d.override_revision, d.config_generation,
+         coalesce(d.created_at, x.created_at) as turn_bound,
+         g.updated_at as binding_changed_at, o.updated_at as override_changed_at
+    from pi_reasons r
+    join executions x on x.id = r.execution_id and x.conversation_id = r.conversation_id
+    join machine_harnesses h on h.machine_id = r.machine_id
+                            and h.harness = 'pi' and h.account = r.account
+    left join lateral (
+      -- Событие не называет команду. Два назначения этого исполнения
+      -- не позволяют выбирать удобный рубеж одной из команд.
+      select a.*, count(*) over () as matches
+        from quota_dispatch_assignments a
+       where a.execution_id = x.id and a.conversation_id = r.conversation_id
+         and a.created_at <= r.committed_at
+       order by a.created_at, a.command_id, a.dispatch_attempt
+       limit 1
+    ) d on true
+    left join quota_binding_generations g on g.owner_id = r.owner_id
+      and g.machine_id = r.machine_id and g.harness = 'pi'
+      and g.group_kind = 'prefix' and g.provider_group = 'kimi-coding'
+    left join quota_binding_overrides o on o.owner_id = r.owner_id
+      and o.machine_id = r.machine_id and o.harness = 'pi'
+      and o.group_kind = 'prefix' and o.provider_group = 'kimi-coding'
+    left join quota_owner_state owner_state on owner_state.owner_id = r.owner_id
+   where r.provider in ('pi', 'kimi') and r.model like 'kimi-coding/_%'
+     and r.window_kind in ('five_hour', 'monthly')
+     and r.refusal_model is null and r.refusal_reset is not null
+     and x.created_at < r.committed_at
+     and (o.revision is null or (o.target_kind = 'pair' and o.target_subscription = 'kimi'
+                               and o.target_account = r.account))
+     and (
+       (d.command_id is null and r.provider = 'pi')
+       or (d.matches = 1 and r.provider = 'kimi' and d.owner_id = r.owner_id
+           and d.machine_id = r.machine_id and d.harness = 'pi'
+           and d.group_kind = 'prefix' and d.provider_group = 'kimi-coding'
+           and d.model_evidence = 'confirmed' and d.sent_model = r.model
+           and d.target_kind = 'pair' and d.subscription = 'kimi'
+           and d.account = r.account and d.physical_account = r.account
+           and d.execution_generation = x.generation and d.created_at >= x.created_at
+           and d.binding_generation = coalesce(g.generation, 0)
+           and d.override_revision is not distinct from o.revision
+           and d.config_generation = coalesce(owner_state.config_generation, 0)
+           and exists (
+             select from commands cmd
+              where cmd.id = d.command_id and cmd.conversation_id = r.conversation_id
+                and cmd.execution_id = x.id and cmd.execution_generation = x.generation
+                and cmd.machine_id = r.machine_id and cmd.kind = 'deliver_input'
+                and cmd.dispatch_attempt = d.dispatch_attempt
+           ))
+     )
+     and not exists (
+       select from events settings
+        where settings.scope = r.scope and settings.scope_seq > r.scope_seq
+          and settings.kind = 'conversation_settings_changed'
+          and settings.payload #>> '{effective,model}' <> r.model
+     )
+), timed_reasons as materialized (
+  select n.*, reading.resets_at
+    from native_evidence n
+    cross join lateral (
+      select recent.*
+        from (
+          select distinct on (s.window_kind) s.*
+            from limit_snapshots s
+           where s.provider = 'kimi' and s.account = n.account
+             and s.window_kind in ('five_hour', 'monthly')
+             and s.received_at <= n.committed_at
+           order by s.window_kind, s.observed_at desc, s.received_at desc, s.id desc
+        ) recent
+       where recent.resets_at > n.committed_at
+         and (recent.used_permille = 1000 or recent.window_kind = n.window_kind)
+       order by (recent.used_permille = 1000) desc, recent.resets_at desc,
+                (recent.window_kind = n.window_kind) desc
+       limit 1
+    ) reading
+   where reading.window_kind = n.window_kind
+     and reading.source = 'poll' and reading.machine_id = n.machine_id
+     and reading.execution_id is null and reading.observed_at <= reading.received_at
+     and reading.received_at < n.turn_bound
+     -- Окно свежести штатного опроса 1.79 должно покрывать и запись отказа.
+     and reading.observed_at >= n.committed_at - interval '2100 seconds'
+     and (n.binding_changed_at is null or n.binding_changed_at < reading.observed_at)
+     and (n.override_changed_at is null or n.override_changed_at < reading.observed_at)
+     and to_char(reading.resets_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+           = n.refusal_reset
+     and n.refusal_reset = n.reason->>(case when n.is_hold then 'wake_at' else 'resets_at' end)
+), episode_evidence as (
+  select t.conversation_id, t.is_hold, t.position, e.id as episode_id
+    from timed_reasons t
+    join quota_episodes e on e.owner_id = t.owner_id and e.subscription = 'kimi'
+      and e.account = t.account and e.kind = 'quota' and e.window_kind = t.window_kind
+      and e.state = 'active' and e.config_generation = t.config_generation
+      and e.resets_at = t.resets_at and e.last_refusal_at between t.turn_bound and t.committed_at
+), proven_holds as materialized (
+  select distinct on (t.conversation_id, t.reason_key)
+         t.conversation_id, t.reason_key, t.position, w.id
+    from timed_reasons t
+    join pending_wakes w on w.conversation_id = t.conversation_id and w.reason_key = t.reason_key
+    left join quota_wake_rechecks r on r.job_id = w.id
+    left join episode_evidence e on e.conversation_id = t.conversation_id
+                                and e.is_hold and e.position = t.position
+   where t.is_hold and w.current_epoch and w.payload->>'resets_at' = t.refusal_reset
+     and (
+       (t.command_id is null and r.job_id is null)
+       or (r.owner_id = t.owner_id and r.conversation_id = t.conversation_id
+           and r.subscription = 'kimi' and r.account = t.account
+           and r.episode_kind = 'quota' and r.window_kind = t.window_kind and r.episode_id = e.episode_id
+           and r.binding_machine_id = t.machine_id and r.binding_harness = 'pi'
+           and r.binding_group_kind = 'prefix' and r.binding_provider_group = 'kimi-coding'
+           and r.binding_physical_account = t.account and r.binding_generation = t.binding_generation
+           and r.override_revision is not distinct from t.override_revision
+           and r.config_generation = t.config_generation)
+     )
+   order by t.conversation_id, t.reason_key, w.id
+), unproven as materialized (
+  select r.*
+    from pi_reasons r
+   where not exists (
+     select from proven_holds h
+      where h.conversation_id = r.conversation_id and r.is_hold and h.position = r.position
+   )
+     and not exists (
+       select from timed_reasons t
+       left join episode_evidence e on e.conversation_id = t.conversation_id
+                                   and not e.is_hold and e.position = t.position
+        where t.conversation_id = r.conversation_id and not t.is_hold
+          and not r.is_hold and t.position = r.position
+          and (t.command_id is null or e.episode_id is not null)
+     )
 ), manual_windows as (
   select distinct conversation_id, window_kind from unproven
 ), affected as (
@@ -122,11 +253,14 @@ with pi_reasons as materialized (
   on conflict do nothing
 ), retired as (
   update scheduled_jobs j
-     set state = 'cancelled', result = '{"reason":"legacy_pi_manual_refusal"}',
-         updated_at = clock_timestamp()
+     set state = 'cancelled', updated_at = clock_timestamp(),
+         result = case when r.reason_key is null then '{"reason":"stale_epoch"}'::jsonb
+                       else '{"reason":"legacy_pi_manual_refusal"}'::jsonb end
     from pending_wakes w
-    join retired_reasons r using (conversation_id, reason_key)
+    left join retired_reasons r using (conversation_id, reason_key)
+    left join proven_holds p using (conversation_id, reason_key)
    where j.id = w.id and j.state = 'pending'
+     and (r.reason_key is not null or (p.id is not null and p.id <> w.id))
 ), epochs as (
   insert into quota_hold_epochs (owner_id, conversation_id, reason_key, generation)
   select owner_id, conversation_id, reason_key, 1 from retired_reasons
