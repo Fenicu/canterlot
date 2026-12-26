@@ -303,6 +303,22 @@ async fn upgrade_with_evidence(
                 .execute(&pool)
                 .await
                 .unwrap();
+            sqlx::query("update machines set capabilities=array['pilot_v1'] where id=$1")
+                .bind(machine)
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(
+                "update machine_harnesses set models=$2 where machine_id=$1 and harness='pi'",
+            )
+            .bind(machine)
+            .bind(json!([
+                {"id":"kimi-coding/k3","title":"Synthetic Kimi","efforts":["high"]},
+                {"id":"opencode-go/synthetic","title":"Synthetic Go","efforts":["high"]}
+            ]))
+            .execute(&pool)
+            .await
+            .unwrap();
         }
         Evidence::LaterReading => {
             // Даже часы воркера до отказа не доказывают, что показание уже пришло.
@@ -670,14 +686,14 @@ async fn untagged_refusal_survives_deleted_execution(pool: PgPool) {
     .await;
     f.assert_manual_stop().await;
     f.poll(f.now + secs(90)).await;
-    conversations::change_settings(
+    let settings = conversations::change_settings(
         &f.pool,
         f.owner,
         f.chat,
-        "change-effort",
+        "select-synthetic-go",
         SettingsPatch {
-            model: None,
-            effort: Some("low".into()),
+            model: Some("opencode-go/synthetic".into()),
+            effort: None,
             permission_mode: None,
             instruction_profile: None,
         },
@@ -685,6 +701,7 @@ async fn untagged_refusal_survives_deleted_execution(pool: PgPool) {
     )
     .await
     .unwrap();
+    assert_eq!(settings.pending["model"], "opencode-go/synthetic");
     f.assert_manual_stop().await;
     assert_eq!(f.post("/auto-resume", "after-later-poll").await.status, 409);
     f.continue_queue().await;
