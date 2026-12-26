@@ -977,6 +977,14 @@
                 "type": "object"
               }
             },
+            "auto_resume_arm_revision": {
+              "$ref": "#/$defs/Seq",
+              "description": "Ревизия пауз по лимиту для действия «Продолжить при сбросе»"
+            },
+            "auto_resume_cancel_revision": {
+              "$ref": "#/$defs/Seq",
+              "description": "Ревизия удержаний по исчерпанной квоте для действия «Не продолжать»"
+            },
             "run_slot": {
               "oneOf": [
                 {

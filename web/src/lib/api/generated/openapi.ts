@@ -8300,6 +8300,10 @@ export interface components {
             session: components["schemas"]["OwnerSessionView"];
         };
         SnapshotQueueView: {
+            /** @description Ревизия пауз по лимиту для действия «Продолжить при сбросе». */
+            auto_resume_arm_revision?: string;
+            /** @description Ревизия удержаний по исчерпанной квоте для действия «Не продолжать». */
+            auto_resume_cancel_revision?: string;
             hold_reasons: components["schemas"]["HoldView"][];
             pause_reasons: components["schemas"]["PauseReason"][];
             queued: components["schemas"]["InputView"][];

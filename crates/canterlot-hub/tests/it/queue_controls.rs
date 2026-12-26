@@ -118,9 +118,22 @@ async fn assert_queue_event(pool: &PgPool, seed: &Seed, correlation: Uuid) -> Te
         .fetch_optional(pool)
         .await?;
     let slot = RunSlotView::new(&slot, command);
+    let (arm, cancel): (String, String) = sqlx::query_as(
+        "select auto_resume_arm_revision::text, auto_resume_cancel_revision::text
+         from queue_state where conversation_id=$1",
+    )
+    .bind(seed.conversation_id)
+    .fetch_one(pool)
+    .await?;
     assert_eq!(
         rows[0].0,
-        json!({"pause_reasons": pauses, "hold_reasons": holds, "run_slot": slot})
+        json!({
+            "pause_reasons": pauses,
+            "hold_reasons": holds,
+            "run_slot": slot,
+            "auto_resume_arm_revision": arm,
+            "auto_resume_cancel_revision": cancel,
+        })
     );
     assert_eq!(rows[0].1, tx);
     Ok(())

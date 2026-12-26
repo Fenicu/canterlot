@@ -112,6 +112,12 @@ pub struct QueueView {
     pub queued: Vec<InputView>,
     pub pause_reasons: Vec<PauseReason>,
     pub hold_reasons: Vec<HoldView>,
+    /// Ревизия пауз по лимиту для действия «Продолжить при сбросе».
+    #[schema(required = false, pattern = "^[0-9]+$")]
+    pub auto_resume_arm_revision: String,
+    /// Ревизия удержаний по исчерпанной квоте для действия «Не продолжать».
+    #[schema(required = false, pattern = "^[0-9]+$")]
+    pub auto_resume_cancel_revision: String,
     pub run_slot: RunSlotView,
 }
 #[derive(Serialize, ToSchema)]
@@ -293,6 +299,8 @@ pub async fn conversation_with_registry(
             queued,
             pause_reasons: pauses.0,
             hold_reasons: holds,
+            auto_resume_arm_revision: row.try_get::<i64, _>("auto_resume_arm_revision")?.to_string(),
+            auto_resume_cancel_revision: row.try_get::<i64, _>("auto_resume_cancel_revision")?.to_string(),
             run_slot,
         },
         history,
