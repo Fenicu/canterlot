@@ -1290,13 +1290,14 @@ pub(super) async fn reject(
         reason: reason.into(),
     });
     let (command_id, attempt) = (command.command_id.clone(), command.dispatch_attempt);
-    let go = crate::go_execution::named_kind(command).is_some()
+    let protect_delivery = reason == "attachment_unavailable"
+        || crate::go_execution::named_kind(command).is_some()
         || canterlot_proto::go_native_execution::is_native_command(command);
     let seq = shared
         .store
         .call(move |store| {
             let store = open(store)?;
-            if go
+            if protect_delivery
                 && store.command_state(&command_id)?.is_some_and(|state| {
                     state.attempt != attempt || state.terminal || state.transmitted
                 })
@@ -1383,6 +1384,70 @@ async fn defer_unhanded(shared: &Shared, command: &Command) -> Result<(), ExecEr
         })
         .await?;
     Ok(())
+}
+
+/// Результат отмены относится к конкретной попытке. После обрыва между CJ
+/// и квитанциями достаточно погасить запрос отмены по уже записанному исходу.
+async fn cancel_locally(
+    shared: &Shared,
+    command: &Command,
+    target: &str,
+    target_attempt: u32,
+    cancel: bool,
+    handed: bool,
+) -> Result<bool, ExecError> {
+    let (cid, attempt) = (command.command_id.clone(), command.dispatch_attempt);
+    let execution = command.execution_id.clone();
+    let generation = command.execution_generation;
+    let target = target.to_owned();
+    Ok(shared
+        .store
+        .call(move |slot| {
+            let store = open(slot)?;
+            if store
+                .command_state(&cid)?
+                .is_some_and(|state| state.terminal || state.attempt != attempt)
+            {
+                return Ok(true);
+            }
+            if store.delivery_is_closed(&target, target_attempt)? {
+                store.mark_terminal(&target, target_attempt)?;
+                store.mark_terminal(&cid, attempt)?;
+                return Ok(true);
+            }
+            if store
+                .inbox_command(&target, target_attempt)?
+                .is_some_and(|input| {
+                    input.execution_id != execution || input.execution_generation != generation
+                })
+            {
+                store.mark_terminal(&cid, attempt)?;
+                return Ok(true);
+            }
+            if handed
+                || store
+                    .command_state(&target)?
+                    .is_some_and(|state| state.transmitted && state.attempt == target_attempt)
+            {
+                return Ok(false);
+            }
+            let fact = if cancel {
+                Body::CancelWon(InputCancelWon {
+                    command_id: target.clone(),
+                    dispatch_attempt: target_attempt,
+                })
+            } else {
+                Body::InputWithdrawn(InputWithdrawn {
+                    command_id: target.clone(),
+                    dispatch_attempt: target_attempt,
+                })
+            };
+            store.append_cj_fact(fact)?;
+            store.mark_terminal(&target, target_attempt)?;
+            store.mark_terminal(&cid, attempt)?;
+            Ok(true)
+        })
+        .await?)
 }
 
 pub(super) fn settle_go_commands(
@@ -1535,36 +1600,21 @@ pub(super) async fn answer_without_execution(
         Some(Kind::CancelInput(CancelInput {
             target_command_id,
             target_dispatch_attempt,
-        })) if known.is_none() => {
-            shared
-                .cj(
-                    vec![Body::CancelWon(InputCancelWon {
-                        command_id: target_command_id.clone(),
-                        dispatch_attempt: *target_dispatch_attempt,
-                    })],
-                    vec![
-                        (target_command_id.clone(), *target_dispatch_attempt),
-                        (cid, attempt),
-                    ],
-                )
-                .await
-        }
-        Some(Kind::WithdrawInput(WithdrawInput {
+        }))
+        | Some(Kind::WithdrawInput(WithdrawInput {
             target_command_id,
             target_dispatch_attempt,
         })) if known.is_none() => {
-            shared
-                .cj(
-                    vec![Body::InputWithdrawn(InputWithdrawn {
-                        command_id: target_command_id.clone(),
-                        dispatch_attempt: *target_dispatch_attempt,
-                    })],
-                    vec![
-                        (target_command_id.clone(), *target_dispatch_attempt),
-                        (cid, attempt),
-                    ],
-                )
-                .await
+            cancel_locally(
+                shared,
+                command,
+                target_command_id,
+                *target_dispatch_attempt,
+                matches!(command.kind, Some(Kind::CancelInput(_))),
+                false,
+            )
+            .await?;
+            Ok(())
         }
         Some(Kind::Interrupt(_)) => {
             let state = match known {
@@ -2954,7 +3004,7 @@ impl Actor {
                 result,
                 retryable,
             } => {
-                let discarded = self.discard_closed_fetch(key).await?;
+                let discarded = self.discard_inactive_fetch(key).await?;
                 tracing::debug!(
                     execution_id = %self.id,
                     command_id = %key.0,
@@ -3027,7 +3077,7 @@ impl Actor {
                 Ok(())
             }
             Msg::FetchFinished { key, files } => {
-                if self.discard_closed_fetch(key).await? {
+                if self.discard_inactive_fetch(key).await? {
                     return Ok(());
                 }
                 let Some(fetch) = self.fetching.remove(&key) else {
@@ -3744,47 +3794,37 @@ impl Actor {
             self.cancel_fetch((target_id, target_attempt)).await;
         }
         let handed = self.handed.iter().any(|(id, _)| *id == target_id);
-        if handed {
-            if live {
-                let message = if cancel {
-                    down::Msg::Cancel(CancelInput {
-                        target_command_id: target.to_owned(),
-                        target_dispatch_attempt: target_attempt,
-                    })
-                } else {
-                    down::Msg::Withdraw(WithdrawInput {
-                        target_command_id: target.to_owned(),
-                        target_dispatch_attempt: target_attempt,
-                    })
-                };
-                if self.send(message).await {
-                    return self.shared.cj(vec![], terminal_self(command)).await;
-                }
-            }
-            self.waiting.push_back(command.clone());
+        if cancel_locally(
+            &self.shared,
+            command,
+            target,
+            target_attempt,
+            cancel,
+            handed,
+        )
+        .await?
+        {
+            self.cancelled_local.insert((target_id, target_attempt));
             return Ok(());
         }
-        self.cancelled_local.insert((target_id, target_attempt));
-        let fact = if cancel {
-            Body::CancelWon(InputCancelWon {
-                command_id: target.to_owned(),
-                dispatch_attempt: target_attempt,
-            })
-        } else {
-            Body::InputWithdrawn(InputWithdrawn {
-                command_id: target.to_owned(),
-                dispatch_attempt: target_attempt,
-            })
-        };
-        self.shared
-            .cj(
-                vec![fact],
-                vec![
-                    (target.to_owned(), target_attempt),
-                    (command.command_id.clone(), command.dispatch_attempt),
-                ],
-            )
-            .await
+        if live {
+            let message = if cancel {
+                down::Msg::Cancel(CancelInput {
+                    target_command_id: target.to_owned(),
+                    target_dispatch_attempt: target_attempt,
+                })
+            } else {
+                down::Msg::Withdraw(WithdrawInput {
+                    target_command_id: target.to_owned(),
+                    target_dispatch_attempt: target_attempt,
+                })
+            };
+            if self.send(message).await {
+                return self.shared.cj(vec![], terminal_self(command)).await;
+            }
+        }
+        self.waiting.push_back(command.clone());
+        Ok(())
     }
 
     /// Общий путь ввода и steer: вложения, пилот, доставка сопровождению.
@@ -3856,7 +3896,7 @@ impl Actor {
         if references.is_empty() {
             return self.deliver(command, vec![]).await;
         }
-        if self.discard_closed_fetch((cid, attempt)).await? {
+        if self.discard_inactive_fetch((cid, attempt)).await? {
             return Ok(());
         }
         let obsolete: Vec<_> = self
@@ -4150,7 +4190,7 @@ impl Actor {
         }
     }
 
-    async fn discard_closed_fetch(&mut self, key: (Uuid, u32)) -> Result<bool, ExecError> {
+    async fn discard_inactive_fetch(&mut self, key: (Uuid, u32)) -> Result<bool, ExecError> {
         let closed = self
             .shared
             .store
@@ -4161,7 +4201,11 @@ impl Actor {
                 if closed {
                     store.mark_terminal(&id, key.1)?;
                 }
-                Ok(closed)
+                // Передача уже началась, но итог по-прежнему должен прийти из SJ.
+                Ok(closed
+                    || store
+                        .command_state(&id)?
+                        .is_some_and(|state| state.attempt == key.1 && state.transmitted))
             })
             .await?;
         if closed {
