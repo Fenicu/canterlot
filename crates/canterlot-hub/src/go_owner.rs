@@ -983,6 +983,18 @@ pub async fn start_or_resume_owner(
                     None,
                 )?;
                 let turn_context = context.clone().with_turn(Some(turn));
+                // Проверка платного допуска видит паузу этого чата. При
+                // явном продолжении снимаем её под уже взятыми замками;
+                // отказ запуска откатит и снятие, и событие очереди.
+                if continue_queue {
+                    crate::delivery::control::continue_queue_in_tx(
+                        &mut *conn,
+                        owner_id,
+                        id,
+                        correlation_id,
+                    )
+                    .await?;
+                }
                 let now = Utc::now();
                 let started = go_named::start_execution_in_tx(
                     &mut *conn,
@@ -994,15 +1006,6 @@ pub async fn start_or_resume_owner(
                     &turn_context,
                 )
                 .await?;
-                if continue_queue {
-                    crate::delivery::control::continue_queue_in_tx(
-                        &mut *conn,
-                        owner_id,
-                        id,
-                        correlation_id,
-                    )
-                    .await?;
-                }
                 Ok::<StartedExecution, OwnerChatError>(StartedExecution {
                     execution_id: started.execution_id,
                     generation: started.generation,
