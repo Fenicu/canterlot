@@ -3485,6 +3485,58 @@ mod native_go_protocol_tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn g2_314_replays_durable_native_command_after_disconnect_before_handoff() {
+        let generation = Uuid::parse_str(&id(0x10)).unwrap();
+        let (mut hub, store) = support::ProtocolHub::start(support::Behavior {
+            generation,
+            capabilities: vec![CAP.into()],
+            ..Default::default()
+        })
+        .await;
+        let _profile = configure_native(&mut hub.config);
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        let mut worker = Worker::new(hub.config.clone(), store)
+            .with_release_gates(ReleaseGates::tests_with_go_native_execution());
+        worker.command_gate = Some(gate.clone());
+        let mut state = worker.state();
+        let (stop, shutdown) = watch::channel(false);
+        let join = tokio::spawn(worker.run(shutdown));
+        wait_live(&mut state).await;
+        let before = next_hello(&mut hub).await;
+        assert!(before.optional_capabilities.iter().any(|cap| cap == CAP));
+        let mut command = native_command();
+        let Some(command::Kind::GoNativeStart(native)) = &mut command.kind else {
+            unreachable!();
+        };
+        native.start.as_mut().unwrap().native_conversation_id = "ses_mock".into();
+        assert_ne!(
+            native.binding.as_ref().unwrap().target_machine_id,
+            hub.config.machine_id.to_string()
+        );
+        assert!(canterlot_proto::go_native_execution::valid_command(
+            &command
+        ));
+        let command_id = command.command_id.clone();
+        hub.send(ControlDown {
+            msg: Some(control_down::Msg::Command(command)),
+        })
+        .await;
+        super::wait_command_stored(&mut hub, &command_id).await;
+        hub.fail(tonic::Status::unavailable("synthetic disconnect"))
+            .await;
+        super::wait_backoff(&mut state).await;
+        wait_live(&mut state).await;
+        let after = next_hello(&mut hub).await;
+        assert_ne!(before.connection_id, after.connection_id);
+        assert!(after.optional_capabilities.iter().any(|cap| cap == CAP));
+        gate.notify_one();
+        let (_, reason) = rejection(&mut hub, &command_id, ATTEMPT).await;
+        stop.send_replace(true);
+        join.await.unwrap().unwrap();
+        assert_eq!(reason, "local_native_machine_mismatch");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn released_worker_hides_native_and_old_caps_do_not_enable_it() {
         let (mut hub, store) = support::ProtocolHub::start(support::Behavior {
             capabilities: vec![
