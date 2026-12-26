@@ -19,15 +19,24 @@ impl PaidTurn {
             seed,
         };
         open_code_chat(&env.pool, env.seed.conversation_id).await?;
-        bind(&env, &env.choice).await?;
         let mut tx = crate::db::begin(&env.pool).await?;
+        let now = test_db_clock(&mut tx).await?;
+        bind_chat_in_tx(
+            &mut tx,
+            scenario.owner,
+            env.seed.conversation_id,
+            &env.choice,
+            now,
+            &validation_context(),
+        )
+        .await?;
         let started = start_execution_in_tx(
             &mut tx,
             scenario.owner,
             env.seed.conversation_id,
             &env.choice,
             Uuid::now_v7(),
-            scenario.time(5),
+            now,
             &validation_context(),
         )
         .await?;
@@ -65,9 +74,26 @@ impl PaidTurn {
             }),
         )
         .await?;
-        let command = submit(&env, &env.choice, "coverage-paid", CANARY)
-            .await?
-            .command_id;
+        let mut tx = crate::db::begin(&env.pool).await?;
+        let now = test_db_clock(&mut tx).await?;
+        let command = submit_input_in_tx(
+            &mut tx,
+            &SubmitInput {
+                owner_id: scenario.owner,
+                conversation_id: env.seed.conversation_id,
+                idempotency_key: "coverage-paid".into(),
+                content: text(CANARY),
+                received_at: now,
+                correlation_id: Uuid::now_v7(),
+                origin: None,
+            },
+            &env.choice,
+            now,
+            &validation_context(),
+        )
+        .await?
+        .command_id;
+        tx.commit().await?;
         claim_purge_test_input(&env, command).await?;
         for receipt in [InputReceipt::TransmissionStarted, InputReceipt::Accepted] {
             apply_input_receipt(&env.pool, command, 1, receipt, Uuid::now_v7()).await?;
@@ -142,23 +168,22 @@ async fn poll_state(
 
 async fn replace(scenario: &Scenario) -> Result<Source, Box<dyn std::error::Error + Send + Sync>> {
     let replacement = Source::fresh(ACCOUNT);
-    scenario
-        .report(scenario.primary, &[ACCOUNT], &[], 10)
-        .await?;
+    scenario.report(scenario.primary, &[ACCOUNT], &[]).await?;
     scenario
         .snapshot_reject(ORIGINAL, SnapshotReject::SourceMissing)
         .await?;
     scenario
-        .report(scenario.primary, &[], &[replacement], 11)
+        .report(scenario.primary, &[], &[replacement])
         .await?;
     scenario
         .snapshot_reject(replacement, SnapshotReject::SourceMismatch)
         .await?;
+    scenario.enable(replacement.account).await?;
     Ok(replacement)
 }
 
 async fn publish(scenario: &Scenario, started: &go_usage::StartedPoll) -> TestResult {
-    let snapshot = scenario.publish_poll(started, 12, 87).await?;
+    let snapshot = scenario.publish_poll(started, 87).await?;
     assert_eq!(snapshot.profile_id, started.request.profile_id);
     assert_eq!(snapshot.binding_revision, started.request.binding_revision);
     assert_eq!(snapshot.completion_boundary, started.completion_boundary);
@@ -223,7 +248,7 @@ async fn replacement_poll_does_not_cover_live_predecessor_completion() -> TestRe
     assert_eq!(observation(&s, &turn, ORIGINAL, None).await?, (0, 1, true));
 
     let replacement = replace(&s).await?;
-    let poll = s.start_poll(s.primary, replacement, 12).await?;
+    let poll = s.start_poll(s.primary, replacement).await?;
     assert_eq!(poll.completion_boundary, 1);
     publish(&s, &poll).await?;
     let live = observation(&s, &turn, replacement, Some(poll.request.attempt)).await?;
@@ -250,7 +275,7 @@ async fn replacement_poll_does_not_cover_purged_predecessor_completion() -> Test
     assert_eq!(observation(&s, &turn, ORIGINAL, None).await?, (0, 1, true));
 
     let replacement = replace(&s).await?;
-    let poll = s.start_poll(s.primary, replacement, 12).await?;
+    let poll = s.start_poll(s.primary, replacement).await?;
     assert_eq!(poll.completion_boundary, 1);
     publish(&s, &poll).await?;
     assert_eq!(
@@ -274,10 +299,10 @@ async fn continuous_rotation_covers_purged_completion() -> TestResult {
         revision: REV_B,
         ..ORIGINAL
     };
-    s.report(s.primary, &[ACCOUNT], &[rotated], 11).await?;
+    s.report(s.primary, &[ACCOUNT], &[rotated]).await?;
     s.snapshot_reject(rotated, SnapshotReject::SourceMismatch)
         .await?;
-    let poll = s.start_poll(s.primary, rotated, 12).await?;
+    let poll = s.start_poll(s.primary, rotated).await?;
     assert_eq!(poll.completion_boundary, 1);
     publish(&s, &poll).await?;
     assert_eq!(
@@ -292,7 +317,7 @@ async fn replacement_poll_started_before_old_completion_cannot_cover_it() -> Tes
     let (s, seed) = configured_pairs().await?;
     let turn = PaidTurn::begin(&s, seed).await?;
     let replacement = replace(&s).await?;
-    let poll = s.start_poll(s.primary, replacement, 12).await?;
+    let poll = s.start_poll(s.primary, replacement).await?;
     assert_eq!(poll.completion_boundary, 0);
     turn.finish().await?;
     let state = poll_state(&s, replacement).await?;

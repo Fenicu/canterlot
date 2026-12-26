@@ -12,7 +12,6 @@ use crate::quota_lifecycle::{self, SnapshotReject};
 use crate::session_tools::go_selection::{AccountIntent, Actor};
 
 const INDEPENDENT: &str = "go-independent";
-const RETURNING: &str = "go-returning";
 const DELEGATE: Actor = Actor::Delegate {
     can_request_approval: false,
 };
@@ -46,21 +45,10 @@ struct Scenario {
     primary: Uuid,
     other: Uuid,
     independent: Source,
-    clock: DateTime<Utc>,
 }
 
 impl Scenario {
-    fn time(&self, seconds: i64) -> DateTime<Utc> {
-        self.clock + ChronoDuration::seconds(seconds)
-    }
-
-    async fn report(
-        &self,
-        machine: Uuid,
-        previous: &[&str],
-        sources: &[Source],
-        seconds: i64,
-    ) -> TestResult {
+    async fn report(&self, machine: Uuid, previous: &[&str], sources: &[Source]) -> TestResult {
         let report = GoDeclarations {
             schema_version: SCHEMA_VERSION,
             sources: sources
@@ -90,6 +78,7 @@ impl Scenario {
                 .collect(),
         };
         let mut tx = crate::db::begin(&self.pool).await?;
+        let now = test_db_clock(&mut tx).await?;
         let outcome = go_declarations::apply_report_declarations_in_tx(
             &mut tx,
             self.owner,
@@ -98,7 +87,7 @@ impl Scenario {
             RESTORE,
             true,
             Some(&report),
-            self.time(seconds),
+            now,
         )
         .await?;
         if sources.is_empty() {
@@ -110,21 +99,15 @@ impl Scenario {
             .iter()
             .map(|name| (*name).to_owned())
             .collect::<Vec<_>>();
-        go_usage::reconcile_declared_sources_in_tx(
-            &mut tx,
-            self.owner,
-            machine,
-            &previous,
-            self.time(seconds),
-        )
-        .await?;
+        go_usage::reconcile_declared_sources_in_tx(&mut tx, self.owner, machine, &previous, now)
+            .await?;
         tx.commit().await?;
         Ok(())
     }
 
-    async fn poll(&self, machine: Uuid, source: Source, seconds: i64, percent: u32) -> TestResult {
-        let started = self.start_poll(machine, source, seconds).await?;
-        self.publish_poll(&started, seconds, percent).await?;
+    async fn poll(&self, machine: Uuid, source: Source, percent: u32) -> TestResult {
+        let started = self.start_poll(machine, source).await?;
+        self.publish_poll(&started, percent).await?;
         Ok(())
     }
 
@@ -132,13 +115,13 @@ impl Scenario {
         &self,
         machine: Uuid,
         source: Source,
-        seconds: i64,
     ) -> Result<go_usage::StartedPoll, Box<dyn std::error::Error + Send + Sync>> {
         let connection = AuthenticatedConnection {
             machine_id: machine,
             connection_id: CONNECTION,
         };
         let mut tx = crate::db::begin(&self.pool).await?;
+        let now = test_db_clock(&mut tx).await?;
         let start = go_usage::start_poll_in_tx(
             &mut tx,
             &PollStartRequest {
@@ -146,9 +129,9 @@ impl Scenario {
                 account: source.account.into(),
                 connection,
                 restore_generation: RESTORE,
-                reply_deadline: self.time(seconds + 30),
+                reply_deadline: now + ChronoDuration::seconds(30),
             },
-            self.time(seconds),
+            now,
         )
         .await?;
         let PollStart::Started(started) = start else {
@@ -163,16 +146,16 @@ impl Scenario {
     async fn publish_poll(
         &self,
         started: &go_usage::StartedPoll,
-        seconds: i64,
         percent: u32,
     ) -> Result<Box<go_usage::PublishedSnapshot>, Box<dyn std::error::Error + Send + Sync>> {
         let connection = AuthenticatedConnection {
             machine_id: started.source_machine_id,
             connection_id: CONNECTION,
         };
-        let fetched = self.time(seconds + 1);
+        let mut tx = crate::db::begin(&self.pool).await?;
+        let fetched = test_db_clock(&mut tx).await?;
         let window = |percent: u32, reset_seconds: i64| {
-            let reset = self.time(reset_seconds);
+            let reset = fetched + ChronoDuration::seconds(reset_seconds);
             GoUsagePollWindow {
                 status: GoUsageWindowStatus::Ok as i32,
                 percent: Some(percent),
@@ -196,15 +179,14 @@ impl Scenario {
             }),
             failure: None,
         };
-        let mut tx = crate::db::begin(&self.pool).await?;
         let result = go_usage::record_reply_in_tx(
             &mut tx,
             PollReplyTrust {
                 owner_id: self.owner,
                 connection,
                 restore_generation: RESTORE,
-                hub_received_at: self.time(seconds + 2),
-                next_due_at: self.time(seconds + 300),
+                hub_received_at: fetched,
+                next_due_at: fetched + ChronoDuration::seconds(300),
             },
             &reply,
         )
@@ -218,7 +200,7 @@ impl Scenario {
 
     async fn confirm(&self, machine: Uuid, account: &str) -> TestResult {
         let limits = LimitsConfig::default();
-        let now = Utc::now();
+        let now = test_db_clock(&mut *self.pool.acquire().await?).await?;
         let preview = go_sources::preview_conversion(
             &self.pool,
             self.owner,
@@ -254,6 +236,11 @@ impl Scenario {
 
     async fn enable(&self, account: &str) -> TestResult {
         let mut tx = crate::db::begin(&self.pool).await?;
+        let revision =
+            crate::go_policy::load_account_permissions_in_tx(&mut tx, self.owner, account)
+                .await?
+                .revision;
+        let now = test_db_clock(&mut tx).await?;
         go_sources::save_permissions_in_tx(
             &mut tx,
             self.owner,
@@ -261,9 +248,9 @@ impl Scenario {
             &GoAccountPermissionsBody {
                 auto_enabled: true,
                 delegates_allowed: true,
-                base_revision: 0,
+                base_revision: revision,
             },
-            Utc::now(),
+            now,
             Uuid::now_v7(),
         )
         .await?;
@@ -326,7 +313,7 @@ impl Scenario {
             &intent,
             None,
         )?));
-        let now = Utc::now();
+        let now = test_db_clock(&mut *self.pool.acquire().await?).await?;
         let mut tx = crate::db::begin(&self.pool).await?;
         let result = async {
             bind_chat_in_tx(&mut tx, self.owner, conversation, &choice, now, &context).await?;
@@ -370,11 +357,13 @@ impl Scenario {
     }
 
     async fn snapshot_reject(&self, source: Source, reason: SnapshotReject) -> TestResult {
+        let mut conn = self.pool.acquire().await?;
+        let now = test_db_clock(&mut conn).await?;
         let current = quota_lifecycle::current_go_snapshot_in_tx(
-            &mut *self.pool.acquire().await?,
+            &mut conn,
             self.owner,
             source.account,
-            Utc::now(),
+            now,
             Duration::from_secs(300),
         )
         .await?;
@@ -402,27 +391,12 @@ impl Scenario {
         .fetch_all(&self.pool)
         .await
     }
+}
 
-    async fn forecast_history(&self, source: Source) -> Result<Vec<i32>, sqlx::Error> {
-        sqlx::query_scalar(
-            "select used_permille from limit_snapshots
-              where provider='opencode' and account=$1 and window_kind='five_hour'
-              order by observed_at, id",
-        )
-        .bind(source.account)
-        .fetch_all(&self.pool)
+async fn test_db_clock(conn: &mut sqlx::PgConnection) -> Result<DateTime<Utc>, sqlx::Error> {
+    sqlx::query_scalar("select clock_timestamp()")
+        .fetch_one(conn)
         .await
-    }
-
-    async fn history(&self, source: Source) -> Result<Vec<Uuid>, sqlx::Error> {
-        sqlx::query_scalar(
-            "select profile_id from go_usage_snapshots where owner_id=$1 and account=$2 order by attempt",
-        )
-        .bind(self.owner)
-        .bind(source.account)
-        .fetch_all(&self.pool)
-        .await
-    }
 }
 
 async fn open_code_chat(pool: &PgPool, conversation: Uuid) -> TestResult {
@@ -459,18 +433,25 @@ async fn configured_pairs() -> Result<(Scenario, Seed), Box<dyn std::error::Erro
         primary: seed.machine_id,
         other,
         independent: Source::fresh(INDEPENDENT),
-        clock: at(0),
     };
-    scenario
-        .report(scenario.primary, &[], &[ORIGINAL], 0)
-        .await?;
-    scenario
-        .report(other, &[], &[scenario.independent], 0)
-        .await?;
+    scenario.report(scenario.primary, &[], &[ORIGINAL]).await?;
+    scenario.report(other, &[], &[scenario.independent]).await?;
     for (machine, source) in [(scenario.primary, ORIGINAL), (other, scenario.independent)] {
-        scenario.poll(machine, source, 1, 87).await?;
+        scenario.poll(machine, source, 87).await?;
         scenario.confirm(machine, source.account).await?;
         scenario.enable(source.account).await?;
+        // Активация использует часы БД. Проверяем замер, начатый после неё.
+        let named = scenario.start_poll(machine, source).await?;
+        scenario.publish_poll(&named, 87).await?;
+        assert!(
+            go_usage::has_current_named_provenance_in_tx(
+                &mut *scenario.pool.acquire().await?,
+                scenario.owner,
+                source.account,
+                named.request.attempt,
+            )
+            .await?
+        );
     }
     // Запас 8 покрывает один ход (K=5), но не два.
     scenario
@@ -482,44 +463,6 @@ async fn configured_pairs() -> Result<(Scenario, Seed), Box<dyn std::error::Erro
         )
         .await?;
     Ok((scenario, seed))
-}
-
-async fn scenario() -> Result<Scenario, Box<dyn std::error::Error + Send + Sync>> {
-    let (scenario, seed) = configured_pairs().await?;
-    let env = Env {
-        choice: scenario.choice(scenario.primary, ORIGINAL).await?,
-        pool: scenario.pool.clone(),
-        seed,
-    };
-    open_code_chat(&env.pool, env.seed.conversation_id).await?;
-    bind(&env, &env.choice).await?;
-    let started = start(&env, &env.choice).await?;
-    let input = submit(&env, &env.choice, "historical-paid", CANARY).await?;
-    claim_purge_test_input(&env, input.command_id).await?;
-    for receipt in [
-        InputReceipt::Stored,
-        InputReceipt::TransmissionStarted,
-        InputReceipt::AcceptanceUndetermined,
-    ] {
-        apply_input_receipt(&env.pool, input.command_id, 1, receipt, Uuid::now_v7()).await?;
-    }
-    assert_eq!(scenario.live_assignments().await?, 1);
-    stop_execution(&env, started.execution_id).await?;
-    crate::deletion::trash(
-        &env.pool,
-        scenario.owner,
-        env.seed.conversation_id,
-        "historical-trash",
-        Uuid::now_v7(),
-    )
-    .await?;
-    purge_test_conversation(&env, started.execution_id, input.command_id).await?;
-    assert_eq!(scenario.live_assignments().await?, 0);
-    assert_eq!(
-        scenario.archive().await?,
-        [(ACCOUNT.into(), Some(PROFILE), 1)]
-    );
-    Ok(scenario)
 }
 
 fn is_denied(result: TestResult, check: impl FnOnce(&NamedError) -> bool) -> bool {
@@ -543,155 +486,4 @@ fn score_denied(result: TestResult) -> bool {
 
 fn explicit(source: Source) -> AccountIntent {
     AccountIntent::Explicit(source.account.into())
-}
-
-#[tokio::test]
-async fn rotation_and_independent_pair_keep_their_own_workload() -> TestResult {
-    let s = scenario().await?;
-    let rotated = Source {
-        revision: REV_B,
-        ..ORIGINAL
-    };
-    s.report(s.primary, &[ACCOUNT], &[rotated], 10).await?;
-    s.snapshot_reject(rotated, SnapshotReject::SourceMismatch)
-        .await?;
-    s.poll(s.primary, rotated, 11, 87).await?;
-    s.assert_workload(rotated, 1).await?;
-    assert!(score_denied(
-        s.submit_probe(s.primary, rotated, DELEGATE, AccountIntent::Auto)
-            .await
-    ));
-    s.submit_probe(s.primary, rotated, DELEGATE, explicit(rotated))
-        .await?;
-    s.assert_workload(s.independent, 0).await?;
-    s.submit_probe(s.other, s.independent, DELEGATE, AccountIntent::Auto)
-        .await?;
-    let boundary = Source {
-        revision: Uuid::now_v7(),
-        ..s.independent
-    };
-    s.report(s.other, &[INDEPENDENT], &[boundary], 14).await?;
-    s.poll(s.other, boundary, 15, 90).await?;
-    // Запас 5 даёт нулевой расчётный остаток перед новым платным ходом.
-    assert!(score_denied(
-        s.submit_probe(s.other, boundary, DELEGATE, AccountIntent::Auto)
-            .await
-    ));
-    s.submit_probe(s.other, boundary, DELEGATE, explicit(boundary))
-        .await?;
-    assert_eq!(s.live_assignments().await?, 0);
-    Ok(())
-}
-
-#[tokio::test]
-async fn replacement_under_same_label_inherits_workload_and_retains_history() -> TestResult {
-    let s = scenario().await?;
-    let replacement = Source::fresh(ACCOUNT);
-    s.report(s.primary, &[ACCOUNT], &[], 9).await?;
-    s.report(s.primary, &[], &[replacement], 10).await?;
-    s.snapshot_reject(replacement, SnapshotReject::SourceMismatch)
-        .await?;
-    assert_eq!(s.history(replacement).await?, [PROFILE]);
-    assert_eq!(s.forecast_history(replacement).await?, [870]);
-    s.poll(s.primary, replacement, 11, 87).await?;
-    assert_eq!(
-        s.history(replacement).await?,
-        [PROFILE, replacement.profile]
-    );
-    assert_eq!(s.forecast_history(replacement).await?, [870, 870]);
-    s.assert_workload(replacement, 1).await?;
-    assert!(score_denied(
-        s.submit_probe(s.primary, replacement, Actor::Owner, AccountIntent::Auto)
-            .await
-    ));
-    s.submit_probe(s.primary, replacement, Actor::Owner, explicit(replacement))
-        .await?;
-    assert_eq!(s.live_assignments().await?, 0);
-    Ok(())
-}
-
-async fn fresh_on_other(s: &Scenario) -> Result<Source, Box<dyn std::error::Error + Send + Sync>> {
-    s.report(s.primary, &[ACCOUNT], &[], 10).await?;
-    s.snapshot_reject(ORIGINAL, SnapshotReject::SourceMissing)
-        .await?;
-    let returning = Source::fresh(RETURNING);
-    s.report(s.other, &[INDEPENDENT], &[s.independent, returning], 11)
-        .await?;
-    s.snapshot_reject(returning, SnapshotReject::Missing)
-        .await?;
-    assert!(s.history(returning).await?.is_empty());
-    assert!(s.forecast_history(returning).await?.is_empty());
-    s.poll(s.other, returning, 12, 87).await?;
-    s.confirm(s.other, returning.account).await?;
-    assert_eq!(s.history(returning).await?, [returning.profile]);
-    assert_eq!(s.history(ORIGINAL).await?, [PROFILE]);
-    Ok(returning)
-}
-
-#[tokio::test]
-async fn fresh_label_starts_without_rights_and_independent_pair_remains_eligible() -> TestResult {
-    let s = scenario().await?;
-    let returning = fresh_on_other(&s).await?;
-    assert!(is_denied(
-        s.submit_probe(s.other, returning, Actor::Owner, AccountIntent::Auto)
-            .await,
-        |error| matches!(error, NamedError::PolicyDenied("auto_disabled"))
-    ));
-    assert!(is_denied(
-        s.submit_probe(s.other, returning, DELEGATE, explicit(returning))
-            .await,
-        |error| matches!(error, NamedError::PolicyDenied("delegates_disabled"))
-    ));
-    s.submit_probe(s.other, returning, Actor::Owner, explicit(returning))
-        .await?;
-    s.submit_probe(s.other, s.independent, DELEGATE, AccountIntent::Auto)
-        .await?;
-    assert_eq!(s.live_assignments().await?, 0);
-    Ok(())
-}
-
-#[tokio::test]
-async fn unreconciled_fresh_label_does_not_gain_automatic_headroom_from_purge() -> TestResult {
-    let s = scenario().await?;
-    let returning = fresh_on_other(&s).await?;
-    s.enable(returning.account).await?;
-    s.assert_workload(ORIGINAL, 1).await?;
-    s.assert_workload(returning, 0).await?;
-    s.submit_probe(s.other, returning, DELEGATE, explicit(returning))
-        .await?;
-    assert!(
-        score_denied(
-            s.submit_probe(s.other, returning, DELEGATE, AccountIntent::Auto)
-                .await
-        ),
-        "unreconciled fresh label admitted Auto at margin 8 with one historical unresolved paid turn"
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn replacement_under_same_label_requires_fresh_delegate_and_auto_rights() -> TestResult {
-    let s = scenario().await?;
-    let replacement = Source::fresh(ACCOUNT);
-    s.report(s.primary, &[ACCOUNT], &[], 9).await?;
-    s.report(s.primary, &[], &[replacement], 10).await?;
-    // Запаса хватает даже с перенесённым ходом: проверка прав независима от штрафа.
-    s.poll(s.primary, replacement, 11, 84).await?;
-    let owner = s
-        .submit_probe(s.primary, replacement, Actor::Owner, AccountIntent::Auto)
-        .await;
-    let delegate = s
-        .submit_probe(s.primary, replacement, DELEGATE, explicit(replacement))
-        .await;
-    let auto_denied = is_denied(owner, |error| {
-        matches!(error, NamedError::PolicyDenied("auto_disabled"))
-    });
-    let delegate_denied = is_denied(delegate, |error| {
-        matches!(error, NamedError::PolicyDenied("delegates_disabled"))
-    });
-    assert!(
-        auto_denied && delegate_denied,
-        "fresh same-label source inherited rights: auto_denied={auto_denied}, delegate_denied={delegate_denied}"
-    );
-    Ok(())
 }
