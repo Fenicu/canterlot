@@ -1081,3 +1081,136 @@ fn command_for_v1_target(
     body.start.as_mut().unwrap().workdir = "/tmp/w".into();
     command
 }
+
+async fn ordinary_model_command(f: &Fixture, conversation: Uuid, kind: &str) -> Uuid {
+    let command = Uuid::now_v7();
+    sqlx::query(
+        "insert into commands (id,machine_id,conversation_id,kind,payload,delivery_state)
+         values ($1,$2,$3,$4,'{}','held')",
+    )
+    .bind(command)
+    .bind(f.scope().machine)
+    .bind(conversation)
+    .bind(kind)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    command
+}
+
+async fn assign_model(
+    tx: &mut Transaction<'_, Postgres>,
+    command: Uuid,
+    execution: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "update commands set kind='deliver_input',execution_id=$2,execution_generation=1,
+                             delivery_state='pending' where id=$1",
+    )
+    .bind(command)
+    .bind(execution)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn exclusion_control_ordinary_assignment_on_another_execution() {
+    let pool = testkit::db().await;
+    let (f, binding) = named_fixture(pool).await;
+    let (conversation, execution) = target(&f, &binding).await;
+    let (other, other_execution) = target(&f, &binding).await;
+    let ordinary = ordinary_model_command(&f, other, "deliver_input").await;
+    let mut tx = f.pool.begin().await.unwrap();
+    start(&f, &mut tx, conversation, execution, &binding).await;
+    tx.commit().await.unwrap();
+    let mut tx = f.pool.begin().await.unwrap();
+    assign_model(&mut tx, ordinary, other_execution)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn exclusion_native_first_refuses_held_assignment_after_lock_wait() {
+    let pool = testkit::db().await;
+    let (f, binding) = named_fixture(pool).await;
+    let (conversation, execution) = target(&f, &binding).await;
+    let ordinary = ordinary_model_command(&f, conversation, "deliver_input").await;
+    let mut tx = f.pool.begin().await.unwrap();
+    let holder = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    start(&f, &mut tx, conversation, execution, &binding).await;
+    let pool = f.pool.clone();
+    let waiter = tokio::spawn(async move {
+        let mut tx = pool.begin().await.unwrap();
+        let assignment = assign_model(&mut tx, ordinary, execution).await;
+        if assignment.is_ok() {
+            tx.commit().await.unwrap();
+        } else {
+            tx.rollback().await.unwrap();
+        }
+        assignment
+    });
+    wait_blocking_query(&f.pool, holder, "update commands set kind=%").await;
+    tx.commit().await.unwrap();
+    let result = waiter.await.unwrap();
+    assert!(
+        matches!(&result, Err(sqlx::Error::Database(err))
+            if err.constraint() == Some("go_native_mode_conflict")),
+        "held assignment crossed the native reservation: {result:?}"
+    );
+    let row: (Option<Uuid>, String) =
+        sqlx::query_as("select execution_id,delivery_state from commands where id=$1")
+            .bind(ordinary)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(row, (None, "held".into()));
+}
+
+#[tokio::test]
+async fn exclusion_ordinary_first_refuses_native_start_after_lock_wait() {
+    let pool = testkit::db().await;
+    let (f, binding) = named_fixture(pool).await;
+    let (conversation, execution) = target(&f, &binding).await;
+    let ordinary = ordinary_model_command(&f, conversation, "deliver_input").await;
+    let mut tx = f.pool.begin().await.unwrap();
+    let holder = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("select id from executions where id=$1 for update")
+        .bind(execution)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assign_model(&mut tx, ordinary, execution).await.unwrap();
+    let native_command = start_command(conversation, execution, &binding, "");
+    let operation = Uuid::now_v7();
+    let waiting = async {
+        let mut native_tx = f.pool.begin().await.unwrap();
+        let result = reserve(&f, &mut native_tx, conversation, operation, &native_command).await;
+        native_tx.commit().await.unwrap();
+        result
+    };
+    let release = async {
+        wait_blocking_query(&f.pool, holder, "select e.state,%").await;
+        tx.commit().await.unwrap();
+    };
+    let (result, ()) = tokio::join!(waiting, release);
+    assert!(
+        result.is_none(),
+        "native start crossed an ordinary assignment"
+    );
+    let recorded: bool = sqlx::query_scalar(
+        "select exists(select 1 from go_native_reservations where operation_id=$1)",
+    )
+    .bind(operation)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert!(!recorded);
+}
