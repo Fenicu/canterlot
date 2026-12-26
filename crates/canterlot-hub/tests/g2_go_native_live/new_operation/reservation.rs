@@ -893,6 +893,9 @@ async fn reservation_review_steer_checks_exact_ordered_target_content() {
     );
     assert!(revalidate(&f, &mut tx, delegate_key).await);
 
+    tx.rollback().await.unwrap();
+
+    let mut tx = f.pool.begin().await.unwrap();
     let accepted = reserve(&f, &mut tx, conversation, operation, &exact)
         .await
         .expect("exact content is representable");
