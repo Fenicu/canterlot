@@ -83,7 +83,7 @@ impl Fixture {
             .unwrap()
     }
 
-    async fn apply(&self, pool: &PgPool, report: &MachineReport) {
+    async fn apply(&self, lease: &ControlLease, pool: &PgPool, report: &MachineReport) {
         machine_info::apply_report_with_origin(
             pool,
             self.owner,
@@ -91,26 +91,26 @@ impl Fixture {
             report,
             &self.capabilities,
             Uuid::now_v7(),
-            machine_info::ReportOrigin {
-                connection_id: Some(self.hello),
-                registry: Some(self.registry.clone()),
+            machine_info::ReportOrigin::Control {
+                link: lease.report_link(),
+                registry: self.registry.clone(),
             },
         )
         .await
         .unwrap();
     }
 
-    async fn ingest(&self, report: MachineReport) {
+    async fn ingest(&self, lease: &ControlLease, report: MachineReport) {
         self.ingest
-            .machine_report_commit(self.machine, self.hello, report)
+            .machine_report_commit(self.machine, lease.report_link(), report)
             .await
             .unwrap();
-        self.sync().await;
+        self.sync(lease).await;
     }
 
-    async fn sync(&self) {
+    async fn sync(&self, lease: &ControlLease) {
         self.ingest
-            .machine_report_snapshot(self.machine, self.hello)
+            .machine_report_snapshot(self.machine, lease.report_link())
             .await
             .unwrap();
     }
@@ -173,16 +173,17 @@ async fn ordinary_and_fresh_reports_publish() {
     let f = Fixture::new(pool).await;
     let (old, _commands) = f.connect().await;
     let _old_data = f.attach_data();
-    f.ingest(report("ordinary-a", None)).await;
+    f.ingest(&old, report("ordinary-a", None)).await;
     assert_eq!(f.observed(&old).await, (Some("ordinary-a".into()), 1, None));
 
     let (current, _data, _current_commands) = f.replace(&old).await;
-    f.ingest(report("fresh-b", Some("opencode-go/fresh"))).await;
+    f.ingest(&current, report("fresh-b", Some("opencode-go/fresh")))
+        .await;
     assert_eq!(
         f.observed(&current).await,
         (Some("fresh-b".into()), 1, Some("opencode-go/fresh".into()))
     );
-    f.ingest(report("ordinary-b", None)).await;
+    f.ingest(&current, report("ordinary-b", None)).await;
     assert_eq!(
         f.observed(&current).await,
         (Some("ordinary-b".into()), 2, None)
@@ -200,13 +201,14 @@ async fn stale_ingest_before_begin_preserves_replacement_report() {
     let old_ingest = Ingest::new(old_pool.clone()).with_registry(f.registry.clone());
     let mut delayed = old_ingest.machine_report_commit(
         f.machine,
-        old.connection_id,
+        old.report_link(),
         report("stale-a", Some("opencode-go/stale")),
     );
     assert!(futures_util::poll!(delayed.as_mut()).is_pending());
     assert!(f.tokens().is_empty());
     let (current, _data, _current_commands) = f.replace(&old).await;
-    f.ingest(report("fresh-b", Some("opencode-go/fresh"))).await;
+    f.ingest(&current, report("fresh-b", Some("opencode-go/fresh")))
+        .await;
     let fresh = f.observed(&current).await;
     assert_eq!(
         fresh,
@@ -215,7 +217,7 @@ async fn stale_ingest_before_begin_preserves_replacement_report() {
 
     drop(held);
     delayed.await.unwrap();
-    f.sync().await;
+    f.sync(&old).await;
     assert_eq!(
         f.observed(&current).await,
         fresh,
@@ -235,7 +237,7 @@ async fn stale_finish_preserves_replacement_publication() {
     crate::conversations::lock_owner(&mut lock, f.owner)
         .await
         .unwrap();
-    let mut delayed = Box::pin(f.apply(&f.pool, &old_report));
+    let mut delayed = Box::pin(f.apply(&old, &f.pool, &old_report));
     assert!(futures_util::poll!(delayed.as_mut()).is_pending());
     assert_eq!(f.tokens(), [1]);
 
@@ -243,18 +245,18 @@ async fn stale_finish_preserves_replacement_publication() {
     // B получает токен, пока отдельный пул не даёт начать транзакцию B.
     let fresh_pool = f.single_connection_pool().await;
     let held = fresh_pool.acquire().await.unwrap();
-    let mut fresh = Box::pin(f.apply(&fresh_pool, &fresh_report));
+    let mut fresh = Box::pin(f.apply(&current, &fresh_pool, &fresh_report));
     assert!(futures_util::poll!(fresh.as_mut()).is_pending());
     assert_eq!(f.tokens(), [1]);
     assert_eq!(f.publication(&current), (true, 0, None));
 
     lock.rollback().await.unwrap();
     delayed.await;
-    f.sync().await;
+    f.sync(&old).await;
     let after_stale = f.publication(&current);
     drop(held);
     fresh.await;
-    f.sync().await;
+    f.sync(&current).await;
     assert_eq!(
         (after_stale, f.observed(&current).await),
         (
@@ -276,14 +278,14 @@ async fn stale_abort_preserves_replacement_publication() {
     crate::conversations::lock_owner(&mut lock, f.owner)
         .await
         .unwrap();
-    let mut delayed = Box::pin(f.apply(&f.pool, &old_report));
+    let mut delayed = Box::pin(f.apply(&old, &f.pool, &old_report));
     assert!(futures_util::poll!(delayed.as_mut()).is_pending());
     assert_eq!(f.tokens(), [1]);
 
     let (current, _data, _current_commands) = f.replace(&old).await;
     let fresh_pool = f.single_connection_pool().await;
     let held = fresh_pool.acquire().await.unwrap();
-    let mut fresh = Box::pin(f.apply(&fresh_pool, &fresh_report));
+    let mut fresh = Box::pin(f.apply(&current, &fresh_pool, &fresh_report));
     assert!(futures_util::poll!(fresh.as_mut()).is_pending());
     assert_eq!(f.tokens(), [1]);
     assert_eq!(f.publication(&current), (true, 0, None));
@@ -293,7 +295,7 @@ async fn stale_abort_preserves_replacement_publication() {
     lock.rollback().await.unwrap();
     drop(held);
     fresh.await;
-    f.sync().await;
+    f.sync(&current).await;
     assert_eq!(
         (after_stale, f.observed(&current).await),
         (
@@ -301,5 +303,56 @@ async fn stale_abort_preserves_replacement_publication() {
             (Some("fresh-b".into()), 1, Some("opencode-go/fresh".into()))
         ),
         "A's abort must leave B pending and allow B's own publication"
+    );
+}
+
+#[tokio::test]
+async fn stale_snapshot_and_retry_leave_replacement_work_pending() {
+    let pool = testkit::db().await;
+    let f = Fixture::new(pool).await;
+    let (old, _commands) = f.connect().await;
+    f.ingest(&old, report("ordinary-a", None)).await;
+    assert_eq!(f.observed(&old).await, (Some("ordinary-a".into()), 1, None));
+
+    let (current, _data, _current_commands) = f.replace(&old).await;
+    f.ingest
+        .machine_report_commit(f.machine, current.report_link(), report("fresh-b", None))
+        .await
+        .unwrap();
+    assert!(
+        f.registry
+            .report_sync_pending(f.machine, current.report_link())
+    );
+    f.sync(&old).await;
+    assert!(
+        f.registry
+            .report_sync_pending(f.machine, current.report_link())
+    );
+    f.sync(&current).await;
+    assert_eq!(
+        f.observed(&current).await,
+        (Some("fresh-b".into()), 1, None)
+    );
+
+    // Представляем потерянный под давлением снимок первого поколения B.
+    f.registry
+        .entries
+        .lock()
+        .unwrap()
+        .get_mut(&f.machine)
+        .unwrap()
+        .snapshot_retries
+        .insert(("opencode-go".into(), "fixture".into()), 1);
+    assert!(
+        f.ingest
+            .machine_report_snapshot_retry_pending(f.machine, current.report_link())
+    );
+    f.ingest
+        .machine_report_snapshot_retry(f.machine, old.report_link())
+        .await
+        .unwrap();
+    assert!(
+        f.ingest
+            .machine_report_snapshot_retry_pending(f.machine, current.report_link())
     );
 }

@@ -5088,26 +5088,11 @@ impl Ingest {
     }
 }
 
-#[tonic::async_trait]
-impl crate::grpc::Ingest for Ingest {
-    async fn reconcile(
+impl Ingest {
+    async fn apply_machine_report(
         &self,
         machine_id: Uuid,
-        report: ReconcileReport,
-    ) -> Result<(), tonic::Status> {
-        Ingest::reconcile(self, machine_id, &report)
-            .await
-            .map_err(|error| match error {
-                IngestError::Busy => tonic::Status::unavailable(error.to_string()),
-                IngestError::InvalidRecord => tonic::Status::invalid_argument(error.to_string()),
-                _ => tonic::Status::internal(error.to_string()),
-            })
-    }
-
-    async fn machine_report_commit(
-        &self,
-        machine_id: Uuid,
-        connection_id: Uuid,
+        origin: crate::machine_info::ReportOrigin,
         report: canterlot_proto::worker::v1::MachineReport,
     ) -> Result<(), tonic::Status> {
         let owner: Uuid = sqlx::query_scalar("select owner_id from machines where id=$1")
@@ -5115,14 +5100,14 @@ impl crate::grpc::Ingest for Ingest {
             .fetch_one(&self.pool)
             .await
             .map_err(|_| tonic::Status::internal("machine_report_database"))?;
-        let negotiated = self
-            .registry
-            .as_ref()
-            .and_then(|registry| registry.capabilities_for_connection(machine_id, connection_id))
-            .unwrap_or_default();
-        let origin = crate::machine_info::ReportOrigin {
-            connection_id: Some(connection_id),
-            registry: self.registry.clone(),
+        let negotiated = match &origin {
+            crate::machine_info::ReportOrigin::Control { registry, link } => {
+                let Some(capabilities) = registry.capabilities_for_report(machine_id, *link) else {
+                    return Ok(());
+                };
+                capabilities
+            }
+            crate::machine_info::ReportOrigin::Direct(_) => Vec::new(),
         };
         let released = crate::machine_info::apply_report_with_origin(
             &self.pool,
@@ -5143,11 +5128,45 @@ impl crate::grpc::Ingest for Ingest {
         }
         Ok(())
     }
+}
+
+#[tonic::async_trait]
+impl crate::grpc::Ingest for Ingest {
+    async fn reconcile(
+        &self,
+        machine_id: Uuid,
+        report: ReconcileReport,
+    ) -> Result<(), tonic::Status> {
+        Ingest::reconcile(self, machine_id, &report)
+            .await
+            .map_err(|error| match error {
+                IngestError::Busy => tonic::Status::unavailable(error.to_string()),
+                IngestError::InvalidRecord => tonic::Status::invalid_argument(error.to_string()),
+                _ => tonic::Status::internal(error.to_string()),
+            })
+    }
+
+    async fn machine_report_commit(
+        &self,
+        machine_id: Uuid,
+        link: crate::session::ReportLink,
+        report: canterlot_proto::worker::v1::MachineReport,
+    ) -> Result<(), tonic::Status> {
+        let registry = self
+            .registry
+            .as_ref()
+            .ok_or_else(|| tonic::Status::internal("machine_report_registry_missing"))?;
+        let origin = crate::machine_info::ReportOrigin::Control {
+            registry: registry.clone(),
+            link,
+        };
+        self.apply_machine_report(machine_id, origin, report).await
+    }
 
     async fn machine_report_snapshot(
         &self,
         machine_id: Uuid,
-        connection_id: Uuid,
+        link: crate::session::ReportLink,
     ) -> Result<(), tonic::Status> {
         let owner: Uuid = sqlx::query_scalar("select owner_id from machines where id=$1")
             .bind(machine_id)
@@ -5156,12 +5175,12 @@ impl crate::grpc::Ingest for Ingest {
             .map_err(|_| tonic::Status::internal("machine_report_database"))?;
         if let Some(registry) = &self.registry
             && registry
-                .legacy_control_channel_for_connection(machine_id, connection_id)
+                .legacy_control_channel_for_connection(machine_id, link)
                 .is_some()
         {
             let pushed =
-                crate::limits::push_machine_snapshot(&self.pool, registry, machine_id).await;
-            if registry.connection_id(machine_id) == Some(connection_id) {
+                crate::limits::push_machine_snapshot(&self.pool, registry, machine_id, link).await;
+            if registry.report_link_is_current(machine_id, link) {
                 crate::bus::EventBus::local().publish(
                     &format!("owner:{owner}:conversations"),
                     "limits_providers_changed",
@@ -5176,26 +5195,34 @@ impl crate::grpc::Ingest for Ingest {
     async fn machine_report_snapshot_retry(
         &self,
         machine_id: Uuid,
-        connection_id: Uuid,
+        link: crate::session::ReportLink,
     ) -> Result<(), tonic::Status> {
         if let Some(registry) = &self.registry {
-            crate::limits::push_retry_snapshots(&self.pool, registry, machine_id, connection_id)
+            crate::limits::push_retry_snapshots(&self.pool, registry, machine_id, link)
                 .await
                 .map_err(|_| tonic::Status::internal("limits_snapshot_database"))?;
         }
         Ok(())
     }
 
-    fn machine_report_snapshot_retry_pending(&self, machine_id: Uuid, connection_id: Uuid) -> bool {
+    fn machine_report_snapshot_retry_pending(
+        &self,
+        machine_id: Uuid,
+        link: crate::session::ReportLink,
+    ) -> bool {
         self.registry
             .as_ref()
-            .is_some_and(|registry| registry.has_snapshot_retries(machine_id, connection_id))
+            .is_some_and(|registry| registry.has_snapshot_retries(machine_id, link))
     }
 
-    fn machine_report_snapshot_pending(&self, machine_id: Uuid, connection_id: Uuid) -> bool {
+    fn machine_report_snapshot_pending(
+        &self,
+        machine_id: Uuid,
+        link: crate::session::ReportLink,
+    ) -> bool {
         self.registry
             .as_ref()
-            .is_some_and(|registry| registry.report_sync_pending(machine_id, connection_id))
+            .is_some_and(|registry| registry.report_sync_pending(machine_id, link))
     }
 
     async fn machine_report(
@@ -5204,15 +5231,21 @@ impl crate::grpc::Ingest for Ingest {
         connection_id: Uuid,
         report: canterlot_proto::worker::v1::MachineReport,
     ) -> Result<(), tonic::Status> {
-        <Self as crate::grpc::Ingest>::machine_report_commit(
-            self,
-            machine_id,
-            connection_id,
-            report,
-        )
-        .await?;
-        <Self as crate::grpc::Ingest>::machine_report_snapshot(self, machine_id, connection_id)
-            .await
+        let Some(registry) = &self.registry else {
+            return self
+                .apply_machine_report(
+                    machine_id,
+                    crate::machine_info::ReportOrigin::Direct(Some(connection_id)),
+                    report,
+                )
+                .await;
+        };
+        let Some(link) = registry.report_link(machine_id, connection_id) else {
+            return Ok(());
+        };
+        <Self as crate::grpc::Ingest>::machine_report_commit(self, machine_id, link, report)
+            .await?;
+        <Self as crate::grpc::Ingest>::machine_report_snapshot(self, machine_id, link).await
     }
 
     async fn machine_metrics(
