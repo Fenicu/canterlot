@@ -135,9 +135,8 @@ async fn input_rechecks_live_control_after_waiting_for_unchanged_assignment() {
         tx.rollback().await.unwrap();
         eligibility
     };
-    let replace_during_wait = async {
-        let issuance =
-            wait_blocking_query(&pool, pid, "select turn_id from quota_turn_assignments%").await;
+    let disconnect_during_wait = async {
+        wait_blocking_query(&pool, pid, "select turn_id from quota_turn_assignments%").await;
         drop(peer.tx);
         timeout(WAIT, async {
             while peer.down.message().await.unwrap().is_some() {}
@@ -147,35 +146,38 @@ async fn input_rechecks_live_control_after_waiting_for_unchanged_assignment() {
         assert_eq!(registry.connection_id(scope.machine), None);
         assert!(approval::ExecutionControl::capture(registry, scope).is_none());
 
-        // Рукопожатие ждёт снятия замка машины, который удерживает проверка.
-        let release = async {
-            wait_blocking_query(
-                &pool,
-                issuance,
-                "select owner_id, cj_journal_id from machines%for no key update",
-            )
-            .await;
-            assert_eq!(registry.connection_id(scope.machine), None);
-            writer.commit().await.unwrap();
-        };
-        let (replacement, ()) = tokio::join!(
-            Peer::open(
-                &hub,
-                &machine,
-                &[PILOT, V1, NATIVE],
-                peer.journal,
-                peer.connection
-            ),
-            release,
+        // При допуске Control нужен этот же замок до регистрации в реестре.
+        let error = sqlx::query(
+            "select owner_id, cj_journal_id from machines where id=$1 for no key update nowait",
+        )
+        .bind(scope.machine)
+        .execute(&pool)
+        .await
+        .expect_err("issuance must still hold the machine lock");
+        assert_eq!(
+            error
+                .as_database_error()
+                .and_then(|db| db.code())
+                .as_deref(),
+            Some("55P03")
         );
-        replacement
+        writer.commit().await.unwrap();
     };
-    let (eligibility, peer) = tokio::join!(check, replace_during_wait);
+    let (eligibility, ()) = tokio::join!(check, disconnect_during_wait);
     assert!(
         eligibility.is_none(),
         "closed Control must fail after the wait"
     );
+    assert_eq!(assignments(&pool, scope.owner).await, before);
 
+    let peer = Peer::open(
+        &hub,
+        &machine,
+        &[PILOT, V1, NATIVE],
+        peer.journal,
+        peer.connection,
+    )
+    .await;
     let mut f = Fixture {
         pool,
         hub,
