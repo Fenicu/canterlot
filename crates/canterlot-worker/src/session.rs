@@ -3777,27 +3777,17 @@ impl Worker {
             >,
         >;
         let mut execution_operation: Option<ExecutionFuture<'_>> = None;
-        // Команда могла быть принята в хранилище (квитанция CommandStored уже
-        // ушла в хаб), но прошлый сеанс оборвался до передачи её исполнению.
-        // Хаб такую команду больше не пришлёт, поэтому в начале каждой попытки
-        // возвращаем принятое и непогашенное в общую очередь: повторный приём
-        // даст `Duplicate`, и менеджер отдаст команду исполнению, если она ещё
-        // не погашена. Очередь разбирается через тот же слот
-        // `execution_operation`, что и новые команды, — повтор не блокирует
-        // пульс, ввод и пакеты журнала.
-        // Очередь доигрывания отдельная: её длина не должна закрывать приём
-        // входящего потока (пульс и квитанции), но отдаётся она раньше новых команд.
+        // Сохранённые обычные команды идут раньше новых через общий слот
+        // исполнения. Нативную попытку хаб должен явно выдать на этой связи.
         let mut replay: VecDeque<Command> = self
             .store
             .call(|slot| Ok(store_mut(slot)?.stored_commands()?))
             .await?
             .into_iter()
             .filter(|command| {
-                if canterlot_proto::go_native_execution::is_native_command(command) {
-                    native_go_enabled
-                } else {
-                    exec_enabled || matches!(command.kind, Some(command::Kind::StartExecution(_)))
-                }
+                !canterlot_proto::go_native_execution::is_native_command(command)
+                    && (exec_enabled
+                        || matches!(command.kind, Some(command::Kind::StartExecution(_))))
             })
             .collect();
         let mut native_retry_due = false;
@@ -4258,12 +4248,19 @@ impl Worker {
                     && commands.is_empty()
                 {
                     native_retry_due = false;
-                    operation = Some(Box::pin(self.store.call(|slot| {
-                        let commands = store_mut(slot)?
-                            .stored_commands()?
-                            .into_iter()
-                            .filter(canterlot_proto::go_native_execution::is_native_command)
-                            .collect();
+                    let dispatch = native_hub_link.dispatch.clone();
+                    operation = Some(Box::pin(self.store.call(move |slot| {
+                        let store = store_mut(slot)?;
+                        let commands = if let Some(dispatch) = dispatch {
+                            dispatch.prune(store);
+                            store
+                                .stored_commands()?
+                                .into_iter()
+                                .filter(|command| dispatch.permits(command))
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
                         Ok(StoreReply::NativeReplay(commands))
                     })));
                 } else if execution_operation.is_none()
@@ -4283,13 +4280,7 @@ impl Worker {
                                     Accept::Duplicate
                                 } else {
                                     match native_dispatch {
-                                        Some(dispatch) if dispatch.is_live() => store
-                                            .accept_native_command_authorized(
-                                                &command,
-                                                dispatch.admission,
-                                                pilot,
-                                            )?,
-                                        Some(_) => return Err(WorkerError::Transport),
+                                        Some(dispatch) => dispatch.admit(store, &command, pilot)?,
                                         None => store.accept_native_command(&command, false)?,
                                     }
                                 }
@@ -4729,7 +4720,8 @@ impl Worker {
                             }
                             if native {
                                 if let Some(dispatch) = native_hub_link.dispatch.clone()
-                                    && (replayed || matches!(accept, Accept::Stored { .. } | Accept::Redelivered { .. }))
+                                    && (replayed || matches!(accept, Accept::Stored { .. } | Accept::Redelivered { .. } | Accept::Duplicate))
+                                    && dispatch.permits(&command)
                                 {
                                     #[cfg(test)]
                                     let gate = self.command_gate.clone();

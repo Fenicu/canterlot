@@ -15,6 +15,7 @@ use canterlot_proto::{
     },
 };
 use canterlot_worker::{
+    lease::{ClientMessage, ServerMessage, decode, encode, socket_path},
     machine::go_native::acquire_profile_lease,
     session::{SessionState, Worker, WorkerError},
     store::WorkerStore,
@@ -29,6 +30,7 @@ enum Case {
     IdenticalResend,
     InvalidResend,
     Heartbeat,
+    SameLinkRetry,
 }
 
 struct RunningWorker {
@@ -89,14 +91,28 @@ async fn send(hub: &ProtocolHub, command: Command) {
 }
 
 async fn outcome(hub: &mut ProtocolHub, command: &Command) -> NativeGoCommandOutcome {
+    outcome_with_heartbeat(hub, command, &mut None).await
+}
+
+async fn outcome_with_heartbeat(
+    hub: &mut ProtocolHub,
+    command: &Command,
+    heartbeat: &mut Option<u64>,
+) -> NativeGoCommandOutcome {
     timeout(WAIT, async {
         loop {
-            if let Observed::Control(message) = event(hub).await
-                && let Some(control_up::Msg::NativeGoCommandOutcome(outcome)) = message.msg
-                && outcome.command_id == command.command_id
-            {
-                assert_eq!(outcome.dispatch_attempt, command.dispatch_attempt);
-                return outcome;
+            let Observed::Control(message) = event(hub).await else {
+                continue;
+            };
+            match message.msg {
+                Some(control_up::Msg::NativeGoCommandOutcome(outcome))
+                    if outcome.command_id == command.command_id =>
+                {
+                    assert_eq!(outcome.dispatch_attempt, command.dispatch_attempt);
+                    return outcome;
+                }
+                Some(control_up::Msg::Heartbeat(message)) => *heartbeat = Some(message.seq),
+                _ => {}
             }
         }
     })
@@ -129,11 +145,14 @@ async fn wait_fact_with_heartbeat(
             },
             Observed::Hello(..) => continue,
         };
-        if records
+        let mut matched = false;
+        for body in records
             .into_iter()
             .filter_map(|record| record.body.and_then(|body| body.body))
-            .any(&mut matches)
         {
+            matched |= matches(body);
+        }
+        if matched {
             return;
         }
     }
@@ -171,6 +190,56 @@ async fn routing_fence(hub: &mut ProtocolHub, mut observe: impl FnMut(Body)) -> 
     heartbeat
 }
 
+async fn acknowledge_retry(hub: &mut ProtocolHub, heartbeat_at_fence: Option<u64>) {
+    let seq = if let Some(seq) = heartbeat_at_fence {
+        seq
+    } else {
+        timeout(WAIT, async {
+            loop {
+                if let Observed::Control(message) = event(hub).await
+                    && let Some(control_up::Msg::Heartbeat(heartbeat)) = message.msg
+                {
+                    return heartbeat.seq;
+                }
+            }
+        })
+        .await
+        .expect("live link sent a heartbeat")
+    };
+    hub.send(ControlDown {
+        msg: Some(control_down::Msg::HeartbeatAck(HeartbeatAck { seq })),
+    })
+    .await;
+}
+
+async fn execution_registered(hub: &ProtocolHub, runtime: &Path, execution_id: &str) -> bool {
+    timeout(WAIT, async {
+        let socket = socket_path(Some(runtime), &hub.config.data_dir);
+        let stream = UnixStream::connect(socket).await.unwrap();
+        let (read, mut write) = stream.into_split();
+        write
+            .write_all(encode(ClientMessage::WorkerStatus).as_bytes())
+            .await
+            .unwrap();
+        let line = BufReader::new(read)
+            .lines()
+            .next_line()
+            .await
+            .unwrap()
+            .unwrap();
+        let ServerMessage::WorkerStatus(status) = decode(&line).unwrap() else {
+            panic!("expected worker status");
+        };
+        assert!(status.connected);
+        status
+            .executions
+            .iter()
+            .any(|execution| execution.id == execution_id)
+    })
+    .await
+    .expect("local status after routing fence")
+}
+
 fn native_launches(log: &Path) -> Vec<Value> {
     observations(log)
         .into_iter()
@@ -184,7 +253,10 @@ async fn stop_execution(hub: &mut ProtocolHub, start: &Command, guard: &ProcessG
         panic!("expected one synthetic supervisor: {members:?}");
     };
     let pid = Pid::from_raw(i32::try_from(*pid).unwrap()).unwrap();
-    let exit = AsyncFd::new(pidfd_open(pid, PidfdFlags::empty()).unwrap()).unwrap();
+    let pidfd = pidfd_open(pid, PidfdFlags::empty()).unwrap();
+    // OwnedFd сохраняет тот же дескриптор до снятия регистрации.
+    #[allow(deprecated)]
+    let exit = AsyncFd::with_interest(pidfd, Interest::READABLE).unwrap();
     send(
         hub,
         Command {
@@ -242,7 +314,7 @@ async fn exercise(case: Case) {
     hub.config.pi = Some(bench.cfg.clone());
     hub.config.execution.allowed_workdir_roots = vec![bench.spec.workdir.clone()];
     // Отделяем повтор при входе и явный дубликат от повтора по пульсу.
-    hub.config.timers.heartbeat = if case == Case::Heartbeat {
+    hub.config.timers.heartbeat = if matches!(case, Case::Heartbeat | Case::SameLinkRetry) {
         std::time::Duration::from_millis(100)
     } else {
         WAIT * 10
@@ -300,7 +372,15 @@ async fn exercise(case: Case) {
         _ => false,
     };
 
-    if busy.is_some() {
+    if case == Case::SameLinkRetry {
+        let mut heartbeat_at_admission = None;
+        let admitted = outcome_with_heartbeat(&mut hub, &start, &mut heartbeat_at_admission).await;
+        assert_eq!(admitted.kind, Outcome::Admitted as i32);
+        assert_eq!(admitted.connection_id, original);
+        let heartbeat = routing_fence(&mut hub, |body| running_at_fence |= running(body)).await;
+        drop(busy.take());
+        acknowledge_retry(&mut hub, heartbeat.or(heartbeat_at_admission)).await;
+    } else if busy.is_some() {
         let admitted = outcome(&mut hub, &start).await;
         assert_eq!(admitted.kind, Outcome::Admitted as i32, "{admitted:?}");
         assert_eq!(admitted.connection_id, original);
@@ -332,26 +412,8 @@ async fn exercise(case: Case) {
         assert_ne!(replacement, original);
         let heartbeat = routing_fence(&mut hub, |body| running_at_fence |= running(body)).await;
         if case == Case::Heartbeat {
-            let seq = if let Some(seq) = heartbeat {
-                seq
-            } else {
-                timeout(WAIT, async {
-                    loop {
-                        if let Observed::Control(message) = event(&mut hub).await
-                            && let Some(control_up::Msg::Heartbeat(heartbeat)) = message.msg
-                        {
-                            return heartbeat.seq;
-                        }
-                    }
-                })
-                .await
-                .expect("replacement link sent a heartbeat")
-            };
             drop(busy.take());
-            hub.send(ControlDown {
-                msg: Some(control_down::Msg::HeartbeatAck(HeartbeatAck { seq })),
-            })
-            .await;
+            acknowledge_retry(&mut hub, heartbeat).await;
             let _ = routing_fence(&mut hub, |body| running_at_fence |= running(body)).await;
         }
         if case == Case::InvalidResend {
@@ -382,7 +444,20 @@ async fn exercise(case: Case) {
         }
     }
 
-    let observed = running_at_fence || timeout(WAIT, wait_fact(&mut hub, running)).await.is_ok();
+    let expects_launch = matches!(
+        case,
+        Case::Authorized | Case::IdenticalResend | Case::SameLinkRetry
+    );
+    let registered = if expects_launch {
+        false
+    } else {
+        // Барьер дождался решения маршрута, но не задачи актора. Снимок
+        // показывает регистрацию актора даже до записи принадлежности.
+        execution_registered(&hub, &runtime, &start.execution_id).await
+    };
+    let observed = running_at_fence
+        || ((expects_launch || registered)
+            && timeout(WAIT, wait_fact(&mut hub, running)).await.is_ok());
     if observed {
         stop_execution(&mut hub, &start, &guard).await;
         send(&hub, start.clone()).await;
@@ -400,6 +475,13 @@ async fn exercise(case: Case) {
     let launches = native_launches(&log);
     let store = WorkerStore::open(&hub.config.data_dir).unwrap();
     if observed {
+        assert!(
+            store
+                .command_state(&start.command_id)
+                .unwrap()
+                .unwrap()
+                .terminal
+        );
         assert_eq!(
             store.ownership().get(execution_id).unwrap().phase,
             OwnershipPhase::Released as i32
@@ -408,7 +490,7 @@ async fn exercise(case: Case) {
     assert!(guard.members().is_empty());
 
     match case {
-        Case::Authorized | Case::IdenticalResend => {
+        Case::Authorized | Case::IdenticalResend | Case::SameLinkRetry => {
             assert!(observed, "explicit pending envelope must start Pi");
             assert_eq!(launches.len(), 1);
             assert_receiver(&launches[0]);
@@ -447,4 +529,9 @@ async fn g2_396_stale_and_conflicting_reissues_leave_start_pending() {
 #[tokio::test]
 async fn g2_396_heartbeat_without_reissue_leaves_start_pending() {
     exercise(Case::Heartbeat).await;
+}
+
+#[tokio::test]
+async fn g2_396_busy_start_retries_after_ack_on_issuing_link() {
+    exercise(Case::SameLinkRetry).await;
 }

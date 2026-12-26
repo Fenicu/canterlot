@@ -2784,6 +2784,19 @@ impl WorkerStore {
             }))
     }
 
+    pub(crate) fn native_pending_inbox_seq(&self, command_id: &str, attempt: u32) -> Option<u64> {
+        let entry = self.index.get(command_id)?;
+        if entry.attempt != attempt
+            || entry.class != ReceiptClass::Stored
+            || entry.terminal
+            || entry.transmitted
+            || !matches!(entry.identity, Some(ReceiptIdentity::Native(_)))
+        {
+            return None;
+        }
+        entry.inbox_seq
+    }
+
     pub(crate) fn native_dispatch_allowed(
         &self,
         command: &Command,
@@ -2804,11 +2817,9 @@ impl WorkerStore {
             other => other?,
         }
         self.check_native_cj_writable()?;
-        let Some(entry) = self.index.get(&command.command_id) else {
-            return Ok(false);
-        };
-        Ok(!entry.transmitted
-            && matches!(entry.identity, Some(ReceiptIdentity::Native(_)))
+        Ok(self
+            .native_pending_inbox_seq(&command.command_id, command.dispatch_attempt)
+            .is_some()
             && self
                 .inbox_command(&command.command_id, command.dispatch_attempt)?
                 .as_ref()

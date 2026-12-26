@@ -70,14 +70,14 @@ pub(crate) enum Msg {
     Replay(u64),
     AttachmentProgress {
         key: (Uuid, u32),
-        native_connection: Option<Uuid>,
+        native_link: Option<super::NativeDispatch>,
         attachment_id: String,
         result: Result<(), FetchError>,
         retryable: bool,
     },
     FetchFinished {
         key: (Uuid, u32),
-        native_connection: Option<Uuid>,
+        native_link: Option<super::NativeDispatch>,
         files: Result<Vec<LocalFile>, FetchError>,
     },
     MediaFinished {
@@ -1390,7 +1390,7 @@ async fn reject_native_before_write(
             let store = open(slot)?;
             let owns_start = actor_start && store.owns_reserved_native_start(&command);
             let unissued = owns_start && store.native_start_preparation_only(&command);
-            if !dispatch.is_live()
+            if !dispatch.permits_receipt(store, &command)
                 || !store.native_dispatch_allowed(&command, dispatch.admission)?
                 || (!proven_unwritten
                     && !unissued
@@ -2167,7 +2167,17 @@ impl Actor {
             };
             let command = match message {
                 Msg::Command(command) => command,
-                Msg::NativeCommand(command, dispatch) if dispatch.is_live() => command,
+                Msg::NativeCommand(command, dispatch) => {
+                    if !self
+                        .shared
+                        .native_receipt_current(&command, &dispatch)
+                        .await
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    command
+                }
                 _ => continue,
             };
             let _ = answer_without_execution(&self.shared, &command).await;
@@ -2413,9 +2423,19 @@ impl Actor {
             self.cancel_start().await?;
             return Ok(false);
         }
+        if let Some(native) = &native
+            && !self
+                .shared
+                .native_receipt_current(&command, &native.dispatch)
+                .await?
+        {
+            return Ok(false);
+        }
         let data_dir = self.shared.data_dir().await?.clone();
         if let Err(rejection) = super::storage_preflight(&data_dir) {
-            return self.spawn_failed(&command, false, rejection.reason()).await;
+            return self
+                .preparation_failed(&command, native.as_ref(), rejection.reason())
+                .await;
         }
         // Продолжать можно только записанную беседу этого рабочего каталога: хаб
         // присылает идентификатор, а не путь, и файл ищется в каталоге проекта CLI.
@@ -2511,7 +2531,9 @@ impl Actor {
                 } else {
                     "supervisor_start_failed"
                 };
-                return self.spawn_failed(&command, false, reason).await;
+                return self
+                    .preparation_failed(&command, native.as_ref(), reason)
+                    .await;
             }
         };
         #[cfg(test)]
@@ -2566,7 +2588,7 @@ impl Actor {
                     if !stops.is_empty() {
                         return Ok((false, stops));
                     }
-                    if !dispatch.is_live()
+                    if !dispatch.permits_receipt(store, &checked_start)
                         || !store
                             .reserve_native_start_preparation(&checked_start, dispatch.admission)?
                     {
@@ -2763,6 +2785,19 @@ impl Actor {
             }))
             .await;
         Ok(())
+    }
+
+    async fn preparation_failed(
+        &mut self,
+        command: &Command,
+        native: Option<&NativeSpawn>,
+        reason: &str,
+    ) -> Result<bool, ExecError> {
+        if let Some(native) = native {
+            reject_pending_native(&self.shared, command, &native.dispatch, reason).await?;
+            return Ok(false);
+        }
+        self.spawn_failed(command, false, reason).await
     }
 
     async fn spawn_failed(
@@ -3331,12 +3366,12 @@ impl Actor {
             }
             Msg::AttachmentProgress {
                 key,
-                native_connection,
+                native_link,
                 attachment_id,
                 result,
                 retryable,
             } => {
-                if !self.fetch_authority_current(key, native_connection) {
+                if !self.fetch_authority_current(key, native_link) {
                     return Ok(());
                 }
                 let discarded = self.discard_inactive_fetch(key).await?;
@@ -3376,7 +3411,7 @@ impl Actor {
                             .store
                             .call(move |slot| {
                                 let store = open(slot)?;
-                                if dispatch.is_live()
+                                if dispatch.permits_receipt(store, &command)
                                     && store
                                         .native_dispatch_allowed(&command, dispatch.admission)?
                                 {
@@ -3431,9 +3466,9 @@ impl Actor {
             Msg::FetchFinished {
                 key,
                 files,
-                native_connection,
+                native_link,
             } => {
-                if !self.fetch_authority_current(key, native_connection)
+                if !self.fetch_authority_current(key, native_link)
                     || self.discard_inactive_fetch(key).await?
                 {
                     return Ok(());
@@ -3450,7 +3485,7 @@ impl Actor {
                 if self
                     .native_fetch_dispatch
                     .get(&key)
-                    .is_some_and(|dispatch| !dispatch.is_live())
+                    .is_some_and(|dispatch| !dispatch.permits(&fetch.command))
                 {
                     self.native_fetch_dispatch.remove(&key);
                     return Ok(());
@@ -3908,7 +3943,7 @@ impl Actor {
             return Ok(false);
         }
         let checked = self.shared.verify_native_profile(command).await?;
-        if !dispatch.is_live() {
+        if !dispatch.permits(command) {
             return Ok(false);
         }
         if let Err(error) = checked {
@@ -3926,11 +3961,18 @@ impl Actor {
         command: Command,
         dispatch: super::NativeDispatch,
     ) -> Result<(), ExecError> {
-        if !dispatch.is_live() || !self.native_stops_sent.is_empty() {
+        if !dispatch.permits(&command) || !self.native_stops_sent.is_empty() {
             return Ok(());
         }
         if self.finished || self.journal_closed {
-            return answer_without_execution(&self.shared, &command).await;
+            if self
+                .shared
+                .native_receipt_current(&command, &dispatch)
+                .await?
+            {
+                return answer_without_execution(&self.shared, &command).await;
+            }
+            return Ok(());
         }
         let key = native_key(&command)?;
         // Сопровождение уже приняло этот ввод. Ждём итог SJ даже после потери
@@ -4114,12 +4156,12 @@ impl Actor {
             return Ok(());
         }
         if let Some(previous) = self.native_fetch_dispatch.get(&key) {
-            if previous.is_live() && previous.connection_id == dispatch.connection_id {
+            if previous.permits(&command) && previous.same_link(&dispatch) {
                 return Ok(());
             }
             self.cancel_fetch(key).await;
         }
-        if !dispatch.is_live() {
+        if !dispatch.permits(&command) {
             return Ok(());
         }
         self.native_fetch_dispatch.insert(key, dispatch);
@@ -4172,7 +4214,7 @@ impl Actor {
         key: (Uuid, u32),
         msg: down::Msg,
     ) -> Result<bool, ExecError> {
-        if !dispatch.is_live() || self.link.is_none() {
+        if !dispatch.permits(command) || self.link.is_none() {
             return Ok(false);
         }
         let start = matches!(msg, down::Msg::GoNativeStart(_));
@@ -4192,7 +4234,7 @@ impl Actor {
                         return Ok((None, stops));
                     }
                 }
-                if !authority.is_live() {
+                if !authority.permits_receipt(store, &checked) {
                     return Ok((None, Vec::new()));
                 }
                 Ok((
@@ -4229,20 +4271,25 @@ impl Actor {
         if !start && !self.check_native_dispatch(command, dispatch).await? {
             return Ok(false);
         }
+        let current = self.shared.native_receipt_current(command, dispatch).await;
         let mut polled = false;
-        let sent = tokio::select! {
-            biased;
-            () = dispatch.live.cancelled() => false,
-            sent = async {
-                if !dispatch.is_live() {
-                    return false;
-                }
-                polled = true;
-                self.native_unwritten.remove(&key);
-                self.native_frames.insert(key, (msg.clone(), None));
-                self.handed.insert(key);
-                self.send(msg).await
-            } => sent,
+        let sent = if matches!(current, Ok(true)) {
+            tokio::select! {
+                biased;
+                () = dispatch.live.cancelled() => false,
+                sent = async {
+                    if !dispatch.permits(command) {
+                        return false;
+                    }
+                    polled = true;
+                    self.native_unwritten.remove(&key);
+                    self.native_frames.insert(key, (msg.clone(), None));
+                    self.handed.insert(key);
+                    self.send(msg).await
+                } => sent,
+            }
+        } else {
+            false
         };
         if !polled {
             if let Some(proof) = unwritten_start {
@@ -4255,7 +4302,7 @@ impl Actor {
                     self.native_unwritten.insert(key);
                 }
             }
-            return Ok(false);
+            return current.map(|_| false);
         }
         if sent {
             if let Some((_, epoch)) = self.native_frames.get_mut(&key) {
@@ -4797,9 +4844,9 @@ impl Actor {
                 .get(&native_key(&command)?)
                 .cloned()
             else {
-                return self.reject_native(&command).await;
+                return Ok(());
             };
-            if !dispatch.is_live() {
+            if !dispatch.permits(&command) {
                 return Ok(());
             }
             Some(dispatch)
@@ -4882,7 +4929,7 @@ impl Actor {
             .call(move |slot| Ok(open(slot)?.attachment_delivery_allowed(&stored)?))
             .await?;
         if let Some(dispatch) = &native_dispatch {
-            if !dispatch.is_live() || self.shared.attachment_source.borrow().is_none() {
+            if !dispatch.permits(&command) || self.shared.attachment_source.borrow().is_none() {
                 return Ok(());
             }
             if !allowed {
@@ -4918,7 +4965,7 @@ impl Actor {
                 .native_fetch_dispatch
                 .remove(&(id, command.dispatch_attempt))
             else {
-                return self.reject_native(&command).await;
+                return Ok(());
             };
             return self.send_native_deliver(command, files, dispatch).await;
         }
@@ -5055,7 +5102,7 @@ impl Actor {
         );
         let store = self.attachments.as_ref().expect("attachment store").clone();
         let dispatch = self.native_fetch_dispatch.get(&key);
-        let native_connection = dispatch.map(|dispatch| dispatch.connection_id);
+        let native_link = dispatch.cloned();
         let (pinned_source, source) = if dispatch.is_some() {
             let current = self.shared.attachment_source.borrow().clone();
             let (sender, receiver) = watch::channel(current);
@@ -5090,6 +5137,7 @@ impl Actor {
             let _pinned_source = pinned_source;
             let mut tasks = tokio::task::JoinSet::new();
             for (position, reference) in refs.into_iter().enumerate() {
+                let native_link = native_link.clone();
                 let (store, source, policy, cancel, sender) = (
                     store.clone(),
                     source.clone(),
@@ -5102,7 +5150,7 @@ impl Actor {
                     let report = |error, retryable| {
                         let _ = sender.send(Msg::AttachmentProgress {
                             key,
-                            native_connection,
+                            native_link: native_link.clone(),
                             attachment_id: attachment_id.clone(),
                             result: Err(error),
                             retryable,
@@ -5116,7 +5164,7 @@ impl Actor {
                     }
                     let message = Msg::AttachmentProgress {
                         key,
-                        native_connection,
+                        native_link,
                         attachment_id,
                         result: result.as_ref().map(|_| ()).map_err(|e| *e),
                         retryable: false,
@@ -5165,7 +5213,7 @@ impl Actor {
             let _ = sender.send(Msg::FetchFinished {
                 key,
                 files: result,
-                native_connection,
+                native_link,
             });
         });
         self.fetching.insert(
@@ -5180,12 +5228,14 @@ impl Actor {
         );
     }
 
-    fn fetch_authority_current(&self, key: (Uuid, u32), native_connection: Option<Uuid>) -> bool {
-        match (self.native_fetch_dispatch.get(&key), native_connection) {
+    fn fetch_authority_current(
+        &self,
+        key: (Uuid, u32),
+        native_link: Option<super::NativeDispatch>,
+    ) -> bool {
+        match (self.native_fetch_dispatch.get(&key), native_link) {
             (None, None) => true,
-            (Some(dispatch), Some(connection)) => {
-                dispatch.is_live() && dispatch.connection_id == connection
-            }
+            (Some(dispatch), Some(link)) => dispatch.is_live() && dispatch.same_link(&link),
             _ => false,
         }
     }
@@ -6250,7 +6300,7 @@ mod tests {
         actor
             .on_msg(Msg::FetchFinished {
                 key: (cid, 1),
-                native_connection: None,
+                native_link: None,
                 files: Err(FetchError::NotFound),
             })
             .await
@@ -9126,6 +9176,27 @@ mod tests {
         }
     }
 
+    async fn explicitly_reissue_native(
+        thread: &StoreThread,
+        dispatch: &super::super::NativeDispatch,
+        command: &Command,
+    ) {
+        let issued = command.clone();
+        let authority = dispatch.clone();
+        thread
+            .client()
+            .call(move |slot| {
+                assert_eq!(
+                    authority.admit(open(slot)?, &issued, true)?,
+                    crate::store::Accept::Duplicate
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(dispatch.permits(command));
+    }
+
     #[tokio::test]
     async fn g2_396_actor_replay_cannot_authorize_pending_or_ambiguous_compact() {
         use canterlot_proto::worker::v1::{CompactSession, GoNativeCompact};
@@ -9170,6 +9241,14 @@ mod tests {
             .shared
             .execution_replay_message(pending.clone())
             .is_some();
+        let original_dispatch = original.dispatch.as_ref().unwrap();
+        explicitly_reissue_native(&thread, original_dispatch, &compact).await;
+        assert!(
+            manager
+                .shared
+                .execution_replay_message(pending.clone())
+                .is_some()
+        );
         let command = compact.clone();
         thread
             .client()
@@ -9182,17 +9261,26 @@ mod tests {
             })
             .await
             .unwrap();
-        drop(original);
         let replacement = manager.native_hub_link(connection, Some(admission));
         let ambiguous_pending = manager
             .shared
             .execution_replay_message(pending.clone())
             .is_some();
+        assert!(!original_dispatch.permits(&compact));
+        let current = replacement.dispatch.as_ref().unwrap();
+        explicitly_reissue_native(&thread, current, &compact).await;
+        drop(original);
+        assert!(current.permits(&compact));
+        assert!(manager.shared.execution_replay_message(pending).is_some());
         let command = compact.clone();
         let remaining = thread
             .client()
             .call(move |slot| {
-                Ok(open(slot)?.inbox_command(&command.command_id, command.dispatch_attempt)?)
+                let store = open(slot)?;
+                assert!(
+                    store.native_handoff_reserved(&command.command_id, command.dispatch_attempt)
+                );
+                Ok(store.inbox_command(&command.command_id, command.dispatch_attempt)?)
             })
             .await
             .unwrap();
@@ -9340,7 +9428,7 @@ mod tests {
             actor
                 .on_msg(Msg::FetchFinished {
                     key: (id, 1),
-                    native_connection: None,
+                    native_link: None,
                     files: Ok(vec![file.clone()]),
                 })
                 .await
@@ -9432,7 +9520,7 @@ mod tests {
         actor
             .on_msg(Msg::FetchFinished {
                 key: delayed_key,
-                native_connection: None,
+                native_link: None,
                 files: Ok(vec![]),
             })
             .await
@@ -10143,6 +10231,7 @@ mod tests {
         let mut actor = Actor::new(manager.shared.clone(), execution, 1, rx);
         let first = command.clone();
         let dispatch = link.dispatch.clone().unwrap();
+        explicitly_reissue_native(&thread, &dispatch, &command).await;
         let workdir = root.path().to_path_buf();
         let task = tokio::spawn(async move {
             actor
@@ -10288,6 +10377,7 @@ mod tests {
         let (relay, _rx) = mpsc::channel(1);
         let manager = ExecutionManager::new(ExecutionConfig::default(), thread.client(), relay);
         let link = manager.native_hub_link(Uuid::now_v7(), Some(admission));
+        explicitly_reissue_native(&thread, link.dispatch.as_ref().unwrap(), &command).await;
         reject_pending_native(
             &manager.shared,
             &command,
@@ -10385,8 +10475,10 @@ mod tests {
         let first = Arc::new(PausedSource::default());
         let next = Arc::new(PausedSource::default());
         manager.set_attachment_source(Some(first.clone()));
-        let link = manager.native_hub_link(Uuid::now_v7(), Some(admission));
+        let connection = Uuid::now_v7();
+        let link = manager.native_hub_link(connection, Some(admission));
         let dispatch = link.dispatch.clone().unwrap();
+        explicitly_reissue_native(&thread, &dispatch, &command).await;
         actor.native_fetch_dispatch.insert(key, dispatch.clone());
         actor.start_fetch(command.clone(), vec![reference.clone()]);
         tokio::time::timeout(Duration::from_secs(5), first.entered.notified())
@@ -10407,7 +10499,8 @@ mod tests {
             .unwrap();
         assert_eq!(next.opened.load(Ordering::SeqCst), 0);
         actor.fetching.remove(&key);
-        let reconnected = manager.native_hub_link(Uuid::now_v7(), Some(admission));
+        let reconnected = manager.native_hub_link(connection, Some(admission));
+        explicitly_reissue_native(&thread, reconnected.dispatch.as_ref().unwrap(), &command).await;
         actor
             .native_fetch_dispatch
             .insert(key, reconnected.dispatch.clone().unwrap());
@@ -10418,7 +10511,7 @@ mod tests {
         actor
             .on_msg(Msg::AttachmentProgress {
                 key,
-                native_connection: Some(dispatch.connection_id),
+                native_link: Some(dispatch.clone()),
                 attachment_id: reference.attachment_id,
                 result: Ok(()),
                 retryable: false,
@@ -10428,7 +10521,7 @@ mod tests {
         actor
             .on_msg(Msg::FetchFinished {
                 key,
-                native_connection: Some(dispatch.connection_id),
+                native_link: Some(dispatch.clone()),
                 files: Err(FetchError::NotFound),
             })
             .await
@@ -10575,6 +10668,9 @@ usage_source = "reader-open"
         let journal = Uuid::now_v7();
         let (admission, owner) = g2_352_attached_start(&thread, &start, journal, false).await;
         let link = manager.native_hub_link(Uuid::now_v7(), Some(admission));
+        if reclaim && !with_stop {
+            explicitly_reissue_native(&thread, link.dispatch.as_ref().unwrap(), &start).await;
+        }
         catalog_execution(
             &manager.shared,
             execution,
@@ -11114,13 +11210,14 @@ usage_source = "reader-open"
             ambiguous.clone(),
             queued.clone(),
         ];
+        let authority = live.clone();
         thread
             .client()
             .call(move |slot| {
                 let store = open(slot)?;
                 for command in check {
                     assert!(matches!(
-                        store.accept_native_command_authorized(&command, admission, true)?,
+                        authority.admit(store, &command, true)?,
                         crate::store::Accept::Stored { .. }
                     ));
                 }
@@ -11167,6 +11264,23 @@ usage_source = "reader-open"
         );
         let link = manager.native_hub_link(Uuid::now_v7(), Some(admission));
         let live = link.dispatch.clone().unwrap();
+        actor
+            .on_native_command(start.clone(), live.clone())
+            .await
+            .unwrap();
+        actor
+            .on_native_command(compact.clone(), live.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            peer.try_read(&mut [0]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        for command in [
+            &start, &prompt, &steer, &compact, &old_peer, &drifted, &ambiguous, &queued,
+        ] {
+            explicitly_reissue_native(&thread, &live, command).await;
+        }
         if drift_before_retry {
             let changed = Uuid::now_v7().to_string();
             fs::write(

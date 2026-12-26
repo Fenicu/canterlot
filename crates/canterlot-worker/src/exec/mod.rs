@@ -890,11 +890,90 @@ pub(crate) struct NativeDispatch {
     pub connection_id: Uuid,
     pub admission: crate::store::NativeGoAdmissionAuthorized,
     live: tokio_util::sync::CancellationToken,
+    grants: Arc<Mutex<HashMap<String, NativeGrant>>>,
+}
+
+#[derive(Clone, Copy)]
+struct NativeGrant {
+    attempt: u32,
+    inbox_seq: u64,
 }
 
 impl NativeDispatch {
     pub fn is_live(&self) -> bool {
         !self.live.is_cancelled()
+    }
+
+    fn same_link(&self, other: &Self) -> bool {
+        self.connection_id == other.connection_id && Arc::ptr_eq(&self.grants, &other.grants)
+    }
+
+    fn grant(&self, command: &Command) -> Option<NativeGrant> {
+        let grant = self
+            .grants
+            .lock()
+            .expect("native grants lock")
+            .get(&command.command_id)
+            .copied()?;
+        (self.is_live() && grant.attempt == command.dispatch_attempt).then_some(grant)
+    }
+
+    pub(crate) fn permits(&self, command: &Command) -> bool {
+        self.grant(command).is_some()
+    }
+
+    fn permits_receipt(&self, store: &WorkerStore, command: &Command) -> bool {
+        self.grant(command).is_some_and(|grant| {
+            store.native_pending_inbox_seq(&command.command_id, grant.attempt)
+                == Some(grant.inbox_seq)
+        })
+    }
+
+    // Запись inbox закрепляет точное тело конверта. Допуск хранит её
+    // номер и попытку, а перед выдачей сверяется и весь конверт.
+    pub(crate) fn admit(
+        &self,
+        store: &mut WorkerStore,
+        command: &Command,
+        pilot: bool,
+    ) -> Result<Accept, WorkerError> {
+        if !self.is_live() {
+            return Err(WorkerError::Transport);
+        }
+        let accept = store.accept_native_command_authorized(command, self.admission, pilot)?;
+        if matches!(
+            accept,
+            Accept::Stored { .. } | Accept::Redelivered { .. } | Accept::Duplicate
+        ) && let Some(inbox_seq) =
+            store.native_pending_inbox_seq(&command.command_id, command.dispatch_attempt)
+            && store.native_dispatch_allowed(command, self.admission)?
+        {
+            let mut grants = self.grants.lock().expect("native grants lock");
+            if self.is_live() {
+                grants.insert(
+                    command.command_id.clone(),
+                    NativeGrant {
+                        attempt: command.dispatch_attempt,
+                        inbox_seq,
+                    },
+                );
+            }
+        }
+        Ok(accept)
+    }
+
+    pub(crate) fn prune(&self, store: &WorkerStore) {
+        self.grants
+            .lock()
+            .expect("native grants lock")
+            .retain(|id, grant| {
+                store.native_pending_inbox_seq(id, grant.attempt) == Some(grant.inbox_seq)
+            });
+    }
+
+    fn revoke(&self) {
+        self.live.cancel();
+        self.grants.lock().expect("native grants lock").clear();
     }
 }
 
@@ -907,7 +986,7 @@ impl Shared {
                 .expect("native dispatch lock")
                 .clone()?;
             return dispatch
-                .is_live()
+                .permits(&command)
                 .then_some(Msg::NativeCommand(command, dispatch));
         }
         Some(Msg::Command(command))
@@ -977,10 +1056,11 @@ impl Shared {
         Ok(self
             .store
             .call(move |slot| {
-                if !dispatch.is_live() {
+                let store = open(slot)?;
+                if !dispatch.permits_receipt(store, &command) {
                     return Ok(false);
                 }
-                Ok(open(slot)?.native_dispatch_allowed(&command, dispatch.admission)?)
+                Ok(store.native_dispatch_allowed(&command, dispatch.admission)?)
             })
             .await?)
     }
@@ -993,17 +1073,24 @@ pub(crate) struct NativeHubLink {
 
 impl Drop for NativeHubLink {
     fn drop(&mut self) {
-        if let Some(dispatch) = &self.dispatch {
-            dispatch.live.cancel();
-        }
-        *self
+        let Some(dispatch) = &self.dispatch else {
+            return;
+        };
+        let mut current = self
             .shared
             .native_dispatch
             .lock()
-            .expect("native dispatch lock") = None;
-        self.shared
-            .hub_go_native_execution
-            .store(false, Ordering::SeqCst);
+            .expect("native dispatch lock");
+        dispatch.revoke();
+        if current
+            .as_ref()
+            .is_some_and(|current| current.same_link(dispatch))
+        {
+            *current = None;
+            self.shared
+                .hub_go_native_execution
+                .store(false, Ordering::SeqCst);
+        }
     }
 }
 
@@ -1589,12 +1676,17 @@ impl ExecutionManager {
             connection_id,
             admission,
             live: tokio_util::sync::CancellationToken::new(),
+            grants: Arc::default(),
         });
-        *self
+        let mut current = self
             .shared
             .native_dispatch
             .lock()
-            .expect("native dispatch lock") = dispatch.clone();
+            .expect("native dispatch lock");
+        if let Some(previous) = current.take() {
+            previous.revoke();
+        }
+        *current = dispatch.clone();
         self.set_hub_go_native_execution(dispatch.is_some());
         NativeHubLink {
             shared: self.shared.clone(),
@@ -1640,7 +1732,7 @@ impl ExecutionManager {
                 {
                     return Ok(());
                 }
-                Err(error) if dispatch.is_live() => {
+                Err(error) if dispatch.permits(&command) => {
                     return manager::reject_pending_native(
                         &self.shared,
                         &command,
@@ -1651,12 +1743,12 @@ impl ExecutionManager {
                 }
                 Err(_) => return Ok(()),
             };
-            if !dispatch.is_live() {
+            if !dispatch.permits(&command) {
                 return Ok(());
             }
             return self.start_native(command, start, config, dispatch).await;
         }
-        if !dispatch.is_live() {
+        if !dispatch.permits(&command) {
             return Ok(());
         }
         manager::answer_without_execution(&self.shared, &command).await
@@ -2756,7 +2848,7 @@ impl ExecutionManager {
                 ))
             })
             .await?;
-        if !dispatch.is_live() {
+        if !dispatch.permits(&command) {
             return Ok(());
         }
         if cancelled {
@@ -2781,7 +2873,7 @@ impl ExecutionManager {
                 return manager::reject_pending_native(shared, &command, &dispatch, reason).await;
             }
         };
-        if !dispatch.is_live() {
+        if !dispatch.permits(&command) {
             return Ok(());
         }
         if start.worktree.is_some()
