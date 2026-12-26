@@ -4798,14 +4798,6 @@ impl PiAdapter {
             Err(_) => SteerOutcome::Undetermined,
         }
     }
-
-    /// Ответ хаба на вызов инструмента canterlot уходит в relay; чужой итог брокер отбросит.
-    async fn agent_call_result(&mut self, call_id: Uuid, result: AgentCallResult) {
-        let result = crate::adapter::limits_fallback(&mut self.limits_calls, call_id, result);
-        if let Some(broker) = self.broker.as_mut() {
-            broker.answer_agent_tool(call_id, &result).await;
-        }
-    }
 }
 
 /// Путь команды из фактически отправленного текста Pi: `/имя`, дальше имя —
@@ -4834,6 +4826,14 @@ fn question_answer(question: &Value, answers: &BTreeMap<String, AnswerValue>) ->
 
 #[async_trait::async_trait]
 impl Adapter for PiAdapter {
+    /// Ответ хаба на вызов инструмента canterlot уходит в relay; чужой итог брокер отбросит.
+    async fn agent_call_result(&mut self, call_id: Uuid, result: AgentCallResult) {
+        let result = crate::adapter::limits_fallback(&mut self.limits_calls, call_id, result);
+        if let Some(broker) = self.broker.as_mut() {
+            broker.answer_agent_tool(call_id, &result).await;
+        }
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             streaming: Support::Supported,
