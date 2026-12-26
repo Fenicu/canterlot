@@ -575,6 +575,53 @@ async fn validate_new_turn_choice_in_tx(
         .map(|_| ())
 }
 
+struct HandoffFacts {
+    assigned: bool,
+    manual: bool,
+}
+
+/// Владелец, машина, пара и очередь уже захвачены. Блокируем команду,
+/// затем её назначение до чтения часов и нагрузки. Старый путь без
+/// назначения регистрирует ход только в диспетчере.
+async fn paid_handoff_in_tx(
+    conn: &mut PgConnection,
+    command_id: Uuid,
+    execution_id: Uuid,
+    choice: &AuthorizedGoChoice,
+) -> Result<HandoffFacts, NamedError> {
+    // Правка, другое исполнение и попытка без непрерывного доказательства
+    // невыхода не наследуют ручной допуск первого ввода.
+    let manual: bool = sqlx::query_scalar(
+        "select coalesce(c.payload#>'{go_binding,owner_start}'=jsonb_build_object(
+                    'command',c.id,'input',i.id,'revision',i.revision,'execution',$2::uuid)
+                and (c.payload->'go_binding')-'owner_start'=$3
+                and i.input_seq=1 and i.revision=1 and p.actor='delegate'
+                and p.origin='new_chat' and p.approval_id is null
+                and c.dispatch_claimed_at is null
+                and c.proven_unsent_through >= c.dispatch_attempt-
+                    case when c.delivery_state='pending' then 1 else 0 end,false)
+           from commands c join inputs i on i.command_id=c.id
+           join go_command_policies p on p.command_id=c.id
+          where c.id=$1 and c.kind='go_input' and p.intent='auto'
+            and c.conversation_id=i.conversation_id and c.payload->>'input_id'=i.id::text
+          for update of c",
+    )
+    .bind(command_id)
+    .bind(execution_id)
+    .bind(choice.binding_json())
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or(NamedError::Invalid("paid Auto command mismatch"))?;
+    let assigned = sqlx::query_scalar::<_, Uuid>(
+        "select turn_id from quota_turn_assignments where turn_id=$1 for update",
+    )
+    .bind(command_id)
+    .fetch_optional(conn)
+    .await?
+    .is_some();
+    Ok(HandoffFacts { assigned, manual })
+}
+
 async fn validate_choice_for_admission_in_tx(
     conn: &mut PgConnection,
     choice: &AuthorizedGoChoice,
@@ -630,6 +677,15 @@ async fn validate_choice_for_admission_in_tx(
             .turn
             .as_ref()
             .is_some_and(|turn| matches!(turn.intent, crate::go_policy::NamedPolicyIntent::Auto));
+    let handoff = match admission {
+        ChoiceAdmission::Handoff {
+            command_id,
+            execution_id,
+        } if paid_auto_forecast => {
+            Some(paid_handoff_in_tx(conn, command_id, execution_id, choice).await?)
+        }
+        _ => None,
+    };
     let (thresholds, turn_cost) =
         crate::go_accounts::load_choice_admission_in_tx(&mut *conn, choice.owner_id).await?;
     let now = if paid_auto_forecast {
@@ -721,31 +777,7 @@ async fn validate_choice_for_admission_in_tx(
             {
                 return Err(NamedError::QuotaUnavailable("snapshot_source_mismatch"));
             }
-            if paid_auto_forecast
-                && let ChoiceAdmission::Handoff {
-                    command_id,
-                    execution_id,
-                } = admission
-            {
-                // Проверяем только сохранённое решение этой команды. Правка,
-                // новое исполнение или возможная передача не наследуют допуск.
-                let (assigned, manual): (bool, bool) = sqlx::query_as(
-                    "select exists(select 1 from quota_turn_assignments where turn_id=c.id),
-                       coalesce(c.payload#>'{go_binding,owner_start}'=jsonb_build_object(
-                           'command',c.id,'input',i.id,'revision',i.revision,'execution',$2::uuid)
-                         and i.input_seq=1 and i.revision=1 and p.actor='delegate'
-                         and p.origin='new_chat' and p.approval_id is null
-                         and c.dispatch_claimed_at is null
-                         and c.proven_unsent_through >= c.dispatch_attempt-
-                             case when c.delivery_state='pending' then 1 else 0 end,false)
-                       from commands c join inputs i on i.command_id=c.id
-                       join go_command_policies p on p.command_id=c.id
-                      where c.id=$1 and c.kind='go_input' and p.intent='auto'
-                        and c.conversation_id=i.conversation_id and c.payload->>'input_id'=i.id::text")
-                    .bind(command_id)
-                    .bind(execution_id)
-                    .fetch_one(&mut *conn)
-                    .await?;
+            if let Some(HandoffFacts { assigned, manual }) = handoff {
                 if facts.status != crate::session_tools::go_selection::AccountStatus::Ready {
                     return Err(NamedError::QuotaUnavailable("account_not_ready"));
                 }
@@ -3233,7 +3265,7 @@ pub(crate) async fn dispatch_named_next_in_tx(
     let (attempt, machine_id): (i32, Uuid) = sqlx::query_as(
         "update commands
             set delivery_state='pending', dispatch_attempt=dispatch_attempt+1,
-                proven_unsent_through=case when dispatch_claimed_at is not null and dispatch_attempt>0
+                proven_unsent_through=case when $4 and dispatch_claimed_at is not null and dispatch_attempt>0
                     then least(proven_unsent_through,dispatch_attempt-1) else proven_unsent_through end,
                 execution_id=coalesce(execution_id,$2),
                 execution_generation=coalesce(execution_generation,$3),
@@ -3245,6 +3277,7 @@ pub(crate) async fn dispatch_named_next_in_tx(
     .bind(command_id)
     .bind(live_id)
     .bind(live_gen)
+    .bind(choice.pricing==GoPricing::Paid && effective_context.turn.as_ref().is_some_and(|turn|turn.intent==crate::go_policy::NamedPolicyIntent::Auto))
     .fetch_one(&mut *conn)
     .await?;
     if first_binding_target {
