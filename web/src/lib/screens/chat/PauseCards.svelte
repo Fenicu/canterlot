@@ -16,6 +16,7 @@
 	import { ReserveFlow } from './reserveFlow.svelte.js';
 	import { announce } from '#lib/a11y/announce.js';
 	import { errorText } from '#lib/api/errors.js';
+	import { NetworkError } from '#lib/api/http.js';
 	import { limitThresholds } from '#lib/stores/limitThresholds.svelte.js';
 	import { cancelInput, retryAsNew } from '#lib/timeline/QueueActions.js';
 	import Button from '#lib/ui/Button.svelte';
@@ -195,7 +196,13 @@
 				}
 			}
 		} catch (err) {
-			actionError = errorText(err, 'Не удалось выполнить действие');
+			if (err instanceof NetworkError && action.id === 'auto_resume') {
+				actionError = 'Включение таймера не подтверждено. Проверьте его состояние.';
+			} else if (err instanceof NetworkError && action.id === 'cancel_resume') {
+				actionError = 'Отмена таймера не подтверждена. Проверьте его состояние.';
+			} else {
+				actionError = errorText(err, 'Не удалось выполнить действие');
+			}
 		} finally {
 			acting = false;
 		}
