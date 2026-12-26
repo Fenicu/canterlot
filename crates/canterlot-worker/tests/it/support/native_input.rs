@@ -112,6 +112,7 @@ async fn bootstrap(config: &WorkerConfig, root: &Path, start: Command) {
 
 struct Link<'a> {
     hub: &'a TestHub,
+    data: &'a Path,
     machine: Uuid,
     credential: Vec<u8>,
     pin: GoNativeExecutionBinding,
@@ -145,11 +146,31 @@ impl Link<'_> {
                 }))
             .then_some(scope)
         };
+        let mut observed = None;
         until("reconciled Control, Data and native report", async || {
-            current().is_some()
+            observed = current();
+            observed.is_some()
         })
         .await;
-        current().unwrap()
+        observed.unwrap()
+    }
+
+    async fn reconnect(&self, previous: NativeCommandScope) -> NativeCommandScope {
+        // Проба каталога на новом соединении не должна запускать второй CLI
+        // и менять поколение отчёта посреди проверки билета. До следующей
+        // пробы ввода профиль снова свободен для исполнения.
+        let mut catalog = None;
+        until("idle native profile", async || {
+            catalog = acquire_profile_lease(self.data, &self.pin.native_profile_id);
+            catalog.is_some()
+        })
+        .await;
+        self.hub.faults.fail_control(tonic::Code::Unavailable);
+        let scope = self.scope(Some(previous.connection)).await;
+        assert_ne!(previous.incarnation, scope.incarnation);
+        self.heartbeat(scope.connection).await;
+        drop(catalog);
+        scope
     }
 
     async fn heartbeat(&self, connection: Uuid) {
@@ -331,11 +352,16 @@ pub async fn exercise(
     let task = tokio::spawn(worker.run(rx));
     let link = Link {
         hub: &hub,
+        data,
         machine: machine_id,
         credential,
         pin,
         session,
     };
+    until("original SJ running and idle", async || {
+        sqlx::query_scalar::<_, bool>("select exists(select 1 from executions where id=$1 and state='running' and phase='awaiting_input')")
+            .bind(execution).fetch_one(&pool).await.unwrap()
+    }).await;
     let scope = link.scope(None).await;
     for cap in [
         CAPABILITY_GO_NATIVE_EXECUTION_V1,
@@ -343,10 +369,8 @@ pub async fn exercise(
     ] {
         assert_eq!(hub.registry.has_capability(machine_id, cap), negotiated);
     }
-    until("original SJ running and idle", async || {
-        sqlx::query_scalar::<_, bool>("select exists(select 1 from executions where id=$1 and state='running' and phase='awaiting_input')")
-            .bind(execution).fetch_one(&pool).await.unwrap()
-    }).await;
+    link.heartbeat(scope.connection).await;
+    drop(catalog);
     let mut target = ReadinessTarget {
         scope,
         conversation,
@@ -357,10 +381,9 @@ pub async fn exercise(
         attempt: 1,
     };
     let count = if negotiated {
-        exercise_offers(&link, &mut target, &input, &prompts, &trace, catalog).await;
+        exercise_offers(&link, &mut target, &input, &prompts, &trace).await;
         1
     } else {
-        drop(catalog);
         assert!(matches!(
             hub.registry.start_test_input_probe(
                 ReleaseGates::tests_with_native_input_and_catalog(),
@@ -459,7 +482,6 @@ async fn exercise_offers(
     input: &Command,
     prompts: &impl Fn() -> Vec<String>,
     trace: &StoreProbe,
-    catalog: canterlot_worker::machine::go_native::NativeProfileLease,
 ) {
     let operation = target.operation;
     let enqueue = |ticket: &ReadyReadinessTicket| {
@@ -473,13 +495,13 @@ async fn exercise_offers(
     let resume = timeout(WAIT, blocked).await.unwrap().unwrap();
     cancelled.cancel();
     resume.send(()).unwrap();
+    link.heartbeat(target.scope.connection).await;
+    assert!(prompts().is_empty());
 
     // Следующая проба проходит ту же очередь и оба канала до сопровождения.
     let disconnected = link.probe(*target, input).await.unwrap();
     assert!(disconnected.is_current());
-    link.hub.faults.fail_control(tonic::Code::Unavailable);
-    let restored = link.scope(Some(target.scope.connection)).await;
-    assert_ne!(target.scope.incarnation, restored.incarnation);
+    let restored = link.reconnect(target.scope).await;
     assert_eq!(enqueue(&disconnected), Err(StaleScope));
     assert!(matches!(
         link.hub.registry.start_test_input_probe(
@@ -493,7 +515,6 @@ async fn exercise_offers(
     target.scope = restored;
     let fresh = link.probe(*target, input).await.unwrap();
     link.heartbeat(restored.connection).await;
-    drop(catalog);
     assert!(prompts().is_empty());
     assert!(link.transmissions(input).is_empty());
     assert!(
@@ -507,23 +528,30 @@ async fn exercise_offers(
     assert_eq!(enqueue(&fresh), Err(StaleScope));
 
     let finished = std::mem::discriminant(&Body::RunFinished(Default::default()));
-    until("completed turn committed on Data", async || {
-        link.hub.faults.batches().iter().any(|batch| {
-            batch.records.iter().any(|record| {
-                record.kind == Some(finished)
-                    && link.hub.faults.acks().iter().any(|ack| {
-                        ack.range.journal_id == batch.journal_id
-                            && ack.committed_seq >= record.seq
-                            && !ack.dropped
-                    })
-            })
-        })
+    until("committed CommandStored and RunFinished", async || {
+        let grants = link.hub.faults.grants();
+        let mut stored = false;
+        let mut completed = false;
+        for batch in link.hub.faults.batches() {
+            for record in batch.records {
+                if grants.iter().any(|grant| {
+                    grant.journal_id == batch.journal_id
+                        && grant.committed_seq >= record.seq
+                        && grant.up_to_seq >= record.seq
+                }) {
+                    stored |= record.stored_command.as_ref().is_some_and(|(id, attempt)| {
+                        id == &input.command_id && *attempt == input.dispatch_attempt
+                    });
+                    completed |= record.kind == Some(finished);
+                }
+            }
+        }
+        stored && completed
     })
     .await;
     assert_eq!(prompts(), ["Say hi"]);
     assert_eq!(link.transmissions(input).len(), 1);
-    link.hub.faults.fail_control(tonic::Code::Unavailable);
-    target.scope = link.scope(Some(restored.connection)).await;
+    target.scope = link.reconnect(restored).await;
     assert!(matches!(
         link.probe(*target, input).await,
         Err(ProbeEnded::Stale)
