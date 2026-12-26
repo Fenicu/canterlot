@@ -6,18 +6,39 @@ use v1::GoNativeInputReadinessStatus as Status;
 const FIRST: &str = "First fixture prompt";
 const SECOND: &str = "Second fixture prompt";
 
-fn fixture() -> (Bench, Local, UnixListener) {
+const STEER: &str = "Fixture steer during first turn";
+
+fn fixture(steer: bool) -> (Bench, Local, UnixListener) {
+    use std::fmt::Write as _;
+
     let mut script = String::new();
     for message in [FIRST, SECOND] {
-        use std::fmt::Write as _;
         writeln!(
             script,
-            "> {}\n{}\n{}\n{}",
+            "> {}\n{}\n{}",
             json!({"type": "prompt", "message": message}),
             json!({"type": "response", "command": "prompt", "success": true,
                    "data": {"disposition": "started"}}),
             json!({"type": "agent_start"}),
-            json!({"type": "agent_settled", "aborted": false}),
+        )
+        .unwrap();
+        if steer && message == FIRST {
+            writeln!(
+                script,
+                "{}\n> {}\n{}\n{}",
+                json!({"type": "turn_start"}),
+                json!({"type": "steer", "message": STEER}),
+                json!({"type": "response", "command": "steer", "success": true,
+                       "data": {"disposition": "queued"}}),
+                json!({"type": "message_start", "message": {"role": "user",
+                       "content": [{"type": "text", "text": STEER}]}}),
+            )
+            .unwrap();
+        }
+        writeln!(
+            script,
+            "{}",
+            json!({"type": "agent_settled", "aborted": false})
         )
         .unwrap();
     }
@@ -144,18 +165,26 @@ async fn ack(link: &mut Link, delivery: &ipc::GoNativeInputDelivery, expected: &
     }
 }
 
-async fn idle_after(link: &mut Link, first_id: &str) {
+async fn idle_after(link: &mut Link, first_id: &str, steer_id: Option<&str>) {
     let mut finished = false;
+    let mut steer_proven = false;
     loop {
         let up::Msg::SjBatch(batch) = link.recv().await else {
             continue;
         };
         for entry in &batch.records {
             match entry.body.as_ref().and_then(|record| record.body.as_ref()) {
+                Some(Body::InputAccepted(fact)) if Some(fact.command_id.as_str()) == steer_id => {
+                    steer_proven = true;
+                }
                 Some(Body::RunFinished(fact)) if fact.input_command_id == first_id => {
                     finished = true;
                 }
                 Some(Body::PhaseChanged(fact)) if finished && fact.phase == "awaiting_input" => {
+                    assert!(
+                        steer_proven || steer_id.is_none(),
+                        "missing asynchronous Steer proof"
+                    );
                     return;
                 }
                 _ => {}
@@ -176,7 +205,7 @@ fn submissions(bench: &Bench) -> Vec<String> {
 }
 
 async fn readiness_after_first_turn(disconnect: bool) {
-    let (bench, local, listener) = fixture();
+    let (bench, local, listener) = fixture(false);
     let mut supervisor = spawn_supervisor(&bench, &local, Mode::Native, None).await;
     let execution = supervisor.execution;
     let conversation = supervisor.conversation;
@@ -218,7 +247,12 @@ async fn readiness_after_first_turn(disconnect: bool) {
     }
     link.send(down::Msg::ShipFrom(ipc::ShipFrom { committed_seq: 0 }))
         .await;
-    idle_after(&mut link, &first.correlation.as_ref().unwrap().command_id).await;
+    idle_after(
+        &mut link,
+        &first.correlation.as_ref().unwrap().command_id,
+        None,
+    )
+    .await;
     assert_eq!(submissions(&bench), [FIRST]);
     grant(&mut link, &mut second).await;
     send_wrapped(&mut link, &second).await;
@@ -228,9 +262,14 @@ async fn readiness_after_first_turn(disconnect: bool) {
     ack(&mut link, &second, "duplicate").await;
     assert_eq!(submissions(&bench), [FIRST, SECOND]);
 
+    stop_after_turns(link, &mut supervisor, journal).await;
+    assert_eq!(submissions(&bench), [FIRST, SECOND]);
+}
+
+async fn stop_after_turns(link: Link, supervisor: &mut Supervisor, journal: &str) {
     // Открываем новое окно отгрузки для Stop после наблюдения двух ходов.
     link.detach_without_reading_replies().await;
-    let (mut closing, _) = attach(&supervisor.socket, execution).await;
+    let (mut closing, _) = attach(&supervisor.socket, supervisor.execution).await;
     let (_, batch) = closing.begin_shipping(journal).await;
     closing
         .send(down::Msg::Stop(ipc::StopRequest {
@@ -238,7 +277,7 @@ async fn readiness_after_first_turn(disconnect: bool) {
             ..Default::default()
         }))
         .await;
-    let closed = closing.through_closed(batch, execution).await;
+    let closed = closing.through_closed(batch, supervisor.execution).await;
     closing
         .send(down::Msg::SjAck(ipc::SjAck { up_to_seq: closed }))
         .await;
@@ -246,6 +285,95 @@ async fn readiness_after_first_turn(disconnect: bool) {
         .await
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn native_pi_readiness_recovers_after_queued_steer_proof_and_reattach() {
+    let (bench, local, listener) = fixture(true);
+    let mut supervisor = spawn_supervisor(&bench, &local, Mode::Native, None).await;
+    let (execution, conversation) = (supervisor.execution, supervisor.conversation);
+    let (mut link, attached) = attach(&supervisor.socket, execution).await;
+    let down::Msg::GoNativeStart(mut start) =
+        start_message(Mode::Native, &bench, &local, execution, conversation, false)
+    else {
+        unreachable!();
+    };
+    start.start.as_mut().unwrap().send_now_v1 = true;
+    let Some(Kind::GoNativeStart(operation)) = &mut start.command.as_mut().unwrap().kind else {
+        unreachable!();
+    };
+    operation
+        .start
+        .as_mut()
+        .unwrap()
+        .capabilities
+        .push("send_now_v1".into());
+    assert!(valid_ipc_start(&start));
+    link.send(down::Msg::GoNativeStart(start)).await;
+    assert!(matches!(link.recv().await, up::Msg::CliStarted(_)));
+    let binding = &local.pins[TARGET];
+    let mut first = delivery(binding, execution, conversation, FIRST);
+    grant(&mut link, &mut first).await;
+    send_wrapped(&mut link, &first).await;
+    ack(&mut link, &first, "accepted_for_gate").await;
+    let first_id = &first.correlation.as_ref().unwrap().command_id;
+
+    let mut steer = delivery(binding, execution, conversation, STEER);
+    let envelope = steer.delivery.as_mut().unwrap();
+    let command = envelope.deliver.as_mut().unwrap().command.as_mut().unwrap();
+    let Some(Kind::GoNativeInput(mut operation)) = command.kind.take() else {
+        unreachable!();
+    };
+    let input = operation.input.take().unwrap();
+    command.kind = Some(Kind::GoNativeSteer(v1::GoNativeSteer {
+        binding: operation.binding,
+        steer: Some(v1::SteerInput {
+            conversation_id: input.conversation_id,
+            input_id: input.input_id,
+            content: input.content,
+            expected_running_command_id: first_id.clone(),
+            ..Default::default()
+        }),
+    }));
+    assert!(canterlot_proto::go_native_execution::valid_ipc_deliver(
+        envelope
+    ));
+    link.send(down::Msg::GoNativeDeliver(envelope.clone()))
+        .await;
+    ack(&mut link, &steer, "steer_transmitting").await;
+    let (mut turn, _) = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
+    assert_eq!(timeout(WAIT, turn.read_u8()).await.unwrap().unwrap(), b'1');
+    link.detach_without_reading_replies().await;
+    turn.write_all(b"+").await.unwrap();
+    let (mut link, _) = attach(&supervisor.socket, execution).await;
+    link.send(down::Msg::ShipFrom(ipc::ShipFrom { committed_seq: 0 }))
+        .await;
+    idle_after(
+        &mut link,
+        first_id,
+        Some(&steer.correlation.as_ref().unwrap().command_id),
+    )
+    .await;
+    assert_eq!(submissions(&bench), [FIRST]);
+
+    let mut second = delivery(binding, execution, conversation, SECOND);
+    link.send(down::Msg::GoNativeInputProbe(
+        second.correlation.clone().unwrap(),
+    ))
+    .await;
+    let ready = reply(&mut link, &second).await;
+    assert_eq!(
+        ready.status,
+        Status::ProbeReady as i32,
+        "proven Pi Steer still blocks readiness"
+    );
+    second.offer_id = ready.offer_id;
+    send_wrapped(&mut link, &second).await;
+    ack(&mut link, &second, "accepted_for_gate").await;
+    assert_eq!(timeout(WAIT, turn.read_u8()).await.unwrap().unwrap(), b'2');
+    send_wrapped(&mut link, &second).await;
+    ack(&mut link, &second, "duplicate").await;
+    stop_after_turns(link, &mut supervisor, &attached.sj_journal_id).await;
     assert_eq!(submissions(&bench), [FIRST, SECOND]);
 }
 

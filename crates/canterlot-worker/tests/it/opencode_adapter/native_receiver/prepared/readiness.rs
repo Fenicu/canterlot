@@ -18,7 +18,7 @@ use canterlot_worker::{
 };
 use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
 use std::{mem::MaybeUninit, os::unix::fs::PermissionsExt, process::Stdio};
-use tokio::{io::unix::AsyncFd, net::UnixStream, time::timeout};
+use tokio::{io::unix::AsyncFd, net::{UnixListener, UnixStream}, time::timeout};
 
 async fn send(stream: &mut UnixStream, message: Down) {
     write_message(stream, &ipc::ControlToSupervisor { msg: Some(message) }).await.unwrap();
@@ -29,9 +29,105 @@ async fn recv(stream: &mut UnixStream) -> Up {
         .await.unwrap().unwrap().msg.unwrap()
 }
 
+#[derive(Clone, Copy)]
+enum StreamDamage {
+    End,
+    Unreadable,
+    Oversized,
+}
+
+struct RecoveryScript {
+    trigger: PathBuf,
+    socket: PathBuf,
+}
+
+fn damage_stream(bench: &Bench, damage: StreamDamage, running: bool) -> RecoveryScript {
+    let (script, session) = resumable(ready());
+    let mut script = native_script_with_version(
+        with_go_session_reply(script, PermissionMode::Bypass),
+        "2.6.7",
+    );
+    let root = bench.fake.dir.path();
+    let trigger = root.join("break-stream");
+    let socket = root.join("snapshot.sock");
+    script.set_route(
+        "GET",
+        &format!("/api/session/{session}/inbox"),
+        vec![
+            Reply {
+                body: Some(json!({"data": []})),
+                release_socket: Some(socket.clone()),
+                ..Default::default()
+            },
+            Reply {
+                body: Some(json!({"data": []})),
+                ..Default::default()
+            },
+        ],
+    );
+    if running {
+        script.set_route(
+            "GET",
+            "/api/session/active",
+            vec![Reply {
+                body: Some(json!({"data": {(session): {}}})),
+                ..Default::default()
+            }],
+        );
+    }
+    let before_prompt = script
+        .steps
+        .iter()
+        .position(|step| {
+            step.expected_path()
+                .is_some_and(|path| path.ends_with("/prompt"))
+        })
+        .unwrap();
+    let step = match damage {
+        StreamDamage::End => Step::DropSse,
+        StreamDamage::Unreadable => Step::Frame {
+            raw: "data: {\"type\":\"session.tool.succ\n\n".into(),
+        },
+        StreamDamage::Oversized => Step::Frame {
+            raw: format!("data: {}\n\n", "x".repeat(65 * 1024 * 1024)),
+        },
+    };
+    script.steps.splice(
+        before_prompt..before_prompt,
+        [
+            Step::WaitFile {
+                path: trigger.clone(),
+            },
+            step,
+        ],
+    );
+    bench.fake.rewrite(script);
+    RecoveryScript { trigger, socket }
+}
+
 #[tokio::test]
 async fn prepared_opencode_supervisor_sends_one_readiness_bound_prompt() {
+    exercise(None).await;
+}
+
+#[tokio::test]
+async fn native_opencode_readiness_rejects_old_offer_during_stream_end_recovery() {
+    exercise(Some((StreamDamage::End, false))).await;
+}
+
+#[tokio::test]
+async fn native_opencode_readiness_rejects_old_offer_during_unreadable_frame_recovery() {
+    exercise(Some((StreamDamage::Unreadable, true))).await;
+}
+
+#[tokio::test]
+async fn native_opencode_readiness_rejects_old_offer_during_oversized_frame_recovery() {
+    exercise(Some((StreamDamage::Oversized, false))).await;
+}
+
+async fn exercise(recovery: Option<(StreamDamage, bool)>) {
     let (bench, local, log) = fixture_with_version("2.6.7");
+    let recovery_script = recovery.map(|(damage, running)| damage_stream(&bench, damage, running));
     let binding = local.pins[TARGET].clone();
     let execution = Uuid::now_v7();
     let conversation = Uuid::now_v7().to_string();
@@ -177,6 +273,66 @@ async fn prepared_opencode_supervisor_sends_one_readiness_bound_prompt() {
         }),
     };
     assert!(valid_ipc_delivery(&frame));
+    if let Some(recovery) = recovery_script {
+        let listener = UnixListener::bind(&recovery.socket).unwrap();
+        fs::write(&recovery.trigger, []).unwrap();
+        let (snapshot, _) = timeout(WAIT, listener.accept())
+            .await
+            .expect("OpenCode snapshot did not start")
+            .unwrap();
+        send(&mut stream, Down::GoNativeInputDelivery(frame.clone())).await;
+        let reply = recv(&mut stream).await;
+        let Up::GoNativeInputReadinessReply(stale) = reply else {
+            panic!("old offer was admitted during OpenCode recovery: {reply:?}");
+        };
+        assert_eq!(stale.status, Status::DeliveryStale as i32);
+        assert_eq!(stale.correlation.as_ref(), Some(&probe));
+        assert_eq!(stale.offer_id, frame.offer_id);
+        assert!(
+            bench
+                .fake
+                .requests()
+                .iter()
+                .all(|row| !path_of(row).ends_with("/prompt"))
+        );
+        drop(snapshot);
+        send(
+            &mut stream,
+            Down::Stop(ipc::StopRequest {
+                force: true,
+                ..Default::default()
+            }),
+        )
+        .await;
+        send(
+            &mut stream,
+            Down::ShipFrom(ipc::ShipFrom { committed_seq: 0 }),
+        )
+        .await;
+        loop {
+            match recv(&mut stream).await {
+                Up::SjBatch(batch) => {
+                    assert!(batch.records.iter().all(|entry| {
+                        !matches!(
+                            entry.body.as_ref().and_then(|record| record.body.as_ref()),
+                            Some(Body::TransmissionStarted(_))
+                        )
+                    }));
+                    send(
+                        &mut stream,
+                        Down::SjAck(ipc::SjAck {
+                            up_to_seq: batch.records.last().unwrap().seq,
+                        }),
+                    )
+                    .await;
+                }
+                Up::Exited(_) => break,
+                other => panic!("unexpected Stop reply: {other:?}"),
+            }
+        }
+        timeout(WAIT, child.wait()).await.unwrap().unwrap();
+        return;
+    }
     for result in ["accepted_for_gate", "duplicate"] {
         send(&mut stream, Down::GoNativeInputDelivery(frame.clone())).await;
         let Up::DeliverAck(ack) = recv(&mut stream).await else { panic!("missing acknowledgment") };
