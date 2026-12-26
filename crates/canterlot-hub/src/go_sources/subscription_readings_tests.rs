@@ -303,7 +303,7 @@ async fn replacement_and_return_do_not_restore_previous_reading_or_failure() -> 
     .fetch_one(&fixture.pool)
     .await?;
     for (revision, binding) in [(732_i64, Uuid::now_v7()), (733, binding)] {
-        let mut tx = fixture.pool.begin().await?;
+        let mut tx = crate::db::begin(&fixture.pool).await?;
         sqlx::query(
             "update go_profile_sources set account_revision=$2,binding_revision=$3
                      where machine_id=$1 and account='alpha'",
@@ -392,7 +392,7 @@ async fn failed_refresh_stays_visible_during_retry_until_new_success() -> TestRe
     let start = |now| {
         let fixture = &fixture;
         async move {
-            let mut tx = fixture.pool.begin().await?;
+            let mut tx = crate::db::begin(&fixture.pool).await?;
             request_poll_in_tx(&mut tx, fixture.owner, "alpha", now).await?;
             let result = start_poll_in_tx(
                 &mut tx,
@@ -426,7 +426,7 @@ async fn failed_refresh_stays_visible_during_retry_until_new_success() -> TestRe
     let record = |at, response| {
         let fixture = &fixture;
         async move {
-            let mut tx = fixture.pool.begin().await?;
+            let mut tx = crate::db::begin(&fixture.pool).await?;
             let result = record_reply_in_tx(
                 &mut tx,
                 PollReplyTrust {
