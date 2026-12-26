@@ -71,10 +71,11 @@ pub(crate) async fn acknowledge_in_tx(
     };
     let changed = sqlx::query(
         "update go_legacy_drain d
-         set drained_epoch=d.request_epoch, request_id=null
+         set drained_epoch=case when d.untracked then d.drained_epoch else d.request_epoch end,
+             request_id=null
          from quota_pair_lifecycle l
          where d.owner_id=$1 and d.machine_id=$2 and d.account=$3
-           and d.connection_id=$4 and d.request_id=$5 and not d.untracked
+           and d.connection_id=$4 and d.request_id=$5
            and l.owner_id=d.owner_id and l.provider='opencode' and l.account=d.account
            and l.mode='named' and l.activation_epoch=d.request_epoch",
     )
@@ -97,7 +98,7 @@ pub(super) async fn cutover_ready_in_tx(
         "select case when l.mode='named' then
            $3 and l.activation_epoch is not null and l.activation_epoch=$4 and not exists (
              select 1 from go_legacy_drain d
-              where d.owner_id=l.owner_id and d.account=l.account
+              where d.owner_id=l.owner_id and d.account in (l.account, '')
                 and (d.untracked or d.drained_epoch is distinct from l.activation_epoch)
            )
          else not $3 end
@@ -111,4 +112,55 @@ pub(super) async fn cutover_ready_in_tx(
     .bind(candidate.activation_epoch)
     .fetch_one(conn)
     .await
+}
+
+/// После замка машины и до замка пары. Этот же замок берёт допуск старого воркера.
+pub(crate) async fn lock_owner_in_tx(
+    conn: &mut PgConnection,
+    owner: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("select id from owners where id=$1 for no key update")
+        .bind(owner)
+        .fetch_one(conn)
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn admit_unsuppressible_in_tx(
+    conn: &mut PgConnection,
+    owner: Uuid,
+    machine: Uuid,
+) -> Result<bool, sqlx::Error> {
+    lock_owner_in_tx(conn, owner).await?;
+    let closed: bool = sqlx::query_scalar(
+        "select exists(select 1 from go_legacy_admission_closed where owner_id=$1)",
+    )
+    .bind(owner)
+    .fetch_one(&mut *conn)
+    .await?;
+    if closed {
+        return Ok(false);
+    }
+    sqlx::query(
+        "insert into go_legacy_drain (owner_id,machine_id,account,untracked)
+         values($1,$2,'',true) on conflict do nothing",
+    )
+    .bind(owner)
+    .bind(machine)
+    .execute(&mut *conn)
+    .await?;
+    Ok(true)
+}
+
+pub(super) async fn close_unsuppressible_admission_in_tx(
+    conn: &mut PgConnection,
+    owner: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "insert into go_legacy_admission_closed(owner_id) values($1) on conflict do nothing",
+    )
+    .bind(owner)
+    .execute(conn)
+    .await?;
+    Ok(())
 }

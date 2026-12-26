@@ -214,6 +214,20 @@ async fn connect(
     journal_id: Uuid,
     capabilities: &[&str],
 ) -> (Worker, Vec<String>) {
+    let (worker, reply) = open_control(hub, machine, connection, journal_id, capabilities).await;
+    match reply.result {
+        Some(hello_reply::Result::Accepted(accepted)) => (worker, accepted.capabilities),
+        other => panic!("expected accepted hello, got {other:?}"),
+    }
+}
+
+async fn open_control(
+    hub: &TestHub,
+    machine: &NewMachine,
+    connection: Uuid,
+    journal_id: Uuid,
+    capabilities: &[&str],
+) -> (Worker, HelloReply) {
     let (tx, rx) = mpsc::channel(16);
     let hello = Hello {
         installation_id: hub.installation.installation_id.to_string(),
@@ -254,19 +268,17 @@ async fn connect(
     credential.set_sensitive(true);
     request.metadata_mut().insert("authorization", credential);
     let mut stream = client.control(request).await.unwrap().into_inner();
-    let accepted = match timeout(WAIT, stream.message())
+    let reply = match timeout(WAIT, stream.message())
         .await
-        .unwrap()
-        .unwrap()
-        .unwrap()
+        .expect("hello reply deadline")
+        .expect("hello reply transport")
+        .expect("hello reply present")
         .msg
     {
-        Some(control_down::Msg::HelloReply(HelloReply {
-            result: Some(hello_reply::Result::Accepted(accepted)),
-        })) => accepted,
-        other => panic!("expected accepted hello, got {other:?}"),
+        Some(control_down::Msg::HelloReply(reply)) => reply,
+        other => panic!("expected hello reply, got {other:?}"),
     };
-    (Worker { tx, stream }, accepted.capabilities)
+    (Worker { tx, stream }, reply)
 }
 
 fn window(status: GoUsageWindowStatus, percent: u32, reset: DateTime<Utc>) -> GoUsagePollWindow {
@@ -942,7 +954,11 @@ async fn named_poll_requires_drain_on_another_machine() -> TestResult {
         &poller,
         Uuid::now_v7(),
         Uuid::now_v7(),
-        &["pilot_v1", CAPABILITY_GO_USAGE_POLL_V1],
+        &[
+            "pilot_v1",
+            CAPABILITY_GO_USAGE_POLL_V1,
+            CAPABILITY_GO_LEGACY_SUPPRESSION_V1,
+        ],
     )
     .await;
     insert_named_lifecycle(&pool, owner, "owner", poller.machine_id).await?;
@@ -1206,7 +1222,11 @@ async fn named_poll_requires_current_drain_acknowledgment() -> TestResult {
         &poller,
         Uuid::now_v7(),
         Uuid::now_v7(),
-        &["pilot_v1", CAPABILITY_GO_USAGE_POLL_V1],
+        &[
+            "pilot_v1",
+            CAPABILITY_GO_USAGE_POLL_V1,
+            CAPABILITY_GO_LEGACY_SUPPRESSION_V1,
+        ],
     )
     .await;
     insert_named_lifecycle(&pool, owner, "owner", poller.machine_id).await?;
@@ -1276,6 +1296,18 @@ async fn named_poll_requires_current_drain_acknowledgment() -> TestResult {
     let poll = direct.poll().await;
     assert_eq!((poll.account.as_str(), poll.attempt), ("owner", 1));
 
+    let late = machines::add(&pool, owner, "synthetic-late-legacy-worker").await?;
+    let (old, hello) =
+        open_control(&hub, &late, Uuid::now_v7(), Uuid::now_v7(), &["pilot_v1"]).await;
+    assert!(
+        matches!(
+            hello.result,
+            Some(hello_reply::Result::Rejected(rejection))
+                if rejection.reason == canterlot_proto::worker::v1::RejectReason::ProtocolIncompatible as i32
+        ),
+        "named dispatch forbids a new unsuppressible stream before it can poll"
+    );
+    drop(old);
     drop(legacy);
     drop(direct);
     hub.shutdown.send(()).unwrap();

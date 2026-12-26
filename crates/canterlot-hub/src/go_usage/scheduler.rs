@@ -288,6 +288,9 @@ impl GoUsageScheduler {
         else {
             return Ok(None);
         };
+        if candidate.named {
+            super::legacy_drain::lock_owner_in_tx(tx, candidate.owner_id).await?;
+        }
         lock_poll_pair_in_tx(tx, candidate.owner_id, &candidate.account).await?;
         if !super::legacy_drain::cutover_ready_in_tx(tx, candidate).await? {
             return Ok(None);
@@ -345,6 +348,10 @@ impl GoUsageScheduler {
             Ok(permit) => permit,
             Err(_) => return Ok(None),
         };
+        if candidate.named {
+            super::legacy_drain::close_unsuppressible_admission_in_tx(tx, candidate.owner_id)
+                .await?;
+        }
         Ok(Some((started, permit)))
     }
 

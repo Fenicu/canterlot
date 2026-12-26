@@ -3013,6 +3013,7 @@ pub(crate) async fn legacy_queued_channel_allowed_in_tx(
     registry: &Registry,
     machine_id: Uuid,
     connection_id: Uuid,
+    incarnation: Uuid,
     provider: &str,
     account: &str,
 ) -> Result<bool, sqlx::Error> {
@@ -3020,7 +3021,8 @@ pub(crate) async fn legacy_queued_channel_allowed_in_tx(
     else {
         return Ok(false);
     };
-    if channel.availability != Availability::Available
+    if channel.incarnation != incarnation
+        || channel.availability != Availability::Available
         || !legacy_channel_structure_allowed(&channel, provider, account)
     {
         return Ok(false);
@@ -3053,10 +3055,11 @@ pub(crate) async fn legacy_queued_channel_allowed_in_tx(
     sqlx::query("set local lock_timeout = '20ms'")
         .execute(&mut *conn)
         .await?;
-    let Some(owner_id) = sqlx::query_scalar("select owner_id from machines where id=$1")
-        .bind(machine_id)
-        .fetch_optional(&mut *conn)
-        .await?
+    let Some(owner_id) =
+        sqlx::query_scalar("select owner_id from machines where id=$1 for no key update")
+            .bind(machine_id)
+            .fetch_optional(&mut *conn)
+            .await?
     else {
         return Ok(false);
     };
@@ -3104,7 +3107,9 @@ pub(crate) async fn legacy_queued_channel_allowed_in_tx(
     else {
         return Ok(false);
     };
-    if !legacy_channel_structure_allowed(&fresh, provider, account) {
+    if fresh.incarnation != incarnation
+        || !legacy_channel_structure_allowed(&fresh, provider, account)
+    {
         return Ok(false);
     }
     let untracked = !fresh

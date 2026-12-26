@@ -516,7 +516,7 @@ pub(crate) async fn dispatch_poll_limits(
     };
     let Some(meta) = registry.reserve_poll_order(
         channel.machine_id,
-        channel.connection_id,
+        channel.incarnation,
         channel.report_generation,
         provider,
         account,
@@ -551,6 +551,7 @@ pub(crate) async fn dispatch_poll_limits(
         registry,
         channel.machine_id,
         channel.connection_id,
+        channel.incarnation,
         provider,
         account,
     )
@@ -558,7 +559,7 @@ pub(crate) async fn dispatch_poll_limits(
     if !allowed
         || !registry.poll_order_current(
             channel.machine_id,
-            channel.connection_id,
+            channel.incarnation,
             meta,
             provider,
             account,
@@ -581,7 +582,7 @@ pub(crate) async fn dispatch_poll_limits(
     };
     if !registry.send_reserved_poll(
         channel.machine_id,
-        channel.connection_id,
+        channel.incarnation,
         meta,
         provider,
         account,

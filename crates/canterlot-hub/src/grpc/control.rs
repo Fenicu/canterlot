@@ -54,30 +54,6 @@ struct LegacySuppressionSync {
     request: Option<GoLegacyDrain>,
 }
 
-async fn track_unacknowledged_legacy(
-    pool: &sqlx::PgPool,
-    owner_id: Uuid,
-    machine_id: Uuid,
-    accounts: impl IntoIterator<Item = String>,
-) -> Result<(), sqlx::Error> {
-    let accounts: std::collections::BTreeSet<_> = accounts
-        .into_iter()
-        .filter(|account| canterlot_proto::limits::valid_account(account))
-        .collect();
-    if accounts.is_empty() {
-        return Ok(());
-    }
-    let mut tx = crate::db::begin(pool).await?;
-    for account in accounts {
-        crate::go_usage::lock_poll_pair_in_tx(&mut tx, owner_id, &account).await?;
-        crate::go_usage::legacy_drain::record_exposure_in_tx(
-            &mut tx, owner_id, machine_id, &account, true,
-        )
-        .await?;
-    }
-    tx.commit().await
-}
-
 /// Авторитетный статус одной локальной учётной записи `opencode`, объявленной
 /// воркером для этого соединения. Владелец берётся из машины соединения, а не из
 /// сообщения; ответ адресный и ограничен одной строкой lifecycle. Подавление
@@ -86,11 +62,15 @@ async fn track_unacknowledged_legacy(
 async fn legacy_suppression_if_changed(
     state: &HubGrpc,
     owner_id: Uuid,
-    machine_id: Uuid,
+    lease: &crate::session::ControlLease,
     connection_id: Uuid,
     account: Option<&str>,
     sent: &mut LegacySuppressionSync,
 ) -> Result<Option<ControlDown>, sqlx::Error> {
+    let machine_id = lease.machine_id;
+    if !lease.is_current() {
+        return Ok(None);
+    }
     let Some(account) = account.filter(|account| canterlot_proto::limits::valid_account(account))
     else {
         return Ok(None);
@@ -141,7 +121,34 @@ async fn legacy_suppression_if_changed(
         }
 
         let mut tx = crate::db::begin(&state.pool).await?;
+        sqlx::query("select id from machines where id=$1 for no key update")
+            .bind(machine_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if !lease.is_current() {
+            return Ok(None);
+        }
         crate::go_usage::lock_poll_pair_in_tx(&mut tx, owner_id, account).await?;
+        if !lease.is_current() {
+            return Ok(None);
+        }
+        let Some(channel) = state
+            .registry
+            .legacy_control_channel_for_connection(machine_id, connection_id)
+        else {
+            return Ok(None);
+        };
+        if channel.disputed
+            || channel.report_sync_pending
+            || channel.announced_account.as_deref() != Some(account)
+        {
+            return Ok(None);
+        }
+        let scope_confirmed = channel.report_scopes.as_ref().is_some_and(|scopes| {
+            scopes
+                .iter()
+                .any(|(provider, known)| provider == "opencode" && known == account)
+        });
         let named: Option<Option<Uuid>> = sqlx::query_scalar(NAMED)
             .bind(owner_id)
             .bind(account)
@@ -216,12 +223,11 @@ async fn legacy_suppression_if_changed(
                 }
             ))
     ) {
-        state
-            .registry
-            .mark_legacy_go_suppressed(machine_id, connection_id)
-            .await;
+        state.registry.mark_legacy_go_suppressed(lease).await;
     }
-    Ok(msg.map(|msg| ControlDown { msg: Some(msg) }))
+    Ok(msg
+        .filter(|_| lease.is_current())
+        .map(|msg| ControlDown { msg: Some(msg) }))
 }
 
 async fn legacy_resync_snapshot(
@@ -636,8 +642,12 @@ impl WorkerControl for HubGrpc {
                     return;
                 }
             };
+            let caps = state.accepted_capabilities(&hello);
+            let unsuppressible_legacy = state.go_usage_poll.is_some()
+                && caps.iter().any(|cap| cap == crate::session::CAPABILITY_PILOT_V1)
+                && !caps.iter().any(|cap| cap == crate::session::CAPABILITY_GO_LEGACY_SUPPRESSION_V1);
             let (owner_id, lease, mut commands) = match state.admit_control(machine_id, connection_id,
-                Uuid::parse_str(&hello.cj_journal_id).expect("validated journal"), authenticated.credential.clone()).await.map_err(|error| session_log.error(error))? {
+                Uuid::parse_str(&hello.cj_journal_id).expect("validated journal"), authenticated.credential.clone(), unsuppressible_legacy).await.map_err(|error| session_log.error(error))? {
                 Ok(session) => session,
                 Err(rejected) => {
                     session_log.reason = super::rejection_kind(rejected.reason);
@@ -711,15 +721,6 @@ impl WorkerControl for HubGrpc {
                 connection_id,
                 crate::session::CAPABILITY_GO_LEGACY_SUPPRESSION_V1,
             );
-            if state.go_usage_poll.is_some() && !go_suppression_enabled {
-                let accounts = sqlx::query_scalar(
-                    "select distinct coalesce(nullif(account, ''), 'owner')
-                       from machine_harnesses where machine_id=$1 and provider='opencode'",
-                ).bind(machine_id).fetch_all(&state.pool).await
-                    .map_err(|_| session_log.error(Status::unavailable("legacy Go exposure lookup failed")))?;
-                track_unacknowledged_legacy(&state.pool, owner_id, machine_id, accounts).await
-                    .map_err(|_| session_log.error(Status::unavailable("legacy Go exposure store failed")))?;
-            }
             yield reply;
             let cj_journal = Uuid::parse_str(&hello.cj_journal_id).ok();
             let mut lane = IngestLane::start(state.ingest.clone(), machine_id, connection_id, authenticated.credential.clone(), LaneKind::Cj);
@@ -841,7 +842,7 @@ impl WorkerControl for HubGrpc {
                                 match legacy_suppression_if_changed(
                                     &state,
                                     owner_id,
-                                    machine_id,
+                                    &lease,
                                     connection_id,
                                     go_suppression_account.as_deref(),
                                     &mut go_suppression_sent,
@@ -856,10 +857,7 @@ impl WorkerControl for HubGrpc {
                                         );
                                         yield checked(status)?;
                                         if allows {
-                                            state.registry.mark_legacy_go_status_allowed(
-                                                machine_id,
-                                                connection_id,
-                                            );
+                                            state.registry.mark_legacy_go_status_allowed(&lease);
                                         }
                                     }
                                     Ok(None) => {}
@@ -918,7 +916,7 @@ impl WorkerControl for HubGrpc {
                             match legacy_suppression_if_changed(
                                 &state,
                                 owner_id,
-                                machine_id,
+                                &lease,
                                 connection_id,
                                 go_suppression_account.as_deref(),
                                 &mut go_suppression_sent,
@@ -933,10 +931,7 @@ impl WorkerControl for HubGrpc {
                                     );
                                     yield checked(status)?;
                                     if allows {
-                                        state.registry.mark_legacy_go_status_allowed(
-                                            machine_id,
-                                            connection_id,
-                                        );
+                                        state.registry.mark_legacy_go_status_allowed(&lease);
                                     }
                                 }
                                 Ok(None) => {}
@@ -987,17 +982,6 @@ impl WorkerControl for HubGrpc {
                             }
                             Some(control_up::Msg::MachineReport(report)) => {
                                 if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_PILOT_V1){Err(session_log.error(Status::invalid_argument("capability_missing")))?;}
-                                if state.go_usage_poll.is_some() && !go_suppression_enabled {
-                                    let accounts: Vec<_> = report.harnesses.iter()
-                                        .filter(|h| h.provider == "opencode")
-                                        .map(|h| if h.account.is_empty() {
-                                            canterlot_proto::limits::OWNER_ACCOUNT.to_owned()
-                                        } else {
-                                            h.account.clone()
-                                        }).collect();
-                                    track_unacknowledged_legacy(&state.pool, owner_id, machine_id, accounts).await
-                                        .map_err(|_| session_log.error(Status::unavailable("legacy Go exposure store failed")))?;
-                                }
                                 lane.submit_report(report).map_err(|error|session_log.error(error))?;
                             }
                             Some(control_up::Msg::MachineMetrics(metrics)) => {
@@ -1230,9 +1214,7 @@ impl WorkerControl for HubGrpc {
                                         sqlx::query("select id from machines where id=$1 for no key update")
                                             .bind(machine_id).fetch_one(&mut *tx).await?;
                                         crate::go_usage::lock_poll_pair_in_tx(&mut tx, owner_id, &request.account).await?;
-                                        if lease.cancel.is_cancelled() || lease.is_revoked()
-                                            || state.registry.connection_id(machine_id) != Some(connection_id)
-                                        {
+                                        if !lease.is_current() {
                                             return Ok(false);
                                         }
                                         let stored = crate::go_usage::legacy_drain::acknowledge_in_tx(
@@ -1246,9 +1228,8 @@ impl WorkerControl for HubGrpc {
                                             go_suppression_sent.request = None;
                                             crate::go_usage::notify_poll_demand();
                                         }
-                                        Ok(Ok(false)) => {}
                                         _ => {
-                                            // Новый запрос позволяет повторить потерянное подтверждение.
+                                            // Повтор возможен только для ещё живого потока.
                                             go_suppression_sent.requested_epoch = None;
                                             go_suppression_sent.request = None;
                                         }
@@ -1268,10 +1249,7 @@ impl WorkerControl for HubGrpc {
                                             && *first != announcement.account
                                         {
                                             go_suppression_disputed = true;
-                                            state.registry.dispute_legacy_go_account(
-                                                machine_id,
-                                                connection_id,
-                                            ).await;
+                                            state.registry.dispute_legacy_go_account(&lease).await;
                                             tracing::warn!(
                                                 kind = "go_legacy_account_disputed",
                                                 machine_id = %machine_id,
@@ -1279,11 +1257,7 @@ impl WorkerControl for HubGrpc {
                                             );
                                         } else if first {
                                             go_suppression_account = Some(announcement.account.clone());
-                                            state.registry.set_legacy_go_account(
-                                                machine_id,
-                                                connection_id,
-                                                &announcement.account,
-                                            ).await;
+                                            state.registry.set_legacy_go_account(&lease, &announcement.account).await;
                                         }
                                         if !go_suppression_disputed
                                             && go_suppression_account.as_deref()
@@ -1292,7 +1266,7 @@ impl WorkerControl for HubGrpc {
                                             match legacy_suppression_if_changed(
                                                 &state,
                                                 owner_id,
-                                                machine_id,
+                                                &lease,
                                                 connection_id,
                                                 go_suppression_account.as_deref(),
                                                 &mut go_suppression_sent,
@@ -1307,10 +1281,7 @@ impl WorkerControl for HubGrpc {
                                                     );
                                                     yield checked(status)?;
                                                     if allows {
-                                                        state.registry.mark_legacy_go_status_allowed(
-                                                            machine_id,
-                                                            connection_id,
-                                                        );
+                                                        state.registry.mark_legacy_go_status_allowed(&lease);
                                                     }
                                                 }
                                                 Ok(None) => {}

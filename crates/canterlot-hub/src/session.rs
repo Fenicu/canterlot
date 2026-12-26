@@ -420,6 +420,7 @@ pub(crate) struct LegacyControlChannel {
     pub sender: mpsc::Sender<ControlDown>,
     pub machine_id: Uuid,
     pub connection_id: Uuid,
+    pub incarnation: Uuid,
     pub capabilities: Vec<String>,
     pub announced_account: Option<String>,
     pub suppressed: bool,
@@ -1326,7 +1327,7 @@ impl Registry {
     pub(crate) fn reserve_poll_order(
         &self,
         machine_id: Uuid,
-        connection_id: Uuid,
+        incarnation: Uuid,
         expected_generation: u64,
         provider: &str,
         account: &str,
@@ -1334,7 +1335,7 @@ impl Registry {
     ) -> Option<QuotaFrameMeta> {
         let mut entries = self.entries.lock().expect("session registry lock");
         let entry = entries.get_mut(&machine_id).filter(|entry| {
-            entry.info.connection_id == connection_id
+            entry.key == incarnation
                 && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
                 && !entry.cancel.is_cancelled()
         })?;
@@ -1356,14 +1357,14 @@ impl Registry {
     pub(crate) fn poll_order_current(
         &self,
         machine_id: Uuid,
-        connection_id: Uuid,
+        incarnation: Uuid,
         meta: QuotaFrameMeta,
         provider: &str,
         account: &str,
     ) -> bool {
         let entries = self.entries.lock().expect("session registry lock");
         let Some(entry) = entries.get(&machine_id).filter(|entry| {
-            entry.info.connection_id == connection_id
+            entry.key == incarnation
                 && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
                 && !entry.cancel.is_cancelled()
         }) else {
@@ -1385,7 +1386,7 @@ impl Registry {
     pub(crate) fn send_reserved_poll(
         &self,
         machine_id: Uuid,
-        connection_id: Uuid,
+        incarnation: Uuid,
         meta: QuotaFrameMeta,
         provider: &str,
         account: &str,
@@ -1394,7 +1395,7 @@ impl Registry {
     ) -> bool {
         let mut entries = self.entries.lock().expect("session registry lock");
         let Some(entry) = entries.get_mut(&machine_id).filter(|entry| {
-            entry.info.connection_id == connection_id
+            entry.key == incarnation
                 && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
                 && !entry.cancel.is_cancelled()
         }) else {
@@ -1642,10 +1643,10 @@ impl Registry {
     }
 
     /// Разрешающий статус OpenCode передан этому соединению.
-    pub(crate) fn mark_legacy_go_status_allowed(&self, machine_id: Uuid, connection_id: Uuid) {
+    pub(crate) fn mark_legacy_go_status_allowed(&self, lease: &ControlLease) {
         let mut entries = self.entries.lock().expect("session registry lock");
-        if let Some(entry) = entries.get_mut(&machine_id).filter(|entry| {
-            entry.info.connection_id == connection_id
+        if let Some(entry) = entries.get_mut(&lease.machine_id).filter(|entry| {
+            entry.key == lease.key
                 && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
                 && !entry.cancel.is_cancelled()
         }) {
@@ -1685,18 +1686,11 @@ impl Registry {
     }
 
     /// Запоминает объявленный прежний адрес ровно на текущем соединении.
-    pub(crate) async fn set_legacy_go_account(
-        &self,
-        machine_id: Uuid,
-        connection_id: Uuid,
-        account: &str,
-    ) {
-        let Some(_gate) = self.lock_authority(machine_id, connection_id).await else {
-            return;
-        };
+    pub(crate) async fn set_legacy_go_account(&self, lease: &ControlLease, account: &str) {
+        let _gate = self.authority_gate(lease.machine_id).lock_owned().await;
         let mut entries = self.entries.lock().expect("session registry lock");
-        if let Some(entry) = entries.get_mut(&machine_id).filter(|entry| {
-            entry.info.connection_id == connection_id
+        if let Some(entry) = entries.get_mut(&lease.machine_id).filter(|entry| {
+            entry.key == lease.key
                 && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
                 && !entry.cancel.is_cancelled()
         }) {
@@ -1708,13 +1702,11 @@ impl Registry {
 
     /// Противоречивое объявление закрывает спорный старый OpenCode на этом
     /// соединении, не закрывая остальные провайдеры и контроль.
-    pub(crate) async fn dispute_legacy_go_account(&self, machine_id: Uuid, connection_id: Uuid) {
-        let Some(_gate) = self.lock_authority(machine_id, connection_id).await else {
-            return;
-        };
+    pub(crate) async fn dispute_legacy_go_account(&self, lease: &ControlLease) {
+        let _gate = self.authority_gate(lease.machine_id).lock_owned().await;
         let mut entries = self.entries.lock().expect("session registry lock");
-        if let Some(entry) = entries.get_mut(&machine_id).filter(|entry| {
-            entry.info.connection_id == connection_id
+        if let Some(entry) = entries.get_mut(&lease.machine_id).filter(|entry| {
+            entry.key == lease.key
                 && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
                 && !entry.cancel.is_cancelled()
         }) {
@@ -1727,13 +1719,11 @@ impl Registry {
 
     /// Отмечает окончательное подавление на этом соединении; новое соединение
     /// начинает без него.
-    pub(crate) async fn mark_legacy_go_suppressed(&self, machine_id: Uuid, connection_id: Uuid) {
-        let Some(_gate) = self.lock_authority(machine_id, connection_id).await else {
-            return;
-        };
+    pub(crate) async fn mark_legacy_go_suppressed(&self, lease: &ControlLease) {
+        let _gate = self.authority_gate(lease.machine_id).lock_owned().await;
         let mut entries = self.entries.lock().expect("session registry lock");
-        if let Some(entry) = entries.get_mut(&machine_id).filter(|entry| {
-            entry.info.connection_id == connection_id
+        if let Some(entry) = entries.get_mut(&lease.machine_id).filter(|entry| {
+            entry.key == lease.key
                 && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
                 && !entry.cancel.is_cancelled()
         }) {
@@ -1750,6 +1740,7 @@ impl Registry {
             sender: entry.commands.clone(),
             machine_id: entry.info.machine_id,
             connection_id: entry.info.connection_id,
+            incarnation: entry.key,
             capabilities: entry.capabilities.clone(),
             announced_account: entry.legacy_go_account.clone(),
             suppressed: entry.legacy_go_suppressed,
@@ -3521,6 +3512,18 @@ pub(crate) struct ControlLease {
 }
 
 impl ControlLease {
+    pub(crate) fn is_current(&self) -> bool {
+        !self.cancel.is_cancelled()
+            && !self.is_revoked()
+            && self
+                .registry
+                .entries
+                .lock()
+                .expect("session registry lock")
+                .get(&self.machine_id)
+                .is_some_and(|entry| entry.key == self.key)
+    }
+
     pub fn is_revoked(&self) -> bool {
         self.revoked.load(Ordering::Acquire)
     }

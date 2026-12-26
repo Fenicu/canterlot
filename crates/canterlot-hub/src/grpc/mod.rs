@@ -832,6 +832,7 @@ impl HubGrpc {
         connection_id: Uuid,
         journal_id: Uuid,
         credential: Vec<u8>,
+        unsuppressible_legacy: bool,
     ) -> Result<
         Result<
             (
@@ -892,6 +893,20 @@ impl HubGrpc {
                 .await
                 .map_err(|_| Status::internal("database"))?;
             return Ok(Err(rejection(RejectReason::LocalStateReset)));
+        }
+        if unsuppressible_legacy
+            && !crate::go_usage::legacy_drain::admit_unsuppressible_in_tx(
+                &mut tx, owner_id, machine_id,
+            )
+            .await
+            .map_err(|_| Status::internal("legacy Go admission store failed"))?
+        {
+            tx.rollback()
+                .await
+                .map_err(|_| Status::internal("database"))?;
+            let mut denied = rejection(RejectReason::ProtocolIncompatible);
+            denied.detail = "Legacy Go polling requires a worker that supports suppression".into();
+            return Ok(Err(denied));
         }
         // Замена управляющего соединения инвалидирует старые попытки опроса
         // этой машины до допуска нового потока; следующий опрос получит новый номер.
