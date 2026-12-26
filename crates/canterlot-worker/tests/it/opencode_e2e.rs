@@ -1116,10 +1116,7 @@ async fn todo_list_reaches_the_journal_and_the_flag_reaches_the_server() {
 // Застрявшая сессия по боевому пути: факт в журнале, команда сжатия, итог, ввод один раз.
 #[tokio::test]
 async fn stuck_session_and_compaction_go_through_the_supervisor() {
-    let script = Script::from_capture("stuck_invalid_request", None)
-        .with_canterlot_mcp("connected")
-        .with_recorded_models()
-        .with_recorded_agents();
+    let script = opencode::stuck_compaction_script();
     let mut env = Env::new(Some(script)).await;
     env.start("bypass").await;
     env.wait_running().await;
