@@ -1601,21 +1601,28 @@ impl ExecutionManager {
         {
             return Ok(());
         }
-        let config = match self.shared.verify_native_profile(&command).await? {
-            Ok(config) => config,
-            Err(error) if error == crate::go_execution::LocalNativeBindingError::Busy.code() => {
+        if let Kind::GoNativeStart(start) = command.kind.clone().expect("native receipt") {
+            let config = match self.shared.verify_native_profile(&command).await? {
+                Ok(config) => config,
+                Err(error)
+                    if error == crate::go_execution::LocalNativeBindingError::Busy.code() =>
+                {
+                    return Ok(());
+                }
+                Err(error) if dispatch.is_live() => {
+                    return manager::reject_pending_native(
+                        &self.shared,
+                        &command,
+                        &dispatch,
+                        error,
+                    )
+                    .await;
+                }
+                Err(_) => return Ok(()),
+            };
+            if !dispatch.is_live() {
                 return Ok(());
             }
-            Err(error) if dispatch.is_live() => {
-                return manager::reject_pending_native(&self.shared, &command, &dispatch, error)
-                    .await;
-            }
-            Err(_) => return Ok(()),
-        };
-        if !dispatch.is_live() {
-            return Ok(());
-        }
-        if let Kind::GoNativeStart(start) = command.kind.clone().expect("native receipt") {
             return self.start_native(command, start, config, dispatch).await;
         }
         let Ok(id) = Uuid::parse_str(&command.execution_id) else {

@@ -1922,6 +1922,7 @@ pub(super) struct Actor {
     native_binding: Option<canterlot_proto::worker::v1::GoNativeExecutionBinding>,
     native_frames: HashMap<(Uuid, u32), (down::Msg, Option<u64>)>,
     native_fetch_dispatch: HashMap<(Uuid, u32), super::NativeDispatch>,
+    native_received: HashSet<(Uuid, u32)>,
 }
 
 impl Actor {
@@ -1979,6 +1980,7 @@ impl Actor {
             native_binding: None,
             native_frames: HashMap::new(),
             native_fetch_dispatch: HashMap::new(),
+            native_received: HashSet::new(),
         }
     }
 
@@ -2232,6 +2234,7 @@ impl Actor {
         self.journal_id = Uuid::parse_str(&attached.sj_journal_id).ok();
         self.last_seq = attached.last_sj_seq;
         self.acked_seq = attached.acked_sj_seq;
+        self.native_received.clear();
         for input in &attached.received {
             if let Ok(id) = Uuid::parse_str(&input.command_id) {
                 let key = (id, input.dispatch_attempt);
@@ -2240,6 +2243,9 @@ impl Actor {
                     self.cancelled_local.insert(key);
                 } else {
                     self.handed.insert(key);
+                    if self.native_binding.is_some() {
+                        self.native_received.insert(key);
+                    }
                 }
             }
         }
@@ -3613,6 +3619,7 @@ impl Actor {
         for (command_id, attempt) in &relayed.terminal {
             if let Ok(id) = Uuid::parse_str(command_id) {
                 self.native_frames.remove(&(id, *attempt));
+                self.native_received.remove(&(id, *attempt));
             }
         }
         relayed.store(&self.shared, self.id).await?;
@@ -3686,10 +3693,15 @@ impl Actor {
         if self.finished || self.journal_closed {
             return answer_without_execution(&self.shared, &command).await;
         }
-        if self.link.is_none() || !self.check_native_dispatch(&command, &dispatch).await? {
+        let key = native_key(&command)?;
+        // Сопровождение уже приняло этот ввод. Ждём итог SJ даже после потери
+        // локальных файлов или смены закрепления.
+        if self.native_received.contains(&key)
+            || self.link.is_none()
+            || !self.check_native_dispatch(&command, &dispatch).await?
+        {
             return Ok(());
         }
-        let key = native_key(&command)?;
         if let Some((frame, epoch)) = self.native_frames.get(&key).cloned() {
             if epoch != Some(self.attachment_epoch) {
                 self.send_native_frame(&dispatch, &command, key, frame)
