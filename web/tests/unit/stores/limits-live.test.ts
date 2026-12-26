@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { ListStore } from "#lib/stores/list.svelte.js";
-import { limitKey, type ProviderLimits } from "#lib/stores/limits.js";
+import type { components } from "#lib/api/generated/openapi.js";
+import { currentBlocks } from "#lib/screens/limits/model.js";
+import { DEFAULT_LIMIT_THRESHOLDS, limitKey, type ProviderLimits } from "#lib/stores/limits.js";
 import type { HubEvent } from "#lib/sync/wire.js";
 import type { ConnectionManager } from "#lib/sync/connection.js";
 
@@ -357,4 +359,53 @@ describe("limits pair invalidation refreshes authoritative read", () => {
     expect(list.limits[0]!.direct?.last_failure).toBe("rate_limited");
   });
 
+});
+
+describe("subscription invalidation", () => {
+  function named(account: string, remaining_percent: number): ProviderLimits {
+    const subscription: components["schemas"]["GoSubscriptionReading"] = {
+      account, observed_at: AT, age_seconds: 60, source_available: true, harnesses: ["pi"],
+      five_hour: null, monthly: null, weekly: { remaining_percent, status: "ok",
+        resets_at: "2026-11-25T10:00:00.000Z", historical: false },
+      last_failure: null, last_failure_at: null, last_good_retained: false,
+    };
+    const limits = row(account, { direct: undefined });
+    return { ...limits, ...{ subscription } };
+  }
+
+  it("ignores numeric events for a subscription without a direct compatibility view", () => {
+    const list = store([named("go-pi", 80), row("owner", { direct: undefined })]);
+    list.applier.applyEvents([
+      legacyWeekly("opencode", "go-pi", 990, NOW_AT, "2"),
+      legacyWeekly("opencode", "owner", 650, NOW_AT, "3"),
+    ]);
+    expect(list.limits[0]!.weekly?.used_permille, "named compatibility window was changed").toBe(200);
+    expect(list.limits[1]!.weekly?.used_permille).toBe(650);
+  });
+
+  it("suspends only the invalidated subscription through failure and recovers from its exact reply", async () => {
+    let rejectRead!: (error: Error) => void;
+    const pending = new Promise<ProviderLimits[]>((_resolve, reject) => { rejectRead = reject; });
+    const reload = vi.fn().mockReturnValueOnce(pending)
+      .mockResolvedValueOnce([named("go-other", 10)])
+      .mockResolvedValueOnce([named("go-pi", 45)]);
+    const list = store([named("go-pi", 80), named("go-other", 61)], reload);
+    const weekly = (account: string) => currentBlocks(list.limits, Date.parse(NOW_AT), DEFAULT_LIMIT_THRESHOLDS)
+      .find((block) => block.account === account)?.windows.find((reading) => reading.key === "week")?.value;
+
+    list.applier.applyEvents([invalidated("opencode", "go-pi", "2")]);
+    expect(weekly("go-pi"), "unconfirmed subscription window").toBe("нет данных");
+    expect(weekly("go-other")).toBe("осталось 61%");
+    await flushMicrotasks();
+    rejectRead(new Error("offline"));
+    await flushMicrotasks();
+    expect(weekly("go-pi")).toBe("нет данных");
+    list.applier.applyEvents([invalidated("opencode", "go-pi", "3")]);
+    await flushMicrotasks();
+    expect(weekly("go-pi")).toBe("нет данных");
+    expect(weekly("go-other")).toBe("осталось 61%");
+    list.applier.applyEvents([invalidated("opencode", "go-pi", "4")]);
+    await flushMicrotasks();
+    expect(weekly("go-pi")).toBe("осталось 45%");
+  });
 });
