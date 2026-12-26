@@ -354,6 +354,10 @@ async fn nonpositive_pinned_paid_auto_http_start_now_dispatches_and_reclaims() {
     assert_eq!(body["go_account"], GO_ACC_B);
     let child = serde_json::from_value(body["session_id"].clone()).unwrap();
     let (input, command) = q.launch_rows(child).await;
+    check_manual_delivery(&q, child, input, command).await;
+}
+
+async fn check_manual_delivery(q: &Queued, child: Uuid, input: Uuid, command: Uuid) {
     let pool = &q.f.pool;
     let (execution, generation): (Uuid, i64) = sqlx::query_as(
         "select execution_id,execution_generation from go_execution_bindings where conversation_id=$1",
@@ -406,6 +410,35 @@ async fn nonpositive_pinned_paid_auto_http_start_now_dispatches_and_reclaims() {
     .fetch_one(pool)
     .await
     .unwrap();
+    // Ручное решение не отменяет исчерпание, пришедшее до захвата.
+    for usage in [
+        (100, LOW_USAGE, LOW_USAGE),
+        (LOW_USAGE, LOW_USAGE, LOW_USAGE),
+    ] {
+        publish_named_go_snapshot(
+            pool,
+            q.f.owner,
+            q.f.machine,
+            q.connection,
+            q.restore,
+            GO_ACC_B,
+            usage,
+        )
+        .await;
+        if usage.0 == 100 {
+            assert!(
+                outbox::claim_for_send_for_named_context(
+                    pool,
+                    &row,
+                    &capabilities,
+                    q.named_context()
+                )
+                .await
+                .unwrap()
+                .is_none()
+            );
+        }
+    }
     let claim =
         outbox::claim_for_send_for_named_context(pool, &row, &capabilities, q.named_context())
             .await
@@ -641,16 +674,16 @@ async fn nonpositive_unpinned_paid_auto_http_start_now_places_exactly_once() {
     assert_eq!(repeat_status, 200, "{repeat_body}");
     assert_eq!(repeat_body["session_id"], json!(child));
     assert_eq!(named_work_counts(&f.pool, f.parent, f.owner).await, after);
-    Queued {
+    let queued = Queued {
         f: q.f,
         connection: q.connection,
         restore: q.restore,
         id: q.id,
         pin,
         choice,
-    }
-    .launch_rows(child)
-    .await;
+    };
+    let (input, command) = queued.launch_rows(child).await;
+    check_manual_delivery(&queued, child, input, command).await;
 }
 
 #[tokio::test]
@@ -716,4 +749,79 @@ async fn exhausted_unpinned_paid_auto_refuses_http_start_now() {
         named_work_counts(&q.f.pool, q.f.parent, q.f.owner).await,
         before
     );
+}
+
+#[tokio::test]
+async fn edited_manual_and_automatic_children_have_no_forecast_exception() {
+    for manual in [true, false] {
+        let q = Queued::new(testkit::db().await).await;
+        if manual {
+            q.lower_forecast().await;
+            assert_eq!(q.start_now().await.0, 200);
+        } else {
+            q.dequeue().await;
+        }
+        let child = queue_row(&q.f.pool, q.id).await.3.unwrap();
+        let (input, _) = q.launch_rows(child).await;
+        if manual {
+            use canterlot_hub::delivery::control::{EditInput, request_edit_input};
+            request_edit_input(
+                &q.f.pool,
+                EditInput {
+                    owner_id: q.f.owner,
+                    conversation_id: child,
+                    input_id: input,
+                    text: "Edited task".into(),
+                    attachment_ids: vec![],
+                    expected_revision: 1,
+                    idempotency_key: "edit-auto".into(),
+                    correlation_id: Uuid::now_v7(),
+                },
+            )
+            .await
+            .unwrap();
+        } else {
+            publish_named_go_snapshot(
+                &q.f.pool,
+                q.f.owner,
+                q.f.machine,
+                q.connection,
+                q.restore,
+                GO_ACC_B,
+                (LOW_USAGE, LOW_USAGE, LOW_USAGE),
+            )
+            .await;
+        }
+        let execution: Uuid = sqlx::query_scalar(
+            "select execution_id from go_execution_bindings where conversation_id=$1",
+        )
+        .bind(child)
+        .fetch_one(&q.f.pool)
+        .await
+        .unwrap();
+        for state in [ExecutionState::Starting, ExecutionState::Running] {
+            executions::set_state(&q.f.pool, execution, state, None, Uuid::now_v7())
+                .await
+                .unwrap();
+        }
+        let result = dispatch_next_with_named_context(
+            &q.f.pool,
+            child,
+            GateInputs {
+                machine_available: true,
+                machine_reconciled: true,
+                session_capabilities: q.f.context.registry.capabilities(q.f.machine),
+            },
+            Some(q.named_context()),
+            Uuid::now_v7(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            result,
+            DispatchOutcome::Blocked(vec![
+                canterlot_hub::delivery::dispatch::BlockReason::NamedBinding("score_not_positive")
+            ])
+        );
+    }
 }

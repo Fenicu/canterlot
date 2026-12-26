@@ -1706,6 +1706,37 @@ async fn try_start(
     .await;
     match started {
         Ok(child) => {
+            // Допуск выдаёт только ручной запуск. Внутреннюю отметку получает
+            // первый ввод созданного исполнения, а закрепление в очереди остаётся нейтральным.
+            if start_now
+                && let Some(go) = &spec.go
+                && go.bypass_soft_threshold
+                && go.choice.pricing == GoPricing::Paid
+                && go.account_intent() == AccountIntent::Auto
+            {
+                let written = sqlx::query(
+                    "update commands c set payload=jsonb_set(c.payload,'{go_binding,owner_start}',
+                        jsonb_build_object('command',c.id,'input',i.id,'revision',i.revision,
+                                           'execution',e.execution_id))
+                       from inputs i, go_execution_bindings e, go_command_policies p
+                      where i.conversation_id=$1 and i.owner_id=$2 and i.input_seq=1 and i.revision=1
+                        and i.command_id=c.id and i.state='queued' and c.conversation_id=$1
+                        and c.kind='go_input' and c.dispatch_attempt=0 and c.delivery_state='held'
+                        and c.payload->'go_binding'=$3 and e.conversation_id=$1
+                        and p.command_id=c.id and p.actor='delegate' and p.origin='new_chat'
+                        and p.intent='auto' and p.approval_id is null")
+                    .bind(child.session_id)
+                    .bind(caller.owner_id)
+                    .bind(go.choice.binding_json())
+                    .execute(&mut *attempt)
+                    .await?
+                    .rows_affected();
+                if written != 1 {
+                    return Err(sqlx::Error::Protocol(
+                        "missing initial paid Auto input".into(),
+                    ));
+                }
+            }
             attempt.commit().await?;
             row.child_id = Some(child.session_id);
             row.state = STATE_STARTED.to_owned();

@@ -504,7 +504,17 @@ pub(crate) async fn load_designated_pair_in_tx(
 }
 
 #[derive(Clone, Copy)]
+pub(crate) enum Forecast {
+    Allow,
+    Defer,
+}
+
+#[derive(Clone, Copy)]
 enum ChoiceAdmission {
+    Handoff {
+        command_id: Uuid,
+        execution_id: Uuid,
+    },
     NewTurn,
     Existing,
 }
@@ -549,7 +559,9 @@ async fn validate_choice_in_tx(
     now: DateTime<Utc>,
     context: &NamedValidationContext,
 ) -> Result<(), NamedError> {
-    validate_choice_for_admission_in_tx(conn, choice, now, context, ChoiceAdmission::Existing).await
+    validate_choice_for_admission_in_tx(conn, choice, now, context, ChoiceAdmission::Existing)
+        .await
+        .map(|_| ())
 }
 
 async fn validate_new_turn_choice_in_tx(
@@ -558,7 +570,56 @@ async fn validate_new_turn_choice_in_tx(
     now: DateTime<Utc>,
     context: &NamedValidationContext,
 ) -> Result<(), NamedError> {
-    validate_choice_for_admission_in_tx(conn, choice, now, context, ChoiceAdmission::NewTurn).await
+    validate_choice_for_admission_in_tx(conn, choice, now, context, ChoiceAdmission::NewTurn)
+        .await
+        .map(|_| ())
+}
+
+struct HandoffFacts {
+    assigned: bool,
+    manual: bool,
+}
+
+/// Владелец, машина, пара и очередь уже захвачены. Блокируем команду,
+/// затем её назначение до чтения часов и нагрузки. Старый путь без
+/// назначения регистрирует ход только в диспетчере.
+async fn paid_handoff_in_tx(
+    conn: &mut PgConnection,
+    command_id: Uuid,
+    execution_id: Uuid,
+    choice: &AuthorizedGoChoice,
+) -> Result<HandoffFacts, NamedError> {
+    // Правка, другое исполнение и попытка без непрерывного доказательства
+    // невыхода не наследуют ручной допуск первого ввода.
+    let manual: bool = sqlx::query_scalar(
+        "select coalesce(c.payload#>'{go_binding,owner_start}'=jsonb_build_object(
+                    'command',c.id,'input',i.id,'revision',i.revision,'execution',$2::uuid)
+                and (c.payload->'go_binding')-'owner_start'=$3
+                and i.input_seq=1 and i.revision=1 and p.actor='delegate'
+                and p.origin='new_chat' and p.approval_id is null
+                and c.dispatch_claimed_at is null
+                and c.proven_unsent_through >= c.dispatch_attempt-
+                    case when c.delivery_state='pending' then 1 else 0 end,false)
+           from commands c join inputs i on i.command_id=c.id
+           join go_command_policies p on p.command_id=c.id
+          where c.id=$1 and c.kind='go_input' and p.intent='auto'
+            and c.conversation_id=i.conversation_id and c.payload->>'input_id'=i.id::text
+          for update of c",
+    )
+    .bind(command_id)
+    .bind(execution_id)
+    .bind(choice.binding_json())
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or(NamedError::Invalid("paid Auto command mismatch"))?;
+    let assigned = sqlx::query_scalar::<_, Uuid>(
+        "select turn_id from quota_turn_assignments where turn_id=$1 for update",
+    )
+    .bind(command_id)
+    .fetch_optional(conn)
+    .await?
+    .is_some();
+    Ok(HandoffFacts { assigned, manual })
 }
 
 async fn validate_choice_for_admission_in_tx(
@@ -567,7 +628,7 @@ async fn validate_choice_for_admission_in_tx(
     now: DateTime<Utc>,
     context: &NamedValidationContext,
     admission: ChoiceAdmission,
-) -> Result<(), NamedError> {
+) -> Result<Forecast, NamedError> {
     choice.validate_shape()?;
     let price = context
         .authority
@@ -607,13 +668,24 @@ async fn validate_choice_for_admission_in_tx(
         GoPricing::Free => BillingEvidence::Free,
         GoPricing::Paid => BillingEvidence::Paid,
     };
-    let paid_auto_forecast = matches!(admission, ChoiceAdmission::NewTurn)
-        && choice.pricing == GoPricing::Paid
-        && !context.bypass_soft_threshold
+    let paid_auto_forecast = match admission {
+        ChoiceAdmission::Existing => false,
+        ChoiceAdmission::NewTurn => !context.bypass_soft_threshold,
+        ChoiceAdmission::Handoff { .. } => true,
+    } && choice.pricing == GoPricing::Paid
         && context
             .turn
             .as_ref()
             .is_some_and(|turn| matches!(turn.intent, crate::go_policy::NamedPolicyIntent::Auto));
+    let handoff = match admission {
+        ChoiceAdmission::Handoff {
+            command_id,
+            execution_id,
+        } if paid_auto_forecast => {
+            Some(paid_handoff_in_tx(conn, command_id, execution_id, choice).await?)
+        }
+        _ => None,
+    };
     let (thresholds, turn_cost) =
         crate::go_accounts::load_choice_admission_in_tx(&mut *conn, choice.owner_id).await?;
     let now = if paid_auto_forecast {
@@ -705,6 +777,31 @@ async fn validate_choice_for_admission_in_tx(
             {
                 return Err(NamedError::QuotaUnavailable("snapshot_source_mismatch"));
             }
+            if let Some(HandoffFacts { assigned, manual }) = handoff {
+                if facts.status != crate::session_tools::go_selection::AccountStatus::Ready {
+                    return Err(NamedError::QuotaUnavailable("account_not_ready"));
+                }
+                if !manual {
+                    match validate_paid_windows_for_new_turn(&facts.windows, thresholds) {
+                        Ok(()) => {}
+                        Err(NamedError::QuotaUnavailable(
+                            "over_threshold" | "forecast_blocked",
+                        )) => return Ok(Forecast::Defer),
+                        Err(error) => return Err(error),
+                    }
+                    // В нагрузке селектора уже есть назначенный ход. Только
+                    // старый путь без назначения добавляет будущую единицу.
+                    if !facts.headroom.as_ref().is_some_and(|h| {
+                        if assigned {
+                            h.margin > f64::from(h.turn_cost) * h.unobserved as f64
+                        } else {
+                            h.positive
+                        }
+                    }) {
+                        return Ok(Forecast::Defer);
+                    }
+                }
+            }
             if matches!(admission, ChoiceAdmission::NewTurn) {
                 if !context.bypass_soft_threshold {
                     validate_paid_windows_for_new_turn(&facts.windows, thresholds)?;
@@ -721,7 +818,7 @@ async fn validate_choice_for_admission_in_tx(
             }
         }
     }
-    Ok(())
+    Ok(Forecast::Allow)
 }
 
 async fn validate_effort_in_tx(
@@ -2904,12 +3001,28 @@ pub(crate) async fn dispatch_named_next_in_tx(
     }
     let persisted_turn =
         crate::go_policy::load_command_turn_context_in_tx(&mut *conn, command_id).await?;
+    let admission = if persisted_turn.is_some() {
+        ChoiceAdmission::Handoff {
+            command_id,
+            execution_id: live_id,
+        }
+    } else {
+        ChoiceAdmission::Existing
+    };
     let effective_context = match persisted_turn {
         Some(turn) => context.clone().with_turn(Some(turn)),
         None => context.clone(),
     };
-    match validate_choice_in_tx(&mut *conn, &choice, now, &effective_context).await {
-        Ok(()) => {
+    let forecast = match validate_choice_for_admission_in_tx(
+        &mut *conn,
+        &choice,
+        now,
+        &effective_context,
+        admission,
+    )
+    .await
+    {
+        Ok(forecast) => {
             if let Err(error) =
                 recheck_policy_in_tx(&mut *conn, conversation_id, &choice, &effective_context).await
             {
@@ -2937,6 +3050,7 @@ pub(crate) async fn dispatch_named_next_in_tx(
                     }
                 }
             }
+            forecast
         }
         Err(NamedError::DeclarationMissing) => {
             return Ok(Some(DispatchOutcome::Blocked(vec![
@@ -2998,7 +3112,7 @@ pub(crate) async fn dispatch_named_next_in_tx(
                 BlockReason::NamedBinding("binding_refused"),
             ])));
         }
-    }
+    };
     let Some(execution_binding) = execution_binding_in_tx(&mut *conn, live_id).await? else {
         reject_queued_named_in_tx(
             &mut *conn,
@@ -3141,9 +3255,18 @@ pub(crate) async fn dispatch_named_next_in_tx(
             ])));
         }
     }
+    if matches!(forecast, Forecast::Defer) {
+        return Ok(Some(DispatchOutcome::Blocked(vec![
+            BlockReason::NamedBinding("score_not_positive"),
+        ])));
+    }
+    // После повторного захвата отметка Full/Closed предыдущей попытки
+    // не доказывает её невыход. Убираем её до очистки самого захвата.
     let (attempt, machine_id): (i32, Uuid) = sqlx::query_as(
         "update commands
             set delivery_state='pending', dispatch_attempt=dispatch_attempt+1,
+                proven_unsent_through=case when $4 and dispatch_claimed_at is not null and dispatch_attempt>0
+                    then least(proven_unsent_through,dispatch_attempt-1) else proven_unsent_through end,
                 execution_id=coalesce(execution_id,$2),
                 execution_generation=coalesce(execution_generation,$3),
                 last_status=null, last_status_rank=0, result=null, stored_at=null,
@@ -3154,6 +3277,7 @@ pub(crate) async fn dispatch_named_next_in_tx(
     .bind(command_id)
     .bind(live_id)
     .bind(live_gen)
+    .bind(choice.pricing==GoPricing::Paid && effective_context.turn.as_ref().is_some_and(|turn|turn.intent==crate::go_policy::NamedPolicyIntent::Auto))
     .fetch_one(&mut *conn)
     .await?;
     if first_binding_target {
@@ -3541,17 +3665,18 @@ pub(crate) async fn verify_command_binding_in_tx(
     kind: &str,
     payload: &Value,
     context: &NamedValidationContext,
-) -> Result<bool, sqlx::Error> {
+    unclaimed: bool,
+) -> Result<Option<Forecast>, sqlx::Error> {
     let Some(binding) = command_binding_in_tx(&mut *conn, command_id).await? else {
-        return Ok(false);
+        return Ok(None);
     };
     if binding.kind != kind {
-        return Ok(false);
+        return Ok(None);
     }
     let Some(expected) =
         proto_binding_from_value(payload.get("go_binding").unwrap_or(&Value::Null))
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(actual) = proto_binding_from_value(&json!({
         "account": binding.account,
@@ -3561,10 +3686,10 @@ pub(crate) async fn verify_command_binding_in_tx(
         "model": binding.model,
         "pricing": binding.pricing,
     })) else {
-        return Ok(false);
+        return Ok(None);
     };
     if expected != actual {
-        return Ok(false);
+        return Ok(None);
     }
     type CommandRowCheck = (
         String,
@@ -3592,16 +3717,16 @@ pub(crate) async fn verify_command_binding_in_tx(
     .fetch_optional(&mut *conn)
     .await?
     else {
-        return Ok(false);
+        return Ok(None);
     };
     if command_kind != kind
         || command_machine != binding.machine_id
         || conversation_id != binding.conversation_id
     {
-        return Ok(false);
+        return Ok(None);
     }
     let Some(chat) = chat_binding_in_tx(&mut *conn, conversation_id).await? else {
-        return Ok(false);
+        return Ok(None);
     };
     if chat.machine_id != binding.machine_id
         || chat.harness != binding.harness
@@ -3609,29 +3734,46 @@ pub(crate) async fn verify_command_binding_in_tx(
         || chat.profile_id != binding.profile_id
         || chat.current_binding_revision != binding.binding_revision
     {
-        return Ok(false);
+        return Ok(None);
     }
     let Ok(choice) = choice_from_command(chat.owner_id, &binding) else {
-        return Ok(false);
+        return Ok(None);
     };
     let now: DateTime<Utc> = sqlx::query_scalar("select clock_timestamp()")
         .fetch_one(&mut *conn)
         .await?;
-    match validate_choice_in_tx(&mut *conn, &choice, now, context).await {
-        Ok(()) => {}
-        Err(NamedError::Db(error)) => return Err(error),
-        Err(_) => return Ok(false),
-    }
     let persisted_turn =
         crate::go_policy::load_command_turn_context_in_tx(&mut *conn, command_id).await?;
+    let admission = match (kind, command_execution) {
+        ("go_input", Some(execution_id)) if unclaimed && persisted_turn.is_some() => {
+            ChoiceAdmission::Handoff {
+                command_id,
+                execution_id,
+            }
+        }
+        _ => ChoiceAdmission::Existing,
+    };
     let effective_context = match persisted_turn {
         Some(turn) => context.clone().with_turn(Some(turn)),
         None => context.clone(),
     };
+    let forecast = match validate_choice_for_admission_in_tx(
+        &mut *conn,
+        &choice,
+        now,
+        &effective_context,
+        admission,
+    )
+    .await
+    {
+        Ok(forecast) => forecast,
+        Err(NamedError::Db(error)) => return Err(error),
+        Err(_) => return Ok(None),
+    };
     match recheck_policy_in_tx(&mut *conn, conversation_id, &choice, &effective_context).await {
         Ok(()) => {}
         Err(NamedError::Db(error)) => return Err(error),
-        Err(_) => return Ok(false),
+        Err(_) => return Ok(None),
     }
     let Some((conv_owner, conv_machine, conv_harness, conv_model, pending_settings, conv_effort)) =
         sqlx::query_as::<_, (Uuid, Uuid, String, String, Value, String)>(
@@ -3642,24 +3784,24 @@ pub(crate) async fn verify_command_binding_in_tx(
         .fetch_optional(&mut *conn)
         .await?
     else {
-        return Ok(false);
+        return Ok(None);
     };
     if conv_owner != choice.owner_id
         || conv_machine != binding.machine_id
         || conv_harness != binding.harness
     {
-        return Ok(false);
+        return Ok(None);
     }
     let (Some(execution_id), Some(generation)) = (command_execution, command_generation) else {
-        return Ok(false);
+        return Ok(None);
     };
     if binding.execution_id != Some(execution_id)
         || binding.execution_generation != Some(generation)
     {
-        return Ok(false);
+        return Ok(None);
     }
     let Some(execution) = execution_binding_in_tx(&mut *conn, execution_id).await? else {
-        return Ok(false);
+        return Ok(None);
     };
     if execution.conversation_id != conversation_id
         || execution.execution_generation != generation
@@ -3669,7 +3811,7 @@ pub(crate) async fn verify_command_binding_in_tx(
         || execution.profile_id != binding.profile_id
         || execution.binding_revision != binding.binding_revision
     {
-        return Ok(false);
+        return Ok(None);
     }
     let settings_model = payload
         .get("settings")
@@ -3690,7 +3832,7 @@ pub(crate) async fn verify_command_binding_in_tx(
         .and_then(Value::as_str)
         .filter(|effort| !effort.is_empty());
     if go_input_effort_conflict(settings_effort, pending_effort, &conv_effort) {
-        return Ok(false);
+        return Ok(None);
     }
     let target_effort = match (kind, settings_effort) {
         ("go_input", Some(effort)) => effort,
@@ -3699,7 +3841,7 @@ pub(crate) async fn verify_command_binding_in_tx(
     match validate_effort_in_tx(&mut *conn, &choice, target_effort, context).await {
         Ok(()) => {}
         Err(NamedError::Db(error)) => return Err(error),
-        Err(_) => return Ok(false),
+        Err(_) => return Ok(None),
     }
     match kind {
         "go_start" => {
@@ -3711,7 +3853,7 @@ pub(crate) async fn verify_command_binding_in_tx(
                 || payload.get("model").and_then(Value::as_str) != Some(binding.model.as_str())
                 || payload.get("harness").and_then(Value::as_str) != Some(binding.harness.as_str())
             {
-                return Ok(false);
+                return Ok(None);
             }
         }
         "go_input" => {
@@ -3723,10 +3865,10 @@ pub(crate) async fn verify_command_binding_in_tx(
             .fetch_optional(&mut *conn)
             .await?;
             if state.as_deref() != Some("running") {
-                return Ok(false);
+                return Ok(None);
             }
             if go_input_model_conflict(settings_model, pending_model, &conv_model, &binding.model) {
-                return Ok(false);
+                return Ok(None);
             }
             let Some((input_id, input_state)): Option<(Uuid, String)> = sqlx::query_as(
                 "select id, state from inputs where command_id=$1 and conversation_id=$2",
@@ -3736,10 +3878,10 @@ pub(crate) async fn verify_command_binding_in_tx(
             .fetch_optional(&mut *conn)
             .await?
             else {
-                return Ok(false);
+                return Ok(None);
             };
             if input_state != "dispatched" {
-                return Ok(false);
+                return Ok(None);
             }
             let slot: Option<(String, Option<Uuid>, Option<i32>)> = sqlx::query_as(
                 "select run_slot, run_slot_input_id, run_slot_attempt
@@ -3749,18 +3891,18 @@ pub(crate) async fn verify_command_binding_in_tx(
             .fetch_optional(&mut *conn)
             .await?;
             let Some((slot_name, slot_input, slot_attempt)) = slot else {
-                return Ok(false);
+                return Ok(None);
             };
             if slot_name != "dispatching"
                 || slot_input != Some(input_id)
                 || slot_attempt != Some(command_attempt)
             {
-                return Ok(false);
+                return Ok(None);
             }
             type TurnRowCheck = (Uuid, Uuid, String, String, String, String, String);
             let assignment: Option<TurnRowCheck> = sqlx::query_as(
                 "select owner_id, conversation_id, harness, subscription, account, billing, state
-                   from quota_turn_assignments where turn_id=$1",
+                   from quota_turn_assignments where turn_id=$1 and transmission_started_at is null",
             )
             .bind(command_id)
             .fetch_optional(&mut *conn)
@@ -3775,7 +3917,7 @@ pub(crate) async fn verify_command_binding_in_tx(
                 turn_state,
             )) = assignment
             else {
-                return Ok(false);
+                return Ok(None);
             };
             let expected_billing = match choice.pricing {
                 GoPricing::Paid => "paid",
@@ -3789,7 +3931,7 @@ pub(crate) async fn verify_command_binding_in_tx(
                 || turn_billing != expected_billing
                 || turn_state != "assigned"
             {
-                return Ok(false);
+                return Ok(None);
             }
         }
         "go_steer" => {
@@ -3807,22 +3949,22 @@ pub(crate) async fn verify_command_binding_in_tx(
                 || settings_model.is_some()
                 || settings_effort.is_some()
             {
-                return Ok(false);
+                return Ok(None);
             }
             let Some((effective_model, effective_pricing)) =
                 effective_named_binding_in_tx(&mut *conn, execution_id).await?
             else {
-                return Ok(false);
+                return Ok(None);
             };
             if effective_model != binding.model || effective_pricing != binding.pricing {
-                return Ok(false);
+                return Ok(None);
             }
             let Some(expected_running) = payload
                 .get("expected_running_command_id")
                 .and_then(Value::as_str)
                 .and_then(|value| Uuid::parse_str(value).ok())
             else {
-                return Ok(false);
+                return Ok(None);
             };
             let slot: Option<(String, Option<Uuid>)> = sqlx::query_as(
                 "select run_slot, run_slot_input_id from queue_state where conversation_id=$1",
@@ -3831,10 +3973,10 @@ pub(crate) async fn verify_command_binding_in_tx(
             .fetch_optional(&mut *conn)
             .await?;
             let Some((slot_name, Some(running_input_id))) = slot else {
-                return Ok(false);
+                return Ok(None);
             };
             if slot_name != "running" {
-                return Ok(false);
+                return Ok(None);
             }
             let running_command: Option<Uuid> = sqlx::query_scalar(
                 "select command_id from inputs where id=$1 and conversation_id=$2",
@@ -3844,11 +3986,11 @@ pub(crate) async fn verify_command_binding_in_tx(
             .fetch_optional(&mut *conn)
             .await?;
             if running_command != Some(expected_running) {
-                return Ok(false);
+                return Ok(None);
             }
             let Some(running_binding) = command_binding_in_tx(&mut *conn, expected_running).await?
             else {
-                return Ok(false);
+                return Ok(None);
             };
             if running_binding.kind != "go_input"
                 || running_binding.conversation_id != conversation_id
@@ -3862,14 +4004,14 @@ pub(crate) async fn verify_command_binding_in_tx(
                 || running_binding.model != binding.model
                 || running_binding.pricing != binding.pricing
             {
-                return Ok(false);
+                return Ok(None);
             }
             let Some(target_command) = target_command else {
-                return Ok(false);
+                return Ok(None);
             };
             let Some(target_binding) = command_binding_in_tx(&mut *conn, target_command).await?
             else {
-                return Ok(false);
+                return Ok(None);
             };
             if target_binding.kind != "go_input"
                 || target_binding.conversation_id != conversation_id
@@ -3881,12 +4023,12 @@ pub(crate) async fn verify_command_binding_in_tx(
                 || target_binding.model != binding.model
                 || target_binding.pricing != binding.pricing
             {
-                return Ok(false);
+                return Ok(None);
             }
         }
-        _ => return Ok(false),
+        _ => return Ok(None),
     }
-    Ok(true)
+    Ok(Some(forecast))
 }
 
 /// Безопасно применить исход именованной команды, полученный от воркера.

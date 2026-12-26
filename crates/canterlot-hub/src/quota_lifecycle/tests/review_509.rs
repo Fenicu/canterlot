@@ -152,10 +152,16 @@ async fn workload(pool: &PgPool, wake: &ClaimedWake) -> ValueResult<quota_turns:
 }
 
 async fn submit_owner(pool: &PgPool, wake: &ClaimedWake) -> ValueResult<Uuid> {
-    let turn = &wake.wake.turn;
+    owner_after_wake(pool, &wake.wake.turn, &wake.context).await
+}
+async fn owner_after_wake(
+    pool: &PgPool,
+    turn: &RealNamedDelivery,
+    context: &go_named::NamedValidationContext,
+) -> ValueResult<Uuid> {
     let mut tx = crate::db::begin(pool).await?;
     let (choice, policy) =
-        go_named::continuation_choice_in_tx(&mut tx, turn.owner, turn.conversation, &wake.context)
+        go_named::continuation_choice_in_tx(&mut tx, turn.owner, turn.conversation, context)
             .await?;
     let now = Utc::now();
     let submitted = go_named::submit_input_in_tx(
@@ -173,7 +179,7 @@ async fn submit_owner(pool: &PgPool, wake: &ClaimedWake) -> ValueResult<Uuid> {
         },
         &choice,
         now,
-        &wake.context.clone().with_turn(policy),
+        &context.clone().with_turn(policy),
     )
     .await?;
     tx.commit().await?;
@@ -446,3 +452,157 @@ async fn named_reclaimed_wake_keeps_charge_when_accepted_after_interrupt() -> Te
     assert!(claim_control(&pool, withdraw_id).await?.is_none());
     Ok(())
 }
+
+async fn auto_wake(pool: &PgPool) -> ValueResult<ClaimedWake> {
+    let wake = real_refused_wake(pool).await?;
+    let (lease, context) = fire_auto(pool, &wake).await?;
+    let result = ClaimedWake::dispatch(pool, wake.turn.conversation, &context).await?;
+    let DispatchOutcome::Dispatched {
+        command_id,
+        input_id,
+        attempt: 1,
+        ..
+    } = result
+    else {
+        panic!("{result:?}")
+    };
+    let intent: String =
+        sqlx::query_scalar("select intent from go_command_policies where command_id=$1")
+            .bind(command_id)
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(intent, "auto");
+    let first = claim_named(pool, command_id, &context)
+        .await?
+        .expect("initial auto claim");
+    Ok(ClaimedWake {
+        wake,
+        _lease: lease,
+        context,
+        input_id,
+        first,
+    })
+}
+
+async fn auto_wake_refusal(stop: bool, withdrawn: bool) -> TestResult {
+    let pool = crate::testkit::db().await;
+    let wake = auto_wake(&pool).await?;
+    let turn = &wake.wake.turn;
+    let command = wake.first.row.id;
+    let (tx, mut rx) = mpsc::channel(1);
+    let attempt = if withdrawn {
+        assert_eq!(wake.send(&pool, &tx).await, HandOff::Sent);
+        wake.assert_frame(rx.try_recv()?);
+        let reset = Utc::now() + Duration::days(3);
+        let entered = observe_weekly(&pool, &wake, 96, reset).await?;
+        assert!(entered.withdrawn.contains(&turn.conversation));
+        let id=sqlx::query_scalar("select id from commands where kind='withdraw_input' and target_command_id=$1 and delivery_state='pending'").bind(command).fetch_one(&pool).await?;
+        withdraw(&pool, &wake, id, 1, &tx, &mut rx).await?;
+        let left = observe_weekly(&pool, &wake, 10, reset + Duration::days(1)).await?;
+        assert!(left.left.contains(&turn.conversation));
+        assert!(matches!(
+            ClaimedWake::dispatch(&pool, turn.conversation, &wake.context).await?,
+            DispatchOutcome::Dispatched { attempt: 2, .. }
+        ));
+        2
+    } else {
+        tx.try_send(ControlDown { msg: None })?;
+        assert_eq!(wake.send(&pool, &tx).await, HandOff::Full);
+        1
+    };
+    let mut conn = pool.acquire().await?;
+    crate::go_policy::save_turn_cost_in_tx(&mut conn, turn.owner, 100, 0, Utc::now()).await?;
+    drop(conn);
+    assert!(
+        claim_named(&pool, command, &wake.context).await?.is_none(),
+        "nonpositive wake issued"
+    );
+    let refused = wake_state(&pool, wake.input_id).await?;
+    assert_eq!(refused.input_state, "queued");
+    assert_eq!(refused.turn_state, "assigned");
+    assert_eq!(refused.proven_unsent_through, if withdrawn { 0 } else { 1 });
+    let proof: i32 =
+        sqlx::query_scalar("select quota_wake_no_transmit_through from inputs where id=$1")
+            .bind(wake.input_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(proof, attempt);
+    if withdrawn {
+        let mut conn = pool.acquire().await?;
+        crate::go_policy::save_turn_cost_in_tx(&mut conn, turn.owner, 0, 1, Utc::now()).await?;
+        drop(conn);
+        assert!(matches!(
+            ClaimedWake::dispatch(&pool, turn.conversation, &wake.context).await?,
+            DispatchOutcome::Dispatched { attempt: 3, .. }
+        ));
+    }
+    if stop {
+        control::request_stop_execution(
+            &pool,
+            turn.owner,
+            turn.conversation,
+            false,
+            "stop-refused",
+            Uuid::now_v7(),
+        )
+        .await?;
+    } else {
+        control::request_stop(
+            &pool,
+            turn.owner,
+            turn.conversation,
+            "interrupt-refused",
+            Uuid::now_v7(),
+        )
+        .await?;
+    }
+    let retired = wake_state(&pool, wake.input_id).await?;
+    assert_eq!(retired.input_state, "cancelled");
+    assert_eq!(retired.turn_state, "cancelled");
+    assert!(claim_named(&pool, command, &wake.context).await?.is_none());
+    let slot: String =
+        sqlx::query_scalar("select run_slot from queue_state where conversation_id=$1")
+            .bind(turn.conversation)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(slot, "free");
+    Ok(())
+}
+
+#[tokio::test]
+async fn auto_wake_full_refusal_then_revocation() -> TestResult {
+    for stop in [false, true] {
+        auto_wake_refusal(stop, false).await?;
+    }
+    Ok(())
+}
+#[tokio::test]
+async fn auto_wake_withdrawal_refusal_then_revocation_before_next_claim() -> TestResult {
+    for stop in [false, true] {
+        auto_wake_refusal(stop, true).await?;
+    }
+    Ok(())
+}
+
+async fn fire_auto(
+    pool: &PgPool,
+    wake: &RealRefusedWake,
+) -> ValueResult<(crate::session::TestLease, go_named::NamedValidationContext)> {
+    // Исходный ход фикстуры явный. Продолжение должно унаследовать Авто.
+    sqlx::query(
+        "insert into go_account_permissions(owner_id,provider,account,auto_enabled)
+        values ($1,'opencode','go-primary',true) on conflict(owner_id,provider,account)
+        do update set auto_enabled=true",
+    )
+    .bind(wake.turn.owner)
+    .execute(pool)
+    .await?;
+    sqlx::query("update go_command_policies set intent='auto' where command_id=$1")
+        .bind(wake.turn.command)
+        .execute(pool)
+        .await?;
+    fire_named_wake_with_policy(pool, wake).await
+}
+
+#[path = "review_550.rs"]
+mod review_550;

@@ -1311,3 +1311,65 @@ async fn authenticated_unbound_steer_no_turn_produces_same_stored_outcome() -> T
 async fn adapter_rejection_with_no_turn_text_keeps_paid_work_after_purge() -> TestResult {
     purge_after_authenticated_steer_outcome(WorkerSteerOutcome::AdapterRejection).await
 }
+
+#[tokio::test]
+async fn repeated_auto_refusal_after_expired_unclaimed_steer_has_no_charge() -> TestResult {
+    let f = Fixture::new().await?;
+    let turn = reserved_second_input(&f, "forecast-steer").await?;
+    let steer = send_now(
+        &f,
+        turn.conversation,
+        turn.second_input,
+        "expire-before-forecast",
+    )
+    .await?;
+    finish_and_cover_purge_first_input(&f, &turn).await?;
+    expire_purge_steer(&f, steer).await?;
+    // Сохраняем ту же привязку и назначение, меняем только политику синтетического ввода.
+    sqlx::query(
+        "insert into go_account_permissions(owner_id,provider,account,auto_enabled)
+       values ($1,'opencode',$2,true) on conflict(owner_id,provider,account)
+       do update set auto_enabled=true",
+    )
+    .bind(f.owner)
+    .bind(ACC_A)
+    .execute(&f.pool)
+    .await?;
+    sqlx::query("update go_command_policies set intent='auto' where command_id=$1")
+        .bind(turn.second_command)
+        .execute(&f.pool)
+        .await?;
+    for attempt in [1, 2] {
+        let outcome = dispatch_next_with_named_context(
+            &f.pool,
+            turn.conversation,
+            gate(),
+            Some(f.named_context()),
+            Uuid::now_v7(),
+        )
+        .await?;
+        assert!(
+            matches!(outcome,DispatchOutcome::Dispatched{attempt:a,command_id,..}if attempt==a && command_id==turn.second_command),
+            "{outcome:?}"
+        );
+        sqlx::query("insert into go_selection_settings(owner_id,turn_cost) values ($1,100) on conflict(owner_id) do update set turn_cost=100").bind(f.owner).execute(&f.pool).await?;
+        let row = purge_command_row(&f, turn.second_command).await?;
+        assert!(
+            canterlot_hub::outbox::claim_for_send_for_named_context(
+                &f.pool,
+                &row,
+                &gate().session_capabilities,
+                f.named_context()
+            )
+            .await?
+            .is_none()
+        );
+        assert_eq!(slot(&f, turn.conversation).await?, RunSlot::Free);
+        assert_eq!(input_state(&f, turn.second_input).await?, "queued");
+        sqlx::query("update go_selection_settings set turn_cost=0 where owner_id=$1")
+            .bind(f.owner)
+            .execute(&f.pool)
+            .await?;
+    }
+    purge_steer_test_chat(&f, &turn, 0).await
+}

@@ -6438,31 +6438,39 @@ async fn real_apply_named_refusal(
     turn: &RealNamedDelivery,
     old_reset: DateTime<Utc>,
 ) -> ValueResult<crate::scheduler::ClaimedJob> {
+    named_limit_for_wake(pool, turn, old_reset, true).await
+}
+
+async fn named_limit_for_wake(
+    pool: &PgPool,
+    turn: &RealNamedDelivery,
+    old_reset: DateTime<Utc>,
+    finish: bool,
+) -> ValueResult<crate::scheduler::ClaimedJob> {
     let resets_ms = u64::try_from(old_reset.timestamp_millis()).unwrap();
+    let mut records = vec![
+        (1, real_opened(turn)),
+        (2, real_accepted(turn)),
+        (
+            3,
+            Body::LimitReached(LimitReached {
+                execution_id: turn.execution.to_string(),
+                provider: "opencode".into(),
+                window: LimitWindow::FiveHour as i32,
+                resets_at_ms: resets_ms,
+                input_command_id: turn.command.to_string(),
+                account: "raw-account".into(),
+                model: REAL_PAID_MODEL.into(),
+            }),
+        ),
+    ];
+    if finish {
+        records.push((4, real_finished(turn)));
+    }
+    let up_to_seq = records.len() as u64;
     assert_eq!(
-        apply_sj(
-            pool,
-            turn.machine,
-            journal_records(vec![
-                (1, real_opened(turn)),
-                (2, real_accepted(turn)),
-                (
-                    3,
-                    Body::LimitReached(LimitReached {
-                        execution_id: turn.execution.to_string(),
-                        provider: "opencode".into(),
-                        window: LimitWindow::FiveHour as i32,
-                        resets_at_ms: resets_ms,
-                        input_command_id: turn.command.to_string(),
-                        account: "raw-account".into(),
-                        model: REAL_PAID_MODEL.into(),
-                    }),
-                ),
-                (4, real_finished(turn)),
-            ]),
-        )
-        .await?,
-        IngestOutcome::Committed { up_to_seq: 4 }
+        apply_sj(pool, turn.machine, journal_records(records)).await?,
+        IngestOutcome::Committed { up_to_seq }
     );
     let (id, payload, run_at, attempts): (Uuid, serde_json::Value, DateTime<Utc>, i32) =
         sqlx::query_as(

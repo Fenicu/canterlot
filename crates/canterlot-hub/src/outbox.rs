@@ -1334,28 +1334,41 @@ async fn claim_for_send_inner(
                     return Ok(None);
                 }
                 let payload_ref = payload.as_ref().unwrap_or(&Value::Null);
-                if !crate::go_named::verify_command_binding_in_tx(
+                match crate::go_named::verify_command_binding_in_tx(
                     &mut *conn,
                     id,
                     &kind,
                     payload_ref,
                     named_context,
+                    locked.claimed_at.is_none(),
                 )
                 .await?
                 {
-                    // Доказанно невыданная устаревшая именованная выдача снимается
-                    // здесь же, под уже взятыми владельцем, парой, очередью и командой.
-                    if kind == "go_input"
-                        && let Some(conversation_id) = conversation_id
-                    {
-                        crate::go_named::settle_unissued_stale_named_in_tx(
-                            &mut *conn,
-                            conversation_id,
-                            Uuid::now_v7(),
-                        )
-                        .await?;
+                    Some(crate::go_named::Forecast::Allow) => {},
+                    Some(crate::go_named::Forecast::Defer) => {
+                        if let Some(conversation_id) = conversation_id {
+                            crate::delivery::control::wake::apply_local_quota_block_in_tx(
+                                conn, conversation_id, id, attempt,
+                                crate::delivery::control::wake::LocalBlock::NamedForecast,
+                            ).await?;
+                        }
+                        return Ok(None);
                     }
-                    return Ok(None);
+                    None => {
+                        // Доказанно невыданная устаревшая именованная выдача снимается
+                        // здесь же, под уже взятыми владельцем, парой, очередью и командой.
+                        if kind == "go_input"
+                            && let Some(conversation_id) = conversation_id
+                        {
+                            crate::go_named::settle_unissued_stale_named_in_tx(
+                                &mut *conn,
+                                conversation_id,
+                                Uuid::now_v7(),
+                            )
+                            .await?;
+                        }
+                        return Ok(None);
+                    }
                 }
             }
             // Защищённая копия: ни одна старая команда не уходит воркеру и не
@@ -1719,7 +1732,8 @@ async fn claim_for_send_inner(
                     }
                     crate::crunch::ClaimQuotaDecision::Blocked { reason, hold } => {
                         crate::delivery::control::wake::apply_local_quota_block_in_tx(
-                            conn, conversation_id, id, attempt, reason, hold,
+                            conn, conversation_id, id, attempt,
+                            crate::delivery::control::wake::LocalBlock::Ordinary { reason, hold },
                         ).await?;
                         return Ok(None);
                     }
