@@ -5067,6 +5067,40 @@ async fn real_go_input_paid_pi_model_less_refusal_recovers_after_proof_and_conti
             .unwrap()
             .active
     );
+    assert!(
+        crate::quota_store::close_active_episode_in_tx(
+            &mut independent,
+            turn.owner,
+            &pair,
+            EpisodeKind::Quota,
+            Window::Weekly,
+            Utc::now(),
+        )
+        .await?
+    );
+    ensure_active_episode_in_tx(
+        &mut independent,
+        turn.owner,
+        &pair,
+        EpisodeKind::Quota,
+        Window::Monthly,
+        None,
+        Utc::now(),
+    )
+    .await?;
+    assert_eq!(
+        go_named::dispatch_named_next_in_tx(
+            &mut independent,
+            turn.conversation,
+            recovery_gate(),
+            Some(&real_named_context()),
+            Uuid::now_v7(),
+        )
+        .await?,
+        Some(DispatchOutcome::Blocked(vec![BlockReason::NamedBinding(
+            "quota_unavailable"
+        )]))
+    );
     independent.rollback().await?;
     let outcome = pi_recovery_dispatch(&pool, &turn).await?;
     assert!(
@@ -5205,6 +5239,113 @@ async fn real_go_input_paid_pi_repeated_refusal_survives_stop_and_purge() -> Tes
         matches!(outcome, DispatchOutcome::Dispatched { command_id, .. } if command_id == next.command_id),
         "only proof after the repeated refusal should let the sibling dispatch: {outcome:?}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn real_go_input_paid_pi_refusal_cannot_recover_in_another_activation() -> TestResult {
+    use crate::delivery::dispatch::BlockReason;
+
+    let pool = crate::testkit::db().await;
+    let turn = real_named_delivery(
+        &pool,
+        "pi",
+        "go-pi",
+        REAL_PAID_MODEL,
+        GoPricing::Paid,
+        &[REAL_PAID_MODEL],
+    )
+    .await?;
+    queue_named_continue_probe(&pool, &turn, "go-pi", "after-activation-change").await?;
+    deliver_model_less_pi_refusal(&pool, &turn).await?;
+    crate::delivery::control::continue_queue(
+        &pool,
+        turn.owner,
+        turn.conversation,
+        "manual-continue",
+        Uuid::now_v7(),
+    )
+    .await?;
+    let mut tx = crate::db::begin(&pool).await?;
+    go_usage::lock_poll_pair_in_tx(&mut tx, turn.owner, "go-pi").await?;
+    sqlx::query(
+        "update quota_pair_lifecycle set confirmation_id=$2
+          where owner_id=$1 and provider='opencode' and account='go-pi' and mode='named'",
+    )
+    .bind(turn.owner)
+    .bind(Uuid::now_v7())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    publish_eligible_pi_reading(&pool, &turn).await?;
+    assert_eq!(
+        pi_recovery_dispatch(&pool, &turn).await?,
+        DispatchOutcome::Blocked(vec![BlockReason::NamedBinding("quota_unavailable")]),
+        "a successful poll in a different activation cannot verify the prior refusal"
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+async fn manual_pi_provenance_upgrade_preserves_ordinary_episodes_and_rejects_downgrade(
+    pool: PgPool,
+) -> TestResult {
+    use crate::quota_store::{EpisodeKind, ensure_active_episode_in_tx};
+
+    let old = sqlx::migrate::Migrator {
+        migrations: crate::db::MIGRATOR
+            .iter()
+            .filter(|migration| migration.version <= 220)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into(),
+        ..sqlx::migrate::Migrator::DEFAULT
+    };
+    old.run(&pool).await?;
+    let seed = crate::testkit::seed(&pool).await;
+    let pair = QuotaPair::new("opencode", "go-pi")?;
+    let mut tx = crate::db::begin(&pool).await?;
+    for (window, reset) in [
+        (Window::FiveHour, None),
+        (Window::Weekly, Some(at(0) + Duration::days(5))),
+    ] {
+        ensure_active_episode_in_tx(
+            &mut tx,
+            seed.owner_id,
+            &pair,
+            EpisodeKind::Quota,
+            window,
+            reset,
+            at(0),
+        )
+        .await?;
+        record_episode_refusal_in_tx(&mut tx, seed.owner_id, &pair, window, at(1)).await?;
+    }
+    tx.commit().await?;
+
+    let rows = "select to_jsonb(e) from quota_episodes e where owner_id=$1 order by window_kind";
+    let before: Vec<serde_json::Value> = sqlx::query_scalar(rows)
+        .bind(seed.owner_id)
+        .fetch_all(&pool)
+        .await?;
+    crate::db::MIGRATOR.run(&pool).await?;
+    let after: Vec<serde_json::Value> = sqlx::query_scalar(rows)
+        .bind(seed.owner_id)
+        .fetch_all(&pool)
+        .await?;
+    assert_eq!(after, before);
+    let provenance: i64 = sqlx::query_scalar("select count(*) from go_pi_manual_refusals")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(provenance, 0);
+    assert_eq!(
+        crate::db::schema_newer_than(&pool, &old).await?,
+        Some(crate::db::SchemaNewer { from: 221, to: 220 })
+    );
+    assert!(matches!(
+        old.run(&pool).await,
+        Err(sqlx::migrate::MigrateError::VersionMissing(221))
+    ));
     Ok(())
 }
 

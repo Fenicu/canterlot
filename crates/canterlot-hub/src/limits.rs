@@ -1454,9 +1454,9 @@ async fn apply_pair_limit_reached_in_tx(
     } else {
         crate::crunch::pair_reset_in_tx(&mut *conn, pair, window, fact_resets, now).await?
     };
-    let active_reset: Option<Option<DateTime<Utc>>> = if projected_reset.is_none() {
-        sqlx::query_scalar(
-            "select resets_at from quota_episodes
+    let active: Option<(Uuid, Option<DateTime<Utc>>)> = if projected_reset.is_none() {
+        sqlx::query_as(
+            "select id, resets_at from quota_episodes
               where owner_id=$1 and subscription=$2 and account=$3
                 and kind='quota' and window_kind=$4 and state='active'",
         )
@@ -1474,9 +1474,9 @@ async fn apply_pair_limit_reached_in_tx(
     let resets_at = if manual_pause {
         None
     } else {
-        projected_reset.or(active_reset.flatten())
+        projected_reset.or(active.and_then(|(_, reset)| reset))
     };
-    let episode = if manual_pause && active_reset.is_some() {
+    let episode = if manual_pause && active.is_some() {
         None
     } else {
         Some(
@@ -1495,12 +1495,33 @@ async fn apply_pair_limit_reached_in_tx(
     };
     crate::quota_lifecycle::record_episode_refusal_in_tx(&mut *conn, owner_id, pair, window, now)
         .await?;
+    let input_command = Uuid::parse_str(input_command_id).ok();
+    if manual_pause {
+        let command = input_command
+            .ok_or_else(|| sqlx::Error::Protocol("invalid named Pi refusal command".into()))?;
+        let episode_id = episode
+            .as_ref()
+            .map(|episode| episode.id)
+            .or_else(|| active.map(|(id, _)| id));
+        if let Some(episode_id) = episode_id {
+            crate::quota_lifecycle::record_manual_pi_refusal_in_tx(
+                &mut *conn,
+                episode_id,
+                command,
+                episode.is_some(),
+            )
+            .await?;
+        }
+    } else if legacy_binding.is_none()
+        && let Some(episode) = &episode
+    {
+        crate::quota_lifecycle::clear_manual_pi_refusal_in_tx(&mut *conn, episode.id).await?;
+    }
     let (crunch, _harness): (bool, String) =
         sqlx::query_as("select crunch_enabled,harness from conversations where id=$1")
             .bind(run.conversation_id)
             .fetch_one(&mut *conn)
             .await?;
-    let input_command = Uuid::parse_str(input_command_id).ok();
     let owner_stopped: bool = sqlx::query_scalar("select owner_stop_requested or (owner_stop_input_seq is not null and ($2::uuid is null or coalesce((select input_seq from inputs where command_id=$2 and conversation_id=$3),0)<=owner_stop_input_seq)) from executions where id=$1")
         .bind(run.execution_id).bind(input_command).bind(run.conversation_id).fetch_one(&mut *conn).await?;
     if crunch && !manual_pause {
