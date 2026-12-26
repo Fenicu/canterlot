@@ -1,0 +1,311 @@
+use std::collections::BTreeMap;
+
+use canterlot_proto::{
+    go_native_execution::{CAPABILITY_GO_NATIVE_EXECUTION_V1, valid_command},
+    release::ReleaseGates,
+    worker::{
+        ipc::OwnershipPhase,
+        v1::{
+            Command, ContentBlock, ControlDown, DeliverInput, GoNativeInput, GoNativeStart, Hello,
+            Instructions, NativeGoCommandOutcome, NativeGoCommandOutcomeKind, RunEnd,
+            StartExecution, StopExecution, TextBlock, command::Kind, content_block, control_down,
+            control_up, data_up, record_body::Body,
+        },
+    },
+};
+use canterlot_worker::{
+    session::{SessionState, Worker},
+    store::WorkerStore,
+};
+use tokio::{sync::watch, time::timeout};
+
+use crate::{
+    process_guard::ProcessGuard,
+    support::{Behavior, Observed, ProtocolHub},
+};
+
+use super::*;
+
+#[derive(Default)]
+struct Journals {
+    cj: BTreeMap<u64, Body>,
+    sj: BTreeMap<u64, Body>,
+}
+
+impl Journals {
+    async fn until<T>(
+        &mut self,
+        hub: &mut ProtocolHub,
+        label: &str,
+        mut matched: impl FnMut(Observed, &Self) -> Option<T>,
+    ) -> T {
+        timeout(WAIT, async {
+            loop {
+                let event = hub.events.recv().await.expect("protocol hub closed");
+                let batch = match &event {
+                    Observed::Control(message) => match &message.msg {
+                        Some(control_up::Msg::CjRecords(batch)) => Some((&batch.records, &mut self.cj)),
+                        _ => None,
+                    },
+                    Observed::Data(message) => match &message.msg {
+                        Some(data_up::Msg::SjRecords(batch)) => Some((&batch.records, &mut self.sj)),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some((records, journal)) = batch {
+                    for record in records {
+                        if let Some(body) = record.body.as_ref().and_then(|body| body.body.as_ref()) {
+                            journal.entry(record.seq).or_insert_with(|| body.clone());
+                        }
+                    }
+                }
+                if let Some(value) = matched(event, self) {
+                    return value;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("waiting for {label}; observed CJ {:?}, SJ {:?}", self.cj, self.sj))
+    }
+
+    async fn hello(&mut self, hub: &mut ProtocolHub) -> Hello {
+        let hello = self
+            .until(hub, "control Hello", |event, _| match event {
+                Observed::Hello(hello, _) => Some(hello),
+                _ => None,
+            })
+            .await;
+        assert!(
+            hello.optional_capabilities.iter().any(|value| value == CAPABILITY_GO_NATIVE_EXECUTION_V1)
+        );
+        hello
+    }
+
+    async fn outcome(
+        &mut self,
+        hub: &mut ProtocolHub,
+        command: &Command,
+        hello: &Hello,
+        kind: NativeGoCommandOutcomeKind,
+    ) {
+        let outcome = self
+            .until(hub, "native command outcome", |event, _| match event {
+                Observed::Control(message) => match message.msg {
+                    Some(control_up::Msg::NativeGoCommandOutcome(outcome))
+                        if outcome.command_id == command.command_id => Some(outcome),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .await;
+        assert_eq!(
+            outcome,
+            NativeGoCommandOutcome {
+                command_id: command.command_id.clone(),
+                dispatch_attempt: command.dispatch_attempt,
+                restore_generation: hello.restore_generation.clone(),
+                connection_id: hello.connection_id.clone(),
+                kind: kind as i32,
+                reason: String::new(),
+            }
+        );
+    }
+
+    async fn sj<T>(
+        &mut self,
+        hub: &mut ProtocolHub,
+        label: &str,
+        mut matched: impl FnMut(&Body) -> Option<T>,
+    ) -> T {
+        if let Some(value) = self.sj.values().find_map(&mut matched) {
+            return value;
+        }
+        self.until(hub, label, |_, journals| journals.sj.values().find_map(&mut matched))
+            .await
+    }
+}
+
+async fn send(hub: &ProtocolHub, command: &Command) {
+    hub.send(ControlDown {
+        msg: Some(control_down::Msg::Command(command.clone())),
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn g2_360_spawned_native_opencode_replays_once_and_stops_after_login_drift() {
+    let (bench, local, log) = fixture();
+    let pin = &local.pins[TARGET];
+    let (mut hub, unused_store) = ProtocolHub::start(Behavior {
+        generation: local.config.restore_generation,
+        capabilities: vec![CAPABILITY_GO_NATIVE_EXECUTION_V1.into(), "exec_v1".into(), "pilot_v1".into()],
+        ..Default::default()
+    })
+    .await;
+    drop(unused_store);
+    hub.config.machine_id = local.config.machine_id;
+    hub.config.data_dir = local.config.data_dir.clone();
+    hub.config.go_profiles = local.config.go_profiles.clone();
+    hub.config.opencode = Some(OpenCodeConfig {
+        executable: bench.fake.exe.clone(),
+        owner_config: Some(bench.fake.dir.path().join("owner-config")),
+        ..Default::default()
+    });
+    let root = bench.fake.dir.path();
+    let guard = ProcessGuard::new(root);
+    hub.config.execution.supervisor_exe = Some(PathBuf::from(env!("CARGO_BIN_EXE_canterlot-worker")));
+    hub.config.execution.allowed_workdir_roots = vec![bench.spec.workdir.clone()];
+
+    let store = WorkerStore::open(&hub.config.data_dir).unwrap();
+    let worker = Worker::new(hub.config.clone(), store)
+        .with_runtime_dir(root.join("rt"))
+        .with_release_gates(ReleaseGates::tests_with_go_native_execution());
+    let mut state = worker.state();
+    let (shutdown, shutdown_rx) = watch::channel(false);
+    let worker = tokio::spawn(worker.run(shutdown_rx));
+    let mut journals = Journals::default();
+    let first = journals.hello(&mut hub).await;
+    timeout(WAIT, state.wait_for(|state| *state == SessionState::Live))
+        .await.unwrap().unwrap();
+
+    let id = Uuid::now_v7().to_string();
+    let conversation = Uuid::now_v7().to_string();
+    let command = |kind| Command {
+        command_id: Uuid::now_v7().to_string(),
+        dispatch_attempt: 1,
+        execution_id: id.clone(),
+        execution_generation: 1,
+        kind: Some(kind),
+    };
+    let start = command(Kind::GoNativeStart(GoNativeStart {
+        binding: Some(pin.clone()),
+        start: Some(StartExecution {
+            conversation_id: conversation.clone(),
+            harness: "opencode".into(),
+            model: MODEL.into(),
+            permission_mode: bench.spec.permission_mode.clone(),
+            workdir: bench.spec.workdir.to_str().unwrap().into(),
+            instructions: Some(Instructions { mode: "clean".into(), ..Default::default() }),
+            ..Default::default()
+        }),
+    }));
+    let input = |text: &str| command(Kind::GoNativeInput(GoNativeInput {
+        binding: Some(pin.clone()),
+        input: Some(DeliverInput {
+            input_id: Uuid::now_v7().to_string(),
+            conversation_id: conversation.clone(),
+            content: vec![ContentBlock {
+                block: Some(content_block::Block::Text(TextBlock { text: text.into() })),
+            }],
+            ..Default::default()
+        }),
+    }));
+    let prompt = "synthetic native OpenCode prompt";
+    let good = input(prompt);
+    let drifted = input("must stay out of the fake model");
+    let stop = command(Kind::StopExecution(StopExecution { force: true }));
+    assert!([&start, &good, &drifted].into_iter().all(valid_command));
+
+    send(&hub, &start).await;
+    journals.outcome(&mut hub, &start, &first, NativeGoCommandOutcomeKind::Admitted).await;
+    let session = journals.sj(&mut hub, "running native OpenCode", |body| match body {
+        Body::ExecutionState(fact) if fact.execution_id == id => {
+            assert_ne!(fact.state, "failed", "{fact:?}");
+            (fact.state == "running").then(|| fact.native_conversation_id.clone())
+        }
+        _ => None,
+    }).await;
+    assert_eq!(session, bench.fake.session());
+
+    // У проб свой временный каталог. Только этот serve принадлежит исполнению.
+    let exec_tmp_prefix = format!("data/executions/{id}/opencode-native-tmp-");
+    let serving = || {
+        observations(&log).into_iter().filter(|row| {
+            row["op"] == "serve"
+                && row["paths"]["TMPDIR"].as_str().is_some_and(|path| path.starts_with(&exec_tmp_prefix))
+        }).collect::<Vec<_>>()
+    };
+    let launches = serving();
+    assert_eq!(launches.len(), 1);
+    assert_receiver(&launches[0]);
+    let cli_pid = launches[0]["pid"].as_u64().unwrap() as u32;
+    assert!(bench.fake.pids().contains(&cli_pid));
+    let supervisors = guard.members();
+    assert_eq!(supervisors.len(), 1);
+
+    send(&hub, &good).await;
+    journals.outcome(&mut hub, &good, &first, NativeGoCommandOutcomeKind::Admitted).await;
+    journals.sj(&mut hub, "accepted synthetic turn completed", |body| match body {
+        Body::RunFinished(fact) if fact.input_command_id == good.command_id => {
+            assert_eq!(fact.execution_id, id);
+            assert_eq!(fact.end, RunEnd::Completed as i32);
+            Some(())
+        }
+        Body::InputRejected(fact) if fact.command_id == good.command_id => {
+            panic!("positive input rejected: {fact:?}")
+        }
+        _ => None,
+    }).await;
+    assert!(journals.sj.values().any(|body| matches!(body, Body::InputAccepted(fact)
+        if fact.command_id == good.command_id && fact.dispatch_attempt == good.dispatch_attempt)));
+    local.assert_no_key_opens();
+
+    hub.fail(tonic::Status::unavailable("synthetic reconnect")).await;
+    let second = journals.hello(&mut hub).await;
+    assert_ne!(second.connection_id, first.connection_id);
+    timeout(WAIT, state.wait_for(|state| *state == SessionState::Live))
+        .await.unwrap().unwrap();
+    for command in [&start, &good] {
+        send(&hub, command).await;
+        journals.outcome(&mut hub, command, &second, NativeGoCommandOutcomeKind::Duplicate).await;
+    }
+    assert_eq!(guard.members(), supervisors);
+
+    // Модель и ответ о подключении не меняются, но метка входа больше не совпадает.
+    fs::write(local.roots[TARGET].join(STAMP), "changed synthetic login").unwrap();
+    send(&hub, &drifted).await;
+    journals.outcome(&mut hub, &drifted, &second, NativeGoCommandOutcomeKind::Admitted).await;
+    journals.sj(&mut hub, "adapter rejected drift before prompt", |body| match body {
+        Body::InputRejected(fact) if fact.command_id == drifted.command_id => {
+            assert_eq!(fact.dispatch_attempt, drifted.dispatch_attempt);
+            assert_eq!(fact.reason, "native_go_login_changed");
+            Some(())
+        }
+        _ => None,
+    }).await;
+
+    send(&hub, &stop).await;
+    journals.sj(&mut hub, "session journal closed after Stop", |body| match body {
+        Body::JournalClosed(fact) if fact.execution_id == id => {
+            assert_eq!(fact.generation, stop.execution_generation);
+            Some(())
+        }
+        _ => None,
+    }).await;
+    assert!(journals.sj.values().any(|body| matches!(body, Body::ExecutionState(fact)
+        if fact.execution_id == id && fact.state == "stopped")));
+    shutdown.send_replace(true);
+    timeout(WAIT, worker).await.unwrap().unwrap().unwrap();
+    bench.fake.wait_gone().await;
+    assert!(guard.members().is_empty());
+    assert_eq!(serving(), launches);
+    local.assert_no_key_opens();
+
+    let requests = bench.fake.requests();
+    let creates: Vec<_> = requests.iter().filter(|row| row["method"] == "POST" && path_of(row) == "/api/session").collect();
+    assert_eq!(creates.len(), 1);
+    assert_eq!(creates[0]["body"]["model"], json!({
+        "id": "deepseek-v4.1-flash", "providerID": "opencode-go", "variant": "default"
+    }));
+    let prompts: Vec<_> = requests.iter().filter(|row| row["method"] == "POST" && path_of(row).ends_with("/prompt")).collect();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(path_of(prompts[0]), format!("/api/session/{session}/prompt"));
+    assert_eq!(prompts[0]["authorized"], true);
+    assert_eq!(prompts[0]["body"]["text"], prompt);
+    let store = WorkerStore::open(&hub.config.data_dir).unwrap();
+    assert_eq!(
+        store.ownership().get(id.parse().unwrap()).unwrap().phase,
+        OwnershipPhase::Released as i32
+    );
+}

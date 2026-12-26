@@ -9,6 +9,7 @@ mod local;
 mod mutation_boundary;
 mod mutation_matrix;
 mod regressions;
+mod spawned;
 use local::Local;
 
 const TARGET: usize = 0;
