@@ -513,3 +513,120 @@ async fn issuance_free_steer_requires_its_persisted_target() {
     assert!(current(&mut tx, &registry, control, key).await.is_none());
     tx.rollback().await.unwrap();
 }
+
+async fn purge_reserved_chat(f: &Fixture, conversation: Uuid) {
+    use canterlot_hub::deletion;
+    sqlx::query(
+        "update executions set state='stopped',outcome='user_stop' where conversation_id=$1",
+    )
+    .bind(conversation)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let owner = f.scope().owner;
+    deletion::trash(&f.pool, owner, conversation, "intent-trash", Uuid::now_v7())
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (_, blobs) = testkit::test_blob_store(dir.path());
+    deletion::purge(
+        &f.pool,
+        blobs.as_ref(),
+        owner,
+        conversation,
+        f.now().await,
+        "intent-purge",
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+}
+
+async fn archived_intent_workload(f: &Fixture) -> Vec<(String, Option<Uuid>, i64)> {
+    sqlx::query_as(
+        "select account,source_profile_id,unresolved_paid from go_purged_paid_workload
+          where owner_id=$1 order by account,source_profile_id",
+    )
+    .bind(f.scope().owner)
+    .fetch_all(&f.pool)
+    .await
+    .unwrap()
+}
+
+async fn assert_possible_transfer_survives_purge(manual_compact: bool) {
+    let reserved = ReservedPaid::new(testkit::db().await, manual_compact).await;
+    let f = &reserved.fixture;
+    let source: Uuid = reserved.binding.source_profile_id.parse().unwrap();
+    assert_ne!(source.to_string(), reserved.binding.native_profile_id);
+    let issuance = Uuid::now_v7();
+    let control = approval::ExecutionControl::capture(&f.hub.registry, f.scope()).unwrap();
+    let mut tx = f.pool.begin().await.unwrap();
+    let proof = current(&mut tx, &f.hub.registry, control, reserved.key())
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into go_native_transfer_intents
+            (command_id,issuance_id,dispatch_attempt,connection_id,control_incarnation,
+             report_generation,restore_generation,source_profile_id)
+         values($1,$2,$3,$4,$5,$6::text::numeric,$7,$8)",
+    )
+    .bind(reserved.command_id())
+    .bind(issuance)
+    .bind(reserved.command.dispatch_attempt as i32)
+    .bind(proof.scope.connection)
+    .bind(proof.scope.incarnation)
+    .bind(proof.scope.report_generation.to_string())
+    .bind(proof.scope.restore)
+    .bind(source)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let assigned: (String, bool) = sqlx::query_as(
+        "select state,transmission_started_at is null from quota_turn_assignments where turn_id=$1",
+    )
+    .bind(reserved.command_id())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(assigned, ("assigned".into(), true));
+    assert_eq!(workload(f).await.active_paid, 2);
+    purge_reserved_chat(f, reserved.conversation).await;
+    let count: i64 =
+        sqlx::query_scalar("select count(*) from go_native_transfer_intents where issuance_id=$1")
+            .bind(issuance)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(count, 0);
+    assert_eq!(
+        archived_intent_workload(f).await,
+        [(MAIN.1.into(), Some(source), 1)],
+        "purge must retain the possible paid transfer with its original polling source"
+    );
+    let after = workload(f).await;
+    assert_eq!(after.unobserved_paid(), 2);
+    reading_now(f).await;
+    assert_eq!(workload(f).await, after);
+}
+
+#[tokio::test]
+async fn possible_paid_input_survives_permanent_purge() {
+    assert_possible_transfer_survives_purge(false).await;
+}
+
+#[tokio::test]
+async fn possible_paid_compact_survives_permanent_purge() {
+    assert_possible_transfer_survives_purge(true).await;
+}
+
+#[tokio::test]
+async fn unissued_paid_native_reservation_leaves_no_purge_charge() {
+    let reserved = ReservedPaid::new(testkit::db().await, false).await;
+    assert!(reserved.current_eligibility().await);
+    let f = &reserved.fixture;
+    purge_reserved_chat(f, reserved.conversation).await;
+    assert!(archived_intent_workload(f).await.is_empty());
+    assert_eq!(workload(f).await.unobserved_paid(), 1);
+}
