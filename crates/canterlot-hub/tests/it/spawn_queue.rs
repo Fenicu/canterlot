@@ -3953,6 +3953,196 @@ async fn named_a_b_route_preview_spawn_stagger_wake_and_send_keep_exact_pair() {
 }
 
 #[tokio::test]
+async fn named_send_waits_for_owner_before_conversation_locks() {
+    let pool = testkit::db().await;
+    let (f, _connection, _restore) =
+        named_go_fx(pool, staggered(), (20, 20, 20), (20, 20, 20)).await;
+    set_go_policy(
+        &f,
+        "go_send_fence",
+        vec![go_candidate(
+            "opencode",
+            Some(GoIntentInput::explicit(GO_ACC_A)),
+            None,
+            &[],
+        )],
+    )
+    .await;
+    let started = f
+        .call(
+            "sessions.spawn",
+            json!({"route":{"task_type":"go_send_fence"},"brief":"named target"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(started["status"], "started", "{started}");
+    let target: Uuid = serde_json::from_value(started["session_id"].clone()).unwrap();
+    assert_named_pair(&f.pool, target, "opencode", GO_ACC_A).await;
+
+    let mut holder = canterlot_hub::db::begin(&f.pool).await.unwrap();
+    let holder_pid = pid(&mut holder).await;
+    sqlx::query(
+        "select pg_advisory_xact_lock(hashtextextended('canterlot:attributes:'||$1::text,0))",
+    )
+    .bind(f.owner)
+    .execute(&mut *holder)
+    .await
+    .unwrap();
+
+    let caller = f.caller();
+    let args = json!({"session_id":target,"text":"continue named target"});
+    let send = session_tools::call(&f.context, &caller, "sessions.send", args.clone());
+    let observe_and_probe = async {
+        // У держателя только замок владельца. Проверяем строки лишь после того,
+        // как PostgreSQL подтвердил, что отправка ждёт именно его.
+        let mut waiting = false;
+        for _ in 0..200_000 {
+            waiting = sqlx::query_scalar(
+                "select exists(select 1 from pg_locks
+                 where locktype='advisory' and not granted and $1=any(pg_blocking_pids(pid)))",
+            )
+            .bind(holder_pid)
+            .fetch_one(&mut *holder)
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
+        }
+        assert!(waiting, "named send never waited for the owner fence");
+
+        let mut probes = Vec::new();
+        for conversation in [f.parent, target] {
+            sqlx::query("savepoint conversation_probe")
+                .execute(&mut *holder)
+                .await
+                .unwrap();
+            let probe = sqlx::query_scalar::<_, Uuid>(
+                "select id from conversations where id=$1 for update nowait",
+            )
+            .bind(conversation)
+            .fetch_one(&mut *holder)
+            .await;
+            sqlx::query("rollback to savepoint conversation_probe")
+                .execute(&mut *holder)
+                .await
+                .unwrap();
+            sqlx::query("release savepoint conversation_probe")
+                .execute(&mut *holder)
+                .await
+                .unwrap();
+            probes.push(probe);
+        }
+        holder.rollback().await.unwrap();
+        probes
+    };
+    let (sent, probes) = tokio::join!(send, observe_and_probe);
+    let sent = sent.unwrap();
+    assert_eq!(sent["go_account"], GO_ACC_A, "{sent}");
+    assert_eq!(sent["deduplicated"], false, "{sent}");
+    let replay = session_tools::call(&f.context, &caller, "sessions.send", args)
+        .await
+        .unwrap();
+    assert_eq!(replay, sent);
+    let target_count: i64 = sqlx::query_scalar(
+        "select count(*) from inputs where conversation_id=$1 and idempotency_key=$2",
+    )
+    .bind(target)
+    .bind(format!("agent:{}", caller.call_id))
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(target_count, 1);
+
+    sqlx::query("update conversations set archived_at=now() where id=$1")
+        .bind(target)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let archived = f
+        .call("sessions.send", json!({"session_id":target,"text":"new"}))
+        .await
+        .unwrap_err();
+    assert_eq!(archived.code, Code::ConversationClosed);
+
+    assert!(
+        probes.iter().all(Result::is_ok),
+        "owner-first FOR UPDATE NOWAIT failed on caller or target: {probes:?}"
+    );
+
+    let (deps, _dir) =
+        testkit::test_app_deps(f.pool.clone(), testkit::test_http_config(), None).await;
+    let client = TestClient::in_process(http::router(http::AppState::new(deps))).as_owner();
+    let path = format!("/api/v1/conversations/{target}");
+    let refused = client
+        .send(Method::DELETE, &path, Some("named-live"), None)
+        .await;
+    assert_eq!(refused.status, 409, "{:?}", refused.body);
+    assert_eq!(
+        refused.json::<Value>()["error"]["code"],
+        "conversation_live"
+    );
+    let execution: Uuid = sqlx::query_scalar(
+        "select id from executions where conversation_id=$1 and state not in ('stopped','failed')",
+    )
+    .bind(target)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    canterlot_hub::executions::set_state(
+        &f.pool,
+        execution,
+        canterlot_hub::model::ExecutionState::Failed,
+        Some("start_rejected"),
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+
+    let mut queue = canterlot_hub::db::begin(&f.pool).await.unwrap();
+    let queue_pid = pid(&mut queue).await;
+    sqlx::query("select conversation_id from queue_state where conversation_id=$1 for update")
+        .bind(target)
+        .execute(&mut *queue)
+        .await
+        .unwrap();
+    let trash = client.send(Method::DELETE, &path, Some("named-stopped"), None);
+    let send_after_trash = async {
+        // Корзина держит владельца и ждёт очередь. Отправка должна встать за ней.
+        waiting_behind(&f.pool, queue_pid, 1).await;
+        f.call(
+            "sessions.send",
+            json!({"session_id":target,"text":"racing trash"}),
+        )
+        .await
+    };
+    let release_queue = async {
+        waiting_behind(&f.pool, queue_pid, 2).await;
+        queue.commit().await.unwrap();
+    };
+    let (trashed, refused, ()) = tokio::join!(trash, send_after_trash, release_queue);
+    assert_eq!(trashed.status, 204, "{:?}", trashed.body);
+    assert_eq!(refused.unwrap_err().code, Code::SessionNotFound);
+    let purged = client
+        .send(
+            Method::DELETE,
+            &format!("{path}/trash"),
+            Some("named-purge"),
+            None,
+        )
+        .await;
+    assert_eq!(purged.status, 204, "{:?}", purged.body);
+    let removed = f
+        .call(
+            "sessions.send",
+            json!({"session_id":target,"text":"after purge"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(removed.code, Code::SessionNotFound);
+}
+
+#[tokio::test]
 async fn named_replay_keeps_absent_caller_intent_and_rejects_changed_request() {
     let pool = canterlot_hub::testkit::db().await;
     let (f, _connection, _restore) =
