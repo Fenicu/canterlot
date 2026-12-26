@@ -73,6 +73,12 @@ async fn prepare_trial(
     };
     confirm_trial(&s, s.primary, source).await?;
 
+    let primary = s.primary;
+    poll_activated(&mut s, source, primary).await?;
+    Ok((s, source))
+}
+
+async fn poll_activated(s: &mut Scenario, source: Source, machine: Uuid) -> TestResult {
     // Опрос должен начинаться после активации и в срок следующей попытки.
     s.clock = sqlx::query_scalar(
         "select max(greatest(l.activation_established_at, p.next_due_at))
@@ -83,7 +89,7 @@ async fn prepare_trial(
     .bind(s.owner)
     .fetch_one(&s.pool)
     .await?;
-    for (machine, source) in [(s.primary, source), (s.other, s.independent)] {
+    for (machine, source) in [(machine, source), (s.other, s.independent)] {
         s.poll(machine, source, 1, 50).await?;
         let mut conn = s.pool.acquire().await?;
         let current = quota_lifecycle::current_go_snapshot_in_tx(
@@ -106,7 +112,7 @@ async fn prepare_trial(
             .await?
         );
     }
-    Ok((s, source))
+    Ok(())
 }
 
 async fn paid_probe(
@@ -261,5 +267,221 @@ async fn permission_write_without_a_declaration_survives_first_ready_report() ->
     s.report(s.primary, &[], &[ORIGINAL], 0).await?;
     s.poll(s.primary, ORIGINAL, 1, 50).await?;
     assert_eq!(card(&s, ACCOUNT, 4).await?.permissions, granted);
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum Withdrawal {
+    Unpolled,
+    InFlight,
+    Failed,
+    Conflict,
+    OlderSnapshot,
+}
+
+async fn fail_original_poll(s: &Scenario, attempt: u64) -> TestResult {
+    use canterlot_proto::worker::v1::{GoUsagePollFailure, GoUsagePollFailureCode};
+
+    let mut tx = crate::db::begin(&s.pool).await?;
+    let result = go_usage::record_reply_in_tx(
+        &mut tx,
+        PollReplyTrust {
+            owner_id: s.owner,
+            connection: AuthenticatedConnection {
+                machine_id: s.primary,
+                connection_id: CONNECTION,
+            },
+            restore_generation: RESTORE,
+            hub_received_at: s.time(5),
+            next_due_at: s.time(305),
+        },
+        &GoUsagePollResult {
+            account: ACCOUNT.into(),
+            profile_id: ORIGINAL.profile.to_string(),
+            binding_revision: ORIGINAL.revision.to_string(),
+            attempt,
+            restore_generation: RESTORE.to_string(),
+            connection_id: CONNECTION.to_string(),
+            success: None,
+            failure: Some(GoUsagePollFailure {
+                code: GoUsagePollFailureCode::Unavailable as i32,
+                retry_after_seconds: None,
+            }),
+        },
+    )
+    .await?;
+    assert!(matches!(result, RecordedPollReply::Failed { .. }));
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn trial_with_independent_pair() -> Result<Scenario, Box<dyn std::error::Error + Send + Sync>>
+{
+    let (s, _) = empty_scenario().await?;
+    s.report(s.other, &[], &[s.independent], 0).await?;
+    s.poll(s.other, s.independent, 1, 50).await?;
+    confirm_trial(&s, s.other, s.independent).await?;
+    s.save_rights(INDEPENDENT, true, 0).await?;
+    Ok(s)
+}
+
+async fn withdrawn_trial_replacement(withdrawal: Withdrawal) -> TestResult {
+    let mut s = trial_with_independent_pair().await?;
+    let replacement = Source::fresh(ACCOUNT);
+    if matches!(withdrawal, Withdrawal::OlderSnapshot) {
+        s.report(s.other, &[], &[s.independent, replacement], 21)
+            .await?;
+        s.poll(s.other, replacement, 22, 50).await?;
+        s.report(s.other, &[ACCOUNT], &[s.independent], 25).await?;
+        s.clock += ChronoDuration::seconds(600);
+    }
+
+    s.report(s.primary, &[], &[ORIGINAL], 0).await?;
+    let revision = card(&s, ACCOUNT, 1).await?.permissions.revision;
+    grant(&s, ACCOUNT, revision).await?;
+    let granted = card(&s, ACCOUNT, 2).await?.permissions;
+    let mut granted_revision = granted.revision;
+
+    if matches!(withdrawal, Withdrawal::InFlight | Withdrawal::Failed) {
+        let attempt = s.start_poll(s.primary, ORIGINAL, 3).await?;
+        if matches!(withdrawal, Withdrawal::Failed) {
+            fail_original_poll(&s, attempt).await?;
+        }
+    }
+    if matches!(withdrawal, Withdrawal::Conflict) {
+        s.report(s.other, &[], &[s.independent, replacement], 6)
+            .await?;
+        let mut conn = s.pool.acquire().await?;
+        let conflicted = go_usage::load_poll_state_in_tx(&mut conn, s.owner, ACCOUNT)
+            .await?
+            .expect("conflicted poll state");
+        assert!(conflicted.source.is_none());
+        assert_ne!(
+            s.preview(s.other, ACCOUNT, s.time(7)).await?.status,
+            GoAccountStatus::Ready
+        );
+    }
+    s.report(s.primary, &[ACCOUNT], &[], 8).await?;
+    if !matches!(withdrawal, Withdrawal::Conflict) {
+        let mut conn = s.pool.acquire().await?;
+        let absent = go_usage::load_poll_state_in_tx(&mut conn, s.owner, ACCOUNT)
+            .await?
+            .expect("withdrawn poll state");
+        assert!(absent.source.is_none() && absent.outstanding.is_none());
+        match withdrawal {
+            Withdrawal::InFlight => assert_eq!(
+                absent.last_failure.expect("cancelled poll").code,
+                "source_changed"
+            ),
+            Withdrawal::Failed => assert!(absent.last_failure.is_some()),
+            _ => {}
+        }
+        let latest = go_usage::load_latest_snapshot_in_tx(&mut conn, s.owner, ACCOUNT).await?;
+        assert_eq!(
+            latest.map(|snapshot| snapshot.profile_id),
+            matches!(withdrawal, Withdrawal::OlderSnapshot).then_some(replacement.profile),
+        );
+        assert_eq!(card(&s, ACCOUNT, 9).await?.permissions, granted);
+        if matches!(withdrawal, Withdrawal::Unpolled) {
+            // Запись во время отсутствия источника остаётся привязана к прежнему профилю.
+            s.save_rights(ACCOUNT, false, granted.revision).await?;
+            let closed = card(&s, ACCOUNT, 9).await?.permissions;
+            grant(&s, ACCOUNT, closed.revision).await?;
+            granted_revision = card(&s, ACCOUNT, 9).await?.permissions.revision;
+        }
+        s.report(s.other, &[], &[s.independent, replacement], 10)
+            .await?;
+    }
+
+    s.clock += ChronoDuration::seconds(600);
+    let machine = s.other;
+    s.poll(machine, replacement, 1, 50).await?;
+    confirm_trial(&s, machine, replacement).await?;
+    poll_activated(&mut s, replacement, machine).await?;
+    assert_paid_access(&s, machine, s.independent).await?;
+    paid_probe(
+        &s,
+        machine,
+        replacement,
+        Actor::Owner,
+        explicit(replacement),
+    )
+    .await?;
+
+    let auto_denied = is_denied(
+        paid_probe(&s, machine, replacement, Actor::Owner, AccountIntent::Auto).await,
+        |error| matches!(error, NamedError::PolicyDenied("auto_disabled")),
+    );
+    let delegate_denied = is_denied(
+        paid_probe(&s, machine, replacement, DELEGATE, explicit(replacement)).await,
+        |error| matches!(error, NamedError::PolicyDenied("delegates_disabled")),
+    );
+    let current = card(&s, ACCOUNT, 5).await?.permissions;
+    let stale = s.save_rights(ACCOUNT, true, granted_revision).await;
+    let stale_rejected = matches!(stale, Err(go_sources::GoSourcesError::RevisionConflict(revision))
+        if revision == current.revision && revision > granted_revision);
+    assert!(
+        auto_denied && delegate_denied && stale_rejected,
+        "withdrawn trial transferred rights: auto_denied={auto_denied}, delegate_denied={delegate_denied}, stale_rejected={stale_rejected}"
+    );
+
+    grant(&s, ACCOUNT, current.revision).await?;
+    assert_paid_access(&s, machine, replacement).await
+}
+
+#[tokio::test]
+async fn withdrawn_unpolled_trial_retires_rights_written_during_absence() -> TestResult {
+    withdrawn_trial_replacement(Withdrawal::Unpolled).await
+}
+
+#[tokio::test]
+async fn withdrawn_trial_with_inflight_poll_retires_rights() -> TestResult {
+    withdrawn_trial_replacement(Withdrawal::InFlight).await
+}
+
+#[tokio::test]
+async fn withdrawn_trial_after_failed_poll_retires_rights() -> TestResult {
+    withdrawn_trial_replacement(Withdrawal::Failed).await
+}
+
+#[tokio::test]
+async fn withdrawn_trial_after_unpolled_conflict_retires_rights() -> TestResult {
+    withdrawn_trial_replacement(Withdrawal::Conflict).await
+}
+
+#[tokio::test]
+async fn withdrawn_trial_retires_rights_despite_older_replacement_snapshot() -> TestResult {
+    withdrawn_trial_replacement(Withdrawal::OlderSnapshot).await
+}
+
+#[tokio::test]
+async fn returning_unpolled_trial_retains_rights_despite_older_snapshot() -> TestResult {
+    let mut s = trial_with_independent_pair().await?;
+    let older = Source::fresh(ACCOUNT);
+    s.report(s.other, &[], &[s.independent, older], 21).await?;
+    s.poll(s.other, older, 22, 50).await?;
+    s.report(s.other, &[ACCOUNT], &[s.independent], 25).await?;
+
+    s.clock += ChronoDuration::seconds(600);
+    s.report(s.primary, &[], &[ORIGINAL], 0).await?;
+    let revision = card(&s, ACCOUNT, 1).await?.permissions.revision;
+    grant(&s, ACCOUNT, revision).await?;
+    let granted = card(&s, ACCOUNT, 2).await?.permissions;
+    s.report(s.primary, &[ACCOUNT], &[], 3).await?;
+    s.report(s.primary, &[], &[ORIGINAL], 4).await?;
+    let primary = s.primary;
+    s.poll(primary, ORIGINAL, 5, 50).await?;
+    confirm_trial(&s, primary, ORIGINAL).await?;
+    poll_activated(&mut s, ORIGINAL, primary).await?;
+
+    assert_paid_access(&s, s.other, s.independent).await?;
+    let auto = paid_probe(&s, primary, ORIGINAL, Actor::Owner, AccountIntent::Auto).await;
+    let delegate = paid_probe(&s, primary, ORIGINAL, DELEGATE, explicit(ORIGINAL)).await;
+    let current = card(&s, ACCOUNT, 5).await?.permissions;
+    let preserved = current == granted;
+    assert!(
+        auto.is_ok() && delegate.is_ok() && preserved,
+        "returning trial lost rights: auto={auto:?}, delegate={delegate:?}, preserved={preserved}"
+    );
     Ok(())
 }

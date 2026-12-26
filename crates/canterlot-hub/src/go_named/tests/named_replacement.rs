@@ -122,7 +122,12 @@ impl Scenario {
         Ok(())
     }
 
-    async fn poll(&self, machine: Uuid, source: Source, seconds: i64, percent: u32) -> TestResult {
+    async fn start_poll(
+        &self,
+        machine: Uuid,
+        source: Source,
+        seconds: i64,
+    ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
         let connection = AuthenticatedConnection {
             machine_id: machine,
             connection_id: CONNECTION,
@@ -147,6 +152,15 @@ impl Scenario {
         assert_eq!(started.request.binding_revision, source.revision);
         tx.commit().await?;
 
+        Ok(started.request.attempt)
+    }
+
+    async fn poll(&self, machine: Uuid, source: Source, seconds: i64, percent: u32) -> TestResult {
+        let attempt = self.start_poll(machine, source, seconds).await?;
+        let connection = AuthenticatedConnection {
+            machine_id: machine,
+            connection_id: CONNECTION,
+        };
         let fetched = self.time(seconds + 1);
         let window = |percent: u32, reset_seconds: i64| {
             let reset = self.time(reset_seconds);
@@ -161,7 +175,7 @@ impl Scenario {
             account: source.account.into(),
             profile_id: source.profile.to_string(),
             binding_revision: source.revision.to_string(),
-            attempt: started.request.attempt,
+            attempt,
             restore_generation: RESTORE.to_string(),
             connection_id: CONNECTION.to_string(),
             success: Some(GoUsagePollSuccess {
