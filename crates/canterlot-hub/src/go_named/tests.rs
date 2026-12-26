@@ -4267,7 +4267,28 @@ async fn named_purge_retains_uncovered_paid_input() -> TestResult {
         })
     };
 
-    let completed = submit(&env, &env.choice, "completed-control", "completed").await?;
+    // Пины назначения должны относиться к активации, отмеченной часами БД.
+    let mut tx = crate::db::begin(pool).await?;
+    let now = sqlx::query_scalar("select clock_timestamp()")
+        .fetch_one(&mut *tx)
+        .await?;
+    let completed = submit_input_in_tx(
+        &mut tx,
+        &SubmitInput {
+            owner_id: owner,
+            conversation_id: conversation,
+            idempotency_key: "completed-control".into(),
+            content: text("completed"),
+            received_at: now,
+            correlation_id: Uuid::now_v7(),
+            origin: None,
+        },
+        &env.choice,
+        now,
+        &validation_context(),
+    )
+    .await?;
+    tx.commit().await?;
     claim_purge_test_input(&env, completed.command_id).await?;
     for receipt in [InputReceipt::TransmissionStarted, InputReceipt::Accepted] {
         apply_input_receipt(pool, completed.command_id, 1, receipt, Uuid::now_v7()).await?;
@@ -4344,6 +4365,15 @@ async fn named_purge_retains_uncovered_paid_input() -> TestResult {
     purge_test_conversation(&env, execution, command).await?;
     let after_purge = purge_test_workload(&env).await?;
     publish_started_snapshot(pool, owner, connection, &poll, 310).await?;
+    assert!(
+        go_usage::has_current_named_provenance_in_tx(
+            &mut *pool.acquire().await?,
+            owner,
+            ACCOUNT,
+            poll.request.attempt,
+        )
+        .await?
+    );
     let after_poll = purge_test_workload(&env).await?;
 
     purge_test_journal(&env, journal, 3, finished(command)).await?;
@@ -5080,4 +5110,5 @@ async fn named_purge_keeps_withdrawn_attempt_with_conflicting_transmission_evide
     Ok(())
 }
 
+mod historical_subscription;
 mod named_replacement;

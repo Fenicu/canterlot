@@ -1098,16 +1098,20 @@ async fn legacy_compact(pool: &PgPool, evidence: LegacyEvidence) -> (Run, Uuid) 
     (run, command_id)
 }
 
-async fn legacy_schema(pool: &PgPool) -> sqlx::migrate::Migrator {
-    let old = sqlx::migrate::Migrator {
+fn schema_through(version: i64) -> sqlx::migrate::Migrator {
+    sqlx::migrate::Migrator {
         migrations: canterlot_hub::db::MIGRATOR
             .iter()
-            .filter(|migration| migration.version < 222)
+            .filter(|migration| migration.version <= version)
             .cloned()
             .collect::<Vec<_>>()
             .into(),
         ..sqlx::migrate::Migrator::DEFAULT
-    };
+    }
+}
+
+async fn legacy_schema(pool: &PgPool) -> sqlx::migrate::Migrator {
+    let old = schema_through(221);
     old.run(pool).await.unwrap();
     old
 }
@@ -1116,16 +1120,12 @@ async fn legacy_schema(pool: &PgPool) -> sqlx::migrate::Migrator {
 async fn unmarked_legacy_stop_and_committed_refusal_survive_upgrade(pool: PgPool) {
     let old = legacy_schema(&pool).await;
     let (mut run, command) = legacy_compact(&pool, LegacyEvidence::Refusal).await;
-    canterlot_hub::db::MIGRATOR.run(&pool).await.unwrap();
-    let previous_version = old.iter().map(|migration| migration.version).max().unwrap();
+    schema_through(222).run(&pool).await.unwrap();
     assert_eq!(
         canterlot_hub::db::schema_newer_than(&pool, &old)
             .await
             .unwrap(),
-        Some(canterlot_hub::db::SchemaNewer {
-            from: 222,
-            to: previous_version
-        })
+        Some(canterlot_hub::db::SchemaNewer { from: 222, to: 221 })
     );
     assert!(matches!(
         old.run(&pool).await,

@@ -1,3 +1,5 @@
+mod compact_journal;
+
 use super::*;
 use crate::process_guard::ProcessGuard;
 use canterlot_proto::{
@@ -135,6 +137,7 @@ fn start_message(
     local: &Local,
     execution: Uuid,
     conversation: Uuid,
+    compact_v1: bool,
 ) -> down::Msg {
     let pin = &local.pins[TARGET];
     let model = match mode {
@@ -149,6 +152,11 @@ fn start_message(
         effort: bench.spec.effort.clone(),
         permission_mode: bench.spec.permission_mode.clone(),
         workdir: bench.spec.workdir.to_str().unwrap().into(),
+        capabilities: if compact_v1 {
+            vec!["compact_v1".into()]
+        } else {
+            Vec::new()
+        },
         instructions: Some(v1::Instructions {
             mode: "clean".into(),
             ..Default::default()
@@ -162,6 +170,7 @@ fn start_message(
         effort: start.effort.clone(),
         permission_mode: start.permission_mode.clone(),
         instructions: start.instructions.clone(),
+        compact_v1,
         ..Default::default()
     };
     let command = |kind| Command {
@@ -205,8 +214,22 @@ fn start_message(
     }
 }
 
-async fn reattach_case(mode: Mode) {
-    let (bench, local, log) = fixture();
+struct Supervisor {
+    child: process::Child,
+    _guard: ProcessGuard,
+    _runtime: TempDir,
+    dir: PathBuf,
+    socket: PathBuf,
+    execution: Uuid,
+    conversation: Uuid,
+}
+
+async fn spawn_supervisor(
+    bench: &Bench,
+    local: &Local,
+    mode: Mode,
+    compact_write_gate: Option<&Path>,
+) -> Supervisor {
     let execution = Uuid::now_v7();
     let conversation = Uuid::now_v7();
     let dir = bench.data.join("executions").join(execution.to_string());
@@ -255,11 +278,15 @@ async fn reattach_case(mode: Mode) {
         .unwrap();
     fs::set_permissions(runtime.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let executable = Path::new(env!("CARGO_BIN_EXE_canterlot-worker"));
-    let _guard = ProcessGuard::for_executable(bench._root.path(), executable);
-    let mut child = process::Command::new(executable)
+    let guard = ProcessGuard::for_executable(bench._root.path(), executable);
+    let mut command = process::Command::new(executable);
+    command.env_clear();
+    if let Some(path) = compact_write_gate {
+        command.env("CANTERLOT_TEST_SEAMS_PI_COMPACT_WRITE", path);
+    }
+    let child = command
         .args(["supervise", "--exec-dir"])
         .arg(&dir)
-        .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", &bench.home)
         .env("XDG_RUNTIME_DIR", runtime.path())
@@ -280,7 +307,29 @@ async fn reattach_case(mode: Mode) {
         .await
         .expect("socket publication");
 
-    let (mut link, first) = attach(&socket, execution).await;
+    Supervisor {
+        child,
+        _guard: guard,
+        _runtime: runtime,
+        dir,
+        socket,
+        execution,
+        conversation,
+    }
+}
+
+async fn reattach_case(mode: Mode) {
+    let (bench, local, log) = fixture();
+    let mut supervisor = spawn_supervisor(&bench, &local, mode, None).await;
+    let Supervisor {
+        child,
+        socket,
+        execution,
+        conversation,
+        ..
+    } = &mut supervisor;
+    let (execution, conversation) = (*execution, *conversation);
+    let (mut link, first) = attach(socket, execution).await;
     assert_eq!(Some(first.pid), child.id());
     assert_eq!(first.start_ticks, start_ticks(first.pid).unwrap());
     // Отмена неизвестного ввода даёт запись SJ и барьер на том же IPC.
@@ -293,7 +342,7 @@ async fn reattach_case(mode: Mode) {
     assert!(link.begin_shipping(journal).await.0.is_empty());
     assert!(observations(&log).is_empty());
     link.detach_without_reading_replies().await;
-    let (mut link, unstarted) = attach(&socket, execution).await;
+    let (mut link, unstarted) = attach(socket, execution).await;
     assert_eq!(
         (unstarted.pid, unstarted.start_ticks),
         (first.pid, first.start_ticks)
@@ -303,8 +352,15 @@ async fn reattach_case(mode: Mode) {
     if mode == Mode::FailedNative {
         local.rotate_source(TARGET);
     }
-    link.send(start_message(mode, &bench, &local, execution, conversation))
-        .await;
+    link.send(start_message(
+        mode,
+        &bench,
+        &local,
+        execution,
+        conversation,
+        false,
+    ))
+    .await;
     let original_reply = if mode.native() {
         None
     } else {
@@ -341,7 +397,7 @@ async fn reattach_case(mode: Mode) {
     let mut active = None;
     let mut running_id = None;
     for _ in 0..2 {
-        let (mut link, attached) = attach(&socket, execution).await;
+        let (mut link, attached) = attach(socket, execution).await;
         assert_eq!(
             (attached.pid, attached.start_ticks),
             (first.pid, first.start_ticks)
@@ -376,7 +432,7 @@ async fn reattach_case(mode: Mode) {
         .await;
     }
     let closed = link.through_closed(batch, execution).await;
-    let (mut draining, _) = attach(&socket, execution).await;
+    let (mut draining, _) = attach(socket, execution).await;
     let (draining_starts, batch) = draining.begin_shipping(journal).await;
     assert_eq!(draining.through_closed(batch, execution).await, closed);
     draining

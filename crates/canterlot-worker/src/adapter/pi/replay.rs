@@ -130,6 +130,8 @@ struct Options {
     /// После первого обработанного запроса закрыть stdin, оставив stdout живым:
     /// ждём подключения к `break-release.sock`, затем заменяем процесс.
     break_stdin_gate: Option<PathBuf>,
+    /// Закрыть stdin по внешнему сигналу после любых стартовых RPC.
+    break_stdin_on_demand: Option<PathBuf>,
     prompt_refused: bool,
     text_only_model: bool,
     no_relay: bool,
@@ -191,6 +193,7 @@ fn parse_options(args: &[String]) -> Options {
             "--compact-other-rpc" => options.compact_other_rpc = true,
             "--compact-exit-after-start" => options.compact_exit_after_start = true,
             "--break-stdin-gate" => options.break_stdin_gate = Some(value(index).into()),
+            "--break-stdin-on-demand" => options.break_stdin_on_demand = Some(value(index).into()),
             "--prompt-refused" => options.prompt_refused = true,
             "--prompt-refused-once" => options.prompt_refused_once = true,
             "--prompt-unknown-disposition" => options.prompt_unknown_disposition = true,
@@ -473,6 +476,10 @@ impl Fake {
             let _ = listener.accept().await;
             let _ = std::fs::remove_file(&socket);
         }
+        self.replace_stdin(dir);
+    }
+
+    fn replace_stdin(&mut self, dir: &Path) {
         let marker = dir.join("stdin-broken");
         use std::os::unix::process::CommandExt as _;
         let _ = std::process::Command::new("sh")
@@ -645,6 +652,9 @@ impl Fake {
                 if self.options.compact_exit_after_start {
                     self.send(json!({"type": "compaction_start", "reason": "manual"}))
                         .await;
+                    if let Some(dir) = self.options.compact_gate.clone() {
+                        self.hold_compact(&dir).await;
+                    }
                     return false;
                 }
                 if self.options.compact_refused {
@@ -1056,7 +1066,30 @@ pub async fn main(args: Vec<String>) -> ExitCode {
     tokio::time::sleep(START_WAIT).await;
     let stdin = tokio::io::stdin();
     let mut lines = BufReader::new(stdin).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
+    let on_demand = fake.options.break_stdin_on_demand.clone();
+    let break_listener = if let Some(dir) = &on_demand {
+        let Ok(listener) = UnixListener::bind(dir.join("break-demand.sock")) else {
+            return ExitCode::from(2);
+        };
+        Some(listener)
+    } else {
+        None
+    };
+    loop {
+        let next = if let (Some(listener), Some(dir)) = (&break_listener, &on_demand) {
+            tokio::select! {
+                line = lines.next_line() => line,
+                connected = listener.accept() => {
+                    if connected.is_ok() {
+                        fake.replace_stdin(dir);
+                    }
+                    return ExitCode::from(2);
+                }
+            }
+        } else {
+            lines.next_line().await
+        };
+        let Ok(Some(line)) = next else { break };
         let Ok(frame) = serde_json::from_str::<Value>(&line) else {
             continue;
         };

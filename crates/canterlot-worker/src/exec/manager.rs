@@ -3678,7 +3678,7 @@ impl Actor {
             // Каталог исполнения приходит только от согласованного соединения
             // и публикуется лишь после точного повтора запроса.
             up::Msg::SessionCatalog(reply) => self.on_session_catalog(reply),
-            up::Msg::Attached(_) => {}
+            up::Msg::Attached(_) | up::Msg::GoNativeInputReadinessReply(_) => {}
             up::Msg::CliStarted(started) => self.on_cli_started(started).await?,
             up::Msg::AgentCall(call) => {
                 let shared = self.shared.clone();
@@ -7833,6 +7833,11 @@ mod tests {
         let down::Msg::RequestSessionCatalog(_) = read_catalog_down(&mut peer).await else {
             panic!("session catalog request is not forwarded");
         };
+        write_catalog_up(
+            &mut peer,
+            up::Msg::GoNativeInputReadinessReply(Default::default()),
+        )
+        .await;
         let mut foreign = catalog_reply(&request, vec![catalog_entry("alpha")]);
         foreign.request.as_mut().unwrap().request_id = Uuid::now_v7().to_string();
         write_catalog_up(&mut peer, up::Msg::SessionCatalog(foreign)).await;

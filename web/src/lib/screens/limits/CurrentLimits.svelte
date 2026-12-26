@@ -1,4 +1,5 @@
 <script lang="ts">
+  import GoSubscriptionInfo from '#lib/limits/GoSubscriptionInfo.svelte';
   import Gauge from '#lib/ui/Gauge.svelte';
   import { timeTip } from '#lib/ui/time-tip.js';
   import { GO_MISSING_HINT } from '#lib/limits/warnings.js';
@@ -7,18 +8,20 @@
 </script>
 <div class="current">
   {#each blocks as block (block.key)}
-    <section class="provider" data-provider={block.provider} data-account={block.named ? block.account : undefined} data-tone={block.tone} data-stale={block.stale || undefined} aria-label="{block.label}, текущие лимиты">
+    <section class="provider" data-provider={block.provider} data-subscription={block.subscription ? 'go' : undefined} data-account={block.named ? block.account : undefined} data-tone={block.tone} data-stale={block.stale || undefined} aria-label="{block.label}, текущие лимиты">
       <header class="head">
         <h3>{block.label}</h3>
         <!-- Крупно — самое тесное свежее окно: сколько осталось там, где кончится раньше всего. -->
-        {#if block.lead}<p class="lead" data-window={block.lead.key}><b>{block.lead.pct}</b><span>{block.lead.caption}</span></p>
-        {:else if block.stale}<p class="lead"><b>устарело</b><span>{block.seen}</span></p>{/if}
+        {#if block.lead && !block.subscription}<p class="lead" data-window={block.lead.key}><b>{block.lead.pct}</b><span>{block.lead.caption}</span></p>
+        {:else if block.stale && !block.subscription}<p class="lead"><b>устарело</b><span>{block.seen}</span></p>{/if}
         {#if block.status || block.markers.length || block.providerStatus || block.consoleStatus}<p class="status">{#if block.status}<span class="word">{block.status}</span>{/if}{#each block.markers as marker (marker)}<span class="marker" class:reserve={marker === 'резерв недели'}>{marker}</span>{/each}{#if block.providerStatus}
           <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- внешняя страница статуса провайдера -->
           <a class="pstatus" data-status-tone={block.providerStatus.tone} href={block.providerStatus.url} target="_blank" rel="noopener noreferrer" title={block.providerStatus.title} aria-label={block.providerStatus.title}>{block.providerStatus.company}: {block.providerStatus.text}</a>{/if}{#if block.consoleStatus}
           <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- внешняя страница статуса провайдера -->
           <a class="pstatus" data-console-status data-status-tone={block.consoleStatus.tone} href={block.consoleStatus.url} target="_blank" rel="noopener noreferrer" title={block.consoleStatus.title} aria-label={block.consoleStatus.title}>{block.consoleStatus.text}</a>{/if}</p>{/if}
       </header>
+      {#if block.subscription}<div class="poll"><GoSubscriptionInfo details={block.subscription} /></div>
+      {:else if block.reloadMessage}<p class="poll-line poll-failure">{block.reloadMessage}</p>{/if}
       {#each block.catalogWarnings as warning (warning.key)}
         <p class="catalog-warning" data-catalog-warning>{warning.text} <span>{GO_MISSING_HINT}</span></p>
       {/each}
@@ -44,11 +47,11 @@
       {#if block.empty}<p class="none">нет данных</p>
       {:else}<div class="rows">
         {#each block.windows as row (row.key)}
-          <div class="row" data-window={row.key} data-tone={row.tone} data-stale={row.stale || undefined}>
-            <span class="label">{row.label}{#if row.limited}<span class="limited" data-window-status="rate_limited">&#32;· ограничено</span>{/if}</span>
+          <div class="row" data-window={row.key} data-tone={row.tone} data-stale={row.stale || undefined} data-known={row.known}>
+            <span class="label">{row.label}{#if row.limited}<span class="limited" data-window-status="rate_limited">&#32;· ограничено</span>{/if}{#if block.subscription && row.stale}<span class="historical">&#32;· устарело</span>{/if}</span>
             <b class="value">{row.value}</b>
             {#if row.reset}<time class="reset" data-short={row.resetShort} datetime={new Date(row.resetAt).toISOString()} use:timeTip={row.resetAt}><span class="reset-long">{row.reset}</span></time>{/if}
-            <span class="gauge"><Gauge value={row.fill} tone={row.tone} quiet dim={row.stale} label="{block.label}, {row.label}" /></span>
+            {#if row.known}<span class="gauge"><Gauge value={row.fill} tone={row.tone} quiet dim={row.stale} label="{block.label}, {row.label}" /></span>{/if}
             <!-- Прогноз по средней скорости окна: предупреждение, только если окно кончится раньше сброса. -->
             {#if row.forecast}<p class="forecast" data-forecast={row.forecast.before ? 'before' : 'calm'}><span class="verdict">{row.forecast.text}</span><span class="pace" title="Средняя скорость расхода окна">{row.forecast.pace}</span></p>{/if}
           </div>
@@ -104,6 +107,12 @@
   .poll { margin: var(--s0) 0 var(--s6); }
   .poll-line { margin: var(--s0); color: var(--secondary); font-size: var(--fs-sm); overflow-wrap: anywhere; }
   .poll-failure { color: var(--warning); }
+  [data-subscription] .rows { grid-template-columns: minmax(0, 1fr) max-content; }
+  [data-subscription] .value { justify-self: end; }
+  [data-subscription] .label { white-space: normal; }
+  [data-subscription] .reset { grid-column: 1 / -1; grid-row: 3; justify-self: start; white-space: normal; }
+  [data-subscription] .forecast { grid-row: 4; }
+  [data-known='false'] .value, .historical { color: var(--muted); font-weight: var(--weight-normal); }
   .limited { color: var(--danger); font-weight: var(--weight-semibold); }
   /* Сбросы лимитов: список под шапкой, срок — тише заголовка. */
   .credits { margin: var(--s0) 0 var(--s6); padding: var(--s0); list-style: none; color: var(--text); font-size: var(--fs-sm); }

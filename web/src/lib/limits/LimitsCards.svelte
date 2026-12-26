@@ -1,4 +1,5 @@
 <script lang="ts">
+  import GoSubscriptionInfo from './GoSubscriptionInfo.svelte';
   import Gauge from '#lib/ui/Gauge.svelte';
   import SubscriptionLogo from './SubscriptionLogo.svelte';
   import { pairLabel } from './label.js';
@@ -9,26 +10,38 @@
 
 <div class="cards-view" data-limits-view="cards">
   {#if pairs.length}
-    <div class="cards">
+    <div class="cards" class:named-pair={pairs.length === 2 && pairs.every(pair => pair.subscription)}>
       {#each pairs as pair (pair.key)}
         {@const note = pair.notes[0]}
-        <button type="button" class="card" data-pair={pair.key} data-tone={pair.tone} onclick={() => onopen(pair.key)}>
-          <span class="sr-only">{pairLabel(pair)}{note ? `, ${note.brief}` : ''}</span>
-          <span class="head" aria-hidden="true">
+        <button type="button" class="card" data-pair={pair.key} data-tone={pair.tone} class:named={Boolean(pair.subscription)} onclick={() => onopen(pair.key)}>
+          {#if !pair.subscription && !pair.reloadMessage}<span class="sr-only">{pairLabel(pair)}{note ? `, ${note.brief}` : ''}</span>{/if}
+          <span class="head" aria-hidden={!pair.subscription && !pair.reloadMessage}>
             <SubscriptionLogo vendor={pair.vendor} name={pair.name} size="small" />
             <span class="name">{pair.name}</span>
           </span>
+          {#if pair.subscription}<GoSubscriptionInfo details={pair.subscription} />
+          {:else if pair.reloadMessage}<span class="note" data-tone="warning">{pair.reloadMessage}</span>{/if}
           {#each cardWindows(pair) as window (window.id)}
-            <span class="window" data-window={window.id} data-tone={window.tone} data-stale={window.state === 'stale' || undefined} aria-hidden="true">
-              <span class="tag">{window.short}</span>
-              <span class="gauge"><Gauge value={window.state === 'live' ? window.meter.fill : 0} tone={window.tone} quiet label="{pair.name}, {window.label}" /></span>
+            <span class="window" data-window={window.id} data-tone={window.tone} data-stale={window.state === 'stale' || undefined} aria-hidden={!pair.subscription}>
+              <span class="tag">{pair.subscription ? window.label : window.short}</span>
+              {#if !pair.subscription}
+                <span class="gauge"><Gauge value={window.state === 'live' ? window.meter.fill : 0} tone={window.tone} quiet label="{pair.name}, {window.label}" /></span>
+              {/if}
               <b>{window.meter.text}</b>
+              {#if pair.subscription}
+                {#if window.state === 'stale' || window.meter.limited}
+                  <span class="window-detail">{[window.state === 'stale' ? 'устарело' : '', window.meter.limited ? 'ограничено' : ''].filter(Boolean).join(' · ')}</span>
+                {/if}
+                {#if window.meter.resetLong}<span class="window-detail">{window.meter.resetLong}</span>{/if}
+              {/if}
             </span>
           {/each}
-          {#if pair.status || pair.reserve || pair.estimated || pair.poll?.failure}
+          {#if pair.subscription}
+            {#if pair.status}<span class="marks">{pair.status.company} · {pair.status.text}</span>{/if}
+          {:else if pair.status || pair.reserve || pair.estimated || pair.poll?.failure}
             <span class="marks" aria-hidden="true">{[pair.status?.text, pair.reserve ? 'резерв' : '', pair.estimated ? 'оценка' : '', pair.poll?.failure ? 'ошибка опроса' : ''].filter(Boolean).join(' · ')}</span>
           {/if}
-          {#if note}<span class="note" data-note={note.kind} data-tone={note.tone} aria-hidden="true">{note.brief}</span>{/if}
+          {#if note}<span class="note" data-note={note.kind} data-tone={note.tone} aria-hidden={!pair.subscription}>{note.brief}</span>{/if}
         </button>
       {/each}
     </div>
@@ -46,6 +59,16 @@
   .name { min-width: 0; overflow: hidden; font-weight: var(--weight-semibold); text-overflow: ellipsis; white-space: nowrap; }
   .window { display: grid; grid-template-columns: calc(var(--s10) + var(--s2)) minmax(0, 1fr) max-content; align-items: center; gap: var(--s4); }
   .tag, .marks { color: var(--muted); font-size: var(--fs-xs); }
+  .named { flex-basis: min(74%, calc(var(--gauge-width) * 1.75)); }
+  .named-pair .card {
+    flex-shrink: 1;
+    min-width: var(--target);
+    min-height: var(--target);
+    overflow-wrap: anywhere;
+  }
+  .named .name { overflow: visible; white-space: normal; overflow-wrap: anywhere; }
+  .named .window { grid-template-columns: minmax(0, 1fr) max-content; width: 100%; }
+  .window-detail { grid-column: 1 / -1; color: var(--secondary); font-size: var(--fs-xs); }
   .gauge { display: flex; min-width: 0; --gauge-width: 100%; }
   b { font-weight: var(--weight-semibold); font-variant-numeric: tabular-nums; }
   .window[data-tone='warning'] b { color: var(--warning); }

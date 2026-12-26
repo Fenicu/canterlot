@@ -514,7 +514,7 @@ export function sourceLimitSummary(
   const row = limits.find((item) =>
     item.provider === source.subscription && accountOf(item) === source.account
   );
-  if (!row) return null;
+  if (!row || row.pairReload) return null;
   const view = limitView(row, now, thresholds);
   const windows: SourceWindowLine[] = [];
   const add = (

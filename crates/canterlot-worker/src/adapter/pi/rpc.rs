@@ -172,6 +172,10 @@ pub struct RpcChannel {
     writer: Option<Box<dyn AsyncWrite + Unpin + Send>>,
     out: Vec<u8>,
     out_pos: usize,
+    #[cfg(feature = "test-seams")]
+    compact_write_observed: bool,
+    #[cfg(feature = "test-seams")]
+    compact_write_observer: Option<std::os::unix::net::UnixStream>,
     frames: mpsc::Receiver<Incoming>,
     _reader: ReaderTask,
     /// Кадры, пришедшие во время ожидания ответа, в исходном порядке.
@@ -211,6 +215,10 @@ impl RpcChannel {
             writer: Some(Box::new(writer)),
             out: Vec::new(),
             out_pos: 0,
+            #[cfg(feature = "test-seams")]
+            compact_write_observed: false,
+            #[cfg(feature = "test-seams")]
+            compact_write_observer: None,
             frames,
             _reader: reader,
             pending: VecDeque::new(),
@@ -298,6 +306,10 @@ impl RpcChannel {
         }
         let mut failure: Option<io::Error> = None;
         while self.out_pos < self.out.len() {
+            #[cfg(feature = "test-seams")]
+            if !self.compact_write_observed {
+                self.compact_write_observer = self.observe_compact_write();
+            }
             let result = match self.writer.as_mut() {
                 Some(writer) => writer.write(&self.out[self.out_pos..]).await,
                 None => {
@@ -305,6 +317,14 @@ impl RpcChannel {
                     break;
                 }
             };
+            #[cfg(feature = "test-seams")]
+            if let Some(mut observer) = self.compact_write_observer.take() {
+                use std::io::Write as _;
+                match &result {
+                    Ok(written) => writeln!(observer, "{written}").unwrap(),
+                    Err(error) => writeln!(observer, "{:?}", error.kind()).unwrap(),
+                }
+            }
             match result {
                 Ok(0) => {
                     failure = Some(io::Error::from(io::ErrorKind::WriteZero));
@@ -335,6 +355,30 @@ impl RpcChannel {
         self.out.clear();
         self.out_pos = 0;
         Ok(())
+    }
+
+    #[cfg(feature = "test-seams")]
+    fn observe_compact_write(&mut self) -> Option<std::os::unix::net::UnixStream> {
+        use std::io::{Read as _, Write as _};
+
+        if self.out_pos != 0 {
+            return None;
+        }
+        let path = std::env::var_os("CANTERLOT_TEST_SEAMS_PI_COMPACT_WRITE")?;
+        if !serde_json::from_slice::<Value>(&self.out).is_ok_and(|frame| frame["type"] == "compact")
+        {
+            return None;
+        }
+        self.compact_write_observed = true;
+        // Сокет получает буфер перед первым вызовом writer, stdin ещё не тронут.
+        let mut gate = std::os::unix::net::UnixStream::connect(path).unwrap();
+        gate.set_read_timeout(Some(Duration::from_secs(40)))
+            .unwrap();
+        gate.write_all(&self.out).unwrap();
+        let mut release = [0];
+        gate.read_exact(&mut release).unwrap();
+        assert_eq!(&release, b"+");
+        Some(gate)
     }
 
     /// EOF stdin: Pi завершается сам, дожидаясь начатой работы. Кадры после закрытия

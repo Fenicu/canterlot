@@ -1,3 +1,4 @@
+import type { components } from "#lib/api/generated/openapi.js";
 import { fmt } from "#lib/format/ru.js";
 import { providerLabel } from "#lib/format/labels.js";
 import { spanText, untilLong, untilShort, untilText } from "#lib/format/countdown.js";
@@ -116,6 +117,8 @@ export interface GoDirectPoll {
   in_flight: boolean;
 }
 
+export type GoSubscriptionReading = components["schemas"]["GoSubscriptionReading"];
+
 export interface ProviderLimits {
   provider: string;
   /** Учётная запись лимитов; нет поля или `owner` — запись по умолчанию. */
@@ -144,6 +147,9 @@ export interface ProviderLimits {
   machine_credits?: MachineCredits[];
   /** Прямой опрос OpenCode Go; поля нет у прежнего режима без именованных профилей. */
   direct?: GoDirectPoll | null;
+  subscription?: GoSubscriptionReading;
+  /** Состояние перечитывания пары после события хаба. */
+  pairReload?: "pending" | "failed";
 }
 
 /** Сброс лимитов, подаренный провайдером: заголовок и срок, когда он сгорит. */
@@ -504,23 +510,66 @@ export function windowText(
   };
 }
 
+function subscriptionWindow(
+  provider: ProviderLimits,
+  id: "five_hour" | "weekly" | "monthly",
+  now: number,
+  cfg: LimitThresholds,
+): MeterView {
+  const reading = provider.subscription;
+  const window = reading?.[id];
+  const observed = reading?.observed_at;
+  if (!window || !observed) return NOT_SEEN;
+  const used = (100 - window.remaining_percent) * 10;
+  const resetAt = Date.parse(window.resets_at);
+  const compatibility = provider[id];
+  // Прогноз хаба относится к тому же замеру окна.
+  const forecast = compatibility && compatibility.used_permille === used &&
+    Date.parse(compatibility.observed_at) === Date.parse(observed) &&
+    Date.parse(compatibility.resets_at ?? "") === resetAt
+    ? compatibility.forecast
+    : null;
+  const meter = windowText({
+    observed_at: observed, resets_at: window.resets_at, used_permille: used,
+    status: window.status, forecast,
+  }, now, { staleAfterMs: cfg.stale_after_secs * 1000, thresholds: cfg });
+  const stale = meter.stale || window.historical;
+  const deadline = !Number.isFinite(resetAt) ? ""
+    : `${resetAt <= now ? "срок сброса истёк" : "сброс"} · ${fmt.whenTime(resetAt, now)}`;
+  return {
+    ...meter, stale, resetAt, text: remainingText(used),
+    reset: stale ? "" : meter.reset,
+    resetShort: stale ? "" : meter.resetShort,
+    resetSpan: stale ? "" : meter.resetSpan,
+    resetLong: deadline,
+    tone: stale ? "normal" : meter.tone,
+    forecast: stale ? null : meter.forecast,
+  };
+}
+
 export function limitView(
   provider: ProviderLimits,
   now: number,
   cfg: LimitThresholds,
 ): LimitView {
+  if (provider.pairReload) {
+    return { five: NOT_SEEN, week: NOT_SEEN, fable: null, month: provider.subscription ? NOT_SEEN : null,
+      tone: "warning", stale: false };
+  }
   const options = {
     staleAfterMs: cfg.stale_after_secs * 1000,
     thresholds: cfg,
   };
-  const five: MeterView = provider.five_hour_absent && !provider.five_hour
+  const named = Boolean(provider.subscription);
+  const five: MeterView = named ? subscriptionWindow(provider, "five_hour", now, cfg)
+    : provider.five_hour_absent && !provider.five_hour
     ? { ...NOT_SEEN, absent: true, text: "" }
     : windowText(provider.five_hour, now, options);
-  const week = windowText(provider.weekly, now, options);
-  const fable = provider.weekly_fable ? windowText(provider.weekly_fable, now, options) : null;
-  const month = provider.monthly ? windowText(provider.monthly, now, options) : null;
+  const week = named ? subscriptionWindow(provider, "weekly", now, cfg) : windowText(provider.weekly, now, options);
+  const fable = !named && provider.weekly_fable ? windowText(provider.weekly_fable, now, options) : null;
+  const month = named ? subscriptionWindow(provider, "monthly", now, cfg) : provider.monthly ? windowText(provider.monthly, now, options) : null;
   let tone: LimitView["tone"] = "default";
-  if (provider.weekly_reserve_active) tone = "reserve";
+  if (!named && provider.weekly_reserve_active) tone = "reserve";
   else if (five.tone === "danger" || week.tone === "danger" || fable?.tone === "danger" || month?.tone === "danger") tone = "danger";
   else if (five.tone === "warning" || week.tone === "warning" || fable?.tone === "warning" || month?.tone === "warning") tone = "warning";
   return { five, week, fable, month, tone, stale: five.stale || week.stale || Boolean(fable?.stale) || Boolean(month?.stale) };
