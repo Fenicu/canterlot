@@ -444,7 +444,8 @@ async fn workload_cohort_upgrade_preserves_populated_counters(pool: PgPool) -> T
         .purge_turn(&before, "private-upgrade-before")
         .await?;
     fixture.purge_turn(&after, "private-upgrade-after").await?;
-    let counts: Vec<(Option<Uuid>, Option<i64>, Option<i64>, i64)> = sqlx::query_as(
+    type PurgedWorkloadCounts = (Option<Uuid>, Option<i64>, Option<i64>, i64);
+    let counts: Vec<PurgedWorkloadCounts> = sqlx::query_as(
         "select source_profile_id, confirmed_source_pin_id, through_pin_id, unresolved_paid
            from go_purged_paid_workload where owner_id=$1
           order by through_pin_id nulls last, unresolved_paid",
