@@ -3751,6 +3751,10 @@ impl Drop for DataLease {
     }
 }
 
+#[cfg(all(test, feature = "testkit"))]
+#[path = "grpc/data/lifecycle_tests.rs"]
+mod data_lifecycle_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
