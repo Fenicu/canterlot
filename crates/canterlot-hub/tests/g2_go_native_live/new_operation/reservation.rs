@@ -1551,6 +1551,16 @@ async fn exclusion_kind_change_rolls_back_and_other_owner_is_unaffected() {
 #[tokio::test]
 async fn exclusion_v1_chat_first_refuses_native_start_after_lock_wait() {
     let pool = testkit::db().await;
+    check_native_start_waits_for_v1_chat(pool, true).await;
+}
+
+#[tokio::test]
+async fn exclusion_v1_chat_rollback_allows_native_start_after_lock_wait() {
+    let pool = testkit::db().await;
+    check_native_start_waits_for_v1_chat(pool, false).await;
+}
+
+async fn check_native_start_waits_for_v1_chat(pool: PgPool, commit_v1_binding: bool) {
     let (f, binding) = named_fixture(pool).await;
     let (conversation, execution) = target(&f, &binding).await;
     let mut holder_tx = f.pool.begin().await.unwrap();
@@ -1568,11 +1578,16 @@ async fn exclusion_v1_chat_first_refuses_native_start_after_lock_wait() {
         .await
         .unwrap();
     let command = start_command(conversation, execution, &binding, "");
-    let waiting = reserve(&f, &mut waiter_tx, conversation, Uuid::now_v7(), &command);
+    let command_id: Uuid = command.command_id.parse().unwrap();
+    let operation = Uuid::now_v7();
+    let waiting = async {
+        let decision = reserve(&f, &mut waiter_tx, conversation, operation, &command).await;
+        (decision, waiter_tx)
+    };
     tokio::pin!(waiting);
     let mut last = None;
     let lock = tokio::select! {
-        decision = &mut waiting => {
+        (decision, _) = &mut waiting => {
             panic!("native reservation completed before the conversation lock was observed (reserved={})",
                 decision.is_some());
         }
@@ -1610,9 +1625,38 @@ async fn exclusion_v1_chat_first_refuses_native_start_after_lock_wait() {
         blockers == [holder] && stage == "conversation" && event_type.as_deref() == Some("Lock"),
         "waiter {waiter} reached an unexpected lock: stage={stage}, event={event_type:?}/{event:?}, blockers={blockers:?}, expected holder={holder}"
     );
-    holder_tx.commit().await.unwrap();
-    let decision = waiting.await;
-    assert!(decision.is_none());
+    if commit_v1_binding {
+        holder_tx.commit().await.unwrap();
+    } else {
+        holder_tx.rollback().await.unwrap();
+    }
+    let (decision, waiter_tx) = timeout(WAIT, waiting)
+        .await
+        .expect("native reservation must complete after the v1 transaction releases the lock");
+    assert_eq!(
+        decision.as_ref().map(|reserved| reserved.command_id),
+        (!commit_v1_binding).then_some(command_id)
+    );
+    // Фиксируем и отказ, чтобы откат теста не скрыл частичную запись.
+    waiter_tx.commit().await.unwrap();
+    let stored: (bool, Option<String>, bool, bool) = sqlx::query_as(
+        "select exists(select 1 from go_chat_bindings where conversation_id=$1),
+                (select delivery_state from commands where id=$2),
+                exists(select 1 from go_native_reservations
+                        where conversation_id=$1 and operation_id=$3),
+                exists(select 1 from quota_turn_assignments where turn_id=$2)",
+    )
+    .bind(conversation)
+    .bind(command_id)
+    .bind(operation)
+    .fetch_one(&mut *observer)
+    .await
+    .unwrap();
+    let delivery_state = (!commit_v1_binding).then(|| "native_reserved".to_owned());
+    assert_eq!(
+        stored,
+        (commit_v1_binding, delivery_state, !commit_v1_binding, false)
+    );
 }
 
 #[tokio::test]
