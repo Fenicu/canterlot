@@ -10,7 +10,7 @@
 
 <div class="cards-view" data-limits-view="cards">
   {#if pairs.length}
-    <div class="cards">
+    <div class="cards" class:named-pair={pairs.length === 2 && pairs.every(pair => pair.subscription)}>
       {#each pairs as pair (pair.key)}
         {@const note = pair.notes[0]}
         <button type="button" class="card" data-pair={pair.key} data-tone={pair.tone} class:named={Boolean(pair.subscription)} onclick={() => onopen(pair.key)}>
@@ -60,6 +60,12 @@
   .window { display: grid; grid-template-columns: calc(var(--s10) + var(--s2)) minmax(0, 1fr) max-content; align-items: center; gap: var(--s4); }
   .tag, .marks { color: var(--muted); font-size: var(--fs-xs); }
   .named { flex-basis: min(74%, calc(var(--gauge-width) * 1.75)); }
+  .named-pair .card {
+    flex-shrink: 1;
+    min-width: var(--target);
+    min-height: var(--target);
+    overflow-wrap: anywhere;
+  }
   .named .name { overflow: visible; white-space: normal; overflow-wrap: anywhere; }
   .named .window { grid-template-columns: minmax(0, 1fr) max-content; width: 100%; }
   .window-detail { grid-column: 1 / -1; color: var(--secondary); font-size: var(--fs-xs); }
