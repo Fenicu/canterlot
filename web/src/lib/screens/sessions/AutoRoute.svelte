@@ -8,8 +8,8 @@
   import { ApiError } from '#lib/api/http.js';
   import { effortLabel } from '#lib/format/labels.js';
   import { chosenText, pairName, type Considered, type ModelTitles, type RouteDecision, asDecision } from '#lib/routing/decision.js';
-  import { goAutoScoreText } from '#lib/routing/goText.js';
-  import { reasonText, verdictLabel } from '#lib/routing/reasons.js';
+  import { autoRouteCandidateText, goAutoScoreText } from '#lib/routing/goText.js';
+  import { reasonText } from '#lib/routing/reasons.js';
   import Select from '#lib/ui/Select.svelte';
   import { untrack } from 'svelte';
   import { LEVELS } from '../settings/routingPolicy.js';
@@ -165,10 +165,11 @@
       <summary>почему</summary>
       <ol>
         {#each list as entry, index (index)}
+          {@const candidate = autoRouteCandidateText(entry.verdict, entry.reason)}
           <li data-verdict={entry.verdict}>
             <span>{pairName(entry.harness, entry.model, titles)}</span>
-            <span class="verdict">{verdictLabel(entry.verdict)}</span>
-            {#if entry.reason}<span class="why">{reasonText(entry.reason)}</span>{/if}
+            <span class="verdict">{candidate.verdict}</span>
+            {#if candidate.reason}<span class="why">{candidate.reason}</span>{/if}
           </li>
         {/each}
       </ol>

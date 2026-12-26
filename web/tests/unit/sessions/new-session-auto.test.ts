@@ -267,7 +267,7 @@ describe("sessions/new «Авто»", () => {
       scope: "browser",
       retry: "after_condition",
       correlation_id: MACHINE,
-      details: { candidates: [candidate], nearest_reset: null },
+      details: { candidates: [candidate] },
     } })!;
     mocks.previewRouting.mockRejectedValue(
       new ApiError(422, error.code, error.message, error.scope, error.retry, error.correlation_id, error.details),
