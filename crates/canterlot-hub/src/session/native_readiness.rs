@@ -462,9 +462,9 @@ mod tests {
                 .receive_readiness_reply(&self.lease, CREDENTIAL, reply);
         }
 
-        fn with_entry(&self, f: impl FnOnce(&mut SessionEntry)) {
+        fn with_entry<R>(&self, f: impl FnOnce(&mut SessionEntry) -> R) -> R {
             let mut entries = self.registry.entries.lock().unwrap();
-            f(entries.get_mut(&self.target.scope.machine).unwrap());
+            f(entries.get_mut(&self.target.scope.machine).unwrap())
         }
     }
 
@@ -574,9 +574,14 @@ mod tests {
         drop(pending.pop());
         let next = f.start(f.target).unwrap();
         let wire = f.take_wire();
-        let sender = f.registry.command_sender(f.target.scope.machine).unwrap();
-        for _ in 0..sender.max_capacity() {
-            sender.try_send(ControlDown::default()).unwrap();
+        drop(pending.pop());
+        let filler = ReadinessTarget {
+            execution: Uuid::now_v7(),
+            ..f.target
+        };
+        let queue_capacity = f.with_entry(|entry| entry.commands.max_capacity());
+        for _ in 0..queue_capacity {
+            drop(f.start(filler).unwrap());
         }
         assert!(matches!(f.start(f.target), Err(Full)));
         assert!(f.mark_sent(&wire));
