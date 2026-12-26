@@ -3755,3 +3755,6 @@ mod wake_intent_episode;
 
 #[path = "crunch/legacy_binding.rs"]
 mod legacy_binding;
+
+#[path = "crunch/pi_upgrade.rs"]
+mod pi_upgrade;
