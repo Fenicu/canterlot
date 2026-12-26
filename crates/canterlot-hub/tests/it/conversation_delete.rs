@@ -698,6 +698,13 @@ async fn seed_everything(
     .await;
     exec(
         pool,
+        "insert into go_pi_manual_pauses(conversation_id,account,window_kind,model)
+         values($1,'go-fixture','five_hour','opencode-go/fixture-paid')",
+        &[conversation],
+    )
+    .await;
+    exec(
+        pool,
         "insert into quota_hold_epochs
            (owner_id,conversation_id,reason_key,generation)
          values($1,$2,'seed:'||$2::text,1)",

@@ -370,6 +370,31 @@ async fn publish_snapshot(
     restore: Uuid,
     account: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let started_at = at(0);
+    publish_snapshot_with_times(
+        pool,
+        owner,
+        machine,
+        connection,
+        restore,
+        account,
+        started_at,
+        started_at + ChronoDuration::seconds(6),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn publish_snapshot_with_times(
+    pool: &PgPool,
+    owner: Uuid,
+    machine: Uuid,
+    connection: Uuid,
+    restore: Uuid,
+    account: &str,
+    started_at: DateTime<Utc>,
+    received_at: DateTime<Utc>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let authenticated = AuthenticatedConnection {
         machine_id: machine,
         connection_id: connection,
@@ -385,7 +410,7 @@ async fn publish_snapshot(
                 profile_id: profile_for(account),
                 binding_revision: revision_for(account),
             },
-            at(0),
+            started_at,
         )
         .await?;
         sqlx::query(
@@ -395,7 +420,7 @@ async fn publish_snapshot(
         .bind(account)
         .execute(&mut *tx)
         .await?;
-        go_usage::request_poll_in_tx(&mut tx, owner, account, at(0)).await?;
+        go_usage::request_poll_in_tx(&mut tx, owner, account, started_at).await?;
         tx.commit().await?;
     }
     let started = {
@@ -407,9 +432,9 @@ async fn publish_snapshot(
                 account: account.to_owned(),
                 connection: authenticated,
                 restore_generation: restore,
-                reply_deadline: at(60),
+                reply_deadline: started_at + ChronoDuration::minutes(1),
             },
-            at(0),
+            started_at,
         )
         .await?
         {
@@ -425,7 +450,7 @@ async fn publish_snapshot(
         resets_at_seconds: u64::try_from(reset.timestamp()).expect("positive reset"),
         resets_at_nanos: reset.timestamp_subsec_nanos(),
     };
-    let fetched = at(2);
+    let fetched = received_at.min(started_at + ChronoDuration::seconds(2));
     let reply = GoUsagePollResult {
         account: started.request.account.clone(),
         profile_id: started.request.profile_id.to_string(),
@@ -448,8 +473,8 @@ async fn publish_snapshot(
             owner_id: owner,
             connection: authenticated,
             restore_generation: restore,
-            hub_received_at: at(6),
-            next_due_at: at(300),
+            hub_received_at: received_at,
+            next_due_at: started_at + ChronoDuration::minutes(5),
         },
         &reply,
     )
@@ -1189,6 +1214,367 @@ async fn owner_named_resume_restarts_same_profile_and_checks_capability()
         refused.json::<Value>()["error"]["code"],
         "capability_missing"
     );
+    Ok(())
+}
+
+async fn resume_with_queue_decision(
+    f: &Fixture,
+    conversation: Uuid,
+    key: &str,
+    continue_queue: bool,
+) -> testkit::TestResponse {
+    f.client
+        .send(
+            Method::POST,
+            &f.path(&format!("/{conversation}/resume")),
+            Some(key),
+            Some(json!({"continue_queue": continue_queue})),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn owner_named_pi_resume_and_continue_recovers_stopped_paid_turn()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use canterlot_hub::{
+        delivery::dispatch::{DispatchOutcome, GateInputs, dispatch_next_with_named_context},
+        limits::Window,
+        quota_identity::QuotaPair,
+        quota_store::{EpisodeKind, close_active_episode_in_tx, ensure_active_episode_in_tx},
+    };
+    use canterlot_proto::worker::v1::{
+        InputAccepted, JournalOpened, LimitReached, LimitWindow, RunEnd, RunFinished,
+        record_body::Body,
+    };
+
+    let f = fixture(&[ACC_A], &["pi"], vec![candidate("pi", MODEL_PAID, None)]).await?;
+    let created = f
+        .create(
+            "pi-resume-create",
+            create_body(
+                f.machine,
+                "pi",
+                MODEL_PAID,
+                "medium",
+                json!({"kind":"explicit","account":ACC_A}),
+            ),
+        )
+        .await;
+    assert_eq!(created.status.as_u16(), 201, "{:?}", created.body);
+    let created: Value = created.json();
+    let conversation: Uuid = created["conversation_id"]
+        .as_str()
+        .ok_or("conversation")?
+        .parse()?;
+    let old_execution: Uuid = created["execution"]["execution_id"]
+        .as_str()
+        .ok_or("execution")?
+        .parse()?;
+    let generation = created["execution"]["generation"]
+        .as_u64()
+        .ok_or("generation")?;
+    confirm_go_start(&f, old_execution).await?;
+    let first = f
+        .client
+        .send(
+            Method::POST,
+            &f.path(&format!("/{conversation}/inputs")),
+            Some("pi-first"),
+            Some(json!({"content":[{"type":"text","text":"synthetic first input"}]})),
+        )
+        .await;
+    assert_eq!(first.status.as_u16(), 201, "{:?}", first.body);
+    let command = first.json::<Value>()["command_id"]
+        .as_str()
+        .ok_or("first command")?
+        .to_owned();
+    let gate = GateInputs {
+        machine_available: true,
+        machine_reconciled: true,
+        session_capabilities: vec![
+            "pilot_v1".into(),
+            "instructions_v1".into(),
+            "go_execution_v1".into(),
+        ],
+    };
+    let dispatched = dispatch_next_with_named_context(
+        &f.pool,
+        conversation,
+        gate.clone(),
+        Some(f.named_context()),
+        Uuid::now_v7(),
+    )
+    .await?;
+    let DispatchOutcome::Dispatched { attempt, .. } = dispatched else {
+        panic!("first input must dispatch: {dispatched:?}");
+    };
+    let follow_up = f
+        .client
+        .send(
+            Method::POST,
+            &f.path(&format!("/{conversation}/inputs")),
+            Some("pi-followup"),
+            Some(json!({"content":[{"type":"text","text":"synthetic queued input"}]})),
+        )
+        .await;
+    assert_eq!(follow_up.status.as_u16(), 201, "{:?}", follow_up.body);
+    let follow_up: Uuid = follow_up.json::<Value>()["command_id"]
+        .as_str()
+        .ok_or("follow-up command")?
+        .parse()?;
+    ingest_journal(
+        &f,
+        JournalKind::Sj,
+        vec![
+            Body::JournalOpened(JournalOpened {
+                execution_id: old_execution.to_string(),
+                generation,
+                supervisor_protocol_version: 1,
+            }),
+            Body::InputAccepted(InputAccepted {
+                command_id: command.clone(),
+                dispatch_attempt: u32::try_from(attempt)?,
+                machine_time_ms: 100,
+                fork_cut: None,
+            }),
+            Body::LimitReached(LimitReached {
+                execution_id: old_execution.to_string(),
+                provider: "pi".into(),
+                window: LimitWindow::FiveHour as i32,
+                resets_at_ms: 0,
+                input_command_id: command.clone(),
+                account: "owner".into(),
+                model: String::new(),
+            }),
+            Body::RunFinished(RunFinished {
+                execution_id: old_execution.to_string(),
+                input_command_id: command,
+                machine_time_ms: 1200,
+                duration_ms: 1000,
+                end: RunEnd::Failed as i32,
+                error_category: "rate_limit".into(),
+                ..Default::default()
+            }),
+        ],
+    )
+    .await?;
+    let stop = f
+        .client
+        .send(
+            Method::POST,
+            &f.path(&format!("/{conversation}/stop")),
+            Some("pi-stop"),
+            Some(json!({"force": false})),
+        )
+        .await;
+    assert_eq!(stop.status.as_u16(), 200, "{:?}", stop.body);
+    ingest_execution_states(
+        &f,
+        old_execution,
+        &[("stopping", ""), ("stopped", "user_stop")],
+    )
+    .await?;
+
+    let footprint = "select q.pause_reasons,
+            (select count(*) from go_pi_manual_pauses where conversation_id=$1),
+            (select count(*) from executions where conversation_id=$1),
+            (select count(*) from events where conversation_id=$1),
+            (select count(*) from scheduled_jobs where conversation_id=$1 and kind='wake')
+         from queue_state q where q.conversation_id=$1";
+    type Footprint = (Value, i64, i64, i64, i64);
+    let baseline: Footprint = sqlx::query_as(footprint)
+        .bind(conversation)
+        .fetch_one(&f.pool)
+        .await?;
+    assert!(baseline.0.as_array().is_some_and(|pauses| {
+        pauses.iter().any(|pause| pause["reason"] == "user_stop")
+            && pauses
+                .iter()
+                .any(|pause| pause["reason"] == "limit_reached" && pause["resets_at"].is_null())
+    }));
+    assert_eq!((baseline.1, baseline.2, baseline.4), (1, 1, 0));
+    let no_proof =
+        resume_with_queue_decision(&f, conversation, "pi-resume-after-proof", true).await;
+    assert_eq!(no_proof.status.as_u16(), 409, "{:?}", no_proof.body);
+    assert_eq!(
+        sqlx::query_as::<_, Footprint>(footprint)
+            .bind(conversation)
+            .fetch_one(&f.pool)
+            .await?,
+        baseline
+    );
+    let proof_at = Utc::now();
+    publish_snapshot_with_times(
+        &f.pool,
+        f.owner,
+        f.machine,
+        f.connection,
+        f.restore,
+        ACC_A,
+        proof_at,
+        proof_at,
+    )
+    .await?;
+    let pending_refusals: i64 = sqlx::query_scalar(
+        "select count(*) from go_pi_manual_refusals where owner_id=$1 and account=$2",
+    )
+    .bind(f.owner)
+    .bind(ACC_A)
+    .fetch_one(&f.pool)
+    .await?;
+    assert_eq!(
+        pending_refusals, 0,
+        "the current named reading resolves the pair restriction"
+    );
+    assert_eq!(
+        sqlx::query_as::<_, Footprint>(footprint)
+            .bind(conversation)
+            .fetch_one(&f.pool)
+            .await?,
+        baseline
+    );
+    let without_continue =
+        resume_with_queue_decision(&f, conversation, "pi-resume-keep-paused", false).await;
+    assert_eq!(
+        without_continue.status.as_u16(),
+        409,
+        "{:?}",
+        without_continue.body
+    );
+    assert_eq!(
+        sqlx::query_as::<_, Footprint>(footprint)
+            .bind(conversation)
+            .fetch_one(&f.pool)
+            .await?,
+        baseline
+    );
+
+    let sibling = testkit::seed_conversation(&f.pool, f.owner, f.machine).await;
+    let sibling_pause = json!([{"reason":"limit_reached","provider":"opencode","account":ACC_A,"window":"five_hour"}]);
+    sqlx::query("update queue_state set pause_reasons=$2 where conversation_id=$1")
+        .bind(sibling)
+        .bind(&sibling_pause)
+        .execute(&f.pool)
+        .await?;
+    let sibling_denies =
+        resume_with_queue_decision(&f, conversation, "pi-resume-after-proof", true).await;
+    assert_eq!(
+        sibling_denies.status.as_u16(),
+        409,
+        "{:?}",
+        sibling_denies.body
+    );
+    assert_eq!(
+        sqlx::query_as::<_, Footprint>(footprint)
+            .bind(conversation)
+            .fetch_one(&f.pool)
+            .await?,
+        baseline
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, Value>(
+            "select pause_reasons from queue_state where conversation_id=$1"
+        )
+        .bind(sibling)
+        .fetch_one(&f.pool)
+        .await?,
+        sibling_pause
+    );
+    sqlx::query("update queue_state set pause_reasons='[]'::jsonb where conversation_id=$1")
+        .bind(sibling)
+        .execute(&f.pool)
+        .await?;
+
+    let pair = QuotaPair::new("opencode", ACC_A)?;
+    let mut tx = canterlot_hub::db::begin(&f.pool).await?;
+    go_usage::lock_poll_pair_in_tx(&mut tx, f.owner, ACC_A).await?;
+    let timed = ensure_active_episode_in_tx(
+        &mut tx,
+        f.owner,
+        &pair,
+        EpisodeKind::Quota,
+        Window::Weekly,
+        Some(Utc::now() + ChronoDuration::days(1)),
+        Utc::now(),
+    )
+    .await?;
+    tx.commit().await?;
+    let timed_denies =
+        resume_with_queue_decision(&f, conversation, "pi-resume-after-proof", true).await;
+    assert_eq!(timed_denies.status.as_u16(), 409, "{:?}", timed_denies.body);
+    assert_eq!(
+        sqlx::query_as::<_, Footprint>(footprint)
+            .bind(conversation)
+            .fetch_one(&f.pool)
+            .await?,
+        baseline
+    );
+    let mut tx = canterlot_hub::db::begin(&f.pool).await?;
+    go_usage::lock_poll_pair_in_tx(&mut tx, f.owner, ACC_A).await?;
+    assert!(
+        canterlot_hub::quota_store::episode_in_tx(&mut tx, f.owner, timed.id)
+            .await?
+            .unwrap()
+            .active
+    );
+    assert!(
+        close_active_episode_in_tx(
+            &mut tx,
+            f.owner,
+            &pair,
+            EpisodeKind::Quota,
+            Window::Weekly,
+            Utc::now(),
+        )
+        .await?
+    );
+    tx.commit().await?;
+
+    let resumed = resume_with_queue_decision(&f, conversation, "pi-resume-after-proof", true).await;
+    assert_eq!(
+        resumed.status.as_u16(),
+        201,
+        "Resume and Continue must admit the recovered Pi chat: {:?}",
+        String::from_utf8_lossy(&resumed.body)
+    );
+    let started: Value = resumed.json();
+    let execution: Uuid = started["execution_id"]
+        .as_str()
+        .ok_or("resumed execution")?
+        .parse()?;
+    assert_ne!(execution, old_execution);
+    let replay = resume_with_queue_decision(&f, conversation, "pi-resume-after-proof", true).await;
+    assert_eq!(replay.status.as_u16(), 201);
+    assert_eq!(replay.json::<Value>(), started);
+    let after: Footprint = sqlx::query_as(footprint)
+        .bind(conversation)
+        .fetch_one(&f.pool)
+        .await?;
+    assert_eq!((after.0, after.1, after.2, after.4), (json!([]), 0, 2, 0));
+    let ordered: bool = sqlx::query_scalar(
+        "select q.scope_seq < e.scope_seq from events q join events e using(conversation_id)
+          where q.conversation_id=$1 and q.kind='queue_resumed'
+            and e.kind='execution_state_changed' and e.execution_id=$2 and e.payload->>'state'='created'",
+    )
+    .bind(conversation).bind(execution).fetch_one(&f.pool).await?;
+    assert!(
+        ordered,
+        "Continue and start must be published in their mutation order"
+    );
+    confirm_go_start(&f, execution).await?;
+    let paid = dispatch_next_with_named_context(
+        &f.pool,
+        conversation,
+        gate,
+        Some(f.named_context()),
+        Uuid::now_v7(),
+    )
+    .await?;
+    assert!(matches!(
+        paid,
+        DispatchOutcome::Dispatched { command_id, execution_id, .. }
+            if command_id == follow_up && execution_id == execution
+    ));
     Ok(())
 }
 

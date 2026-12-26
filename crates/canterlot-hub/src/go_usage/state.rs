@@ -1726,19 +1726,6 @@ async fn publish_snapshot_in_tx(
     let named =
         crate::quota_lifecycle::is_named_pair_in_tx(&mut *conn, owner_id, PROVIDER, account)
             .await?;
-    if named {
-        crate::limits::project_published_poll_in_tx(
-            &mut *conn,
-            owner_id,
-            account,
-            snapshot,
-            limits,
-            received_at,
-            correlation_id,
-        )
-        .await?;
-    }
-
     let result = sqlx::query(
         "update go_usage_poll_state
             set outstanding_attempt=null, attempt_machine_id=null, attempt_profile_id=null,
@@ -1767,6 +1754,23 @@ async fn publish_snapshot_in_tx(
         return Err(invalid("poll attempt changed during publication"));
     }
     if named {
+        crate::quota_lifecycle::resolve_manual_pi_refusals_in_tx(
+            &mut *conn,
+            snapshot,
+            received_at,
+            crate::quota_lifecycle::snapshot_max_age(limits),
+        )
+        .await?;
+        crate::limits::project_published_poll_in_tx(
+            &mut *conn,
+            owner_id,
+            account,
+            snapshot,
+            limits,
+            received_at,
+            correlation_id,
+        )
+        .await?;
         crate::limits::emit_pair_invalidated(&mut *conn, owner_id, account, correlation_id).await?;
     }
     Ok(())

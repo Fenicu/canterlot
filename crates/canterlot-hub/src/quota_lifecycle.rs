@@ -1455,6 +1455,202 @@ pub async fn record_episode_refusal_in_tx(
     Ok(())
 }
 
+/// Граница попыток фиксируется под замком пары независимо от текущего
+/// эпизода окна. Ошибка без срока может прийти до или после обычного отказа.
+pub(crate) async fn record_manual_pi_refusal_in_tx(
+    conn: &mut PgConnection,
+    episode_id: Uuid,
+    command_id: Uuid,
+    new_episode: bool,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "insert into go_pi_manual_refusals
+           (owner_id, account, window_kind, activation_epoch, confirmation_id,
+            restore_generation, machine_id, profile_id, refused_at, attempt_floor, manual_episode_id)
+         select e.owner_id, e.account, e.window_kind, l.activation_epoch, l.confirmation_id,
+                i.restore_generation, b.machine_id, b.profile_id, e.last_refusal_at, p.latest_attempt,
+                case when $3 then e.id end
+           from quota_episodes e
+           join quota_pair_lifecycle l on l.owner_id=e.owner_id
+                and l.provider=e.subscription and l.account=e.account
+           join go_usage_poll_state p on p.owner_id=e.owner_id
+                and p.provider=e.subscription and p.account=e.account
+           join installation i on i.owner_id=e.owner_id
+           join quota_turn_assignments t on t.turn_id=$2 and t.owner_id=e.owner_id
+                and t.subscription=e.subscription and t.account=e.account
+           join go_command_bindings b on b.command_id=t.turn_id and b.account=t.account
+          where e.id=$1 and e.subscription='opencode' and e.kind='quota' and e.state='active'
+            and t.harness='pi' and t.billing='paid' and t.registered_at >= l.activation_established_at
+            and b.harness='pi' and b.kind='go_input' and b.pricing='paid'
+            and l.mode='named' and l.activation_epoch is not null and l.confirmation_id is not null
+         on conflict (owner_id, account, window_kind, activation_epoch, confirmation_id,
+                      restore_generation, machine_id, profile_id) do update
+           set refused_at=greatest(go_pi_manual_refusals.refused_at, excluded.refused_at),
+               attempt_floor=greatest(go_pi_manual_refusals.attempt_floor, excluded.attempt_floor),
+               manual_episode_id=coalesce(excluded.manual_episode_id, go_pi_manual_refusals.manual_episode_id)",
+    )
+    .bind(episode_id)
+    .bind(command_id)
+    .bind(new_episode)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Обычный отказ, попавший в тот же эпизод, больше нельзя снять по правилу Pi.
+/// Граница независимого отказа Pi продолжает действовать.
+pub(crate) async fn detach_manual_pi_episode_in_tx(
+    conn: &mut PgConnection,
+    episode_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "update go_pi_manual_refusals set manual_episode_id=null where manual_episode_id=$1",
+    )
+    .bind(episode_id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Под замком пары новый авторитетный замер подтверждает только отказы своего
+/// профиля и поколения активации. Паузы разговоров и эпизоды со сроком здесь
+/// не меняются. Текущую ревизию проверяет происхождение снимка, а не старый ввод.
+pub(crate) async fn resolve_manual_pi_refusals_in_tx(
+    conn: &mut PgConnection,
+    snapshot: &go_usage::PublishedSnapshot,
+    now: DateTime<Utc>,
+    max_age: StdDuration,
+) -> Result<(), sqlx::Error> {
+    let owner_id = snapshot.owner_id;
+    let account = &snapshot.pair.account;
+    let attempt = i64::try_from(snapshot.attempt)
+        .map_err(|_| sqlx::Error::Protocol("invalid snapshot attempt".into()))?;
+    let matching: Vec<Uuid> = sqlx::query_scalar(
+        "select m.id from go_pi_manual_refusals m
+           join quota_pair_lifecycle l on l.owner_id=m.owner_id and l.provider='opencode'
+                and l.account=m.account and l.activation_epoch=m.activation_epoch
+                and l.confirmation_id=m.confirmation_id
+          where m.owner_id=$1 and m.account=$2 and m.machine_id=$3 and m.profile_id=$4
+            and m.restore_generation=$5 and m.attempt_floor < $6 and m.refused_at < $7",
+    )
+    .bind(owner_id)
+    .bind(account)
+    .bind(snapshot.machine_id)
+    .bind(snapshot.profile_id)
+    .bind(snapshot.restore_generation)
+    .bind(attempt)
+    .bind(snapshot.hub_started_at)
+    .fetch_all(&mut *conn)
+    .await?;
+    if matching.is_empty() {
+        return Ok(());
+    }
+    let Ok(current) =
+        current_go_snapshot_in_tx(&mut *conn, owner_id, account, now, max_age).await?
+    else {
+        return Ok(());
+    };
+    if current.snapshot.attempt != snapshot.attempt
+        || !go_usage::has_current_named_provenance_in_tx(
+            &mut *conn,
+            owner_id,
+            account,
+            snapshot.attempt,
+        )
+        .await?
+    {
+        return Ok(());
+    }
+    sqlx::query(
+        "with recovered as (
+           delete from go_pi_manual_refusals where id=any($1) returning manual_episode_id
+         )
+         update quota_episodes set state='closed', closed_at=$2
+          where id in (select manual_episode_id from recovered)
+            and state='active' and kind='quota' and resets_at is null",
+    )
+    .bind(&matching)
+    .bind(now)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn record_manual_pi_pause_in_tx(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+    account: &str,
+    window: Window,
+    model: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "insert into go_pi_manual_pauses(conversation_id, account, window_kind, model)
+         values($1,$2,$3,$4) on conflict do nothing",
+    )
+    .bind(conversation_id)
+    .bind(account)
+    .bind(window.as_str())
+    .bind(model)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn clear_manual_pi_pauses_in_tx(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("delete from go_pi_manual_pauses where conversation_id=$1")
+        .bind(conversation_id)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+fn manual_pi_pause_key(pause: &crate::model::PauseReason) -> Option<(&str, &str, &str)> {
+    match pause {
+        crate::model::PauseReason::LimitReached {
+            provider: Some(provider),
+            account,
+            window: Some(window),
+            resets_at: None,
+            unmetered: false,
+            model: Some(model),
+        } if provider == GO_SUBSCRIPTION => Some((account, window, model)),
+        _ => None,
+    }
+}
+
+pub(crate) async fn manual_pi_pause_keys_in_tx(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+    pauses: &[crate::model::PauseReason],
+) -> Result<Vec<(String, String, String)>, sqlx::Error> {
+    if !pauses
+        .iter()
+        .any(|pause| manual_pi_pause_key(pause).is_some())
+    {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
+        "select account, window_kind, model from go_pi_manual_pauses where conversation_id=$1",
+    )
+    .bind(conversation_id)
+    .fetch_all(conn)
+    .await
+}
+
+pub(crate) fn is_manual_pi_pause(
+    pause: &crate::model::PauseReason,
+    keys: &[(String, String, String)],
+) -> bool {
+    manual_pi_pause_key(pause).is_some_and(|(account, window, model)| {
+        keys.iter().any(|(tag_account, tag_window, tag_model)| {
+            tag_account == account && tag_window == window && tag_model == model
+        })
+    })
+}
+
 /// Проверка сброса удержания именованной пары Go. Реального отказа мало: нужен
 /// прямой опрос, начатый хабом после отказа и не раньше старого срока сброса,
 /// с тремя окнами `ok` ниже предела, новым сроком целевого окна и без более
@@ -1523,9 +1719,9 @@ fn window_from_db(value: &str) -> Option<Window> {
 }
 
 /// Есть ли у именованной платной пары действующий отказ/удержание, который ещё
-/// не доказан успешным снимком текущего источника. Неизвестный срок и
-/// неоднозначное свидетельство не снимают запрет; действующее удержание очереди
-/// тоже остаётся жёстким до реального снятия.
+/// не доказан успешным снимком текущего источника. Для эпизода Pi без срока
+/// нужно доказанное происхождение замера после отказа. Удержания и паузы
+/// очереди сохраняют запрет до их снятия.
 pub(crate) async fn paid_hard_hold_active_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
@@ -1536,6 +1732,17 @@ pub(crate) async fn paid_hard_hold_active_in_tx(
         return Err(sqlx::Error::InvalidArgument(
             "invalid paid hold pair".into(),
         ));
+    }
+    if pair.subscription == GO_SUBSCRIPTION
+        && sqlx::query_scalar::<_, bool>(
+            "select exists(select 1 from go_pi_manual_refusals where owner_id=$1 and account=$2)",
+        )
+        .bind(owner_id)
+        .bind(&pair.account)
+        .fetch_one(&mut *conn)
+        .await?
+    {
+        return Ok(true);
     }
     type EpisodeRow = (
         String,
