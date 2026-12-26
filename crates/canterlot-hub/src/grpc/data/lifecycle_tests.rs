@@ -32,6 +32,8 @@ struct CursorBarrier {
 }
 
 struct Fixture {
+    #[cfg(feature = "fault-injection")]
+    faults: crate::fault_injection::Faults,
     registry: Registry,
     installation: installation::Installation,
     machine: machines::NewMachine,
@@ -89,6 +91,8 @@ impl Fixture {
         let registry = Registry::new(timers.clone());
         let control = HubGrpc::new(pool, registry.clone(), installation, timers.clone())
             .with_test_go_native_execution(native_execution);
+        #[cfg(feature = "fault-injection")]
+        let faults = control.faults.clone();
         let data = HubGrpc::new(rpc_pool, registry.clone(), installation, timers)
             .with_test_go_native_execution(native_execution);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -108,6 +112,8 @@ impl Fixture {
             .await
             .unwrap();
         Self {
+            #[cfg(feature = "fault-injection")]
+            faults,
             registry,
             installation,
             machine,
@@ -167,6 +173,23 @@ impl Fixture {
         request
     }
 
+    async fn begin_control(
+        &self,
+        hello: &wire::Hello,
+    ) -> (mpsc::Sender<wire::ControlUp>, Streaming<ControlDown>) {
+        let (tx, rx) = mpsc::channel(1);
+        tx.try_send(wire::ControlUp {
+            msg: Some(wire::control_up::Msg::Hello(hello.clone())),
+        })
+        .unwrap();
+        let stream = WorkerControlClient::new(self.channel.clone())
+            .control(self.auth(ReceiverStream::new(rx)))
+            .await
+            .unwrap()
+            .into_inner();
+        (tx, stream)
+    }
+
     async fn control(
         &self,
         hello: &wire::Hello,
@@ -175,16 +198,7 @@ impl Fixture {
         Streaming<ControlDown>,
         wire::Accepted,
     ) {
-        let (tx, rx) = mpsc::channel(1);
-        tx.try_send(wire::ControlUp {
-            msg: Some(wire::control_up::Msg::Hello(hello.clone())),
-        })
-        .unwrap();
-        let mut stream = WorkerControlClient::new(self.channel.clone())
-            .control(self.auth(ReceiverStream::new(rx)))
-            .await
-            .unwrap()
-            .into_inner();
+        let (tx, mut stream) = self.begin_control(hello).await;
         let Some(control_down::Msg::HelloReply(wire::HelloReply {
             result: Some(wire::hello_reply::Result::Accepted(accepted)),
         })) = stream.message().await.unwrap().unwrap().msg
@@ -769,5 +783,58 @@ async fn control_only_truncation_records_lost_cj_and_resumable_sj() {
             report: Some((1, 1)),
             stop: None,
         }
+    );
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn superseded_control_cannot_overwrite_replacement_truncation() {
+    use crate::fault_injection::Point;
+
+    let pool = crate::testkit::db().await;
+    let fx = Fixture::start(pool.clone(), None, false).await;
+    let mut initial = legacy_truncation_hello(&fx);
+    initial.truncated.clear();
+    let (tx, mut stream, _) = fx.control(&initial).await;
+    advance_cj(&tx, &mut stream, &initial.cj_journal_id).await;
+
+    let mut old = initial.clone();
+    old.connection_id = Uuid::now_v7().to_string();
+    old.truncated.push(wire::JournalTruncation {
+        journal_id: old.cj_journal_id.clone(),
+        last_intact_seq: 1,
+    });
+    let pause = fx.faults.pause_next(Point::BeforeControlTruncationWrite);
+    fx.registry.expire_control_for_tests(fx.machine.machine_id);
+    let (_old_tx, mut old_stream) = fx.begin_control(&old).await;
+    let resume = pause.await.unwrap();
+    assert_eq!(
+        journal_loss(&pool, &old.cj_journal_id).await,
+        JournalLoss {
+            report: None,
+            stop: None
+        },
+    );
+
+    let mut replacement = old.clone();
+    replacement.connection_id = Uuid::now_v7().to_string();
+    replacement.truncated[0].last_intact_seq = 0;
+    fx.registry.expire_control_for_tests(fx.machine.machine_id);
+    let (_replacement_tx, _replacement_stream, accepted) = fx.control(&replacement).await;
+    assert_eq!(accepted.committed[0].committed_seq, 1);
+    assert_eq!(accepted.capabilities, vec![CAPABILITY_JOURNAL_SEAL_V1]);
+    assert!(accepted.data_incarnation.is_none());
+    let expected = JournalLoss {
+        report: Some((0, 1)),
+        stop: Some(("cj".into(), 2, crate::ingest::STORAGE_LOST_DATA.into())),
+    };
+    assert_eq!(journal_loss(&pool, &old.cj_journal_id).await, expected);
+
+    resume.send(()).unwrap();
+    assert!(old_stream.message().await.unwrap().is_none());
+    assert_eq!(
+        journal_loss(&pool, &old.cj_journal_id).await,
+        expected,
+        "superseded Control changed the replacement's committed loss interval",
     );
 }

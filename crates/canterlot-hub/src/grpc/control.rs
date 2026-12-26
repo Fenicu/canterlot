@@ -668,6 +668,8 @@ impl WorkerControl for HubGrpc {
             // Старый воркер копирует эту точку в Data и повторяет её при
             // переподключении. Её учитывает только управляющий поток.
             if !hello.truncated.is_empty() {
+                #[cfg(feature = "fault-injection")]
+                state.faults.pause(crate::fault_injection::Point::BeforeControlTruncationWrite).await;
                 crate::ingest::note_truncated_journals(&state.pool, machine_id, &hello, &accepted.committed)
                     .await
                     .map_err(|error| Status::internal(error.to_string()))?;
