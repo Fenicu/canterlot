@@ -3753,6 +3753,8 @@ impl Drop for DataLease {
 
 #[cfg(test)]
 mod tests {
+    mod report_replacement;
+
     use super::*;
 
     #[tokio::test]
