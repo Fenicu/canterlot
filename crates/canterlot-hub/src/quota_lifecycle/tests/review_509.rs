@@ -435,6 +435,13 @@ async fn named_reclaimed_wake_keeps_charge_when_accepted_after_interrupt() -> Te
     let accepted = wake_state(&pool, wake.input_id).await?;
     assert_eq!(accepted.input_state, "accepted");
     assert_eq!(accepted.turn_state, "active");
+    let no_transmit: i32 =
+        sqlx::query_scalar("select quota_wake_no_transmit_through from inputs where id=$1")
+            .bind(wake.input_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(no_transmit, 0);
+
     assert_eq!(workload(&pool, &wake).await?, before);
     assert!(claim_control(&pool, withdraw_id).await?.is_none());
     Ok(())

@@ -88,6 +88,7 @@ async fn held_local_block_then_control(pool: PgPool, stop_execution: bool) {
     let at = wake.due + TimeDelta::seconds(1);
     reserve(&f, 960, at, at + TimeDelta::days(2)).await;
     block_before_claim(&f, &input, 1).await;
+    assert_eq!(proof(&f, &input).await, (1, 1));
     let owner = f.input("independent-queued-input").await;
     assert_eq!(queued_ids(&f).await, vec![input.id, owner.input_id]);
 
@@ -156,7 +157,7 @@ async fn withdrawn_then_locally_blocked_wake_does_not_strand_third_attempt() {
         if attempt == 2 {
             reserve(&f, 960, at + TimeDelta::seconds(4), next_reset).await;
             block_before_claim(&f, &input, 2).await;
-            assert_eq!(proof(&f, &input).await.0, 0);
+            assert_eq!(proof(&f, &input).await, (0, 2));
             reserve(
                 &f,
                 100,
