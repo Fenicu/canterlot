@@ -2191,7 +2191,8 @@ impl Registry {
         };
         let binding = match &command.kind {
             Some(command::Kind::GoNativeStart(value)) => value.binding.as_ref(),
-            Some(command::Kind::GoNativeInput(value)) => value.binding.as_ref(),
+            // Для ввода требуется отдельный конверт с одноразовым предложением.
+            Some(command::Kind::GoNativeInput(_)) => return Err(InvalidFrame),
             Some(command::Kind::GoNativeSteer(value)) => value.binding.as_ref(),
             Some(command::Kind::GoNativeCompact(value)) => value.binding.as_ref(),
             _ => None,

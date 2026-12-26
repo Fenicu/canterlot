@@ -2,6 +2,7 @@ use std::{future::Future, net::SocketAddr, pin::Pin, sync::Arc};
 
 use canterlot_proto::{
     enroll::v1::worker_enroll_server::WorkerEnrollServer,
+    go_native_input_readiness::CAPABILITY_GO_NATIVE_INPUT_READY_V1,
     limits::MAX_MESSAGE_BYTES,
     worker::v1::{
         worker_control_server::WorkerControlServer, worker_data_server::WorkerDataServer, *,
@@ -1052,6 +1053,14 @@ impl HubGrpc {
             })
             .map(|capability| (*capability).to_owned())
             .collect();
+        if go_native_execution::offers_data_incarnation(&capabilities)
+            && hello
+                .optional_capabilities
+                .iter()
+                .any(|capability| capability == CAPABILITY_GO_NATIVE_INPUT_READY_V1)
+        {
+            capabilities.push(CAPABILITY_GO_NATIVE_INPUT_READY_V1.to_owned());
+        }
         if !capabilities
             .iter()
             .any(|capability| capability == crate::session::CAPABILITY_GO_DECLARATIONS_V1)
