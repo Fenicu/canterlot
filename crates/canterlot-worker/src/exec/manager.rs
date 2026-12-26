@@ -5454,6 +5454,7 @@ pub fn multiple_choice_root(start: &StartExecution) -> bool {
 
 #[cfg(test)]
 mod tests {
+    mod native_input_control;
     mod native_stop_relink;
 
     use super::*;
