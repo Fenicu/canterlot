@@ -606,6 +606,26 @@ async fn sj_ingest_cost_does_not_grow_with_block_size() -> TestResult {
     Ok(())
 }
 
+async fn restrict_block_reads(conn: &mut sqlx::PgConnection) -> TestResult {
+    // Идентификатор роли состоит только из префикса и hex UUID.
+    let role = format!("block_reader_{}", Uuid::now_v7().simple());
+    for query in [
+        format!("create role {role}"),
+        format!("grant usage on schema public to {role}"),
+        format!("grant all on all tables in schema public to {role}"),
+        format!("revoke select on blocks from {role}"),
+        format!(
+            "grant select (block_id, execution_id, conversation_id, kind, rev, state, checksum, revision_gap, line_count) on blocks to {role}"
+        ),
+        format!("set local role {role}"),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(query))
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn delta_and_incomplete_need_no_content_select_privilege() -> TestResult {
     let pool = canterlot_hub::testkit::db().await;
@@ -620,22 +640,7 @@ async fn delta_and_incomplete_need_no_content_select_privilege() -> TestResult {
         .await?;
     assert!(stored.is_empty());
     let mut tx = pool.begin().await?;
-    // Идентификатор роли состоит только из префикса и hex UUID.
-    let role = format!("block_reader_{}", Uuid::now_v7().simple());
-    for query in [
-        format!("create role {role}"),
-        format!("grant usage on schema public to {role}"),
-        format!("grant all on all tables in schema public to {role}"),
-        format!("revoke select on blocks from {role}"),
-        format!(
-            "grant select (block_id, execution_id, conversation_id, kind, rev, state, checksum, revision_gap, line_count) on blocks to {role}"
-        ),
-        format!("set local role {role}"),
-    ] {
-        sqlx::query(sqlx::AssertSqlSafe(query))
-            .execute(&mut *tx)
-            .await?;
-    }
+    restrict_block_reads(&mut tx).await?;
     let execution = ExecutionRef {
         execution_id: run.execution.execution_id,
         conversation_id: run.seed.conversation_id,
@@ -676,6 +681,115 @@ async fn delta_and_incomplete_need_no_content_select_privilege() -> TestResult {
     tx.rollback().await?;
     let mut conn = pool.acquire().await?;
     assert!(blocks::read_text(&mut conn, id).await? == "first");
+    Ok(())
+}
+
+#[tokio::test]
+async fn journal_close_needs_no_content_or_summary_select_privilege() -> TestResult {
+    let pool = canterlot_hub::testkit::db().await;
+    use canterlot_hub::blocks::{self, ExecutionRef};
+    let mut run = Run::new(&pool).await;
+    let text = Uuid::now_v7();
+    let error = Uuid::now_v7();
+    let diagnosis = "codex:v1:badRequest";
+    run.send(vec![
+        run.opened(),
+        start(text),
+        delta(text, 1, "prefix".into()),
+        Body::BlockStarted(BlockStarted {
+            block_id: error.to_string(),
+            kind: "error".into(),
+            summary: diagnosis.into(),
+            ..Default::default()
+        }),
+        delta(error, 1, "failure".into()),
+    ])
+    .await;
+    let execution = ExecutionRef {
+        execution_id: run.execution.execution_id,
+        conversation_id: run.seed.conversation_id,
+        machine_id: run.seed.machine_id,
+    };
+    let closed = JournalClosed {
+        execution_id: execution.execution_id.to_string(),
+        generation: run.execution.generation as u64,
+        reason: "interrupted".into(),
+    };
+    let mut tx = pool.begin().await?;
+    restrict_block_reads(&mut tx).await?;
+    let count = blocks::close_journal(&mut tx, &execution, &closed, Uuid::now_v7()).await?;
+    assert_eq!(count, 2);
+    sqlx::query("reset role").execute(&mut *tx).await?;
+    for (id, content, summary) in [(text, "prefix", None), (error, "failure", Some(diagnosis))] {
+        let row: (String, Option<String>) = sqlx::query_as(
+            "select content, summary from blocks b
+             where block_id=$1 and state='incomplete' and incomplete_reason='interrupted' and rev=1
+               and not exists (select 1 from block_chunks c where c.block_id=b.block_id)",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+        assert_eq!(row.0, content);
+        assert_eq!(row.1.as_deref(), summary);
+    }
+    tx.rollback().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn error_final_checks_the_initial_diagnosis_before_storage_and_broadcast() -> TestResult {
+    let pool = canterlot_hub::testkit::db().await;
+    let mut run = Run::new(&pool).await;
+    run.send(vec![run.opened()]).await;
+    let valid = "codex:v1:httpConnectionFailed";
+    let other = "codex:v1:other";
+    let malformed = "codex:v1:CANARY";
+    for (initial, summary, expected) in [
+        (valid, valid, valid),
+        (valid, "codex:v1:badRequest", other),
+        (valid, "", other),
+        (valid, malformed, other),
+        (malformed, valid, other),
+        ("legacy", "updated", "updated"),
+    ] {
+        let id = Uuid::now_v7();
+        let finish = |summary: &str| {
+            Body::BlockFinal(BlockFinal {
+                block_id: id.to_string(),
+                rev: 1,
+                text: "failure".into(),
+                checksum: canterlot_hub::blocks::checksum("failure"),
+                summary: summary.into(),
+                ..Default::default()
+            })
+        };
+        run.send(vec![
+            Body::BlockStarted(BlockStarted {
+                block_id: id.to_string(),
+                kind: "error".into(),
+                summary: initial.into(),
+                ..Default::default()
+            }),
+            finish(summary),
+            finish(malformed),
+        ])
+        .await;
+        let stored: String =
+            sqlx::query_scalar("select summary from blocks where block_id=$1 and state='final'")
+                .bind(id)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(stored, expected);
+        let events: Vec<Value> = sqlx::query_scalar(
+            "select payload from events where payload->>'block_id'=$1 order by scope_seq",
+        )
+        .bind(id.to_string())
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1]["summary"], expected);
+        assert!(events.iter().all(|e| !e.to_string().contains("CANARY")));
+    }
     Ok(())
 }
 
