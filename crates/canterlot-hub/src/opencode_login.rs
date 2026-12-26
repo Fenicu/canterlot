@@ -891,10 +891,11 @@ fn candidates_sql() -> &'static str {
               r.outcome,e.model_requested,i.input_seq,e.id execution_id,
               row_number() over (partition by c.id order by r.started_at desc) rn
          from conversations c
+         join queue_state q on q.conversation_id=c.id
          join runs r on r.conversation_id=c.id
          join executions e on e.id=r.execution_id
          join inputs i on i.command_id=r.input_command_id and i.conversation_id=c.id
-        where c.machine_id=$1 and c.harness=$2
+        where c.machine_id=$1 and c.harness=$2 and not q.journal_fatal_pause
           and c.trashed_at is null and c.archived_at is null and c.accepted_at is null
           and c.side_of is null
      )

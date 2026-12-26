@@ -749,20 +749,8 @@ pub(crate) async fn on_compaction_done_in_tx(
     if !changed {
         return Ok(());
     }
-    // Отказ записи журнала ставит самостоятельную паузу с тем же видимым названием.
-    // Причина хранится в команде остановки: она переживает следующие записи журнала.
-    if overflow_cleared
-        && !sqlx::query_scalar::<_, bool>(
-            r#"select exists(select 1 from commands
-             where conversation_id = $1 and execution_id = $2 and execution_generation = $3
-               and kind = 'stop_execution' and payload @> '{"journal_record_rejected":true}')"#,
-        )
-        .bind(run.conversation_id)
-        .bind(run.execution_id)
-        .bind(generation)
-        .fetch_one(&mut *conn)
-        .await?
-    {
+    if overflow_cleared && !queue.journal_fatal_pause {
+        // Общую ошибку переполнения можно снять, пока она не нужна из-за отказа журнала.
         queue
             .pause_reasons
             .0
@@ -882,14 +870,7 @@ async fn stop_locked_in_tx(
     queue.save(&mut *conn, &slot, None, correlation_id).await?;
     let live = executions::live(&mut *conn, conversation_id).await?;
     let outcome = if let Some((execution_id, generation, _)) = live {
-        enqueue_stop(
-            &mut *conn,
-            conversation_id,
-            execution_id,
-            generation,
-            StopCause::Owner { force },
-        )
-        .await?
+        enqueue_stop(&mut *conn, conversation_id, execution_id, generation, force).await?
     } else {
         StopExecutionOutcome::NothingToStop
     };
@@ -1148,23 +1129,13 @@ async fn record<T: Serialize>(
     }
 }
 
-enum StopCause {
-    Owner { force: bool },
-    RefusedJournalRecord,
-}
-
 async fn enqueue_stop(
     conn: &mut PgConnection,
     conversation_id: Uuid,
     execution_id: Uuid,
     generation: i64,
-    cause: StopCause,
+    force: bool,
 ) -> Result<StopExecutionOutcome, sqlx::Error> {
-    let force = match cause {
-        StopCause::Owner { force } => force,
-        StopCause::RefusedJournalRecord => true,
-    };
-    let journal_record_rejected = matches!(cause, StopCause::RefusedJournalRecord);
     let existing: Option<Uuid> = sqlx::query_scalar(
         "select id from commands where conversation_id = $1 and kind = 'stop_execution'
              and execution_id = $2 and execution_generation = $3 and delivery_state <> 'completed'
@@ -1177,20 +1148,7 @@ async fn enqueue_stop(
     .fetch_optional(&mut *conn)
     .await?;
     if let Some(command_id) = existing {
-        if journal_record_rejected {
-            sqlx::query(
-                r#"update commands set payload = payload || '{"journal_record_rejected":true}'
-                   where id = $1 and not (payload @> '{"journal_record_rejected":true}')"#,
-            )
-            .bind(command_id)
-            .execute(&mut *conn)
-            .await?;
-        }
         return Ok(StopExecutionOutcome::AlreadyRequested { command_id });
-    }
-    let mut payload = json!({"force": force});
-    if journal_record_rejected {
-        payload["journal_record_rejected"] = json!(true);
     }
     let command_id = Uuid::now_v7();
     let machine_id: Uuid = sqlx::query_scalar(
@@ -1203,7 +1161,7 @@ async fn enqueue_stop(
     .bind(conversation_id)
     .bind(execution_id)
     .bind(generation)
-    .bind(payload)
+    .bind(json!({"force": force}))
     .fetch_one(&mut *conn)
     .await?;
     notify_outbox(&mut *conn, machine_id).await?;
@@ -1242,14 +1200,13 @@ pub(crate) async fn stop_after_refused_record_in_tx(
         )
         .await?;
     }
-    enqueue_stop(
-        conn,
-        conversation_id,
-        execution_id,
-        generation,
-        StopCause::RefusedJournalRecord,
-    )
-    .await?;
+    if !queue.journal_fatal_pause {
+        sqlx::query("update queue_state set journal_fatal_pause = true where conversation_id = $1")
+            .bind(conversation_id)
+            .execute(&mut *conn)
+            .await?;
+    }
+    enqueue_stop(conn, conversation_id, execution_id, generation, true).await?;
     Ok(())
 }
 

@@ -39,6 +39,8 @@ pub(crate) struct LockedQueue {
     pub(crate) conversation_id: Uuid,
     pub(crate) closed: bool,
     pub(crate) pause_reasons: Json<Vec<PauseReason>>,
+    /// Пропущенная запись журнала удерживает общую ошибку и после смены исполнения.
+    pub(crate) journal_fatal_pause: bool,
     pub(crate) hold_reasons: Json<Vec<HoldReason>>,
     /// Серия одинаковых отказов: подпись, сколько подряд и какой конец хода её
     /// выставил. Живёт здесь, потому что приём конца хода уже держит очередь.

@@ -881,6 +881,12 @@ async fn journal_pause_survives_force_stopped_and_resume_without_continue() {
     ship_sj(&mut run, &pool, vec![refused]).await;
     finish_forced_stop(&mut run, &pool).await;
     assert_eq!(run.pauses(&pool).await, overflowed(None));
+    assert!(
+        canterlot_hub::events::purge_older_than(&pool, std::time::Duration::ZERO)
+            .await
+            .unwrap()
+            > 0
+    );
 
     run.resume(&pool).await;
     let command = dispatched_compact(&mut run, &pool, KEY).await;
@@ -1108,9 +1114,23 @@ async fn legacy_schema(pool: &PgPool) -> sqlx::migrate::Migrator {
 
 #[sqlx::test(migrations = false)]
 async fn unmarked_legacy_stop_and_committed_refusal_survive_upgrade(pool: PgPool) {
-    legacy_schema(&pool).await;
+    let old = legacy_schema(&pool).await;
     let (mut run, command) = legacy_compact(&pool, LegacyEvidence::Refusal).await;
     canterlot_hub::db::MIGRATOR.run(&pool).await.unwrap();
+    let previous_version = old.iter().map(|migration| migration.version).max().unwrap();
+    assert_eq!(
+        canterlot_hub::db::schema_newer_than(&pool, &old)
+            .await
+            .unwrap(),
+        Some(canterlot_hub::db::SchemaNewer {
+            from: 222,
+            to: previous_version
+        })
+    );
+    assert!(matches!(
+        old.run(&pool).await,
+        Err(sqlx::migrate::MigrateError::VersionMissing(222))
+    ));
     let resumed_before = resumed_events(&run, &pool).await;
     ship_sj(&mut run, &pool, vec![compact_terminal(command)]).await;
     assert_compact_result(&pool, command, "completed").await;
