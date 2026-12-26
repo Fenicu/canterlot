@@ -505,3 +505,60 @@ async fn unpaused_kimi_to_go_dispatches_owner_input() {
     pi.change_model(GO).await;
     pi.claim(pi.dispatch().await, queued).await;
 }
+
+#[tokio::test]
+async fn explicit_continue_rolls_back_and_preserves_independent_hold() {
+    let pi = Pi::new(canterlot_hub::testkit::db().await, KIMI, false).await;
+    let now = start();
+    let input = pi.submit("first", now).await;
+    let (command, attempt) = pi.claim(pi.dispatch().await, input).await;
+    pi.refuse(command, attempt, Window::FiveHour, now).await;
+    let queued = pi.submit("queued-behind-refusal", now).await;
+    let before = pi.state().await;
+    assert!(before.manual_only(), "{before:?}");
+
+    let mut tx = pi.pool.begin().await.unwrap();
+    let outcome = control::continue_queue_in_tx(&mut tx, pi.seed.owner_id, pi.id(), Uuid::now_v7())
+        .await
+        .unwrap();
+    assert_eq!(outcome.removed, before.queue.0);
+    tx.rollback().await.unwrap();
+    assert_eq!(pi.state().await.queue, before.queue);
+    assert!(matches!(pi.dispatch().await, DispatchOutcome::Blocked(_)));
+
+    let independent = HoldReason::StorageLow;
+    sqlx::query("update queue_state set hold_reasons=$2 where conversation_id=$1")
+        .bind(pi.id())
+        .bind(sqlx::types::Json([&independent]))
+        .execute(&pi.pool)
+        .await
+        .unwrap();
+    let outcome = control::continue_queue(
+        &pi.pool,
+        pi.seed.owner_id,
+        pi.id(),
+        "owner-continue",
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.removed, before.queue.0);
+    assert_eq!(holds(&pi.pool, pi.id()).await, vec![independent]);
+    assert_eq!(inputs(&pi.pool, pi.id()).await, 2);
+    assert!(wake_texts(&pi.pool, pi.id()).await.is_empty());
+
+    sqlx::query("update queue_state set hold_reasons='[]' where conversation_id=$1")
+        .bind(pi.id())
+        .execute(&pi.pool)
+        .await
+        .unwrap();
+    pi.observe(
+        "kimi",
+        Window::FiveHour,
+        120,
+        now + secs(7200),
+        now + secs(10),
+    )
+    .await;
+    pi.claim(pi.dispatch().await, queued).await;
+}
