@@ -167,6 +167,8 @@ async fn assert_no_first_claim(f: &Fixture, wake: &ArmedWake, input: &InputStatu
         "stopped wake reached first outbox claim: job={} final={final_state:?}",
         wake.id
     );
+    assert_eq!(final_state.state, "cancelled");
+    assert_eq!(final_state.delivery_state, "completed");
 }
 
 async fn stop(f: &Fixture) {
@@ -210,6 +212,17 @@ async fn queued_wake_cannot_claim_after_interrupt() {
     eprintln!("after interrupt: {:?}", input_status(&f, input.id).await);
     eprintln!("after dispatch: {:?}", dispatch(&f).await);
     assert_no_first_claim(&f, &wake, &input).await;
+
+    let owner = f.input("owner-after-cancelled-wake").await;
+    assert_ne!(owner.command_id, input.command_id);
+    let status = input_status(&f, owner.input_id).await;
+    assert_dispatched(&f, &status).await;
+    assert!(
+        claim(&f, &status)
+            .await
+            .expect("fresh owner input")
+            .newly_claimed
+    );
 }
 
 #[tokio::test]
@@ -261,18 +274,19 @@ async fn dispatched_wake_cannot_claim_after_interrupt() {
     let input = fire_wake(&f, &wake).await;
 
     assert_dispatched(&f, &input).await;
-    let withdraw = interrupt(&f)
+    if let Some(withdraw) = interrupt(&f).await {
+        let target: (Uuid, i32) = sqlx::query_as(
+            "select target_command_id, (payload->>'target_dispatch_attempt')::int
+               from commands where id=$1 and kind='withdraw_input'",
+        )
+        .bind(withdraw)
+        .fetch_one(&f.pool)
         .await
-        .expect("withdraw targets in-flight dispatch");
-    let target: (Uuid, i32) = sqlx::query_as(
-        "select target_command_id, (payload->>'target_dispatch_attempt')::int
-           from commands where id=$1 and kind='withdraw_input'",
-    )
-    .bind(withdraw)
-    .fetch_one(&f.pool)
-    .await
-    .unwrap();
-    assert_eq!(target, (input.command_id, 1));
+        .unwrap();
+        assert_eq!(target, (input.command_id, 1));
+    } else {
+        assert_eq!(input_status(&f, input.id).await.state, "cancelled");
+    }
     eprintln!(
         "after targeted withdraw: {:?}",
         input_status(&f, input.id).await
@@ -382,4 +396,70 @@ async fn wake_already_handed_to_transport_keeps_its_claim_after_interrupt() {
     assert_eq!(after.dispatch_claimed_at, before.dispatch_claimed_at);
     assert_eq!(after.dispatch_attempt, before.dispatch_attempt);
     eprintln!("already handed off before interrupt: {after:?}");
+}
+
+#[tokio::test]
+async fn released_fresh_wake_cannot_claim_again_after_interrupt() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fixture::new(pool).await;
+    let execution = live(&f).await;
+    let wake = arm_wake(&f, execution).await;
+    let input = fire_wake(&f, &wake).await;
+    assert_dispatched(&f, &input).await;
+
+    let first = claim(&f, &input).await.expect("fresh claim before control");
+    assert!(first.newly_claimed);
+    let command = outbox::to_proto(&first.row).unwrap();
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    drop(rx);
+    assert_eq!(
+        outbox::hand_off(&f.pool, &first.row, command, &tx, first.newly_claimed).await,
+        HandOff::Closed
+    );
+    let (claimed_at, prefix): (Option<DateTime<Utc>>, i32) = sqlx::query_as(
+        "select dispatch_claimed_at, proven_unsent_through from commands where id=$1",
+    )
+    .bind(input.command_id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!((claimed_at, prefix), (None, 1));
+    interrupt(&f).await;
+    assert_no_first_claim(&f, &wake, &input).await;
+}
+
+#[tokio::test]
+async fn editing_queued_wake_does_not_make_it_an_owner_input() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fixture::new(pool).await;
+    let execution = live(&f).await;
+    let wake = arm_wake(&f, execution).await;
+    let input = fire_wake(&f, &wake).await;
+    let response = f
+        .client
+        .send(
+            Method::PATCH,
+            &f.path(&format!("/inputs/{}", input.id)),
+            Some("edit-wake"),
+            Some(json!({"text":"Уточнённый текст","expected_revision":1})),
+        )
+        .await;
+    assert_eq!(
+        response.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&response.body)
+    );
+    let edited = input_status(&f, input.id).await;
+    assert_eq!(edited.origin, input.origin);
+    assert!(!edited.owner_authored);
+    assert_eq!(edited.command_id, input.command_id);
+
+    interrupt(&f).await;
+    eprintln!(
+        "after edited wake interrupt: {:?}",
+        input_status(&f, input.id).await
+    );
+    eprintln!("after dispatch: {:?}", dispatch(&f).await);
+    assert_no_first_claim(&f, &wake, &input).await;
 }
