@@ -326,6 +326,7 @@ async fn scheduler_paid_named_wake_ignores_other_owner_lock() -> TestResult {
 #[tokio::test]
 async fn scheduler_legacy_and_non_go_wakes_ignore_owner_lock() -> TestResult {
     let (f, named_job) = setup_paid_wake().await;
+    let legacy = testkit::seed(&f.pool).await;
     let mut holder = f.pool.begin().await?;
     sqlx::query("update scheduled_jobs set state='cancelled' where id=$1")
         .bind(named_job.id)
@@ -336,6 +337,8 @@ async fn scheduler_legacy_and_non_go_wakes_ignore_owner_lock() -> TestResult {
         let job = ClaimedJob {
             id: Uuid::now_v7(),
             payload: json!({"provider":provider,"window":"five_hour","hold_key":format!("quota:{provider}:five_hour")}),
+            owner_id: legacy.owner_id,
+            conversation_id: Some(legacy.conversation_id),
             ..named_job.clone()
         };
         insert_wake(&mut holder, &job).await?;
@@ -343,7 +346,7 @@ async fn scheduler_legacy_and_non_go_wakes_ignore_owner_lock() -> TestResult {
     }
     holder.commit().await?;
     let mut holder = f.pool.begin().await?;
-    lock_owner(&mut holder, f.owner).await?;
+    lock_owner(&mut holder, legacy.owner_id).await?;
     tokio::time::timeout(Duration::from_secs(10), run_scheduler(&f, named_job.run_at)).await??;
     let cancelled: i64 = sqlx::query_scalar(
         "select count(*) from scheduled_jobs where id=any($1)
@@ -385,4 +388,74 @@ async fn owner_writer_waits_for_direct_paid_named_wake_to_commit() -> TestResult
     assert_assignment(&mut writer, &job).await?;
     writer.rollback().await?;
     Ok(())
+}
+
+#[tokio::test]
+async fn one_shot_cancel_waits_for_the_claimed_wake_without_owner_lock() -> TestResult {
+    let (f, mut job) = setup_paid_wake().await;
+    job.payload["one_shot"] = json!(true);
+    sqlx::query("update scheduled_jobs set payload=$2 where id=$1")
+        .bind(job.id)
+        .bind(&job.payload)
+        .execute(&f.pool)
+        .await?;
+    let mut holder = f.pool.begin().await?;
+    lock_owner(&mut holder, f.owner).await?;
+    let wake = run_scheduler(&f, job.run_at);
+    tokio::pin!(wake);
+    let scheduler_pid = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            waited = wait_for_owner_lock(&mut holder, f.owner) => waited,
+            done = &mut wake => {
+                done?;
+                panic!("scheduled wake must wait for the owner");
+            }
+        }
+    })
+    .await??;
+
+    let cancel = crunch::cancel_resume_at_reset(
+        &f.pool,
+        f.owner,
+        job.conversation_id.unwrap(),
+        "cancel-claimed-one-shot",
+        job.run_at,
+        Uuid::now_v7(),
+    );
+    tokio::pin!(cancel);
+    let observe_cancellation = async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "select exists(select 1 from pg_stat_activity
+                  where datname=current_database() and $1=any(pg_blocking_pids(pid))
+                    and query like 'select id,payload from scheduled_jobs%')",
+            )
+            .bind(scheduler_pid)
+            .fetch_one(&mut *holder)
+            .await?;
+            if waiting {
+                return Ok::<(), sqlx::Error>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            waiting = observe_cancellation => waiting,
+            result = &mut cancel => panic!("cancellation did not wait for the scheduled job: {result:?}"),
+        }
+    })
+    .await??;
+
+    holder.commit().await?;
+    let (wake_result, cancel_result) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(wake, cancel)
+    })
+    .await?;
+    wake_result?;
+    assert_eq!(
+        cancel_result.unwrap(),
+        crunch::CancelResumeOutcome::NotPending,
+    );
+    assert_assignment(&mut *f.pool.acquire().await?, &job).await
 }

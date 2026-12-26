@@ -1328,15 +1328,27 @@ impl Scheduler {
             .as_str()
             .unwrap_or(canterlot_proto::limits::OWNER_ACCOUNT)
             .to_owned();
-        let named = !provider.is_empty()
-            && canterlot_proto::limits::valid_account(&account)
-            && crate::quota_lifecycle::is_named_pair_in_tx(
-                &mut tx,
-                job.owner_id,
-                &provider,
-                &account,
-            )
-            .await?;
+        // Обработчики, уже держащие владельца, пропускают захваченные пробуждения.
+        // Ручная отмена может ждать строку задания, но сама владельца не берёт.
+        let wake_pair = if kind == JobKind::Wake {
+            Some(crunch::prepare_wake_pair_in_tx(&mut tx, &claimed, &provider, &account).await?)
+        } else {
+            None
+        };
+        let named = match &wake_pair {
+            Some(pair) => pair.named,
+            None => {
+                !provider.is_empty()
+                    && canterlot_proto::limits::valid_account(&account)
+                    && crate::quota_lifecycle::is_named_pair_in_tx(
+                        &mut tx,
+                        job.owner_id,
+                        &provider,
+                        &account,
+                    )
+                    .await?
+            }
+        };
         if named {
             crate::go_usage::lock_poll_pair_in_tx(&mut tx, job.owner_id, &account).await?;
             crate::go_usage::lock_or_create_poll_state_in_tx(&mut tx, job.owner_id, &account, now)
@@ -1380,13 +1392,14 @@ impl Scheduler {
                 } else {
                     None
                 };
-                crunch::handle_wake_in_tx_with_named_context(
+                crunch::handle_prepared_wake_in_tx(
                     &mut tx,
                     &claimed,
                     &self.limits,
                     now,
                     correlation,
                     named_context.as_ref(),
+                    wake_pair.expect("wake pair prepared for a wake job"),
                 )
                 .await
             }
