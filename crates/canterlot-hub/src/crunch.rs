@@ -5942,6 +5942,19 @@ async fn reserve_hold_details_in_tx(
 
 type QueueReasonsRow = (Json<Vec<HoldReason>>, Json<Vec<PauseReason>>);
 
+// Ручной отказ относится ко всему разговору, даже если его текущая пара
+// отличается от провайдера паузы. Само имя Pi без маркера этого не доказывает.
+async fn manual_pause_blocks_reserve_in_tx(
+    conn: &mut PgConnection,
+    id: Uuid,
+    pauses: &[PauseReason],
+) -> Result<bool, sqlx::Error> {
+    let keys = crate::quota_lifecycle::manual_pi_pause_keys_in_tx(conn, id, pauses).await?;
+    Ok(crate::quota_lifecycle::has_legacy_manual_pi_pause(
+        pauses, &keys,
+    ))
+}
+
 fn queue_has_active_full_quota(
     holds: &[HoldReason],
     pauses: &[PauseReason],
@@ -6100,6 +6113,7 @@ pub async fn reserve_hold_view_in_tx(
         now,
     )
     .await?
+        || manual_pause_blocks_reserve_in_tx(conn, conversation_id, &pauses.0).await?
         || queue_has_active_full_quota(
             &holds.0,
             &pauses.0,
@@ -6788,15 +6802,16 @@ async fn spend_in_tx(
     .fetch_optional(&mut *conn)
     .await?;
     if let Some((holds, pauses)) = &pre_queue
-        && queue_has_active_full_quota(
-            &holds.0,
-            &pauses.0,
-            &pre_pair,
-            &pre_delivery.harness,
-            subscription.windows,
-            &pre_delivery.model,
-            effective_now,
-        )
+        && (manual_pause_blocks_reserve_in_tx(conn, id, &pauses.0).await?
+            || queue_has_active_full_quota(
+                &holds.0,
+                &pauses.0,
+                &pre_pair,
+                &pre_delivery.harness,
+                subscription.windows,
+                &pre_delivery.model,
+                effective_now,
+            ))
     {
         return if expected_proof.is_some() {
             Err(CrunchError::InvalidState)
@@ -6920,15 +6935,17 @@ async fn spend_in_tx(
     if pair != pre_pair {
         return Err(CrunchError::InvalidState);
     }
-    if queue_has_active_full_quota(
-        &queue.hold_reasons.0,
-        &queue.pause_reasons.0,
-        &pair,
-        &delivery.harness,
-        subscription.windows,
-        &delivery.model,
-        effective_now,
-    ) {
+    if manual_pause_blocks_reserve_in_tx(conn, id, &queue.pause_reasons.0).await?
+        || queue_has_active_full_quota(
+            &queue.hold_reasons.0,
+            &queue.pause_reasons.0,
+            &pair,
+            &delivery.harness,
+            subscription.windows,
+            &delivery.model,
+            effective_now,
+        )
+    {
         return if expected_proof.is_some() {
             Err(CrunchError::InvalidState)
         } else {
