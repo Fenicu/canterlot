@@ -8,6 +8,7 @@ mod concurrent;
 mod local;
 mod reattach;
 mod regressions;
+mod session_replay;
 use local::Local;
 
 const TARGET: usize = 1;

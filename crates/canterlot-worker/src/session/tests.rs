@@ -3518,7 +3518,7 @@ mod native_go_protocol_tests {
         ));
         let command_id = command.command_id.clone();
         hub.send(ControlDown {
-            msg: Some(control_down::Msg::Command(command)),
+            msg: Some(control_down::Msg::Command(command.clone())),
         })
         .await;
         super::wait_command_stored(&mut hub, &command_id).await;
@@ -3529,6 +3529,11 @@ mod native_go_protocol_tests {
         let after = next_hello(&mut hub).await;
         assert_ne!(before.connection_id, after.connection_id);
         assert!(after.optional_capabilities.iter().any(|cap| cap == CAP));
+        // Только явная повторная выдача восстанавливает право маршрута.
+        hub.send(ControlDown {
+            msg: Some(control_down::Msg::Command(command)),
+        })
+        .await;
         gate.notify_one();
         let (_, reason) = rejection(&mut hub, &command_id, ATTEMPT).await;
         stop.send_replace(true);

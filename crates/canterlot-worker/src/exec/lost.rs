@@ -426,8 +426,11 @@ impl Watch {
                     }
                 }
                 message = self.rx.recv() => match message {
-                    Some(Msg::NativeCommand(command, dispatch)) if dispatch.is_live() =>
-                        self.on_command(command).await?,
+                    Some(Msg::NativeCommand(command, dispatch)) => {
+                        if self.shared.native_receipt_current(&command, &dispatch).await? {
+                            self.on_command(command).await?;
+                        }
+                    }
                     Some(Msg::Command(command)) => self.on_command(command).await?,
                     Some(Msg::SjAck(up_to)) => self.on_ack(up_to).await?,
                     Some(Msg::Replay(committed)) => self.restart_from(committed).await?,
