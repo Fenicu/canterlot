@@ -467,8 +467,9 @@ async fn attached_prevention_waits_for_sj(cancel: bool) {
     assert!(store.native_handoff_reserved(&input.command_id, input.dispatch_attempt));
     assert_eq!(
         store
-            .input_control_outcome(&input.command_id, input.dispatch_attempt, cancel)
-            .unwrap(),
+            .native_input_receipt(&input.command_id)
+            .unwrap()
+            .control_outcome(cancel),
         None
     );
 
@@ -527,8 +528,9 @@ async fn attached_prevention_waits_for_sj(cancel: bool) {
     );
     assert_eq!(
         store
-            .input_control_outcome(&input.command_id, input.dispatch_attempt, cancel)
-            .unwrap(),
+            .native_input_receipt(&input.command_id)
+            .unwrap()
+            .control_outcome(cancel),
         Some(true)
     );
     assert!(

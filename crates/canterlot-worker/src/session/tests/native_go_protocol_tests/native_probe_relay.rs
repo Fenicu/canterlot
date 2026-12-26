@@ -431,6 +431,7 @@ async fn exercise_input_ingress(case: InputIngress) {
         }
     }
 
+    drop(retained_store);
     stop.send_replace(true);
     join.await.unwrap().unwrap();
     let store = WorkerStore::open(&data_dir).unwrap();
