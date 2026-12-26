@@ -4137,6 +4137,10 @@ async fn real_go_input_paid_pi_model_less_refusal_stops_bound_pair() -> TestResu
     .await?;
     tx.commit().await?;
 
+    sqlx::query("update conversations set crunch_enabled=true where id=$1")
+        .bind(turn.conversation)
+        .execute(&pool)
+        .await?;
     // После выдачи хода срок целевого окна неизвестен. Срок другой пары
     // не подходит, даже если её метка пришла в поле account от Pi.
     sqlx::query(
@@ -4147,7 +4151,7 @@ async fn real_go_input_paid_pi_model_less_refusal_stops_bound_pair() -> TestResu
     .await?;
     sqlx::query(
         "insert into provider_limits(provider,account,five_hour_used_permille,five_hour_resets_at)
-         values('opencode','other-pi',1000,$1)",
+         values('opencode','other-pi',1000,$1),('kimi','go-pi',1000,$1)",
     )
     .bind(now + Duration::hours(2))
     .execute(&pool)
@@ -4238,6 +4242,30 @@ async fn real_go_input_paid_pi_model_less_refusal_stops_bound_pair() -> TestResu
         .await?,
         IngestOutcome::Committed { up_to_seq: 5 }
     );
+    let after_refusal = Utc::now() + Duration::minutes(10);
+    real_publish_snapshot(
+        &pool,
+        turn.owner,
+        turn.machine,
+        "go-pi",
+        [30, 40, 20],
+        [
+            after_refusal + Duration::hours(4),
+            after_refusal + Duration::days(6),
+            after_refusal + Duration::days(20),
+        ],
+        after_refusal,
+        after_refusal + Duration::seconds(1),
+        after_refusal + Duration::seconds(2),
+    )
+    .await?;
+    let wake_scheduled: bool = sqlx::query_scalar(
+        "select exists(select 1 from scheduled_jobs where conversation_id=$1 and kind='wake')",
+    )
+    .bind(turn.conversation)
+    .fetch_one(&pool)
+    .await?;
+    assert!(!wake_scheduled, "later poll cannot grant a wake deadline");
     let outcome = crate::delivery::dispatch::dispatch_next_with_named_context(
         &pool,
         turn.conversation,
@@ -4265,6 +4293,66 @@ async fn real_go_input_paid_pi_model_less_refusal_stops_bound_pair() -> TestResu
         .fetch_one(&pool)
         .await?;
     assert_eq!(state, "queued");
+    Ok(())
+}
+
+#[tokio::test]
+async fn real_go_input_paid_pi_model_less_refusal_ignores_old_execution() -> TestResult {
+    let pool = crate::testkit::db().await;
+    let turn = real_named_delivery(
+        &pool,
+        "pi",
+        "go-pi",
+        REAL_PAID_MODEL,
+        GoPricing::Paid,
+        &[REAL_PAID_MODEL, REAL_FREE_MODEL],
+    )
+    .await?;
+    let mut batch = journal_records(vec![(1, real_opened(&turn)), (2, real_accepted(&turn))]);
+    assert_eq!(
+        apply_sj(&pool, turn.machine, batch.clone()).await?,
+        IngestOutcome::Committed { up_to_seq: 2 }
+    );
+    sqlx::query("update executions set state='stopped' where id=$1")
+        .bind(turn.execution)
+        .execute(&pool)
+        .await?;
+    sqlx::query(
+        "insert into executions(id,conversation_id,generation,state) values($1,$2,$3,'running')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(turn.conversation)
+    .bind(turn.generation + 1)
+    .execute(&pool)
+    .await?;
+    batch.records = journal_records(vec![(
+        3,
+        Body::LimitReached(LimitReached {
+            execution_id: turn.execution.to_string(),
+            provider: "pi".into(),
+            window: LimitWindow::FiveHour as i32,
+            resets_at_ms: 0,
+            input_command_id: turn.command.to_string(),
+            account: "owner".into(),
+            model: String::new(),
+        }),
+    )])
+    .records;
+    assert_eq!(
+        apply_sj(&pool, turn.machine, batch).await?,
+        IngestOutcome::Committed { up_to_seq: 3 }
+    );
+    let (episodes, pending, pauses): (i64, bool, i32) = sqlx::query_as(
+        "select (select count(*) from quota_episodes where owner_id=$1),
+                (select pending_refresh from go_usage_poll_state
+                  where owner_id=$1 and provider='opencode' and account='go-pi'),
+                (select jsonb_array_length(pause_reasons) from queue_state where conversation_id=$2)",
+    )
+    .bind(turn.owner)
+    .bind(turn.conversation)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!((episodes, pending, pauses), (0, false, 0));
     Ok(())
 }
 

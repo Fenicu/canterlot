@@ -1398,6 +1398,7 @@ async fn on_assigned_limit_reached_in_tx(
                 model,
                 &fact.input_command_id,
                 Some(assignment.binding.clone()),
+                false,
                 config,
                 now,
                 correlation_id,
@@ -1443,6 +1444,7 @@ async fn apply_pair_limit_reached_in_tx(
     model: Option<&str>,
     input_command_id: &str,
     legacy_binding: Option<crate::quota_identity::BindingIdentity>,
+    pause_without_reset: bool,
     config: &LimitsConfig,
     now: DateTime<Utc>,
     correlation_id: Uuid,
@@ -1467,7 +1469,9 @@ async fn apply_pair_limit_reached_in_tx(
                 .bind(window.as_str())
                 .fetch_optional(&mut *conn)
                 .await?;
-            active.flatten()
+            active
+                .flatten()
+                .filter(|at| !pause_without_reset || *at > now)
         }
     };
     let episode = crate::quota_store::ensure_active_episode_in_tx(
@@ -1491,7 +1495,10 @@ async fn apply_pair_limit_reached_in_tx(
     let input_command = Uuid::parse_str(input_command_id).ok();
     let owner_stopped: bool = sqlx::query_scalar("select owner_stop_requested or (owner_stop_input_seq is not null and ($2::uuid is null or coalesce((select input_seq from inputs where command_id=$2 and conversation_id=$3),0)<=owner_stop_input_seq)) from executions where id=$1")
         .bind(run.execution_id).bind(input_command).bind(run.conversation_id).fetch_one(&mut *conn).await?;
-    if crunch {
+    // Для отказа Pi без срока используем обычную паузу очереди. Ветка
+    // пробуждения может подставить срок другой подписки по настройкам чата.
+    let manual_pause = pause_without_reset && resets_at.is_none();
+    if crunch && !manual_pause {
         let context = legacy_binding.map(|binding| crate::crunch::QuotaEpisodeBinding {
             pair: pair.clone(),
             binding,
@@ -1530,20 +1537,22 @@ async fn apply_pair_limit_reached_in_tx(
     let mut queue: LockedQueue = sqlx::query_as("select q.* from queue_state q join conversations c on c.id=q.conversation_id join executions e on e.conversation_id=c.id where e.id=$1 and c.id=$2 and c.machine_id=$3 for update of q")
         .bind(run.execution_id).bind(run.conversation_id).bind(run.machine_id).fetch_one(&mut *conn).await?;
     let _ = owner_stopped;
-    let one_shot_pending: bool = sqlx::query_scalar(
-        "select exists(select 1 from scheduled_jobs where conversation_id=$1 and kind='wake'
+    if !manual_pause {
+        let one_shot_pending: bool = sqlx::query_scalar(
+            "select exists(select 1 from scheduled_jobs where conversation_id=$1 and kind='wake'
            and state='pending' and payload->>'one_shot'='true'
            and payload->>'provider'=$2 and payload->>'window'=$3
            and coalesce(payload->>'account','owner')=$4)",
-    )
-    .bind(run.conversation_id)
-    .bind(&pair.subscription)
-    .bind(window.as_str())
-    .bind(&pair.account)
-    .fetch_one(&mut *conn)
-    .await?;
-    if one_shot_pending {
-        return Ok(LimitReachedEffect::Paused);
+        )
+        .bind(run.conversation_id)
+        .bind(&pair.subscription)
+        .bind(window.as_str())
+        .bind(&pair.account)
+        .fetch_one(&mut *conn)
+        .await?;
+        if one_shot_pending {
+            return Ok(LimitReachedEffect::Paused);
+        }
     }
     if queue.pause_reasons.0.iter().any(|reason| {
         matches!(reason, PauseReason::LimitReached { provider, account: stored_account, window: stored, model: stored_model, .. }
@@ -1582,8 +1591,8 @@ pub(crate) struct NamedRefusalEffect {
 }
 
 /// Отказ именованной пары по доверенной привязке хода. Бесплатность
-/// классифицируется первой и не открывает платный эпизод; неоднозначный отказ Pi
-/// не выводит платную квоту; подтверждённый платный отказ сохраняет спрос на
+/// классифицируется первой и не открывает платный эпизод. Для терминального
+/// отказа Pi модель подтверждает команда. Платный отказ сохраняет спрос на
 /// прямой опрос в той же транзакции.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn on_named_limit_reached_in_tx(
@@ -1617,7 +1626,31 @@ pub(crate) async fn on_named_limit_reached_in_tx(
             poll_requested: false,
         });
     }
-    let catalog_free = match fact_model {
+    // Pi сообщает о терминальном отказе без модели и срока. Поле account
+    // относится к настройкам Pi, а подписку и модель задаёт команда Go.
+    let inferred_pi_model = if fact_model.is_none()
+        && fact.resets_at_ms == 0
+        && harness == "pi"
+        && authority.binding.billing == crate::quota_turns::TurnBilling::Paid
+    {
+        authority.model.as_deref()
+    } else {
+        None
+    };
+    if inferred_pi_model.is_some() {
+        let current_generation: i64 =
+            sqlx::query_scalar("select max(generation) from executions where conversation_id=$1")
+                .bind(run.conversation_id)
+                .fetch_one(&mut *conn)
+                .await?;
+        if current_generation != authority.execution_generation {
+            return Ok(NamedRefusalEffect {
+                poll_requested: false,
+            });
+        }
+    }
+    let model = fact_model.or(inferred_pi_model);
+    let catalog_free = match model {
         Some(model) => {
             model_confirmed_free_in_tx(&mut *conn, run.machine_id, &harness, model).await?
         }
@@ -1625,9 +1658,9 @@ pub(crate) async fn on_named_limit_reached_in_tx(
     };
     let confirmed_free_model = if authority.binding.billing == crate::quota_turns::TurnBilling::Free
     {
-        fact_model.or(authority.model.as_deref())
+        model.or(authority.model.as_deref())
     } else if catalog_free {
-        fact_model
+        model
     } else {
         None
     };
@@ -1646,7 +1679,7 @@ pub(crate) async fn on_named_limit_reached_in_tx(
             poll_requested: false,
         });
     }
-    let paid_allowed = match (fact_model, authority.model.as_deref()) {
+    let paid_allowed = match (model, authority.model.as_deref()) {
         (Some(_), Some(_)) => true,
         (Some(_), None) => false,
         (None, _) => {
@@ -1666,9 +1699,10 @@ pub(crate) async fn on_named_limit_reached_in_tx(
         &pair,
         window,
         fact_resets,
-        fact_model,
+        model,
         &fact.input_command_id,
         authority.legacy_binding.clone(),
+        inferred_pi_model.is_some(),
         config,
         now,
         correlation_id,
