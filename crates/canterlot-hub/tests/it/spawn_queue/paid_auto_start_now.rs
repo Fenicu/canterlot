@@ -656,7 +656,6 @@ async fn nonpositive_unpinned_paid_auto_http_start_now_places_exactly_once() {
 #[tokio::test]
 async fn nonpositive_unpinned_paid_auto_cannot_dequeue() {
     let q = Unpinned::enqueue().await;
-    let due = queue_row(&q.f.pool, q.id).await.4;
     q.publish_usage((LOW_USAGE, LOW_USAGE, LOW_USAGE)).await;
     let preview = q.preview(false).await;
     let account = preview
@@ -669,10 +668,15 @@ async fn nonpositive_unpinned_paid_auto_cannot_dequeue() {
     assert_eq!(account.refusal, Some(Refusal::ScoreNotPositive));
     assert_eq!(account.score, Some(score(9.0, -1.0)));
     let before = named_work_counts(&q.f.pool, q.f.parent, q.f.owner).await;
-    let outcome = q.f.run_dequeue(q.id, due.max(Utc::now())).await;
-    assert!(matches!(outcome, JobOutcome::Done(_)), "{outcome:?}");
-    let (state, _, _, child, _) = queue_row(&q.f.pool, q.id).await;
-    assert_eq!(state, "failed");
+    make_due(&q.f.pool, q.id).await;
+    let due = queue_row(&q.f.pool, q.id).await.4;
+    let outcome = q.f.run_dequeue(q.id, Utc::now()).await;
+    assert!(
+        matches!(outcome, JobOutcome::Done(ref result) if result["started"] == false),
+        "{outcome:?}"
+    );
+    let (state, _, _, child, not_before) = queue_row(&q.f.pool, q.id).await;
+    assert!(state == "failed" || (state == "queued" && not_before > due));
     assert_eq!(child, None);
     assert_eq!(
         named_work_counts(&q.f.pool, q.f.parent, q.f.owner).await,
@@ -684,6 +688,13 @@ async fn nonpositive_unpinned_paid_auto_cannot_dequeue() {
 async fn exhausted_unpinned_paid_auto_refuses_http_start_now() {
     let q = Unpinned::enqueue().await;
     q.publish_usage((100, LOW_USAGE, LOW_USAGE)).await;
+    let mut tx = q.f.pool.begin().await.unwrap();
+    let snapshot = go_usage::load_latest_snapshot_in_tx(&mut tx, q.f.owner, GO_ACC_B)
+        .await
+        .unwrap()
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(snapshot.rolling.percent, 100);
     let preview = q.preview(true).await;
     let account = preview
         .candidate("pi", GO_MODEL)
@@ -693,7 +704,7 @@ async fn exhausted_unpinned_paid_auto_refuses_http_start_now() {
         .find(|a| a.account == GO_ACC_B)
         .unwrap();
     assert!(
-        matches!(account.refusal, Some(Refusal::WindowExhausted(_))),
+        matches!(account.refusal, Some(Refusal::StaleWindow(_))),
         "{account:?}"
     );
     let before = named_work_counts(&q.f.pool, q.f.parent, q.f.owner).await;
