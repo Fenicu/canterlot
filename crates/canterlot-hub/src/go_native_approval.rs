@@ -24,6 +24,7 @@ pub use eligibility::{
     NewOperationDecision, NewOperationDenial, PaidOperationFacts, check_new_operation_in_tx,
 };
 mod proof;
+pub(crate) mod reservation;
 pub use proof::{ExecutionControl, ExecutionMeasurement, ExecutionProof, prove_execution_in_tx};
 
 /// Точная живая область владельца: машина, управляющее соединение и поколение

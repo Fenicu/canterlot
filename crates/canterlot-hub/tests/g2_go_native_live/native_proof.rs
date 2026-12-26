@@ -504,6 +504,8 @@ async fn writer_first_invalidates_proof_after_waiting_for_new_non_ready_declarat
 }
 
 mod new_operation {
+    #[path = "reservation.rs"]
+    mod reservation;
     use super::*;
     use approval::{NewOperationDecision as Decision, NewOperationDenial as Denial};
     use canterlot_hub::limits::Window;
