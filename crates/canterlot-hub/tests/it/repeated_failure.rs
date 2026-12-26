@@ -865,3 +865,44 @@ async fn codex548_only_confirmed_transport_continues() {
     .await;
     assert_eq!(t.continuation_count().await, 1);
 }
+
+#[tokio::test]
+async fn codex548_disabled_duplicate_and_malformed_evidence() {
+    use canterlot_hub::session_tools::continuations::{
+        ContinuationSettings, replace_settings_in_tx,
+    };
+    let mut t = T::codex().await;
+    let cmd = t
+        .diagnosed_turn("server_error", "Сбой", "codex:v1:CANARY:503")
+        .await;
+    let stored:(String,Option<String>)=sqlx::query_as("select b.summary,r.error_signature from blocks b join runs r using(input_command_id) where b.input_command_id=$1 and b.kind='error'").bind(cmd).fetch_one(&t.pool).await.unwrap();
+    assert_eq!(stored, ("codex:v1:other".into(), None));
+    assert_eq!(t.continuation_count().await, 0);
+    let mut tx = canterlot_hub::db::begin(&t.pool).await.unwrap();
+    replace_settings_in_tx(
+        &mut tx,
+        t.seed().owner_id,
+        ContinuationSettings { enabled: false },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let command = t
+        .diagnosed_turn("transport_error", "Сбой", "codex:v1:httpConnectionFailed")
+        .await;
+    let duplicate = t.fact(
+        command,
+        RunEnd::Failed,
+        "transport_error",
+        false,
+        Utc::now().timestamp_millis(),
+    );
+    t.r.send(vec![Body::RunFinished(duplicate)]).await;
+    assert_eq!(t.continuation_count().await, 0);
+    let count: i32 = sqlx::query_scalar("select finish_count from runs where input_command_id=$1")
+        .bind(command)
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+}

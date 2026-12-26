@@ -2,7 +2,7 @@
 //!
 //! Правило живёт в хабе: он один знает исход каждого хода (`runs`) и держит паузы
 //! очереди. Воркер только сообщает конец хода и категорию отказа. Для сравнения
-//! берётся подпись из категории и нормализованного текста блока ошибки: номер
+//! у Codex берётся код со статусом, иначе категория и нормализованный текст: номер
 //! обращения в тексте меняется, а отказ остаётся тем же.
 //!
 //! Временные отказы (`overloaded`, `server_error`) правило не трогает: их
@@ -294,19 +294,71 @@ async fn store_streak_in_tx(
     Ok(())
 }
 
-async fn signature_for_turn(
-    conn: &mut PgConnection,
-    conversation_id: Uuid,
-    input_command_id: Uuid,
-    category: &str,
-) -> Result<Option<String>, sqlx::Error> {
-    let text = crate::blocks::last_error_text(conn, conversation_id, input_command_id).await?;
-    // Нет ни категории, ни текста — это не отказ с личностью: серию он заканчивает,
-    // а не копит пустую пару в одну и ту же подпись.
-    if category.is_empty() && text.trim().is_empty() {
-        return Ok(None);
+fn legacy_server(text: &str, title: &str) -> bool {
+    text == title
+        || text
+            .strip_prefix(title)
+            .and_then(|tail| tail.strip_prefix(" (HTTP "))
+            .and_then(|tail| tail.strip_suffix(')'))
+            .is_some_and(|s| is_http_status(s) && s.starts_with('5'))
+}
+
+/// Одно решение для записи хода, очереди и планировщика, в том числе
+/// когда следующий самостоятельный ход приписан той же команде.
+#[derive(Default)]
+pub(crate) struct Failure {
+    pub category: String,
+    pub signature: Option<String>,
+    pub transport: bool,
+}
+
+impl Failure {
+    pub fn classify(codex: bool, category: &str, text: &str, summary: &str) -> Self {
+        if codex {
+            if !summary.is_empty() {
+                let Some(d) = canterlot_proto::codex_failure::Diagnosis::parse(summary) else {
+                    return Self::default();
+                };
+                // Расхождение с итогом не даёт разрешения повторить запрос.
+                let effective = if d.category == category {
+                    category
+                } else {
+                    "unknown"
+                };
+                return Self {
+                    category: effective.into(),
+                    signature: (d.code != "other").then(|| signature(summary, "")),
+                    transport: effective == "transport_error",
+                };
+            }
+            // Старый воркер не различал причины за общей надписью.
+            if text.trim().is_empty()
+                || text.trim() == "Ошибка Codex"
+                || text.starts_with("Ошибка Codex (HTTP ")
+            {
+                return Self::default();
+            }
+            let category = canterlot_proto::retry_category(category);
+            // У старых воркеров категория 5xx могла прийти от любого тега.
+            let trusted = match category {
+                "overloaded" => legacy_server(text, "Сервер перегружен"),
+                "server_error" => legacy_server(text, "Внутренняя ошибка сервера"),
+                _ => true,
+            };
+            let effective = if trusted { category } else { "unknown" };
+            return Self {
+                category: effective.into(),
+                signature: Some(signature(effective, text)),
+                transport: false,
+            };
+        }
+        Self {
+            category: category.into(),
+            transport: false,
+            signature: (!category.is_empty() || !text.trim().is_empty())
+                .then(|| signature(category, text)),
+        }
     }
-    Ok(Some(signature(category, &text)))
 }
 
 /// Очередь не поднимается сама после отказов входа и подписки: владельцу нужно
@@ -384,12 +436,12 @@ async fn save(
 /// начинает серию заново; отказ с той же подписью продолжает её.
 ///
 /// Зовётся приёмом журнала, когда очередь разговора уже заперта этой транзакцией.
-pub async fn on_turn_end_in_tx(
+pub(crate) async fn on_turn_end_in_tx(
     conn: &mut PgConnection,
     run: &ExecutionRef,
     input_command_id: Uuid,
     end: i32,
-    category: &str,
+    failure: Failure,
     machine_time_ms: i64,
     correlation_id: Uuid,
 ) -> Result<(), sqlx::Error> {
@@ -455,10 +507,8 @@ pub async fn on_turn_end_in_tx(
             }
             Ok(())
         }
-        Ok(RunEnd::Failed) if !crate::session_tools::continuations::is_retryable(category) => {
-            let signature =
-                signature_for_turn(conn, run.conversation_id, input_command_id, category).await?;
-            let Some(signature) = signature else {
+        Ok(RunEnd::Failed) if !crate::session_tools::continuations::is_retryable(&failure) => {
+            let Some(signature) = failure.signature else {
                 return store_streak_in_tx(
                     conn,
                     &mut queue,

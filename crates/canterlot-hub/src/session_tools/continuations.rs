@@ -1,6 +1,6 @@
 //! Автоматическое продолжение после временной ошибки API.
 //!
-//! Ход, кончившийся `overloaded` или `server_error`, не должен ждать владельца: хаб
+//! Ход, прерванный временной ошибкой API, не должен ждать владельца: хаб
 //! сам отправляет короткое продолжение через 1, 3 и 10 минут, не больше трёх подряд.
 //!
 //! Хранимого состояния серии нет. Конец хода R (ввод I) ставит одно задание
@@ -48,8 +48,8 @@ const PAUSES_MINUTES: [i64; MAX_ATTEMPTS] = [1, 3, 10];
 const RETRYABLE: [&str; 2] = ["overloaded", "server_error"];
 
 /// Временный отказ: его продолжает `continuations`, а не правило повторов.
-pub(crate) fn is_retryable(category: &str) -> bool {
-    RETRYABLE.contains(&category)
+pub(crate) fn is_retryable(failure: &crate::delivery::repeated_failure::Failure) -> bool {
+    failure.transport || RETRYABLE.contains(&failure.category.as_str())
 }
 /// Машина без авторитетного ответа (хаб только что запущен, воркер ещё не сверился):
 /// задание ждёт столько раз по столько секунд, потом сдаётся.
@@ -318,17 +318,18 @@ async fn attempts_before(
 /// Конец хода: временная ошибка ставит одно задание на этот конец, предел серии —
 /// заметку о сдаче. Вызывается приёмом журнала под очередью разговора и только для
 /// нового конца хода (`runs::finish_in_tx` вернул `true`).
-pub async fn on_turn_end_in_tx(
+pub(crate) async fn on_turn_end_in_tx(
     conn: &mut PgConnection,
     target_id: Uuid,
     input_command_id: Uuid,
     end: i32,
-    category: &str,
+    failure: &crate::delivery::repeated_failure::Failure,
     finished_at: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> Result<(), sqlx::Error> {
     use canterlot_proto::worker::v1::RunEnd;
-    if RunEnd::try_from(end) != Ok(RunEnd::Failed) || !RETRYABLE.contains(&category) {
+    let category = failure.category.as_str();
+    if RunEnd::try_from(end) != Ok(RunEnd::Failed) || !is_retryable(failure) {
         return Ok(());
     }
     let facts: Option<(Uuid, i64, i32, bool, bool, bool)> = sqlx::query_as(
