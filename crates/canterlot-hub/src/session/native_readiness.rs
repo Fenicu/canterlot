@@ -1,0 +1,767 @@
+//! Тестовый контур пробы готовности без выдачи команды и без учёта расхода.
+
+use super::*;
+use canterlot_proto::{
+    go_native_input_readiness::{CAPABILITY_GO_NATIVE_INPUT_READY_V1, valid_probe, valid_reply},
+    worker::v1::{
+        GoNativeInputProbe, GoNativeInputReadinessReply, GoNativeInputReadinessStatus as Status,
+    },
+};
+use tokio::time::{Instant, timeout_at};
+
+const MAX_PROBES: usize = 16;
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ReadinessTarget {
+    pub scope: NativeCommandScope,
+    pub conversation: Uuid,
+    pub operation: Uuid,
+    pub execution: Uuid,
+    pub generation: u64,
+    pub command: Uuid,
+    pub attempt: u32,
+}
+
+pub(super) struct ProbeSlot {
+    target: ReadinessTarget,
+    wire: GoNativeInputProbe,
+    data_key: Uuid,
+    deadline: Instant,
+    phase: Phase,
+}
+
+enum Phase {
+    Pending {
+        reply: oneshot::Sender<Result<Uuid, ProbeEnded>>,
+        sent: bool,
+    },
+    Ready(Uuid),
+}
+
+#[doc(hidden)]
+#[derive(Debug, PartialEq, Eq)]
+pub enum ProbeEnded {
+    Busy,
+    Stale,
+    Invalidated,
+    Deadline,
+}
+
+struct ProbeGuard {
+    registry: Registry,
+    target: ReadinessTarget,
+    request: String,
+}
+
+impl Drop for ProbeGuard {
+    fn drop(&mut self) {
+        let scope = self.target.scope;
+        let mut entries = self.registry.entries.lock().expect("session registry lock");
+        if let Some(entry) = entries
+            .get_mut(&scope.machine)
+            .filter(|e| e.key == scope.incarnation)
+            && entry
+                .readiness
+                .get(&self.target.execution)
+                .is_some_and(|slot| {
+                    slot.target == self.target && slot.wire.request_id == self.request
+                })
+        {
+            entry.readiness.remove(&self.target.execution);
+        }
+    }
+}
+
+#[doc(hidden)]
+pub struct PendingReadinessProbe {
+    guard: ProbeGuard,
+    reply: oneshot::Receiver<Result<Uuid, ProbeEnded>>,
+    deadline: Instant,
+}
+
+impl PendingReadinessProbe {
+    pub fn request_id(&self) -> &str {
+        &self.guard.request
+    }
+
+    pub async fn wait(self) -> Result<ReadyReadinessTicket, ProbeEnded> {
+        let offer = timeout_at(self.deadline, self.reply)
+            .await
+            .map_err(|_| ProbeEnded::Deadline)?
+            .map_err(|_| ProbeEnded::Invalidated)??;
+        let ticket = ReadyReadinessTicket {
+            guard: self.guard,
+            offer,
+        };
+        if !ticket.is_current() {
+            return Err(ProbeEnded::Invalidated);
+        }
+        Ok(ticket)
+    }
+}
+
+/// Идентичность ответа остаётся отзывной, даже когда ожидающий её уже получил.
+#[doc(hidden)]
+pub struct ReadyReadinessTicket {
+    guard: ProbeGuard,
+    offer: Uuid,
+}
+
+impl ReadyReadinessTicket {
+    pub fn is_current(&self) -> bool {
+        let target = self.guard.target;
+        let registry = &self.guard.registry;
+        let mut entries = registry.entries.lock().expect("session registry lock");
+        let Some(entry) = entries.get_mut(&target.scope.machine) else {
+            return false;
+        };
+        registry.readiness_current(entry, target.scope)
+            && entry.readiness.get(&target.execution).is_some_and(|slot| {
+                slot.target == target
+                    && slot.wire.request_id == self.guard.request
+                    && slot.deadline > Instant::now()
+                    && entry
+                        .data
+                        .as_ref()
+                        .is_some_and(|(key, _)| *key == slot.data_key)
+                    && matches!(slot.phase, Phase::Ready(offer) if offer == self.offer)
+            })
+    }
+}
+
+impl Registry {
+    fn readiness_current(&self, entry: &mut SessionEntry, scope: NativeCommandScope) -> bool {
+        entry.key == scope.incarnation
+            && entry.reconciled
+            && [
+                CAPABILITY_GO_NATIVE_EXECUTION_V1,
+                CAPABILITY_GO_NATIVE_INPUT_READY_V1,
+            ]
+            .iter()
+            .all(|cap| entry.capabilities.iter().any(|accepted| accepted == *cap))
+            && entry.data.is_some()
+            && self
+                .current_native_catalog(entry, scope.owner, scope.connection, scope.restore)
+                .is_some_and(|report| report.report_generation == scope.report_generation)
+            && entry.availability == Availability::Available
+    }
+
+    /// Публикует пустой снимок синтетического сеанса через обычный путь отчёта.
+    #[doc(hidden)]
+    pub async fn publish_test_readiness_scope(
+        &self,
+        owner: Uuid,
+        machine: Uuid,
+        connection: Uuid,
+        restore: Uuid,
+    ) -> Option<NativeCommandScope> {
+        let link = {
+            let entries = self.entries.lock().expect("session registry lock");
+            let entry = entries
+                .get(&machine)
+                .filter(|e| e.info.connection_id == connection)?;
+            ReportLink {
+                connection_id: connection,
+                key: entry.key,
+            }
+        };
+        let token = self.begin_report_apply(machine, link)?;
+        let generation = self.set_report_scope(
+            machine,
+            link,
+            Some(token),
+            Vec::new(),
+            ReportScopePublication {
+                owner_id: owner,
+                restore_generation: Some(restore),
+                native_catalog: Some(canterlot_proto::go_native_catalog::empty_native_catalog()),
+                effective_sources: Vec::new(),
+            },
+        ).await;
+        self.finish_report_apply(machine, link, token);
+        let report_generation = generation?;
+        let finish = self
+            .finish_report_scope_update_and_send(machine, link, report_generation, &[], Vec::new())
+            .await;
+        matches!(finish, SnapshotFinish::Sent(0)).then_some(NativeCommandScope {
+            owner,
+            machine,
+            connection,
+            restore,
+            incarnation: link.key,
+            report_generation,
+        })
+    }
+
+    /// Допуск к пробе поступает из синтетической фикстуры теста.
+    #[doc(hidden)]
+    pub fn start_test_readiness_probe(
+        &self,
+        release: ReleaseGates,
+        target: ReadinessTarget,
+        credential: &[u8],
+    ) -> Result<PendingReadinessProbe, NativeCommandEnqueueError> {
+        use NativeCommandEnqueueError::{Closed, Full, InvalidFrame, ReleaseDisabled, StaleScope};
+
+        if !release.go_native_execution() {
+            return Err(ReleaseDisabled);
+        }
+        let wire = GoNativeInputProbe {
+            request_id: Uuid::now_v7().to_string(),
+            command_id: target.command.to_string(),
+            execution_id: target.execution.to_string(),
+            execution_generation: target.generation,
+            dispatch_attempt: target.attempt,
+        };
+        if target.conversation.is_nil()
+            || target.operation.is_nil()
+            || target.execution.is_nil()
+            || target.command.is_nil()
+            || !valid_probe(&wire)
+        {
+            return Err(InvalidFrame);
+        }
+        let mut entries = self.entries.lock().expect("session registry lock");
+        let entry = entries.get_mut(&target.scope.machine).ok_or(StaleScope)?;
+        if credential.is_empty()
+            || entry.credential != credential
+            || !self.readiness_current(entry, target.scope)
+        {
+            return Err(StaleScope);
+        }
+        let now = Instant::now();
+        entry.readiness.retain(|_, slot| slot.deadline > now);
+        if entry.readiness.len() >= MAX_PROBES && !entry.readiness.contains_key(&target.execution) {
+            return Err(Full);
+        }
+        let data_key = entry.data.as_ref().ok_or(StaleScope)?.0;
+        let deadline = now + PROBE_TIMEOUT;
+        let (reply, receiver) = oneshot::channel();
+        let previous = entry.readiness.insert(
+            target.execution,
+            ProbeSlot {
+                target,
+                wire: wire.clone(),
+                data_key,
+                deadline,
+                phase: Phase::Pending { reply, sent: false },
+            },
+        );
+        if let Err(error) = entry.commands.try_send(ControlDown {
+            msg: Some(control_down::Msg::GoNativeInputProbe(wire.clone())),
+        }) {
+            entry.readiness.remove(&target.execution);
+            return Err(match error {
+                mpsc::error::TrySendError::Full(_) => {
+                    if let Some(previous) = previous {
+                        entry.readiness.insert(target.execution, previous);
+                    }
+                    Full
+                }
+                mpsc::error::TrySendError::Closed(_) => Closed,
+            });
+        }
+        Ok(PendingReadinessProbe {
+            guard: ProbeGuard {
+                registry: self.clone(),
+                target,
+                request: wire.request_id,
+            },
+            reply: receiver,
+            deadline,
+        })
+    }
+
+    fn with_readiness_slot<R>(
+        &self,
+        lease: &ControlLease,
+        credential: &[u8],
+        wire: &GoNativeInputProbe,
+        update: impl FnOnce(&mut SessionEntry, Uuid) -> R,
+    ) -> Option<R> {
+        let execution = Uuid::parse_str(&wire.execution_id).ok()?;
+        let mut entries = self.entries.lock().expect("session registry lock");
+        let entry = entries.get_mut(&lease.machine_id).filter(|entry| {
+            entry.key == lease.key
+                && entry.info.connection_id == lease.connection_id
+                && entry.credential == credential
+        })?;
+        let slot = entry.readiness.get(&execution)?;
+        if &slot.wire != wire {
+            return None;
+        }
+        let scope = slot.target.scope;
+        if slot.deadline <= Instant::now()
+            || !entry
+                .data
+                .as_ref()
+                .is_some_and(|(key, _)| *key == slot.data_key)
+            || !self.readiness_current(entry, scope)
+        {
+            entry.readiness.remove(&execution);
+            return None;
+        }
+        Some(update(entry, execution))
+    }
+
+    pub(crate) fn mark_readiness_probe_sent(
+        &self,
+        lease: &ControlLease,
+        credential: &[u8],
+        wire: &GoNativeInputProbe,
+    ) -> bool {
+        self.with_readiness_slot(lease, credential, wire, |entry, execution| {
+            let slot = entry
+                .readiness
+                .get_mut(&execution)
+                .expect("current readiness slot");
+            match &mut slot.phase {
+                Phase::Pending { sent, .. } if !*sent => {
+                    *sent = true;
+                    true
+                }
+                _ => false,
+            }
+        })
+        .unwrap_or(false)
+    }
+
+    pub(crate) fn receive_readiness_reply(
+        &self,
+        lease: &ControlLease,
+        credential: &[u8],
+        reply: GoNativeInputReadinessReply,
+    ) {
+        if !valid_reply(&reply) {
+            return;
+        }
+        let status = match Status::try_from(reply.status) {
+            Ok(Status::ProbeReady) => {
+                Ok(Uuid::parse_str(&reply.offer_id).expect("validated offer"))
+            }
+            Ok(Status::ProbeBusy) => Err(ProbeEnded::Busy),
+            Ok(Status::ProbeStale) => Err(ProbeEnded::Stale),
+            _ => return,
+        };
+        let wire = reply.correlation.as_ref().expect("validated correlation");
+        let _ = self.with_readiness_slot(lease, credential, wire, |entry, execution| {
+            if !matches!(
+                entry.readiness[&execution].phase,
+                Phase::Pending { sent: true, .. }
+            ) {
+                return;
+            }
+            let mut slot = entry
+                .readiness
+                .remove(&execution)
+                .expect("current readiness slot");
+            let Phase::Pending { reply, .. } = slot.phase else {
+                unreachable!("pending readiness slot");
+            };
+            let offer = status.as_ref().ok().copied();
+            if reply.send(status).is_ok()
+                && let Some(offer) = offer
+            {
+                slot.phase = Phase::Ready(offer);
+                entry.readiness.insert(execution, slot);
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CREDENTIAL: &[u8] = b"fixture";
+
+    struct Fixture {
+        registry: Registry,
+        lease: ControlLease,
+        _data: DataLease,
+        commands: mpsc::Receiver<ControlDown>,
+        target: ReadinessTarget,
+    }
+
+    impl Fixture {
+        async fn new() -> Self {
+            let registry = Registry::new(HubTimers {
+                degraded_after: PROBE_TIMEOUT * 4,
+                unavailable_after: PROBE_TIMEOUT * 8,
+                ..HubTimers::default()
+            });
+            let owner = Uuid::now_v7();
+            let restore = Uuid::now_v7();
+            let machine = Uuid::now_v7();
+            let connection = Uuid::now_v7();
+            let (lease, commands) = registry
+                .register(machine, connection, CREDENTIAL.to_vec())
+                .unwrap();
+            let capabilities = [
+                CAPABILITY_GO_DECLARATIONS_V1,
+                CAPABILITY_GO_NATIVE_CATALOG_V1,
+                CAPABILITY_GO_NATIVE_EXECUTION_V1,
+                CAPABILITY_GO_NATIVE_INPUT_READY_V1,
+            ]
+            .map(str::to_owned);
+            registry.accept_control(&lease, &capabilities).unwrap();
+            let data = registry
+                .attach_data(machine, connection, CREDENTIAL)
+                .unwrap();
+            let scope = registry
+                .publish_test_readiness_scope(owner, machine, connection, restore)
+                .await
+                .unwrap();
+            let target = ReadinessTarget {
+                scope,
+                conversation: Uuid::now_v7(),
+                operation: Uuid::now_v7(),
+                execution: Uuid::now_v7(),
+                generation: 1,
+                command: Uuid::now_v7(),
+                attempt: 1,
+            };
+            Self {
+                registry,
+                lease,
+                _data: data,
+                commands,
+                target,
+            }
+        }
+
+        fn start(
+            &self,
+            target: ReadinessTarget,
+        ) -> Result<PendingReadinessProbe, NativeCommandEnqueueError> {
+            self.registry.start_test_readiness_probe(
+                ReleaseGates::tests_with_go_native_execution(),
+                target,
+                CREDENTIAL,
+            )
+        }
+
+        fn take_wire(&mut self) -> GoNativeInputProbe {
+            let Some(control_down::Msg::GoNativeInputProbe(wire)) =
+                self.commands.try_recv().unwrap().msg
+            else {
+                panic!("expected readiness probe");
+            };
+            wire
+        }
+
+        fn mark_sent(&self, wire: &GoNativeInputProbe) -> bool {
+            self.registry
+                .mark_readiness_probe_sent(&self.lease, CREDENTIAL, wire)
+        }
+
+        fn reply(&self, reply: GoNativeInputReadinessReply) {
+            self.registry
+                .receive_readiness_reply(&self.lease, CREDENTIAL, reply);
+        }
+
+        fn with_entry<R>(&self, f: impl FnOnce(&mut SessionEntry) -> R) -> R {
+            let mut entries = self.registry.entries.lock().unwrap();
+            f(entries.get_mut(&self.target.scope.machine).unwrap())
+        }
+    }
+
+    fn result(wire: &GoNativeInputProbe, status: Status) -> GoNativeInputReadinessReply {
+        GoNativeInputReadinessReply {
+            correlation: Some(wire.clone()),
+            status: status as i32,
+            offer_id: match status {
+                Status::ProbeReady | Status::DeliveryBusy | Status::DeliveryStale => {
+                    Uuid::now_v7().to_string()
+                }
+                _ => String::new(),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn readiness_reply_requires_sent_exact_probe_and_ignores_delivery_phase() {
+        let mut f = Fixture::new().await;
+        let mut pending = f.start(f.target).unwrap();
+        let wire = f.take_wire();
+        f.reply(result(&wire, Status::ProbeReady));
+        assert!(pending.reply.try_recv().is_err());
+        assert!(f.mark_sent(&wire));
+        assert!(!f.mark_sent(&wire));
+        for wrong in [
+            GoNativeInputProbe {
+                request_id: Uuid::now_v7().to_string(),
+                ..wire.clone()
+            },
+            GoNativeInputProbe {
+                command_id: Uuid::now_v7().to_string(),
+                ..wire.clone()
+            },
+            GoNativeInputProbe {
+                execution_id: Uuid::now_v7().to_string(),
+                ..wire.clone()
+            },
+            GoNativeInputProbe {
+                execution_generation: 2,
+                ..wire.clone()
+            },
+            GoNativeInputProbe {
+                dispatch_attempt: 2,
+                ..wire.clone()
+            },
+        ] {
+            f.reply(result(&wrong, Status::ProbeReady));
+        }
+        f.reply(GoNativeInputReadinessReply {
+            offer_id: wire.request_id.clone(),
+            ..result(&wire, Status::ProbeReady)
+        });
+        f.reply(result(&wire, Status::DeliveryBusy));
+        f.reply(result(&wire, Status::DeliveryStale));
+        f.registry
+            .receive_readiness_reply(&f.lease, b"wrong", result(&wire, Status::ProbeReady));
+        assert!(pending.reply.try_recv().is_err());
+
+        let ready = result(&wire, Status::ProbeReady);
+        let offer = ready.offer_id.clone();
+        f.reply(ready);
+        f.reply(result(&wire, Status::ProbeReady));
+        let ticket = pending.wait().await.unwrap();
+        assert_eq!(ticket.offer.to_string(), offer);
+        assert!(ticket.is_current());
+        f.reply(result(&wire, Status::ProbeBusy));
+        assert!(ticket.is_current());
+    }
+
+    #[tokio::test]
+    async fn readiness_invalidation_before_wait_and_old_guard_drop_preserve_successor() {
+        let mut f = Fixture::new().await;
+        let a = f.start(f.target).unwrap();
+        let wire_a = f.take_wire();
+        assert!(f.mark_sent(&wire_a));
+        f.reply(result(&wire_a, Status::ProbeReady));
+        let b = f.start(f.target).unwrap();
+        let wire_b = f.take_wire();
+        assert!(f.mark_sent(&wire_b));
+        assert!(matches!(a.wait().await, Err(ProbeEnded::Invalidated)));
+        f.reply(result(&wire_a, Status::ProbeStale));
+        f.reply(result(&wire_b, Status::ProbeBusy));
+        assert!(matches!(b.wait().await, Err(ProbeEnded::Busy)));
+        let c = f.start(f.target).unwrap();
+        let wire_c = f.take_wire();
+        assert!(f.mark_sent(&wire_c));
+        f.reply(result(&wire_c, Status::ProbeStale));
+        assert!(matches!(c.wait().await, Err(ProbeEnded::Stale)));
+    }
+
+    #[tokio::test]
+    async fn readiness_slot_limit_and_channel_errors_leave_exact_capacity() {
+        use NativeCommandEnqueueError::{Closed, Full};
+
+        let mut f = Fixture::new().await;
+        let mut pending = Vec::new();
+        for _ in 0..MAX_PROBES {
+            let target = ReadinessTarget {
+                execution: Uuid::now_v7(),
+                ..f.target
+            };
+            pending.push(f.start(target).unwrap());
+            f.take_wire();
+        }
+        assert!(matches!(f.start(f.target), Err(Full)));
+        drop(pending.pop());
+        let next = f.start(f.target).unwrap();
+        let wire = f.take_wire();
+        drop(pending.pop());
+        let filler = ReadinessTarget {
+            execution: Uuid::now_v7(),
+            ..f.target
+        };
+        let queue_capacity = f.with_entry(|entry| entry.commands.max_capacity());
+        for _ in 0..queue_capacity {
+            drop(f.start(filler).unwrap());
+        }
+        assert!(matches!(f.start(f.target), Err(Full)));
+        assert!(f.mark_sent(&wire));
+        f.reply(result(&wire, Status::ProbeStale));
+        assert!(matches!(next.wait().await, Err(ProbeEnded::Stale)));
+        f.commands.close();
+        assert!(matches!(f.start(f.target), Err(Closed)));
+        f.with_entry(|entry| assert!(!entry.readiness.contains_key(&f.target.execution)));
+    }
+
+    #[tokio::test]
+    async fn readiness_publish_or_abort_and_data_changes_invalidate_exact_slot() {
+        let mut f = Fixture::new().await;
+        let machine = f.target.scope.machine;
+        let link = f.lease.report_link();
+        let a = f.start(f.target).unwrap();
+        let wire_a = f.take_wire();
+        assert!(f.mark_sent(&wire_a));
+        f.reply(result(&wire_a, Status::ProbeReady));
+        let ticket = a.wait().await.unwrap();
+        let token = f.registry.begin_report_apply(machine, link).unwrap();
+        assert!(matches!(
+            f.start(f.target),
+            Err(NativeCommandEnqueueError::StaleScope)
+        ));
+        f.registry.finish_report_apply(machine, link, token);
+        assert!(!ticket.is_current());
+        let b = f.start(f.target).unwrap();
+        let wire_b = f.take_wire();
+        assert!(f.mark_sent(&wire_b));
+        drop(ticket);
+        let scope = f.target.scope;
+        f.target.scope = f
+            .registry
+            .publish_test_readiness_scope(scope.owner, machine, scope.connection, scope.restore)
+            .await
+            .unwrap();
+        f.reply(result(&wire_b, Status::ProbeReady));
+        assert!(matches!(b.wait().await, Err(ProbeEnded::Invalidated)));
+
+        let c = f.start(f.target).unwrap();
+        let wire_c = f.take_wire();
+        assert!(f.mark_sent(&wire_c));
+        let replacement = f
+            .registry
+            .attach_data(machine, scope.connection, CREDENTIAL)
+            .unwrap();
+        assert_eq!(f.registry.availability(machine), Availability::Available);
+        f.reply(result(&wire_c, Status::ProbeReady));
+        assert!(matches!(c.wait().await, Err(ProbeEnded::Invalidated)));
+        let d = f.start(f.target).unwrap();
+        let wire_d = f.take_wire();
+        drop(replacement);
+        assert!(!f.mark_sent(&wire_d));
+        assert!(matches!(d.wait().await, Err(ProbeEnded::Invalidated)));
+    }
+
+    #[tokio::test]
+    async fn readiness_revocation_and_same_hello_reconnect_discard_old_identity() {
+        let mut f = Fixture::new().await;
+        let scope = f.target.scope;
+        let a = f.start(f.target).unwrap();
+        let wire = f.take_wire();
+        assert!(f.mark_sent(&wire));
+        f.registry.revoke(scope.machine, scope.connection);
+        let (replacement, mut commands) = f
+            .registry
+            .register(scope.machine, scope.connection, CREDENTIAL.to_vec())
+            .unwrap();
+        f.registry
+            .accept_control(
+                &replacement,
+                &[
+                    CAPABILITY_GO_DECLARATIONS_V1,
+                    CAPABILITY_GO_NATIVE_CATALOG_V1,
+                    CAPABILITY_GO_NATIVE_EXECUTION_V1,
+                    CAPABILITY_GO_NATIVE_INPUT_READY_V1,
+                ]
+                .map(str::to_owned),
+            )
+            .unwrap();
+        let _data = f
+            .registry
+            .attach_data(scope.machine, scope.connection, CREDENTIAL)
+            .unwrap();
+        f.target.scope = f
+            .registry
+            .publish_test_readiness_scope(
+                scope.owner,
+                scope.machine,
+                scope.connection,
+                scope.restore,
+            )
+            .await
+            .unwrap();
+        assert_ne!(scope.incarnation, f.target.scope.incarnation);
+        let b = f.start(f.target).unwrap();
+        let Some(control_down::Msg::GoNativeInputProbe(wire_b)) = commands.try_recv().unwrap().msg
+        else {
+            panic!("expected replacement probe");
+        };
+        assert!(!f.mark_sent(&wire_b));
+        f.registry.receive_readiness_reply(
+            &replacement,
+            CREDENTIAL,
+            result(&wire, Status::ProbeReady),
+        );
+        assert!(matches!(a.wait().await, Err(ProbeEnded::Invalidated)));
+        assert!(
+            f.registry
+                .mark_readiness_probe_sent(&replacement, CREDENTIAL, &wire_b)
+        );
+        f.registry.receive_readiness_reply(
+            &replacement,
+            CREDENTIAL,
+            result(&wire_b, Status::ProbeReady),
+        );
+        assert!(b.wait().await.unwrap().is_current());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn readiness_deadline_drop_and_gate_failures_leave_no_probe() {
+        use NativeCommandEnqueueError::{ReleaseDisabled, StaleScope};
+
+        let mut f = Fixture::new().await;
+        let scope = f.target.scope;
+        assert!(matches!(
+            f.registry
+                .start_test_readiness_probe(ReleaseGates::RELEASE, f.target, CREDENTIAL),
+            Err(ReleaseDisabled)
+        ));
+        assert!(matches!(
+            f.registry.start_test_readiness_probe(
+                ReleaseGates::tests_with_go_native_execution(),
+                f.target,
+                b"wrong",
+            ),
+            Err(StaleScope)
+        ));
+        let stale = ReadinessTarget {
+            scope: NativeCommandScope {
+                report_generation: scope.report_generation + 1,
+                ..scope
+            },
+            ..f.target
+        };
+        assert!(matches!(f.start(stale), Err(StaleScope)));
+        for capability in [
+            CAPABILITY_GO_NATIVE_EXECUTION_V1,
+            CAPABILITY_GO_NATIVE_INPUT_READY_V1,
+        ] {
+            let mut removed = None;
+            f.with_entry(|entry| {
+                let idx = entry
+                    .capabilities
+                    .iter()
+                    .position(|cap| cap == capability)
+                    .unwrap();
+                removed = Some(entry.capabilities.remove(idx));
+            });
+            assert!(matches!(f.start(f.target), Err(StaleScope)));
+            f.with_entry(|entry| entry.capabilities.push(removed.unwrap()));
+        }
+        f.with_entry(|entry| entry.reconciled = false);
+        assert!(matches!(f.start(f.target), Err(StaleScope)));
+        assert!(f.registry.reconcile_control(&f.lease));
+        assert!(matches!(
+            f.commands.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        let a = f.start(f.target).unwrap();
+        let wire_a = f.take_wire();
+        tokio::time::advance(PROBE_TIMEOUT).await;
+        assert!(matches!(a.wait().await, Err(ProbeEnded::Deadline)));
+        assert!(!f.mark_sent(&wire_a));
+        let b = f.start(f.target).unwrap();
+        let wire_b = f.take_wire();
+        drop(b);
+        assert!(!f.mark_sent(&wire_b));
+        f.with_entry(|entry| assert!(entry.readiness.is_empty()));
+    }
+}

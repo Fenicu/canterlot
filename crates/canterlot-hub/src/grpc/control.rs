@@ -1034,7 +1034,10 @@ impl WorkerControl for HubGrpc {
                     Next::Inbound(next) => {
                         let Some(message) = next.map_err(|error| session_log.error(error))? else { break; };
                         match message.msg {
-                            Some(control_up::Msg::GoNativeInputReadinessReply(_)) => {}
+                            Some(control_up::Msg::GoNativeInputReadinessReply(_reply)) => {
+                                #[cfg(any(test, feature = "testkit"))]
+                                state.registry.receive_readiness_reply(&lease, &authenticated.credential, _reply);
+                            }
                             Some(control_up::Msg::Heartbeat(Heartbeat { seq, machine_time_ms, .. })) => {
                                 state.registry.observe_clock(machine_id,machine_time_ms,chrono::Utc::now());
                                 if !state.registry.heartbeat(machine_id, lease.key) { break; }
@@ -1384,6 +1387,13 @@ impl WorkerControl for HubGrpc {
                                 _ = lease.cancel.cancelled() => break,
                                 _ = state.faults.pause(crate::fault_injection::Point::BeforeCommandSend) => {},
                             }
+                        }
+                        if let Some(control_down::Msg::GoNativeInputProbe(_probe)) = &command.msg {
+                            #[cfg(any(test, feature = "testkit"))]
+                            if state.registry.mark_readiness_probe_sent(&lease, &authenticated.credential, _probe) {
+                                yield checked(command)?;
+                            }
+                            continue;
                         }
                         let meta = take_quota_meta(&state, machine_id, connection_id, &command);
                         if !command_meta_current(&state, machine_id, connection_id, &command, meta) {
