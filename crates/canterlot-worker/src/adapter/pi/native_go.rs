@@ -608,10 +608,13 @@ fn prepare_execution_agent(prepared_root: &Path, agent_dir: &Path) -> Result<(),
             Err(_) => return Err("go_native_pi_login_invalid"),
         }
     }
-    // Свои настройки пусты: умолчания и конфиг владельца не наследуются, а
-    // подготовленный settings.json не изменяется.
-    write_private(&agent_dir.join("settings.json"), b"{}")
-        .map_err(|_| "go_native_pi_agent_failed")?;
+    // Для фоновых запросов нет отдельного допуска. Настройки действуют
+    // только в приватном каталоге нативного процесса.
+    write_private(
+        &agent_dir.join("settings.json"),
+        br#"{"compaction":{"enabled":false},"cacheWarming":"off"}"#,
+    )
+    .map_err(|_| "go_native_pi_agent_failed")?;
     Ok(())
 }
 

@@ -104,6 +104,7 @@ struct Options {
     resumed: bool,
     clear_steer: Option<String>,
     compact_refused: bool,
+    auto_compaction: Option<String>,
     /// Барьер перед `compaction_end`/`response`: двойник отдаёт `compaction_start`
     /// и ждёт одно подключение к сокету, чтобы тест отпустил конец сжатия сам.
     compact_gate: Option<PathBuf>,
@@ -181,6 +182,10 @@ fn parse_options(args: &[String]) -> Options {
             "--resumed-wrong-model" => options.resumed_wrong_model = true,
             "--clear-steer" => options.clear_steer = Some(value(index)),
             "--compact-refused" => options.compact_refused = true,
+            "--fixture-auto-compaction" => {
+                options.auto_compaction = Some(value(index));
+                index += 1;
+            }
             "--compact-gate" => options.compact_gate = Some(value(index).into()),
             "--compact-stale-success" => options.compact_stale_success = true,
             "--compact-other-rpc" => options.compact_other_rpc = true,
@@ -701,7 +706,17 @@ impl Fake {
                     }))
                     .await;
                 }
-                let state = self.session_state();
+                let mut state = self.session_state();
+                if let Some(value) = self.options.auto_compaction.as_deref() {
+                    if value == "missing" {
+                        state
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("autoCompactionEnabled");
+                    } else {
+                        state["autoCompactionEnabled"] = serde_json::from_str(value).unwrap();
+                    }
+                }
                 self.respond(&id, "get_state", state).await;
             }
             "set_model" => {
