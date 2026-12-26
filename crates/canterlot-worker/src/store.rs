@@ -131,13 +131,19 @@ impl NamedGoLocalOptIn {
 }
 
 /// Исключительная аренда выдачи должна оставаться закрытой до записи обоих
-/// свидетельств. В этом срезе разрешение создаёт только тестовый шов.
+/// свидетельств.
 #[doc(hidden)]
 pub struct NativeGoLocalOptInAuthorized {
     _issuance: tokio::sync::OwnedRwLockWriteGuard<()>,
 }
 
 impl NativeGoLocalOptInAuthorized {
+    pub(crate) fn new(issuance: tokio::sync::OwnedRwLockWriteGuard<()>) -> Self {
+        Self {
+            _issuance: issuance,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test() -> Self {
         Self {

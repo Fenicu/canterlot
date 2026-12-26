@@ -878,6 +878,16 @@ fn best_effort_cleanup(error: ExecError, step: &'static str) -> Result<(), ExecE
     }
 }
 
+pub(crate) struct NativeHubLink(Arc<Shared>);
+
+impl Drop for NativeHubLink {
+    fn drop(&mut self) {
+        self.0
+            .hub_go_native_execution
+            .store(false, Ordering::SeqCst);
+    }
+}
+
 pub struct ExecutionManager {
     shared: Arc<Shared>,
     shutdown: watch::Sender<bool>,
@@ -1443,6 +1453,44 @@ impl ExecutionManager {
         self.shared
             .hub_go_native_execution
             .store(enabled, Ordering::SeqCst);
+    }
+
+    pub(crate) fn native_hub_link(&self, enabled: bool) -> NativeHubLink {
+        self.set_hub_go_native_execution(enabled);
+        NativeHubLink(self.shared.clone())
+    }
+
+    pub(crate) async fn activate_local_native_go(
+        &self,
+        config: crate::config::WorkerConfig,
+        release: canterlot_proto::release::ReleaseGates,
+    ) -> Result<Option<crate::store::NativeGoAdmissionAuthorized>, ExecError> {
+        if !release.go_native_execution() {
+            return Ok(None);
+        }
+        let closed = self.shared.issuance.clone().write_owned().await;
+        let verified = tokio::task::spawn_blocking(move || {
+            crate::go_execution::has_verified_native_identity(&config)
+        })
+        .await
+        .map_err(|_| ExecError::Shutdown)?;
+        if !verified {
+            return Ok(None);
+        }
+        let authorization = crate::store::NativeGoLocalOptInAuthorized::new(closed);
+        let admission = self
+            .shared
+            .store
+            .call(move |slot| {
+                Ok(open(slot)?
+                    .activate_native_go_local_opt_in(authorization)?
+                    .admission())
+            })
+            .await?;
+        self.shared
+            .go_native_execution
+            .store(admission.is_some(), Ordering::SeqCst);
+        Ok(admission)
     }
 
     /// Локальное первое включение именованного Go под закрытым выпуском

@@ -257,46 +257,15 @@ fn validate_local_binding(
         .go_profiles
         .get(&binding.profile_name)
         .ok_or(LocalNativeBindingError::ConfigMismatch)?;
-    let root = configured
-        .root_path()
-        .ok_or(LocalNativeBindingError::ConfigMismatch)?;
     if configured.harness() != Some(binding.harness.as_str())
         || configured.revision != binding.native_revision
         || configured.usage_source != binding.usage_source
     {
         return Err(LocalNativeBindingError::ConfigMismatch);
     }
-    let roots: Vec<(String, PathBuf)> = config
-        .go_profiles
-        .iter()
-        .filter_map(|(name, cfg)| {
-            cfg.harness()?;
-            let root = cfg.root_path()?;
-            Some((name.clone(), root.to_path_buf()))
-        })
-        .collect();
-    if lexical_root_conflicts(&roots).contains(&binding.profile_name) {
-        return Err(LocalNativeBindingError::RootInvalid);
-    }
-    let all_roots: Vec<PathBuf> = roots.into_iter().map(|(_, root)| root).collect();
-    let anchor = common_root_anchor(&all_roots).ok_or(LocalNativeBindingError::RootInvalid)?;
-    let identity = read_persisted_native_identity(&config.data_dir, &binding.profile_name)
-        .map_err(|_| LocalNativeBindingError::IdentityUnavailable)?;
-    if identity.profile_name != binding.profile_name
-        || identity.harness != binding.harness
-        || identity.native_profile_id != binding.native_profile_id
-        || identity.root != root
-    {
+    let profile = verified_native_identity(config, &binding.profile_name)?;
+    if profile.native_profile_id != binding.native_profile_id {
         return Err(LocalNativeBindingError::IdentityMismatch);
-    }
-    let policy = check_root_policy(
-        &binding.harness,
-        &identity.root,
-        &anchor,
-        Some(identity.root_identity),
-    );
-    if !policy.valid || policy.binding != Some(identity.root_identity) {
-        return Err(LocalNativeBindingError::RootInvalid);
     }
     GoProfiles::new(&config.data_dir)
         .verify_pinned_source_metadata_nonblocking(
@@ -305,16 +274,63 @@ fn validate_local_binding(
             &binding.source_binding_revision,
         )
         .map_err(map_source_error)?;
+    Ok(profile)
+}
+
+/// Проверяет уже сохранённую личность и её фактический корень без записи.
+fn verified_native_identity(
+    config: &WorkerConfig,
+    name: &str,
+) -> Result<NativeProfile, LocalNativeBindingError> {
+    let configured = config
+        .go_profiles
+        .get(name)
+        .ok_or(LocalNativeBindingError::ConfigMismatch)?;
+    let root = configured
+        .root_path()
+        .ok_or(LocalNativeBindingError::ConfigMismatch)?;
+    let harness = configured
+        .harness()
+        .ok_or(LocalNativeBindingError::ConfigMismatch)?;
+    let roots: Vec<(String, PathBuf)> = config
+        .go_profiles
+        .iter()
+        .filter_map(|(name, cfg)| {
+            cfg.harness()?;
+            Some((name.clone(), cfg.root_path()?.to_path_buf()))
+        })
+        .collect();
+    if lexical_root_conflicts(&roots).contains(name) {
+        return Err(LocalNativeBindingError::RootInvalid);
+    }
+    let all_roots: Vec<PathBuf> = roots.into_iter().map(|(_, root)| root).collect();
+    let anchor = common_root_anchor(&all_roots).ok_or(LocalNativeBindingError::RootInvalid)?;
+    let identity = read_persisted_native_identity(&config.data_dir, name)
+        .map_err(|_| LocalNativeBindingError::IdentityUnavailable)?;
+    if identity.profile_name != name || identity.harness != harness || identity.root != root {
+        return Err(LocalNativeBindingError::IdentityMismatch);
+    }
+    let policy = check_root_policy(harness, root, &anchor, Some(identity.root_identity));
+    if !policy.valid || policy.binding != Some(identity.root_identity) {
+        return Err(LocalNativeBindingError::RootInvalid);
+    }
     Ok(NativeProfile {
-        profile_name: binding.profile_name.clone(),
-        harness: binding.harness.clone(),
+        profile_name: name.to_owned(),
+        harness: harness.to_owned(),
         root: identity.root,
-        revision: binding.native_revision.clone(),
-        usage_source: binding.usage_source.clone(),
-        native_profile_id: binding.native_profile_id.clone(),
+        revision: configured.revision.clone(),
+        usage_source: configured.usage_source.clone(),
+        native_profile_id: identity.native_profile_id,
         root_identity: Some(identity.root_identity),
         usable: true,
     })
+}
+
+pub(crate) fn has_verified_native_identity(config: &WorkerConfig) -> bool {
+    config
+        .go_profiles
+        .keys()
+        .any(|name| verified_native_identity(config, name).is_ok())
 }
 
 /// Удерживаемый локальный профиль исполнения: сохранённые локальные закрепления

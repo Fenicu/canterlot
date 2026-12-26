@@ -3273,7 +3273,6 @@ mod native_go_protocol_tests {
         command, control_down, control_up, record_body,
     };
     use std::fs;
-    use std::path::Path;
     use std::time::Duration;
     use tokio::sync::watch;
     use uuid::Uuid;
@@ -3379,24 +3378,18 @@ mod native_go_protocol_tests {
         .expect("command rejection fact")
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn g2_314_verified_local_profile_reaches_v4_admission() {
+    fn configure_native(config: &mut crate::config::WorkerConfig) -> tempfile::TempDir {
         use crate::config::NativeGoProfileConfig;
         use crate::machine::go_native::{read_persisted_native_identity, reconcile_profiles};
         use std::os::unix::fs::DirBuilderExt;
 
-        let (mut hub, store) = support::ProtocolHub::start(support::Behavior {
-            capabilities: vec![CAP.into()],
-            ..Default::default()
-        })
-        .await;
         let root = tempfile::tempdir().unwrap();
         let profile_root = root.path().join("prepared");
         fs::DirBuilder::new()
             .mode(0o700)
             .create(&profile_root)
             .unwrap();
-        hub.config.go_profiles.insert(
+        config.go_profiles.insert(
             "open-launch".into(),
             NativeGoProfileConfig {
                 opencode_home: Some(profile_root),
@@ -3405,10 +3398,10 @@ mod native_go_protocol_tests {
                 usage_source: "reader-open".into(),
             },
         );
-        let configured = reconcile_profiles(&hub.config);
+        let configured = reconcile_profiles(config);
         assert!(configured.iter().any(|entry| entry.usable));
-        read_persisted_native_identity(&hub.config.data_dir, "open-launch").unwrap();
-        crate::go_profiles::GoProfiles::new(&hub.config.data_dir)
+        read_persisted_native_identity(&config.data_dir, "open-launch").unwrap();
+        crate::go_profiles::GoProfiles::new(&config.data_dir)
             .create(
                 "reader-open",
                 &["opencode".into()],
@@ -3418,6 +3411,18 @@ mod native_go_protocol_tests {
             )
             .unwrap();
 
+        root
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn g2_314_verified_local_profile_reaches_v4_admission() {
+        let (mut hub, store) = support::ProtocolHub::start(support::Behavior {
+            generation: Uuid::parse_str(&id(0x14)).unwrap(),
+            capabilities: vec![CAP.into()],
+            ..Default::default()
+        })
+        .await;
+        let _profile = configure_native(&mut hub.config);
         let worker = Worker::new(hub.config.clone(), store)
             .with_release_gates(ReleaseGates::tests_with_go_native_execution());
         let mut state = worker.state();
@@ -3436,10 +3441,32 @@ mod native_go_protocol_tests {
         ));
         let command_id = command.command_id.clone();
         hub.send(ControlDown {
-            msg: Some(control_down::Msg::Command(command)),
+            msg: Some(control_down::Msg::Command(command.clone())),
         })
         .await;
         let outcome = rejection(&mut hub, &command_id, ATTEMPT).await;
+        hub.send(ControlDown {
+            msg: Some(control_down::Msg::Command(command)),
+        })
+        .await;
+        let collision = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let support::Observed::Control(message) = hub.event().await {
+                    assert!(!matches!(
+                        message.msg,
+                        Some(control_up::Msg::NamedGoCommandOutcome(_))
+                    ));
+                    if let Some(control_up::Msg::NativeGoCommandOutcome(outcome)) = message.msg
+                        && outcome.kind
+                            == canterlot_proto::worker::v1::NativeGoCommandOutcomeKind::Collision
+                                as i32
+                    {
+                        break outcome;
+                    }
+                }
+            }
+        })
+        .await;
         stop.send_replace(true);
         tokio::time::timeout(Duration::from_secs(10), join)
             .await
@@ -3447,28 +3474,14 @@ mod native_go_protocol_tests {
             .expect("worker task")
             .expect("worker result");
         assert_eq!(outcome, (false, "local_native_restore_mismatch".into()));
+        let collision = collision.expect("typed collision for rejected receipt");
+        assert_eq!(collision.command_id, command_id);
+        assert_eq!(collision.dispatch_attempt, ATTEMPT);
+        assert_eq!(collision.connection_id, hello.connection_id);
+        assert_eq!(collision.restore_generation, hello.restore_generation);
         let floor =
             fs::read_to_string(hub.config.data_dir.join(".bound-reader-floor.toml")).unwrap();
         assert_eq!(floor.trim(), "version = 4");
-    }
-
-    fn copy_dir_all(from: &Path, to: &Path) {
-        fs::create_dir_all(to).unwrap();
-        fs::set_permissions(to, fs::metadata(from).unwrap().permissions()).unwrap();
-        for entry in fs::read_dir(from).unwrap() {
-            let entry = entry.unwrap();
-            if entry.file_name() == "runtime" {
-                continue;
-            }
-            let target = to.join(entry.file_name());
-            let file_type = entry.file_type().unwrap();
-            if file_type.is_dir() {
-                copy_dir_all(&entry.path(), &target);
-            } else if file_type.is_file() {
-                fs::copy(entry.path(), &target).unwrap();
-                fs::set_permissions(&target, entry.metadata().unwrap().permissions()).unwrap();
-            }
-        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -3514,6 +3527,45 @@ mod native_go_protocol_tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn g2_314_unsolicited_native_echo_without_local_identity_cannot_authorize() {
+        let (mut hub, store) = support::ProtocolHub::start(support::Behavior {
+            unsolicited_capability: Some(CAP.into()),
+            ..Default::default()
+        })
+        .await;
+        let data_dir = hub.config.data_dir.clone();
+        let worker = Worker::new(hub.config.clone(), store)
+            .with_release_gates(ReleaseGates::tests_with_go_native_execution());
+        let mut state = worker.state();
+        let (stop, shutdown) = watch::channel(false);
+        let join = tokio::spawn(worker.run(shutdown));
+        wait_live(&mut state).await;
+        let hello = next_hello(&mut hub).await;
+        assert!(
+            !hello.optional_capabilities.iter().any(|cap| cap == CAP),
+            "a worker without local authorization must not advertise {CAP}"
+        );
+        let command = native_command();
+        let command_id = command.command_id.clone();
+        hub.send(ControlDown {
+            msg: Some(control_down::Msg::Command(command)),
+        })
+        .await;
+        let (stored, reason) = rejection(&mut hub, &command_id, ATTEMPT).await;
+        assert!(!stored, "no positive inbox acknowledgement");
+        assert_eq!(reason, "capability_missing");
+        stop.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(10), join)
+            .await
+            .expect("worker stop")
+            .expect("worker task")
+            .expect("worker result");
+        assert!(!data_dir.join(".bound-reader-floor.toml").exists());
+        let store = WorkerStore::open(&data_dir).unwrap();
+        assert!(store.inbox_command(&command_id, ATTEMPT).unwrap().is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn negotiated_native_worker_still_refuses_before_inbox_and_fresh_link_requires_it() {
         let release = ReleaseGates::tests_with_go_native_execution();
         let (mut hub, store) = support::ProtocolHub::start(support::Behavior {
@@ -3522,6 +3574,7 @@ mod native_go_protocol_tests {
         })
         .await;
         let data_dir = hub.config.data_dir.clone();
+        let _profile = configure_native(&mut hub.config);
         let worker = Worker::new(hub.config.clone(), store).with_release_gates(release);
         let mut state = worker.state();
         let (stop, shutdown) = watch::channel(false);
@@ -3565,18 +3618,8 @@ mod native_go_protocol_tests {
             ..Default::default()
         })
         .await;
-        let new_data = downgraded.config.data_dir.clone();
-        drop(new_store);
-        fs::remove_dir_all(&new_data).unwrap();
-        copy_dir_all(&data_dir, &new_data);
-        fs::write(
-            new_data.join("hub.toml"),
-            format!("restore_generation = {{ version = 3, uuid = \"{generation}\" }}\n"),
-        )
-        .unwrap();
-        fs::write(new_data.join(".bound-reader-floor.toml"), b"version = 3\n").unwrap();
-        let store = WorkerStore::open(&new_data).unwrap();
-        let worker = Worker::new(downgraded.config.clone(), store).with_release_gates(release);
+        let _downgraded_profile = configure_native(&mut downgraded.config);
+        let worker = Worker::new(downgraded.config.clone(), new_store).with_release_gates(release);
         let mut state = worker.state();
         let (stop, shutdown) = watch::channel(false);
         let join = tokio::spawn(worker.run(shutdown));
