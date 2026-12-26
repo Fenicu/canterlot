@@ -2076,3 +2076,6 @@ async fn authority_serializes_reservation_and_issuance_with_revoke() {
     };
     tokio::join!(reserve, release);
 }
+
+#[path = "reservation/paid_authority.rs"]
+mod paid_authority;
