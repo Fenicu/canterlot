@@ -1166,6 +1166,19 @@ describe("ручная пауза Pi", () => {
     expect(cards).toHaveLength(5);
     expect(new Set(cards.map((card) => card.key)).size).toBe(5);
     expect(actions(cards)).toContain("cancel_resume");
+    const reversed = pauseHoldCards({
+      ...queue, pause_reasons: [timedGo, timedGo, paidGo],
+      manual_pi_pauses: [{ ...reasonMarker, index: 2 }],
+    }, ctx);
+    expect(reversed.map((card) => card.key).sort()).toEqual(cards.map((card) => card.key).sort());
+  });
+
+  it("пропускает старую причину без окна, если есть подходящая причина для повтора", () => {
+    const older: PauseReason = { reason: "limit_reached", provider: "pi" };
+    const queue = { queued: 1, pause_reasons: [older, timedGo], hold_reasons: [] };
+    const [old, timed] = pauseHoldCards(queue, ctx);
+    expect(actions([old!])).toEqual(["continue_queue"]);
+    expect(actions([timed!])).toEqual(["continue_queue", "auto_resume"]);
   });
 
   it("505: удержание сохраняет отмену без обещания автоматического продолжения", () => {

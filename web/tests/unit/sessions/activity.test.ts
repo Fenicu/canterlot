@@ -204,6 +204,16 @@ describe("sessions/activity", () => {
         },
       }).text,
     ).toBe("Бесплатный лимит OpenCode Zen");
+    expect(
+      line({
+        state: "quota_paused",
+        evidence: {
+          reason: "limit_reached",
+          provider: "opencode",
+          model: "opencode-go/deepseek-v4.1-flash",
+        },
+      }).text,
+    ).toBe("Остановлена: лимит OpenCode");
     // Провайдеры одного харнесса называются каждый своим именем; без названия — id.
     for (const [model, text] of [
       ["opencode-go/c-free", "Бесплатный лимит OpenCode Go"],

@@ -649,6 +649,7 @@ describe("метки ручной паузы в очереди чата", () => 
     const before = resetCards(store).length;
     if (projection === "снимок") store.applier.applySnapshot({ queue: cleared }, "2");
     else queueEvent(store, "queue_state_changed", { ...manualQueueState, manual_pi_pauses: [] }, "2");
+    expect(store.queue.manual_pi_pauses).toEqual([]);
     expect([before, resetCards(store).length]).toEqual([0, 1]);
   });
 
@@ -661,11 +662,24 @@ describe("метки ручной паузы в очереди чата", () => 
     queueEvent(store, "queue_resumed", { pause_reasons: [] }, "2");
     expect(store.queue.pause_reasons).toEqual([]);
     expect(store.queue.hold_reasons).toEqual([quotaHold]);
+    expect(store.queue.manual_pi_pauses).toBeUndefined();
     expect(resetCards(store)).toHaveLength(0);
 
     const legacy = { ...manualQueue, pause_reasons: [timedGo] };
     store.applier.applySnapshot({ queue: legacy }, "3");
+    expect(store.queue.manual_pi_pauses).toBeUndefined();
     expect([before, resetCards(store).length]).toEqual([0, 1]);
+  });
+
+  it("старое полное событие не переносит метку на новую причину с тем же индексом", () => {
+    const store = chat();
+    const queue = { ...manualQueue, manual_pi_pauses: [conversationMarker] };
+    store.applier.applySnapshot({ queue }, "1");
+    expect(resetCards(store)).toHaveLength(0);
+
+    queueEvent(store, "queue_state_changed", { ...manualQueueState, pause_reasons: [timedGo] }, "2");
+    expect(store.queue.manual_pi_pauses).toBeUndefined();
+    expect(resetCards(store)).toHaveLength(1);
   });
 });
 

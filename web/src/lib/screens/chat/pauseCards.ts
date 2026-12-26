@@ -1,13 +1,15 @@
 import { compactionLabel, failureLabel, freeLimitText, pauseReasonLabel, providerLabel } from "#lib/format/labels.js";
 import { untilText } from "#lib/format/countdown.js";
 import { fmt } from "#lib/format/ru.js";
+import { subscriptionName } from "#lib/limits/registry.js";
 import { originLabel } from "#lib/timeline/origin.js";
 import type { InputView } from "#lib/stores/inputs.js";
 import type { components } from "#lib/api/generated/openapi.js";
 
 export type PauseReason = components["schemas"]["PauseReason"];
 export type HoldView = components["schemas"]["HoldView"];
-export type QueueView = components["schemas"]["QueueView"];
+export type QueueView = components["schemas"]["QueueView"] &
+  Pick<components["schemas"]["SnapshotQueueView"], "manual_pi_pauses">;
 
 export interface Card {
   key: string;
@@ -122,6 +124,15 @@ const QUOTA_WINDOWS: Record<string, string> = {
   monthly: "месяц",
   weekly_fable: "неделя Fable"
 };
+const RESET_WINDOWS = new Set(["five_hour", "weekly", "monthly", "weekly_fable"]);
+const MANUAL_CONTINUE = "Для продолжения очереди требуется ваше действие.";
+
+function quotaCardKey(base: string, fields: unknown[], occurrences: Map<string, number>): string {
+  const identity = `${base}:${JSON.stringify(fields)}`;
+  const occurrence = (occurrences.get(identity) ?? 0) + 1;
+  occurrences.set(identity, occurrence);
+  return `${identity}:${occurrence}`;
+}
 
 const ACTION_LABELS: Record<
   Exclude<CardAction["id"], "run"> | "resume_to_compact",
@@ -215,8 +226,23 @@ export function pauseHoldCards(q: QueueView, ctx: PauseCardsContext): Card[] {
           : run,
       ];
 
+  const limits = q.pause_reasons.flatMap((reason, index) =>
+    reason.reason === "limit_reached" ? [{ reason, index }] : []);
+  const manual = new Map(
+    q.manual_pi_pauses?.filter(({ index }) => q.pause_reasons[index]?.reason === "limit_reached")
+      .map(({ index, scope }) => [index, scope]),
+  );
+  const conversationManual = [...manual.values()].includes("conversation");
+  // Для старой одиночной карточки сохраняем действие даже при неполной причине.
+  const armIndex = conversationManual ? undefined : limits.find(({ reason, index }) =>
+    !manual.has(index) && (limits.length === 1 ||
+      (reason.provider && (reason.provider === "pi" || subscriptionName(reason.provider)) &&
+        RESET_WINDOWS.has(reason.window ?? ""))))?.index;
+  const quotaHoldCount = q.hold_reasons.filter((hold) => hold.reason === "quota_exhausted").length;
+  const occurrences = new Map<string, number>();
+
   // Process pause reasons
-  for (const p of q.pause_reasons) {
+  for (const [index, p] of q.pause_reasons.entries()) {
     switch (p.reason) {
       case "user_stop": {
         cards.push({
@@ -265,22 +291,24 @@ export function pauseHoldCards(q: QueueView, ctx: PauseCardsContext): Card[] {
           : "";
         const until = p.resets_at ? untilText(Date.parse(p.resets_at) - ctx.now) : "";
         const reset = resetTime ? `, сброс ${until ? `${until} (${resetTime})` : resetTime}` : "";
-        const window = p.window && !p.model ? ` (${QUOTA_WINDOWS[p.window] ?? p.window})` : "";
-        const title = p.model
-          ? `Остановлена: ${freeLimitText(p.model, resetTime).replace(/^Б/, "б")}; без «кранча» продолжение не отправляется`
-          : `Остановлена: достигнут лимит ${name}${window}${reset}; без «кранча» продолжение не отправляется`;
+        const manualReason = manual.has(index);
+        const freeModel = !manualReason && p.model?.endsWith("-free") ? p.model : null;
+        const window = p.window && !freeModel ? ` (${QUOTA_WINDOWS[p.window] ?? p.window})` : "";
+        const limit = freeModel
+          ? freeLimitText(freeModel, resetTime).replace(/^Б/, "б")
+          : `достигнут лимит ${name}${window}${reset}`;
+        const key = "pause:limit_reached";
+        const actions = index === armIndex
+          ? [...forward, { id: "auto_resume" as const, label: ACTION_LABELS.auto_resume }]
+          : forward;
         cards.push({
-          key: "pause:limit_reached",
+          key: limits.length === 1 ? key : quotaCardKey(key, [
+            p.provider, p.account ?? "owner", p.window, p.model, p.resets_at, p.unmetered ?? false,
+          ], occurrences),
           tone: "warning",
-          title,
-          body: [],
-          actions: [
-            ...forward,
-            {
-              id: "auto_resume",
-              label: ACTION_LABELS.auto_resume,
-            },
-          ],
+          title: `Остановлена: ${limit}${manualReason ? "" : "; без «кранча» продолжение не отправляется"}`,
+          body: manualReason ? [MANUAL_CONTINUE] : [],
+          actions,
         });
         break;
       }
@@ -571,11 +599,16 @@ export function pauseHoldCards(q: QueueView, ctx: PauseCardsContext): Card[] {
         const time = fmt.whenTime(Date.parse(h.wake_at), ctx.now);
         const who = quotaName(h.provider, h.account, ctx.provider ?? "claude");
         const window = h.window ? ` (${QUOTA_WINDOWS[h.window] ?? h.window})` : "";
+        const key = "hold:quota_exhausted";
         cards.push({
-          key: "hold:quota_exhausted",
+          key: quotaHoldCount === 1 ? key : quotaCardKey(key, [
+            h.provider, h.account ?? "owner", h.window, h.wake_at,
+          ], occurrences),
           tone: "warning",
-          title: `Пауза до ${time}, затем продолжу автоматически`,
-          body: [`Лимит: ${who}${window}.`, "Вкладку можно закрыть: продолжение отправит хаб."],
+          title: manual.size ? `Удержание по лимиту до ${time}` : `Пауза до ${time}, затем продолжу автоматически`,
+          body: [`Лимит: ${who}${window}.`, manual.size
+            ? MANUAL_CONTINUE
+            : "Вкладку можно закрыть: продолжение отправит хаб."],
           // У «кранча» продолжение — настройка сессии; отменить здесь можно только
           // одноразовое «Продолжить при сбросе».
           actions: ctx.crunch
@@ -588,7 +621,9 @@ export function pauseHoldCards(q: QueueView, ctx: PauseCardsContext): Card[] {
       case "weekly_reserve": {
         const name = quotaName(h.provider, h.account, ctx.provider ?? "claude");
         const body: string[] = [];
-        if (ctx.crunch && ctx.resumePending) {
+        if (manual.size) {
+          body.push(MANUAL_CONTINUE);
+        } else if (ctx.crunch && ctx.resumePending) {
           const resetStr = h.resets_at
             ? fmt.resetAt(Date.parse(h.resets_at), ctx.now)
             : "";
