@@ -111,6 +111,24 @@ impl PaidTurn {
             assignment_state(&env.pool, command).await?,
             Some(("active".into(), None))
         );
+        let pinned: bool = sqlx::query_scalar(
+            "select a.completion_machine_id=c.machine_id
+                    and a.completion_profile_id=c.profile_id
+                    and a.completion_binding_revision=c.binding_revision
+                    and a.completion_account_revision=c.account_revision
+                    and a.completion_activation_epoch=l.activation_epoch
+                    and a.completion_restore_generation=$2
+               from quota_turn_assignments a
+               join go_command_bindings c on c.command_id=a.turn_id
+               join quota_pair_lifecycle l on (l.owner_id,l.provider,l.account)=
+                                             (a.owner_id,a.subscription,a.account)
+              where a.turn_id=$1",
+        )
+        .bind(command)
+        .bind(RESTORE)
+        .fetch_one(&env.pool)
+        .await?;
+        assert!(pinned, "paid assignment lost original source pins");
         Ok(Self {
             env,
             execution,
@@ -463,5 +481,199 @@ async fn matching_poll_retires_only_its_cohort_through_its_cutoff() -> TestResul
         (0, 2, 1.0, false),
         "interleaved completion coverage and Auto score"
     );
+
+    // На хабе воспроизводим объявление прежнего сохранённого профиля.
+    // Доступность такого возврата в реальном реестре здесь не проверяется.
+    let original = Source {
+        revision: REV_B,
+        ..ORIGINAL
+    };
+    s.report(s.primary, &[ACCOUNT], &[original]).await?;
+    let covering_original = s.start_poll(s.primary, original).await?;
+    assert_eq!(covering_original.completion_boundary, 3);
+    publish(&s, &covering_original, 87).await?;
+    s.enable(original.account).await?;
+    assert_eq!(poll_state(&s, original).await?.covered_completion_seq, 3);
+    assert_eq!(
+        purge_test_workload(&third.env)
+            .await?
+            .awaiting_reflection_paid,
+        0
+    );
+    assert_eq!(score(&s, original, 8.0).await?, 3.0);
+    s.submit_probe(s.primary, original, DELEGATE, AccountIntent::Auto)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn covering_poll_keeps_its_post_cutoff_completion_until_retry() -> TestResult {
+    let (s, seed) = configured_pairs().await?;
+    let first = PaidTurn::begin(&s, seed, ORIGINAL, CANARY).await?;
+    first.finish(1).await?;
+    let second =
+        PaidTurn::begin(&s, new_chat(&s).await, ORIGINAL, "synthetic second input").await?;
+    let covering = s.start_poll(s.primary, ORIGINAL).await?;
+    assert_eq!(covering.completion_boundary, 1);
+
+    let mut tx = crate::db::begin(&s.pool).await?;
+    let now = test_db_clock(&mut tx).await?;
+    assert!(
+        quota_turns::complete_turn_in_tx(&mut tx, s.owner, second.command, now)
+            .await?
+            .advanced_completion()
+    );
+    let in_tx = quota_turns::turn_workload_in_tx(
+        &mut tx,
+        s.owner,
+        &QuotaPair::new(GO_SUBSCRIPTION, ACCOUNT)?,
+    )
+    .await?;
+    assert_eq!(in_tx.awaiting_reflection_paid, 2);
+    tx.rollback().await?;
+    let unchanged = poll_state(&s, ORIGINAL).await?;
+    assert_eq!(unchanged.completion_seq, 1);
+    assert!(!unchanged.pending_refresh);
+    assert_eq!(purge_test_workload(&second.env).await?.active_paid, 1);
+
+    second.finish(2).await?;
+    publish(&s, &covering, 87).await?;
+    let state = poll_state(&s, ORIGINAL).await?;
+    assert_eq!((state.completion_seq, state.covered_completion_seq), (2, 1));
+    assert!(state.pending_refresh);
+    assert_eq!(
+        purge_test_workload(&second.env)
+            .await?
+            .awaiting_reflection_paid,
+        1
+    );
+    assert_eq!(score(&s, ORIGINAL, 8.0).await?, -2.0);
+
+    let failed = s.start_poll(s.primary, ORIGINAL).await?;
+    assert_eq!(failed.completion_boundary, 2);
+    let expired = failed.reply_deadline + ChronoDuration::milliseconds(1);
+    let mut tx = crate::db::begin(&s.pool).await?;
+    assert!(
+        go_usage::expire_poll_attempt_in_tx(&mut tx, s.owner, ACCOUNT, expired, expired,)
+            .await?
+            .is_some()
+    );
+    tx.commit().await?;
+    assert_eq!(poll_state(&s, ORIGINAL).await?.covered_completion_seq, 1);
+    assert_eq!(
+        purge_test_workload(&second.env)
+            .await?
+            .awaiting_reflection_paid,
+        1
+    );
+
+    let rotated = Source {
+        revision: REV_B,
+        ..ORIGINAL
+    };
+    s.report(s.primary, &[ACCOUNT], &[rotated]).await?;
+    let retry = s.start_poll(s.primary, rotated).await?;
+    assert_eq!(retry.completion_boundary, 2);
+    publish(&s, &retry, 87).await?;
+    assert_eq!(poll_state(&s, rotated).await?.covered_completion_seq, 2);
+    assert_eq!(
+        purge_test_workload(&second.env)
+            .await?
+            .awaiting_reflection_paid,
+        0
+    );
+    assert_eq!(score(&s, rotated, 8.0).await?, 3.0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn same_profile_in_new_activation_does_not_cover_old_completion() -> TestResult {
+    let (s, seed) = configured_pairs().await?;
+    let turn = PaidTurn::begin(&s, seed, ORIGINAL, CANARY).await?;
+    turn.finish(1).await?;
+    let superseded = s.start_poll(s.primary, ORIGINAL).await?;
+    assert_eq!(superseded.completion_boundary, 1);
+
+    // Триггер активации меняет область доказательства даже при тех же пинах источника.
+    let mut tx = crate::db::begin(&s.pool).await?;
+    go_usage::lock_poll_pair_in_tx(&mut tx, s.owner, ACCOUNT).await?;
+    sqlx::query(
+        "update quota_pair_lifecycle set confirmation_id=gen_random_uuid()
+          where owner_id=$1 and provider='opencode' and account=$2",
+    )
+    .bind(s.owner)
+    .bind(ACCOUNT)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    // Старый ответ всё ещё может обновить телеметрию, но его активация устарела.
+    let snapshot = s.publish_poll(&superseded, 87).await?;
+    assert!(
+        !go_usage::has_current_named_provenance_in_tx(
+            &mut *s.pool.acquire().await?,
+            s.owner,
+            ACCOUNT,
+            snapshot.attempt,
+        )
+        .await?
+    );
+    assert_eq!(poll_state(&s, ORIGINAL).await?.covered_completion_seq, 0);
+    assert_eq!(
+        purge_test_workload(&turn.env)
+            .await?
+            .awaiting_reflection_paid,
+        1
+    );
+    let current = s.start_poll(s.primary, ORIGINAL).await?;
+    publish(&s, &current, 87).await?;
+    assert_eq!(
+        observation(&s, &turn, ORIGINAL, Some(current.request.attempt)).await?,
+        (0, 1, true)
+    );
+    assert_eq!(score(&s, ORIGINAL, 8.0).await?, -2.0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn current_named_poll_leaves_other_restore_and_unknown_charges_uncovered() -> TestResult {
+    let (s, seed) = configured_pairs().await?;
+    let turn = PaidTurn::begin(&s, seed, ORIGINAL, CANARY).await?;
+    let mut tx = crate::db::begin(&s.pool).await?;
+    let epoch = go_usage::load_named_activation_in_tx(&mut tx, s.owner, ACCOUNT)
+        .await?
+        .expect("named activation")
+        .activation_epoch;
+    let now = test_db_clock(&mut tx).await?;
+    let previous_restore = go_usage::CompletedSource {
+        machine_id: Some(s.primary),
+        profile_id: Some(PROFILE),
+        activation_epoch: epoch,
+        restore_generation: Some(Uuid::now_v7()),
+        synthetic: false,
+    };
+    let unknown = go_usage::CompletedSource {
+        machine_id: None,
+        profile_id: None,
+        activation_epoch: None,
+        restore_generation: None,
+        synthetic: false,
+    };
+    for source in [previous_restore, unknown] {
+        go_usage::record_paid_completion_in_tx(&mut tx, s.owner, ACCOUNT, source, now).await?;
+    }
+    tx.commit().await?;
+    turn.finish(3).await?;
+    let poll = s.start_poll(s.primary, ORIGINAL).await?;
+    publish(&s, &poll, 79).await?;
+    assert_eq!(poll_state(&s, ORIGINAL).await?.covered_completion_seq, 0);
+    assert_eq!(
+        purge_test_workload(&turn.env)
+            .await?
+            .awaiting_reflection_paid,
+        2
+    );
+    assert_eq!(score(&s, ORIGINAL, 16.0).await?, 1.0);
+    s.submit_probe(s.primary, ORIGINAL, DELEGATE, AccountIntent::Auto)
+        .await?;
     Ok(())
 }

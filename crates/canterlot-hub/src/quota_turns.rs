@@ -3,10 +3,9 @@
 //! регистрация стабильного идентификатора хода с неизменяемой парой и
 //! тарификацией. Строки legacy-трафика сюда не синтезируются.
 //!
-//! Все функции работают в транзакции вызывающего. Порядок замков: строка пары
-//! (`provider_limits`) и advisory, затем строка назначения; завершение хода
-//! дополнительно берёт состояние опроса 0202 через
-//! [`go_usage::advance_completion_and_request_poll_in_tx`] ровно один раз.
+//! Все функции работают в транзакции вызывающего. Обработчик журнала захватывает
+//! пары и состояние опроса до очереди и назначения. Удаление под очередью
+//! не захватывает исторические пары.
 
 mod purged;
 
@@ -98,6 +97,10 @@ struct TurnRow {
     billing: String,
     state: String,
     completion_seq: Option<i64>,
+    completion_machine_id: Option<Uuid>,
+    completion_profile_id: Option<Uuid>,
+    completion_activation_epoch: Option<Uuid>,
+    completion_restore_generation: Option<Uuid>,
     registered_at: DateTime<Utc>,
     transmission_started_at: Option<DateTime<Utc>>,
     completed_at: Option<DateTime<Utc>>,
@@ -621,11 +624,38 @@ pub async fn register_turn_assignment_in_tx(
             Err(TurnAssignmentError::Conflict)
         };
     }
+    // Все обычные именованные писатели сходятся здесь после проверки выбора.
+    // Повтор выше никогда не дополняет пины текущим объявлением.
     let row = sqlx::query_as::<_, TurnRow>(
         "insert into quota_turn_assignments
            (turn_id, owner_id, conversation_id, harness, subscription, account,
-            billing, state, registered_at, updated_at)
-         values($1,$2,$3,$4,$5,$6,$7,'assigned',$8,$8)
+            billing, state, registered_at, updated_at, completion_machine_id,
+            completion_profile_id, completion_binding_revision, completion_account_revision,
+            completion_activation_epoch, completion_restore_generation)
+         select $1,$2,$3,$4,$5,$6,$7,'assigned',$8,$8,
+                source.machine_id,source.profile_id,source.binding_revision,source.account_revision,
+                source.activation_epoch,source.restore_generation
+           from (values (1)) as registration(dummy)
+           left join lateral (
+             select b.machine_id, b.profile_id, b.binding_revision, b.account_revision,
+                    l.activation_epoch, d.restore_generation
+               from go_command_bindings b
+               join commands c on c.id=b.command_id and c.machine_id=b.machine_id
+               join go_chat_bindings h on h.conversation_id=b.conversation_id and h.owner_id=$2
+               join machines m on m.id=b.machine_id and m.owner_id=$2
+               join quota_pair_lifecycle l on l.owner_id=$2 and l.provider=$5 and l.account=$6
+               join go_profile_sources d on d.machine_id=b.machine_id and d.account=b.account
+               join go_account_revisions r on r.machine_id=d.machine_id and r.account=d.account
+               join installation i on i.restore_generation=d.restore_generation
+              where b.command_id=$1 and b.conversation_id=$3 and c.conversation_id=$3
+                and c.kind='go_input' and b.kind='go_input' and b.pricing='paid' and $7='paid'
+                and b.harness=$4 and b.account=$6
+                and l.mode='named' and l.polling_machine_id=b.machine_id
+                and l.activation_epoch is not null and l.activation_established_at <= b.created_at
+                and d.source_state='ready' and d.profile_id=b.profile_id
+                and d.binding_revision=b.binding_revision and d.account_revision=b.account_revision
+                and r.revision=d.account_revision
+           ) source on true
          returning *",
     )
     .bind(request.turn_id)
@@ -744,6 +774,16 @@ pub async fn complete_turn_in_tx(
     turn_id: Uuid,
     now: DateTime<Utc>,
 ) -> Result<TurnCompletion, TurnAssignmentError> {
+    complete_turn_with_source_in_tx(conn, owner_id, turn_id, now, false).await
+}
+
+async fn complete_turn_with_source_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    turn_id: Uuid,
+    now: DateTime<Utc>,
+    synthetic: bool,
+) -> Result<TurnCompletion, TurnAssignmentError> {
     if owner_id.is_nil() || turn_id.is_nil() {
         return Err(TurnAssignmentError::Invalid("invalid turn completion"));
     }
@@ -766,6 +806,13 @@ pub async fn complete_turn_in_tx(
     let Some(row) = row_for_update_in_tx(&mut *conn, owner_id, turn_id).await? else {
         return Ok(TurnCompletion::NoAssignment);
     };
+    let source = go_usage::CompletedSource {
+        machine_id: row.completion_machine_id,
+        profile_id: row.completion_profile_id,
+        activation_epoch: row.completion_activation_epoch,
+        restore_generation: row.completion_restore_generation,
+        synthetic,
+    };
     let assignment = row.into_assignment()?;
     match assignment.state {
         TurnState::Completed => {
@@ -778,10 +825,11 @@ pub async fn complete_turn_in_tx(
     }
     match assignment.billing {
         TurnBilling::Paid => {
-            let advance = go_usage::advance_completion_and_request_poll_in_tx(
+            let advance = go_usage::record_paid_completion_in_tx(
                 &mut *conn,
                 owner_id,
                 &assignment.pair.account,
+                source,
                 now,
             )
             .await?;
@@ -855,7 +903,7 @@ pub async fn turn_workload_in_tx(
     // Совпавший UUID сохраняет нагрузку и при смене метки.
     let row: (i64, i64, i64, i64, i64) = sqlx::query_as(
         "with poll as (
-            select completion_seq, covered_completion_seq, source_profile_id
+            select source_profile_id
               from go_usage_poll_state
              where owner_id=$1 and provider=$2 and account=$3
          ), live as (
@@ -876,8 +924,10 @@ pub async fn turn_workload_in_tx(
                and (a.account=$3 or a.source_profile_id=p.source_profile_id)
          )
          select live.paid, live.free, live.uncertain, purged.paid,
-                coalesce(poll.completion_seq-poll.covered_completion_seq,0)
-           from live cross join purged left join poll on true",
+                (select coalesce(sum(outstanding_paid),0)::bigint
+                   from go_completed_paid_workload
+                  where owner_id=$1 and provider=$2 and account=$3)
+           from live cross join purged",
     )
     .bind(owner_id)
     .bind(&pair.subscription)
