@@ -57,6 +57,7 @@ export interface PauseCardsContext {
   provider: string | null;
   crunch: boolean;
   resumePending?: boolean;
+  cancelUnconfirmed?: boolean;
   resumeText: string | null;
   liveExecution: boolean;
   now: number;
@@ -605,10 +606,12 @@ export function pauseHoldCards(q: QueueView, ctx: PauseCardsContext): Card[] {
             h.provider, h.account ?? "owner", h.window, h.wake_at,
           ], occurrences),
           tone: "warning",
-          title: manual.size ? `Удержание по лимиту до ${time}` : `Пауза до ${time}, затем продолжу автоматически`,
-          body: [`Лимит: ${who}${window}.`, manual.size
-            ? MANUAL_CONTINUE
-            : "Вкладку можно закрыть: продолжение отправит хаб."],
+          title: ctx.cancelUnconfirmed
+            ? "Состояние таймера неизвестно"
+            : manual.size ? `Удержание по лимиту до ${time}` : `Пауза до ${time}, затем продолжу автоматически`,
+          body: [`Лимит: ${who}${window}.`, ctx.cancelUnconfirmed
+            ? `Последнее известное время продолжения: ${time}.`
+            : manual.size ? MANUAL_CONTINUE : "Вкладку можно закрыть: продолжение отправит хаб."],
           // У «кранча» продолжение — настройка сессии; отменить здесь можно только
           // одноразовое «Продолжить при сбросе».
           actions: ctx.crunch

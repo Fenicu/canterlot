@@ -476,6 +476,7 @@ export class ChatStore {
   readonly rewinds = new RewindsModel();
   readonly diagnostics: unknown[] = [];
   readonly #autoResumeQueue: ReturnType<typeof trackAutoResumeQueue>;
+  readonly autoResumeEpoch = $state({ arm: 0, cancel: 0 });
   readonly queue = $state({
     pause_reasons: [] as unknown[],
     manual_pi_pauses: undefined as QueueSnapshot["manual_pi_pauses"],
@@ -1708,12 +1709,14 @@ export class ChatStore {
     projection?: Pick<QueueSnapshot,
       "auto_resume_arm_revision" | "auto_resume_cancel_revision" | "manual_pi_pauses">,
   ): void {
-    this.#autoResumeQueue.observe("arm", pauseReasons, projection?.auto_resume_arm_revision);
+    if (this.#autoResumeQueue.observe("arm", pauseReasons, projection?.auto_resume_arm_revision))
+      this.autoResumeEpoch.arm++;
     this.queue.pause_reasons = pauseReasons;
     // Метки относятся только к массиву причин из того же снимка или события.
     this.queue.manual_pi_pauses = projection?.manual_pi_pauses;
     if (holdReasons !== undefined) {
-      this.#autoResumeQueue.observe("cancel", holdReasons, projection?.auto_resume_cancel_revision);
+      if (this.#autoResumeQueue.observe("cancel", holdReasons, projection?.auto_resume_cancel_revision))
+        this.autoResumeEpoch.cancel++;
       this.queue.hold_reasons = holdReasons;
     }
   }
