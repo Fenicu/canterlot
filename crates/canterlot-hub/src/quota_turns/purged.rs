@@ -20,7 +20,7 @@ pub(crate) async fn archive_purged_workload_in_tx(
     // слот либо завершённый локальный отказ и отсутствие встречных фактов.
     // После замка очереди новый снимок видит уже записанное намерение
     // и берёт из него профиль опроса независимо от смены привязки.
-    sqlx::query(
+    sqlx::query(concat!(
         "with unresolved as (
             select a.subscription, a.account,
                    coalesce(n.source_profile_id,b.profile_id) as source_profile_id,
@@ -48,26 +48,9 @@ pub(crate) async fn archive_purged_workload_in_tx(
                        and i.agent_confirmed_at is null
                        and c.completed_at is null
                        and not exists (
-                         select 1 from commands steer
-                          where steer.target_command_id=c.id
-                            and steer.kind in ('steer_input','go_steer','go_native_steer')
-                            and (
-                              steer.kind='go_steer'
-                              and steer.conversation_id=c.conversation_id
-                              and steer.machine_id=c.machine_id
-                              and steer.dispatch_attempt=1 and steer.proven_unsent_through in (0,1)
-                              and steer.dispatch_claimed_at is null and steer.stored_at is null
-                              and steer.machine_stored_at_ms is null
-                              and steer.delivery_state='completed' and steer.completed_at is not null
-                              and steer.last_status_rank=3 and steer.last_status='dispatch_deferred'
-                              and steer.result->>'reason' in ('steer_expired','execution_ended')
-                              and exists (
-                                select 1 from go_command_bindings sb
-                                 where sb.command_id=steer.id and sb.kind='go_steer'
-                                   and sb.account=b.account and sb.profile_id=b.profile_id
-                                   and sb.execution_id is not null
-                              )
-                            ) is not true
+                         select 1 from commands s where s.target_command_id=c.id
+                            and s.kind in ('steer_input','go_steer','go_native_steer')
+                            and not (",crate::delivery::control::wake::unissued_named_steer!(),")
                        )
                        and (c.dispatch_attempt=1 or (
                          c.dispatch_claimed_at is null and c.stored_at is null
@@ -129,7 +112,7 @@ pub(crate) async fn archive_purged_workload_in_tx(
                       confirmed_source_pin_id, through_pin_id)
          do update set unresolved_paid=go_purged_paid_workload.unresolved_paid
                                       + excluded.unresolved_paid",
-    )
+    ))
     .bind(conversation_id)
     .bind(owner_id)
     .execute(conn)

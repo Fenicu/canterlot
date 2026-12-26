@@ -10,6 +10,36 @@ use crate::{
     model::{DeliveryState, HoldReason, InputState, RunSlot},
 };
 
+// Один критерий для квитанций, отзыва и архива. Вливание s могло
+// завершиться до привязки базовой команды c к новому исполнению.
+// Поэтому сравниваем исполнение с собственной неизменяемой привязкой s.
+macro_rules! unissued_named_steer {
+    () => {
+        "(c.kind='go_input' and s.kind='go_steer' and s.target_command_id=c.id
+          and s.conversation_id=c.conversation_id and s.machine_id=c.machine_id
+          and s.payload->>'input_id'=c.payload->>'input_id'
+          and s.payload->>'conversation_id'=c.conversation_id::text
+          and s.dispatch_attempt=1 and s.proven_unsent_through in (0,1)
+          and s.dispatch_claimed_at is null and s.stored_at is null and s.machine_stored_at_ms is null
+          and s.delivery_state='completed' and s.completed_at is not null
+          and s.last_status_rank=3 and s.last_status='dispatch_deferred'
+          and s.result->>'reason' in ('steer_expired','execution_ended')
+          and exists (
+              select 1 from go_command_bindings sb join go_command_bindings base
+                on base.command_id=c.id and base.kind='go_input'
+               where sb.command_id=s.id and sb.kind='go_steer'
+                 and sb.conversation_id=s.conversation_id and sb.machine_id=s.machine_id
+                 and sb.execution_id=s.execution_id and sb.execution_generation=s.execution_generation
+                 and sb.account=base.account and sb.profile_id=base.profile_id
+                 and sb.binding_revision=base.binding_revision and sb.harness=base.harness
+                 and sb.model=base.model and sb.pricing=base.pricing
+                 and sb.account_revision=base.account_revision
+                 and sb.catalog_generation=base.catalog_generation
+          )) is true"
+    };
+}
+pub(crate) use unissued_named_steer;
+
 pub(super) struct PrelockedWake {
     account: Option<String>,
 }
@@ -128,9 +158,7 @@ pub(crate) async fn settle_unissued(
             and (
                 (i.state='queued' and c.delivery_state='held'
                  and c.last_status in ('withdrawn','dispatch_deferred') and c.last_status_rank=3
-                 and i.quota_wake_no_transmit_through=c.dispatch_attempt
-                 and not exists (select 1 from commands s where s.target_command_id=c.id
-                                  and s.kind in ('steer_input','go_steer','go_native_steer')))
+                 and i.quota_wake_no_transmit_through=c.dispatch_attempt and c.dispatch_attempt>0)
                 or
                 (c.dispatch_claimed_at is null and c.last_status is null and c.last_status_rank=0
                  and c.stored_at is null and c.machine_stored_at_ms is null
@@ -171,7 +199,7 @@ pub(crate) async fn settle_unissued(
         }
         let steers = lock_related_steers(conn, &wake).await?;
         if steers.iter().any(|(_, unissued)| !unissued)
-            || (delivery == DeliveryState::Pending && !steers.is_empty())
+            || (wake.dispatch_attempt > 0 && !steers.is_empty())
         {
             continue;
         }
@@ -232,9 +260,10 @@ async fn lock_related_steers(
     conn: &mut PgConnection,
     wake: &UnissuedWake,
 ) -> Result<Vec<(Uuid, bool)>, sqlx::Error> {
-    // Даже завершённое вливание может оставить доказательство отправки. Пока
-    // безопасно гасить только открытые первые попытки без признаков выдачи.
+    // Игнорируем только доказанно невыданные завершённые вливания.
+    // Открытое можно погасить до первой выдачи базовой команды.
     sqlx::query_as(
+        concat!(
         "select s.id,
                 (s.delivery_state='pending' and s.dispatch_claimed_at is null
                   and s.last_status is null and s.last_status_rank=0
@@ -248,7 +277,7 @@ async fn lock_related_steers(
                     is true as unissued
            from commands s join commands c on c.id=s.target_command_id
           where c.id=$1 and s.kind in ('steer_input','go_steer','go_native_steer')
-          order by s.id for update of s",
+          and not (",unissued_named_steer!(),") order by s.id for update of s"),
     )
     .bind(wake.command_id)
     .bind(wake.input_id)
@@ -291,9 +320,10 @@ pub(crate) async fn record_base_receipt_proof(
     withdrawn: bool,
 ) -> Result<Option<bool>, sqlx::Error> {
     let proof: Option<bool> = sqlx::query_scalar(
+        concat!(
         "select not exists (
             select 1 from commands s where s.target_command_id=c.id
-             and s.kind in ('steer_input','go_steer','go_native_steer')
+             and s.kind in ('steer_input','go_steer','go_native_steer') and not (",unissued_named_steer!(),")
            )
            from inputs i join commands c on c.id=i.command_id
           where i.id=$1 and c.id=$2 and c.conversation_id=i.conversation_id
@@ -316,7 +346,7 @@ pub(crate) async fn record_base_receipt_proof(
                     and w.execution_id=c.execution_id and w.execution_generation=c.execution_generation
                     and w.payload->>'target_command_id'=c.id::text
                     and w.payload->>'target_dispatch_attempt'=c.dispatch_attempt::text
-                    and w.dispatch_claimed_at is not null)",
+                    and w.dispatch_claimed_at is not null)"),
     )
     .bind(input_id)
     .bind(command_id)
@@ -372,13 +402,15 @@ pub(crate) async fn apply_local_quota_block_in_tx(
         LocalBlock::Ordinary { reason, hold } => ("deliver_input", reason, hold),
         LocalBlock::NamedForecast => ("go_input", "score_not_positive", None),
     };
-    let target: Option<(Uuid, bool, bool, bool)> = sqlx::query_as(
+    let target: Option<(Uuid, bool, bool, bool)> = sqlx::query_as(concat!(
         "select i.id, i.cancel_requested, i.quota_wake_job_id is not null,
                 greatest(i.quota_wake_no_transmit_through,c.proven_unsent_through)
                 >= c.dispatch_attempt-1
             and not exists (
                 select 1 from commands s where s.target_command_id=c.id
-                 and (s.kind in ('steer_input','go_steer','go_native_steer')
+                 and ((s.kind in ('steer_input','go_steer','go_native_steer') and not (",
+        unissued_named_steer!(),
+        "))
                       or (s.kind in ('withdraw_input','cancel_input')
                            and s.payload->>'target_dispatch_attempt'=$2::int::text
                            and (s.dispatch_claimed_at is not null or s.result ? 'refused'))))
@@ -399,8 +431,8 @@ pub(crate) async fn apply_local_quota_block_in_tx(
             and c.stored_at is null and c.machine_stored_at_ms is null
             and c.completed_at is null and c.result is null
             and i.transmitted_machine_ms is null and i.agent_confirmed_machine_ms is null
-            and i.agent_confirmed_at is null",
-    )
+            and i.agent_confirmed_at is null"
+    ))
     .bind(command_id)
     .bind(attempt)
     .bind(conversation_id)
