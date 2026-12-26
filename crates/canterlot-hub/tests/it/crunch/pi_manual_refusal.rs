@@ -286,8 +286,13 @@ impl Pi {
         reset: DateTime<Utc>,
         at: DateTime<Utc>,
     ) -> (DateTime<Utc>, DateTime<Utc>) {
+        let registry = Registry::new(timers());
+        let _session = testkit::fake_session(&registry, self.seed.machine_id, &["pilot_v1"], false);
+        registry.observe_clock(self.seed.machine_id, at.timestamp_millis() as u64, at);
         canterlot_hub::grpc::Ingest::limits_report(
-            &Ingest::new(self.pool.clone()).with_limits(self.config.clone()),
+            &Ingest::new(self.pool.clone())
+                .with_limits(self.config.clone())
+                .with_registry(registry),
             self.seed.machine_id,
             LimitsReport {
                 observations: vec![LimitObservation {
@@ -304,7 +309,7 @@ impl Pi {
         )
         .await
         .unwrap();
-        sqlx::query_as(
+        let reading: (DateTime<Utc>, DateTime<Utc>) = sqlx::query_as(
             "select observed_at,received_at from limit_snapshots
               where provider='kimi' and account='owner' and window_kind=$1 and resets_at=$2
                 and source='poll' order by id desc limit 1",
@@ -313,7 +318,27 @@ impl Pi {
         .bind(reset)
         .fetch_one(&self.pool)
         .await
-        .unwrap()
+        .unwrap();
+        let projected: bool = sqlx::query_scalar(
+            "select exists(select 1 from provider_limits
+              where provider='kimi' and account='owner' and data_confidence='exact'
+                and case $1
+                    when 'five_hour' then five_hour_observed_at=$2 and five_hour_resets_at=$3
+                    when 'monthly' then monthly_observed_at=$2 and monthly_resets_at=$3
+                    else false
+                end)",
+        )
+        .bind(window.as_str())
+        .bind(reading.0)
+        .bind(reset)
+        .fetch_one(&self.pool)
+        .await
+        .unwrap();
+        assert!(
+            projected,
+            "mapped control report must populate the exact numeric projection"
+        );
+        reading
     }
 
     async fn assignment_time(&self, command: Uuid) -> DateTime<Utc> {
