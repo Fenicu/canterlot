@@ -191,3 +191,75 @@ async fn trial_replacement_accepts_explicit_paid_regrant() -> TestResult {
     assert_paid_access(&s, s.primary, replacement).await?;
     assert_paid_access(&s, s.other, s.independent).await
 }
+
+async fn assert_trial_permissions_retired(
+    s: &Scenario,
+    granted_revision: i64,
+    seconds: i64,
+) -> TestResult {
+    let current = card(s, ACCOUNT, seconds).await?.permissions;
+    let stale = s.save_rights(ACCOUNT, true, granted_revision).await;
+    assert!(
+        matches!(stale, Err(go_sources::GoSourcesError::RevisionConflict(revision))
+            if revision == current.revision && revision > granted_revision),
+        "trial replacement did not reject stale re-enable: {stale:?}"
+    );
+    assert!(!current.auto_enabled && !current.delegates_allowed);
+    Ok(())
+}
+
+#[tokio::test]
+async fn direct_trial_replacement_before_first_poll_rejects_stale_reenable() -> TestResult {
+    let (s, _) = empty_scenario().await?;
+    s.report(s.primary, &[], &[ORIGINAL], 0).await?;
+    let granted = s.save_rights(ACCOUNT, true, 0).await?;
+    let replacement = Source::fresh(ACCOUNT);
+    s.report(s.primary, &[ACCOUNT], &[replacement], 6).await?;
+    s.poll(s.primary, replacement, 7, 50).await?;
+    assert_trial_permissions_retired(&s, granted.revision, 10).await
+}
+
+#[tokio::test]
+async fn trial_conflict_resolution_selects_replacement_and_retires_rights() -> TestResult {
+    let (s, _) = empty_scenario().await?;
+    s.report(s.primary, &[], &[ORIGINAL], 0).await?;
+    s.poll(s.primary, ORIGINAL, 1, 50).await?;
+    let granted = s.save_rights(ACCOUNT, true, 0).await?;
+    s.report(s.other, &[], &[Source::fresh(ACCOUNT)], 6).await?;
+    let replacement = Source::fresh(ACCOUNT);
+    s.report(s.primary, &[ACCOUNT], &[replacement], 8).await?;
+    s.report(s.other, &[ACCOUNT], &[], 10).await?;
+    s.poll(s.primary, replacement, 11, 50).await?;
+    assert_trial_permissions_retired(&s, granted.revision, 14).await
+}
+
+#[tokio::test]
+async fn trial_rotation_and_same_uuid_reconnect_preserve_permissions() -> TestResult {
+    let (s, _) = empty_scenario().await?;
+    s.report(s.primary, &[], &[ORIGINAL], 0).await?;
+    let granted = s.save_rights(ACCOUNT, true, 0).await?;
+    let rotated = Source {
+        revision: REV_B,
+        ..ORIGINAL
+    };
+    s.report(s.primary, &[ACCOUNT], &[rotated], 4).await?;
+    s.poll(s.primary, rotated, 5, 50).await?;
+    s.report(s.primary, &[ACCOUNT], &[], 8).await?;
+    s.report(s.primary, &[], &[rotated], 10).await?;
+    s.poll(s.primary, rotated, 11, 50).await?;
+    assert_eq!(card(&s, ACCOUNT, 14).await?.permissions, granted);
+    confirm_trial(&s, s.primary, rotated).await?;
+    assert_eq!(card(&s, ACCOUNT, 21).await?.permissions, granted);
+    Ok(())
+}
+
+#[tokio::test]
+async fn permission_write_without_a_declaration_survives_first_ready_report() -> TestResult {
+    let (s, _) = empty_scenario().await?;
+    let granted = s.save_rights(ACCOUNT, true, 0).await?;
+    assert!(granted.auto_enabled && granted.delegates_allowed);
+    s.report(s.primary, &[], &[ORIGINAL], 0).await?;
+    s.poll(s.primary, ORIGINAL, 1, 50).await?;
+    assert_eq!(card(&s, ACCOUNT, 4).await?.permissions, granted);
+    Ok(())
+}
