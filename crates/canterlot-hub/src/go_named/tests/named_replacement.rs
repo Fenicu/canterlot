@@ -178,13 +178,18 @@ impl Scenario {
     }
 
     async fn poll_current(&self, machine: Uuid, source: Source, percent: u32) -> TestResult {
-        // После активации срок следующего опроса может быть в будущем.
         // Запрашиваем новый замер по тем же часам БД, что и при допуске хода.
         let mut tx = crate::db::begin(&self.pool).await?;
         let requested = db_now(&mut tx).await?;
-        go_usage::request_poll_in_tx(&mut tx, self.owner, source.account, requested).await?;
+        let demand =
+            go_usage::request_poll_in_tx(&mut tx, self.owner, source.account, requested).await?;
+        assert!(demand.pending_refresh && demand.active_attempt.is_none());
         tx.commit().await?;
         let started = db_now(&mut *self.pool.acquire().await?).await?;
+        assert!(
+            demand.next_due_at.is_none_or(|due| due <= started),
+            "{demand:?}"
+        );
         let attempt = self.start_poll(machine, source, started).await?;
         self.publish_poll(machine, source, attempt, percent, None)
             .await?;
@@ -226,16 +231,11 @@ impl Scenario {
             connection_id: CONNECTION,
         };
         let mut tx = crate::db::begin(&self.pool).await?;
-        let (fetched, received, next_due, origin) = match historical_seconds {
-            Some(seconds) => (
-                self.time(seconds + 1),
-                self.time(seconds + 2),
-                self.time(seconds + 300),
-                self.clock,
-            ),
+        let (fetched, received, origin) = match historical_seconds {
+            Some(seconds) => (self.time(seconds + 1), self.time(seconds + 2), self.clock),
             None => {
                 let now = db_now(&mut tx).await?;
-                (now, now, now + ChronoDuration::seconds(300), now)
+                (now, now, now)
             }
         };
         let window = |percent: u32, reset_seconds: i64| {
@@ -270,7 +270,9 @@ impl Scenario {
                 connection,
                 restore_generation: RESTORE,
                 hub_received_at: received,
-                next_due_at: next_due,
+                // После подтверждения нужен немедленный замер. Запрос опроса
+                // сам по себе не сокращает интервал, заданный предыдущим ответом.
+                next_due_at: received,
             },
             &reply,
         )
