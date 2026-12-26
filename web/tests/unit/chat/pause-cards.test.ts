@@ -13,6 +13,10 @@ import {
 import type { InputView } from "#lib/stores/inputs.js";
 import type { components } from "#lib/api/generated/openapi.js";
 
+import {
+  confirmedKimi, conversationMarker, legacyPi, paidGo, quotaHold, reasonMarker,
+} from "./support/manual-pi.js";
+
 type PauseReason = components["schemas"]["PauseReason"];
 type HoldView = components["schemas"]["HoldView"];
 type QueueView = components["schemas"]["QueueView"];
@@ -1105,4 +1109,124 @@ describe("переключение в «только чтение» без пе�
       { id: "cancel_input", label: "Отменить сообщение", inputId: "inp-held" },
     ]);
   });
+});
+
+describe("ручная пауза Pi", () => {
+  const ctx = { ...OPENCODE, liveExecution: true };
+  const actions = (cards: Card[]) => cards.flatMap((card) => card.actions.map((action) => action.id));
+
+  it.each([false, true])("505: разговорная метка блокирует все повторы (обратный порядок: %s)", (reverse) => {
+    const queue = {
+      queued: 1,
+      pause_reasons: reverse ? [confirmedKimi, legacyPi] : [legacyPi, confirmedKimi],
+      hold_reasons: [],
+      manual_pi_pauses: [{ ...conversationMarker, index: reverse ? 1 : 0 }],
+    };
+    const cards = pauseHoldCards(queue, ctx);
+    expect(actions(cards)).toContain("continue_queue");
+    expect(actions(cards)).not.toContain("auto_resume");
+  });
+
+  it("505: платный Go с меткой не называется бесплатным", () => {
+    const queue = {
+      queued: 1, pause_reasons: [paidGo], hold_reasons: [], manual_pi_pauses: [reasonMarker],
+    };
+    const [card] = pauseHoldCards(queue, ctx);
+    expect(card!.title).not.toMatch(/бесплатн/i);
+  });
+
+  it("505: одиночная причина Go с меткой предлагает только ручное продолжение", () => {
+    const queue = {
+      queued: 1, pause_reasons: [paidGo], hold_reasons: [], manual_pi_pauses: [reasonMarker],
+    };
+    expect(actions(pauseHoldCards(queue, ctx))).toEqual(["continue_queue"]);
+  });
+
+  it.each([false, true])("505: локальная метка оставляет один повтор у подходящей причины (обратный порядок: %s)", (reverse) => {
+    const queue = {
+      queued: 1,
+      pause_reasons: reverse ? [confirmedKimi, confirmedKimi, paidGo] : [paidGo, confirmedKimi, confirmedKimi],
+      hold_reasons: [],
+      manual_pi_pauses: [{ ...reasonMarker, index: reverse ? 2 : 0 }],
+    };
+    const armed = pauseHoldCards(queue, ctx).filter((card) =>
+      card.actions.some((action) => action.id === "auto_resume"));
+    expect(armed.map((card) => card.title)).toEqual([
+      pauseHoldCards({ ...queue, pause_reasons: [confirmedKimi], manual_pi_pauses: [] }, ctx)[0]!.title,
+    ]);
+  });
+
+  it("505: одинаковые причины и удержания имеют отдельные ключи", () => {
+    const queue = {
+      queued: 1,
+      pause_reasons: [paidGo, confirmedKimi, confirmedKimi],
+      hold_reasons: [quotaHold, quotaHold],
+      manual_pi_pauses: [reasonMarker],
+    };
+    const cards = pauseHoldCards(queue, ctx);
+    expect(cards).toHaveLength(5);
+    expect(new Set(cards.map((card) => card.key)).size).toBe(5);
+    expect(actions(cards)).toContain("cancel_resume");
+  });
+
+  it("505: удержание сохраняет отмену без обещания автоматического продолжения", () => {
+    const queue = {
+      queued: 1, pause_reasons: [legacyPi], hold_reasons: [quotaHold],
+      manual_pi_pauses: [conversationMarker],
+    };
+    const [hold] = pauseHoldCards(queue, ctx).filter((card) =>
+      card.actions.some((action) => action.id === "cancel_resume"));
+    expect(hold).toBeDefined();
+    expect([hold!.title, ...hold!.body].join(" ")).not.toMatch(/продолжу автоматически|продолжение отправит хаб/i);
+  });
+
+  it("505: недельный резерв не обещает продолжить поверх ручной паузы", () => {
+    const holds: HoldView[] = [{ reason: "weekly_reserve", provider: "claude", resets_at: RESET_AT_ISO }];
+    const queue = {
+      queued: 1, pause_reasons: [legacyPi], hold_reasons: holds,
+      manual_pi_pauses: [conversationMarker],
+    };
+    const cards = pauseHoldCards(queue, { ...ctx, crunch: true, resumePending: true });
+    const [reserve] = cards.filter((card) => card.actions.some((action) => action.id === "spend_reserve"));
+    expect(reserve).toBeDefined();
+    expect([reserve!.title, ...reserve!.body].join(" ")).not.toMatch(/автоматическое продолжение/i);
+  });
+
+  const stillEligible: [string, PauseReason][] = [
+    ["старый Pi", legacyPi],
+    ["старый Go", paidGo],
+    ["Kimi с подтверждённым временем", confirmedKimi],
+    ["бесплатная модель", {
+      reason: "limit_reached", provider: "opencode", model: "opencode/deepseek-v4.1-flash-free",
+      resets_at: RESET_AT_ISO, window: "weekly",
+    }],
+    ["Outside без срока", { ...legacyPi, unmetered: true }],
+  ];
+
+  it.each(stillEligible)("сохраняет повтор без метки: %s", (_name, reason) => {
+    const queue = { queued: 1, pause_reasons: [reason], hold_reasons: [] };
+    const classified = { ...queue, manual_pi_pauses: [] };
+    for (const view of [queue, classified]) {
+      const cards = pauseHoldCards(view, ctx);
+      expect(actions(cards)).toEqual(["continue_queue", "auto_resume"]);
+      if (reason.reason === "limit_reached" && reason.model?.endsWith("-free")) {
+        expect(cards[0]!.title).toMatch(/бесплатн/i);
+      }
+    }
+  });
+
+  it.each(["owner_lost", "restore_pending", "context_exhausted"] as const)(
+    "блокирует обычное продолжение на карточке лимита при состоянии %s", (reason) => {
+      const competing: PauseReason = { reason };
+      const queue = {
+        queued: 1,
+        pause_reasons: [legacyPi, competing],
+        hold_reasons: [],
+        manual_pi_pauses: [conversationMarker],
+      };
+      const [limit] = pauseHoldCards(queue, { ...ctx, executionOwnerLost: reason === "owner_lost" });
+      expect(actions([limit!])).not.toContain("continue_queue");
+      expect(actions([limit!])).not.toContain("run");
+    },
+  );
 });

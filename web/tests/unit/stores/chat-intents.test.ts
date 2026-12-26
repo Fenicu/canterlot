@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { flushSync, mount, unmount } from "svelte";
+import PauseCards from "#lib/screens/chat/PauseCards.svelte";
 import type { OpJournal } from "#lib/ops/journal.js";
 import type { DraftStore } from "#lib/drafts/store.js";
 import type { ConnectionManager } from "#lib/sync/connection.js";
@@ -12,6 +14,11 @@ import { pauseHoldCards, type CardAction, type QueueView } from "#lib/screens/ch
 import { sha256Hex } from "#lib/stores/blocks.js";
 import { ChatStore, type ChatApi, type SnapshotData } from "#lib/stores/chat.svelte.js";
 import type { HubEvent } from "#lib/sync/wire.js";
+
+import {
+  confirmedKimi, conversationMarker, legacyPi, paidGo, quotaHold, reasonMarker,
+  NOW as MANUAL_PI_NOW,
+} from "../chat/support/manual-pi.js";
 
 const CONV = "00000000-0000-4000-8000-0000000000ab";
 
@@ -577,5 +584,181 @@ describe("одноразовое продолжение в чате", () => {
     expect((await resumeAtReset(id)).data).toBe("armed");
     expect(server.calls[3]!.key).toBe(server.calls[2]!.key);
     expect(server.calls[2]!.key).not.toBe(server.calls[0]!.key);
+  });
+});
+
+const manualQueueState = {
+  run_slot: "free",
+  auto_resume_arm_revision: "7",
+  auto_resume_cancel_revision: "11",
+  pause_reasons: [legacyPi],
+  hold_reasons: [],
+} satisfies NonNullable<SnapshotData["queue"]>;
+
+const manualQueue = { ...manualQueueState, queued: [] };
+
+function queueEvent(store: ChatStore, kind: string, payload: unknown, seq: string) {
+  store.applier.applyEvents([{ event: ev(kind, payload, seq, store.id), overlap: false }]);
+}
+
+function resetCards(store: ChatStore) {
+  return pauseHoldCards(store.queue as QueueView, {
+    provider: "pi", crunch: false, resumeText: null, now: MANUAL_PI_NOW, liveExecution: true,
+  }).filter((card) => card.actions.some((action) => action.id === "auto_resume"));
+}
+
+describe("метки ручной паузы в очереди чата", () => {
+  it("505: событие с новой меткой меняет действия без смены причин или ревизий", () => {
+    const store = chat();
+    const queue = { ...manualQueue, manual_pi_pauses: [] };
+    store.applier.applySnapshot({ queue }, "1");
+    expect(resetCards(store)).toHaveLength(1);
+    queueEvent(store, "queue_state_changed", {
+      ...manualQueueState, manual_pi_pauses: [conversationMarker],
+    }, "2");
+    expect(store.queue.pause_reasons).toEqual([legacyPi]);
+    expect(resetCards(store)).toHaveLength(0);
+  });
+
+  it("505: снимок и переставленное событие привязывают метку к своей причине", () => {
+    const store = chat();
+    const queue = {
+      ...manualQueue, pause_reasons: [paidGo, confirmedKimi], manual_pi_pauses: [reasonMarker],
+    };
+    store.applier.applySnapshot({ queue }, "1");
+    const kimiTitle = pauseHoldCards({
+      queued: 0, pause_reasons: [confirmedKimi], hold_reasons: [],
+    }, {
+      provider: "pi", crunch: false, resumeText: null, now: MANUAL_PI_NOW, liveExecution: true,
+    })[0]!.title;
+    expect(resetCards(store).map((card) => card.title), "снимок").toEqual([kimiTitle]);
+
+    queueEvent(store, "queue_state_changed", {
+      ...manualQueueState,
+      pause_reasons: [confirmedKimi, paidGo],
+      manual_pi_pauses: [{ ...reasonMarker, index: 1 }],
+    }, "2");
+    expect(resetCards(store).map((card) => card.title), "событие").toEqual([kimiTitle]);
+  });
+
+  it.each(["снимок", "событие"])("505: пустой список меток очищает классификацию (%s)", (projection) => {
+    const store = chat();
+    const marked = { ...manualQueue, manual_pi_pauses: [conversationMarker] };
+    const cleared = { ...manualQueue, manual_pi_pauses: [] };
+    store.applier.applySnapshot({ queue: marked }, "1");
+    const before = resetCards(store).length;
+    if (projection === "снимок") store.applier.applySnapshot({ queue: cleared }, "2");
+    else queueEvent(store, "queue_state_changed", { ...manualQueueState, manual_pi_pauses: [] }, "2");
+    expect([before, resetCards(store).length]).toEqual([0, 1]);
+  });
+
+  it("505: частичное продолжение сохраняет удержание, а старый снимок не наследует индекс", () => {
+    const store = chat();
+    const marked = { ...manualQueue, hold_reasons: [quotaHold], manual_pi_pauses: [conversationMarker] };
+    store.applier.applySnapshot({ queue: marked }, "1");
+    const before = resetCards(store).length;
+
+    queueEvent(store, "queue_resumed", { pause_reasons: [] }, "2");
+    expect(store.queue.pause_reasons).toEqual([]);
+    expect(store.queue.hold_reasons).toEqual([quotaHold]);
+    expect(resetCards(store)).toHaveLength(0);
+
+    const legacy = { ...manualQueue, pause_reasons: [confirmedKimi] };
+    store.applier.applySnapshot({ queue: legacy }, "3");
+    expect([before, resetCards(store).length]).toEqual([0, 1]);
+  });
+});
+
+describe("кнопки карточек ручной паузы", () => {
+  let target: HTMLDivElement;
+  let instance: ReturnType<typeof mount> | undefined;
+  const buttons = (text: string) => [...target.querySelectorAll("button")].filter(
+    (button) => button.textContent?.trim() === text,
+  );
+
+  function render(store: ChatStore) {
+    target = document.createElement("div");
+    document.body.appendChild(target);
+    instance = mount(PauseCards, { target, props: { chat: store, now: MANUAL_PI_NOW } });
+    flushSync();
+  }
+
+  function recordRequests() {
+    const fetch = vi.fn(async (_path: string, init: RequestInit) =>
+      Response.json(init.method === "DELETE" ? "cancelled" : "armed"));
+    vi.stubGlobal("fetch", fetch);
+    return fetch;
+  }
+
+  afterEach(async () => {
+    try {
+      if (instance) await unmount(instance);
+    } finally {
+      instance = undefined;
+      target?.remove();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("505: снимок Pi скрывает повтор, а отмена отправляет DELETE", async () => {
+    const fetch = recordRequests();
+    const store = chat();
+    const queue = { ...manualQueue, hold_reasons: [quotaHold], manual_pi_pauses: [conversationMarker] };
+    store.applier.applySnapshot({ queue }, "1");
+    render(store);
+    const armCount = buttons("Продолжить при сбросе").length;
+    const cancel = buttons("Не продолжать");
+    expect(cancel).toHaveLength(1);
+    cancel[0]!.click();
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledExactlyOnceWith(
+      `/api/v1/conversations/${store.id}/auto-resume`, expect.objectContaining({ method: "DELETE" }),
+    ));
+    expect(armCount).toBe(0);
+  });
+
+  it.each([false, true])("505: повторяющиеся карточки Go дают одну кнопку POST (обратный порядок: %s)", async (reverse) => {
+    const fetch = recordRequests();
+    const store = chat();
+    const queue = {
+      ...manualQueueState,
+      pause_reasons: reverse ? [confirmedKimi, confirmedKimi, paidGo] : [paidGo, confirmedKimi, confirmedKimi],
+      hold_reasons: [quotaHold, quotaHold],
+      manual_pi_pauses: [{ ...reasonMarker, index: reverse ? 2 : 0 }],
+    };
+    queueEvent(store, "queue_state_changed", queue, "1");
+    render(store);
+    expect(target.querySelectorAll("section.pause-card")).toHaveLength(5);
+    const arm = buttons("Продолжить при сбросе");
+    expect(arm).toHaveLength(1);
+    arm[0]!.click();
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledExactlyOnceWith(
+      `/api/v1/conversations/${store.id}/auto-resume`, expect.objectContaining({ method: "POST" }),
+    ));
+  });
+
+  it.each([
+    { live: true, stoppedHold: false, label: "Продолжить очередь", path: "queue/continue" },
+    { live: false, stoppedHold: false, label: "Возобновить", path: "resume" },
+    { live: true, stoppedHold: true, label: "Возобновить", path: "resume" },
+  ])("явное продолжение Pi вызывает $path (исполнение: $live, удержание: $stoppedHold)", async ({
+    live, stoppedHold, label, path,
+  }) => {
+    const fetch = recordRequests();
+    const store = chat();
+    const hold_reasons: QueueView["hold_reasons"] = stoppedHold ? [{ reason: "no_live_execution" }] : [];
+    const queue = { ...manualQueue, hold_reasons, manual_pi_pauses: [conversationMarker] };
+    store.applier.applySnapshot({ queue }, "1");
+    if (live) queueEvent(store, "execution_state_changed", { state: "running" }, "2");
+    store.turnRecorded = true;
+    render(store);
+
+    const forward = buttons(label);
+    expect(forward).toHaveLength(1);
+    forward[0]!.click();
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledExactlyOnceWith(
+      `/api/v1/conversations/${store.id}/${path}`, expect.objectContaining({
+        method: "POST", body: path === "resume" ? JSON.stringify({ continue_queue: true }) : null,
+      }),
+    ));
   });
 });
