@@ -19,6 +19,9 @@ use crate::limits::Window;
 use crate::quota_identity::QuotaPair;
 use crate::session_tools::go_selection;
 
+#[allow(dead_code, reason = "Читатель назначений появится в следующем срезе")]
+pub(crate) mod source_pair_evidence;
+
 pub const GO_SUBSCRIPTION: &str = "opencode";
 
 #[derive(Debug, thiserror::Error)]
@@ -1047,6 +1050,13 @@ pub async fn confirm_legacy_pair_conversion_with_limits_in_tx(
         )
         .await?;
     }
+    source_pair_evidence::record_confirmation_in_tx(
+        &mut *conn,
+        &current.snapshot,
+        confirmation.confirmation_id,
+        confirmation.expected.as_ref(),
+    )
+    .await?;
     let correlation_id = Uuid::now_v7();
     go_usage::publish_transition_snapshot_in_tx(
         &mut *conn,
@@ -1238,6 +1248,13 @@ pub async fn confirm_fresh_named_pair_with_limits_in_tx(
     .bind(confirmation.confirmation_id)
     .bind(confirmation.polling_machine_id)
     .execute(&mut *conn)
+    .await?;
+    source_pair_evidence::record_confirmation_in_tx(
+        &mut *conn,
+        &current.snapshot,
+        confirmation.confirmation_id,
+        confirmation.expected.as_ref(),
+    )
     .await?;
     let correlation_id = Uuid::now_v7();
     go_usage::publish_transition_snapshot_in_tx(

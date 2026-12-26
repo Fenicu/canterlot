@@ -1286,6 +1286,14 @@ async fn publish_poll_snapshot(
     pool: &PgPool,
     spec: &PollSnapshotSpec<'_>,
 ) -> Result<go_usage::StartedPoll, Box<dyn std::error::Error + Send + Sync>> {
+    publish_poll_snapshot_with_restore(pool, spec, MACHINE_RESTORE).await
+}
+
+async fn publish_poll_snapshot_with_restore(
+    pool: &PgPool,
+    spec: &PollSnapshotSpec<'_>,
+    restore_generation: Uuid,
+) -> ValueResult<go_usage::StartedPoll> {
     if let Some(source_value) = spec.set_source {
         let mut tx = crate::db::begin(pool).await?;
         go_usage::set_poll_source_in_tx(
@@ -1311,7 +1319,7 @@ async fn publish_poll_snapshot(
                 owner_id: spec.owner,
                 account: spec.account.to_owned(),
                 connection: connection(spec.machine),
-                restore_generation: MACHINE_RESTORE,
+                restore_generation,
                 reply_deadline: spec.deadline,
             },
             spec.started_at,
@@ -1357,7 +1365,7 @@ async fn publish_poll_snapshot(
         PollReplyTrust {
             owner_id: spec.owner,
             connection: connection(spec.machine),
-            restore_generation: MACHINE_RESTORE,
+            restore_generation,
             hub_received_at: spec.received_at,
             next_due_at: spec.next_due_at,
         },
