@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, tick, unmount } from "svelte";
 import NewSession from "#lib/screens/sessions/NewSession.svelte";
 import SessionSettings from "#lib/screens/chat/SessionSettings.svelte";
-import { ApiError } from "#lib/api/http.js";
+import { ApiError, envelopeOf } from "#lib/api/http.js";
 
 const MACHINE = "00000000-0000-4000-8000-0000000000e1";
 const DEEPSEEK = "opencode-go/deepseek-v4.1-flash";
@@ -126,6 +126,21 @@ const button = (target: HTMLElement, text: string) =>
 
 const preview = (target: HTMLElement) => target.querySelector<HTMLElement>('[data-role="auto-preview"]');
 
+function expandWhy(surface: HTMLElement): HTMLDetailsElement {
+  const why = surface.querySelector("details")!;
+  expect(why.open).toBe(false);
+  expect(why.querySelector("summary")!.textContent?.trim()).toBe("почему");
+  why.open = true;
+  return why;
+}
+
+const goReason = (reason: string, verdict = "account_refused") => ({
+  harness: "opencode",
+  model: DEEPSEEK,
+  verdict,
+  reason: `account selection refused: ${reason}`,
+});
+
 beforeEach(() => {
   vi.useFakeTimers();
   mocks.bodies.length = 0;
@@ -235,6 +250,65 @@ describe("sessions/new «Авто»", () => {
 
     const alerts = [...target.querySelectorAll('[role="alert"]')].map((item) => item.textContent ?? "");
     expect(alerts.some((text) => text.startsWith("Нет доступного исполнителя") && /неделя 99\s%/.test(text))).toBe(true);
+  });
+
+  it.each([
+    ["NoPositiveAutoScore", "account_refused", "аккаунт не подошёл", "Для автовыбора не хватает запаса лимита"],
+    ["NoEligibleAccount", "policy_refused", "запрещено правами", "Нет подходящей подписки Go"],
+    ["ExplicitAccountNotFound", "account_refused", "аккаунт не подошёл", "Указанная подписка Go не найдена"],
+    ["AmbiguousIdentity", "account_refused", "аккаунт не подошёл", "Не удалось однозначно определить подписку Go"],
+    ["MixedBilling", "account_refused", "аккаунт не подошёл", "В автовыборе нельзя смешивать платные и бесплатные подписки Go"],
+    ["FutureReason RAW_GO_DETAIL_536", "account_refused", "аккаунт не подошёл", "Не удалось выбрать подписку Go"],
+  ])("localizes a Go candidate in an expanded 422 refusal (%s)", async (reason, verdict, label, explanation) => {
+    const candidate = goReason(reason, verdict);
+    const error = envelopeOf({ error: {
+      code: "no_executor_available",
+      message: "Нет доступного исполнителя",
+      scope: "browser",
+      retry: "after_condition",
+      correlation_id: MACHINE,
+      details: { candidates: [candidate] },
+    } })!;
+    mocks.previewRouting.mockRejectedValue(
+      new ApiError(422, error.code, error.message, error.scope, error.retry, error.correlation_id, error.details),
+    );
+    const target = await open();
+    await pick(target, "auto");
+
+    const surface = preview(target)!;
+    expect(surface.textContent).toContain("Сейчас ни один исполнитель не подходит");
+    const row = expandWhy(surface).querySelector("li")!;
+    expect(row.querySelector(".verdict")!.textContent).toBe(label);
+    expect(row.querySelector(".why")!.textContent).toBe(explanation);
+    expect(surface.textContent).not.toMatch(/account_refused|policy_refused|account selection refused|RAW_GO_DETAIL_536/);
+    expect(surface.textContent).not.toContain(reason);
+    expect(surface.querySelector('[data-role="auto-go-trace"]')).toBeNull();
+    expect(surface.textContent).not.toMatch(/оценка|вне снимка|Подписка Go|0\s*%/);
+  });
+
+  it("explains a refused Go candidate when an alternative is selected", async () => {
+    const considered = [
+      goReason("NoPositiveAutoScore", "limits_over"),
+      decision.considered[0],
+      { harness: "codex", model: "gpt-demo", verdict: "future_ordinary_verdict", reason: "ordinary routing detail" },
+      { harness: "claude_code", model: "haiku", verdict: "chosen", reason: "" },
+    ];
+    const alternative = { ...decision, harness: "claude_code", model: "haiku", effort: "low", considered };
+    mocks.previewRouting.mockResolvedValue({
+      data: { decision: alternative, considered, machine: { stale: false }, guard: { blocked: false } },
+    });
+    const target = await open();
+    await pick(target, "auto");
+
+    const surface = preview(target)!;
+    expect(surface.querySelector("strong")!.textContent).toMatch(/haiku/i);
+    const rows = [...expandWhy(surface).querySelectorAll("li")];
+    expect(rows[1]!.textContent).toMatch(/выше порога.*неделя 99\s%.*при пороге 80\s%/);
+    expect(rows[2]!.textContent).toMatch(/future_ordinary_verdict.*ordinary routing detail/);
+    expect(rows[3]!.textContent).toContain("выбран");
+    expect(rows[0]!.querySelector(".verdict")!.textContent).toBe("выше порога");
+    expect(rows[0]!.querySelector(".why")!.textContent).toBe("Для автовыбора не хватает запаса лимита");
+    expect(rows[0]!.textContent).not.toMatch(/account selection refused|NoPositiveAutoScore/);
   });
 
   it("auto_names_the_thresholds_of_a_busy_machine", async () => {

@@ -3,7 +3,7 @@
 // наружу не показываются: только известные поля и русские подписи.
 import { goRefusalText } from '#lib/go/text.js';
 import type { GoChoice } from '#lib/go/types.js';
-import { reasonText } from './reasons.js';
+import { reasonText, verdictLabel } from './reasons.js';
 
 type Obj = { [key: string]: unknown };
 
@@ -312,7 +312,30 @@ const GO_VERDICTS: Record<string, string> = {
 };
 
 export function goCandidateVerdictText(verdict: string): string {
-  return GO_VERDICTS[verdict] ?? 'состояние неизвестно';
+  return Object.hasOwn(GO_VERDICTS, verdict) ? GO_VERDICTS[verdict]! : 'состояние неизвестно';
+}
+
+const GO_SELECTION_REFUSAL = 'account selection refused:';
+const GO_SELECTION_REASONS = new Map([
+  ['NoEligibleAccount', 'Нет подходящей подписки Go'],
+  ['ExplicitAccountNotFound', 'Указанная подписка Go не найдена'],
+  ['AmbiguousIdentity', 'Не удалось однозначно определить подписку Go'],
+  ['MixedBilling', 'В автовыборе нельзя смешивать платные и бесплатные подписки Go'],
+  ['NoPositiveAutoScore', 'Для автовыбора не хватает запаса лимита'],
+]);
+
+/** В общем списке кандидатов отказ Go может иметь и обычный вердикт о лимите. */
+export function autoRouteCandidateText(verdict: string, reason: string) {
+  const raw = reason?.trim() ?? '';
+  const selectionRefused = raw.startsWith(GO_SELECTION_REFUSAL);
+  if (!selectionRefused && verdict !== 'account_refused' && verdict !== 'policy_refused') {
+    return { verdict: verdictLabel(verdict), reason: reasonText(reason) };
+  }
+  const code = selectionRefused ? raw.slice(GO_SELECTION_REFUSAL.length).trim() : '';
+  return {
+    verdict: goCandidateVerdictText(verdict),
+    reason: GO_SELECTION_REASONS.get(code) ?? 'Не удалось выбрать подписку Go',
+  };
 }
 
 const GO_CANDIDATE_REASONS: Record<string, string> = {
