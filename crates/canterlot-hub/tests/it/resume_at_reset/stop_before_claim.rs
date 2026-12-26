@@ -595,3 +595,6 @@ async fn interrupt_preserves_claimed_wake_steer() {
     let pool = canterlot_hub::testkit::db().await;
     interrupt_while_wake_is_steered(pool, true).await;
 }
+
+#[path = "claimed_wake.rs"]
+mod claimed_wake;

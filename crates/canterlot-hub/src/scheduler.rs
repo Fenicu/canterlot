@@ -1484,6 +1484,9 @@ impl Scheduler {
                     let _ = tx.rollback().await;
                     return Err(error);
                 }
+                if kind == JobKind::Wake {
+                    crate::delivery::control::wake::record_fired_input(&mut tx, job.id).await?;
+                }
                 tx.commit().await?;
                 self.probes.forget(job.id);
                 report.fired += 1;

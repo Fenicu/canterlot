@@ -2326,8 +2326,14 @@ async fn receipt(
     let command_id = parse_id(command_id)?;
     let dispatch_attempt = attempt(dispatch_attempt)?;
     if command(conn, machine_id, command_id).await?.is_some() {
-        apply_input_receipt_in_tx(conn, command_id, dispatch_attempt, receipt, correlation_id)
-            .await?;
+        crate::delivery::receipts::apply_worker_input_receipt_in_tx(
+            conn,
+            command_id,
+            dispatch_attempt,
+            receipt,
+            correlation_id,
+        )
+        .await?;
     }
     Ok(())
 }

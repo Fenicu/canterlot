@@ -699,6 +699,12 @@ type McpServersWaiters = Waiters<oneshot::Sender<McpServersOverview>>;
 type McpConfigWaiters = Waiters<oneshot::Sender<McpConfigResult>>;
 type OpenCodeWaiters = Waiters<oneshot::Sender<OpenCodeCatalogOverview>>;
 
+pub(crate) enum CommandSendError {
+    Closed,
+    Full,
+    Replaced,
+}
+
 #[derive(Clone)]
 pub struct Registry {
     entries: Arc<Mutex<HashMap<Uuid, SessionEntry>>>,
@@ -2158,6 +2164,33 @@ impl Registry {
                 entry.credential.clone(),
             )
         })
+    }
+
+    pub(crate) fn try_send_current_command(
+        &self,
+        machine_id: Uuid,
+        connection_id: Uuid,
+        sender: &mpsc::Sender<ControlDown>,
+        command: canterlot_proto::worker::v1::Command,
+    ) -> Result<(), CommandSendError> {
+        let entries = self.entries.lock().expect("session registry lock");
+        let entry = entries.get(&machine_id).ok_or(CommandSendError::Replaced)?;
+        if entry.info.connection_id != connection_id
+            || !entry.commands.same_channel(sender)
+            || entry.revoked.load(Ordering::Acquire)
+            || entry.cancel.is_cancelled()
+        {
+            return Err(CommandSendError::Replaced);
+        }
+        entry
+            .commands
+            .try_send(ControlDown {
+                msg: Some(control_down::Msg::Command(command)),
+            })
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Closed(_) => CommandSendError::Closed,
+                mpsc::error::TrySendError::Full(_) => CommandSendError::Full,
+            })
     }
 
     /// Перед вызовом проверяют право выдачи именно этой команды и реквизит

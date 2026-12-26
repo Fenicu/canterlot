@@ -5198,7 +5198,7 @@ pub(crate) async fn handle_prepared_wake_in_tx(
             ExecutionState::Created | ExecutionState::Starting | ExecutionState::Running
         ))
     );
-    let (resume_queued, owner_queued): (bool, bool) = sqlx::query_as("select exists(select 1 from inputs where conversation_id=$1 and state in ('queued','dispatched','on_machine') and idempotency_key like 'wake:%'), exists(select 1 from inputs where conversation_id=$1 and state in ('queued','dispatched','on_machine') and idempotency_key not like 'wake:%')")
+    let (resume_queued, owner_queued): (bool, bool) = sqlx::query_as("select exists(select 1 from inputs where conversation_id=$1 and state in ('queued','dispatched','on_machine') and (state<>'queued' or quota_wake_revoked_at is null) and idempotency_key like 'wake:%'), exists(select 1 from inputs where conversation_id=$1 and state in ('queued','dispatched','on_machine') and idempotency_key not like 'wake:%')")
         .bind(id).fetch_one(&mut *conn).await?;
     let reserve: bool = sqlx::query_scalar(
         "select coalesce((select weekly_reserve_active from provider_limits where provider=$1 and account=$2),false)",
