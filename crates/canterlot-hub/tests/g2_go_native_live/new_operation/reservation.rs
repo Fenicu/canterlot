@@ -283,7 +283,14 @@ async fn reservation_races_distinct_and_exact_at_last_paid_slot() {
     );
     tx.commit().await.unwrap();
 
-    policy(&f, 100.0, 100.0, 5).await;
+    sqlx::query(
+        "update owners set routing_policy=jsonb_set(routing_policy,'{providers,opencode,max_monthly_percent}','100')
+          where id=$1",
+    )
+    .bind(f.scope().owner)
+    .execute(&f.pool)
+    .await
+    .unwrap();
     let mut tx = f.pool.begin().await.unwrap();
     let compact = reserve(&f, &mut tx, conversation, Uuid::now_v7(), &compact)
         .await
@@ -658,8 +665,8 @@ async fn materialize_input(
         })
         .collect();
     sqlx::query(
-        "insert into inputs(id,conversation_id,owner_id,input_seq,idempotency_key,content,state,command_id,received_at)
-         values($1,$2,$3,$4,$5,$6,$7,$8,clock_timestamp())",
+        "insert into inputs(id,conversation_id,owner_id,input_seq,idempotency_key,content,state,command_id,received_at,agent_confirmed_at)
+         values($1,$2,$3,$4,$5,$6,$7,$8,clock_timestamp(), case when $7='accepted' then clock_timestamp() end)",
     )
     .bind(input.input_id.parse::<Uuid>().unwrap())
     .bind(input.conversation_id.parse::<Uuid>().unwrap())
@@ -707,8 +714,20 @@ async fn reservation_review_steer_checks_exact_ordered_target_content() {
         .execute(&mut *tx)
         .await
         .unwrap();
-    sqlx::query("update queue_state set run_slot='running',run_slot_input_id=$2,run_slot_attempt=1 where conversation_id=$1")
-        .bind(conversation).bind(running_id.parse::<Uuid>().unwrap()).execute(&mut *tx).await.unwrap();
+    use canterlot_hub::model::RunSlot;
+    let running_slot = RunSlot::Running {
+        input_id: running_id.parse().unwrap(),
+    };
+    let (slot, id, attempt) = running_slot.to_columns();
+    sqlx::query("update queue_state set run_slot=$2,run_slot_input_id=$3,run_slot_attempt=$4 where conversation_id=$1")
+        .bind(conversation).bind(slot).bind(id).bind(attempt).execute(&mut *tx).await.unwrap();
+    let (slot, id, attempt): (String, Option<Uuid>, Option<i32>) = sqlx::query_as(
+        "select run_slot,run_slot_input_id,run_slot_attempt from queue_state where conversation_id=$1",
+    ).bind(conversation).fetch_one(&mut *tx).await.unwrap();
+    assert_eq!(
+        RunSlot::from_columns(&slot, id, attempt).unwrap(),
+        running_slot
+    );
     let mut queued = input(conversation, execution, &binding);
     let queued_body = input_body(&mut queued);
     queued_body.content = vec![
