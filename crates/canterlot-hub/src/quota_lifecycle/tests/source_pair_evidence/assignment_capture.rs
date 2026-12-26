@@ -371,3 +371,5 @@ async fn assignment_capture_upgrade_preserves_unknown_and_rejects_downgrade(
     );
     Ok(())
 }
+
+mod workload;
