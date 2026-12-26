@@ -1182,11 +1182,6 @@ async fn exclusion_ordinary_first_refuses_native_start_after_lock_wait() {
         .fetch_one(&mut *tx)
         .await
         .unwrap();
-    sqlx::query("select id from executions where id=$1 for update")
-        .bind(execution)
-        .execute(&mut *tx)
-        .await
-        .unwrap();
     assign_model(&mut tx, ordinary, execution).await.unwrap();
     let native_command = start_command(conversation, execution, &binding, "");
     let operation = Uuid::now_v7();
@@ -1197,7 +1192,7 @@ async fn exclusion_ordinary_first_refuses_native_start_after_lock_wait() {
         result
     };
     let release = async {
-        wait_blocking_query(&f.pool, holder, "select e.state,%").await;
+        wait_blocking_query(&f.pool, holder, "select go_native_lock_execution_mode%").await;
         tx.commit().await.unwrap();
     };
     let (result, ()) = tokio::join!(waiting, release);
@@ -1481,4 +1476,143 @@ async fn exclusion_kind_change_rolls_back_and_other_owner_is_unaffected() {
     .await
     .unwrap();
     assert_ne!(started.execution_id, execution);
+}
+
+#[tokio::test]
+async fn exclusion_v1_chat_first_refuses_native_start_after_lock_wait() {
+    let pool = testkit::db().await;
+    let (f, binding) = named_fixture(pool).await;
+    let (conversation, execution) = target(&f, &binding).await;
+    let mut tx = f.pool.begin().await.unwrap();
+    let holder = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    write_v1_chat(&mut tx, conversation, &binding)
+        .await
+        .unwrap();
+    let command = start_command(conversation, execution, &binding, "");
+    let waiting = async {
+        let mut tx = f.pool.begin().await.unwrap();
+        let decision = reserve(&f, &mut tx, conversation, Uuid::now_v7(), &command).await;
+        tx.commit().await.unwrap();
+        decision
+    };
+    let release = async {
+        wait_blocking_query(&f.pool, holder, "select id from conversations%").await;
+        tx.commit().await.unwrap();
+    };
+    let (decision, ()) = tokio::join!(waiting, release);
+    assert!(decision.is_none());
+}
+
+#[tokio::test]
+async fn exclusion_checks_goal_payload_and_rejects_a_stale_target_generation() {
+    let pool = testkit::db().await;
+    let (f, binding) = named_fixture(pool).await;
+    let (conversation, execution) = target(&f, &binding).await;
+    let goal = ordinary_model_command(&f, conversation, "goal_command").await;
+    let model = ordinary_model_command(&f, conversation, "deliver_input").await;
+    let mut tx = f.pool.begin().await.unwrap();
+    start(&f, &mut tx, conversation, execution, &binding).await;
+    sqlx::query(
+        "update commands set execution_id=$2,execution_generation=1,payload='{\"action\":\"pause\"}' where id=$1",
+    )
+    .bind(goal)
+    .bind(execution)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let result = sqlx::query("update commands set payload='{\"action\":\"resume\"}' where id=$1")
+        .bind(goal)
+        .execute(&f.pool)
+        .await;
+    assert_native_conflict(result);
+    let result = sqlx::query(
+        "update commands set execution_id=$2,execution_generation=2,delivery_state='pending' where id=$1",
+    )
+    .bind(model)
+    .bind(execution)
+    .execute(&f.pool)
+    .await;
+    assert_native_conflict(result);
+    let goal_action: String =
+        sqlx::query_scalar("select payload->>'action' from commands where id=$1")
+            .bind(goal)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(goal_action, "pause");
+}
+
+#[tokio::test]
+async fn exclusion_request_decision_cannot_resume_model_work_on_native_execution() {
+    use canterlot_hub::requests::{self, DecisionResult, NewRequest, RequestKind, RequestState};
+    use canterlot_proto::requests::{DecisionPayload, PermissionBehavior};
+
+    let pool = testkit::db().await;
+    let (f, binding) = named_fixture(pool).await;
+    let (native_chat, native_execution) = target(&f, &binding).await;
+    let (ordinary_chat, ordinary_execution) = target(&f, &binding).await;
+    let mut tx = f.pool.begin().await.unwrap();
+    start(&f, &mut tx, native_chat, native_execution, &binding).await;
+    tx.commit().await.unwrap();
+
+    for (chat, execution, native) in [
+        (native_chat, native_execution, true),
+        (ordinary_chat, ordinary_execution, false),
+    ] {
+        let mut tx = f.pool.begin().await.unwrap();
+        let id = Uuid::now_v7();
+        requests::create_request_in_tx(
+            &mut tx,
+            &NewRequest {
+                id,
+                conversation_id: chat,
+                execution_id: execution,
+                generation: 1,
+                kind: RequestKind::Permission,
+                native_request_id: id.to_string(),
+                request_payload: serde_json::json!({}),
+                expires_at: None,
+            },
+        )
+        .await
+        .unwrap();
+        let decision = requests::save_decision_in_tx(
+            &mut tx,
+            chat,
+            id,
+            1,
+            &DecisionPayload::Permission {
+                behavior: PermissionBehavior::Allow,
+                message: None,
+            },
+            &Uuid::now_v7().to_string(),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        if native {
+            assert_eq!(
+                decision,
+                DecisionResult::AlreadyClosed {
+                    current_state: RequestState::Open,
+                    reason: "native_execution".into(),
+                }
+            );
+        } else {
+            assert!(matches!(decision, DecisionResult::Committed { .. }));
+        }
+        let count: i64 = sqlx::query_scalar(
+            "select count(*) from commands where execution_id=$1 and kind='deliver_decision'",
+        )
+        .bind(execution)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(count, i64::from(!native));
+    }
 }

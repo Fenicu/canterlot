@@ -968,6 +968,17 @@ pub async fn bind_chat_in_tx(
     if machine_id != choice.machine_id || harness != choice.harness {
         return Err(NamedError::ConversationMismatch);
     }
+    sqlx::query("select id from conversations where id=$1 for no key update")
+        .bind(conversation_id)
+        .execute(&mut *conn)
+        .await?;
+    let native: bool = sqlx::query_scalar("select go_native_chat_pinned($1)")
+        .bind(conversation_id)
+        .fetch_one(&mut *conn)
+        .await?;
+    if native {
+        return Err(NamedError::ImmutableConflict("native_execution"));
+    }
     if model.is_empty() {
         sqlx::query("update conversations set model=$2 where id=$1")
             .bind(conversation_id)
@@ -1001,17 +1012,7 @@ pub async fn bind_chat_in_tx(
     .bind(stored_intent)
     .bind(now)
     .fetch_one(&mut *conn)
-    .await
-    .map_err(|error| {
-        if error
-            .as_database_error()
-            .is_some_and(|db| db.constraint() == Some("go_native_mode_conflict"))
-        {
-            NamedError::ImmutableConflict("native_execution")
-        } else {
-            NamedError::Db(error)
-        }
-    })?;
+    .await?;
     Ok(row)
 }
 

@@ -1620,7 +1620,74 @@ async fn provenance_migration_seals_legacy_attempts_and_rejects_downgrade(
         previous.run(&pool).await,
         Err(sqlx::migrate::MigrateError::VersionMissing(217))
     ));
+    let fixture = crate::testkit::seed(&pool).await;
+    let execution = Uuid::now_v7();
+    let anchor = Uuid::now_v7();
+    sqlx::query(
+        "with execution as (
+           insert into executions(id,conversation_id,generation,state) values($1,$2,1,'created')
+          returning id
+         ), command as (
+           insert into commands(id,conversation_id,execution_id,execution_generation,machine_id,
+                                kind,payload,delivery_state,dispatch_attempt)
+           select $3,$2,id,1,$4,'go_native_start','{}','native_reserved',1 from execution
+           returning *
+         )
+         insert into go_native_reservations
+           (command_id,owner_id,operation_id,conversation_id,execution_id,execution_generation,
+            machine_id,harness,binding,activation_epoch,confirmation_id,provenance,start_anchor)
+         select cmd.id,c.owner_id,gen_random_uuid(),c.id,cmd.execution_id,1,cmd.machine_id,
+                c.harness,decode('00','hex'),gen_random_uuid(),gen_random_uuid(),'{}',true
+         from command cmd join conversations c on c.id=cmd.conversation_id",
+    )
+    .bind(execution)
+    .bind(fixture.conversation_id)
+    .bind(anchor)
+    .bind(fixture.machine_id)
+    .execute(&pool)
+    .await?;
+    let mixed = Uuid::now_v7();
+    sqlx::query(
+        "insert into commands (id,machine_id,conversation_id,execution_id,execution_generation,
+                               kind,payload,delivery_state)
+         values($1,$2,$3,$4,1,'compact_session','{}','pending')",
+    )
+    .bind(mixed)
+    .bind(fixture.machine_id)
+    .bind(fixture.conversation_id)
+    .bind(execution)
+    .execute(&pool)
+    .await?;
+    let mode_migration = crate::db::MIGRATOR
+        .iter()
+        .find(|migration| migration.version == 218)
+        .unwrap();
+    let mut migration = pool.begin().await?;
+    let denied = sqlx::raw_sql(&mode_migration.sql)
+        .execute(&mut *migration)
+        .await;
+    assert!(
+        matches!(&denied, Err(sqlx::Error::Database(err))
+            if err.is_check_violation() && err.constraint() == Some("go_native_mode_conflict")),
+        "{denied:?}"
+    );
+    migration.rollback().await?;
+    assert!(
+        crate::db::schema_newer_than(&pool, &reservation_schema)
+            .await?
+            .is_none()
+    );
+    sqlx::query("delete from commands where id=$1")
+        .bind(mixed)
+        .execute(&pool)
+        .await?;
     crate::db::MIGRATOR.run(&pool).await?;
+    let preserved: Uuid =
+        sqlx::query_scalar("select command_id from go_native_reservations where execution_id=$1")
+            .bind(execution)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(preserved, anchor);
     assert_eq!(
         crate::db::schema_newer_than(&pool, &reservation_schema).await?,
         Some(crate::db::SchemaNewer { from: 218, to: 217 })

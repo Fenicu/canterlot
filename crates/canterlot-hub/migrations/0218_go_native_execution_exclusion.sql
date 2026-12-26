@@ -47,12 +47,19 @@ begin
 end;
 $$;
 
+-- Замок режима не мешает телеметрии менять строку исполнения, пока
+-- диспетчер держит счётчик событий разговора.
+create function go_native_lock_execution_mode(execution uuid)
+returns void language sql volatile as $$
+  select pg_advisory_xact_lock(hashtextextended('canterlot:go-native-execution:' || execution::text,0))
+$$;
+
 -- Замок и проверка идут отдельными запросами. В READ COMMITTED проверка
 -- видит запись писателя, завершившегося за время ожидания замка.
 create function go_native_guard_anchor() returns trigger language plpgsql as $$
 begin
   perform id from conversations where id = new.conversation_id for no key update;
-  perform id from executions where id = new.execution_id for no key update;
+  perform go_native_lock_execution_mode(new.execution_id);
   if exists (select 1 from go_chat_bindings where conversation_id = new.conversation_id)
      or go_native_execution_conflicts(new.execution_id) then
     raise exception 'native Go execution mode conflict'
@@ -82,7 +89,7 @@ create trigger go_native_guard_chat_binding before insert or update of conversat
 create function go_native_require_ordinary_execution(execution uuid)
 returns void language plpgsql as $$
 begin
-  perform id from executions where id = execution for no key update;
+  perform go_native_lock_execution_mode(execution);
   if go_native_execution_pinned(execution) then
     raise exception 'native Go execution mode conflict'
       using errcode = 'check_violation', constraint = 'go_native_mode_conflict';

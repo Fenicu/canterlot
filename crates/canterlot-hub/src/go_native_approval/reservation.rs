@@ -290,6 +290,10 @@ pub async fn reserve_in_tx(
     let Some((state, resume_id, has_fork_recipe)) = state else {
         return Ok(None);
     };
+    sqlx::query("select go_native_lock_execution_mode($1)")
+        .bind(execution)
+        .execute(&mut **tx)
+        .await?;
     // Предикаты из других строк читаются заново после ожидания замков.
     let incompatible: bool = sqlx::query_scalar(
         "select exists(select 1 from go_chat_bindings where conversation_id=$1)
