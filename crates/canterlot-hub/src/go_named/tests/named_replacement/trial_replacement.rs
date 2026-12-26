@@ -528,10 +528,9 @@ async fn upgrade_keeps_selected_trial_with_non_ready_competitor(pool: PgPool) ->
         ..sqlx::migrate::Migrator::DEFAULT
     };
     through(213).run(&pool).await?;
-    let (s, _) = empty_scenario_in_pool(pool).await?;
+    let (mut s, _) = empty_scenario_in_pool(pool).await?;
     s.report(s.primary, &[], &[ORIGINAL], 0).await?;
-    grant(&s, ACCOUNT, 0).await?;
-    let granted = s.save_rights(ACCOUNT, true, 2).await?;
+    let granted = s.save_rights(ACCOUNT, true, 0).await?;
     let replacement = Source::fresh(ACCOUNT);
     s.apply_report(
         s.other,
@@ -571,6 +570,10 @@ async fn upgrade_keeps_selected_trial_with_non_ready_competitor(pool: PgPool) ->
     drop(conn);
 
     through(226).run(&s.pool).await?;
+    // После миграции хаб открывает соединения без планов запросов старой схемы.
+    let options = s.pool.connect_options();
+    s.pool.close().await;
+    s.pool = PgPool::connect_with((*options).clone()).await?;
     let retained: Option<Uuid> = sqlx::query_scalar(
         "select last_selected_profile_id from go_usage_poll_state
           where owner_id=$1 and provider='opencode' and account=$2",
