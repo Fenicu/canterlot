@@ -242,7 +242,7 @@ async fn ownership_update(
                 return Ok(None);
             };
             change(&mut record);
-            store.ownership_mut()?.append(record.clone())?;
+            store.update_ownership(record.clone())?;
             Ok(Some(record))
         })
         .await?;
@@ -291,6 +291,9 @@ impl Relayed {
                 .terminal
                 .push((f.command_id.clone(), f.dispatch_attempt)),
             Body::DispatchDeferred(f) => self
+                .terminal
+                .push((f.command_id.clone(), f.dispatch_attempt)),
+            Body::CompactionStatus(f) if crate::store::compaction_terminal(f.state) => self
                 .terminal
                 .push((f.command_id.clone(), f.dispatch_attempt)),
             Body::TransmissionStarted(f) => self.transmitted.push(f.command_id.clone()),
@@ -670,12 +673,17 @@ pub(super) async fn close_never_started(
     record: Ownership,
     reported: bool,
     start: Option<Command>,
+    rebooted: bool,
 ) -> Result<(), ExecError> {
     let id = Uuid::parse_str(&record.execution_id).map_err(|_| ExecError::Verify("id"))?;
-    let stray = match stray_supervisor(&record).await {
-        Some(stray) => Some(stray),
-        // Сокет пропал или attach задержался: это ещё не доказывает, что процесса нет.
-        None => spawned_supervisor_alive(&record),
+    let stray = if rebooted || record.exec_dir.is_empty() {
+        None
+    } else {
+        match stray_supervisor(&record).await {
+            Some(stray) => Some(stray),
+            // Сокет пропал или attach задержался: это ещё не доказывает, что процесса нет.
+            None => spawned_supervisor_alive(&record),
+        }
     };
     if let Some(stray) = stray {
         tracing::warn!(
@@ -704,11 +712,24 @@ pub(super) async fn close_never_started(
         // Хаб ещё ждёт ответа на команду старта: отказ запуска, как при неудавшемся `spawn`.
         Some(command) if !reported => {
             reject(shared, &command, "supervisor_start_failed").await?;
-            ownership_update(shared, id, |record| {
-                record.phase = OwnershipPhase::Released as i32;
-                record.released_reason = "spawn_failed".into();
-            })
-            .await?;
+            let generation = record.generation;
+            let released = shared
+                .store
+                .call(move |slot| {
+                    let store = open(slot)?;
+                    settle_go_commands(store, id, generation, false, "spawn_failed")?;
+                    let mut record = store
+                        .ownership()
+                        .get(id)
+                        .cloned()
+                        .ok_or(WorkerError::Execution)?;
+                    record.phase = OwnershipPhase::Released as i32;
+                    record.released_reason = "spawn_failed".into();
+                    store.update_ownership(record.clone())?;
+                    Ok(record)
+                })
+                .await?;
+            shared.remember_ownership(&released);
             let path = |text: &String| (!text.is_empty()).then(|| PathBuf::from(text));
             remove_failed_spawn(path(&record.ipc_socket), path(&record.exec_dir)).await;
         }
@@ -821,7 +842,7 @@ pub(super) async fn reclaim_owner(
                 .ok_or(WorkerError::Execution)?;
             record.released_reason.clear();
             record.reclaimed_cj_seq = seq;
-            store.ownership_mut()?.append(record.clone())?;
+            store.update_ownership(record.clone())?;
             Ok((seq, record))
         })
         .await?;
@@ -1269,16 +1290,26 @@ pub(super) async fn reject(
         reason: reason.into(),
     });
     let (command_id, attempt) = (command.command_id.clone(), command.dispatch_attempt);
+    let protect_delivery = reason == "attachment_unavailable"
+        || crate::go_execution::named_kind(command).is_some()
+        || canterlot_proto::go_native_execution::is_native_command(command);
     let seq = shared
         .store
         .call(move |store| {
             let store = open(store)?;
+            if protect_delivery
+                && store.command_state(&command_id)?.is_some_and(|state| {
+                    state.attempt != attempt || state.terminal || state.transmitted
+                })
+            {
+                return Ok(None);
+            }
             let seq = store.append_cj_fact(fact)?;
             store.mark_terminal(&command_id, attempt)?;
-            Ok(seq)
+            Ok(Some(seq))
         })
         .await?;
-    if let Some(id) = id
+    if let (Some(id), Some(seq)) = (id, seq)
         && matches!(command.kind, Some(Kind::StartExecution(_)))
     {
         log_start_failure(id, reason);
@@ -1345,11 +1376,122 @@ async fn defer_unhanded(shared: &Shared, command: &Command) -> Result<(), ExecEr
             {
                 return Ok(());
             }
+            if store.delivery_is_closed(&command_id, attempt)? {
+                return Ok(store.mark_terminal(&command_id, attempt)?);
+            }
             store.append_cj_fact(fact)?;
             Ok(store.mark_terminal(&command_id, attempt)?)
         })
         .await?;
     Ok(())
+}
+
+/// Результат отмены относится к конкретной попытке. После обрыва между CJ
+/// и квитанциями достаточно погасить запрос отмены по уже записанному исходу.
+async fn cancel_locally(
+    shared: &Shared,
+    command: &Command,
+    target: &str,
+    target_attempt: u32,
+    cancel: bool,
+    handed: bool,
+) -> Result<bool, ExecError> {
+    let (cid, attempt) = (command.command_id.clone(), command.dispatch_attempt);
+    let execution = command.execution_id.clone();
+    let generation = command.execution_generation;
+    let target = target.to_owned();
+    Ok(shared
+        .store
+        .call(move |slot| {
+            let store = open(slot)?;
+            if store
+                .command_state(&cid)?
+                .is_some_and(|state| state.terminal || state.attempt != attempt)
+            {
+                return Ok(true);
+            }
+            if store.delivery_is_closed(&target, target_attempt)? {
+                store.mark_terminal(&target, target_attempt)?;
+                store.mark_terminal(&cid, attempt)?;
+                return Ok(true);
+            }
+            if store
+                .inbox_command(&target, target_attempt)?
+                .is_some_and(|input| {
+                    input.execution_id != execution || input.execution_generation != generation
+                })
+            {
+                store.mark_terminal(&cid, attempt)?;
+                return Ok(true);
+            }
+            if handed
+                || store
+                    .command_state(&target)?
+                    .is_some_and(|state| state.transmitted && state.attempt == target_attempt)
+            {
+                return Ok(false);
+            }
+            let fact = if cancel {
+                Body::CancelWon(InputCancelWon {
+                    command_id: target.clone(),
+                    dispatch_attempt: target_attempt,
+                })
+            } else {
+                Body::InputWithdrawn(InputWithdrawn {
+                    command_id: target.clone(),
+                    dispatch_attempt: target_attempt,
+                })
+            };
+            store.append_cj_fact(fact)?;
+            store.mark_terminal(&target, target_attempt)?;
+            store.mark_terminal(&cid, attempt)?;
+            Ok(true)
+        })
+        .await?)
+}
+
+pub(super) fn settle_go_commands(
+    store: &mut crate::store::WorkerStore,
+    execution: Uuid,
+    generation: u64,
+    incomplete: bool,
+    reason: &str,
+) -> Result<(), crate::store::StoreError> {
+    let execution = execution.to_string();
+    let stored: Vec<_> = store
+        .stored_commands()?
+        .into_iter()
+        .filter(|command| {
+            command.execution_id == execution && command.execution_generation == generation
+        })
+        .collect();
+    let operations: HashSet<_> = stored
+        .iter()
+        .filter(|command| lost::go_operation(command))
+        .map(|command| (command.command_id.as_str(), command.dispatch_attempt))
+        .collect();
+    if operations.is_empty() {
+        return Ok(());
+    }
+    let commands = stored
+        .iter()
+        .filter(|command| {
+            let target = match &command.kind {
+                Some(Kind::CancelInput(CancelInput {
+                    target_command_id,
+                    target_dispatch_attempt,
+                }))
+                | Some(Kind::WithdrawInput(WithdrawInput {
+                    target_command_id,
+                    target_dispatch_attempt,
+                })) => (target_command_id.as_str(), *target_dispatch_attempt),
+                _ => return lost::go_operation(command),
+            };
+            operations.contains(&target)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    lost::settle_commands(store, &commands, incomplete, reason, "generation_closed")
 }
 
 /// Исполнения нет, оно закрыто или потеряно: управляющая служба отвечает сама.
@@ -1385,6 +1527,11 @@ pub(super) async fn answer_without_execution(
         Some(
             Kind::DeliverInput(_)
                 | Kind::SteerInput(_)
+                | Kind::GoInput(_)
+                | Kind::GoSteer(_)
+                | Kind::GoNativeInput(_)
+                | Kind::GoNativeSteer(_)
+                | Kind::GoNativeCompact(_)
                 | Kind::CancelInput(_)
                 | Kind::WithdrawInput(_)
         )
@@ -1404,6 +1551,30 @@ pub(super) async fn answer_without_execution(
             None => false,
         };
         if owned {
+            return Ok(());
+        }
+    }
+    if lost::go_operation(command)
+        && let Some(id) = id
+        && known == Some(command.execution_generation)
+    {
+        let generation = command.execution_generation;
+        let settled = shared
+            .store
+            .call(move |slot| {
+                let store = open(slot)?;
+                if store
+                    .ownership()
+                    .get(id)
+                    .is_some_and(|owner| owner.phase == OwnershipPhase::Released as i32)
+                {
+                    settle_go_commands(store, id, generation, true, "generation_closed")?;
+                    return Ok(true);
+                }
+                Ok(false)
+            })
+            .await?;
+        if settled {
             return Ok(());
         }
     }
@@ -1429,36 +1600,21 @@ pub(super) async fn answer_without_execution(
         Some(Kind::CancelInput(CancelInput {
             target_command_id,
             target_dispatch_attempt,
-        })) if known.is_none() => {
-            shared
-                .cj(
-                    vec![Body::CancelWon(InputCancelWon {
-                        command_id: target_command_id.clone(),
-                        dispatch_attempt: *target_dispatch_attempt,
-                    })],
-                    vec![
-                        (target_command_id.clone(), *target_dispatch_attempt),
-                        (cid, attempt),
-                    ],
-                )
-                .await
-        }
-        Some(Kind::WithdrawInput(WithdrawInput {
+        }))
+        | Some(Kind::WithdrawInput(WithdrawInput {
             target_command_id,
             target_dispatch_attempt,
         })) if known.is_none() => {
-            shared
-                .cj(
-                    vec![Body::InputWithdrawn(InputWithdrawn {
-                        command_id: target_command_id.clone(),
-                        dispatch_attempt: *target_dispatch_attempt,
-                    })],
-                    vec![
-                        (target_command_id.clone(), *target_dispatch_attempt),
-                        (cid, attempt),
-                    ],
-                )
-                .await
+            cancel_locally(
+                shared,
+                command,
+                target_command_id,
+                *target_dispatch_attempt,
+                matches!(command.kind, Some(Kind::CancelInput(_))),
+                false,
+            )
+            .await?;
+            Ok(())
         }
         Some(Kind::Interrupt(_)) => {
             let state = match known {
@@ -1736,6 +1892,26 @@ impl Actor {
             // Новый актор уже занял место в `actors`.
             return;
         }
+        if result.is_err()
+            && !self.orphaned
+            && !self.released
+            && !*self.shutdown.borrow()
+            && matches!(
+                self.shared
+                    .store
+                    .call(move |slot| {
+                        Ok(open(slot)?
+                            .ownership()
+                            .get(id)
+                            .is_some_and(|owner| owner.phase == OwnershipPhase::Attached as i32))
+                    })
+                    .await,
+                Ok(true)
+            )
+            && let Err(error) = self.finish_orphan().await
+        {
+            tracing::warn!(execution_id = %id, reason = %error, "could not report lost execution after actor failure");
+        }
         // Наблюдатель занимает место актора в `actors` без промежутка: команда, пришедшая
         // между ними, иначе получила бы итог без исполнителя, и решение владельца терялось.
         let mut watched = false;
@@ -1849,7 +2025,9 @@ impl Actor {
         if let Some(sender) = sender {
             let execution = id.to_string();
             for command in commands {
-                if command.execution_id == execution {
+                if command.execution_id == execution
+                    && !super::waits_for_native_handshake(&self.shared, &command)
+                {
                     let _ = sender.send(Msg::Command(command));
                 }
             }
@@ -2520,7 +2698,12 @@ impl Actor {
                             .collect::<Vec<_>>())
                     })
                     .await?;
-                self.pending.extend(stored.into_iter().map(Msg::Command));
+                self.pending.extend(
+                    stored
+                        .into_iter()
+                        .filter(|command| !super::waits_for_native_handshake(&self.shared, command))
+                        .map(Msg::Command),
+                );
                 let waiting: Vec<Command> = self.waiting.drain(..).collect();
                 self.pending.extend(waiting.into_iter().map(Msg::Command));
             }
@@ -2647,6 +2830,14 @@ impl Actor {
                 }
             }
         }
+        let id = self.id;
+        let generation = self.generation;
+        let incomplete = !self.journal_closed;
+        let reason = if incomplete {
+            "supervisor_died"
+        } else {
+            "generation_closed"
+        };
         self.uploads.clear();
         let outcome = self
             .shared
@@ -2656,11 +2847,24 @@ impl Actor {
             .get(&self.id)
             .map(|info| info.outcome.clone())
             .unwrap_or_default();
-        ownership_update(&self.shared, self.id, move |record| {
-            record.phase = OwnershipPhase::Released as i32;
-            record.released_reason = outcome;
-        })
-        .await?;
+        let record = self
+            .shared
+            .store
+            .call(move |slot| {
+                let store = open(slot)?;
+                settle_go_commands(store, id, generation, incomplete, reason)?;
+                let Some(mut record) = store.ownership().get(id).cloned() else {
+                    return Ok(None);
+                };
+                record.phase = OwnershipPhase::Released as i32;
+                record.released_reason = outcome;
+                store.update_ownership(record.clone())?;
+                Ok(Some(record))
+            })
+            .await?;
+        if let Some(record) = record {
+            self.shared.remember_ownership(&record);
+        }
         if let Some((pid, ticks)) = self.supervisor {
             while procfs::is_same_process(pid, ticks) {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2800,7 +3004,7 @@ impl Actor {
                 result,
                 retryable,
             } => {
-                let discarded = self.discard_closed_fetch(key).await?;
+                let discarded = self.discard_inactive_fetch(key).await?;
                 tracing::debug!(
                     execution_id = %self.id,
                     command_id = %key.0,
@@ -2873,14 +3077,20 @@ impl Actor {
                 Ok(())
             }
             Msg::FetchFinished { key, files } => {
-                if self.discard_closed_fetch(key).await? {
+                if self.discard_inactive_fetch(key).await? {
                     return Ok(());
                 }
                 let Some(fetch) = self.fetching.remove(&key) else {
                     return Ok(());
                 };
+                if self.finished || self.journal_closed {
+                    if !lost::go_operation(&fetch.command) {
+                        defer_unhanded(&self.shared, &fetch.command).await?;
+                    }
+                    return Ok(());
+                }
                 match files {
-                    Ok(files) => self.deliver(fetch.command.clone(), files, false).await,
+                    Ok(files) => self.deliver(fetch.command.clone(), files).await,
                     Err(_) => reject(&self.shared, &fetch.command, "attachment_unavailable").await,
                 }
             }
@@ -3174,6 +3384,18 @@ impl Actor {
         Ok(())
     }
 
+    async fn reject_native(&self, command: &Command) -> Result<(), ExecError> {
+        let reason = if !self.shared.go_native_execution.load(Ordering::SeqCst)
+            || !self.shared.hub_go_native_execution.load(Ordering::SeqCst)
+            || !self.ipc_caps.contains(IPC_CAP_GO_NATIVE_EXECUTION_V1)
+        {
+            CAPABILITY_MISSING
+        } else {
+            "unsupported_command"
+        };
+        reject(&self.shared, command, reason).await
+    }
+
     async fn on_command(&mut self, command: Command) -> Result<(), ExecError> {
         tracing::debug!(
             execution_id = %self.id,
@@ -3191,16 +3413,11 @@ impl Actor {
                 return Err(io::Error::other("injected actor failure").into());
             }
         }
+        if (self.finished || self.journal_closed) && lost::go_operation(&command) {
+            return answer_without_execution(&self.shared, &command).await;
+        }
         if canterlot_proto::go_native_execution::is_native_command(&command) {
-            let reason = if !self.shared.go_native_execution.load(Ordering::SeqCst)
-                || !self.shared.hub_go_native_execution.load(Ordering::SeqCst)
-                || !self.ipc_caps.contains(IPC_CAP_GO_NATIVE_EXECUTION_V1)
-            {
-                "capability_missing"
-            } else {
-                "unsupported_command"
-            };
-            return reject(&self.shared, &command, reason).await;
+            return self.reject_native(&command).await;
         }
         if matches!(
             command.kind,
@@ -3282,14 +3499,14 @@ impl Actor {
                 Ok(())
             }
             Some(Kind::DeliverInput(input)) => {
-                self.deliver_input_like(command, input.content, live, false)
+                self.deliver_input_like(command, input.content, live)
                     .await
             }
             Some(Kind::SteerInput(steer)) => {
                 if live && !self.ipc_caps.contains(IPC_CAP_STEER) {
                     return reject(&self.shared, &command, CAPABILITY_MISSING).await;
                 }
-                self.deliver_input_like(command, steer.content, live, false)
+                self.deliver_input_like(command, steer.content, live)
                     .await
             }
             Some(Kind::GoInput(go)) => {
@@ -3311,7 +3528,7 @@ impl Actor {
                     .as_ref()
                     .map(|input| input.content.clone())
                     .unwrap_or_default();
-                self.deliver_input_like(command, content, live, true)
+                self.deliver_input_like(command, content, live)
                     .await
             }
             Some(Kind::GoSteer(go)) => {
@@ -3346,7 +3563,7 @@ impl Actor {
                     .as_ref()
                     .map(|steer| steer.content.clone())
                     .unwrap_or_default();
-                self.deliver_input_like(command, content, live, true)
+                self.deliver_input_like(command, content, live)
                     .await
             }
             Some(Kind::CancelInput(CancelInput {
@@ -3577,47 +3794,37 @@ impl Actor {
             self.cancel_fetch((target_id, target_attempt)).await;
         }
         let handed = self.handed.iter().any(|(id, _)| *id == target_id);
-        if handed {
-            if live {
-                let message = if cancel {
-                    down::Msg::Cancel(CancelInput {
-                        target_command_id: target.to_owned(),
-                        target_dispatch_attempt: target_attempt,
-                    })
-                } else {
-                    down::Msg::Withdraw(WithdrawInput {
-                        target_command_id: target.to_owned(),
-                        target_dispatch_attempt: target_attempt,
-                    })
-                };
-                if self.send(message).await {
-                    return self.shared.cj(vec![], terminal_self(command)).await;
-                }
-            }
-            self.waiting.push_back(command.clone());
+        if cancel_locally(
+            &self.shared,
+            command,
+            target,
+            target_attempt,
+            cancel,
+            handed,
+        )
+        .await?
+        {
+            self.cancelled_local.insert((target_id, target_attempt));
             return Ok(());
         }
-        self.cancelled_local.insert((target_id, target_attempt));
-        let fact = if cancel {
-            Body::CancelWon(InputCancelWon {
-                command_id: target.to_owned(),
-                dispatch_attempt: target_attempt,
-            })
-        } else {
-            Body::InputWithdrawn(InputWithdrawn {
-                command_id: target.to_owned(),
-                dispatch_attempt: target_attempt,
-            })
-        };
-        self.shared
-            .cj(
-                vec![fact],
-                vec![
-                    (target.to_owned(), target_attempt),
-                    (command.command_id.clone(), command.dispatch_attempt),
-                ],
-            )
-            .await
+        if live {
+            let message = if cancel {
+                down::Msg::Cancel(CancelInput {
+                    target_command_id: target.to_owned(),
+                    target_dispatch_attempt: target_attempt,
+                })
+            } else {
+                down::Msg::Withdraw(WithdrawInput {
+                    target_command_id: target.to_owned(),
+                    target_dispatch_attempt: target_attempt,
+                })
+            };
+            if self.send(message).await {
+                return self.shared.cj(vec![], terminal_self(command)).await;
+            }
+        }
+        self.waiting.push_back(command.clone());
+        Ok(())
     }
 
     /// Общий путь ввода и steer: вложения, пилот, доставка сопровождению.
@@ -3628,10 +3835,12 @@ impl Actor {
         command: Command,
         content: Vec<ContentBlock>,
         live: bool,
-        named: bool,
     ) -> Result<(), ExecError> {
+        if canterlot_proto::go_native_execution::is_native_command(&command) {
+            return self.reject_native(&command).await;
+        }
         let (cid_text, attempt) = (command.command_id.clone(), command.dispatch_attempt);
-        if named {
+        if matches!(command.kind, Some(Kind::GoInput(_) | Kind::GoSteer(_))) {
             let Some(binding) = crate::go_execution::command_binding(&command).cloned() else {
                 return reject(&self.shared, &command, "unsupported_command").await;
             };
@@ -3685,9 +3894,9 @@ impl Actor {
             })
             .collect();
         if references.is_empty() {
-            return self.deliver(command, vec![], named).await;
+            return self.deliver(command, vec![]).await;
         }
-        if self.discard_closed_fetch((cid, attempt)).await? {
+        if self.discard_inactive_fetch((cid, attempt)).await? {
             return Ok(());
         }
         let obsolete: Vec<_> = self
@@ -3699,17 +3908,13 @@ impl Actor {
         for key in obsolete {
             self.cancel_fetch(key).await;
         }
-        let command_id = cid_text;
-        let pilot = self
+        let stored = command.clone();
+        let allowed = self
             .shared
             .store
-            .call(move |slot| {
-                Ok(open(slot)?
-                    .command_state(&command_id)?
-                    .is_some_and(|s| s.pilot_v1))
-            })
+            .call(move |slot| Ok(open(slot)?.attachment_delivery_allowed(&stored)?))
             .await?;
-        if !pilot {
+        if !allowed {
             return reject(&self.shared, &command, "attachment_unavailable").await;
         }
         if self.attachments.is_none() {
@@ -3726,14 +3931,16 @@ impl Actor {
         Ok(())
     }
 
-    async fn deliver(
-        &mut self,
-        command: Command,
-        files: Vec<LocalFile>,
-        named: bool,
-    ) -> Result<(), ExecError> {
+    async fn deliver(&mut self, command: Command, files: Vec<LocalFile>) -> Result<(), ExecError> {
+        // Отложенное завершение загрузки тоже проходит запрет до IPC.
+        if canterlot_proto::go_native_execution::is_native_command(&command) {
+            return self.reject_native(&command).await;
+        }
         let id = Uuid::parse_str(&command.command_id).map_err(|_| ExecError::InvalidCommand)?;
-        let message = if named {
+        let message = if matches!(command.kind, Some(Kind::GoInput(_) | Kind::GoSteer(_))) {
+            if self.link.is_some() && !self.ipc_caps.contains(IPC_CAP_GO_EXECUTION_V1) {
+                return reject(&self.shared, &command, CAPABILITY_MISSING).await;
+            }
             let Some(binding) = crate::go_execution::command_binding(&command).cloned() else {
                 return reject(&self.shared, &command, "unsupported_command").await;
             };
@@ -3983,7 +4190,7 @@ impl Actor {
         }
     }
 
-    async fn discard_closed_fetch(&mut self, key: (Uuid, u32)) -> Result<bool, ExecError> {
+    async fn discard_inactive_fetch(&mut self, key: (Uuid, u32)) -> Result<bool, ExecError> {
         let closed = self
             .shared
             .store
@@ -3994,7 +4201,11 @@ impl Actor {
                 if closed {
                     store.mark_terminal(&id, key.1)?;
                 }
-                Ok(closed)
+                // Передача уже началась, но итог по-прежнему должен прийти из SJ.
+                Ok(closed
+                    || store
+                        .command_state(&id)?
+                        .is_some_and(|state| state.attempt == key.1 && state.transmitted))
             })
             .await?;
         if closed {
@@ -4007,7 +4218,9 @@ impl Actor {
         for key in keys {
             let command = self.fetching.get(&key).map(|fetch| fetch.command.clone());
             self.cancel_fetch(key).await;
-            if let Some(command) = command {
+            if let Some(command) = command
+                && !lost::go_operation(&command)
+            {
                 defer_unhanded(&self.shared, &command).await?;
             }
         }
@@ -7893,6 +8106,612 @@ mod tests {
                     }),
                 },
             )),
+        }
+    }
+
+    #[tokio::test]
+    async fn g2_313_startup_settles_spawning_and_leaves_other_native_starts_for_handshake() {
+        use crate::store::NativeGoLocalOptInAuthorized;
+
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("store");
+        let mut store = WorkerStore::open(&data).unwrap();
+        let execution = Uuid::now_v7();
+        let spawning = native_route_command(&Uuid::now_v7().to_string(), execution, 1);
+        let pending = native_route_command(&Uuid::now_v7().to_string(), Uuid::now_v7(), 1);
+        let Some(Kind::GoNativeStart(start)) = &spawning.kind else {
+            unreachable!()
+        };
+        let binding = start.binding.clone().unwrap();
+        store
+            .set_restore_generation(binding.restore_generation.parse().unwrap())
+            .unwrap();
+        let admission = store
+            .activate_native_go_local_opt_in(NativeGoLocalOptInAuthorized::for_test())
+            .unwrap()
+            .admission()
+            .unwrap();
+        for command in [&spawning, &pending] {
+            assert!(matches!(
+                store
+                    .accept_native_command_authorized(command, admission, false)
+                    .unwrap(),
+                crate::store::Accept::Stored { .. }
+            ));
+        }
+        store
+            .append_native_ownership_authorized(
+                Ownership {
+                    execution_id: spawning.execution_id.clone(),
+                    conversation_id: start.start.as_ref().unwrap().conversation_id.clone(),
+                    generation: 1,
+                    phase: OwnershipPhase::Spawning as i32,
+                    go_native_binding: Some(binding),
+                    ..Default::default()
+                },
+                admission,
+            )
+            .unwrap();
+        drop(store);
+
+        let thread = StoreThread::new(WorkerStore::open(&data).unwrap());
+        let (relay, _rx) = mpsc::channel(1);
+        let manager = ExecutionManager::new_with_runtime_dir(
+            ExecutionConfig::default(),
+            thread.client(),
+            relay,
+            Some(root.path().join("runtime")),
+        );
+        manager.startup_verify().await.unwrap();
+        let observed = thread
+            .client()
+            .call(move |slot| {
+                let store = open(slot)?;
+                Ok((
+                    store.ownership().get(execution).unwrap().phase,
+                    store.command_state(&pending.command_id)?.unwrap().terminal,
+                    store
+                        .cj_records_from(1, usize::MAX)?
+                        .iter()
+                        .filter(|record| {
+                            matches!(record.body.as_ref().and_then(|b| b.body.as_ref()),
+                        Some(Body::CommandRejected(f)) if f.command_id == spawning.command_id
+                            && f.reason == "supervisor_start_failed")
+                        })
+                        .count(),
+                ))
+            })
+            .await
+            .unwrap();
+        manager.shutdown().await;
+        thread.close().await.unwrap();
+        assert_eq!(observed, (OwnershipPhase::Released as i32, false, 1));
+    }
+
+    #[tokio::test]
+    async fn g2_313_fetch_completion_preserves_named_delivery() {
+        use canterlot_proto::worker::v1::GoInput;
+
+        let root = tempfile::tempdir().unwrap();
+        let thread = StoreThread::new(WorkerStore::open(&root.path().join("store")).unwrap());
+        let (relay, _rx) = mpsc::channel(1);
+        let manager = ExecutionManager::new_with_runtime_dir(
+            ExecutionConfig::default(),
+            thread.client(),
+            relay,
+            Some(root.path().join("runtime")),
+        );
+        let execution = Uuid::now_v7();
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let mut actor = Actor::new(manager.shared.clone(), execution, 1, rx);
+        let (actor_end, mut peer) = tokio::net::UnixStream::pair().unwrap();
+        let (_read, write) = actor_end.into_split();
+        let (_up, up_rx) = mpsc::unbounded_channel();
+        actor.link = Some(Link { write, up_rx });
+        actor.ipc_caps.insert(IPC_CAP_GO_EXECUTION_V1.into());
+        let binding = GoExecutionBinding::default();
+        for (named, kind) in [
+            (false, Kind::DeliverInput(DeliverInput::default())),
+            (
+                true,
+                Kind::GoInput(GoInput {
+                    binding: Some(binding.clone()),
+                    input: Some(DeliverInput::default()),
+                }),
+            ),
+        ] {
+            let id = Uuid::now_v7();
+            let command = Command {
+                command_id: id.to_string(),
+                dispatch_attempt: 1,
+                execution_id: execution.to_string(),
+                execution_generation: 1,
+                kind: Some(kind),
+            };
+            actor.fetching.insert(
+                (id, 1),
+                FetchTask {
+                    command: command.clone(),
+                    references: vec![],
+                    cancel: CancellationToken::new(),
+                    shutdown: CancellationToken::new(),
+                    task: tokio::spawn(async {}),
+                },
+            );
+            let file = LocalFile {
+                path: "synthetic.txt".into(),
+                ..Default::default()
+            };
+            actor
+                .on_msg(Msg::FetchFinished {
+                    key: (id, 1),
+                    files: Ok(vec![file.clone()]),
+                })
+                .await
+                .unwrap();
+            let message = read_catalog_down(&mut peer).await;
+            let delivered = match (named, message) {
+                (false, down::Msg::Deliver(deliver)) => deliver,
+                (true, down::Msg::GoDeliver(go)) => {
+                    assert_eq!(go.binding, Some(binding.clone()));
+                    go.deliver.unwrap()
+                }
+                (_, other) => panic!("unexpected delivery envelope: {other:?}"),
+            };
+            assert_eq!(delivered.command, Some(command));
+            assert_eq!(delivered.files, vec![file]);
+        }
+        drop(actor);
+        manager.shutdown().await;
+        thread.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn g2_313_release_settles_native_input_and_refuses_delayed_delivery() {
+        use crate::store::NativeGoLocalOptInAuthorized;
+        use canterlot_proto::worker::v1::GoNativeInput;
+
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("store");
+        let mut store = WorkerStore::open(&data).unwrap();
+        let execution = Uuid::now_v7();
+        let mut input = native_route_command(&Uuid::now_v7().to_string(), execution, 1);
+        let Some(Kind::GoNativeStart(start)) = input.kind.take() else {
+            unreachable!()
+        };
+        let binding = start.binding.unwrap();
+        store
+            .set_restore_generation(binding.restore_generation.parse().unwrap())
+            .unwrap();
+        let admission = store
+            .activate_native_go_local_opt_in(NativeGoLocalOptInAuthorized::for_test())
+            .unwrap()
+            .admission()
+            .unwrap();
+        input.kind = Some(Kind::GoNativeInput(GoNativeInput {
+            binding: Some(binding),
+            input: Some(DeliverInput {
+                conversation_id: start.start.unwrap().conversation_id,
+                input_id: Uuid::now_v7().to_string(),
+                ..Default::default()
+            }),
+        }));
+        let mut delayed = input.clone();
+        delayed.command_id = Uuid::now_v7().to_string();
+        for command in [&input, &delayed] {
+            assert!(matches!(
+                store
+                    .accept_native_command_authorized(command, admission, true)
+                    .unwrap(),
+                crate::store::Accept::Stored { .. }
+            ));
+        }
+        let thread = StoreThread::new(store);
+        let (relay, _rx) = mpsc::channel(1);
+        let manager = ExecutionManager::new_with_runtime_dir(
+            ExecutionConfig::default(),
+            thread.client(),
+            relay,
+            Some(root.path().join("runtime")),
+        );
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let mut actor = Actor::new(manager.shared.clone(), execution, 1, rx);
+        let (actor_end, peer) = tokio::net::UnixStream::pair().unwrap();
+        let (_read, write) = actor_end.into_split();
+        let (_up, up_rx) = mpsc::unbounded_channel();
+        actor.link = Some(Link { write, up_rx });
+        let input_key = (input.command_id.parse().unwrap(), 1);
+        let delayed_key = (delayed.command_id.parse().unwrap(), 1);
+        actor.handed.insert(input_key);
+        actor.fetching.insert(
+            delayed_key,
+            FetchTask {
+                command: delayed.clone(),
+                references: vec![],
+                cancel: CancellationToken::new(),
+                shutdown: CancellationToken::new(),
+                task: tokio::spawn(async {}),
+            },
+        );
+        actor
+            .on_msg(Msg::FetchFinished {
+                key: delayed_key,
+                files: Ok(vec![]),
+            })
+            .await
+            .unwrap();
+        let mut buffer = [0; 1];
+        assert_eq!(
+            peer.try_read(&mut buffer).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(!actor.handed.contains(&delayed_key));
+        actor.journal_closed = true;
+        actor.release().await.unwrap();
+        actor.release().await.unwrap();
+        thread
+            .client()
+            .call(move |slot| {
+                let store = open(slot)?;
+                assert!(store.stored_commands()?.is_empty());
+                let outcomes: Vec<_> = store
+                    .cj_records_from(1, usize::MAX)?
+                    .into_iter()
+                    .filter_map(|record| record.body.and_then(|body| body.body))
+                    .filter(|body| !matches!(body, Body::CommandStored(_)))
+                    .collect();
+                assert_eq!(outcomes.len(), 2);
+                assert!(matches!(&outcomes[0], Body::CommandRejected(f)
+                if f.command_id == delayed.command_id && f.reason == "capability_missing"));
+                assert!(matches!(&outcomes[1], Body::DispatchDeferred(f)
+                if f.command_id == input.command_id && f.reason == "generation_closed"));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        drop(actor);
+        manager.shutdown().await;
+        thread.close().await.unwrap();
+    }
+
+    fn review_326_attachment() -> ContentBlock {
+        ContentBlock {
+            block: Some(content_block::Block::Attachment(AttachmentRef {
+                attachment_id: Uuid::now_v7().to_string(),
+                name: "fixture.txt".into(),
+                mime: "text/plain".into(),
+                size: 1,
+                sha256: "a".repeat(64),
+                image: false,
+            })),
+        }
+    }
+
+    async fn review_326_replay(manager: &ExecutionManager, actor: &mut Actor, command: &Command) {
+        manager
+            .handle(command.clone(), crate::store::Accept::Duplicate)
+            .await
+            .unwrap();
+        let message = actor
+            .rx
+            .try_recv()
+            .expect("stored command routed to fresh actor");
+        actor.on_msg(message).await.unwrap();
+    }
+
+    async fn review_326_ordinary_attachment(transmitted: bool) {
+        use crate::attachments::{AttachmentSource, ChunkStream};
+        use canterlot_proto::worker::v1::{InputAccepted, InputTransmissionStarted};
+        use std::sync::atomic::AtomicUsize;
+
+        #[derive(Default)]
+        struct MissingAttachment(AtomicUsize);
+
+        #[async_trait::async_trait]
+        impl AttachmentSource for MissingAttachment {
+            async fn open(&self, _id: Uuid, _offset: u64) -> Result<ChunkStream, FetchError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(FetchError::NotFound)
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("store");
+        let mut store = WorkerStore::open(&data).unwrap();
+        let execution = Uuid::now_v7();
+        let input = Command {
+            command_id: Uuid::now_v7().to_string(),
+            dispatch_attempt: 1,
+            execution_id: execution.to_string(),
+            execution_generation: 1,
+            kind: Some(Kind::DeliverInput(DeliverInput {
+                conversation_id: Uuid::now_v7().to_string(),
+                input_id: Uuid::now_v7().to_string(),
+                content: vec![review_326_attachment()],
+                ..Default::default()
+            })),
+        };
+        assert!(matches!(
+            store.accept_command_with_pilot(&input, true).unwrap(),
+            crate::store::Accept::Stored { .. }
+        ));
+        if transmitted {
+            store
+                .append_cj_fact(Body::TransmissionStarted(InputTransmissionStarted {
+                    command_id: input.command_id.clone(),
+                    dispatch_attempt: 1,
+                    ..Default::default()
+                }))
+                .unwrap();
+        }
+        drop(store);
+        let thread = StoreThread::new(WorkerStore::open(&data).unwrap());
+        let (relay, _rx) = mpsc::channel(1);
+        let manager = ExecutionManager::new_with_runtime_dir(
+            ExecutionConfig::default(),
+            thread.client(),
+            relay,
+            Some(root.path().join("runtime")),
+        );
+        let source = Arc::new(MissingAttachment::default());
+        manager.set_attachment_source(Some(source.clone()));
+        let (tx, rx) = mpsc::unbounded_channel();
+        manager.shared.actors.lock().unwrap().insert(execution, tx);
+        let mut actor = Actor::new(manager.shared.clone(), execution, 1, rx);
+        let (actor_end, peer) = tokio::net::UnixStream::pair().unwrap();
+        let (_read, write) = actor_end.into_split();
+        let (_up, up_rx) = mpsc::unbounded_channel();
+        actor.link = Some(Link { write, up_rx });
+        actor.exec_dir = Some(root.path().join("exec"));
+        fs::create_dir(actor.exec_dir.as_ref().unwrap()).unwrap();
+        review_326_replay(&manager, &mut actor, &input).await;
+        if !transmitted {
+            loop {
+                let message = tokio::time::timeout(Duration::from_secs(5), actor.rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let finished = matches!(&message, Msg::FetchFinished { .. });
+                actor.on_msg(message).await.unwrap();
+                if finished {
+                    break;
+                }
+            }
+        }
+        let input_id = input.command_id.clone();
+        let before_outcome = thread.client().call(move |slot| {
+            let store = open(slot)?;
+            Ok((
+                store.command_state(&input_id)?.unwrap().terminal,
+                store.cj_records_from(1, usize::MAX)?.iter().filter(|record|
+                    matches!(record.body.as_ref().and_then(|b| b.body.as_ref()),
+                        Some(Body::CommandRejected(f)) if f.command_id == input_id && f.reason == "attachment_unavailable")
+                ).count(),
+            ))
+        }).await.unwrap();
+        assert_eq!(
+            peer.try_read(&mut [0]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(actor.fetching.is_empty());
+        if transmitted {
+            assert_eq!(source.0.load(Ordering::SeqCst), 0);
+            let journal = Uuid::now_v7();
+            actor.journal_id = Some(journal);
+            actor
+                .on_batch(SjBatch {
+                    journal_id: journal.to_string(),
+                    records: vec![JournalRecord {
+                        seq: 2,
+                        body: Some(RecordBody {
+                            body: Some(Body::InputAccepted(InputAccepted {
+                                command_id: input.command_id.clone(),
+                                dispatch_attempt: 1,
+                                ..Default::default()
+                            })),
+                        }),
+                    }],
+                })
+                .await
+                .unwrap();
+            thread
+                .client()
+                .call(move |slot| {
+                    assert!(
+                        open(slot)?
+                            .command_state(&input.command_id)?
+                            .unwrap()
+                            .terminal
+                    );
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        } else {
+            assert_eq!(source.0.load(Ordering::SeqCst), 1);
+        }
+        drop(actor);
+        manager.shutdown().await;
+        thread.close().await.unwrap();
+        assert_eq!(
+            before_outcome,
+            if transmitted { (false, 0) } else { (true, 1) }
+        );
+    }
+
+    #[tokio::test]
+    async fn review_326_transmitted_ordinary_attachment_waits_for_supervisor_outcome() {
+        review_326_ordinary_attachment(true).await;
+    }
+
+    #[tokio::test]
+    async fn review_326_missing_ordinary_attachment_still_rejects() {
+        review_326_ordinary_attachment(false).await;
+    }
+
+    async fn review_326_managed_cancellation(cancel: bool, torn: bool, newer: bool) {
+        use crate::store::NamedGoLocalOptInAuthorized;
+        use canterlot_proto::worker::v1::{GoInput, GoPricing};
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("store");
+        let mut store = WorkerStore::open(&data).unwrap();
+        store.set_restore_generation(Uuid::now_v7()).unwrap();
+        let release = canterlot_proto::release::ReleaseGates::tests_with_go_execution();
+        let admission = store
+            .activate_named_go_local_opt_in(
+                NamedGoLocalOptInAuthorized::from_release_gate(release).unwrap(),
+            )
+            .unwrap()
+            .admission()
+            .unwrap();
+        let execution = Uuid::now_v7();
+        let mut input = Command {
+            command_id: Uuid::now_v7().to_string(),
+            dispatch_attempt: 1,
+            execution_id: execution.to_string(),
+            execution_generation: 1,
+            kind: Some(Kind::GoInput(GoInput {
+                binding: Some(GoExecutionBinding {
+                    account: "go-primary".into(),
+                    profile_id: Uuid::now_v7().to_string(),
+                    binding_revision: Uuid::now_v7().to_string(),
+                    harness: "opencode".into(),
+                    model: "opencode-go/deepseek-v4.1-flash".into(),
+                    pricing: GoPricing::Paid as i32,
+                }),
+                input: Some(DeliverInput {
+                    conversation_id: Uuid::now_v7().to_string(),
+                    input_id: Uuid::now_v7().to_string(),
+                    content: vec![review_326_attachment()],
+                    ..Default::default()
+                }),
+            })),
+        };
+        assert!(matches!(
+            store
+                .accept_named_command_authorized(&input, admission)
+                .unwrap(),
+            crate::store::Accept::Stored { .. }
+        ));
+        let target = input.command_id.clone();
+        let (kind, outcome) = if cancel {
+            (
+                Kind::CancelInput(CancelInput {
+                    target_command_id: target.clone(),
+                    target_dispatch_attempt: 1,
+                }),
+                Body::CancelWon(InputCancelWon {
+                    command_id: target.clone(),
+                    dispatch_attempt: 1,
+                }),
+            )
+        } else {
+            (
+                Kind::WithdrawInput(WithdrawInput {
+                    target_command_id: target.clone(),
+                    target_dispatch_attempt: 1,
+                }),
+                Body::InputWithdrawn(InputWithdrawn {
+                    command_id: target.clone(),
+                    dispatch_attempt: 1,
+                }),
+            )
+        };
+        let request = Command {
+            command_id: Uuid::now_v7().to_string(),
+            dispatch_attempt: 1,
+            execution_id: execution.to_string(),
+            execution_generation: 1,
+            kind: Some(kind),
+        };
+        let unrelated = Command {
+            command_id: Uuid::now_v7().to_string(),
+            dispatch_attempt: 1,
+            execution_id: execution.to_string(),
+            execution_generation: 1,
+            kind: Some(Kind::StopExecution(Default::default())),
+        };
+        for command in [&request, &unrelated] {
+            assert!(matches!(
+                store.accept_command(command).unwrap(),
+                crate::store::Accept::Stored { .. }
+            ));
+        }
+        if torn {
+            // На этой границе результат уже пережил сбой, а квитанции ещё нет.
+            store.append_cj_fact(outcome.clone()).unwrap();
+        }
+        if newer {
+            input.dispatch_attempt = 2;
+            assert!(matches!(
+                store
+                    .accept_named_command_authorized(&input, admission)
+                    .unwrap(),
+                crate::store::Accept::Redelivered { .. }
+            ));
+        }
+        drop(store);
+        let thread = StoreThread::new(WorkerStore::open(&data).unwrap());
+        let (relay, _rx) = mpsc::channel(1);
+        let manager = ExecutionManager::new_with_runtime_dir(
+            ExecutionConfig::default(),
+            thread.client(),
+            relay,
+            Some(root.path().join("runtime")),
+        );
+        let (tx, rx) = mpsc::unbounded_channel();
+        manager.shared.actors.lock().unwrap().insert(execution, tx);
+        let mut actor = Actor::new(manager.shared.clone(), execution, 1, rx);
+        review_326_replay(&manager, &mut actor, &request).await;
+        let count = thread
+            .client()
+            .call(move |slot| {
+                let store = open(slot)?;
+                assert!(store.command_state(&request.command_id)?.unwrap().terminal);
+                assert!(
+                    !store
+                        .command_state(&unrelated.command_id)?
+                        .unwrap()
+                        .terminal
+                );
+                assert_eq!(store.command_state(&target)?.unwrap().terminal, !newer);
+                Ok(store
+                    .cj_records_from(1, usize::MAX)?
+                    .into_iter()
+                    .filter(|record| {
+                        record.body.as_ref().and_then(|b| b.body.as_ref()) == Some(&outcome)
+                    })
+                    .count())
+            })
+            .await
+            .unwrap();
+        drop(actor);
+        manager.shutdown().await;
+        thread.close().await.unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn review_326_torn_managed_cancel_replays_without_duplicate() {
+        review_326_managed_cancellation(true, true, false).await;
+    }
+
+    #[tokio::test]
+    async fn review_326_torn_managed_withdraw_replays_without_duplicate() {
+        review_326_managed_cancellation(false, true, false).await;
+    }
+
+    #[tokio::test]
+    async fn review_326_first_cancellation_and_withdrawal_still_close_the_target() {
+        for cancel in [true, false] {
+            review_326_managed_cancellation(cancel, false, false).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn review_326_torn_cancellations_do_not_touch_newer_attempts() {
+        for cancel in [true, false] {
+            review_326_managed_cancellation(cancel, true, true).await;
         }
     }
 

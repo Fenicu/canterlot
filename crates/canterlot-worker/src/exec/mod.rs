@@ -193,6 +193,11 @@ pub enum NamedGoOutcome {
     DroppedInvalidId,
 }
 
+fn waits_for_native_handshake(shared: &Shared, command: &Command) -> bool {
+    canterlot_proto::go_native_execution::is_native_command(command)
+        && !shared.hub_go_native_execution.load(Ordering::SeqCst)
+}
+
 pub struct SjRelay {
     pub journal_id: Uuid,
     pub records: Vec<JournalRecord>,
@@ -1859,14 +1864,22 @@ impl ExecutionManager {
             })
             .await?;
         // Команды старта, на которые хаб ещё ждёт ответа: нужны записям, оставшимся в `Spawning`.
-        let mut pending_starts: HashMap<Uuid, Command> = self
+        let mut pending_starts: HashMap<(Uuid, u64), Command> = self
             .shared
             .store
             .call(|store| Ok(open(store)?.stored_commands()?))
             .await?
             .into_iter()
-            .filter(|command| matches!(command.kind, Some(Kind::StartExecution(_))))
-            .filter_map(|command| Some((Uuid::parse_str(&command.execution_id).ok()?, command)))
+            .filter(|command| {
+                matches!(
+                    command.kind,
+                    Some(Kind::StartExecution(_) | Kind::GoStart(_) | Kind::GoNativeStart(_))
+                )
+            })
+            .filter_map(|command| {
+                let execution = Uuid::parse_str(&command.execution_id).ok()?;
+                Some(((execution, command.execution_generation), command))
+            })
             .collect();
         let mut attached = Vec::new();
         let mut reclaimed = HashMap::new();
@@ -1929,12 +1942,10 @@ impl ExecutionManager {
                     lost_journal: false,
                 },
             );
-            if !rebooted
-                && record.phase == canterlot_proto::worker::ipc::OwnershipPhase::Spawning as i32
-            {
+            if record.phase == canterlot_proto::worker::ipc::OwnershipPhase::Spawning as i32 {
                 tracing::warn!(execution_id = %id, kind = "start_unfinished", "ownership was left before the supervisor attached");
-                let start = pending_starts.remove(&id);
-                manager::close_never_started(&self.shared, record, lost, start).await?;
+                let start = pending_starts.remove(&(id, record.generation));
+                manager::close_never_started(&self.shared, record, lost, start, rebooted).await?;
                 continue;
             }
             // Контейнер остановили вместе с сопровождением, уже закрывшим журнал: это не
@@ -1998,13 +2009,39 @@ impl ExecutionManager {
             .store
             .call(|store| Ok(open(store)?.stored_commands()?))
             .await?;
+        let mut closed_go = HashSet::new();
         for command in commands {
-            // Именованные команды доигрываются только после рукопожатия, где
-            // согласована возможность: старый хаб не должен их исполнить.
-            if matches!(
-                command.kind,
-                Some(Kind::GoStart(_) | Kind::GoInput(_) | Kind::GoSteer(_))
-            ) {
+            if lost::go_operation(&command)
+                && let Ok(id) = Uuid::parse_str(&command.execution_id)
+                && closed_go.insert((id, command.execution_generation))
+            {
+                // Команда могла попасть в inbox между закрытием владения и падением воркера.
+                let generation = command.execution_generation;
+                self.shared
+                    .store
+                    .call(move |slot| {
+                        let store = open(slot)?;
+                        if store.ownership().get(id).is_some_and(|record| {
+                            record.phase
+                                == canterlot_proto::worker::ipc::OwnershipPhase::Released as i32
+                                && record.generation == generation
+                        }) {
+                            manager::settle_go_commands(
+                                store,
+                                id,
+                                generation,
+                                true,
+                                "generation_closed",
+                            )?;
+                        }
+                        Ok(())
+                    })
+                    .await?;
+            }
+            // Команды Go ждут рукопожатия с хабом.
+            if crate::go_execution::named_kind(&command).is_some()
+                || canterlot_proto::go_native_execution::is_native_command(&command)
+            {
                 continue;
             }
             // Команды задач ждут согласованного соединения: без него `route` отклонил бы
@@ -2025,14 +2062,7 @@ impl ExecutionManager {
             }
             if matches!(
                 command.kind,
-                Some(
-                    Kind::RemoveWorktree(_)
-                        | Kind::RevokeSecret(_)
-                        | Kind::ForgetConversation(_)
-                        | Kind::GoStart(_)
-                        | Kind::GoInput(_)
-                        | Kind::GoSteer(_)
-                )
+                Some(Kind::RemoveWorktree(_) | Kind::RevokeSecret(_) | Kind::ForgetConversation(_))
             ) {
                 self.route(command).await?;
                 continue;
@@ -2050,13 +2080,7 @@ impl ExecutionManager {
             if known
                 || matches!(
                     command.kind,
-                    Some(
-                        Kind::StartExecution(_)
-                            | Kind::StopExecution(_)
-                            | Kind::GoStart(_)
-                            | Kind::GoInput(_)
-                            | Kind::GoSteer(_)
-                    )
+                    Some(Kind::StartExecution(_) | Kind::StopExecution(_))
                 )
             {
                 self.route(command).await?;

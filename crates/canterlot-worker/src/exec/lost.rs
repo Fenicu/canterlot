@@ -15,9 +15,10 @@ use canterlot_proto::{
     worker::{
         ipc::{Ownership, OwnershipPhase},
         v1::{
-            CancelInput, Command, ExecutionState, InputAcceptanceUnconfirmed, InputCancelLost,
-            InputCancelWon, InputDispatchDeferred, InputWithdrawn, JournalRecord, JournalRecords,
-            RecordBody, WithdrawInput, command::Kind, record_body::Body,
+            CancelInput, Command, CompactionState, CompactionStatus, ExecutionState,
+            InputAcceptanceUnconfirmed, InputCancelLost, InputCancelWon, InputDispatchDeferred,
+            InputWithdrawn, JournalRecord, JournalRecords, RecordBody, WithdrawInput,
+            command::Kind, record_body::Body,
         },
     },
 };
@@ -198,6 +199,19 @@ fn read_batch(
     Ok(batch.records)
 }
 
+pub(super) fn go_operation(command: &Command) -> bool {
+    matches!(
+        command.kind,
+        Some(
+            Kind::GoInput(_)
+                | Kind::GoSteer(_)
+                | Kind::GoNativeInput(_)
+                | Kind::GoNativeSteer(_)
+                | Kind::GoNativeCompact(_)
+        )
+    )
+}
+
 /// Итоги неотвеченных команд: сопровождения нет, и за него отвечает управляющая служба.
 /// Ввод с начатой передачей и вливание получают только неопределённость: повторять их нельзя.
 fn close_commands(
@@ -232,13 +246,24 @@ fn close_commands(
             matches!(
                 command.kind,
                 Some(Kind::DeliverInput(_) | Kind::SteerInput(_))
-            )
+            ) || go_operation(command)
         })
         .map(|command| {
             let key = terminal(command);
             let (command_id, dispatch_attempt) = key.clone();
+            // Для сжатия без финального SJ-факта нельзя доказать отсутствие эффекта.
+            if matches!(command.kind, Some(Kind::GoNativeCompact(_))) {
+                return Body::CompactionStatus(CompactionStatus {
+                    command_id,
+                    dispatch_attempt,
+                    state: CompactionState::Failed.into(),
+                });
+            }
             // Вливание не пишет намерения до записи в CLI: без факта оно могло дойти.
-            if matches!(command.kind, Some(Kind::SteerInput(_))) {
+            if matches!(
+                command.kind,
+                Some(Kind::SteerInput(_) | Kind::GoSteer(_) | Kind::GoNativeSteer(_))
+            ) {
                 return Body::AcceptanceUnconfirmed(InputAcceptanceUnconfirmed {
                     command_id,
                     dispatch_attempt,
@@ -278,6 +303,47 @@ fn close_commands(
             }
         })
         .collect()
+}
+
+/// Закрытие пишет исход раньше квитанции. После обрыва между записями
+/// повторный проход использует уже записанный исход той же попытки.
+pub(super) fn settle_commands(
+    store: &mut crate::store::WorkerStore,
+    commands: &[Command],
+    incomplete: bool,
+    outcome: &str,
+    defer_reason: &str,
+) -> Result<(), crate::store::StoreError> {
+    let mut pending = Vec::new();
+    let mut transmitted = HashSet::new();
+    for command in commands {
+        let (id, attempt) = terminal(command);
+        if store.delivery_is_closed(&id, attempt)? {
+            store.mark_terminal(&id, attempt)?;
+            continue;
+        }
+        if store
+            .command_state(&id)?
+            .is_some_and(|state| state.transmitted)
+        {
+            transmitted.insert(id);
+        }
+        pending.push(command.clone());
+    }
+    for mut fact in close_commands(&pending, &transmitted, incomplete, outcome) {
+        if let Body::DispatchDeferred(deferred) = &mut fact {
+            deferred.reason = defer_reason.into();
+        }
+        let (id, attempt) = crate::store::delivery_outcome_key(&fact)
+            .expect("command closure produces a delivery outcome");
+        let id = id.to_owned();
+        store.append_cj_fact(fact)?;
+        store.mark_terminal(&id, attempt)?;
+    }
+    for command in pending {
+        store.mark_terminal(&command.command_id, command.dispatch_attempt)?;
+    }
+    Ok(())
 }
 
 impl Watch {
@@ -437,6 +503,9 @@ impl Watch {
             .await?;
         if let Some(sender) = sender {
             for command in stored {
+                if super::waits_for_native_handshake(&self.shared, &command) {
+                    continue;
+                }
                 let _ = sender.send(Msg::Command(command));
             }
         }
@@ -454,7 +523,10 @@ impl Watch {
         let path = Path::new(&self.record.exec_dir).join("sj");
         let journal = match Journal::open_read_only(&path) {
             Ok(journal) => journal,
-            Err(_) if !path.exists() => return self.finish().await,
+            Err(_) if !path.exists() => {
+                self.journal_incomplete |= self.record.phase == OwnershipPhase::Attached as i32;
+                return self.finish().await;
+            }
             Err(error) => {
                 tracing::warn!(execution_id = %self.id, error_kind = ?std::mem::discriminant(&error), kind = "lost_journal_unreadable", "lost supervisor journal unreadable");
                 self.journal_incomplete = true;
@@ -572,23 +644,18 @@ impl Watch {
                 let commands: Vec<Command> = store
                     .stored_commands()?
                     .into_iter()
-                    .filter(|command| command.execution_id == execution)
+                    .filter(|command| {
+                        command.execution_id == execution
+                            && command.execution_generation == generation
+                    })
                     .collect();
-                let mut transmitted = HashSet::new();
-                for command in &commands {
-                    if store
-                        .command_state(&command.command_id)?
-                        .is_some_and(|state| state.transmitted)
-                    {
-                        transmitted.insert(command.command_id.clone());
-                    }
-                }
-                for fact in close_commands(&commands, &transmitted, incomplete, exit.outcome) {
-                    store.append_cj_fact(fact)?;
-                }
-                for command in &commands {
-                    store.mark_terminal(&command.command_id, command.dispatch_attempt)?;
-                }
+                settle_commands(
+                    store,
+                    &commands,
+                    incomplete,
+                    exit.outcome,
+                    "execution_stopped",
+                )?;
                 let state = ExecutionState {
                     execution_id: execution,
                     generation,
@@ -608,7 +675,7 @@ impl Watch {
                     .ok_or(WorkerError::Execution)?;
                 record.phase = OwnershipPhase::Released as i32;
                 record.released_reason = exit.outcome.into();
-                store.ownership_mut()?.append(record.clone())?;
+                store.update_ownership(record.clone())?;
                 Ok((seq, state, record))
             })
             .await?;
@@ -643,6 +710,39 @@ mod tests {
 
     fn deliver(id: &str) -> Command {
         command(id, Kind::DeliverInput(DeliverInput::default()))
+    }
+
+    #[test]
+    fn g2_313_lost_go_commands_receive_one_outcome_each() {
+        let commands = [
+            deliver("ordinary"),
+            command("managed", Kind::GoInput(Default::default())),
+            command("native", Kind::GoNativeInput(Default::default())),
+            command("managed-steer", Kind::GoSteer(Default::default())),
+            command("native-steer", Kind::GoNativeSteer(Default::default())),
+            command("compact", Kind::GoNativeCompact(Default::default())),
+            command(
+                "cancel",
+                Kind::CancelInput(CancelInput {
+                    target_command_id: "managed".into(),
+                    target_dispatch_attempt: 1,
+                }),
+            ),
+        ];
+        let sent = HashSet::from(["native".into()]);
+        let facts = close_commands(&commands, &sent, false, "supervisor_died");
+        assert!(
+            matches!(facts.first(), Some(Body::DispatchDeferred(f)) if f.command_id == "ordinary")
+        );
+        assert_eq!(facts.len(), 6);
+        assert!(matches!(&facts[1], Body::CancelWon(f) if f.command_id == "managed"));
+        for (fact, id) in facts[2..5]
+            .iter()
+            .zip(["native", "managed-steer", "native-steer"])
+        {
+            assert!(matches!(fact, Body::AcceptanceUnconfirmed(f) if f.command_id == id));
+        }
+        assert!(matches!(&facts[5], Body::CompactionStatus(f) if f.command_id == "compact"));
     }
 
     #[test]

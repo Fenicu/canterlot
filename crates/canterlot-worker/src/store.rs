@@ -1424,6 +1424,7 @@ impl WorkerStore {
         let mut cj_fact_ids = HashSet::new();
         let mut transmitted = HashSet::new();
         let mut native_transmissions = Vec::new();
+        let mut closed_go_operations = HashSet::new();
         let mut cancelled_starts = Vec::new();
         let mut owner_lost = Vec::new();
         let mut from_seq = self.cj.first_seq();
@@ -1495,7 +1496,21 @@ impl WorkerStore {
                         }
                         transmitted.insert(command_id);
                     }
-                    _ => {}
+                    Some(body) => {
+                        if let Some((id, attempt)) = delivery_outcome_key(&body)
+                            && self.index.get(id).is_some_and(|entry| {
+                                !entry.terminal
+                                    && entry.attempt == attempt
+                                    && entry
+                                        .identity
+                                        .as_ref()
+                                        .is_some_and(ReceiptIdentity::is_assignment)
+                            })
+                        {
+                            closed_go_operations.insert((id.to_owned(), attempt));
+                        }
+                    }
+                    None => {}
                 }
             }
         }
@@ -1963,6 +1978,16 @@ impl WorkerStore {
             // Отложенный inbox может ещё не иметь квитанции. Вместе с ним
             // сохраняем маркеры вложений и надгробия до решения по CJ.
             return Ok(());
+        }
+        for (command_id, attempt) in closed_go_operations {
+            if let Some(entry) = self.index.get(&command_id)
+                && entry.attempt == attempt
+                && !entry.terminal
+            {
+                let mut entry = entry.clone();
+                entry.terminal = true;
+                self.append_receipt(entry)?;
+            }
         }
         let inbox_ids: HashSet<String> = inbox_seqs
             .keys()
@@ -2677,6 +2702,31 @@ impl WorkerStore {
             }))
     }
 
+    pub(crate) fn attachment_delivery_allowed(
+        &self,
+        command: &Command,
+    ) -> Result<bool, StoreError> {
+        self.ensure_open()?;
+        let Some(entry) = self.index.get(&receipt_id(&command.command_id)) else {
+            return Ok(false);
+        };
+        // Именованный допуск V3 хранится без pilot_v1. У обычных и нативных
+        // команд возможность доставки вложений остаётся свойством попытки.
+        let allowed = match &entry.identity {
+            Some(ReceiptIdentity::Named(_)) => matches!(
+                command.kind,
+                Some(command::Kind::GoInput(_) | command::Kind::GoSteer(_))
+            ),
+            _ => entry.pilot_v1,
+        };
+        Ok(allowed
+            && !entry.transmitted
+            && self
+                .inbox_command(&command.command_id, command.dispatch_attempt)?
+                .as_ref()
+                == Some(command))
+    }
+
     pub(crate) fn delivery_is_closed(
         &self,
         command_id: &str,
@@ -2692,16 +2742,13 @@ impl WorkerStore {
         while from <= self.cj.last_seq() {
             for record in self.cj_records_from(from, MAX_MESSAGE_BYTES)? {
                 from = record.seq + 1;
-                let cancelled = match record.body.and_then(|b| b.body) {
-                    Some(record_body::Body::CancelWon(f)) => {
-                        f.command_id == command_id && f.dispatch_attempt == attempt
-                    }
-                    Some(record_body::Body::InputWithdrawn(f)) => {
-                        f.command_id == command_id && f.dispatch_attempt == attempt
-                    }
-                    _ => false,
-                };
-                if cancelled {
+                if record
+                    .body
+                    .and_then(|b| b.body)
+                    .as_ref()
+                    .and_then(delivery_outcome_key)
+                    == Some((command_id, attempt))
+                {
                     return Ok(true);
                 }
             }
@@ -3137,6 +3184,22 @@ impl WorkerStore {
             ));
         }
         self.ownership.append_native(record, authorization)
+    }
+
+    /// Восстановление меняет только уже доказанное нативное владение.
+    pub(crate) fn update_ownership(
+        &mut self,
+        record: canterlot_proto::worker::ipc::Ownership,
+    ) -> Result<(), StoreError> {
+        self.ensure_open()?;
+        let Some(binding) = &record.go_native_binding else {
+            return self.ownership.append(record);
+        };
+        let _lock = self.lock_data_dir()?;
+        self.check_go_admission_ready(ReaderFloorLevel::V4)?;
+        self.check_native_cj_writable()?;
+        check_native_restore_generation(binding, self.hub.restore_generation)?;
+        self.ownership.update_native(record)
     }
 
     pub fn ownership(&self) -> &OwnershipStore {
@@ -4297,6 +4360,33 @@ fn machine_time_ms() -> u64 {
         .as_millis()
         .try_into()
         .unwrap_or(u64::MAX)
+}
+
+pub(crate) fn delivery_outcome_key(body: &record_body::Body) -> Option<(&str, u32)> {
+    use record_body::Body;
+    match body {
+        Body::DispatchDeferred(f) => Some((&f.command_id, f.dispatch_attempt)),
+        Body::AcceptanceUnconfirmed(f) => Some((&f.command_id, f.dispatch_attempt)),
+        Body::CancelLost(f) => Some((&f.command_id, f.dispatch_attempt)),
+        Body::CancelWon(f) => Some((&f.command_id, f.dispatch_attempt)),
+        Body::InputWithdrawn(f) => Some((&f.command_id, f.dispatch_attempt)),
+        Body::CompactionStatus(f) if compaction_terminal(f.state) => {
+            Some((&f.command_id, f.dispatch_attempt))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn compaction_terminal(state: i32) -> bool {
+    use canterlot_proto::worker::v1::CompactionState;
+    matches!(
+        CompactionState::try_from(state),
+        Ok(CompactionState::Completed
+            | CompactionState::Failed
+            | CompactionState::NotApplicable
+            | CompactionState::Superseded
+            | CompactionState::RejectedStale)
+    )
 }
 
 fn receipt_id(raw: &str) -> String {

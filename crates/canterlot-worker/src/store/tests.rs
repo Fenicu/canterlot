@@ -1961,6 +1961,29 @@ mod named_go_assignment_red {
     }
 
     #[test]
+    fn g2_313_named_attachment_permission_uses_the_stored_assignment() {
+        let (dir, mut store, _) = floor_three_store();
+        let input = go_input_command(&id(330), 1, &NamedFixture::default());
+        assert!(matches!(
+            admit_named_opt_in(&mut store, NamedAdmissionAuthorized, &input).unwrap(),
+            Accept::Stored { .. }
+        ));
+        drop(store);
+        let store = WorkerStore::open(dir.path()).unwrap();
+        assert!(
+            !store
+                .command_state(&input.command_id)
+                .unwrap()
+                .unwrap()
+                .pilot_v1
+        );
+        assert!(store.attachment_delivery_allowed(&input).unwrap());
+        let mut different = input.clone();
+        different.execution_generation += 1;
+        assert!(!store.attachment_delivery_allowed(&different).unwrap());
+    }
+
+    #[test]
     fn named_go_start_input_and_steer_store_exact_payloads_on_confirmed_floor() {
         let (_dir, mut store, _) = floor_three_store();
         let execution = id(230);

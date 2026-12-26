@@ -959,3 +959,145 @@ fn review_323_live_generation_change_cannot_strand_native_evidence() {
     );
     store.set_restore_generation(original).unwrap();
 }
+
+#[test]
+fn g2_313_native_ownership_cannot_resurrect_after_release_and_compaction() {
+    use canterlot_proto::worker::ipc::OwnershipPhase;
+    for phase in [OwnershipPhase::Spawning, OwnershipPhase::Attached] {
+        let (dir, mut store) = activated();
+        let (start, mut owner) = native_start_and_owner();
+        let authorization = store
+            .activate_native_go_local_opt_in(NativeGoLocalOptInAuthorized::for_test())
+            .unwrap()
+            .admission()
+            .unwrap();
+        assert!(matches!(
+            admit(&mut store, &start).unwrap(),
+            Accept::Stored { .. }
+        ));
+        owner.exec_dir = dir
+            .path()
+            .join("removed-execution")
+            .to_string_lossy()
+            .into_owned();
+        owner.phase = OwnershipPhase::Spawning as i32;
+        store
+            .append_native_ownership_authorized(owner.clone(), authorization)
+            .unwrap();
+        owner.phase = OwnershipPhase::Attached as i32;
+        store
+            .append_native_ownership_authorized(owner.clone(), authorization)
+            .unwrap();
+        owner.phase = OwnershipPhase::Released as i32;
+        store
+            .append_native_ownership_authorized(owner.clone(), authorization)
+            .unwrap();
+        let mut successor_start = start.clone();
+        successor_start.command_id = id(36);
+        successor_start.execution_id = id(37);
+        successor_start.execution_generation += 1;
+        let mut successor = owner.clone();
+        successor.execution_id = successor_start.execution_id.clone();
+        successor.generation = successor_start.execution_generation;
+        successor.phase = OwnershipPhase::Spawning as i32;
+        assert!(matches!(
+            admit(&mut store, &successor_start).unwrap(),
+            Accept::Stored { .. }
+        ));
+        store
+            .append_native_ownership_authorized(successor.clone(), authorization)
+            .unwrap();
+        store.ownership_mut().unwrap().compact().unwrap();
+        drop(store);
+        let mut store = WorkerStore::open(dir.path()).unwrap();
+        assert_eq!(
+            store.ownership().max_generation(&owner.conversation_id),
+            successor.generation
+        );
+        owner.phase = phase as i32;
+        assert!(matches!(
+            store.append_native_ownership_authorized(owner, authorization),
+            Err(StoreError::ReaderFloor(_))
+        ));
+    }
+}
+
+#[test]
+fn g2_313_native_attachment_permission_and_closure_survive_reopen() {
+    use canterlot_proto::worker::v1::{
+        AttachmentRef, ContentBlock, InputAcceptanceUnconfirmed, content_block,
+    };
+    let (dir, mut store) = activated();
+    let authorization = store
+        .activate_native_go_local_opt_in(NativeGoLocalOptInAuthorized::for_test())
+        .unwrap()
+        .admission()
+        .unwrap();
+    let mut input = native();
+    let Some(command::Kind::GoNativeInput(go)) = &mut input.kind else {
+        unreachable!()
+    };
+    go.input.as_mut().unwrap().content.push(ContentBlock {
+        block: Some(content_block::Block::Attachment(AttachmentRef {
+            attachment_id: id(31),
+            name: "fixture.txt".into(),
+            mime: "text/plain".into(),
+            size: 1,
+            sha256: "a".repeat(64),
+            image: false,
+        })),
+    });
+    let mut no_pilot = input.clone();
+    no_pilot.command_id = id(32);
+    for (command, pilot) in [(&input, true), (&no_pilot, false)] {
+        assert!(matches!(
+            store
+                .accept_native_command_authorized(command, authorization, pilot)
+                .unwrap(),
+            Accept::Stored { .. }
+        ));
+    }
+    drop(store);
+    let mut store = WorkerStore::open(dir.path()).unwrap();
+    assert!(store.attachment_delivery_allowed(&input).unwrap());
+    assert!(!store.attachment_delivery_allowed(&no_pilot).unwrap());
+    let mut stale = input.clone();
+    stale.dispatch_attempt += 1;
+    assert!(!store.attachment_delivery_allowed(&stale).unwrap());
+    store
+        .append_cj_fact(record_body::Body::AcceptanceUnconfirmed(
+            InputAcceptanceUnconfirmed {
+                command_id: input.command_id.clone(),
+                dispatch_attempt: input.dispatch_attempt,
+                reason: "supervisor_died".into(),
+            },
+        ))
+        .unwrap();
+    // Граница между записью исхода в CJ и терминальной квитанцией.
+    assert!(
+        !store
+            .command_state(&input.command_id)
+            .unwrap()
+            .unwrap()
+            .terminal
+    );
+    drop(store);
+    let mut store = WorkerStore::open(dir.path()).unwrap();
+    assert!(
+        store
+            .command_state(&input.command_id)
+            .unwrap()
+            .unwrap()
+            .terminal
+    );
+    assert!(!store.attachment_delivery_allowed(&input).unwrap());
+    assert_eq!(
+        store
+            .accept_native_command_authorized(&stale, authorization, true)
+            .unwrap(),
+        Accept::NativeRetryBlocked {
+            reason: "already_terminal"
+        },
+    );
+    assert_eq!(store.cj.last_seq(), 3);
+}
