@@ -1339,7 +1339,10 @@ pub(super) async fn reject(
         })
         .await?;
     if let (Some(id), Some(seq)) = (id, seq)
-        && matches!(command.kind, Some(Kind::StartExecution(_) | Kind::GoNativeStart(_)))
+        && matches!(
+            command.kind,
+            Some(Kind::StartExecution(_) | Kind::GoNativeStart(_))
+        )
     {
         log_start_failure(id, reason);
         shared.with_info(id, |info| {
@@ -2472,6 +2475,7 @@ impl Actor {
             lease_socket.as_deref(),
             &worker_bin,
             self.shared.go_execution.load(Ordering::SeqCst),
+            native.is_some() && self.shared.go_native_execution.load(Ordering::SeqCst),
         ) {
             Ok(child) => child,
             Err(_) => {
@@ -2508,18 +2512,22 @@ impl Actor {
                     .await;
             }
         };
-        if named.is_some() {
-            let advertised = linked
+        let required_go_cap = if native.is_some() {
+            Some(IPC_CAP_GO_NATIVE_EXECUTION_V1)
+        } else if named.is_some() {
+            Some(IPC_CAP_GO_EXECUTION_V1)
+        } else {
+            None
+        };
+        if let Some(required) = required_go_cap
+            && !linked
                 .attached
                 .ipc_capabilities
                 .iter()
-                .any(|cap| cap == IPC_CAP_GO_EXECUTION_V1);
-            if !advertised {
-                child.kill().await?;
-                return self
-                    .spawn_failed(&command, true, "capability_missing")
-                    .await;
-            }
+                .any(|cap| cap == required)
+        {
+            child.kill().await?;
+            return self.spawn_failed(&command, true, CAPABILITY_MISSING).await;
         }
         let (supervisor_pid, ticks, journal) = (
             linked.attached.pid,
@@ -9528,7 +9536,9 @@ mod tests {
             })
             .await;
         drop(actor);
-        let state = manager.shared.infos.lock().unwrap()[&execution].state.clone();
+        let state = manager.shared.infos.lock().unwrap()[&execution]
+            .state
+            .clone();
         manager.shutdown().await;
         thread.close().await.unwrap();
         assert!(!failure.expect("native spawn refusal must be durable"));

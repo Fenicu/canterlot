@@ -208,6 +208,7 @@ pub(super) fn spawn_supervisor(
     lease_socket: Option<&Path>,
     worker_bin: &Path,
     test_go_execution: bool,
+    test_go_native_execution: bool,
 ) -> std::io::Result<Spawned> {
     let build_jobs = build_jobs_env(
         configured_build_jobs,
@@ -246,11 +247,18 @@ pub(super) fn spawn_supervisor(
         }
         command.env(crate::containment::WORKER_BIN_ENV, worker_bin);
         #[cfg(feature = "test-seams")]
-        if test_go_execution {
-            command.env("CANTERLOT_TEST_SEAMS_GO_EXECUTION", "1");
+        {
+            command.env_remove("CANTERLOT_TEST_SEAMS_GO_EXECUTION");
+            command.env_remove("CANTERLOT_TEST_SEAMS_GO_NATIVE_EXECUTION");
+            if test_go_execution {
+                command.env("CANTERLOT_TEST_SEAMS_GO_EXECUTION", "1");
+            }
+            if test_go_native_execution {
+                command.env("CANTERLOT_TEST_SEAMS_GO_NATIVE_EXECUTION", "1");
+            }
         }
         #[cfg(not(feature = "test-seams"))]
-        let _ = test_go_execution;
+        let _ = (test_go_execution, test_go_native_execution);
         // Сопровождение само войдёт в подcgroup агентов до запуска CLI: воркер не успевает
         // записать pid после `spawn`, а дерево CLI должно целиком попасть под предел.
         if let Some(procs) = crate::machine::cgroup_isolation::agents_procs() {
@@ -401,6 +409,7 @@ mod tests {
             None,
             std::path::Path::new("/bin/true"),
             false,
+            false,
         );
         assert!(child.is_ok(), "{:?}", child.err());
         drop(child);
@@ -414,8 +423,16 @@ mod tests {
         let script = directory.path().join("fake-supervisor");
         std::fs::write(&script, "#!/bin/sh\nexec sleep 30\n").unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mut child =
-            spawn_supervisor(&script, directory.path(), Some(1), None, &script, false).unwrap();
+        let mut child = spawn_supervisor(
+            &script,
+            directory.path(),
+            Some(1),
+            None,
+            &script,
+            false,
+            false,
+        )
+        .unwrap();
         let pid = child.id().expect("supervisor pid");
         let value = std::fs::read_to_string(format!("/proc/{pid}/oom_score_adj")).unwrap();
         assert_eq!(
