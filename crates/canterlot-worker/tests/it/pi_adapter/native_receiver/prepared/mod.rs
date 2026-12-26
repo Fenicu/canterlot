@@ -235,3 +235,165 @@ async fn prepared_secondary_file_cannot_resume_with_another_valid_pin() {
     );
     local.assert_no_key_opens();
 }
+
+#[tokio::test]
+async fn g2_347_spawned_supervisor_starts_synthetic_native_pi_once() {
+    use crate::{
+        process_guard::ProcessGuard,
+        support::{Behavior, Observed, ProtocolHub},
+    };
+    use canterlot_proto::{
+        go_native_execution::CAPABILITY_GO_NATIVE_EXECUTION_V1,
+        release::ReleaseGates,
+        worker::v1::{
+            Command, ControlDown, GoNativeStart, Instructions, StartExecution, StopExecution,
+            command::Kind, control_down, control_up, data_up, record_body::Body,
+        },
+    };
+    use canterlot_worker::{
+        session::{SessionState, Worker},
+        store::WorkerStore,
+    };
+    use tokio::{sync::watch, time::timeout};
+
+    let (bench, local, log) = fixture();
+    let (mut hub, unused_store) = ProtocolHub::start(Behavior {
+        generation: local.config.restore_generation,
+        capabilities: vec![
+            CAPABILITY_GO_NATIVE_EXECUTION_V1.into(),
+            "exec_v1".into(),
+            "pilot_v1".into(),
+        ],
+        ..Default::default()
+    })
+    .await;
+    drop(unused_store);
+    hub.config.machine_id = local.config.machine_id;
+    hub.config.data_dir = local.config.data_dir.clone();
+    hub.config.go_profiles = local.config.go_profiles.clone();
+    hub.config.pi = Some(bench.cfg.clone());
+    hub.config.execution.allowed_workdir_roots = vec![bench.spec.workdir.clone()];
+    let executable = PathBuf::from(env!("CARGO_BIN_EXE_canterlot-worker"));
+    hub.config.execution.supervisor_exe = Some(executable.clone());
+    let _guard = ProcessGuard::for_executable(bench._root.path(), &executable);
+    let store = WorkerStore::open(&hub.config.data_dir).unwrap();
+    let worker = Worker::new(hub.config.clone(), store)
+        .with_runtime_dir(bench._root.path().join("rt"))
+        .with_release_gates(ReleaseGates::tests_with_go_native_execution());
+    let mut state = worker.state();
+    let (stop, shutdown) = watch::channel(false);
+    let join = tokio::spawn(worker.run(shutdown));
+    timeout(WAIT, state.wait_for(|state| *state == SessionState::Live))
+        .await
+        .unwrap()
+        .unwrap();
+    let execution_id = Uuid::now_v7().to_string();
+    let command = Command {
+        command_id: Uuid::now_v7().to_string(),
+        dispatch_attempt: 1,
+        execution_id: execution_id.clone(),
+        execution_generation: 1,
+        kind: Some(Kind::GoNativeStart(GoNativeStart {
+            binding: Some(local.pins[TARGET].clone()),
+            start: Some(StartExecution {
+                conversation_id: Uuid::now_v7().to_string(),
+                harness: "pi".into(),
+                model: MODEL.into(),
+                workdir: bench.spec.workdir.to_str().unwrap().into(),
+                instructions: Some(Instructions {
+                    mode: "clean".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        })),
+    };
+    assert!(canterlot_proto::go_native_execution::valid_command(
+        &command
+    ));
+    let command_id = command.command_id.clone();
+    hub.send(ControlDown {
+        msg: Some(control_down::Msg::Command(command.clone())),
+    })
+    .await;
+    let outcome = timeout(WAIT, async {
+        loop {
+            let records = match hub.event().await {
+                Observed::Data(message) => match message.msg {
+                    Some(data_up::Msg::SjRecords(batch)) => batch.records,
+                    _ => continue,
+                },
+                Observed::Control(message) => match message.msg {
+                    Some(control_up::Msg::CjRecords(batch)) => batch.records,
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            for record in records {
+                match record.body.and_then(|body| body.body) {
+                    Some(Body::CommandRejected(fact)) if fact.command_id == command_id => {
+                        return Err(fact.reason);
+                    }
+                    Some(Body::ExecutionState(fact)) if fact.execution_id == execution_id => {
+                        if fact.state == "running" {
+                            return Ok(());
+                        }
+                        if fact.state == "failed" {
+                            return Err(fact.outcome);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    })
+    .await;
+    if matches!(outcome, Ok(Ok(()))) {
+        hub.send(ControlDown {
+            msg: Some(control_down::Msg::Command(command)),
+        })
+        .await;
+        hub.send(ControlDown {
+            msg: Some(control_down::Msg::Command(Command {
+                command_id: Uuid::now_v7().to_string(),
+                dispatch_attempt: 1,
+                execution_id: execution_id.clone(),
+                execution_generation: 1,
+                kind: Some(Kind::StopExecution(StopExecution {
+                    force: true,
+                    ..Default::default()
+                })),
+            })),
+        })
+        .await;
+        timeout(WAIT, async {
+            loop {
+                if let Observed::Data(message) = hub.event().await
+                    && let Some(data_up::Msg::SjRecords(batch)) = message.msg
+                    && batch.records.into_iter().any(|entry| {
+                        matches!(entry.body.and_then(|body| body.body),
+                        Some(Body::JournalClosed(closed)) if closed.execution_id == execution_id)
+                    })
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("durable stop and native supervisor journal");
+    }
+    stop.send_replace(true);
+    timeout(WAIT, join).await.unwrap().unwrap().unwrap();
+    assert_eq!(
+        outcome.expect("native startup must reach a terminal observation"),
+        Ok(())
+    );
+    let observations = observations(&log);
+    let launches: Vec<_> = observations
+        .iter()
+        .filter(|row| row["op"] == "exec")
+        .collect();
+    assert_eq!(launches.len(), 1);
+    assert_receiver(launches[0]);
+    local.assert_no_key_opens();
+}

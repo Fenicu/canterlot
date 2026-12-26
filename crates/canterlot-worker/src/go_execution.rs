@@ -203,8 +203,6 @@ pub(crate) enum LocalNativeBindingError {
     SourceRejected,
     Busy,
     LockUnavailable,
-    WorkdirNotAllowed,
-    WorkdirNotCanonical,
 }
 
 impl LocalNativeBindingError {
@@ -222,8 +220,6 @@ impl LocalNativeBindingError {
             Self::SourceRejected => "local_native_source_rejected",
             Self::Busy => "local_native_busy",
             Self::LockUnavailable => "local_native_lock_unavailable",
-            Self::WorkdirNotAllowed => "workdir_not_allowed",
-            Self::WorkdirNotCanonical => "workdir_not_canonical",
         }
     }
 }

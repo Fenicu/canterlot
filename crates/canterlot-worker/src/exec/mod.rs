@@ -919,14 +919,11 @@ impl Shared {
     async fn verify_native_profile(
         &self,
         command: &Command,
-    ) -> Result<
-        Result<Arc<crate::config::WorkerConfig>, crate::go_execution::LocalNativeBindingError>,
-        ExecError,
-    > {
+    ) -> Result<Result<Arc<crate::config::WorkerConfig>, &'static str>, ExecError> {
         use crate::go_execution::LocalNativeBindingError as Error;
 
         let Some(binding) = crate::go_execution::native_command_binding(command).cloned() else {
-            return Ok(Err(Error::InvalidBinding));
+            return Ok(Err(Error::InvalidBinding.code()));
         };
         let workdir = match &command.kind {
             Some(Kind::GoNativeStart(operation)) => {
@@ -939,15 +936,16 @@ impl Shared {
             let config = source
                 .as_ref()
                 .and_then(Self::load_native_config)
-                .ok_or(Error::ConfigMismatch)?;
+                .ok_or(Error::ConfigMismatch.code())?;
             crate::go_execution::acquire_local_native_execution_profile(&config, &binding)
-                .map(drop)?;
+                .map(drop)
+                .map_err(Error::code)?;
             if let Some(workdir) = workdir {
                 let workdir = Path::new(&workdir);
                 match manager::under_roots(&config.execution.allowed_workdir_roots, workdir) {
-                    None => return Err(Error::WorkdirNotAllowed),
+                    None => return Err("workdir_not_allowed"),
                     Some(canonical) if canonical != workdir => {
-                        return Err(Error::WorkdirNotCanonical);
+                        return Err("workdir_not_canonical");
                     }
                     Some(_) => {}
                 }
@@ -1602,17 +1600,12 @@ impl ExecutionManager {
         }
         let config = match self.shared.verify_native_profile(&command).await? {
             Ok(config) => config,
-            Err(error) if error == crate::go_execution::LocalNativeBindingError::Busy => {
+            Err(error) if error == crate::go_execution::LocalNativeBindingError::Busy.code() => {
                 return Ok(());
             }
             Err(error) if dispatch.is_live() => {
-                return manager::reject_pending_native(
-                    &self.shared,
-                    &command,
-                    &dispatch,
-                    error.code(),
-                )
-                .await;
+                return manager::reject_pending_native(&self.shared, &command, &dispatch, error)
+                    .await;
             }
             Err(_) => return Ok(()),
         };

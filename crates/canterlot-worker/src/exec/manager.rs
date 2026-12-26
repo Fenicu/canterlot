@@ -3608,8 +3608,8 @@ impl Actor {
             return Ok(false);
         }
         if let Err(error) = checked {
-            if error != crate::go_execution::LocalNativeBindingError::Busy {
-                reject_pending_native(&self.shared, command, dispatch, error.code()).await?;
+            if error != crate::go_execution::LocalNativeBindingError::Busy.code() {
+                reject_pending_native(&self.shared, command, dispatch, error).await?;
             }
             return Ok(false);
         }
@@ -9460,6 +9460,73 @@ mod tests {
         for cancel in [true, false] {
             review_326_managed_cancellation(cancel, true, true).await;
         }
+    }
+
+    #[tokio::test]
+    async fn g2_347_native_spawn_failure_leaves_shared_store_writable() {
+        let (_root, thread, manager, _relay) = catalog_environment().await;
+        let execution = Uuid::now_v7();
+        let start = native_route_command(&Uuid::now_v7().to_string(), execution, 1);
+        let binding = crate::go_execution::native_command_binding(&start).unwrap();
+        let generation = binding.restore_generation.parse().unwrap();
+        let Some(Kind::GoNativeStart(operation)) = &start.kind else {
+            unreachable!()
+        };
+        let conversation = operation
+            .start
+            .as_ref()
+            .unwrap()
+            .conversation_id
+            .parse()
+            .unwrap();
+        let admitted = start.clone();
+        thread
+            .client()
+            .call(move |slot| {
+                let store = open(slot)?;
+                store.set_restore_generation(generation)?;
+                let admission = store
+                    .activate_native_go_local_opt_in(
+                        crate::store::NativeGoLocalOptInAuthorized::for_test(),
+                    )?
+                    .admission()
+                    .unwrap();
+                assert!(matches!(
+                    store.accept_native_command_authorized(&admitted, admission, false)?,
+                    crate::store::Accept::Stored { .. }
+                ));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        catalog_execution(&manager.shared, execution, conversation, 1);
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let mut actor = Actor::new(manager.shared.clone(), execution, 1, rx);
+        let failure = actor.spawn_failed(&start, false, "ipc_path_too_long").await;
+        let ordinary = thread
+            .client()
+            .call(move |slot| {
+                let store = open(slot)?;
+                let command = Command {
+                    command_id: Uuid::now_v7().to_string(),
+                    dispatch_attempt: 1,
+                    execution_id: Uuid::now_v7().to_string(),
+                    execution_generation: 1,
+                    kind: Some(Kind::CancelInput(CancelInput::default())),
+                };
+                Ok(store.accept_command(&command)?)
+            })
+            .await;
+        drop(actor);
+        let state = manager.shared.infos.lock().unwrap()[&execution].state.clone();
+        manager.shutdown().await;
+        thread.close().await.unwrap();
+        assert!(!failure.expect("native spawn refusal must be durable"));
+        assert!(matches!(
+            ordinary.unwrap(),
+            crate::store::Accept::Stored { .. }
+        ));
+        assert_eq!(state, "failed");
     }
 
     #[tokio::test]
