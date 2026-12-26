@@ -44,6 +44,17 @@ enum ReviewEvidence {
     OneShot,
     CancelledOneShot,
     DisabledCrunch,
+    Timeline(Timeline),
+}
+
+#[derive(Clone, Copy)]
+enum Timeline {
+    Corroboration,
+    SharedEpisode,
+    MonthlyRecovery,
+    NonExhaustedMonthly,
+    MonthlyRoundTrip,
+    MonthlyExpiry,
 }
 
 struct Upgrade {
@@ -98,7 +109,11 @@ async fn upgrade_with_evidence(
     let owner = Uuid::now_v7();
     let machine = Uuid::now_v7();
     let execution = Uuid::now_v7();
-    let now = start();
+    let now = if matches!(evidence, Evidence::Review(ReviewEvidence::Timeline(_))) {
+        start() - secs(60)
+    } else {
+        start()
+    };
     let wake_at = now + secs(1800);
     let reserve_reset = now + TimeDelta::days(3);
     sqlx::query("insert into owners(id) values($1)")
@@ -818,207 +833,11 @@ async fn seed_review_evidence(
 ) {
     use ReviewEvidence::*;
     match case {
-        AssignedKimi | ExplicitOwnKimi | DelayedJournal | ForeignBinding => {
-            let (pair, group, model, revision) = match case {
-                ForeignBinding => ("claude", "synthetic", "synthetic/paid", Some(1_i64)),
-                ExplicitOwnKimi => ("kimi", "kimi-coding", "kimi-coding/k3", Some(1)),
-                _ => ("kimi", "kimi-coding", "kimi-coding/k3", None),
-            };
-            let dispatched = now - secs(30);
-            if let Some(revision) = revision {
-                sqlx::query(
-                    "insert into quota_owner_state(owner_id,binding_revision) values($1,$2)",
-                )
-                .bind(owner)
-                .bind(revision)
-                .execute(pool)
-                .await
-                .unwrap();
-                sqlx::query(
-                    "insert into quota_binding_overrides
-                       (owner_id,machine_id,harness,group_kind,provider_group,target_kind,
-                        target_subscription,target_account,revision,created_at,updated_at)
-                     values($1,$2,'pi','prefix',$3,'pair',$4,'owner',$5,$6,$6)",
-                )
-                .bind(owner)
-                .bind(machine)
-                .bind(group)
-                .bind(pair)
-                .bind(revision)
-                .bind(now - secs(120))
-                .execute(pool)
-                .await
-                .unwrap();
-                sqlx::query(
-                    "insert into quota_binding_generations
-                       (owner_id,machine_id,harness,group_kind,provider_group,generation,updated_at)
-                     values($1,$2,'pi','prefix',$3,$4,$5)",
-                )
-                .bind(owner)
-                .bind(machine)
-                .bind(group)
-                .bind(revision)
-                .bind(now - secs(120))
-                .execute(pool)
-                .await
-                .unwrap();
+        AssignedKimi | ExplicitOwnKimi | DelayedJournal | ForeignBinding | Timeline(_) => {
+            seed_assigned_refusal(pool, owner, machine, chat, execution, now, wake_at, case).await;
+            if let Timeline(timeline) = case {
+                seed_review_timeline(pool, owner, machine, chat, now, wake_at, timeline).await;
             }
-            if matches!(case, ForeignBinding) {
-                sqlx::query("update conversations set model=$2 where id=$1")
-                    .bind(chat)
-                    .bind(model)
-                    .execute(pool)
-                    .await
-                    .unwrap();
-                sqlx::query(
-                    "update machine_harnesses set models=$2 where machine_id=$1 and harness='pi'",
-                )
-                .bind(machine)
-                .bind(json!([{"id":model,"title":"Synthetic"}]))
-                .execute(pool)
-                .await
-                .unwrap();
-                sqlx::query(
-                    "insert into machine_harnesses(machine_id,harness,provider,title,account,models)
-                     values($1,'claude_code','claude','Synthetic Claude','owner',$2)",
-                )
-                .bind(machine)
-                .bind(json!([{"id":"synthetic-claude","title":"Synthetic Claude"}]))
-                .execute(pool).await.unwrap();
-                sqlx::query(
-                    "insert into provider_limits(provider,account) values('claude','owner')",
-                )
-                .execute(pool)
-                .await
-                .unwrap();
-            }
-            if matches!(case, DelayedJournal) {
-                // Отказ в now-20, затем единственный опрос в now-10, журнал в now.
-                sqlx::query("update limit_snapshots set observed_at=$1, received_at=$1")
-                    .bind(now - secs(10))
-                    .execute(pool)
-                    .await
-                    .unwrap();
-                sqlx::query(
-                    "update provider_limits set updated_at=$1,five_hour_observed_at=$1
-                      where provider='kimi'",
-                )
-                .bind(now - secs(10))
-                .execute(pool)
-                .await
-                .unwrap();
-            }
-            let reset = (!matches!(case, ForeignBinding)).then_some(wake_at);
-            let episode = Uuid::now_v7();
-            let command = Uuid::now_v7();
-            let job = jobs(pool, "wake").await[0].id;
-            let key = format!("quota:{pair}:five_hour");
-            let generation = revision.unwrap_or_default();
-            sqlx::query(
-                "insert into commands (id,machine_id,conversation_id,execution_id,
-                                       execution_generation,kind,payload,delivery_state,
-                                       dispatch_attempt,created_at)
-                 values($1,$2,$3,$4,1,'deliver_input','{}','completed',1,$5)",
-            )
-            .bind(command)
-            .bind(machine)
-            .bind(chat)
-            .bind(execution)
-            .bind(dispatched)
-            .execute(pool)
-            .await
-            .unwrap();
-            sqlx::query(
-                "insert into inputs(id,conversation_id,owner_id,input_seq,idempotency_key,
-                                    content,state,command_id,received_at)
-                 values($1,$2,$3,1,'legacy-input','[]','accepted',$4,$5)",
-            )
-            .bind(Uuid::now_v7())
-            .bind(chat)
-            .bind(owner)
-            .bind(command)
-            .bind(dispatched)
-            .execute(pool)
-            .await
-            .unwrap();
-            sqlx::query(
-                "update queue_state set next_input_seq=2, hold_reasons=$2 where conversation_id=$1",
-            )
-            .bind(chat)
-            .bind(json!([quota_hold(pair, "five_hour", wake_at)]))
-            .execute(pool)
-            .await
-            .unwrap();
-            sqlx::query(
-                "insert into quota_dispatch_assignments
-                    (command_id,dispatch_attempt,owner_id,conversation_id,machine_id,execution_id,
-                     execution_generation,harness,group_kind,provider_group,physical_account,
-                     sent_model,model_evidence,binding_generation,override_revision,target_kind,
-                     subscription,account,created_at)
-                 values($1,1,$2,$3,$4,$5,1,'pi','prefix',$6,'owner',$7,'confirmed',$8,$9,
-                        'pair',$10,'owner',$11)",
-            )
-            .bind(command)
-            .bind(owner)
-            .bind(chat)
-            .bind(machine)
-            .bind(execution)
-            .bind(group)
-            .bind(model)
-            .bind(generation)
-            .bind(revision)
-            .bind(pair)
-            .bind(dispatched)
-            .execute(pool)
-            .await
-            .unwrap();
-            sqlx::query(
-                "insert into quota_episodes
-                    (id,owner_id,subscription,account,kind,window_kind,resets_at,opened_at,last_refusal_at)
-                 values($1,$2,$3,'owner','quota','five_hour',$4,$5,$5)",
-            )
-            .bind(episode).bind(owner).bind(pair).bind(reset).bind(now)
-            .execute(pool).await.unwrap();
-            let wire = reset.map(|at| at.to_rfc3339_opts(SecondsFormat::Millis, true));
-            sqlx::query(
-                "update events set payload=$2 where conversation_id=$1 and kind='limit_reached'",
-            )
-            .bind(chat)
-            .bind(json!({"provider":pair,"window":"five_hour","resets_at":wire}))
-            .execute(pool)
-            .await
-            .unwrap();
-            sqlx::query(
-                "update scheduled_jobs set payload=$2,created_at=$3,updated_at=$3 where id=$1",
-            )
-            .bind(job)
-            .bind(json!({"provider":pair,"window":"five_hour","hold_key":key,"resets_at":wire}))
-            .bind(now)
-            .execute(pool)
-            .await
-            .unwrap();
-            sqlx::query("update quota_hold_epochs set reason_key=$2 where conversation_id=$1")
-                .bind(chat)
-                .bind(&key)
-                .execute(pool)
-                .await
-                .unwrap();
-            sqlx::query("update quota_wake_epochs set reason_key=$2 where job_id=$1")
-                .bind(job)
-                .bind(&key)
-                .execute(pool)
-                .await
-                .unwrap();
-            sqlx::query(
-                "insert into quota_wake_rechecks (job_id,owner_id,conversation_id,subscription,
-                         account,episode_kind,window_kind,episode_id,binding_machine_id,binding_harness,
-                         binding_group_kind,binding_provider_group,binding_physical_account,
-                         binding_generation,override_revision,created_at)
-                 values($1,$2,$3,$4,'owner','quota','five_hour',$5,$6,'pi','prefix',$7,
-                        'owner',$8,$9,$10)",
-            )
-            .bind(job).bind(owner).bind(chat).bind(pair).bind(episode).bind(machine)
-            .bind(group).bind(generation).bind(revision).bind(now).execute(pool).await.unwrap();
         }
         OtherAccount => {
             sqlx::raw_sql(
@@ -1154,6 +973,249 @@ async fn seed_review_evidence(
             }
         }
     }
+}
+
+async fn seed_assigned_refusal(
+    pool: &PgPool,
+    owner: Uuid,
+    machine: Uuid,
+    chat: Uuid,
+    execution: Uuid,
+    now: DateTime<Utc>,
+    wake_at: DateTime<Utc>,
+    case: ReviewEvidence,
+) {
+    use ReviewEvidence::*;
+    let (pair, group, model, revision) = match case {
+        ForeignBinding => ("claude", "synthetic", "synthetic/paid", Some(1_i64)),
+        ExplicitOwnKimi => ("kimi", "kimi-coding", "kimi-coding/k3", Some(1)),
+        _ => ("kimi", "kimi-coding", "kimi-coding/k3", None),
+    };
+    let dispatched = if matches!(case, Timeline(_)) {
+        let issued = now - secs(640);
+        sqlx::query("update executions set created_at=$2,updated_at=$2 where id=$1")
+            .bind(execution)
+            .bind(issued - secs(10))
+            .execute(pool)
+            .await
+            .unwrap();
+        issued
+    } else {
+        now - secs(30)
+    };
+    if let Some(revision) = revision {
+        sqlx::query("insert into quota_owner_state(owner_id,binding_revision) values($1,$2)")
+            .bind(owner)
+            .bind(revision)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "insert into quota_binding_overrides
+               (owner_id,machine_id,harness,group_kind,provider_group,target_kind,
+                target_subscription,target_account,revision,created_at,updated_at)
+             values($1,$2,'pi','prefix',$3,'pair',$4,'owner',$5,$6,$6)",
+        )
+        .bind(owner)
+        .bind(machine)
+        .bind(group)
+        .bind(pair)
+        .bind(revision)
+        .bind(now - secs(120))
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "insert into quota_binding_generations
+               (owner_id,machine_id,harness,group_kind,provider_group,generation,updated_at)
+             values($1,$2,'pi','prefix',$3,$4,$5)",
+        )
+        .bind(owner)
+        .bind(machine)
+        .bind(group)
+        .bind(revision)
+        .bind(now - secs(120))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    if matches!(case, ForeignBinding) {
+        sqlx::query("update conversations set model=$2 where id=$1")
+            .bind(chat)
+            .bind(model)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("update machine_harnesses set models=$2 where machine_id=$1 and harness='pi'")
+            .bind(machine)
+            .bind(json!([{"id":model,"title":"Synthetic"}]))
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "insert into machine_harnesses(machine_id,harness,provider,title,account,models)
+             values($1,'claude_code','claude','Synthetic Claude','owner',$2)",
+        )
+        .bind(machine)
+        .bind(json!([{"id":"synthetic-claude","title":"Synthetic Claude"}]))
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query("insert into provider_limits(provider,account) values('claude','owner')")
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    if matches!(case, DelayedJournal) {
+        // Отказ в now-20, затем единственный опрос в now-10, журнал в now.
+        sqlx::query("update limit_snapshots set observed_at=$1, received_at=$1")
+            .bind(now - secs(10))
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "update provider_limits set updated_at=$1,five_hour_observed_at=$1
+              where provider='kimi'",
+        )
+        .bind(now - secs(10))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    let reset = (!matches!(case, ForeignBinding)).then_some(wake_at);
+
+    let command = Uuid::now_v7();
+    let job: Uuid = sqlx::query_scalar(
+        "select id from scheduled_jobs where conversation_id=$1 and kind='wake'",
+    )
+    .bind(chat)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let key = format!("quota:{pair}:five_hour");
+    let generation = revision.unwrap_or_default();
+    sqlx::query(
+        "insert into commands (id,machine_id,conversation_id,execution_id,
+                               execution_generation,kind,payload,delivery_state,
+                               dispatch_attempt,created_at)
+         values($1,$2,$3,$4,1,'deliver_input','{}','completed',1,$5)",
+    )
+    .bind(command)
+    .bind(machine)
+    .bind(chat)
+    .bind(execution)
+    .bind(dispatched)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into inputs(id,conversation_id,owner_id,input_seq,idempotency_key,
+                            content,state,command_id,received_at,committed_at,agent_confirmed_at)
+         values($1,$2,$3,1,'legacy-input','[]','accepted',$4,$5,$5,$5)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(chat)
+    .bind(owner)
+    .bind(command)
+    .bind(dispatched)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "update queue_state set next_input_seq=2, hold_reasons=$2 where conversation_id=$1",
+    )
+    .bind(chat)
+    .bind(json!([quota_hold(pair, "five_hour", wake_at)]))
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into quota_dispatch_assignments
+            (command_id,dispatch_attempt,owner_id,conversation_id,machine_id,execution_id,
+             execution_generation,harness,group_kind,provider_group,physical_account,
+             sent_model,model_evidence,binding_generation,override_revision,target_kind,
+             subscription,account,created_at)
+         values($1,1,$2,$3,$4,$5,1,'pi','prefix',$6,'owner',$7,'confirmed',$8,$9,
+                'pair',$10,'owner',$11)",
+    )
+    .bind(command)
+    .bind(owner)
+    .bind(chat)
+    .bind(machine)
+    .bind(execution)
+    .bind(group)
+    .bind(model)
+    .bind(generation)
+    .bind(revision)
+    .bind(pair)
+    .bind(dispatched)
+    .execute(pool)
+    .await
+    .unwrap();
+    let episode: Uuid = sqlx::query_scalar(
+        "insert into quota_episodes
+            (id,owner_id,subscription,account,kind,window_kind,resets_at,opened_at,last_refusal_at)
+         values($1,$2,$3,'owner','quota','five_hour',$4,$5,$5)
+         on conflict (owner_id,subscription,account,kind,window_kind) where state='active'
+         do update set last_refusal_at=excluded.last_refusal_at
+         where quota_episodes.resets_at is not distinct from excluded.resets_at
+         returning id",
+    )
+    .bind(Uuid::now_v7())
+    .bind(owner)
+    .bind(pair)
+    .bind(reset)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let wire = reset.map(|at| at.to_rfc3339_opts(SecondsFormat::Millis, true));
+    sqlx::query("update events set payload=$2 where conversation_id=$1 and kind='limit_reached'")
+        .bind(chat)
+        .bind(json!({"provider":pair,"window":"five_hour","resets_at":wire}))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("update scheduled_jobs set payload=$2,created_at=$3,updated_at=$3 where id=$1")
+        .bind(job)
+        .bind(json!({"provider":pair,"window":"five_hour","hold_key":key,"resets_at":wire}))
+        .bind(now)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("update quota_hold_epochs set reason_key=$2 where conversation_id=$1")
+        .bind(chat)
+        .bind(&key)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("update quota_wake_epochs set reason_key=$2 where job_id=$1")
+        .bind(job)
+        .bind(&key)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into quota_wake_rechecks (job_id,owner_id,conversation_id,subscription,
+                 account,episode_kind,window_kind,episode_id,binding_machine_id,binding_harness,
+                 binding_group_kind,binding_provider_group,binding_physical_account,
+                 binding_generation,override_revision,created_at)
+         values($1,$2,$3,$4,'owner','quota','five_hour',$5,$6,'pi','prefix',$7,
+                'owner',$8,$9,$10)",
+    )
+    .bind(job)
+    .bind(owner)
+    .bind(chat)
+    .bind(pair)
+    .bind(episode)
+    .bind(machine)
+    .bind(group)
+    .bind(generation)
+    .bind(revision)
+    .bind(now)
+    .execute(pool)
+    .await
+    .unwrap();
 }
 
 async fn review_case(pool: PgPool, case: ReviewEvidence) -> Upgrade {
@@ -1301,6 +1363,232 @@ async fn review_cancelled_one_shot_keeps_manual_stop(pool: PgPool) {
 #[sqlx::test(migrations = false)]
 async fn review_disabled_crunch_keeps_manual_stop(pool: PgPool) {
     review_case(pool, ReviewEvidence::DisabledCrunch)
+        .await
+        .assert_explicit_recovery()
+        .await;
+}
+
+async fn seed_review_timeline(
+    pool: &PgPool,
+    owner: Uuid,
+    machine: Uuid,
+    chat: Uuid,
+    now: DateTime<Utc>,
+    wake_at: DateTime<Utc>,
+    timeline: Timeline,
+) {
+    let before_turn = now - secs(700);
+    let later_poll = now - secs(40);
+    sqlx::query(
+        "with synthetic_owner as (update owners set created_at=$2 where id=$1),
+              synthetic_machine as (update machines set created_at=$2 where id=$3)
+         update conversations set created_at=$2 where owner_id=$1",
+    )
+    .bind(owner)
+    .bind(now - secs(800))
+    .bind(machine)
+    .execute(pool)
+    .await
+    .unwrap();
+    let five_hour_usage = if matches!(timeline, Timeline::Corroboration | Timeline::SharedEpisode) {
+        1000
+    } else {
+        900
+    };
+    sqlx::query("update limit_snapshots set observed_at=$1,received_at=$1,used_permille=$2")
+        .bind(before_turn)
+        .bind(five_hour_usage)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "update provider_limits set updated_at=$1,five_hour_observed_at=$1,five_hour_used_permille=$2
+          where provider='kimi' and account='owner'",
+    )
+    .bind(before_turn).bind(five_hour_usage).execute(pool).await.unwrap();
+
+    let mut readings = Vec::new();
+    match timeline {
+        Timeline::Corroboration => {
+            // Повтор через 660 секунд уже не подавляется интервалом снимков 1.79.
+            readings.push(("five_hour", 1000, wake_at, later_poll));
+        }
+        Timeline::SharedEpisode => {
+            seed_shared_kimi_refusal(pool, owner, machine, chat, now + secs(20), wake_at).await;
+        }
+        Timeline::MonthlyRecovery | Timeline::NonExhaustedMonthly | Timeline::MonthlyRoundTrip => {
+            let monthly_reset = wake_at + TimeDelta::days(1);
+            let initial = if matches!(timeline, Timeline::MonthlyRecovery) {
+                1000
+            } else {
+                100
+            };
+            readings.push(("monthly", initial, monthly_reset, before_turn));
+            if matches!(timeline, Timeline::MonthlyRoundTrip) {
+                readings.push(("monthly", 1000, monthly_reset, now - secs(80)));
+            }
+            readings.push(("monthly", 120, monthly_reset, later_poll));
+        }
+        Timeline::MonthlyExpiry => {
+            readings.push(("monthly", 1000, now - secs(120), before_turn));
+        }
+    }
+    for (window, used, reset, observed) in readings {
+        sqlx::query(
+            "insert into limit_snapshots(provider,account,window_kind,used_permille,resets_at,
+                                         observed_at,received_at,source,machine_id)
+             values('kimi','owner',$1,$2,$3,$4,$4,'poll',$5)",
+        )
+        .bind(window)
+        .bind(used)
+        .bind(reset)
+        .bind(observed)
+        .bind(machine)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "update provider_limits set updated_at=$4,
+                     monthly_used_permille=case when $1='monthly' then $2 else monthly_used_permille end,
+                     monthly_resets_at=case when $1='monthly' then $3 else monthly_resets_at end,
+                     monthly_observed_at=case when $1='monthly' then $4 else monthly_observed_at end,
+                     five_hour_observed_at=case when $1='five_hour' then $4 else five_hour_observed_at end
+              where provider='kimi' and account='owner'",
+        )
+        .bind(window).bind(used).bind(reset).bind(observed)
+        .execute(pool).await.unwrap();
+    }
+}
+
+async fn seed_shared_kimi_refusal(
+    pool: &PgPool,
+    owner: Uuid,
+    machine: Uuid,
+    first_chat: Uuid,
+    refused_at: DateTime<Utc>,
+    wake_at: DateTime<Utc>,
+) {
+    let chat = insert_chat(pool, owner, machine, "pi", "kimi-coding/k3").await;
+    let execution = Uuid::now_v7();
+    let job = Uuid::now_v7();
+    // Второй отказ записывает новое пробуждение с той же парой и эпизодом.
+    sqlx::query(
+        "with execution as (
+           insert into executions(id,conversation_id,generation,state,created_at)
+           values($1,$2,1,'running',$5::timestamptz-interval '650 seconds')
+         ), intent as (
+           update conversations set crunch_enabled=true,resume_pending=true,
+                                    created_at=$5::timestamptz-interval '660 seconds',
+                                    resume_pending_until=$5::timestamptz+interval '14 days'
+            where id=$2
+         ), queue as (
+           insert into queue_state(conversation_id,hold_reasons) values($2,$6)
+         ), scope as (
+           insert into scope_counters(scope,last_seq) values('conversation:'||($2::uuid)::text,1)
+         ), event as (
+           insert into events(scope,scope_seq,id,kind,conversation_id,execution_id,payload,
+                              correlation_id,committed_at)
+           select 'conversation:'||($2::uuid)::text,1,gen_random_uuid(),'limit_reached',$2,$1,payload,
+                  gen_random_uuid(),$5
+             from events where conversation_id=$3 and kind='limit_reached'
+         ), wake as (
+           insert into scheduled_jobs(id,kind,owner_id,conversation_id,run_at,payload,created_at)
+           select $4,'wake',owner_id,$2,run_at,payload,$5
+             from scheduled_jobs where conversation_id=$3 and kind='wake'
+           returning id
+         ), hold_epoch as (
+           insert into quota_hold_epochs(owner_id,conversation_id,reason_key,generation,updated_at)
+           values($7,$2,'quota:kimi:five_hour',1,$5)
+         )
+         insert into quota_wake_epochs(job_id,owner_id,conversation_id,reason_key,hold_generation,created_at)
+         select id,$7,$2,'quota:kimi:five_hour',1,$5 from wake",
+    )
+    .bind(execution).bind(chat).bind(first_chat).bind(job).bind(refused_at)
+    .bind(json!([quota_hold("kimi","five_hour",wake_at)])).bind(owner)
+    .execute(pool).await.unwrap();
+    seed_assigned_refusal(
+        pool,
+        owner,
+        machine,
+        chat,
+        execution,
+        refused_at,
+        wake_at,
+        ReviewEvidence::Timeline(Timeline::SharedEpisode),
+    )
+    .await;
+}
+
+#[sqlx::test(migrations = false)]
+async fn review_identical_intervening_poll_preserves_pre_dispatch_proof(pool: PgPool) {
+    review_case(pool, ReviewEvidence::Timeline(Timeline::Corroboration))
+        .await
+        .assert_proven_review_timer()
+        .await;
+}
+
+#[sqlx::test(migrations = false)]
+async fn review_later_refusal_preserves_both_shared_episode_wakes(pool: PgPool) {
+    let f = review_case(pool, ReviewEvidence::Timeline(Timeline::SharedEpisode)).await;
+    let refs: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "select conversation_id,episode_id from quota_wake_rechecks order by conversation_id",
+    )
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(refs.len(), 2);
+    assert_eq!(refs[0].1, refs[1].1);
+    let (_, _, wakes, _) = f.state("two independent refusal wakes").await;
+    assert_eq!(
+        wakes.iter().filter(|j| j.state == "pending").count(),
+        2,
+        "both proven wakes of the shared episode must survive"
+    );
+    let due = f.wake_at + secs(60);
+    f.poll(due).await;
+    f.scheduler.tick(due).await.unwrap();
+    f.state("both wakes reached the confirmed reset").await;
+    for (chat, _) in refs {
+        let (pause, hold, _) = queue(&f.pool, chat).await;
+        assert!(pause.is_empty() && !has_quota(&hold));
+        assert_eq!(inputs(&f.pool, chat).await, 2);
+        assert_eq!(
+            wake_texts(&f.pool, chat).await,
+            [LimitsConfig::default().default_resume_text]
+        );
+    }
+}
+
+#[sqlx::test(migrations = false)]
+async fn review_monthly_recovery_cannot_authorize_five_hour_fallback(pool: PgPool) {
+    review_case(pool, ReviewEvidence::Timeline(Timeline::MonthlyRecovery))
+        .await
+        .assert_explicit_recovery()
+        .await;
+}
+
+#[sqlx::test(migrations = false)]
+async fn review_irrelevant_monthly_change_keeps_proven_five_hour_timer(pool: PgPool) {
+    review_case(
+        pool,
+        ReviewEvidence::Timeline(Timeline::NonExhaustedMonthly),
+    )
+    .await
+    .assert_proven_review_timer()
+    .await;
+}
+
+#[sqlx::test(migrations = false)]
+async fn review_round_trip_in_window_selection_requires_continue(pool: PgPool) {
+    review_case(pool, ReviewEvidence::Timeline(Timeline::MonthlyRoundTrip))
+        .await
+        .assert_explicit_recovery()
+        .await;
+}
+
+#[sqlx::test(migrations = false)]
+async fn review_conflicting_window_expiry_requires_continue(pool: PgPool) {
+    review_case(pool, ReviewEvidence::Timeline(Timeline::MonthlyExpiry))
         .await
         .assert_explicit_recovery()
         .await;
