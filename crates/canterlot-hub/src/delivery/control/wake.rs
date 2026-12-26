@@ -3,8 +3,11 @@ use uuid::Uuid;
 
 use super::cancel_local_input;
 use crate::{
-    delivery::{LockedQueue, receipts::settle_steer_in_tx},
-    model::{DeliveryState, RunSlot},
+    delivery::{
+        LockedQueue,
+        receipts::{ApplyOutcome, InputReceipt, apply_input_receipt_in_tx, settle_steer_in_tx},
+    },
+    model::{DeliveryState, HoldReason, InputState, RunSlot},
 };
 
 pub(super) struct PrelockedWake {
@@ -324,16 +327,92 @@ pub(crate) async fn record_base_receipt_proof(
     if proof == Some(true) {
         // Отзыв доказывает отсутствие передачи агенту. Кадр мог попасть на
         // машину, поэтому локальный префикс proven_unsent_through не меняется.
-        sqlx::query(
-            "update inputs set quota_wake_no_transmit_through=$2
-              where id=$1 and quota_wake_no_transmit_through<$2",
-        )
-        .bind(input_id)
-        .bind(attempt)
-        .execute(conn)
-        .await?;
+        extend_no_transmission_proof(conn, input_id, attempt).await?;
     }
     Ok(proof)
+}
+
+async fn extend_no_transmission_proof(
+    conn: &mut PgConnection,
+    input_id: Uuid,
+    attempt: i32,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "update inputs set quota_wake_no_transmit_through=$2
+          where id=$1 and quota_wake_no_transmit_through<$2",
+    )
+    .bind(input_id)
+    .bind(attempt)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Только локальный отказ outbox до захвата. Вызывающий держит очередь и команду.
+/// Ввод возвращается в held, следующая выдача получает новый номер попытки.
+pub(crate) async fn apply_local_quota_block_in_tx(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+    command_id: Uuid,
+    attempt: i32,
+    reason: &str,
+    hold: Option<HoldReason>,
+) -> Result<(), sqlx::Error> {
+    // До применения отказа проверяем старый слот, отсутствие передачи и
+    // непрерывность доказательства. Состояние held само по себе этого не доказывает.
+    let wake_input: Option<Uuid> = sqlx::query_scalar(
+        "select i.id from commands c join inputs i on i.command_id=c.id
+           join conversations conv on conv.id=c.conversation_id
+           join queue_state q on q.conversation_id=conv.id
+           join executions e on e.id=c.execution_id and e.generation=c.execution_generation
+                            and e.conversation_id=conv.id
+          where c.id=$1 and c.dispatch_attempt=$2 and c.dispatch_attempt>0
+            and c.conversation_id=$3 and c.machine_id=conv.machine_id
+            and c.kind='deliver_input' and c.delivery_state='pending'
+            and c.payload->>'input_id'=i.id::text and c.payload->>'conversation_id'=conv.id::text
+            and i.owner_id=conv.owner_id and i.conversation_id=conv.id
+            and i.state='dispatched' and i.quota_wake_job_id is not null
+            and i.quota_wake_revoked_at is null
+            and q.run_slot='dispatching' and q.run_slot_input_id=i.id and q.run_slot_attempt=$2
+            and c.dispatch_claimed_at is null and c.last_status is null and c.last_status_rank=0
+            and c.stored_at is null and c.machine_stored_at_ms is null
+            and c.completed_at is null and c.result is null
+            and i.transmitted_machine_ms is null and i.agent_confirmed_machine_ms is null
+            and i.agent_confirmed_at is null
+            and greatest(i.quota_wake_no_transmit_through,c.proven_unsent_through)
+                >= c.dispatch_attempt-1
+            and not exists (
+                select 1 from commands s where s.target_command_id=c.id
+                 and (s.kind in ('steer_input','go_steer','go_native_steer')
+                      or (s.kind in ('withdraw_input','cancel_input')
+                           and s.payload->>'target_dispatch_attempt'=$2::text
+                           and (s.dispatch_claimed_at is not null or s.result ? 'refused'))))",
+    )
+    .bind(command_id)
+    .bind(attempt)
+    .bind(conversation_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let outcome = apply_input_receipt_in_tx(
+        conn,
+        command_id,
+        attempt,
+        InputReceipt::DispatchBlocked {
+            reason: reason.to_owned(),
+            hold,
+        },
+        Uuid::now_v7(),
+    )
+    .await?;
+    if let ApplyOutcome::Applied { input_state } = outcome {
+        crate::quota_store::record_proven_unsent_attempt_in_tx(conn, command_id, attempt).await?;
+        if input_state == InputState::Queued
+            && let Some(input_id) = wake_input
+        {
+            extend_no_transmission_proof(conn, input_id, attempt).await?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) struct DeferredSteer {

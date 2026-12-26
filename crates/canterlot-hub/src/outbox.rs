@@ -1718,25 +1718,9 @@ async fn claim_for_send_inner(
                         }
                     }
                     crate::crunch::ClaimQuotaDecision::Blocked { reason, hold } => {
-                        let outcome = apply_input_receipt_in_tx(
-                            &mut *conn,
-                            id,
-                            attempt,
-                            InputReceipt::DispatchBlocked {
-                                reason: reason.to_owned(),
-                                hold,
-                            },
-                            Uuid::now_v7(),
-                        )
-                        .await?;
-                        if matches!(outcome, ApplyOutcome::Applied { .. }) {
-                            crate::quota_store::record_proven_unsent_attempt_in_tx(
-                                &mut *conn,
-                                id,
-                                attempt,
-                            )
-                            .await?;
-                        }
+                        crate::delivery::control::wake::apply_local_quota_block_in_tx(
+                            conn, conversation_id, id, attempt, reason, hold,
+                        ).await?;
                         return Ok(None);
                     }
                 }
