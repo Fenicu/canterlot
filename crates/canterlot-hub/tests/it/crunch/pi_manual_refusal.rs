@@ -3,11 +3,16 @@
 use super::*;
 use canterlot_hub::{
     ingest::{IngestOutcome, JournalKind},
+    limit_sources::{
+        self, LimitSourceAction, LimitSourceKeyView, LimitSourcesPreviewBody, LimitSourcesPutBody,
+        ProviderGroupView,
+    },
     model::ExecutionState,
     outbox,
 };
 use canterlot_proto::worker::v1::{
-    JournalOpened, JournalRecord, JournalRecords, RecordBody, RunEnd, RunFinished,
+    JournalOpened, JournalRecord, JournalRecords, LimitDataConfidence, LimitsReport, RecordBody,
+    RunEnd, RunFinished,
 };
 
 const KIMI: &str = "kimi-coding/k3";
@@ -163,6 +168,18 @@ impl Pi {
     }
 
     async fn refuse(&self, command: Uuid, attempt: i32, window: Window, now: DateTime<Utc>) {
+        let batch = self.refusal_batch(command, attempt, window, now, 1000);
+        self.ingest_refusal(&batch).await;
+    }
+
+    fn refusal_batch(
+        &self,
+        command: Uuid,
+        attempt: i32,
+        window: Window,
+        now: DateTime<Utc>,
+        duration_ms: u64,
+    ) -> JournalRecords {
         let execution_id = self.execution.execution_id.to_string();
         let ms = now.timestamp_millis();
         let records = [
@@ -189,30 +206,34 @@ impl Pi {
             Body::RunFinished(RunFinished {
                 execution_id,
                 input_command_id: command.to_string(),
-                machine_time_ms: (ms + 1000) as u64,
-                duration_ms: 1000,
+                machine_time_ms: ms as u64 + duration_ms,
+                duration_ms,
                 end: RunEnd::Failed as i32,
                 error_category: "rate_limit".into(),
                 ..Default::default()
             }),
         ];
+        JournalRecords {
+            journal_id: Uuid::now_v7().to_string(),
+            records: records
+                .into_iter()
+                .zip(1..)
+                .map(|(body, seq)| JournalRecord {
+                    seq,
+                    body: Some(RecordBody { body: Some(body) }),
+                })
+                .collect(),
+        }
+    }
+
+    async fn ingest_refusal(&self, batch: &JournalRecords) {
         let result = Ingest::new(self.pool.clone())
             .with_limits(self.config.clone())
             .apply_batch(
                 self.seed.machine_id,
                 &self.seed.credential_digest(),
                 JournalKind::Sj,
-                &JournalRecords {
-                    journal_id: Uuid::now_v7().to_string(),
-                    records: records
-                        .into_iter()
-                        .zip(1..)
-                        .map(|(body, seq)| JournalRecord {
-                            seq,
-                            body: Some(RecordBody { body: Some(body) }),
-                        })
-                        .collect(),
-                },
+                batch,
             )
             .await
             .unwrap();
@@ -251,6 +272,98 @@ impl Pi {
             },
             at,
             &self.config,
+            Uuid::now_v7(),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    async fn report_kimi(
+        &self,
+        window: Window,
+        used: u32,
+        reset: DateTime<Utc>,
+        at: DateTime<Utc>,
+    ) -> (DateTime<Utc>, DateTime<Utc>) {
+        canterlot_hub::grpc::Ingest::limits_report(
+            &Ingest::new(self.pool.clone()).with_limits(self.config.clone()),
+            self.seed.machine_id,
+            LimitsReport {
+                observations: vec![LimitObservation {
+                    provider: "kimi".into(),
+                    window: proto_window(window),
+                    used_permille: used,
+                    resets_at_ms: reset.timestamp_millis() as u64,
+                    observed_machine_ms: at.timestamp_millis() as u64,
+                    data_confidence: LimitDataConfidence::Exact.into(),
+                    account: "owner".into(),
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        sqlx::query_as(
+            "select observed_at,received_at from limit_snapshots
+              where provider='kimi' and account='owner' and window_kind=$1 and resets_at=$2
+                and source='poll' order by id desc limit 1",
+        )
+        .bind(window.as_str())
+        .bind(reset)
+        .fetch_one(&self.pool)
+        .await
+        .unwrap()
+    }
+
+    async fn assignment_time(&self, command: Uuid) -> DateTime<Utc> {
+        sqlx::query_scalar("select created_at from quota_dispatch_assignments where command_id=$1")
+            .bind(command)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn bind_kimi(&self, prefix: &str, now: DateTime<Utc>) {
+        let owner = self.seed.owner_id;
+        let key = LimitSourceKeyView {
+            machine_id: self.seed.machine_id,
+            harness: "pi".into(),
+            group: ProviderGroupView::Prefix {
+                prefix: prefix.into(),
+            },
+        };
+        let action = LimitSourceAction::Pair {
+            subscription: "kimi".into(),
+            account: "owner".into(),
+        };
+        let revision = limit_sources::view(&self.pool, owner)
+            .await
+            .unwrap()
+            .revision;
+        let preview = limit_sources::preview(
+            &self.pool,
+            owner,
+            &LimitSourcesPreviewBody {
+                revision,
+                key: key.clone(),
+                action: action.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(preview.changed);
+        let mut tx = self.pool.begin().await.unwrap();
+        limit_sources::apply_in_tx(
+            &mut tx,
+            owner,
+            &LimitSourcesPutBody {
+                revision,
+                preview_id: preview.preview_id,
+                key,
+                action,
+            },
+            now,
             Uuid::now_v7(),
         )
         .await
@@ -681,4 +794,120 @@ async fn pending_weekly_wake_cannot_resume_after_manual_refusal() {
             .unwrap();
     assert_eq!(terminal.0, "cancelled");
     assert_eq!(terminal.1["reason"], "stale_epoch");
+}
+
+async fn delayed_kimi_refusal(pool: PgPool, crunch: bool) {
+    let pi = Pi::new(pool, KIMI, crunch).await;
+    let now = start();
+    let input = pi.submit("first", now).await;
+    let (command, attempt) = pi.claim(pi.dispatch().await, input).await;
+    let dispatch = pi.assignment_time(command).await;
+    // Отказ уже находится в очереди SJ. До передачи пакета опрос идёт по другому каналу.
+    let refusal = pi.refusal_batch(command, attempt, Window::FiveHour, dispatch, 0);
+    let reset = now + secs(7200);
+    let (observed, received) = pi.report_kimi(Window::FiveHour, 990, reset, start()).await;
+    assert!(
+        dispatch < observed && dispatch < received,
+        "{dispatch} / {observed} / {received}"
+    );
+    pi.ingest_refusal(&refusal).await;
+    let refused = pi.state().await;
+    let arm = pi.arm(reset - secs(60)).await;
+    let due = reset + secs(40);
+    pi.observe(
+        "kimi",
+        Window::FiveHour,
+        120,
+        due + secs(18000),
+        due - secs(5),
+    )
+    .await;
+    let tick = pi.tick(due).await;
+    let final_state = pi.state().await;
+    assert!(
+        refused.manual_only()
+            && matches!(arm, Err(crunch::CrunchError::InvalidState))
+            && final_state.manual_only(),
+        "control poll overtook the refused SJ; dispatch={dispatch}; reading={observed}/{received};          crunch={crunch}; refusal={refused:?}; arm={arm:?}; tick={tick:?}; final={final_state:?}"
+    );
+    let queued = pi.submit("next", due).await;
+    assert!(matches!(pi.dispatch().await, DispatchOutcome::Blocked(_)));
+    pi.continue_and_claim(queued).await;
+}
+
+#[tokio::test]
+async fn delayed_kimi_refusal_cannot_arm_automatic_wake() {
+    delayed_kimi_refusal(canterlot_hub::testkit::db().await, true).await;
+}
+
+#[tokio::test]
+async fn delayed_kimi_refusal_cannot_arm_one_shot() {
+    delayed_kimi_refusal(canterlot_hub::testkit::db().await, false).await;
+}
+
+async fn kimi_timing_before_dispatch(pool: PgPool, explicit: bool) {
+    let pi = Pi::new(pool, KIMI, true).await;
+    let now = start();
+    if explicit {
+        pi.bind_kimi("kimi-coding", now).await;
+    }
+    let reset = now + secs(7200);
+    let (observed, received) = pi.report_kimi(Window::FiveHour, 990, reset, now).await;
+    let input = pi.submit("first", now).await;
+    let (command, attempt) = pi.claim(pi.dispatch().await, input).await;
+    let dispatch = pi.assignment_time(command).await;
+    assert!(
+        observed <= received && received < dispatch,
+        "{observed} / {received} / {dispatch}"
+    );
+    pi.refuse(command, attempt, Window::FiveHour, dispatch)
+        .await;
+    let refused = pi.state().await;
+    assert!(
+        refused.resume
+            && matches!(refused.pending_wakes.as_slice(), [job] if job.run_at == reset + secs(20)),
+        "prior native Kimi report must authorize wake; explicit={explicit};          reading={observed}/{received}; dispatch={dispatch}; refusal={refused:?}"
+    );
+    let due = reset + secs(40);
+    pi.observe(
+        "kimi",
+        Window::FiveHour,
+        120,
+        due + secs(18000),
+        due - secs(5),
+    )
+    .await;
+    let tick = pi.tick(due).await;
+    assert_eq!(tick.fired, 1, "{tick:?}");
+    assert_eq!(
+        wake_texts(&pi.pool, pi.id()).await,
+        vec![pi.config.default_resume_text]
+    );
+}
+
+#[tokio::test]
+async fn prior_auto_native_kimi_report_authorizes_timed_wake() {
+    kimi_timing_before_dispatch(canterlot_hub::testkit::db().await, false).await;
+}
+
+#[tokio::test]
+async fn prior_explicit_native_kimi_report_authorizes_timed_wake() {
+    kimi_timing_before_dispatch(canterlot_hub::testkit::db().await, true).await;
+}
+
+#[tokio::test]
+async fn unrelated_explicit_kimi_mapping_does_not_authorize_timing() {
+    let pi = Pi::new(canterlot_hub::testkit::db().await, GO, true).await;
+    let now = start();
+    pi.bind_kimi("opencode-go", now).await;
+    let reset = now + secs(7200);
+    let (_, received) = pi.report_kimi(Window::FiveHour, 990, reset, now).await;
+    let input = pi.submit("first", now).await;
+    let (command, attempt) = pi.claim(pi.dispatch().await, input).await;
+    let dispatch = pi.assignment_time(command).await;
+    assert!(received < dispatch);
+    pi.refuse(command, attempt, Window::FiveHour, dispatch)
+        .await;
+    let state = pi.state().await;
+    assert!(state.manual_only(), "{state:?}");
 }
