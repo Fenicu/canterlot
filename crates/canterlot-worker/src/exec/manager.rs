@@ -10329,6 +10329,12 @@ mod tests {
     async fn g2_425_interrupted_initial_route_clears_phantom_start() {
         for (superseded, stop_queued) in [(false, false), (true, false), (true, true)] {
             let (root, thread, manager, _relay) = catalog_environment().await;
+            manager.configure_adapters(
+                None,
+                None,
+                Some(crate::config::OpenCodeConfig::default()),
+                None,
+            );
             let execution = Uuid::now_v7();
             let mut first = native_route_command(&Uuid::now_v7().to_string(), execution, 1);
             configure_watch_native_start(root.path(), &manager, &mut first);
@@ -10344,6 +10350,14 @@ mod tests {
             let start = operation.start.unwrap();
             let generation = binding.restore_generation.parse().unwrap();
             let conversation = start.conversation_id.parse().unwrap();
+            let roots = [root.path().to_path_buf()];
+            if let Err(reason) =
+                validate_with_roots(&manager.shared, &first, &start, conversation, &roots)
+                    .await
+                    .unwrap()
+            {
+                panic!("initial Start fixture failed validation: {reason}");
+            }
             let admission = thread
                 .client()
                 .call(move |slot| {
@@ -10509,10 +10523,9 @@ mod tests {
                 Some(reissue)
             );
             assert!(reopened.ownership().get(execution).is_none());
-            assert!(
-                validation.is_ok(),
-                "interrupted Start left a phantom generation"
-            );
+            if let Err(reason) = validation {
+                panic!("interrupted Start failed reissue validation: {reason}");
+            }
         }
     }
 
@@ -10664,6 +10677,159 @@ mod tests {
                 .terminal,
             "matching Stop left unowned Start pending"
         );
+    }
+
+    #[tokio::test]
+    async fn g2_452_released_start_recovers_missing_cancellation_fact() {
+        exercise_interrupted_native_cancellation(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn g2_452_terminal_stop_recovers_superseding_start() {
+        exercise_interrupted_native_cancellation(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn g2_452_acknowledged_cancellation_recovers_without_duplicate() {
+        exercise_interrupted_native_cancellation(true, true).await;
+        exercise_interrupted_native_cancellation(false, true).await;
+    }
+
+    async fn exercise_interrupted_native_cancellation(owned: bool, fact_acked: bool) {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("store");
+        let execution = Uuid::now_v7();
+        let mut start = native_route_command(&Uuid::now_v7().to_string(), execution, 1);
+        let stop = Command {
+            command_id: Uuid::now_v7().to_string(),
+            kind: Some(Kind::StopExecution(Default::default())),
+            ..start.clone()
+        };
+        let stale_stop = Command {
+            command_id: Uuid::now_v7().to_string(),
+            execution_generation: 2,
+            ..stop.clone()
+        };
+        let before = {
+            let mut store = WorkerStore::open(&data).unwrap();
+            let binding = crate::go_execution::native_command_binding(&start)
+                .unwrap()
+                .clone();
+            store
+                .set_restore_generation(binding.restore_generation.parse().unwrap())
+                .unwrap();
+            let admission = store
+                .activate_native_go_local_opt_in(
+                    crate::store::NativeGoLocalOptInAuthorized::for_test(),
+                )
+                .unwrap()
+                .admission()
+                .unwrap();
+            assert!(matches!(
+                store
+                    .accept_native_command_authorized(&start, admission, false)
+                    .unwrap(),
+                crate::store::Accept::Stored { .. }
+            ));
+            if owned {
+                let Some(Kind::GoNativeStart(operation)) = &start.kind else {
+                    unreachable!()
+                };
+                let mut owner = Ownership {
+                    execution_id: start.execution_id.clone(),
+                    generation: start.execution_generation,
+                    conversation_id: operation.start.as_ref().unwrap().conversation_id.clone(),
+                    phase: OwnershipPhase::Spawning as i32,
+                    go_native_binding: Some(binding),
+                    ..Default::default()
+                };
+                assert!(
+                    store
+                        .reserve_native_start_preparation(&start, admission)
+                        .unwrap()
+                );
+                store
+                    .append_native_ownership_authorized(owner.clone(), admission)
+                    .unwrap();
+                owner.phase = OwnershipPhase::Released as i32;
+                owner.released_reason = "start_cancelled".into();
+                store.update_ownership(owner).unwrap();
+            } else {
+                start.dispatch_attempt += 1;
+                assert!(matches!(
+                    store
+                        .accept_native_command_authorized(&start, admission, false)
+                        .unwrap(),
+                    crate::store::Accept::Redelivered { .. }
+                ));
+            }
+            assert!(matches!(
+                store.accept_command(&stop).unwrap(),
+                crate::store::Accept::Stored { .. }
+            ));
+            assert!(matches!(
+                store.accept_command(&stale_stop).unwrap(),
+                crate::store::Accept::Stored { .. }
+            ));
+            if !owned || fact_acked {
+                store
+                    .append_cj_fact(Body::ExecutionState(ExecutionState {
+                        execution_id: execution.to_string(),
+                        generation: 1,
+                        state: "stopped".into(),
+                        outcome: "start_cancelled".into(),
+                        ..Default::default()
+                    }))
+                    .unwrap();
+            }
+            if !owned {
+                // Старый актор погасил Stop между попытками погасить первую и вторую выдачи.
+                store.mark_terminal(&start.command_id, 1).unwrap();
+                store.mark_terminal(&stop.command_id, 1).unwrap();
+            }
+            let before = store.cj_last_seq();
+            if fact_acked {
+                store.on_cj_ack(before).unwrap();
+            }
+            before
+        };
+        for _ in 0..2 {
+            let thread = StoreThread::new(WorkerStore::open(&data).unwrap());
+            let (relay, _rx) = mpsc::channel(1);
+            let manager = ExecutionManager::new_with_runtime_dir(
+                ExecutionConfig::default(),
+                thread.client(),
+                relay,
+                Some(root.path().join("runtime")),
+            );
+            assert!(manager.startup_verify().await.unwrap().is_empty());
+            manager.shutdown().await;
+            thread.close().await.unwrap();
+            let store = WorkerStore::open(&data).unwrap();
+            assert!(
+                store.native_start_cancelled(execution, 1),
+                "released Start lost its cancellation fact"
+            );
+            let current = store.command_state(&start.command_id).unwrap().unwrap();
+            assert_eq!(current.attempt, start.dispatch_attempt);
+            assert!(
+                current.terminal,
+                "superseding Start was left pending after Stop"
+            );
+            assert!(
+                store
+                    .command_state(&stop.command_id)
+                    .unwrap()
+                    .unwrap()
+                    .terminal
+            );
+            assert!(!store.native_start_cancelled(execution, 2));
+            assert_eq!(
+                store.cj_last_seq(),
+                before + u64::from(owned && !fact_acked)
+            );
+            assert!(!data.join("executions").join(execution.to_string()).exists());
+        }
     }
 
     #[tokio::test]
