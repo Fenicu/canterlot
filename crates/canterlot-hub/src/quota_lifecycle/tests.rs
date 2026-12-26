@@ -1071,6 +1071,7 @@ async fn turns_count_distinct_across_harnesses_and_selector_facts_shape_auto_vs_
             awaiting_reflection_paid: facts.workload.awaiting_reflection_paid,
             free: facts.workload.free,
         },
+        historical_paid: 0,
     };
     let input = |intent| go_selection::SelectionInput {
         candidate: go_selection::CandidateIdentity {
@@ -1583,6 +1584,7 @@ fn auto_selection_outcome(
             awaiting_reflection_paid: facts.workload.awaiting_reflection_paid,
             free: facts.workload.free,
         },
+        historical_paid: 0,
     };
     go_selection::select(&go_selection::SelectionInput {
         candidate: go_selection::CandidateIdentity {

@@ -437,10 +437,6 @@ async fn publish_snapshot(
     weekly: u32,
     monthly: u32,
 ) -> TestResult {
-    let connection = AuthenticatedConnection {
-        machine_id: machine,
-        connection_id: CONNECTION,
-    };
     {
         let mut tx = crate::db::begin(pool).await?;
         go_usage::set_poll_source_in_tx(
@@ -458,13 +454,33 @@ async fn publish_snapshot(
         tx.commit().await?;
     }
     let started = start_poll_committed(pool, owner, machine, account).await?;
+    publish_started_snapshot(
+        pool,
+        owner,
+        &started,
+        [five, weekly, monthly],
+        at(2),
+        at(6),
+        at(300),
+    )
+    .await
+}
+
+async fn publish_started_snapshot(
+    pool: &PgPool,
+    owner: Uuid,
+    started: &go_usage::StartedPoll,
+    [five, weekly, monthly]: [u32; 3],
+    fetched: DateTime<Utc>,
+    received: DateTime<Utc>,
+    next_due: DateTime<Utc>,
+) -> TestResult {
     let window = |percent: u32, reset: DateTime<Utc>| GoUsagePollWindow {
         status: GoUsageWindowStatus::Ok as i32,
         percent: Some(percent),
         resets_at_seconds: u64::try_from(reset.timestamp()).expect("positive reset"),
         resets_at_nanos: reset.timestamp_subsec_nanos(),
     };
-    let fetched = at(2);
     let reply = GoUsagePollResult {
         account: started.request.account.clone(),
         profile_id: started.request.profile_id.to_string(),
@@ -485,10 +501,13 @@ async fn publish_snapshot(
         &mut tx,
         PollReplyTrust {
             owner_id: owner,
-            connection,
-            restore_generation: RESTORE,
-            hub_received_at: at(6),
-            next_due_at: at(300),
+            connection: AuthenticatedConnection {
+                machine_id: started.source_machine_id,
+                connection_id: started.request.connection_id,
+            },
+            restore_generation: started.request.restore_generation,
+            hub_received_at: received,
+            next_due_at: next_due,
         },
         &reply,
     )
@@ -541,11 +560,10 @@ async fn fail_poll(
     Ok(())
 }
 
-async fn setup(
+async fn setup_declared(
     accounts: &[&'static str],
     harnesses: &[&'static str],
     models: &[&'static str],
-    usage: &[(&str, u32, u32, u32)],
 ) -> Result<Env, Box<dyn std::error::Error + Send + Sync>> {
     let pool = testkit::db().await;
     let seed = testkit::seed(&pool).await;
@@ -630,8 +648,18 @@ async fn setup(
         models,
     )
     .await?;
+    Ok(Env { pool, seed })
+}
+
+async fn setup(
+    accounts: &[&'static str],
+    harnesses: &[&'static str],
+    models: &[&'static str],
+    usage: &[(&str, u32, u32, u32)],
+) -> Result<Env, Box<dyn std::error::Error + Send + Sync>> {
+    let env = setup_declared(accounts, harnesses, models).await?;
     for account in accounts {
-        mark_named(&pool, seed.owner_id, seed.machine_id, account).await?;
+        mark_named(&env.pool, env.owner(), env.machine(), account).await?;
     }
     for account in accounts {
         let (five, weekly, monthly) = usage
@@ -640,9 +668,9 @@ async fn setup(
             .map(|(_, five, weekly, monthly)| (*five, *weekly, *monthly))
             .unwrap_or((20, 20, 20));
         publish_snapshot(
-            &pool,
-            seed.owner_id,
-            seed.machine_id,
+            &env.pool,
+            env.owner(),
+            env.machine(),
             account,
             five,
             weekly,
@@ -650,7 +678,6 @@ async fn setup(
         )
         .await?;
     }
-    let env = Env { pool, seed };
     env.set_policy(vec![candidate("opencode", MODEL_PAID)])
         .await?;
     Ok(env)
@@ -1428,15 +1455,128 @@ async fn run_five_placements(
         .map_err(Into::into)
 }
 
-#[tokio::test]
-async fn concurrent_auto_placements_40_38_give_3_to_2() -> TestResult {
-    let env = setup(
-        &[ACC_A, ACC_B],
-        &["opencode"],
-        &[MODEL_PAID],
-        &[(ACC_A, 60, 60, 60), (ACC_B, 62, 62, 62)],
+async fn poll_independence_fixture(env: &Env, account: &str, usage: u32) -> TestResult {
+    let mut tx = crate::db::begin(&env.pool).await?;
+    let now: DateTime<Utc> = sqlx::query_scalar("select clock_timestamp()")
+        .fetch_one(&mut *tx)
+        .await?;
+    go_usage::request_poll_in_tx(&mut tx, env.owner(), account, now).await?;
+    let start = go_usage::start_poll_in_tx(
+        &mut tx,
+        &PollStartRequest {
+            owner_id: env.owner(),
+            account: account.into(),
+            connection: AuthenticatedConnection {
+                machine_id: env.machine(),
+                connection_id: CONNECTION,
+            },
+            restore_generation: RESTORE,
+            reply_deadline: now + ChronoDuration::seconds(30),
+        },
+        now,
     )
     .await?;
+    let PollStart::Started(started) = start else {
+        panic!("expected poll for {account}: {start:?}");
+    };
+    tx.commit().await?;
+    let fetched = sqlx::query_scalar("select clock_timestamp()")
+        .fetch_one(&env.pool)
+        .await?;
+    publish_started_snapshot(
+        &env.pool,
+        env.owner(),
+        &started,
+        [usage; 3],
+        fetched,
+        fetched,
+        fetched,
+    )
+    .await
+}
+
+async fn confirmed_balancing_pair(
+    b_usage: u32,
+) -> Result<Env, Box<dyn std::error::Error + Send + Sync>> {
+    use crate::go_sources::{
+        self, GoConversionConfirmBody, GoConversionKind, GoConversionPreviewBody,
+    };
+
+    let env = setup_declared(&[ACC_A, ACC_B], &["opencode"], &[MODEL_PAID]).await?;
+    let mut tx = crate::db::begin(&env.pool).await?;
+    let now = sqlx::query_scalar("select clock_timestamp()")
+        .fetch_one(&mut *tx)
+        .await?;
+    go_usage::reconcile_declared_sources_in_tx(&mut tx, env.owner(), env.machine(), &[], now)
+        .await?;
+    tx.commit().await?;
+
+    // Оба подтверждения должны предшествовать первому назначению хода.
+    let limits = LimitsConfig::default();
+    for (account, usage) in [(ACC_A, 60), (ACC_B, b_usage)] {
+        poll_independence_fixture(&env, account, usage).await?;
+        let preview = go_sources::preview_conversion(
+            &env.pool,
+            env.owner(),
+            &GoConversionPreviewBody {
+                kind: GoConversionKind::Fresh,
+                account: account.into(),
+                polling_machine_id: env.machine(),
+                legacy_scopes: vec![],
+            },
+            Utc::now(),
+            &limits,
+        )
+        .await?;
+        assert!(preview.blockers.is_empty(), "{:?}", preview.blockers);
+        let mut tx = crate::db::begin(&env.pool).await?;
+        go_sources::confirm_conversion_in_tx(
+            &mut tx,
+            env.owner(),
+            &GoConversionConfirmBody {
+                preview_id: preview.preview_id,
+                confirmation_id: preview.confirmation_id,
+                kind: preview.kind,
+                account: preview.account,
+                expected: preview.expected,
+            },
+            Utc::now(),
+            &limits,
+        )
+        .await?;
+        tx.commit().await?;
+        poll_independence_fixture(&env, account, usage).await?;
+    }
+    let separated: bool = sqlx::query_scalar(
+        "select exists(
+           select 1 from go_confirmed_source_edges e
+           join go_confirmed_source_pins a on a.id=e.earlier_pin
+           join go_confirmed_source_pins b on b.id=e.later_pin
+           where e.owner_id=$1 and e.restore_generation=$2
+             and a.account=$3 and a.profile_id=$4
+             and b.account=$5 and b.profile_id=$6
+         )",
+    )
+    .bind(env.owner())
+    .bind(RESTORE)
+    .bind(ACC_A)
+    .bind(profile_for(ACC_A))
+    .bind(ACC_B)
+    .bind(profile_for(ACC_B))
+    .fetch_one(&env.pool)
+    .await?;
+    assert!(
+        separated,
+        "owner confirmation did not record source independence"
+    );
+    env.set_policy(vec![candidate("opencode", MODEL_PAID)])
+        .await?;
+    Ok(env)
+}
+
+#[tokio::test]
+async fn concurrent_auto_placements_40_38_give_3_to_2() -> TestResult {
+    let env = confirmed_balancing_pair(62).await?;
     let results = run_five_placements(&env).await?;
     assert!(results.iter().all(|result| result.is_ok()), "{results:?}");
     let counts = count_accounts(&results).await;
@@ -1449,19 +1589,71 @@ async fn concurrent_auto_placements_40_38_give_3_to_2() -> TestResult {
 
 #[tokio::test]
 async fn concurrent_auto_placements_40_34_give_3_to_2() -> TestResult {
-    let env = setup(
-        &[ACC_A, ACC_B],
-        &["opencode"],
-        &[MODEL_PAID],
-        &[(ACC_A, 60, 60, 60), (ACC_B, 66, 66, 66)],
-    )
-    .await?;
+    let env = confirmed_balancing_pair(66).await?;
     let results = run_five_placements(&env).await?;
     assert!(results.iter().all(|result| result.is_ok()), "{results:?}");
     let counts = count_accounts(&results).await;
     assert_eq!(counts.get(ACC_A).copied().unwrap_or(0), 3, "{counts:?}");
     assert_eq!(counts.get(ACC_B).copied().unwrap_or(0), 2, "{counts:?}");
     Ok(())
+}
+
+async fn assert_balancing_without_independence(b_usage: u32, b_margin: f64) -> TestResult {
+    let env = setup(
+        &[ACC_A, ACC_B],
+        &["opencode"],
+        &[MODEL_PAID],
+        &[(ACC_A, 60, 60, 60), (ACC_B, b_usage, b_usage, b_usage)],
+    )
+    .await?;
+    let results = run_five_placements(&env).await?;
+    assert!(results.iter().all(|result| result.is_ok()), "{results:?}");
+    let counts = count_accounts(&results).await;
+    assert_eq!(counts.get(ACC_A), Some(&5));
+    assert_eq!(counts.get(ACC_B), None);
+    let mut observed = Vec::new();
+    for placed in results.into_iter().flatten() {
+        let candidate = placed
+            .candidates
+            .iter()
+            .find(|trace| trace.model == MODEL_PAID)
+            .expect("paid route");
+        let a = candidate
+            .accounts
+            .iter()
+            .find(|trace| trace.account == ACC_A)
+            .and_then(|trace| trace.score.as_ref())
+            .expect("A score");
+        let b = candidate
+            .accounts
+            .iter()
+            .find(|trace| trace.account == ACC_B)
+            .and_then(|trace| trace.score.as_ref())
+            .expect("B score");
+        assert_eq!((a.margin, b.margin, a.k, b.k), (40.0, b_margin, 5, 5));
+        assert_eq!((a.historical_paid, b.active_paid), (0, 0));
+        assert_eq!(b.historical_paid, a.active_paid);
+        observed.push((a.active_paid, a.score, b.score));
+    }
+    observed.sort_by_key(|(active, _, _)| *active);
+    let expected = (0_u32..5)
+        .map(|already_assigned| {
+            let cost = f64::from(5 * (already_assigned + 1));
+            (u64::from(already_assigned), 40.0 - cost, b_margin - cost)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(observed, expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_auto_placements_40_38_without_independence_give_5_to_0() -> TestResult {
+    assert_balancing_without_independence(62, 38.0).await
+}
+
+#[tokio::test]
+async fn concurrent_auto_placements_40_34_without_independence_give_5_to_0() -> TestResult {
+    assert_balancing_without_independence(66, 34.0).await
 }
 
 #[tokio::test]

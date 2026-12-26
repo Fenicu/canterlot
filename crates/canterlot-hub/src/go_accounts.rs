@@ -896,6 +896,7 @@ async fn build_named_selections_in_tx(
                         limit: parallel_limit,
                     },
                     workload: Workload::default(),
+                    historical_paid: 0,
                 };
                 options.push(NamedAccountOption {
                     input,
@@ -981,7 +982,7 @@ async fn build_named_selections_in_tx(
                     continue;
                 }
             };
-            let facts = match quota_lifecycle::load_selector_account_facts_in_tx(
+            let facts = match quota_lifecycle::load_named_selector_facts_in_tx(
                 &mut *conn,
                 &SelectorFactsRequest {
                     owner_id,
@@ -996,6 +997,7 @@ async fn build_named_selections_in_tx(
                     turn_cost,
                     now: observed_at,
                 },
+                matches!(intent, AccountIntent::Auto),
             )
             .await
             {
@@ -1076,6 +1078,7 @@ async fn build_named_selections_in_tx(
                     awaiting_reflection_paid: workload.awaiting_reflection_paid,
                     free: workload.free,
                 },
+                historical_paid: facts.historical_paid,
             };
             options.push(NamedAccountOption {
                 input,
@@ -1173,6 +1176,7 @@ fn unavailable_account_input(spec: UnavailableAccount<'_>) -> AccountInput {
             limit: parallel_limit,
         },
         workload: Workload::default(),
+        historical_paid: 0,
     }
 }
 
@@ -1808,6 +1812,7 @@ pub fn preview_json(preview: &GoRoutePreview) -> Value {
                             "k": score.k,
                             "active_paid": score.active_paid,
                             "awaiting_reflection_paid": score.awaiting_reflection_paid,
+                            "historical_paid": score.historical_paid,
                             "unobserved": score.unobserved,
                             "score": score.score,
                         })),
