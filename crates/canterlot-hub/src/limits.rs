@@ -1485,7 +1485,7 @@ async fn pause_legacy_pi_refusal_in_tx(
     let account = canterlot_proto::limits::OWNER_ACCOUNT;
     // Отказ останавливает один разговор. У общего эпизода нет доказанного срока
     // для этого хода, а создавать бессрочный запрет для всей пары нельзя.
-    crate::quota_lifecycle::record_manual_pi_pause_in_tx(
+    let marker_inserted = crate::quota_lifecycle::record_manual_pi_pause_in_tx(
         &mut *conn,
         run.conversation_id,
         account,
@@ -1506,6 +1506,10 @@ async fn pause_legacy_pi_refusal_in_tx(
         let slot = queue.slot()?;
         queue
             .save(conn, &slot, Some(run.execution_id), correlation_id)
+            .await?;
+    } else if marker_inserted {
+        queue
+            .publish_marker_change(conn, run.execution_id, correlation_id)
             .await?;
     }
     crate::crunch::clear_resume_in_tx(&mut *conn, run.conversation_id, None, correlation_id)
@@ -1688,7 +1692,7 @@ async fn apply_pair_limit_reached_in_tx(
             return Ok(LimitReachedEffect::Paused);
         }
     }
-    if manual_pause && let Some(model) = model {
+    let marker_inserted = if manual_pause && let Some(model) = model {
         crate::quota_lifecycle::record_manual_pi_pause_in_tx(
             &mut *conn,
             run.conversation_id,
@@ -1696,8 +1700,10 @@ async fn apply_pair_limit_reached_in_tx(
             window,
             model,
         )
-        .await?;
-    }
+        .await?
+    } else {
+        false
+    };
     let existing = queue.pause_reasons.0.iter_mut().find(|reason| {
         matches!(reason, PauseReason::LimitReached { provider, account: stored_account, window: stored, model: stored_model, unmetered, .. }
             if provider.as_deref() == Some(pair.subscription.as_str()) && stored_account == &pair.account && stored.as_deref() == Some(window.as_str())
@@ -1714,6 +1720,11 @@ async fn apply_pair_limit_reached_in_tx(
     if let Some(existing) = existing {
         // Отказ без срока заменяет прежнюю паузу с тем же основанием.
         if !manual_pause || *existing == pause {
+            if marker_inserted {
+                queue
+                    .publish_marker_change(conn, run.execution_id, correlation_id)
+                    .await?;
+            }
             return Ok(LimitReachedEffect::Paused);
         }
         *existing = pause;

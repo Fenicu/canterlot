@@ -33,7 +33,7 @@ use crate::{
     },
     events::{self, NewEvent, Scope},
     executions::{self, ExecutionError},
-    model::{ExecutionState, HoldReason, InputState, PauseReason, RunSlot},
+    model::{ExecutionState, HoldReason, InputState},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6101,14 +6101,6 @@ fn strip_nul(value: &mut Value) {
     }
 }
 
-type QueueRowTuple = (
-    sqlx::types::Json<Vec<PauseReason>>,
-    sqlx::types::Json<Vec<HoldReason>>,
-    String,
-    Option<Uuid>,
-    Option<i32>,
-);
-
 async fn apply_request_opened(
     conn: &mut PgConnection,
     run: &ExecutionRef,
@@ -6201,50 +6193,38 @@ async fn apply_request_opened(
         .await?;
     }
 
-    let queue_row: Option<QueueRowTuple> = sqlx::query_as(
-        "select pause_reasons, hold_reasons, run_slot, run_slot_input_id, run_slot_attempt
-         from queue_state where conversation_id = $1 for update",
-    )
-    .bind(run.conversation_id)
-    .fetch_optional(&mut *conn)
-    .await?;
+    let queue_row: Option<crate::delivery::LockedQueue> =
+        sqlx::query_as("select * from queue_state where conversation_id = $1 for update")
+            .bind(run.conversation_id)
+            .fetch_optional(&mut *conn)
+            .await?;
 
-    if let Some((pauses, mut holds, slot_str, slot_input, slot_attempt)) = queue_row
-        && !holds.0.contains(&HoldReason::AwaitingUserRequest)
+    if let Some(mut queue) = queue_row
+        && !queue
+            .hold_reasons
+            .0
+            .contains(&HoldReason::AwaitingUserRequest)
     {
-        holds.0.push(HoldReason::AwaitingUserRequest);
-        let (arm_revision, cancel_revision): (String, String) = sqlx::query_as(
+        queue.hold_reasons.0.push(HoldReason::AwaitingUserRequest);
+        let revisions = sqlx::query_as(
             "update queue_state set hold_reasons = $2 where conversation_id = $1
              returning auto_resume_arm_revision::text, auto_resume_cancel_revision::text",
         )
         .bind(run.conversation_id)
-        .bind(&holds)
+        .bind(&queue.hold_reasons)
         .fetch_one(&mut *conn)
         .await?;
 
-        let slot = RunSlot::from_columns(&slot_str, slot_input, slot_attempt)
-            .map_err(|_| IngestError::Database)?;
-        let slot = crate::delivery::run_slot_view(&mut *conn, &slot).await?;
-        events::append(
-            conn,
-            NewEvent {
-                scope: Scope::Conversation {
-                    id: run.conversation_id,
-                },
-                kind: "queue_state_changed",
-                conversation_id: Some(run.conversation_id),
-                execution_id: Some(run.execution_id),
-                payload: json!({
-                    "pause_reasons": pauses.0,
-                    "hold_reasons": holds.0,
-                    "run_slot": slot,
-                    "auto_resume_arm_revision": arm_revision,
-                    "auto_resume_cancel_revision": cancel_revision,
-                }),
+        let slot = queue.slot().map_err(|_| IngestError::Database)?;
+        queue
+            .publish(
+                conn,
+                &slot,
+                revisions,
+                Some(run.execution_id),
                 correlation_id,
-            },
-        )
-        .await?;
+            )
+            .await?;
     }
 
     let event = events::append(
