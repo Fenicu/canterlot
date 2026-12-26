@@ -9555,7 +9555,12 @@ async fn compact_recovers_after_instruction_relaunch(fallback: bool) {
             "type": "session.compaction.started", "data": {"sessionID": session, "reason": "auto"}
         })],
     });
-    let (script, native_session) = resumable(script);
+    let (mut script, native_session) = resumable(script);
+    script.steps.retain(|step| {
+        !matches!(step,
+            Step::Expect { path, method, .. } if method == "POST" && path == "/api/session"
+        )
+    });
     let mut bench = Bench::new(script);
     bench.spec.native_conversation_id = Some(native_session);
     bench.spec.instructions = instructions(InstructionMode::Owner, "");
