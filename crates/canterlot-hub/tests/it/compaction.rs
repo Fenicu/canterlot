@@ -1125,10 +1125,7 @@ async fn unmarked_legacy_stop_and_committed_refusal_survive_upgrade(pool: PgPool
         canterlot_hub::db::schema_newer_than(&pool, &old)
             .await
             .unwrap(),
-        Some(canterlot_hub::db::SchemaNewer {
-            from: 222,
-            to: 221
-        })
+        Some(canterlot_hub::db::SchemaNewer { from: 222, to: 221 })
     );
     assert!(matches!(
         old.run(&pool).await,
