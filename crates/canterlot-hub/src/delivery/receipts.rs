@@ -397,6 +397,13 @@ pub async fn apply_input_receipt_in_tx(
         return Ok(ApplyOutcome::Ignored(ignored));
     }
     let mut slot = queue.slot()?;
+    let exact_slot = slot
+        == (RunSlot::Dispatching {
+            input_id: target.input_id,
+            attempt,
+        });
+    let auto_withdrawal =
+        exact_slot && target.command_kind == "go_input" && receipt == InputReceipt::Withdrawn;
     let base_no_transmission_receipt = target.verified_wake
         && !steer
         && matches!(
@@ -406,11 +413,7 @@ pub async fn apply_input_receipt_in_tx(
                 | InputReceipt::DispatchBlocked { .. }
         );
     let settle_revoked = if base_no_transmission_receipt {
-        let proof = if slot
-            == (RunSlot::Dispatching {
-                input_id: target.input_id,
-                attempt,
-            }) {
+        let proof = if exact_slot {
             super::control::wake::record_base_receipt_proof(
                 conn,
                 command_id,
@@ -429,6 +432,9 @@ pub async fn apply_input_receipt_in_tx(
     } else {
         false
     };
+    if auto_withdrawal && !target.wake_revoked {
+        super::control::wake::record_auto_withdrawal(conn, command_id, attempt).await?;
+    }
     let mut settings_reconciled = false;
     match &receipt {
         InputReceipt::Accepted => {

@@ -40,6 +40,97 @@ macro_rules! unissued_named_steer {
 }
 pub(crate) use unissued_named_steer;
 
+// Результат точного отзыва сохраняется при повторной выдаче ввода.
+// Сверяем его с исходной целью, чтобы перенос или подмена команды
+// не подтверждали другую попытку. Локальный префикс остаётся отдельным.
+macro_rules! withdrawal_control {
+    () => {
+        "w.kind='withdraw_input' and w.target_command_id=c.id
+         and w.conversation_id=c.conversation_id and w.machine_id=c.machine_id
+         and w.execution_id=c.execution_id and w.execution_generation=c.execution_generation
+         and w.payload->>'target_command_id'=c.id::text
+         and w.dispatch_claimed_at is not null and w.delivery_state='completed'
+         and w.completed_at is not null"
+    };
+}
+macro_rules! withdrawal_proof {
+    ($through:literal) => {
+        concat!(
+            "(",
+            $crate::delivery::control::wake::withdrawal_control!(),
+            " and w.result=jsonb_build_object('withdrawn',w.payload,'input',i.id,
+                                             'through',",
+            $through,
+            "))"
+        )
+    };
+}
+pub(crate) use withdrawal_control;
+pub(crate) use withdrawal_proof;
+
+/// Квитанция относится к текущему слоту. Под замком очереди её обработчик
+/// уже завершил защитные команды. Только единственный выданный отзыв без
+/// встречного отказа доказывает, что кадр не попал агенту.
+pub(crate) async fn record_auto_withdrawal(
+    conn: &mut PgConnection,
+    command_id: Uuid,
+    attempt: i32,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(concat!(
+        "update commands w set result=jsonb_build_object('withdrawn',w.payload,'input',i.id,
+                                                         'through',c.dispatch_attempt)
+           from commands c join inputs i on i.command_id=c.id
+           join go_command_bindings b on b.command_id=c.id
+           join quota_turn_assignments a on a.turn_id=c.id
+           join go_command_policies p on p.command_id=c.id
+          where c.id=$1 and c.dispatch_attempt=$2 and c.dispatch_attempt>0
+            and c.kind='go_input' and c.dispatch_claimed_at is not null
+            and c.delivery_state in ('pending','stored_on_machine') and c.last_status_rank<2
+            and c.payload->>'input_id'=i.id::text and c.payload->>'conversation_id'=i.conversation_id::text
+            and i.conversation_id=c.conversation_id and i.state in ('dispatched','on_machine')
+            and i.transmitted_machine_ms is null and i.agent_confirmed_machine_ms is null
+            and i.agent_confirmed_at is null and not i.cancel_requested
+            and p.intent='auto' and p.owner_id=i.owner_id and p.conversation_id=c.conversation_id
+            and b.kind=c.kind and b.conversation_id=c.conversation_id and b.machine_id=c.machine_id
+            and b.execution_id=c.execution_id and b.execution_generation=c.execution_generation
+            and a.state='assigned' and a.transmission_started_at is null
+            and a.owner_id=i.owner_id and a.conversation_id=c.conversation_id
+            and a.billing='paid' and a.account=b.account and a.harness=b.harness
+            and ", withdrawal_control!(),
+        " and w.result is null and w.payload->>'target_dispatch_attempt'=c.dispatch_attempt::text
+          and not exists (
+            select 1 from commands s where s.target_command_id=c.id and s.id<>w.id
+             and ((s.kind in ('steer_input','go_steer','go_native_steer')
+                   and not (",unissued_named_steer!(),"))
+                  or (s.kind in ('withdraw_input','cancel_input')
+                   and s.payload->>'target_dispatch_attempt'=c.dispatch_attempt::text
+                   and (s.dispatch_claimed_at is not null or s.result ? 'refused'))))
+          and (greatest(c.proven_unsent_through,i.quota_wake_no_transmit_through)>=c.dispatch_attempt-1
+               or exists (select 1 from commands w where ",withdrawal_proof!("c.dispatch_attempt-1"),"))"
+    )).bind(command_id).bind(attempt).execute(conn).await?;
+    Ok(())
+}
+
+async fn extend_withdrawal_after_local_refusal(
+    conn: &mut PgConnection,
+    command_id: Uuid,
+    attempt: i32,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(concat!(
+        "update commands w set result=jsonb_set(w.result,'{through}',to_jsonb(c.dispatch_attempt))
+           from commands c join inputs i on i.command_id=c.id
+          where c.id=$1 and c.dispatch_attempt=$2 and c.kind='go_input'
+            and i.state='queued' and c.delivery_state='held'
+            and c.dispatch_claimed_at is null and ",
+        withdrawal_proof!("c.dispatch_attempt-1")
+    ))
+    .bind(command_id)
+    .bind(attempt)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 pub(super) struct PrelockedWake {
     account: Option<String>,
 }
@@ -473,6 +564,9 @@ pub(crate) async fn apply_local_quota_block_in_tx(
     }
     if let ApplyOutcome::Applied { input_state } = outcome {
         crate::quota_store::record_proven_unsent_attempt_in_tx(conn, command_id, attempt).await?;
+        if named && attempt > 1 && input_state == InputState::Queued {
+            extend_withdrawal_after_local_refusal(conn, command_id, attempt).await?;
+        }
         if input_state == InputState::Queued
             && let Some((input_id, _, true, true)) = target
         {

@@ -1,3 +1,4 @@
+use crate::delivery::control::wake::{unissued_named_steer, withdrawal_proof};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
@@ -50,12 +51,10 @@ pub(crate) async fn archive_purged_workload_in_tx(
                        and not exists (
                          select 1 from commands s where s.target_command_id=c.id
                             and s.kind in ('steer_input','go_steer','go_native_steer')
-                            and not (",crate::delivery::control::wake::unissued_named_steer!(),")
+                            and not (",unissued_named_steer!(),")
                        )
                        and (c.dispatch_attempt=1 or (
-                         c.dispatch_claimed_at is null and c.stored_at is null
-                         and c.machine_stored_at_ms is null
-                         and i.owner_id=a.owner_id and i.conversation_id=a.conversation_id
+                         i.owner_id=a.owner_id and i.conversation_id=a.conversation_id
                          and c.conversation_id=a.conversation_id and b.conversation_id=a.conversation_id
                          and c.payload->>'input_id'=i.id::text
                          and c.payload->>'conversation_id'=i.conversation_id::text
@@ -68,11 +67,24 @@ pub(crate) async fn archive_purged_workload_in_tx(
                                                (w.dispatch_claimed_at is not null
                                                 and w.delivery_state<>'completed')))
                          and (
-                           (c.dispatch_attempt=0 and c.execution_id is null and b.execution_id is null)
+                           (c.dispatch_attempt=0 and c.execution_id is null and b.execution_id is null
+                            and c.dispatch_claimed_at is null and c.stored_at is null and c.machine_stored_at_ms is null)
                            or (c.dispatch_attempt>1 and c.execution_id=b.execution_id
-                               and c.execution_generation=b.execution_generation
-                               and greatest(c.proven_unsent_through,i.quota_wake_no_transmit_through)
-                                    >= c.dispatch_attempt-case when c.delivery_state='pending' then 1 else 0 end)
+                               and c.execution_generation=b.execution_generation and c.machine_id=b.machine_id
+                               and a.harness=b.harness and a.subscription='opencode'
+                               and (
+                                 (c.dispatch_claimed_at is null and c.stored_at is null
+                                  and c.machine_stored_at_ms is null
+                                  and (greatest(c.proven_unsent_through,i.quota_wake_no_transmit_through)
+                                       >= c.dispatch_attempt-case when c.delivery_state='pending' then 1 else 0 end
+                                       or exists (select 1 from commands w where ",
+                                           withdrawal_proof!("c.dispatch_attempt-case when c.delivery_state='pending' then 1 else 0 end"),
+                                       ")))
+                                 or (c.dispatch_claimed_at is not null and c.last_status='withdrawn'
+                                     and exists (select 1 from commands w where ",
+                                         withdrawal_proof!("c.dispatch_attempt"),
+                                         " and w.payload->>'target_dispatch_attempt'=c.dispatch_attempt::text))
+                               ))
                          )
                        ) is true)
                        and (
@@ -93,8 +105,10 @@ pub(crate) async fn archive_purged_workload_in_tx(
                                    and (c.last_status is not distinct from 'withdrawn'
                                         or c.last_status is not distinct from 'dispatch_deferred'))
                                or (c.dispatch_attempt>1 and c.last_status_rank=3
-                                   and c.last_status is not distinct from 'dispatch_deferred'
-                                   and c.result->>'reason' is not distinct from 'score_not_positive')
+                                   and ((c.last_status is not distinct from 'dispatch_deferred'
+                                         and c.result->>'reason' is not distinct from 'score_not_positive')
+                                        or (c.last_status is not distinct from 'withdrawn'
+                                            and c.dispatch_claimed_at is not null)))
                              ))
                        ))
                  )
