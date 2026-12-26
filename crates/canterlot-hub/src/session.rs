@@ -903,6 +903,38 @@ impl Registry {
             .map(|entry| entry.info.connection_id)
     }
 
+    /// Снимок идентичности для синхронного входа диагностики по UUID Hello.
+    pub fn report_link(&self, machine_id: Uuid, connection_id: Uuid) -> Option<ReportLink> {
+        let entries = self.entries.lock().expect("session registry lock");
+        let entry = entries.get(&machine_id).filter(|entry| {
+            entry.info.connection_id == connection_id
+                && !entry.revoked.load(Ordering::Acquire)
+                && !entry.cancel.is_cancelled()
+        })?;
+        Some(ReportLink {
+            connection_id,
+            key: entry.key,
+        })
+    }
+
+    pub(crate) fn report_link_is_current(&self, machine_id: Uuid, link: ReportLink) -> bool {
+        self.report_link(machine_id, link.connection_id) == Some(link)
+    }
+
+    pub(crate) fn capabilities_for_report(
+        &self,
+        machine_id: Uuid,
+        link: ReportLink,
+    ) -> Option<Vec<String>> {
+        let entries = self.entries.lock().expect("session registry lock");
+        let entry = entries.get(&machine_id).filter(|entry| {
+            ConnectionMatch::Report(link).matches(entry)
+                && !entry.revoked.load(Ordering::Acquire)
+                && !entry.cancel.is_cancelled()
+        })?;
+        Some(entry.capabilities.clone())
+    }
+
     /// Короткий замок живой области: смена области и фиксация отчёта лимитов
     /// не пересекаются, но ожидание базы под ним не держится.
     fn authority_gate(&self, machine_id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
@@ -916,14 +948,15 @@ impl Registry {
     pub(crate) async fn lock_authority(
         &self,
         machine_id: Uuid,
-        connection_id: Uuid,
+        connection: impl Into<ConnectionMatch>,
     ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let connection = connection.into();
         let gate = self.authority_gate(machine_id);
         let guard = gate.lock_owned().await;
         let live = {
             let entries = self.entries.lock().expect("session registry lock");
             entries.get(&machine_id).is_some_and(|entry| {
-                entry.info.connection_id == connection_id
+                connection.matches(entry)
                     && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
                     && !entry.cancel.is_cancelled()
             })
@@ -932,10 +965,15 @@ impl Registry {
     }
 
     /// Отчёт начал транзакцию: область ещё не подтверждена фиксацией.
-    pub(crate) fn begin_report_apply(&self, machine_id: Uuid, connection_id: Uuid) -> Option<u64> {
+    pub(crate) fn begin_report_apply(
+        &self,
+        machine_id: Uuid,
+        connection: impl Into<ConnectionMatch>,
+    ) -> Option<u64> {
+        let connection = connection.into();
         let mut entries = self.entries.lock().expect("session registry lock");
         let entry = entries.get_mut(&machine_id).filter(|entry| {
-            entry.info.connection_id == connection_id
+            connection.matches(entry)
                 && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
                 && !entry.cancel.is_cancelled()
         })?;
@@ -946,10 +984,16 @@ impl Registry {
         Some(token)
     }
 
-    pub(crate) fn finish_report_apply(&self, machine_id: Uuid, connection_id: Uuid, token: u64) {
+    pub(crate) fn finish_report_apply(
+        &self,
+        machine_id: Uuid,
+        connection: impl Into<ConnectionMatch>,
+        token: u64,
+    ) {
+        let connection = connection.into();
         let mut entries = self.entries.lock().expect("session registry lock");
         if let Some(entry) = entries.get_mut(&machine_id).filter(|entry| {
-            entry.info.connection_id == connection_id
+            connection.matches(entry)
                 && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
                 && !entry.cancel.is_cancelled()
         }) {
@@ -975,16 +1019,17 @@ impl Registry {
     pub(crate) async fn set_report_scope(
         &self,
         machine_id: Uuid,
-        connection_id: Uuid,
+        connection: impl Into<ConnectionMatch>,
         apply_token: Option<u64>,
         scopes: Vec<(String, String)>,
         publication: ReportScopePublication,
     ) -> Option<u64> {
-        let _gate = self.lock_authority(machine_id, connection_id).await?;
+        let connection = connection.into();
+        let _gate = self.lock_authority(machine_id, connection).await?;
         let token = apply_token?;
         let mut entries = self.entries.lock().expect("session registry lock");
         let entry = entries.get_mut(&machine_id).filter(|entry| {
-            entry.info.connection_id == connection_id
+            connection.matches(entry)
                 && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
                 && !entry.cancel.is_cancelled()
         })?;
@@ -1117,17 +1162,18 @@ impl Registry {
     pub(crate) async fn finish_report_scope_update_and_send(
         &self,
         machine_id: Uuid,
-        connection_id: Uuid,
+        connection: impl Into<ConnectionMatch>,
         generation: u64,
         scopes: &[(String, String)],
         messages: Vec<(QuotaFrameMeta, ControlDown)>,
     ) -> SnapshotFinish {
-        let Some(_gate) = self.lock_authority(machine_id, connection_id).await else {
+        let connection = connection.into();
+        let Some(_gate) = self.lock_authority(machine_id, connection).await else {
             return SnapshotFinish::Stale;
         };
         let mut entries = self.entries.lock().expect("session registry lock");
         let Some(entry) = entries.get_mut(&machine_id).filter(|entry| {
-            entry.info.connection_id == connection_id
+            connection.matches(entry)
                 && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
                 && !entry.cancel.is_cancelled()
                 && entry.report_generation == generation
@@ -1194,10 +1240,15 @@ impl Registry {
     }
 
     /// Идёт ли ещё начальная или повторная синхронизация этого живого соединения.
-    pub(crate) fn report_sync_pending(&self, machine_id: Uuid, connection_id: Uuid) -> bool {
+    pub(crate) fn report_sync_pending(
+        &self,
+        machine_id: Uuid,
+        connection: impl Into<ConnectionMatch>,
+    ) -> bool {
+        let connection = connection.into();
         let entries = self.entries.lock().expect("session registry lock");
         entries.get(&machine_id).is_some_and(|entry| {
-            entry.info.connection_id == connection_id
+            connection.matches(entry)
                 && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
                 && !entry.cancel.is_cancelled()
                 && entry.report_sync_pending
@@ -1242,14 +1293,15 @@ impl Registry {
     pub(crate) fn report_pair_dirty_revision(
         &self,
         machine_id: Uuid,
-        connection_id: Uuid,
+        connection: impl Into<ConnectionMatch>,
         generation: u64,
         provider: &str,
         account: &str,
     ) -> Option<u64> {
+        let connection = connection.into();
         let entries = self.entries.lock().expect("session registry lock");
         let entry = entries.get(&machine_id).filter(|entry| {
-            entry.info.connection_id == connection_id
+            connection.matches(entry)
                 && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
                 && !entry.cancel.is_cancelled()
         })?;
@@ -1269,15 +1321,16 @@ impl Registry {
     pub(crate) fn commit_report_pair_load(
         &self,
         machine_id: Uuid,
-        connection_id: Uuid,
+        connection: impl Into<ConnectionMatch>,
         generation: u64,
         provider: &str,
         account: &str,
         revision: u64,
     ) -> SnapshotLoad {
+        let connection = connection.into();
         let mut entries = self.entries.lock().expect("session registry lock");
         let Some(entry) = entries.get_mut(&machine_id).filter(|entry| {
-            entry.info.connection_id == connection_id
+            connection.matches(entry)
                 && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
                 && !entry.cancel.is_cancelled()
         }) else {
@@ -1302,14 +1355,15 @@ impl Registry {
     pub(crate) fn reserve_snapshot_order(
         &self,
         machine_id: Uuid,
-        connection_id: Uuid,
+        connection: impl Into<ConnectionMatch>,
         expected_generation: u64,
         provider: &str,
         account: &str,
     ) -> Option<QuotaFrameMeta> {
+        let connection = connection.into();
         let mut entries = self.entries.lock().expect("session registry lock");
         let entry = entries.get_mut(&machine_id).filter(|entry| {
-            entry.info.connection_id == connection_id
+            connection.matches(entry)
                 && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
                 && !entry.cancel.is_cancelled()
         })?;
@@ -1331,15 +1385,16 @@ impl Registry {
     pub(crate) fn try_enqueue_snapshot_ordered(
         &self,
         machine_id: Uuid,
-        connection_id: Uuid,
+        connection: impl Into<ConnectionMatch>,
         meta: QuotaFrameMeta,
         provider: &str,
         account: &str,
         message: ControlDown,
     ) -> SnapshotEnqueue {
+        let connection = connection.into();
         let mut entries = self.entries.lock().expect("session registry lock");
         let Some(entry) = entries.get_mut(&machine_id).filter(|entry| {
-            entry.info.connection_id == connection_id
+            connection.matches(entry)
                 && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
                 && !entry.cancel.is_cancelled()
         }) else {
@@ -1620,14 +1675,15 @@ impl Registry {
     pub(crate) fn note_snapshot_retry(
         &self,
         machine_id: Uuid,
-        connection_id: Uuid,
+        connection: impl Into<ConnectionMatch>,
         generation: u64,
         provider: &str,
         account: &str,
     ) {
+        let connection = connection.into();
         let mut entries = self.entries.lock().expect("session registry lock");
         let Some(entry) = entries.get_mut(&machine_id).filter(|entry| {
-            entry.info.connection_id == connection_id
+            connection.matches(entry)
                 && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
                 && !entry.cancel.is_cancelled()
         }) else {
@@ -1640,11 +1696,12 @@ impl Registry {
     pub(crate) fn take_snapshot_retry_targets(
         &self,
         machine_id: Uuid,
-        connection_id: Uuid,
+        connection: impl Into<ConnectionMatch>,
     ) -> Option<(u64, Vec<(String, String)>)> {
+        let connection = connection.into();
         let mut entries = self.entries.lock().expect("session registry lock");
         let entry = entries.get_mut(&machine_id).filter(|entry| {
-            entry.info.connection_id == connection_id
+            connection.matches(entry)
                 && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
                 && !entry.cancel.is_cancelled()
         })?;
@@ -1664,10 +1721,15 @@ impl Registry {
         (!pairs.is_empty()).then_some((generation, pairs))
     }
 
-    pub(crate) fn has_snapshot_retries(&self, machine_id: Uuid, connection_id: Uuid) -> bool {
+    pub(crate) fn has_snapshot_retries(
+        &self,
+        machine_id: Uuid,
+        connection: impl Into<ConnectionMatch>,
+    ) -> bool {
+        let connection = connection.into();
         let entries = self.entries.lock().expect("session registry lock");
         let Some(entry) = entries.get(&machine_id).filter(|entry| {
-            entry.info.connection_id == connection_id
+            connection.matches(entry)
                 && !entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
                 && !entry.cancel.is_cancelled()
         }) else {
@@ -1818,11 +1880,12 @@ impl Registry {
     pub(crate) fn legacy_control_channel_for_connection(
         &self,
         machine_id: Uuid,
-        connection_id: Uuid,
+        connection: impl Into<ConnectionMatch>,
     ) -> Option<LegacyControlChannel> {
+        let connection = connection.into();
         let mut entries = self.entries.lock().expect("session registry lock");
         let entry = entries.get_mut(&machine_id)?;
-        if entry.info.connection_id != connection_id
+        if !connection.matches(entry)
             || entry.revoked.load(std::sync::atomic::Ordering::SeqCst)
             || entry.cancel.is_cancelled()
         {
@@ -3762,6 +3825,42 @@ pub(crate) struct DataControl {
     pub capabilities: Vec<String>,
 }
 
+/// Идентичность потока отчётов. UUID Hello может повториться после отключения.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReportLink {
+    pub(crate) connection_id: Uuid,
+    key: Uuid,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ConnectionMatch {
+    Hello(Uuid),
+    Report(ReportLink),
+}
+
+impl From<Uuid> for ConnectionMatch {
+    fn from(id: Uuid) -> Self {
+        Self::Hello(id)
+    }
+}
+
+impl From<ReportLink> for ConnectionMatch {
+    fn from(link: ReportLink) -> Self {
+        Self::Report(link)
+    }
+}
+
+impl ConnectionMatch {
+    fn matches(self, entry: &SessionEntry) -> bool {
+        match self {
+            Self::Hello(id) => entry.info.connection_id == id,
+            Self::Report(link) => {
+                entry.key == link.key && entry.info.connection_id == link.connection_id
+            }
+        }
+    }
+}
+
 pub(crate) struct ControlLease {
     registry: Registry,
     pub machine_id: Uuid,
@@ -3772,6 +3871,13 @@ pub(crate) struct ControlLease {
 }
 
 impl ControlLease {
+    pub(crate) fn report_link(&self) -> ReportLink {
+        ReportLink {
+            connection_id: self.connection_id,
+            key: self.key,
+        }
+    }
+
     pub(crate) fn is_current(&self) -> bool {
         !self.cancel.is_cancelled()
             && !self.is_revoked()
@@ -3851,6 +3957,8 @@ mod data_lifecycle_tests;
 
 #[cfg(test)]
 mod tests {
+    mod report_replacement;
+
     use super::*;
 
     #[tokio::test]

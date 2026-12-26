@@ -1805,12 +1805,23 @@ async fn table_mentions(
     Ok(found)
 }
 
-async fn assert_purged_clean(
+pub(crate) async fn assert_purged_clean(
     pool: &PgPool,
     conversation: Uuid,
     execution: Uuid,
     command: Uuid,
     canary: &str,
+) -> TestResult {
+    assert_purged_clean_with_rollup(pool, conversation, execution, command, canary, None).await
+}
+
+pub(crate) async fn assert_purged_clean_with_rollup(
+    pool: &PgPool,
+    conversation: Uuid,
+    execution: Uuid,
+    command: Uuid,
+    canary: &str,
+    parent: Option<Uuid>,
 ) -> TestResult {
     let needles = [
         conversation.to_string(),
@@ -1825,6 +1836,13 @@ async fn assert_purged_clean(
         "secret_revocations",
     ] {
         left.remove(allowed);
+    }
+    if let Some(parent) = parent {
+        let expected = format!("({parent},{conversation},");
+        let rollup = left.remove("conversation_usage_rollup").unwrap_or_default();
+        assert_eq!(rollup.len(), 1);
+        assert!(rollup[0].starts_with(&expected));
+        assert!(!rollup[0].contains(&needles[1]) && !rollup[0].contains(&needles[2]));
     }
     assert!(
         left.is_empty(),
@@ -2226,5 +2244,71 @@ async fn legacy_purge_keeps_named_pair_workload_and_creates_no_quota_rows() -> T
     .fetch_all(&pool)
     .await?;
     assert_eq!(accounts, ["a".to_owned()]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn purged_assignment_without_source_identity_stays_on_historical_pair() -> TestResult {
+    let pool = crate::testkit::db().await;
+    let seed = crate::testkit::seed(&pool).await;
+    let owner = seed.owner_id;
+    let machine = seed.machine_id;
+    mark_named(&pool, owner, Some(machine), "a").await?;
+    let (conversation, execution, command) =
+        seed_paid_conversation_turn(&pool, owner, machine, "a", "unknown-source-canary").await?;
+    purge_conversation(&pool, owner, conversation, "purge-unknown-source").await?;
+    set_source_request(&pool, owner, machine, "a").await?;
+    set_source_request(&pool, owner, machine, "b").await?;
+    assert_eq!(pair_workload(&pool, owner, "a").await?.unobserved_paid(), 1);
+    assert_eq!(pair_workload(&pool, owner, "b").await?.unobserved_paid(), 0);
+    assert_purged_clean(
+        &pool,
+        conversation,
+        execution,
+        command,
+        "unknown-source-canary",
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn purged_native_reservation_without_issuance_creates_no_workload() -> TestResult {
+    let pool = crate::testkit::db().await;
+    let seed = crate::testkit::seed(&pool).await;
+    let owner = seed.owner_id;
+    let machine = seed.machine_id;
+    let conversation = seed.conversation_id;
+    mark_named(&pool, owner, Some(machine), "a").await?;
+    let command = Uuid::now_v7();
+    // Стенд проверяет только состояние команды и назначения, которое создаёт
+    // нативный резерв. Выдача нативной команды остаётся выключенной.
+    sqlx::query(
+        "insert into commands (id,machine_id,conversation_id,kind,payload,delivery_state,dispatch_attempt)
+         values($1,$2,$3,'go_native_compact','{}'::jsonb,'native_reserved',1)",
+    )
+    .bind(command)
+    .bind(machine)
+    .bind(conversation)
+    .execute(&pool)
+    .await?;
+    let mut tx = crate::db::begin(&pool).await?;
+    register_turn_assignment_in_tx(
+        &mut tx,
+        &TurnRegistration {
+            turn_id: command,
+            owner_id: owner,
+            conversation_id: conversation,
+            harness: "opencode".into(),
+            pair: QuotaPair::new(GO_SUBSCRIPTION, "a")?,
+            billing: TurnBilling::Paid,
+        },
+        at(0),
+    )
+    .await?;
+    tx.commit().await?;
+    assert_eq!(pair_workload(&pool, owner, "a").await?.active_paid, 1);
+    purge_conversation(&pool, owner, conversation, "purge-native-unissued").await?;
+    assert_eq!(pair_workload(&pool, owner, "a").await?.unobserved_paid(), 0);
     Ok(())
 }

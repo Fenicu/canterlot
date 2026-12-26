@@ -150,6 +150,13 @@ const ATTRIBUTES = [
   "created_at",
 ] as const;
 
+export type LimitPair = { provider: string; account: string };
+export type LimitsHistoryChange =
+  | { kind: "snapshot" }
+  | { kind: "invalidated"; pair: LimitPair }
+  | { kind: "ready"; pair: LimitPair }
+  | { kind: "providers"; accepts: (pair: { provider: string; account?: string | null }) => boolean };
+
 export class ListStore {
   readonly items = new SvelteMap<string, ListRow>();
   /** Сессии, удалённые на глазах у этого клиента: поиск и экраны держат их копии. */
@@ -177,6 +184,7 @@ export class ListStore {
   #onSnippet: ((payload: { snippet: unknown; deleted: boolean }) => void)[] = [];
   #onSuggestionConsent: ((change: { harness: string; enabled: boolean; revision: number }) => void)[] = [];
   #onLimitsProviders: (() => void)[] = [];
+  #onLimitsHistory = new SvelteSet<(change: LimitsHistoryChange) => void>();
   #limitsEpoch = 0;
   #limitReloadQueue = new SvelteMap<string, { provider: string; account: string }>();
   #limitReloadScheduled = false;
@@ -260,6 +268,16 @@ export class ListStore {
     };
   }
 
+  /** История зависит от авторитетных чтений, в том числе когда имя пары осталось прежним. */
+  onLimitsHistoryChanged(fn: (change: LimitsHistoryChange) => void): () => void {
+    this.#onLimitsHistory.add(fn);
+    return () => { this.#onLimitsHistory.delete(fn); };
+  }
+
+  #notifyLimitsHistory(change: LimitsHistoryChange): void {
+    for (const listener of this.#onLimitsHistory) listener(change);
+  }
+
   #limitKeyVersion(key: string): number {
     return this.#limitKeyVersions.get(key) ?? 0;
   }
@@ -324,6 +342,7 @@ export class ListStore {
     if (!statusChanged && row.status) {
       this.providerStatus = { ...this.providerStatus, [provider]: row.status };
     }
+    this.#notifyLimitsHistory({ kind: "ready", pair: { provider, account } });
   }
 
   #markDeleted(id: string): void {
@@ -381,6 +400,7 @@ export class ListStore {
     this.cloudCards = data.cloud_cards ?? [];
     this.truncated = Boolean(data.truncated);
     this.plan.replace((data.plan_tasks ?? []).filter((task) => !this.deleted.has(task.orchestrator_id)));
+    this.#notifyLimitsHistory({ kind: "snapshot" });
   }
 
   #apply(event: HubEvent): void {
@@ -481,8 +501,10 @@ export class ListStore {
       return;
     }
     if (kind === "limits_pair_invalidated" && event.kind === "limits_pair_invalidated") {
-      this.#bumpLimitKey(limitKey(event.payload.provider, event.payload.account));
-      this.#queueLimitReload(event.payload.provider, event.payload.account);
+      const { provider, account } = event.payload;
+      this.#bumpLimitKey(limitKey(provider, account));
+      this.#notifyLimitsHistory({ kind: "invalidated", pair: { provider, account } });
+      this.#queueLimitReload(provider, account);
       return;
     }
     if (kind === "limits_changed" && event.kind === "limits_changed") {
@@ -557,6 +579,8 @@ export class ListStore {
       // Старый хаб не присылает пары и называет только провайдеров.
       const { providers, accounts } = event.payload;
       const offered = accounts ? new SvelteSet(accounts.map((pair) => limitKey(pair.provider, pair.account))) : null;
+      const accepts = ({ provider, account }: { provider: string; account?: string | null }) =>
+        offered ? offered.has(limitKey(provider, account)) : providers.includes(provider);
       if (offered) {
         const known = new SvelteSet([
           ...this.limits.map((item) => limitKey(item.provider, item.account)),
@@ -569,7 +593,7 @@ export class ListStore {
       const removed = new SvelteSet<string>();
       this.limits = this.limits.filter((item) => {
         const key = limitKey(item.provider, item.account);
-        const keep = offered ? offered.has(key) : providers.includes(item.provider);
+        const keep = accepts(item);
         if (!keep) {
           removed.add(key);
           this.#removedLimitKeys.add(key);
@@ -577,6 +601,7 @@ export class ListStore {
         return keep;
       });
       for (const key of removed) this.#bumpLimitKey(key);
+      this.#notifyLimitsHistory({ kind: "providers", accepts });
       for (const listener of this.#onLimitsProviders) listener();
       if (accounts) {
         for (const pair of accounts) {

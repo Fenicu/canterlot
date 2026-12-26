@@ -1679,7 +1679,8 @@ async fn provenance_migration_seals_legacy_attempts_and_rejects_downgrade(
         .bind(mixed)
         .execute(&pool)
         .await?;
-    crate::db::MIGRATOR.run(&pool).await?;
+    let exclusion_schema = through(218);
+    exclusion_schema.run(&pool).await?;
     let preserved: Uuid =
         sqlx::query_scalar("select command_id from go_native_reservations where execution_id=$1")
             .bind(execution)
@@ -1702,6 +1703,25 @@ async fn provenance_migration_seals_legacy_attempts_and_rejects_downgrade(
         old.run(&pool).await,
         Err(sqlx::migrate::MigrateError::VersionMissing(_))
     ));
+    through(219).run(&pool).await?;
+    let (preserved, proven): (Uuid, bool) = sqlx::query_as(
+        "select command_id, authority_actor is not null or authority_initiator is not null
+                            or authority_origin is not null or authority_selection is not null
+                            or authority_grant_id is not null
+           from go_native_reservations where execution_id=$1",
+    )
+    .bind(execution)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!((preserved, proven), (anchor, false));
+    assert_eq!(
+        crate::db::schema_newer_than(&pool, &exclusion_schema).await?,
+        Some(crate::db::SchemaNewer { from: 219, to: 218 })
+    );
+    assert!(matches!(
+        exclusion_schema.run(&pool).await,
+        Err(sqlx::migrate::MigrateError::VersionMissing(219))
+    ));
     let (floor, provenance_attempt): (i64, Option<i64>) = sqlx::query_as(
         "select l.activation_attempt_floor, p.attempt_provenance_attempt
            from quota_pair_lifecycle l join go_usage_poll_state p using(owner_id, provider, account)
@@ -1714,6 +1734,30 @@ async fn provenance_migration_seals_legacy_attempts_and_rejects_downgrade(
     assert_eq!((floor, provenance_attempt), (7, None));
     mark_named(&pool, OWNER, "legacy-writer").await?;
     assert!(!strict_provenance(&pool, OWNER, account, 7).await?);
+    let reservation_before: serde_json::Value =
+        sqlx::query_scalar("select to_jsonb(r) from go_native_reservations r where command_id=$1")
+            .bind(anchor)
+            .fetch_one(&pool)
+            .await?;
+    through(220).run(&pool).await?;
+    let (reservation_after, anonymous): (serde_json::Value, i64) = sqlx::query_as(
+        "select to_jsonb(r), (select count(*) from go_purged_paid_workload)
+           from go_native_reservations r where command_id=$1",
+    )
+    .bind(anchor)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(reservation_after, reservation_before);
+    assert_eq!(anonymous, 0);
+    let authority_schema = through(219);
+    assert_eq!(
+        crate::db::schema_newer_than(&pool, &authority_schema).await?,
+        Some(crate::db::SchemaNewer { from: 220, to: 219 })
+    );
+    assert!(matches!(
+        authority_schema.run(&pool).await,
+        Err(sqlx::migrate::MigrateError::VersionMissing(220))
+    ));
     Ok(())
 }
 

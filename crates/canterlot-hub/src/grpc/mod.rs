@@ -130,17 +130,18 @@ pub trait Ingest: Send + Sync {
     async fn machine_report_commit(
         &self,
         machine_id: Uuid,
-        connection_id: Uuid,
+        link: crate::session::ReportLink,
         report: MachineReport,
     ) -> Result<(), Status> {
-        self.machine_report(machine_id, connection_id, report).await
+        self.machine_report(machine_id, link.connection_id, report)
+            .await
     }
     /// Начальная выдача снимков после зафиксированного отчёта: может ждать базу
     /// отдельно от приёма CJ и команд.
     async fn machine_report_snapshot(
         &self,
         _machine_id: Uuid,
-        _connection_id: Uuid,
+        _link: crate::session::ReportLink,
     ) -> Result<(), Status> {
         Ok(())
     }
@@ -148,7 +149,7 @@ pub trait Ingest: Send + Sync {
     async fn machine_report_snapshot_retry(
         &self,
         _machine_id: Uuid,
-        _connection_id: Uuid,
+        _link: crate::session::ReportLink,
     ) -> Result<(), Status> {
         Ok(())
     }
@@ -156,12 +157,16 @@ pub trait Ingest: Send + Sync {
     fn machine_report_snapshot_retry_pending(
         &self,
         _machine_id: Uuid,
-        _connection_id: Uuid,
+        _link: crate::session::ReportLink,
     ) -> bool {
         false
     }
     /// Ожидает ли живое соединение завершения начальной синхронизации отчёта.
-    fn machine_report_snapshot_pending(&self, _machine_id: Uuid, _connection_id: Uuid) -> bool {
+    fn machine_report_snapshot_pending(
+        &self,
+        _machine_id: Uuid,
+        _link: crate::session::ReportLink,
+    ) -> bool {
         false
     }
     async fn machine_metrics(
@@ -267,7 +272,7 @@ const LIMITS_BACKLOG: usize = 32;
 
 #[derive(Clone, Copy)]
 enum LaneKind {
-    Cj,
+    Cj(crate::session::ReportLink),
     Sj,
 }
 
@@ -401,6 +406,21 @@ struct IngestLane {
 }
 
 impl IngestLane {
+    fn start_control(
+        ingest: Arc<dyn Ingest>,
+        lease: &crate::session::ControlLease,
+        credential: Vec<u8>,
+    ) -> Self {
+        let link = lease.report_link();
+        Self::start(
+            ingest,
+            lease.machine_id,
+            link.connection_id,
+            credential,
+            LaneKind::Cj(link),
+        )
+    }
+
     fn start(
         ingest: Arc<dyn Ingest>,
         machine_id: Uuid,
@@ -445,6 +465,7 @@ impl IngestLane {
             }
         });
         tokio::spawn(async move {
+            let LaneKind::Cj(link) = kind else { return };
             let mut retry_tick = tokio::time::interval(std::time::Duration::from_millis(100));
             retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut next_sync_retry: Option<tokio::time::Instant> = None;
@@ -468,11 +489,11 @@ impl IngestLane {
                         }
                     } => {}
                     _ = retry_tick.tick() => {
-                        if snapshot_ingest.machine_report_snapshot_retry_pending(machine_id, connection_id) {
+                        if snapshot_ingest.machine_report_snapshot_retry_pending(machine_id, link) {
                             let result = tokio::select! {
                                 biased;
                                 _ = snapshot_cancel.cancelled() => break,
-                                result = snapshot_ingest.machine_report_snapshot_retry(machine_id, connection_id) => result,
+                                result = snapshot_ingest.machine_report_snapshot_retry(machine_id, link) => result,
                             };
                             if let Err(error) = result {
                                 tracing::warn!(
@@ -489,7 +510,7 @@ impl IngestLane {
                 let result = tokio::select! {
                     biased;
                     _ = snapshot_cancel.cancelled() => break,
-                    result = snapshot_ingest.machine_report_snapshot(machine_id, connection_id) => result,
+                    result = snapshot_ingest.machine_report_snapshot(machine_id, link) => result,
                 };
                 match result {
                     Ok(()) => {
@@ -503,9 +524,7 @@ impl IngestLane {
                             error = ?error.code(),
                             "machine report snapshot sync failed"
                         );
-                        if snapshot_ingest
-                            .machine_report_snapshot_pending(machine_id, connection_id)
-                        {
+                        if snapshot_ingest.machine_report_snapshot_pending(machine_id, link) {
                             next_sync_retry = Some(tokio::time::Instant::now() + sync_backoff);
                             sync_backoff =
                                 (sync_backoff * 2).min(std::time::Duration::from_secs(2));
@@ -531,7 +550,7 @@ impl IngestLane {
                     match job {
                         IngestJob::Records(records) => Some(
                             match kind {
-                                LaneKind::Cj => {
+                                LaneKind::Cj(_) => {
                                     ingest.cj_records(machine_id, &credential, records).await
                                 }
                                 LaneKind::Sj => {
@@ -546,10 +565,12 @@ impl IngestLane {
                         // Отчёт машины фиксируется по порядку CJ; загрузка начальных
                         // снимков идёт отдельной ограниченной задачей и не держит приём.
                         IngestJob::MachineReport(report) => {
-                            match ingest
-                                .machine_report_commit(machine_id, connection_id, report)
-                                .await
-                            {
+                            let LaneKind::Cj(link) = kind else {
+                                return Some(Err(Status::internal(
+                                    "machine report requires Control",
+                                )));
+                            };
+                            match ingest.machine_report_commit(machine_id, link, report).await {
                                 Ok(()) => {
                                     let _ = report_sync.try_send(());
                                     None
@@ -1272,6 +1293,78 @@ mod tests {
         CAPABILITY_GO_NATIVE_EXECUTION_V1, Registry,
     };
     use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+
+    #[tokio::test]
+    async fn queued_control_report_keeps_lease_before_first_poll() {
+        let pool = crate::testkit::db().await;
+        let machine = crate::testkit::seed(&pool).await.machine_id;
+        let registry = Registry::new(Default::default());
+        let ingest =
+            Arc::new(crate::ingest::Ingest::new(pool.clone()).with_registry(registry.clone()));
+        let hello = Uuid::from_u128(42);
+        let credential = b"fixture".to_vec();
+
+        let (old, _old_commands) = registry
+            .register(machine, hello, credential.clone())
+            .unwrap();
+        assert!(
+            registry
+                .accept_control(&old, &[CAPABILITY_PILOT_V1.to_owned()])
+                .is_some()
+        );
+        let mut old_lane = IngestLane::start_control(ingest.clone(), &old, credential.clone());
+        old_lane
+            .submit_report(MachineReport {
+                worker_version: "queued-a".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        old_lane
+            .submit_reconcile(ReconcileReport::default())
+            .unwrap();
+
+        // До первого await задача CJ ещё не могла прочитать очередь.
+        let old_link = old.report_link();
+        drop(old);
+        let (fresh, _fresh_commands) = registry
+            .register(machine, hello, credential.clone())
+            .unwrap();
+        assert_ne!(old_link, fresh.report_link());
+        assert!(
+            registry
+                .accept_control(&fresh, &[CAPABILITY_PILOT_V1.to_owned()])
+                .is_some()
+        );
+
+        // Ответ на Reconcile означает, что стоявший перед ним отчёт уже обработан.
+        old_lane.acks.recv().await.unwrap().unwrap();
+        let version: Option<String> =
+            sqlx::query_scalar("select worker_version from machines where id=$1")
+                .bind(machine)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(version, None);
+
+        let mut fresh_lane = IngestLane::start_control(ingest, &fresh, credential);
+        fresh_lane
+            .submit_report(MachineReport {
+                worker_version: "fresh-b".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        fresh_lane
+            .submit_reconcile(ReconcileReport::default())
+            .unwrap();
+        fresh_lane.acks.recv().await.unwrap().unwrap();
+        let version: Option<String> =
+            sqlx::query_scalar("select worker_version from machines where id=$1")
+                .bind(machine)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(version.as_deref(), Some("fresh-b"));
+    }
 
     fn grpc(native_supported: bool) -> HubGrpc {
         let options = PgConnectOptions::new()

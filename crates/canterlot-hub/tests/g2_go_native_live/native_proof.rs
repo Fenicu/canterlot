@@ -504,6 +504,8 @@ async fn writer_first_invalidates_proof_after_waiting_for_new_non_ready_declarat
 }
 
 mod new_operation {
+    #[path = "ordinary_control.rs"]
+    mod ordinary_control;
     #[path = "reservation.rs"]
     mod reservation;
     use super::*;

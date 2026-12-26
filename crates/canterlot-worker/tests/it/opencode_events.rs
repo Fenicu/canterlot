@@ -2388,7 +2388,8 @@ fn failed_compaction_names_an_overflow_only_when_the_provider_said_so() {
                 overflow: false,
                 ..
             }),
-            manual: true
+            manual: true,
+            ..
         }
     )));
     let overflow = translator.feed(&compaction_failed(

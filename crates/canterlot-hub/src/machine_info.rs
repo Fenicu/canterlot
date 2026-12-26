@@ -247,23 +247,26 @@ async fn extant_binding_keys_in_tx(
 /// `negotiated` — необязательные возможности живого соединения: PWA читает их из строки машины.
 /// Возвращает разговоры, у которых смена метки харнесса сняла удержания: их очередь надо разбудить.
 /// Доверенный контекст управляющего соединения для отчёта машины.
-#[derive(Clone, Default)]
-pub struct ReportOrigin {
-    pub connection_id: Option<Uuid>,
-    pub registry: Option<Registry>,
+#[derive(Clone)]
+pub enum ReportOrigin<'a> {
+    Direct(Option<Uuid>),
+    Control {
+        registry: &'a Registry,
+        link: crate::session::ReportLink,
+    },
 }
 
 struct ReportApplyGuard {
     registry: Registry,
     machine_id: Uuid,
-    connection_id: Uuid,
+    link: crate::session::ReportLink,
     token: u64,
 }
 
 impl Drop for ReportApplyGuard {
     fn drop(&mut self) {
         self.registry
-            .finish_report_apply(self.machine_id, self.connection_id, self.token);
+            .finish_report_apply(self.machine_id, self.link, self.token);
     }
 }
 
@@ -282,7 +285,7 @@ pub async fn apply_report_with_capabilities(
         report,
         negotiated,
         correlation_id,
-        ReportOrigin::default(),
+        ReportOrigin::Direct(None),
     )
     .await
 }
@@ -294,7 +297,7 @@ pub async fn apply_report_with_origin(
     report: &MachineReport,
     negotiated: &[String],
     correlation_id: Uuid,
-    origin: ReportOrigin,
+    origin: ReportOrigin<'_>,
 ) -> Result<Vec<Uuid>, sqlx::Error> {
     let mut capabilities = vec!["pilot_v1".to_owned()];
     let mut extra: Vec<String> = negotiated
@@ -312,28 +315,26 @@ pub async fn apply_report_with_origin(
         && capabilities
             .iter()
             .any(|capability| capability == crate::session::CAPABILITY_GO_NATIVE_CATALOG_V1);
-    let origin_connection_id = origin.connection_id;
-    let origin_registry = origin.registry;
-    let published_registry = origin_registry.clone();
-    let apply_token = published_registry
-        .as_ref()
-        .zip(origin_connection_id)
-        .and_then(|(registry, connection_id)| {
-            registry.begin_report_apply(machine_id, connection_id)
-        });
-    let apply_guard = match (
-        published_registry.as_ref(),
-        origin_connection_id,
-        apply_token,
-    ) {
-        (Some(registry), Some(connection_id), Some(token)) => Some(ReportApplyGuard {
-            registry: registry.clone(),
-            machine_id,
-            connection_id,
-            token,
-        }),
-        _ => None,
+    let (origin_connection_id, apply_guard) = match origin {
+        ReportOrigin::Direct(connection_id) => (connection_id, None),
+        ReportOrigin::Control { registry, link } => {
+            let Some(token) = registry.begin_report_apply(machine_id, link) else {
+                return Ok(Vec::new());
+            };
+            (
+                Some(link.connection_id),
+                Some(ReportApplyGuard {
+                    registry: registry.clone(),
+                    machine_id,
+                    link,
+                    token,
+                }),
+            )
+        }
     };
+    let origin_control = apply_guard
+        .as_ref()
+        .map(|guard| (guard.registry.clone(), guard.link));
     let mut report = report.clone();
     replace_nul(&mut report);
     // Негодное необязательное поле не мешает обычному отчёту и v1; без
@@ -362,11 +363,12 @@ pub async fn apply_report_with_origin(
         Box::pin(async move {
     crate::conversations::lock_owner(&mut *conn, owner_id).await?;
     machine(&mut *conn, owner_id, machine_id).await?;
-    if let Some(registry) = &origin_registry
-        && origin_connection_id
-            .is_some_and(|connection_id| registry.connection_id(machine_id) != Some(connection_id))
+    // Допуск нового Control берёт тот же замок строки машины. Если A уже
+    // прошёл проверку под замком, его запись предшествует допуску B. После
+    // допуска B старый ключ A не может начать запись даже с тем же UUID Hello.
+    if let Some((registry, link)) = &origin_control
+        && !registry.report_link_is_current(machine_id, *link)
     {
-        // Старый поток управления не переписывает состояние после принятия нового.
         return Ok((Vec::new(), false, Vec::new(), None, Vec::new()));
     }
     let now = Utc::now();
@@ -991,12 +993,13 @@ pub async fn apply_report_with_origin(
         })
     })
     .await?;
-    if let (Some(registry), Some(connection_id)) = (&published_registry, origin_connection_id) {
-        let _ = registry
+    if let Some(guard) = &apply_guard {
+        let _ = guard
+            .registry
             .set_report_scope(
                 machine_id,
-                connection_id,
-                apply_token,
+                guard.link,
+                Some(guard.token),
                 result.2,
                 crate::session::ReportScopePublication {
                     owner_id,

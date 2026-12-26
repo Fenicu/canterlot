@@ -1,5 +1,4 @@
 use canterlot_proto::worker::v1::GoNativeExecutionBinding;
-use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, Postgres, Transaction};
 
 use super::{
@@ -7,9 +6,10 @@ use super::{
 };
 use crate::config::LimitsConfig;
 use crate::go_accounts;
+use crate::go_sources::subscription_readings::{HistoryAnchor, forecast_windows};
 use crate::go_usage::{self, PublishedSnapshot};
 use crate::limits::Window;
-use crate::limits_forecast::{self, Forecast, RESET_TOLERANCE, Reading};
+use crate::limits_forecast::Forecast;
 use crate::quota_lifecycle::{self, FreeBlockFacts, HeadroomFacts};
 use crate::quota_turns::{self, TurnWorkload};
 use crate::session::Registry;
@@ -71,15 +71,21 @@ pub async fn check_new_operation_in_tx(
             NewOperationDenial::ProofUnavailable,
         ));
     };
-    check_proved_operation_in_tx(tx, control, proposed, proof).await
+    check_proved_operation_in_tx(tx, control, proposed, proof, PaidProjection::NewTurn).await
 }
 
-// Повтор резерва проверяет живое доказательство, но не прибавляет новый ход.
+pub(super) enum PaidProjection {
+    NewTurn,
+    // Существующее платное назначение уже входит в нагрузку. Запуск без
+    // назначения также не создаёт новый ход.
+    CurrentWorkload,
+}
 pub(super) async fn check_proved_operation_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     control: ExecutionControl,
     proposed: &GoNativeExecutionBinding,
     proof: ExecutionProof,
+    projection: PaidProjection,
 ) -> Result<NewOperationDecision, ApprovalError> {
     use NewOperationDecision::Denied;
     use NewOperationDenial as Denial;
@@ -149,10 +155,16 @@ pub(super) async fn check_proved_operation_in_tx(
         weekly,
         monthly,
     };
-    let Some(headroom) = quota_lifecycle::headroom_facts(thresholds, &windows, workload, turn_cost)
+    let Some(mut headroom) =
+        quota_lifecycle::headroom_facts(thresholds, &windows, workload, turn_cost)
     else {
         return Ok(Denied(Denial::InvalidThreshold));
     };
+    if matches!(projection, PaidProjection::CurrentWorkload) {
+        headroom.score =
+            headroom.margin - f64::from(headroom.turn_cost) * headroom.unobserved as f64;
+        headroom.positive = headroom.score > 0.0;
+    }
     let forecast_blocked = [
         (Window::FiveHour, windows.five_hour.as_ref()),
         (Window::Weekly, windows.weekly.as_ref()),
@@ -186,75 +198,31 @@ async fn load_native_forecasts(
     current: &PublishedSnapshot,
     source_revision: i64,
 ) -> Result<[Option<Forecast>; 3], sqlx::Error> {
-    let windows = [&current.rolling, &current.weekly, &current.monthly];
-    let resets = windows.map(|window| window.resets_at);
-    let attempt = i64::try_from(current.attempt)
-        .map_err(|_| sqlx::Error::Protocol("invalid go usage attempt".into()))?;
-    // История ограничена текущей активацией и совпадающим окном. Время
-    // воркера задаёт темп только после проверки порядка попыток и времён хаба.
-    let rows: Vec<(i32, i32, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
-        "select w.idx, w.percent, w.resets_at, s.worker_fetched_at
-           from go_usage_snapshots s
-           join quota_pair_lifecycle l using (owner_id, provider, account)
-           cross join lateral (values
-               (1,s.rolling_percent,s.rolling_resets_at),
-               (2,s.weekly_percent,s.weekly_resets_at),
-               (3,s.monthly_percent,s.monthly_resets_at)
-           ) w(idx,percent,resets_at)
-          where s.owner_id=$1 and s.provider=$2 and s.account=$3
-            and s.poll_kind='named' and l.mode='named'
-            and s.activation_epoch=$4 and l.activation_epoch=$4
-            and s.confirmation_id=$5 and l.confirmation_id=$5
-            and s.source_machine_id=$6 and l.polling_machine_id=$6
-            and s.profile_id=$7 and s.binding_revision=$8
-            and s.source_revision=$9 and s.restore_generation=$10
-            and s.attempt > l.activation_attempt_floor and s.attempt < $11
-            and s.hub_started_at >= l.activation_established_at
-            and s.hub_started_at <= s.hub_received_at and s.hub_received_at <= $12
-            and s.worker_fetched_at < $13
-            and s.worker_fetched_at between
-                s.hub_started_at - $14 * interval '1 second'
-                and s.hub_received_at + $14 * interval '1 second'
-            and w.resets_at between
-                ($15::timestamptz[])[w.idx] - $16 * interval '1 second'
-                and ($15::timestamptz[])[w.idx] + $16 * interval '1 second'
-          order by s.attempt",
+    let anchor = HistoryAnchor {
+        owner_id: current.owner_id,
+        provider: &current.pair.subscription,
+        account: &current.pair.account,
+        activation_epoch: proof.activation_epoch,
+        confirmation_id: proof.confirmation_id,
+        machine_id: current.machine_id,
+        profile_id: current.profile_id,
+        binding_revision: current.binding_revision,
+        source_revision,
+        restore_generation: current.restore_generation,
+        attempt: i64::try_from(current.attempt)
+            .map_err(|_| sqlx::Error::Protocol("invalid go usage attempt".into()))?,
+        started_at: current.hub_started_at,
+        fetched_at: current.worker_fetched_at,
+    };
+    forecast_windows(
+        conn,
+        &anchor,
+        [
+            Some(&current.rolling),
+            Some(&current.weekly),
+            Some(&current.monthly),
+        ],
+        proof.checked_at,
     )
-    .bind(current.owner_id)
-    .bind(&current.pair.subscription)
-    .bind(&current.pair.account)
-    .bind(proof.activation_epoch)
-    .bind(proof.confirmation_id)
-    .bind(current.machine_id)
-    .bind(current.profile_id)
-    .bind(current.binding_revision)
-    .bind(source_revision)
-    .bind(current.restore_generation)
-    .bind(attempt)
-    .bind(current.hub_started_at)
-    .bind(current.worker_fetched_at)
-    .bind(go_usage::GO_POLL_CLOCK_SKEW_SECS as f64)
-    .bind(&resets[..])
-    .bind(RESET_TOLERANCE.num_seconds() as f64)
-    .fetch_all(conn)
-    .await?;
-    let mut history: [Vec<Reading>; 3] = Default::default();
-    for (index, percent, resets_at, observed_at) in rows {
-        history[(index - 1) as usize].push(Reading {
-            used_permille: u16::try_from(percent)
-                .map_err(|_| sqlx::Error::Protocol("invalid go usage percent".into()))?
-                * 10,
-            resets_at: Some(resets_at),
-            observed_at,
-        });
-    }
-    Ok(std::array::from_fn(|index| {
-        let window = [Window::FiveHour, Window::Weekly, Window::Monthly][index];
-        let reading = Reading {
-            used_permille: u16::from(windows[index].percent) * 10,
-            resets_at: Some(resets[index]),
-            observed_at: current.worker_fetched_at,
-        };
-        limits_forecast::forecast(window, reading, &history[index], proof.checked_at)
-    }))
+    .await
 }
