@@ -5132,14 +5132,12 @@ async fn real_go_input_paid_pi_repeated_refusal_survives_stop_and_purge() -> Tes
     .await?;
     let blocked = DispatchOutcome::Blocked(vec![BlockReason::NamedBinding("quota_unavailable")]);
     assert_eq!(pi_recovery_dispatch(&pool, &turn).await?, blocked);
-    crate::executions::set_state(
-        &pool,
-        peer.execution,
+    for state in [
+        crate::model::ExecutionState::Stopping,
         crate::model::ExecutionState::Stopped,
-        None,
-        Uuid::now_v7(),
-    )
-    .await?;
+    ] {
+        crate::executions::set_state(&pool, peer.execution, state, None, Uuid::now_v7()).await?;
+    }
     let temp = crate::testkit::scratch_dir()?;
     let (_config, store) = crate::testkit::test_blob_store(temp.path());
     crate::deletion::trash(
