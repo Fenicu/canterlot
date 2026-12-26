@@ -1388,6 +1388,10 @@ impl WorkerControl for HubGrpc {
                                 _ = state.faults.pause(crate::fault_injection::Point::BeforeCommandSend) => {},
                             }
                         }
+                        if matches!(&command.msg, Some(control_down::Msg::GoNativeInputDelivery(_))) {
+                            // Обычная очередь не удостоверяет происхождение обёртки.
+                            continue;
+                        }
                         if let Some(control_down::Msg::GoNativeInputProbe(_probe)) = &command.msg {
                             #[cfg(any(test, feature = "testkit"))]
                             if state.registry.mark_readiness_probe_sent(&lease, &authenticated.credential, _probe) {
