@@ -677,7 +677,13 @@ async fn lost_acks_do_not_duplicate_facts() {
     // подтверждения, и с 3 с тест высиживал их по два раза.
     fixture.config.timers.range_ack = Duration::from_secs(1);
     hub.faults.drop_next_acks(usize::MAX);
+    let before_commit = hub.faults.pause_next(Point::BeforeCjCommit);
     let mut worker = fixture.start();
+    let resume = hit(before_commit).await;
+    let original = first_batch(&hub.faults);
+    fixture.assert_local(&fixture.snapshot(), 0);
+    assert!(hub.faults.acks().is_empty());
+    resume.send(()).unwrap();
     for count in 1..=3 {
         until(async || {
             fixture.committed().await == count
@@ -688,6 +694,39 @@ async fn lost_acks_do_not_duplicate_facts() {
                     .any(|ack| ack.range.up_to_seq == count && ack.dropped)
         })
         .await;
+        // Срок ответа на диапазон приводит к новому Hello даже при потере всех ACK.
+        fixture.settled().await;
+        let hellos = hub.faults.hellos();
+        assert!(hellos.iter().skip(1).any(|hello| {
+            hello.cj_journal_id == original.journal_id
+                && hello.connection_id != hellos[0].connection_id
+                && hello.cursors.iter().any(|cursor| {
+                    cursor.journal_id == original.journal_id
+                        && cursor.last_seq == count
+                        && cursor.acked_seq_known_to_worker == count - 1
+                })
+        }));
+        let grants = hub.faults.grants();
+        let grant = grants
+            .iter()
+            .find(|grant| grant.journal_id == original.journal_id && grant.up_to_seq == count)
+            .expect("reconnect did not carry the committed cursor");
+        assert_eq!(grant.committed_seq, count);
+        assert!(fixture.probe.snapshots().iter().any(|sample| {
+            sample.at < grant.at
+                && sample.cursor.last_seq == count
+                && sample.cursor.acked_seq_known_to_worker == count - 1
+        }));
+        assert!(hub.faults.acks().iter().all(|ack| ack.dropped));
+        assert!(
+            hub.faults
+                .batches()
+                .iter()
+                .filter(|batch| **batch == original)
+                .count()
+                >= 2
+        );
+        assert_acks(&hub.faults, &fixture);
         fixture
             .assert_db(&vec!["on_machine"; count as usize], count)
             .await;
