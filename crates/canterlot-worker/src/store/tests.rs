@@ -746,7 +746,7 @@ fn an_old_receipt_is_mapped_through_its_inbox_record() {
         rejection_reason: None,
         post_store_rejection: None,
         native_handoff: false,
-        native_input_control: NativeInputControlOutcome::default(),
+        native_input_control: Default::default(),
         native_start_unissued: false,
         pending_post_store_rejection: false,
     };
@@ -792,7 +792,7 @@ fn an_old_receipt_without_its_inbox_record_is_kept() {
         rejection_reason: None,
         post_store_rejection: None,
         native_handoff: false,
-        native_input_control: NativeInputControlOutcome::default(),
+        native_input_control: Default::default(),
         native_start_unissued: false,
         pending_post_store_rejection: false,
     };
@@ -942,7 +942,7 @@ fn synthetic_receipts(count: u64) -> Vec<ReceiptEntry> {
             rejection_reason: None,
             post_store_rejection: None,
             native_handoff: false,
-            native_input_control: NativeInputControlOutcome::default(),
+            native_input_control: Default::default(),
             native_start_unissued: false,
             pending_post_store_rejection: false,
         })
@@ -3039,7 +3039,7 @@ mod named_go_assignment_red {
             rejection_reason: None,
             post_store_rejection: None,
             native_handoff: false,
-            native_input_control: NativeInputControlOutcome::default(),
+            native_input_control: Default::default(),
             native_start_unissued: false,
             pending_post_store_rejection: false,
         }
