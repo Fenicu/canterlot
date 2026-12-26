@@ -1034,6 +1034,7 @@ impl WorkerControl for HubGrpc {
                     Next::Inbound(next) => {
                         let Some(message) = next.map_err(|error| session_log.error(error))? else { break; };
                         match message.msg {
+                            Some(control_up::Msg::GoNativeInputReadinessReply(_)) => {}
                             Some(control_up::Msg::Heartbeat(Heartbeat { seq, machine_time_ms, .. })) => {
                                 state.registry.observe_clock(machine_id,machine_time_ms,chrono::Utc::now());
                                 if !state.registry.heartbeat(machine_id, lease.key) { break; }

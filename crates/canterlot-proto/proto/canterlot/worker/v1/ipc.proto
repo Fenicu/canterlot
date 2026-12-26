@@ -41,6 +41,9 @@ message ControlToSupervisor {
     GoNativeStart go_native_start = 24;
     GoNativeDeliver go_native_deliver = 25;
     GoNativeCompact go_native_compact = 26;
+    // Только формат сообщения. Получатель пока игнорирует этот вариант.
+    canterlot.worker.v1.GoNativeInputProbe go_native_input_probe = 27;
+    GoNativeInputDelivery go_native_input_delivery = 28;
   }
 }
 
@@ -120,6 +123,8 @@ message SupervisorToControl {
     // Только при согласованной возможности каталога сессии соответствующего
     // харнесса: тот же ответ, что уйдёт хабу по управляющему каналу, в том же виде.
     canterlot.worker.v1.SessionCatalogReply session_catalog = 12;
+    // Только формат сообщения. Получатель пока игнорирует этот вариант.
+    canterlot.worker.v1.GoNativeInputReadinessReply go_native_input_readiness_reply = 13;
   }
 }
 

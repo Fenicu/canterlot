@@ -205,6 +205,43 @@ async fn complete_stop(peer: &mut Peer, command: &pb::Command) {
 }
 
 #[tokio::test]
+async fn unsolicited_control_readiness_reply_preserves_ordinary_stop() {
+    let pool = testkit::db().await;
+    let hub = start(&pool).await;
+    let machine = machines::add(&pool, hub.installation.owner_id, "readiness-peer")
+        .await
+        .unwrap();
+    let mut peer = Peer::connect(&hub, &machine, wire::GO).await;
+    peer.announce(ADDRESS).await;
+    peer.catalog(catalog("1.78.1")).await;
+    peer.fence(&hub, "readiness peer established").await;
+    let conversation = running(&pool, &hub, peer.machine).await;
+    peer.send(Up::GoNativeInputReadinessReply(
+        pb::GoNativeInputReadinessReply {
+            correlation: Some(pb::GoNativeInputProbe {
+                request_id: Uuid::now_v7().to_string(),
+                ..Default::default()
+            }),
+            status: pb::GoNativeInputReadinessStatus::ProbeReady as i32,
+            offer_id: Uuid::now_v7().to_string(),
+        },
+    ))
+    .await;
+    let seq = peer.send_heartbeat(0).await;
+    peer.until(
+        "heartbeat after unsolicited readiness",
+        |frame| matches!(frame, Down::HeartbeatAck(ack) if ack.seq == seq),
+    )
+    .await;
+    let stop = issue_stop(&pool, &hub, conversation).await;
+    let command = receive_stop(&mut peer, &stop).await;
+    send_stored(&peer, &command, 1).await;
+    cj_ack(&mut peer, 1).await;
+    complete_stop(&mut peer, &command).await;
+    finish(hub).await;
+}
+
+#[tokio::test]
 async fn deferred_legacy_drain_does_not_starve_control_or_receipts() {
     let pool = testkit::db().await;
     let hub = start(&pool).await;
