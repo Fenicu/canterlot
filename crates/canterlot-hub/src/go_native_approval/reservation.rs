@@ -96,6 +96,21 @@ impl<'a> Operation<'a> {
     }
 }
 
+#[derive(sqlx::FromRow)]
+struct SteerTarget {
+    command_id: Uuid,
+    payload: String,
+    content: sqlx::types::Json<Vec<ContentBlock>>,
+    running_payload: String,
+    running_attempt: i32,
+    running_input: Uuid,
+}
+
+fn reserved_command(payload: &str) -> Option<Command> {
+    let bytes = STANDARD.decode(payload).ok()?;
+    Command::decode(bytes.as_slice()).ok()
+}
+
 // Перед вливанием сверяем команду, назначение и материализованный ввод под
 // замком очереди. В исходном вводе не должно быть эффектов вне тела вливания.
 async fn steer_target(
@@ -119,8 +134,10 @@ async fn steer_target(
     }) {
         return Ok(None);
     }
-    let row: Option<(Uuid, String, sqlx::types::Json<Vec<ContentBlock>>)> = sqlx::query_as(
-        "select t.command_id, tc.payload->>'native_command', ti.content
+    let row: Option<SteerTarget> = sqlx::query_as(
+        "select t.command_id, tc.payload->>'native_command' as payload, ti.content,
+                rc.payload->>'native_command' as running_payload,
+                rc.dispatch_attempt as running_attempt, i.id as running_input
            from go_native_reservations t
            join commands tc on tc.id=t.command_id and tc.kind='go_native_input'
            join inputs ti on ti.id=t.input_id and ti.command_id=t.command_id
@@ -141,8 +158,9 @@ async fn steer_target(
             and a.account=$7 and ra.account=$7 and a.subscription='opencode' and ra.subscription='opencode'
             and a.billing='free' and a.state='assigned' and ra.billing='free' and ra.state='active'
             and ti.state='queued' and not ti.cancel_requested and not ti.service_note
-            and i.state in ('accepted','acceptance_unconfirmed') and not i.cancel_requested
-            and r.input_id=i.id and q.run_slot='running' and q.run_slot_attempt=rc.dispatch_attempt",
+            and i.state='accepted' and i.agent_confirmed_at is not null and not i.cancel_requested
+            and r.input_id=i.id and q.run_slot='running' and q.run_slot_attempt is null
+            and rc.dispatch_attempt>0",
     )
     .bind(execution)
     .bind(input_id)
@@ -153,13 +171,24 @@ async fn steer_target(
     .bind(&binding.usage_source)
     .fetch_optional(&mut **tx)
     .await?;
-    let Some((id, payload, content)) = row else {
+    let Some(row) = row else {
         return Ok(None);
     };
-    let target = STANDARD
-        .decode(payload)
-        .ok()
-        .and_then(|bytes| Command::decode(bytes.as_slice()).ok());
+    // У занятого слота канонически нет номера попытки. Попытка закреплена за
+    // неизменяемой командой принятого ввода и её сохранённым конвертом.
+    let Some(confirmed) = reserved_command(&row.running_payload) else {
+        return Ok(None);
+    };
+    let confirmed_id = confirmed.command_id == steer.expected_running_command_id
+        && confirmed.dispatch_attempt == row.running_attempt as u32
+        && confirmed.execution_id == execution.to_string();
+    let confirmed_input = matches!(confirmed.kind, Some(Kind::GoNativeInput(body))
+        if body.input.as_ref().is_some_and(|input| input.input_id == row.running_input.to_string()
+            && input.conversation_id == steer.conversation_id));
+    if !confirmed_id || !confirmed_input {
+        return Ok(None);
+    }
+    let target = reserved_command(&row.payload);
     let Some(Kind::GoNativeInput(target)) = target.and_then(|command| command.kind) else {
         return Ok(None);
     };
@@ -172,11 +201,12 @@ async fn steer_target(
         && target.merge_branches.is_empty()
         && !target.direct_owner_input
         && target.content == steer.content
-        && content
+        && row
+            .content
             .iter()
             .map(ContentBlock::to_proto)
             .eq(target.content))
-    .then_some(id))
+    .then_some(row.command_id))
 }
 
 /// Резервировать точную операцию в транзакции READ COMMITTED до взятия

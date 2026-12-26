@@ -837,6 +837,59 @@ async fn reservation_review_steer_checks_exact_ordered_target_content() {
         reserve(&f, &mut tx, conversation, operation, &exact).await,
         Some(accepted)
     );
+    sqlx::query("update queue_state set run_slot_attempt=1 where conversation_id=$1")
+        .bind(conversation)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert!(
+        reserve(&f, &mut tx, conversation, operation, &exact)
+            .await
+            .is_none(),
+        "a running slot with a dispatch attempt is malformed"
+    );
+    sqlx::query("update queue_state set run_slot_attempt=null where conversation_id=$1")
+        .bind(conversation)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+
+    let running_id = running_id.parse::<Uuid>().unwrap();
+    sqlx::query("update inputs set state='acceptance_unconfirmed' where id=$1")
+        .bind(running_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert!(
+        reserve(&f, &mut tx, conversation, operation, &exact)
+            .await
+            .is_none(),
+        "unconfirmed acceptance cannot establish the running target"
+    );
+    sqlx::query("update inputs set state='accepted' where id=$1")
+        .bind(running_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+
+    sqlx::query("update queue_state set run_slot_input_id=$2 where conversation_id=$1")
+        .bind(conversation)
+        .bind(target_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert!(
+        reserve(&f, &mut tx, conversation, operation, &exact)
+            .await
+            .is_none(),
+        "a different input cannot occupy the slot of the pinned running command"
+    );
+    sqlx::query("update queue_state set run_slot_input_id=$2 where conversation_id=$1")
+        .bind(conversation)
+        .bind(running_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
     sqlx::query("update inputs set cancel_requested=true where id=$1")
         .bind(target_id)
         .execute(&mut *tx)
