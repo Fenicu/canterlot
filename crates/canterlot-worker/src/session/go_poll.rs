@@ -165,6 +165,10 @@ impl NamedGoPollLane {
         !self.active.is_empty()
     }
 
+    pub(super) fn has_active_account(&self, account: &str) -> bool {
+        self.active.iter().any(|poll| poll.key.account == account)
+    }
+
     pub(super) fn needs_poll(&self) -> bool {
         self.has_active()
     }

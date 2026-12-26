@@ -2440,6 +2440,23 @@ mod legacy_go_suppression_tests {
         assert_eq!(result.connection_id, poll.connection_id);
     }
 
+    #[test]
+    fn restart_marker_fences_only_the_recorded_legacy_account() {
+        use crate::session::{LEGACY_GO_IN_FLIGHT, LegacyGoUncertain};
+
+        let root = tempfile::tempdir().unwrap();
+        assert!(LegacyGoUncertain::load(root.path()).is_none());
+        let marker = root.path().join(LEGACY_GO_IN_FLIGHT);
+        std::fs::write(&marker, "legacy-a").unwrap();
+        let recovered = LegacyGoUncertain::load(root.path()).expect("interrupted legacy work");
+        assert!(recovered.concerns("legacy-a"));
+        assert!(!recovered.concerns("sibling"));
+        std::fs::write(&marker, "").unwrap();
+        let uncertain = LegacyGoUncertain::load(root.path()).expect("unreadable exposure scope");
+        assert!(uncertain.concerns("legacy-a"));
+        assert!(uncertain.concerns("sibling"));
+    }
+
     #[tokio::test]
     async fn malformed_status_after_allowing_fails_closed_until_valid_sync() {
         let (mut worker, mut calls, _gate, _status) =
