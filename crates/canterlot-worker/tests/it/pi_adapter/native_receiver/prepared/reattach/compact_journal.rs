@@ -239,6 +239,7 @@ async fn run(peer: Peer) {
         shipped(
             &mut reattached,
             journal,
+            "duplicate fence",
             |body| matches!(body, Body::CancelWon(fact) if fact.command_id == fence),
         )
         .await;
