@@ -46,7 +46,7 @@ fn deliveries(command: Command) -> (GoNativeInputDelivery, ipc::GoNativeInputDel
 fn round_trip<M: Message + Default + PartialEq>(value: M, validate: fn(&M) -> bool) {
     let bytes = value.encode_to_vec();
     let decoded = M::decode(bytes.as_slice()).unwrap();
-    assert_eq!(decoded, value);
+    assert!(decoded == value);
     assert!(validate(&decoded));
 }
 
