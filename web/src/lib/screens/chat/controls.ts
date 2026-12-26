@@ -245,12 +245,21 @@ function quotaObservation(reasons: readonly unknown[], action: AutoResumeAction)
   return JSON.stringify(tuples.sort());
 }
 
+function quotaObservationChanged(
+  baseline: AutoResumeObservation,
+  signature: string,
+  revision?: string,
+): boolean {
+  return baseline.signature !== signature ||
+    (baseline.revision !== undefined && revision !== undefined && baseline.revision !== revision);
+}
+
 export function trackAutoResumeQueue(conversationId: string) {
   const observations: Partial<Record<AutoResumeAction, AutoResumeObservation>> = {};
   autoResumeQueues.set(conversationId, observations);
 
-  function observe(action: AutoResumeAction, reasons: readonly unknown[], revision?: string): void {
-    if (autoResumeQueues.get(conversationId) !== observations) return;
+  function observe(action: AutoResumeAction, reasons: readonly unknown[], revision?: string): boolean {
+    if (autoResumeQueues.get(conversationId) !== observations) return false;
     const id = autoResumeScopeId(conversationId, action);
     const intent = autoResumeIntents.get(id);
     const signature = quotaObservation(reasons, action);
@@ -261,17 +270,15 @@ export function trackAutoResumeQueue(conversationId: string) {
       revision: revision ?? (previous?.signature === signature ? previous.revision : undefined),
     };
     observations[action] = observation;
-    if (!intent) return;
-
-    const baseline = intent.observation;
-    if (baseline && (
-      baseline.signature !== signature ||
-      (baseline.revision !== undefined && revision !== undefined && baseline.revision !== revision)
-    )) {
-      retireAutoResumeIntent(id, intent);
-    } else {
-      intent.observation = observation;
+    if (intent) {
+      const baseline = intent.observation;
+      if (baseline && quotaObservationChanged(baseline, signature, revision)) {
+        retireAutoResumeIntent(id, intent);
+      } else {
+        intent.observation = observation;
+      }
     }
+    return previous !== undefined && quotaObservationChanged(previous, signature, revision);
   }
 
   return {

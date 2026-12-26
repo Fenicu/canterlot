@@ -36,10 +36,60 @@
 
 	const failure = $derived(chat.activity as { state?: string; evidence?: { reason?: string } } | null);
 
+	type TimerAction = 'arm' | 'cancel';
+	type TimerContext = {
+		chat: ChatStore;
+		armEpoch: number | null;
+		cancelEpoch: number;
+	};
+	type TimerError = {
+		context: TimerContext;
+		cardKey: string;
+		message: string;
+		unconfirmed: boolean;
+	};
+
+	let timerErrors = $state<Partial<Record<TimerAction, TimerError>>>({});
+	const armError = $derived(visibleTimerError('arm'));
+	const cancelError = $derived(visibleTimerError('cancel'));
+
+	function matchesTimerContext(context: TimerContext): boolean {
+		return context.chat === chat &&
+			context.cancelEpoch === chat.autoResumeEpoch.cancel &&
+			(context.armEpoch === null || context.armEpoch === chat.autoResumeEpoch.arm);
+	}
+
+	function visibleTimerError(action: TimerAction): TimerError | undefined {
+		const error = timerErrors[action];
+		return error && matchesTimerContext(error.context) ? error : undefined;
+	}
+
+	async function handleTimer(action: TimerAction, cardKey: string) {
+		const context: TimerContext = {
+			chat,
+			armEpoch: action === 'arm' ? chat.autoResumeEpoch.arm : null,
+			cancelEpoch: chat.autoResumeEpoch.cancel
+		};
+		try {
+			await (action === 'arm' ? resumeAtReset(chat.id) : cancelResumeAtReset(chat.id));
+			if (matchesTimerContext(context)) delete timerErrors[action];
+		} catch (err) {
+			if (!matchesTimerContext(context)) return;
+			const unconfirmed = err instanceof NetworkError;
+			const message = unconfirmed
+				? action === 'arm'
+					? 'Включение таймера не подтверждено. Проверьте его состояние.'
+					: 'Отмена таймера не подтверждена. Проверьте его состояние.'
+				: errorText(err, 'Не удалось выполнить действие');
+			timerErrors[action] = { context, cardKey, message, unconfirmed };
+		}
+	}
+
 	const cards = $derived(
 		pauseHoldCards(chat.queue as unknown as QueueView, {
 			provider,
 			crunch: chat.crunch.enabled,
+			cancelUnconfirmed: cancelError?.unconfirmed,
 			resumePending: chat.crunch.resume_pending,
 			resumeText: chat.crunch.resume_text ?? null,
 			liveExecution,
@@ -132,6 +182,7 @@
 		const id = chat.id;
 		if (id === lastChatId) return;
 		lastChatId = id;
+		timerErrors = {};
 		reserve.reset();
 	});
 
@@ -142,7 +193,7 @@
 		reserve.sync();
 	});
 
-	async function handleAction(action: CardAction) {
+	async function handleAction(action: CardAction, cardKey: string) {
 		if (acting) return;
 		actionError = null;
 		acting = true;
@@ -172,10 +223,10 @@
 					editingCrunch = !editingCrunch;
 					break;
 				case 'auto_resume':
-					await resumeAtReset(chat.id);
+					await handleTimer('arm', cardKey);
 					break;
 				case 'cancel_resume':
-					await cancelResumeAtReset(chat.id);
+					await handleTimer('cancel', cardKey);
 					break;
 				case 'edit_input':
 					// Редактор уже есть в полосе очереди: второго карточка не заводит.
@@ -196,13 +247,7 @@
 				}
 			}
 		} catch (err) {
-			if (err instanceof NetworkError && action.id === 'auto_resume') {
-				actionError = 'Включение таймера не подтверждено. Проверьте его состояние.';
-			} else if (err instanceof NetworkError && action.id === 'cancel_resume') {
-				actionError = 'Отмена таймера не подтверждена. Проверьте его состояние.';
-			} else {
-				actionError = errorText(err, 'Не удалось выполнить действие');
-			}
+			actionError = errorText(err, 'Не удалось выполнить действие');
 		} finally {
 			acting = false;
 		}
@@ -268,7 +313,7 @@
 										<Button
 											variant="text"
 											label="{entry.action.label}: сообщение {idx + 1}"
-											onclick={() => handleAction(entry.action)}
+											onclick={() => handleAction(entry.action, card.key)}
 										>
 											Повторить
 										</Button>
@@ -293,6 +338,13 @@
 					<p class="card-note" role="status">{reserve.message}</p>
 				{/if}
 
+				{#if armError?.cardKey === card.key && card.actions.some((a) => a.id === 'auto_resume')}
+					<p class="card-error" role="alert">{armError.message}</p>
+				{/if}
+				{#if cancelError?.cardKey === card.key && card.actions.some((a) => a.id === 'cancel_resume')}
+					<p class="card-error" role="alert">{cancelError.message}</p>
+				{/if}
+
 				{#if actionError && (card.actions.length > 0 || (card.entries?.length ?? 0) > 0)}
 					<p class="card-error" role="alert">{actionError}</p>
 				{/if}
@@ -304,7 +356,7 @@
 								<button
 									type="button"
 									class="button secondary full"
-									onclick={() => handleAction(action)}
+									onclick={() => handleAction(action, card.key)}
 								>
 									{action.label}
 								</button>
@@ -330,7 +382,7 @@
 								<button
 									type="button"
 									class="button primary full"
-									onclick={() => handleAction(action)}
+									onclick={() => handleAction(action, card.key)}
 								>
 									{action.label}
 								</button>
