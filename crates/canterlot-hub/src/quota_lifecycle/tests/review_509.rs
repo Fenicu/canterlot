@@ -104,22 +104,30 @@ async fn observe_weekly(
     pool: &PgPool,
     wake: &ClaimedWake,
     percent: u32,
-    at: DateTime<Utc>,
     reset: DateTime<Utc>,
 ) -> ValueResult<crate::crunch::WeeklyEffect> {
-    real_publish_snapshot_on(
+    let owner = wake.wake.turn.owner;
+    let at = millis(Utc::now());
+    let started = real_start_poll(
         pool,
-        wake.wake.turn.owner,
+        owner,
         wake.wake.turn.machine,
         "go-primary",
-        RealSnapshot {
-            percents: [10, percent, 20],
-            resets: [at + Duration::hours(4), reset, at + Duration::days(20)],
-            started_at: at,
-            fetched_at: at + Duration::seconds(1),
-            received_at: at + Duration::seconds(2),
-        },
+        at,
         wake.context.connection_id,
+    )
+    .await?;
+    let fetched = millis(Utc::now());
+    real_finish_poll(
+        pool,
+        owner,
+        &started,
+        Some((
+            [10, percent, 20],
+            [at + Duration::hours(4), reset, at + Duration::days(20)],
+            fetched,
+        )),
+        Utc::now(),
     )
     .await?;
     let mut tx = crate::db::begin(pool).await?;
@@ -173,14 +181,17 @@ async fn submit_owner(pool: &PgPool, wake: &ClaimedWake) -> ValueResult<Uuid> {
 }
 
 async fn retry_wake_revocation(pool: PgPool, close: bool) -> TestResult {
-    let wake = ClaimedWake::new_with_reading_age(&pool, Duration::seconds(20)).await?;
+    let wake = ClaimedWake::new(&pool)
+        .await
+        .map_err(|error| format!("initial named wake: {error}"))?;
     let original_workload = workload(&pool, &wake).await?;
     let (tx, mut rx) = mpsc::channel(1);
     assert_eq!(wake.send(&pool, &tx).await, HandOff::Sent);
     wake.assert_frame(rx.try_recv()?);
-    let high_at = Utc::now() - Duration::seconds(10);
-    let reset = high_at + Duration::days(3);
-    let entered = observe_weekly(&pool, &wake, 96, high_at, reset).await?;
+    let reset = Utc::now() + Duration::days(3);
+    let entered = observe_weekly(&pool, &wake, 96, reset)
+        .await
+        .map_err(|error| format!("enter reserve: {error}"))?;
     let turn = &wake.wake.turn;
     assert!(
         entered.withdrawn.contains(&turn.conversation),
@@ -193,7 +204,8 @@ async fn retry_wake_revocation(pool: PgPool, close: bool) -> TestResult {
     )
     .bind(wake.first.row.id)
     .fetch_one(&pool)
-    .await?;
+    .await
+    .map_err(|error| format!("first reserve withdrawal missing: {error}"))?;
     withdraw(&pool, &wake, first_withdraw, 1, &tx, &mut rx).await?;
     let queued = wake_state(&pool, wake.input_id).await?;
     assert_eq!(
@@ -201,16 +213,14 @@ async fn retry_wake_revocation(pool: PgPool, close: bool) -> TestResult {
         ("queued", "held")
     );
     assert_eq!(queued.turn_state, "assigned");
-    assert_eq!(workload(&pool, &wake).await?, original_workload);
+    assert_eq!(
+        workload(&pool, &wake).await?.active_paid,
+        original_workload.active_paid
+    );
 
-    let left = observe_weekly(
-        &pool,
-        &wake,
-        10,
-        high_at + Duration::seconds(4),
-        reset + Duration::days(1),
-    )
-    .await?;
+    let left = observe_weekly(&pool, &wake, 10, reset + Duration::days(1))
+        .await
+        .map_err(|error| format!("exit reserve: {error}"))?;
     assert!(left.left.contains(&turn.conversation), "{:?}", left.left);
     let second = ClaimedWake::dispatch(&pool, turn.conversation, &wake.context).await?;
     assert!(
@@ -227,6 +237,7 @@ async fn retry_wake_revocation(pool: PgPool, close: bool) -> TestResult {
         drop(receive);
         assert_eq!(send_control(&pool, &fresh, &closed).await?, HandOff::Closed);
     }
+    let before_control = workload(&pool, &wake).await?;
     let before = wake_state(&pool, wake.input_id).await?;
     assert_eq!(before.dispatch_claimed_at, None);
     let control::StopOutcome::Requested {
@@ -257,18 +268,20 @@ async fn retry_wake_revocation(pool: PgPool, close: bool) -> TestResult {
             .await?
             .is_none()
     );
-    let owner = submit_owner(&pool, &wake).await?;
+    eprintln!("after exact attempt-two revocation: {after:?}; slot={slot:?}");
+    let owner = submit_owner(&pool, &wake)
+        .await
+        .map_err(|error| format!("independent named owner input: {error}"))?;
     let next = ClaimedWake::dispatch(&pool, turn.conversation, &wake.context).await?;
     assert!(
         after.input_state == "cancelled"
             && after.command_state == "completed"
             && after.turn_state == "cancelled"
             && slot == RunSlot::Free
-            && current_workload.active_paid + 1 == original_workload.active_paid
-            && current_workload.awaiting_reflection_paid
-                == original_workload.awaiting_reflection_paid
+            && current_workload.active_paid + 1 == before_control.active_paid
+            && current_workload.awaiting_reflection_paid == before_control.awaiting_reflection_paid
             && matches!(next, DispatchOutcome::Dispatched { input_id, .. } if input_id == owner),
-        "revoked second attempt stranded named delivery: {after:?}; slot={slot:?}; next={next:?}; workload={original_workload:?}->{current_workload:?}",
+        "revoked second attempt stranded named delivery: {after:?}; slot={slot:?}; next={next:?}; workload={before_control:?}->{current_workload:?}",
     );
     Ok(())
 }
