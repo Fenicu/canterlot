@@ -3280,3 +3280,38 @@ fn codex548_pending_cannot_cross_turn_boundaries_or_override_success() {
         );
     }
 }
+
+#[test]
+fn codex_private_completion_debug_and_orphan_diagnostics() {
+    let mut tr = Translator::new("CANARY-thread", "model");
+    tr.begin_turn("CANARY-turn", command_id());
+    tr.feed("turn/completed",&json!({"threadId":"child","CANARY-field":"private","turn":{"status":"failed","error":{"message":"CANARY"}}}));
+    let out=tr.feed("turn/completed",&json!({"threadId":"CANARY-thread","turn":{"id":"CANARY-turn","status":"failed","error":{"codexErrorInfo":{"CANARY-key":{}}}}}));
+    for event in events_of(&out) {
+        if let AdapterEvent::Diagnostic { field_names, .. } = event {
+            assert!(field_names.is_empty());
+        }
+    }
+    assert!(!format!("{tr:?} {out:?}").contains("CANARY"));
+}
+
+#[test]
+fn codex_private_child_error_never_becomes_tool_output() {
+    for early in [true, false] {
+        let mut tr = Translator::new("main", "model");
+        tr.begin_turn("one", command_id());
+        let params = json!({"threadId":"child","turn":{"status":"failed","id":"CANARY-turn","error":{"message":"CANARY-body","additionalDetails":"CANARY-details"}}});
+        if early {
+            tr.feed("turn/completed", &params);
+        }
+        let mut out = tr.feed("item/started", &activity("main", "one", "child", "started"));
+        if !early {
+            out.extend(tr.feed("turn/completed", &params));
+        }
+        let events = events_of(&out);
+        let call = spawn_calls(&events)[0].block;
+        let (text, summary, _) = spawn_result(&events, call).unwrap();
+        assert_eq!(summary.as_deref(), Some("error"));
+        assert!(!text.contains("CANARY"));
+    }
+}

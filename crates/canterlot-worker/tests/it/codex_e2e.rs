@@ -9155,3 +9155,36 @@ async fn codex548_final_overrides_pending_and_filters_untrusted_fields() {
         check_codex_failure(&events, reason, code, category);
     }
 }
+
+#[tokio::test]
+async fn codex_transport_status_does_not_prove_login_or_quota() {
+    for (status, category) in [
+        (401, "authentication_failed"),
+        (403, "authentication_failed"),
+        (429, "rate_limit"),
+    ] {
+        let events = run_failed_turn(
+            failed_turn(
+                "thread-mini",
+                "one",
+                json!({"codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":status}}}),
+            ),
+            "hi",
+        )
+        .await;
+        check_codex_failure(
+            &events,
+            &format!("HTTP {status}"),
+            &format!("codex:v1:httpConnectionFailed:{status}"),
+            category,
+        );
+        assert!(!events.iter().any(|e| matches!(
+            e,
+            AdapterEvent::Limit(_)
+                | AdapterEvent::Diagnostic {
+                    kind: "auth_required",
+                    ..
+                }
+        )));
+    }
+}
