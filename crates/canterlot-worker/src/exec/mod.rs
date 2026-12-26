@@ -2293,7 +2293,8 @@ impl ExecutionManager {
             .await?;
         let mut closed_go = HashSet::new();
         for command in commands {
-            if lost::go_operation(&command)
+            if (lost::go_operation(&command)
+                || matches!(command.kind, Some(Kind::GoNativeStart(_))))
                 && let Ok(id) = Uuid::parse_str(&command.execution_id)
                 && closed_go.insert((id, command.execution_generation))
             {
@@ -2764,8 +2765,7 @@ impl ExecutionManager {
                 .await;
         }
         if known {
-            return manager::reject_pending_native(shared, &command, &dispatch, "execution_closed")
-                .await;
+            return manager::answer_without_execution(shared, &command).await;
         }
         let validated = match manager::validate_with_roots(
             shared,

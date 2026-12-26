@@ -2884,18 +2884,58 @@ impl WorkerStore {
     }
 
     pub(crate) fn owns_reserved_native_start(&self, command: &Command) -> bool {
-        let Some(id) = Uuid::parse_str(&command.execution_id).ok() else {
-            return false;
-        };
-        let Some(owner) = self.ownership.get(id) else {
-            return false;
-        };
-        owner.phase == canterlot_proto::worker::ipc::OwnershipPhase::Attached as i32
-            && self.index.get(&command.command_id).is_some_and(|entry| {
-                entry.native_handoff && entry.attempt == command.dispatch_attempt
-                    && matches!(&entry.identity, Some(ReceiptIdentity::Native(assignment))
-                        if assignment.kind == NativeCommandKind::Start && assignment.matches_ownership(owner))
+        Uuid::parse_str(&command.execution_id)
+            .ok()
+            .and_then(|id| self.ownership.get(id))
+            .is_some_and(|owner| {
+                owner.phase == canterlot_proto::worker::ipc::OwnershipPhase::Attached as i32
+                    && self.native_start_matches_owner(command, owner)
             })
+    }
+
+    pub(crate) fn native_start_matches_owner(
+        &self,
+        command: &Command,
+        owner: &canterlot_proto::worker::ipc::Ownership,
+    ) -> bool {
+        self.index.get(&command.command_id).is_some_and(|entry| {
+            entry.attempt == command.dispatch_attempt
+                && Self::native_start_receipt_matches(entry, owner)
+        })
+    }
+
+    fn native_start_receipt_matches(
+        entry: &ReceiptEntry,
+        owner: &canterlot_proto::worker::ipc::Ownership,
+    ) -> bool {
+        entry.native_handoff
+            && matches!(&entry.identity, Some(ReceiptIdentity::Native(assignment))
+            if assignment.kind == NativeCommandKind::Start && assignment.matches_ownership(owner))
+    }
+
+    /// После подтверждённого запуска или закрытия владелец больше не ждёт ответа на Start.
+    pub(crate) fn settle_native_owner_start(
+        &mut self,
+        execution: Uuid,
+        generation: u64,
+    ) -> Result<(), StoreError> {
+        let Some(owner) = self
+            .ownership
+            .get(execution)
+            .filter(|owner| owner.generation == generation && owner.go_native_binding.is_some())
+        else {
+            return Ok(());
+        };
+        let matching: Vec<_> = self
+            .index
+            .values()
+            .filter(|entry| !entry.terminal && Self::native_start_receipt_matches(entry, owner))
+            .map(|entry| (entry.command_id.clone(), entry.attempt))
+            .collect();
+        for (command_id, attempt) in matching {
+            self.mark_terminal(&command_id, attempt)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn native_start_abort_pending(

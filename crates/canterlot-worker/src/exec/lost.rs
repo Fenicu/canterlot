@@ -648,6 +648,7 @@ impl Watch {
                     .filter(|command| {
                         command.execution_id == execution
                             && command.execution_generation == generation
+                            && !matches!(command.kind, Some(Kind::GoNativeStart(_)))
                     })
                     .collect();
                 settle_commands(
@@ -669,6 +670,7 @@ impl Watch {
                     interrupted_git: None,
                 };
                 let seq = store.append_cj_fact(Body::ExecutionState(state.clone()))?;
+                store.settle_native_owner_start(id, generation)?;
                 let mut record = store
                     .ownership()
                     .get(id)

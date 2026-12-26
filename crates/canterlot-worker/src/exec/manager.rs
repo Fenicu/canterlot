@@ -1590,6 +1590,7 @@ pub(super) fn settle_go_commands(
     incomplete: bool,
     reason: &str,
 ) -> Result<(), crate::store::StoreError> {
+    store.settle_native_owner_start(execution, generation)?;
     let execution = execution.to_string();
     let stored: Vec<_> = store
         .stored_commands()?
@@ -1645,10 +1646,59 @@ async fn live_owner(shared: &Shared, id: Option<Uuid>) -> Result<bool, ExecError
         .await?)
 }
 
+async fn answer_native_start_without_actor(
+    shared: &Shared,
+    command: &Command,
+) -> Result<(), ExecError> {
+    let checked = command.clone();
+    let foreign = shared
+        .store
+        .call(move |slot| {
+            let store = open(slot)?;
+            let Ok(id) = Uuid::parse_str(&checked.execution_id) else {
+                return Ok(None);
+            };
+            let generation = checked.execution_generation;
+            if store
+                .inbox_command(&checked.command_id, checked.dispatch_attempt)?
+                .as_ref()
+                != Some(&checked)
+            {
+                return Ok(None);
+            }
+            if let Some(owner) = store.ownership().get(id) {
+                if store.native_start_matches_owner(&checked, owner) {
+                    if owner.phase == OwnershipPhase::Released as i32 {
+                        store.settle_native_owner_start(id, generation)?;
+                    }
+                    return Ok(None);
+                }
+                if !store.native_handoff_reserved(&checked.command_id, checked.dispatch_attempt) {
+                    return Ok(Some(if owner.generation != generation {
+                        "generation_mismatch"
+                    } else {
+                        "unsupported_command"
+                    }));
+                }
+            } else if store.native_start_cancelled(id, generation) {
+                store.mark_terminal(&checked.command_id, checked.dispatch_attempt)?;
+            }
+            Ok(None)
+        })
+        .await?;
+    if let Some(reason) = foreign {
+        reject(shared, command, reason).await?;
+    }
+    Ok(())
+}
+
 pub(super) async fn answer_without_execution(
     shared: &Shared,
     command: &Command,
 ) -> Result<(), ExecError> {
+    if matches!(command.kind, Some(Kind::GoNativeStart(_))) {
+        return answer_native_start_without_actor(shared, command).await;
+    }
     let id = Uuid::parse_str(&command.execution_id).ok();
     let known = match id {
         Some(id) => known_generation(shared, id).await?,
@@ -3596,13 +3646,16 @@ impl Actor {
         });
         self.mark_start_terminal().await?;
         if first && self.native_binding.is_some() {
-            let id = self.id.to_string();
+            let execution = self.id;
+            let id = execution.to_string();
             let generation = self.generation;
             let stored = self
                 .shared
                 .store
                 .call(move |slot| {
-                    Ok(open(slot)?
+                    let store = open(slot)?;
+                    store.settle_native_owner_start(execution, generation)?;
+                    Ok(store
                         .stored_commands()?
                         .into_iter()
                         .filter(|command| {
