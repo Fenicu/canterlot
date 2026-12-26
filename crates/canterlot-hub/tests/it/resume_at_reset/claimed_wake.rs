@@ -292,3 +292,31 @@ async fn wake_sent_before_stop_keeps_failed_replay_and_late_acceptance_evidence(
     assert_eq!(accepted.state, "accepted");
     assert_eq!(accepted.delivery_state, "completed");
 }
+
+#[tokio::test]
+async fn wake_provenance_survives_fired_job_cleanup() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fixture::new(pool).await;
+    let execution = live(&f).await;
+    let wake = arm_wake(&f, execution).await;
+    let input = fire_wake(&f, &wake).await;
+
+    sqlx::query("update scheduled_jobs set updated_at=clock_timestamp()-interval '31 days' where id=$1")
+        .bind(wake.id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    Scheduler::new(f.pool.clone(), Dispatcher::channel().0, Default::default())
+        .maintenance()
+        .await
+        .unwrap();
+    assert!(
+        !sqlx::query_scalar::<_, bool>("select exists(select 1 from scheduled_jobs where id=$1)")
+            .bind(wake.id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap()
+    );
+    interrupt(&f).await;
+    assert_no_first_claim(&f, &wake, &input).await;
+}
