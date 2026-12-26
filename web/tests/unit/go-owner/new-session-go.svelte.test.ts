@@ -417,6 +417,40 @@ describe('sessions/new Go picker', () => {
     expect(button(target, 'Создать').disabled).toBe(false);
   });
 
+  it('explains history once inside the unobserved workload for a refused paid Auto account', async () => {
+    mocks.previewRouting.mockImplementation(async (body: Record<string, unknown>) => {
+      const answer = previewBody(body);
+      answer.data.go.candidates[0]!.accounts.push({
+        account: 'go-other',
+        outcome: 'refused',
+        basis: null,
+        effective_price: 'paid',
+        refusal: { code: 'score_not_positive', detail: 'RAW_REFUSAL_DETAIL' },
+        reason: 'refused: historical_paid=1',
+        score: {
+          M: 8,
+          K: 5,
+          active_paid: 0,
+          awaiting_reflection_paid: 0,
+          historical_paid: 1,
+          unobserved: 1,
+          score: -2
+        }
+      } as never);
+      return answer;
+    });
+    const target = await open();
+    await pick(target, 'auto');
+    const row = target.querySelector('[data-go-account="go-other"]');
+    expect(row?.textContent).toContain(
+      'запас 8, K 5, оценка -2 · вне снимка=1 (в том числе возможная нагрузка прошлых платных ходов — 1)'
+    );
+    expect(row?.textContent).toContain('Недостаточный запас подписки для следующего хода');
+    expect(row?.textContent?.match(/нагрузка прошлых платных ходов/g)).toHaveLength(1);
+    expect(row?.textContent).not.toContain('historical_paid');
+    expect(row?.textContent).not.toContain('RAW_REFUSAL_DETAIL');
+  });
+
   it('shows the route Go picker after a Go preview, sends go_intent to preview and create, and never invents a separate candidate choice', async () => {
     mocks.state.ambientModels = [{ id: MODEL, title: DEEPSEEK_TITLE, efforts: ['medium', 'high'] }];
     const target = await open();
