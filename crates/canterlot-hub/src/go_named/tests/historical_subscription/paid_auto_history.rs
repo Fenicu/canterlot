@@ -10,9 +10,10 @@ use serde_json::json;
 
 const FRESH: &str = "go-fresh";
 
-async fn archived_predecessor()
--> Result<(Scenario, Source), Box<dyn std::error::Error + Send + Sync>> {
-    let (s, seed) = configured_pairs().await?;
+async fn uncertain_predecessor(
+    s: &Scenario,
+    seed: Seed,
+) -> Result<(Env, Uuid, Uuid), Box<dyn std::error::Error + Send + Sync>> {
     let env = Env {
         choice: s.choice(s.primary, ORIGINAL).await?,
         pool: s.pool.clone(),
@@ -95,7 +96,11 @@ async fn archived_predecessor()
         assignment_state(&s.pool, input.command_id).await?,
         Some(("uncertain".into(), None))
     );
-    stop_execution(&env, started.execution_id).await?;
+    Ok((env, started.execution_id, input.command_id))
+}
+
+async fn purge_predecessor(s: &Scenario, env: &Env, execution: Uuid, command: Uuid) -> TestResult {
+    stop_execution(env, execution).await?;
     crate::deletion::trash(
         &s.pool,
         s.owner,
@@ -104,12 +109,19 @@ async fn archived_predecessor()
         Uuid::now_v7(),
     )
     .await?;
-    purge_test_conversation(&env, started.execution_id, input.command_id).await?;
+    purge_test_conversation(env, execution, command).await?;
+    Ok(())
+}
+
+async fn withdraw_predecessor(s: &Scenario) -> TestResult {
     s.report(s.primary, &[ORIGINAL.account], &[]).await?;
     s.snapshot_reject(ORIGINAL, SnapshotReject::SourceMissing)
         .await?;
 
-    let fresh = Source::fresh(FRESH);
+    Ok(())
+}
+
+async fn confirm_fresh(s: &Scenario, fresh: Source) -> TestResult {
     s.report(s.other, &[INDEPENDENT], &[s.independent, fresh])
         .await?;
     s.poll(s.other, fresh, 87).await?;
@@ -131,6 +143,28 @@ async fn archived_predecessor()
         .await?
     );
 
+    sqlx::query(
+        "insert into machine_harnesses
+           (machine_id,harness,provider,title,settings_midsession,permission_modes,
+            models,settings_midsession_effort,account)
+         values($1,'opencode','opencode','OpenCode',true,$2,$3,true,'owner')",
+    )
+    .bind(s.other)
+    .bind(json!(["bypass"]))
+    .bind(json!([{"id": MODEL_PAID, "efforts": ["medium"]}]))
+    .execute(&s.pool)
+    .await?;
+    Ok(())
+}
+
+async fn archived_predecessor()
+-> Result<(Scenario, Source), Box<dyn std::error::Error + Send + Sync>> {
+    let (s, seed) = configured_pairs().await?;
+    let (env, execution, command) = uncertain_predecessor(&s, seed).await?;
+    purge_predecessor(&s, &env, execution, command).await?;
+    withdraw_predecessor(&s).await?;
+    let fresh = Source::fresh(FRESH);
+    confirm_fresh(&s, fresh).await?;
     assert_eq!(s.live_assignments().await?, 0);
     assert_eq!(s.archive().await?, [(ACCOUNT.into(), Some(PROFILE), 1)]);
     for source in [ORIGINAL, s.independent, fresh] {
@@ -168,17 +202,6 @@ async fn archived_predecessor()
         }
     }
 
-    sqlx::query(
-        "insert into machine_harnesses
-           (machine_id,harness,provider,title,settings_midsession,permission_modes,
-            models,settings_midsession_effort,account)
-         values($1,'opencode','opencode','OpenCode',true,$2,$3,true,'owner')",
-    )
-    .bind(s.other)
-    .bind(json!(["bypass"]))
-    .bind(json!([{"id": MODEL_PAID, "efforts": ["medium"]}]))
-    .execute(&s.pool)
-    .await?;
     Ok((s, fresh))
 }
 
@@ -409,5 +432,163 @@ async fn paid_auto_history_preserves_independent_explicit_free_and_hard_gate_con
         s.submit_choice_probe(&free, actor, AccountIntent::Auto)
             .await?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn paid_auto_history_counts_live_and_uncovered_completion_under_another_label() -> TestResult
+{
+    let (s, seed) = configured_pairs().await?;
+    let (_, _, command) = uncertain_predecessor(&s, seed).await?;
+    withdraw_predecessor(&s).await?;
+    let alias = Source {
+        profile: ORIGINAL.profile,
+        ..Source::fresh(FRESH)
+    };
+    confirm_fresh(&s, alias).await?;
+    let pair = QuotaPair::new(GO_SUBSCRIPTION, alias.account)?;
+    let mut observed = Vec::new();
+    for (live, completed) in [(1, 0), (0, 1)] {
+        let snapshot =
+            historical_workload_in_tx(&mut *s.pool.acquire().await?, s.owner, &pair).await?;
+        assert_eq!(snapshot.base, quota_turns::TurnWorkload::default());
+        let [cohort] = snapshot.additional.as_slice() else {
+            panic!("expected one historical source: {snapshot:?}");
+        };
+        assert_eq!(cohort.profile_id, Some(alias.profile));
+        assert_eq!(
+            (
+                cohort.live_paid,
+                cohort.unreflected_paid,
+                cohort.purged_paid
+            ),
+            (live, completed, 0)
+        );
+        let pinned = ranked(&s, DELEGATE, Some(alias)).await?;
+        let trace = &pinned
+            .candidate("opencode", MODEL_PAID)
+            .expect("paid route")
+            .accounts[0];
+        let score = trace.score.as_ref().expect("historical estimate");
+        observed.push((
+            score.active_paid,
+            score.awaiting_reflection_paid,
+            serde_json::to_value(score)?["historical_paid"].as_u64(),
+            score.unobserved,
+            score.score,
+            trace.refusal == Some(Refusal::ScoreNotPositive),
+            score_denied(
+                s.submit_probe(s.other, alias, DELEGATE, AccountIntent::Auto)
+                    .await,
+            ),
+        ));
+        if live == 1 {
+            let mut tx = crate::db::begin(&s.pool).await?;
+            let now = test_db_clock(&mut tx).await?;
+            assert!(
+                quota_turns::complete_turn_in_tx(&mut tx, s.owner, command, now)
+                    .await?
+                    .advanced_completion()
+            );
+            tx.commit().await?;
+        }
+    }
+    assert_eq!(observed, [(0, 0, Some(1), 1, -2.0, true, true); 2]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn paid_auto_history_does_not_double_count_a_purged_unit_under_its_profile_alias()
+-> TestResult {
+    let (s, seed) = configured_pairs().await?;
+    let (env, execution, command) = uncertain_predecessor(&s, seed).await?;
+    purge_predecessor(&s, &env, execution, command).await?;
+    withdraw_predecessor(&s).await?;
+    let alias = Source {
+        profile: ORIGINAL.profile,
+        ..Source::fresh(FRESH)
+    };
+    confirm_fresh(&s, alias).await?;
+    s.assert_workload(alias, 1).await?;
+    s.poll(s.other, alias, 84).await?;
+    let pinned = ranked(&s, Actor::Owner, Some(alias)).await?;
+    let trace = &pinned
+        .candidate("opencode", MODEL_PAID)
+        .expect("paid route")
+        .accounts[0];
+    let score = trace.score.as_ref().expect("paid score with base workload");
+    assert_eq!(
+        (score.active_paid, score.unobserved, score.score),
+        (1, 1, 1.0)
+    );
+    assert_eq!(pinned.chosen_account(), Some(alias.account));
+    s.submit_probe(s.other, alias, Actor::Owner, AccountIntent::Auto)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn paid_auto_history_preserves_exact_input_replay_with_one_reservation() -> TestResult {
+    use crate::go_accounts::{GoAccountError, SubmitGoInputRequest, submit_go_input_in_tx};
+
+    let (s, fresh) = archived_predecessor().await?;
+    s.poll(s.other, fresh, 84).await?;
+    let choice = s.choice(s.other, fresh).await?;
+    let conversation = testkit::seed_conversation(&s.pool, s.owner, s.other).await;
+    open_code_chat(&s.pool, conversation).await?;
+    let now = test_db_clock(&mut *s.pool.acquire().await?).await?;
+    let context = policy_context();
+    let turn = context.clone().with_turn(Some(NamedTurnContext::placement(
+        s.owner,
+        DELEGATE,
+        NamedPolicyOrigin::NewChat,
+        &AccountIntent::Auto,
+        None,
+    )?));
+    let input = SubmitInput {
+        owner_id: s.owner,
+        conversation_id: conversation,
+        idempotency_key: "historical-replay".into(),
+        content: text("synthetic replay probe"),
+        received_at: now,
+        correlation_id: Uuid::now_v7(),
+        origin: None,
+    };
+    let request = |input| SubmitGoInputRequest {
+        input,
+        choice: &choice,
+        actor: DELEGATE,
+        origin: NamedPolicyOrigin::NewChat,
+        intent: AccountIntent::Auto,
+        approval: None,
+        target_effort: None,
+        context: &context,
+    };
+    let mut tx = crate::db::begin(&s.pool).await?;
+    bind_chat_in_tx(&mut tx, s.owner, conversation, &choice, now, &turn).await?;
+    let admitted = submit_go_input_in_tx(&mut tx, request(input.clone())).await?;
+    tx.commit().await?;
+    assert_eq!(s.live_assignments().await?, 1);
+
+    // Свежий ход ждёт, а точный повтор возвращает уже сохранённое назначение.
+    s.poll(s.other, fresh, 87).await?;
+    let mut tx = crate::db::begin(&s.pool).await?;
+    let replayed = submit_go_input_in_tx(&mut tx, request(input.clone())).await?;
+    assert_eq!(replayed, admitted);
+    tx.commit().await?;
+    assert_eq!(s.live_assignments().await?, 1);
+
+    let mut tx = crate::db::begin(&s.pool).await?;
+    let different = SubmitInput {
+        idempotency_key: "historical-new-demand".into(),
+        ..input
+    };
+    assert!(matches!(
+        submit_go_input_in_tx(&mut tx, request(different)).await,
+        Err(GoAccountError::Named(NamedError::QuotaUnavailable(
+            "score_not_positive"
+        )))
+    ));
+    tx.rollback().await?;
     Ok(())
 }
