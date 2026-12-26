@@ -934,12 +934,28 @@ impl T {
         streak: i32,
         category: Option<&str>,
     ) -> (Option<String>, Option<i64>) {
-        let (stored,live,count,actual,original,latest,tokens,boundary):
-        (Option<String>,Option<String>,i32,i32,String,Option<String>,i64,Option<i64>)=sqlx::query_as(
-        "select r.error_signature,q.failure_signature,q.failure_count,r.finish_count,r.outcome,r.error_category,u.input_tokens,r.last_block_seq
-         from runs r join queue_state q using(conversation_id) join run_model_usage u using(input_command_id)
-         where r.input_command_id=$1")
-        .bind(command).fetch_one(&self.pool).await.unwrap();
+        type Segment = (
+            Option<String>,
+            Option<String>,
+            i32,
+            i32,
+            String,
+            Option<String>,
+            i64,
+            Option<i64>,
+        );
+        let (stored, live, count, actual, original, latest, tokens, boundary) =
+            sqlx::query_as::<_, Segment>(
+                "select r.error_signature,q.failure_signature,q.failure_count,r.finish_count,
+                    r.outcome,r.error_category,u.input_tokens,r.last_block_seq
+             from runs r join queue_state q using(conversation_id)
+             join run_model_usage u using(input_command_id)
+             where r.input_command_id=$1",
+            )
+            .bind(command)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap();
         assert_eq!(actual, finishes);
         assert_eq!(tokens, 10 * i64::from(finishes));
         assert_eq!(original, "failed");
@@ -1049,4 +1065,58 @@ async fn codex_legacy_rejects_ambiguous_evidence() {
         t.failed_turn(category, text).await;
         assert_eq!(t.continuation_count().await, 0, "{text}");
     }
+}
+
+#[tokio::test]
+async fn codex_segment_ambiguous_or_purged_boundary_is_not_evidence() {
+    use canterlot_hub::events::{Scope, purge_before};
+    let mut t = T::codex().await;
+    let cmd = t
+        .diagnosed_turn("invalid_request", "Запрос", "codex:v1:badRequest")
+        .await;
+    t.error(cmd, "Отказ", "codex:v1:badRequest").await;
+    let transport = Some("codex:v1:responseStreamDisconnected");
+    t.adopted_segment(cmd, "transport_error", transport, RunEnd::Failed)
+        .await;
+    t.segment_state(cmd, 2, 0, None).await;
+    purge_before(&t.pool, &Scope::Conversation { id: t.id() }, i64::MAX)
+        .await
+        .unwrap();
+    t.adopted_segment(cmd, "transport_error", transport, RunEnd::Failed)
+        .await;
+    t.segment_state(cmd, 3, 0, None).await;
+    assert_eq!(t.continuation_count().await, 0);
+    t.adopted_segment(cmd, "transport_error", transport, RunEnd::Failed)
+        .await;
+    assert_eq!(t.continuation_count().await, 1);
+}
+
+#[tokio::test]
+async fn codex_segment_old_execution_does_not_schedule_transport() {
+    let mut t = T::codex().await;
+    let command = t.successful_turn().await;
+    t.error(command, "Сбой", "codex:v1:responseStreamDisconnected")
+        .await;
+    for (state, outcome) in [
+        (ExecutionState::Stopping, None),
+        (ExecutionState::Stopped, Some("normal_exit")),
+    ] {
+        executions::set_state(
+            &t.pool,
+            t.r.execution.execution_id,
+            state,
+            outcome,
+            Uuid::now_v7(),
+        )
+        .await
+        .unwrap();
+    }
+    executions::start(&t.pool, t.seed().owner_id, t.id(), Uuid::now_v7())
+        .await
+        .unwrap();
+    t.adopted_segment(command, "transport_error", None, RunEnd::Failed)
+        .await;
+    let category:Option<String>=sqlx::query_scalar("select error_category from runs where input_command_id=$1 and outcome='completed' and finish_count=2").bind(command).fetch_one(&t.pool).await.unwrap();
+    assert_eq!(category.as_deref(), Some("transport_error"));
+    assert_eq!(t.continuation_count().await, 0);
 }

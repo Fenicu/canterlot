@@ -663,27 +663,85 @@ pub async fn read_text(conn: &mut PgConnection, block_id: Uuid) -> Result<String
         .bind(block_id).fetch_one(conn).await
 }
 
-/// Для автоматического продолжения пригоден только закрытый блок главного хода.
-pub(crate) async fn last_error(
+// last_block_seq навсегда ограничивает исходный ответ для отчёта.
+// Приписанным ходам нужна своя граница даже без расхода и без блоков.
+// Это внутренняя отметка журнала, клиент получает только пропуск.
+const CODEX_SEGMENT_END: &str = "codex_segment_end";
+
+pub(crate) async fn close_codex_segment(
+    conn: &mut PgConnection,
+    run: &ExecutionRef,
+    command: Uuid,
+    finish: i32,
+) -> Result<(), sqlx::Error> {
+    emit(
+        conn,
+        run,
+        CODEX_SEGMENT_END,
+        json!({"input_command_id":command,"finish":finish}),
+        Uuid::now_v7(),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Для автоматического продолжения пригоден один закрытый блок главного хода.
+/// Если отметка предыдущего сегмента уже вычищена, сравнение с NULL
+/// исключит все блоки. Брать вместо неё границу первого хода опасно.
+pub(crate) async fn codex_error(
+    conn: &mut PgConnection,
+    run: &ExecutionRef,
+    command: Uuid,
+) -> Result<(String, String), sqlx::Error> {
+    let rows: Vec<(String, String, bool)> = sqlx::query_as(
+        "select coalesce(b.content,''),coalesce(b.summary,''),b.state='final'
+         from runs r join blocks b using(conversation_id,execution_id,input_command_id)
+         where r.conversation_id=$1 and r.execution_id=$2 and r.input_command_id=$3
+           and b.kind='error' and b.parent_block_id is null and b.agent=any($6)
+           and b.created_seq > case when r.finish_count<=1 then coalesce(r.last_block_seq,0)
+             else (select e.scope_seq from events e
+                   where e.scope=$4 and e.execution_id=$2 and e.kind=$5
+                     and e.payload->>'input_command_id'=$3::uuid::text
+                     and e.payload->>'finish'=r.finish_count::text
+                   order by e.scope_seq desc limit 1) end
+         limit 2",
+    )
+    .bind(run.conversation_id)
+    .bind(run.execution_id)
+    .bind(command)
+    .bind(
+        Scope::Conversation {
+            id: run.conversation_id,
+        }
+        .key(),
+    )
+    .bind(CODEX_SEGMENT_END)
+    .bind(crate::agents::MAIN_AGENTS)
+    .fetch_all(conn)
+    .await?;
+    let mut rows = rows.into_iter();
+    Ok(match (rows.next(), rows.next()) {
+        (Some((text, summary, true)), None) => (text, summary),
+        _ => Default::default(),
+    })
+}
+
+pub(crate) async fn last_error_text(
     conn: &mut PgConnection,
     conversation_id: Uuid,
     command: Uuid,
-    codex: bool,
-) -> Result<(String, String), sqlx::Error> {
-    Ok(sqlx::query_as(
+) -> Result<String, sqlx::Error> {
+    Ok(sqlx::query_scalar(
         "select case when b.state='streaming'
                      then coalesce((select string_agg(ch.text,'' order by ch.seq)
                                     from block_chunks ch where ch.block_id=b.block_id),'')
-                     else coalesce(b.content,'') end, coalesce(b.summary,'')
+                     else coalesce(b.content,'') end
          from blocks b
          where b.conversation_id=$1 and b.input_command_id=$2 and b.kind='error'
-           and (not $3 or (b.state='final' and b.parent_block_id is null
-                           and b.agent in ('main','orchestrator')))
          order by b.created_seq desc nulls last,b.block_id desc limit 1",
     )
     .bind(conversation_id)
     .bind(command)
-    .bind(codex)
     .fetch_optional(conn)
     .await?
     .unwrap_or_default())

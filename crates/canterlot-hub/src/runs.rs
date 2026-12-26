@@ -351,10 +351,16 @@ pub(crate) async fn finish_classified_in_tx(
     if provider.is_some() {
         prelock_overlap(conn, &[command], started).await?;
     }
+    let codex = provider == Some("codex");
     let failure = if outcome_of(fact.end) == Some("failed") {
-        let codex = provider == Some("codex");
-        let (text, summary) =
-            crate::blocks::last_error(conn, run.conversation_id, command, codex).await?;
+        let (text, summary) = if codex {
+            crate::blocks::codex_error(conn, run, command).await?
+        } else {
+            (
+                crate::blocks::last_error_text(conn, run.conversation_id, command).await?,
+                String::new(),
+            )
+        };
         Failure::classify(codex, &fact.error_category, &text, &summary)
     } else {
         Failure::default()
@@ -365,10 +371,24 @@ pub(crate) async fn finish_classified_in_tx(
         if fact.adopted {
             // Номер конца хода: задание продолжения, поставленное после прежнего конца,
             // видит, что ход кончился ещё раз.
-            sqlx::query("update runs set finish_count=finish_count+1 where input_command_id=$1")
-                .bind(command)
-                .execute(&mut *conn)
-                .await?;
+            // Для Codex категория и подпись относятся к последнему сегменту.
+            // Исход, длительность и граница первоначального ответа не меняются.
+            let finish: i32 = sqlx::query_scalar(
+                "update runs set finish_count=finish_count+1,
+                   error_category=case when $3 then nullif($4,'') else error_category end,
+                   error_signature=case when $3 then $5 else error_signature end
+                 where input_command_id=$1 and execution_id=$2 returning finish_count",
+            )
+            .bind(command)
+            .bind(run.execution_id)
+            .bind(codex)
+            .bind(&failure.category)
+            .bind(&failure.signature)
+            .fetch_one(&mut *conn)
+            .await?;
+            if codex {
+                crate::blocks::close_codex_segment(conn, run, command, finish).await?;
+            }
             add_adopted(conn, command, fact, prices).await?;
             announce_cost(conn, command, run).await?;
             // Приписанный запуск — отдельная запись журнала и отдельный конец хода:
