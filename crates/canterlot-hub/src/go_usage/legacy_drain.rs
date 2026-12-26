@@ -95,6 +95,23 @@ pub(super) async fn cutover_ready_in_tx(
     conn: &mut PgConnection,
     candidate: &super::state::PollScanCandidate,
 ) -> Result<bool, sqlx::Error> {
+    cutover_matches_in_tx(
+        conn,
+        candidate.owner_id,
+        &candidate.account,
+        candidate.named,
+        candidate.activation_epoch,
+    )
+    .await
+}
+
+pub(crate) async fn cutover_matches_in_tx(
+    conn: &mut PgConnection,
+    owner: Uuid,
+    account: &str,
+    named: bool,
+    epoch: Option<Uuid>,
+) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "select case when l.mode='named' then
            $3 and l.activation_epoch is not null and l.activation_epoch=$4 and not exists (
@@ -107,10 +124,10 @@ pub(super) async fn cutover_ready_in_tx(
          left join quota_pair_lifecycle l
            on l.owner_id=p.owner_id and l.provider='opencode' and l.account=p.account",
     )
-    .bind(candidate.owner_id)
-    .bind(&candidate.account)
-    .bind(candidate.named)
-    .bind(candidate.activation_epoch)
+    .bind(owner)
+    .bind(account)
+    .bind(named)
+    .bind(epoch)
     .fetch_one(conn)
     .await
 }

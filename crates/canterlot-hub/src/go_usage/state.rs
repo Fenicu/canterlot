@@ -903,13 +903,13 @@ pub async fn expired_poll_page_in_tx(
 }
 
 #[derive(sqlx::FromRow)]
-struct NamedActivation {
-    polling_machine_id: Option<Uuid>,
-    activation_epoch: Option<Uuid>,
-    confirmation_id: Option<Uuid>,
+pub(crate) struct NamedActivation {
+    pub(crate) polling_machine_id: Option<Uuid>,
+    pub(crate) activation_epoch: Option<Uuid>,
+    pub(crate) confirmation_id: Option<Uuid>,
 }
 
-async fn load_named_activation_in_tx(
+pub(crate) async fn load_named_activation_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
     account: &str,
@@ -966,6 +966,16 @@ async fn load_poll_declarations_in_tx(
     .bind(account)
     .fetch_all(conn)
     .await
+}
+
+pub(crate) async fn has_unique_poll_declaration_in_tx(
+    conn: &mut PgConnection,
+    owner: Uuid,
+    account: &str,
+    machine: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let declarations = load_poll_declarations_in_tx(conn, owner, account).await?;
+    Ok(matches!(declarations.as_slice(), [source] if source.machine_id == machine))
 }
 
 /// Начать попытку под замком пары и строки состояния, повторно проверив срок и

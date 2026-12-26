@@ -19,6 +19,9 @@ use uuid::Uuid;
 use crate::go_declarations::{self, NativeCatalogCandidate, SourceState};
 use crate::session::{EffectiveNativeSource, Registry};
 
+mod proof;
+pub use proof::{ExecutionControl, ExecutionMeasurement, ExecutionProof, prove_execution_in_tx};
+
 /// Точная живая область владельца: машина, управляющее соединение и поколение
 /// восстановления установки.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
