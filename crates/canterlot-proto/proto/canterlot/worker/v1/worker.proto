@@ -52,6 +52,8 @@ message Hello {
   // `journal_seal_v1`). Сравнив её с закоммиченным номером, и воркер, и хаб решают,
   // продолжать нумерацию или запечатать журнал.
   repeated JournalTruncation truncated = 14;
+  // Только в Data: UUID из Accepted управляющего потока.
+  optional string data_incarnation = 15;
 }
 
 message JournalTruncation {
@@ -81,6 +83,8 @@ message Accepted {
   // Версия хаба (`X.Y.Z`); пусто у хабов старше поля. По ней `canterlot update` на машине
   // воркера соблюдает правило «хаб первым».
   string hub_version = 4;
+  // Только в Control при согласовании data_incarnation_v1.
+  optional string data_incarnation = 5;
 }
 
 message JournalCommitted {

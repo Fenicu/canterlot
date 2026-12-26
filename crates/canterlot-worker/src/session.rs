@@ -2616,6 +2616,7 @@ impl Worker {
             machine_id: self.config.machine_id.to_string(),
             restore_generation: generation.to_string(),
             protocol_version: PROTOCOL_VERSION,
+            data_incarnation: None,
             connection_id: connection_id.to_string(),
             cj_journal_id: cursor.journal_id.clone(),
             cursors: candidates
@@ -3111,6 +3112,7 @@ impl Worker {
             machine_id: self.config.machine_id.to_string(),
             restore_generation: generation.to_string(),
             protocol_version: PROTOCOL_VERSION,
+            data_incarnation: None,
             connection_id: connection_id.to_string(),
             cj_journal_id: cursor.journal_id.clone(),
             cursors: (!cj_pilot)

@@ -828,6 +828,7 @@ fn reconcile_report_roundtrip() {
         committed: vec![],
         capabilities: vec!["exec_v1".into()],
         hub_version: "1.2.3".into(),
+        data_incarnation: None,
     });
     let empty = Accepted::decode([].as_slice()).unwrap();
     assert!(empty.capabilities.is_empty());

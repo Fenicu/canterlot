@@ -1094,6 +1094,7 @@ impl HubGrpc {
                 restore_generation: self.installation.restore_generation.to_string(),
                 committed,
                 hub_version: env!("CARGO_PKG_VERSION").to_owned(),
+                data_incarnation: None,
             })),
         })
     }

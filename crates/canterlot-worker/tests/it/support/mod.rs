@@ -142,6 +142,7 @@ impl Service {
                     .collect(),
                 restore_generation: self.behavior.generation.to_string(),
                 hub_version: String::new(),
+                data_incarnation: None,
                 committed: hello
                     .cursors
                     .iter()
