@@ -971,6 +971,32 @@
                 "type": "object"
               }
             },
+            "manual_pi_pauses": {
+              "description": "Ручные паузы Pi по сохранённым меткам. Пустой массив означает, что таких пауз нет. У старых событий поле отсутствует.",
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "index": {
+                    "description": "Индекс с нуля в массиве pause_reasons этого события.",
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "scope": {
+                    "type": "string",
+                    "enum": [
+                      "conversation",
+                      "reason"
+                    ]
+                  }
+                },
+                "required": [
+                  "index",
+                  "scope"
+                ],
+                "additionalProperties": false
+              }
+            },
             "hold_reasons": {
               "type": "array",
               "items": {

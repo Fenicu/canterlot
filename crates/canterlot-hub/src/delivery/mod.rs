@@ -99,29 +99,73 @@ impl LockedQueue {
         .bind(attempt)
         .fetch_optional(&mut *conn)
         .await?;
-        if let Some((arm_revision, cancel_revision)) = revisions {
-            let slot = run_slot_view(&mut *conn, slot).await?;
-            events::append(
-                conn,
-                NewEvent {
-                    scope: Scope::Conversation {
-                        id: self.conversation_id,
-                    },
-                    kind: "queue_state_changed",
-                    conversation_id: Some(self.conversation_id),
-                    execution_id,
-                    payload: json!({
-                        "pause_reasons": self.pause_reasons.0,
-                        "hold_reasons": self.hold_reasons.0,
-                        "run_slot": slot,
-                        "auto_resume_arm_revision": arm_revision,
-                        "auto_resume_cancel_revision": cancel_revision,
-                    }),
-                    correlation_id,
-                },
-            )
-            .await?;
+        if let Some(revisions) = revisions {
+            self.publish(conn, slot, revisions, execution_id, correlation_id)
+                .await?;
         }
+        Ok(())
+    }
+
+    /// Новая метка меняет вид очереди без записи в queue_state и смены ревизий.
+    pub(crate) async fn publish_marker_change(
+        &self,
+        conn: &mut PgConnection,
+        execution_id: Uuid,
+        correlation_id: Uuid,
+    ) -> Result<(), sqlx::Error> {
+        let revisions = sqlx::query_as(
+            "select auto_resume_arm_revision::text, auto_resume_cancel_revision::text
+             from queue_state where conversation_id = $1",
+        )
+        .bind(self.conversation_id)
+        .fetch_one(&mut *conn)
+        .await?;
+        self.publish(
+            conn,
+            &self.slot()?,
+            revisions,
+            Some(execution_id),
+            correlation_id,
+        )
+        .await
+    }
+
+    pub(crate) async fn publish(
+        &self,
+        conn: &mut PgConnection,
+        slot: &RunSlot,
+        (arm_revision, cancel_revision): (String, String),
+        execution_id: Option<Uuid>,
+        correlation_id: Uuid,
+    ) -> Result<(), sqlx::Error> {
+        let slot = run_slot_view(&mut *conn, slot).await?;
+        let manual_pi_pauses = crate::quota_lifecycle::manual_pi_pause_views_in_tx(
+            &mut *conn,
+            self.conversation_id,
+            &self.pause_reasons.0,
+        )
+        .await?;
+        events::append(
+            conn,
+            NewEvent {
+                scope: Scope::Conversation {
+                    id: self.conversation_id,
+                },
+                kind: "queue_state_changed",
+                conversation_id: Some(self.conversation_id),
+                execution_id,
+                payload: json!({
+                    "pause_reasons": self.pause_reasons.0,
+                    "manual_pi_pauses": manual_pi_pauses,
+                    "hold_reasons": self.hold_reasons.0,
+                    "run_slot": slot,
+                    "auto_resume_arm_revision": arm_revision,
+                    "auto_resume_cancel_revision": cancel_revision,
+                }),
+                correlation_id,
+            },
+        )
+        .await?;
         Ok(())
     }
 }

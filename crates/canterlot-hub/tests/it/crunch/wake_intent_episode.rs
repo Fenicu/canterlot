@@ -2018,7 +2018,19 @@ async fn outside_pause_reinstalled_under_same_wake_advances_only_arm_revision() 
             ..
         }]
     ));
-    assert_eq!(before.hold_reasons.len(), 1);
+    let quota_holds: Vec<_> = before
+        .hold_reasons
+        .iter()
+        .filter(|hold| matches!(hold, canterlot_hub::model::HoldView::QuotaExhausted { .. }))
+        .collect();
+    assert!(
+        matches!(
+            quota_holds.as_slice(),
+            [canterlot_hub::model::HoldView::QuotaExhausted { provider, account, window, wake_at }]
+                if provider == "opencode" && account == "work" && window == "five_hour" && *wake_at == reset
+        ),
+        "{quota_holds:?}"
+    );
     arm("outside-lost", 3).await;
     assert!(queue().await.pause_reasons.is_empty());
     assert_eq!(wake().await, original_wake);

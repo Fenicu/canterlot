@@ -1599,8 +1599,8 @@ pub(crate) async fn record_manual_pi_pause_in_tx(
     account: &str,
     window: Window,
     model: &str,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
+) -> Result<bool, sqlx::Error> {
+    let inserted = sqlx::query(
         "insert into go_pi_manual_pauses(conversation_id, account, window_kind, model)
          values($1,$2,$3,$4) on conflict do nothing",
     )
@@ -1610,7 +1610,7 @@ pub(crate) async fn record_manual_pi_pause_in_tx(
     .bind(model)
     .execute(conn)
     .await?;
-    Ok(())
+    Ok(inserted.rows_affected() != 0)
 }
 
 pub(crate) async fn clear_manual_pi_pauses_in_tx(
@@ -1634,6 +1634,15 @@ fn manual_pi_pause_key(pause: &crate::model::PauseReason) -> Option<(&str, &str,
             unmetered: false,
             model: Some(model),
         } if provider == GO_SUBSCRIPTION => Some((account, window, model)),
+        // Локальный отказ старого Pi не записывает модель или метку подписки.
+        crate::model::PauseReason::LimitReached {
+            provider: Some(provider),
+            account,
+            window: Some(window),
+            resets_at: None,
+            unmetered: false,
+            model: None,
+        } if provider == "pi" => Some((account, window, "")),
         _ => None,
     }
 }
@@ -1657,15 +1666,66 @@ pub(crate) async fn manual_pi_pause_keys_in_tx(
     .await
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ManualPiPauseScope {
+    Conversation,
+    Reason,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct ManualPiPauseView {
+    /// Индекс с нуля в массиве pause_reasons этого снимка или события.
+    #[schema(minimum = 0)]
+    pub index: usize,
+    pub scope: ManualPiPauseScope,
+}
+
+fn manual_pi_pause_scope(
+    pause: &crate::model::PauseReason,
+    keys: &[(String, String, String)],
+) -> Option<ManualPiPauseScope> {
+    let (account, window, model) = manual_pi_pause_key(pause)?;
+    keys.iter()
+        .any(|(tag_account, tag_window, tag_model)| {
+            tag_account == account && tag_window == window && tag_model == model
+        })
+        .then_some(if model.is_empty() {
+            ManualPiPauseScope::Conversation
+        } else {
+            ManualPiPauseScope::Reason
+        })
+}
+
 pub(crate) fn is_manual_pi_pause(
     pause: &crate::model::PauseReason,
     keys: &[(String, String, String)],
 ) -> bool {
-    manual_pi_pause_key(pause).is_some_and(|(account, window, model)| {
-        keys.iter().any(|(tag_account, tag_window, tag_model)| {
-            tag_account == account && tag_window == window && tag_model == model
+    manual_pi_pause_scope(pause, keys).is_some()
+}
+
+pub(crate) fn has_legacy_manual_pi_pause(
+    pauses: &[crate::model::PauseReason],
+    keys: &[(String, String, String)],
+) -> bool {
+    pauses
+        .iter()
+        .any(|pause| manual_pi_pause_scope(pause, keys) == Some(ManualPiPauseScope::Conversation))
+}
+
+pub(crate) async fn manual_pi_pause_views_in_tx(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+    pauses: &[crate::model::PauseReason],
+) -> Result<Vec<ManualPiPauseView>, sqlx::Error> {
+    let keys = manual_pi_pause_keys_in_tx(conn, conversation_id, pauses).await?;
+    Ok(pauses
+        .iter()
+        .enumerate()
+        .filter_map(|(index, pause)| {
+            manual_pi_pause_scope(pause, &keys).map(|scope| ManualPiPauseView { index, scope })
         })
-    })
+        .collect())
 }
 
 /// Проверка сброса удержания именованной пары Go. Реального отказа мало: нужен

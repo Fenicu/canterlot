@@ -111,6 +111,9 @@ impl From<crate::requests::RequestRow> for RequestView {
 pub struct QueueView {
     pub queued: Vec<InputView>,
     pub pause_reasons: Vec<PauseReason>,
+    /// Причины, требующие ручного продолжения Pi. У старых снимков поле отсутствует.
+    #[schema(required = false)]
+    pub manual_pi_pauses: Vec<crate::quota_lifecycle::ManualPiPauseView>,
     pub hold_reasons: Vec<HoldView>,
     /// Ревизия пауз по лимиту для действия «Продолжить при сбросе».
     #[schema(required = false, pattern = "^[0-9]+$")]
@@ -229,6 +232,7 @@ pub async fn conversation_with_registry(
         .await?;
     let queued=sqlx::query("select * from inputs where conversation_id=$1 and feed_seq is null and state in ('queued','dispatched','on_machine') order by input_seq limit 100").bind(id).fetch_all(&mut *conn).await?.into_iter().map(history::input_view).collect::<Result<Vec<_>,_>>()?;
     let pauses: sqlx::types::Json<Vec<PauseReason>> = row.try_get("pause_reasons")?;
+    let manual_pi_pauses = crate::quota_lifecycle::manual_pi_pause_views_in_tx(&mut *conn, id, &pauses.0).await?;
     let run_slot = RunSlot::from_columns(
         row.try_get("run_slot")?,
         row.try_get("run_slot_input_id")?,
@@ -298,6 +302,7 @@ pub async fn conversation_with_registry(
         queue: QueueView {
             queued,
             pause_reasons: pauses.0,
+            manual_pi_pauses,
             hold_reasons: holds,
             auto_resume_arm_revision: row.try_get::<i64, _>("auto_resume_arm_revision")?.to_string(),
             auto_resume_cancel_revision: row.try_get::<i64, _>("auto_resume_cancel_revision")?.to_string(),

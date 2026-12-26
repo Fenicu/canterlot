@@ -270,6 +270,16 @@ export interface QueueStateChanged {
   kind: "queue_state_changed";
   payload: {
     pause_reasons: {}[];
+    /**
+     * Ручные паузы Pi по сохранённым меткам. Пустой массив означает, что таких пауз нет. У старых событий поле отсутствует.
+     */
+    manual_pi_pauses?: {
+      /**
+       * Индекс с нуля в массиве pause_reasons этого события.
+       */
+      index: number;
+      scope: "conversation" | "reason";
+    }[];
     hold_reasons: {}[];
     /**
      * Ревизия пауз по лимиту для действия «Продолжить при сбросе»

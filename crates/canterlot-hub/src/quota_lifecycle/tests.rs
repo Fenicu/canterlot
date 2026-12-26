@@ -7895,3 +7895,81 @@ async fn named_wake_rejects_stale_earlier_execution_command() -> TestResult {
 
 #[cfg(test)]
 mod source_pair_evidence;
+
+#[tokio::test]
+async fn named_manual_pi_projection_refreshes_an_existing_paid_pause() -> TestResult {
+    let pool = crate::testkit::db().await;
+    let turn = real_named_delivery(
+        &pool,
+        "pi",
+        "go-pi",
+        REAL_PAID_MODEL,
+        GoPricing::Paid,
+        &[REAL_PAID_MODEL],
+    )
+    .await?;
+    let batch = real_pi_refusal_journal(&pool, &turn).await?;
+    // До появления меток в очереди могли храниться такие же причины.
+    let pauses = serde_json::json!([
+        {"reason":"limit_reached","provider":"opencode","account":"go-pi","window":"five_hour","model":REAL_PAID_MODEL},
+        {"reason":"limit_reached","provider":"pi","window":"five_hour","unmetered":true},
+        {"reason":"limit_reached","provider":"kimi","window":"five_hour","resets_at":"2030-01-02T03:04:05.000Z"}
+    ]);
+    sqlx::query("update queue_state set pause_reasons=$2 where conversation_id=$1")
+        .bind(turn.conversation)
+        .bind(&pauses)
+        .execute(&pool)
+        .await?;
+    let snapshot = async || {
+        let data = crate::snapshot::conversation(&pool, turn.owner, turn.conversation, 10)
+            .await?
+            .expect("synthetic conversation")
+            .data;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(serde_json::to_value(data.queue)?)
+    };
+    let projections = async || {
+        sqlx::query_scalar::<_, serde_json::Value>(
+            "select payload from events where conversation_id=$1 and kind='queue_state_changed'
+             order by scope_seq",
+        )
+        .bind(turn.conversation)
+        .fetch_all(&pool)
+        .await
+    };
+    let untagged = snapshot().await?;
+    let old = projections().await?;
+    assert_eq!(
+        apply_sj(&pool, turn.machine, batch.clone()).await?,
+        IngestOutcome::Committed { up_to_seq: 3 }
+    );
+    let tagged = snapshot().await?;
+    let new = projections().await?;
+    assert_eq!(untagged["pause_reasons"], pauses);
+    assert_eq!(tagged["pause_reasons"], pauses);
+    for key in ["auto_resume_arm_revision", "auto_resume_cancel_revision"] {
+        assert_eq!(tagged[key], untagged[key], "{key}");
+    }
+    assert_eq!(&new[..old.len()], old);
+    let mut repeated = batch;
+    repeated.records[0].seq = 4;
+    assert_eq!(
+        apply_sj(&pool, turn.machine, repeated).await?,
+        IngestOutcome::Committed { up_to_seq: 4 }
+    );
+    assert_eq!(projections().await?, new);
+    let manual = serde_json::json!([{"index":0,"scope":"reason"}]);
+    assert_eq!(
+        [
+            &untagged["manual_pi_pauses"],
+            &tagged["manual_pi_pauses"],
+            &new.last().unwrap()["manual_pi_pauses"]
+        ],
+        [&serde_json::json!([]), &manual, &manual]
+    );
+    assert_eq!(new.len(), old.len() + 1);
+    for key in ["auto_resume_arm_revision", "auto_resume_cancel_revision"] {
+        assert_eq!(new.last().unwrap()[key], untagged[key], "{key}");
+    }
+    assert_eq!(new.last().unwrap()["pause_reasons"], pauses);
+    Ok(())
+}
