@@ -74,12 +74,10 @@ fn rev(value: u64) -> Result<i64, sqlx::Error> {
 
 #[derive(sqlx::FromRow)]
 struct Block {
-    block_id: Uuid,
     rev: i64,
     state: String,
     revision_gap: bool,
     kind: String,
-    summary: Option<String>,
     checksum: Option<String>,
 }
 async fn load(
@@ -87,7 +85,7 @@ async fn load(
     run: &ExecutionRef,
     block_id: Uuid,
 ) -> Result<Option<Block>, sqlx::Error> {
-    sqlx::query_as("select b.block_id, b.rev, b.state, b.kind,case when b.kind='error' then b.summary end as summary,b.revision_gap, b.checksum from blocks b join executions e on e.id = b.execution_id join conversations c on c.id = e.conversation_id where b.block_id = $1 and b.execution_id = $2 and b.conversation_id = $3 and c.machine_id = $4 for update of b")
+    sqlx::query_as("select b.rev, b.state, b.kind, b.revision_gap, b.checksum from blocks b join executions e on e.id = b.execution_id join conversations c on c.id = e.conversation_id where b.block_id = $1 and b.execution_id = $2 and b.conversation_id = $3 and c.machine_id = $4 for update of b")
         .bind(block_id).bind(run.execution_id).bind(run.conversation_id).bind(run.machine_id).fetch_optional(conn).await
 }
 async fn emit(
@@ -346,7 +344,6 @@ pub async fn finalize(
     let Some(block) = load(conn, run, block_id).await? else {
         return Ok(BlockOutcome::Ignored(BlockIgnored::UnknownBlock));
     };
-    let summary = checked_summary(&block.kind, block.summary.as_deref(), &fact.summary);
     let text = without_nul(&fact.text);
     let accumulated = read_text(conn, block_id).await?;
     let content: &str = if fact.text_omitted {
@@ -369,6 +366,17 @@ pub async fn finalize(
         .await?;
         return Ok(BlockOutcome::Diagnosed("block_conflicting_final"));
     }
+    // Даже внутри CASE чтение summary в load потребовало бы прав на столбец для
+    // каждой дельты. Сверяем диагноз только у уже заблокированной строки ошибки.
+    let initial: Option<String> = if block.kind == "error" {
+        sqlx::query_scalar("select summary from blocks where block_id = $1")
+            .bind(block_id)
+            .fetch_one(&mut *conn)
+            .await?
+    } else {
+        None
+    };
+    let summary = checked_summary(&block.kind, initial.as_deref(), &fact.summary);
     // Без дельт накопленного текста нет, сверять его не с чем: у малого финала текст приходит целиком.
     let accumulated_known = fact.text_omitted || !accumulated.is_empty();
     let accumulated_checksum = checksum(&accumulated);
@@ -639,16 +647,16 @@ pub async fn close_journal(
     fact: &JournalClosed,
     correlation_id: Uuid,
 ) -> Result<u64, sqlx::Error> {
-    let blocks: Vec<Block> = sqlx::query_as("select b.block_id, b.rev, b.state, b.kind,case when b.kind='error' then b.summary end as summary,b.revision_gap, b.checksum from blocks b join conversations c on c.id = b.conversation_id where b.execution_id = $1 and b.conversation_id = $2 and c.machine_id = $3 and b.state = 'streaming' order by b.block_id for update of b")
+    let blocks: Vec<(Uuid, i64)> = sqlx::query_as("select b.block_id, b.rev from blocks b join conversations c on c.id = b.conversation_id where b.execution_id = $1 and b.conversation_id = $2 and c.machine_id = $3 and b.state = 'streaming' order by b.block_id for update of b")
         .bind(run.execution_id).bind(run.conversation_id).bind(run.machine_id).fetch_all(&mut *conn).await?;
     let count = blocks.len() as u64;
-    for block in blocks {
+    for (block_id, rev) in blocks {
         mark_incomplete(
             conn,
             run,
             &BlockIncomplete {
-                block_id: block.block_id.to_string(),
-                rev: block.rev as u64,
+                block_id: block_id.to_string(),
+                rev: rev as u64,
                 reason: fact.reason.clone(),
             },
             correlation_id,
