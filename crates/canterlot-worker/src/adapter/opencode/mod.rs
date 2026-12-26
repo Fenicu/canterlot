@@ -5347,6 +5347,167 @@ impl Adapter for OpenCodeAdapter {
 mod tests {
     use super::*;
 
+    fn pending_compaction() -> OpenCodeAdapter {
+        let mut adapter = OpenCodeAdapter::new(
+            OpenCodeConfig::default(),
+            PathBuf::from("/tmp/synthetic-opencode"),
+            Duration::from_secs(5),
+        );
+        adapter.session = "ses_test".into();
+        adapter.translator = Some(Translator::new("ses_test", HashMap::new()));
+        adapter.compaction = Some("msg_a".into());
+        adapter
+    }
+
+    fn compaction_event(adapter: &mut OpenCodeAdapter, kind: &str, data: Value) {
+        adapter.on_stream(Some(StreamItem::Event(json!({"type": kind, "data": data}))));
+    }
+
+    fn compact_results(adapter: &OpenCodeAdapter) -> Vec<bool> {
+        adapter
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                AdapterEvent::Compacted { ok } => Some(*ok),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn compact_snapshot(messages: Vec<Value>) -> Snapshot {
+        Snapshot {
+            running: false,
+            inbox: Vec::new(),
+            children: Vec::new(),
+            permissions: Vec::new(),
+            forms: Vec::new(),
+            messages,
+            truncated: false,
+        }
+    }
+
+    #[test]
+    fn g2_377_foreign_manual_failure_leaves_pending_compaction_for_matching_terminal() {
+        let mut adapter = pending_compaction();
+        for id in ["msg_b", "msg_a", "msg_a"] {
+            compaction_event(
+                &mut adapter,
+                "session.compaction.failed",
+                json!({
+                    "sessionID": "ses_test", "reason": "manual", "inputID": id,
+                    "error": {"type": "aborted", "message": "Compaction cancelled"}
+                }),
+            );
+            if id == "msg_b" {
+                assert_eq!(adapter.compaction.as_deref(), Some("msg_a"));
+                assert!(compact_results(&adapter).is_empty());
+                assert!(adapter.events.iter().any(|event| matches!(
+                    event,
+                    AdapterEvent::CompactionFinished {
+                        manual: true,
+                        ok: false,
+                        ..
+                    }
+                )));
+            }
+        }
+        assert_eq!(compact_results(&adapter), [false]);
+    }
+
+    #[test]
+    fn g2_377_untrusted_manual_terminals_wait_for_authoritative_snapshot() {
+        let mut adapter = pending_compaction();
+        for data in [
+            json!({"sessionID": "ses_test", "reason": "manual"}),
+            json!({"sessionID": "ses_test", "reason": "manual", "inputID": 42}),
+            json!({"reason": "manual", "inputID": "msg_a"}),
+            json!({"sessionID": "ses_other", "reason": "manual", "inputID": "msg_a"}),
+        ] {
+            compaction_event(&mut adapter, "session.compaction.ended", data);
+            assert_eq!(adapter.compaction.as_deref(), Some("msg_a"));
+            assert!(compact_results(&adapter).is_empty());
+        }
+        compaction_event(
+            &mut adapter,
+            "session.execution.interrupted",
+            json!({"sessionID": "ses_test", "reason": "user"}),
+        );
+        assert!(compact_results(&adapter).is_empty());
+
+        for message in [
+            json!({"id": "msg_b", "type": "compaction", "reason": "manual", "status": "completed"}),
+            json!({"id": "msg_a", "type": "assistant", "reason": "manual", "status": "completed"}),
+            json!({"id": "msg_a", "type": "compaction", "reason": "auto", "status": "completed"}),
+            json!({"id": "msg_a", "type": "compaction", "reason": "manual", "status": "running"}),
+        ] {
+            adapter.settle_compaction(&compact_snapshot(vec![message]));
+            assert!(compact_results(&adapter).is_empty());
+        }
+        let snapshot = compact_snapshot(vec![
+            json!({"id": "msg_a", "type": "compaction", "reason": "manual", "status": "completed"}),
+        ]);
+        adapter.on_resynced(Some(Resynced {
+            stream: None,
+            snapshot,
+        }));
+        compaction_event(
+            &mut adapter,
+            "session.compaction.ended",
+            json!({
+                "sessionID": "ses_test", "reason": "manual", "inputID": "msg_a"
+            }),
+        );
+        assert_eq!(compact_results(&adapter), [true]);
+    }
+
+    #[test]
+    fn g2_377_automatic_compaction_keeps_pending_and_accounts_for_usage() {
+        let mut adapter = pending_compaction();
+        compaction_event(
+            &mut adapter,
+            "session.compaction.ended",
+            json!({
+                "sessionID": "ses_test", "reason": "auto", "inputID": "msg_a",
+                "model": {"providerID": "fake", "id": "tiny"},
+                "tokens": {"input": 70, "output": 15}
+            }),
+        );
+        assert_eq!(adapter.compaction.as_deref(), Some("msg_a"));
+        assert!(compact_results(&adapter).is_empty());
+        assert!(adapter.events.iter().any(|event| matches!(
+            event,
+            AdapterEvent::CompactionFinished {
+                manual: false,
+                ok: true,
+                ..
+            }
+        )));
+        let AdapterEvent::RunFinished { usage, .. } = adapter
+            .translator
+            .as_mut()
+            .unwrap()
+            .finish_run(Uuid::nil(), RunEnd::Completed)
+        else {
+            panic!("expected run finish");
+        };
+        assert_eq!(usage[0].input_tokens, 70);
+    }
+
+    #[test]
+    fn g2_377_matching_manual_success_settles_once() {
+        let mut adapter = pending_compaction();
+        for _ in 0..2 {
+            compaction_event(
+                &mut adapter,
+                "session.compaction.ended",
+                json!({
+                    "sessionID": "ses_test", "reason": "manual", "inputID": "msg_a"
+                }),
+            );
+        }
+        assert_eq!(compact_results(&adapter), [true]);
+    }
+
     fn seen(providers: &[&str]) -> BTreeSet<(String, String)> {
         providers
             .iter()
