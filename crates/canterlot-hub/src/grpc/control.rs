@@ -668,9 +668,42 @@ impl WorkerControl for HubGrpc {
             // Старый воркер копирует эту точку в Data и повторяет её при
             // переподключении. Её учитывает только управляющий поток.
             if !hello.truncated.is_empty() {
-                crate::ingest::note_truncated_journals(&state.pool, machine_id, &hello, &accepted.committed)
+                #[cfg(feature = "fault-injection")]
+                state.faults.pause(crate::fault_injection::Point::BeforeControlTruncationWrite).await;
+                let mut tx = crate::db::begin(&state.pool).await
+                    .map_err(|_| Status::internal("database"))?;
+                // Допуск замены берёт ту же строку до регистрации нового ключа.
+                sqlx::query("select id from machines where id = $1 for no key update")
+                    .bind(machine_id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|_| Status::internal("database"))?;
+                // Терминальная запись может взять счётчик событий до удаления стопа.
+                // Дожидаемся ingest до записи стопов, в порядке ротации credentials.
+                let active = sqlx::query("select machine_id from machine_credentials
+                    where machine_id = $1 and token_sha256 = $2 and revoked_at is null for no key update")
+                    .bind(machine_id)
+                    .bind(&authenticated.credential)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|_| Status::internal("database"))?;
+                if active.is_none() {
+                    Err(Status::unauthenticated("credential_revoked"))?;
+                }
+                if !lease.is_current() {
+                    return;
+                }
+                crate::ingest::note_truncated_journals(&mut tx, machine_id, &hello, &accepted.committed)
                     .await
                     .map_err(|error| Status::internal(error.to_string()))?;
+                #[cfg(feature = "fault-injection")]
+                state.faults.pause(crate::fault_injection::Point::BeforeControlTruncationCommit).await;
+                if !lease.is_current() {
+                    return;
+                }
+                tx.commit().await.map_err(|_| Status::internal("database"))?;
+                #[cfg(feature = "fault-injection")]
+                state.faults.pause(crate::fault_injection::Point::AfterControlTruncationCommit).await;
             }
             let Some(acceptance) = state.registry.accept_control(&lease, &accepted.capabilities) else {
                 return;
