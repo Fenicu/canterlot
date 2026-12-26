@@ -847,6 +847,327 @@ async fn continue_and_new_pause_during_containment_survive_old_compact_receipts(
     assert_eq!(forced_stop(&run, &pool).await, stop);
 }
 
+async fn finish_forced_stop(run: &mut Run, pool: &PgPool) {
+    let stop = forced_stop(run, pool).await;
+    let states = [("stopping", ""), ("stopped", "force_stopped")]
+        .into_iter()
+        .map(|(state, outcome)| {
+            Body::ExecutionState(canterlot_proto::worker::v1::ExecutionState {
+                execution_id: run.execution.execution_id.to_string(),
+                generation: run.execution.generation as u64,
+                state: state.into(),
+                outcome: outcome.into(),
+                ..Default::default()
+            })
+        })
+        .collect();
+    ship_sj(run, pool, states).await;
+    let result: String =
+        sqlx::query_scalar("select result->>'outcome' from commands where id = $1")
+            .bind(stop)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(result, "force_stopped");
+}
+
+#[tokio::test]
+async fn journal_pause_survives_force_stopped_and_resume_without_continue() {
+    let pool = canterlot_hub::testkit::db().await;
+    let mut run = Run::start(&pool).await;
+    run.overflow(&pool).await;
+    run.resume(&pool).await;
+    let refused = refused_sj(&run);
+    ship_sj(&mut run, &pool, vec![refused]).await;
+    finish_forced_stop(&mut run, &pool).await;
+    assert_eq!(run.pauses(&pool).await, overflowed(None));
+
+    run.resume(&pool).await;
+    let command = dispatched_compact(&mut run, &pool, KEY).await;
+    let resumed_before = resumed_events(&run, &pool).await;
+    ship_sj(&mut run, &pool, vec![compact_terminal(command)]).await;
+    assert_compact_result(&pool, command, "completed").await;
+    assert_eq!(
+        run.pauses(&pool).await,
+        vec![PauseReason::FatalError],
+        "Resume must keep containment"
+    );
+    assert_eq!(resumed_events(&run, &pool).await, resumed_before);
+}
+
+#[tokio::test]
+async fn owner_continue_releases_journal_pause_before_a_later_overflow() {
+    let pool = canterlot_hub::testkit::db().await;
+    let mut run = Run::start(&pool).await;
+    let refused = refused_sj(&run);
+    ship_sj(&mut run, &pool, vec![refused]).await;
+    finish_forced_stop(&mut run, &pool).await;
+    control::continue_queue(
+        &pool,
+        run.seed.owner_id,
+        run.seed.conversation_id,
+        KEY,
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    assert!(run.pauses(&pool).await.is_empty());
+
+    run.resume(&pool).await;
+    run.overflow(&pool).await;
+    run.resume(&pool).await;
+    let command = dispatched_compact(&mut run, &pool, OTHER_KEY).await;
+    ship_sj(&mut run, &pool, vec![compact_terminal(command)]).await;
+    assert_compact_result(&pool, command, "completed").await;
+    assert!(run.pauses(&pool).await.is_empty());
+}
+
+#[tokio::test]
+async fn forced_owner_stop_is_reused_and_only_containment_preserves_fatal_error() {
+    let pool = canterlot_hub::testkit::db().await;
+    for refuse in [false, true] {
+        let (mut run, command) = compacting_overflow(&pool).await;
+        let outcome = control::request_stop_execution(
+            &pool,
+            run.seed.owner_id,
+            run.seed.conversation_id,
+            true,
+            OTHER_KEY,
+            Uuid::now_v7(),
+        )
+        .await
+        .unwrap();
+        let control::StopExecutionOutcome::Requested {
+            command_id,
+            force: true,
+        } = outcome
+        else {
+            panic!("expected owner forced Stop: {outcome:?}");
+        };
+        let mut bodies = Vec::new();
+        if refuse {
+            bodies.push(refused_sj(&run));
+        }
+        bodies.push(compact_terminal(command));
+        ship_sj(&mut run, &pool, bodies).await;
+        assert_compact_result(&pool, command, "completed").await;
+        assert_eq!(forced_stop(&run, &pool).await, command_id);
+        let mut expected = vec![PauseReason::UserStop];
+        if refuse {
+            expected.insert(0, PauseReason::FatalError);
+        }
+        assert_eq!(run.pauses(&pool).await, expected);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LegacyEvidence {
+    Refusal,
+    PurgedRefusal,
+    ClearedRefusal,
+    OwnerStop,
+}
+
+async fn legacy_compact(pool: &PgPool, evidence: LegacyEvidence) -> (Run, Uuid) {
+    use canterlot_hub::events::{self, NewEvent, Scope};
+
+    let seed = testkit::seed(pool).await;
+    let old_execution = Uuid::now_v7();
+    let execution_id = Uuid::now_v7();
+    let journal = Uuid::now_v7();
+    let command_id = Uuid::now_v7();
+    let stop = Uuid::now_v7();
+    let stop_execution = if matches!(evidence, LegacyEvidence::ClearedRefusal) {
+        old_execution
+    } else {
+        execution_id
+    };
+    let mut tx = canterlot_hub::db::begin(pool).await.unwrap();
+    // Строки, которые остаются после подтверждённого отказа SJ в старом хабе.
+    sqlx::query(
+        "insert into executions(id, conversation_id, generation, state, outcome, owner_stop_requested)
+         values ($1,$3,1,'failed','context_exhausted',false), ($2,$3,2,'running',null,$4)",
+    )
+    .bind(old_execution).bind(execution_id).bind(seed.conversation_id)
+    .bind(matches!(evidence, LegacyEvidence::OwnerStop))
+    .execute(&mut *tx).await.unwrap();
+    sqlx::query(
+        r#"insert into commands (id,machine_id,conversation_id,execution_id,execution_generation,
+         kind,payload,delivery_state,last_status,completed_at) values
+         ($1,$4,$5,$3,2,'compact_session','{}','stored_on_machine','sent_to_agent',null),
+         ($2,$4,$5,$6,$7,'stop_execution','{"force":true}',
+            case when $6=$3 then 'pending' else 'completed' end,null,
+            case when $6=$3 then null else clock_timestamp() end)"#,
+    )
+    .bind(command_id)
+    .bind(stop)
+    .bind(execution_id)
+    .bind(seed.machine_id)
+    .bind(seed.conversation_id)
+    .bind(stop_execution)
+    .bind(if stop_execution == execution_id {
+        2_i64
+    } else {
+        1_i64
+    })
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "update queue_state set pause_reasons=$2,hold_reasons='[]' where conversation_id=$1",
+    )
+    .bind(seed.conversation_id)
+    .bind(sqlx::types::Json(overflowed(Some(
+        CompactionProgress::Requested,
+    ))))
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into journal_cursors(machine_id,journal_id,kind,execution_id,committed_seq)
+         values ($1,$2,'sj',$3,2),($1,$4,'sj',$5,2)",
+    )
+    .bind(seed.machine_id)
+    .bind(journal)
+    .bind(execution_id)
+    .bind(Uuid::now_v7())
+    .bind(old_execution)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let cause = if matches!(evidence, LegacyEvidence::OwnerStop) {
+        "owner_stop"
+    } else {
+        "journal_record_rejected"
+    };
+    events::append(
+        &mut tx,
+        NewEvent {
+            scope: Scope::Conversation {
+                id: seed.conversation_id,
+            },
+            kind: "adapter_diagnostic",
+            conversation_id: Some(seed.conversation_id),
+            execution_id: Some(stop_execution),
+            payload: serde_json::json!({"kind": cause, "event_type": "invalid_record seq=2"}),
+            correlation_id: Uuid::now_v7(),
+        },
+    )
+    .await
+    .unwrap();
+    if matches!(evidence, LegacyEvidence::ClearedRefusal) {
+        sqlx::query("update commands set completed_at=clock_timestamp() where id=$1")
+            .bind(stop)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        events::append(
+            &mut tx,
+            NewEvent {
+                scope: Scope::Conversation {
+                    id: seed.conversation_id,
+                },
+                kind: "queue_resumed",
+                conversation_id: Some(seed.conversation_id),
+                execution_id: None,
+                payload: serde_json::json!({"pause_reasons": []}),
+                correlation_id: Uuid::now_v7(),
+            },
+        )
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+
+    let run = Run {
+        seed,
+        execution: executions::StartedExecution {
+            execution_id,
+            generation: 2,
+            command_id: Uuid::nil(),
+        },
+        journal,
+        seq: 2,
+    };
+    (run, command_id)
+}
+
+async fn legacy_schema(pool: &PgPool) -> sqlx::migrate::Migrator {
+    let old = sqlx::migrate::Migrator {
+        migrations: canterlot_hub::db::MIGRATOR
+            .iter()
+            .filter(|migration| migration.version < 222)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into(),
+        ..sqlx::migrate::Migrator::DEFAULT
+    };
+    old.run(pool).await.unwrap();
+    old
+}
+
+#[sqlx::test(migrations = false)]
+async fn unmarked_legacy_stop_and_committed_refusal_survive_upgrade(pool: PgPool) {
+    legacy_schema(&pool).await;
+    let (mut run, command) = legacy_compact(&pool, LegacyEvidence::Refusal).await;
+    canterlot_hub::db::MIGRATOR.run(&pool).await.unwrap();
+    let resumed_before = resumed_events(&run, &pool).await;
+    ship_sj(&mut run, &pool, vec![compact_terminal(command)]).await;
+    assert_compact_result(&pool, command, "completed").await;
+    forced_stop(&run, &pool).await;
+    assert_eq!(
+        run.pauses(&pool).await,
+        vec![PauseReason::FatalError],
+        "upgrade must keep containment"
+    );
+    assert_eq!(resumed_events(&run, &pool).await, resumed_before);
+}
+
+#[sqlx::test(migrations = false)]
+async fn purged_legacy_refusal_is_held_until_owner_continue(pool: PgPool) {
+    legacy_schema(&pool).await;
+    let (mut run, command) = legacy_compact(&pool, LegacyEvidence::PurgedRefusal).await;
+    assert!(
+        canterlot_hub::events::purge_older_than(&pool, std::time::Duration::ZERO)
+            .await
+            .unwrap()
+            > 0
+    );
+    canterlot_hub::db::MIGRATOR.run(&pool).await.unwrap();
+    ship_sj(&mut run, &pool, vec![compact_terminal(command)]).await;
+    assert_compact_result(&pool, command, "completed").await;
+    assert_eq!(
+        run.pauses(&pool).await,
+        vec![PauseReason::FatalError],
+        "purged evidence must not resume the queue"
+    );
+    control::continue_queue(
+        &pool,
+        run.seed.owner_id,
+        run.seed.conversation_id,
+        OTHER_KEY,
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    assert!(run.pauses(&pool).await.is_empty());
+}
+
+#[sqlx::test(migrations = false)]
+async fn legacy_owner_stop_and_already_cleared_diagnostic_do_not_own_new_pause(pool: PgPool) {
+    legacy_schema(&pool).await;
+    let fixtures = [
+        legacy_compact(&pool, LegacyEvidence::ClearedRefusal).await,
+        legacy_compact(&pool, LegacyEvidence::OwnerStop).await,
+    ];
+    canterlot_hub::db::MIGRATOR.run(&pool).await.unwrap();
+    for (mut run, command) in fixtures {
+        ship_sj(&mut run, &pool, vec![compact_terminal(command)]).await;
+        assert_compact_result(&pool, command, "completed").await;
+        assert!(run.pauses(&pool).await.is_empty());
+    }
+}
+
 /// Новое измерение без окна: окно неизвестно, а не прежнее окно другой модели.
 #[tokio::test]
 async fn context_progress_without_window_drops_the_previous_window() {
