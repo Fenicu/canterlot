@@ -1,5 +1,7 @@
 use super::*;
 
+mod replacement_coverage;
+
 use crate::config::LimitsConfig;
 use crate::go_policy::{NamedPolicyOrigin, NamedTurnContext, PolicyNamedAuthority};
 use crate::go_sources::{
@@ -121,6 +123,17 @@ impl Scenario {
     }
 
     async fn poll(&self, machine: Uuid, source: Source, seconds: i64, percent: u32) -> TestResult {
+        let started = self.start_poll(machine, source, seconds).await?;
+        self.publish_poll(&started, seconds, percent).await?;
+        Ok(())
+    }
+
+    async fn start_poll(
+        &self,
+        machine: Uuid,
+        source: Source,
+        seconds: i64,
+    ) -> Result<go_usage::StartedPoll, Box<dyn std::error::Error + Send + Sync>> {
         let connection = AuthenticatedConnection {
             machine_id: machine,
             connection_id: CONNECTION,
@@ -144,7 +157,19 @@ impl Scenario {
         assert_eq!(started.request.profile_id, source.profile);
         assert_eq!(started.request.binding_revision, source.revision);
         tx.commit().await?;
+        Ok(started)
+    }
 
+    async fn publish_poll(
+        &self,
+        started: &go_usage::StartedPoll,
+        seconds: i64,
+        percent: u32,
+    ) -> Result<Box<go_usage::PublishedSnapshot>, Box<dyn std::error::Error + Send + Sync>> {
+        let connection = AuthenticatedConnection {
+            machine_id: started.source_machine_id,
+            connection_id: CONNECTION,
+        };
         let fetched = self.time(seconds + 1);
         let window = |percent: u32, reset_seconds: i64| {
             let reset = self.time(reset_seconds);
@@ -156,9 +181,9 @@ impl Scenario {
             }
         };
         let reply = GoUsagePollResult {
-            account: source.account.into(),
-            profile_id: source.profile.to_string(),
-            binding_revision: source.revision.to_string(),
+            account: started.request.account.clone(),
+            profile_id: started.request.profile_id.to_string(),
+            binding_revision: started.request.binding_revision.to_string(),
             attempt: started.request.attempt,
             restore_generation: RESTORE.to_string(),
             connection_id: CONNECTION.to_string(),
@@ -184,12 +209,11 @@ impl Scenario {
             &reply,
         )
         .await?;
-        assert!(
-            matches!(result, RecordedPollReply::Published { .. }),
-            "{result:?}"
-        );
+        let RecordedPollReply::Published { snapshot, .. } = result else {
+            panic!("expected successful poll publication: {result:?}");
+        };
         tx.commit().await?;
-        Ok(())
+        Ok(snapshot)
     }
 
     async fn confirm(&self, machine: Uuid, account: &str) -> TestResult {
@@ -412,7 +436,7 @@ async fn open_code_chat(pool: &PgPool, conversation: Uuid) -> TestResult {
     Ok(())
 }
 
-async fn scenario() -> Result<Scenario, Box<dyn std::error::Error + Send + Sync>> {
+async fn configured_pairs() -> Result<(Scenario, Seed), Box<dyn std::error::Error + Send + Sync>> {
     let pool = testkit::db().await;
     let seed = testkit::seed(&pool).await;
     let other = Uuid::now_v7();
@@ -457,6 +481,11 @@ async fn scenario() -> Result<Scenario, Box<dyn std::error::Error + Send + Sync>
             AccountIntent::Auto,
         )
         .await?;
+    Ok((scenario, seed))
+}
+
+async fn scenario() -> Result<Scenario, Box<dyn std::error::Error + Send + Sync>> {
+    let (scenario, seed) = configured_pairs().await?;
     let env = Env {
         choice: scenario.choice(scenario.primary, ORIGINAL).await?,
         pool: scenario.pool.clone(),
