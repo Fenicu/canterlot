@@ -3,6 +3,9 @@
 //! перезапуск и честные квитанции подтверждения. Стенд поднимает настоящий
 //! роутер поверх синтетической PostgreSQL и настроенного NamedAuthority.
 
+#[path = "go_owner_chat/wake_owner_lock.rs"]
+mod wake_owner_lock;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -100,6 +103,7 @@ struct Fixture {
     restore: Uuid,
     credential: Vec<u8>,
     client: TestClient,
+    registry: Registry,
     _session: testkit::FakeSession,
     _dir: TempDir,
 }
@@ -323,6 +327,7 @@ async fn fixture_with_release(
         restore,
         credential,
         client,
+        registry,
         _session: session,
         _dir: dir,
     })
