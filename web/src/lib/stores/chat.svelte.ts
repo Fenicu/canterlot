@@ -317,6 +317,16 @@ function sameAlarms<T>(before: T[], after: T[]): boolean {
   );
 }
 
+function samePauseReasons(before: readonly unknown[], after: readonly unknown[]): boolean {
+  const sortFields = (_key: string, value: unknown) => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+    const fields = value as Record<string, unknown>;
+    return Object.fromEntries(Object.keys(fields).sort().map((key) => [key, fields[key]]));
+  };
+  return before.length === after.length &&
+    JSON.stringify(before, sortFields) === JSON.stringify(after, sortFields);
+}
+
 /** Элементы очереди по времени постановки: так их запускает хаб. */
 function queueOrder(a: SpawnQueueItemView, b: SpawnQueueItemView): number {
   return a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id);
@@ -468,6 +478,7 @@ export class ChatStore {
   readonly #autoResumeQueue: ReturnType<typeof trackAutoResumeQueue>;
   readonly queue = $state({
     pause_reasons: [] as unknown[],
+    manual_pi_pauses: undefined as QueueSnapshot["manual_pi_pauses"],
     hold_reasons: [] as unknown[],
     run_slot: "free" as RunSlot,
     queued: 0,
@@ -1694,12 +1705,15 @@ export class ChatStore {
   #setQueueReasons(
     pauseReasons: unknown[],
     holdReasons?: unknown[],
-    revisions?: Pick<QueueSnapshot, "auto_resume_arm_revision" | "auto_resume_cancel_revision">,
+    projection?: Pick<QueueSnapshot,
+      "auto_resume_arm_revision" | "auto_resume_cancel_revision" | "manual_pi_pauses">,
   ): void {
-    this.#autoResumeQueue.observe("arm", pauseReasons, revisions?.auto_resume_arm_revision);
+    this.#autoResumeQueue.observe("arm", pauseReasons, projection?.auto_resume_arm_revision);
     this.queue.pause_reasons = pauseReasons;
+    // Метки относятся только к массиву причин из того же снимка или события.
+    this.queue.manual_pi_pauses = projection?.manual_pi_pauses;
     if (holdReasons !== undefined) {
-      this.#autoResumeQueue.observe("cancel", holdReasons, revisions?.auto_resume_cancel_revision);
+      this.#autoResumeQueue.observe("cancel", holdReasons, projection?.auto_resume_cancel_revision);
       this.queue.hold_reasons = holdReasons;
     }
   }
@@ -2057,7 +2071,13 @@ export class ChatStore {
       case "queue_resumed":
         intents.forget(`continue:${this.id}`);
         if (event.kind === "queue_resumed") {
-          this.#setQueueReasons(event.payload.pause_reasons);
+          const reasons = event.payload.pause_reasons;
+          const previousMarkers = this.queue.manual_pi_pauses;
+          // После пробуждения событие может повторять полный вид очереди без меток.
+          const markers = previousMarkers !== undefined && samePauseReasons(this.queue.pause_reasons, reasons)
+            ? previousMarkers
+            : undefined;
+          this.#setQueueReasons(reasons, undefined, { manual_pi_pauses: markers });
           this.#demoteWaiting();
         }
         return;

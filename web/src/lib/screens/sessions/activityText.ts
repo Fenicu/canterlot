@@ -209,7 +209,7 @@ function quota(
   const until = evidence.until ? Date.parse(evidence.until) : Number.NaN;
   if (evidence.reason === "weekly_reserve")
     return { text: "Ожидание: недельный лимит", tone: "warning", live: false };
-  if (evidence.reason === "limit_reached" && evidence.model) {
+  if (evidence.reason === "limit_reached" && evidence.model?.endsWith("-free")) {
     const when = Number.isFinite(until) ? fmt.resetAt(until, now) : "";
     return {
       text: freeLimitText(evidence.model, when),

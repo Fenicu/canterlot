@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { flushSync, mount, unmount } from "svelte";
+import PauseCards from "#lib/screens/chat/PauseCards.svelte";
 import type { OpJournal } from "#lib/ops/journal.js";
 import type { DraftStore } from "#lib/drafts/store.js";
 import type { ConnectionManager } from "#lib/sync/connection.js";
@@ -12,6 +14,11 @@ import { pauseHoldCards, type CardAction, type QueueView } from "#lib/screens/ch
 import { sha256Hex } from "#lib/stores/blocks.js";
 import { ChatStore, type ChatApi, type SnapshotData } from "#lib/stores/chat.svelte.js";
 import type { HubEvent } from "#lib/sync/wire.js";
+
+import {
+  timedGo, conversationMarker, legacyPi, paidGo, quotaHold, reasonMarker,
+  NOW as MANUAL_PI_NOW,
+} from "../chat/support/manual-pi.js";
 
 const CONV = "00000000-0000-4000-8000-0000000000ab";
 
@@ -577,5 +584,308 @@ describe("одноразовое продолжение в чате", () => {
     expect((await resumeAtReset(id)).data).toBe("armed");
     expect(server.calls[3]!.key).toBe(server.calls[2]!.key);
     expect(server.calls[2]!.key).not.toBe(server.calls[0]!.key);
+  });
+});
+
+const manualQueueState = {
+  run_slot: "free",
+  auto_resume_arm_revision: "7",
+  auto_resume_cancel_revision: "11",
+  pause_reasons: [legacyPi],
+  hold_reasons: [],
+} satisfies NonNullable<SnapshotData["queue"]>;
+
+const manualQueue = { ...manualQueueState, queued: [] };
+
+function queueEvent(store: ChatStore, kind: string, payload: unknown, seq: string) {
+  store.applier.applyEvents([{ event: ev(kind, payload, seq, store.id), overlap: false }]);
+}
+
+function resetCards(store: ChatStore) {
+  return pauseHoldCards(store.queue as QueueView, {
+    provider: "pi", crunch: false, resumeText: null, now: MANUAL_PI_NOW, liveExecution: true,
+  }).filter((card) => card.actions.some((action) => action.id === "auto_resume"));
+}
+
+describe("метки ручной паузы в очереди чата", () => {
+  it("505: событие с новой меткой меняет действия без смены причин или ревизий", () => {
+    const store = chat();
+    const queue = { ...manualQueue, manual_pi_pauses: [] };
+    store.applier.applySnapshot({ queue }, "1");
+    expect(resetCards(store)).toHaveLength(1);
+    queueEvent(store, "queue_state_changed", {
+      ...manualQueueState, manual_pi_pauses: [conversationMarker],
+    }, "2");
+    expect(store.queue.pause_reasons).toEqual([legacyPi]);
+    expect(resetCards(store)).toHaveLength(0);
+  });
+
+  it("505: снимок и переставленное событие привязывают метку к своей причине", () => {
+    const store = chat();
+    const queue = {
+      ...manualQueue, pause_reasons: [paidGo, timedGo], manual_pi_pauses: [reasonMarker],
+    };
+    store.applier.applySnapshot({ queue }, "1");
+    const timedGoTitle = pauseHoldCards({
+      queued: 0, pause_reasons: [timedGo], hold_reasons: [],
+    }, {
+      provider: "pi", crunch: false, resumeText: null, now: MANUAL_PI_NOW, liveExecution: true,
+    })[0]!.title;
+    expect(resetCards(store).map((card) => card.title), "снимок").toEqual([timedGoTitle]);
+
+    queueEvent(store, "queue_state_changed", {
+      ...manualQueueState,
+      pause_reasons: [timedGo, paidGo],
+      manual_pi_pauses: [{ ...reasonMarker, index: 1 }],
+    }, "2");
+    expect(resetCards(store).map((card) => card.title), "событие").toEqual([timedGoTitle]);
+  });
+
+  it.each(["снимок", "событие"])("505: пустой список меток очищает классификацию (%s)", (projection) => {
+    const store = chat();
+    const marked = { ...manualQueue, manual_pi_pauses: [conversationMarker] };
+    const cleared = { ...manualQueue, manual_pi_pauses: [] };
+    store.applier.applySnapshot({ queue: marked }, "1");
+    const before = resetCards(store).length;
+    if (projection === "снимок") store.applier.applySnapshot({ queue: cleared }, "2");
+    else queueEvent(store, "queue_state_changed", { ...manualQueueState, manual_pi_pauses: [] }, "2");
+    expect(store.queue.manual_pi_pauses).toEqual([]);
+    expect([before, resetCards(store).length]).toEqual([0, 1]);
+  });
+
+  it("505: частичное продолжение сохраняет удержание, а старый снимок не наследует индекс", () => {
+    const store = chat();
+    const marked = { ...manualQueue, hold_reasons: [quotaHold], manual_pi_pauses: [conversationMarker] };
+    store.applier.applySnapshot({ queue: marked }, "1");
+    const before = resetCards(store).length;
+
+    queueEvent(store, "queue_resumed", { pause_reasons: [] }, "2");
+    expect(store.queue.pause_reasons).toEqual([]);
+    expect(store.queue.hold_reasons).toEqual([quotaHold]);
+    expect(store.queue.manual_pi_pauses).toBeUndefined();
+    expect(resetCards(store)).toHaveLength(0);
+
+    const legacy = { ...manualQueue, pause_reasons: [timedGo] };
+    store.applier.applySnapshot({ queue: legacy }, "3");
+    expect(store.queue.manual_pi_pauses).toBeUndefined();
+    expect([before, resetCards(store).length]).toEqual([0, 1]);
+  });
+
+  it("старое полное событие не переносит метку на новую причину с тем же индексом", () => {
+    const store = chat();
+    const queue = { ...manualQueue, manual_pi_pauses: [conversationMarker] };
+    store.applier.applySnapshot({ queue }, "1");
+    expect(resetCards(store)).toHaveLength(0);
+
+    queueEvent(store, "queue_state_changed", { ...manualQueueState, pause_reasons: [timedGo] }, "2");
+    expect(store.queue.manual_pi_pauses).toBeUndefined();
+    expect(resetCards(store)).toHaveLength(1);
+  });
+
+  it.each([
+    ["переставились", [timedGo, paidGo]],
+    ["изменились", [{ ...paidGo, model: "opencode-go/other" }, timedGo]],
+  ] as const)("частичное событие убирает метку, если причины %s", (_change, pause_reasons) => {
+    const store = chat();
+    queueEvent(store, "queue_state_changed", {
+      ...manualQueueState, pause_reasons: [paidGo, timedGo], manual_pi_pauses: [reasonMarker],
+    }, "1");
+    queueEvent(store, "queue_resumed", { pause_reasons }, "2");
+    expect(store.queue.manual_pi_pauses).toBeUndefined();
+    expect(store.queue.pause_reasons).toEqual(pause_reasons);
+  });
+
+  it("частичное событие сохраняет метку при другом порядке полей той же причины", () => {
+    const store = chat();
+    const queue = { ...manualQueue, manual_pi_pauses: [conversationMarker] };
+    store.applier.applySnapshot({ queue }, "1");
+    const sameReason = { window: legacyPi.window, provider: legacyPi.provider, reason: legacyPi.reason };
+    queueEvent(store, "queue_resumed", { pause_reasons: [sameReason] }, "2");
+    expect(store.queue.manual_pi_pauses).toEqual([conversationMarker]);
+    expect(resetCards(store)).toHaveLength(0);
+  });
+});
+
+describe("кнопки карточек ручной паузы", () => {
+  let target: HTMLDivElement;
+  let instance: ReturnType<typeof mount> | undefined;
+  const buttons = (text: string) => [...target.querySelectorAll("button")].filter(
+    (button) => button.textContent?.trim() === text,
+  );
+
+  function render(store: ChatStore) {
+    target = document.createElement("div");
+    document.body.appendChild(target);
+    instance = mount(PauseCards, { target, props: { chat: store, now: MANUAL_PI_NOW } });
+    flushSync();
+  }
+
+  function recordRequests() {
+    const fetch = vi.fn(async (_path: string, init: RequestInit) =>
+      Response.json(init.method === "DELETE" ? "cancelled" : "armed"));
+    vi.stubGlobal("fetch", fetch);
+    return fetch;
+  }
+
+  afterEach(async () => {
+    try {
+      if (instance) await unmount(instance);
+    } finally {
+      instance = undefined;
+      target?.remove();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("505: снимок Pi скрывает повтор, а отмена отправляет DELETE", async () => {
+    const fetch = recordRequests();
+    const store = chat();
+    const queue = { ...manualQueue, hold_reasons: [quotaHold], manual_pi_pauses: [conversationMarker] };
+    store.applier.applySnapshot({ queue }, "1");
+    render(store);
+    const armCount = buttons("Продолжить при сбросе").length;
+    const cancel = buttons("Не продолжать");
+    expect(cancel).toHaveLength(1);
+    cancel[0]!.click();
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledExactlyOnceWith(
+      `/api/v1/conversations/${store.id}/auto-resume`, expect.objectContaining({ method: "DELETE" }),
+    ));
+    expect(armCount).toBe(0);
+  });
+
+  it.each([false, true])("505: повторяющиеся карточки Go дают одну кнопку POST (обратный порядок: %s)", async (reverse) => {
+    const fetch = recordRequests();
+    const store = chat();
+    const queue = {
+      ...manualQueueState,
+      pause_reasons: reverse ? [timedGo, timedGo, paidGo] : [paidGo, timedGo, timedGo],
+      hold_reasons: [quotaHold, quotaHold],
+      manual_pi_pauses: [{ ...reasonMarker, index: reverse ? 2 : 0 }],
+    };
+    queueEvent(store, "queue_state_changed", queue, "1");
+    render(store);
+    expect(target.querySelectorAll("section.pause-card")).toHaveLength(5);
+    const arm = buttons("Продолжить при сбросе");
+    expect(arm).toHaveLength(1);
+    arm[0]!.click();
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledExactlyOnceWith(
+      `/api/v1/conversations/${store.id}/auto-resume`, expect.objectContaining({ method: "POST" }),
+    ));
+  });
+
+  it.each([
+    { name: "старый Pi", pause_reasons: [legacyPi], markers: [conversationMarker], armCount: 0 },
+    {
+      name: "именная подписка Go", pause_reasons: [paidGo, timedGo, paidGo],
+      markers: [reasonMarker, { ...reasonMarker, index: 2 }], armCount: 1,
+    },
+  ])("повтор очереди: сохраняет метки и кнопки после пробуждения ($name)", ({
+    pause_reasons, markers, armCount,
+  }) => {
+    const store = chat();
+    const hold_reasons: QueueView["hold_reasons"] = [{ reason: "execution_starting" }];
+    queueEvent(store, "queue_state_changed", {
+      ...manualQueueState, pause_reasons, hold_reasons, manual_pi_pauses: markers,
+    }, "1");
+    queueEvent(store, "execution_state_changed", { state: "created" }, "2");
+    render(store);
+    const availableArm = () => buttons("Продолжить при сбросе").map(
+      (button) => button.closest("section")?.getAttribute("aria-label"),
+    );
+    const before = availableArm();
+    expect(before).toHaveLength(armCount);
+    if (armCount) expect(before[0]).toContain("go-c");
+
+    queueEvent(store, "queue_resumed", { pause_reasons: pause_reasons.map((reason) => ({ ...reason })) }, "3");
+    flushSync();
+    expect(availableArm()).toEqual(before);
+    expect(store.queue.manual_pi_pauses).toEqual(markers);
+    expect(store.queue.hold_reasons).toEqual(hold_reasons);
+  });
+
+  it.each([
+    { method: "POST", label: "Продолжить при сбросе", confirmation: "Включение таймера не подтверждено", id: 5051 },
+    { method: "DELETE", label: "Не продолжать", confirmation: "Отмена таймера не подтверждена", id: 5052 },
+  ])("таймер 502: $method сообщает об отсутствии подтверждения и ждёт нажатия", async ({
+    method, label, confirmation, id,
+  }) => {
+    const fetch = recordRequests().mockResolvedValueOnce(new Response("Bad Gateway", { status: 502 }));
+    const store = chat(wakeConversation(id));
+    const armed = method === "DELETE";
+    const queue = {
+      ...manualQueue,
+      pause_reasons: armed ? [] : [timedGo],
+      hold_reasons: armed ? [quotaHold] : [],
+      manual_pi_pauses: [],
+    };
+    store.applier.applySnapshot({ queue }, "1");
+    render(store);
+
+    buttons(label)[0]!.click();
+    const alert = () => target.querySelector('[role="alert"]')?.textContent?.trim();
+    await vi.waitFor(() => expect(alert()).toBeTruthy());
+    const errorBeforeRefresh = alert();
+
+    store.applier.applySnapshot({ queue }, "2");
+    flushSync();
+    const errorAfterRefresh = alert();
+    const url = `/api/v1/conversations/${store.id}/auto-resume`;
+    expect(fetch).toHaveBeenCalledExactlyOnceWith(url, expect.objectContaining({ method }));
+
+    buttons(label)[0]!.click();
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+    expect(fetch).toHaveBeenLastCalledWith(url, expect.objectContaining({ method }));
+    const keys = fetch.mock.calls.map(([, request]) => new Headers(request.headers).get("Idempotency-Key"));
+    expect(keys[0]).toBeTruthy();
+    expect(keys[1]).toBe(keys[0]);
+    expect([errorBeforeRefresh, errorAfterRefresh]).toEqual([
+      `${confirmation}. Проверьте его состояние.`,
+      `${confirmation}. Проверьте его состояние.`,
+    ]);
+  });
+
+  it("ошибка таймера из хаба сохраняет конкретную причину", async () => {
+    const fetch = recordRequests().mockResolvedValueOnce(Response.json({
+      error: {
+        code: "invalid_state", message: "Invalid state", scope: "conversation",
+        retry: "never", correlation_id: "timer-rejected",
+      },
+    }, { status: 409 }));
+    const store = chat(wakeConversation(5053));
+    const queue = { ...manualQueue, pause_reasons: [timedGo], manual_pi_pauses: [] };
+    store.applier.applySnapshot({ queue }, "1");
+    render(store);
+    buttons("Продолжить при сбросе")[0]!.click();
+
+    await vi.waitFor(() => expect(target.querySelector('[role="alert"]')?.textContent?.trim()).toBe(
+      "Действие недопустимо в текущем состоянии",
+    ));
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { live: true, stoppedHold: false, label: "Продолжить очередь", path: "queue/continue" },
+    { live: false, stoppedHold: false, label: "Возобновить", path: "resume" },
+    { live: true, stoppedHold: true, label: "Возобновить", path: "resume" },
+  ])("явное продолжение Pi вызывает $path (исполнение: $live, удержание: $stoppedHold)", async ({
+    live, stoppedHold, label, path,
+  }) => {
+    const fetch = recordRequests();
+    const store = chat();
+    const hold_reasons: QueueView["hold_reasons"] = stoppedHold ? [{ reason: "no_live_execution" }] : [];
+    const queue = { ...manualQueue, hold_reasons, manual_pi_pauses: [conversationMarker] };
+    store.applier.applySnapshot({ queue }, "1");
+    if (live) queueEvent(store, "execution_state_changed", { state: "running" }, "2");
+    store.turnRecorded = true;
+    render(store);
+
+    const forward = buttons(label);
+    expect(forward).toHaveLength(1);
+    forward[0]!.click();
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledExactlyOnceWith(
+      `/api/v1/conversations/${store.id}/${path}`, expect.objectContaining({
+        method: "POST", body: path === "resume" ? JSON.stringify({ continue_queue: true }) : null,
+      }),
+    ));
   });
 });
