@@ -342,6 +342,16 @@ pub async fn save_decision_in_tx(
 
     // 5. Правило единственного победителя (Sole Winner Rule, AT-D-01)
     if row.state == RequestState::Open {
+        if !matches!(
+            row.kind,
+            RequestKind::SpawnApproval | RequestKind::SettingsChange | RequestKind::CloudWindow
+        ) && crate::go_native_approval::execution_pinned(&mut *tx, row.execution_id).await?
+        {
+            return Ok(DecisionResult::AlreadyClosed {
+                current_state: row.state,
+                reason: "native_execution".into(),
+            });
+        }
         let winner_decision_id = Uuid::now_v7();
         let decision_json = serde_json::to_value(decision)?;
         // Полный ответ нужен только команде доставки; строка запроса хранит копию без секретов.

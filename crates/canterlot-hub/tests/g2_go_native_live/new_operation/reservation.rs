@@ -1081,3 +1081,538 @@ fn command_for_v1_target(
     body.start.as_mut().unwrap().workdir = "/tmp/w".into();
     command
 }
+
+async fn ordinary_model_command(f: &Fixture, conversation: Uuid, kind: &str) -> Uuid {
+    let command = Uuid::now_v7();
+    sqlx::query(
+        "insert into commands (id,machine_id,conversation_id,kind,payload,delivery_state)
+         values ($1,$2,$3,$4,'{}','held')",
+    )
+    .bind(command)
+    .bind(f.scope().machine)
+    .bind(conversation)
+    .bind(kind)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    command
+}
+
+async fn assign_model(
+    tx: &mut Transaction<'_, Postgres>,
+    command: Uuid,
+    execution: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "update commands set kind='deliver_input',execution_id=$2,execution_generation=1,
+                             delivery_state='pending' where id=$1",
+    )
+    .bind(command)
+    .bind(execution)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn exclusion_control_ordinary_assignment_on_another_execution() {
+    let pool = testkit::db().await;
+    let (f, binding) = named_fixture(pool).await;
+    let (conversation, execution) = target(&f, &binding).await;
+    let (other, other_execution) = target(&f, &binding).await;
+    let ordinary = ordinary_model_command(&f, other, "deliver_input").await;
+    let mut tx = f.pool.begin().await.unwrap();
+    start(&f, &mut tx, conversation, execution, &binding).await;
+    tx.commit().await.unwrap();
+    let mut tx = f.pool.begin().await.unwrap();
+    assign_model(&mut tx, ordinary, other_execution)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn exclusion_native_first_refuses_held_assignment_after_lock_wait() {
+    let pool = testkit::db().await;
+    let (f, binding) = named_fixture(pool).await;
+    let (conversation, execution) = target(&f, &binding).await;
+    let ordinary = ordinary_model_command(&f, conversation, "deliver_input").await;
+    let mut tx = f.pool.begin().await.unwrap();
+    let holder = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    start(&f, &mut tx, conversation, execution, &binding).await;
+    let pool = f.pool.clone();
+    let waiter = tokio::spawn(async move {
+        let mut tx = pool.begin().await.unwrap();
+        let assignment = assign_model(&mut tx, ordinary, execution).await;
+        if assignment.is_ok() {
+            tx.commit().await.unwrap();
+        } else {
+            tx.rollback().await.unwrap();
+        }
+        assignment
+    });
+    wait_blocking_query(&f.pool, holder, "update commands set kind=%").await;
+    tx.commit().await.unwrap();
+    let result = waiter.await.unwrap();
+    assert!(
+        matches!(&result, Err(sqlx::Error::Database(err))
+            if err.constraint() == Some("go_native_mode_conflict")),
+        "held assignment crossed the native reservation: {result:?}"
+    );
+    let row: (Option<Uuid>, String) =
+        sqlx::query_as("select execution_id,delivery_state from commands where id=$1")
+            .bind(ordinary)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(row, (None, "held".into()));
+}
+
+#[tokio::test]
+async fn exclusion_ordinary_first_refuses_native_start_after_lock_wait() {
+    let pool = testkit::db().await;
+    let (f, binding) = named_fixture(pool).await;
+    let (conversation, execution) = target(&f, &binding).await;
+    let ordinary = ordinary_model_command(&f, conversation, "deliver_input").await;
+    let mut tx = f.pool.begin().await.unwrap();
+    let holder = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assign_model(&mut tx, ordinary, execution).await.unwrap();
+    let native_command = start_command(conversation, execution, &binding, "");
+    let operation = Uuid::now_v7();
+    let waiting = async {
+        let mut native_tx = f.pool.begin().await.unwrap();
+        let result = reserve(&f, &mut native_tx, conversation, operation, &native_command).await;
+        native_tx.commit().await.unwrap();
+        result
+    };
+    let release = async {
+        wait_blocking_query(&f.pool, holder, "select go_native_lock_execution_mode%").await;
+        tx.commit().await.unwrap();
+    };
+    let (result, ()) = tokio::join!(waiting, release);
+    assert!(
+        result.is_none(),
+        "native start crossed an ordinary assignment"
+    );
+    let recorded: bool = sqlx::query_scalar(
+        "select exists(select 1 from go_native_reservations where operation_id=$1)",
+    )
+    .bind(operation)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert!(!recorded);
+}
+
+async fn write_v1_chat(
+    tx: &mut Transaction<'_, Postgres>,
+    conversation: Uuid,
+    binding: &pb::GoNativeExecutionBinding,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "insert into go_chat_bindings
+           (conversation_id,owner_id,machine_id,harness,account,profile_id,
+            current_binding_revision,last_account_revision,last_catalog_generation)
+         select id,owner_id,machine_id,harness,$2,$3,$4,$5,1 from conversations where id=$1",
+    )
+    .bind(conversation)
+    .bind(&binding.usage_source)
+    .bind(binding.source_profile_id.parse::<Uuid>().unwrap())
+    .bind(binding.source_binding_revision.parse::<Uuid>().unwrap())
+    .bind(binding.account_revision)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn write_v1_execution(
+    tx: &mut Transaction<'_, Postgres>,
+    execution: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "insert into go_execution_bindings
+           (execution_id,conversation_id,execution_generation,machine_id,harness,account,profile_id,
+            binding_revision,account_revision,catalog_generation,model,pricing)
+         select e.id,e.conversation_id,e.generation,b.machine_id,b.harness,b.account,b.profile_id,
+                b.current_binding_revision,b.last_account_revision,b.last_catalog_generation,
+                c.model,'paid'
+         from executions e join go_chat_bindings b on b.conversation_id=e.conversation_id
+                           join conversations c on c.id=e.conversation_id
+         where e.id=$1",
+    )
+    .bind(execution)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+fn assert_native_conflict<T: std::fmt::Debug>(result: Result<T, sqlx::Error>) {
+    assert!(
+        matches!(&result, Err(sqlx::Error::Database(err))
+            if err.is_check_violation() && err.constraint() == Some("go_native_mode_conflict")),
+        "expected the native mode constraint: {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn exclusion_v1_binding_waits_then_conflicts_and_old_native_history_is_local() {
+    let pool = testkit::db().await;
+    let (f, binding) = named_fixture(pool).await;
+    let (conversation, execution) = target(&f, &binding).await;
+    let mut tx = f.pool.begin().await.unwrap();
+    let holder = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    start(&f, &mut tx, conversation, execution, &binding).await;
+
+    let writer = async {
+        let mut writer = f.pool.begin().await.unwrap();
+        assert_native_conflict(write_v1_chat(&mut writer, conversation, &binding).await);
+        writer.rollback().await.unwrap();
+    };
+    let release = async {
+        wait_blocking_query(&f.pool, holder, "insert into go_chat_bindings%").await;
+        tx.commit().await.unwrap();
+    };
+    tokio::join!(writer, release);
+
+    let latest = Uuid::now_v7();
+    let mut tx = f.pool.begin().await.unwrap();
+    sqlx::query("update executions set state='stopped' where id=$1")
+        .bind(execution)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into executions(id,conversation_id,generation,state) values($1,$2,2,'created')",
+    )
+    .bind(latest)
+    .bind(conversation)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let stale = start_command(conversation, execution, &binding, "");
+    assert!(
+        reserve(&f, &mut tx, conversation, Uuid::now_v7(), &stale)
+            .await
+            .is_none()
+    );
+    write_v1_chat(&mut tx, conversation, &binding)
+        .await
+        .unwrap();
+    write_v1_execution(&mut tx, latest).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let mut tx = f.pool.begin().await.unwrap();
+    assert_native_conflict(write_v1_execution(&mut tx, execution).await);
+    tx.rollback().await.unwrap();
+    let bound: Vec<Uuid> = sqlx::query_scalar(
+        "select execution_id from go_execution_bindings where conversation_id=$1",
+    )
+    .bind(conversation)
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(bound, vec![latest]);
+
+    let mut tx = f.pool.begin().await.unwrap();
+    let result = sqlx::query(
+        "insert into go_command_bindings
+           (command_id,conversation_id,execution_id,execution_generation,machine_id,harness,account,
+            profile_id,binding_revision,account_revision,catalog_generation,model,pricing,kind)
+         select r.command_id,r.conversation_id,r.execution_id,r.execution_generation,r.machine_id,
+                b.harness,b.account,b.profile_id,b.current_binding_revision,b.last_account_revision,
+                b.last_catalog_generation,c.model,'paid','go_start'
+           from go_native_reservations r join go_chat_bindings b using (conversation_id)
+           join conversations c on c.id=r.conversation_id
+          where r.execution_id=$1 and r.start_anchor",
+    )
+    .bind(execution)
+    .execute(&mut *tx)
+    .await;
+    assert_native_conflict(result);
+    tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn exclusion_real_submission_stays_held_and_stop_reaches_the_outbox() {
+    use canterlot_hub::delivery::{
+        control::{self, StopExecutionOutcome},
+        dispatch::{self, BlockReason, DispatchOutcome, GateInputs},
+        submit::{self, ContentBlock, SubmitInput},
+    };
+    use canterlot_hub::outbox;
+
+    let pool = testkit::db().await;
+    let (f, binding) = named_fixture(pool).await;
+    let (conversation, execution) = target(&f, &binding).await;
+    let mut tx = f.pool.begin().await.unwrap();
+    start(&f, &mut tx, conversation, execution, &binding).await;
+    sqlx::query("update executions set state='running' where id=$1")
+        .bind(execution)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let input = submit::submit_input(
+        &f.pool,
+        SubmitInput {
+            owner_id: f.scope().owner,
+            conversation_id: conversation,
+            idempotency_key: Uuid::now_v7().to_string(),
+            content: vec![ContentBlock::Text {
+                text: "synthetic input".into(),
+            }],
+            received_at: f.now().await,
+            correlation_id: Uuid::now_v7(),
+            origin: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let outcome = dispatch::dispatch_next(
+        &f.pool,
+        conversation,
+        GateInputs {
+            machine_available: true,
+            machine_reconciled: true,
+            session_capabilities: vec![],
+        },
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome,
+        DispatchOutcome::Blocked(vec![BlockReason::BindingConflict])
+    );
+    let row: (Option<Uuid>, String) =
+        sqlx::query_as("select execution_id,delivery_state from commands where id=$1")
+            .bind(input.command_id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(row, (None, "held".into()));
+
+    let StopExecutionOutcome::Requested { command_id, .. } = control::request_stop_execution(
+        &f.pool,
+        f.scope().owner,
+        conversation,
+        false,
+        &Uuid::now_v7().to_string(),
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap() else {
+        panic!("stop must remain available");
+    };
+    let pending = sqlx::query_as::<_, outbox::CommandRow>(
+        "select * from commands where execution_id=$1 and delivery_state='pending'",
+    )
+    .bind(execution)
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(pending.len(), 1);
+    let claim = outbox::claim_for_send(&f.pool, &pending[0])
+        .await
+        .unwrap()
+        .unwrap();
+    let command = outbox::to_proto(&claim.row).unwrap();
+    assert_eq!(command.command_id, command_id.to_string());
+    assert!(matches!(
+        command.kind,
+        Some(pb::command::Kind::StopExecution(_))
+    ));
+}
+
+#[tokio::test]
+async fn exclusion_kind_change_rolls_back_and_other_owner_is_unaffected() {
+    let pool = testkit::db().await;
+    let (f, binding) = named_fixture(pool).await;
+    let (conversation, execution) = target(&f, &binding).await;
+    let control = ordinary_model_command(&f, conversation, "cancel_input").await;
+    let mut tx = f.pool.begin().await.unwrap();
+    start(&f, &mut tx, conversation, execution, &binding).await;
+    sqlx::query("update commands set execution_id=$2,execution_generation=1 where id=$1")
+        .bind(control)
+        .bind(execution)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let mut tx = f.pool.begin().await.unwrap();
+    let result = sqlx::query("update commands set kind='go_input' where id=$1")
+        .bind(control)
+        .execute(&mut *tx)
+        .await;
+    assert_native_conflict(result);
+    tx.rollback().await.unwrap();
+    let kind: String = sqlx::query_scalar("select kind from commands where id=$1")
+        .bind(control)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(kind, "cancel_input");
+
+    let other = testkit::seed(&f.pool).await;
+    assert_ne!(other.owner_id, f.scope().owner);
+    let started = canterlot_hub::executions::start(
+        &f.pool,
+        other.owner_id,
+        other.conversation_id,
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    assert_ne!(started.execution_id, execution);
+}
+
+#[tokio::test]
+async fn exclusion_v1_chat_first_refuses_native_start_after_lock_wait() {
+    let pool = testkit::db().await;
+    let (f, binding) = named_fixture(pool).await;
+    let (conversation, execution) = target(&f, &binding).await;
+    let mut tx = f.pool.begin().await.unwrap();
+    let holder = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    write_v1_chat(&mut tx, conversation, &binding)
+        .await
+        .unwrap();
+    let command = start_command(conversation, execution, &binding, "");
+    let waiting = async {
+        let mut tx = f.pool.begin().await.unwrap();
+        let decision = reserve(&f, &mut tx, conversation, Uuid::now_v7(), &command).await;
+        tx.commit().await.unwrap();
+        decision
+    };
+    let release = async {
+        wait_blocking_query(&f.pool, holder, "select id from conversations%").await;
+        tx.commit().await.unwrap();
+    };
+    let (decision, ()) = tokio::join!(waiting, release);
+    assert!(decision.is_none());
+}
+
+#[tokio::test]
+async fn exclusion_checks_goal_payload_and_rejects_a_stale_target_generation() {
+    let pool = testkit::db().await;
+    let (f, binding) = named_fixture(pool).await;
+    let (conversation, execution) = target(&f, &binding).await;
+    let goal = ordinary_model_command(&f, conversation, "goal_command").await;
+    let model = ordinary_model_command(&f, conversation, "deliver_input").await;
+    let mut tx = f.pool.begin().await.unwrap();
+    start(&f, &mut tx, conversation, execution, &binding).await;
+    sqlx::query(
+        "update commands set execution_id=$2,execution_generation=1,payload='{\"action\":\"pause\"}' where id=$1",
+    )
+    .bind(goal)
+    .bind(execution)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let result = sqlx::query("update commands set payload='{\"action\":\"resume\"}' where id=$1")
+        .bind(goal)
+        .execute(&f.pool)
+        .await;
+    assert_native_conflict(result);
+    let result = sqlx::query(
+        "update commands set execution_id=$2,execution_generation=2,delivery_state='pending' where id=$1",
+    )
+    .bind(model)
+    .bind(execution)
+    .execute(&f.pool)
+    .await;
+    assert_native_conflict(result);
+    let goal_action: String =
+        sqlx::query_scalar("select payload->>'action' from commands where id=$1")
+            .bind(goal)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(goal_action, "pause");
+}
+
+#[tokio::test]
+async fn exclusion_request_decision_cannot_resume_model_work_on_native_execution() {
+    use canterlot_hub::requests::{self, DecisionResult, NewRequest, RequestKind, RequestState};
+    use canterlot_proto::requests::{DecisionPayload, PermissionBehavior};
+
+    let pool = testkit::db().await;
+    let (f, binding) = named_fixture(pool).await;
+    let (native_chat, native_execution) = target(&f, &binding).await;
+    let (ordinary_chat, ordinary_execution) = target(&f, &binding).await;
+    let mut tx = f.pool.begin().await.unwrap();
+    start(&f, &mut tx, native_chat, native_execution, &binding).await;
+    tx.commit().await.unwrap();
+
+    for (chat, execution, native) in [
+        (native_chat, native_execution, true),
+        (ordinary_chat, ordinary_execution, false),
+    ] {
+        let mut tx = f.pool.begin().await.unwrap();
+        let id = Uuid::now_v7();
+        requests::create_request_in_tx(
+            &mut tx,
+            &NewRequest {
+                id,
+                conversation_id: chat,
+                execution_id: execution,
+                generation: 1,
+                kind: RequestKind::Permission,
+                native_request_id: id.to_string(),
+                request_payload: serde_json::json!({}),
+                expires_at: None,
+            },
+        )
+        .await
+        .unwrap();
+        let decision = requests::save_decision_in_tx(
+            &mut tx,
+            chat,
+            id,
+            1,
+            &DecisionPayload::Permission {
+                behavior: PermissionBehavior::Allow,
+                message: None,
+            },
+            &Uuid::now_v7().to_string(),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        if native {
+            assert_eq!(
+                decision,
+                DecisionResult::AlreadyClosed {
+                    current_state: RequestState::Open,
+                    reason: "native_execution".into(),
+                }
+            );
+        } else {
+            assert!(matches!(decision, DecisionResult::Committed { .. }));
+        }
+        let count: i64 = sqlx::query_scalar(
+            "select count(*) from commands where execution_id=$1 and kind='deliver_decision'",
+        )
+        .bind(execution)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(count, i64::from(!native));
+    }
+}
