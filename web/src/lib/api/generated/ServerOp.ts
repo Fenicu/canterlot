@@ -310,6 +310,14 @@ export interface QueueStateChanged {
   payload: {
     pause_reasons: {}[];
     hold_reasons: {}[];
+    /**
+     * Ревизия пауз по лимиту для действия «Продолжить при сбросе»
+     */
+    auto_resume_arm_revision?: string;
+    /**
+     * Ревизия удержаний по исчерпанной квоте для действия «Не продолжать»
+     */
+    auto_resume_cancel_revision?: string;
     run_slot:
       | "free"
       | {
