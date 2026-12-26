@@ -328,6 +328,15 @@ async fn ingest_request_opened_inserts_request_row_and_emits_wss_event(pool: PgP
         ]
     });
 
+    // Проверяем, что приём запроса переносит сохранённые ненулевые ревизии без увеличения.
+    sqlx::query(
+        "update queue_state set auto_resume_arm_revision=17, auto_resume_cancel_revision=29
+         where conversation_id=$1",
+    )
+    .bind(seed.conversation_id)
+    .execute(&pool)
+    .await?;
+
     let records = batch(
         journal,
         vec![
@@ -374,6 +383,23 @@ async fn ingest_request_opened_inserts_request_row_and_emits_wss_event(pool: PgP
     assert_eq!(ev.payload["request_id"], req_id.to_string());
     assert_eq!(ev.payload["kind"], "question");
     assert_eq!(ev.payload["payload"], question_payload);
+
+    let queue_event: Value = sqlx::query_scalar(
+        "select payload from events where conversation_id=$1 and kind='queue_state_changed'
+         and payload->'hold_reasons' @> '[{\"reason\":\"awaiting_user_request\"}]'::jsonb
+         order by scope_seq desc limit 1",
+    )
+    .bind(seed.conversation_id)
+    .fetch_one(&pool)
+    .await?;
+    let snapshot =
+        canterlot_hub::snapshot::conversation(&pool, seed.owner_id, seed.conversation_id, 10)
+            .await?
+            .expect("own conversation");
+    assert_eq!(queue_event["auto_resume_arm_revision"], "17");
+    assert_eq!(queue_event["auto_resume_cancel_revision"], "29");
+    assert_eq!(snapshot.data.queue.auto_resume_arm_revision, "17");
+    assert_eq!(snapshot.data.queue.auto_resume_cancel_revision, "29");
 
     // Дедупликация: повторный анонс того же запроса после перезапуска воркера
     let restart_journal = Uuid::now_v7();

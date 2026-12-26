@@ -129,6 +129,39 @@ fn spawn_queue_changed_schema_accepts_named_and_legacy_payloads() {
 }
 
 #[test]
+fn queue_revision_schema_accepts_legacy_and_decimal_string_payloads() {
+    let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+    let conversation = Uuid::now_v7();
+    let event = |payload| events::StoredEvent {
+        id: Uuid::now_v7(),
+        scope: format!("conversation:{conversation}"),
+        scope_seq: 1,
+        kind: "queue_state_changed".into(),
+        conversation_id: Some(conversation),
+        execution_id: None,
+        payload,
+        correlation_id: Uuid::now_v7(),
+        committed_at: now,
+    };
+    let legacy = json!({"pause_reasons": [], "hold_reasons": [], "run_slot": "free"});
+    let mut current = legacy.clone();
+    current["auto_resume_arm_revision"] = json!("9223372036854775807");
+    current["auto_resume_cancel_revision"] = json!("0");
+    let revisions = validator("queue_state_changed");
+    for payload in [legacy, current.clone()] {
+        let projected = events::project_for_client(vec![event(payload.clone())]);
+        let wire = serde_json::to_value(&projected[0]).unwrap();
+        assert_eq!(wire["payload"], payload);
+        assert!(revisions.is_valid(&wire), "{wire}");
+    }
+    for invalid in [json!(-1), json!(0), json!("-1"), json!(null)] {
+        current["auto_resume_arm_revision"] = invalid;
+        let projected = events::project_for_client(vec![event(current.clone())]);
+        assert!(!revisions.is_valid(&serde_json::to_value(&projected[0]).unwrap()));
+    }
+}
+
+#[test]
 fn hidden_placeholder_has_a_schema_and_never_carries_a_payload() {
     let now = chrono::Utc::now();
     let source = |seq, scope, kind: &str| events::StoredEvent {

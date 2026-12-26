@@ -1913,6 +1913,133 @@ async fn opencode_outside_pause_keeps_own_reset_not_go_sibling_episode() {
 }
 
 #[tokio::test]
+async fn outside_pause_reinstalled_under_same_wake_advances_only_arm_revision() {
+    let pool = testkit::db().await;
+    let seed = testkit::seed(&pool).await;
+    let owner = seed.owner_id;
+    let machine = seed.machine_id;
+    let now = fixed_now();
+    let reset = now + TimeDelta::minutes(45);
+    report_harnesses(
+        &pool,
+        owner,
+        machine,
+        vec![harness_info(
+            "opencode",
+            "opencode",
+            "work",
+            &[OPENCODE_API_MODEL],
+        )],
+    )
+    .await;
+    let (id, execution) =
+        live_conversation(&pool, owner, machine, "opencode", OPENCODE_API_MODEL, false).await;
+    let command = submit_and_claim(&pool, owner, id).await;
+    let refuse = |offset| {
+        let pool = &pool;
+        let execution = &execution;
+        async move {
+            // Отдельные факты на границе применения лимита. Журнал и его дедупликация
+            // здесь не участвуют, назначение команды создано штатной выдачей.
+            let mut tx = canterlot_hub::db::begin(pool).await.unwrap();
+            let effect = limits::on_limit_reached_in_tx(
+                &mut tx,
+                owner,
+                &canterlot_hub::blocks::ExecutionRef {
+                    execution_id: execution.execution_id,
+                    conversation_id: id,
+                    machine_id: machine,
+                },
+                &LimitReached {
+                    execution_id: execution.execution_id.to_string(),
+                    provider: "opencode".into(),
+                    window: LimitWindow::FiveHour as i32,
+                    resets_at_ms: reset.timestamp_millis() as u64,
+                    input_command_id: command.to_string(),
+                    account: "work".into(),
+                    model: String::new(),
+                },
+                &LimitsConfig::default(),
+                now + TimeDelta::seconds(offset),
+                Uuid::now_v7(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(effect, limits::LimitReachedEffect::Paused);
+            tx.commit().await.unwrap();
+        }
+    };
+    let arm = |key, offset| {
+        let pool = &pool;
+        async move {
+            assert_eq!(
+                crunch::resume_at_reset(
+                    pool,
+                    owner,
+                    id,
+                    key,
+                    &LimitsConfig::default(),
+                    now + TimeDelta::seconds(offset),
+                    Uuid::now_v7(),
+                )
+                .await
+                .unwrap(),
+                crunch::ResumeAtResetOutcome::Armed
+            );
+        }
+    };
+    let queue = || async {
+        canterlot_hub::snapshot::conversation(&pool, owner, id, 10)
+            .await
+            .unwrap()
+            .unwrap()
+            .data
+            .queue
+    };
+    let wake = || async {
+        sqlx::query_as::<_, (Uuid, DateTime<Utc>, Value, i64, i64)>(
+            "select j.id,j.run_at,j.payload,w.hold_generation,h.generation
+             from scheduled_jobs j join quota_wake_epochs w on w.job_id=j.id
+             join quota_hold_epochs h on h.conversation_id=j.conversation_id and h.reason_key=w.reason_key
+             where j.conversation_id=$1 and j.kind='wake' and j.state='pending'",
+        )
+        .bind(id).fetch_one(&pool).await.unwrap()
+    };
+
+    refuse(0).await;
+    arm("outside-first", 1).await;
+    refuse(2).await;
+    let before = queue().await;
+    let original_wake = wake().await;
+    assert!(matches!(
+        before.pause_reasons.as_slice(),
+        [PauseReason::LimitReached {
+            unmetered: true,
+            ..
+        }]
+    ));
+    assert_eq!(before.hold_reasons.len(), 1);
+    arm("outside-lost", 3).await;
+    assert!(queue().await.pause_reasons.is_empty());
+    assert_eq!(wake().await, original_wake);
+    refuse(4).await;
+    let after = queue().await;
+    assert_eq!(before.pause_reasons, after.pause_reasons);
+    assert_eq!(before.hold_reasons, after.hold_reasons);
+    let revision: u64 = before.auto_resume_arm_revision.parse().unwrap();
+    assert_eq!(after.auto_resume_arm_revision, (revision + 2).to_string());
+    assert_eq!(
+        before.auto_resume_cancel_revision,
+        after.auto_resume_cancel_revision
+    );
+    arm("outside-lost", 5).await;
+    assert_eq!(queue().await.pause_reasons, before.pause_reasons);
+    arm("outside-fresh", 6).await;
+    assert!(queue().await.pause_reasons.is_empty());
+    assert_eq!(wake().await, original_wake);
+}
+
+#[tokio::test]
 async fn unmetered_outside_pause_drift_to_subscription_is_rejected() {
     let pool = canterlot_hub::testkit::db().await;
     let now = fixed_now();

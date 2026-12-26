@@ -71,15 +71,20 @@ async fn snapshot_queue(f: &Fixture) -> Value {
     response.json::<Value>()["data"]["queue"].clone()
 }
 
-async fn queue_event(f: &Fixture) -> Value {
-    sqlx::query_scalar(
-        "select payload from events where conversation_id=$1 and kind='queue_state_changed'
-         order by scope_seq desc limit 1",
-    )
-    .bind(f.seed.conversation_id)
-    .fetch_one(&f.pool)
-    .await
-    .unwrap()
+async fn queue_events(f: &Fixture) -> Vec<canterlot_hub::events::WireEvent> {
+    use canterlot_hub::events::{self, ReadAfter, Scope};
+
+    let scope = Scope::Conversation {
+        id: f.seed.conversation_id,
+    };
+    let ReadAfter::Events(stored) = events::read_after(&f.pool, &scope, 0, 100).await.unwrap()
+    else {
+        panic!("expected retained conversation events");
+    };
+    events::project_for_client(stored)
+        .into_iter()
+        .filter(|event| event.kind == "queue_state_changed")
+        .collect()
 }
 
 fn assert_revision_changed(before: &Value, after: &Value, event: &Value, field: &str) {
@@ -290,10 +295,10 @@ async fn lost_cancel_response_replays_success_without_cancelling_identical_rearm
     assert_eq!(new.epoch, new.current_epoch);
 
     let after = snapshot_queue(&f).await;
-    let event = queue_event(&f).await;
+    let event = queue_events(&f).await.pop().unwrap();
     assert_eq!(before["hold_reasons"], after["hold_reasons"]);
     assert_eq!(before["pause_reasons"], after["pause_reasons"]);
-    assert_eq!(after["hold_reasons"], event["hold_reasons"]);
+    assert_eq!(after["hold_reasons"], event.payload["hold_reasons"]);
     auto_resume(&f, Method::DELETE, "cancel-lost", "cancelled").await;
     assert_eq!(jobs(&pool, id).await, rearmed);
     assert_armed(&pool, id, Window::FiveHour, reset).await;
@@ -311,7 +316,12 @@ async fn lost_cancel_response_replays_success_without_cancelling_identical_rearm
     assert_eq!(jobs(&pool, id).await, finished);
     assert!(wake_texts(&pool, id).await.is_empty());
 
-    assert_revision_changed(&before, &after, &event, "auto_resume_cancel_revision");
+    assert_revision_changed(
+        &before,
+        &after,
+        &event.payload,
+        "auto_resume_cancel_revision",
+    );
 }
 
 #[tokio::test]
@@ -320,6 +330,9 @@ async fn lost_arm_response_distinguishes_identically_restored_pause() {
     let f = Fixture::new(pool.clone()).await;
     let id = f.seed.conversation_id;
     let execution = live(&f).await;
+    let empty = snapshot_queue(&f).await;
+    assert_eq!(empty["auto_resume_arm_revision"], "0");
+    assert_eq!(empty["auto_resume_cancel_revision"], "0");
     let at = now();
     let reset = at + TimeDelta::hours(1);
     plain_stop(&f, execution, "claude", Window::FiveHour, Some(reset), at).await;
@@ -332,10 +345,10 @@ async fn lost_arm_response_distinguishes_identically_restored_pause() {
     auto_resume(&f, Method::DELETE, "cancel-elsewhere", "cancelled").await;
     assert_cancelled(&f, Window::FiveHour, reset).await;
     let after = snapshot_queue(&f).await;
-    let event = queue_event(&f).await;
+    let event = queue_events(&f).await.pop().unwrap();
     assert_eq!(before["pause_reasons"], after["pause_reasons"]);
     assert_eq!(before["hold_reasons"], after["hold_reasons"]);
-    assert_eq!(after["pause_reasons"], event["pause_reasons"]);
+    assert_eq!(after["pause_reasons"], event.payload["pause_reasons"]);
 
     auto_resume(&f, Method::POST, "arm-lost", "armed").await;
     assert_cancelled(&f, Window::FiveHour, reset).await;
@@ -348,5 +361,15 @@ async fn lost_arm_response_distinguishes_identically_restored_pause() {
     assert_eq!(original.run_at, new.run_at);
     assert_eq!(original.payload, new.payload);
 
-    assert_revision_changed(&before, &after, &event, "auto_resume_arm_revision");
+    let replayed = queue_events(&f).await;
+    let retained = replayed
+        .iter()
+        .find(|stored| stored.id == event.id)
+        .unwrap();
+    assert_eq!(retained.payload, event.payload);
+    assert_ne!(
+        replayed.last().unwrap().payload["auto_resume_arm_revision"],
+        retained.payload["auto_resume_arm_revision"]
+    );
+    assert_revision_changed(&before, &after, &event.payload, "auto_resume_arm_revision");
 }

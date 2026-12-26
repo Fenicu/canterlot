@@ -6213,11 +6213,14 @@ async fn apply_request_opened(
         && !holds.0.contains(&HoldReason::AwaitingUserRequest)
     {
         holds.0.push(HoldReason::AwaitingUserRequest);
-        sqlx::query("update queue_state set hold_reasons = $2 where conversation_id = $1")
-            .bind(run.conversation_id)
-            .bind(&holds)
-            .execute(&mut *conn)
-            .await?;
+        let (arm_revision, cancel_revision): (String, String) = sqlx::query_as(
+            "update queue_state set hold_reasons = $2 where conversation_id = $1
+             returning auto_resume_arm_revision::text, auto_resume_cancel_revision::text",
+        )
+        .bind(run.conversation_id)
+        .bind(&holds)
+        .fetch_one(&mut *conn)
+        .await?;
 
         let slot = RunSlot::from_columns(&slot_str, slot_input, slot_attempt)
             .map_err(|_| IngestError::Database)?;
@@ -6235,6 +6238,8 @@ async fn apply_request_opened(
                     "pause_reasons": pauses.0,
                     "hold_reasons": holds.0,
                     "run_slot": slot,
+                    "auto_resume_arm_revision": arm_revision,
+                    "auto_resume_cancel_revision": cancel_revision,
                 }),
                 correlation_id,
             },

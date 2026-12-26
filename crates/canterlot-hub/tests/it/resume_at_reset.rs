@@ -2,6 +2,8 @@
 use crate::support::task7 as support;
 #[path = "resume_at_reset/one_shot_history.rs"]
 mod one_shot_history;
+#[path = "resume_at_reset/revision_migration.rs"]
+mod revision_migration;
 
 use axum::http::Method;
 use canterlot_hub::{
