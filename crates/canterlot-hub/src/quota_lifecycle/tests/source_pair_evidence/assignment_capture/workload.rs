@@ -432,14 +432,33 @@ async fn workload_cohort_upgrade_preserves_populated_counters(pool: PgPool) -> T
         Err(sqlx::migrate::MigrateError::VersionMissing(228))
     ));
 
+    // Как при запуске хаба, до работы с очередью и очистки применяем
+    // оставшиеся миграции к той же базе с незавершённым опросом.
+    crate::db::MIGRATOR.run(&fixture.pool).await?;
+    assert_eq!(stored(&fixture.pool).await?, expected);
+    let state = go_usage::load_poll_state_in_tx(&mut *fixture.pool.acquire().await?, owner, legacy)
+        .await?
+        .expect("preserved legacy poll state");
+    assert_eq!(state.source, Some(a.source));
+    assert_eq!(state.covered_completion_seq, 2);
+    assert_eq!(state.completion_seq, 12);
+    let outstanding = state.outstanding.expect("preserved active poll");
+    assert_eq!(outstanding.request, poll.request);
+    assert_eq!(outstanding.completion_boundary, 9);
+
     fixture.prepare(&a).await?;
     fixture.prepare(&b).await?;
     fixture.confirm(&a, false, true).await?;
     let before = fixture.workload_turn(&a, "private-upgrade-before").await?;
     fixture.confirm(&b, false, true).await?;
     let after = fixture.workload_turn(&a, "private-upgrade-after").await?;
-    let (_, pin, first) = fixture.saved(&before).await?.unwrap();
-    let (_, _, second) = fixture.saved(&after).await?.unwrap();
+    let (source, pin, first) = fixture.saved(&before).await?.unwrap();
+    let (later_source, later_pin, second) = fixture.saved(&after).await?.unwrap();
+    assert_eq!(source, Some(profile));
+    assert_eq!(later_source, Some(profile));
+    assert!(pin.is_some());
+    assert_eq!(later_pin, pin);
+    assert!(matches!((first, second), (Some(x), Some(y)) if x < y));
     fixture
         .purge_turn(&before, "private-upgrade-before")
         .await?;
