@@ -66,13 +66,18 @@ if not probe:
     os.execv(replay, [replay, *args])
 
 # Та же форма ответов, что у двойника каталога. Пустой вход даёт пустой каталог.
-model = {"provider": "opencode-go", "id": "pi-fixture"}
+models = [{"provider": "opencode-go", "id": "pi-fixture"}]
+if (root / "second-probe-model").is_file():
+    models.append({"provider": "opencode-go", "id": "pi-fixture-second"})
+model = models[0]
 for line in sys.stdin:
     frame = json.loads(line)
     kind = frame["type"]
     record(op=kind, pid=os.getpid())
+    if kind == "set_model":
+        model = next(candidate for candidate in models if candidate["id"] == frame["modelId"])
     data = {
-        "get_available_models": {"models": [model] if login else []},
+        "get_available_models": {"models": models if login else []},
         "set_model": model,
         "get_state": {"model": model, "thinkingLevel": "low"},
         "get_available_thinking_levels": {"levels": ["high", "low"]},

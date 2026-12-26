@@ -340,3 +340,75 @@ async fn settings_reply_control_accepts_and_sends_one_prompt() {
     assert_gone(&started);
     local.assert_no_key_opens();
 }
+
+#[tokio::test]
+async fn review_336_pi_verified_switch_cannot_leak_into_the_next_prompt() {
+    const SECOND: &str = "opencode-go/pi-fixture-second";
+    for fault in ["healthy", "rotate", "busy"] {
+        let (mut bench, local, _) = fixture();
+        configure(&mut bench, &local, local.pins[TARGET].clone());
+        fs::write(bench._root.path().join("second-probe-model"), b"fixture").unwrap();
+        let socket = bench._root.path().join("review-336-settings.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        install_settings_barrier(&bench, &socket);
+        let started = bench.start_ok().await;
+        let mark = bench.log_frames().len();
+        let mut switch = settings_input(&bench, "Switch prompt");
+        switch.settings.as_mut().unwrap().model = Some(SECOND.into());
+        let log = bench.log.clone();
+        let mut held = None;
+        let (outcome, ()) = tokio::join!(
+            bench.adapter.transmit(&switch, &bench.group),
+            hold_settings_reply(listener, &log, mark, &switch.text, || match fault {
+                "rotate" => local.rotate_source(TARGET),
+                "busy" => {
+                    let pin = &local.pins[TARGET];
+                    held = Some(
+                        canterlot_worker::machine::go_native::acquire_profile_lease(
+                            &local.config.data_dir,
+                            &pin.native_profile_id,
+                        )
+                        .expect("no execution lease while awaiting the CLI reply"),
+                    );
+                }
+                _ => {}
+            })
+        );
+        let frames = bench.log_frames();
+        assert!(
+            frames[mark..].iter().any(
+                |frame| frame["type"] == "set_model" && frame["modelId"] == "pi-fixture-second"
+            )
+        );
+        drop(held);
+        if fault == "healthy" {
+            assert!(
+                matches!(outcome, TransmitOutcome::Accepted(_)),
+                "{outcome:?}"
+            );
+            let (end, _) = bench.until_finished().await;
+            assert_eq!(end, RunEnd::Completed);
+            assert!(prompt_position(&bench.log_frames()[mark..], &switch.text).is_some());
+        } else {
+            assert!(
+                matches!(outcome, TransmitOutcome::Rejected(_)),
+                "{outcome:?}"
+            );
+            let next = bench.input("No model override");
+            let result = bench.transmit(&next).await;
+            assert!(matches!(
+                result,
+                TransmitOutcome::Rejected(_) | TransmitOutcome::Undetermined
+            ));
+            let frames = bench.log_frames();
+            assert!(prompt_position(&frames[mark..], &switch.text).is_none());
+            assert!(
+                prompt_position(&frames[mark..], &next.text).is_none(),
+                "a denied switch left the changed model available to the next input"
+            );
+        }
+        bench.close().await;
+        assert_gone(&started);
+        local.assert_no_key_opens();
+    }
+}

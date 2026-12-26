@@ -579,3 +579,59 @@ async fn g2_330_native_steer_once_across_reconnect_and_conflict() {
     assert_eq!(f.effects.lock().unwrap().steer_calls, [id]);
     assert_eq!(key_open_count(&f.key_watch), 0);
 }
+
+#[tokio::test]
+async fn review_336_native_queued_image_must_match_the_admitted_digest() {
+    use canterlot_proto::worker::v1::AttachmentRef;
+
+    for replacement in [false, true] {
+        let mut f = Fixture::new();
+        f.set_running();
+        let mut frame = f.input(&f.binding, false);
+        let deliver = frame.deliver.as_mut().unwrap();
+        let Some(Kind::GoNativeInput(go)) = &mut deliver.command.as_mut().unwrap().kind else {
+            unreachable!();
+        };
+        let attachment_id = Uuid::now_v7();
+        go.input.as_mut().unwrap().content.push(ContentBlock {
+            block: Some(content_block::Block::Attachment(AttachmentRef {
+                attachment_id: attachment_id.to_string(),
+                name: "fixture.png".into(),
+                mime: "image/png".into(),
+                size: 7,
+                sha256: checksum("fixture"),
+                image: true,
+            })),
+        });
+        let directory = f.supervisor.exec_dir.join("attachments");
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join(crate::attachments::safe_file_name(
+            attachment_id,
+            "fixture.png",
+        ));
+        std::fs::write(&path, "fixture").unwrap();
+        deliver.files.push(ipc::LocalFile {
+            path: path.to_str().unwrap().into(),
+            name: "fixture.png".into(),
+            mime: "image/png".into(),
+            size: 7,
+            image: true,
+        });
+
+        f.supervisor.ready = false;
+        f.send(Down::GoNativeDeliver(frame)).await;
+        assert_eq!(f.ack(), "accepted_for_gate");
+        f.supervisor.try_transmit().await.unwrap();
+        assert!(f.effects.lock().unwrap().transmit_calls.is_empty());
+        if replacement {
+            std::fs::write(&path, "changed").unwrap();
+        }
+        f.supervisor.ready = true;
+        f.supervisor.try_transmit().await.unwrap();
+        assert_eq!(
+            f.effects.lock().unwrap().transmit_calls.len(),
+            usize::from(!replacement)
+        );
+        assert_eq!(key_open_count(&f.key_watch), 0);
+    }
+}
