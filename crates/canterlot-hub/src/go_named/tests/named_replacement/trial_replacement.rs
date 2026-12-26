@@ -327,6 +327,9 @@ async fn trial_with_independent_pair() -> Result<Scenario, Box<dyn std::error::E
 
 async fn withdrawn_trial_replacement(withdrawal: Withdrawal) -> TestResult {
     let mut s = trial_with_independent_pair().await?;
+    // Подтверждение сверяет замер с часами хаба, поэтому история начинается в прошлом.
+    let confirmation_clock = s.clock;
+    s.clock -= ChronoDuration::seconds(1_200);
     let replacement = Source::fresh(ACCOUNT);
     if matches!(withdrawal, Withdrawal::OlderSnapshot) {
         s.report(s.other, &[], &[s.independent, replacement], 21)
@@ -393,7 +396,7 @@ async fn withdrawn_trial_replacement(withdrawal: Withdrawal) -> TestResult {
             .await?;
     }
 
-    s.clock += ChronoDuration::seconds(600);
+    s.clock = confirmation_clock;
     let machine = s.other;
     s.poll(machine, replacement, 1, 50).await?;
     confirm_trial(&s, machine, replacement).await?;
@@ -457,6 +460,9 @@ async fn withdrawn_trial_retires_rights_despite_older_replacement_snapshot() -> 
 #[tokio::test]
 async fn returning_unpolled_trial_retains_rights_despite_older_snapshot() -> TestResult {
     let mut s = trial_with_independent_pair().await?;
+    // Подтверждение сверяет замер с часами хаба, поэтому история начинается в прошлом.
+    let confirmation_clock = s.clock;
+    s.clock -= ChronoDuration::seconds(1_200);
     let older = Source::fresh(ACCOUNT);
     s.report(s.other, &[], &[s.independent, older], 21).await?;
     s.poll(s.other, older, 22, 50).await?;
@@ -470,6 +476,7 @@ async fn returning_unpolled_trial_retains_rights_despite_older_snapshot() -> Tes
     s.report(s.primary, &[ACCOUNT], &[], 3).await?;
     s.report(s.primary, &[], &[ORIGINAL], 4).await?;
     let primary = s.primary;
+    s.clock = confirmation_clock;
     s.poll(primary, ORIGINAL, 5, 50).await?;
     confirm_trial(&s, primary, ORIGINAL).await?;
     poll_activated(&mut s, ORIGINAL, primary).await?;
