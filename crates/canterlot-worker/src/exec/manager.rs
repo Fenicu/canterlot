@@ -11102,25 +11102,6 @@ usage_source = "reader-open"
                 read_catalog_down(&mut peer).await,
                 down::Msg::Stop(_)
             ));
-            actor
-                .on_batch(SjBatch {
-                    journal_id: journal.to_string(),
-                    records: vec![canterlot_proto::worker::v1::JournalRecord {
-                        seq: 1,
-                        body: Some(canterlot_proto::worker::v1::RecordBody {
-                            body: Some(Body::JournalClosed(
-                                canterlot_proto::worker::v1::JournalClosed {
-                                    execution_id: start.execution_id.clone(),
-                                    generation: start.execution_generation,
-                                    reason: "stopped".into(),
-                                },
-                            )),
-                        }),
-                    }],
-                })
-                .await
-                .unwrap();
-            actor.on_ack(1).await.unwrap();
             thread
                 .client()
                 .call(|slot| {
@@ -11142,8 +11123,80 @@ usage_source = "reader-open"
                     .unwrap()
                     .terminal
             );
+            let owner = reopened.ownership().get(execution).unwrap().clone();
+            assert_eq!(owner.phase, OwnershipPhase::Attached as i32);
+            assert!(reopened.native_start_abort_pending(&owner));
+
+            let thread = StoreThread::new(reopened);
+            let (relay, mut records) = mpsc::channel(1);
+            let manager = ExecutionManager::new(ExecutionConfig::default(), thread.client(), relay);
+            catalog_execution(
+                &manager.shared,
+                execution,
+                conversation_id.parse().unwrap(),
+                1,
+            );
+            let (local, mut peer) = tokio::net::UnixStream::pair().unwrap();
+            let (read, write) = local.into_split();
+            let linked = spawn::Linked {
+                read,
+                write,
+                attached: canterlot_proto::worker::ipc::Attached {
+                    sj_journal_id: journal.to_string(),
+                    ipc_capabilities: vec![IPC_CAP_GO_NATIVE_EXECUTION_V1.into()],
+                    ..Default::default()
+                },
+            };
+            spawn_actor(
+                &manager.shared,
+                execution,
+                Start::Reattach(Box::new((linked, owner))),
+            );
+            assert!(matches!(
+                read_catalog_down(&mut peer).await,
+                down::Msg::Stop(_)
+            ));
+            write_catalog_up(
+                &mut peer,
+                up::Msg::SjBatch(SjBatch {
+                    journal_id: journal.to_string(),
+                    records: vec![canterlot_proto::worker::v1::JournalRecord {
+                        seq: 1,
+                        body: Some(canterlot_proto::worker::v1::RecordBody {
+                            body: Some(Body::JournalClosed(
+                                canterlot_proto::worker::v1::JournalClosed {
+                                    execution_id: start.execution_id.clone(),
+                                    generation: start.execution_generation,
+                                    reason: "stopped".into(),
+                                },
+                            )),
+                        }),
+                    }],
+                }),
+            )
+            .await;
+            let batch = tokio::time::timeout(Duration::from_secs(5), records.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(batch.journal_id, journal);
+            manager.on_sj_ack(journal, 1);
+            assert!(
+                matches!(read_catalog_down(&mut peer).await, down::Msg::SjAck(ack) if ack.up_to_seq == 1)
+            );
+            use tokio::io::AsyncReadExt;
             assert_eq!(
-                reopened.ownership().get(execution).unwrap().phase,
+                tokio::time::timeout(Duration::from_secs(5), peer.read(&mut [0]))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                0
+            );
+            manager.shutdown().await;
+            thread.close().await.unwrap();
+            let cleaned = WorkerStore::open(&directory).unwrap();
+            assert_eq!(
+                cleaned.ownership().get(execution).unwrap().phase,
                 OwnershipPhase::Released as i32
             );
             return;
