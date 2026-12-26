@@ -386,11 +386,11 @@ pub(crate) async fn finish_classified_in_tx(
             .bind(&failure.signature)
             .fetch_one(&mut *conn)
             .await?;
+            add_adopted(conn, command, fact, prices).await?;
+            announce_cost(conn, command, run).await?;
             if codex {
                 crate::blocks::close_codex_segment(conn, run, command, finish).await?;
             }
-            add_adopted(conn, command, fact, prices).await?;
-            announce_cost(conn, command, run).await?;
             // Приписанный запуск — отдельная запись журнала и отдельный конец хода:
             // обычный повтор итога отсекается ещё курсором приёма, а этот сегмент
             // должен решать о продолжении сам.
