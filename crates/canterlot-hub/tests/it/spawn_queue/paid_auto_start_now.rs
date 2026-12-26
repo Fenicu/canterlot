@@ -389,8 +389,8 @@ async fn nonpositive_pinned_paid_auto_http_start_now_dispatches_and_reclaims() {
     .unwrap();
     assert!(
         matches!(outcome, DispatchOutcome::Dispatched {
-            input_id, command_id, attempt: 1, execution_id, generation: gen, machine_id
-        } if (input_id, command_id, execution_id, gen, machine_id)
+            input_id, command_id, attempt: 1, execution_id, generation: dispatched_generation, machine_id
+        } if (input_id, command_id, execution_id, dispatched_generation, machine_id)
             == (input, command, execution, generation, q.f.machine)),
         "{outcome:?}"
     );
