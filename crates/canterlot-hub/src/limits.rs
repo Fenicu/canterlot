@@ -2248,7 +2248,7 @@ pub(crate) async fn shown_with_readings(
         .iter()
         .map(|reading| reading.account.as_str())
         .collect();
-    let mut rows: Vec<ProviderLimits> = current_rows(&mut *conn, only, &named_accounts)
+    let mut rows: Vec<ProviderLimits> = current_rows(&mut *conn, only, &named_accounts, now)
         .await?
         .into_iter()
         .filter(|p| {
