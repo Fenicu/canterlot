@@ -9739,6 +9739,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn g2_349_reopened_primary_start_reservation_settles_without_owner() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("store");
+        let execution = Uuid::now_v7();
+        let command = native_route_command(&Uuid::now_v7().to_string(), execution, 1);
+        let mut store = WorkerStore::open(&data).unwrap();
+        let generation = crate::go_execution::native_command_binding(&command)
+            .unwrap()
+            .restore_generation
+            .parse()
+            .unwrap();
+        store.set_restore_generation(generation).unwrap();
+        let admission = store
+            .activate_native_go_local_opt_in(crate::store::NativeGoLocalOptInAuthorized::for_test())
+            .unwrap()
+            .admission()
+            .unwrap();
+        assert!(matches!(
+            store
+                .accept_native_command_authorized(&command, admission, false)
+                .unwrap(),
+            crate::store::Accept::Stored { .. }
+        ));
+        assert!(
+            store
+                .reserve_native_handoff(&command, admission)
+                .unwrap()
+                .is_some()
+        );
+        assert!(store.ownership().get(execution).is_none());
+        drop(store);
+
+        let mut store = WorkerStore::open(&data).unwrap();
+        let admission = store
+            .activate_native_go_local_opt_in(crate::store::NativeGoLocalOptInAuthorized::for_test())
+            .unwrap()
+            .admission()
+            .unwrap();
+        let thread = StoreThread::new(store);
+        let (relay, _rx) = mpsc::channel(1);
+        let manager = ExecutionManager::new(ExecutionConfig::default(), thread.client(), relay);
+        let link = manager.native_hub_link(Uuid::now_v7(), Some(admission));
+        reject_pending_native(
+            &manager.shared,
+            &command,
+            link.dispatch.as_ref().unwrap(),
+            "local_native_identity_unavailable",
+        )
+        .await
+        .unwrap();
+        let id = command.command_id;
+        let terminal = thread
+            .client()
+            .call(move |slot| {
+                let store = open(slot)?;
+                Ok(store.command_state(&id)?.unwrap().terminal)
+            })
+            .await
+            .unwrap();
+        drop(link);
+        manager.shutdown().await;
+        thread.close().await.unwrap();
+        assert!(
+            terminal,
+            "exact start reservation before ownership must settle on permanent drift"
+        );
+    }
+
+    #[tokio::test]
     async fn g2_314_actor_native_frames_are_pinned_to_receipts_and_live_links() {
         use canterlot_proto::worker::v1::{
             CompactSession, GoNativeCompact, GoNativeInput, GoNativeSteer, SteerInput,
@@ -9930,7 +9999,6 @@ usage_source = "reader-open"
             matches!(read_catalog_down(&mut peer).await, down::Msg::GoNativeStart(frame)
             if frame.command == Some(start))
         );
-        actor.cli_started = true;
         actor.ipc_caps.remove(IPC_CAP_GO_NATIVE_EXECUTION_V1);
         actor
             .on_native_command(old_peer.clone(), live.clone())
@@ -9940,11 +10008,36 @@ usage_source = "reader-open"
             peer.try_read(&mut [0]).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
-        actor.ipc_caps.insert(IPC_CAP_GO_NATIVE_EXECUTION_V1.into());
+        let (reconnected, mut peer) = tokio::net::UnixStream::pair().unwrap();
+        let (read, write) = reconnected.into_split();
+        actor.relink(spawn::Linked {
+            read,
+            write,
+            attached: canterlot_proto::worker::ipc::Attached {
+                sj_journal_id: journal.to_string(),
+                ipc_capabilities: vec![IPC_CAP_GO_NATIVE_EXECUTION_V1.into()],
+                ..Default::default()
+            },
+        });
         actor
             .on_native_command(prompt.clone(), live.clone())
             .await
             .unwrap();
+        let pending_id = prompt.command_id.clone();
+        let terminal = thread
+            .client()
+            .call(move |slot| Ok(open(slot)?.command_state(&pending_id)?.unwrap().terminal))
+            .await
+            .unwrap();
+        assert!(
+            !terminal,
+            "attach before the CliStarted reply must keep input pending"
+        );
+        write_catalog_up(&mut peer, up::Msg::CliStarted(CliStarted::default())).await;
+        let Some(Up::Msg(ack)) = recv_up(&mut actor.link).await else {
+            panic!("missing CliStarted reply")
+        };
+        actor.on_up(ack).await.unwrap();
         assert!(
             matches!(read_catalog_down(&mut peer).await, down::Msg::GoNativeDeliver(frame)
             if frame.deliver.as_ref().and_then(|delivery| delivery.command.as_ref()) == Some(&prompt))
