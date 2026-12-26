@@ -5128,6 +5128,156 @@ mod tests {
         Some(generation)
     }
 
+    #[derive(Clone, Copy)]
+    struct NativeDeliveryFixture {
+        owner: Uuid,
+        machine: Uuid,
+        connection: Uuid,
+        restore: Uuid,
+    }
+
+    impl NativeDeliveryFixture {
+        fn new() -> Self {
+            Self {
+                owner: Uuid::from_u128(1),
+                machine: Uuid::from_u128(2),
+                connection: Uuid::from_u128(3),
+                restore: Uuid::from_u128(4),
+            }
+        }
+
+        async fn connect(self, registry: &Registry) -> (ControlLease, mpsc::Receiver<ControlDown>) {
+            let (lease, commands) = registry
+                .register(self.machine, self.connection, b"fixture".to_vec())
+                .unwrap();
+            let mut capabilities = native_caps();
+            capabilities.push(CAPABILITY_GO_NATIVE_EXECUTION_V1.to_owned());
+            capabilities.push(CAPABILITY_EXEC_V1.to_owned());
+            assert!(registry.accept_control(&lease, &capabilities));
+            assert!(registry.reconcile_control(&lease));
+            assert!(
+                publish_native(
+                    registry,
+                    self.machine,
+                    self.connection,
+                    self.owner,
+                    self.restore,
+                    Some(native_catalog("opencode-go/demo")),
+                )
+                .await
+                .is_some()
+            );
+            (lease, commands)
+        }
+
+        fn frame(self) -> ControlDown {
+            use canterlot_proto::worker::v1::{
+                Command, GoNativeCompact, GoNativeExecutionBinding, GoPricing, command,
+            };
+
+            ControlDown {
+                msg: Some(control_down::Msg::Command(Command {
+                    command_id: Uuid::from_u128(5).to_string(),
+                    dispatch_attempt: 1,
+                    execution_id: Uuid::from_u128(6).to_string(),
+                    execution_generation: 1,
+                    kind: Some(command::Kind::GoNativeCompact(GoNativeCompact {
+                        binding: Some(GoNativeExecutionBinding {
+                            profile_name: "demo-native".into(),
+                            harness: "opencode".into(),
+                            native_profile_id: Uuid::from_u128(7).to_string(),
+                            native_revision: Uuid::from_u128(8).to_string(),
+                            usage_source: "demo".into(),
+                            source_profile_id: Uuid::from_u128(9).to_string(),
+                            source_binding_revision: Uuid::from_u128(10).to_string(),
+                            account_revision: 1,
+                            pair_generation: 1,
+                            approval_request_id: Uuid::from_u128(11).to_string(),
+                            restore_generation: self.restore.to_string(),
+                            target_machine_id: self.machine.to_string(),
+                            model: "opencode-go/demo".into(),
+                            pricing: GoPricing::Paid as i32,
+                        }),
+                        compact: Some(Default::default()),
+                    })),
+                })),
+            }
+        }
+
+        fn try_delivery(self, registry: &Registry, _incarnation: Uuid, frame: ControlDown) -> bool {
+            registry
+                .command_session(self.machine)
+                .is_some_and(|(sender, hello, credential)| {
+                    hello == self.connection
+                        && credential == b"fixture"
+                        && sender.try_send(frame).is_ok()
+                })
+        }
+    }
+
+    #[tokio::test]
+    async fn native_delivery_rejects_replaced_incarnation_with_same_hello() {
+        let registry = Registry::new(HubTimers::default());
+        let scope = NativeDeliveryFixture::new();
+        let (old, mut old_commands) = scope.connect(&registry).await;
+        registry.revoke(scope.machine, scope.connection);
+        let (current, mut current_commands) = scope.connect(&registry).await;
+        assert_ne!(old.key, current.key);
+        assert_eq!(old.connection_id, current.connection_id);
+
+        assert!(
+            !scope.try_delivery(&registry, old.key, scope.frame()),
+            "stale scope reached replacement using the same Hello UUID"
+        );
+        assert_eq!(
+            old_commands.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        );
+        assert_eq!(
+            current_commands.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        );
+
+        let frame = scope.frame();
+        assert!(scope.try_delivery(&registry, current.key, frame.clone()));
+        assert_eq!(current_commands.try_recv(), Ok(frame));
+        assert_eq!(
+            current_commands.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        );
+    }
+
+    #[tokio::test]
+    async fn native_delivery_full_queue_preserves_ordinary_commands() {
+        use canterlot_proto::worker::v1::{Command, command};
+
+        let registry = Registry::new(HubTimers::default());
+        let scope = NativeDeliveryFixture::new();
+        let (current, mut commands) = scope.connect(&registry).await;
+        let ordinary = ControlDown {
+            msg: Some(control_down::Msg::Command(Command {
+                kind: Some(command::Kind::Interrupt(Default::default())),
+                ..Default::default()
+            })),
+        };
+        let sender = registry.command_sender(scope.machine).unwrap();
+        for _ in 0..64 {
+            sender.try_send(ordinary.clone()).unwrap();
+        }
+        let frame = scope.frame();
+        assert!(!scope.try_delivery(&registry, current.key, frame.clone()));
+        for _ in 0..64 {
+            assert_eq!(commands.try_recv(), Ok(ordinary.clone()));
+        }
+        assert_eq!(commands.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+
+        sender.try_send(ordinary.clone()).unwrap();
+        assert!(scope.try_delivery(&registry, current.key, frame.clone()));
+        assert_eq!(commands.try_recv(), Ok(ordinary));
+        assert_eq!(commands.try_recv(), Ok(frame));
+        assert_eq!(commands.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+    }
+
     #[tokio::test]
     async fn native_catalog_evidence_is_scoped_pending_and_replaced() {
         let registry = Registry::new(HubTimers::default());
