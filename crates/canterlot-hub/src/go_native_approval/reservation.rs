@@ -440,7 +440,7 @@ pub async fn reserve_in_tx(
         "attempt_floor": proof.approval.attempt_floor,
         "checked_at": proof.checked_at, "measurement": measurement,
     });
-    let mut write = tx.begin().await?;
+    let mut write = tx.begin().await?; // db::begin: savepoint
     let result: Result<_, ReservationError> = async {
         let inserted = sqlx::query(
             "insert into commands (id,machine_id,conversation_id,execution_id,execution_generation,
