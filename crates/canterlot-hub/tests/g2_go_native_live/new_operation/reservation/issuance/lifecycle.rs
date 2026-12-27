@@ -284,21 +284,24 @@ impl Native {
             intents: sqlx::query_scalar(
                 "select count(*) from go_native_transfer_intents i
                    join go_native_reservations r using(command_id)
-                  where r.conversation_id=$1",
+                   join commands c on c.id=r.command_id
+                  where r.conversation_id=$1 and c.kind='go_native_input'",
             )
             .bind(self.conversation)
             .fetch_one(&self.f.pool)
             .await
             .unwrap(),
-            facts: sqlx::query_scalar(
-                "select count(*) from go_native_input_facts f
+            start_intents: sqlx::query_scalar(
+                "select count(*) from go_native_transfer_intents i
                    join go_native_reservations r using(command_id)
-                  where r.conversation_id=$1",
+                   join commands c on c.id=r.command_id
+                  where r.conversation_id=$1 and c.kind='go_native_start'",
             )
             .bind(self.conversation)
             .fetch_one(&self.f.pool)
             .await
             .unwrap(),
+            facts: self.input_facts_count().await,
             input_events: sqlx::query_scalar(
                 "select count(*) from events where conversation_id=$1 and kind in ('input_queued','input_state_changed')",
             )
@@ -315,6 +318,26 @@ impl Native {
             .unwrap(),
         }
     }
+
+    async fn input_facts_count(&self) -> i64 {
+        let exists: bool =
+            sqlx::query_scalar("select to_regclass('go_native_input_facts') is not null")
+                .fetch_one(&self.f.pool)
+                .await
+                .unwrap();
+        if !exists {
+            return 0;
+        }
+        sqlx::query_scalar(
+            "select count(*) from go_native_input_facts f
+               join go_native_reservations r using(command_id)
+              where r.conversation_id=$1",
+        )
+        .bind(self.conversation)
+        .fetch_one(&self.f.pool)
+        .await
+        .unwrap()
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -324,6 +347,7 @@ struct Snapshot {
     inputs: i64,
     assignments: i64,
     intents: i64,
+    start_intents: i64,
     facts: i64,
     input_events: i64,
     next_seq: i64,
@@ -600,21 +624,88 @@ async fn unestablished_manual_and_changed_launches_refuse_native_input() {
 
     let n = Native::new(testkit::db().await).await;
     for mutation in [
-        "update executions set state='starting' where conversation_id=$1",
-        "update executions set state='stopping' where conversation_id=$1",
-        "update executions set state='stopped',outcome='user_stop' where conversation_id=$1",
-        "update conversations set pending_settings='{\"model\":\"opencode-go/other\"}'::jsonb where id=$1",
-        "update conversations set model='opencode-go/other' where id=$1",
-        "update go_native_owner_approvals set state='revoked' where owner_id=$2",
-        "update queue_state set closed=true where conversation_id=$1",
-        "update queue_state set run_slot='dispatching',run_slot_input_id=gen_random_uuid(),run_slot_attempt=1 where conversation_id=$1",
+        "starting",
+        "stopping",
+        "stopped",
+        "pending_settings",
+        "model",
+        "revoked",
+        "closed",
+        "busy",
+        "invalid_generation",
     ] {
         let before = n.snapshot().await;
         let mut tx = n.f.pool.begin().await.unwrap();
-        let sql = mutation
-            .replace("$1", &format!("'{}'", n.conversation))
-            .replace("$2", &format!("'{}'", n.owner()));
-        sqlx::raw_sql(&sql).execute(&mut *tx).await.unwrap();
+        match mutation {
+            "starting" => {
+                sqlx::query("update executions set state='starting' where conversation_id=$1")
+                    .bind(n.conversation)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+            }
+            "stopping" => {
+                sqlx::query("update executions set state='stopping' where conversation_id=$1")
+                    .bind(n.conversation)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+            }
+            "stopped" => {
+                sqlx::query("update executions set state='stopped',outcome='user_stop' where conversation_id=$1")
+                    .bind(n.conversation)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+            }
+            "pending_settings" => {
+                sqlx::query("update conversations set pending_settings='{\"model\":\"opencode-go/other\"}'::jsonb where id=$1")
+                    .bind(n.conversation)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+            }
+            "model" => {
+                sqlx::query("update conversations set model='opencode-go/other' where id=$1")
+                    .bind(n.conversation)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+            }
+            "revoked" => {
+                sqlx::query(
+                    "update go_native_owner_approvals set state='revoked' where owner_id=$1",
+                )
+                .bind(n.owner())
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            }
+            "closed" => {
+                sqlx::query("update queue_state set closed=true where conversation_id=$1")
+                    .bind(n.conversation)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+            }
+            "busy" => {
+                sqlx::query("update queue_state set run_slot='dispatching',run_slot_input_id=gen_random_uuid(),run_slot_attempt=1 where conversation_id=$1")
+                    .bind(n.conversation)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+            }
+            "invalid_generation" => {
+                sqlx::query(
+                    "update go_native_pair_generations set state='invalid' where owner_id=$1",
+                )
+                .bind(n.owner())
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            }
+            _ => unreachable!(),
+        }
         let binding = n.binding.clone();
         let request = draft.request(&n, &binding);
         let result = testkit::submit_native_input_in_tx(
@@ -641,11 +732,14 @@ async fn unestablished_manual_and_changed_launches_refuse_native_input() {
     ));
     let mut free = n.binding.clone();
     free.pricing = pb::GoPricing::Free as i32;
-    assert!(n.submit_with_binding(&draft, &free).await.is_err());
+    assert!(matches!(
+        n.submit_with_binding(&draft, &free).await,
+        Err(NativeInputError::Invalid(_))
+    ));
     assert_eq!(n.snapshot().await, before);
 
-    // Missing original Start intent leaves the launch unestablished even with
-    // matching journals and running state.
+    // Без исходного намерения Start запуск не установлен даже при совпадающих
+    // журналах и ручной отметке running.
     let mut missing = Native::raw(testkit::db().await).await;
     missing.store_start_cj().await;
     missing.launch_start_sj().await;
@@ -1542,7 +1636,7 @@ async fn stop_pause_and_cancel_with_native_slot_commit_and_keep_exact_target() {
 
 #[tokio::test]
 async fn issue_and_stop_order_contention_leaves_no_stale_grant() {
-    // Stop commits while issue waits for the queue: issue must see the pause.
+    // Stop фиксируется, пока выдача ждёт очередь: она обязана увидеть паузу.
     let n = Native::new(testkit::db().await).await;
     let draft = Draft::new("synthetic wait stop");
     n.submit(&draft).await.unwrap();
@@ -1562,7 +1656,7 @@ async fn issue_and_stop_order_contention_leaves_no_stale_grant() {
     .unwrap();
     let pool = n.f.pool.clone();
     let registry = n.f.hub.registry.clone();
-    let control = control(&n);
+    let issue_control = control(&n);
     let conversation = n.conversation;
     let operation = draft.operation;
     let waiter = tokio::spawn(async move {
@@ -1575,7 +1669,7 @@ async fn issue_and_stop_order_contention_leaves_no_stale_grant() {
         let result = testkit::materialize_native_input_issue_in_tx(
             &mut tx,
             &registry,
-            control,
+            issue_control,
             key,
             Uuid::now_v7(),
             &LimitsConfig::default(),
@@ -1591,7 +1685,7 @@ async fn issue_and_stop_order_contention_leaves_no_stale_grant() {
     assert_eq!(slot(&n).await, ("free".into(), None, None));
     assert_eq!(n.snapshot().await.intents, 0);
 
-    // Issue commits while Stop waits: Stop must commit with the occupied slot.
+    // Выдача фиксируется, пока Stop ждёт: Stop обязан завершиться с занятым слотом.
     let n = Native::new(testkit::db().await).await;
     let draft = Draft::new("synthetic issue stop");
     n.submit(&draft).await.unwrap();
@@ -1661,7 +1755,7 @@ async fn native_journal_settles_storage_transmission_acceptance_completion_and_p
     n.submit(&draft).await.unwrap();
     n.issue(&draft, Uuid::now_v7()).await.unwrap();
     let id = draft.command.to_string();
-    // Durable worker storage is not transmission or acceptance.
+    // Долговечное хранение у воркера — ещё не передача и не приём.
     n.commit_ingest(JournalKind::Cj, n.cj, 2, vec![stored(&id, 1)])
         .await;
     assert_eq!(input_state(&n, draft.input).await.0, "on_machine");
@@ -1675,7 +1769,7 @@ async fn native_journal_settles_storage_transmission_acceptance_completion_and_p
     );
     let sample = reading_now(&n.f).await;
     assert!(sample.attempt > 0);
-    // Transmission started proves a possible send and activates the paid turn.
+    // Начало передачи доказывает возможную отправку и активирует платный ход.
     n.commit_ingest(JournalKind::Sj, sj, 4, vec![transmission(&id, 1)])
         .await;
     assert_eq!(input_state(&n, draft.input).await.0, "transmitting");
@@ -1691,7 +1785,7 @@ async fn native_journal_settles_storage_transmission_acceptance_completion_and_p
         .unwrap(),
         "transmission"
     );
-    // Acceptance starts exactly one run and occupies the running slot.
+    // Приём начинает ровно один запуск и занимает слот running.
     n.commit_ingest(JournalKind::Sj, sj, 5, vec![accepted(&id, 1)])
         .await;
     assert_eq!(input_state(&n, draft.input).await.0, "accepted");
@@ -1704,7 +1798,7 @@ async fn native_journal_settles_storage_transmission_acceptance_completion_and_p
             .unwrap();
     assert_eq!(runs, (1, None));
     assert_eq!(workload(&n.f).await.active_paid, 1);
-    // A later RunFinished finishes the run and completes once.
+    // Последующий RunFinished завершает запуск и учитывает ход один раз.
     n.commit_ingest(
         JournalKind::Sj,
         sj,
@@ -1739,7 +1833,7 @@ async fn native_journal_settles_storage_transmission_acceptance_completion_and_p
         (pending.active_paid, pending.awaiting_reflection_paid),
         (0, 1)
     );
-    // Repeated and late records never reopen or double-settle.
+    // Повторы и поздние записи не открывают и не учитывают ход заново.
     let settled = n.snapshot().await;
     assert_eq!(
         n.ingest(
@@ -1762,7 +1856,7 @@ async fn native_journal_settles_storage_transmission_acceptance_completion_and_p
     assert_eq!(slot(&n).await, ("free".into(), None, None));
     assert_eq!(workload(&n.f).await.awaiting_reflection_paid, 1);
     let _ = settled;
-    // A covering poll retires the completed workload exactly once.
+    // Покрывающий опрос снимает завершённую нагрузку ровно один раз.
     let after = reading_now(&n.f).await;
     assert!(after.attempt > sample.attempt);
     let reflected = workload(&n.f).await;
@@ -1784,7 +1878,7 @@ async fn native_unissued_reservation_and_cj_rejection_stay_conservative() {
     let draft = Draft::new("synthetic unissued");
     n.submit(&draft).await.unwrap();
     let id = draft.command.to_string();
-    // Receipt before any original intent cannot establish storage or activation.
+    // Квитанция до исходного намерения не доказывает ни хранение, ни активацию.
     n.commit_ingest(JournalKind::Cj, n.cj, 2, vec![stored(&id, 1)])
         .await;
     let facts: Vec<(String, Uuid, i64)> = sqlx::query_as(
@@ -1827,7 +1921,7 @@ async fn native_unissued_reservation_and_cj_rejection_stay_conservative() {
 
 #[tokio::test]
 async fn native_journal_excludes_adopted_foreign_changed_and_contradictory_work() {
-    // Adopted, wrong-generation and CJ-carried finish facts do not settle.
+    // Приписанный, чужого поколения и пришедший через CJ конец не учитывается.
     let n = Native::new(testkit::db().await).await;
     let sj = n.sj.unwrap();
     let draft = Draft::new("synthetic excluded");
@@ -1866,7 +1960,7 @@ async fn native_journal_excludes_adopted_foreign_changed_and_contradictory_work(
     )
     .await;
     assert_eq!(assignment(&n, draft.command).await.0, "active");
-    // A foreign/unregistered SJ journal is ignored without releasing the slot.
+    // Чужой или незарегистрированный журнал SJ игнорируется без освобождения слота.
     let foreign = Uuid::now_v7();
     n.commit_ingest(
         JournalKind::Sj,
@@ -1879,8 +1973,8 @@ async fn native_journal_excludes_adopted_foreign_changed_and_contradictory_work(
     assert_eq!(slot(&n).await, ("running".into(), Some(draft.input), None));
     assert_eq!(n.snapshot().await.facts, before.facts);
 
-    // A changed replay at the accepted position disputes the original evidence
-    // and blocks later completion without refunding.
+    // Изменённый повтор на позиции приёма оспаривает исходное свидетельство и
+    // закрывает последующее завершение без возврата расхода.
     let mut changed_accept = accepted(&id, 1);
     if let Body::InputAccepted(fact) = &mut changed_accept {
         fact.machine_time_ms = 99;
@@ -1911,7 +2005,7 @@ async fn native_journal_excludes_adopted_foreign_changed_and_contradictory_work(
     assert_eq!(slot(&n).await, ("running".into(), Some(draft.input), None));
     assert_eq!(workload(&n.f).await.awaiting_reflection_paid, 0);
 
-    // Missing acceptance: transmission alone plus RunFinished stays uncertain.
+    // Без приёма одной передачи и RunFinished недостаточно: ход остаётся неясным.
     let n = Native::new(testkit::db().await).await;
     let sj = n.sj.unwrap();
     let draft = Draft::new("synthetic missing acceptance");
@@ -1941,7 +2035,7 @@ async fn native_journal_excludes_adopted_foreign_changed_and_contradictory_work(
         .unwrap();
     assert_eq!(run_count, 0);
 
-    // Adapter rejection after acceptance is contradictory: charge stays.
+    // Отказ адаптера после приёма противоречив: расход сохраняется.
     let n = Native::new(testkit::db().await).await;
     let sj = n.sj.unwrap();
     let draft = Draft::new("synthetic contradiction");
@@ -2025,7 +2119,7 @@ async fn native_lost_journal_and_adapter_rejection_keep_uncertainty() {
     assert_eq!(slot(&n).await, ("free".into(), None, None));
     assert_eq!(workload(&n.f).await.active_paid, 1);
 
-    // Withdrawal/cancel-won before any transmission proves definite non-issue.
+    // Отвод или cancel_won до передачи доказывают, что выдачи не было.
     let n = Native::new(testkit::db().await).await;
     let sj = n.sj.unwrap();
     let draft = Draft::new("synthetic withdrawn");
@@ -2076,7 +2170,7 @@ async fn native_settles_historical_evidence_after_rights_change_without_fresh_de
             .await
             .unwrap()
     );
-    // No fresh issuance is authorized after disable.
+    // После отключения новая выдача не разрешается.
     assert!(n.issue(&draft, Uuid::new_v4()).await.unwrap().is_none());
     n.commit_ingest(
         JournalKind::Sj,
@@ -2087,7 +2181,7 @@ async fn native_settles_historical_evidence_after_rights_change_without_fresh_de
     .await;
     assert_eq!(assignment(&n, draft.command).await.0, "completed");
     assert_eq!(slot(&n).await, ("free".into(), None, None));
-    let source: (Uuid, Uuid, Uuid, Uuid, Uuid) = sqlx::query_as(
+    let source: (Uuid, Uuid, Uuid, Uuid, Option<i64>) = sqlx::query_as(
         "select completion_machine_id,completion_profile_id,completion_activation_epoch,
                 completion_restore_generation,confirmed_source_pin_id
            from quota_turn_assignments where turn_id=$1",
@@ -2102,19 +2196,18 @@ async fn native_settles_historical_evidence_after_rights_change_without_fresh_de
         n.binding.source_profile_id.parse::<Uuid>().unwrap()
     );
     assert_eq!(source.3, n.f.scope().restore);
-    assert!(source.4 > 0);
+    assert!(source.4.is_some_and(|id| id > 0));
     let before = workload(&n.f).await;
     assert_eq!(
         (before.active_paid, before.awaiting_reflection_paid),
         (0, 1)
     );
-    let _ =
-        n.f.reading_at(MAIN.1, n.f.now().await, n.f.now().await)
-            .await;
+    let now = n.f.now().await;
+    let _ = n.f.reading_at(MAIN.1, now, now).await;
     let after = workload(&n.f).await;
-    assert!(after.awaiting_reflection_paid <= 1);
+    assert_eq!(after.awaiting_reflection_paid, 0);
 
-    // A fresh fixture with disabled approval cannot materialize an intent.
+    // В новом разговоре отключённое согласие не материализует намерение.
     let n = Native::new(testkit::db().await).await;
     let draft = Draft::new("synthetic disabled fresh");
     n.submit(&draft).await.unwrap();
@@ -2199,7 +2292,7 @@ async fn native_issue_races_permanent_purge_and_archive_anonymously() {
         .await
         .expect("purge waits for the issuer");
     writer.commit().await.unwrap();
-    timeout(WAIT, purge).await.expect("purge finishes").unwrap();
+    timeout(WAIT, purge).await.expect("purge finishes");
     let retained: bool = sqlx::query_scalar(
         "select exists(select 1 from conversations where id=$1)
              or exists(select 1 from inputs where id=$2)
@@ -2233,7 +2326,7 @@ async fn native_issue_races_permanent_purge_and_archive_anonymously() {
     }
     assert!(archive[0].contains(MAIN.1));
 
-    // Queue-only unissued purge retains no anonymous charge.
+    // Уборка невыданного ввода из очереди не оставляет анонимного расхода.
     let n = Native::new(testkit::db().await).await;
     let draft = Draft::new("synthetic unissued purge");
     n.submit(&draft).await.unwrap();
@@ -2258,11 +2351,14 @@ async fn native_input_facts_migration_upgrade_downgrade_manifest_and_privacy(poo
     };
     let old = through(233);
     old.run(&pool).await.unwrap();
-    let n = Native::new(pool.clone()).await;
+    let mut n = Native::raw(pool.clone()).await;
+    n.issue_start_intent().await;
+    n.store_start_cj().await;
+    n.launch_start_sj().await;
     let sj = n.sj.unwrap();
-    let draft = Draft::new("synthetic upgrade");
-    n.submit(&draft).await.unwrap();
-    n.issue(&draft, Uuid::now_v7()).await.unwrap();
+    let start_before = n.snapshot().await;
+    assert_eq!(start_before.start_intents, 1);
+    assert_eq!(start_before.reservations, 1);
     let before: (i64, i64, i64, i64) = sqlx::query_as(
         "select (select count(*) from commands),
                 (select count(*) from inputs),
@@ -2293,6 +2389,9 @@ async fn native_input_facts_migration_upgrade_downgrade_manifest_and_privacy(poo
     .await
     .unwrap();
     assert_eq!(after, before);
+    let draft = Draft::new("synthetic upgrade");
+    n.submit(&draft).await.unwrap();
+    n.issue(&draft, Uuid::now_v7()).await.unwrap();
     let manifest: serde_json::Value =
         serde_json::from_str(&canterlot_hub::db::migration_manifest_json()).unwrap();
     assert!(
