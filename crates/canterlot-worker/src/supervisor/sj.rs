@@ -63,6 +63,47 @@ fn directory_identity(path: &Path) -> Option<(u64, u64)> {
         .then_some((metadata.dev(), metadata.ino()))
 }
 
+// Писатель фиксирует границу синхронно с отзывом. Поиск признаков потери
+// выполняется без ссылки на писателя и не задерживает обработку Stop.
+#[cfg(feature = "test-seams")]
+#[derive(PartialEq, Eq, Clone)]
+pub(super) struct InputCut {
+    path: std::path::PathBuf,
+    directory: (u64, u64),
+    id: JournalId,
+    first: u64,
+    pub through: u64,
+    acked: u64,
+}
+
+#[cfg(feature = "test-seams")]
+impl InputCut {
+    pub fn verify(&self) -> Option<u64> {
+        if directory_identity(&self.path)? != self.directory {
+            return None;
+        }
+        let mut remaining = 2 * 1024 * 1024;
+        for (index, item) in std::fs::read_dir(&self.path).ok()?.enumerate() {
+            let meta = item.ok()?.metadata().ok()?;
+            if index >= 32 || !meta.is_file() || meta.len() > remaining {
+                return None;
+            }
+            remaining -= meta.len();
+        }
+        if canterlot_journal::is_unlocked(&self.path).ok()? {
+            return None;
+        }
+        let snapshot = Journal::open_read_only(&self.path).ok()?;
+        (!snapshot.incomplete()
+            && snapshot.id() == self.id
+            && snapshot.first_seq() == self.first
+            && snapshot.last_seq() == self.through
+            && snapshot.acked_seq() == self.acked
+            && directory_identity(&self.path)? == self.directory)
+            .then_some(self.through)
+    }
+}
+
 pub(super) struct Sj {
     #[cfg(feature = "test-seams")]
     lineage: Option<InputLineage>,
@@ -267,26 +308,36 @@ impl Sj {
         execution: Uuid,
         generation: u64,
         offered_at: u64,
-    ) -> Option<u64> {
+    ) -> Option<InputCut> {
         let lineage = self.lineage.as_ref()?;
-        let path = exec_dir.join("sj");
+        let first = self.journal.first_seq();
+        let through = self.last_seq();
+        let acked = self.acked_seq();
         if lineage.execution != Some((execution, generation))
             || lineage.last_intent > offered_at
-            || self.last_seq() < offered_at
+            || through < offered_at
+            || i64::try_from(through).is_err()
+            || acked > through
+            || first == 0
+            || first > acked + 1
+            || through - (first - 1) > 256
+            || self.journal.segment_count() > 16
             || self.journal.needs_reopen()
+            || self.journal.is_sealed().is_some()
+            || self.journal.truncated_from().is_some()
             || self.closed_reason.is_some()
             || !self.pending.is_empty()
-            || directory_identity(&path)? != lineage.directory
         {
             return None;
         }
-        let snapshot = Journal::open_read_only(&path).ok()?;
-        (!snapshot.incomplete()
-            && snapshot.id() == self.journal.id()
-            && snapshot.first_seq() == self.journal.first_seq()
-            && snapshot.last_seq() == self.last_seq()
-            && snapshot.acked_seq() == self.acked_seq())
-        .then_some(self.last_seq())
+        Some(InputCut {
+            path: exec_dir.join("sj"),
+            directory: lineage.directory,
+            id: self.journal.id(),
+            first,
+            through,
+            acked,
+        })
     }
 
     pub fn progress_seq(&self) -> u64 {
@@ -479,8 +530,14 @@ impl Sj {
     pub fn intent(&mut self, body: Body) -> Result<(), SupervisorError> {
         let earlier = self.flush();
         self.append(body)?;
-        earlier?;
-        self.flush()
+        let result = earlier.and_then(|()| self.flush());
+        // После неоднозначной записи даже следующее предложение не
+        // восстанавливает знание об уже переданных командах.
+        #[cfg(feature = "test-seams")]
+        if result.is_err() {
+            self.lineage = None;
+        }
+        result
     }
 
     pub fn enable_ship(&mut self, committed: u64) {

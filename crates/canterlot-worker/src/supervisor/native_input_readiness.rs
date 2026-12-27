@@ -1,3 +1,9 @@
+#[cfg(feature = "test-seams")]
+#[path = "native_input_reconcile.rs"]
+mod reconcile;
+#[cfg(feature = "test-seams")]
+pub(super) use reconcile::InputAudit;
+
 use std::{
     future::{Future, pending},
     pin::Pin,
@@ -39,6 +45,8 @@ pub(super) struct InputReadiness {
     recovering: bool,
     #[cfg(feature = "test-seams")]
     last_intent: Option<InputIntent>,
+    #[cfg(feature = "test-seams")]
+    negotiated: Option<std::sync::Arc<[String]>>,
     preparation: Option<Preparation>,
     #[cfg(test)]
     pub(super) before_verification: Option<tokio::sync::oneshot::Receiver<()>>,
@@ -55,7 +63,9 @@ struct Offer {
     #[cfg(feature = "test-seams")]
     through: u64,
     #[cfg(feature = "test-seams")]
-    binding: [u8; 32],
+    binding: GoNativeExecutionBinding,
+    #[cfg(feature = "test-seams")]
+    reconcile: bool,
 }
 
 struct Preparation {
@@ -97,11 +107,22 @@ impl InputReadiness {
     pub(super) fn attach(&mut self, attachment: Option<u64>) {
         self.retire();
         self.attachment = attachment;
+        #[cfg(feature = "test-seams")]
+        {
+            self.negotiated = None;
+            self.last_intent = None;
+        }
     }
 
     pub(super) fn retire(&mut self) {
         self.epoch += 1;
         self.offer = None;
+        // На согласованной связи больше не ждём проверку прошлого
+        // предложения. Поздний результат всё равно проверит свой UUID.
+        #[cfg(feature = "test-seams")]
+        if self.negotiated.is_some() {
+            self.preparation = None;
+        }
     }
 
     pub(super) fn set_recovering(&mut self, recovering: bool) {
@@ -237,6 +258,10 @@ impl Supervisor {
         };
         if let (Status::ProbeReady, Some(adapter_epoch)) = (status, adapter_epoch) {
             reply.offer_id = Uuid::new_v4().to_string();
+            #[cfg(feature = "test-seams")]
+            if self.input_readiness.negotiated.is_some() {
+                reply.go_native_input_reconcile_v1 = Some(true);
+            }
             if !valid_reply(&reply) {
                 return;
             }
@@ -251,7 +276,9 @@ impl Supervisor {
                 #[cfg(feature = "test-seams")]
                 through: self.sj.last_seq(),
                 #[cfg(feature = "test-seams")]
-                binding: fingerprint(self.native_go.effective.as_ref().expect("eligible binding")),
+                binding: self.native_go.effective.clone().expect("eligible binding"),
+                #[cfg(feature = "test-seams")]
+                reconcile: reply.go_native_input_reconcile_v1 == Some(true),
             });
         }
         // Между проверкой прикрепления и отправкой нет точки ожидания.
@@ -379,6 +406,19 @@ impl Supervisor {
             self.reply_stale_delivery(offer.correlation, offer.id);
             return;
         }
+        #[cfg(feature = "test-seams")]
+        let offer = {
+            let mut offer = offer;
+            // После разбора оставляем только признак допустимости и отпечаток
+            // полного кадра. Текст команды для сверки больше не нужен.
+            offer.reconcile &= offer.binding == effective
+                && canterlot_proto::go_native_execution::valid_native_fixed_operation(
+                    &effective, &binding,
+                )
+                && fixed_input(input, &binding)
+                && deliver.files.is_empty();
+            offer
+        };
         let attachments = NativeAttachments::new(&self.exec_dir, &input.content);
         let direct_owner_input = input.direct_owner_input;
         let files = frame
@@ -540,7 +580,92 @@ struct InputIntent {
 }
 
 #[cfg(feature = "test-seams")]
-#[derive(Debug, PartialEq, Eq)]
+fn fixed_input(
+    input: &canterlot_proto::worker::v1::DeliverInput,
+    binding: &GoNativeExecutionBinding,
+) -> bool {
+    use canterlot_proto::worker::v1::{GoPricing, content_block};
+    binding.pricing == GoPricing::Paid as i32
+        && input.settings.is_none()
+        && !input.direct_owner_input
+        && input.merge_branches.is_empty()
+        && input
+            .content
+            .iter()
+            .all(|block| matches!(block.block, Some(content_block::Block::Text(_))))
+}
+
+#[cfg(feature = "test-seams")]
+enum Decision {
+    Intent(u64),
+    Retired {
+        offered_at: u64,
+        observed_frame: Option<[u8; 32]>,
+    },
+}
+
+#[cfg(feature = "test-seams")]
+impl Supervisor {
+    // Общая точка решения для локальной проверки и IPC. До отзыва нет
+    // ожидания, и только действующее предложение может дать отрицание.
+    fn decide_input(
+        &mut self,
+        attachment: u64,
+        digest: &[u8],
+        matches: impl Fn(&Offer) -> bool,
+    ) -> Option<Decision> {
+        if !self.readiness_attachment(attachment) {
+            return None;
+        }
+        let exact = |offer: &Offer| {
+            offer.attachment == attachment
+                && offer.journal == self.sj.journal_id()
+                && matches(offer)
+        };
+        let state = &self.input_readiness;
+        if let Some(intent) = &state.last_intent
+            && exact(&intent.offer)
+            && intent.digest.as_slice() == digest
+            && intent.seq > intent.offer.through
+            && i64::try_from(intent.seq).is_ok()
+        {
+            return Some(Decision::Intent(intent.seq));
+        }
+
+        let (offer, observed_frame) = match (&state.offer, &state.preparation) {
+            (Some(offer), None) => (offer, None),
+            (None, Some(p))
+                if !p.conflict
+                    && p.digest.as_slice() == digest
+                    && p.effective == p.offer.binding =>
+            {
+                (&p.offer, Some(p.digest))
+            }
+            _ => return None,
+        };
+        if !exact(offer)
+            || offer.epoch != state.epoch
+            || self.native_input_adapter_epoch() != Some(offer.adapter_epoch)
+            || self.native_go.effective.as_ref() != Some(&offer.binding)
+            || self.obsolete_input_probe(&offer.correlation)
+            || !self.eligible_native_input()
+            || !self.live_native_input_adapter()
+            || self.ship_stalled
+        {
+            return None;
+        }
+        let offered_at = offer.through;
+        self.input_readiness.retire();
+        self.input_readiness.preparation = None;
+        Some(Decision::Retired {
+            offered_at,
+            observed_frame,
+        })
+    }
+}
+
+#[cfg(all(test, feature = "test-seams"))]
+#[derive(PartialEq, Eq)]
 pub(super) enum InputDecision {
     Unknown,
     Intent {
@@ -550,15 +675,23 @@ pub(super) enum InputDecision {
     Prevented {
         journal: Uuid,
         through: u64,
-        // Пока кадр в очереди, известно лишь отозванное предложение.
         observed_frame: Option<[u8; 32]>,
     },
 }
 
-#[cfg(feature = "test-seams")]
+#[cfg(all(test, feature = "test-seams"))]
+impl std::fmt::Debug for InputDecision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Unknown => "Unknown",
+            Self::Intent { .. } => "Intent",
+            Self::Prevented { .. } => "Prevented",
+        })
+    }
+}
+
+#[cfg(all(test, feature = "test-seams"))]
 impl Supervisor {
-    /// Решение только для данного предложения. Авторство и исходную
-    /// выдачу проверяет хаб, прекращение отправки до IPC доказывает воркер.
     pub(super) fn reconcile_native_input(
         &mut self,
         attachment: u64,
@@ -566,13 +699,7 @@ impl Supervisor {
         wrapper: &GoNativeInputDelivery,
     ) -> InputDecision {
         use InputDecision::{Intent, Prevented, Unknown};
-        use canterlot_proto::worker::v1::{GoPricing, content_block};
-
-        if !self.readiness_attachment(attachment)
-            || journal.is_nil()
-            || journal != self.sj.journal_id()
-            || !valid_ipc_delivery(wrapper)
-        {
+        if journal.is_nil() || !valid_ipc_delivery(wrapper) {
             return Unknown;
         }
         let probe = wrapper.correlation.as_ref().expect("validated probe");
@@ -587,76 +714,41 @@ impl Supervisor {
             return Unknown;
         };
         let input = operation.input.as_ref().expect("validated input");
-        if probe.execution_id != self.spec.execution_id.to_string()
-            || probe.execution_generation != self.spec.generation
-            || input.conversation_id != self.spec.conversation_id.to_string()
-            || binding.pricing != GoPricing::Paid as i32
-            || input.settings.is_some()
-            || !input.merge_branches.is_empty()
-            || !input
-                .content
-                .iter()
-                .all(|block| matches!(block.block, Some(content_block::Block::Text(_))))
+        if input.conversation_id != self.spec.conversation_id.to_string()
+            || !fixed_input(input, binding)
         {
             return Unknown;
         }
-
-        let digest = fingerprint(frame);
-        let exact = |offer: &Offer| {
-            offer.attachment == attachment
-                && offer.journal == journal
+        match self.decide_input(attachment, &fingerprint(frame), |offer| {
+            offer.journal == journal
                 && offer.id == wrapper.offer_id
                 && offer.correlation == *probe
-                && offer.binding == fingerprint(binding)
-        };
-        let state = &self.input_readiness;
-        if let Some(intent) = &state.last_intent
-            && exact(&intent.offer)
-            && intent.digest == digest
-        {
-            return Intent {
-                journal,
-                seq: intent.seq,
-            };
-        }
-
-        let (offer, observed_frame) = match (&state.offer, &state.preparation) {
-            (Some(offer), None) => (offer, None),
-            (None, Some(p)) if !p.conflict && p.digest == digest && &p.effective == binding => {
-                (&p.offer, Some(digest))
+                && &offer.binding == binding
+        }) {
+            Some(Decision::Intent(seq)) => Intent { journal, seq },
+            Some(Decision::Retired {
+                offered_at,
+                observed_frame,
+            }) => {
+                let Some(through) = self
+                    .sj
+                    .input_cut(
+                        &self.exec_dir,
+                        self.spec.execution_id,
+                        self.spec.generation,
+                        offered_at,
+                    )
+                    .and_then(|cut| cut.verify())
+                else {
+                    return Unknown;
+                };
+                Prevented {
+                    journal,
+                    through,
+                    observed_frame,
+                }
             }
-            _ => return Unknown,
-        };
-        if !exact(offer)
-            || offer.epoch != state.epoch
-            || self.native_input_adapter_epoch() != Some(offer.adapter_epoch)
-            || self.native_go.effective.as_ref() != Some(binding)
-            || self.obsolete_input_probe(probe)
-            || !self.eligible_native_input()
-            || !self.live_native_input_adapter()
-            || self.ship_stalled
-        {
-            return Unknown;
-        }
-
-        // Как и при записи намерения, между сверкой и отзывом нет await.
-        // Удаляем и проверку: она может ждать сколь угодно долго. Уже
-        // вынесенный из неё результат проверит свой offer_id перед записью.
-        let offered_at = offer.through;
-        self.input_readiness.retire();
-        self.input_readiness.preparation = None;
-        let Some(through) = self.sj.input_cut(
-            &self.exec_dir,
-            self.spec.execution_id,
-            self.spec.generation,
-            offered_at,
-        ) else {
-            return Unknown;
-        };
-        Prevented {
-            journal,
-            through,
-            observed_frame,
+            None => Unknown,
         }
     }
 }
