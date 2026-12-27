@@ -39,7 +39,8 @@ mod native_readiness;
 #[cfg(any(test, feature = "testkit"))]
 #[doc(hidden)]
 pub use native_readiness::{
-    PendingReadinessProbe, ProbeEnded, ReadinessTarget, ReadyReadinessTicket,
+    NativeGrantError, PendingPersistedInputProbe, PendingReadinessProbe, PersistedInputGrant,
+    PersistedInputReadinessTicket, ProbeEnded, ReadinessTarget, ReadyReadinessTicket,
 };
 
 pub const CAPABILITY_PILOT_V1: &str = "pilot_v1";
@@ -318,7 +319,7 @@ pub(crate) struct NativeCatalogRead {
 
 /// Область и версия живого отчёта, закреплённые при выдаче нативной команды.
 #[doc(hidden)]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NativeCommandScope {
     pub owner: Uuid,
     pub machine: Uuid,
@@ -329,13 +330,31 @@ pub struct NativeCommandScope {
 }
 
 #[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum NativeCommandEnqueueError {
+    #[error("native command release is disabled")]
     ReleaseDisabled,
+    #[error("invalid native command frame")]
     InvalidFrame,
+    #[error("native command scope is stale")]
     StaleScope,
+    #[error("native command queue is full")]
     Full,
+    #[error("native command queue is closed")]
     Closed,
+    #[error("native command requires the persisted grant consumer")]
+    Unauthorized,
+}
+
+/// Происхождение кадра очереди Control: обычная команда, низкоуровневый
+/// транспортный тест или приватный кадр интегрированного потребителя.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CommandFrameKind {
+    Ordinary,
+    #[cfg(any(test, feature = "testkit"))]
+    TestTransport,
+    #[cfg(any(test, feature = "testkit"))]
+    PersistedGrant,
 }
 
 /// Данные публикации области отчёта: владелец, поколение восстановления,

@@ -1423,6 +1423,43 @@ impl TestWs {
     }
 }
 
+/// Начать пробу готовности только для точного сохранённого головного ввода.
+/// Проверка под замками идёт в транзакции, которая всегда откатывается до
+/// ожидания ответа воркера.
+pub async fn start_persisted_native_input_probe(
+    pool: &sqlx::PgPool,
+    registry: &crate::session::Registry,
+    control: crate::go_native_approval::ExecutionControl,
+    key: crate::go_native_approval::reservation::OperationKey<'_>,
+    credential: &[u8],
+    release: canterlot_proto::release::ReleaseGates,
+    limits: &crate::config::LimitsConfig,
+) -> Result<Option<crate::session::PendingPersistedInputProbe>, crate::session::NativeGrantError> {
+    let binding = {
+        let mut tx = crate::db::begin(pool).await?;
+        let result =
+            crate::go_native_approval::lifecycle::grant::load_persisted_input_probe_binding_in_tx(
+                &mut tx, registry, control, key, limits,
+            )
+            .await;
+        let rolled_back = tx.rollback().await;
+        let binding = result?;
+        rolled_back?;
+        binding
+    };
+    let Some(binding) = binding else {
+        return Ok(None);
+    };
+    Ok(Some(registry.start_persisted_input_probe(
+        release, binding, credential,
+    )?))
+}
+
+pub use crate::session::{
+    NativeGrantError, PendingPersistedInputProbe, PersistedInputGrant,
+    PersistedInputReadinessTicket,
+};
+
 // Устойчивый резерв проверяется без подключения производственного отправителя.
 pub use crate::go_native_approval::authority::{
     DelegationChange, DelegationState, OperationAuthority,

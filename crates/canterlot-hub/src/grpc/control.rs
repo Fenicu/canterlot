@@ -26,6 +26,89 @@ fn negotiated(state: &HubGrpc, machine_id: Uuid, connection_id: Uuid, wanted: &s
         .is_some_and(|capabilities| capabilities.iter().any(|capability| capability == wanted))
 }
 
+/// Окончательное решение по приватному кадру сохранённого ввода: под замками
+/// транзакции проверяем сохранённую власть и только затем переводим билет в
+/// Attempted. Замки БД снимаются до отправки кадра в поток; ожидание ограничено,
+/// чтобы Control продолжал обслуживать heartbeat и Stop. Точка линеаризации
+/// решения о попытке — attempt_delivery под удерживаемыми замками БД; после
+/// коммита и до выдачи кадра повторно сверяется живая идентичность попытки.
+/// Разрыв связи с БД после этой границы закрывает выдачу, но не отзывает уже
+/// отправленный кадр и не доказывает неотправку: исходная неопределённость и
+/// плата сохраняются без автоматической повторной выдачи, возврата или
+/// удалённого ограждения воркера.
+#[cfg(any(test, feature = "testkit"))]
+async fn deliver_persisted_native_input(
+    state: &HubGrpc,
+    lease: &crate::session::ControlLease,
+    owner_id: Uuid,
+    connection_id: Uuid,
+    credential: &[u8],
+    delivery: &GoNativeInputDelivery,
+) -> bool {
+    let pool = state.pool.clone();
+    let registry = state.registry.clone();
+    let limits = state.limits.clone();
+    let lease_key = lease.key;
+    let machine_id = lease.machine_id;
+    let restore = state.installation.restore_generation;
+    let future = async move {
+        let Some(control) = crate::go_native_approval::ExecutionControl::capture(
+            &registry,
+            crate::go_native_approval::Scope {
+                owner: owner_id,
+                machine: machine_id,
+                control: connection_id,
+                restore,
+            },
+        ) else {
+            return false;
+        };
+        if control.incarnation() != lease_key {
+            return false;
+        }
+        let mut tx = match crate::db::begin(&pool).await {
+            Ok(tx) => tx,
+            Err(_) => return false,
+        };
+        if sqlx::query("set local lock_timeout = '300ms'")
+            .execute(&mut *tx)
+            .await
+            .is_err()
+        {
+            let _ = tx.rollback().await;
+            return false;
+        }
+        if sqlx::query("set local statement_timeout = '800ms'")
+            .execute(&mut *tx)
+            .await
+            .is_err()
+        {
+            let _ = tx.rollback().await;
+            return false;
+        }
+        let valid = matches!(
+            crate::go_native_approval::lifecycle::grant::validate_native_input_dequeue_in_tx(
+                &mut tx, &registry, control, delivery, &limits,
+            )
+            .await,
+            Ok(true)
+        );
+        if !valid {
+            let _ = tx.rollback().await;
+            return false;
+        }
+        if !registry.attempt_delivery(lease, credential, delivery) {
+            let _ = tx.rollback().await;
+            return false;
+        }
+        matches!(tx.commit().await, Ok(()))
+    };
+    matches!(
+        tokio::time::timeout(std::time::Duration::from_millis(1200), future).await,
+        Ok(true)
+    )
+}
+
 /// Настройка каталога OpenCode, если она изменилась с прошлой отправки. Первая проверка
 /// шлёт и отсутствие настройки: воркер мог помнить снятую, пока был не на связи.
 async fn opencode_setting_if_changed(
@@ -462,7 +545,7 @@ async fn settle_command(
 enum Next {
     Ack(Option<Result<Option<JournalRangeAck>, Status>>),
     Inbound(Result<Option<ControlUp>, Status>),
-    Command(Option<(ControlDown, bool)>),
+    Command(Option<(ControlDown, crate::session::CommandFrameKind)>),
     /// Пора сверить то, что хаб шлёт по изменению: раннеры несущей и настройку OpenCode.
     Periodic,
     /// Уведомление о смене подтверждённых именованных пар: обновить статус подавления.
@@ -842,7 +925,9 @@ impl WorkerControl for HubGrpc {
                     notice = legacy_suppression_notice(&mut go_suppression_notices, &go_suppression_scope), if served_fast & FAST_NOTICE == 0 => notice,
                     command = commands.recv(), if served_fast & FAST_COMMAND == 0 => {
                         #[cfg(not(any(test, feature = "testkit")))]
-                        let command = command.map(|frame| (frame, false));
+                        let command = command.map(|frame| {
+                            (frame, crate::session::CommandFrameKind::Ordinary)
+                        });
                         Next::Command(command)
                     },
                     _ = tokio::time::sleep_until(next_deferred), if !force_service && !deferred_legacy.is_empty() => Next::DrainDeferred,
@@ -1385,7 +1470,7 @@ impl WorkerControl for HubGrpc {
                         }
                     }
                     Next::Command(command) => {
-                        let Some((command, _private)) = command else { break; };
+                        let Some((command, _kind)) = command else { break; };
                         if command.msg.is_none() { session_log.reason = "command_stored_timeout"; break; }
                         #[cfg(feature = "fault-injection")]
                         {
@@ -1397,10 +1482,65 @@ impl WorkerControl for HubGrpc {
                             }
                         }
                         if let Some(control_down::Msg::GoNativeInputDelivery(_delivery)) = &command.msg {
-                            // Обычная очередь не удостоверяет происхождение обёртки.
                             #[cfg(any(test, feature = "testkit"))]
-                            if _private && state.registry.attempt_delivery(&lease, &authenticated.credential, _delivery) {
-                                yield checked(command)?;
+                            {
+                                let delivered = match _kind {
+                                    crate::session::CommandFrameKind::PersistedGrant => {
+                                        let delivered = deliver_persisted_native_input(
+                                            &state,
+                                            &lease,
+                                            owner_id,
+                                            connection_id,
+                                            &authenticated.credential,
+                                            _delivery,
+                                        )
+                                        .await;
+                                        if delivered && !state.shutdown.is_cancelled() {
+                                            #[cfg(feature = "fault-injection")]
+                                            let allowed = tokio::select! {
+                                                biased;
+                                                _ = state.shutdown.cancelled() => false,
+                                                _ = lease.cancel.cancelled() => false,
+                                                _ = state.faults.pause(
+                                                    crate::fault_injection::Point::BeforePrivateDeliveryYield
+                                                ) => true,
+                                            };
+                                            #[cfg(not(feature = "fault-injection"))]
+                                            let allowed = true;
+                                            allowed
+                                                && !state.shutdown.is_cancelled()
+                                                && state.registry.verify_attempted_delivery(
+                                                    &lease,
+                                                    &authenticated.credential,
+                                                    _delivery,
+                                                )
+                                        } else {
+                                            false
+                                        }
+                                    }
+                                    crate::session::CommandFrameKind::TestTransport => {
+                                        match tokio::time::timeout(
+                                            std::time::Duration::from_millis(300),
+                                            crate::go_native_approval::lifecycle::grant::delivery_command_is_persisted(
+                                                &state.pool,
+                                                _delivery,
+                                            ),
+                                        )
+                                        .await
+                                        {
+                                            Ok(Ok(false)) => state.registry.attempt_delivery(
+                                                &lease,
+                                                &authenticated.credential,
+                                                _delivery,
+                                            ),
+                                            _ => false,
+                                        }
+                                    }
+                                    crate::session::CommandFrameKind::Ordinary => false,
+                                };
+                                if delivered {
+                                    yield checked(command)?;
+                                }
                             }
                             continue;
                         }

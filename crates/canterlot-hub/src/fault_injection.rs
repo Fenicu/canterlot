@@ -17,6 +17,7 @@ pub enum Point {
     BeforeMediaChunk,
     BeforeMediaPublish,
     BeforeCommandSend,
+    BeforePrivateDeliveryYield,
     BeforeGoLegacyDrainSync,
     BeforeControlAcceptedPublication,
     BeforeControlTruncationWrite,
