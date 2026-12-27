@@ -24,6 +24,15 @@ pub(crate) async fn visible_intents(
         let id = match record.body.as_ref().and_then(|b| b.body.as_ref()) {
             Some(Body::CommandStored(f)) => &f.command_id,
             Some(Body::CommandRejected(f)) => &f.command_id,
+            Some(Body::TransmissionStarted(f)) => &f.command_id,
+            Some(Body::InputAccepted(f)) => &f.command_id,
+            Some(Body::AcceptanceUnconfirmed(f)) => &f.command_id,
+            Some(Body::InputRejected(f)) => &f.command_id,
+            Some(Body::CancelWon(f)) => &f.command_id,
+            Some(Body::CancelLost(f)) => &f.command_id,
+            Some(Body::InputWithdrawn(f)) => &f.command_id,
+            Some(Body::WithdrawRefused(f)) => &f.command_id,
+            Some(Body::RunFinished(f)) => &f.input_command_id,
             Some(Body::JournalOpened(f)) if record.seq == 1 => {
                 opened = f.execution_id.parse::<Uuid>().ok();
                 continue;
@@ -65,10 +74,18 @@ pub(crate) async fn dispute(
     seq: i64,
 ) -> Result<(), sqlx::Error> {
     let command: Option<Uuid> = sqlx::query_scalar(
-        "select f.command_id from go_native_journal_facts f
-           join go_native_reservations r using(command_id)
+        "select x.command_id from (
+            select f.command_id from go_native_journal_facts f
+             where f.journal_id=$1 and f.seq=$2 and f.fact<>'disputed'
+            union
+            select f.command_id from go_native_input_facts f
+             where f.journal_id=$1 and f.seq=$2
+         ) x
+           join go_native_reservations r on r.command_id=x.command_id
            join queue_state q on q.conversation_id=r.conversation_id
-          where f.journal_id=$1 and f.seq=$2 and f.fact<>'disputed' and r.machine_id=$3
+          where r.machine_id=$3
+          order by x.command_id
+          limit 1
           for update of q",
     )
     .bind(journal)
@@ -90,6 +107,7 @@ pub(crate) async fn dispute(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum Receipt {
     Stored,
     Rejected,
@@ -173,6 +191,7 @@ pub(crate) async fn receive(
     attempt: i32,
     position: Option<Position<'_>>,
     receipt: Receipt,
+    correlation_id: Uuid,
 ) -> Result<bool, sqlx::Error> {
     let Some(Position {
         journal,
@@ -223,7 +242,7 @@ pub(crate) async fn receive(
         Receipt::Stored => "stored",
         Receipt::Rejected => "rejected",
     };
-    sqlx::query(
+    let inserted = sqlx::query(
         "insert into go_native_journal_facts(command_id,fact,journal_id,seq)
          values($1,$2,$3,$4) on conflict (command_id,fact) do nothing",
     )
@@ -231,8 +250,21 @@ pub(crate) async fn receive(
     .bind(fact)
     .bind(journal)
     .bind(seq)
-    .execute(conn)
-    .await?;
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    if inserted == 1 && row.kind == "go_native_input" && fact != "unissued" {
+        super::lifecycle::apply_cj_input_receipt_in_tx(
+            conn,
+            machine,
+            command,
+            attempt,
+            journal,
+            matches!(receipt, Receipt::Stored),
+            correlation_id,
+        )
+        .await?;
+    }
     Ok(true)
 }
 

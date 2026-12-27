@@ -4,6 +4,8 @@ mod completion;
 mod current_workload;
 #[path = "issuance/journal.rs"]
 mod journal;
+#[path = "issuance/lifecycle.rs"]
+mod lifecycle;
 
 use super::*;
 

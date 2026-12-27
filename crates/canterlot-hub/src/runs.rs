@@ -201,12 +201,14 @@ async fn provider_of_input(
     input_command_id: Uuid,
     run: &ExecutionRef,
 ) -> Result<Option<(Option<&'static str>, String)>, sqlx::Error> {
-    let row: Option<(String, String, Option<String>)> = sqlx::query_as(
-        "select c.harness, cmd.kind, b.account
+    #[allow(clippy::type_complexity)]
+    let row: Option<(String, String, Option<String>, Option<Vec<u8>>)> = sqlx::query_as(
+        "select c.harness, cmd.kind, b.account, r.binding
            from conversations c
            join commands cmd on cmd.conversation_id=c.id
            left join go_command_bindings b on b.command_id=cmd.id
-          where cmd.id=$1 and cmd.kind in ('deliver_input','go_input')
+           left join go_native_reservations r on r.command_id=cmd.id
+          where cmd.id=$1 and cmd.kind in ('deliver_input','go_input','go_native_input')
             and cmd.execution_id=$2 and c.id=$3 and c.machine_id=$4",
     )
     .bind(input_command_id)
@@ -215,9 +217,26 @@ async fn provider_of_input(
     .bind(run.machine_id)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some((harness, kind, named_account)) = row else {
+    let Some((harness, kind, named_account, native_binding)) = row else {
         return Ok(None);
     };
+    if kind == "go_native_input" {
+        use prost::Message;
+        let Some(binding) = native_binding.and_then(|bytes| {
+            canterlot_proto::worker::v1::GoNativeExecutionBinding::decode(bytes.as_slice()).ok()
+        }) else {
+            return Ok(None);
+        };
+        if !canterlot_proto::go_native_execution::valid_binding(&binding)
+            || binding.target_machine_id != run.machine_id.to_string()
+        {
+            return Ok(None);
+        }
+        return Ok(Some((
+            Some(crate::quota_lifecycle::GO_SUBSCRIPTION),
+            binding.usage_source,
+        )));
+    }
     if kind == "go_input" {
         let Some(account) = named_account else {
             return Ok(None);

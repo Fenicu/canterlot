@@ -1442,3 +1442,8 @@ pub use crate::go_native_approval::reservation::issuance::{
 };
 
 pub use crate::go_native_approval::journal::established_in_tx as native_start_established_in_tx;
+
+pub use crate::go_native_approval::lifecycle::{
+    NativeInputError, NativeInputOutcome, NativeInputRequest, NativeIssueOutcome,
+    materialize_native_input_issue_in_tx, submit_native_input_in_tx,
+};

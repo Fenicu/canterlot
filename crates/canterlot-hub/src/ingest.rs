@@ -705,42 +705,73 @@ impl Ingest {
                 let _ = tx.rollback().await;
                 return Err(error);
             }
-            let position = native_journal::Position {
-                journal: journal_id,
-                seq,
-                intents,
-            };
-            let ignored = match apply_journal_body(
-                &mut tx,
-                machine_id,
-                kind,
-                position,
-                body,
-                correlation_id,
-                &mut execution_id,
-            )
-            .await
+            let ignored = if let Some(command_id) =
+                crate::go_native_approval::lifecycle::native_input_control_command_id(body)
+                && command_kind_in_tx(&mut tx, command_id).await?.as_deref()
+                    == Some("go_native_input")
             {
-                Ok(Some(ignored)) => ignored,
-                Ok(None) => match apply_body(
+                let now = chrono::Utc::now();
+                if let Some(authority) =
+                    crate::go_native_approval::lifecycle::native_input_authority_in_tx(
+                        &mut tx, machine_id, command_id,
+                    )
+                    .await?
+                {
+                    crate::go_native_approval::lifecycle::prelock_native_input_authority_in_tx(
+                        &mut tx, &authority, now,
+                    )
+                    .await?;
+                }
+                crate::go_native_approval::lifecycle::apply_native_input_control_in_tx(
                     &mut tx,
                     machine_id,
+                    JournalKind::Cj,
+                    journal_id,
+                    seq,
+                    intents,
+                    body,
+                    now,
+                    correlation_id,
+                )
+                .await?
+            } else {
+                let position = native_journal::Position {
+                    journal: journal_id,
+                    seq,
+                    intents,
+                };
+                match apply_journal_body(
+                    &mut tx,
+                    machine_id,
+                    kind,
+                    position,
                     body,
                     correlation_id,
-                    current_epoch.as_deref(),
-                    Some(position),
+                    &mut execution_id,
                 )
                 .await
                 {
-                    Ok(ignored) => ignored,
+                    Ok(Some(ignored)) => ignored,
+                    Ok(None) => match apply_body(
+                        &mut tx,
+                        machine_id,
+                        body,
+                        correlation_id,
+                        current_epoch.as_deref(),
+                        Some(position),
+                    )
+                    .await
+                    {
+                        Ok(ignored) => ignored,
+                        Err(error) => {
+                            let _ = tx.rollback().await;
+                            return Err(error);
+                        }
+                    },
                     Err(error) => {
                         let _ = tx.rollback().await;
                         return Err(error);
                     }
-                },
-                Err(error) => {
-                    let _ = tx.rollback().await;
-                    return Err(error);
                 }
             };
             if let Err(error) = sqlx::query("update journal_cursors set committed_seq = $3, last_record_digest = $4, updated_at = clock_timestamp() where machine_id = $1 and journal_id = $2")
@@ -895,6 +926,11 @@ impl Ingest {
             BTreeMap::new();
         let mut named_refusals: BTreeMap<Uuid, crate::quota_turns::TurnAuthority> =
             BTreeMap::new();
+        let mut native_turns: BTreeMap<
+            Uuid,
+            crate::go_native_approval::lifecycle::NativeInputAuthority,
+        > = BTreeMap::new();
+        let mut pre_native: BTreeSet<Uuid> = BTreeSet::new();
         // Одна запись сразу за курсором не требует точки сохранения: её отказ откатывает
         // всю транзакцию, а подтверждать до неё нечего. Запись не по порядку оставляет
         // пустую строку курсора, поэтому ей точка сохранения всё же нужна.
@@ -962,6 +998,25 @@ impl Ingest {
                 let mut observed_named: BTreeMap<Uuid, bool> = BTreeMap::new();
                 for (record, _) in &pending {
                     let body = record.body.as_ref().and_then(|b| b.body.as_ref());
+                    if let Some(command_id) = body.and_then(|body| {
+                        crate::go_native_approval::lifecycle::native_input_sj_command_id(body)
+                    }) && let Some(authority) =
+                        crate::go_native_approval::lifecycle::native_input_authority_in_tx(
+                            &mut *conn,
+                            machine_id,
+                            command_id,
+                        )
+                        .await?
+                    {
+                        let key = (authority.subscription.clone(), authority.account.clone());
+                        providers.insert(key.clone());
+                        turn_pairs.insert(key.clone());
+                        if authority.billing == "paid" {
+                            paid_turn_pairs.insert(key);
+                        }
+                        native_turns.insert(command_id, authority);
+                        pre_native.insert(command_id);
+                    }
                     if let Some(Body::LimitObserved(_)) = body
                         && let Some(exec) = prepass_execution
                     {
@@ -1185,6 +1240,39 @@ impl Ingest {
                 }
                 // Назначение хода могло появиться между предварительным чтением и
                 // замками: сверяем после замков и повторяем транзакцию целиком.
+                native_turns.clear();
+                for (record, _) in &pending {
+                    let command_id = record
+                        .body
+                        .as_ref()
+                        .and_then(|b| b.body.as_ref())
+                        .and_then(|body| {
+                            crate::go_native_approval::lifecycle::native_input_sj_command_id(body)
+                        });
+                    let Some(command_id) = command_id else {
+                        continue;
+                    };
+                    let authority =
+                        crate::go_native_approval::lifecycle::native_input_authority_in_tx(
+                            &mut *conn,
+                            machine_id,
+                            command_id,
+                        )
+                        .await?;
+                    match (pre_native.contains(&command_id), authority) {
+                        (true, Some(authority)) => {
+                            let key = (authority.subscription.clone(), authority.account.clone());
+                            if !turn_pairs.contains(&key)
+                                || (authority.billing == "paid" && !paid_turn_pairs.contains(&key))
+                            {
+                                return Err(IngestError::Busy);
+                            }
+                            native_turns.insert(command_id, authority);
+                        }
+                        (true, None) | (false, Some(_)) => return Err(IngestError::Busy),
+                        (false, None) => {}
+                    }
+                }
                 prelocked_turns.clear();
                 for (record, _) in &pending {
                     if let Some(Body::RunFinished(f)) =
@@ -1402,6 +1490,41 @@ impl Ingest {
                 let body = bounded_metadata(body);
                 let body = body.as_ref();
                 let correlation_id = Uuid::now_v7();
+                if let Some(command_id) =
+                    crate::go_native_approval::lifecycle::native_input_sj_command_id(body)
+                    && command_kind_in_tx(&mut *conn, command_id)
+                        .await?
+                        .as_deref()
+                        == Some("go_native_input")
+                {
+                    let Some(_authority) = native_turns.get(&command_id) else {
+                        return Ok((true, None, false));
+                    };
+                    let machine_time_ms = match body {
+                        Body::TransmissionStarted(f) => f.machine_time_ms,
+                        Body::InputAccepted(f) => f.machine_time_ms,
+                        Body::RunFinished(f) => f.machine_time_ms,
+                        _ => 0,
+                    };
+                    let now = chrono::Utc::now();
+                    let at = Self::hub_time_for(&registry, machine_id, machine_time_ms, now);
+                    let ignored =
+                        crate::go_native_approval::lifecycle::apply_native_input_sj_in_tx(
+                            &mut *conn,
+                            machine_id,
+                            journal_id,
+                            seq,
+                            &intents,
+                            body,
+                            at,
+                            now,
+                            &prices,
+                            &mut record_poll_demand,
+                            correlation_id,
+                        )
+                        .await?;
+                    return Ok((ignored, None, false));
+                }
                 match apply_journal_body(
                     &mut *conn,
                     machine_id,
@@ -2396,6 +2519,7 @@ async fn apply_body(
                         dispatch_attempt,
                         cj,
                         NativeReceipt::Stored,
+                        correlation_id,
                     )
                     .await?);
                 }
@@ -3238,6 +3362,7 @@ async fn reject_command(
             dispatch_attempt,
             cj,
             NativeReceipt::Rejected,
+            correlation_id,
         )
         .await?;
         return Ok(());
