@@ -1356,7 +1356,13 @@ pub async fn establish_start(
         .await
         .expect("SJ commit barrier")
         .unwrap();
-    assert!(facts(&pool, command_id).await.is_empty());
+    let paused_facts = facts(&pool, command_id).await;
+    assert!(
+        paused_facts.is_empty(),
+        "paused Start facts: {paused_facts:?}; batches: {:?}; grants: {:?}",
+        hub.faults.batches(),
+        hub.faults.grants()
+    );
     assert_eq!(launches(), 1);
     assert!(prompts().is_empty());
     cj_release.send(()).unwrap();
