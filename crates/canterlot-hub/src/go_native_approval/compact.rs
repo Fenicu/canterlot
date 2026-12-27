@@ -33,6 +33,9 @@ use crate::{
 };
 
 pub(crate) mod settlement;
+mod unsent;
+
+pub(crate) use unsent::settle_refusal;
 
 const REFUSED: ControlError = ControlError::InvalidRequest {
     reason: "go_policy_refused",
@@ -49,6 +52,8 @@ pub(crate) struct Handoff {
     conversation: Uuid,
     operation: Uuid,
     issuance: Uuid,
+    start: Uuid,
+    correlation: Uuid,
 }
 
 impl Handoff {
@@ -139,9 +144,10 @@ pub(crate) async fn request(
         };
         let (receipt, ticket) = reserve(&pool, &registry, &limits, req, target).await?;
         if let Some((handoff, command)) = ticket
-            && let Err(error) = registry.enqueue_native_compact(handoff, command)
+            && let Err((error, handoff)) = registry.enqueue_native_compact(handoff, &command)
         {
             tracing::warn!(correlation_id = %correlation, %error, "native compact enqueue failed");
+            settle_refusal(&pool, *handoff, &command).await;
         }
         Ok(receipt)
     })
@@ -232,6 +238,8 @@ async fn reserve(
         conversation: req.conversation,
         operation: Uuid::now_v7(),
         issuance: Uuid::now_v7(),
+        start: start.command_id.parse().map_err(|_| REFUSED)?,
+        correlation: req.correlation,
     };
     let key = handoff.key(&command);
     reservation::reserve_in_tx(
@@ -250,7 +258,7 @@ async fn reserve(
             .await
             .map_err(approval_error)?;
     if recorded != Some(TransferIntentResult::Recorded)
-        || !protect_start(&mut tx, &start).await?
+        || !protect_start(&mut tx, handoff.start).await?
         || registry.native_compact_data(handoff.scope()) != Some(data_key)
     {
         return Err(REFUSED);
@@ -324,10 +332,7 @@ async fn established(
     Ok(Some(command))
 }
 
-async fn protect_start(conn: &mut PgConnection, command: &Command) -> Result<bool, sqlx::Error> {
-    let Ok(start) = command.command_id.parse() else {
-        return Ok(false);
-    };
+async fn protect_start(conn: &mut PgConnection, start: Uuid) -> Result<bool, sqlx::Error> {
     Ok(journal::protect_launch_journals(conn, start).await?
         && journal::protect_start_disputes(conn, start).await?)
 }
@@ -402,24 +407,39 @@ async fn lock_target(
     Ok(queue)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DequeueDecision {
+    Authorized,
+    Refused,
+    Uncertain,
+}
+
 pub(crate) async fn authorize_dequeue(
     pool: &PgPool,
     registry: &Registry,
-    handoff: Handoff,
+    handoff: &Handoff,
     command: &Command,
     limits: &LimitsConfig,
-) -> bool {
+) -> DequeueDecision {
     let scope = handoff.scope();
     if registry.native_compact_data(scope) != Some(handoff.data_key) {
-        return false;
+        return DequeueDecision::Uncertain;
     }
     let allowed = tokio::time::timeout(
         COMPACT_TIMEOUT,
-        authorize_in_transaction(pool, registry, &handoff, command, limits),
+        authorize_in_transaction(pool, registry, handoff, command, limits),
     )
     .await;
-    matches!(allowed, Ok(Ok(deadline)) if Instant::now() < deadline)
-        && registry.native_compact_data(scope) == Some(handoff.data_key)
+    if registry.native_compact_data(scope) != Some(handoff.data_key) {
+        return DequeueDecision::Uncertain;
+    }
+    match allowed {
+        Ok(Ok(deadline)) if Instant::now() < deadline => DequeueDecision::Authorized,
+        Ok(Err(ControlError::InvalidRequest { .. } | ControlError::GuardedCopy)) => {
+            DequeueDecision::Refused
+        }
+        _ => DequeueDecision::Uncertain,
+    }
 }
 
 async fn authorize_in_transaction(
@@ -452,9 +472,10 @@ async fn authorize_in_transaction(
     )
     .await?
     .ok_or(REFUSED)?;
-    if !start_binding(&start)
-        .zip(body.binding.as_ref())
-        .is_some_and(|(anchor, binding)| valid_native_fixed_operation(&anchor, binding))
+    if start.command_id.parse::<Uuid>().ok() != Some(handoff.start)
+        || !start_binding(&start)
+            .zip(body.binding.as_ref())
+            .is_some_and(|(anchor, binding)| valid_native_fixed_operation(&anchor, binding))
     {
         return Err(REFUSED);
     }
@@ -486,7 +507,7 @@ async fn authorize_in_transaction(
     .bind(scope.restore)
     .fetch_one(&mut *tx)
     .await?;
-    if !exact || !protect_start(&mut tx, &start).await? {
+    if !exact || !protect_start(&mut tx, handoff.start).await? {
         return Err(REFUSED);
     }
     // Состояние очереди и доказательство удерживаются до окончательного

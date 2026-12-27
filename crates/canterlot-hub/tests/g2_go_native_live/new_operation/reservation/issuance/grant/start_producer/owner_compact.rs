@@ -199,6 +199,31 @@ impl Chat {
         .await
         .unwrap()
     }
+
+    async fn purge(&self, owner: &TestClient) {
+        sqlx::query("update executions set state='stopped' where id::text=$1")
+            .bind(&self.start.execution_id)
+            .execute(&self.worker.f.pool)
+            .await
+            .unwrap();
+        let url = format!("/api/v1/conversations/{}", self.conversation);
+        for (path, key) in [
+            (url.clone(), "compact-trash"),
+            (format!("{url}/trash"), "compact-purge"),
+        ] {
+            let response = owner.send(Method::DELETE, &path, Some(key), None).await;
+            assert_eq!(response.status.as_u16(), 204, "{:?}", response.body);
+        }
+    }
+
+    #[cfg(feature = "fault-injection")]
+    async fn pauses(&self) -> Value {
+        sqlx::query_scalar("select pause_reasons from queue_state where conversation_id=$1")
+            .bind(self.conversation)
+            .fetch_one(&self.worker.f.pool)
+            .await
+            .unwrap()
+    }
 }
 
 fn requested(response: &TestResponse) -> Uuid {
@@ -435,6 +460,12 @@ async fn before_send(pool: PgPool, change: Change) {
         .hub
         .faults
         .pause_next(canterlot_hub::fault_injection::Point::BeforeCommandSend);
+    let refused = chat
+        .worker
+        .f
+        .hub
+        .faults
+        .pause_next(canterlot_hub::fault_injection::Point::AfterNativeCompactRefusal);
     let posted = chat.compact(&owner, "compact").await;
     assert_eq!(posted.status.as_u16(), 200, "{:?}", posted.body);
     let id = requested(&posted);
@@ -442,11 +473,207 @@ async fn before_send(pool: PgPool, change: Change) {
     change.apply(&mut chat).await;
     resume.send(()).unwrap();
     assert!(chat.drain_commands().await.is_empty());
+    timeout(WAIT, refused)
+        .await
+        .unwrap()
+        .unwrap()
+        .send(())
+        .unwrap();
     assert_eq!(chat.compact(&owner, "compact").await.body, posted.body);
+    if matches!(change, Change::Depleted) {
+        reading_now(&chat.worker.f).await;
+        let next = chat.compact(&owner, "next-compact").await;
+        assert_eq!(
+            next.status.as_u16(),
+            200,
+            "fresh sample, same chat: {:?}",
+            next.body
+        );
+        let new_id = requested(&next);
+        assert_ne!(new_id, id);
+        let [command]: [pb::Command; 1] = chat.drain_commands().await.try_into().unwrap();
+        assert_eq!(command.command_id, new_id.to_string());
+        assert_eq!(chat.compact(&owner, "compact").await.body, posted.body);
+        assert!(chat.drain_commands().await.is_empty());
+    }
+    let expected = if matches!(change, Change::Replacement) {
+        "assigned"
+    } else {
+        "cancelled"
+    };
+    assert_eq!(
+        chat.accounting(id).await,
+        ("paid".into(), expected.into(), None)
+    );
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn owner_compact_http_disable_reapprove_while_paused_releases_paid_slot_and_purge() {
+    use canterlot_hub::fault_injection::Point;
+
+    let mut chat = Chat::create(testkit::db().await, "opencode", false, true).await;
+    let owner = chat
+        .client(ReleaseGates::tests_with_native_input_and_catalog())
+        .as_owner();
+    sqlx::query("update queue_state set pause_reasons=$2 where conversation_id=$1")
+        .bind(chat.conversation)
+        .bind(serde_json::json!([{"reason": "session_stuck"}]))
+        .execute(&chat.worker.f.pool)
+        .await
+        .unwrap();
+    let faults = &chat.worker.f.hub.faults;
+    let dequeue = faults.pause_next(Point::BeforeCommandSend);
+    let refused = faults.pause_next(Point::AfterNativeCompactRefusal);
+    let posted = chat.compact(&owner, "compact").await;
+    assert_eq!(posted.status.as_u16(), 200, "{:?}", posted.body);
+    let id = requested(&posted);
+    let resume = timeout(WAIT, dequeue).await.unwrap().unwrap();
+    let pair = || async {
+        let response = owner
+            .send(Method::GET, "/api/v1/go-accounts", None, None)
+            .await;
+        assert_eq!(response.status.as_u16(), 200);
+        response.json::<Value>()["native_pairs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["profile"] == MAIN.0)
+            .unwrap()
+            .clone()
+    };
+    for (action, field) in [("disable", "revision"), ("confirm", "live_revision")] {
+        let current = pair().await;
+        let response = owner.send(Method::PUT, "/api/v1/go-accounts/native-pair", Some(action),
+            Some(serde_json::json!({"action":action,"revision":current[field].as_str().unwrap()})),
+        ).await;
+        assert_eq!(response.status.as_u16(), 204, "{:?}", response.body);
+        assert_eq!(pair().await["approved"], action == "confirm");
+    }
+    reading_now(&chat.worker.f).await;
+    resume.send(()).unwrap();
+    assert!(chat.drain_commands().await.is_empty());
+    timeout(WAIT, refused)
+        .await
+        .unwrap()
+        .unwrap()
+        .send(())
+        .unwrap();
+    assert_eq!(chat.compact(&owner, "compact").await.body, posted.body);
+    assert!(chat.drain_commands().await.is_empty());
+    let refused_again = chat.compact(&owner, "old-execution").await;
+    assert_eq!(
+        refused_again.status.as_u16(),
+        409,
+        "{:?}",
+        refused_again.body
+    );
+    let before = workload(&chat.worker.f).await;
+    let assignment = chat.accounting(id).await;
+    let pauses = chat.pauses().await;
+    chat.purge(&owner).await;
+    let after = workload(&chat.worker.f).await;
+    assert_eq!(
+        (
+            before.active_paid,
+            after.active_paid,
+            after.awaiting_reflection_paid
+        ),
+        (0, 0, 0)
+    );
+    assert_eq!(assignment, ("paid".into(), "cancelled".into(), None));
+    assert_eq!(
+        pauses,
+        serde_json::json!([{"reason":"session_stuck","compaction":"failed"}])
+    );
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn owner_compact_http_full_insertion_releases_slot_for_same_chat_input() {
+    use canterlot_hub::fault_injection::Point;
+
+    let mut chat = Chat::create(testkit::db().await, "opencode", true, true).await;
+    let owner = chat
+        .client(ReleaseGates::tests_with_native_input_and_catalog())
+        .as_owner();
+    let f = &mut chat.worker.f;
+    let paused = f.hub.faults.pause_next(Point::BeforeCommandSend);
+    marker(f, chat.conversation);
+    let resume = timeout(WAIT, paused).await.unwrap().unwrap();
+    let sender = f.hub.registry.command_sender(f.machine.machine_id).unwrap();
+    let mut end = Uuid::nil();
+    for _ in 0..sender.max_capacity() {
+        end = marker(f, chat.conversation);
+    }
+    assert_eq!(sender.capacity(), 0);
+    let posted = chat.compact(&owner, "compact").await;
+    assert_eq!(posted.status.as_u16(), 200, "{:?}", posted.body);
+    let id = requested(&posted);
+    resume.send(()).unwrap();
+    let frames = drain_until_marker(&mut chat.worker.f.peer, end).await;
+    assert!(!frames.iter().any(|frame| matches!(&frame.msg,
+        Some(pb::control_down::Msg::Command(command))
+            if command.command_id == id.to_string())));
+    assert_eq!(chat.compact(&owner, "compact").await.body, posted.body);
+    assert!(chat.drain_commands().await.is_empty());
+    let input = owner.send(
+        Method::POST, &format!("/api/v1/conversations/{}/inputs", chat.conversation),
+        Some("next-input"), Some(serde_json::json!({"content":[{"type":"text","text":"Synthetic next turn"}],"device_id":"phone"})),
+    ).await;
+    assert_eq!(
+        input.status.as_u16(),
+        201,
+        "same chat after full insertion: {:?}",
+        input.body
+    );
+    assert_eq!(
+        chat.accounting(id).await,
+        ("free".into(), "cancelled".into(), None)
+    );
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn owner_compact_http_conflicting_journal_evidence_keeps_reservation_at_refusal() {
+    use canterlot_hub::fault_injection::Point;
+
+    let mut chat = Chat::create(testkit::db().await, "opencode", false, true).await;
+    let owner = chat
+        .client(ReleaseGates::tests_with_go_native_execution())
+        .as_owner();
+    let faults = &chat.worker.f.hub.faults;
+    let dequeue = faults.pause_next(Point::BeforeCommandSend);
+    let refused = faults.pause_next(Point::AfterNativeCompactRefusal);
+    let posted = chat.compact(&owner, "compact").await;
+    assert_eq!(posted.status.as_u16(), 200, "{:?}", posted.body);
+    let id = requested(&posted);
+    let resume = timeout(WAIT, dequeue).await.unwrap().unwrap();
+    // Сохранившееся свидетельство нельзя переопределять по отсутствию
+    // выдачи в текущем обработчике.
+    sqlx::query(
+        "insert into go_native_screened_records(command_id,journal_id,seq,class,outcome)
+         values($1,$2,4,'status','disputed')",
+    )
+    .bind(id)
+    .bind(chat.sj)
+    .execute(&chat.worker.f.pool)
+    .await
+    .unwrap();
+    Change::Depleted.apply(&mut chat).await;
+    resume.send(()).unwrap();
+    assert!(chat.drain_commands().await.is_empty());
+    timeout(WAIT, refused)
+        .await
+        .unwrap()
+        .unwrap()
+        .send(())
+        .unwrap();
     assert_eq!(
         chat.accounting(id).await,
         ("paid".into(), "assigned".into(), None)
     );
+    assert_eq!(chat.compact(&owner, "compact").await.body, posted.body);
 }
 
 macro_rules! boundaries {
@@ -550,6 +777,12 @@ async fn owner_compact_http_unknown_delivery_keeps_charge_and_blocks_model_work(
         )
         .await;
     assert_eq!(history.status.as_u16(), 200, "{:?}", history.body);
+    chat.purge(&owner).await;
+    let archived = workload(&chat.worker.f).await;
+    assert_eq!(
+        (archived.active_paid, archived.awaiting_reflection_paid),
+        (1, 0)
+    );
 }
 
 #[tokio::test]

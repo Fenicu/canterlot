@@ -7,6 +7,7 @@ use super::{
     auth::{self, AuthenticatedMachine},
     checked,
 };
+use crate::go_native_approval::compact::{self as native_compact, DequeueDecision};
 
 mod native_outcome;
 
@@ -1509,18 +1510,36 @@ impl WorkerControl for HubGrpc {
                         {
                             if let crate::session::CommandFrameKind::NativeCompact(handoff) = _kind {
                                 let scope = handoff.scope();
-                                if state.go_native_execution
-                                    && scope.owner == owner_id && scope.machine == machine_id
-                                    && scope.connection == connection_id && scope.incarnation == lease.key
-                                    && scope.restore == state.installation.restore_generation
-                                    && crate::go_native_approval::compact::authorize_dequeue(
-                                        &state.pool, &state.registry, *handoff, compact, &state.limits,
-                                    ).await
-                                    && !state.shutdown.is_cancelled() && lease.is_current()
+                                if !state.go_native_execution || scope.owner != owner_id
+                                    || scope.machine != machine_id || scope.connection != connection_id
+                                    || scope.incarnation != lease.key
+                                    || scope.restore != state.installation.restore_generation
                                 {
+                                    continue;
+                                }
+                                let decision = native_compact::authorize_dequeue(
+                                    &state.pool, &state.registry, &handoff, compact, &state.limits,
+                                ).await;
+                                let current = !state.shutdown.is_cancelled() && lease.is_current();
+                                if current && decision == DequeueDecision::Authorized {
                                     #[cfg(feature = "fault-injection")]
                                     state.faults.command(compact.clone(), connection_id);
                                     yield checked(command)?;
+                                } else {
+                                    let refused = current && decision == DequeueDecision::Refused;
+                                    if refused || cfg!(feature = "fault-injection") {
+                                        let pool = state.pool.clone();
+                                        let compact = compact.clone();
+                                        #[cfg(feature = "fault-injection")]
+                                        let faults = state.faults.clone();
+                                        tokio::spawn(async move {
+                                            if refused {
+                                                native_compact::settle_refusal(&pool, *handoff, &compact).await;
+                                            }
+                                            #[cfg(feature = "fault-injection")]
+                                            faults.pause(crate::fault_injection::Point::AfterNativeCompactRefusal).await;
+                                        });
+                                    }
                                 }
                             }
                             continue;

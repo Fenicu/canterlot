@@ -52,6 +52,15 @@ impl Queue {
         deadline: tokio::time::Instant,
         kind: CommandFrameKind,
     ) -> Result<Option<Waker>, NativeCommandEnqueueError> {
+        Self::enqueue_with(entry, frame, deadline, || kind)
+    }
+
+    pub(super) fn enqueue_with(
+        entry: &SessionEntry,
+        frame: ControlDown,
+        deadline: tokio::time::Instant,
+        kind: impl FnOnce() -> CommandFrameKind,
+    ) -> Result<Option<Waker>, NativeCommandEnqueueError> {
         use NativeCommandEnqueueError::{Closed, Full};
         let queue = entry.queue.upgrade().ok_or(Closed)?;
         let mut queue = queue.lock().expect("control queue lock");
@@ -71,7 +80,7 @@ impl Queue {
             ahead,
             _permit: permit,
             frame,
-            kind,
+            kind: kind(),
         });
         Ok(queue.waiter.take())
     }

@@ -31,34 +31,39 @@ impl Registry {
     pub(crate) fn enqueue_native_compact(
         &self,
         handoff: Handoff,
-        command: Command,
-    ) -> Result<(), NativeCommandEnqueueError> {
+        command: &Command,
+    ) -> Result<(), (NativeCommandEnqueueError, Box<Handoff>)> {
         use NativeCommandEnqueueError::{InvalidFrame, StaleScope};
 
-        if !matches!(&command.kind, Some(command::Kind::GoNativeCompact(_)))
-            || !go_native_execution::valid_command(&command)
-        {
-            return Err(InvalidFrame);
-        }
-        let frame = ControlDown {
-            msg: Some(control_down::Msg::Command(command)),
-        };
-        if frame.encoded_len() > MAX_MESSAGE_BYTES {
-            return Err(InvalidFrame);
-        }
         let scope = handoff.scope();
-        let mut entries = self.entries.lock().expect("session registry lock");
-        let entry = entries.get_mut(&scope.machine).ok_or(StaleScope)?;
-        if self.current_native_compact_data(entry, scope) != Some(handoff.data_key()) {
-            return Err(StaleScope);
-        }
-        let waiter = native_queue::Queue::enqueue(
-            entry,
-            frame,
-            tokio::time::Instant::now() + Duration::from_secs(1),
-            CommandFrameKind::NativeCompact(Box::new(handoff)),
-        )?;
-        drop(entries);
+        let data_key = handoff.data_key();
+        let mut handoff = Some(Box::new(handoff));
+        let result = (|| {
+            if !matches!(&command.kind, Some(command::Kind::GoNativeCompact(_)))
+                || !go_native_execution::valid_command(command)
+            {
+                return Err(InvalidFrame);
+            }
+            let frame = ControlDown {
+                msg: Some(control_down::Msg::Command(command.clone())),
+            };
+            if frame.encoded_len() > MAX_MESSAGE_BYTES {
+                return Err(InvalidFrame);
+            }
+            let mut entries = self.entries.lock().expect("session registry lock");
+            let entry = entries.get_mut(&scope.machine).ok_or(StaleScope)?;
+            if self.current_native_compact_data(entry, scope) != Some(data_key) {
+                return Err(StaleScope);
+            }
+            // Очередь забирает билет только после получения места.
+            native_queue::Queue::enqueue_with(
+                entry,
+                frame,
+                tokio::time::Instant::now() + Duration::from_secs(1),
+                || CommandFrameKind::NativeCompact(handoff.take().expect("Compact ticket")),
+            )
+        })();
+        let waiter = result.map_err(|error| (error, handoff.expect("unqueued Compact ticket")))?;
         if let Some(waiter) = waiter {
             waiter.wake();
         }
