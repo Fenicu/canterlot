@@ -736,3 +736,6 @@ async fn lost_version_after_send_refuses_a_buffered_reply() {
     assert_after_issue_charge(&n, &draft).await;
     shutdown(n).await;
 }
+
+#[path = "observation/first_turn.rs"]
+mod first_turn;

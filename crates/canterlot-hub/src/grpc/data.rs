@@ -85,6 +85,8 @@ impl WorkerData for HubGrpc {
                     return Ok(None);
                 };
                 let accepted = state.accepted(machine_id, &hello, control.capabilities).await?;
+                #[cfg(feature = "testkit")]
+                let proof = crate::session::Registry::proof_hello(&hello, &accepted);
                 let reply = HelloReply { result: Some(hello_reply::Result::Accepted(accepted)) };
                 let reply = checked(DataDown { msg: Some(data_down::Msg::HelloReply(reply)) })?;
                 let mut db = state.pool.acquire().await.map_err(|_| Status::internal("database"))?;
@@ -95,7 +97,11 @@ impl WorkerData for HubGrpc {
                     state.registry.revoke_control_serialized(machine_id, connection_id, control.key).await;
                     return Err(Status::unauthenticated("credential_revoked"));
                 }
-                Ok(state.registry.attach_data_to_control(machine_id, control.key, hello.machine_time_ms)
+                Ok(state.registry.attach_data_stream(
+                    machine_id, control.key, hello.machine_time_ms,
+                    #[cfg(feature = "testkit")]
+                    proof,
+                )
                     .map(|lease| (lease, control.key, reply)))
             }.await.map_err(|error| session_log.error(error))?;
             let Some((lease, control_key, reply)) = attachment else {

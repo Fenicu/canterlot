@@ -61,14 +61,14 @@ impl Negotiation<'_> {
 /// Доверенные данные исходной выдачи. Воркер и хаб могут построить точный
 /// конверт IPC из сохранённой команды без чтения файлов.
 #[derive(Clone, Copy)]
-pub struct Original<'a> {
+pub struct Original<'a, S = &'a JournalCursor> {
     pub negotiation: Negotiation<'a>,
     pub ready: &'a GoNativeInputReadinessReply,
     pub issuance_id: &'a str,
     pub effective: &'a GoNativeExecutionBinding,
     pub delivery: &'a ipc::GoNativeInputDelivery,
     pub cj: &'a JournalCursor,
-    pub sj: &'a JournalCursor,
+    pub sj: S,
 }
 
 /// Локальный эталон. Не содержит команду, не регистрирует запрос и не
@@ -76,7 +76,7 @@ pub struct Original<'a> {
 pub struct Observation {
     key: GoNativeInputObservation,
     cj: JournalCursor,
-    ready_seq: u64,
+    sj_minimum: u64,
     command: [u8; 32],
     binding: [u8; 32],
     delivery: [u8; 32],
@@ -224,6 +224,28 @@ impl Observation {
         current: Negotiation<'_>,
         observation_id: &str,
     ) -> Option<Self> {
+        let sj = original.sj;
+        if !valid_cursor(sj) || sj.last_seq == 0 {
+            return None;
+        }
+        Self::build(
+            release,
+            original,
+            current,
+            observation_id,
+            &sj.journal_id,
+            sj.last_seq,
+        )
+    }
+
+    fn build<S>(
+        release: ReleaseGates,
+        original: Original<'_, S>,
+        current: Negotiation<'_>,
+        observation_id: &str,
+        sj_id: &str,
+        sj_minimum: u64,
+    ) -> Option<Self> {
         let Original {
             negotiation,
             ready,
@@ -231,23 +253,21 @@ impl Observation {
             effective,
             delivery,
             cj,
-            sj,
+            sj: _,
         } = original;
-        let key = key(ready, &sj.journal_id, observation_id)?;
+        let key = key(ready, sj_id, observation_id)?;
         let probe = key.correlation.as_ref()?;
         if !negotiation.supported(release)
             || !current.supported(release)
             || issuance_id != ready.offer_id
             || !valid_cursor(cj)
-            || !valid_cursor(sj)
-            || sj.last_seq == 0
             || [
                 observation_id,
                 issuance_id,
                 &probe.request_id,
                 &probe.command_id,
                 &probe.execution_id,
-                &sj.journal_id,
+                sj_id,
             ]
             .contains(&cj.journal_id.as_str())
         {
@@ -257,7 +277,7 @@ impl Observation {
         Some(Self {
             key,
             cj: cj.clone(),
-            ready_seq: sj.last_seq,
+            sj_minimum,
             command: digest(command),
             binding: digest(effective),
             delivery: digest(frame),
@@ -286,11 +306,11 @@ impl Observation {
         }
         match (status, sj.through_seq, sj.frame_observed, sj.intent_seq) {
             (Disposition::Prevented, Some(seq), Some(_), None) => {
-                self.ready_seq <= seq && i64::try_from(seq).is_ok()
+                self.sj_minimum <= seq && i64::try_from(seq).is_ok()
             }
             // Историческое намерение не утверждает непрерывность журнала.
             (Disposition::Intent, None, Some(true), Some(seq)) => {
-                self.ready_seq < seq && i64::try_from(seq).is_ok()
+                self.sj_minimum < seq && i64::try_from(seq).is_ok()
             }
             _ => false,
         }
@@ -345,3 +365,6 @@ impl Observation {
         valid.then_some(status)
     }
 }
+
+#[cfg(feature = "test-seams")]
+pub mod hub;

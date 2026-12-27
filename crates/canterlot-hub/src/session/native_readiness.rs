@@ -42,11 +42,59 @@ pub struct ReadinessTarget {
 use canterlot_proto::go_native_input_reconcile::CAPABILITY_GO_NATIVE_INPUT_RECONCILE_V1 as PROOF;
 
 #[cfg(feature = "testkit")]
-pub(super) struct ProofControl {
+use canterlot_proto::worker::v1::{Accepted, JournalCursor};
+
+#[cfg(feature = "testkit")]
+pub(crate) struct ProofHello {
     cj: String,
-    cursors: Vec<canterlot_proto::worker::v1::JournalCursor>,
+    boot: String,
+    cj_open: Option<u64>,
+    cursors: HashMap<String, JournalCursor>,
+}
+
+#[cfg(feature = "testkit")]
+pub(super) struct ProofControl {
+    hello: Option<ProofHello>,
+    data_key: Option<Uuid>,
     offered: Vec<String>,
     accepted: Vec<String>,
+}
+
+#[cfg(feature = "testkit")]
+impl ProofControl {
+    // Только первая пара потоков. Замена Data сбрасывает билеты и не может
+    // дополнить исходное свидетельство даже до следующей пробы.
+    pub(super) fn pair_data(&mut self, key: Uuid, data: Option<ProofHello>) {
+        let Some(mut control) = self.hello.take() else {
+            return;
+        };
+        let Some(data) = data else { return };
+        if data.cj != control.cj || data.boot != control.boot {
+            return;
+        }
+        for (id, cursor) in data.cursors {
+            if let Some(old) = control.cursors.get(&id)
+                && (cursor.last_seq < old.last_seq
+                    || cursor.acked_seq_known_to_worker < old.acked_seq_known_to_worker
+                    || cursor.first_stored_seq < old.first_stored_seq)
+            {
+                return;
+            }
+            control.cursors.insert(id, cursor);
+        }
+        // Начальная проверка целого хвоста CJ может предшествовать
+        // восстановлению. Она не заменяет курсор даже при совпадении номера.
+        if let Some(open) = control.cj_open
+            && control
+                .cursors
+                .get(&control.cj)
+                .is_none_or(|c| c.last_seq < open)
+        {
+            return;
+        }
+        self.hello = Some(control);
+        self.data_key = Some(key);
+    }
 }
 
 impl Registry {
@@ -59,12 +107,55 @@ impl Registry {
     }
 
     #[cfg(feature = "testkit")]
-    pub(crate) fn remember_proof_control(&self, lease: &ControlLease, hello: &Hello) {
+    pub(crate) fn proof_hello(hello: &Hello, accepted: &Accepted) -> Option<ProofHello> {
+        use canterlot_proto::go_native_input_reconcile::hub::hello_consistent;
+        if !accepted.capabilities.iter().any(|s| s == PROOF) {
+            return None;
+        }
+        let committed: HashMap<_, _> = accepted
+            .committed
+            .iter()
+            .map(|c| (c.journal_id.as_str(), c.committed_seq))
+            .collect();
+        let mut cursors = HashMap::new();
+        for cursor in &hello.cursors {
+            let seq = *committed.get(cursor.journal_id.as_str())?;
+            if !hello_consistent(cursor, seq)
+                || cursors
+                    .insert(cursor.journal_id.clone(), cursor.clone())
+                    .is_some()
+            {
+                return None;
+            }
+        }
+        let cj_open = match hello.truncated.as_slice() {
+            [] => None,
+            [cut] if hello.data_incarnation.is_none() && cut.journal_id == hello.cj_journal_id => {
+                Some(cut.last_intact_seq)
+            }
+            _ => return None,
+        };
+        Some(ProofHello {
+            cj_open,
+            cj: hello.cj_journal_id.clone(),
+            boot: hello.boot_id.clone(),
+            cursors,
+        })
+    }
+
+    #[cfg(feature = "testkit")]
+    pub(crate) fn remember_proof_control(
+        &self,
+        lease: &ControlLease,
+        hello: &Hello,
+        accepted: &Accepted,
+    ) {
+        let snapshot = Self::proof_hello(hello, accepted);
         self.with_current_control(lease, |entry| {
             if entry.capabilities.iter().any(|s| s == PROOF) {
                 entry.proof_control = Some(ProofControl {
-                    cj: hello.cj_journal_id.clone(),
-                    cursors: hello.cursors.clone(),
+                    hello: snapshot,
+                    data_key: None,
                     offered: hello.optional_capabilities.clone(),
                     accepted: entry.capabilities.clone(),
                 });

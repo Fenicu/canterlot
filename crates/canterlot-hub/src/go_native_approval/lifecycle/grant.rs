@@ -20,6 +20,8 @@ use tokio::time::Instant;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, sqlx::FromRow)]
 pub(crate) struct Launch {
     pub(crate) start: Uuid,
+    issuance_id: Uuid,
+    pub(crate) same_control: bool,
     pub(crate) cj: Uuid,
     pub(crate) stored: i64,
     pub(crate) sj: Uuid,
@@ -29,15 +31,24 @@ pub(crate) struct Launch {
 async fn launch_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     start: Uuid,
+    scope: NativeCommandScope,
 ) -> Result<Option<Launch>, sqlx::Error> {
+    // Вызывается после established_in_tx под замком очереди. Для нового
+    // журнала важна также связь намерения Start с исходным Control.
     sqlx::query_as(
         "select c.command_id as start,c.journal_id as cj,c.seq as stored,
-                s.journal_id as sj,s.seq as running
+                s.journal_id as sj,s.seq as running,i.issuance_id,
+                (i.connection_id=$2 and i.control_incarnation=$3
+                 and i.report_generation::text=$4) as same_control
            from go_native_journal_facts c join go_native_journal_facts s using(command_id)
+           join go_native_transfer_intents i using(command_id)
           where c.command_id=$1 and c.fact='stored' and s.fact='running'
             and c.journal_id<>s.journal_id and c.seq>0 and s.seq>0",
     )
     .bind(start)
+    .bind(scope.connection)
+    .bind(scope.incarnation)
+    .bind(scope.report_generation.to_string())
     .fetch_optional(&mut **tx)
     .await
 }
@@ -658,7 +669,7 @@ pub(crate) async fn load_persisted_input_probe_binding_in_tx(
         return Ok(None);
     };
     if registry.proof_negotiated(scope) {
-        binding.launch = launch_in_tx(tx, decision.start).await?;
+        binding.launch = launch_in_tx(tx, decision.start, scope).await?;
     }
     if !verify_grant_identity_in_tx(tx, control, key, &binding, None, scope, Some("queued")).await?
     {
@@ -781,7 +792,7 @@ pub(crate) async fn observation_in_tx(
     let Some(launch) = binding.launch else {
         return Ok(None);
     };
-    if launch_in_tx(tx, decision.start).await? != Some(launch) {
+    if launch_in_tx(tx, decision.start, scope).await? != Some(launch) {
         return Ok(None);
     }
     // Допустима только точная квитанция хранения этого ввода в исходном CJ.

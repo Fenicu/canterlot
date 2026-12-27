@@ -3795,11 +3795,28 @@ impl Registry {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn attach_data_to_control(
         &self,
         machine_id: Uuid,
         control_key: Uuid,
         machine_time_ms: u64,
+    ) -> Option<DataLease> {
+        self.attach_data_stream(
+            machine_id,
+            control_key,
+            machine_time_ms,
+            #[cfg(feature = "testkit")]
+            None,
+        )
+    }
+
+    pub(crate) fn attach_data_stream(
+        &self,
+        machine_id: Uuid,
+        control_key: Uuid,
+        machine_time_ms: u64,
+        #[cfg(feature = "testkit")] proof: Option<native_readiness::ProofHello>,
     ) -> Option<DataLease> {
         let mut entries = self.entries.lock().expect("session registry lock");
         let entry = entries.get_mut(&machine_id)?;
@@ -3807,7 +3824,14 @@ impl Registry {
             return None;
         }
         Self::record_clock(entry, machine_time_ms, Utc::now());
-        Some(self.install_data(entry))
+        #[cfg(feature = "testkit")]
+        let first = !entry.data_was_attached;
+        let lease = self.install_data(entry);
+        #[cfg(feature = "testkit")]
+        if first && let Some(control) = entry.proof_control.as_mut() {
+            control.pair_data(lease.key, proof);
+        }
+        Some(lease)
     }
 
     fn can_attach_data(&self, entry: &SessionEntry) -> bool {

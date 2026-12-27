@@ -3,7 +3,10 @@
 
 use super::*;
 use canterlot_proto::{
-    go_native_input_reconcile::{Negotiation, Observation, Original},
+    go_native_input_reconcile::{
+        Negotiation, Original,
+        hub::{HubObservation, JournalMinimum},
+    },
     worker::{
         ipc,
         v1::{
@@ -35,8 +38,10 @@ pub struct ProvisionalInputObservation {
     pub operation: Uuid,
     pub conversation: Uuid,
     pub input: Uuid,
-    pub cj_lower_bound: JournalCursor,
-    pub sj_lower_bound: JournalCursor,
+    pub cj_hello: JournalCursor,
+    pub sj_hello: Option<JournalCursor>,
+    pub cj_lower_bound: JournalMinimum,
+    pub sj_lower_bound: JournalMinimum,
 }
 
 /// Создаётся только из результата подтверждённой выдачи A. Не даёт права
@@ -62,22 +67,12 @@ struct Plan {
     binding: NativeInputGrantBinding,
     probe: GrantProbe,
     request: Request,
-    validator: Observation,
-    cj: JournalCursor,
-    sj: JournalCursor,
+    validator: HubObservation,
+    cj_hello: JournalCursor,
+    sj_hello: Option<JournalCursor>,
+    cj: JournalMinimum,
+    sj: JournalMinimum,
     deadline: Instant,
-}
-
-impl ProofControl {
-    fn cursor(&self, journal: Uuid, minimum: i64) -> Option<JournalCursor> {
-        let mut matches = self
-            .cursors
-            .iter()
-            .filter(|c| c.journal_id.parse::<Uuid>().ok() == Some(journal));
-        let cursor = matches.next()?;
-        (matches.next().is_none() && cursor.last_seq >= u64::try_from(minimum).ok()?)
-            .then(|| cursor.clone())
-    }
 }
 
 impl Plan {
@@ -89,11 +84,23 @@ impl Plan {
     ) -> Option<Self> {
         let binding = slot.persisted.as_ref()?;
         let launch = binding.launch?;
-        if control.cj != launch.cj.to_string() {
+        let hello = control.hello.as_ref()?;
+        if control.data_key != Some(slot.data_key) || hello.cj != launch.cj.to_string() {
             return None;
         }
-        let cj = control.cursor(launch.cj, launch.stored)?;
-        let sj = control.cursor(launch.sj, launch.running)?;
+        let cj_hello = hello.cursors.get(&hello.cj)?;
+        let sj_id = launch.sj.to_string();
+        let sj_hello = hello.cursors.get(&sj_id);
+        let cj = JournalMinimum::from_launch(hello.cj.clone(), launch.stored, Some(cj_hello))?;
+        let sj = JournalMinimum::from_launch(sj_id, launch.running, sj_hello)?;
+        // Исторический запуск с другого Control допустим только при полном
+        // покрытии обоих фактов исходными удалёнными снимками.
+        if !launch.same_control
+            && (cj_hello.last_seq < cj.last_seq
+                || sj_hello.is_none_or(|c| c.last_seq < sj.last_seq))
+        {
+            return None;
+        }
         let ready = slot.proof_ready.as_ref()?;
         if ready.go_native_input_reconcile_v1 != Some(true)
             || ready.correlation.as_ref() != Some(&slot.wire)
@@ -133,7 +140,7 @@ impl Plan {
             }),
         };
         let observation_id = Uuid::now_v7().to_string();
-        let validator = Observation::new(
+        let validator = HubObservation::new(
             slot.release,
             Original {
                 negotiation,
@@ -141,9 +148,10 @@ impl Plan {
                 issuance_id: &delivery.offer_id,
                 effective: &effective,
                 delivery: &delivery,
-                cj: &cj,
+                cj: cj_hello,
                 sj: &sj,
             },
+            &cj,
             negotiation,
             &observation_id,
         )?;
@@ -161,6 +169,8 @@ impl Plan {
             probe,
             request,
             validator,
+            cj_hello: cj_hello.clone(),
+            sj_hello: sj_hello.cloned(),
             cj,
             sj,
             deadline: deadline.min(slot.deadline),
@@ -380,6 +390,8 @@ impl PendingInputObservation {
             operation: binding.operation,
             conversation: binding.conversation,
             input: binding.input_id,
+            cj_hello: plan.cj_hello.clone(),
+            sj_hello: plan.sj_hello.clone(),
             cj_lower_bound: plan.cj.clone(),
             sj_lower_bound: plan.sj.clone(),
         })
