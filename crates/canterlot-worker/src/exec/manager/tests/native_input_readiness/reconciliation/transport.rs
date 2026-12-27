@@ -64,7 +64,13 @@ async fn probe(f: &mut Fixture, flag: Option<bool>) -> Option<GoNativeInputDeliv
     let (tx, mut rx) = mpsc::channel(1);
     let correlation = f.correlation();
     f.control
-        .try_reconcilable_probe(correlation.clone(), &tx, &capabilities(), &capabilities())
+        .try_reconcilable_probe(
+            correlation.clone(),
+            &tx,
+            &capabilities(),
+            &capabilities(),
+            NativeHubLink::input_deadline(),
+        )
         .await;
     let native_probe::Ingress::Probe(request) = f.ingress().await else {
         panic!("probe not admitted");
@@ -186,8 +192,14 @@ async fn ready() -> (Fixture, GoNativeInputDelivery, Request) {
 }
 
 async fn observe(link: &NativeHubLink, req: &Request) -> Option<Reply> {
-    link.observe_native_input(req, &capabilities(), &capabilities())
-        .await
+    link.observe_native_input(
+        req,
+        &capabilities(),
+        &capabilities(),
+        link.issued_input(req)?,
+        NativeHubLink::input_deadline(),
+    )
+    .await
 }
 
 async fn run_actor<T>(actor: &mut Actor, task: impl std::future::Future<Output = T>) -> T {
@@ -615,13 +627,25 @@ async fn g2_597_missing_negotiation_and_old_peers_cannot_upgrade() {
     let caps = capabilities();
     assert!(
         f.control
-            .observe_native_input(&req, &caps, &caps[..2])
+            .observe_native_input(
+                &req,
+                &caps,
+                &caps[..2],
+                f.control.issued_input(&req).unwrap(),
+                NativeHubLink::input_deadline()
+            )
             .await
             .is_none()
     );
     assert!(
         f.control
-            .observe_native_input(&req, &caps[..2], &caps)
+            .observe_native_input(
+                &req,
+                &caps[..2],
+                &caps,
+                f.control.issued_input(&req).unwrap(),
+                NativeHubLink::input_deadline()
+            )
             .await
             .is_none()
     );

@@ -69,7 +69,7 @@ pub(crate) enum Msg {
     #[cfg(feature = "test-seams")]
     InputBarrier {
         epoch: u64,
-        permit: tokio::sync::OwnedSemaphorePermit,
+        permit: Arc<tokio::sync::OwnedSemaphorePermit>,
         reply: tokio::sync::oneshot::Sender<()>,
     },
     Command(Command),

@@ -3,11 +3,10 @@
 
 use super::*;
 use crate::exec::NativeHubLink;
+use canterlot_proto::go_declarations::canonical_uuid;
 use canterlot_proto::go_native_input_readiness::valid_probe;
 pub(super) use canterlot_proto::go_native_input_reconcile::CAPABILITY_GO_NATIVE_INPUT_RECONCILE_V1 as CAP;
-use tokio::time::timeout_at;
 
-const LIMIT: Duration = Duration::from_secs(2);
 const MAX_REQUESTS: usize = 256;
 type Work<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
@@ -30,7 +29,8 @@ pub(super) struct Lane<'a> {
     accepted: &'a [String],
     enabled: bool,
     seen: HashSet<Uuid>,
-    queued: Option<(Instant, GoNativeInputReconcileRequest)>,
+    offers: HashSet<Uuid>,
+    queued: Option<(Instant, Work<'a>)>,
     observing: Option<Work<'a>>,
     probing: Option<Work<'a>>,
     #[cfg(test)]
@@ -57,6 +57,7 @@ impl<'a> Lane<'a> {
             #[cfg(test)]
             events: None,
             seen: HashSet::new(),
+            offers: HashSet::new(),
             queued: None,
             observing: None,
             probing: None,
@@ -72,12 +73,13 @@ impl<'a> Lane<'a> {
                 self.tx,
                 self.offered,
                 self.accepted,
+                NativeHubLink::input_deadline(),
             )));
         }
     }
 
     pub(super) fn submit(&mut self, request: GoNativeInputReconcileRequest) {
-        let deadline = Instant::now() + LIMIT;
+        let deadline = NativeHubLink::input_deadline();
         if !self.enabled
             || !self.link.original_data_live()
             || self.seen.len() >= MAX_REQUESTS
@@ -88,22 +90,57 @@ impl<'a> Lane<'a> {
         let Some(key) = &request.observation else {
             return;
         };
-        let Ok(nonce) = Uuid::parse_str(&key.observation_id) else {
+        let Some(probe) = key.correlation.as_ref().filter(|probe| valid_probe(probe)) else {
             return;
         };
-        if nonce.is_nil()
-            || nonce.to_string() != key.observation_id
-            || !key.correlation.as_ref().is_some_and(valid_probe)
-            || key.offer_id.len() != 36
-            || key.sj_journal_id.len() != 36
-            || !self.seen.insert(nonce)
-            || self.queued.is_some()
-            || self.observing.is_some()
-            || !self.link.issued_input(&request)
+        if !canonical_uuid(&key.observation_id)
+            || !canonical_uuid(&key.offer_id)
+            || !canonical_uuid(&key.sj_journal_id)
+            || [
+                key.offer_id.as_str(),
+                key.sj_journal_id.as_str(),
+                probe.request_id.as_str(),
+                probe.command_id.as_str(),
+                probe.execution_id.as_str(),
+            ]
+            .contains(&key.observation_id.as_str())
         {
             return;
         }
-        self.queued = Some((deadline, request));
+        let nonce = Uuid::parse_str(&key.observation_id).expect("canonical nonce");
+        let offer = Uuid::parse_str(&key.offer_id).expect("canonical offer");
+        if !self.seen.insert(nonce)
+            || self.queued.is_some()
+            || self.observing.is_some()
+            || self.offers.contains(&offer)
+        {
+            return;
+        }
+        // Фиксируем исходное предложение до ожидания очереди. Замена
+        // маршрута не подменит его даже при совпадении всех UUID.
+        let Some(source) = self.link.issued_input(&request) else {
+            return;
+        };
+        self.offers.insert(offer);
+        let (link, tx, offered, accepted) = (self.link, self.tx, self.offered, self.accepted);
+        self.queued = Some((
+            deadline,
+            Box::pin(async move {
+                if let Some(reply) = link
+                    .observe_native_input(&request, offered, accepted, source, deadline)
+                    .await
+                    && Instant::now() < deadline
+                    && link.original_data_live()
+                    && link.dispatch.as_ref().is_some_and(|d| d.is_live())
+                    && let Ok(permit) = tx.try_reserve()
+                    && tx.capacity() > 0
+                {
+                    permit.send(ControlUp {
+                        msg: Some(control_up::Msg::GoNativeInputReconcileReply(reply)),
+                    });
+                }
+            }),
+        ));
     }
 
     // Более поздняя команда не ждёт замера. Даже если отзыв успел
@@ -122,32 +159,18 @@ impl<'a> Lane<'a> {
         if !drained {
             return;
         }
-        let Some((deadline, request)) = self.queued.take() else {
-            return;
-        };
-        if Instant::now() >= deadline {
-            return;
+        if let Some((_, work)) = self.queued.take() {
+            self.observing = Some(work);
         }
-        let (link, tx, offered, accepted) = (self.link, self.tx, self.offered, self.accepted);
-        self.observing = Some(Box::pin(async move {
-            let observe = async {
-                if !link.input_barrier(&request).await || Instant::now() >= deadline {
-                    return None;
-                }
-                link.observe_native_input(&request, offered, accepted).await
-            };
-            if let Ok(Some(reply)) = timeout_at(deadline, observe).await
-                && Instant::now() < deadline
-                && link.original_data_live()
-                && link.dispatch.as_ref().is_some_and(|d| d.is_live())
-                && let Ok(permit) = tx.try_reserve()
-                && tx.capacity() > 0
-            {
-                permit.send(ControlUp {
-                    msg: Some(control_up::Msg::GoNativeInputReconcileReply(reply)),
-                });
-            }
-        }));
+    }
+
+    fn finish(&mut self) {
+        self.queued = None;
+        self.observing = None;
+        #[cfg(test)]
+        if let Some(events) = &self.events {
+            let _ = events.try_send(Event::Finished);
+        }
     }
 
     #[cfg(test)]
@@ -165,14 +188,8 @@ impl<'a> Lane<'a> {
     pub(super) async fn progress(&mut self) {
         tokio::select! {
             () = async { self.probing.as_mut().unwrap().await }, if self.probing.is_some() => self.probing = None,
-            () = async { self.observing.as_mut().unwrap().await }, if self.observing.is_some() => {
-                self.observing = None;
-                #[cfg(test)]
-                if let Some(events) = &self.events {
-                    let _ = events.try_send(Event::Finished);
-                }
-            },
-            () = async { sleep_until(self.queued.as_ref().unwrap().0).await }, if self.queued.is_some() => self.queued = None,
+            () = async { self.observing.as_mut().unwrap().await }, if self.observing.is_some() => self.finish(),
+            () = async { sleep_until(self.queued.as_ref().unwrap().0).await }, if self.queued.is_some() => self.finish(),
         }
     }
 

@@ -11,12 +11,10 @@ impl Shared {
         #[cfg(feature = "test-seams")]
         if native
             && self.go_native_execution.load(Ordering::SeqCst)
-            && let Some(gates) = *self
-                .input_reconciliation
-                .lock()
-                .expect("reconciliation gate")
+            && self.native_test_gate.load(Ordering::SeqCst)
+            && self.input_reconciliation.load(Ordering::SeqCst)
         {
-            return gates;
+            return canterlot_proto::release::ReleaseGates::tests_with_go_native_execution();
         }
         let _ = native;
         canterlot_proto::release::ReleaseGates::RELEASE
@@ -489,6 +487,10 @@ impl Actor {
 
     pub(super) fn on_native_probe(&mut self, mut probe: Probe) {
         drop(probe.ingress.take());
+        #[cfg(feature = "test-seams")]
+        if probe.baseline.as_ref().is_some_and(|b| b.expired()) {
+            return;
+        }
         let Some(attachment) = self.native_probe.as_ref() else {
             return;
         };
@@ -598,13 +600,11 @@ impl Actor {
         let (reply, trace) = {
             let mut reply = reply;
             let mut trace = trace;
+            if !delivery_reply(&reply) && original.baseline.as_ref().is_some_and(|b| b.expired()) {
+                return;
+            }
             if reply.go_native_input_reconcile_v1 == Some(true)
-                && original.baseline.as_ref().is_some_and(|b| {
-                    tokio::time::Instant::now() < b.deadline
-                        && b.data
-                            .as_ref()
-                            .is_none_or(|data| matches!(data.has_changed(), Ok(false)))
-                })
+                && original.baseline.is_some()
                 && attachment.replies.socket.is_some()
                 && self
                     .shared
@@ -630,14 +630,19 @@ impl Actor {
         let ready = (reply.status == Status::ProbeReady as i32).then(|| reply.offer_id.clone());
         // При ответе Ready публикация и проверка предложения синхронизированы.
         let mut available = attachment.ready.lock().expect("offer lock");
-        if original
-            .reply_to
-            .try_send(ControlUp {
-                msg: Some(control_up::Msg::GoNativeInputReadinessReply(reply)),
-            })
-            .is_ok()
-            && let Some(id) = ready
+        let Ok(permit) = original.reply_to.try_reserve() else {
+            return;
+        };
+        #[cfg(feature = "test-seams")]
+        if original.baseline.as_ref().is_some_and(|b| b.data.is_some())
+            && original.reply_to.capacity() == 0
         {
+            return;
+        }
+        permit.send(ControlUp {
+            msg: Some(control_up::Msg::GoNativeInputReadinessReply(reply)),
+        });
+        if let Some(id) = ready {
             *available = Some(Ready {
                 dispatch: original.dispatch.for_input_offer(),
                 original,

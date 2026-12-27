@@ -368,3 +368,50 @@ async fn g2_600_interrupted_pending_offer_cannot_restart_with_fresh_nonce() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn g2_600_queue_expiry_does_not_buy_another_ipc_deadline() {
+    timeout(Duration::from_secs(10), async {
+        let mut pair = Pair::start(true).await;
+        let mut blocker = pair.manual(Frame::Stop);
+        blocker.execution_id = Uuid::new_v4().to_string();
+        pair.worker.send(Hub::Command(blocker.clone())).await;
+        pair.worker.stored(&blocker).await;
+        pair.worker.audit(&pair.request).await;
+        assert!(pair.worker.received(true).await.2);
+        pair.worker.finished().await;
+        pair.worker.heartbeat_without_proof().await;
+        assert!(!pair.verification.is_closed());
+        pair.worker.gate.notify_one();
+        let stop = pair.manual(Frame::Stop);
+        pair.worker.send(Hub::Command(stop.clone())).await;
+        pair.worker.stored(&stop).await;
+        pair.worker.gate.notify_one();
+        pair.step(Frame::Stop).await;
+        pair.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn g2_600_wrong_frames_exhaust_only_the_bounded_observation_budget() {
+    timeout(Duration::from_secs(10), async {
+        let mut pair = Pair::start(true).await;
+        let mut wrong = pair.request.clone();
+        wrong.command_sha256[0] ^= 1;
+        for _ in 0..256 {
+            wrong.observation.as_mut().unwrap().observation_id = Uuid::new_v4().to_string();
+            pair.worker.audit(&wrong).await;
+            pair.worker.received(false).await;
+        }
+        pair.worker.audit(&pair.request).await;
+        pair.worker.received(false).await;
+        pair.worker.heartbeat_without_proof().await;
+        assert!(!pair.verification.is_closed());
+        pair.later(Frame::Stop).await;
+        pair.close().await;
+    })
+    .await
+    .unwrap();
+}

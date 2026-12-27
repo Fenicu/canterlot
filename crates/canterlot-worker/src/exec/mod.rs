@@ -589,7 +589,9 @@ pub(crate) struct Shared {
     /// Нативная возможность согласована текущим соединением с хабом отдельно.
     pub hub_go_native_execution: AtomicBool,
     #[cfg(feature = "test-seams")]
-    input_reconciliation: Mutex<Option<canterlot_proto::release::ReleaseGates>>,
+    input_reconciliation: AtomicBool,
+    #[cfg(feature = "test-seams")]
+    native_test_gate: AtomicBool,
     native_dispatch: Mutex<Option<NativeDispatch>>,
     native_probe_routes: Mutex<HashMap<Uuid, manager::native_probe::ProbeRoute>>,
     #[cfg(test)]
@@ -1861,7 +1863,9 @@ impl ExecutionManager {
                 hub_go_native_execution: AtomicBool::new(false),
                 native_config: OnceCell::new(),
                 #[cfg(feature = "test-seams")]
-                input_reconciliation: Mutex::default(),
+                input_reconciliation: AtomicBool::new(false),
+                #[cfg(feature = "test-seams")]
+                native_test_gate: AtomicBool::new(false),
                 native_dispatch: Mutex::default(),
                 native_probe_routes: Mutex::default(),
                 #[cfg(test)]
@@ -1882,6 +1886,11 @@ impl ExecutionManager {
     /// режим новым сопровождениям через тестовое согласование.
     #[cfg(any(test, feature = "test-seams"))]
     pub fn set_release_gates(&self, gates: canterlot_proto::release::ReleaseGates) {
+        #[cfg(feature = "test-seams")]
+        self.shared.native_test_gate.store(
+            gates == canterlot_proto::release::ReleaseGates::tests_with_go_native_execution(),
+            Ordering::SeqCst,
+        );
         self.shared
             .go_execution
             .store(gates.go_execution(), Ordering::SeqCst);
@@ -1897,13 +1906,10 @@ impl ExecutionManager {
         &self,
         gates: canterlot_proto::release::ReleaseGates,
     ) {
-        *self
-            .shared
-            .input_reconciliation
-            .lock()
-            .expect("reconciliation gate") = (gates
-            == canterlot_proto::release::ReleaseGates::tests_with_go_native_execution())
-        .then_some(gates);
+        self.shared.input_reconciliation.store(
+            gates == canterlot_proto::release::ReleaseGates::tests_with_go_native_execution(),
+            Ordering::SeqCst,
+        );
     }
 
     #[cfg(feature = "test-seams")]
@@ -1978,6 +1984,11 @@ impl ExecutionManager {
         &self,
         release: canterlot_proto::release::ReleaseGates,
     ) -> Result<Option<crate::store::NativeGoAdmissionAuthorized>, ExecError> {
+        #[cfg(feature = "test-seams")]
+        self.shared.native_test_gate.store(
+            release == canterlot_proto::release::ReleaseGates::tests_with_go_native_execution(),
+            Ordering::SeqCst,
+        );
         if !release.go_native_execution() {
             return Ok(None);
         }
