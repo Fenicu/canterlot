@@ -70,7 +70,7 @@
     min-height: var(--target);
     overflow-wrap: anywhere;
   }
-  .named .head { justify-content: space-between; --icon: var(--icon-small); font-size: var(--fs-meta); }
+  .named .head { justify-content: space-between; --icon: var(--icon-small); font-size: var(--fs-body); }
   .caption { color: var(--secondary); }
   .restriction { grid-column: 1 / -1; color: var(--warning); }
   .named .name { overflow: visible; white-space: normal; overflow-wrap: anywhere; }

@@ -56,7 +56,7 @@ afterEach(async () => {
 
 describe('Go subscription cards', () => {
   it('opens the exact account and keeps typed readings separate from compatibility data', () => {
-    const onopen = cards(retainedPi(), { ...main, weekly: { used_permille: 990, observed_at: '2026-11-15T11:59:00Z' } });
+    const onopen = cards(retainedPi(), { ...main, weekly: { used_permille: 990, resets_at: null, observed_at: '2026-11-15T11:59:00Z' } });
     const buttons = target.querySelectorAll('button');
     expect(buttons).toHaveLength(2);
     expect(buttons[0]!.textContent).toContain('OpenCode');

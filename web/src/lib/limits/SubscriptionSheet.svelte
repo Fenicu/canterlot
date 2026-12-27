@@ -31,6 +31,9 @@
   } = $props();
 
   const only = $derived(single ? pairs[0] : undefined);
+  const subtitle = $derived(only?.subscription
+    ? only.subscription.harnesses.join(' · ')
+    : (only ? only.updated : updated) || 'данных пока нет');
   const refresher = new LimitsRefresh();
   // Неудавшийся опрос тоже завершает ожидание, но не меняет время последнего замера.
   const refreshAt = $derived(Math.max(updatedAt, only?.subscription?.failureAt ?? 0));
@@ -43,7 +46,7 @@
   }
 </script>
 
-<Sheet open title={only?.name ?? 'Лимиты'} subtitle={only?.subscription ? only.subscription.harnesses.join(' · ') : (only ? only.updated : updated) || 'данных пока нет'} routeKey="limits" {onclose}>
+<Sheet open title={only?.name ?? 'Лимиты'} {subtitle} routeKey="limits" {onclose}>
   {#snippet actions()}
     <span class="refresh" class:pending={refresher.pending}><IconButton icon="retry" label={refresher.pending ? 'Обновляю лимиты' : 'Обновить лимиты'} inert={refresher.pending} onclick={() => refresher.run(refreshAt)} /></span>
   {/snippet}
@@ -75,7 +78,7 @@
           {/if}
           {#if pair.reserve}<span class="mark reserve">резерв недели</span>{/if}
           {#if pair.estimated}<span class="mark">оценка</span>{/if}
-          {#if pair.stale}<span class="mark">устарело</span>{/if}
+          {#if pair.stale}<span class="mark">{pair.subscription ? 'Данные устарели' : 'устарело'}</span>{/if}
         </div>
       {/if}
       {#if pair.status}
@@ -106,7 +109,7 @@
       {/if}
       {#each pair.windows as window (window.id)}
         <div class="block" data-window={window.id} data-state={window.state} data-tone={window.tone}>
-          <div class="row"><span>{window.label}{#if window.meter.limited}<span class="limited" data-window-status="rate_limited">&#32;· ограничено</span>{/if}</span><b>{pair.subscription ? goRemaining(window.meter, pair.subscription) : value(window)}{pair.subscription && window.state === 'stale' ? ' · устарело' : ''}</b></div>
+          <div class="row"><span>{window.label}{#if window.meter.limited}<span class="limited" data-window-status="rate_limited">&#32;· ограничено</span>{/if}</span><b>{pair.subscription ? goRemaining(window.meter, pair.subscription) : value(window)}{pair.subscription && !pair.stale && window.state === 'stale' ? ' · устарело' : ''}</b></div>
           {#if window.state === 'live' || window.state === 'stale'}
             <span class="gauge"><Gauge value={window.meter.fill} tone={window.tone} quiet dim={window.state === 'stale'} label="{pair.name}, {window.label}" /></span>
           {/if}
@@ -147,6 +150,7 @@
   .warning a { display: inline-flex; align-items: center; min-height: var(--target); color: inherit; }
   .warning .detail { color: var(--secondary); font-size: var(--fs-sm); margin-top: var(--s2); }
   .pair + .pair { margin-top: var(--s10); }
+  :global(dialog):has(.pair) :global(h2), h3 { overflow-wrap: anywhere; }
   .head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s4); padding-bottom: var(--s4); }
   h3 { margin: var(--s0); font-size: var(--fs-body); font-weight: var(--weight-semibold); }
   .mark { color: var(--muted); font-size: var(--fs-sm); }

@@ -9,19 +9,8 @@ import type {
 import type { ConnectionManager } from "#lib/sync/connection.js";
 import type { HubEvent } from "#lib/sync/wire.js";
 import type { BookmarkChange } from "#lib/bookmarks/model.js";
-import { accountOf, limitKey, type LimitWindow, type ProviderLimits, type ProviderStatus, type WindowForecast } from "./limits";
+import { accountOf, limitKey, limitPairs, type LimitWindow, type ProviderLimits, type ProviderStatus, type WindowForecast } from "./limits";
 import { PlanModel, type PlanTask } from "./plan.svelte";
-
-/** При пересечении со старой строкой берём замер этой же пары целиком, без подстановки окон. */
-function limitPairs(rows: ProviderLimits[]): ProviderLimits[] {
-  const pairs = new Map<string, ProviderLimits>();
-  for (const row of rows) {
-    if (row.subscription && row.subscription.account !== accountOf(row)) continue;
-    const key = limitKey(row.provider, row.account);
-    if (!pairs.has(key) || row.subscription) pairs.set(key, row);
-  }
-  return [...pairs.values()];
-}
 
 /**
  * Прогноз из события `limits_changed`: поле, если хаб его прислал; иначе прежний прогноз,
