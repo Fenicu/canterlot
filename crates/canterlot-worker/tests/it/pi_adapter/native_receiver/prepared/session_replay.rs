@@ -1,10 +1,13 @@
 use super::*;
 use crate::{
     process_guard::ProcessGuard,
-    support::{Behavior, Observed, ProtocolHub},
+    support::{Behavior, Observed, ProtocolHub, TEST_DATA_INCARNATION},
 };
 use canterlot_proto::{
-    go_native_execution::{CAPABILITY_GO_NATIVE_EXECUTION_V1 as CAP, valid_command},
+    go_native_execution::{
+        CAPABILITY_DATA_INCARNATION_V1, CAPABILITY_GO_NATIVE_EXECUTION_V1 as CAP,
+        offers_data_incarnation, valid_command,
+    },
     release::ReleaseGates,
     worker::ipc::OwnershipPhase,
     worker::v1::{
@@ -18,7 +21,7 @@ use canterlot_worker::{
     lease::{ClientMessage, ServerMessage, decode, encode, socket_path},
     machine::go_native::acquire_profile_lease,
     session::{SessionState, Worker, WorkerError},
-    store::WorkerStore,
+    store::{ReceiptClass, WorkerStore},
 };
 use rustix::process::{Pid, PidfdFlags, pidfd_open};
 use tokio::{
@@ -72,6 +75,14 @@ impl RunningWorker {
     }
 
     async fn live(&mut self, hub: &mut ProtocolHub) -> String {
+        self.live_negotiated(hub, Some(TEST_DATA_INCARNATION)).await
+    }
+
+    async fn live_negotiated(
+        &mut self,
+        hub: &mut ProtocolHub,
+        incarnation: Option<&str>,
+    ) -> String {
         timeout(
             WAIT,
             self.state.wait_for(|state| *state == SessionState::Live),
@@ -80,17 +91,46 @@ impl RunningWorker {
         .unwrap()
         .unwrap();
         timeout(WAIT, async {
+            let mut control = None;
+            let mut data = None;
             loop {
-                if let Observed::Hello(hello, _) = event(hub).await
-                    && hello.stream_kind == StreamKind::Control as i32
-                {
-                    assert!(hello.optional_capabilities.iter().any(|cap| cap == CAP));
-                    return hello.connection_id;
+                if let Observed::Hello(hello, _) = event(hub).await {
+                    if hello.stream_kind == StreamKind::Control as i32 {
+                        assert!(
+                            offers_data_incarnation(&hello.optional_capabilities),
+                            "Control hello must offer native execution with data incarnation"
+                        );
+                        assert!(
+                            hello.data_incarnation.is_none(),
+                            "Control hello must not carry the Data incarnation proof"
+                        );
+                        assert!(control.is_none(), "duplicate Control hello");
+                        control = Some(hello);
+                    } else if hello.stream_kind == StreamKind::Data as i32 {
+                        assert!(
+                            offers_data_incarnation(&hello.optional_capabilities),
+                            "Data hello must offer native execution with data incarnation"
+                        );
+                        assert_eq!(
+                            hello.data_incarnation.as_deref(),
+                            incarnation,
+                            "Data hello incarnation proof must match the negotiated connection"
+                        );
+                        assert!(data.is_none(), "duplicate Data hello");
+                        data = Some(hello);
+                    } else {
+                        panic!("unexpected hello stream kind {}", hello.stream_kind);
+                    }
+                }
+                if let (Some(control), Some(data)) = (&control, &data) {
+                    assert_eq!(control.connection_id, data.connection_id);
+                    assert_eq!(control.restore_generation, data.restore_generation);
+                    return control.connection_id.clone();
                 }
             }
         })
         .await
-        .expect("negotiated Control hello")
+        .expect("negotiated Control and Data hellos")
     }
 
     async fn shutdown(self) {
@@ -318,11 +358,10 @@ fn assert_pending_unowned(store: &WorkerStore, command: &Command) {
     );
 }
 
-async fn exercise(case: Case) {
-    let (bench, local, log) = fixture();
+async fn protocol_hub(bench: &Bench, local: &Local, capabilities: Vec<String>) -> ProtocolHub {
     let (mut hub, unused_store) = ProtocolHub::start(Behavior {
         generation: local.config.restore_generation,
-        capabilities: vec![CAP.into(), "exec_v1".into(), "pilot_v1".into()],
+        capabilities,
         heartbeat_ack: false,
         ..Default::default()
     })
@@ -333,21 +372,14 @@ async fn exercise(case: Case) {
     hub.config.go_profiles = local.config.go_profiles.clone();
     hub.config.pi = Some(bench.cfg.clone());
     hub.config.execution.allowed_workdir_roots = vec![bench.spec.workdir.clone()];
-    // Отделяем повтор при входе и явный дубликат от повтора по пульсу.
-    hub.config.timers.heartbeat = if matches!(case, Case::Heartbeat | Case::SameLinkRetry) {
-        std::time::Duration::from_millis(100)
-    } else {
-        WAIT * 10
-    };
+    hub.config.timers.heartbeat = WAIT * 10;
     hub.config.timers.heartbeat_ack = WAIT * 10;
     hub.config.timers.backoff_min = WAIT * 10;
     hub.config.timers.backoff_max = WAIT * 10;
-    let executable = PathBuf::from(env!("CARGO_BIN_EXE_canterlot-worker"));
-    let guard = ProcessGuard::for_executable(bench._root.path(), &executable);
-    hub.config.execution.supervisor_exe = Some(executable);
-    let runtime = bench._root.path().join("rt");
+    hub
+}
 
-    let execution_id = Uuid::now_v7();
+fn start_command(bench: &Bench, local: &Local, execution_id: Uuid) -> Command {
     let start = Command {
         command_id: Uuid::now_v7().to_string(),
         dispatch_attempt: 2,
@@ -371,6 +403,34 @@ async fn exercise(case: Case) {
         })),
     };
     assert!(valid_command(&start));
+    start
+}
+
+async fn exercise(case: Case) {
+    let (bench, local, log) = fixture();
+    // Ввод не объявляется готовым: запуск Pi не должен от него зависеть.
+    let mut hub = protocol_hub(
+        &bench,
+        &local,
+        vec![
+            CAP.into(),
+            CAPABILITY_DATA_INCARNATION_V1.into(),
+            "exec_v1".into(),
+            "pilot_v1".into(),
+        ],
+    )
+    .await;
+    // Отделяем повтор при входе и явный дубликат от повтора по пульсу.
+    if matches!(case, Case::Heartbeat | Case::SameLinkRetry) {
+        hub.config.timers.heartbeat = std::time::Duration::from_millis(100);
+    }
+    let executable = PathBuf::from(env!("CARGO_BIN_EXE_canterlot-worker"));
+    let guard = ProcessGuard::for_executable(bench._root.path(), &executable);
+    hub.config.execution.supervisor_exe = Some(executable);
+    let runtime = bench._root.path().join("rt");
+
+    let execution_id = Uuid::now_v7();
+    let start = start_command(&bench, &local, execution_id);
 
     let (checkpoint, reached) = tokio::sync::oneshot::channel();
     let mut worker = RunningWorker::start_at_checkpoint(
@@ -626,4 +686,127 @@ async fn g2_396_busy_start_retries_after_ack_on_issuing_link() {
 #[tokio::test]
 async fn g2_425_authenticated_reattach_settles_start_after_cli_identity_write() {
     exercise(Case::InterruptedSettlement).await;
+}
+
+#[tokio::test]
+async fn g2_371_old_no_incarnation_fixture_rejects_start_without_launch_or_admission() {
+    let (bench, local, log) = fixture();
+    let mut hub = protocol_hub(
+        &bench,
+        &local,
+        vec![CAP.into(), "exec_v1".into(), "pilot_v1".into()],
+    )
+    .await;
+    let executable = PathBuf::from(env!("CARGO_BIN_EXE_canterlot-worker"));
+    let guard = ProcessGuard::for_executable(bench._root.path(), &executable);
+    hub.config.execution.supervisor_exe = Some(executable);
+    let runtime = bench._root.path().join("rt");
+    let execution_id = Uuid::now_v7();
+    let start = start_command(&bench, &local, execution_id);
+
+    let mut worker = RunningWorker::start(&hub, &runtime);
+    worker.live_negotiated(&mut hub, None).await;
+    send(&hub, start.clone()).await;
+    let reason = timeout(WAIT, async {
+        loop {
+            match event(&mut hub).await {
+                Observed::Control(message) => match message.msg {
+                    Some(control_up::Msg::CjRecords(batch)) => {
+                        for body in batch
+                            .records
+                            .into_iter()
+                            .filter_map(|record| record.body.and_then(|body| body.body))
+                        {
+                            match body {
+                                Body::CommandRejected(fact)
+                                    if fact.command_id == start.command_id =>
+                                {
+                                    assert_eq!(fact.dispatch_attempt, start.dispatch_attempt);
+                                    return fact.reason;
+                                }
+                                Body::CommandStored(fact)
+                                    if fact.command_id == start.command_id =>
+                                {
+                                    panic!("old fixture admitted Start into inbox: {fact:?}");
+                                }
+                                Body::ExecutionState(fact)
+                                    if fact.execution_id == start.execution_id =>
+                                {
+                                    panic!("old fixture changed execution state: {fact:?}");
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Some(control_up::Msg::NativeGoCommandOutcome(outcome))
+                        if outcome.command_id == start.command_id =>
+                    {
+                        panic!("old fixture emitted a native admission outcome: {outcome:?}");
+                    }
+                    _ => {}
+                },
+                Observed::Data(message) => {
+                    if let Some(data_up::Msg::SjRecords(batch)) = message.msg {
+                        for body in batch
+                            .records
+                            .into_iter()
+                            .filter_map(|record| record.body.and_then(|body| body.body))
+                        {
+                            if let Body::ExecutionState(fact) = body
+                                && fact.execution_id == start.execution_id
+                            {
+                                panic!("old fixture ran execution state: {fact:?}");
+                            }
+                        }
+                    }
+                }
+                Observed::Hello(..) => panic!("unexpected reconnect while waiting for rejection"),
+            }
+        }
+    })
+    .await
+    .expect("old fixture must reject native Start");
+    assert_eq!(reason, "capability_missing");
+
+    let _ = routing_fence(&mut hub, |body| {
+        assert!(
+            !matches!(
+                &body,
+                Body::ExecutionState(fact)
+                    if fact.execution_id == start.execution_id && fact.state == "running"
+            ),
+            "old fixture launched execution: {body:?}"
+        );
+    })
+    .await;
+    worker.shutdown().await;
+    assert!(
+        guard.members().is_empty(),
+        "old fixture spawned a supervisor"
+    );
+    assert!(
+        observations(&log).is_empty(),
+        "old fixture ran a CLI probe or launch"
+    );
+    local.assert_no_key_opens();
+    let store = WorkerStore::open(&hub.config.data_dir).unwrap();
+    assert!(
+        store.ownership().get(execution_id).is_none(),
+        "old fixture must not claim execution ownership"
+    );
+    assert!(
+        store
+            .inbox_command(&start.command_id, start.dispatch_attempt)
+            .unwrap()
+            .is_none(),
+        "old fixture must not store Start in the inbox"
+    );
+    let receipt = store
+        .command_state(&start.command_id)
+        .unwrap()
+        .expect("rejected command receipt");
+    assert_eq!(receipt.attempt, start.dispatch_attempt);
+    assert_eq!(receipt.class, ReceiptClass::Rejected);
+    assert_eq!(receipt.inbox_seq, None);
+    assert!(receipt.terminal && !receipt.transmitted);
 }
