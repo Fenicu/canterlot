@@ -39,8 +39,6 @@ mod native_readiness;
 #[cfg(feature = "testkit")]
 mod native_start;
 #[cfg(any(test, feature = "testkit"))]
-pub(crate) use native_readiness::ReadinessLink;
-#[cfg(any(test, feature = "testkit"))]
 #[doc(hidden)]
 pub use native_readiness::{
     NativeGrantError, PendingPersistedInputProbe, PendingReadinessProbe, PersistedInputGrant,

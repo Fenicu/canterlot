@@ -282,6 +282,14 @@ async fn delivered(harness: &'static str, pool: PgPool) {
     assert_eq!(response["go_account"], MAIN.1);
     assert_eq!(response["go_confirmed"], true);
     let delivery = native.deliver().await;
+    let request_id: Uuid = delivery
+        .correlation
+        .as_ref()
+        .unwrap()
+        .request_id
+        .parse()
+        .unwrap();
+    let offer_id: Uuid = delivery.offer_id.parse().unwrap();
     let command = delivery.command.unwrap();
     assert_eq!(command.command_id, response["command_id"].as_str().unwrap());
     assert_eq!(command.execution_id, native.execution.to_string());
@@ -321,6 +329,20 @@ async fn delivered(harness: &'static str, pool: PgPool) {
         )
     );
 
+    let issued: (Uuid, Uuid, Uuid, Option<i16>) = sqlx::query_as(
+        "select t.issuance_id,p.request_id,t.connection_id,p.proof_version
+           from go_native_transfer_intents t join go_native_input_probes p using(issuance_id)
+          where t.command_id=$1",
+    )
+    .bind(command.command_id.parse::<Uuid>().unwrap())
+    .fetch_one(&native.worker.f.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        issued,
+        (offer_id, request_id, native.worker.f.peer.connection, None)
+    );
+
     let draft_path = native.url("draft");
     assert_eq!(
         client
@@ -341,13 +363,13 @@ async fn delivered(harness: &'static str, pool: PgPool) {
     assert_eq!(last_draft["device_id"], "phone");
 
     native.put_draft(&client, "Synthetic next draft").await;
+    let competing = client
+        .send(Method::POST, &path, Some("competing"), Some(body(TEXT)))
+        .await;
+    assert_eq!(competing.status.as_u16(), 409);
     assert_eq!(
-        client
-            .send(Method::POST, &path, Some("competing"), Some(body(TEXT)))
-            .await
-            .status
-            .as_u16(),
-        409
+        competing.json::<Value>()["error"]["details"]["reason"],
+        "run_in_progress"
     );
     sqlx::query("update queue_state set closed=true where conversation_id=$1")
         .bind(native.conversation)

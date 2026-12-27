@@ -26,7 +26,7 @@ pub(crate) mod observation;
 const MAX_PROBES: usize = 16;
 const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
-pub(crate) enum ReadinessLink<'a> {
+enum ReadinessLink<'a> {
     Credential(&'a [u8]),
     #[cfg(feature = "testkit")]
     OriginalData(Uuid),
@@ -1072,6 +1072,37 @@ impl Registry {
 
     /// Тестовый вход интегрированного потребителя сохранённого ввода.
     pub(crate) fn start_persisted_input_probe(
+        &self,
+        release: ReleaseGates,
+        binding: NativeInputGrantBinding,
+        credential: &[u8],
+        paid_deadline: Instant,
+    ) -> Result<PendingPersistedInputProbe, NativeCommandEnqueueError> {
+        self.start_bound_input_probe(
+            release,
+            binding,
+            ReadinessLink::Credential(credential),
+            paid_deadline,
+        )
+    }
+
+    #[cfg(feature = "testkit")]
+    pub(crate) fn start_owner_input_probe(
+        &self,
+        release: ReleaseGates,
+        binding: NativeInputGrantBinding,
+        data_key: Uuid,
+        paid_deadline: Instant,
+    ) -> Result<PendingPersistedInputProbe, NativeCommandEnqueueError> {
+        self.start_bound_input_probe(
+            release,
+            binding,
+            ReadinessLink::OriginalData(data_key),
+            paid_deadline,
+        )
+    }
+
+    fn start_bound_input_probe(
         &self,
         release: ReleaseGates,
         binding: NativeInputGrantBinding,

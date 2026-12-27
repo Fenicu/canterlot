@@ -14,7 +14,7 @@ use crate::{
     go_intent::{GoIntentInput, GoIntentKind},
     go_native_approval::{Scope, reservation::ReservationError},
     go_owner::OwnerChatError,
-    session::{NativeGrantError, ReadinessLink},
+    session::NativeGrantError,
 };
 
 pub(crate) struct Context {
@@ -35,10 +35,10 @@ struct Handoff {
 
 impl Handoff {
     async fn deliver(self, context: &Context) -> Result<(), NativeGrantError> {
-        let pending = context.registry.start_persisted_input_probe(
+        let pending = context.registry.start_owner_input_probe(
             context.release,
             self.binding,
-            ReadinessLink::OriginalData(self.data_key),
+            self.data_key,
             self.deadline,
         )?;
         let ready = pending
@@ -239,7 +239,7 @@ async fn accept(
         authority: OperationAuthority::DirectOwner { owner },
     };
     let command = validate_request(control, &native).map_err(submit_error)?;
-    let outcome = submit_native_input_inner(
+    let result = submit_native_input_inner(
         &mut tx,
         &context.registry,
         control,
@@ -248,8 +248,18 @@ async fn accept(
         &hash,
         &context.limits,
     )
-    .await
-    .map_err(submit_error)?;
+    .await;
+    let outcome = match result {
+        Ok(outcome) => outcome,
+        Err(NativeInputError::Conflict) => {
+            if let Some(submitted) = replay(&mut tx, req, &hash).await? {
+                tx.rollback().await?;
+                return Ok((submitted, None));
+            }
+            return Err(OwnerChatError::InvalidState("run_in_progress"));
+        }
+        Err(error) => return Err(submit_error(error)),
+    };
     if outcome.replayed {
         tx.rollback().await?;
         return Ok((outcome.submitted, None));
@@ -311,7 +321,13 @@ async fn replay(
         Begin::Conflict => return Err(OwnerChatError::IdempotencyConflict),
         Begin::New => {}
     }
-    let stored: Option<(Uuid, Option<Vec<u8>>, Option<Json<SubmittedInput>>)> = sqlx::query_as(
+    #[derive(sqlx::FromRow)]
+    struct StoredResponse {
+        conversation_id: Uuid,
+        submission_hash: Option<Vec<u8>>,
+        owner_response: Option<Json<SubmittedInput>>,
+    }
+    let stored = sqlx::query_as::<_, StoredResponse>(
         "select conversation_id,submission_hash,owner_response from inputs
           where owner_id=$1 and client_idempotency_key=$2",
     )
@@ -321,11 +337,11 @@ async fn replay(
     .await?;
     match stored {
         None => Ok(None),
-        Some((conversation, Some(stored_hash), Some(Json(response))))
-            if conversation == req.conversation_id && stored_hash == hash =>
-        {
-            Ok(Some(response))
-        }
+        Some(StoredResponse {
+            conversation_id,
+            submission_hash: Some(stored_hash),
+            owner_response: Some(Json(response)),
+        }) if conversation_id == req.conversation_id && stored_hash == hash => Ok(Some(response)),
         Some(_) => Err(OwnerChatError::IdempotencyConflict),
     }
 }
