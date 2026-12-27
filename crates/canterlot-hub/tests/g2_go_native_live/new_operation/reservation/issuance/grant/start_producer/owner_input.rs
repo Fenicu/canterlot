@@ -411,7 +411,10 @@ async fn owner_input_http_refuses_missing_start_evidence() {
 async fn owner_input_http_requires_authentication() {
     let mut native = OwnerInput::start(testkit::db().await, "pi").await;
     native.establish().await;
-    let anonymous = native.client(ReleaseGates::tests_with_native_input_and_catalog());
+    let anonymous = native
+        .client(ReleaseGates::tests_with_native_input_and_catalog())
+        .as_owner()
+        .without_header("cookie");
     assert_eq!(
         anonymous
             .send(
@@ -425,6 +428,82 @@ async fn owner_input_http_requires_authentication() {
             .as_u16(),
         401
     );
+    assert_eq!(native.counts().await, (0, 0, 0, 0, 0));
+    native.assert_no_input_frame().await;
+}
+
+#[tokio::test]
+async fn owner_input_http_refuses_unsupported_and_stopped_input() {
+    let mut native = OwnerInput::start(testkit::db().await, "pi").await;
+    native.establish().await;
+    let client = native
+        .client(ReleaseGates::tests_with_native_input_and_catalog())
+        .as_owner();
+    let path = native.url("inputs");
+    native.put_draft(&client, TEXT).await;
+    for (field, value) in [
+        ("attachment_ids", json!([Uuid::now_v7()])),
+        ("retry_of", json!(Uuid::now_v7())),
+        ("go_intent", json!({"kind":"auto"})),
+        (
+            "go_intent",
+            json!({"kind":"explicit","account":"another-source"}),
+        ),
+    ] {
+        let mut input = body(TEXT);
+        input[field] = value;
+        let result = client
+            .send(Method::POST, &path, Some("unsupported"), Some(input))
+            .await;
+        assert!(
+            result.status.is_client_error(),
+            "{field}: {}",
+            result.status
+        );
+        assert_eq!(native.counts().await, (0, 0, 0, 0, 0));
+    }
+    sqlx::query("update executions set owner_stop_requested=true where id=$1")
+        .bind(native.execution)
+        .execute(&native.worker.f.pool)
+        .await
+        .unwrap();
+    let result = client
+        .send(Method::POST, &path, Some("at-stop"), Some(body(TEXT)))
+        .await;
+    assert_eq!(result.status.as_u16(), 409);
+    assert_eq!(native.counts().await, (0, 0, 0, 0, 0));
+    assert_eq!(
+        client
+            .send(Method::GET, &native.url("draft"), None, None)
+            .await
+            .json::<Value>()["text"],
+        TEXT
+    );
+    native.assert_no_input_frame().await;
+}
+
+#[tokio::test]
+async fn owner_input_http_hides_foreign_conversation() {
+    let mut native = OwnerInput::start(testkit::db().await, "opencode").await;
+    native.establish().await;
+    let mut app = native.worker.f.hub.app().clone();
+    app.installation.owner_id = Uuid::now_v7();
+    sqlx::query("insert into owners (id) values ($1)")
+        .bind(app.installation.owner_id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    testkit::seed_test_session(&app.pool, app.installation.owner_id).await;
+    let other = TestClient::in_process(router(app)).as_owner();
+    let result = other
+        .send(
+            Method::POST,
+            &native.url("inputs"),
+            Some("foreign"),
+            Some(body(TEXT)),
+        )
+        .await;
+    assert_eq!(result.status.as_u16(), 404);
     assert_eq!(native.counts().await, (0, 0, 0, 0, 0));
     native.assert_no_input_frame().await;
 }
