@@ -53,6 +53,15 @@ impl Chat {
         harness: &'static str,
         pricing: pb::GoPricing,
     ) -> Self {
+        Self::create_with_launch(pool, harness, pricing, launch_body).await
+    }
+
+    async fn create_with_launch(
+        pool: PgPool,
+        harness: &'static str,
+        pricing: pb::GoPricing,
+        launch: impl FnOnce(Uuid) -> Vec<Body>,
+    ) -> Self {
         let (mut worker, approval) = if pricing == pb::GoPricing::Free {
             let worker = free_fixture(pool, harness).await;
             activate(&worker.f).await;
@@ -89,7 +98,7 @@ impl Chat {
             start_operation,
             start,
         };
-        native.establish().await;
+        native.establish_with_launch(launch(execution)).await;
         // Продолжаем тот же журнал, который подтвердил запуск на исходном Data.
         let sj = sqlx::query_scalar(
             "select journal_id from go_native_journal_facts

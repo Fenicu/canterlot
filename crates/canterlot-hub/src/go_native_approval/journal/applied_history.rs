@@ -58,8 +58,7 @@ fn canonical_uuid(value: &str) -> bool {
         .is_ok_and(|id| id.to_string() == value)
 }
 
-/// Тег вычисляется только для записей без потенциально содержательных полей.
-/// Для остальных повтор ниже головы не может удостоверить равенство.
+/// Прежний формат тега сохраняется для записей без метаданных запуска.
 fn equality_tag(body: &Body) -> Option<Vec<u8>> {
     let safe = match body {
         Body::CommandStored(f) => canonical_uuid(&f.command_id),
@@ -84,6 +83,29 @@ fn equality_tag(body: &Body) -> Option<Vec<u8>> {
         )
         .to_vec()
     })
+}
+
+/// Тег метаданных действителен только для применённого running исходного SJ.
+/// Позиция и якорь входят в тег, чтобы одинаковые метаданные разных запусков
+/// не давали одинаковый отпечаток. Поля кодируются целиком, до нормализации.
+fn running_tag(journal: Journal, record: &JournalRecord, command: Uuid) -> Option<Vec<u8>> {
+    let Body::ExecutionState(state) = body(record)? else {
+        return None;
+    };
+    if state.state != "running"
+        || !canonical_uuid(&state.execution_id)
+        || !state.outcome.is_empty()
+        || state.interrupted_git.is_some()
+    {
+        return None;
+    }
+    let mut tag = Sha256::new();
+    tag.update(b"canterlot/go-native/start-running/v1\0");
+    tag.update(journal.machine.as_bytes());
+    tag.update(journal.id.as_bytes());
+    tag.update(command.as_bytes());
+    tag.update(record.encode_to_vec());
+    Some(tag.finalize().to_vec())
 }
 
 /// Связь со старой завершённой командой управления так же существенна, как
@@ -243,7 +265,15 @@ pub(crate) async fn screen(
             (Some(false), true) => "applied",
             (Some(false), false) => "noop",
         };
-        let tag = tag.as_deref().filter(|_| class != "control_receipt");
+        let position_tag = if tag.is_none() && applied && class == "state" {
+            running_tag(journal, record, command)
+        } else {
+            None
+        };
+        let tag = tag
+            .as_deref()
+            .filter(|_| class != "control_receipt")
+            .or(position_tag.as_deref());
         insert(conn, journal, seq, command, class, outcome, tag).await?;
     }
     Ok(())
@@ -261,8 +291,9 @@ pub(crate) async fn screen_replay(
         return Ok(());
     }
     let seq = record.seq as i64;
-    let original: Vec<(Uuid, String, Option<Vec<u8>>)> = sqlx::query_as(
-        "select s.command_id,s.class,s.equality_tag
+    let original: Vec<(Uuid, String, Option<Vec<u8>>, bool)> = sqlx::query_as(
+        "select s.command_id,s.class,s.equality_tag,
+                r.start_anchor and s.class='state' and s.outcome='applied'
            from go_native_screened_records s join go_native_reservations r using(command_id)
           where r.machine_id=$1 and s.journal_id=$2 and s.seq=$3 and not s.dispute",
     )
@@ -271,16 +302,22 @@ pub(crate) async fn screen_replay(
     .bind(seq)
     .fetch_all(&mut *conn)
     .await?;
-    if !known_mismatch
-        && let Some(tag) = body(record).and_then(equality_tag)
-        && original
-            .iter()
-            .any(|(_, _, old)| old.as_ref() == Some(&tag))
-    {
-        return Ok(());
+    if !known_mismatch {
+        let exact = if let Some(tag) = body(record).and_then(equality_tag) {
+            original
+                .iter()
+                .any(|(_, _, old, _)| old.as_ref() == Some(&tag))
+        } else if let [(command, _, Some(old), true)] = original.as_slice() {
+            running_tag(journal, record, *command).as_ref() == Some(old)
+        } else {
+            false
+        };
+        if exact {
+            return Ok(());
+        }
     }
     let claimed = attribution(conn, journal.machine, body(record).and_then(subject), None).await?;
-    for (command, class, _) in original {
+    for (command, class, _, _) in original {
         insert_dispute(conn, journal, seq, command, &class).await?;
     }
     for (command, class) in claimed {

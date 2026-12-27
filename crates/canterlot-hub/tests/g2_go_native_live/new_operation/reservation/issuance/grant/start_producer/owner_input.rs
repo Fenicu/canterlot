@@ -68,6 +68,12 @@ impl OwnerInput {
     }
 
     async fn establish(&mut self) {
+        self.establish_with_launch(launch_body(self.execution))
+            .await;
+    }
+
+    async fn establish_with_launch(&mut self, launch: Vec<Body>) {
+        let last = launch.len() as u64;
         let f = &mut self.worker.f;
         let cj: Uuid = f.peer.journal.parse().unwrap();
         // Запрос отчёта ранее синхронизирован пустой пачкой CJ, поэтому первая запись ещё свободна.
@@ -94,10 +100,7 @@ impl OwnerInput {
             .as_ref()
             .unwrap()
             .send(pb::DataUp {
-                msg: Some(pb::data_up::Msg::SjRecords(batch(
-                    sj,
-                    launch_body(self.execution),
-                ))),
+                msg: Some(pb::data_up::Msg::SjRecords(batch(sj, launch))),
             })
             .await
             .unwrap();
@@ -107,7 +110,7 @@ impl OwnerInput {
             .unwrap()
             .unwrap();
         assert!(matches!(ack.msg,
-            Some(pb::data_down::Msg::SjAck(ack)) if ack.journal_id == sj.to_string() && ack.up_to_seq == 3));
+            Some(pb::data_down::Msg::SjAck(ack)) if ack.journal_id == sj.to_string() && ack.up_to_seq == last));
         let mut tx = f.pool.begin().await.unwrap();
         assert!(
             testkit::native_start_established_in_tx(

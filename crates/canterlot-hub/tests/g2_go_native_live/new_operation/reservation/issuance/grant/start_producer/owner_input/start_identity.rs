@@ -266,6 +266,145 @@ async fn owner_input_http_delivers_after_exact_start_replays_below_head() {
     chat.issue(1, KEY_INPUT, TEXT).await;
 }
 
+fn supervisor_launch(execution: Uuid, harness: &str) -> Vec<Body> {
+    let mut launch = launch_body(execution);
+    let Body::ExecutionState(running) = &mut launch[2] else {
+        unreachable!()
+    };
+    running.native_conversation_id = match harness {
+        "pi" => "/srv/fixture/sessions/2026-01-01T00-00-00Z_synthetic.jsonl",
+        "opencode" => "ses_synthetic",
+        _ => unreachable!(),
+    }
+    .into();
+    running.canonical_workdir = "/srv/fixture/project".into();
+    // Сопровождение сразу после running пишет фазу ожидания ввода.
+    launch.push(Body::PhaseChanged(pb::PhaseChanged {
+        execution_id: execution.to_string(),
+        phase: "awaiting_input".into(),
+        ..Default::default()
+    }));
+    launch
+}
+
+async fn supervisor_chat(pool: PgPool, harness: &'static str) -> Chat {
+    Chat::create_with_launch(pool, harness, pb::GoPricing::Paid, |execution| {
+        supervisor_launch(execution, harness)
+    })
+    .await
+}
+
+async fn exact_supervisor_launch(pool: PgPool, harness: &'static str) {
+    let mut chat = supervisor_chat(pool, harness).await;
+    let launch = supervisor_launch(chat.native.execution, harness);
+    let Body::ExecutionState(running) = &launch[2] else {
+        unreachable!()
+    };
+    let expected_native = running.native_conversation_id.clone();
+    let actual_native: String = sqlx::query_scalar(
+        "select native_conversation_id from executions where id=$1 and state='running'",
+    )
+    .bind(chat.native.execution)
+    .fetch_one(&chat.native.worker.f.pool)
+    .await
+    .unwrap();
+    assert_eq!(actual_native, expected_native);
+
+    // Первый ACK служит барьером фиксации. Воркер не учитывает его и посылает
+    // ту же пачку снова, когда running уже лежит ниже головы журнала.
+    chat.send_sj(batch(chat.sj, launch), 4).await;
+    let posted = chat.post(KEY_INPUT, TEXT).await;
+    assert_eq!(
+        (posted.status.as_u16(), chat.disputes().await.len()),
+        (201, 0),
+        "exact supervisor running replay blocked owner Input or disputed Start"
+    );
+    chat.assert_start_evidence().await;
+    let turn = chat.issue(1, KEY_INPUT, TEXT).await;
+    assert_eq!(turn.receipt, posted.json::<Value>());
+    assert_eq!(chat.native.counts().await, (1, 1, 1, 1, 1));
+    chat.native.assert_no_input_frame().await;
+}
+
+#[tokio::test]
+async fn owner_input_http_pi_delivers_after_exact_supervisor_launch_replay() {
+    exact_supervisor_launch(testkit::db().await, "pi").await;
+}
+
+#[tokio::test]
+async fn owner_input_http_opencode_delivers_after_exact_supervisor_launch_replay() {
+    exact_supervisor_launch(testkit::db().await, "opencode").await;
+}
+
+#[tokio::test]
+async fn owner_input_http_refuses_changed_supervisor_source_and_keeps_dispute() {
+    let mut chat = supervisor_chat(testkit::db().await, "pi").await;
+    let launch = supervisor_launch(chat.native.execution, "pi");
+    let Body::ExecutionState(mut changed) = launch[2].clone() else {
+        unreachable!()
+    };
+    changed.canonical_source = "/srv/fixture/source".into();
+    chat.send_sj(single_record(chat.sj, 3, Body::ExecutionState(changed)), 4)
+        .await;
+    chat.assert_start_dispute(Stream::Sj).await;
+    chat.send_sj(batch(chat.sj, launch), 4).await;
+    chat.assert_start_dispute(Stream::Sj).await;
+    chat.assert_refused().await;
+}
+
+#[tokio::test]
+async fn owner_input_http_refuses_supervisor_launch_at_wrong_position() {
+    let mut chat = supervisor_chat(testkit::db().await, "opencode").await;
+    let running = supervisor_launch(chat.native.execution, "opencode").remove(2);
+    chat.send_sj(single_record(chat.sj, 2, running), 4).await;
+    assert_eq!(
+        chat.disputes().await,
+        [(chat.start_id(), chat.sj, 2, "state".into(), true)]
+    );
+    chat.assert_refused().await;
+}
+
+#[tokio::test]
+async fn owner_input_http_refuses_supervisor_launch_with_wrong_execution() {
+    let mut chat = supervisor_chat(testkit::db().await, "pi").await;
+    let running = supervisor_launch(Uuid::now_v7(), "pi").remove(2);
+    chat.send_sj(single_record(chat.sj, 3, running), 4).await;
+    chat.assert_start_dispute(Stream::Sj).await;
+    chat.assert_refused().await;
+}
+
+#[tokio::test]
+async fn owner_input_http_refuses_supervisor_launch_without_original_equality_tag() {
+    let mut chat = supervisor_chat(testkit::db().await, "opencode").await;
+    let f = &chat.native.worker.f;
+    // Воспроизводим старый снимок, где факт запуска есть, а тега на позиции нет.
+    let mut tx = f.pool.begin().await.unwrap();
+    let removed = sqlx::query(
+        "delete from go_native_screened_records
+          where command_id=$1 and journal_id=$2 and seq=3 and outcome='applied'",
+    )
+    .bind(chat.start_id())
+    .bind(chat.sj)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(removed.rows_affected(), 1);
+    sqlx::query(
+        "insert into go_native_screened_records(command_id,journal_id,seq,class,outcome)
+         values ($1,$2,3,'state','applied')",
+    )
+    .bind(chat.start_id())
+    .bind(chat.sj)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let launch = supervisor_launch(chat.native.execution, "opencode");
+    chat.send_sj(batch(chat.sj, launch), 4).await;
+    chat.assert_start_dispute(Stream::Sj).await;
+    chat.assert_refused().await;
+}
+
 #[tokio::test]
 async fn owner_input_http_delivers_after_unrelated_start_dispute_on_same_cj() {
     let mut chat = Chat::create(testkit::db().await, "pi").await;
