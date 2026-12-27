@@ -35,7 +35,7 @@ function fakeOps() {
   const begin = vi.fn(async (_kind: string, _body: unknown, opts: { key?: string }) => ({
     key: opts.key ?? crypto.randomUUID(),
   }) as Op);
-  const run = vi.fn(async (_op: Op) => undefined);
+  const run = vi.fn(async () => undefined);
   const ops = {
     ops: new Map(),
     settle: () => undefined,
@@ -323,11 +323,12 @@ describe("неподтверждённая доставка в карточка�
       attachment_ids: ["att-1"],
       retry_of: inputId,
     });
-    expect(opts.key).toEqual(expect.any(String));
-    expect(opts.key).not.toBe("orig-key");
+    const key = opts.key;
+    expect(key).toEqual(expect.any(String));
+    expect(key).not.toBe("orig-key");
     expect(fetchSpy).not.toHaveBeenCalled();
-    expect([...store.inputs.keys()].sort()).toEqual(["orig-key", opts.key].sort());
-    expect(store.inputs.get(opts.key)?.retryOf).toBe(inputId);
-    expect(store.inputs.get(opts.key)?.attachments).toEqual([attachment]);
+    expect([...store.inputs.keys()].sort()).toEqual(["orig-key", key!].sort());
+    expect(store.inputs.get(key!)?.retryOf).toBe(inputId);
+    expect(store.inputs.get(key!)?.attachments).toEqual([attachment]);
   });
 });

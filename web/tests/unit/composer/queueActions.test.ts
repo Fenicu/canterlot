@@ -331,6 +331,38 @@ describe("timeline/QueueActions", () => {
     expect(inputs.get("orig-key")!.state).toBe("on_machine");
   });
 
+  it("retry_as_new_rejects_in_place_id_retargeting_during_confirmation", async () => {
+    const input = freshInput("orig-key", "Неподтверждённый текст", Date.now());
+    input.id = "inp-1";
+    input.state = "acceptance_unconfirmed";
+    const inputs = new SvelteMap<string, InputView>([["orig-key", input]]);
+    const begin = vi.fn(async () => ({ key: "new-key" }) as Op);
+    const run = vi.fn(async () => undefined);
+    const confirm = vi.fn(async () => {
+      const current = inputs.get("orig-key")!;
+      current.id = "inp-2";
+      expect(current.state).toBe("acceptance_unconfirmed");
+      return true;
+    });
+    await retryAsNew(input, {
+      ops: { begin, run } as unknown as OpJournal,
+      chat: {
+        inputs,
+        discardLocal: (key: string) => {
+          inputs.delete(key);
+        },
+      } as unknown as ChatStore,
+      conversationId: "conv-1",
+      confirm,
+    });
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(begin).not.toHaveBeenCalled();
+    expect(run).not.toHaveBeenCalled();
+    expect([...inputs.keys()]).toEqual(["orig-key"]);
+    expect(inputs.get("orig-key")!.id).toBe("inp-2");
+    expect(inputs.get("orig-key")!.state).toBe("acceptance_unconfirmed");
+  });
+
   it("retry_as_new_runs_once_with_the_latest_input_after_confirmation", async () => {
     const input = freshInput("orig-key", "Старый текст", Date.now());
     input.id = "inp-1";

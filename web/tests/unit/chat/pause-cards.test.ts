@@ -1074,7 +1074,7 @@ describe("chat/pauseCards", () => {
       "Сообщение 2",
       "Сообщение 3",
     ]);
-    expect(cards[0]!.entries!.map((entry) => entry.action.inputId)).toEqual(ids);
+    expect(cards[0]!.entries!.map((entry) => entry.action?.inputId ?? null)).toEqual(ids);
   });
 
   it("missing_input_text_falls_back_instead_of_an_empty_body", () => {
