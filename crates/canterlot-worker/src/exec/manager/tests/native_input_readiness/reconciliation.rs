@@ -1,3 +1,5 @@
+mod continuity;
+
 use super::*;
 use crate::{exec::NativeInputWitness, store::NativeInputObservation::*};
 use canterlot_proto::worker::v1::TextBlock;
