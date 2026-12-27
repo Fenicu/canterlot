@@ -66,10 +66,43 @@ impl Draft {
         binding: &'a pb::GoNativeExecutionBinding,
         authority: testkit::OperationAuthority,
     ) -> NativeInputRequest<'a> {
+        self.request_owned_with_authority(
+            n.owner(),
+            n.conversation,
+            n.execution,
+            binding,
+            authority,
+        )
+    }
+
+    fn request_owned<'a>(
+        &'a self,
+        owner: Uuid,
+        conversation: Uuid,
+        execution: Uuid,
+        binding: &'a pb::GoNativeExecutionBinding,
+    ) -> NativeInputRequest<'a> {
+        self.request_owned_with_authority(
+            owner,
+            conversation,
+            execution,
+            binding,
+            testkit::OperationAuthority::DirectOwner { owner },
+        )
+    }
+
+    fn request_owned_with_authority<'a>(
+        &'a self,
+        owner: Uuid,
+        conversation: Uuid,
+        execution: Uuid,
+        binding: &'a pb::GoNativeExecutionBinding,
+        authority: testkit::OperationAuthority,
+    ) -> NativeInputRequest<'a> {
         NativeInputRequest {
-            owner: n.owner(),
-            conversation: n.conversation,
-            execution: n.execution,
+            owner,
+            conversation,
+            execution,
             execution_generation: 1,
             binding,
             operation_id: self.operation,
@@ -2120,7 +2153,7 @@ async fn native_lost_journal_and_adapter_rejection_keep_uncertainty() {
     assert_eq!(slot(&n).await, ("free".into(), None, None));
     assert_eq!(workload(&n.f).await.active_paid, 1);
 
-    // Отвод или cancel_won до передачи доказывают, что выдачи не было.
+    // Отвод без реальной ожидающей управляющей команды ничего не доказывает.
     let n = Native::new(testkit::db().await).await;
     let sj = n.sj.unwrap();
     let draft = Draft::new("synthetic withdrawn");
@@ -2129,17 +2162,61 @@ async fn native_lost_journal_and_adapter_rejection_keep_uncertainty() {
     let id = draft.command.to_string();
     n.commit_ingest(JournalKind::Sj, sj, 4, vec![input_withdrawn(&id, 1)])
         .await;
+    assert_eq!(assignment(&n, draft.command).await.0, "assigned");
+    assert_eq!(input_state(&n, draft.input).await.0, "dispatched");
+    assert_eq!(
+        slot(&n).await,
+        ("dispatching".into(), Some(draft.input), Some(1))
+    );
+    assert_eq!(workload(&n.f).await.active_paid, 1);
+    let stop = request_stop(
+        &n.f.pool,
+        n.owner(),
+        n.conversation,
+        "withdraw-real-control",
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    let StopOutcome::Requested {
+        withdraw_command_id: Some(withdraw),
+        ..
+    } = stop
+    else {
+        panic!("stop must create a pending withdraw control");
+    };
+    n.commit_ingest(JournalKind::Sj, sj, 5, vec![input_withdrawn(&id, 1)])
+        .await;
     assert_eq!(input_state(&n, draft.input).await.0, "cancelled");
     assert_eq!(assignment(&n, draft.command).await.0, "cancelled");
     assert_eq!(slot(&n).await, ("free".into(), None, None));
     assert_eq!(workload(&n.f).await.active_paid, 0);
+    let control: (String, serde_json::Value) =
+        sqlx::query_as("select delivery_state,result from commands where id=$1")
+            .bind(withdraw)
+            .fetch_one(&n.f.pool)
+            .await
+            .unwrap();
+    assert_eq!(control.0, "completed");
+    assert_eq!(control.1["cancelled"], true);
 
+    // Отвод после начала передачи противоречив и не возвращает расход.
     let n = Native::new(testkit::db().await).await;
     let sj = n.sj.unwrap();
     let draft = Draft::new("synthetic cancel won");
     n.submit(&draft).await.unwrap();
     n.issue(&draft, Uuid::now_v7()).await.unwrap();
     let id = draft.command.to_string();
+    let cancel = cancel_input(
+        &n.f.pool,
+        n.owner(),
+        draft.input,
+        "cancel-real-control",
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(cancel, CancelOutcome::CancelRequested { .. }));
     n.commit_ingest(JournalKind::Sj, sj, 4, vec![transmission(&id, 1)])
         .await;
     n.commit_ingest(JournalKind::Sj, sj, 5, vec![cancel_won(&id, 1)])
@@ -2150,6 +2227,37 @@ async fn native_lost_journal_and_adapter_rejection_keep_uncertainty() {
         ("dispatching".into(), Some(draft.input), Some(1))
     );
     assert_eq!(workload(&n.f).await.active_paid, 1);
+
+    // Реальная ожидающая отмена до передачи снимает назначение один раз.
+    let n = Native::new(testkit::db().await).await;
+    let sj = n.sj.unwrap();
+    let draft = Draft::new("synthetic cancel won real");
+    n.submit(&draft).await.unwrap();
+    n.issue(&draft, Uuid::now_v7()).await.unwrap();
+    let id = draft.command.to_string();
+    let CancelOutcome::CancelRequested { cancel_command_id } = cancel_input(
+        &n.f.pool,
+        n.owner(),
+        draft.input,
+        "cancel-won-real",
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap() else {
+        panic!("dispatched input needs a cancel control");
+    };
+    n.commit_ingest(JournalKind::Sj, sj, 4, vec![cancel_won(&id, 1)])
+        .await;
+    assert_eq!(input_state(&n, draft.input).await.0, "cancelled");
+    assert_eq!(assignment(&n, draft.command).await.0, "cancelled");
+    assert_eq!(slot(&n).await, ("free".into(), None, None));
+    assert_eq!(workload(&n.f).await.active_paid, 0);
+    let state: String = sqlx::query_scalar("select delivery_state from commands where id=$1")
+        .bind(cancel_command_id)
+        .fetch_one(&n.f.pool)
+        .await
+        .unwrap();
+    assert_eq!(state, "completed");
 }
 
 #[tokio::test]
@@ -2335,6 +2443,254 @@ async fn native_issue_races_permanent_purge_and_archive_anonymously() {
     purge_reserved_chat(&n.f, n.conversation).await;
     assert!(archived_intent_workload(&n.f).await.is_empty());
     assert_eq!(workload(&n.f).await.unobserved_paid(), 0);
+}
+
+#[tokio::test]
+async fn concurrent_identical_native_submits_serialize_to_one_replayed_effect() {
+    let n = Native::new(testkit::db().await).await;
+    let draft = Draft::new("synthetic concurrent");
+    let mut holding = n.f.pool.begin().await.unwrap();
+    let holder = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *holding)
+        .await
+        .unwrap();
+    let binding = n.binding.clone();
+    let request = draft.request(&n, &binding);
+    let first = testkit::submit_native_input_in_tx(
+        &mut holding,
+        &n.f.hub.registry,
+        control(&n),
+        &request,
+        &LimitsConfig::default(),
+    )
+    .await
+    .unwrap();
+    assert!(!first.replayed);
+    let pool = n.f.pool.clone();
+    let registry = n.f.hub.registry.clone();
+    let execution_control = control(&n);
+    let owner = n.owner();
+    let conversation = n.conversation;
+    let execution = n.execution;
+    let waiter_binding = n.binding.clone();
+    let waiter_draft = draft.clone();
+    let waiter = tokio::spawn(async move {
+        let mut tx = pool.begin().await.unwrap();
+        let request = waiter_draft.request_owned(owner, conversation, execution, &waiter_binding);
+        let result = testkit::submit_native_input_in_tx(
+            &mut tx,
+            &registry,
+            execution_control,
+            &request,
+            &LimitsConfig::default(),
+        )
+        .await;
+        tx.commit().await.unwrap();
+        result
+    });
+    wait_blocking_query(&n.f.pool, holder, "select pg_advisory_xact_lock%").await;
+    holding.commit().await.unwrap();
+    let second = timeout(WAIT, waiter).await.unwrap().unwrap().unwrap();
+    assert!(second.replayed);
+    assert_eq!(second.submitted, first.submitted);
+    let snapshot = n.snapshot().await;
+    assert_eq!(snapshot.inputs, 1);
+    assert_eq!(snapshot.intents, 0);
+    assert_eq!(snapshot.start_intents, 1);
+    assert_eq!(snapshot.next_seq, 2);
+    let queued: i64 = sqlx::query_scalar(
+        "select count(*) from events where conversation_id=$1 and kind='input_queued'",
+    )
+    .bind(n.conversation)
+    .fetch_one(&n.f.pool)
+    .await
+    .unwrap();
+    assert_eq!(queued, 1);
+
+    // Изменённый запрос с тем же ключом обязан быть конфликтом, а не отказом.
+    let n = Native::new(testkit::db().await).await;
+    let held_draft = Draft::new("synthetic changed base");
+    let mut holding = n.f.pool.begin().await.unwrap();
+    let holder = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *holding)
+        .await
+        .unwrap();
+    let binding = n.binding.clone();
+    let request = held_draft.request(&n, &binding);
+    let held = testkit::submit_native_input_in_tx(
+        &mut holding,
+        &n.f.hub.registry,
+        control(&n),
+        &request,
+        &LimitsConfig::default(),
+    )
+    .await
+    .unwrap();
+    assert!(!held.replayed);
+    let pool = n.f.pool.clone();
+    let registry = n.f.hub.registry.clone();
+    let execution_control = control(&n);
+    let owner = n.owner();
+    let conversation = n.conversation;
+    let execution = n.execution;
+    let waiter_binding = n.binding.clone();
+    let mut changed = held_draft.clone();
+    changed.content = content("synthetic changed content");
+    let waiter = tokio::spawn(async move {
+        let mut tx = pool.begin().await.unwrap();
+        let request = changed.request_owned(owner, conversation, execution, &waiter_binding);
+        let result = testkit::submit_native_input_in_tx(
+            &mut tx,
+            &registry,
+            execution_control,
+            &request,
+            &LimitsConfig::default(),
+        )
+        .await;
+        tx.commit().await.unwrap();
+        result
+    });
+    wait_blocking_query(&n.f.pool, holder, "select pg_advisory_xact_lock%").await;
+    holding.commit().await.unwrap();
+    let conflict = timeout(WAIT, waiter).await.unwrap().unwrap();
+    assert!(
+        matches!(conflict, Err(NativeInputError::Conflict)),
+        "{conflict:?}"
+    );
+    let after = n.snapshot().await;
+    assert_eq!(after.inputs, 1);
+    assert_eq!(after.start_intents, 1);
+
+    // Чужой владелец не получает чужой повтор по тому же ключу.
+    let mut foreign = draft.clone();
+    foreign.operation = Uuid::now_v7();
+    foreign.command = Uuid::now_v7();
+    foreign.input = Uuid::now_v7();
+    let foreign_owner = Uuid::now_v7();
+    let mut tx = n.f.pool.begin().await.unwrap();
+    let request = foreign.request_as(
+        &n,
+        &n.binding,
+        testkit::OperationAuthority::DirectOwner {
+            owner: foreign_owner,
+        },
+    );
+    assert!(matches!(
+        testkit::submit_native_input_in_tx(
+            &mut tx,
+            &n.f.hub.registry,
+            control(&n),
+            &request,
+            &LimitsConfig::default(),
+        )
+        .await,
+        Err(NativeInputError::Invalid(_))
+    ));
+    tx.rollback().await.unwrap();
+    assert_eq!(n.snapshot().await, after);
+}
+
+#[tokio::test]
+async fn second_registered_sj_cannot_refund_or_settle_the_original_input() {
+    let mut n = Native::new(testkit::db().await).await;
+    let original = n.sj.unwrap();
+    let draft = Draft::new("synthetic second journal");
+    n.submit(&draft).await.unwrap();
+    n.issue(&draft, Uuid::now_v7()).await.unwrap();
+    let id = draft.command.to_string();
+    let second = Uuid::now_v7();
+    n.commit_ingest(JournalKind::Sj, second, 1, launch(n.execution))
+        .await;
+    let facts: Vec<String> = sqlx::query_scalar(
+        "select journal_id::text from go_native_journal_facts where command_id=$1 and fact='running'",
+    )
+    .bind(n.start.command_id.parse::<Uuid>().unwrap())
+    .fetch_all(&n.f.pool)
+    .await
+    .unwrap();
+    assert_eq!(facts, vec![original.to_string()]);
+    let stop = request_stop(
+        &n.f.pool,
+        n.owner(),
+        n.conversation,
+        "second-sj-withdraw",
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    let StopOutcome::Requested {
+        withdraw_command_id: Some(withdraw),
+        ..
+    } = stop
+    else {
+        panic!("stop must create a real pending withdraw control");
+    };
+    n.commit_ingest(JournalKind::Sj, second, 4, vec![input_withdrawn(&id, 1)])
+        .await;
+    assert_eq!(assignment(&n, draft.command).await.0, "assigned");
+    assert_eq!(input_state(&n, draft.input).await.0, "dispatched");
+    assert_eq!(
+        slot(&n).await,
+        ("dispatching".into(), Some(draft.input), Some(1))
+    );
+    assert_eq!(workload(&n.f).await.active_paid, 1);
+    let control_state: String =
+        sqlx::query_scalar("select delivery_state from commands where id=$1")
+            .bind(withdraw)
+            .fetch_one(&n.f.pool)
+            .await
+            .unwrap();
+    assert_eq!(control_state, "pending");
+    // Второй журнал не может подменить и приём/завершение.
+    n.commit_ingest(JournalKind::Sj, second, 5, vec![accepted(&id, 1)])
+        .await;
+    assert_eq!(assignment(&n, draft.command).await.0, "assigned");
+    assert_eq!(
+        slot(&n).await,
+        ("dispatching".into(), Some(draft.input), Some(1))
+    );
+    let run_count: i64 = sqlx::query_scalar("select count(*) from runs where input_command_id=$1")
+        .bind(draft.command)
+        .fetch_one(&n.f.pool)
+        .await
+        .unwrap();
+    assert_eq!(run_count, 0);
+    // Исходный журнал по-прежнему подтверждает передачу и приём.
+    n.commit_ingest(JournalKind::Sj, original, 4, vec![transmission(&id, 1)])
+        .await;
+    assert_eq!(assignment(&n, draft.command).await.0, "active");
+    assert_eq!(input_state(&n, draft.input).await.0, "transmitting");
+    n.commit_ingest(JournalKind::Sj, original, 5, vec![accepted(&id, 1)])
+        .await;
+    assert_eq!(input_state(&n, draft.input).await.0, "accepted");
+    assert_eq!(slot(&n).await, ("running".into(), Some(draft.input), None));
+    n.commit_ingest(
+        JournalKind::Sj,
+        second,
+        6,
+        vec![run_finished(n.execution, draft.command, false)],
+    )
+    .await;
+    assert_eq!(assignment(&n, draft.command).await.0, "active");
+    assert_eq!(slot(&n).await, ("running".into(), Some(draft.input), None));
+    assert_eq!(workload(&n.f).await.awaiting_reflection_paid, 0);
+    n.commit_ingest(JournalKind::Sj, second, 7, vec![input_withdrawn(&id, 1)])
+        .await;
+    assert_eq!(assignment(&n, draft.command).await.0, "active");
+    assert_eq!(workload(&n.f).await.active_paid, 1);
+    // Исходный журнал завершает ход, даже если позже появился второй SJ.
+    n.commit_ingest(
+        JournalKind::Sj,
+        original,
+        6,
+        vec![run_finished(n.execution, draft.command, false)],
+    )
+    .await;
+    let assigned = assignment(&n, draft.command).await;
+    assert_eq!(assigned.0, "completed");
+    assert_eq!(assigned.2, Some(1));
+    assert_eq!(slot(&n).await, ("free".into(), None, None));
+    assert_eq!(workload(&n.f).await.awaiting_reflection_paid, 1);
 }
 
 #[sqlx::test(migrations = false)]

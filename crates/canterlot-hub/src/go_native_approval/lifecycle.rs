@@ -4,41 +4,56 @@
 //! производственный приём: граница выдачи остаётся тестовой.
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use canterlot_proto::go_native_execution::{
-    valid_binding, valid_command, valid_native_fixed_operation,
-};
+use canterlot_proto::go_native_execution::valid_command;
+#[cfg(any(test, feature = "testkit"))]
+use canterlot_proto::go_native_execution::{valid_binding, valid_native_fixed_operation};
 use canterlot_proto::worker::v1::{
-    Command, DeliverInput, GoNativeExecutionBinding, GoNativeInput, GoPricing, RunFinished,
-    command::Kind, record_body::Body,
+    Command, GoNativeExecutionBinding, GoPricing, command::Kind, record_body::Body,
 };
+#[cfg(any(test, feature = "testkit"))]
+use canterlot_proto::worker::v1::{DeliverInput, GoNativeInput};
 use chrono::{DateTime, Utc};
 use prost::Message;
 use serde_json::json;
-use sqlx::{Acquire, PgConnection, Postgres, Transaction, types::Json};
+#[cfg(any(test, feature = "testkit"))]
+use sqlx::{Acquire, Postgres, Transaction};
+use sqlx::{PgConnection, types::Json};
 use uuid::Uuid;
 
+#[cfg(any(test, feature = "testkit"))]
 use super::authority::OperationAuthority;
+#[cfg(any(test, feature = "testkit"))]
 use super::journal::established_in_tx;
+#[cfg(any(test, feature = "testkit"))]
 use super::reservation::OperationKey;
+#[cfg(any(test, feature = "testkit"))]
 use super::reservation::issuance::{
     ReservedEligibility, TransferIntentResult, check_reserved_eligibility_in_tx,
     record_transfer_intent_in_tx,
 };
+#[cfg(any(test, feature = "testkit"))]
 use super::{ApprovalError, ExecutionControl, prove_execution_in_tx};
+#[cfg(any(test, feature = "testkit"))]
 use crate::config::LimitsConfig;
 use crate::delivery::LockedQueue;
-use crate::delivery::submit::{
-    ContentBlock, SubmitError, SubmittedInput, validate_message_content,
-};
+use crate::delivery::submit::ContentBlock;
+#[cfg(any(test, feature = "testkit"))]
+use crate::delivery::submit::{SubmitError, SubmittedInput, validate_message_content};
 use crate::events::{self, NewEvent, Scope};
+#[cfg(any(test, feature = "testkit"))]
 use crate::idempotency::{self, Begin};
 use crate::model::{InputState, PauseReason, RunSlot};
 use crate::quota_lifecycle::GO_SUBSCRIPTION;
-use crate::quota_turns::{self, TurnBilling, TurnState};
+use crate::quota_turns;
+#[cfg(any(test, feature = "testkit"))]
+use crate::quota_turns::{TurnBilling, TurnState};
+#[cfg(any(test, feature = "testkit"))]
 use crate::session::Registry;
 
+#[cfg(any(test, feature = "testkit"))]
 const OPERATION: &str = "submit_native_input";
 
+#[cfg(any(test, feature = "testkit"))]
 #[derive(Debug, thiserror::Error)]
 pub enum NativeInputError {
     #[error("invalid native input: {0}")]
@@ -55,18 +70,21 @@ pub enum NativeInputError {
     Reservation(#[from] super::reservation::ReservationError),
 }
 
+#[cfg(any(test, feature = "testkit"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NativeInputOutcome {
     pub submitted: SubmittedInput,
     pub replayed: bool,
 }
 
+#[cfg(any(test, feature = "testkit"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeIssueOutcome {
     Issued,
     AlreadyIssued,
 }
 
+#[cfg(any(test, feature = "testkit"))]
 #[derive(Clone, Debug)]
 pub struct NativeInputRequest<'a> {
     pub owner: Uuid,
@@ -90,6 +108,7 @@ fn decode_native_command(payload: &str) -> Option<Command> {
     Command::decode(bytes.as_slice()).ok()
 }
 
+#[cfg(any(test, feature = "testkit"))]
 fn request_hash(req: &NativeInputRequest<'_>) -> Vec<u8> {
     let binding = STANDARD.encode(req.binding.encode_to_vec());
     idempotency::request_hash(
@@ -107,15 +126,18 @@ fn request_hash(req: &NativeInputRequest<'_>) -> Vec<u8> {
     )
 }
 
+#[cfg(any(test, feature = "testkit"))]
 fn parse_submitted(value: serde_json::Value) -> Result<SubmittedInput, NativeInputError> {
     serde_json::from_value(value)
         .map_err(|error| NativeInputError::Db(sqlx::Error::Decode(Box::new(error))))
 }
 
+#[cfg(any(test, feature = "testkit"))]
 fn pending_settings_empty(settings: &serde_json::Value) -> bool {
     settings.as_object().is_some_and(|map| map.is_empty())
 }
 
+#[cfg(any(test, feature = "testkit"))]
 async fn load_start_launch_in_tx(
     conn: &mut PgConnection,
     owner: Uuid,
@@ -145,6 +167,7 @@ async fn load_start_launch_in_tx(
     Ok(Some((operation_id, command)))
 }
 
+#[cfg(any(test, feature = "testkit"))]
 fn start_binding(command: &Command) -> Option<GoNativeExecutionBinding> {
     if !valid_command(command) {
         return None;
@@ -224,6 +247,16 @@ async fn submit_native_input_inner(
 ) -> Result<NativeInputOutcome, NativeInputError> {
     let scope = control.scope();
     crate::conversations::lock_owner(&mut **tx, scope.owner).await?;
+    match idempotency::lookup(&mut **tx, req.owner, req.idempotency_key, OPERATION, hash).await? {
+        Begin::Replay(response) => {
+            return Ok(NativeInputOutcome {
+                submitted: parse_submitted(response)?,
+                replayed: true,
+            });
+        }
+        Begin::Conflict => return Err(NativeInputError::Conflict),
+        Begin::New => {}
+    }
     let Some((start_operation, start_command)) = load_start_launch_in_tx(
         &mut **tx,
         req.owner,
@@ -309,16 +342,17 @@ async fn submit_native_input_inner(
             select 1 from go_native_reservations r
               join quota_turn_assignments a on a.turn_id=r.command_id
               join inputs i on i.command_id=r.command_id
-             where r.execution_id=$3 and r.command_id<>$2
+             where r.execution_id=$3 and r.command_id<>$4
                and i.state not in ('cancelled','rejected')
                and a.state not in ('completed','cancelled'))
         or exists(
             select 1 from go_native_reservations r
-             where r.owner_id=$4 and r.operation_id=$5)",
+             where r.owner_id=$5 and r.operation_id=$6)",
     )
     .bind(req.conversation)
-    .bind(req.command_id)
+    .bind(req.input_id)
     .bind(req.execution)
+    .bind(req.command_id)
     .bind(req.owner)
     .bind(req.operation_id)
     .fetch_one(&mut **tx)
@@ -466,6 +500,7 @@ pub async fn submit_native_input_in_tx(
         || req.operation_id.is_nil()
         || req.command_id.is_nil()
         || req.input_id.is_nil()
+        || req.owner != control.scope().owner
         || req.binding.target_machine_id != control.scope().machine.to_string()
         || req.authority != (OperationAuthority::DirectOwner { owner: req.owner })
         || req.origin.is_some()
@@ -489,16 +524,6 @@ pub async fn submit_native_input_in_tx(
     }
     let command = build_native_input_command(req)?;
     let hash = request_hash(req);
-    match idempotency::lookup(&mut **tx, req.owner, req.idempotency_key, OPERATION, &hash).await? {
-        Begin::Replay(response) => {
-            return Ok(NativeInputOutcome {
-                submitted: parse_submitted(response)?,
-                replayed: true,
-            });
-        }
-        Begin::Conflict => return Err(NativeInputError::Conflict),
-        Begin::New => {}
-    }
     let mut savepoint = tx.begin().await?;
     let result = submit_native_input_inner(
         &mut savepoint,
@@ -1176,6 +1201,7 @@ async fn valid_native_journal_in_tx(
     machine_id: Uuid,
     journal_id: Uuid,
     execution_id: Uuid,
+    execution_generation: i64,
 ) -> Result<bool, sqlx::Error> {
     let row: Option<(Option<Uuid>, String, bool, bool)> = sqlx::query_as(
         "select execution_id,kind,closed,discarded from journal_cursors
@@ -1183,7 +1209,7 @@ async fn valid_native_journal_in_tx(
     )
     .bind(journal_id)
     .bind(machine_id)
-    .fetch_optional(conn)
+    .fetch_optional(&mut *conn)
     .await?;
     let Some((execution, kind, closed, discarded)) = row else {
         return Ok(false);
@@ -1194,9 +1220,45 @@ async fn valid_native_journal_in_tx(
     let lost: bool =
         sqlx::query_scalar("select exists(select 1 from journal_losses where journal_id=$1)")
             .bind(journal_id)
-            .fetch_one(conn)
+            .fetch_one(&mut *conn)
             .await?;
-    Ok(!lost)
+    if lost {
+        return Ok(false);
+    }
+    sqlx::query_scalar(
+        "select exists(
+            select 1 from journal_cursors j
+            join go_native_reservations sr
+              on sr.execution_id=$3 and sr.machine_id=$2
+             and sr.execution_generation=$4 and sr.start_anchor
+             and sr.authority_actor='owner'
+            join commands sc on sc.id=sr.command_id and sc.kind='go_native_start'
+                 and sc.delivery_state='native_reserved' and sc.machine_id=$2
+            join go_native_transfer_intents si on si.command_id=sr.command_id
+                 and si.dispatch_attempt=sc.dispatch_attempt
+            join go_native_journal_facts o on o.command_id=sr.command_id
+                 and o.fact='opened' and o.journal_id=j.journal_id and o.seq=1
+            join go_native_journal_facts st on st.command_id=sr.command_id
+                 and st.fact='starting' and st.journal_id=j.journal_id and st.seq=2
+            join go_native_journal_facts rn on rn.command_id=sr.command_id
+                 and rn.fact='running' and rn.journal_id=j.journal_id and rn.seq>2
+            join machines m on m.id=sr.machine_id and m.owner_id=sr.owner_id
+            join executions e on e.id=sr.execution_id
+                 and e.conversation_id=sr.conversation_id
+                 and e.generation=sr.execution_generation
+           where j.journal_id=$1 and j.machine_id=$2 and j.kind='sj'
+             and j.execution_id=$3 and not j.closed and not j.discarded
+             and not exists(select 1 from go_native_journal_facts d
+                             where d.command_id=sr.command_id
+                               and d.fact in ('disputed','rejected','unissued'))
+        )",
+    )
+    .bind(journal_id)
+    .bind(machine_id)
+    .bind(execution_id)
+    .bind(execution_generation)
+    .fetch_one(&mut *conn)
+    .await
 }
 
 async fn intent_matches_for_input_in_tx(
@@ -1365,6 +1427,27 @@ async fn input_transition_event(
     Ok(())
 }
 
+async fn pending_control_matches_in_tx(
+    conn: &mut PgConnection,
+    command_id: Uuid,
+    attempt: i32,
+    machine_id: Uuid,
+    kind: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "select exists(select 1 from commands
+          where target_command_id=$1 and kind=$2 and machine_id=$3
+            and delivery_state<>'completed'
+            and payload->>'target_dispatch_attempt'=$4::text)",
+    )
+    .bind(command_id)
+    .bind(kind)
+    .bind(machine_id)
+    .bind(attempt)
+    .fetch_one(conn)
+    .await
+}
+
 async fn complete_target_controls_in_tx(
     conn: &mut PgConnection,
     command_id: Uuid,
@@ -1435,7 +1518,15 @@ pub(crate) async fn apply_native_input_sj_in_tx(
     if !validate_native_input_command(&base, binding, &command, attempt_hint) {
         return Ok(true);
     }
-    if !valid_native_journal_in_tx(&mut *conn, machine_id, journal_id, base.execution_id).await? {
+    if !valid_native_journal_in_tx(
+        &mut *conn,
+        machine_id,
+        journal_id,
+        base.execution_id,
+        base.execution_generation,
+    )
+    .await?
+    {
         return Ok(true);
     }
     if has_disputed_or_lost_in_tx(&mut *conn, command_id, journal_id).await? {
@@ -1818,6 +1909,22 @@ pub(crate) async fn apply_native_input_sj_in_tx(
             } else {
                 "withdrawn"
             };
+            let control_kind = if fact == "cancel_won" {
+                "cancel_input"
+            } else {
+                "withdraw_input"
+            };
+            if !pending_control_matches_in_tx(
+                &mut *conn,
+                command_id,
+                base.dispatch_attempt,
+                machine_id,
+                control_kind,
+            )
+            .await?
+            {
+                return Ok(true);
+            }
             let inserted =
                 record_input_fact_in_tx(&mut *conn, command_id, fact, journal_id, seq).await?;
             if !inserted {
@@ -1891,6 +1998,17 @@ pub(crate) async fn apply_native_input_sj_in_tx(
             Ok(false)
         }
         Body::CancelLost(fact) => {
+            if !pending_control_matches_in_tx(
+                &mut *conn,
+                command_id,
+                base.dispatch_attempt,
+                machine_id,
+                "cancel_input",
+            )
+            .await?
+            {
+                return Ok(true);
+            }
             let inserted =
                 record_input_fact_in_tx(&mut *conn, command_id, "cancel_lost", journal_id, seq)
                     .await?;
@@ -2147,30 +2265,6 @@ pub(crate) async fn apply_cj_input_receipt_in_tx(
         "rejected_before_transmission",
         correlation_id,
     )
-    .await?;
-    Ok(())
-}
-
-/// Записать факт спорного повтора для позиции нативного ввода в общую
-/// таблицу споров.
-pub(crate) async fn mark_input_disputed(
-    conn: &mut PgConnection,
-    machine_id: Uuid,
-    journal_id: Uuid,
-    seq: i64,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "insert into go_native_journal_facts(command_id,fact,journal_id,seq)
-         select f.command_id,'disputed',$1,$2
-           from go_native_input_facts f
-           join go_native_reservations r using(command_id)
-          where f.journal_id=$1 and f.seq=$2 and r.machine_id=$3
-         on conflict (command_id,fact) do nothing",
-    )
-    .bind(journal_id)
-    .bind(seq)
-    .bind(machine_id)
-    .execute(conn)
     .await?;
     Ok(())
 }
