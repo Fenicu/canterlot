@@ -37,24 +37,52 @@ fn is_snapshot(frame: &Down, provider: &str, account: &str) -> bool {
     matches!(frame, Down::LimitsSnapshot(s) if s.provider == provider && s.account == account)
 }
 
+impl Peer {
+    pub(super) async fn catalog_snapshot(
+        &mut self,
+        report: pb::MachineReport,
+        provider: &str,
+        account: &str,
+        used: Option<u32>,
+    ) {
+        let start = self.frames.len();
+        self.catalog(report).await;
+        self.snapshot_since(start, provider, account, used).await;
+    }
+
+    pub(super) async fn snapshot_since(
+        &mut self,
+        start: usize,
+        provider: &str,
+        account: &str,
+        used: Option<u32>,
+    ) {
+        // Ожидание квитанции CJ могло уже прочитать снимок. До начала
+        // действия мог прийти такой же снимок от предыдущего каталога.
+        let expected = |frame: &Down| {
+            matches!(frame, Down::LimitsSnapshot(s)
+                if s.provider == provider && s.account == account
+                && used.is_none_or(|value| s.current.iter().any(|w|
+                    w.window == pb::LimitWindow::Weekly as i32 && w.used_permille == value)))
+        };
+        if !self.frames[start..].iter().any(expected) {
+            self.until("committed snapshot", expected).await;
+        }
+    }
+}
+
 async fn keep_owner_offerings(pool: &PgPool, hub: &TestHub) {
     // Уже известные владельцу пары не вызывают чтение статуса внутри
     // транзакции отчёта. Отдельная машина оставляет каталог и отключается.
     let mut standby = connect(pool, hub, wire::PILOT).await;
     standby
-        .catalog(catalog("test-standby", &[(CLAUDE, FIRST), (CODEX, SECOND)]))
+        .catalog_snapshot(
+            catalog("test-standby", &[(CLAUDE, FIRST), (CODEX, SECOND)]),
+            CODEX,
+            SECOND,
+            None,
+        )
         .await;
-    if !standby
-        .frames
-        .iter()
-        .any(|frame| is_snapshot(frame, CODEX, SECOND))
-    {
-        standby
-            .until("standby catalog delivered", |frame| {
-                is_snapshot(frame, CODEX, SECOND)
-            })
-            .await;
-    }
     let sender = hub.registry.command_sender(standby.machine).unwrap();
     drop(standby);
     within("standby Control retired", sender.closed()).await;
@@ -125,9 +153,13 @@ async fn returning_to_the_same_label_only_hands_off_its_current_snapshot() {
     keep_owner_offerings(&pool, &hub).await;
     let mut peer = connect(&pool, &hub, wire::PILOT).await;
     seed(&pool, &hub, &peer, CLAUDE, FIRST, 243).await;
-    peer.catalog(catalog("test-baseline", &[(CLAUDE, FIRST)]))
-        .await;
-    peer.snapshot(CLAUDE, FIRST, 243).await;
+    peer.catalog_snapshot(
+        catalog("test-baseline", &[(CLAUDE, FIRST)]),
+        CLAUDE,
+        FIRST,
+        Some(243),
+    )
+    .await;
     peer.fence(&hub, "healthy initial snapshot").await;
 
     let mut lock = pool.begin().await.unwrap();
@@ -171,30 +203,12 @@ async fn returning_to_the_same_label_only_hands_off_its_current_snapshot() {
     eprintln!("snapshot handoffs on return: {delivered:?}");
     finish(hub, peer).await;
     assert!(
-        delivered
-            .iter()
-            .all(|(label, values)| *label == FIRST && values == &[588]),
+        !delivered.is_empty()
+            && delivered
+                .iter()
+                .all(|(label, values)| *label == FIRST && values == &[588]),
         "return to the same textual label replayed a snapshot from an older report"
     );
-}
-
-impl Peer {
-    async fn snapshot_since(
-        &mut self,
-        _start: usize,
-        provider: &str,
-        account: &str,
-        used: Option<u32>,
-    ) {
-        if let Some(value) = used {
-            self.snapshot(provider, account, value).await;
-        } else {
-            self.until("catalog snapshot", |frame| {
-                is_snapshot(frame, provider, account)
-            })
-            .await;
-        }
-    }
 }
 
 #[cfg(feature = "fault-injection")]

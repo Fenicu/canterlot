@@ -9,11 +9,8 @@ async fn bounded_backlog_preserves_control_and_recovers_the_latest_go_snapshot()
     let mut peer = connect(&pool, &hub, wire::GO).await;
     peer.announce(FIRST).await;
     let scopes = [(CLAUDE, OWNER), (GO, FIRST)];
-    peer.catalog(catalog("test-before-pressure", &scopes)).await;
-    let initial = |m: &Down| matches!(m, Down::LimitsSnapshot(s) if s.provider == GO);
-    if !peer.frames.iter().any(initial) {
-        peer.until("initial Go before pressure", initial).await;
-    }
+    peer.catalog_snapshot(catalog("test-before-pressure", &scopes), GO, FIRST, None)
+        .await;
     let at = clock(&pool, &mut peer).await;
     applied(
         send_report(
@@ -111,9 +108,10 @@ async fn bounded_backlog_preserves_control_and_recovers_the_latest_go_snapshot()
     .execute(&pool)
     .await
     .unwrap();
+    let start = peer.frames.len();
     lock.rollback().await.unwrap();
     peer.cj(vec![], 0).await;
-    peer.snapshot(GO, FIRST, 763).await;
+    peer.snapshot_since(start, GO, FIRST, Some(763)).await;
     let frames = peer
         .fence(&hub, "latest snapshot recovered without refresh")
         .await;
@@ -137,7 +135,7 @@ async fn bounded_backlog_preserves_control_and_recovers_the_latest_go_snapshot()
         "quota frame escaped while the report was parked"
     );
     assert!(
-        go_values.iter().all(|values| values == &[763]),
+        !go_values.is_empty() && go_values.iter().all(|values| values == &[763]),
         "old Go snapshot outlived queue pressure"
     );
 }
