@@ -2425,6 +2425,7 @@ async fn wave2_n3_runtime_child(pool: PgPool, case: &str) {
         &mut connection,
         &ipc::ControlToSupervisor {
             msg: Some(Msg::Attach(ipc::Attach {
+                go_native_input_reconcile_v1: None,
                 protocol_version: 1,
                 secret: fs::read(fixture.exec_dir().join("secret")).unwrap(),
                 execution_id: fixture.execution.to_string(),

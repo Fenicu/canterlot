@@ -4440,6 +4440,7 @@ impl Worker {
                 message = inbound.message(), if commands.len() < 32 => {
                     let message = message.map_err(status_error)?.ok_or(WorkerError::Transport)?;
                     match message.msg {
+                        Some(control_down::Msg::GoNativeInputReconcileRequest(_)) => {}
                         Some(control_down::Msg::GoNativeInputProbe(probe)) => {
                             if native_probe_enabled {
                                 native_hub_link.try_probe(probe, &tx);

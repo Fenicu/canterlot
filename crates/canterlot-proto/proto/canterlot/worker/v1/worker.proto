@@ -181,6 +181,7 @@ message ControlUp {
     GoLegacySuppressionAck go_legacy_suppression_ack = 33;
     // Только формат сообщения. Получатель пока игнорирует этот вариант.
     GoNativeInputReadinessReply go_native_input_readiness_reply = 34;
+    GoNativeInputReconcileReply go_native_input_reconcile_reply = 35;
   }
 }
 
@@ -537,6 +538,7 @@ message ControlDown {
     // Только формат сообщения. Получатель пока игнорирует этот вариант.
     GoNativeInputProbe go_native_input_probe = 31;
     GoNativeInputDelivery go_native_input_delivery = 32;
+    GoNativeInputReconcileRequest go_native_input_reconcile_request = 33;
   }
 }
 
@@ -819,6 +821,53 @@ message GoNativeInputReadinessReply {
   GoNativeInputProbe correlation = 1;
   GoNativeInputReadinessStatus status = 2;
   string offer_id = 3;
+  // Только исходный ProbeReady может подтвердить согласование на обоих каналах.
+  optional bool go_native_input_reconcile_v1 = 4;
+}
+
+// Один замер исходной выдачи. offer_id совпадает с UUID выдачи.
+message GoNativeInputObservation {
+  string observation_id = 1;
+  GoNativeInputProbe correlation = 2;
+  string offer_id = 3;
+  string sj_journal_id = 4;
+}
+
+message GoNativeInputReconcileRequest {
+  GoNativeInputObservation observation = 1;
+  bytes command_sha256 = 2;
+}
+
+enum GoNativeInputDisposition {
+  GO_NATIVE_INPUT_DISPOSITION_UNSPECIFIED = 0;
+  GO_NATIVE_INPUT_DISPOSITION_UNKNOWN = 1;
+  GO_NATIVE_INPUT_DISPOSITION_PRE_IPC = 2;
+  GO_NATIVE_INPUT_DISPOSITION_PREVENTED = 3;
+  GO_NATIVE_INPUT_DISPOSITION_INTENT = 4;
+}
+
+enum GoNativeInputReceipt {
+  GO_NATIVE_INPUT_RECEIPT_UNSPECIFIED = 0;
+  GO_NATIVE_INPUT_RECEIPT_ABSENT = 1;
+  GO_NATIVE_INPUT_RECEIPT_PENDING = 2;
+  // Первая передача принадлежит именно этому предложению.
+  GO_NATIVE_INPUT_RECEIPT_EXACT_HANDOFF = 3;
+}
+
+// Явное false отличает отзыв до получения кадра от пропущенного поля.
+message GoNativeInputSjEvidence {
+  string journal_id = 1;
+  optional uint64 through_seq = 2;
+  optional bool frame_observed = 3;
+  optional uint64 intent_seq = 4;
+}
+
+message GoNativeInputReconcileReply {
+  GoNativeInputObservation observation = 1;
+  GoNativeInputDisposition disposition = 2;
+  JournalCursor cj = 3;
+  GoNativeInputReceipt receipt = 4;
+  GoNativeInputSjEvidence sj = 5;
 }
 
 // Одноразовое предложение оборачивает неизменённую команду.

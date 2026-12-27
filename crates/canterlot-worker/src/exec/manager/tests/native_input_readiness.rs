@@ -173,6 +173,7 @@ impl Fixture {
             down::Msg::GoNativeInputProbe(correlation.clone())
         );
         let reply = GoNativeInputReadinessReply {
+            go_native_input_reconcile_v1: None,
             correlation: Some(correlation.clone()),
             status: GoNativeInputReadinessStatus::ProbeReady as i32,
             offer_id: Uuid::now_v7().to_string(),

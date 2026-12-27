@@ -207,6 +207,7 @@ async fn attach(socket: &Path, execution: Uuid) -> UnixStream {
     send(
         &mut stream,
         Down::Attach(ipc::Attach {
+            go_native_input_reconcile_v1: None,
             protocol_version: IPC_PROTOCOL_VERSION,
             secret: ATTACH_SECRET.to_vec(),
             execution_id: execution.to_string(),

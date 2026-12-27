@@ -570,6 +570,7 @@ impl GrantNative {
             .send(pb::ControlUp {
                 msg: Some(Up::GoNativeInputReadinessReply(
                     pb::GoNativeInputReadinessReply {
+                        go_native_input_reconcile_v1: None,
                         correlation: Some(probe),
                         status: pb::GoNativeInputReadinessStatus::ProbeReady as i32,
                         offer_id: offer.to_string(),
@@ -1751,6 +1752,7 @@ async fn persisted_grant_low_level_transport_cannot_deliver_saved_command() {
         .send(pb::ControlUp {
             msg: Some(Up::GoNativeInputReadinessReply(
                 pb::GoNativeInputReadinessReply {
+                    go_native_input_reconcile_v1: None,
                     correlation: Some(probe),
                     status: pb::GoNativeInputReadinessStatus::ProbeReady as i32,
                     offer_id: offer.to_string(),

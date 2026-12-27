@@ -1554,6 +1554,7 @@ impl Supervisor {
             &message.msg,
             Some(
                 down::Msg::SjAck(_)
+                    | down::Msg::GoNativeInputReconcileRequest(_)
                     | down::Msg::GoNativeInputProbe(_)
                     | down::Msg::GoNativeInputDelivery(_)
             )
@@ -1648,6 +1649,7 @@ impl Supervisor {
         }
         // Проверка готовности не проходит через ограничения очереди и не пишет SJ.
         match message {
+            down::Msg::GoNativeInputReconcileRequest(_) => return Ok(()),
             down::Msg::GoNativeInputProbe(probe) => {
                 self.on_native_input_probe(id, probe);
                 return Ok(());
@@ -1724,7 +1726,9 @@ impl Supervisor {
         }
         match message {
             down::Msg::Attach(_) => self.drop_connection(id),
-            down::Msg::GoNativeInputProbe(_) | down::Msg::GoNativeInputDelivery(_) => {}
+            down::Msg::GoNativeInputProbe(_)
+            | down::Msg::GoNativeInputDelivery(_)
+            | down::Msg::GoNativeInputReconcileRequest(_) => {}
             down::Msg::StartCli(start) => {
                 // Именованный процесс не запускает обычный CLI даже подсунутым
                 // конвертом; без именованного запуска прежний путь не меняется.
@@ -7433,6 +7437,7 @@ mod tests {
                 CATALOG_CONN + 1,
                 ControlToSupervisor {
                     msg: Some(down::Msg::Attach(canterlot_proto::worker::ipc::Attach {
+                        go_native_input_reconcile_v1: None,
                         protocol_version: IPC_PROTOCOL_VERSION,
                         secret: Vec::new(),
                         execution_id: supervisor.spec.execution_id.to_string(),
@@ -9162,6 +9167,7 @@ mod tests {
         );
         let attach = canterlot_proto::worker::ipc::control_to_supervisor::Msg::Attach(
             canterlot_proto::worker::ipc::Attach {
+                go_native_input_reconcile_v1: None,
                 protocol_version: IPC_PROTOCOL_VERSION,
                 secret: Vec::new(),
                 execution_id: supervisor.spec.execution_id.to_string(),
@@ -12166,6 +12172,7 @@ mod tests {
                 0,
                 ControlToSupervisor {
                     msg: Some(down::Msg::Attach(ipc::Attach {
+                        go_native_input_reconcile_v1: None,
                         protocol_version: canterlot_proto::limits::IPC_PROTOCOL_VERSION,
                         secret: Vec::new(),
                         execution_id: supervisor.spec.execution_id.to_string(),
@@ -12199,6 +12206,7 @@ mod tests {
                 1,
                 ControlToSupervisor {
                     msg: Some(down::Msg::Attach(ipc::Attach {
+                        go_native_input_reconcile_v1: None,
                         protocol_version: canterlot_proto::limits::IPC_PROTOCOL_VERSION,
                         secret: Vec::new(),
                         execution_id: supervisor.spec.execution_id.to_string(),

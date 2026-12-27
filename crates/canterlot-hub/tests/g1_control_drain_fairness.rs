@@ -218,6 +218,7 @@ async fn unsolicited_control_readiness_reply_preserves_ordinary_stop() {
     let conversation = running(&pool, &hub, peer.machine).await;
     peer.send(Up::GoNativeInputReadinessReply(
         pb::GoNativeInputReadinessReply {
+            go_native_input_reconcile_v1: None,
             correlation: Some(pb::GoNativeInputProbe {
                 request_id: Uuid::now_v7().to_string(),
                 ..Default::default()

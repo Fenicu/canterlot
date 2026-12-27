@@ -1125,6 +1125,7 @@ impl WorkerControl for HubGrpc {
                     Next::Inbound(next) => {
                         let Some(message) = next.map_err(|error| session_log.error(error))? else { break; };
                         match message.msg {
+                            Some(control_up::Msg::GoNativeInputReconcileReply(_)) => {}
                             Some(control_up::Msg::GoNativeInputReadinessReply(_reply)) => {
                                 #[cfg(any(test, feature = "testkit"))]
                                 state.registry.receive_readiness_reply(&lease, &authenticated.credential, _reply);

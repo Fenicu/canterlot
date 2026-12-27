@@ -272,6 +272,7 @@ impl Harness {
     ) -> ControlToSupervisor {
         ControlToSupervisor {
             msg: Some(down::Msg::Attach(Attach {
+                go_native_input_reconcile_v1: None,
                 protocol_version: version,
                 secret: secret.to_vec(),
                 execution_id: execution.to_string(),

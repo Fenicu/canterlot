@@ -639,6 +639,7 @@ fn ipc_messages_roundtrip_and_limit() {
     };
     let messages = [
         ipc::control_to_supervisor::Msg::Attach(ipc::Attach {
+            go_native_input_reconcile_v1: None,
             protocol_version: IPC_PROTOCOL_VERSION,
             secret: vec![42; 32],
             execution_id: "execution".into(),

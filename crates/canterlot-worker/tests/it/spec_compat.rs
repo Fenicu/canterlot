@@ -153,6 +153,7 @@ async fn new_control_side_speaks_to_the_old_release_binary() {
         let (mut read, mut write) = stream.into_split();
         let attach = ControlToSupervisor {
             msg: Some(down::Msg::Attach(Attach {
+                go_native_input_reconcile_v1: None,
                 protocol_version: IPC_PROTOCOL_VERSION,
                 secret: secret.to_vec(),
                 execution_id: execution.to_string(),

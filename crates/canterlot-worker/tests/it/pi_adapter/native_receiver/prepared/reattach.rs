@@ -110,6 +110,7 @@ const SECRET: &[u8] = b"synthetic-attach-secret";
 async fn attach(socket: &Path, execution: Uuid) -> (Link, ipc::Attached) {
     let mut link = Link(UnixStream::connect(socket).await.unwrap());
     link.send(down::Msg::Attach(ipc::Attach {
+        go_native_input_reconcile_v1: None,
         protocol_version: IPC_PROTOCOL_VERSION,
         secret: SECRET.to_vec(),
         execution_id: execution.to_string(),

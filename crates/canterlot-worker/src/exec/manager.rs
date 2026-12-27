@@ -237,7 +237,10 @@ fn start_reader(
                 message = read_message::<SupervisorToControl, _>(&mut read) => match message {
                     Ok(message) => {
                         let event = match message.msg {
+                            Some(up::Msg::GoNativeInputReconcileReply(_)) => continue,
                             Some(up::Msg::GoNativeInputReadinessReply(reply)) => {
+                                // Пока Attach не предлагает сверку, не ретранслируем чужое согласие.
+                                if reply.go_native_input_reconcile_v1.is_some() { continue; }
                                 let Some((gate, budget)) = &probes else { continue };
                                 let Some(original) = native_probe::take_for_reply(gate, &reply) else {
                                     continue;
@@ -3861,7 +3864,9 @@ impl Actor {
             // Каталог исполнения приходит только от согласованного соединения
             // и публикуется лишь после точного повтора запроса.
             up::Msg::SessionCatalog(reply) => self.on_session_catalog(reply),
-            up::Msg::Attached(_) | up::Msg::GoNativeInputReadinessReply(_) => {}
+            up::Msg::Attached(_)
+            | up::Msg::GoNativeInputReadinessReply(_)
+            | up::Msg::GoNativeInputReconcileReply(_) => {}
             up::Msg::CliStarted(started) => self.on_cli_started(started).await?,
             up::Msg::AgentCall(call) => {
                 let shared = self.shared.clone();

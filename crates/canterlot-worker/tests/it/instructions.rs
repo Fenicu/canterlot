@@ -134,6 +134,7 @@ mod harness {
             let mut conn = connect(&self.exec_dir).await;
             let message = ControlToSupervisor {
                 msg: Some(down::Msg::Attach(Attach {
+                    go_native_input_reconcile_v1: None,
                     protocol_version: 1,
                     secret: self.secret.clone(),
                     execution_id: self.execution_id.to_string(),

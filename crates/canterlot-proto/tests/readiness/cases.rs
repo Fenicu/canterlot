@@ -26,6 +26,7 @@ fn probe() -> GoNativeInputProbe {
 
 fn reply(status: Status, offer_id: String) -> GoNativeInputReadinessReply {
     GoNativeInputReadinessReply {
+        go_native_input_reconcile_v1: None,
         correlation: Some(probe()),
         status: status as i32,
         offer_id,
@@ -390,6 +391,7 @@ fn readiness_renewal_preserves_inner_wire_bytes_and_redacts_correlation() {
         );
 
         let reply = GoNativeInputReadinessReply {
+            go_native_input_reconcile_v1: None,
             correlation: Some(correlation.clone()),
             status: Status::ProbeReady as i32,
             offer_id: id(offer),
