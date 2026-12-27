@@ -553,3 +553,221 @@ async fn sj_pre_intent_prefix_remains_ignored_after_issuance() {
     );
     assert!(!c.clean().await);
 }
+
+impl Case {
+    async fn upload_numbered(
+        &self,
+        pool: &PgPool,
+        kind: JournalKind,
+        journal: Uuid,
+        records: impl IntoIterator<Item = (u64, Body)>,
+    ) -> u64 {
+        use canterlot_hub::grpc::Ingest as _;
+
+        let ingest = Ingest::new(pool.clone());
+        let machine = self.h.f.scope().machine;
+        let credential = Sha256::digest(self.h.f.machine.token.as_bytes());
+        let records = pb::JournalRecords {
+            journal_id: journal.to_string(),
+            records: records
+                .into_iter()
+                .map(|(seq, body)| pb::JournalRecord {
+                    seq,
+                    body: Some(pb::RecordBody { body: Some(body) }),
+                })
+                .collect(),
+        };
+        match kind {
+            JournalKind::Cj => ingest.cj_records(machine, &credential, records).await,
+            JournalKind::Sj => ingest.sj_records(machine, &credential, records).await,
+        }
+        .unwrap()
+        .up_to_seq
+    }
+}
+
+#[tokio::test]
+async fn cj_moving_head_screens_conflicting_input_claim() {
+    let c = Case::new(testkit::db().await).await;
+    let before = c.image().await;
+    let tail = stored(&Uuid::now_v7().to_string(), 1);
+    assert_eq!(
+        c.upload_numbered(
+            &c.h.f.pool,
+            JournalKind::Cj,
+            c.h.cj,
+            [
+                (2, stored(&Uuid::now_v7().to_string(), 1)),
+                (3, tail.clone()),
+                (2, stored(&c.input.command_id, 1)),
+            ],
+        )
+        .await,
+        3
+    );
+    c.assert_tail(c.h.cj, 3, tail).await;
+    assert_eq!(c.image().await, before);
+    assert!(c.h.facts(&c.input).await.is_empty());
+    assert!(!c.clean().await, "CJ moving head lost the claimed target");
+    assert_eq!(
+        c.evidence(c.input_id()).await,
+        [(c.h.cj, 2, "stored".into(), "disputed".into(), false)]
+    );
+}
+
+#[tokio::test]
+async fn cj_moving_head_screens_original_start() {
+    let c = Case::new(testkit::db().await).await;
+    let before = c.image().await;
+    let tail = stored(&Uuid::now_v7().to_string(), 1);
+    assert_eq!(
+        c.upload_numbered(
+            &c.h.f.pool,
+            JournalKind::Cj,
+            c.h.cj,
+            [
+                (2, tail.clone()),
+                (1, rejected(&Uuid::now_v7().to_string(), 1))
+            ],
+        )
+        .await,
+        2
+    );
+    c.assert_tail(c.h.cj, 2, tail).await;
+    assert_eq!(c.image().await, before);
+    assert!(!c.clean().await, "CJ moving head lost the original Start");
+    assert!(
+        c.evidence(c.h.start.command_id.parse().unwrap())
+            .await
+            .contains(&(c.h.cj, 1, "stored".into(), "disputed".into(), false))
+    );
+}
+
+#[tokio::test]
+async fn cj_moving_head_screens_after_concurrent_cursor_refresh() {
+    let c = Case::new(testkit::db().await).await;
+    let ordinary = Uuid::now_v7();
+    sqlx::query(
+        "insert into commands (id,machine_id,conversation_id,execution_id,execution_generation,
+                               kind,payload,delivery_state,dispatch_attempt)
+         values ($1,$2,$3,$4,1,'remove_worktree','{}','pending',1)",
+    )
+    .bind(ordinary)
+    .bind(c.h.f.scope().machine)
+    .bind(c.h.conversation)
+    .bind(c.h.execution)
+    .execute(&c.h.f.pool)
+    .await
+    .unwrap();
+    let before = c.image().await;
+    let mut held = c.h.f.pool.begin().await.unwrap();
+    let holder = locks::pid(&mut held).await;
+    assert!(
+        sqlx::query_scalar::<_, bool>(QUEUE_NOT_CLOSED)
+            .bind(c.h.conversation)
+            .fetch_one(&mut *held)
+            .await
+            .unwrap()
+    );
+
+    let receipt = stored(&ordinary.to_string(), 1);
+    let winner = c.upload_numbered(&c.h.f.pool, JournalKind::Cj, c.h.cj, [(2, receipt.clone())]);
+    tokio::pin!(winner);
+    let winner_pid = tokio::select! {
+        biased;
+        ack = &mut winner => panic!("CJ winner bypassed the held queue (ACK {ack})"),
+        pid = wait_blocking_query(&c.h.f.pool, holder,
+            "select q.conversation_id from queue_state q join commands c%") => pid,
+    };
+    let lagging = c.upload_numbered(
+        &c.h.f.pool,
+        JournalKind::Cj,
+        c.h.cj,
+        [
+            (2, receipt.clone()),
+            (1, rejected(&Uuid::now_v7().to_string(), 1)),
+        ],
+    );
+    tokio::pin!(lagging);
+    tokio::select! {
+        biased;
+        ack = &mut lagging => panic!("lagging CJ ingest bypassed the held cursor (ACK {ack})"),
+        _ = wait_blocking_query(&c.h.f.pool, winner_pid,
+            "select machine_id, kind, committed_seq, last_record_digest from journal_cursors where journal_id = $1 for update%") => {},
+    }
+    held.commit().await.unwrap();
+    let acks = timeout(WAIT, async { tokio::join!(winner, lagging) })
+        .await
+        .expect("both CJ uploads must finish after releasing the queue");
+    assert_eq!(acks, (2, 2));
+    assert_eq!(
+        c.h.ordinary_state(ordinary).await,
+        ("stored_on_machine".into(), Some(123))
+    );
+    c.assert_tail(c.h.cj, 2, receipt).await;
+    assert_eq!(c.image().await, before);
+    assert!(
+        !c.clean().await,
+        "CJ cursor refresh lost the original Start"
+    );
+}
+
+#[tokio::test]
+async fn cj_moving_head_keeps_exact_and_unrelated_replays_clean() {
+    let c = Case::new(testkit::db().await).await;
+    let before = c.image().await;
+    let tail = stored(&Uuid::now_v7().to_string(), 1);
+    let unrelated = stored(&Uuid::now_v7().to_string(), 1);
+    let start = c.h.start.command_id.parse().unwrap();
+    let original = c.evidence(start).await;
+    assert_eq!(
+        c.upload_numbered(
+            &c.h.f.pool,
+            JournalKind::Cj,
+            c.h.cj,
+            [
+                (2, unrelated.clone()),
+                (3, tail.clone()),
+                (3, tail.clone()),
+                (1, stored(&c.h.start.command_id, 1)),
+                (2, unrelated),
+                (2, rejected(&Uuid::now_v7().to_string(), 1)),
+            ],
+        )
+        .await,
+        3
+    );
+    c.assert_tail(c.h.cj, 3, tail).await;
+    assert_eq!(c.image().await, before);
+    assert_eq!(c.evidence(start).await, original);
+    assert!(c.evidence(c.input_id()).await.is_empty());
+    assert!(c.clean().await);
+}
+
+#[tokio::test]
+async fn sj_moving_head_screens_conflicting_input_claim() {
+    let c = Case::new(testkit::db().await).await;
+    let before = c.image().await;
+    let tail = c.diagnostic();
+    assert_eq!(
+        c.upload_numbered(
+            &c.h.f.pool,
+            JournalKind::Sj,
+            c.sj,
+            [(4, c.diagnostic()), (5, tail.clone()), (4, c.finish())],
+        )
+        .await,
+        5
+    );
+    c.assert_tail(c.sj, 5, tail).await;
+    assert_eq!(c.image().await, before);
+    assert!(c.h.facts(&c.input).await.is_empty());
+    assert!(
+        !c.clean().await,
+        "SJ moving head must record the claimed target"
+    );
+    assert_eq!(
+        c.evidence(c.input_id()).await,
+        [(c.sj, 4, "finished".into(), "disputed".into(), false)]
+    );
+}
