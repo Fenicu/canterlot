@@ -492,9 +492,8 @@ impl Native {
     }
 
     async fn reported(pool: PgPool, last_intact_seq: u64) -> Self {
-        let mut n = Self::raw(pool).await;
-        let n = report_cj(n, last_intact_seq).await;
-        let mut n = n;
+        let n = Self::raw(pool).await;
+        let mut n = report_cj(n, last_intact_seq).await;
         n.issue_start_intent().await;
         n.store_start_cj().await;
         n.launch_start_sj().await;
