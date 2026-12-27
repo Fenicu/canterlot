@@ -179,9 +179,11 @@ describe("лента сессии-ветки", () => {
   it("повторная отправка неподтверждённого первого ввода несёт и историю", async () => {
     const input = freshInput("branch-key", WORDS, 0);
     input.id = INPUT;
+    input.state = "acceptance_unconfirmed";
     input.preface = PREFACE;
     const begin = vi.fn(async (_kind: string, body: unknown) => ({ key: "k2", body }));
-    const inputs = new Map<string, InputView>();
+    // Актуальный ввод уже лежит в карте чата: без него повтор не начинается.
+    const inputs = new Map<string, InputView>([["branch-key", input]]);
     await retryAsNew(input, {
       ops: { begin, run: async () => undefined } as unknown as OpJournal,
       chat: { inputs, discardLocal() {} } as unknown as ChatStore,

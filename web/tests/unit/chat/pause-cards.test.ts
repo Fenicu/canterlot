@@ -923,7 +923,7 @@ describe("chat/pauseCards", () => {
     const inputId = "00000000-0000-4000-8000-000000000001";
     const cards = pauseHoldCards(
       { pause_reasons: [{ reason: "unconfirmed_delivery", input_id: inputId }], hold_reasons: [], queued: 0 },
-      { ...base, liveExecution: true },
+      { ...base, liveExecution: true, inputs: [inputView(inputId, "Текст для повтора")] },
     );
     expect(cards[0]!.entries![0]!.action).toMatchObject({
       id: "retry_as_new",
@@ -931,6 +931,103 @@ describe("chat/pauseCards", () => {
     });
     expect(cards[0]!.actions.map((action) => action.id)).toEqual([
       "continue_queue",
+    ]);
+  });
+
+  it("retry_is_offered_only_for_the_matching_identified_acceptance_unconfirmed_input", () => {
+    const inputId = "00000000-0000-4000-8000-000000000001";
+    const eligible = unconfirmedCards([inputView(inputId, "Текст для повтора")], [inputId]);
+    expect(eligible[0]!.entries![0]!.action).toMatchObject({ id: "retry_as_new", inputId });
+
+    // Ввод с тем же текстом, но другим идентификатором, отсутствующий ввод и
+    // ввод без идентификатора не дают права повторять чужое или неопознанное.
+    for (const [label, inputs] of [
+      ["чужой", [inputView("00000000-0000-4000-8000-000000000099", "Текст для повтора")]],
+      ["без идентификатора", [{ ...inputView(inputId, "Текст для повтора"), id: null }]],
+      ["отсутствует", []],
+    ] as const) {
+      const cards = unconfirmedCards([...inputs], [inputId]);
+      expect(cards[0]!.entries![0]!.action, label).toBeUndefined();
+    }
+
+    for (const state of [
+      "dispatched",
+      "on_machine",
+      "transmitting",
+      "queued",
+      "accepted",
+      "cancelled",
+      "rejected",
+      "unknown",
+      "saving",
+    ] as const) {
+      const cards = unconfirmedCards(
+        [{ ...inputView(inputId, "Текст для повтора"), state }],
+        [inputId],
+      );
+      expect(cards[0]!.entries![0]!.action, state).toBeUndefined();
+    }
+  });
+
+  it("unavailable_retry_keeps_the_warning_origin_excerpt_and_fallback", () => {
+    const inputId = "00000000-0000-4000-8000-000000000001";
+    const dispatched = unconfirmedCards(
+      [{
+        ...inputView(inputId, "Уже на машине", { kind: "event", chain_depth: 0 }),
+        state: "dispatched",
+      }],
+      [inputId],
+    );
+    expect(dispatched[0]!.title).toBe("Приём сообщения не подтверждён");
+    expect(dispatched[0]!.entries![0]!.from).toBe("Сообщение хаба");
+    expect(dispatched[0]!.entries![0]!.excerpt).toBe("Уже на машине");
+    expect(dispatched[0]!.entries![0]!.unavailable).toBe(false);
+    expect(dispatched[0]!.entries![0]!.action).toBeUndefined();
+
+    const blankUnknown = {
+      ...inputView(inputId, "  "),
+      state: "unknown" as const,
+    };
+    for (const inputs of [[], [blankUnknown]]) {
+      const cards = unconfirmedCards(inputs, [inputId]);
+      expect(cards[0]!.entries![0]!.excerpt).toBe(UNCONFIRMED_TEXT_FALLBACK);
+      expect(cards[0]!.entries![0]!.unavailable).toBe(true);
+      expect(cards[0]!.entries![0]!.action).toBeUndefined();
+    }
+  });
+
+  it("mixed_unconfirmed_entries_offer_retry_only_where_the_authoritative_input_matches", () => {
+    const ids = [
+      "00000000-0000-4000-8000-000000000001",
+      "00000000-0000-4000-8000-000000000002",
+      "00000000-0000-4000-8000-000000000003",
+      "00000000-0000-4000-8000-000000000004",
+      "00000000-0000-4000-8000-000000000005",
+    ];
+    const cards = unconfirmedCards(
+      [
+        inputView(ids[0]!, "Подтверждённый сбой"),
+        { ...inputView(ids[1]!, "Уже отправлено"), state: "dispatched" as const },
+        { ...inputView(ids[2]!, "Неизвестное состояние"), state: "unknown" as const },
+        // ids[3] отсутствует в карте вводов
+        inputView(ids[4]!, "Ещё один подтверждённый сбой"),
+      ],
+      ids,
+    );
+    expect(cards[0]!.title).toBe("Приём 5 сообщений не подтверждён");
+    expect(cards[0]!.entries!.map((entry) => entry.excerpt)).toEqual([
+      "Подтверждённый сбой",
+      "Уже отправлено",
+      "Неизвестное состояние",
+      UNCONFIRMED_TEXT_FALLBACK,
+      "Ещё один подтверждённый сбой",
+    ]);
+    expect(cards[0]!.entries!.map((entry) => entry.action?.inputId ?? null)).toEqual([
+      ids[0],
+      null,
+      null,
+      null,
+      ids[4],
     ]);
   });
 
@@ -977,7 +1074,7 @@ describe("chat/pauseCards", () => {
       "Сообщение 2",
       "Сообщение 3",
     ]);
-    expect(cards[0]!.entries!.map((entry) => entry.action.inputId)).toEqual(ids);
+    expect(cards[0]!.entries!.map((entry) => entry.action?.inputId ?? null)).toEqual(ids);
   });
 
   it("missing_input_text_falls_back_instead_of_an_empty_body", () => {

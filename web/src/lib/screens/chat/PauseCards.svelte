@@ -297,6 +297,7 @@
 					{@const shown = expandedCards[card.key] ? card.entries : card.entries.slice(0, 3)}
 					<ul class="entry-list">
 						{#each shown as entry, idx (entry.key)}
+							{@const action = entry.action}
 							<li class="entry">
 								{#if entry.from}
 									<p class="entry-origin">{entry.from}</p>
@@ -305,15 +306,17 @@
 									<p class="entry-text" class:entry-unavailable={entry.unavailable}>
 										{entry.excerpt}
 									</p>
-									<span class="entry-action">
-										<Button
-											variant="text"
-											label="{entry.action.label}: сообщение {idx + 1}"
-											onclick={() => handleAction(entry.action, card.key)}
-										>
-											Повторить
-										</Button>
-									</span>
+									{#if action}
+										<span class="entry-action">
+											<Button
+												variant="text"
+												label="{action.label}: сообщение {idx + 1}"
+												onclick={() => handleAction(action, card.key)}
+											>
+												Повторить
+											</Button>
+										</span>
+									{/if}
 								</div>
 							</li>
 						{/each}

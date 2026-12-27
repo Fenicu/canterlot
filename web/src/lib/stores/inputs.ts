@@ -81,6 +81,20 @@ export function marksFor(state: InputUiState): { saved: boolean; accepted: boole
 
 export const CANCEL_REQUESTED_LABEL = 'отмена запрошена';
 
+/** Повторять можно только опознанный ввод, у которого хаб подтвердил неподтверждённую доставку. */
+export function isRetryableInput(input: InputView | null | undefined): input is InputView & { id: string } {
+	return input != null && typeof input.id === 'string' && input.id.length > 0 && input.state === 'acceptance_unconfirmed';
+}
+
+/** Актуальный ввод из карты чата по идентификатору: старые снимки и чужой ввод не подходят. */
+export function findInputById(inputs: Iterable<InputView>, id: string | null | undefined): InputView | null {
+	if (!id) return null;
+	for (const input of inputs) {
+		if (input.id === id) return input;
+	}
+	return null;
+}
+
 export function freshInput(key: string, text: string, createdAt: number, attachments: AttachmentRef[] = []): InputView {
 	return {
 		key,

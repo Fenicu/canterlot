@@ -3,7 +3,7 @@ import { untilText } from "#lib/format/countdown.js";
 import { fmt } from "#lib/format/ru.js";
 import { subscriptionName } from "#lib/limits/registry.js";
 import { originLabel } from "#lib/timeline/origin.js";
-import type { InputView } from "#lib/stores/inputs.js";
+import { isRetryableInput, type InputView } from "#lib/stores/inputs.js";
 import type { components } from "#lib/api/generated/openapi.js";
 
 export type PauseReason = components["schemas"]["PauseReason"];
@@ -29,7 +29,8 @@ export interface CardEntry {
   excerpt: string;
   /** Текста ввода нет на клиенте: показана заглушка. */
   unavailable: boolean;
-  action: CardAction;
+  /** Повтор доступен только по актуальному опознанному вводу в `acceptance_unconfirmed`. */
+  action?: CardAction;
 }
 
 export const UNCONFIRMED_TEXT_FALLBACK = "Текст сообщения недоступен";
@@ -332,11 +333,15 @@ export function pauseHoldCards(q: QueueView, ctx: PauseCardsContext): Card[] {
           from: originLabel(input?.origin),
           excerpt: excerpt ?? UNCONFIRMED_TEXT_FALLBACK,
           unavailable: excerpt === null,
-          action: {
-            id: "retry_as_new",
-            label: ACTION_LABELS.retry_as_new,
-            inputId: p.input_id,
-          },
+          ...(isRetryableInput(input) && input.id === p.input_id
+            ? {
+                action: {
+                  id: "retry_as_new" as const,
+                  label: ACTION_LABELS.retry_as_new,
+                  inputId: p.input_id,
+                },
+              }
+            : {}),
         });
         break;
       }

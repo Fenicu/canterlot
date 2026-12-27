@@ -50,10 +50,19 @@ describe("timeline/QueueActions", () => {
   });
 
   it("retry_as_new_uses_a_new_key_and_sends_retry_of_after_confirm", async () => {
+    const attachment = {
+      attachment_id: "att-1",
+      name: "отчёт.pdf",
+      mime: "application/pdf",
+      size: 10,
+      sha256: "",
+      image: false,
+    };
     const unconfirmedInput: InputView = freshInput(
       "orig-key",
       "Неподтверждённый текст",
       Date.now(),
+      [attachment],
     );
     unconfirmedInput.id = "inp-unconfirmed-id";
     unconfirmedInput.state = "acceptance_unconfirmed";
@@ -79,7 +88,7 @@ describe("timeline/QueueActions", () => {
     } as unknown as OpJournal;
 
     const chatMock = {
-      inputs: new SvelteMap<string, InputView>(),
+      inputs: new SvelteMap<string, InputView>([["orig-key", unconfirmedInput]]),
     };
 
     // 1. User cancels confirm -> does not send
@@ -109,19 +118,21 @@ describe("timeline/QueueActions", () => {
     expect(captured.key).not.toBe("orig-key"); // New idempotency key!
     expect(captured.body?.retry_of).toBe("inp-unconfirmed-id"); // Points to unconfirmed input
     expect(captured.body?.content?.[0]?.text).toBe("Неподтверждённый текст");
+    expect(captured.body?.attachment_ids).toEqual(["att-1"]);
 
     // Local item placed in chat.inputs
     expect(chatMock.inputs.has(captured.key!)).toBe(true);
     expect(chatMock.inputs.get(captured.key!)?.retryOf).toBe(
       "inp-unconfirmed-id",
     );
+    expect(chatMock.inputs.get(captured.key!)?.attachments).toEqual([attachment]);
   });
 
   it("retry_as_new_leaves_no_local_bubble_when_the_device_store_refuses", async () => {
     const unconfirmed = freshInput("orig-key", "Неподтверждённый текст", Date.now());
     unconfirmed.id = "inp-unconfirmed-id";
     unconfirmed.state = "acceptance_unconfirmed";
-    const inputs = new SvelteMap<string, InputView>();
+    const inputs = new SvelteMap<string, InputView>([["orig-key", unconfirmed]]);
     const chatMock = {
       inputs,
       discardLocal: (key: string) => {
@@ -144,8 +155,270 @@ describe("timeline/QueueActions", () => {
         confirm: async () => true,
       }),
     ).rejects.toThrow("Не удалось сохранить на устройстве");
-    expect([...inputs.keys()]).toEqual([]);
+    expect([...inputs.keys()]).toEqual(["orig-key"]);
     expect(opsMock.run).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    "queued",
+    "dispatched",
+    "on_machine",
+    "transmitting",
+    "accepted",
+    "cancelled",
+    "rejected",
+    "unknown",
+    "saving",
+  ] as const)("retry_as_new_does_nothing_when_the_authoritative_input_is_%s", async (state) => {
+    const input = freshInput("orig-key", "Текст", Date.now());
+    input.id = "inp-1";
+    input.state = state;
+    const inputs = new SvelteMap<string, InputView>([["orig-key", input]]);
+    const begin = vi.fn(async () => ({ key: "new-key" }) as Op);
+    const run = vi.fn(async () => undefined);
+    const confirm = vi.fn(async () => true);
+    const chatMock = {
+      inputs,
+      discardLocal: (key: string) => {
+        inputs.delete(key);
+      },
+    };
+    await retryAsNew(input, {
+      ops: { begin, run } as unknown as OpJournal,
+      chat: chatMock as unknown as ChatStore,
+      conversationId: "conv-1",
+      confirm,
+    });
+    expect(confirm).not.toHaveBeenCalled();
+    expect(begin).not.toHaveBeenCalled();
+    expect(run).not.toHaveBeenCalled();
+    expect([...inputs.keys()]).toEqual(["orig-key"]);
+  });
+
+  it.each([
+    ["stale accepted snapshot with dispatched latest", "acceptance_unconfirmed", "dispatched"],
+    ["stale accepted snapshot with on_machine latest", "acceptance_unconfirmed", "on_machine"],
+    ["stale accepted snapshot with transmitting latest", "acceptance_unconfirmed", "transmitting"],
+    ["stale accepted snapshot with unknown latest", "acceptance_unconfirmed", "unknown"],
+  ] as const)("retry_as_new_ignores_%s", async (_label, passedState, latestState) => {
+    const passed = freshInput("orig-key", "Устаревший текст", Date.now());
+    passed.id = "inp-1";
+    passed.state = passedState;
+    const latest = freshInput("orig-key", "Актуальный текст", Date.now());
+    latest.id = "inp-1";
+    latest.state = latestState;
+    const inputs = new SvelteMap<string, InputView>([["orig-key", latest]]);
+    const begin = vi.fn(async () => ({ key: "new-key" }) as Op);
+    const run = vi.fn(async () => undefined);
+    const confirm = vi.fn(async () => true);
+    await retryAsNew(passed, {
+      ops: { begin, run } as unknown as OpJournal,
+      chat: {
+        inputs,
+        discardLocal: (key: string) => {
+          inputs.delete(key);
+        },
+      } as unknown as ChatStore,
+      conversationId: "conv-1",
+      confirm,
+    });
+    expect(confirm).not.toHaveBeenCalled();
+    expect(begin).not.toHaveBeenCalled();
+    expect(run).not.toHaveBeenCalled();
+    expect([...inputs.keys()]).toEqual(["orig-key"]);
+  });
+
+  it("retry_as_new_does_nothing_when_the_authoritative_input_is_missing_or_foreign", async () => {
+    const foreign = freshInput("foreign-key", "Чужой текст", Date.now());
+    foreign.id = "inp-foreign";
+    foreign.state = "acceptance_unconfirmed";
+    for (const entries of [
+      [] as [string, InputView][],
+      [["foreign-key", foreign]] as [string, InputView][],
+    ]) {
+      const passed = freshInput("orig-key", "Текст", Date.now());
+      passed.id = "inp-1";
+      passed.state = "acceptance_unconfirmed";
+      const inputs = new SvelteMap<string, InputView>(entries);
+      const begin = vi.fn(async () => ({ key: "new-key" }) as Op);
+      const run = vi.fn(async () => undefined);
+      const confirm = vi.fn(async () => true);
+      await retryAsNew(passed, {
+        ops: { begin, run } as unknown as OpJournal,
+        chat: {
+          inputs,
+          discardLocal: (key: string) => {
+            inputs.delete(key);
+          },
+        } as unknown as ChatStore,
+        conversationId: "conv-1",
+        confirm,
+      });
+      expect(confirm).not.toHaveBeenCalled();
+      expect(begin).not.toHaveBeenCalled();
+      expect(run).not.toHaveBeenCalled();
+      expect([...inputs.keys()]).toEqual(entries.map(([key]) => key));
+    }
+  });
+
+  it.each([
+    "dispatched",
+    "on_machine",
+    "transmitting",
+    "accepted",
+    "cancelled",
+    "rejected",
+    "unknown",
+  ] as const)("retry_as_new_revalidates_the_latest_input_after_confirmation_is_%s", async (state) => {
+    const input = freshInput("orig-key", "Неподтверждённый текст", Date.now());
+    input.id = "inp-1";
+    input.state = "acceptance_unconfirmed";
+    const inputs = new SvelteMap<string, InputView>([["orig-key", input]]);
+    const begin = vi.fn(async () => ({ key: "new-key" }) as Op);
+    const run = vi.fn(async () => undefined);
+    const latest = input;
+    const confirm = vi.fn(async () => {
+      latest.state = state;
+      return true;
+    });
+    await retryAsNew(input, {
+      ops: { begin, run } as unknown as OpJournal,
+      chat: {
+        inputs,
+        discardLocal: (key: string) => {
+          inputs.delete(key);
+        },
+      } as unknown as ChatStore,
+      conversationId: "conv-1",
+      confirm,
+    });
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(begin).not.toHaveBeenCalled();
+    expect(run).not.toHaveBeenCalled();
+    expect([...inputs.keys()]).toEqual(["orig-key"]);
+    expect(inputs.get("orig-key")!.state).toBe(state);
+  });
+
+  it("retry_as_new_revalidates_a_replaced_latest_input_after_confirmation", async () => {
+    const input = freshInput("orig-key", "Неподтверждённый текст", Date.now());
+    input.id = "inp-1";
+    input.state = "acceptance_unconfirmed";
+    const inputs = new SvelteMap<string, InputView>([["orig-key", input]]);
+    const begin = vi.fn(async () => ({ key: "new-key" }) as Op);
+    const run = vi.fn(async () => undefined);
+    const confirm = vi.fn(async () => {
+      inputs.set("orig-key", {
+        ...input,
+        state: "on_machine",
+      });
+      return true;
+    });
+    await retryAsNew(input, {
+      ops: { begin, run } as unknown as OpJournal,
+      chat: {
+        inputs,
+        discardLocal: (key: string) => {
+          inputs.delete(key);
+        },
+      } as unknown as ChatStore,
+      conversationId: "conv-1",
+      confirm,
+    });
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(begin).not.toHaveBeenCalled();
+    expect(run).not.toHaveBeenCalled();
+    expect([...inputs.keys()]).toEqual(["orig-key"]);
+    expect(inputs.get("orig-key")!.state).toBe("on_machine");
+  });
+
+  it("retry_as_new_rejects_in_place_id_retargeting_during_confirmation", async () => {
+    const input = freshInput("orig-key", "Неподтверждённый текст", Date.now());
+    input.id = "inp-1";
+    input.state = "acceptance_unconfirmed";
+    const inputs = new SvelteMap<string, InputView>([["orig-key", input]]);
+    const begin = vi.fn(async () => ({ key: "new-key" }) as Op);
+    const run = vi.fn(async () => undefined);
+    const confirm = vi.fn(async () => {
+      const current = inputs.get("orig-key")!;
+      current.id = "inp-2";
+      expect(current.state).toBe("acceptance_unconfirmed");
+      return true;
+    });
+    await retryAsNew(input, {
+      ops: { begin, run } as unknown as OpJournal,
+      chat: {
+        inputs,
+        discardLocal: (key: string) => {
+          inputs.delete(key);
+        },
+      } as unknown as ChatStore,
+      conversationId: "conv-1",
+      confirm,
+    });
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(begin).not.toHaveBeenCalled();
+    expect(run).not.toHaveBeenCalled();
+    expect([...inputs.keys()]).toEqual(["orig-key"]);
+    expect(inputs.get("orig-key")!.id).toBe("inp-2");
+    expect(inputs.get("orig-key")!.state).toBe("acceptance_unconfirmed");
+  });
+
+  it("retry_as_new_runs_once_with_the_latest_input_after_confirmation", async () => {
+    const input = freshInput("orig-key", "Старый текст", Date.now());
+    input.id = "inp-1";
+    input.state = "acceptance_unconfirmed";
+    const attachment = {
+      attachment_id: "att-2",
+      name: "файл.txt",
+      mime: "text/plain",
+      size: 4,
+      sha256: "",
+      image: false,
+    };
+    const current = {
+      ...input,
+      text: "Свежий текст",
+    };
+    const inputs = new SvelteMap<string, InputView>([["orig-key", current]]);
+    const captured: { key?: string; body?: unknown } = {};
+    const begin = vi.fn(async (_kind: string, body: unknown, opts: { key?: string }) => {
+      captured.key = opts.key;
+      captured.body = body;
+      return { key: opts.key ?? "new-key" } as Op;
+    });
+    const run = vi.fn(async () => undefined);
+    const confirm = vi.fn(async () => {
+      inputs.set("orig-key", {
+        ...inputs.get("orig-key")!,
+        text: "Актуальный текст",
+        attachments: [attachment],
+      });
+      return true;
+    });
+    await retryAsNew(input, {
+      ops: { begin, run } as unknown as OpJournal,
+      chat: {
+        inputs,
+        discardLocal: (key: string) => {
+          inputs.delete(key);
+        },
+      } as unknown as ChatStore,
+      conversationId: "conv-1",
+      confirm,
+    });
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(begin).toHaveBeenCalledTimes(1);
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(captured.key).toEqual(expect.any(String));
+    expect(captured.key).not.toBe("orig-key");
+    expect(captured.body).toMatchObject({
+      content: [{ type: "text", text: "Актуальный текст" }],
+      attachment_ids: ["att-2"],
+      retry_of: "inp-1",
+    });
+    expect([...inputs.keys()].sort()).toEqual(["orig-key", captured.key!].sort());
+    expect(inputs.get(captured.key!)?.retryOf).toBe("inp-1");
+    expect(inputs.get(captured.key!)?.attachments).toEqual([attachment]);
   });
 
   it("return_to_draft_keeps_the_typed_text_and_the_files_in_the_mounted_composer", async () => {
