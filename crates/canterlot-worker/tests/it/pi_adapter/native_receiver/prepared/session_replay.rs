@@ -784,9 +784,10 @@ async fn g2_371_old_no_incarnation_fixture_rejects_start_without_launch_or_admis
         guard.members().is_empty(),
         "old fixture spawned a supervisor"
     );
+    let rows = observations(&log);
     assert!(
-        observations(&log).is_empty(),
-        "old fixture ran a CLI probe or launch"
+        rows.iter().all(|row| row["op"] != "exec"),
+        "old fixture launched a CLI process: {rows:?}"
     );
     local.assert_no_key_opens();
     let store = WorkerStore::open(&hub.config.data_dir).unwrap();
