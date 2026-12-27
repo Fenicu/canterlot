@@ -14,9 +14,67 @@ pub struct SessionProbe {
     sends: Arc<Mutex<Vec<Instant>>>,
     acks: Arc<Mutex<Vec<std::time::Duration>>>,
     data_attaches: Arc<AtomicU64>,
+    pub(crate) native_readiness: NativeReadinessTrace,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NativeReadinessStage {
+    ControlReceived,
+    ControlSlotHeld,
+    IpcSent,
+    IpcNotSent,
+    ReplyMatched,
+    ReplyBackpressured,
+    ReplyControlClosed,
+    ReplyQueued,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct NativeReadinessTrace(Arc<Mutex<NativeReadinessState>>);
+
+#[derive(Default)]
+struct NativeReadinessState {
+    hold_next: bool,
+    held: Option<(
+        String,
+        tokio::sync::mpsc::OwnedPermit<canterlot_proto::worker::v1::ControlUp>,
+    )>,
+    stages: Vec<(String, NativeReadinessStage)>,
 }
 
 impl SessionProbe {
+    pub fn hold_control_slot_for_next_native_probe(&self) {
+        let mut trace = self.native_readiness.0.lock().unwrap();
+        assert!(!trace.hold_next && trace.held.is_none());
+        trace.hold_next = true;
+    }
+
+    pub(crate) async fn native_probe_received(
+        &self,
+        request: &str,
+        control: &tokio::sync::mpsc::Sender<canterlot_proto::worker::v1::ControlUp>,
+    ) {
+        self.native_readiness
+            .record(request, NativeReadinessStage::ControlReceived);
+        let hold = std::mem::take(&mut self.native_readiness.0.lock().unwrap().hold_next);
+        if hold && let Ok(permit) = control.clone().reserve_owned().await {
+            self.native_readiness.0.lock().unwrap().held = Some((request.to_owned(), permit));
+            self.native_readiness
+                .record(request, NativeReadinessStage::ControlSlotHeld);
+        }
+    }
+
+    pub fn native_readiness_stages(&self, request: &str) -> Vec<NativeReadinessStage> {
+        self.native_readiness
+            .0
+            .lock()
+            .unwrap()
+            .stages
+            .iter()
+            .filter_map(|(id, stage)| (id == request).then_some(*stage))
+            .collect()
+    }
+
     pub(crate) fn data_attached(&self) {
         self.data_attaches.fetch_add(1, Ordering::Relaxed);
     }
@@ -61,6 +119,22 @@ impl SessionProbe {
             .windows(2)
             .map(|pair| pair[1] - pair[0])
             .collect()
+    }
+}
+
+impl NativeReadinessTrace {
+    pub(crate) fn record(&self, request: &str, stage: NativeReadinessStage) {
+        let mut trace = self.0.lock().unwrap();
+        push(&mut trace.stages, (request.to_owned(), stage));
+        if matches!(
+            stage,
+            NativeReadinessStage::ReplyBackpressured
+                | NativeReadinessStage::ReplyControlClosed
+                | NativeReadinessStage::ReplyQueued
+        ) && trace.held.as_ref().is_some_and(|(id, _)| id == request)
+        {
+            trace.held.take();
+        }
     }
 }
 

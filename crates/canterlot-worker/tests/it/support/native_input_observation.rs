@@ -96,7 +96,7 @@ pub(super) async fn exercise(mut est: Established<'_>, path: InputPath) {
     assert_eq!(supervisors.len(), 1);
     let input = submit_direct_input(&est).await;
     let draft = &input.draft;
-    let winning = probe_persisted(&est, &input).await;
+    let winning = probe_persisted(&est, &input, "observed", false).await;
     let (issue, grant) = commit_original_issue(&est, &input, winning).await;
     let offer = grant.issuance_id();
     let request: Uuid = sqlx::query_scalar(

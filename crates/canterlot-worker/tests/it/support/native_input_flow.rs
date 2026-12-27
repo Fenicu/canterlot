@@ -338,12 +338,17 @@ async fn fresh_readiness_scope(est: &Established<'_>) -> NativeCommandScope {
 async fn probe_persisted(
     est: &Established<'_>,
     input: &SubmittedInput,
+    stage: &str,
+    hold_control_slot: bool,
 ) -> testkit::PersistedInputReadinessTicket {
     let key = testkit::NativeOperationKey {
         conversation: est.conversation,
         operation_id: input.draft.operation,
         command: &input.persisted,
     };
+    if hold_control_slot {
+        est.session.hold_control_slot_for_next_native_probe();
+    }
     let pending = testkit::start_persisted_native_input_probe(
         &est.pool,
         &est.hub.registry,
@@ -356,7 +361,24 @@ async fn probe_persisted(
     .await
     .unwrap()
     .expect("eligible exact FIFO head");
-    pending.wait().await.expect("ready persisted ticket")
+    let request = pending.request_id().to_owned();
+    let result = pending.wait().await;
+    let stages = est.session.native_readiness_stages(&request);
+    if hold_control_slot {
+        assert!(
+            stages.contains(
+                &canterlot_worker::fault_injection::NativeReadinessStage::ControlSlotHeld
+            )
+        );
+    }
+    result.unwrap_or_else(|error| {
+        let original_control = est.hub.registry.connection_id(est.machine_id) == Some(est.connection);
+        panic!(
+            "{stage} persisted probe: {error:?}; stages={stages:?}; original_control={original_control}; data_attaches={}; supervisor_count={}",
+            est.session.data_attaches(),
+            est.guard.members().len()
+        )
+    })
 }
 
 fn record_at(
@@ -745,7 +767,11 @@ async fn check_queued(
     }
 }
 
-async fn probe_negative_ready_tickets(est: &Established<'_>, input: &SubmittedInput) {
+async fn probe_negative_ready_tickets(
+    est: &Established<'_>,
+    input: &SubmittedInput,
+    hold_control_slot: bool,
+) {
     let draft = &input.draft;
     let key = testkit::NativeOperationKey {
         conversation: est.conversation,
@@ -786,9 +812,9 @@ async fn probe_negative_ready_tickets(est: &Established<'_>, input: &SubmittedIn
     tx.rollback().await.unwrap();
     assert!(authority, "direct owner authority must remain valid");
 
-    let obsolete = probe_persisted(est, input).await;
+    let obsolete = probe_persisted(est, input, "superseded", hold_control_slot).await;
     assert!(obsolete.is_current());
-    let cancelled = probe_persisted(est, input).await;
+    let cancelled = probe_persisted(est, input, "cancelled", false).await;
     assert!(cancelled.is_current());
     assert!(!obsolete.is_current());
     let error = obsolete
@@ -1966,6 +1992,7 @@ pub enum InputPath {
     Prevent,
     Lose,
     HttpSettle,
+    HttpSettleWithControlBackpressure,
     HttpInput,
     HttpPrevent,
     HttpLose,
@@ -1993,7 +2020,9 @@ pub async fn exercise_native_input(
         match path {
             InputPath::Settle => StartPath::Replay,
             InputPath::OriginalSettle => StartPath::Original,
-            InputPath::HttpSettle | InputPath::HttpInput => StartPath::Http,
+            InputPath::HttpSettle
+            | InputPath::HttpSettleWithControlBackpressure
+            | InputPath::HttpInput => StartPath::Http,
             InputPath::HttpPrevent | InputPath::HttpLose => StartPath::HttpReconcile,
             InputPath::Prevent | InputPath::Lose => StartPath::Reconcile,
         },
@@ -2021,10 +2050,15 @@ pub async fn exercise_native_input(
         (input, issue, storage)
     } else {
         let input = submit_direct_input(&est).await;
-        probe_negative_ready_tickets(&est, &input).await;
+        probe_negative_ready_tickets(
+            &est,
+            &input,
+            path == InputPath::HttpSettleWithControlBackpressure,
+        )
+        .await;
         // Билет победы нужен до материализации выдачи, вне SQL-блокировок;
         // один и тот же билет проходит выдачу и расходуется на отправку один раз.
-        let winning = probe_persisted(&est, &input).await;
+        let winning = probe_persisted(&est, &input, "winning", false).await;
         assert!(winning.is_current());
         let (issue, grant) = commit_original_issue(&est, &input, winning).await;
         let storage = est.hub.faults.pause_next(Point::BeforeCjCommit);
