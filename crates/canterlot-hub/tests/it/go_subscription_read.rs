@@ -350,7 +350,10 @@ async fn named_subscription_uses_one_read_contract_on_http_snapshot_and_agent_re
         "historical",
         "no reading",
         "source unavailable",
-        "unauthorized",
+        &format!(
+            "refresh failed at {} (unauthorized)",
+            wire_time(now - TimeDelta::minutes(1))
+        ),
         "last good reading retained",
         &wire_time(now + TimeDelta::days(1)),
         &wire_time(now - TimeDelta::minutes(5)),
@@ -483,6 +486,110 @@ async fn named_report_renders_only_eligible_forecasts_for_each_pair_and_window()
             if eligible { 2 } else { 0 },
             "{budget}"
         );
-        assert!(budget.split(';').next().unwrap().contains("historical"));
+        let five = budget.split(';').next().unwrap();
+        assert!(five.contains("historical"));
+        // Как в листе подписки, после сбоя остаток прошлый даже до сброса.
+        assert_eq!(windows[0]["reset_passed"], true);
+        assert_eq!(windows[1]["reset_passed"], false);
+        assert_eq!(
+            (
+                five.contains("reset already passed"),
+                budget.matches("reset already passed").count(),
+                budget.contains("weekly window had 1% remaining")
+            ),
+            (true, 1, true),
+            "{budget}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn phone_and_report_keep_two_go_balances_separate_from_legacy_usage() {
+    let f = fixture(Duration::from_secs(2100)).await;
+    let machine = f.machine.machine_id;
+    let pairs = [
+        ("main", "opencode", [87, 53, 31]),
+        ("secondary", "pi", [64, 42, 16]),
+    ];
+    for (account, harness, _) in pairs {
+        declare(&f.pool, f.owner, machine, account, "ready", &[harness]).await;
+    }
+    // Отсчёт от регистрации второй пары. Остатки и сроки как в карточках FakeHub.
+    let at: DateTime<Utc> = sqlx::query_scalar(
+        "select converted_at from quota_pair_lifecycle where owner_id=$1 and account='secondary'",
+    )
+    .bind(f.owner)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    for (account, _, [five, week, month]) in pairs {
+        // В заготовке начало замера на пять минут раньше опорного времени, здесь нужна одна.
+        seed_reading(&f.pool, f.owner, account, at + TimeDelta::minutes(4)).await;
+        sqlx::query(
+            "update go_usage_snapshots set rolling_percent=$3, weekly_percent=$4, monthly_percent=$5,
+                weekly_status='ok', rolling_resets_at=hub_received_at + interval '130 min',
+                weekly_resets_at=hub_received_at + interval '3600 min',
+                monthly_resets_at=hub_received_at + interval '22080 min'
+              where owner_id=$1 and account=$2",
+        )
+        .bind(f.owner).bind(account).bind(100 - five).bind(100 - week).bind(100 - month)
+        .execute(&f.pool).await.unwrap();
+    }
+    sqlx::query(
+        "update go_usage_poll_state set latest_attempt=1, attempt_provenance_attempt=1,
+            last_failure_at=null, last_failure_code=null, last_failure_attempt=null where owner_id=$1",
+    )
+    .bind(f.owner).execute(&f.pool).await.unwrap();
+    sqlx::query(
+        "insert into provider_limits(provider,account,weekly_used_permille,weekly_observed_at)
+         values('opencode','main',990,$1)",
+    )
+    .bind(at)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
+    let snapshot = get(&f.client, "/api/v1/snapshot/conversations").await;
+    let report = agent_report(&f.hub, f.execution, &f.machine.token).await;
+    let text = report["text"].as_str().unwrap();
+    assert_eq!(text.matches("Go · ").count(), 2, "{text}");
+    assert!(text.contains("OpenCode API budget (owner)"));
+    assert!(!text.contains("99% used"));
+    for (account, harness, balances) in pairs {
+        let phone = row(&snapshot["data"]["limits"], account);
+        let agent = row(&report["providers"], account);
+        let reading = stable_reading(phone);
+        assert_eq!(stable_reading(agent), reading);
+        assert_eq!(reading["harnesses"], json!([harness]));
+        assert_eq!(reading["last_good_retained"], false);
+        let line = text
+            .lines()
+            .find(|line| line.starts_with(&format!("Go · {account}:")))
+            .unwrap();
+        assert!(line.contains(&format!(
+            "observed at {}",
+            reading["observed_at"].as_str().unwrap()
+        )));
+        for ((key, label, index), left) in [
+            ("five_hour", "five-hour", 0),
+            ("weekly", "weekly", 1),
+            ("monthly", "monthly", 3),
+        ]
+        .into_iter()
+        .zip(balances)
+        {
+            let window = &agent["windows"][index];
+            assert_eq!(reading[key]["remaining_percent"], left);
+            assert_eq!(window["used_percent"], f64::from(100 - left));
+            assert_eq!(window["observed_at"], phone[key]["observed_at"]);
+            assert_eq!(window["resets_at"], phone[key]["resets_at"]);
+            let reset = reading[key]["resets_at"].as_str().unwrap();
+            assert!(
+                line.contains(&format!(
+                    "{label} window {left}% remaining, reset at {reset}"
+                )),
+                "{line}"
+            );
+        }
     }
 }
