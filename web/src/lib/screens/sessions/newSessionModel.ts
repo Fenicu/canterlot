@@ -260,10 +260,11 @@ export class NewSessionModel {
     );
   }
 
-  /** Выбор владельца, а пока его нет, режим по умолчанию из каталога машины. */
+  /** Для профиля Go годится только тот режим, который показан в форме и ещё есть в каталоге. */
   get permissionMode(): string {
     const modes = this.permissions;
     if (modes.includes(this.permission)) return this.permission;
+    if (this.nativeSelection) return "";
     return modes.includes(DEFAULT_PERMISSION_MODE)
       ? DEFAULT_PERMISSION_MODE
       : (modes[0] ?? "");
@@ -314,8 +315,13 @@ export class NewSessionModel {
     if (this.resumeNativeId || this.branch || this.goChoice.kind !== "absent") {
       return { ok: false, reason: "Профиль Go доступен для новой пустой сессии с ручным выбором." };
     }
-    if (!this.permissionMode || (this.permission && !this.permissions.includes(this.permission))) {
-      return { ok: false, reason: "Выберите доступный режим разрешений для профиля Go." };
+    if (!this.permissionMode.trim()) {
+      return {
+        ok: false,
+        reason: this.permissions.some((mode) => mode?.trim())
+          ? "Список изменился. Выберите режим разрешений заново."
+          : "Нет доступных режимов разрешений для профиля Go.",
+      };
     }
     return { ok: true };
   }

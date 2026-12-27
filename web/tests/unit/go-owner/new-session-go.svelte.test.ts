@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, tick, unmount } from 'svelte';
+import { SvelteMap } from 'svelte/reactivity';
 import NewSession from '#lib/screens/sessions/NewSession.svelte';
 import { ApiError } from '#lib/api/http.js';
 import type { GoAccountsView } from '#lib/go/types.js';
@@ -46,10 +47,29 @@ vi.mock('#lib/api/client.js', () => ({
   previewRouting: mocks.previewRouting
 }));
 vi.mock('#lib/api/config.js', () => ({ loadConfig: vi.fn(async () => ({ defaults: {} })) }));
+
+type TestMachine = { harnesses: readonly { id: string; permission_modes?: readonly string[] }[] };
+let machines: SvelteMap<string, TestMachine>;
+
+function machineCatalog(entries: (readonly [string, TestMachine])[]) {
+  machines = new SvelteMap(entries);
+  return machines;
+}
+
+function updatePermissions(modes: string[] | undefined) {
+  const machine = machines.get(M1)!;
+  machines.set(M1, {
+    ...machine,
+    harnesses: machine.harnesses.map((item) =>
+      item.id === 'opencode' ? { ...item, permission_modes: modes } : item
+    )
+  });
+}
+
 vi.mock('#lib/app/browser.js', () => ({
   browserRuntime: async () => ({
     machines: {
-      items: new Map((mocks.state.secondMachine ? [M1, M2] : [M1]).map((id) =>
+      items: machineCatalog((mocks.state.secondMachine ? [M1, M2] : [M1]).map((id) =>
         [
           id,
           {
@@ -813,6 +833,92 @@ describe('manual native Go profile preview', () => {
     await choose(selectOf(target, 'Усилие'), 'high');
     return target;
   }
+
+  const permission = (target: HTMLElement) => selectOf(target, 'Режим разрешений');
+
+  async function withPermission() {
+    const target = await ready(false, true);
+    await choose(native(target), row.revision);
+    expect(permission(target)?.value).toBe('bypass');
+    await choose(permission(target), 'owner');
+    expect(create(target).disabled).toBe(false);
+    return target;
+  }
+
+  it('blocks a withdrawn native permission before and after rendering until the sole replacement is chosen', async () => {
+    const target = await withPermission();
+    const enabled = create(target);
+    updatePermissions(['bypass']);
+    enabled.click();
+    await settle();
+    expect(mocks.kinds).toEqual([]);
+    expect(native(target)?.value).toBe(row.revision);
+    create(target).click();
+    await settle();
+    expect(mocks.bodies).toEqual([]);
+    expect(create(target).disabled).toBe(true);
+    expect(permission(target)?.value).toBe('');
+    expect(target.textContent).toContain('Выберите режим разрешений заново');
+
+    await choose(permission(target), 'bypass');
+    expect(create(target).disabled).toBe(false);
+    create(target).click();
+    await settle();
+    expect(mocks.kinds).toEqual(['create_go_native']);
+    expect(mocks.bodies).toEqual([{
+      machine_id: M1, harness: row.harness, model: MODEL, effort: row.effort,
+      label: row.label, revision: row.revision, workdir: '/srv/demo', permission_mode: 'bypass'
+    }]);
+  });
+
+  it.each([
+    { kind: 'missing', modes: undefined },
+    { kind: 'empty', modes: [] },
+    { kind: 'blank', modes: [''] }
+  ])('requires reselection after a $kind native permission list even when the original mode returns', async ({ modes }) => {
+    const target = await withPermission();
+    updatePermissions(modes);
+    await settle();
+    expect(create(target).disabled).toBe(true);
+    expect(target.textContent).toContain('Нет доступных режимов разрешений');
+    updatePermissions(['bypass', 'owner']);
+    await settle();
+    expect(native(target)?.value).toBe(row.revision);
+    expect(create(target).disabled).toBe(true);
+    expect(permission(target)?.value).toBe('');
+    expect(mocks.kinds).toEqual([]);
+    await choose(permission(target), 'owner');
+    create(target).click();
+    await settle();
+    expect(mocks.kinds).toEqual(['create_go_native']);
+    expect(mocks.bodies[0]?.permission_mode).toBe('owner');
+  });
+
+  it('keeps a still available native permission across a catalog replacement', async () => {
+    const target = await withPermission();
+    updatePermissions(['bypass', 'owner']);
+    await settle();
+    expect(permission(target)?.value).toBe('owner');
+    create(target).click();
+    await settle();
+    expect(mocks.kinds).toEqual(['create_go_native']);
+    expect(mocks.bodies[0]?.permission_mode).toBe('owner');
+  });
+
+  it.each(['absent', 'explicit:go-primary'])('retains the ordinary permission default with subscription %s', async (choice) => {
+    const target = await ready(false, true);
+    await choose(pickerSelect(target), choice);
+    await choose(permission(target), 'owner');
+    updatePermissions(['bypass']);
+    await settle();
+    expect(permission(target)?.value).toBe('bypass');
+    create(target).click();
+    await settle();
+    expect(mocks.kinds).toEqual(['create_conversation']);
+    expect(mocks.bodies[0]?.permission_mode).toBe('bypass');
+    expect(mocks.bodies[0]?.go_intent).toEqual(choice === 'absent'
+      ? undefined : { kind: 'explicit', account: row.label });
+  });
 
   it('pins the exact native choice through a double tap and a late replacement', async () => {
     const target = await ready(false, true);

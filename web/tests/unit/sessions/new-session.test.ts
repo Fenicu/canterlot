@@ -97,6 +97,26 @@ function ready(model: NewSessionModel) {
 }
 
 describe("sessions/new", () => {
+  it.each(["", "read_only"])("refuses native submission with missing or withdrawn permission '%s' despite a default", async (permission) => {
+    const journal = ops();
+    const machines = store([machine({ harnesses: [{
+      id: "pi", title: "Pi", provider: "pi", models: [], permission_modes: ["bypass"],
+    }] })]);
+    const model = new NewSessionModel(machines, config, journal);
+    model.machineId = "m1";
+    model.workdir = "/srv/demo";
+    model.harness = "pi";
+    model.model = "opencode-go/deepseek-v4.1-flash";
+    model.effort = "high";
+    model.permission = permission;
+    model.nativeSelection = {
+      machine_id: model.machineId, harness: model.harness, model: model.model, effort: model.effort,
+      label: "sample", revision: "sample-revision", status: "measured",
+    };
+    await expect(model.submit()).rejects.toThrow(/режим разрешений/);
+    expect(journal.begin).not.toHaveBeenCalled();
+  });
+
   it("new_session_takes_the_machine_only_when_it_is_the_only_one", () => {
     expect(soleMachine([])).toBeNull();
     expect(soleMachine([machine()])).toBe("m1");
