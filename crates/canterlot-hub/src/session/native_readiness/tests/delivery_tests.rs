@@ -280,18 +280,30 @@ async fn readiness_paid_deadline_expires_before_live_ticket() {
     assert!(ticket.is_current());
     assert!(!ticket.persisted_ready_until(&binding, Some(paid)));
     assert!(matches!(
-        ticket.enqueue_persisted_locked(&binding, ticket.offer, paid),
+        ticket.enqueue_persisted_locked(&binding, ticket.offer, paid, oneshot::channel().1),
         Err(NativeCommandEnqueueError::StaleScope)
     ));
     // Проверяем оба срока на том же кадре без второго билета и без БД.
+    let (commit, receipt) = oneshot::channel();
     ticket
-        .enqueue_persisted_locked(&binding, ticket.offer, ticket_end)
+        .enqueue_persisted_locked(&binding, ticket.offer, ticket_end, receipt)
         .unwrap();
     let (frame, kind) = queue.recv().await.unwrap();
     assert_eq!(kind, CommandFrameKind::PersistedGrant);
     let Some(control_down::Msg::GoNativeInputDelivery(delivery)) = frame.msg else {
         panic!("expected private delivery");
     };
+    commit.send(()).unwrap();
+    assert!(
+        f.registry
+            .await_enqueue_commit(&f.lease, CREDENTIAL, &delivery)
+            .await
+    );
+    assert!(
+        !f.registry
+            .await_enqueue_commit(&f.lease, CREDENTIAL, &delivery)
+            .await
+    );
     assert!(!f.registry.attempt_delivery(&f.lease, CREDENTIAL, &delivery));
     assert!(
         !f.registry

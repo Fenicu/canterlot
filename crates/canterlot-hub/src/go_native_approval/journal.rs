@@ -342,7 +342,6 @@ pub(crate) async fn observe_start(
 /// Проверить установленный запуск в транзакции будущего допуска. Не даёт
 /// права на отправку или повтор. Вызывающий отдельно проверяет сам ввод,
 /// доступ к цели и очередь. До вызова нельзя держать замки очереди.
-#[cfg(any(test, feature = "testkit"))]
 pub async fn established_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     registry: &crate::session::Registry,
@@ -477,12 +476,10 @@ pub async fn established_in_tx(
             .is_some())
 }
 
-#[cfg(any(test, feature = "testkit"))]
 fn publication_key(journal: Uuid) -> String {
     format!("canterlot:journal-stop:{journal}")
 }
 
-#[cfg(any(test, feature = "testkit"))]
 pub(crate) async fn lock_stop_publication(
     conn: &mut PgConnection,
     journal: Uuid,
@@ -500,7 +497,6 @@ pub(crate) async fn lock_stop_publication(
 /// не проверять внешний ключ. Вместо усиления замка всей машины защищаем
 /// только исходные журналы. Под очередью и счётчиками никогда не ждём
 /// писателя или курсор. Занятый ключ означает отказ от выдачи.
-#[cfg(any(test, feature = "testkit"))]
 pub(super) async fn protect_launch_journals(
     conn: &mut PgConnection,
     start: Uuid,

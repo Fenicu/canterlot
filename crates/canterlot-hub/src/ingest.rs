@@ -3967,8 +3967,7 @@ impl Ingest {
         let noted = crate::db::in_tx::<bool, IngestError, _>(&self.pool, move |conn| {
             Box::pin(async move {
                 // Отдельная транзакция стопа уже отпустила курсор и очередь.
-                // На стенде сериализуем и вставку, и обновление с выдачей.
-                #[cfg(any(test, feature = "testkit"))]
+                // Сериализуем и вставку, и обновление с выдачей.
                 native_journal::lock_stop_publication(conn, journal_id).await?;
                 if !store_journal_stop(conn, machine_id, journal_id, kind, stored_seq, &reason)
                     .await?

@@ -8,7 +8,6 @@ use super::{
     checked,
 };
 
-#[cfg(feature = "testkit")]
 mod native_outcome;
 
 fn accepted_secret_v2(state: &HubGrpc, machine_id: Uuid, connection_id: Uuid) -> bool {
@@ -39,7 +38,6 @@ fn negotiated(state: &HubGrpc, machine_id: Uuid, connection_id: Uuid, wanted: &s
 /// отправленный кадр и не доказывает неотправку: исходная неопределённость и
 /// плата сохраняются без автоматической повторной выдачи, возврата или
 /// удалённого ограждения воркера.
-#[cfg(any(test, feature = "testkit"))]
 async fn deliver_persisted_native_input(
     state: &HubGrpc,
     lease: &crate::session::ControlLease,
@@ -47,7 +45,7 @@ async fn deliver_persisted_native_input(
     connection_id: Uuid,
     credential: &[u8],
     delivery: &GoNativeInputDelivery,
-) -> bool {
+) -> Option<tokio::time::Instant> {
     let pool = state.pool.clone();
     let registry = state.registry.clone();
     let limits = state.limits.clone();
@@ -55,7 +53,14 @@ async fn deliver_persisted_native_input(
     let machine_id = lease.machine_id;
     let restore = state.installation.restore_generation;
     let future = async move {
-        let Some(control) = crate::go_native_approval::ExecutionControl::capture(
+        if !state.go_native_execution
+            || !registry
+                .await_enqueue_commit(lease, credential, delivery)
+                .await
+        {
+            return None;
+        }
+        let control = crate::go_native_approval::ExecutionControl::capture(
             &registry,
             crate::go_native_approval::Scope {
                 owner: owner_id,
@@ -63,23 +68,18 @@ async fn deliver_persisted_native_input(
                 control: connection_id,
                 restore,
             },
-        ) else {
-            return false;
-        };
+        )?;
         if control.incarnation() != lease_key {
-            return false;
+            return None;
         }
-        let mut tx = match crate::db::begin(&pool).await {
-            Ok(tx) => tx,
-            Err(_) => return false,
-        };
+        let mut tx = crate::db::begin(&pool).await.ok()?;
         if sqlx::query("set local lock_timeout = '300ms'")
             .execute(&mut *tx)
             .await
             .is_err()
         {
             let _ = tx.rollback().await;
-            return false;
+            return None;
         }
         if sqlx::query("set local statement_timeout = '800ms'")
             .execute(&mut *tx)
@@ -87,7 +87,7 @@ async fn deliver_persisted_native_input(
             .is_err()
         {
             let _ = tx.rollback().await;
-            return false;
+            return None;
         }
         let Ok(Some(deadline)) =
             crate::go_native_approval::lifecycle::grant::validate_native_input_dequeue_in_tx(
@@ -96,18 +96,19 @@ async fn deliver_persisted_native_input(
             .await
         else {
             let _ = tx.rollback().await;
-            return false;
+            return None;
         };
         if !registry.attempt_delivery_until(lease, credential, delivery, Some(deadline)) {
             let _ = tx.rollback().await;
-            return false;
+            return None;
         }
-        matches!(tx.commit().await, Ok(()))
+        tx.commit().await.ok()?;
+        Some(deadline)
     };
-    matches!(
-        tokio::time::timeout(std::time::Duration::from_millis(1200), future).await,
-        Ok(true)
-    )
+    tokio::time::timeout(std::time::Duration::from_millis(1200), future)
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Настройка каталога OpenCode, если она изменилась с прошлой отправки. Первая проверка
@@ -1125,9 +1126,10 @@ impl WorkerControl for HubGrpc {
                                 #[cfg(feature = "testkit")]
                                 state.registry.receive_observation(&lease, &authenticated.credential, _reply);
                             }
-                            Some(control_up::Msg::GoNativeInputReadinessReply(_reply)) => {
-                                #[cfg(any(test, feature = "testkit"))]
-                                state.registry.receive_readiness_reply(&lease, &authenticated.credential, _reply);
+                            Some(control_up::Msg::GoNativeInputReadinessReply(reply)) => {
+                                if state.go_native_execution {
+                                    state.registry.receive_readiness_reply(&lease, &authenticated.credential, reply);
+                                }
                             }
                             Some(control_up::Msg::Heartbeat(Heartbeat { seq, machine_time_ms, .. })) => {
                                 state.registry.observe_clock(machine_id,machine_time_ms,chrono::Utc::now());
@@ -1345,11 +1347,10 @@ impl WorkerControl for HubGrpc {
                                     }
                                 }
                             }
-                            Some(control_up::Msg::NativeGoCommandOutcome(_outcome)) => {
-                                #[cfg(feature = "testkit")]
-                                if native_outcome::matches(
-                                    &state, &lease, owner_id, &authenticated.credential, &_outcome,
-                                ).await {
+                            Some(control_up::Msg::NativeGoCommandOutcome(outcome)) => {
+                                if Box::pin(native_outcome::matches(
+                                    &state, &lease, owner_id, &authenticated.credential, &outcome,
+                                )).await {
                                     continue;
                                 }
                                 Err(session_log.error(Status::invalid_argument("capability_missing")))?;
@@ -1517,75 +1518,74 @@ impl WorkerControl for HubGrpc {
                             }
                             continue;
                         }
-                        if let Some(control_down::Msg::GoNativeInputDelivery(_delivery)) = &command.msg {
-                            #[cfg(any(test, feature = "testkit"))]
-                            {
-                                let delivered = match _kind {
-                                    crate::session::CommandFrameKind::PersistedGrant => {
-                                        let delivered = deliver_persisted_native_input(
-                                            &state,
-                                            &lease,
-                                            owner_id,
-                                            connection_id,
-                                            &authenticated.credential,
-                                            _delivery,
-                                        )
-                                        .await;
-                                        if delivered && !state.shutdown.is_cancelled() {
-                                            #[cfg(feature = "fault-injection")]
-                                            let allowed = tokio::select! {
-                                                biased;
-                                                _ = state.shutdown.cancelled() => false,
-                                                _ = lease.cancel.cancelled() => false,
-                                                _ = state.faults.pause(
-                                                    crate::fault_injection::Point::BeforePrivateDeliveryYield
-                                                ) => true,
-                                            };
-                                            #[cfg(not(feature = "fault-injection"))]
-                                            let allowed = true;
-                                            allowed
-                                                && !state.shutdown.is_cancelled()
-                                                && state.registry.verify_attempted_delivery(
-                                                    &lease,
-                                                    &authenticated.credential,
-                                                    _delivery,
-                                                )
-                                        } else {
-                                            false
-                                        }
-                                    }
-                                    crate::session::CommandFrameKind::TestTransport => {
-                                        match tokio::time::timeout(
-                                            std::time::Duration::from_millis(300),
-                                            crate::go_native_approval::lifecycle::grant::delivery_command_is_persisted(
-                                                &state.pool,
-                                                _delivery,
-                                            ),
-                                        )
-                                        .await
-                                        {
-                                            Ok(Ok(false)) => state.registry.attempt_delivery(
+                        if let Some(control_down::Msg::GoNativeInputDelivery(delivery)) = &command.msg {
+                            let delivered = match _kind {
+                                crate::session::CommandFrameKind::PersistedGrant => {
+                                    let deadline = Box::pin(deliver_persisted_native_input(
+                                        &state,
+                                        &lease,
+                                        owner_id,
+                                        connection_id,
+                                        &authenticated.credential,
+                                        delivery,
+                                    )).await;
+                                    if let Some(deadline) = deadline.filter(|_| !state.shutdown.is_cancelled()) {
+                                        #[cfg(feature = "fault-injection")]
+                                        let allowed = tokio::select! {
+                                            biased;
+                                            _ = state.shutdown.cancelled() => false,
+                                            _ = lease.cancel.cancelled() => false,
+                                            _ = state.faults.pause(
+                                                crate::fault_injection::Point::BeforePrivateDeliveryYield
+                                            ) => true,
+                                        };
+                                        #[cfg(not(feature = "fault-injection"))]
+                                        let allowed = true;
+                                        allowed
+                                            && !state.shutdown.is_cancelled()
+                                            && deadline > tokio::time::Instant::now()
+                                            && state.registry.verify_attempted_delivery(
                                                 &lease,
                                                 &authenticated.credential,
-                                                _delivery,
-                                            ),
-                                            _ => false,
-                                        }
+                                                delivery,
+                                            )
+                                    } else {
+                                        false
                                     }
-                                    #[cfg(feature = "testkit")]
-                                    crate::session::CommandFrameKind::GrantObservation => false,
-                                    crate::session::CommandFrameKind::NativeStart(_)
-                                    | crate::session::CommandFrameKind::Ordinary => false,
-                                };
-                                if delivered {
-                                    yield checked(command)?;
                                 }
+                                #[cfg(any(test, feature = "testkit"))]
+                                crate::session::CommandFrameKind::TestTransport => {
+                                    match tokio::time::timeout(
+                                        std::time::Duration::from_millis(300),
+                                        crate::go_native_approval::lifecycle::grant::delivery_command_is_persisted(
+                                            &state.pool,
+                                            delivery,
+                                        ),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(false)) => state.registry.attempt_delivery(
+                                            &lease,
+                                            &authenticated.credential,
+                                            delivery,
+                                        ),
+                                        _ => false,
+                                    }
+                                }
+                                #[cfg(feature = "testkit")]
+                                crate::session::CommandFrameKind::GrantObservation => false,
+                                crate::session::CommandFrameKind::NativeStart(_)
+                                | crate::session::CommandFrameKind::Ordinary => false,
+                            };
+                            if delivered {
+                                yield checked(command)?;
                             }
                             continue;
                         }
-                        if let Some(control_down::Msg::GoNativeInputProbe(_probe)) = &command.msg {
-                            #[cfg(any(test, feature = "testkit"))]
-                            if state.registry.mark_readiness_probe_sent(&lease, &authenticated.credential, _probe) {
+                        if let Some(control_down::Msg::GoNativeInputProbe(probe)) = &command.msg {
+                            if state.go_native_execution
+                                && state.registry.mark_readiness_probe_sent(&lease, &authenticated.credential, probe)
+                            {
                                 yield checked(command)?;
                             }
                             continue;

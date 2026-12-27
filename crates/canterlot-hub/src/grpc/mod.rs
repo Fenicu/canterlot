@@ -750,7 +750,8 @@ impl HubGrpc {
             #[cfg(feature = "fault-injection")]
             faults: Default::default(),
             go_usage_poll: None,
-            go_native_execution: false,
+            go_native_execution: canterlot_proto::release::ReleaseGates::RELEASE
+                .go_native_execution(),
             shutdown: CancellationToken::new(),
         }
     }
@@ -765,8 +766,7 @@ impl HubGrpc {
         self
     }
 
-    /// Тестовый шов согласования нативной возможности: выпускной код его не
-    /// вызывает, поэтому положительного объявления у выпускного хаба нет.
+    /// Явный шов согласования для стенда. Выпускной хаб читает рубильник в new.
     #[cfg(any(test, feature = "testkit"))]
     #[doc(hidden)]
     pub fn with_test_go_native_execution(mut self, enabled: bool) -> Self {
@@ -1372,7 +1372,7 @@ mod tests {
         assert_eq!(version.as_deref(), Some("fresh-b"));
     }
 
-    fn grpc(native_supported: bool) -> HubGrpc {
+    fn release_grpc() -> HubGrpc {
         let options = PgConnectOptions::new()
             .host("127.0.0.1")
             .port(1)
@@ -1393,7 +1393,10 @@ mod tests {
             },
             timers,
         )
-        .with_test_go_native_execution(native_supported)
+    }
+
+    fn grpc(native_supported: bool) -> HubGrpc {
+        release_grpc().with_test_go_native_execution(native_supported)
     }
 
     fn offer(capabilities: &[&str]) -> Hello {
@@ -1518,15 +1521,16 @@ mod tests {
     #[tokio::test]
     async fn hub_native_capability_is_default_off_and_not_implied_by_prior_go_caps() {
         assert!(KNOWN_OPTIONAL_CAPABILITIES.contains(&CAPABILITY_GO_NATIVE_EXECUTION_V1));
-        let default = grpc(false);
+        let default = release_grpc();
         assert!(
             !default
                 .accepted_capabilities(&offer(&[
                     CAPABILITY_GO_NATIVE_EXECUTION_V1,
-                    CAPABILITY_DATA_INCARNATION_V1
+                    CAPABILITY_DATA_INCARNATION_V1,
+                    READY,
                 ]))
                 .iter()
-                .any(|capability| capability == CAPABILITY_GO_NATIVE_EXECUTION_V1)
+                .any(|capability| [NATIVE, DATA, READY].contains(&capability.as_str()))
         );
         let old = grpc(true).accepted_capabilities(&offer(&[
             CAPABILITY_GO_EXECUTION_V1,

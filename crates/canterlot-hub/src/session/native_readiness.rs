@@ -1,4 +1,4 @@
-//! Тестовый контур пробы готовности без выдачи команды и без учёта расхода.
+//! Одноразовая проба и выдача сохранённого нативного ввода.
 
 use super::*;
 use crate::config::LimitsConfig;
@@ -25,12 +25,6 @@ pub(crate) mod observation;
 
 const MAX_PROBES: usize = 16;
 const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
-
-enum ReadinessLink<'a> {
-    Credential(&'a [u8]),
-    #[cfg(feature = "testkit")]
-    OriginalData(Uuid),
-}
 
 #[doc(hidden)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -202,6 +196,7 @@ pub(super) struct ProbeSlot {
     original: Option<Vec<u8>>,
     phase: Phase,
     persisted: Option<NativeInputGrantBinding>,
+    queue_commit: Option<oneshot::Receiver<()>>,
 }
 
 enum Phase {
@@ -300,7 +295,7 @@ impl PendingReadinessProbe {
     }
 }
 
-/// Ошибка тестового потребителя сохранённой выдачи.
+/// Ошибка выдачи сохранённого ввода.
 #[doc(hidden)]
 #[derive(Debug, thiserror::Error)]
 pub enum NativeGrantError {
@@ -329,7 +324,9 @@ pub enum NativeGrantError {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum IssueCommitMode {
     Normal,
+    #[cfg(any(test, feature = "testkit"))]
     RollbackForTest,
+    #[cfg(any(test, feature = "testkit"))]
     LostAckForTest,
 }
 
@@ -389,10 +386,12 @@ pub struct PersistedInputReadinessTicket {
 }
 
 impl PersistedInputReadinessTicket {
+    #[cfg(any(test, feature = "testkit"))]
     pub fn is_current(&self) -> bool {
         self.ticket.is_current()
     }
 
+    #[cfg(any(test, feature = "testkit"))]
     pub fn cancel(&self) {
         self.ticket.cancel();
     }
@@ -408,6 +407,7 @@ impl PersistedInputReadinessTicket {
     }
 
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testkit"))]
     pub async fn test_rollback_issue(
         self,
         pool: &PgPool,
@@ -420,6 +420,7 @@ impl PersistedInputReadinessTicket {
     }
 
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testkit"))]
     pub async fn test_lost_ack_issue(
         self,
         pool: &PgPool,
@@ -474,10 +475,12 @@ impl PersistedInputReadinessTicket {
                     return Err(NativeGrantError::StaleScope);
                 }
                 match mode {
+                    #[cfg(any(test, feature = "testkit"))]
                     IssueCommitMode::RollbackForTest => {
                         tx.rollback().await?;
                         Err(NativeGrantError::Refused)
                     }
+                    #[cfg(any(test, feature = "testkit"))]
                     IssueCommitMode::LostAckForTest => {
                         let _ = tx.commit().await;
                         Err(NativeGrantError::Ambiguous)
@@ -519,15 +522,25 @@ pub struct PersistedInputGrant {
     issuance_id: Uuid,
 }
 
+struct PreparedFrame {
+    _ticket: ReadyReadinessTicket,
+    wake: QueueWake,
+    tx: sqlx::Transaction<'static, sqlx::Postgres>,
+    commit: oneshot::Sender<()>,
+}
+
 impl PersistedInputGrant {
+    #[cfg(any(test, feature = "testkit"))]
     pub fn issuance_id(&self) -> Uuid {
         self.issuance_id
     }
 
+    #[cfg(any(test, feature = "testkit"))]
     pub fn is_current(&self) -> bool {
         self.ticket.persisted_ready_for_scope(&self.binding)
     }
 
+    #[cfg(any(test, feature = "testkit"))]
     pub fn cancel(&self) {
         self.ticket.cancel();
     }
@@ -538,19 +551,22 @@ impl PersistedInputGrant {
         control: ExecutionControl,
         limits: &LimitsConfig,
     ) -> Result<(), NativeGrantError> {
-        let (_ticket, wake, tx) = self.prepare_private_frame(pool, control, limits).await?;
-        let result = match tx.commit().await {
-            Ok(()) => Ok(()),
-            Err(_) => Err(NativeGrantError::Ambiguous),
-        };
-        drop(wake);
-        result
+        let frame = self.prepare_private_frame(pool, control, limits).await?;
+        frame
+            .tx
+            .commit()
+            .await
+            .map_err(|_| NativeGrantError::Ambiguous)?;
+        let _ = frame.commit.send(());
+        drop(frame.wake);
+        Ok(())
     }
 
     /// Реальный путь B с откатом после постановки приватного кадра. Замки
     /// снимаются откатом, а явное пробуждение Control отложено до drop(wake).
     /// Это не барьер: Control может проснуться и от другого события очереди.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testkit"))]
     pub async fn test_rollback_enqueue_after_private<F>(
         self,
         pool: &PgPool,
@@ -561,10 +577,11 @@ impl PersistedInputGrant {
     where
         F: std::future::Future<Output = ()>,
     {
-        let (_ticket, wake, tx) = self.prepare_private_frame(pool, control, limits).await?;
-        tx.rollback().await?;
+        let frame = self.prepare_private_frame(pool, control, limits).await?;
+        frame.tx.rollback().await?;
         after_rollback.await;
-        drop(wake);
+        let _ = frame.commit.send(());
+        drop(frame.wake);
         Err(NativeGrantError::Refused)
     }
 
@@ -573,14 +590,7 @@ impl PersistedInputGrant {
         pool: &PgPool,
         control: ExecutionControl,
         limits: &LimitsConfig,
-    ) -> Result<
-        (
-            ReadyReadinessTicket,
-            QueueWake,
-            sqlx::Transaction<'static, sqlx::Postgres>,
-        ),
-        NativeGrantError,
-    > {
+    ) -> Result<PreparedFrame, NativeGrantError> {
         let Self {
             ticket,
             binding,
@@ -614,14 +624,21 @@ impl PersistedInputGrant {
                 return Err(error.into());
             }
         };
-        let waiter = match ticket.enqueue_persisted_locked(&binding, issuance_id, deadline) {
+        let (commit, receipt) = oneshot::channel();
+        let waiter = match ticket.enqueue_persisted_locked(&binding, issuance_id, deadline, receipt)
+        {
             Ok(waiter) => waiter,
             Err(error) => {
                 let _ = tx.rollback().await;
                 return Err(error.into());
             }
         };
-        Ok((ticket, QueueWake(waiter), tx))
+        Ok(PreparedFrame {
+            _ticket: ticket,
+            wake: QueueWake(waiter),
+            tx,
+            commit,
+        })
     }
 }
 
@@ -636,6 +653,7 @@ pub struct ReadyReadinessTicket {
 impl ReadyReadinessTicket {
     /// У настоящего воркера предложение знает только получатель ответа.
     /// Собираем конверт внутри билета, сохраняя все проверки очереди.
+    #[cfg(any(test, feature = "testkit"))]
     pub fn enqueue_test_input(
         &self,
         operation: Uuid,
@@ -661,10 +679,12 @@ impl ReadyReadinessTicket {
     }
 
     /// Отмена по точному запросу допустима и после помещения в очередь.
+    #[cfg(any(test, feature = "testkit"))]
     pub fn cancel(&self) {
         self.guard.remove(true);
     }
 
+    #[cfg(any(test, feature = "testkit"))]
     pub fn enqueue(
         &self,
         operation: Uuid,
@@ -818,6 +838,7 @@ impl ReadyReadinessTicket {
         binding: &NativeInputGrantBinding,
         issuance_id: Uuid,
         paid_deadline: Instant,
+        commit: oneshot::Receiver<()>,
     ) -> Result<Option<std::task::Waker>, NativeCommandEnqueueError> {
         use NativeCommandEnqueueError::{Closed, InvalidFrame, StaleScope, Unauthorized};
         let target = self.guard.target;
@@ -898,11 +919,12 @@ impl ReadyReadinessTicket {
             CommandFrameKind::PersistedGrant,
         ) {
             Ok(waiter) => {
-                entry
+                let slot = entry
                     .readiness
                     .get_mut(&target.execution)
-                    .expect("current slot")
-                    .phase = Phase::Queued(self.offer);
+                    .expect("current slot");
+                slot.phase = Phase::Queued(self.offer);
+                slot.queue_commit = Some(commit);
                 Ok(waiter)
             }
             Err(error) => {
@@ -952,21 +974,23 @@ impl Registry {
             && entry.availability == Availability::Available
     }
 
-    #[cfg(feature = "testkit")]
     pub(crate) fn native_input_data(&self, scope: NativeCommandScope) -> Option<Uuid> {
         let mut entries = self.entries.lock().expect("session registry lock");
         let entry = entries.get_mut(&scope.machine)?;
         if entry.credential.is_empty() || !self.readiness_current(entry, scope) {
             return None;
         }
-        entry
-            .data
-            .as_ref()
-            .filter(|(_, cancel)| !cancel.is_cancelled())
-            .map(|(key, _)| *key)
+        Self::original_input_data(entry)
+    }
+
+    fn original_input_data(entry: &SessionEntry) -> Option<Uuid> {
+        entry.control_acceptance?.data_incarnation?;
+        let (key, cancel) = entry.data.as_ref()?;
+        (Some(*key) == entry.first_data && !cancel.is_cancelled()).then_some(*key)
     }
 
     /// Снимок уже применённого отчёта воркера без подмены его содержимого.
+    #[cfg(any(test, feature = "testkit"))]
     pub fn test_readiness_scope(
         &self,
         owner: Uuid,
@@ -990,6 +1014,7 @@ impl Registry {
 
     /// Публикует пустой снимок синтетического сеанса через обычный путь отчёта.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testkit"))]
     pub async fn publish_test_readiness_scope(
         &self,
         owner: Uuid,
@@ -1037,6 +1062,7 @@ impl Registry {
 
     /// Допуск к пробе поступает из синтетической фикстуры теста.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testkit"))]
     pub fn start_test_readiness_probe(
         &self,
         release: ReleaseGates,
@@ -1046,7 +1072,7 @@ impl Registry {
         self.start_probe(
             release,
             target,
-            ReadinessLink::Credential(credential),
+            |entry| entry.credential == credential,
             None,
             None,
         )
@@ -1054,6 +1080,7 @@ impl Registry {
 
     /// Только синтетическая фикстура задаёт исходную команду до пробы.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testkit"))]
     pub fn start_test_input_probe(
         &self,
         release: ReleaseGates,
@@ -1064,13 +1091,14 @@ impl Registry {
         self.start_probe(
             release,
             target,
-            ReadinessLink::Credential(credential),
+            |entry| entry.credential == credential,
             Some(original),
             None,
         )
     }
 
     /// Тестовый вход интегрированного потребителя сохранённого ввода.
+    #[cfg(any(test, feature = "testkit"))]
     pub(crate) fn start_persisted_input_probe(
         &self,
         release: ReleaseGates,
@@ -1081,12 +1109,11 @@ impl Registry {
         self.start_bound_input_probe(
             release,
             binding,
-            ReadinessLink::Credential(credential),
+            |entry| entry.credential == credential,
             paid_deadline,
         )
     }
 
-    #[cfg(feature = "testkit")]
     pub(crate) fn start_owner_input_probe(
         &self,
         release: ReleaseGates,
@@ -1097,7 +1124,7 @@ impl Registry {
         self.start_bound_input_probe(
             release,
             binding,
-            ReadinessLink::OriginalData(data_key),
+            |entry| Self::original_input_data(entry) == Some(data_key),
             paid_deadline,
         )
     }
@@ -1106,7 +1133,7 @@ impl Registry {
         &self,
         release: ReleaseGates,
         binding: NativeInputGrantBinding,
-        link: ReadinessLink<'_>,
+        link_matches: impl FnOnce(&SessionEntry) -> bool,
         paid_deadline: Instant,
     ) -> Result<PendingPersistedInputProbe, NativeCommandEnqueueError> {
         use NativeCommandEnqueueError::InvalidFrame;
@@ -1128,7 +1155,7 @@ impl Registry {
         let pending = self.start_probe(
             release,
             target,
-            link,
+            link_matches,
             Some(&original),
             Some((binding.clone(), paid_deadline)),
         )?;
@@ -1139,7 +1166,7 @@ impl Registry {
         &self,
         release: ReleaseGates,
         target: ReadinessTarget,
-        link: ReadinessLink<'_>,
+        link_matches: impl FnOnce(&SessionEntry) -> bool,
         original: Option<&Command>,
         persisted: Option<(NativeInputGrantBinding, Instant)>,
     ) -> Result<PendingReadinessProbe, NativeCommandEnqueueError> {
@@ -1208,12 +1235,7 @@ impl Registry {
             .filter(|(_, cancel)| !cancel.is_cancelled())
             .ok_or(StaleScope)?
             .0;
-        let link_current = match link {
-            ReadinessLink::Credential(credential) => entry.credential == credential,
-            #[cfg(feature = "testkit")]
-            ReadinessLink::OriginalData(original) => data_key == original,
-        };
-        if !link_current {
+        if !link_matches(entry) {
             return Err(StaleScope);
         }
         let now = Instant::now();
@@ -1241,6 +1263,7 @@ impl Registry {
                 original,
                 phase: Phase::Pending { reply, sent: false },
                 persisted: persisted.clone(),
+                queue_commit: None,
             },
         );
         if let Err(error) = entry.commands.try_send(ControlDown {
@@ -1324,6 +1347,30 @@ impl Registry {
         .unwrap_or(false)
     }
 
+    /// Кадр уже занимает место в очереди, но до подтверждения транзакции
+    /// Control не вправе начинать попытку. Потеря подтверждения закрывает выдачу.
+    pub(crate) async fn await_enqueue_commit(
+        &self,
+        lease: &ControlLease,
+        credential: &[u8],
+        delivery: &GoNativeInputDelivery,
+    ) -> bool {
+        let Some(wire) = delivery.correlation.as_ref() else {
+            return false;
+        };
+        let Some(Some(receipt)) = self.with_readiness_slot(lease, credential, wire, |entry, id| {
+            let slot = entry.readiness.get_mut(&id)?;
+            if !matches!(slot.phase, Phase::Queued(offer) if offer.to_string() == delivery.offer_id)
+            {
+                return None;
+            }
+            slot.queue_commit.take()
+        }) else {
+            return false;
+        };
+        receipt.await.is_ok()
+    }
+
     // После снятия кадра с очереди версию и операцию берём только из живого
     // билета. База и сам конверт не могут восстановить это право.
     pub(crate) fn queued_grant(
@@ -1366,6 +1413,7 @@ impl Registry {
         ))
     }
 
+    #[cfg(any(test, feature = "testkit"))]
     pub(crate) fn attempt_delivery(
         &self,
         lease: &ControlLease,
@@ -1560,11 +1608,26 @@ mod tests {
                 CAPABILITY_GO_NATIVE_CATALOG_V1,
                 CAPABILITY_GO_NATIVE_EXECUTION_V1,
                 CAPABILITY_GO_NATIVE_INPUT_READY_V1,
+                go_native_execution::CAPABILITY_DATA_INCARNATION_V1,
             ]
             .map(str::to_owned);
-            registry.accept_control(&lease, &capabilities).unwrap();
+            let accepted = registry.accept_control(&lease, &capabilities).unwrap();
+            let hello = Hello {
+                optional_capabilities: capabilities.to_vec(),
+                data_incarnation: accepted.data_incarnation.map(|id| id.to_string()),
+                ..Hello::default()
+            };
+            let control = registry
+                .data_control(machine, connection, CREDENTIAL, &hello)
+                .unwrap();
             let data = registry
-                .attach_data(machine, connection, CREDENTIAL)
+                .attach_data_stream(
+                    machine,
+                    control.key,
+                    0,
+                    #[cfg(feature = "testkit")]
+                    None,
+                )
                 .unwrap();
             let scope = registry
                 .publish_test_readiness_scope(owner, machine, connection, restore)
@@ -1622,6 +1685,28 @@ mod tests {
             let mut entries = self.registry.entries.lock().unwrap();
             f(entries.get_mut(&self.target.scope.machine).unwrap())
         }
+    }
+
+    #[tokio::test]
+    async fn owner_input_data_requires_the_negotiated_original_pair() {
+        let f = Fixture::new().await;
+        let scope = f.target.scope;
+        assert_eq!(f.registry.native_input_data(scope), Some(f._data.key));
+        let ready = CAPABILITY_GO_NATIVE_INPUT_READY_V1.to_owned();
+        f.with_entry(|entry| entry.capabilities.retain(|capability| capability != &ready));
+        assert_eq!(f.registry.native_input_data(scope), None);
+        f.with_entry(|entry| entry.capabilities.push(ready));
+        let old_scope = NativeCommandScope {
+            report_generation: scope.report_generation.saturating_sub(1),
+            ..scope
+        };
+        assert_eq!(f.registry.native_input_data(old_scope), None);
+        let replacement = f
+            .registry
+            .attach_data_to_control(scope.machine, scope.incarnation, 0)
+            .unwrap();
+        assert_ne!(replacement.key, f._data.key);
+        assert_eq!(f.registry.native_input_data(scope), None);
     }
 
     fn result(wire: &GoNativeInputProbe, status: Status) -> GoNativeInputReadinessReply {

@@ -573,6 +573,110 @@ async fn owner_input_http_refuses_missing_start_evidence() {
 }
 
 #[tokio::test]
+async fn owner_input_http_refuses_replaced_data_under_original_control() {
+    let mut native = OwnerInput::start(testkit::db().await, "pi").await;
+    native.establish().await;
+    native.worker.attach_replacement_data().await;
+    let client = native
+        .client(ReleaseGates::tests_with_native_input_and_catalog())
+        .as_owner();
+    let result = client
+        .send(
+            Method::POST,
+            &native.url("inputs"),
+            Some("replaced-data"),
+            Some(body(TEXT)),
+        )
+        .await;
+    assert_eq!(
+        result.status.as_u16(),
+        409,
+        "replacement Data inherited admission for the original Start"
+    );
+    assert_eq!(native.counts().await, (0, 0, 0, 0, 0));
+    native.assert_no_input_frame().await;
+}
+
+#[tokio::test]
+async fn owner_input_http_refuses_fresh_key_while_prior_assignment_is_uncertain() {
+    let mut native = OwnerInput::start(testkit::db().await, "pi").await;
+    native.establish().await;
+    let client = native
+        .client(ReleaseGates::tests_with_native_input_and_catalog())
+        .as_owner();
+    let path = native.url("inputs");
+    let first = client
+        .send(Method::POST, &path, Some("uncertain"), Some(body(TEXT)))
+        .await;
+    assert_eq!(first.status.as_u16(), 201);
+    let delivered = native.deliver().await.command.unwrap();
+    let peer = &mut native.worker.f.peer;
+    let mut records = batch(
+        peer.journal.parse().unwrap(),
+        vec![Body::CommandRejected(pb::CommandRejected {
+            command_id: delivered.command_id.clone(),
+            dispatch_attempt: delivered.dispatch_attempt,
+            reason: "synthetic rejection".into(),
+        })],
+    );
+    records.records[0].seq = 2;
+    peer.tx
+        .send(pb::ControlUp {
+            msg: Some(Up::CjRecords(records)),
+        })
+        .await
+        .unwrap();
+    loop {
+        let frame = next_down(peer).await;
+        assert!(!is_input_frame(frame.msg.as_ref()));
+        if matches!(frame.msg, Some(pb::control_down::Msg::CjAck(ack))
+            if ack.journal_id == peer.journal && ack.up_to_seq == 2)
+        {
+            break;
+        }
+    }
+
+    let f = &native.worker.f;
+    let state: (String, String, String) = sqlx::query_as(
+        "select i.state,a.state,q.run_slot from inputs i
+           join quota_turn_assignments a on a.turn_id=i.command_id
+           join queue_state q on q.conversation_id=i.conversation_id
+          where i.command_id=$1",
+    )
+    .bind(delivered.command_id.parse::<Uuid>().unwrap())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        state,
+        ("rejected".into(), "uncertain".into(), "free".into())
+    );
+    assert!(matches!(f.eligible(MAIN.0).await, Eligibility::Fresh(_)));
+    let next = client
+        .send(
+            Method::POST,
+            &path,
+            Some("after-uncertain"),
+            Some(body("Another synthetic message")),
+        )
+        .await;
+    assert_eq!(
+        next.status.as_u16(),
+        409,
+        "a prior uncertain paid assignment still blocks a fresh key"
+    );
+    assert_eq!(
+        client
+            .send(Method::POST, &path, Some("uncertain"), Some(body(TEXT)))
+            .await
+            .json::<Value>(),
+        first.json::<Value>(),
+    );
+    assert_eq!(native.counts().await, (1, 1, 1, 1, 1));
+    native.assert_no_input_frame().await;
+}
+
+#[tokio::test]
 async fn owner_input_http_requires_authentication() {
     let mut native = OwnerInput::start(testkit::db().await, "pi").await;
     native.establish().await;

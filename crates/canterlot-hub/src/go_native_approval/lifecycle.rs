@@ -1,59 +1,43 @@
 //! Первый устойчивый жизненный цикл ввода нативного Go: явный прямой ввод
 //! владельца под установленным запуском, исходное намерение выдачи и приём
-//! фактов журналов. Прямой вход HTTP и выдача подключаются только в явно
-//! включённом тестовом хабе.
+//! фактов журналов. Вход HTTP использует выпускной рубильник нативного Go.
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use canterlot_proto::go_native_execution::valid_command;
-#[cfg(any(test, feature = "testkit"))]
 use canterlot_proto::go_native_execution::{valid_binding, valid_native_fixed_operation};
 use canterlot_proto::worker::v1::{
     Command, GoNativeExecutionBinding, GoPricing, command::Kind, record_body::Body,
 };
-#[cfg(any(test, feature = "testkit"))]
 use canterlot_proto::worker::v1::{DeliverInput, GoNativeInput};
 use chrono::{DateTime, Utc};
 use prost::Message;
 use serde_json::json;
-#[cfg(any(test, feature = "testkit"))]
 use sqlx::{Acquire, Postgres, Transaction};
 use sqlx::{PgConnection, types::Json};
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
-#[cfg(any(test, feature = "testkit"))]
 use super::authority::OperationAuthority;
-#[cfg(any(test, feature = "testkit"))]
 use super::journal::established_in_tx;
-#[cfg(any(test, feature = "testkit"))]
 use super::reservation::OperationKey;
-#[cfg(any(test, feature = "testkit"))]
 use super::reservation::issuance::{
     PaidValidity, ReservedEligibility, TransferIntentResult, check_reserved_eligibility_in_tx,
     record_transfer_intent_in_tx,
 };
-#[cfg(any(test, feature = "testkit"))]
 use super::{ApprovalError, ExecutionControl, prove_execution_in_tx};
-#[cfg(any(test, feature = "testkit"))]
 use crate::config::LimitsConfig;
 use crate::delivery::LockedQueue;
 use crate::delivery::submit::ContentBlock;
-#[cfg(any(test, feature = "testkit"))]
 use crate::delivery::submit::{SubmitError, SubmittedInput, validate_message_content};
 use crate::events::{self, NewEvent, Scope};
-#[cfg(any(test, feature = "testkit"))]
 use crate::idempotency::{self, Begin};
 use crate::model::{InputState, PauseReason, RunSlot};
 use crate::quota_lifecycle::GO_SUBSCRIPTION;
 use crate::quota_turns;
-#[cfg(any(test, feature = "testkit"))]
 use crate::quota_turns::{TurnBilling, TurnState};
-#[cfg(any(test, feature = "testkit"))]
 use crate::session::Registry;
 
-#[cfg(any(test, feature = "testkit"))]
 pub(crate) mod grant;
-#[cfg(feature = "testkit")]
 pub(crate) mod owner_input;
 
 /// Нативный режим сохраняется после остановки. Любой остаток его записи
@@ -78,10 +62,8 @@ pub(crate) async fn native_owner_access(
     .await
 }
 
-#[cfg(any(test, feature = "testkit"))]
 const OPERATION: &str = "submit_native_input";
 
-#[cfg(any(test, feature = "testkit"))]
 #[derive(Debug, thiserror::Error)]
 pub enum NativeInputError {
     #[error("invalid native input: {0}")]
@@ -98,21 +80,18 @@ pub enum NativeInputError {
     Reservation(#[from] super::reservation::ReservationError),
 }
 
-#[cfg(any(test, feature = "testkit"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NativeInputOutcome {
     pub submitted: SubmittedInput,
     pub replayed: bool,
 }
 
-#[cfg(any(test, feature = "testkit"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeIssueOutcome {
     Issued,
     AlreadyIssued,
 }
 
-#[cfg(any(test, feature = "testkit"))]
 #[derive(Clone, Debug)]
 pub struct NativeInputRequest<'a> {
     pub owner: Uuid,
@@ -154,18 +133,15 @@ fn request_hash(req: &NativeInputRequest<'_>) -> Vec<u8> {
     )
 }
 
-#[cfg(any(test, feature = "testkit"))]
 fn parse_submitted(value: serde_json::Value) -> Result<SubmittedInput, NativeInputError> {
     serde_json::from_value(value)
         .map_err(|error| NativeInputError::Db(sqlx::Error::Decode(Box::new(error))))
 }
 
-#[cfg(any(test, feature = "testkit"))]
 fn pending_settings_empty(settings: &serde_json::Value) -> bool {
     settings.as_object().is_some_and(|map| map.is_empty())
 }
 
-#[cfg(any(test, feature = "testkit"))]
 async fn load_start_launch_in_tx(
     conn: &mut PgConnection,
     owner: Uuid,
@@ -195,7 +171,6 @@ async fn load_start_launch_in_tx(
     Ok(Some((operation_id, command)))
 }
 
-#[cfg(any(test, feature = "testkit"))]
 fn start_binding(command: &Command) -> Option<GoNativeExecutionBinding> {
     if !valid_command(command) {
         return None;
@@ -237,7 +212,6 @@ fn command_content_matches(command: &Command, stored: &serde_json::Value) -> boo
         .eq(input.content.iter().cloned())
 }
 
-#[cfg(any(test, feature = "testkit"))]
 fn build_native_input_command(req: &NativeInputRequest<'_>) -> Result<Command, NativeInputError> {
     let deliver = DeliverInput {
         input_id: req.input_id.to_string(),
@@ -263,7 +237,6 @@ fn build_native_input_command(req: &NativeInputRequest<'_>) -> Result<Command, N
         .ok_or(NativeInputError::Invalid("command"))
 }
 
-#[cfg(any(test, feature = "testkit"))]
 async fn submit_native_input_inner(
     tx: &mut Transaction<'_, Postgres>,
     registry: &Registry,
@@ -359,6 +332,7 @@ async fn submit_native_input_inner(
     if queue.closed || queue.slot()? != RunSlot::Free {
         return Err(NativeInputError::Refused);
     }
+    // Отказ в журнале может освободить слот раньше, чем прояснится расход.
     let competing: bool = sqlx::query_scalar(
         "select exists(
             select 1 from inputs i
@@ -372,7 +346,7 @@ async fn submit_native_input_inner(
               join quota_turn_assignments a on a.turn_id=r.command_id
               join inputs i on i.command_id=r.command_id
              where r.execution_id=$3 and r.command_id<>$4
-               and i.state not in ('cancelled','rejected')
+               and (i.state not in ('cancelled','rejected') or a.state='uncertain')
                and a.state not in ('completed','cancelled'))
         or exists(
             select 1 from go_native_reservations r
@@ -548,7 +522,6 @@ pub async fn submit_native_input_in_tx(
     }
 }
 
-#[cfg(any(test, feature = "testkit"))]
 fn validate_request(
     control: ExecutionControl,
     req: &NativeInputRequest<'_>,
@@ -585,7 +558,6 @@ fn validate_request(
     build_native_input_command(req)
 }
 
-#[cfg(any(test, feature = "testkit"))]
 #[derive(sqlx::FromRow)]
 struct InputGateRow {
     state: String,
@@ -598,7 +570,6 @@ struct InputGateRow {
     content: Json<serde_json::Value>,
 }
 
-#[cfg(any(test, feature = "testkit"))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum GatePurpose {
     Issue,
@@ -607,19 +578,16 @@ pub(super) enum GatePurpose {
     Observe,
 }
 
-#[cfg(any(test, feature = "testkit"))]
 enum IssueGate {
     New { input_id: Uuid, attempt: i32 },
     Already,
 }
 
-#[cfg(any(test, feature = "testkit"))]
 struct GrantDecision {
     start: Uuid,
     paid: PaidValidity,
 }
 
-#[cfg(any(test, feature = "testkit"))]
 impl GrantDecision {
     async fn confirm(
         self,
@@ -651,7 +619,6 @@ pub async fn materialize_native_input_issue_in_tx(
     )
 }
 
-#[cfg(any(test, feature = "testkit"))]
 async fn materialize_with_deadline(
     tx: &mut Transaction<'_, Postgres>,
     registry: &Registry,
@@ -722,7 +689,6 @@ async fn materialize_with_deadline(
     }
 }
 
-#[cfg(any(test, feature = "testkit"))]
 #[allow(clippy::too_many_arguments)]
 async fn materialize_issue_inner(
     tx: &mut Transaction<'_, Postgres>,
@@ -810,7 +776,6 @@ async fn materialize_issue_inner(
     Ok(Some((NativeIssueOutcome::Issued, decision)))
 }
 
-#[cfg(any(test, feature = "testkit"))]
 #[allow(clippy::too_many_arguments)]
 async fn prepare_gates_in_tx(
     tx: &mut Transaction<'_, Postgres>,
@@ -1069,7 +1034,6 @@ async fn prepare_gates_in_tx(
     Ok(Some((IssueGate::New { input_id, attempt }, decision)))
 }
 
-#[cfg(any(test, feature = "testkit"))]
 async fn fixed_start_settings_in_tx(
     conn: &mut PgConnection,
     conversation: Uuid,

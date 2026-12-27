@@ -33,8 +33,7 @@ use uuid::Uuid;
 use crate::config::HubTimers;
 
 mod native_queue;
-#[cfg(any(test, feature = "testkit"))]
-mod native_readiness;
+pub(crate) mod native_readiness;
 mod native_start;
 #[cfg(any(test, feature = "testkit"))]
 #[doc(hidden)]
@@ -223,7 +222,6 @@ pub struct SessionInfo {
 
 struct SessionEntry {
     queue: std::sync::Weak<Mutex<native_queue::Queue>>,
-    #[cfg(any(test, feature = "testkit"))]
     readiness: HashMap<Uuid, native_readiness::ProbeSlot>,
     #[cfg(feature = "testkit")]
     proof_control: Option<native_readiness::ProofControl>,
@@ -255,7 +253,7 @@ struct SessionEntry {
     /// Идёт транзакция отчёта: новая область ещё не опубликована.
     report_apply_pending: bool,
     /// Поток данных хотя бы раз подключался к этому соединению.
-    data_was_attached: bool,
+    first_data: Option<Uuid>,
     /// Тестовый сеанс без рукопожатия сверяет область с каталогом в базе.
     #[cfg(feature = "testkit")]
     testkit_legacy_db_fallback: bool,
@@ -361,7 +359,6 @@ pub(crate) enum CommandFrameKind {
     Ordinary,
     #[cfg(any(test, feature = "testkit"))]
     TestTransport,
-    #[cfg(any(test, feature = "testkit"))]
     PersistedGrant,
     #[cfg(feature = "testkit")]
     GrantObservation,
@@ -1030,7 +1027,6 @@ impl Registry {
         entry.report_apply_next = entry.report_apply_next.saturating_add(1);
         let token = entry.report_apply_next;
         entry.report_apply_active.insert(token);
-        #[cfg(any(test, feature = "testkit"))]
         entry.readiness.clear();
         entry.report_apply_pending = true;
         Some(token)
@@ -1098,7 +1094,6 @@ impl Registry {
         entry.report_apply_active.remove(&token);
         entry.report_scope_apply_token = token;
         entry.report_apply_pending = !entry.report_apply_active.is_empty();
-        #[cfg(any(test, feature = "testkit"))]
         entry.readiness.clear();
         entry.report_generation = entry.report_generation.saturating_add(1);
         let generation = entry.report_generation;
@@ -1904,7 +1899,7 @@ impl Registry {
             report_generation: entry.report_generation,
             report_sync_pending: entry.report_sync_pending,
             report_apply_pending: entry.report_apply_pending,
-            data_was_attached: entry.data_was_attached,
+            data_was_attached: entry.first_data.is_some(),
             #[cfg(feature = "testkit")]
             testkit_legacy_db_fallback: entry.testkit_legacy_db_fallback,
             snapshot_synced: entry.legacy_go_snapshot_synced_generation
@@ -3641,7 +3636,6 @@ impl Registry {
         } else {
             Availability::Available
         };
-        #[cfg(any(test, feature = "testkit"))]
         if availability != Availability::Available {
             entry.readiness.clear();
         }
@@ -3689,7 +3683,6 @@ impl Registry {
         }
         let mut entry = SessionEntry {
             queue: Default::default(),
-            #[cfg(any(test, feature = "testkit"))]
             readiness: HashMap::new(),
             #[cfg(feature = "testkit")]
             proof_control: None,
@@ -3718,7 +3711,7 @@ impl Registry {
             legacy_go_suppressed: false,
             report_sync_pending: false,
             report_apply_pending: false,
-            data_was_attached: false,
+            first_data: None,
             #[cfg(feature = "testkit")]
             testkit_legacy_db_fallback: false,
             report_sync_watch: watch::channel(0).0,
@@ -3825,7 +3818,7 @@ impl Registry {
         }
         Self::record_clock(entry, machine_time_ms, Utc::now());
         #[cfg(feature = "testkit")]
-        let first = !entry.data_was_attached;
+        let first = entry.first_data.is_none();
         let lease = self.install_data(entry);
         #[cfg(feature = "testkit")]
         if first && let Some(control) = entry.proof_control.as_mut() {
@@ -3859,7 +3852,6 @@ impl Registry {
     }
 
     fn install_data(&self, entry: &mut SessionEntry) -> DataLease {
-        #[cfg(any(test, feature = "testkit"))]
         entry.readiness.clear();
         let key = Uuid::now_v7();
         let cancel = CancellationToken::new();
@@ -3867,7 +3859,7 @@ impl Registry {
             previous.cancel();
         }
         entry.info.data_attached = true;
-        entry.data_was_attached = true;
+        entry.first_data.get_or_insert(key);
         self.refresh(entry);
         DataLease {
             registry: self.clone(),
@@ -3887,7 +3879,6 @@ impl Registry {
         else {
             return false;
         };
-        #[cfg(any(test, feature = "testkit"))]
         if !entry.readiness.is_empty() {
             self.refresh(entry);
         }

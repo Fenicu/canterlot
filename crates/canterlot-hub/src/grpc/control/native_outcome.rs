@@ -82,7 +82,9 @@ pub(super) async fn matches(
           where i.command_id=$1 and r.machine_id=$2 and r.owner_id=$3
             and m.token_sha256=$4 and m.revoked_at is null
             and c.delivery_state='native_reserved' and c.payload->>'native_command' is not null
-            and c.kind in ('go_native_start','go_native_input','go_native_compact')
+            and (c.kind in ('go_native_start','go_native_input')
+                 or ($5 and c.kind='go_native_compact'))
+            and ($5 or r.authority_actor='owner')
             and r.start_anchor=(c.kind='go_native_start')
             and r.target_command_id is null and r.authority_actor is not null",
     )
@@ -90,6 +92,7 @@ pub(super) async fn matches(
     .bind(machine)
     .bind(owner)
     .bind(credential)
+    .bind(cfg!(feature = "testkit"))
     .fetch_optional(&state.pool);
     let Ok(Ok(Some(issued))) =
         tokio::time::timeout(std::time::Duration::from_millis(800), lookup).await
@@ -98,8 +101,21 @@ pub(super) async fn matches(
     };
     state
         .registry
-        .test_readiness_scope(owner, machine, link.connection_id, restore)
-        .is_some_and(|(scope, _)| scope.incarnation == lease.key && issued.matches(scope, outcome))
+        .native_catalog_snapshot(owner, machine, link.connection_id, restore)
+        .is_some_and(|snapshot| {
+            snapshot.incarnation == lease.key
+                && issued.matches(
+                    NativeCommandScope {
+                        owner,
+                        machine,
+                        connection: link.connection_id,
+                        restore,
+                        incarnation: snapshot.incarnation,
+                        report_generation: snapshot.report_generation,
+                    },
+                    outcome,
+                )
+        })
         && lease.is_current()
 }
 

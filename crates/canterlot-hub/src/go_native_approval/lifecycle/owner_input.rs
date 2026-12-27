@@ -14,7 +14,7 @@ use crate::{
     go_intent::{GoIntentInput, GoIntentKind},
     go_native_approval::{Scope, reservation::ReservationError},
     go_owner::OwnerChatError,
-    session::NativeGrantError,
+    session::native_readiness::NativeGrantError,
 };
 
 pub(crate) struct Context {

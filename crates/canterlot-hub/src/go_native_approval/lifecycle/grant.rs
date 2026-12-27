@@ -1,7 +1,6 @@
-//! Интегрированный тестовый потребитель одного сохранённого нативного ввода:
+//! Допуск одного сохранённого нативного ввода:
 //! проба только допустимого головного ввода, единственная выдача по билету и
 //! повторная проверка перед постановкой в приватную очередь и перед отправкой.
-//! Производственный путь не открывается: все входные точки тестовые.
 //!
 //! Граница решения о попытке — перевод билета в Attempted под замками транзакции
 //! проверки перед выдачей. Отмена, Stop или замена области, зафиксированные до
@@ -11,7 +10,7 @@
 //! выдачи или возврата нет, гарантий удалённого ограждения воркера нет.
 
 use super::*;
-use crate::session::{NativeCommandScope, ReadyReadinessTicket};
+use crate::session::{NativeCommandScope, native_readiness::ReadyReadinessTicket};
 use canterlot_proto::go_native_input_readiness::valid_control_delivery;
 use canterlot_proto::worker::v1::GoNativeInputDelivery;
 use tokio::time::Instant;
@@ -448,7 +447,7 @@ async fn verify_dispatched_state_in_tx(
               join quota_turn_assignments a on a.turn_id=r.command_id
               join inputs i on i.command_id=r.command_id
              where r.execution_id=$3 and r.command_id<>$4
-               and i.state not in ('cancelled','rejected')
+               and (i.state not in ('cancelled','rejected') or a.state='uncertain')
                and a.state not in ('completed','cancelled')
         ) or exists(
             select 1 from go_native_reservations r
@@ -601,7 +600,7 @@ impl GrantCheck<'_> {
 
 /// Немутирующая предпроверка допустимого головного ввода под замками.
 /// Использует те же общие ворота выдачи, но не пишет намерение, слот, ввод
-/// или события. Вызывающий всегда откатывает свою транзакцию.
+/// или события. Проверка удерживает замки до завершения транзакции.
 pub(crate) async fn load_persisted_input_probe_binding_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     registry: &Registry,
@@ -901,6 +900,7 @@ pub(crate) async fn validate_native_input_dequeue_in_tx(
 /// Узнать, относится ли кадр к сохранённой нативной команде. Нужен только
 /// для того, чтобы низкоуровневый транспортный тестовый канал не мог доставить
 /// сохранённый ввод в обход интегрированного потребителя.
+#[cfg(any(test, feature = "testkit"))]
 pub(crate) async fn delivery_command_is_persisted(
     pool: &sqlx::PgPool,
     delivery: &GoNativeInputDelivery,
