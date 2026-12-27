@@ -480,6 +480,25 @@ async fn authenticated_input(pool: sqlx::PgPool, negotiated: bool) {
 #[tokio::test]
 async fn authenticated_hub_establishes_reserved_native_opencode_start_and_stops() {
     let pool = canterlot_hub::testkit::db().await;
+    reserved_start(pool, crate::native_input::StartPath::Replay).await;
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn g2_609_opencode_start_keeps_original_control_and_data() {
+    let pool = canterlot_hub::testkit::db().await;
+    reserved_start(pool, crate::native_input::StartPath::Original).await;
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn g2_609_opencode_reconciliation_and_catalog_share_first_connection() {
+    let pool = canterlot_hub::testkit::db().await;
+    reserved_start(pool, crate::native_input::StartPath::Reconcile).await;
+}
+
+#[cfg(feature = "fault-injection")]
+async fn reserved_start(pool: sqlx::PgPool, path: crate::native_input::StartPath) {
     let (bench, local, log) = fixture_with_version("2.6.7");
     let mut config = (*local.config).clone();
     config.opencode = Some(OpenCodeConfig {
@@ -493,6 +512,7 @@ async fn authenticated_hub_establishes_reserved_native_opencode_start_and_stops(
     )
     .unwrap();
     crate::native_input::establish_start(
+        path,
         pool,
         config,
         local.pins[TARGET].clone(),
@@ -546,6 +566,25 @@ async fn authenticated_hub_establishes_reserved_native_opencode_start_and_stops(
 #[tokio::test]
 async fn authenticated_hub_persisted_native_opencode_input_runs_and_settles() {
     let pool = canterlot_hub::testkit::db().await;
+    persisted_input(pool, crate::native_input::InputPath::Settle).await;
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn g2_609_opencode_prevents_exact_handoff_before_intent() {
+    let pool = canterlot_hub::testkit::db().await;
+    persisted_input(pool, crate::native_input::InputPath::Prevent).await;
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn g2_609_opencode_lost_observation_cannot_renew_on_replacement() {
+    let pool = canterlot_hub::testkit::db().await;
+    persisted_input(pool, crate::native_input::InputPath::Lose).await;
+}
+
+#[cfg(feature = "fault-injection")]
+async fn persisted_input(pool: sqlx::PgPool, path: crate::native_input::InputPath) {
     let (bench, local, log) = fixture_with_version("2.6.7");
     let mut config = (*local.config).clone();
     config.opencode = Some(OpenCodeConfig {
@@ -559,6 +598,7 @@ async fn authenticated_hub_persisted_native_opencode_input_runs_and_settles() {
     )
     .unwrap();
     crate::native_input::exercise_native_input(
+        path,
         pool,
         config,
         local.pins[TARGET].clone(),
@@ -611,6 +651,12 @@ async fn authenticated_hub_persisted_native_opencode_input_runs_and_settles() {
         .iter()
         .filter(|row| row["method"] == "POST" && path_of(row).ends_with("/prompt"))
         .collect();
+    if path != crate::native_input::InputPath::Settle {
+        assert!(prompts.is_empty());
+        assert!(bench.fake.pids().is_empty());
+        local.assert_no_key_opens();
+        return;
+    }
     assert_eq!(prompts.len(), 1);
     assert_eq!(
         path_of(prompts[0]),

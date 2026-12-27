@@ -2298,9 +2298,7 @@ impl Worker {
             })));
         }
         #[cfg(feature = "test-seams")]
-        if self.input_reconciliation
-            && self.release == ReleaseGates::tests_with_go_native_execution()
-        {
+        if self.input_reconciliation && crate::exec::supports_input_reconciliation(self.release) {
             manager.set_release_gates(self.release);
             manager.set_input_reconciliation_for_tests(self.release);
         }
@@ -3177,7 +3175,7 @@ impl Worker {
             optional_capabilities.push(CAPABILITY_GO_NATIVE_INPUT_READY_V1.to_owned());
             #[cfg(feature = "test-seams")]
             if !self.control_opened
-                && self.release == ReleaseGates::tests_with_go_native_execution()
+                && crate::exec::supports_input_reconciliation(self.release)
                 && self
                     .manager
                     .as_ref()

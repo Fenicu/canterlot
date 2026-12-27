@@ -1830,7 +1830,18 @@ async fn reconnect_and_stop(
     assert_eq!(prompts(), vec![NATIVE_INPUT_PROMPT.to_owned()]);
 }
 
+#[path = "native_input_observation.rs"]
+mod observation;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum InputPath {
+    Settle,
+    Prevent,
+    Lose,
+}
+
 pub async fn exercise_native_input(
+    path: InputPath,
     pool: PgPool,
     config: WorkerConfig,
     pin: GoNativeExecutionBinding,
@@ -1838,7 +1849,23 @@ pub async fn exercise_native_input(
     prompts: impl Fn() -> Vec<String>,
     launches: impl Fn() -> usize,
 ) {
-    let est = establish_start_fixture(pool, config, pin, spec, &prompts, &launches).await;
+    let est = establish_start_fixture(
+        if path == InputPath::Settle {
+            StartPath::Replay
+        } else {
+            StartPath::Reconcile
+        },
+        pool,
+        config,
+        pin,
+        spec,
+        &prompts,
+        &launches,
+    )
+    .await;
+    if path != InputPath::Settle {
+        return observation::exercise(est, path).await;
+    }
     let input = submit_direct_input(&est).await;
     probe_negative_ready_tickets(&est, &input).await;
     // Билет победы нужен до материализации выдачи, вне SQL-блокировок;

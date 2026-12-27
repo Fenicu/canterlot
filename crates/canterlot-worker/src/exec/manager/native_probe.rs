@@ -9,12 +9,13 @@ impl Shared {
         native: bool,
     ) -> canterlot_proto::release::ReleaseGates {
         #[cfg(feature = "test-seams")]
-        if native
-            && self.go_native_execution.load(Ordering::SeqCst)
-            && self.native_test_gate.load(Ordering::SeqCst)
-            && self.input_reconciliation.load(Ordering::SeqCst)
-        {
-            return canterlot_proto::release::ReleaseGates::tests_with_go_native_execution();
+        if native && self.go_native_execution.load(Ordering::SeqCst) {
+            let gates = self.native_test_gates.lock().expect("native gates");
+            // Каталог существует только на Control. В IPC передаём прежний
+            // нативный режим и только при совпадении обоих выборов стенда.
+            if gates.opt_in == Some(gates.release) {
+                return canterlot_proto::release::ReleaseGates::tests_with_go_native_execution();
+            }
         }
         let _ = native;
         canterlot_proto::release::ReleaseGates::RELEASE

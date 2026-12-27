@@ -508,6 +508,20 @@ type NativePreparationBarrier = (
     tokio::sync::oneshot::Receiver<()>,
 );
 
+#[cfg(feature = "test-seams")]
+#[derive(Default)]
+struct NativeTestGates {
+    release: canterlot_proto::release::ReleaseGates,
+    opt_in: Option<canterlot_proto::release::ReleaseGates>,
+}
+
+#[cfg(feature = "test-seams")]
+pub(crate) fn supports_input_reconciliation(gates: canterlot_proto::release::ReleaseGates) -> bool {
+    use canterlot_proto::release::ReleaseGates;
+    gates == ReleaseGates::tests_with_go_native_execution()
+        || gates == ReleaseGates::tests_with_native_input_and_catalog()
+}
+
 pub(crate) struct Shared {
     pub adapters: Mutex<AdapterConfig>,
     /// Вердикт пробы песочницы Codex из каталога машины (пусто — работает); ставит сеанс.
@@ -589,9 +603,7 @@ pub(crate) struct Shared {
     /// Нативная возможность согласована текущим соединением с хабом отдельно.
     pub hub_go_native_execution: AtomicBool,
     #[cfg(feature = "test-seams")]
-    input_reconciliation: AtomicBool,
-    #[cfg(feature = "test-seams")]
-    native_test_gate: AtomicBool,
+    native_test_gates: Mutex<NativeTestGates>,
     native_dispatch: Mutex<Option<NativeDispatch>>,
     native_probe_routes: Mutex<HashMap<Uuid, manager::native_probe::ProbeRoute>>,
     #[cfg(test)]
@@ -1863,9 +1875,7 @@ impl ExecutionManager {
                 hub_go_native_execution: AtomicBool::new(false),
                 native_config: OnceCell::new(),
                 #[cfg(feature = "test-seams")]
-                input_reconciliation: AtomicBool::new(false),
-                #[cfg(feature = "test-seams")]
-                native_test_gate: AtomicBool::new(false),
+                native_test_gates: Mutex::default(),
                 native_dispatch: Mutex::default(),
                 native_probe_routes: Mutex::default(),
                 #[cfg(test)]
@@ -1887,10 +1897,13 @@ impl ExecutionManager {
     #[cfg(any(test, feature = "test-seams"))]
     pub fn set_release_gates(&self, gates: canterlot_proto::release::ReleaseGates) {
         #[cfg(feature = "test-seams")]
-        self.shared.native_test_gate.store(
-            gates == canterlot_proto::release::ReleaseGates::tests_with_go_native_execution(),
-            Ordering::SeqCst,
-        );
+        {
+            self.shared
+                .native_test_gates
+                .lock()
+                .expect("native gates")
+                .release = gates;
+        }
         self.shared
             .go_execution
             .store(gates.go_execution(), Ordering::SeqCst);
@@ -1906,10 +1919,11 @@ impl ExecutionManager {
         &self,
         gates: canterlot_proto::release::ReleaseGates,
     ) {
-        self.shared.input_reconciliation.store(
-            gates == canterlot_proto::release::ReleaseGates::tests_with_go_native_execution(),
-            Ordering::SeqCst,
-        );
+        self.shared
+            .native_test_gates
+            .lock()
+            .expect("native gates")
+            .opt_in = supports_input_reconciliation(gates).then_some(gates);
     }
 
     #[cfg(feature = "test-seams")]
@@ -1985,10 +1999,13 @@ impl ExecutionManager {
         release: canterlot_proto::release::ReleaseGates,
     ) -> Result<Option<crate::store::NativeGoAdmissionAuthorized>, ExecError> {
         #[cfg(feature = "test-seams")]
-        self.shared.native_test_gate.store(
-            release == canterlot_proto::release::ReleaseGates::tests_with_go_native_execution(),
-            Ordering::SeqCst,
-        );
+        {
+            self.shared
+                .native_test_gates
+                .lock()
+                .expect("native gates")
+                .release = release;
+        }
         if !release.go_native_execution() {
             return Ok(None);
         }

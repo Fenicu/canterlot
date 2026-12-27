@@ -19,6 +19,10 @@ fn capabilities() -> Vec<String> {
 async fn attach(f: &mut Fixture, gates: ReleaseGates, caps: Vec<String>) -> Option<bool> {
     f.manager.set_release_gates(gates);
     f.manager.set_input_reconciliation_for_tests(gates);
+    attach_current(f, caps).await
+}
+
+async fn attach_current(f: &mut Fixture, caps: Vec<String>) -> Option<bool> {
     let path = f._root.path().join("synthetic.sock");
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let secret = b"synthetic-attach";
@@ -736,12 +740,9 @@ async fn g2_597_requires_unchanged_paid_binding_and_non_owner_text() {
 #[tokio::test]
 async fn g2_600_catalog_gate_never_requests_an_audit() {
     let mut f = text_fixture().await;
-    let flag = attach(
-        &mut f,
-        ReleaseGates::tests_with_native_input_and_catalog(),
-        capabilities(),
-    )
-    .await;
+    f.manager
+        .set_release_gates(ReleaseGates::tests_with_native_input_and_catalog());
+    let flag = attach_current(&mut f, capabilities()).await;
     f.close().await;
     assert_eq!(flag, None, "catalog gate requested a negotiated Attach");
 }
@@ -753,5 +754,17 @@ async fn g2_600_manager_gate_must_also_be_native_only() {
         .set_release_gates(ReleaseGates::tests_with_native_input_and_catalog());
     f.manager.set_input_reconciliation_for_tests(ENABLED);
     assert!(!f.manager.input_reconciliation_enabled());
+    f.close().await;
+}
+
+#[tokio::test]
+async fn g2_609_combined_gate_requires_matching_explicit_opt_in() {
+    let catalog = ReleaseGates::tests_with_native_input_and_catalog();
+    let mut f = text_fixture().await;
+    f.manager.set_release_gates(ENABLED);
+    f.manager.set_input_reconciliation_for_tests(catalog);
+    assert!(!f.manager.input_reconciliation_enabled());
+    assert_eq!(attach(&mut f, catalog, capabilities()).await, Some(true));
+    assert!(probe(&mut f, Some(true)).await.is_some());
     f.close().await;
 }
