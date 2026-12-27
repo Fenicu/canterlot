@@ -67,6 +67,7 @@ async fn seed_native_start(
         control,
         incarnation,
         issuance,
+        ready_request,
         receipt_journal,
     ] = ids;
     let binding = GoNativeExecutionBinding {
@@ -165,6 +166,16 @@ async fn seed_native_start(
             restore,
             source_profile,
         ],
+    )
+    .await;
+
+    // Синтетическая связь с исходным запросом Ready нужна только для обхода
+    // внешних ключей. В реальной выдаче проба относится к Input, а не к Start.
+    exec(
+        &f.pool,
+        "insert into go_native_input_probes(issuance_id,request_id,format_version,proof_version)
+         values($1,$2,1,null)",
+        &[issuance, ready_request],
     )
     .await;
 
@@ -1029,6 +1040,9 @@ async fn delete_leaves_no_row_in_any_table_that_references_the_conversation(pool
     .unwrap();
     assert_eq!(revisions, 1);
     let untouched = mentions(&f.pool, &bystander.needles).await;
+    for rows in [&seeded, &untouched] {
+        assert_eq!(rows["go_native_input_probes"].len(), 1);
+    }
 
     let response = delete(&f, victim.conversation, "delete-1").await;
     assert_eq!(response.status, 204, "{:?}", response.body);
