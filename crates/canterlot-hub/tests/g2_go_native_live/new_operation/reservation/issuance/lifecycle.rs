@@ -616,6 +616,65 @@ impl Native {
         );
     }
 
+    async fn ship_records(
+        &self,
+        kind: JournalKind,
+        records: pb::JournalRecords,
+    ) -> Result<u64, tonic::Status> {
+        let ingest = Ingest::new(self.f.pool.clone());
+        let credential = Sha256::digest(self.f.machine.token.as_bytes());
+        let ack = match kind {
+            JournalKind::Cj => {
+                canterlot_hub::grpc::Ingest::cj_records(
+                    &ingest,
+                    self.f.scope().machine,
+                    &credential,
+                    records,
+                )
+                .await?
+            }
+            JournalKind::Sj => {
+                canterlot_hub::grpc::Ingest::sj_records(
+                    &ingest,
+                    self.f.scope().machine,
+                    &credential,
+                    records,
+                )
+                .await?
+            }
+        };
+        Ok(ack.up_to_seq)
+    }
+
+    async fn ship(
+        &self,
+        kind: JournalKind,
+        journal: Uuid,
+        seq: u64,
+        bodies: Vec<Body>,
+    ) -> Result<u64, tonic::Status> {
+        self.ship_records(kind, batch(journal, seq, bodies)).await
+    }
+
+    async fn ship_unknown(
+        &self,
+        kind: JournalKind,
+        journal: Uuid,
+        seq: u64,
+    ) -> Result<u64, tonic::Status> {
+        self.ship_records(
+            kind,
+            pb::JournalRecords {
+                journal_id: journal.to_string(),
+                records: vec![pb::JournalRecord {
+                    seq,
+                    body: Some(pb::RecordBody { body: None }),
+                }],
+            },
+        )
+        .await
+    }
+
     async fn snapshot(&self) -> Snapshot {
         Snapshot {
             commands: sqlx::query_scalar("select count(*) from commands where conversation_id=$1")
@@ -5230,6 +5289,313 @@ async fn healthy_metadata_replacement_keeps_native_completion_blocked_by_real_sj
         .await
         .unwrap();
     assert_eq!(runs, 0);
+}
+
+#[tokio::test]
+async fn healthy_cj_checkpoint_recovers_stored_receipt_after_ordinary_stop_through_range_ack() {
+    let n = Native::reported(testkit::db().await, 0).await;
+    let sj = n.sj.unwrap();
+    assert_eq!(journal_report(&n, n.cj).await, Some((0, 0)));
+    let draft = Draft::new("synthetic ordinary cj stop");
+    n.submit(&draft).await.unwrap();
+    n.issue(&draft, Uuid::now_v7()).await.unwrap();
+    let id = draft.command.to_string();
+    let error = n.ship_unknown(JournalKind::Cj, n.cj, 2).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert_eq!(error.message(), "unknown_record");
+    assert_eq!(journal_cursor(&n, n.cj).await, Some(1));
+    assert_eq!(
+        journal_stop(&n, n.cj).await,
+        Some(("cj".into(), 2, "unknown_record".into()))
+    );
+    assert_eq!(input_state(&n, draft.input).await.0, "dispatched");
+    assert_eq!(
+        n.ship(JournalKind::Cj, n.cj, 2, vec![stored(&id, 1)])
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(journal_cursor(&n, n.cj).await, Some(2));
+    assert_eq!(journal_stop(&n, n.cj).await, None);
+    assert_eq!(input_state(&n, draft.input).await.0, "on_machine");
+    assert_eq!(assignment(&n, draft.command).await.0, "assigned");
+    assert_eq!(
+        slot(&n).await,
+        ("dispatching".into(), Some(draft.input), Some(1))
+    );
+    assert_eq!(workload(&n.f).await.active_paid, 1);
+    assert_eq!(journal_report(&n, n.cj).await, Some((0, 0)));
+    let stored_facts: i64 = sqlx::query_scalar(
+        "select count(*) from go_native_journal_facts
+          where command_id=$1 and fact='stored'",
+    )
+    .bind(draft.command)
+    .fetch_one(&n.f.pool)
+    .await
+    .unwrap();
+    assert_eq!(stored_facts, 1);
+    let snapshot = n.snapshot().await;
+    assert_eq!(
+        n.ship(JournalKind::Cj, n.cj, 2, vec![stored(&id, 1)])
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(n.snapshot().await, snapshot);
+    assert_eq!(input_state(&n, draft.input).await.0, "on_machine");
+    assert_eq!(journal_stop(&n, n.cj).await, None);
+    assert_eq!(journal_stop(&n, sj).await, None);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from go_native_journal_facts
+              where command_id=$1 and fact='stored'",
+        )
+        .bind(draft.command)
+        .fetch_one(&n.f.pool)
+        .await
+        .unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn healthy_cj_checkpoint_recovers_cancel_control_after_ordinary_stop_through_range_ack() {
+    let n = Native::reported(testkit::db().await, 1).await;
+    let sj = n.sj.unwrap();
+    let draft = Draft::new("synthetic ordinary cj control stop");
+    n.submit(&draft).await.unwrap();
+    n.issue(&draft, Uuid::now_v7()).await.unwrap();
+    let id = draft.command.to_string();
+    assert_eq!(
+        n.ship(JournalKind::Cj, n.cj, 2, vec![stored(&id, 1)])
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(input_state(&n, draft.input).await.0, "on_machine");
+    let CancelOutcome::CancelRequested { cancel_command_id } = cancel_input(
+        &n.f.pool,
+        n.owner(),
+        draft.input,
+        "ordinary-stop-cancel",
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap() else {
+        panic!("dispatched native input must create a cancel control");
+    };
+    let error = n.ship_unknown(JournalKind::Cj, n.cj, 3).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert_eq!(error.message(), "unknown_record");
+    assert_eq!(journal_cursor(&n, n.cj).await, Some(2));
+    assert_eq!(
+        journal_stop(&n, n.cj).await,
+        Some(("cj".into(), 3, "unknown_record".into()))
+    );
+    assert_eq!(control_state(&n, cancel_command_id).await.0, "pending");
+    assert_eq!(
+        n.ship(JournalKind::Cj, n.cj, 3, vec![cancel_won(&id, 1)])
+            .await
+            .unwrap(),
+        3
+    );
+    assert_eq!(journal_cursor(&n, n.cj).await, Some(3));
+    assert_eq!(journal_stop(&n, n.cj).await, None);
+    assert_eq!(
+        control_state(&n, cancel_command_id).await,
+        ("completed".into(), serde_json::json!({"cancelled": true}))
+    );
+    assert_eq!(input_state(&n, draft.input).await.0, "cancelled");
+    assert!(!input_state(&n, draft.input).await.1);
+    assert_eq!(assignment(&n, draft.command).await.0, "cancelled");
+    assert_eq!(slot(&n).await, ("free".into(), None, None));
+    assert_eq!(workload(&n.f).await.active_paid, 0);
+    let unissued: i64 = sqlx::query_scalar(
+        "select count(*) from go_native_journal_facts
+          where command_id=$1 and fact='unissued'",
+    )
+    .bind(draft.command)
+    .fetch_one(&n.f.pool)
+    .await
+    .unwrap();
+    assert_eq!(unissued, 1);
+    let events = input_events(&n, draft.input).await;
+    let snapshot = n.snapshot().await;
+    assert_eq!(
+        n.ship(JournalKind::Cj, n.cj, 3, vec![cancel_won(&id, 1)])
+            .await
+            .unwrap(),
+        3
+    );
+    assert_eq!(n.snapshot().await, snapshot);
+    assert_eq!(input_events(&n, draft.input).await, events);
+    assert_eq!(
+        control_state(&n, cancel_command_id).await,
+        ("completed".into(), serde_json::json!({"cancelled": true}))
+    );
+    assert_eq!(workload(&n.f).await.active_paid, 0);
+    assert_eq!(journal_stop(&n, n.cj).await, None);
+    assert_eq!(journal_stop(&n, sj).await, None);
+}
+
+#[tokio::test]
+async fn healthy_cj_checkpoint_recovers_sj_control_after_ordinary_stop_through_range_ack() {
+    let n = Native::reported(testkit::db().await, 1).await;
+    let sj = n.sj.unwrap();
+    let draft = Draft::new("synthetic ordinary sj control stop");
+    n.submit(&draft).await.unwrap();
+    n.issue(&draft, Uuid::now_v7()).await.unwrap();
+    let id = draft.command.to_string();
+    assert_eq!(
+        n.ship(JournalKind::Cj, n.cj, 2, vec![stored(&id, 1)])
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(input_state(&n, draft.input).await.0, "on_machine");
+    let CancelOutcome::CancelRequested { cancel_command_id } = cancel_input(
+        &n.f.pool,
+        n.owner(),
+        draft.input,
+        "ordinary-sj-stop-cancel",
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap() else {
+        panic!("dispatched native input must create a cancel control");
+    };
+    let error = n.ship_unknown(JournalKind::Sj, sj, 4).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert_eq!(error.message(), "unknown_record");
+    assert_eq!(journal_cursor(&n, sj).await, Some(3));
+    assert_eq!(
+        journal_stop(&n, sj).await,
+        Some(("sj".into(), 4, "unknown_record".into()))
+    );
+    assert_eq!(control_state(&n, cancel_command_id).await.0, "pending");
+    assert_eq!(
+        n.ship(JournalKind::Sj, sj, 4, vec![cancel_won(&id, 1)])
+            .await
+            .unwrap(),
+        4
+    );
+    assert_eq!(journal_stop(&n, sj).await, None);
+    assert_eq!(
+        control_state(&n, cancel_command_id).await,
+        ("completed".into(), serde_json::json!({"cancelled": true}))
+    );
+    assert_eq!(input_state(&n, draft.input).await.0, "cancelled");
+    assert_eq!(assignment(&n, draft.command).await.0, "cancelled");
+    assert_eq!(slot(&n).await, ("free".into(), None, None));
+    assert_eq!(workload(&n.f).await.active_paid, 0);
+    let events = input_events(&n, draft.input).await;
+    let snapshot = n.snapshot().await;
+    assert_eq!(
+        n.ship(JournalKind::Sj, sj, 4, vec![cancel_won(&id, 1)])
+            .await
+            .unwrap(),
+        4
+    );
+    assert_eq!(n.snapshot().await, snapshot);
+    assert_eq!(input_events(&n, draft.input).await, events);
+    assert_eq!(workload(&n.f).await.active_paid, 0);
+    assert_eq!(journal_stop(&n, sj).await, None);
+    assert_eq!(journal_stop(&n, n.cj).await, None);
+}
+
+#[tokio::test]
+async fn healthy_cj_checkpoint_recovers_sj_settlement_after_ordinary_stop_through_range_ack() {
+    let n = Native::reported(testkit::db().await, 1).await;
+    let sj = n.sj.unwrap();
+    let draft = Draft::new("synthetic ordinary sj settlement stop");
+    n.submit(&draft).await.unwrap();
+    n.issue(&draft, Uuid::now_v7()).await.unwrap();
+    let id = draft.command.to_string();
+    assert_eq!(
+        n.ship(JournalKind::Cj, n.cj, 2, vec![stored(&id, 1)])
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(input_state(&n, draft.input).await.0, "on_machine");
+    let error = n.ship_unknown(JournalKind::Sj, sj, 4).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert_eq!(error.message(), "unknown_record");
+    assert_eq!(journal_cursor(&n, sj).await, Some(3));
+    assert_eq!(
+        journal_stop(&n, sj).await,
+        Some(("sj".into(), 4, "unknown_record".into()))
+    );
+    assert_eq!(
+        n.ship(JournalKind::Sj, sj, 4, vec![transmission(&id, 1)])
+            .await
+            .unwrap(),
+        4
+    );
+    assert_eq!(journal_stop(&n, sj).await, None);
+    assert_eq!(input_state(&n, draft.input).await.0, "transmitting");
+    assert_eq!(assignment(&n, draft.command).await.0, "active");
+    assert!(assignment(&n, draft.command).await.1.is_some());
+    assert_eq!(
+        n.ship(JournalKind::Sj, sj, 5, vec![accepted(&id, 1)])
+            .await
+            .unwrap(),
+        5
+    );
+    assert_eq!(input_state(&n, draft.input).await.0, "accepted");
+    assert_eq!(slot(&n).await, ("running".into(), Some(draft.input), None));
+    let runs: i64 = sqlx::query_scalar("select count(*) from runs where input_command_id=$1")
+        .bind(draft.command)
+        .fetch_one(&n.f.pool)
+        .await
+        .unwrap();
+    assert_eq!(runs, 1);
+    assert_eq!(
+        n.ship(
+            JournalKind::Sj,
+            sj,
+            6,
+            vec![run_finished(n.execution, draft.command, false)]
+        )
+        .await
+        .unwrap(),
+        6
+    );
+    let settled = assignment(&n, draft.command).await;
+    assert_eq!(settled.0, "completed");
+    assert_eq!(settled.2, Some(1));
+    assert_eq!(slot(&n).await, ("free".into(), None, None));
+    assert_eq!(finished_events(&n, draft.command).await, 1);
+    let pending = workload(&n.f).await;
+    assert_eq!(
+        (pending.active_paid, pending.awaiting_reflection_paid),
+        (0, 1)
+    );
+    let snapshot = n.snapshot().await;
+    assert_eq!(
+        n.ship(
+            JournalKind::Sj,
+            sj,
+            6,
+            vec![run_finished(n.execution, draft.command, false)]
+        )
+        .await
+        .unwrap(),
+        6
+    );
+    assert_eq!(n.snapshot().await, snapshot);
+    assert_eq!(assignment(&n, draft.command).await, settled);
+    assert_eq!(finished_events(&n, draft.command).await, 1);
+    assert_eq!(journal_stop(&n, sj).await, None);
+    assert_eq!(journal_stop(&n, n.cj).await, None);
+    assert_eq!(journal_report(&n, n.cj).await, Some((1, 0)));
+    assert_eq!(journal_report(&n, sj).await, None);
+    let _ = reading_now(&n.f).await;
+    assert_eq!(workload(&n.f).await.active_paid, 0);
+    assert_eq!(workload(&n.f).await.awaiting_reflection_paid, 0);
+    assert_eq!(workload(&n.f).await.unobserved_paid(), 0);
+    assert_eq!(assignment(&n, draft.command).await, settled);
+    assert_eq!(finished_events(&n, draft.command).await, 1);
 }
 
 #[sqlx::test(migrations = false)]

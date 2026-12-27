@@ -601,6 +601,15 @@ async fn advance_cj_without_effect(h: &History, seq: u64) {
         .await;
 }
 
+async fn ship_cj_records(h: &History, records: pb::JournalRecords) -> Result<u64, tonic::Status> {
+    let ingest = Ingest::new(h.f.pool.clone());
+    let credential = Sha256::digest(h.f.machine.token.as_bytes());
+    let ack =
+        canterlot_hub::grpc::Ingest::cj_records(&ingest, h.f.scope().machine, &credential, records)
+            .await?;
+    Ok(ack.up_to_seq)
+}
+
 async fn check_launch(h: &History, cj_first: bool) -> Uuid {
     let sj = Uuid::now_v7();
     let before = h.image().await;
@@ -1127,6 +1136,41 @@ async fn sj_report_at_or_above_cursor_remains_conservative_loss() {
     );
     assert_eq!(loss_stop(&h, sj).await, None);
     assert!(!h.established().await);
+}
+
+#[tokio::test]
+async fn ordinary_stop_blocks_new_start_admission_until_range_ack_clears_it() {
+    let pool = testkit::db().await;
+    let h = History::new(pool, true).await;
+    let _sj = check_launch(&h, true).await;
+    assert!(h.established().await);
+    let unknown = pb::JournalRecords {
+        journal_id: h.cj.to_string(),
+        records: vec![pb::JournalRecord {
+            seq: 2,
+            body: Some(pb::RecordBody { body: None }),
+        }],
+    };
+    let error = ship_cj_records(&h, unknown).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert_eq!(error.message(), "unknown_record");
+    assert_eq!(h.cursor(h.cj).await, Some(1));
+    assert_eq!(
+        loss_stop(&h, h.cj).await,
+        Some(("cj".into(), 2, "unknown_record".into()))
+    );
+    assert!(
+        !h.established().await,
+        "new Start admission must stay blocked by any unresolved stop"
+    );
+    let valid = batch(h.cj, 2, vec![stored(&Uuid::now_v7().to_string(), 1)]);
+    assert_eq!(ship_cj_records(&h, valid).await.unwrap(), 2);
+    assert_eq!(h.cursor(h.cj).await, Some(2));
+    assert_eq!(loss_stop(&h, h.cj).await, None);
+    assert!(
+        h.established().await,
+        "cleared ordinary stop must restore new Start eligibility"
+    );
 }
 
 #[tokio::test]
