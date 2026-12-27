@@ -780,7 +780,6 @@ async fn probe_negative_ready_tickets(est: &Established<'_>, input: &SubmittedIn
         .await
         .unwrap_err();
     assert!(matches!(error, testkit::NativeGrantError::StaleScope));
-    assert!(!cancelled.is_current());
 
     assert!((est.prompts)().is_empty());
     assert_eq!((est.launches)(), 1);

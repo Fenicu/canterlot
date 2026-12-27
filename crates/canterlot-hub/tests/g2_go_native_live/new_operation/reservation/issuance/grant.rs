@@ -208,6 +208,59 @@ impl GrantFixture {
         fixture
     }
 
+    async fn replace_report(&mut self, marker: &str) {
+        let journal = self.f.peer.journal.clone();
+        let report = report(marker, Some(declarations()), Some(catalog()));
+        self.f
+            .peer
+            .tx
+            .send(pb::ControlUp {
+                msg: Some(Up::MachineReport(report)),
+            })
+            .await
+            .unwrap();
+        self.f
+            .peer
+            .tx
+            .send(pb::ControlUp {
+                msg: Some(Up::CjRecords(pb::JournalRecords {
+                    journal_id: journal.clone(),
+                    records: Vec::new(),
+                })),
+            })
+            .await
+            .unwrap();
+        timeout(WAIT, async {
+            loop {
+                let frame = next_down(&mut self.f.peer).await;
+                if let Some(pb::control_down::Msg::CjAck(ack)) = frame.msg
+                    && ack.journal_id == journal
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("replacement report CjAck");
+        let machine = self.f.machine.machine_id;
+        timeout(WAIT, async {
+            loop {
+                if self
+                    .f
+                    .hub
+                    .registry
+                    .testkit_report_sync_state(machine, self.f.peer.connection)
+                    .is_some_and(|(_, pending)| !pending)
+                {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("replacement report sync");
+    }
+
     async fn attach_replacement_data(&mut self) {
         let channel = Endpoint::from_shared(format!("https://{}", self.f.hub.addr))
             .unwrap()
@@ -1275,9 +1328,7 @@ async fn before_issue_case(pool: PgPool, case: BeforeIssueCase) {
             tx.commit().await.unwrap();
         }
         BeforeIssueCase::ReplacedScope => {
-            n.g.f
-                .report("grant-replaced-scope", declarations(), catalog())
-                .await;
+            n.g.replace_report("grant-replaced-scope").await;
             assert!(!ticket.is_current());
         }
     }
@@ -1988,6 +2039,7 @@ async fn persisted_grant_b_rollback_after_private_enqueue_attempts_once() {
     shutdown(n).await;
 }
 
+#[cfg(feature = "fault-injection")]
 #[tokio::test]
 async fn persisted_grant_b_rollback_private_cancel_before_wake_prevents_wrapper() {
     let pool = testkit::db().await;
@@ -1999,6 +2051,11 @@ async fn persisted_grant_b_rollback_private_cancel_before_wake_prevents_wrapper(
     let owner = n.owner();
     let input = draft.input;
     let cancel_pool = n.g.f.pool.clone();
+    let pause =
+        n.g.f
+            .hub
+            .faults
+            .pause_next(canterlot_hub::fault_injection::Point::BeforeCommandSend);
     let error = grant
         .test_rollback_enqueue_after_private(
             &n.g.f.pool,
@@ -2023,6 +2080,11 @@ async fn persisted_grant_b_rollback_private_cancel_before_wake_prevents_wrapper(
         .await
         .unwrap_err();
     assert!(matches!(error, testkit::NativeGrantError::Refused));
+    let resume = timeout(WAIT, pause)
+        .await
+        .expect("armed dequeue barrier observed before cancellation release")
+        .unwrap();
+    resume.send(()).unwrap();
     assert_after_issue_charge(&n, &draft).await;
     assert!(input_row(&n, draft.input).await.1);
     let marker = send_marker(&n).await;
@@ -2057,9 +2119,7 @@ async fn persisted_grant_after_issue_replaced_scope_refuses() {
     n.submit(&draft).await;
     let ticket = n.ready_ticket(&draft).await;
     let grant = n.issue(ticket).await.unwrap();
-    n.g.f
-        .report("grant-after-issue-replaced", declarations(), catalog())
-        .await;
+    n.g.replace_report("grant-after-issue-replaced").await;
     assert!(!grant.is_current());
     let error = grant
         .enqueue(&n.g.f.pool, n.control(), &LimitsConfig::default())

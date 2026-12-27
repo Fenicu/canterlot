@@ -351,7 +351,9 @@ pub enum NativeCommandEnqueueError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CommandFrameKind {
     Ordinary,
+    #[cfg(any(test, feature = "testkit"))]
     TestTransport,
+    #[cfg(any(test, feature = "testkit"))]
     PersistedGrant,
 }
 
