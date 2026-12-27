@@ -5,6 +5,9 @@ use serde_json::{Value, json};
 
 use super::cancellation::{Boundary, KEY, cancel_request, receipts};
 
+#[path = "owner_input/turns.rs"]
+mod turns;
+
 const TEXT: &str = "Synthetic owner input";
 
 struct OwnerInput {
