@@ -64,6 +64,17 @@ impl Case {
         .unwrap()
     }
 
+    async fn replay(&self, kind: JournalKind, journal: Uuid, seq: u64, body: Body) {
+        let head = self.head(journal).await;
+        assert_eq!(
+            self.h.submit(kind, journal, seq, vec![body]).await.unwrap(),
+            IngestOutcome::Committed {
+                up_to_seq: head.0.try_into().unwrap()
+            }
+        );
+        assert_eq!(self.head(journal).await, head);
+    }
+
     async fn assert_tail(&self, journal: Uuid, seq: i64, tail: Body) {
         let digest = Sha256::digest(pb::RecordBody { body: Some(tail) }.encode_to_vec()).to_vec();
         assert_eq!(self.head(journal).await, (seq, digest));
@@ -150,19 +161,14 @@ async fn cj_below_head_replay_preserves_original_start_attribution() {
     let c = Case::new(testkit::db().await).await;
     advance_cj_without_effect(&c.h, 2).await;
     let before = (c.image().await, c.head(c.h.cj).await);
-    c.h.commit(
-        JournalKind::Cj,
-        c.h.cj,
-        1,
-        vec![stored(&c.h.start.command_id, 1)],
-    )
-    .await;
+    c.replay(JournalKind::Cj, c.h.cj, 1, stored(&c.h.start.command_id, 1))
+        .await;
     assert!(c.clean().await, "exact launch replay must be inert");
-    c.h.commit(
+    c.replay(
         JournalKind::Cj,
         c.h.cj,
         1,
-        vec![rejected(&Uuid::now_v7().to_string(), 1)],
+        rejected(&Uuid::now_v7().to_string(), 1),
     )
     .await;
     assert_eq!((c.image().await, c.head(c.h.cj).await), before);
@@ -184,7 +190,7 @@ async fn sj_below_head_replay_preserves_claimed_target() {
     .await;
     let before = (c.image().await, c.head(c.sj).await);
     assert!(c.clean().await);
-    c.h.commit(JournalKind::Sj, c.sj, 4, vec![c.finish()]).await;
+    c.replay(JournalKind::Sj, c.sj, 4, c.finish()).await;
     assert_eq!((c.image().await, c.head(c.sj).await), before);
     assert!(
         !c.clean().await,
