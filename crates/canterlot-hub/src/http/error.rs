@@ -259,6 +259,7 @@ error_reasons! {
     GenerationAdvanced => "generation_advanced", RequestNotOpen;
     InvalidIdempotencyKey => "invalid_idempotency_key", InvalidRequest;
     InputNotQueued => "input_not_queued", InvalidState;
+    NativeInputImmutable => "native_input_immutable", InvalidState;
     NoRunningTurn => "no_running_turn", InvalidState;
     HungEpisodeResolved => "hung_episode_resolved", InvalidState;
     RequestOpen => "request_open", InvalidState;
@@ -1245,7 +1246,7 @@ mod tests {
             scope: error.scope,
             retry: error.retry,
             correlation_id: Uuid::nil(),
-            details: error.details.clone(),
+            details: error.details,
         })
         .unwrap();
         assert_eq!(wire["code"], "invalid_state");

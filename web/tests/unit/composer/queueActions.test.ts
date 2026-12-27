@@ -311,7 +311,7 @@ describe("timeline/QueueActions editInput", () => {
           "delivery",
           "never",
           "c-native",
-          { reason: "native_input_immutable" as never },
+          { reason: "native_input_immutable" },
         );
       },
     });

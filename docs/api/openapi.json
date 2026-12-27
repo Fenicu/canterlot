@@ -24407,6 +24407,7 @@
           "generation_advanced",
           "invalid_idempotency_key",
           "input_not_queued",
+          "native_input_immutable",
           "no_running_turn",
           "hung_episode_resolved",
           "request_open",

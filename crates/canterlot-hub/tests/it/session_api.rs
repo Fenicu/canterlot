@@ -154,9 +154,7 @@ async fn queue_refusals_answer_409_with_a_published_reason(pool: PgPool) {
 
 /// Нативный ввод Go неизменяем: обычная правка отвечает опубликованной причиной,
 /// а сам ввод может остаться в очереди без нового содержимого и ревизии.
-#[tokio::test]
-async fn native_input_edit_refusal_answers_409_with_published_reason() {
-    let pool = canterlot_hub::testkit::db().await;
+async fn native_input_edit_refusal_answers_409_with_published_reason(pool: PgPool) {
     let (deps, _dir) =
         testkit::test_app_deps(pool.clone(), testkit::test_http_config(), None).await;
     let owner = deps.installation.owner_id;
@@ -1531,6 +1529,7 @@ async fn control_endpoint_cases() {
     run_cases!(pool.clone(), before = restore;
         decision_endpoint_unknown_request_answers_404,
         queue_refusals_answer_409_with_a_published_reason,
+        native_input_edit_refusal_answers_409_with_published_reason,
         closed_conversation_and_nul_content_answer_with_published_reasons,
         legacy_named_chat_requests_answer_named_conversation_409,
         submit_cancel_interrupt_stop_continue_map_to_domain_outcomes,
