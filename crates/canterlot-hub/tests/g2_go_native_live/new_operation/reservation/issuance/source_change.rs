@@ -308,7 +308,11 @@ async fn purge_chat(f: &Fixture, conversation: Uuid) {
     .unwrap();
 }
 
-async fn record_old_intent(f: &Fixture, turn: &OldTurn) -> Option<testkit::TransferIntentResult> {
+async fn record_old_intent(
+    f: &Fixture,
+    turn: &OldTurn,
+    issuance: Uuid,
+) -> Option<testkit::TransferIntentResult> {
     let control = approval::ExecutionControl::capture(&f.hub.registry, f.scope()).unwrap();
     let mut tx = f.pool.begin().await.unwrap();
     let result = record_intent(
@@ -316,7 +320,7 @@ async fn record_old_intent(f: &Fixture, turn: &OldTurn) -> Option<testkit::Trans
         &mut tx,
         control,
         operation_key(turn.conversation, turn),
-        Uuid::now_v7(),
+        issuance,
     )
     .await;
     tx.commit().await.unwrap();
@@ -458,7 +462,7 @@ async fn renamed_same_source_purged_work_counts_once_across_new_reservation_purg
     policy(&f, 100.0, 65.0, 5).await;
     let old = reserve_paid(&f, &binding_a).await;
     assert_eq!(
-        record_old_intent(&f, &old).await,
+        record_old_intent(&f, &old, Uuid::now_v7()).await,
         Some(testkit::TransferIntentResult::Recorded)
     );
     trash_chat(&f, old.conversation).await;
@@ -523,7 +527,7 @@ async fn renamed_same_source_purged_work_counts_once_across_new_reservation_purg
         (11.0, 2, -4.0)
     );
     assert_eq!(
-        record_old_intent(&f, &fresh).await,
+        record_old_intent(&f, &fresh, Uuid::now_v7()).await,
         Some(testkit::TransferIntentResult::Recorded)
     );
     let mut tx = f.pool.begin().await.unwrap();
@@ -677,7 +681,7 @@ async fn renamed_same_source_rechecks_reservation_and_transfer_intent_without_le
         "current workload must deny the exact reservation at margin 10"
     );
     assert_eq!(
-        record_old_intent(&f, &fresh).await,
+        record_old_intent(&f, &fresh, Uuid::now_v7()).await,
         None,
         "transfer intent must recheck current headroom after the reservation"
     );
@@ -695,12 +699,13 @@ async fn renamed_same_source_rechecks_reservation_and_transfer_intent_without_le
     assert_eq!((intents, assignments, state.as_str()), (0, 1, "assigned"));
 
     set_monthly(&f, 66.0).await;
+    let issuance = Uuid::now_v7();
     assert_eq!(
-        record_old_intent(&f, &fresh).await,
+        record_old_intent(&f, &fresh, issuance).await,
         Some(testkit::TransferIntentResult::Recorded)
     );
     assert_eq!(
-        record_old_intent(&f, &fresh).await,
+        record_old_intent(&f, &fresh, issuance).await,
         Some(testkit::TransferIntentResult::AlreadyRecorded)
     );
     let mut tx = f.pool.begin().await.unwrap();
@@ -993,7 +998,7 @@ async fn renamed_source_ignores_unproven_old_label_and_independent_profile_work(
         (1, -4.0)
     );
     let base = quota_turns::turn_workload_in_tx(
-        &mut *f.pool.acquire().await.unwrap(),
+        &mut f.pool.acquire().await.unwrap(),
         f.scope().owner,
         &QuotaPair::new("opencode", RENAMED).unwrap(),
     )
