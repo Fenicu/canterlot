@@ -6,7 +6,7 @@ use canterlot_hub::{
     dispatcher::Dispatcher,
     scheduler::{ClaimedJob, JobKind, Scheduler},
 };
-use sqlx::PgConnection;
+use sqlx::{PgConnection, postgres::PgPoolOptions};
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
@@ -203,6 +203,20 @@ async fn run_scheduler(f: &Fixture, at: DateTime<Utc>) -> Result<(), sqlx::Error
     Ok(())
 }
 
+async fn bounded<T>(stage: &str, future: impl std::future::Future<Output = T>) -> T {
+    match tokio::time::timeout(Duration::from_secs(10), future).await {
+        Ok(value) => value,
+        Err(_) => panic!("timed out: {stage}"),
+    }
+}
+
+async fn one_connection_pool(f: &Fixture) -> Result<PgPool, sqlx::Error> {
+    PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with((*f.pool.connect_options()).clone())
+        .await
+}
+
 async fn assignment(
     conn: &mut PgConnection,
     job: &ClaimedJob,
@@ -220,6 +234,16 @@ async fn assignment(
 }
 
 async fn assert_assignment(conn: &mut PgConnection, job: &ClaimedJob) -> TestResult {
+    let count: i64 = sqlx::query_scalar(
+        "select count(*) from inputs i
+           join quota_turn_assignments a on a.turn_id=i.command_id
+          where i.conversation_id=$1 and i.idempotency_key=$2",
+    )
+    .bind(job.conversation_id)
+    .bind(format!("wake:{}", job.id))
+    .fetch_one(&mut *conn)
+    .await?;
+    assert_eq!(count, 1, "the wake must commit exactly one assignment");
     assert_eq!(
         assignment(conn, job).await?,
         Some(("paid".into(), ACC_A.into(), "auto".into())),
@@ -390,6 +414,60 @@ async fn owner_writer_waits_for_direct_paid_named_wake_to_commit() -> TestResult
     Ok(())
 }
 
+async fn cancellation_waiter(
+    observer: &PgPool,
+    scheduler_pid: i32,
+    cancel_pid: i32,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "select exists(select 1 from pg_stat_activity
+          where datname=current_database() and pid=$2
+            and wait_event_type='Lock'
+            and query like 'select id,payload from scheduled_jobs%'
+            and $1=any(pg_blocking_pids(pid)))",
+    )
+    .bind(scheduler_pid)
+    .bind(cancel_pid)
+    .fetch_one(observer)
+    .await
+}
+
+async fn cancel_takes_owner_lock(
+    observer: &PgPool,
+    cancel_pid: i32,
+    owner: Uuid,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "select exists(select 1 from pg_locks
+          where pid=$1 and locktype='advisory'
+            and classid::bigint=(hashtextextended('canterlot:attributes:'||$2::text,0) >> 32) & 4294967295
+            and objid::bigint=hashtextextended('canterlot:attributes:'||$2::text,0) & 4294967295
+            and objsubid=1)",
+    )
+    .bind(cancel_pid)
+    .bind(owner)
+    .fetch_one(observer)
+    .await
+}
+
+async fn observe_cancellation(
+    observer: &PgPool,
+    scheduler_pid: i32,
+    cancel_pid: i32,
+    owner: Uuid,
+) -> Result<(), sqlx::Error> {
+    loop {
+        if cancellation_waiter(observer, scheduler_pid, cancel_pid).await? {
+            assert!(
+                !cancel_takes_owner_lock(observer, cancel_pid, owner).await?,
+                "cancellation must wait for the claimed job without the owner lock"
+            );
+            return Ok(());
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
 #[tokio::test]
 async fn one_shot_cancel_waits_for_the_claimed_wake_without_owner_lock() -> TestResult {
     let (f, mut job) = setup_paid_wake().await;
@@ -403,7 +481,7 @@ async fn one_shot_cancel_waits_for_the_claimed_wake_without_owner_lock() -> Test
     lock_owner(&mut holder, f.owner).await?;
     let wake = run_scheduler(&f, job.run_at);
     tokio::pin!(wake);
-    let scheduler_pid = tokio::time::timeout(Duration::from_secs(10), async {
+    let scheduler_pid = bounded("scheduler claims the wake and waits for the owner", async {
         tokio::select! {
             waited = wait_for_owner_lock(&mut holder, f.owner) => waited,
             done = &mut wake => {
@@ -412,10 +490,33 @@ async fn one_shot_cancel_waits_for_the_claimed_wake_without_owner_lock() -> Test
             }
         }
     })
-    .await??;
+    .await?;
+
+    // Отмена идёт по своему закреплённому соединению, а наблюдение — по отдельному
+    // соединению в autocommit: каждый замер читает свежий снимок активности.
+    let cancel_pool = one_connection_pool(&f).await?;
+    let cancel_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&cancel_pool)
+        .await?;
+    let observer = one_connection_pool(&f).await?;
+    // Заранее закрепляем снимок активности в транзакции держателя до SQL отмены:
+    // чтение активности через неё осталось бы устаревшим.
+    let pre_cancel: bool = sqlx::query_scalar(
+        "select exists(select 1 from pg_stat_activity
+          where datname=current_database() and pid=$1
+            and query like 'select id,payload from scheduled_jobs%')",
+    )
+    .bind(cancel_pid)
+    .fetch_one(&mut *holder)
+    .await?;
+    assert!(!pre_cancel, "cancellation SQL started before observation");
+    assert!(
+        !cancellation_waiter(&observer, scheduler_pid, cancel_pid).await?,
+        "observer matched before cancellation started"
+    );
 
     let cancel = crunch::cancel_resume_at_reset(
-        &f.pool,
+        &cancel_pool,
         f.owner,
         job.conversation_id.unwrap(),
         "cancel-claimed-one-shot",
@@ -423,39 +524,117 @@ async fn one_shot_cancel_waits_for_the_claimed_wake_without_owner_lock() -> Test
         Uuid::now_v7(),
     );
     tokio::pin!(cancel);
-    let observe_cancellation = async {
-        loop {
-            let waiting: bool = sqlx::query_scalar(
-                "select exists(select 1 from pg_stat_activity
-                  where datname=current_database() and $1=any(pg_blocking_pids(pid))
-                    and query like 'select id,payload from scheduled_jobs%')",
-            )
-            .bind(scheduler_pid)
-            .fetch_one(&mut *holder)
-            .await?;
-            if waiting {
-                return Ok::<(), sqlx::Error>(());
+    bounded(
+        "one-shot cancellation waits for the claimed scheduled job",
+        async {
+            tokio::select! {
+                waiting = observe_cancellation(&observer, scheduler_pid, cancel_pid, f.owner) => waiting,
+                result = &mut cancel => panic!("cancellation did not wait for the scheduled job: {result:?}"),
             }
-            tokio::task::yield_now().await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::select! {
-            waiting = observe_cancellation => waiting,
-            result = &mut cancel => panic!("cancellation did not wait for the scheduled job: {result:?}"),
-        }
-    })
-    .await??;
+        },
+    )
+    .await?;
 
     holder.commit().await?;
-    let (wake_result, cancel_result) = tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(wake, cancel)
-    })
-    .await?;
+    let (wake_result, cancel_result) =
+        bounded("wake and cancellation finish after owner release", async {
+            tokio::join!(wake, cancel)
+        })
+        .await;
     wake_result?;
     assert_eq!(
         cancel_result.unwrap(),
         crunch::CancelResumeOutcome::NotPending,
     );
+    let owner_lock_held: bool = sqlx::query_scalar(
+        "select exists(select 1 from pg_locks where locktype='advisory' and granted
+           and classid::bigint=(hashtextextended('canterlot:attributes:'||$1::text,0) >> 32) & 4294967295
+           and objid::bigint=hashtextextended('canterlot:attributes:'||$1::text,0) & 4294967295
+           and objsubid=1)",
+    )
+    .bind(f.owner)
+    .fetch_one(&observer)
+    .await?;
+    assert!(
+        !owner_lock_held,
+        "owner lock must be released after the wake"
+    );
+    assert_assignment(&mut *f.pool.acquire().await?, &job).await
+}
+
+#[tokio::test]
+async fn one_shot_cancel_observer_ignores_unrelated_waiter_on_claimed_wake() -> TestResult {
+    let (f, job) = setup_paid_wake().await;
+    let mut holder = f.pool.begin().await?;
+    lock_owner(&mut holder, f.owner).await?;
+    let wake = run_scheduler(&f, job.run_at);
+    tokio::pin!(wake);
+    let scheduler_pid = bounded("scheduler claims the wake and waits for the owner", async {
+        tokio::select! {
+            waited = wait_for_owner_lock(&mut holder, f.owner) => waited,
+            done = &mut wake => {
+                done?;
+                panic!("scheduled wake must wait for the owner");
+            }
+        }
+    })
+    .await?;
+
+    let observer = one_connection_pool(&f).await?;
+    let cancel_pool = one_connection_pool(&f).await?;
+    let cancel_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&cancel_pool)
+        .await?;
+    let unrelated_pool = one_connection_pool(&f).await?;
+    let mut unrelated = unrelated_pool.begin().await?;
+    let unrelated_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *unrelated)
+        .await?;
+    {
+        let wait = sqlx::query("select id,payload from scheduled_jobs where id=$1 for update")
+            .bind(job.id)
+            .execute(&mut *unrelated);
+        tokio::pin!(wait);
+        bounded("unrelated backend waits on the claimed job", async {
+            tokio::select! {
+                waiting = async {
+                    loop {
+                        let waiting: bool = sqlx::query_scalar(
+                            "select exists(select 1 from pg_stat_activity
+                              where datname=current_database() and pid=$2
+                                and wait_event_type='Lock'
+                                and query like 'select id,payload from scheduled_jobs%'
+                                and $1=any(pg_blocking_pids(pid)))",
+                        )
+                        .bind(scheduler_pid)
+                        .bind(unrelated_pid)
+                        .fetch_one(&observer)
+                        .await?;
+                        if waiting {
+                            return Ok::<(), sqlx::Error>(());
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                } => waiting,
+                result = &mut wait => panic!(
+                    "unrelated waiter finished before blocking on the claimed job: {result:?}"
+                ),
+            }
+        })
+        .await?;
+        assert!(
+            !cancellation_waiter(&observer, scheduler_pid, cancel_pid).await?,
+            "an unrelated waiter on the same row with the same SQL prefix must not match cancellation"
+        );
+        holder.commit().await?;
+        let (wake_result, unrelated_result) = bounded(
+            "wake and unrelated waiter finish after owner release",
+            async move { tokio::join!(wake, wait) },
+        )
+        .await;
+        wake_result?;
+        unrelated_result?;
+    }
+    unrelated.rollback().await?;
     assert_assignment(&mut *f.pool.acquire().await?, &job).await
 }
