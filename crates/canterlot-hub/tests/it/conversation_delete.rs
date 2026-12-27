@@ -195,6 +195,14 @@ async fn seed_native_start(
     )
     .await;
 
+    exec(
+        &f.pool,
+        "insert into go_native_screened_records(command_id,journal_id,seq,class,outcome)
+         values($1,$2,2,'stored','ignored'),($1,$2,2,'stored','disputed')",
+        &[command, receipt_journal],
+    )
+    .await;
+
     ids.into_iter().map(|id| id.to_string()).chain([payload])
 }
 
@@ -1042,6 +1050,7 @@ async fn delete_leaves_no_row_in_any_table_that_references_the_conversation(pool
     let untouched = mentions(&f.pool, &bystander.needles).await;
     for rows in [&seeded, &untouched] {
         assert_eq!(rows["go_native_input_probes"].len(), 1);
+        assert_eq!(rows["go_native_screened_records"].len(), 2);
     }
 
     let response = delete(&f, victim.conversation, "delete-1").await;

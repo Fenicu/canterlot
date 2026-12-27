@@ -1563,3 +1563,6 @@ async fn sj_must_see_original_intent_before_waiting_for_queue() {
     let h = History::new(pool, false).await;
     journal_during_intent(&h, false).await;
 }
+
+#[path = "journal/applied_history.rs"]
+mod applied_history;
