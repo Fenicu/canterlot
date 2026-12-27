@@ -533,6 +533,14 @@ impl GrantNative {
         draft: &GrantDraft,
         offer: Option<Uuid>,
     ) -> PersistedInputReadinessTicket {
+        self.observed_ticket(draft, offer).await.0
+    }
+
+    async fn observed_ticket(
+        &mut self,
+        draft: &GrantDraft,
+        offer: Option<Uuid>,
+    ) -> (PersistedInputReadinessTicket, Uuid, Uuid) {
         let command = self.key_command(draft.command).await;
         let registry = self.g.f.hub.registry.clone();
         let control = self.control();
@@ -562,6 +570,7 @@ impl GrantNative {
             }
         };
         assert_eq!(probe.request_id, pending.request_id());
+        let request = probe.request_id.parse().unwrap();
         let offer = offer.unwrap_or_else(Uuid::now_v7);
         self.g
             .f
@@ -579,7 +588,8 @@ impl GrantNative {
             })
             .await
             .unwrap();
-        timeout(WAIT, pending.wait()).await.unwrap().unwrap()
+        let ticket = timeout(WAIT, pending.wait()).await.unwrap().unwrap();
+        (ticket, request, offer)
     }
 
     async fn issue(
@@ -1345,6 +1355,7 @@ async fn before_issue_case(pool: PgPool, case: BeforeIssueCase) {
             "{case:?}: unexpected {error:?}"
         );
     }
+    assert!(association::rows(&n.g.f.pool).await.is_empty());
     let after = grant_counts(&n).await;
     assert_eq!(after.intents, 0, "{case:?}");
     assert_eq!(
@@ -1584,6 +1595,7 @@ async fn persisted_grant_already_issued_ticket_cannot_enqueue() {
     .unwrap();
     tx.commit().await.unwrap();
     assert_eq!(replay, Some(testkit::NativeIssueOutcome::AlreadyIssued));
+    assert!(association::rows(&n.g.f.pool).await.is_empty());
     let marker = send_marker(&n).await;
     let frames = drain_until_marker(&mut n.g.f.peer, marker).await;
     assert_eq!(delivered_wrappers(&frames), 0);
@@ -1932,6 +1944,7 @@ async fn persisted_grant_a_rollback_leaves_no_issue_and_allows_fresh_probe() {
     let marker = send_marker(&n).await;
     let frames = drain_until_marker(&mut n.g.f.peer, marker).await;
     assert_eq!(delivered_wrappers(&frames), 0);
+    assert!(association::rows(&n.g.f.pool).await.is_empty());
     let fresh = n.ready_ticket(&draft).await;
     let grant = n.issue(fresh).await.unwrap();
     grant
@@ -1952,7 +1965,7 @@ async fn persisted_grant_a_lost_ack_keeps_charge_and_cannot_enqueue() {
     let mut n = GrantNative::new(pool).await;
     let draft = n.draft("synthetic grant lost ack issue");
     n.submit(&draft).await;
-    let ticket = n.ready_ticket(&draft).await;
+    let (ticket, request, offer) = n.observed_ticket(&draft, None).await;
     let error = ticket
         .test_lost_ack_issue(&n.g.f.pool, n.control(), &LimitsConfig::default())
         .await
@@ -1983,6 +1996,10 @@ async fn persisted_grant_a_lost_ack_keeps_charge_and_cannot_enqueue() {
     let frames = drain_until_marker(&mut n.g.f.peer, marker).await;
     assert_eq!(delivered_wrappers(&frames), 0);
     assert_control_alive(&mut n.g.f.peer, 990).await;
+    assert_eq!(
+        association::rows(&n.g.f.pool).await,
+        [(offer, request, 1, None)]
+    );
     shutdown(n).await;
 }
 
@@ -2380,6 +2397,9 @@ async fn persisted_grant_positive_control_has_exact_accounting() {
     assert_control_alive(&mut n.g.f.peer, 1600).await;
     shutdown(n).await;
 }
+
+#[path = "grant/association.rs"]
+mod association;
 
 #[cfg(feature = "fault-injection")]
 #[path = "grant/decision.rs"]

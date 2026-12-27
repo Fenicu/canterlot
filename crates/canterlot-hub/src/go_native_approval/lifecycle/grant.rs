@@ -11,7 +11,7 @@
 //! выдачи или возврата нет, гарантий удалённого ограждения воркера нет.
 
 use super::*;
-use crate::session::NativeCommandScope;
+use crate::session::{NativeCommandScope, ReadyReadinessTicket};
 use canterlot_proto::go_native_input_readiness::valid_control_delivery;
 use canterlot_proto::worker::v1::GoNativeInputDelivery;
 use tokio::time::Instant;
@@ -426,27 +426,119 @@ async fn verify_dispatched_state_in_tx(
     Ok(!competing)
 }
 
-async fn verify_issued_grant_in_tx(
-    tx: &mut Transaction<'_, Postgres>,
-    control: ExecutionControl,
-    key: OperationKey<'_>,
-    binding: &NativeInputGrantBinding,
-    issuance_id: Uuid,
-) -> Result<bool, NativeInputError> {
-    if !verify_grant_identity_in_tx(
-        tx,
-        control,
-        key,
-        binding,
-        Some(issuance_id),
-        binding.scope,
-        Some("dispatched"),
-    )
-    .await?
-    {
-        return Ok(false);
+pub(crate) struct GrantProbe {
+    pub(crate) issuance_id: Uuid,
+    pub(crate) request_id: Uuid,
+}
+
+enum ProbeUse {
+    Issue,
+    Delivery,
+}
+
+pub(super) struct GrantCheck<'a> {
+    binding: &'a NativeInputGrantBinding,
+    probe: GrantProbe,
+    purpose: ProbeUse,
+}
+
+impl GrantCheck<'_> {
+    async fn materialize(
+        self,
+        tx: &mut Transaction<'_, Postgres>,
+        registry: &Registry,
+        control: ExecutionControl,
+        key: OperationKey<'_>,
+        limits: &LimitsConfig,
+    ) -> Result<Option<(NativeIssueOutcome, Instant)>, NativeInputError> {
+        let binding = self.binding;
+        let issuance_id = self.probe.issuance_id;
+        if !valid_grant_binding(binding)
+            || !key_matches_binding(key, binding)
+            || issuance_id.is_nil()
+            || self.probe.request_id.is_nil()
+            || self.probe.request_id == issuance_id
+            || binding.scope != control_scope(control)
+            || !issuance_available_in_tx(tx, binding.command_id, issuance_id).await?
+        {
+            return Ok(None);
+        }
+        materialize_with_deadline(tx, registry, control, key, issuance_id, limits, Some(self)).await
     }
-    Ok(verify_dispatched_state_in_tx(tx, control, binding).await?)
+
+    pub(super) async fn verify(
+        self,
+        tx: &mut Transaction<'_, Postgres>,
+        control: ExecutionControl,
+        key: OperationKey<'_>,
+        outcome: NativeIssueOutcome,
+    ) -> Result<bool, NativeInputError> {
+        let binding = self.binding;
+        let issuance_id = self.probe.issuance_id;
+        match (self.purpose, outcome) {
+            // Старое намерение остаётся диагностикой, даже если пробы у него нет.
+            (ProbeUse::Issue, NativeIssueOutcome::AlreadyIssued) => {
+                return verify_grant_identity_in_tx(
+                    tx,
+                    control,
+                    key,
+                    binding,
+                    Some(issuance_id),
+                    binding.scope,
+                    None,
+                )
+                .await;
+            }
+            (ProbeUse::Delivery, NativeIssueOutcome::Issued) => return Ok(false),
+            (ProbeUse::Issue, NativeIssueOutcome::Issued) => {
+                // Готовность к вводу сама по себе не доказывает согласование сверки.
+                let inserted = sqlx::query(
+                    "insert into go_native_input_probes
+                        (issuance_id,request_id,format_version,proof_version)
+                     select $1,$2,1,null
+                      where not exists(select from go_native_transfer_intents where issuance_id=$2)
+                        and not exists(select from go_native_input_probes where request_id=$1)
+                     on conflict do nothing",
+                )
+                .bind(issuance_id)
+                .bind(self.probe.request_id)
+                .execute(&mut **tx)
+                .await?;
+                if inserted.rows_affected() != 1 {
+                    return Ok(false);
+                }
+            }
+            (ProbeUse::Delivery, NativeIssueOutcome::AlreadyIssued) => {}
+        }
+        if !verify_grant_identity_in_tx(
+            tx,
+            control,
+            key,
+            binding,
+            Some(issuance_id),
+            binding.scope,
+            Some("dispatched"),
+        )
+        .await?
+            || !verify_dispatched_state_in_tx(tx, control, binding).await?
+        {
+            return Ok(false);
+        }
+        // Намерение уже сверено с командой, попыткой и областью. Удерживаем
+        // точную связь до решения, в том числе при снятии кадра с очереди.
+        let request: Option<Uuid> = sqlx::query_scalar(
+            "select p.request_id from go_native_input_probes p
+               join go_native_transfer_intents i using(issuance_id)
+              where i.issuance_id=$1 and i.command_id=$2
+                and p.format_version=1 and p.proof_version is null
+              for share",
+        )
+        .bind(issuance_id)
+        .bind(binding.command_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        Ok(request == Some(self.probe.request_id))
+    }
 }
 
 /// Немутирующая предпроверка допустимого головного ввода под замками.
@@ -562,44 +654,18 @@ pub(crate) async fn issue_native_input_grant_in_tx(
     control: ExecutionControl,
     key: OperationKey<'_>,
     binding: &NativeInputGrantBinding,
-    issuance_id: Uuid,
+    ticket: &ReadyReadinessTicket,
     limits: &LimitsConfig,
 ) -> Result<Option<(NativeIssueOutcome, Instant)>, NativeInputError> {
-    if !valid_grant_binding(binding)
-        || !key_matches_binding(key, binding)
-        || issuance_id.is_nil()
-        || binding.scope != control_scope(control)
-        || !issuance_available_in_tx(tx, binding.command_id, issuance_id).await?
-    {
+    let Some(probe) = ticket.persisted_probe(binding) else {
         return Ok(None);
-    }
-    let outcome =
-        materialize_with_deadline(tx, registry, control, key, issuance_id, limits).await?;
-    match outcome {
-        Some((NativeIssueOutcome::Issued, deadline)) => {
-            if !verify_issued_grant_in_tx(tx, control, key, binding, issuance_id).await? {
-                return Ok(None);
-            }
-            Ok(Some((NativeIssueOutcome::Issued, deadline)))
-        }
-        Some((NativeIssueOutcome::AlreadyIssued, deadline)) => {
-            if !verify_grant_identity_in_tx(
-                tx,
-                control,
-                key,
-                binding,
-                Some(issuance_id),
-                binding.scope,
-                None,
-            )
-            .await?
-            {
-                return Ok(None);
-            }
-            Ok(Some((NativeIssueOutcome::AlreadyIssued, deadline)))
-        }
-        None => Ok(None),
-    }
+    };
+    let grant = GrantCheck {
+        binding,
+        probe,
+        purpose: ProbeUse::Issue,
+    };
+    grant.materialize(tx, registry, control, key, limits).await
 }
 
 /// Повторная полная проверка перед единственной постановкой в приватную
@@ -611,27 +677,21 @@ pub(crate) async fn validate_native_input_grant_enqueue_in_tx(
     control: ExecutionControl,
     key: OperationKey<'_>,
     binding: &NativeInputGrantBinding,
-    issuance_id: Uuid,
+    probe: GrantProbe,
     limits: &LimitsConfig,
 ) -> Result<Option<Instant>, NativeInputError> {
-    if !valid_grant_binding(binding)
-        || !key_matches_binding(key, binding)
-        || issuance_id.is_nil()
-        || binding.scope != control_scope(control)
-        || !issuance_available_in_tx(tx, binding.command_id, issuance_id).await?
-    {
-        return Ok(None);
-    }
-    let outcome =
-        materialize_with_deadline(tx, registry, control, key, issuance_id, limits).await?;
+    let grant = GrantCheck {
+        binding,
+        probe,
+        purpose: ProbeUse::Delivery,
+    };
+    let outcome = grant
+        .materialize(tx, registry, control, key, limits)
+        .await?;
     let Some((NativeIssueOutcome::AlreadyIssued, deadline)) = outcome else {
         return Ok(None);
     };
-    Ok(
-        verify_issued_grant_in_tx(tx, control, key, binding, issuance_id)
-            .await?
-            .then_some(deadline),
-    )
+    Ok(Some(deadline))
 }
 
 /// Окончательная проверка приватного кадра перед единственным решением о
@@ -655,13 +715,25 @@ pub(crate) async fn validate_native_input_dequeue_in_tx(
     let Some(input) = body.input.as_ref() else {
         return Ok(None);
     };
-    let (Ok(command_id), Ok(execution), Ok(conversation), Ok(input_id), Ok(issuance_id)) = (
+    let Some(correlation) = delivery.correlation.as_ref() else {
+        return Ok(None);
+    };
+    let (
+        Ok(command_id),
+        Ok(execution),
+        Ok(conversation),
+        Ok(input_id),
+        Ok(issuance_id),
+        Ok(request_id),
+    ) = (
         command.command_id.parse::<Uuid>(),
         command.execution_id.parse::<Uuid>(),
         input.conversation_id.parse::<Uuid>(),
         input.input_id.parse::<Uuid>(),
-        delivery_offer_id(delivery),
-    ) else {
+        delivery.offer_id.parse(),
+        correlation.request_id.parse(),
+    )
+    else {
         return Ok(None);
     };
     let operation: Option<Uuid> = sqlx::query_scalar(
@@ -697,14 +769,13 @@ pub(crate) async fn validate_native_input_dequeue_in_tx(
         control,
         key,
         &binding,
-        issuance_id,
+        GrantProbe {
+            issuance_id,
+            request_id,
+        },
         limits,
     )
     .await
-}
-
-fn delivery_offer_id(delivery: &GoNativeInputDelivery) -> Result<Uuid, ()> {
-    Uuid::parse_str(&delivery.offer_id).map_err(|_| ())
 }
 
 /// Узнать, относится ли кадр к сохранённой нативной команде. Нужен только
