@@ -2505,6 +2505,7 @@ async fn required_diagnostic_kinds_stop_with_matching_reason() {
         .unwrap();
         let messages = [
             down::Msg::Attach(ipc::Attach {
+                go_native_input_reconcile_v1: None,
                 protocol_version: 1,
                 secret: b"local-test-secret".to_vec(),
                 execution_id: execution.to_string(),

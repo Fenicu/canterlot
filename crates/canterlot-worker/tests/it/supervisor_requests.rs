@@ -89,6 +89,7 @@ impl Harness {
         .unwrap();
         self.conn = Some(stream);
         self.send(down::Msg::Attach(Attach {
+            go_native_input_reconcile_v1: None,
             protocol_version: 1,
             secret: b"requests-test-secret".to_vec(),
             execution_id: self.execution.clone(),

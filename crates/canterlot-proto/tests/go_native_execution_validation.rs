@@ -857,3 +857,6 @@ fn native_capability_requires_both_current_links_and_is_default_off() {
 
 #[path = "readiness/cases.rs"]
 mod readiness;
+
+#[path = "readiness/reconcile.rs"]
+mod reconcile;

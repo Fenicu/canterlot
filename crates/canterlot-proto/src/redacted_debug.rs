@@ -1462,3 +1462,21 @@ impl fmt::Debug for crate::worker::ipc::GoNativeInputDelivery {
             .finish()
     }
 }
+
+// Даже вложенные сообщения сверки не раскрывают UUID, курсоры и отпечатки.
+macro_rules! redacted_observation {
+    ($module:ident, $name:ident) => {
+        impl fmt::Debug for crate::worker::$module::$name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_struct(stringify!($name)).finish_non_exhaustive()
+            }
+        }
+    };
+}
+
+redacted_observation!(v1, GoNativeInputObservation);
+redacted_observation!(v1, GoNativeInputSjEvidence);
+redacted_observation!(v1, GoNativeInputReconcileRequest);
+redacted_observation!(v1, GoNativeInputReconcileReply);
+redacted_observation!(ipc, GoNativeInputReconcileRequest);
+redacted_observation!(ipc, GoNativeInputReconcileReply);

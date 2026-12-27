@@ -44,6 +44,7 @@ message ControlToSupervisor {
     // Только формат сообщения. Получатель пока игнорирует этот вариант.
     canterlot.worker.v1.GoNativeInputProbe go_native_input_probe = 27;
     GoNativeInputDelivery go_native_input_delivery = 28;
+    GoNativeInputReconcileRequest go_native_input_reconcile_request = 29;
   }
 }
 
@@ -99,6 +100,20 @@ message GoNativeInputDelivery {
   GoNativeDeliver delivery = 3;
 }
 
+// Без команд и файлов. Отпечаток кадра относится к GoNativeDeliver без обёртки.
+message GoNativeInputReconcileRequest {
+  canterlot.worker.v1.GoNativeInputObservation observation = 1;
+  bytes binding_sha256 = 2;
+  bytes delivery_sha256 = 3;
+}
+
+// PreIpc доступен только воркеру, сопровождение его не возвращает.
+message GoNativeInputReconcileReply {
+  canterlot.worker.v1.GoNativeInputObservation observation = 1;
+  canterlot.worker.v1.GoNativeInputDisposition disposition = 2;
+  canterlot.worker.v1.GoNativeInputSjEvidence sj = 3;
+}
+
 // Нативное сжатие Go: исходная команда с той же привязкой, а команда и
 // попытка совпадают с CompactRequest.
 message GoNativeCompact {
@@ -125,6 +140,7 @@ message SupervisorToControl {
     canterlot.worker.v1.SessionCatalogReply session_catalog = 12;
     // Только формат сообщения. Получатель пока игнорирует этот вариант.
     canterlot.worker.v1.GoNativeInputReadinessReply go_native_input_readiness_reply = 13;
+    GoNativeInputReconcileReply go_native_input_reconcile_reply = 14;
   }
 }
 
@@ -133,6 +149,8 @@ message Attach {
   bytes secret = 2;
   string execution_id = 3;
   uint64 generation = 4;
+  // Сопровождение подтверждает через Attached.ipc_capabilities.
+  optional bool go_native_input_reconcile_v1 = 5;
 }
 
 message Attached {

@@ -655,6 +655,7 @@ async fn assert_unsolicited_ready_is_inert(
     assert!(host.registry.is_reconciled(host.machine.machine_id));
 
     let reply = GoNativeInputReadinessReply {
+        go_native_input_reconcile_v1: None,
         correlation: Some(readiness_probe()),
         status: GoNativeInputReadinessStatus::ProbeReady as i32,
         offer_id: Uuid::now_v7().to_string(),
@@ -868,6 +869,7 @@ async fn readiness_tracked_probe_supersedes_dequeued_probe() {
     let ready = |correlation| ControlUp {
         msg: Some(control_up::Msg::GoNativeInputReadinessReply(
             GoNativeInputReadinessReply {
+                go_native_input_reconcile_v1: None,
                 correlation: Some(correlation),
                 status: GoNativeInputReadinessStatus::ProbeReady as i32,
                 offer_id: Uuid::now_v7().to_string(),
@@ -2412,6 +2414,7 @@ async fn readiness_delivery_orders_raw_copies_stop_renewal_and_cancellation() {
     let feedback = |delivery: &GoNativeInputDelivery, status: Status| ControlUp {
         msg: Some(control_up::Msg::GoNativeInputReadinessReply(
             GoNativeInputReadinessReply {
+                go_native_input_reconcile_v1: None,
                 correlation: delivery.correlation.clone(),
                 offer_id: delivery.offer_id.clone(),
                 status: status as i32,

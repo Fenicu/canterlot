@@ -44,12 +44,12 @@ pub fn input_readiness_capability(
 
 // Теги запланированы в docs/design/go-native-execution.md. Здесь учитываются
 // ключ oneof, длина поля, тело и префикс кадра. Старые правила не меняются.
-fn control_frame_fits(tag: u32, message: &impl Message) -> bool {
+pub(super) fn control_frame_fits(tag: u32, message: &impl Message) -> bool {
     const GRPC_PREFIX_BYTES: usize = 5;
     length_delimited_field_len(tag, message) <= MAX_MESSAGE_BYTES - GRPC_PREFIX_BYTES
 }
 
-fn ipc_frame_fits(tag: u32, message: &impl Message) -> bool {
+pub(super) fn ipc_frame_fits(tag: u32, message: &impl Message) -> bool {
     const IPC_PREFIX_BYTES: usize = 4;
     length_delimited_field_len(tag, message) <= IPC_MAX_MESSAGE_BYTES - IPC_PREFIX_BYTES
 }
@@ -79,6 +79,9 @@ pub fn valid_reply(reply: &GoNativeInputReadinessReply) -> bool {
     let Some(probe) = reply.correlation.as_ref() else {
         return false;
     };
+    if reply.go_native_input_reconcile_v1.is_some() && reply.status != Status::ProbeReady as i32 {
+        return false;
+    }
     valid_probe(probe)
         && match Status::try_from(reply.status) {
             Ok(Status::ProbeReady | Status::DeliveryBusy | Status::DeliveryStale) => {

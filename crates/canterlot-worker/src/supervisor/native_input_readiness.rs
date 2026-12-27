@@ -230,6 +230,7 @@ impl Supervisor {
             Status::ProbeBusy
         };
         let mut reply = GoNativeInputReadinessReply {
+            go_native_input_reconcile_v1: None,
             correlation: Some(probe.clone()),
             status: status as i32,
             offer_id: String::new(),
@@ -292,6 +293,7 @@ impl Supervisor {
     fn reply_stale_delivery(&mut self, correlation: GoNativeInputProbe, offer_id: String) {
         self.send(up::Msg::GoNativeInputReadinessReply(
             GoNativeInputReadinessReply {
+                go_native_input_reconcile_v1: None,
                 correlation: Some(correlation),
                 status: Status::DeliveryStale as i32,
                 offer_id,

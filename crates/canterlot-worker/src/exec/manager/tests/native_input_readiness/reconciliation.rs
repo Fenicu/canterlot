@@ -497,6 +497,7 @@ async fn g2_584_delayed_delivery_reply_does_not_consume_successor() {
     write_catalog_up(
         &mut f.peer,
         up::Msg::GoNativeInputReadinessReply(GoNativeInputReadinessReply {
+            go_native_input_reconcile_v1: None,
             correlation: old.correlation.clone(),
             offer_id: old.offer_id.clone(),
             status: GoNativeInputReadinessStatus::DeliveryStale as i32,

@@ -76,6 +76,7 @@ async fn negotiated_probe_round_trips_through_current_worker_links() {
         ))
     );
     let reply = GoNativeInputReadinessReply {
+        go_native_input_reconcile_v1: None,
         correlation: Some(probe.clone()),
         status: GoNativeInputReadinessStatus::ProbeReady as i32,
         offer_id: id(0x79),
@@ -531,6 +532,7 @@ fn readiness_reply(
     status: GoNativeInputReadinessStatus,
 ) -> GoNativeInputReadinessReply {
     GoNativeInputReadinessReply {
+        go_native_input_reconcile_v1: None,
         correlation: delivery.correlation.clone(),
         status: status as i32,
         offer_id: delivery.offer_id.clone(),

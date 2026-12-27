@@ -839,6 +839,7 @@ mod tests {
 
     fn ready(request: &GoNativeInputProbe) -> GoNativeInputReadinessReply {
         GoNativeInputReadinessReply {
+            go_native_input_reconcile_v1: None,
             correlation: Some(request.clone()),
             status: Status::ProbeReady as i32,
             offer_id: Uuid::now_v7().to_string(),

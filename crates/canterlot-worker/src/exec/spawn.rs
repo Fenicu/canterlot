@@ -323,6 +323,7 @@ pub(super) async fn connect_attach(
     let (mut read, mut write) = stream.into_split();
     let attach = ControlToSupervisor {
         msg: Some(down::Msg::Attach(Attach {
+            go_native_input_reconcile_v1: None,
             protocol_version: IPC_PROTOCOL_VERSION,
             secret: secret.to_vec(),
             execution_id: execution_id.to_string(),

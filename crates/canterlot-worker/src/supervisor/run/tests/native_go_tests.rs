@@ -271,6 +271,7 @@ impl Fixture {
             },
         );
         self.send(Down::Attach(ipc::Attach {
+            go_native_input_reconcile_v1: None,
             protocol_version: IPC_PROTOCOL_VERSION,
             secret: self.supervisor.secret.clone(),
             execution_id: self.supervisor.spec.execution_id.to_string(),

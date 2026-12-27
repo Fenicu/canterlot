@@ -1328,6 +1328,7 @@ mod tests {
 
     fn result(wire: &GoNativeInputProbe, status: Status) -> GoNativeInputReadinessReply {
         GoNativeInputReadinessReply {
+            go_native_input_reconcile_v1: None,
             correlation: Some(wire.clone()),
             status: status as i32,
             offer_id: match status {
