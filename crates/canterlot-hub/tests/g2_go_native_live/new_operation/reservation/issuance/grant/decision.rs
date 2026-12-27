@@ -230,22 +230,28 @@ impl Barrier {
     }
 
     async fn waiter(&self, observer: &mut sqlx::PgConnection) -> Option<Observation> {
-        // Один снимок обычных замков. Ожидание чужого XID без захваченного
-        // замка именно нашей версии строки не подтверждает этот барьер.
+        // Сначала берём один снимок замков, затем читаем активность найденного
+        // PID. Иначе можно получить query_start ещё от Bind, а замки уже от
+        // Execute того же SQL. OFFSET 0 сохраняет зависимый подзапрос LATERAL.
         let mut rows = sqlx::query_as::<_, Observation>(
             "with locks as materialized (select * from pg_locks)
              select a.pid, w.virtualtransaction as vxid, h.transactionid::text as holder_xid,
                     a.query, a.query_start, w.waitstart as wait_start, a.wait_event_type, a.wait_event
-             from pg_stat_activity a
-             join locks t on t.pid=a.pid and t.locktype='tuple' and t.granted and t.database=a.datid
-             join locks w on w.pid=a.pid and w.virtualtransaction=t.virtualtransaction
-               and w.locktype='transactionid' and not w.granted and w.mode='ShareLock'
-               and w.waitstart is not null
+             from locks w
+             join locks t on t.pid=w.pid and t.virtualtransaction=w.virtualtransaction
+               and t.locktype='tuple' and t.granted and t.relation=$2::text::regclass
+               and format('(%s,%s)',t.page,t.tuple)=$3
              join locks h on h.transactionid=w.transactionid and h.granted and h.pid=$1
                and h.locktype='transactionid' and h.mode='ExclusiveLock'
-             where a.datname=current_database() and a.application_name='grant_fixture'
-               and a.state='active' and pg_blocking_pids(a.pid)=array[$1]
-               and t.relation=$2::text::regclass and format('(%s,%s)',t.page,t.tuple)=$3
+             cross join lateral (
+                 select pid, query, query_start, wait_event_type, wait_event
+                 from pg_stat_activity
+                 where pid=w.pid and datid=t.database and datname=current_database()
+                   and application_name='grant_fixture' and state='active'
+                 offset 0
+             ) a
+             where w.locktype='transactionid' and not w.granted and w.mode='ShareLock'
+               and w.waitstart is not null and pg_blocking_pids(a.pid)=array[$1]
                and case when $5 then starts_with(regexp_replace(a.query, '\\s+', ' ', 'g'), $4)
                         else regexp_replace(a.query, '\\s+', ' ', 'g')=$4 end",
         )
