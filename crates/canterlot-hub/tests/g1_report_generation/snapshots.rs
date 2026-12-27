@@ -177,3 +177,99 @@ async fn returning_to_the_same_label_only_hands_off_its_current_snapshot() {
         "return to the same textual label replayed a snapshot from an older report"
     );
 }
+
+impl Peer {
+    async fn snapshot_since(
+        &mut self,
+        _start: usize,
+        provider: &str,
+        account: &str,
+        used: Option<u32>,
+    ) {
+        if let Some(value) = used {
+            self.snapshot(provider, account, value).await;
+        } else {
+            self.until("catalog snapshot", |frame| {
+                is_snapshot(frame, provider, account)
+            })
+            .await;
+        }
+    }
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn snapshot_before_cj_ack_needs_no_duplicate() {
+    let pool = testkit::db().await;
+    let hub = start(&pool).await;
+    let mut peer = connect(&pool, &hub, wire::PILOT).await;
+    seed(&pool, &hub, &peer, CLAUDE, FIRST, 243).await;
+
+    // Control уже снял единственный снимок из очереди, когда мы отправим CJ.
+    let paused = hub
+        .faults
+        .pause_next(canterlot_hub::fault_injection::Point::BeforeCommandSend);
+    let start = peer.frames.len();
+    peer.send(Up::MachineReport(catalog("test-early", &[(CLAUDE, FIRST)])))
+        .await;
+    let release = within("initial snapshot dequeued", paused).await.unwrap();
+    release.send(()).unwrap();
+    peer.cj(vec![], 0).await;
+    assert!(
+        matches!(&peer.frames[start..], [Down::LimitsSnapshot(s), Down::CjAck(_)]
+        if s.provider == CLAUDE && s.account == FIRST && s.current.len() == 1
+        && s.current[0].used_permille == 243)
+    );
+
+    peer.snapshot_since(start, CLAUDE, FIRST, Some(243)).await;
+    let frames = peer.fence(&hub, "single catalog snapshot").await;
+    assert!(matches!(
+        frames.as_slice(),
+        [Down::LimitsSnapshot(_), Down::CjAck(_), Down::Command(_)]
+    ));
+    assert!(peer.frames.is_empty());
+    finish(hub, peer).await;
+}
+
+#[tokio::test]
+async fn snapshot_after_cj_ack_ignores_prefix_other_pairs_and_old_value() {
+    let pool = testkit::db().await;
+    let hub = start(&pool).await;
+    let mut peer = connect(&pool, &hub, wire::PILOT).await;
+    seed(&pool, &hub, &peer, CLAUDE, FIRST, 588).await;
+    peer.send(Up::MachineReport(catalog("test-late", &[(CLAUDE, FIRST)])))
+        .await;
+    peer.snapshot(CLAUDE, FIRST, 588).await;
+    let start = peer.frames.len();
+
+    // Точное совпадение осталось до границы. Внутри неё моделируем только
+    // посторонние снимки, чтобы проверить, что ожидание дочитает поток.
+    let at = db_now(&pool).await;
+    for (provider, account, used) in [
+        (CLAUDE, SECOND, 588),
+        (CODEX, FIRST, 588),
+        (CLAUDE, FIRST, 243),
+    ] {
+        peer.frames.push(Down::LimitsSnapshot(pb::LimitsSnapshot {
+            provider: provider.into(),
+            account: account.into(),
+            current: vec![reading(provider, account, used, at)],
+            ..Default::default()
+        }));
+    }
+    peer.cj(vec![], 0).await;
+    let before = peer.frames.clone();
+    assert_eq!(
+        limits::push_limits_snapshot(&pool, &hub.registry, CLAUDE, FIRST)
+            .await
+            .unwrap(),
+        1
+    );
+    peer.snapshot_since(start, CLAUDE, FIRST, Some(588)).await;
+    assert_eq!(&peer.frames[..before.len()], before);
+    assert!(
+        matches!(&peer.frames[before.len()..], [Down::LimitsSnapshot(s)]
+        if s.provider == CLAUDE && s.account == FIRST && s.current[0].used_permille == 588)
+    );
+    finish(hub, peer).await;
+}
