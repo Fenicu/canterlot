@@ -28,6 +28,8 @@ pub(crate) mod journal;
 pub(crate) mod lifecycle;
 mod proof;
 pub(crate) mod reservation;
+#[cfg(feature = "testkit")]
+pub(crate) mod start;
 pub use proof::{ExecutionControl, ExecutionMeasurement, ExecutionProof, prove_execution_in_tx};
 
 /// Вызывающий держит очередь разговора, как при резервировании запуска.
