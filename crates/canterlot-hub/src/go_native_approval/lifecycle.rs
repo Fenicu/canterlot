@@ -1425,6 +1425,25 @@ async fn fact_exists_in_tx(
     .await
 }
 
+/// Уже разрешённый исход управления для immutable нативного ввода.
+pub(crate) async fn native_input_fact_resolved_in_tx(
+    conn: &mut PgConnection,
+    command_id: Uuid,
+    fact: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "select exists(
+            select 1 from go_native_input_facts f
+              join commands c on c.id=f.command_id
+             where f.command_id=$1 and f.fact=$2 and c.kind='go_native_input'
+        )",
+    )
+    .bind(command_id)
+    .bind(fact)
+    .fetch_one(conn)
+    .await
+}
+
 async fn cj_rejected_in_tx(conn: &mut PgConnection, command_id: Uuid) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "select exists(select 1 from go_native_journal_facts
@@ -1620,6 +1639,35 @@ async fn complete_prevented_target_controls_in_tx(
     Ok(())
 }
 
+async fn completed_control_result_in_tx(
+    conn: &mut PgConnection,
+    command_id: Uuid,
+    attempt: i32,
+    machine_id: Uuid,
+    kind: &str,
+) -> Result<Option<serde_json::Value>, sqlx::Error> {
+    sqlx::query_scalar(
+        "select ctrl.result from commands ctrl
+          where ctrl.target_command_id=$1 and ctrl.kind=$4 and ctrl.machine_id=$3
+            and ctrl.delivery_state='completed'
+            and ctrl.payload->>'target_dispatch_attempt'=$2::text
+            and exists(select 1 from commands target
+                        where target.id=ctrl.target_command_id
+                          and target.kind='go_native_input'
+                          and ctrl.execution_id=target.execution_id
+                          and ctrl.execution_generation=target.execution_generation
+                          and ctrl.conversation_id=target.conversation_id)
+          order by ctrl.completed_at desc nulls last, ctrl.id desc
+          limit 1",
+    )
+    .bind(command_id)
+    .bind(attempt.to_string())
+    .bind(machine_id)
+    .bind(kind)
+    .fetch_optional(conn)
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn apply_native_input_control_in_tx(
     conn: &mut PgConnection,
@@ -1754,30 +1802,12 @@ pub(crate) async fn apply_native_input_control_in_tx(
     {
         return Ok(true);
     }
-    if !record_input_fact_in_tx(&mut *conn, spec.command_id, spec.fact, journal_id, seq).await? {
+    let duplicate_fact = fact_exists_in_tx(&mut *conn, spec.command_id, spec.fact).await?;
+    if !duplicate_fact
+        && !record_input_fact_in_tx(&mut *conn, spec.command_id, spec.fact, journal_id, seq).await?
+    {
         return Ok(true);
     }
-    if spec.won {
-        complete_prevented_target_controls_in_tx(
-            &mut *conn,
-            spec.command_id,
-            base.dispatch_attempt,
-            machine_id,
-            spec.result.clone(),
-        )
-        .await?;
-    } else {
-        complete_target_control_in_tx(
-            &mut *conn,
-            spec.command_id,
-            base.dispatch_attempt,
-            machine_id,
-            spec.control_kind,
-            spec.result.clone(),
-        )
-        .await?;
-    }
-
     let clean_win = spec.won
         && matches!(current.as_str(), "dispatched" | "on_machine")
         && assignment_state == "assigned"
@@ -1787,6 +1817,59 @@ pub(crate) async fn apply_native_input_control_in_tx(
         && !fact_exists_in_tx(&mut *conn, spec.command_id, "finished").await?
         && !fact_exists_in_tx(&mut *conn, spec.command_id, "adapter_rejected").await?
         && !cj_rejected_in_tx(&mut *conn, spec.command_id).await?;
+    if spec.won {
+        let result = if clean_win {
+            spec.result.clone()
+        } else {
+            match completed_control_result_in_tx(
+                &mut *conn,
+                spec.command_id,
+                base.dispatch_attempt,
+                machine_id,
+                spec.control_kind,
+            )
+            .await?
+            {
+                Some(existing) if duplicate_fact => existing,
+                _ => json!({"cancelled": false, "reason": "conflicting_evidence"}),
+            }
+        };
+        complete_prevented_target_controls_in_tx(
+            &mut *conn,
+            spec.command_id,
+            base.dispatch_attempt,
+            machine_id,
+            result,
+        )
+        .await?;
+    } else {
+        let result = if duplicate_fact {
+            match completed_control_result_in_tx(
+                &mut *conn,
+                spec.command_id,
+                base.dispatch_attempt,
+                machine_id,
+                spec.control_kind,
+            )
+            .await?
+            {
+                Some(existing) => existing,
+                None => spec.result.clone(),
+            }
+        } else {
+            spec.result.clone()
+        };
+        complete_target_control_in_tx(
+            &mut *conn,
+            spec.command_id,
+            base.dispatch_attempt,
+            machine_id,
+            spec.control_kind,
+            result,
+        )
+        .await?;
+    }
+
     if clean_win {
         quota_turns::cancel_turn_before_transmission_in_tx(
             &mut *conn,
@@ -1833,7 +1916,7 @@ pub(crate) async fn apply_native_input_control_in_tx(
             )
             .await?;
         }
-    } else if matches!(spec.fact, "cancel_won" | "cancel_lost") {
+    } else if spec.won || spec.fact == "cancel_lost" {
         sqlx::query("update inputs set cancel_requested=false where id=$1 and cancel_requested")
             .bind(input_id)
             .execute(&mut *conn)
@@ -2193,7 +2276,7 @@ pub(crate) async fn apply_native_input_sj_in_tx(
             }
             let reason = crate::delivery::receipts::sanitize_reason(&fact.reason);
             sqlx::query(
-                "update inputs set state='rejected',reject_reason=$2
+                "update inputs set state='rejected',reject_reason=$2,cancel_requested=false
                   where id=$1 and state not in ('accepted','cancelled')",
             )
             .bind(input_id)

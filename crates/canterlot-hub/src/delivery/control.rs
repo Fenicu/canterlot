@@ -198,26 +198,39 @@ pub async fn cancel_input(
             CancelOutcome::Cancelled
         }
         InputState::Dispatched | InputState::OnMachine => {
-            sqlx::query("update inputs set cancel_requested = true where id = $1")
-                .bind(input_id)
-                .execute(&mut *conn)
-                .await?;
-            let cancel_command_id = target_command(&mut *conn, command_id, "cancel_input").await?;
-            events::append(
+            if crate::go_native_approval::lifecycle::native_input_fact_resolved_in_tx(
                 &mut *conn,
-                NewEvent {
-                    scope: Scope::Conversation {
-                        id: queue.conversation_id,
-                    },
-                    kind: "input_state_changed",
-                    conversation_id: Some(queue.conversation_id),
-                    execution_id,
-                    payload: json!({"input_id": input_id, "state": state, "cancel_requested": true}),
-                    correlation_id,
-                },
+                command_id,
+                "cancel_lost",
             )
-            .await?;
-            CancelOutcome::CancelRequested { cancel_command_id }
+            .await?
+            {
+                // Исход уже закрыт как проигранный/поздний: новая команда
+                // получила бы терминал без нового факта и осталась бы сиротой.
+                CancelOutcome::TooLate { state }
+            } else {
+                sqlx::query("update inputs set cancel_requested = true where id = $1")
+                    .bind(input_id)
+                    .execute(&mut *conn)
+                    .await?;
+                let cancel_command_id =
+                    target_command(&mut *conn, command_id, "cancel_input").await?;
+                events::append(
+                    &mut *conn,
+                    NewEvent {
+                        scope: Scope::Conversation {
+                            id: queue.conversation_id,
+                        },
+                        kind: "input_state_changed",
+                        conversation_id: Some(queue.conversation_id),
+                        execution_id,
+                        payload: json!({"input_id": input_id, "state": state, "cancel_requested": true}),
+                        correlation_id,
+                    },
+                )
+                .await?;
+                CancelOutcome::CancelRequested { cancel_command_id }
+            }
         }
         InputState::Cancelled => CancelOutcome::Cancelled,
         state => CancelOutcome::TooLate { state },
@@ -1033,6 +1046,15 @@ pub(crate) async fn withdraw_dispatch(
         .fetch_optional(&mut *conn)
         .await?;
         if let Some(command_id) = command_id {
+            if crate::go_native_approval::lifecycle::native_input_fact_resolved_in_tx(
+                &mut *conn,
+                command_id,
+                "withdraw_refused",
+            )
+            .await?
+            {
+                return Ok(None);
+            }
             return Ok(Some(
                 target_command(conn, command_id, "withdraw_input").await?,
             ));
