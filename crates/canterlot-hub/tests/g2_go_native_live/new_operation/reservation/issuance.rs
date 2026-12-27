@@ -7,6 +7,9 @@ mod journal;
 
 use super::*;
 
+const ISSUANCE_QUEUE_LOCK: &str =
+    "select not closed from queue_state where conversation_id=$1 for update";
+
 struct ReservedPaid {
     fixture: Fixture,
     binding: pb::GoNativeExecutionBinding,
@@ -1000,12 +1003,43 @@ async fn transfer_intent_refuses_purge_winner_and_unavailable_queue() {
     tx.rollback().await.unwrap();
 
     let (pool, purge_pid) = purge_backend(f).await;
+    let conversation = reserved.conversation;
     let mut blocker = f.pool.begin().await.unwrap();
     let mut tx = f.pool.begin().await.unwrap();
     let waiter = locks::pid(&mut tx).await;
+    let mut contender = f.pool.begin().await.unwrap();
+    let contender_pid = locks::pid(&mut contender).await;
     let mut observer = f.pool.acquire().await.unwrap();
-    let holder = locks::hold_queue(&mut blocker, reserved.conversation).await;
-    let purge = purge_on(&pool, f.scope().owner, reserved.conversation, f.now().await);
+    let holder = locks::hold_queue(&mut blocker, conversation).await;
+    let competing = async move {
+        let open = sqlx::query_scalar::<_, bool>(ISSUANCE_QUEUE_LOCK)
+            .bind(conversation)
+            .fetch_one(&mut *contender)
+            .await
+            .unwrap();
+        contender.rollback().await.unwrap();
+        open
+    };
+    tokio::pin!(competing);
+    let contender_observed = {
+        let barrier = wait_for_issuance_lock(
+            &mut observer,
+            contender_pid,
+            holder,
+            conversation,
+            "contender_queue",
+            ISSUANCE_QUEUE_LOCK,
+        );
+        tokio::pin!(barrier);
+        tokio::select! {
+            biased;
+            open = &mut competing => panic!("controlled queue contender completed early (open={open})"),
+            observed = &mut barrier => observed,
+        }
+    };
+    assert!(contender_observed.matched());
+    assert_eq!(contender_observed.blockers, [holder]);
+    let purge = purge_on(&pool, f.scope().owner, conversation, f.now().await);
     tokio::pin!(purge);
     locks::wait(&mut observer, purge_pid, holder, "purge_queue", &mut purge)
         .await
@@ -1024,6 +1058,10 @@ async fn transfer_intent_refuses_purge_winner_and_unavailable_queue() {
         }
     }
     blocker.commit().await.unwrap();
+    let open = timeout(WAIT, competing)
+        .await
+        .expect("controlled queue contender after holder release");
+    assert!(open);
     let ((), result) = timeout(WAIT, async { tokio::join!(purge, record) })
         .await
         .expect("purge and intent after queue release");
@@ -1047,17 +1085,48 @@ async fn check_reservation_after_queue_wait(commit_deletion: bool) {
     use testkit::TransferIntentResult::{AlreadyRecorded, Recorded};
     let reserved = ReservedPaid::new(testkit::db().await, false).await;
     let f = &reserved.fixture;
+    let conversation = reserved.conversation;
     let control = approval::ExecutionControl::capture(&f.hub.registry, f.scope()).unwrap();
     assert!(reserved.current_eligibility().await);
     // Все места заняты участниками и наблюдателем. Пока очередь заперта,
     // повторное получение соединения здесь не сможет продвинуть проверку.
-    let pool = locks::dedicated_pool(&f.pool, 3).await;
+    let pool = locks::dedicated_pool(&f.pool, 4).await;
     let mut blocker = pool.begin().await.unwrap();
     let mut tx = pool.begin().await.unwrap();
     let waiter = locks::pid(&mut tx).await;
+    let mut contender = pool.begin().await.unwrap();
+    let contender_pid = locks::pid(&mut contender).await;
     let mut observer = pool.acquire().await.unwrap();
-    assert_eq!((pool.size(), pool.num_idle()), (3, 0));
-    let holder = locks::hold_queue(&mut blocker, reserved.conversation).await;
+    assert_eq!((pool.size(), pool.num_idle()), (4, 0));
+    let holder = locks::hold_queue(&mut blocker, conversation).await;
+    let competing = async move {
+        let open = sqlx::query_scalar::<_, bool>(ISSUANCE_QUEUE_LOCK)
+            .bind(conversation)
+            .fetch_one(&mut *contender)
+            .await
+            .unwrap();
+        contender.rollback().await.unwrap();
+        open
+    };
+    tokio::pin!(competing);
+    let contender_observed = {
+        let barrier = wait_for_issuance_lock(
+            &mut observer,
+            contender_pid,
+            holder,
+            conversation,
+            "contender_queue",
+            ISSUANCE_QUEUE_LOCK,
+        );
+        tokio::pin!(barrier);
+        tokio::select! {
+            biased;
+            open = &mut competing => panic!("controlled queue contender completed early (open={open})"),
+            observed = &mut barrier => observed,
+        }
+    };
+    assert!(contender_observed.matched());
+    assert_eq!(contender_observed.blockers, [holder]);
     let issuance = Uuid::now_v7();
     let record = async {
         let result = record_intent(f, &mut tx, control, reserved.key(), issuance).await;
@@ -1065,9 +1134,30 @@ async fn check_reservation_after_queue_wait(commit_deletion: bool) {
         result
     };
     tokio::pin!(record);
-    locks::wait(&mut observer, waiter, holder, "queue", &mut record)
-        .await
-        .expect("intent completed before the queue lock");
+    let observed = {
+        let barrier = wait_for_issuance_lock(
+            &mut observer,
+            waiter,
+            holder,
+            conversation,
+            "issuance_queue",
+            ISSUANCE_QUEUE_LOCK,
+        );
+        tokio::pin!(barrier);
+        tokio::select! {
+            biased;
+            result = &mut record => panic!("intent completed before queue lock (result={result:?})"),
+            observed = &mut barrier => observed,
+        }
+    };
+    assert!(observed.matched());
+    assert_eq!(observed.blockers, [contender_pid]);
+    // Старый помощник требует ровно прямого держателя и теряет уже
+    // доказанное ожидание за более ранним участником той же строки.
+    let old = locks::wait(&mut observer, waiter, holder, "queue", &mut record).await;
+    if old.is_ok() {
+        panic!("old queue helper unexpectedly observed indirect wait: {old:?}");
+    }
     let deleted = sqlx::query("delete from go_native_reservations where command_id=$1")
         .bind(reserved.command_id())
         .execute(&mut *blocker)
@@ -1079,6 +1169,10 @@ async fn check_reservation_after_queue_wait(commit_deletion: bool) {
     } else {
         blocker.rollback().await.unwrap();
     }
+    let open = timeout(WAIT, competing)
+        .await
+        .expect("controlled queue contender after holder release");
+    assert!(open);
     let result = timeout(WAIT, record)
         .await
         .expect("intent after queue release");

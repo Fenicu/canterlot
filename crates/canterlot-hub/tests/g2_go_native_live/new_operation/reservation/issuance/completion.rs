@@ -312,8 +312,38 @@ async fn restore_during_queue_wait_invalidates_new_charge() {
     let mut blocker = f.pool.begin().await.unwrap();
     let mut tx = f.pool.begin().await.unwrap();
     let waiter = locks::pid(&mut tx).await;
+    let mut contender = f.pool.begin().await.unwrap();
+    let contender_pid = locks::pid(&mut contender).await;
     let mut observer = f.pool.acquire().await.unwrap();
     let holder = locks::hold_queue(&mut blocker, conversation).await;
+    let competing = async move {
+        let open = sqlx::query_scalar::<_, bool>(ISSUANCE_QUEUE_LOCK)
+            .bind(conversation)
+            .fetch_one(&mut *contender)
+            .await
+            .unwrap();
+        contender.rollback().await.unwrap();
+        open
+    };
+    tokio::pin!(competing);
+    let contender_observed = {
+        let barrier = wait_for_issuance_lock(
+            &mut observer,
+            contender_pid,
+            holder,
+            conversation,
+            "contender_queue",
+            ISSUANCE_QUEUE_LOCK,
+        );
+        tokio::pin!(barrier);
+        tokio::select! {
+            biased;
+            open = &mut competing => panic!("controlled queue contender completed early (open={open})"),
+            observed = &mut barrier => observed,
+        }
+    };
+    assert!(contender_observed.matched());
+    assert_eq!(contender_observed.blockers, [holder]);
     let admission = async {
         let cmd = input(conversation, execution, &binding);
         let result = reserve(&f, &mut tx, conversation, Uuid::now_v7(), &cmd).await;
@@ -332,6 +362,10 @@ async fn restore_during_queue_wait_invalidates_new_charge() {
         .await
         .unwrap();
     blocker.commit().await.unwrap();
+    let open = timeout(WAIT, competing)
+        .await
+        .expect("controlled queue contender after holder release");
+    assert!(open);
     let result = timeout(WAIT, admission)
         .await
         .expect("admission after restore");
