@@ -5347,6 +5347,34 @@ async fn sealed_cj_late_ack_and_clean_report_cannot_readmit_native_input() {
 }
 
 #[tokio::test]
+async fn sealed_cj_legacy_loss_without_stop_survives_clean_report() {
+    let pool = testkit::db().await;
+    let n = Native::new(pool).await;
+    // Состояние после обновления хаба, который уже снял стоп поздним ACK.
+    sqlx::query(
+        "insert into journal_losses(journal_id,machine_id,last_intact_seq,committed_seq)
+         values($1,$2,0,1)",
+    )
+    .bind(n.cj)
+    .bind(n.f.scope().machine)
+    .execute(&n.f.pool)
+    .await
+    .unwrap();
+    let draft = Draft::new("synthetic legacy loss");
+    assert!(matches!(
+        n.submit(&draft).await,
+        Err(NativeInputError::Refused)
+    ));
+    let n = report_cj(n, 9).await;
+    assert!(matches!(
+        n.submit(&draft).await,
+        Err(NativeInputError::Refused)
+    ));
+    assert_eq!(journal_report(&n, n.cj).await, Some((0, 1)));
+    assert_eq!(journal_stop(&n, n.cj).await, None);
+}
+
+#[tokio::test]
 async fn sealed_cj_record_fault_cannot_enable_native_receipt() {
     let pool = testkit::db().await;
     let n = Native::new(pool).await;

@@ -825,6 +825,30 @@ async fn sealed_cj_late_control_ack_keeps_machine_warning() {
 }
 
 #[tokio::test]
+async fn sealed_cj_report_is_scoped_to_the_cursor_machine() {
+    let pool = crate::testkit::db().await;
+    let mut fx = Fixture::start(pool.clone(), None, false).await;
+    let mut hello = legacy_truncation_hello(&fx);
+    let (tx, mut stream, _) = fx.control(&hello).await;
+    advance_cj(&tx, &mut stream, &hello.cj_journal_id).await;
+    fx.registry.expire_control_for_tests(fx.machine.machine_id);
+    hello.connection_id = Uuid::now_v7().to_string();
+    let (_tx, _stream, _) = fx.control(&hello).await;
+    let loss = journal_loss(&pool, &hello.cj_journal_id).await;
+    assert_eq!(loss.report, Some((0, 1)));
+
+    fx.machine = machines::add(&pool, fx.installation.owner_id, "synthetic-other")
+        .await
+        .unwrap();
+    hello.machine_id = fx.machine.machine_id.to_string();
+    hello.connection_id = Uuid::now_v7().to_string();
+    hello.truncated[0].last_intact_seq = 9;
+    let (_other_tx, _other_stream, accepted) = fx.control(&hello).await;
+    assert_eq!(accepted.committed[0].committed_seq, 0);
+    assert_eq!(journal_loss(&pool, &hello.cj_journal_id).await, loss);
+}
+
+#[tokio::test]
 async fn sealed_cj_reset_accepts_fresh_lineage_without_a_stop() {
     let pool = crate::testkit::db().await;
     let mut fx = Fixture::start(pool.clone(), None, false).await;
