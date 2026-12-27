@@ -4790,7 +4790,7 @@ export interface components {
             status: components["schemas"]["GoNativeChoiceStatus"];
         };
         /** @enum {string} */
-        GoNativeChoiceStatus: "unsupported" | "source_unavailable" | "unapproved" | "awaiting_measurement" | "measured";
+        GoNativeChoiceStatus: "unsupported" | "source_unavailable" | "unapproved" | "awaiting_measurement" | "measured" | "known_free";
         /** @enum {string} */
         GoPairLifecycleMode: "legacy" | "named";
         GoPairLifecycleView: {

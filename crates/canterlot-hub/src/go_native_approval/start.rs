@@ -13,7 +13,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::{
-    ApprovalError, ApprovalReceipt, ExecutionControl, PairBinding, Scope,
+    ApprovalError, ApprovalReceipt, ExecutionControl, ExecutionMeasurement, PairBinding, Scope,
     authority::OperationAuthority,
     binding_from_candidate, choices, load_active_approval, load_generation, lock_machine_in_tx,
     prove_execution_in_tx,
@@ -31,7 +31,7 @@ use crate::{
     config::LimitsConfig,
     conversations::{self, NewConversation},
     executions,
-    go_named::NamedError,
+    go_named::{GoPricing, NamedError},
     quota_lifecycle,
     session::{NativeCommandEnqueueError, NativeCommandScope, Registry},
 };
@@ -260,21 +260,33 @@ async fn reserve_start_in_tx(
     else {
         return Ok(None);
     };
-    let manual_reading = if let Some(revision) = revision {
-        if revision != choices::revision(proof.approval.request_id, proof.activation_epoch) {
-            return Ok(None);
-        }
-        let reading = ManualReading {
-            pair,
-            approval: proof.approval,
+    let mut manual_reading = None;
+    if let Some(revision) = revision {
+        let pricing = match proof.measurement {
+            ExecutionMeasurement::Free => GoPricing::Free,
+            ExecutionMeasurement::Paid(_) => GoPricing::Paid,
         };
-        if reading.deadline(tx, limits).await?.is_none() {
+        if revision
+            != choices::revision(
+                proof.approval.request_id,
+                proof.activation_epoch,
+                pricing,
+                request.model,
+            )
+        {
             return Ok(None);
         }
-        Some(Box::new(reading))
-    } else {
-        None
-    };
+        if pricing == GoPricing::Paid {
+            let reading = ManualReading {
+                pair,
+                approval: proof.approval,
+            };
+            if reading.deadline(tx, limits).await?.is_none() {
+                return Ok(None);
+            }
+            manual_reading = Some(Box::new(reading));
+        }
+    }
     let actor = OperationAuthority::DirectOwner { owner };
     let conversation = conversations::create_named_in_tx(
         tx,

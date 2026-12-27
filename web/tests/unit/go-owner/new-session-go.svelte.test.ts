@@ -836,6 +836,67 @@ describe('manual native Go profile preview', () => {
 
   const permission = (target: HTMLElement) => selectOf(target, 'Режим разрешений');
 
+  const freeRow = { ...row, model: MODEL_ALT, status: 'known_free', revision: 'binding-free' };
+
+  async function mixedInventory() {
+    const target = await ready(false, true);
+    const mixed = {
+      data: { ...inventory().data, native_start_available: true, native_choices: [row, freeRow] }
+    };
+    mocks.getGoAccounts.mockResolvedValueOnce(mixed);
+    button(target, 'Обновить профили').click();
+    await settle();
+    expect([...native(target)!.options].find((item) => item.value === row.revision)?.textContent)
+      .toBe(row.label);
+    await choose(selectOf(target, 'Модель'), MODEL_ALT);
+    await choose(selectOf(target, 'Усилие'), 'high');
+    return { target, mixed };
+  }
+
+  it('offers the known free model in a mixed profile and submits only the explicit native choice', async () => {
+    const { target } = await mixedInventory();
+    const option = [...native(target)!.options].find((item) => item.value === freeRow.revision);
+    expect(option?.disabled).toBe(false);
+    expect(option?.textContent).toContain('Бесплатная модель');
+    expect(create(target).disabled).toBe(true);
+    await choose(native(target), freeRow.revision);
+    expect(create(target).disabled).toBe(false);
+    create(target).click();
+    await settle();
+    expect(mocks.kinds).toEqual(['create_go_native']);
+    expect(mocks.bodies).toEqual([{
+      machine_id: M1, harness: row.harness, model: MODEL_ALT, effort: 'high',
+      label: row.label, revision: freeRow.revision, workdir: '/srv/demo', permission_mode: 'bypass'
+    }]);
+  });
+
+  it('requires an explicit new choice after the free status disappears or changes price', async () => {
+    const { target, mixed } = await mixedInventory();
+    await choose(native(target), freeRow.revision);
+    expect(create(target).disabled).toBe(false);
+    for (const replacement of [
+      { ...freeRow, status: undefined },
+      { ...freeRow, status: 'measured', revision: 'binding-paid' }
+    ]) {
+      mocks.getGoAccounts.mockResolvedValueOnce({
+        data: { ...mixed.data, native_choices: [row, replacement] }
+      });
+      button(target, 'Обновить профили').click();
+      await settle();
+      expect(native(target)?.value).toBe('');
+      expect(target.textContent).toContain('Выбор профиля устарел');
+      expect(create(target).disabled).toBe(true);
+      create(target).click();
+      expect(mocks.bodies).toEqual([]);
+    }
+    await choose(native(target), 'binding-paid');
+    expect(create(target).disabled).toBe(false);
+    create(target).click();
+    await settle();
+    expect(mocks.kinds).toEqual(['create_go_native']);
+    expect(mocks.bodies[0]?.revision).toBe('binding-paid');
+  });
+
   async function withPermission() {
     const target = await ready(false, true);
     await choose(native(target), row.revision);
