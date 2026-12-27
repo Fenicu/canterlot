@@ -1140,14 +1140,26 @@ async fn reserve_replay(
     let machine_id = scope.machine;
     let control = approval::ExecutionControl::capture(&hub.registry, scope).unwrap();
     let conversation = testkit::seed_conversation(pool, owner, machine_id).await;
-    sqlx::query("update conversations set harness=$2, model=$3, workdir=$4 where id=$1")
-        .bind(conversation)
-        .bind(&binding.harness)
-        .bind(&binding.model)
-        .bind(spec.workdir.to_str().unwrap())
-        .execute(pool)
-        .await
-        .unwrap();
+    // Предварительная проверка ввода сверяет настройки чата с исходным
+    // запуском даже после переподключения. В старом журнале OpenCode усилие пустое.
+    let effort = if binding.harness == "pi" {
+        spec.effort.as_str()
+    } else {
+        ""
+    };
+    sqlx::query(
+        "update conversations set harness=$2, model=$3, workdir=$4,
+                effort=$5, permission_mode=$6, instruction_profile='clean' where id=$1",
+    )
+    .bind(conversation)
+    .bind(&binding.harness)
+    .bind(&binding.model)
+    .bind(spec.workdir.to_str().unwrap())
+    .bind(effort)
+    .bind(&spec.permission_mode)
+    .execute(pool)
+    .await
+    .unwrap();
     let execution = spec.execution_id;
     sqlx::query(
         "insert into executions(id,conversation_id,generation,state) values($1,$2,1,'created')",
@@ -1169,11 +1181,7 @@ async fn reserve_replay(
                 harness: binding.harness.clone(),
                 model: binding.model.clone(),
                 permission_mode: spec.permission_mode.clone(),
-                effort: if binding.harness == "pi" {
-                    spec.effort.clone()
-                } else {
-                    String::new()
-                },
+                effort: effort.to_owned(),
                 workdir: spec.workdir.to_str().unwrap().into(),
                 instructions: Some(Instructions {
                     mode: "clean".into(),
