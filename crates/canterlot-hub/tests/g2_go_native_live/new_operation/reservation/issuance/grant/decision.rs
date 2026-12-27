@@ -14,6 +14,7 @@ enum Stage {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Change {
     Stop,
+    StartDispute,
     OtherJournal,
     OtherSj,
     Age,
@@ -82,6 +83,34 @@ async fn fixture(pool: &PgPool) -> GrantNative {
 
 async fn publish_stop(n: &GrantNative, journal: Uuid) {
     publish_from(n, journal, &n.g.f.pool).await;
+}
+
+async fn ship_start_cj(n: &GrantNative, pool: &PgPool, seq: u64, body: Body) {
+    let records = pb::JournalRecords {
+        journal_id: n.cj.to_string(),
+        records: vec![pb::JournalRecord {
+            seq,
+            body: Some(pb::RecordBody { body: Some(body) }),
+        }],
+    };
+    let ack = Ingest::new(pool.clone())
+        .cj_records(n.g.f.scope().machine, &n.credential(), records)
+        .await
+        .unwrap();
+    assert_eq!(ack.journal_id, n.cj.to_string());
+    assert_eq!(ack.up_to_seq, 2);
+}
+
+async fn start_disputed(n: &GrantNative) -> bool {
+    sqlx::query_scalar(
+        "select exists(select 1 from go_native_screened_records
+           where command_id=$1 and journal_id=$2 and seq=1 and dispute)",
+    )
+    .bind(n.start.command_id.parse::<Uuid>().unwrap())
+    .bind(n.cj)
+    .fetch_one(&n.g.f.pool)
+    .await
+    .unwrap()
 }
 
 async fn publish_from(n: &GrantNative, journal: Uuid, pool: &PgPool) {
@@ -181,7 +210,7 @@ impl Barrier {
         let holder = locks::pid(&mut tx).await;
         let (relation, tuple, query) = if matches!(
             change,
-            Change::Stop | Change::OtherJournal | Change::OtherSj
+            Change::Stop | Change::StartDispute | Change::OtherJournal | Change::OtherSj
         ) {
             (
                 "inputs",
@@ -312,6 +341,10 @@ impl Barrier {
         let mut sampled = None;
         match change {
             Change::Stop => publish_stop(n, n.cj).await,
+            Change::StartDispute => {
+                ship_start_cj(n, pool, 1, stored_body(&n.start.command_id, 2)).await;
+                assert!(start_disputed(n).await);
+            }
             Change::OtherJournal => publish_stop(n, Uuid::now_v7()).await,
             Change::OtherSj => ship_unknown(n, Uuid::now_v7(), pool, true).await,
             Change::Age | Change::Reset | Change::Fresh => {
@@ -391,6 +424,9 @@ async fn race(pool: PgPool, stage: Stage, change: Change) {
     let mut n = fixture(&pool).await;
     let draft = n.draft("synthetic grant barrier");
     n.submit(&draft).await;
+    if change == Change::StartDispute {
+        ship_start_cj(&n, &pool, 2, stored_body(&Uuid::now_v7().to_string(), 1)).await;
+    }
     if change == Change::Reset {
         sqlx::query(
             "update go_usage_snapshots set rolling_resets_at=hub_started_at+interval '2 minutes'
@@ -618,6 +654,11 @@ async fn issue_wait_cj_stop() {
 }
 
 #[tokio::test]
+async fn issue_wait_cj_start_dispute() {
+    race(testkit::db().await, Stage::Issue, Change::StartDispute).await;
+}
+
+#[tokio::test]
 async fn issue_wait_unrelated_stop() {
     let pool = testkit::db().await;
     race(pool, Stage::Issue, Change::OtherJournal).await;
@@ -645,6 +686,11 @@ async fn issue_wait_fresh() {
 async fn enqueue_wait_cj_stop() {
     let pool = testkit::db().await;
     race(pool, Stage::Enqueue, Change::Stop).await;
+}
+
+#[tokio::test]
+async fn enqueue_wait_cj_start_dispute() {
+    race(testkit::db().await, Stage::Enqueue, Change::StartDispute).await;
 }
 
 #[tokio::test]
@@ -840,6 +886,61 @@ async fn stop_after_issue_decision_cannot_commit_first() {
         tx.commit().await.unwrap();
         timeout(WAIT, stop).await.unwrap();
     }
+    assert_after_issue_charge(&n, &draft).await;
+    shutdown(n).await;
+}
+
+#[tokio::test]
+async fn start_dispute_after_issue_decision_cannot_commit_first() {
+    let pool = testkit::db().await;
+    let n = fixture(&pool).await;
+    let draft = n.draft("replay during issue commit");
+    n.submit(&draft).await;
+    ship_start_cj(&n, &pool, 2, stored_body(&Uuid::now_v7().to_string(), 1)).await;
+    let command = n.key_command(draft.command).await;
+    let mut tx = pool.begin().await.unwrap();
+    let holder = locks::pid(&mut tx).await;
+    let issued = testkit::materialize_native_input_issue_in_tx(
+        &mut tx,
+        &n.g.f.hub.registry,
+        n.control(),
+        testkit::NativeOperationKey {
+            conversation: n.conversation,
+            operation_id: draft.operation,
+            command: &command,
+        },
+        Uuid::now_v7(),
+        &LimitsConfig::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(issued, Some(testkit::NativeIssueOutcome::Issued));
+    let sender = clock_pool(&pool, 1).await;
+    let pid = locks::pid(&mut sender.acquire().await.unwrap()).await;
+    {
+        let replay = ship_start_cj(&n, &sender, 1, stored_body(&n.start.command_id, 2));
+        tokio::pin!(replay);
+        let blocked = observe_backend(async || {
+            sqlx::query_scalar::<_, i32>(
+                "select pid from pg_stat_activity where datname=current_database() and pid=$1
+                   and wait_event_type='Lock' and wait_event='advisory'
+                   and pg_blocking_pids(pid)=array[$2]",
+            )
+            .bind(pid)
+            .bind(holder)
+            .fetch_optional(&pool)
+            .await
+            .unwrap()
+        });
+        tokio::select! {
+            () = &mut replay => panic!("below-head dispute committed ahead of the decision"),
+            observed = blocked => assert_eq!(observed, Some(pid)),
+        }
+        assert!(!start_disputed(&n).await);
+        tx.commit().await.unwrap();
+        timeout(WAIT, &mut replay).await.unwrap();
+    }
+    assert!(start_disputed(&n).await);
     assert_after_issue_charge(&n, &draft).await;
     shutdown(n).await;
 }

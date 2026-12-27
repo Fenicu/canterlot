@@ -593,7 +593,9 @@ impl GrantDecision {
         self,
         conn: &mut PgConnection,
     ) -> Result<Option<tokio::time::Instant>, sqlx::Error> {
-        if !super::journal::protect_launch_journals(conn, self.start).await? {
+        if !super::journal::protect_launch_journals(conn, self.start).await?
+            || !super::journal::protect_start_disputes(conn, self.start).await?
+        {
             return Ok(None);
         }
         self.paid.deadline(conn).await

@@ -471,6 +471,7 @@ pub async fn established_in_tx(
     // После ожидания снова проверяем точное тело, поколение, решение,
     // источник расхода и воплощение текущего управляющего соединения.
     Ok(confirmed
+        && start_undisputed(tx, command).await?
         && check_reserved_eligibility_in_tx(tx, registry, control, key, limits)
             .await?
             .is_some())
@@ -527,6 +528,52 @@ pub(super) async fn protect_launch_journals(
         .bind(&journals)
         .fetch_one(conn)
         .await
+}
+
+fn start_dispute_key(start: Uuid) -> String {
+    format!("canterlot:native-start-dispute:{start}")
+}
+
+async fn start_undisputed(conn: &mut PgConnection, start: Uuid) -> Result<bool, sqlx::Error> {
+    // Проверка обновления создаёт старую выдачу на схеме до 0236. На этой
+    // схеме приём ещё не ведёт проверенную историю.
+    #[cfg(any(test, feature = "testkit"))]
+    if !sqlx::query_scalar::<_, bool>(
+        "select to_regclass('go_native_screened_records') is not null",
+    )
+    .fetch_one(&mut *conn)
+    .await?
+    {
+        return Ok(true);
+    }
+    sqlx::query_scalar(
+        "select not exists(select 1 from go_native_screened_records
+                            where command_id=$1 and dispute)",
+    )
+    .bind(start)
+    .fetch_one(conn)
+    .await
+}
+
+/// Вызывается после всех ожидающих блокировок. Под очередью не ждём приём:
+/// публикация спора могла уже захватить курсор или другую строку очереди.
+/// Ключ относится к команде Start, поэтому соседний запуск на общем CJ
+/// сохраняет право на выдачу.
+pub(super) async fn protect_start_disputes(
+    conn: &mut PgConnection,
+    start: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let held: bool =
+        sqlx::query_scalar("select pg_try_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(start_dispute_key(start))
+            .fetch_one(&mut *conn)
+            .await?;
+    if !held {
+        return Ok(false);
+    }
+    // Новый снимок READ COMMITTED после захвата видит спор, который мог
+    // зафиксироваться после первой проверки established_in_tx.
+    start_undisputed(conn, start).await
 }
 
 pub(crate) mod applied_history;

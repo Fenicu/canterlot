@@ -1,6 +1,9 @@
 use super::*;
 use canterlot_hub::testkit::TestResponse;
 
+#[path = "start_identity.rs"]
+mod start_identity;
+
 const NEXT: &str = "Synthetic second turn";
 
 struct Chat {
@@ -26,52 +29,8 @@ impl Chat {
         let mut app = f.hub.app().clone();
         app.release = ReleaseGates::tests_with_native_input_and_catalog();
         let owner = TestClient::in_process(router(app)).as_owner();
-        let inventory = owner
-            .send(Method::GET, "/api/v1/go-accounts", None, None)
-            .await;
-        assert_eq!(inventory.status.as_u16(), 200);
-        let inventory: Value = inventory.json();
-        let choice = inventory["native_choices"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|c| c["label"] == MAIN.1 && c["harness"] == harness && c["effort"] == "low")
-            .expect("selected profile");
-        assert_eq!(choice["status"], "measured");
-        let selection = json!({
-            "machine_id": f.scope().machine, "label": choice["label"], "revision": choice["revision"],
-            "harness": harness, "model": MODEL, "effort": "low",
-            "workdir": "/tmp/synthetic", "permission_mode": "bypass"
-        });
-        let created = owner
-            .send(
-                Method::POST,
-                "/api/v1/conversations/go-native",
-                Some("create"),
-                Some(selection),
-            )
-            .await;
-        assert_eq!(
-            created.status.as_u16(),
-            201,
-            "{}",
-            String::from_utf8_lossy(&created.body)
-        );
-        let conversation =
-            serde_json::from_value(created.json::<Value>()["conversation_id"].clone()).unwrap();
-        let end = marker(f, conversation);
-        let [start]: [pb::Command; 1] = starts(drain_until_marker(&mut f.peer, end).await)
-            .try_into()
-            .expect("single HTTP Start");
-        let Some(pb::command::Kind::GoNativeStart(launch)) = &start.kind else {
-            unreachable!()
-        };
-        let binding = launch.binding.as_ref().unwrap();
-        assert_eq!(binding.approval_request_id, approval.request_id.to_string());
-        assert_eq!(binding.harness, harness);
-        assert_eq!(binding.profile_name, MAIN.0);
-        assert_eq!(binding.usage_source, MAIN.1);
-        assert_eq!(binding.pricing, pb::GoPricing::Paid as i32);
+        let (conversation, start) =
+            Self::launch(f, &owner, harness, approval.request_id, "create").await;
         let execution = start.execution_id.parse().unwrap();
         let start_id: Uuid = start.command_id.parse().unwrap();
         let start_operation = sqlx::query_scalar(
@@ -100,6 +59,62 @@ impl Chat {
         .await
         .unwrap();
         Self { native, owner, sj }
+    }
+
+    async fn launch(
+        f: &mut Fixture,
+        owner: &TestClient,
+        harness: &str,
+        approval_id: Uuid,
+        key: &str,
+    ) -> (Uuid, pb::Command) {
+        let inventory = owner
+            .send(Method::GET, "/api/v1/go-accounts", None, None)
+            .await;
+        assert_eq!(inventory.status.as_u16(), 200);
+        let inventory: Value = inventory.json();
+        let choice = inventory["native_choices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["label"] == MAIN.1 && c["harness"] == harness && c["effort"] == "low")
+            .expect("selected profile");
+        assert_eq!(choice["status"], "measured");
+        let selection = json!({
+            "machine_id": f.scope().machine, "label": choice["label"], "revision": choice["revision"],
+            "harness": harness, "model": MODEL, "effort": "low",
+            "workdir": "/tmp/synthetic", "permission_mode": "bypass"
+        });
+        let created = owner
+            .send(
+                Method::POST,
+                "/api/v1/conversations/go-native",
+                Some(key),
+                Some(selection),
+            )
+            .await;
+        assert_eq!(
+            created.status.as_u16(),
+            201,
+            "{}",
+            String::from_utf8_lossy(&created.body)
+        );
+        let conversation =
+            serde_json::from_value(created.json::<Value>()["conversation_id"].clone()).unwrap();
+        let end = marker(f, conversation);
+        let [start]: [pb::Command; 1] = starts(drain_until_marker(&mut f.peer, end).await)
+            .try_into()
+            .expect("single HTTP Start");
+        let Some(pb::command::Kind::GoNativeStart(launch)) = &start.kind else {
+            unreachable!()
+        };
+        let binding = launch.binding.as_ref().unwrap();
+        assert_eq!(binding.approval_request_id, approval_id.to_string());
+        assert_eq!(binding.harness, harness);
+        assert_eq!(binding.profile_name, MAIN.0);
+        assert_eq!(binding.usage_source, MAIN.1);
+        assert_eq!(binding.pricing, pb::GoPricing::Paid as i32);
+        (conversation, start)
     }
 
     async fn post(&self, key: &str, text: &str) -> TestResponse {
@@ -284,6 +299,10 @@ impl Chat {
             record.seq += first - 1;
         }
         let last = records.records.last().unwrap().seq;
+        self.send_sj(records, last).await;
+    }
+
+    async fn send_sj(&mut self, records: pb::JournalRecords, head: u64) {
         let worker = &mut self.native.worker;
         worker
             .data_tx
@@ -300,7 +319,7 @@ impl Chat {
             .unwrap()
             .unwrap();
         assert!(matches!(ack.msg, Some(pb::data_down::Msg::SjAck(ack))
-            if ack.journal_id == self.sj.to_string() && ack.up_to_seq == last));
+            if ack.journal_id == self.sj.to_string() && ack.up_to_seq == head));
     }
 
     async fn accept(&mut self, turn: &Turn) {

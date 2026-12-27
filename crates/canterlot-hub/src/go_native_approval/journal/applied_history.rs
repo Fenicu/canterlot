@@ -170,6 +170,29 @@ async fn insert(
     Ok(())
 }
 
+async fn insert_dispute(
+    conn: &mut PgConnection,
+    journal: Journal,
+    seq: i64,
+    command: Uuid,
+    class: &str,
+) -> Result<(), sqlx::Error> {
+    // Старый повтор может не держать очередь. Совместимый замок писателя
+    // отделяет его фиксацию от решения о выдаче, не связывая писателей между
+    // собой даже при споре о нескольких запусках в одной пачке.
+    sqlx::query(
+        "select pg_advisory_xact_lock_shared(hashtextextended($3, 0))
+           from go_native_reservations
+          where command_id=$1 and machine_id=$2 and start_anchor",
+    )
+    .bind(command)
+    .bind(journal.machine)
+    .bind(super::start_dispute_key(command))
+    .execute(&mut *conn)
+    .await?;
+    insert(conn, journal, seq, command, class, "disputed", None).await
+}
+
 /// После успешного применения или после отката отказа, в той же транзакции,
 /// что и движение курсора. Положительные строки определяются позицией факта,
 /// а не общим bool обработчика, где успех может означать отсутствие изменений.
@@ -258,10 +281,10 @@ pub(crate) async fn screen_replay(
     }
     let claimed = attribution(conn, journal.machine, body(record).and_then(subject), None).await?;
     for (command, class, _) in original {
-        insert(conn, journal, seq, command, &class, "disputed", None).await?;
+        insert_dispute(conn, journal, seq, command, &class).await?;
     }
     for (command, class) in claimed {
-        insert(conn, journal, seq, command, class, "disputed", None).await?;
+        insert_dispute(conn, journal, seq, command, class).await?;
     }
     Ok(())
 }
