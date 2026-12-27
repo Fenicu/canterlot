@@ -1458,7 +1458,7 @@ async fn settle_and_reflect(
 
     let settled_input_image = operation_image(&est.pool, draft.command).await;
     let settled_start_image =
-        operation_image(&est.pool, est.start.command_id.parse::<Uuid>().unwrap());
+        operation_image(&est.pool, est.start.command_id.parse::<Uuid>().unwrap()).await;
     assert_eq!(settled_input_image, issue.image);
     assert_eq!(settled_start_image, est.image);
     let settled = SettledSnapshot {
@@ -1537,11 +1537,14 @@ async fn reconnect_and_stop(
         settled.input_image
     );
     assert_eq!(
-        operation_image(&est.pool, start_command_id),
+        operation_image(&est.pool, start_command_id).await,
         settled.start_image
     );
     assert_eq!(facts(&est.pool, draft.command).await, settled.journal_facts);
-    assert_eq!(facts(&est.pool, start_command_id), est.established_facts);
+    assert_eq!(
+        facts(&est.pool, start_command_id).await,
+        est.established_facts
+    );
     assert_eq!(
         input_facts(&est.pool, draft.command).await,
         settled.input_facts
