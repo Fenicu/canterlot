@@ -11,7 +11,10 @@ use sqlx::PgConnection;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use super::{ApprovalError, Scope, approved_pair_in_tx, snapshot_matches_binding};
+use super::{
+    ApprovalError, ApprovalReceipt, PairBinding, Scope, approved_pair_in_tx,
+    snapshot_matches_binding,
+};
 use crate::go_declarations::SourceState;
 use crate::go_usage;
 use crate::quota_lifecycle::CurrentGoSnapshot;
@@ -44,7 +47,7 @@ pub struct GoNativeChoice {
 
 /// Решение владельца неизменно закреплено за поколением и обеими ревизиями.
 /// Новое решение или повторная активация требуют нового выбора на телефоне.
-fn revision(request: Uuid, epoch: Uuid) -> String {
+pub(super) fn revision(request: Uuid, epoch: Uuid) -> String {
     let mut hash = Sha256::new();
     hash.update(b"canterlot:go-native-choice:v1:");
     hash.update(request.as_bytes());
@@ -73,23 +76,7 @@ async fn pairing(
         return Ok((Unapproved, None));
     };
     let account = &entry.usage_source;
-    let Some(current) = reading.filter(|current| {
-        current.snapshot.attempt > receipt.attempt_floor
-            && snapshot_matches_binding(current, scope, &binding)
-    }) else {
-        return Ok((AwaitingMeasurement, None));
-    };
-    // Даже свежая проба до перевода пары не является именованным замером.
-    // В обзоре достаточно единого снимка REPEATABLE READ. При запуске хаб
-    // обязан повторить проверку под замком пары и проверить допуск операции.
-    if !go_usage::has_current_named_provenance_in_tx(
-        conn,
-        scope.owner,
-        account,
-        current.snapshot.attempt,
-    )
-    .await?
-    {
+    if !named_reading(conn, &binding, &receipt, reading).await? {
         return Ok((AwaitingMeasurement, None));
     }
     let Some(epoch) = go_usage::load_named_activation_in_tx(conn, scope.owner, account)
@@ -99,6 +86,29 @@ async fn pairing(
         return Ok((AwaitingMeasurement, None));
     };
     Ok((Measured, Some(revision(receipt.request_id, epoch))))
+}
+
+pub(super) async fn named_reading(
+    conn: &mut PgConnection,
+    binding: &PairBinding,
+    receipt: &ApprovalReceipt,
+    reading: Option<&CurrentGoSnapshot>,
+) -> Result<bool, sqlx::Error> {
+    let scope = binding.scope();
+    let Some(current) = reading.filter(|current| {
+        current.snapshot.attempt > receipt.attempt_floor
+            && snapshot_matches_binding(current, scope, binding)
+    }) else {
+        return Ok(false);
+    };
+    // Даже свежая проба до перевода пары не является именованным замером.
+    go_usage::has_current_named_provenance_in_tx(
+        conn,
+        scope.owner,
+        &binding.pins.usage_source,
+        current.snapshot.attempt,
+    )
+    .await
 }
 
 /// Читаем один снимок обзора. Проверка пары выполняется один раз на профиль

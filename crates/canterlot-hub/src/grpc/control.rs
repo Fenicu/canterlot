@@ -1494,7 +1494,6 @@ impl WorkerControl for HubGrpc {
                         if let Some(control_down::Msg::Command(_start)) = &command.msg
                             && matches!(&_start.kind, Some(command::Kind::GoNativeStart(_)))
                         {
-                            #[cfg(feature = "testkit")]
                             if let crate::session::CommandFrameKind::NativeStart(handoff) = _kind {
                                 let scope = handoff.scope();
                                 if state.go_native_execution
@@ -1583,9 +1582,9 @@ impl WorkerControl for HubGrpc {
                                         }
                                     }
                                     #[cfg(feature = "testkit")]
-                                    crate::session::CommandFrameKind::GrantObservation
-                                    | crate::session::CommandFrameKind::NativeStart(_) => false,
-                                    crate::session::CommandFrameKind::Ordinary => false,
+                                    crate::session::CommandFrameKind::GrantObservation => false,
+                                    crate::session::CommandFrameKind::NativeStart(_)
+                                    | crate::session::CommandFrameKind::Ordinary => false,
                                 };
                                 if delivered {
                                     yield checked(command)?;

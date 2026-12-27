@@ -1,8 +1,7 @@
 import { isGoCandidate } from '#lib/goBinding.js';
 import type { GoAccountsView, GoConsumerScope, GoNativeChoice } from './types.js';
 
-/** Для будущей сверки при создании нужна вся цель вместе с ревизией.
- * Превращать метку в GoIntentInput нельзя даже при совпадении имён. */
+/** Хаб сверяет цель вместе с ревизией. Метка подписки не задаёт GoIntentInput. */
 export type NativeSelection = GoNativeChoice & { status: 'measured'; revision: string };
 
 export function nativeCatalog(view: GoAccountsView | null, machineId: string, harness: string): GoNativeChoice[] {

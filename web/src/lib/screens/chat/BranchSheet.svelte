@@ -207,7 +207,7 @@
   }
 
   function cancelCreate(): void {
-    if (pending) runtime?.journal.discard(pending.key);
+    if (pending?.kind === 'create_conversation') runtime?.journal.discard(pending.key);
   }
 </script>
 
@@ -255,10 +255,12 @@
       <Select label="Инструкции" options={presetOptions} bind:value={profile} hint={selectedPreset?.description} />
       {#if error}<p class="error" role="alert">{error}</p>{/if}
       {#if model?.errors.machine}<p class="error">{model.errors.machine}</p>{/if}
-      {#if stalled}<p class="hint" role="status">Нет связи с хабом. Сессия создастся, когда связь вернётся</p>{/if}
+      {#if stalled}<p class="hint" role="status">{pending?.kind === 'create_go_native'
+        ? 'Ждём подтверждения создания сессии Go.'
+        : 'Нет связи с хабом. Сессия создастся, когда связь вернётся'}</p>{/if}
       {#if creating || pending}
         <Button variant="primary" full disabled reason="Сессия создаётся">Создаю…</Button>
-        {#if stalled}<Button variant="text" full onclick={cancelCreate}>Отменить создание</Button>{/if}
+        {#if stalled && pending?.kind === 'create_conversation'}<Button variant="text" full onclick={cancelCreate}>Отменить создание</Button>{/if}
       {:else if gate.ok}
         <Button variant="primary" full onclick={() => void create()}>Создать ветку</Button>
       {:else}

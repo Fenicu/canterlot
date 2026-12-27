@@ -461,8 +461,8 @@ it("replays a durable native create through its dedicated endpoint after reload"
     model: "synthetic", effort: "low", workdir: "/srv/demo", permission_mode: "owner",
   };
   const key = "native-pending";
-  await old.begin("create_go_native" as Op["kind"], body, { key, persist: true });
-  old.retire();
+  await old.begin("create_go_native", body, { key, persist: true });
+  old.close();
 
   const response = Promise.withResolvers<{ conversation_id: string; started: boolean }>();
   const send = vi.fn((op: Op) => {
@@ -481,9 +481,19 @@ it("replays a durable native create through its dedicated endpoint after reload"
     expect(JSON.parse(String(request.init.body))).toEqual(body);
     const created = { conversation_id: "native-chat", started: false };
     response.resolve(created);
-    await vi.waitFor(() => expect(replay?.result).toEqual(created));
+    await vi.waitFor(() => expect(replay?.state).toBe("committed"));
+    expect(replay?.result).toEqual(created);
     expect(send).toHaveBeenCalledTimes(1);
+    reloaded.close();
+    const next = new OpJournal(db, send, env);
+    try {
+      expect(await next.recover()).toEqual([]);
+      expect(next.ops.get(key)?.result).toEqual(created);
+      expect(send).toHaveBeenCalledTimes(1);
+    } finally {
+      next.retire();
+    }
   } finally {
-    reloaded.retire();
+    reloaded.close();
   }
 });

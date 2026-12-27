@@ -44,6 +44,7 @@ pub mod enroll;
 pub mod error;
 pub mod extract;
 pub mod go_accounts;
+mod go_native_start;
 pub mod groups;
 pub mod health;
 pub mod hibernate;
@@ -361,6 +362,7 @@ pub fn api_routes() -> OpenApiRouter<AppState> {
         .merge(limit_settings::routes())
         .merge(limit_sources::routes())
         .merge(go_accounts::routes())
+        .merge(go_native_start::routes())
         .merge(limit_display::routes())
         .merge(provider_billing::routes())
         .merge(prompt_suggestions::routes())

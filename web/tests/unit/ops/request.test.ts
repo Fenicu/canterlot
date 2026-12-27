@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { httpHealth } from "#lib/api/gate.js";
 import {
   ApiError,
@@ -119,6 +119,24 @@ describe("sendOp", () => {
     expect(failure).toBeInstanceOf(ApiError);
     expect((failure as ApiError).code).toBe("queue_full");
     expect(httpHealth.lastOkAt).toBeNull();
+  });
+
+  it("keeps a native create pending when an older hub cannot answer", async () => {
+    const native = { kind: "create_go_native" as const, key: "native-once", body: { label: "main" } };
+    const envelope = {
+      error: {
+        code: "not_found",
+        message: "Маршрут не найден",
+        scope: "browser",
+        retry: "never",
+        correlation_id: "c",
+      },
+    };
+    const fetchImpl = vi.fn(reply(404, envelope));
+    await expect(sendOp(fetchImpl, native)).rejects.toBeInstanceOf(NetworkError);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(fetchImpl.mock.calls[0]?.[0]).toBe("/api/v1/conversations/go-native");
+    await expect(sendOp(reply(201, {}), native)).rejects.toBeInstanceOf(NetworkError);
   });
 
   it("does_not_follow_redirects", async () => {

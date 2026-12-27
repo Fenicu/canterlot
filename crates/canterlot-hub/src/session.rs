@@ -36,7 +36,6 @@ use crate::config::HubTimers;
 mod native_queue;
 #[cfg(any(test, feature = "testkit"))]
 mod native_readiness;
-#[cfg(feature = "testkit")]
 mod native_start;
 #[cfg(any(test, feature = "testkit"))]
 #[doc(hidden)]
@@ -367,7 +366,6 @@ pub(crate) enum CommandFrameKind {
     PersistedGrant,
     #[cfg(feature = "testkit")]
     GrantObservation,
-    #[cfg(feature = "testkit")]
     NativeStart(crate::go_native_approval::start::Handoff),
 }
 

@@ -1704,14 +1704,15 @@ impl Scheduler {
             sqlx::query("delete from alarms where updated_at < clock_timestamp() - interval '30 days' and (state in ('cancelled','expired','failed') or (state='fired' and delivered_input_id is not null))").execute(&self.pool).await.map(|_| ()),
             sqlx::query("delete from machine_outages where ended_at is not null and ended_at < clock_timestamp() - interval '90 days'").execute(&self.pool).await.map(|_| ()),
             sqlx::query("delete from nudge_events where at < clock_timestamp() - interval '30 days'").execute(&self.pool).await.map(|_| ()),
-            // Заявки обновления Compose хранят устойчивую связь ключа с ходом: их
-            // нельзя терять по общему сроку, иначе повтор потерянного ответа запустит замену.
+            // Эти ключи переживают обычный срок хранения: потерянная квитанция
+            // не должна приводить к повторному запуску.
             sqlx::query(
                 "delete from idempotency_keys
                   where created_at < clock_timestamp() - interval '7 days'
-                    and operation <> $1",
+                    and operation not in ($1, $2)",
             )
             .bind(crate::updates::discovery::OPERATION_APPLY)
+            .bind(crate::go_native_approval::start::CREATE_OPERATION)
             .execute(&self.pool)
             .await
             .map(|_| ()),

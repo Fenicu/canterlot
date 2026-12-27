@@ -91,6 +91,10 @@ async fn creates_exactly_once(pool: PgPool, harness: &str) {
     let replay = post(&owner, "native-once", &body).await;
     assert_eq!(replay.status.as_u16(), 201);
     assert_eq!(replay.json::<Value>(), created);
+    let disabled = client(f, ReleaseGates::RELEASE).as_owner();
+    let replay_without_release = post(&disabled, "native-once", &body).await;
+    assert_eq!(replay_without_release.status.as_u16(), 201);
+    assert_eq!(replay_without_release.json::<Value>(), created);
     let mut changed = body;
     changed["workdir"] = json!("/tmp/other");
     let conflict = post(&owner, "native-once", &changed).await;
@@ -124,6 +128,15 @@ async fn native_http_refusals_leave_no_work() {
     let disabled = client(f, ReleaseGates::RELEASE).as_owner();
     assert_eq!(post(&disabled, "guard", &body).await.status.as_u16(), 409);
     assert_eq!(post(&enabled, "guard", &body).await.status.as_u16(), 401);
+    let mut shutting_down = f.hub.app().clone();
+    shutting_down.release = ReleaseGates::tests_with_go_native_execution();
+    shutting_down.shutdown = tokio_util::sync::CancellationToken::new();
+    shutting_down.shutdown.cancel();
+    let maintenance = TestClient::in_process(router(shutting_down)).as_owner();
+    assert_eq!(
+        post(&maintenance, "guard", &body).await.status.as_u16(),
+        503
+    );
     let no_csrf = owner.clone().without_header("X-Canterlot-Client");
     assert_eq!(post(&no_csrf, "guard", &body).await.status.as_u16(), 403);
     for (field, value) in [

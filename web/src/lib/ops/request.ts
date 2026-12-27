@@ -19,7 +19,9 @@ export function opRequest(
   let url: string;
   let bodyPayload: unknown = op.body ?? {};
 
-  if (op.kind === "create_conversation") {
+  if (op.kind === "create_go_native") {
+    url = "/api/v1/conversations/go-native";
+  } else if (op.kind === "create_conversation") {
     url = "/api/v1/conversations";
   } else if (op.kind === "scheduled") {
     url = `/api/v1/conversations/${conversation}/scheduled`;
@@ -82,10 +84,23 @@ export async function sendOp(
       ? await response.json().catch(() => undefined)
       : undefined;
   if (signal.aborted) throw new NetworkError("send_failed");
-  if (!response.ok) throw httpFailure(response, body);
+  if (!response.ok) {
+    // Старый хаб не может подтвердить исход уже отправленного запуска.
+    if (op.kind === "create_go_native" &&
+        (response.status === 405 ||
+         (response.status === 404 && envelopeOf(body)?.code !== "machine_not_found"))) {
+      throw new NetworkError("native_start_endpoint_unavailable");
+    }
+    throw httpFailure(response, body);
+  }
   // Отправленной операция считается только по JSON-ответу хаба.
   if (body === null || typeof body !== "object")
     throw new NetworkError("invalid_response");
+  if (op.kind === "create_go_native" &&
+      (response.status !== 201 || !("conversation_id" in body) ||
+       typeof body.conversation_id !== "string" || !body.conversation_id)) {
+    throw new NetworkError("invalid_response");
+  }
   httpHealth.recordSuccess();
   return body;
 }

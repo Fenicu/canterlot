@@ -165,7 +165,7 @@
   // При смене цели даже возврат к прежней паре требует нового явного выбора.
   // До сброса нельзя молча отправить форму через другой вход или «Авто».
   $effect(() => {
-    if (nativeSelection && nativeSelection !== 'stale' &&
+    if (!creating && !pending && nativeSelection && nativeSelection !== 'stale' &&
         (goUnavailable || !selectionMatches(nativeSelection, nativeChoices))) {
       nativeSelection = 'stale';
     }
@@ -271,14 +271,22 @@
     model.resumeText = resume;
     model.resumeNativeId = resumeNativeId;
     model.goChoice = effectiveGoChoice;
+    model.nativeSelection = nativeSelection;
     model.effortsOverride = auto ? null : (launchModels.find((item) => item.id === modelId)?.efforts ?? null);
     if (nativeSelection) {
-      return { ok: false as const, reason: nativeSelection === 'stale'
-        ? 'Выбор профиля устарел. Сбросьте его или выберите профиль заново.'
-        : 'Запуск с профилем пока недоступен' };
+      if (nativeSelection !== 'stale' && goView?.native_start_available !== true) {
+        return { ok: false as const, reason: 'Запуск с профилем пока недоступен' };
+      }
+      if (nativeSelection !== 'stale' && goLoading) {
+        return { ok: false as const, reason: 'Дождитесь обновления профилей Go' };
+      }
+      if (!goUnavailable && nativeSelection !== 'stale' && selectionMatches(nativeSelection, nativeChoices)) {
+        return model.canSubmit;
+      }
+      return { ok: false as const, reason: 'Выбор профиля устарел. Сбросьте его или выберите профиль заново.' };
     }
     if (nativeChoices.length && !directOfferCount && !ambientSupports(baseModels, modelId, effort)) {
-      return { ok: false as const, reason: 'Эта модель с выбранным усилием есть только в профиле Go. Запуск с профилем пока недоступен.' };
+      return { ok: false as const, reason: 'Эта модель с выбранным усилием есть только в профиле Go. Выберите профиль.' };
     }
     const basic = model.canSubmit;
     if (!basic.ok) return basic;
@@ -490,24 +498,40 @@
   const pending = $derived(runtime ? pendingCreate(runtime.journal.ops.values()) : null);
   const stalled = $derived(unconfirmed(pending ?? undefined));
 
+  const nativeReceipt = $derived(
+    runtime ? [...runtime.journal.ops.values()].find((op) =>
+      op.kind === 'create_go_native' && op.state === 'committed') : undefined
+  );
+
   async function open(conversationId: string) {
+    const receipt = nativeReceipt;
+    const journal = runtime?.journal;
     const share = page.url.searchParams.get('share');
     if (share) await goto(resolve(`/share?id=${encodeURIComponent(share)}&conversation=${encodeURIComponent(conversationId)}` as '/share'));
     else await goto(resolve(`/c/${conversationId}` as '/'));
+    if (receipt && (receipt.result as { conversation_id?: string })?.conversation_id === conversationId) {
+      journal?.settle(receipt.key);
+    }
   }
 
   async function send() {
-    if (!model || !gate.ok || creating || pending) return;
+    if (!model || !gate.ok || creating || pending || nativeReceipt) return;
     error = '';
     loginRequired = false;
     creating = true;
+    const native = Boolean(nativeSelection);
     try {
       const created = await model.submit();
       // Форму закрыли, пока создание ждало связи: владелец уже в другом месте, и переносить его нельзя.
       if (mounted) await open(created.conversationId);
     } catch (err) {
       if (!(err instanceof CreateCancelled)) {
-        error = routeRefusalText(err, modelTitles, 'Не удалось создать сессию');
+        if (native && err instanceof ApiError && ['go_accounts_conflict', 'capability_missing'].includes(err.code)) {
+          nativeSelection = 'stale';
+          error = 'Профиль Go недоступен. Обновите список профилей и выберите профиль заново.';
+        } else {
+          error = routeRefusalText(err, modelTitles, 'Не удалось создать сессию');
+        }
         loginRequired = err instanceof ApiError && err.code === 'harness_auth_required';
         routeCheck += 1;
       }
@@ -520,7 +544,7 @@
   // Создание из прошлого открытия формы доводится до конца так же, как своё: готовая сессия открывается.
   let adopted = $state.raw<Op | null>(null);
   $effect(() => {
-    if (pending && !creating) adopted = pending;
+    if (!creating && (nativeReceipt || pending)) adopted = nativeReceipt ?? pending;
   });
   $effect(() => {
     const op = adopted;
@@ -531,7 +555,7 @@
   });
 
   function cancelCreate() {
-    if (pending) runtime?.journal.discard(pending.key);
+    if (pending?.kind === 'create_conversation') runtime?.journal.discard(pending.key);
     adopted = null;
   }
 </script>
@@ -635,6 +659,7 @@
             disabled={goChoice.kind !== 'absent' || creating || Boolean(pending)}
             loading={goLoading}
             unavailable={goUnavailable}
+            startAvailable={goView?.native_start_available === true}
             refresh={loadGoView}
             choose={(value) => { nativeSelection = value; }}
           />
@@ -656,7 +681,7 @@
       {/if}
     {/if}
     {#if nativeSelection}
-      <Button variant="text" onclick={() => { nativeSelection = null; }}>Сбросить выбор профиля</Button>
+      <Button variant="text" disabled={creating || Boolean(pending)} onclick={() => { nativeSelection = null; }}>Сбросить выбор профиля</Button>
     {/if}
     {#if permissionOptions.length > 0}
       <Select label="Режим разрешений" options={permissionOptions} bind:value={permission} hint={auto ? undefined : permissionPickerHint(permission, provider, selectedHarness?.sandbox_unavailable)} />
@@ -669,10 +694,12 @@
       <Button full onclick={() => (loginOpen = true)}>Войти в OpenCode</Button>
     {/if}
     {#if model?.errors.machine}<p class="error">{model.errors.machine}</p>{/if}
-    {#if stalled}<p class="hint" role="status" data-role="create-waiting">Нет связи с хабом. Сессия создастся, когда связь вернётся</p>{/if}
-    {#if creating || pending}
+    {#if stalled}<p class="hint" role="status" data-role="create-waiting">{pending?.kind === 'create_go_native'
+      ? 'Ждём подтверждения создания сессии Go. Приложение повторит тот же запрос, когда хаб сможет ответить.'
+      : 'Нет связи с хабом. Сессия создастся, когда связь вернётся'}</p>{/if}
+    {#if creating || pending || nativeReceipt}
       <Button variant="primary" full disabled reason="Сессия создаётся" onclick={send}>Создаю…</Button>
-      {#if stalled}<Button variant="text" full onclick={cancelCreate}>Отменить создание</Button>{/if}
+      {#if stalled && pending?.kind === 'create_conversation'}<Button variant="text" full onclick={cancelCreate}>Отменить создание</Button>{/if}
     {:else if gate.ok}
       <Button variant="primary" full onclick={send}>Создать</Button>
     {:else}

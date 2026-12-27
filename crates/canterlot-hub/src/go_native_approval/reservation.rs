@@ -374,7 +374,6 @@ async fn registration_source_in_tx<'a>(
 /// Резервировать точную операцию в транзакции READ COMMITTED до взятия
 /// замков вызывающим. Результат удостоверяет запись, но не право на выдачу.
 /// Отказ возвращает None и не оставляет частичных записей.
-#[cfg_attr(not(any(test, feature = "testkit")), allow(dead_code))]
 pub async fn reserve_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     registry: &Registry,
