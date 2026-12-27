@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use super::cancellation::{Boundary, KEY, cancel_request, receipts};
 
 const CREATE: &str = "/api/v1/conversations/go-native";
+const FREE_MODEL: &str = "opencode-go/beam-free";
 
 fn client(f: &Fixture, release: ReleaseGates) -> TestClient {
     let mut state = f.hub.app().clone();
@@ -16,26 +17,36 @@ fn client(f: &Fixture, release: ReleaseGates) -> TestClient {
     TestClient::in_process(router(state))
 }
 
-async fn selected(f: &Fixture, owner: &TestClient, harness: &str) -> Value {
+async fn inventory(owner: &TestClient) -> Vec<Value> {
     let view = owner
         .send(Method::GET, "/api/v1/go-accounts", None, None)
         .await;
     assert_eq!(view.status.as_u16(), 200);
     let view: Value = view.json();
     assert_eq!(view["native_start_available"], true);
-    let choice = view["native_choices"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|row| row["label"] == MAIN.1 && row["effort"] == "low")
-        .expect("exact subscription and effort in owner inventory");
-    assert_eq!(choice["status"], "measured");
-    assert_eq!(choice["harness"], harness);
+    view["native_choices"].as_array().unwrap().clone()
+}
+
+fn model_choice<'a>(rows: &'a [Value], target: &str) -> &'a Value {
+    rows.iter()
+        .find(|row| row["label"] == MAIN.1 && row["model"] == target && row["effort"] == "low")
+        .expect("exact subscription, model and effort in owner inventory")
+}
+
+fn start_body(f: &Fixture, choice: &Value) -> Value {
     json!({
         "machine_id": f.scope().machine, "label": choice["label"], "revision": choice["revision"],
-        "harness": harness, "model": MODEL, "effort": "low",
+        "harness": choice["harness"], "model": choice["model"], "effort": choice["effort"],
         "workdir": "/tmp/synthetic", "permission_mode": "bypass"
     })
+}
+
+async fn selected(f: &Fixture, owner: &TestClient, harness: &str) -> Value {
+    let rows = inventory(owner).await;
+    let choice = model_choice(&rows, MODEL);
+    assert_eq!(choice["status"], "measured");
+    assert_eq!(choice["harness"], harness);
+    start_body(f, choice)
 }
 
 async fn post(client: &TestClient, key: &str, body: &Value) -> TestResponse {
@@ -44,11 +55,70 @@ async fn post(client: &TestClient, key: &str, body: &Value) -> TestResponse {
         .await
 }
 
-async fn creates_exactly_once(pool: PgPool, harness: &str) {
-    let (mut g, receipt) = ready(pool, harness).await;
+async fn free_fixture(pool: PgPool, harness: &str) -> GrantFixture {
+    let mut g = GrantFixture::new(pool, &[CAPABILITY_INSTRUCTIONS_V1], None, |_| {}).await;
+    let mut report = start_report(harness);
+    report.go_native_catalog.as_mut().unwrap().entries[0]
+        .models
+        .extend([
+            model(FREE_MODEL, &["low"], "low"),
+            model(MODEL_SECOND, &["low"], "low"),
+        ]);
+    publish(&g.f.hub, &g.f.machine, &mut g.f.peer, report).await;
+    g
+}
+
+async fn creates_exactly_once(pool: PgPool, harness: &str, pricing: pb::GoPricing) {
+    let (mut g, receipt) = if pricing == pb::GoPricing::Free {
+        let g = free_fixture(pool, harness).await;
+        activate(&g.f).await;
+        let receipt = g.f.approve(MAIN.0).await;
+        assert!(matches!(
+            g.f.eligible(MAIN.0).await,
+            Eligibility::AwaitingFreshPoll(_)
+        ));
+        (g, receipt)
+    } else {
+        ready(pool, harness).await
+    };
     let f = &mut g.f;
     let owner = client(f, ReleaseGates::tests_with_go_native_execution()).as_owner();
-    let body = selected(f, &owner, harness).await;
+    let target = if pricing == pb::GoPricing::Free {
+        FREE_MODEL
+    } else {
+        MODEL
+    };
+    let body = if pricing == pb::GoPricing::Free {
+        let rows = inventory(&owner).await;
+        for model in [MODEL, MODEL_SECOND] {
+            let paid = model_choice(&rows, model);
+            assert_eq!(paid["status"], "awaiting_measurement");
+            assert!(paid.get("revision").is_none());
+        }
+        let free = model_choice(&rows, target);
+        assert_eq!(free["status"], "known_free");
+        assert!(free["revision"].is_string());
+        let body = start_body(f, free);
+        let disabled = client(f, ReleaseGates::RELEASE).as_owner();
+        assert_eq!(
+            post(&disabled, "free-guard", &body).await.status.as_u16(),
+            409
+        );
+
+        let mut wrong_model = body.clone();
+        wrong_model["model"] = json!(MODEL_SECOND);
+        assert_eq!(
+            post(&owner, "free-guard", &wrong_model)
+                .await
+                .status
+                .as_u16(),
+            409
+        );
+        assert_eq!(counts(f).await, (0, 0, 0, 0, 0, 0, 0));
+        body
+    } else {
+        selected(f, &owner, harness).await
+    };
     let (first, duplicate) = tokio::join!(
         post(&owner, "native-once", &body),
         post(&owner, "native-once", &body)
@@ -60,7 +130,9 @@ async fn creates_exactly_once(pool: PgPool, harness: &str) {
     assert_eq!(created["started"], false);
     let id: Uuid = serde_json::from_value(created["conversation_id"].clone()).unwrap();
     let end = marker(f, id);
-    let frames = starts(drain_until_marker(&mut f.peer, end).await);
+    let frames = drain_until_marker(&mut f.peer, end).await;
+    assert_eq!(frames.iter().filter(|frame| start_frame(frame)).count(), 1);
+    let frames = starts(frames);
     let [frame] = frames.as_slice() else {
         panic!("expected exactly one native Start on authenticated Control");
     };
@@ -78,7 +150,7 @@ async fn creates_exactly_once(pool: PgPool, harness: &str) {
             &*opts.workdir,
             &*opts.permission_mode
         ),
-        (harness, MODEL, "low", "/tmp/synthetic", "bypass")
+        (harness, target, "low", "/tmp/synthetic", "bypass")
     );
     assert_eq!(opts.instructions.as_ref().unwrap().mode, "clean");
     assert_eq!(
@@ -86,6 +158,7 @@ async fn creates_exactly_once(pool: PgPool, harness: &str) {
         (MAIN.0, MAIN.1)
     );
     assert_eq!(binding.approval_request_id, receipt.request_id.to_string());
+    assert_eq!(binding.pricing, pricing as i32);
 
     let mut replacement = start_report(harness);
     replacement.go_native_catalog.as_mut().unwrap().entries[0].native_revision =
@@ -121,12 +194,124 @@ async fn creates_exactly_once(pool: PgPool, harness: &str) {
 
 #[tokio::test]
 async fn native_http_opencode() {
-    creates_exactly_once(testkit::db().await, "opencode").await;
+    creates_exactly_once(testkit::db().await, "opencode", pb::GoPricing::Paid).await;
 }
 
 #[tokio::test]
 async fn native_http_pi() {
-    creates_exactly_once(testkit::db().await, "pi").await;
+    creates_exactly_once(testkit::db().await, "pi", pb::GoPricing::Paid).await;
+}
+
+#[tokio::test]
+async fn native_http_free_opencode_without_named_sample() {
+    creates_exactly_once(testkit::db().await, "opencode", pb::GoPricing::Free).await;
+}
+
+#[tokio::test]
+async fn native_http_free_pi_without_named_sample() {
+    creates_exactly_once(testkit::db().await, "pi", pb::GoPricing::Free).await;
+}
+
+#[tokio::test]
+async fn native_http_free_choice_is_stale_after_repricing_with_healthy_paid_sample() {
+    let (mut g, _) = ready(testkit::db().await, "opencode").await;
+    let f = &mut g.f;
+    let mut free = f.hub.app().clone();
+    free.release = ReleaseGates::tests_with_go_native_execution();
+    free.registry = free_price_registry(f);
+    let free = TestClient::in_process(router(free)).as_owner();
+    let rows = inventory(&free).await;
+    let original = start_body(f, model_choice(&rows, MODEL));
+
+    let paid = client(f, ReleaseGates::tests_with_go_native_execution()).as_owner();
+    let current = selected(f, &paid, "opencode").await;
+    let end = marker(f, Uuid::now_v7());
+    let response = post(&paid, "repriced", &original).await;
+    assert_eq!(
+        response.status.as_u16(),
+        409,
+        "free revision after paid repricing"
+    );
+    assert!(original["revision"].is_string());
+    assert_ne!(original["revision"], current["revision"]);
+    assert_eq!(counts(f).await, (0, 0, 0, 0, 0, 0, 0));
+    assert!(
+        !drain_until_marker(&mut f.peer, end)
+            .await
+            .iter()
+            .any(start_frame)
+    );
+    let response = post(&paid, "repriced", &current).await;
+    assert_eq!(
+        response.status.as_u16(),
+        201,
+        "reselected healthy paid control"
+    );
+    let end = marker(f, Uuid::now_v7());
+    assert_eq!(starts(drain_until_marker(&mut f.peer, end).await).len(), 1);
+}
+
+#[tokio::test]
+async fn native_http_free_start_rechecks_price_on_original_control() {
+    let (mut g, _) = ready(testkit::db().await, "opencode").await;
+    let f = &mut g.f;
+    let mut free = f.hub.app().clone();
+    free.release = ReleaseGates::tests_with_go_native_execution();
+    free.registry = free_price_registry(f);
+    let free = TestClient::in_process(router(free)).as_owner();
+    let rows = inventory(&free).await;
+    let body = start_body(f, model_choice(&rows, MODEL));
+    let response = post(&free, "repriced-at-handoff", &body).await;
+    assert_eq!(response.status.as_u16(), 201);
+    // У HTTP и читателя Control один живой реестр пары, но разные снимки цены.
+    let end = marker(f, Uuid::now_v7());
+    assert!(
+        !drain_until_marker(&mut f.peer, end)
+            .await
+            .iter()
+            .any(start_frame)
+    );
+    assert_eq!(counts(f).await, (1, 1, 1, 1, 1, 0, 0));
+    let replay = post(&free, "repriced-at-handoff", &body).await;
+    assert_eq!(response.body, replay.body);
+    let end = marker(f, Uuid::now_v7());
+    assert!(
+        !drain_until_marker(&mut f.peer, end)
+            .await
+            .iter()
+            .any(start_frame)
+    );
+}
+
+#[tokio::test]
+async fn native_http_free_choice_requires_live_activation_and_start_capabilities() {
+    let mut g = free_fixture(testkit::db().await, "opencode").await;
+    let f = &mut g.f;
+    f.approve(MAIN.0).await;
+    let owner = client(f, ReleaseGates::tests_with_go_native_execution()).as_owner();
+    assert!(
+        model_choice(&inventory(&owner).await, FREE_MODEL)
+            .get("revision")
+            .is_none()
+    );
+    activate(f).await;
+    let rows = inventory(&owner).await;
+    let choice = model_choice(&rows, FREE_MODEL);
+    assert_eq!(choice["status"], "known_free");
+    let body = start_body(f, choice);
+
+    sqlx::query("update quota_pair_lifecycle set polling_machine_id=null where owner_id=$1")
+        .bind(f.scope().owner)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert!(
+        model_choice(&inventory(&owner).await, FREE_MODEL)
+            .get("revision")
+            .is_none()
+    );
+    assert_eq!(post(&owner, "inactive", &body).await.status.as_u16(), 409);
+    assert_eq!(counts(f).await, (0, 0, 0, 0, 0, 0, 0));
 }
 
 fn start_frame(frame: &pb::ControlDown) -> bool {
