@@ -43,6 +43,12 @@ pub use native_readiness::{
     PersistedInputReadinessTicket, ProbeEnded, ReadinessTarget, ReadyReadinessTicket,
 };
 
+#[cfg(feature = "testkit")]
+#[doc(hidden)]
+pub use native_readiness::observation::{
+    GrantFence, NativeInputObserver, PendingInputObservation, ProvisionalInputObservation,
+};
+
 pub const CAPABILITY_PILOT_V1: &str = "pilot_v1";
 pub const CAPABILITY_LIMITS_FABLE_V1: &str = "limits_fable_v1";
 pub const CAPABILITY_INSTRUCTIONS_V1: &str = "instructions_v1";
@@ -219,6 +225,8 @@ struct SessionEntry {
     queue: std::sync::Weak<Mutex<native_queue::Queue>>,
     #[cfg(any(test, feature = "testkit"))]
     readiness: HashMap<Uuid, native_readiness::ProbeSlot>,
+    #[cfg(feature = "testkit")]
+    proof_control: Option<native_readiness::ProofControl>,
     info: SessionInfo,
     key: Uuid,
     commands: mpsc::Sender<ControlDown>,
@@ -355,6 +363,8 @@ pub(crate) enum CommandFrameKind {
     TestTransport,
     #[cfg(any(test, feature = "testkit"))]
     PersistedGrant,
+    #[cfg(feature = "testkit")]
+    GrantObservation,
 }
 
 /// Данные публикации области отчёта: владелец, поколение восстановления,
@@ -3681,6 +3691,8 @@ impl Registry {
             queue: Default::default(),
             #[cfg(any(test, feature = "testkit"))]
             readiness: HashMap::new(),
+            #[cfg(feature = "testkit")]
+            proof_control: None,
             info: SessionInfo {
                 machine_id,
                 connection_id,

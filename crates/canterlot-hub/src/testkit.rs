@@ -1456,8 +1456,9 @@ pub async fn start_persisted_native_input_probe(
 }
 
 pub use crate::session::{
-    NativeGrantError, PendingPersistedInputProbe, PersistedInputGrant,
-    PersistedInputReadinessTicket,
+    GrantFence, NativeGrantError, NativeInputObserver, PendingInputObservation,
+    PendingPersistedInputProbe, PersistedInputGrant, PersistedInputReadinessTicket,
+    ProvisionalInputObservation,
 };
 
 // Устойчивый резерв проверяется без подключения производственного отправителя.

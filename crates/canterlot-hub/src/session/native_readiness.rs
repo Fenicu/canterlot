@@ -20,6 +20,9 @@ use canterlot_proto::{
 use sqlx::PgPool;
 use tokio::time::{Instant, timeout_at};
 
+#[cfg(feature = "testkit")]
+pub(crate) mod observation;
+
 const MAX_PROBES: usize = 16;
 const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
@@ -35,7 +38,66 @@ pub struct ReadinessTarget {
     pub attempt: u32,
 }
 
+#[cfg(feature = "testkit")]
+use canterlot_proto::go_native_input_reconcile::CAPABILITY_GO_NATIVE_INPUT_RECONCILE_V1 as PROOF;
+
+#[cfg(feature = "testkit")]
+pub(super) struct ProofControl {
+    cj: String,
+    cursors: Vec<canterlot_proto::worker::v1::JournalCursor>,
+    offered: Vec<String>,
+    accepted: Vec<String>,
+}
+
+impl Registry {
+    pub(crate) fn proof_negotiated(&self, scope: NativeCommandScope) -> bool {
+        self.entries
+            .lock()
+            .expect("session registry lock")
+            .get(&scope.machine)
+            .is_some_and(|entry| entry.key == scope.incarnation && proof_supported(entry))
+    }
+
+    #[cfg(feature = "testkit")]
+    pub(crate) fn remember_proof_control(&self, lease: &ControlLease, hello: &Hello) {
+        self.with_current_control(lease, |entry| {
+            if entry.capabilities.iter().any(|s| s == PROOF) {
+                entry.proof_control = Some(ProofControl {
+                    cj: hello.cj_journal_id.clone(),
+                    cursors: hello.cursors.clone(),
+                    offered: hello.optional_capabilities.clone(),
+                    accepted: entry.capabilities.clone(),
+                });
+            }
+        });
+    }
+}
+
+fn proof_supported(_entry: &SessionEntry) -> bool {
+    #[cfg(feature = "testkit")]
+    {
+        _entry.proof_control.as_ref().is_some_and(|control| {
+            control.accepted == _entry.capabilities
+                && [
+                    CAPABILITY_GO_NATIVE_EXECUTION_V1,
+                    CAPABILITY_GO_NATIVE_INPUT_READY_V1,
+                    PROOF,
+                ]
+                .iter()
+                .all(|&cap| {
+                    control.offered.iter().any(|s| s == cap)
+                        && control.accepted.iter().any(|s| s == cap)
+                })
+        })
+    }
+    #[cfg(not(feature = "testkit"))]
+    false
+}
+
 pub(super) struct ProbeSlot {
+    #[cfg(feature = "testkit")]
+    release: ReleaseGates,
+    proof_ready: Option<GoNativeInputReadinessReply>,
     target: ReadinessTarget,
     wire: GoNativeInputProbe,
     data_key: Uuid,
@@ -47,12 +109,14 @@ pub(super) struct ProbeSlot {
 
 enum Phase {
     Pending {
-        reply: oneshot::Sender<Result<Uuid, ProbeEnded>>,
+        reply: oneshot::Sender<Result<(Uuid, bool), ProbeEnded>>,
         sent: bool,
     },
     Ready(Uuid),
     Queued(Uuid),
     Attempted(Uuid),
+    #[cfg(feature = "testkit")]
+    Observing(observation::Waiter),
 }
 
 #[doc(hidden)]
@@ -113,7 +177,7 @@ impl ProbeGuard {
 #[doc(hidden)]
 pub struct PendingReadinessProbe {
     guard: ProbeGuard,
-    reply: oneshot::Receiver<Result<Uuid, ProbeEnded>>,
+    reply: oneshot::Receiver<Result<(Uuid, bool), ProbeEnded>>,
     deadline: Instant,
 }
 
@@ -123,13 +187,14 @@ impl PendingReadinessProbe {
     }
 
     pub async fn wait(self) -> Result<ReadyReadinessTicket, ProbeEnded> {
-        let offer = timeout_at(self.deadline, self.reply)
+        let (offer, proof) = timeout_at(self.deadline, self.reply)
             .await
             .map_err(|_| ProbeEnded::Deadline)?
             .map_err(|_| ProbeEnded::Invalidated)??;
         let ticket = ReadyReadinessTicket {
             guard: self.guard,
             offer,
+            proof,
         };
         if !ticket.is_current() {
             return Err(ProbeEnded::Invalidated);
@@ -466,6 +531,7 @@ impl PersistedInputGrant {
 /// Идентичность ответа остаётся отзывной, даже когда ожидающий её уже получил.
 #[doc(hidden)]
 pub struct ReadyReadinessTicket {
+    proof: bool,
     guard: ProbeGuard,
     offer: Uuid,
 }
@@ -587,6 +653,7 @@ impl ReadyReadinessTicket {
         }
         Some(GrantProbe {
             issuance_id: self.offer,
+            proof: self.proof,
             request_id: self.guard.request.parse().ok()?,
         })
     }
@@ -629,6 +696,8 @@ impl ReadyReadinessTicket {
             return false;
         };
         slot.target == target
+            && slot.proof_ready.is_some() == self.proof
+            && (!self.proof || proof_supported(entry))
             && valid_probe(&slot.wire)
             && slot.wire.request_id == self.guard.request
             && slot.wire.request_id != self.offer.to_string()
@@ -708,6 +777,8 @@ impl ReadyReadinessTicket {
         let slot = entry.readiness.get(&target.execution).ok_or(StaleScope)?;
         if slot.target != target
             || Some(&slot.wire) != delivery.correlation.as_ref()
+            || slot.proof_ready.is_some() != self.proof
+            || (self.proof && !proof_supported(entry))
             || slot.persisted.as_ref() != Some(binding)
             || !matches!(slot.phase, Phase::Ready(id) if id == self.offer)
             || slot.original.as_ref() != Some(&bytes)
@@ -996,6 +1067,9 @@ impl Registry {
         let previous = entry.readiness.insert(
             target.execution,
             ProbeSlot {
+                #[cfg(feature = "testkit")]
+                release,
+                proof_ready: None,
                 target,
                 wire: wire.clone(),
                 data_key,
@@ -1086,6 +1160,48 @@ impl Registry {
         .unwrap_or(false)
     }
 
+    // После снятия кадра с очереди версию и операцию берём только из живого
+    // билета. База и сам конверт не могут восстановить это право.
+    pub(crate) fn queued_grant(
+        &self,
+        scope: NativeCommandScope,
+        delivery: &GoNativeInputDelivery,
+    ) -> Option<(NativeInputGrantBinding, GrantProbe)> {
+        let wire = delivery.correlation.as_ref()?;
+        let mut entries = self.entries.lock().expect("session registry lock");
+        let entry = entries.get_mut(&scope.machine)?;
+        if !self.readiness_current(entry, scope) {
+            return None;
+        }
+        let slot = entry
+            .readiness
+            .get(&wire.execution_id.parse::<Uuid>().ok()?)?;
+        let Phase::Queued(issuance_id) = slot.phase else {
+            return None;
+        };
+        let binding = slot.persisted.as_ref()?;
+        let proof = slot.proof_ready.is_some();
+        if slot.target.scope != scope
+            || binding.scope != scope
+            || slot.wire != *wire
+            || delivery.offer_id != issuance_id.to_string()
+            || delivery.command.as_ref()?.encode_to_vec() != binding.command_bytes
+            || slot.deadline <= Instant::now()
+            || (proof && !proof_supported(entry))
+            || entry.data.as_ref()?.0 != slot.data_key
+        {
+            return None;
+        }
+        Some((
+            binding.clone(),
+            GrantProbe {
+                issuance_id,
+                request_id: wire.request_id.parse().ok()?,
+                proof,
+            },
+        ))
+    }
+
     pub(crate) fn attempt_delivery(
         &self,
         lease: &ControlLease,
@@ -1115,6 +1231,7 @@ impl Registry {
             .expect("validated command")
             .encode_to_vec();
         self.with_readiness_slot(lease, credential, wire, |entry, execution| {
+            let supported = proof_supported(entry);
             let slot = entry.readiness.get_mut(&execution).expect("current slot");
             let Phase::Queued(offer) = slot.phase else {
                 return false;
@@ -1122,6 +1239,7 @@ impl Registry {
             if offer.to_string() != delivery.offer_id
                 || slot.original.as_ref() != Some(&bytes)
                 || slot.persisted.is_some() != paid.is_some()
+                || (slot.proof_ready.is_some() && !supported)
                 || slot.deadline <= Instant::now()
                 || paid.is_some_and(|deadline| deadline <= Instant::now())
             {
@@ -1172,6 +1290,7 @@ impl Registry {
                     && command.execution_generation == target.generation
                     && command.dispatch_attempt == target.attempt
                     && persisted.command_bytes == command_bytes
+                    && (slot.proof_ready.is_none() || proof_supported(entry))
                     && matches!(slot.phase, Phase::Attempted(id) if id == offer)
             })
             .unwrap_or(false);
@@ -1196,7 +1315,13 @@ impl Registry {
                 // О передаче предыдущих попыток он ничего не говорит.
                 let wire = reply.correlation.as_ref().expect("validated correlation");
                 self.with_readiness_slot(lease, credential, wire, |entry, execution| {
-                    if matches!(entry.readiness[&execution].phase, Phase::Attempted(id) if id.to_string() == reply.offer_id) {
+                    let refused = match &entry.readiness[&execution].phase {
+                        Phase::Attempted(id) => id.to_string() == reply.offer_id,
+                        #[cfg(feature = "testkit")]
+                        Phase::Observing(waiter) => waiter.offer() == reply.offer_id,
+                        _ => false,
+                    };
+                    if refused {
                         entry.readiness.remove(&execution);
                     }
                 });
@@ -1218,11 +1343,16 @@ impl Registry {
                 .readiness
                 .remove(&execution)
                 .expect("current readiness slot");
+            let proof = status.is_ok()
+                && slot.persisted.is_some()
+                && reply.go_native_input_reconcile_v1 == Some(true)
+                && proof_supported(entry);
+            slot.proof_ready = proof.then(|| reply.clone());
             let Phase::Pending { reply, .. } = slot.phase else {
                 unreachable!("pending readiness slot");
             };
             let offer = status.as_ref().ok().copied();
-            if reply.send(status).is_ok()
+            if reply.send(status.map(|id| (id, proof))).is_ok()
                 && let Some(offer) = offer
             {
                 slot.phase = Phase::Ready(offer);
