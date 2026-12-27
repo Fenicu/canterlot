@@ -217,7 +217,7 @@ async fn g2_592_existing_reservation_after_partial_write_is_not_exclusive() {
 #[tokio::test]
 async fn g2_592_reserved_input_still_defers_to_pending_manual_controls() {
     for kind in ["cancel", "withdraw", "stop"] {
-        let (mut f, offer) = issued().await;
+        let (f, offer) = issued().await;
         let mut control = input_control_test_commands(f.actor.id, kind == "cancel").1;
         match &mut control.kind {
             _ if kind == "stop" => {
