@@ -23,7 +23,7 @@ enum Change {
 
 // Подмена часов видна только соединениям стенда в клоне теста. После захвата
 // назначения можно задержать возврат уже снятого времени. Следующее чтение
-// получает новое время. Билет и таймауты Control идут своим обычным ходом.
+// получает новое время. Часы фонового пересчёта, билета и Control не меняем.
 async fn clock_pool(pool: &PgPool, slots: u32) -> PgPool {
     PgPoolOptions::new()
         .max_connections(slots)
@@ -53,7 +53,10 @@ async fn fixture(pool: &PgPool) -> GrantNative {
          language plpgsql volatile as $$
          declare sampled timestamptz; delayed_sample boolean;
          begin
-           if current_query() <> 'select clock_timestamp()' then
+           if current_query() <> 'select clock_timestamp()' or not exists (
+               select 1 from pg_locks where pid=pg_backend_pid() and granted
+               and relation='quota_turn_assignments'::regclass and mode='RowShareLock'
+           ) then
              return pg_catalog.clock_timestamp();
            end if;
            if exists(select 1 from grant_fixture.sample where waiter=pg_backend_pid()) then
@@ -61,10 +64,7 @@ async fn fixture(pool: &PgPool) -> GrantNative {
            end if;
            select coalesce(at_time,pg_catalog.clock_timestamp()), delayed
              into sampled, delayed_sample from grant_fixture.sample;
-           if delayed_sample and exists (
-               select 1 from pg_locks where pid=pg_backend_pid() and granted
-               and relation='quota_turn_assignments'::regclass and mode='RowShareLock'
-           ) then
+           if delayed_sample then
              perform 1 from grant_fixture.sample for update;
            end if;
            return sampled;
@@ -328,6 +328,20 @@ async fn race(pool: PgPool, stage: Stage, change: Change) {
         .await
         .unwrap();
     }
+    // Пересчёт после постановки ввода пишет derived_changed в две области.
+    // Завершаем его до снимка и захвата счётчика, иначе он может опередить A.
+    canterlot_hub::activity::refresh_live(
+        &pool,
+        n.conversation,
+        &canterlot_hub::activity::Thresholds::from(
+            &canterlot_hub::config::ActivityConfig::default(),
+        ),
+        canterlot_hub::config::MachinesConfig::default().metrics_stale_after,
+        true,
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
     let before = state(&n).await;
     let isolated = clock_pool(&pool, 1).await;
     let pid = locks::pid(&mut isolated.acquire().await.unwrap()).await;
@@ -413,6 +427,18 @@ async fn race(pool: PgPool, stage: Stage, change: Change) {
         }
     };
     let after = state(&n).await;
+    let published: (i64, i64) = sqlx::query_as(
+        "select count(*) filter (where kind='queue_state_changed'
+                    and payload #>> '{run_slot,dispatching,input_id}'=$2),
+                count(*) filter (where kind='input_state_changed'
+                    and payload->>'input_id'=$2 and payload->>'state'='dispatched')
+           from events where conversation_id=$1",
+    )
+    .bind(n.conversation)
+    .bind(draft.input.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     assert_eq!(workload(&n.g.f).await.active_paid, 1);
     assert_eq!(grant_counts(&n).await.assignments, 1);
     shutdown(n).await;
@@ -422,6 +448,9 @@ async fn race(pool: PgPool, stage: Stage, change: Change) {
     );
     if stage == Stage::Probe || (stage == Stage::Issue && !fresh) {
         assert_eq!(after, before);
+        assert_eq!(published, (0, 0));
+    } else {
+        assert_eq!(published, (1, 1));
     }
     if matches!(stage, Stage::Enqueue | Stage::Dequeue) {
         assert_eq!(wrappers, usize::from(fresh));
