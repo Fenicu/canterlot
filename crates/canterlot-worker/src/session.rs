@@ -3249,12 +3249,14 @@ impl Worker {
         let (tx, rx) = mpsc::channel(capacity);
         // Актор отдаёт ответ без ожидания. Heartbeat и отчёты не должны
         // занимать его место в очереди того же соединения.
+        // MAX_PROBES на хабе допускает 16 одновременных проб разных исполнений машины.
+        const READINESS_REPLY_CAPACITY: usize = 16;
         let (readiness_tx, readiness_rx) = if hello
             .optional_capabilities
             .iter()
             .any(|cap| cap == CAPABILITY_GO_NATIVE_INPUT_READY_V1)
         {
-            let (send, receive) = mpsc::channel(1);
+            let (send, receive) = mpsc::channel(READINESS_REPLY_CAPACITY);
             (Some(send), Some(receive))
         } else {
             (None, None)
