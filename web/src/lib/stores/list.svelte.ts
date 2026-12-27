@@ -9,7 +9,7 @@ import type {
 import type { ConnectionManager } from "#lib/sync/connection.js";
 import type { HubEvent } from "#lib/sync/wire.js";
 import type { BookmarkChange } from "#lib/bookmarks/model.js";
-import { accountOf, limitKey, type LimitWindow, type ProviderLimits, type ProviderStatus, type WindowForecast } from "./limits";
+import { accountOf, limitKey, limitPairs, type LimitWindow, type ProviderLimits, type ProviderStatus, type WindowForecast } from "./limits";
 import { PlanModel, type PlanTask } from "./plan.svelte";
 
 /**
@@ -321,8 +321,7 @@ export class ListStore {
       rows = null;
     }
     if (epoch !== this.#limitsEpoch || version !== this.#limitKeyVersion(key)) return;
-    const row = rows?.find((item) => item.provider === provider && accountOf(item) === account
-      && (!item.subscription || item.subscription.account === account));
+    const row = limitPairs(rows ?? []).find((item) => item.provider === provider && accountOf(item) === account);
     if (!row && (rows === null || rows.length > 0)) {
       // Ошибка или чужая пара не подтверждает прежние показания.
       this.#markLimitReload(key, "failed");
@@ -405,7 +404,7 @@ export class ListStore {
     for (const id of vanished) this.#markDeleted(id);
     this.groups = data.groups ?? [];
     this.counts = data.counts ?? this.counts;
-    this.limits = data.limits ?? [];
+    this.limits = limitPairs(data.limits ?? []);
     this.#limitsEpoch += 1;
     this.#limitReloadQueue.clear();
     this.#authoritativeLimitKeys = new SvelteSet(this.limits.flatMap((row) => row.subscription ? [limitKey(row.provider, row.account)] : []));

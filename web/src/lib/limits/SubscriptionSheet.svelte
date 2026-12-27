@@ -2,6 +2,7 @@
   import { onDestroy } from 'svelte';
   import { resolve } from '$app/paths';
   import Sheet from '#lib/ui/Sheet.svelte';
+  import { goRemaining } from './goSubscription.js';
   import GoSubscriptionInfo from './GoSubscriptionInfo.svelte';
   import Gauge from '#lib/ui/Gauge.svelte';
   import IconButton from '#lib/ui/IconButton.svelte';
@@ -30,9 +31,13 @@
   } = $props();
 
   const only = $derived(single ? pairs[0] : undefined);
+  const subtitle = $derived(only?.subscription
+    ? only.subscription.harnesses.join(' · ')
+    : (only ? only.updated : updated) || 'данных пока нет');
   const refresher = new LimitsRefresh();
-  // Новое показание приходит событием хаба: оно и закрывает ожидание.
-  $effect(() => refresher.observe(updatedAt));
+  // Неудавшийся опрос тоже завершает ожидание, но не меняет время последнего замера.
+  const refreshAt = $derived(Math.max(updatedAt, only?.subscription?.failureAt ?? 0));
+  $effect(() => refresher.observe(refreshAt));
   onDestroy(() => refresher.dispose());
 
   function value(window: WindowView): string {
@@ -41,9 +46,9 @@
   }
 </script>
 
-<Sheet open title={only?.name ?? 'Лимиты'} subtitle={(only ? only.updated : updated) || 'данных пока нет'} routeKey="limits" {onclose}>
+<Sheet open title={only?.name ?? 'Лимиты'} {subtitle} routeKey="limits" {onclose}>
   {#snippet actions()}
-    <span class="refresh" class:pending={refresher.pending}><IconButton icon="retry" label={refresher.pending ? 'Обновляю лимиты' : 'Обновить лимиты'} inert={refresher.pending} onclick={() => refresher.run(updatedAt)} /></span>
+    <span class="refresh" class:pending={refresher.pending}><IconButton icon="retry" label={refresher.pending ? 'Обновляю лимиты' : 'Обновить лимиты'} inert={refresher.pending} onclick={() => refresher.run(refreshAt)} /></span>
   {/snippet}
   <p class="refresh-note" role="status">{refresher.note}</p>
   {#if warnings.length}
@@ -73,7 +78,7 @@
           {/if}
           {#if pair.reserve}<span class="mark reserve">резерв недели</span>{/if}
           {#if pair.estimated}<span class="mark">оценка</span>{/if}
-          {#if pair.stale}<span class="mark">устарело</span>{/if}
+          {#if pair.stale}<span class="mark">{pair.subscription ? 'Данные устарели' : 'устарело'}</span>{/if}
         </div>
       {/if}
       {#if pair.status}
@@ -89,7 +94,7 @@
           {/each}
         </div>
       {/if}
-      {#if pair.subscription}<div class="block"><GoSubscriptionInfo details={pair.subscription} /></div>
+      {#if pair.subscription}<div class="block"><GoSubscriptionInfo details={pair.subscription} showHarnesses={!single} /></div>
       {:else if pair.reloadMessage}<p class="block line" data-tone="warning">{pair.reloadMessage}</p>{/if}
       {#if pair.poll}
         <div class="block poll" data-poll>
@@ -104,7 +109,7 @@
       {/if}
       {#each pair.windows as window (window.id)}
         <div class="block" data-window={window.id} data-state={window.state} data-tone={window.tone}>
-          <div class="row"><span>{window.label}{#if window.meter.limited}<span class="limited" data-window-status="rate_limited">&#32;· ограничено</span>{/if}</span><b>{value(window)}{pair.subscription && window.state === 'stale' ? ' · устарело' : ''}</b></div>
+          <div class="row"><span>{window.label}{#if window.meter.limited}<span class="limited" data-window-status="rate_limited">&#32;· ограничено</span>{/if}</span><b>{pair.subscription ? goRemaining(window.meter, pair.subscription) : value(window)}{pair.subscription && !pair.stale && window.state === 'stale' ? ' · устарело' : ''}</b></div>
           {#if window.state === 'live' || window.state === 'stale'}
             <span class="gauge"><Gauge value={window.meter.fill} tone={window.tone} quiet dim={window.state === 'stale'} label="{pair.name}, {window.label}" /></span>
           {/if}
@@ -142,15 +147,16 @@
   .warning { padding: var(--s4) var(--s5); border-radius: var(--radius-card); background: var(--surface); color: var(--warning); overflow-wrap: anywhere; }
   .warning[data-tone='danger'] { color: var(--danger); }
   .warning p { margin: var(--s0); }
-  .warning a { color: inherit; }
+  .warning a { display: inline-flex; align-items: center; min-height: var(--target); color: inherit; }
   .warning .detail { color: var(--secondary); font-size: var(--fs-sm); margin-top: var(--s2); }
   .pair + .pair { margin-top: var(--s10); }
+  :global(dialog):has(.pair) :global(h2), h3 { overflow-wrap: anywhere; }
   .head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s4); padding-bottom: var(--s4); }
   h3 { margin: var(--s0); font-size: var(--fs-body); font-weight: var(--weight-semibold); }
   .mark { color: var(--muted); font-size: var(--fs-sm); }
   .reserve { color: var(--warning); }
   .status { display: flex; flex-direction: column; align-items: flex-start; gap: var(--s1); padding-bottom: var(--s4); color: var(--secondary); font-size: var(--fs-sm); overflow-wrap: anywhere; }
-  .status a { color: var(--accent-link); }
+  .status a { display: inline-flex; align-items: center; min-height: var(--target); color: var(--accent-link); }
   .status[data-status-tone='warning'] > a:first-child { color: var(--warning); }
   .status[data-status-tone='danger'] > a:first-child { color: var(--danger); }
   .block { margin: var(--s0); padding: var(--s5) var(--s0); border-top: var(--hairline) solid var(--line); }

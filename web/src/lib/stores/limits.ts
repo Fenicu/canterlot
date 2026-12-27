@@ -152,6 +152,17 @@ export interface ProviderLimits {
   pairReload?: "pending" | "failed";
 }
 
+/** При пересечении со старой строкой берём замер этой же пары целиком, без подстановки окон. */
+export function limitPairs(rows: ProviderLimits[]): ProviderLimits[] {
+  const pairs = new Map<string, ProviderLimits>();
+  for (const row of rows) {
+    if (row.subscription && row.subscription.account !== accountOf(row)) continue;
+    const key = limitKey(row.provider, row.account);
+    if (!pairs.has(key) || row.subscription) pairs.set(key, row);
+  }
+  return [...pairs.values()];
+}
+
 /** Сброс лимитов, подаренный провайдером: заголовок и срок, когда он сгорит. */
 export interface ResetCredit {
   title: string | null;

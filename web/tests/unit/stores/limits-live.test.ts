@@ -375,6 +375,16 @@ describe("subscription invalidation", () => {
     return { ...limits, subscription };
   }
 
+  it("prefers named readings over same-pair legacy rows on snapshot and refresh, keeping owner separate", async () => {
+    const reload = vi.fn().mockResolvedValue([row("secondary"), named("secondary", 45)]);
+    const list = store([row("main"), named("main", 80), named("secondary", 61), row("secondary"), row("owner")], reload);
+    const readings = () => list.limits.map(item => [item.account, item.subscription?.weekly?.remaining_percent]);
+    expect(readings()).toEqual([["main", 80], ["secondary", 61], ["owner", undefined]]);
+    list.applier.applyEvents([invalidated("opencode", "secondary", "2")]);
+    await flushMicrotasks();
+    expect(readings()).toEqual([["main", 80], ["secondary", 45], ["owner", undefined]]);
+  });
+
   it("ignores numeric events for a subscription without a direct compatibility view", () => {
     const list = store([named("go-pi", 80), row("owner", { direct: undefined })]);
     list.applier.applyEvents([

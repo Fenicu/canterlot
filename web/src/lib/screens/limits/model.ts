@@ -4,6 +4,7 @@ import { resetPhrase } from '#lib/format/countdown.js';
 import type { components } from '#lib/api/generated/openapi.js';
 import { accountLabel, accountRank, dayClock, limitKey, multiAccountProviders, remainingPct, remainingText, shortWeekday, type ForecastView, type LimitThresholds, type MeterTone, type MeterView, type ProviderLimits } from '#lib/stores/limits.js';
 import { limitStrip, providerRank } from '#lib/screens/sessions/limitsText.js';
+import { goRemaining } from '#lib/limits/goSubscription.js';
 import { goMissingMachines, type MachineCatalogSource } from '#lib/limits/warnings.js';
 type Series = components['schemas']['ProviderSeries'];
 type Usage = components['schemas']['UsageDay'];
@@ -91,7 +92,8 @@ export function currentBlocks(
       .filter((entry): entry is [WindowKey, MeterView] => entry[1] !== null && (Boolean(row.subscription) || entry[1].known))
       .map(([key, meter]) => ({
         key, label: (row.subscription ? GO_WINDOW_LABEL : WINDOW_LABEL)[key], fill: meter.fill,
-        value: !meter.known || (meter.stale && !row.subscription) ? meter.text : `осталось ${meter.text}`,
+        value: row.subscription ? goRemaining(meter, row.subscription)
+          : !meter.known || meter.stale ? meter.text : `осталось ${meter.text}`,
         tone: meter.tone, stale: meter.stale, pct: meter.text,
         reset: row.subscription ? meter.resetLong : resetPhrase(meter.reset),
         resetShort: row.subscription ? meter.resetLong : meter.resetShort, resetAt: meter.resetAt,
