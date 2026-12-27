@@ -600,6 +600,7 @@ async fn owner_input_http_opencode_free_two_turns_without_paid_poll() {
     free_turns(testkit::db().await, "opencode").await;
 }
 
+#[cfg(feature = "fault-injection")]
 impl Chat {
     async fn exhaust(&self, harness: &str, model: &str) {
         let f = &self.native.worker.f;
@@ -619,6 +620,7 @@ impl Chat {
     }
 }
 
+#[cfg(feature = "fault-injection")]
 #[tokio::test]
 async fn owner_input_http_free_rechecks_provider_exhaustion_at_dequeue() {
     use canterlot_hub::fault_injection::Point;
