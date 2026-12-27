@@ -150,7 +150,7 @@ fn pending_settings_empty(settings: &serde_json::Value) -> bool {
     settings.as_object().is_some_and(|map| map.is_empty())
 }
 
-async fn load_start_launch_in_tx(
+pub(super) async fn load_start_launch_in_tx(
     conn: &mut PgConnection,
     owner: Uuid,
     machine: Uuid,
@@ -179,7 +179,7 @@ async fn load_start_launch_in_tx(
     Ok(Some((operation_id, command)))
 }
 
-fn start_binding(command: &Command) -> Option<GoNativeExecutionBinding> {
+pub(super) fn start_binding(command: &Command) -> Option<GoNativeExecutionBinding> {
     if !valid_command(command) {
         return None;
     }
@@ -1529,7 +1529,7 @@ fn validate_native_input_command(
         && command_content_matches(command, &base.input_content.0)
 }
 
-async fn valid_native_journal_in_tx(
+pub(super) async fn valid_native_journal_in_tx(
     conn: &mut PgConnection,
     machine_id: Uuid,
     journal_id: Uuid,
@@ -1752,7 +1752,7 @@ async fn cj_rejected_in_tx(conn: &mut PgConnection, command_id: Uuid) -> Result<
     .await
 }
 
-async fn record_input_fact_in_tx(
+pub(super) async fn record_input_fact_in_tx(
     conn: &mut PgConnection,
     command_id: Uuid,
     fact: &str,
@@ -2713,7 +2713,7 @@ pub(crate) async fn apply_native_input_sj_in_tx(
     }
 }
 
-fn turn_error(error: quota_turns::TurnAssignmentError) -> crate::ingest::IngestError {
+pub(super) fn turn_error(error: quota_turns::TurnAssignmentError) -> crate::ingest::IngestError {
     match error {
         quota_turns::TurnAssignmentError::Db(error) => crate::ingest::IngestError::from(error),
         _ => crate::ingest::IngestError::InvalidRecord,

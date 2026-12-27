@@ -496,9 +496,12 @@ async fn compact(
     IdempotencyKey(key): IdempotencyKey,
     Correlation(c): Correlation,
 ) -> Result<Json<crate::delivery::control::CompactOutcome>, ApiError> {
-    let result = crate::delivery::control::request_compaction(&s.pool, o.owner_id, id, &key, c)
-        .await
-        .map_err(ApiError::from);
+    let result = if s.release.go_native_execution() {
+        crate::go_native_approval::compact::request(&s, o.owner_id, id, &key, c).await
+    } else {
+        crate::delivery::control::request_compaction(&s.pool, o.owner_id, id, &key, c).await
+    }
+    .map_err(ApiError::from);
     Ok(Json(deleted_or(&s, o.owner_id, id, result).await?))
 }
 

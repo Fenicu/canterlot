@@ -1504,6 +1504,27 @@ impl WorkerControl for HubGrpc {
                             }
                             continue;
                         }
+                        if let Some(control_down::Msg::Command(compact)) = &command.msg
+                            && matches!(&compact.kind, Some(command::Kind::GoNativeCompact(_)))
+                        {
+                            if let crate::session::CommandFrameKind::NativeCompact(handoff) = _kind {
+                                let scope = handoff.scope();
+                                if state.go_native_execution
+                                    && scope.owner == owner_id && scope.machine == machine_id
+                                    && scope.connection == connection_id && scope.incarnation == lease.key
+                                    && scope.restore == state.installation.restore_generation
+                                    && crate::go_native_approval::compact::authorize_dequeue(
+                                        &state.pool, &state.registry, *handoff, compact, &state.limits,
+                                    ).await
+                                    && !state.shutdown.is_cancelled() && lease.is_current()
+                                {
+                                    #[cfg(feature = "fault-injection")]
+                                    state.faults.command(compact.clone(), connection_id);
+                                    yield checked(command)?;
+                                }
+                            }
+                            continue;
+                        }
                         // Только единственный читатель приватной очереди может выдать
                         // сверку. Предыдущее решение о доставке к этому моменту завершено.
                         if let Some(control_down::Msg::GoNativeInputReconcileRequest(_request)) = &command.msg {
@@ -1575,6 +1596,7 @@ impl WorkerControl for HubGrpc {
                                 #[cfg(feature = "testkit")]
                                 crate::session::CommandFrameKind::GrantObservation => false,
                                 crate::session::CommandFrameKind::NativeStart(_)
+                                | crate::session::CommandFrameKind::NativeCompact(_)
                                 | crate::session::CommandFrameKind::Ordinary => false,
                             };
                             if delivered {

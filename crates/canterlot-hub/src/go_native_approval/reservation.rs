@@ -556,6 +556,10 @@ pub async fn reserve_in_tx(
         }));
     }
 
+    if op.kind == "go_native_input" && super::compact::in_flight(tx, execution, None).await? {
+        return Ok(None);
+    }
+
     let start = op.kind == "go_native_start";
     if let Some(Kind::GoNativeStart(body)) = command.kind.as_ref() {
         let Some(body) = &body.start else {

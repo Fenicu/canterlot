@@ -35,6 +35,7 @@ use crate::{
     events::{self, NewEvent, Scope},
     executions::{self, ExecutionError},
     go_native_approval::{
+        compact::settlement as native_compact,
         journal::{self as native_journal, Receipt as NativeReceipt, applied_history},
         lifecycle::terminal::{self as native_terminal, Retirement},
     },
@@ -724,7 +725,31 @@ impl Ingest {
                 let _ = tx.rollback().await;
                 return Err(error);
             }
-            let ignored = if let Some(command_id) =
+            let ignored = if let Body::CompactionStatus(fact) = body
+                && let Some(id) = native_compact::command_id(body)
+                && let Some(authority) = native_compact::authority(&mut tx, machine_id, id).await?
+            {
+                crate::go_native_approval::lifecycle::prelock_native_input_authority_in_tx(
+                    &mut tx,
+                    &authority,
+                    chrono::Utc::now(),
+                )
+                .await?;
+                native_compact::apply(
+                    &mut tx,
+                    machine_id,
+                    native_compact::Origin::Control,
+                    native_journal::Position {
+                        journal: journal_id,
+                        seq,
+                        intents,
+                    },
+                    fact,
+                    correlation_id,
+                )
+                .await?
+                .ignored
+            } else if let Some(command_id) =
                 crate::go_native_approval::lifecycle::native_input_control_command_id(body)
                 && command_kind_in_tx(&mut tx, command_id).await?.as_deref()
                     == Some("go_native_input")
@@ -1084,15 +1109,9 @@ impl Ingest {
                 let mut observed_named: BTreeMap<Uuid, bool> = BTreeMap::new();
                 for (record, _) in &pending {
                     let body = record.body.as_ref().and_then(|b| b.body.as_ref());
-                    if let Some(command_id) = body.and_then(|body| {
-                        crate::go_native_approval::lifecycle::native_input_sj_command_id(body)
-                    }) && let Some(authority) =
-                        crate::go_native_approval::lifecycle::native_input_authority_in_tx(
-                            &mut *conn,
-                            machine_id,
-                            command_id,
-                        )
-                        .await?
+                    if let Some(body) = body
+                        && let Some((command_id, authority)) =
+                            native_sj_turn_authority(conn, machine_id, body).await?
                     {
                         let key = (authority.subscription.clone(), authority.account.clone());
                         providers.insert(key.clone());
@@ -1328,36 +1347,24 @@ impl Ingest {
                 // замками: сверяем после замков и повторяем транзакцию целиком.
                 native_turns.clear();
                 for (record, _) in &pending {
-                    let command_id = record
-                        .body
-                        .as_ref()
-                        .and_then(|b| b.body.as_ref())
-                        .and_then(|body| {
-                            crate::go_native_approval::lifecycle::native_input_sj_command_id(body)
-                        });
-                    let Some(command_id) = command_id else {
+                    let Some(body) = record.body.as_ref().and_then(|b| b.body.as_ref()) else {
                         continue;
                     };
-                    let authority =
-                        crate::go_native_approval::lifecycle::native_input_authority_in_tx(
-                            &mut *conn,
-                            machine_id,
-                            command_id,
-                        )
-                        .await?;
-                    match (pre_native.contains(&command_id), authority) {
-                        (true, Some(authority)) => {
-                            let key = (authority.subscription.clone(), authority.account.clone());
-                            if !turn_pairs.contains(&key)
-                                || (authority.billing == "paid" && !paid_turn_pairs.contains(&key))
-                            {
-                                return Err(IngestError::Busy);
-                            }
-                            native_turns.insert(command_id, authority);
+                    if let Some((command_id, authority)) =
+                        native_sj_turn_authority(conn, machine_id, body).await?
+                    {
+                        let key = (authority.subscription.clone(), authority.account.clone());
+                        if !pre_native.contains(&command_id)
+                            || !turn_pairs.contains(&key)
+                            || (authority.billing == "paid" && !paid_turn_pairs.contains(&key))
+                        {
+                            return Err(IngestError::Busy);
                         }
-                        (true, None) | (false, Some(_)) => return Err(IngestError::Busy),
-                        (false, None) => {}
+                        native_turns.insert(command_id, authority);
                     }
+                }
+                if native_turns.len() != pre_native.len() {
+                    return Err(IngestError::Busy);
                 }
                 prelocked_turns.clear();
                 for (record, _) in &pending {
@@ -1579,6 +1586,23 @@ impl Ingest {
                 let body = bounded_metadata(body);
                 let body = body.as_ref();
                 let correlation_id = Uuid::now_v7();
+                if let Body::CompactionStatus(fact) = body
+                    && let Some(command_id) = native_compact::command_id(body)
+                    && native_turns.contains_key(&command_id)
+                {
+                    let execution = execution_id.ok_or(IngestError::InvalidRecord)?;
+                    let applied = native_compact::apply(
+                        conn,
+                        machine_id,
+                        native_compact::Origin::Supervisor(execution),
+                        native_journal::Position { journal: journal_id, seq, intents: &intents },
+                        fact,
+                        correlation_id,
+                    )
+                    .await?;
+                    record_poll_demand = applied.poll;
+                    return Ok((applied.ignored, None, false));
+                }
                 if let Some(command_id) =
                     crate::go_native_approval::lifecycle::native_input_sj_command_id(body)
                     && command_kind_in_tx(&mut *conn, command_id)
@@ -2590,6 +2614,31 @@ async fn receipt(
         .await?;
     }
     Ok(())
+}
+
+async fn native_sj_turn_authority(
+    conn: &mut PgConnection,
+    machine: Uuid,
+    body: &Body,
+) -> Result<
+    Option<(
+        Uuid,
+        crate::go_native_approval::lifecycle::NativeInputAuthority,
+    )>,
+    sqlx::Error,
+> {
+    use crate::go_native_approval::lifecycle;
+    if let Some(id) = native_compact::command_id(body) {
+        return Ok(native_compact::authority(conn, machine, id)
+            .await?
+            .map(|authority| (id, authority)));
+    }
+    let Some(id) = lifecycle::native_input_sj_command_id(body) else {
+        return Ok(None);
+    };
+    Ok(lifecycle::native_input_authority_in_tx(conn, machine, id)
+        .await?
+        .map(|authority| (id, authority)))
 }
 
 async fn apply_body(

@@ -101,7 +101,7 @@ pub enum ControlError {
 
 /// Проверка под уже взятой очередью: регистрация защиты берёт ту же очередь,
 /// поэтому отказ не расходится с последующей записью команды.
-async fn refuse_guarded(
+pub(crate) async fn refuse_guarded(
     conn: &mut PgConnection,
     conversation_id: Uuid,
 ) -> Result<(), ControlError> {
@@ -453,6 +453,40 @@ pub async fn request_stop_guarded_in_tx(
     }
 }
 
+pub(crate) const COMPACT_OPERATION: &str = "request_compaction";
+
+pub(crate) fn compact_hash(conversation: Uuid) -> Vec<u8> {
+    idempotency::request_hash(COMPACT_OPERATION, &json!({"conversation_id": conversation}))
+}
+
+pub(crate) async fn check_compact_rewind(
+    conn: &mut PgConnection,
+    conversation: Uuid,
+) -> Result<(), ControlError> {
+    if crate::rewinds::live_fenced(conn, conversation).await? {
+        return Err(ControlError::InvalidRequest {
+            reason: "rewind_retiring",
+        });
+    }
+    // Свежая сессия без истории начала бы ход, не зная разговора.
+    if crate::rewinds::unresolved(conn, conversation).await? {
+        return Err(ControlError::InvalidRequest {
+            reason: "rewind_unseeded",
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn mark_compaction_requested(queue: &mut LockedQueue) {
+    for reason in &mut queue.pause_reasons.0 {
+        if let PauseReason::SessionStuck { compaction }
+        | PauseReason::ContextExhausted { compaction } = reason
+        {
+            *compaction = Some(CompactionProgress::Requested);
+        }
+    }
+}
+
 /// Сжатие тратит токены, поэтому только по действию владельца: между ходами живого
 /// исполнения. В паузах, которые оно лечит, прогресс помечается в причине.
 pub async fn request_compaction(
@@ -464,8 +498,8 @@ pub async fn request_compaction(
 ) -> Result<CompactOutcome, ControlError> {
     idempotency::validate_key(idempotency_key)
         .map_err(|reason| ControlError::InvalidRequest { reason })?;
-    const OPERATION: &str = "request_compaction";
-    let hash = idempotency::request_hash(OPERATION, &json!({"conversation_id": conversation_id}));
+    const OPERATION: &str = COMPACT_OPERATION;
+    let hash = compact_hash(conversation_id);
     let idempotency_key = idempotency_key.to_owned();
     crate::db::in_tx(pool, move |conn| {
         Box::pin(async move {
@@ -494,17 +528,7 @@ pub async fn request_compaction(
                     reason: "named_conversation",
                 });
             }
-            if crate::rewinds::live_fenced(&mut *conn, conversation_id).await? {
-                return Err(ControlError::InvalidRequest {
-                    reason: "rewind_retiring",
-                });
-            }
-            // Свежая сессия без истории начала бы ход, не зная разговора.
-            if crate::rewinds::unresolved(&mut *conn, conversation_id).await? {
-                return Err(ControlError::InvalidRequest {
-                    reason: "rewind_unseeded",
-                });
-            }
+            check_compact_rewind(conn, conversation_id).await?;
             let existing: Option<Uuid> = sqlx::query_scalar(
                 "select id from commands where conversation_id = $1 and kind = 'compact_session'
                  and execution_id = $2 and execution_generation = $3
@@ -519,13 +543,7 @@ pub async fn request_compaction(
                 CompactOutcome::AlreadyRequested { command_id }
             } else {
                 // Только новая команда помечает паузы, существующие на момент запроса.
-                for reason in &mut queue.pause_reasons.0 {
-                    if let PauseReason::SessionStuck { compaction }
-                    | PauseReason::ContextExhausted { compaction } = reason
-                    {
-                        *compaction = Some(CompactionProgress::Requested);
-                    }
-                }
+                mark_compaction_requested(&mut queue);
                 let command_id = Uuid::now_v7();
                 let machine_id: Uuid = sqlx::query_scalar(
                     "insert into commands (id, machine_id, conversation_id, execution_id,
@@ -1146,7 +1164,7 @@ pub async fn continue_queue_in_tx(
     Ok(outcome)
 }
 
-async fn lock_conversation(
+pub(crate) async fn lock_conversation(
     conn: &mut PgConnection,
     owner_id: Uuid,
     conversation_id: Uuid,
@@ -1162,7 +1180,7 @@ async fn lock_conversation(
     .ok_or(ControlError::NotFound)
 }
 
-async fn lookup<T: DeserializeOwned>(
+pub(crate) async fn lookup<T: DeserializeOwned>(
     conn: &mut PgConnection,
     owner_id: Uuid,
     key: &str,
@@ -1178,7 +1196,7 @@ async fn lookup<T: DeserializeOwned>(
     }
 }
 
-async fn record<T: Serialize>(
+pub(crate) async fn record<T: Serialize>(
     conn: &mut PgConnection,
     owner_id: Uuid,
     key: &str,

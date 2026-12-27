@@ -439,3 +439,6 @@ async fn start_producer_rolls_back_on_failed_commit() {
 
 #[path = "start_producer/http.rs"]
 mod http;
+
+#[path = "start_producer/owner_compact.rs"]
+mod owner_compact;

@@ -21,6 +21,7 @@ use crate::session::{EffectiveNativeSource, Registry};
 
 pub(crate) mod authority;
 pub mod choices;
+pub(crate) mod compact;
 mod eligibility;
 pub mod owner;
 pub use eligibility::{

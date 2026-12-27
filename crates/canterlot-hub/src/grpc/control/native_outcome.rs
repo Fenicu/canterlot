@@ -20,8 +20,18 @@ fn addressed(
         && outcome.restore_generation == restore.to_string()
 }
 
+fn receipt_allowed(kind: &str, actor: &str, testkit: bool) -> bool {
+    match kind {
+        "go_native_start" | "go_native_input" => testkit || matches!(actor, "owner" | "delegate"),
+        "go_native_compact" => testkit || actor == "owner",
+        _ => false,
+    }
+}
+
 #[derive(sqlx::FromRow)]
 struct Issued {
+    kind: String,
+    authority_actor: String,
     command_id: Uuid,
     dispatch_attempt: i32,
     owner_id: Uuid,
@@ -72,7 +82,7 @@ pub(super) async fn matches(
     // не берём замки очереди и не ждём БД дольше бюджета Control.
     let lookup = sqlx::query_as::<_, Issued>(
         "select i.command_id,i.dispatch_attempt,r.owner_id,r.machine_id,
-                i.connection_id,i.control_incarnation,i.restore_generation
+                i.connection_id,i.control_incarnation,i.restore_generation,c.kind,r.authority_actor
            from go_native_transfer_intents i
            join go_native_reservations r using(command_id)
            join commands c on c.id=i.command_id and c.dispatch_attempt=i.dispatch_attempt
@@ -81,11 +91,7 @@ pub(super) async fn matches(
           where i.command_id=$1 and r.machine_id=$2 and r.owner_id=$3
             and m.token_sha256=$4 and m.revoked_at is null
             and c.delivery_state='native_reserved' and c.payload->>'native_command' is not null
-            and (c.kind in ('go_native_start','go_native_input')
-                 or ($5 and c.kind='go_native_compact'))
-            and (r.authority_actor='owner'
-                 or (r.authority_actor='delegate' and c.kind in ('go_native_start','go_native_input'))
-                 or $5)
+            and c.kind in ('go_native_start','go_native_input','go_native_compact')
             and r.start_anchor=(c.kind='go_native_start')
             and r.target_command_id is null and r.authority_actor is not null",
     )
@@ -93,7 +99,6 @@ pub(super) async fn matches(
     .bind(machine)
     .bind(owner)
     .bind(credential)
-    .bind(cfg!(feature = "testkit"))
     .fetch_optional(&state.pool);
     let Ok(Ok(Some(issued))) =
         tokio::time::timeout(std::time::Duration::from_millis(800), lookup).await
@@ -109,6 +114,11 @@ pub(super) async fn matches(
         restore,
     };
     issued.matches(scope, lease.key, outcome)
+        && receipt_allowed(
+            &issued.kind,
+            &issued.authority_actor,
+            cfg!(feature = "testkit"),
+        )
         && state
             .registry
             .control_credential_for_incarnation(machine, scope.control, lease.key)
@@ -175,10 +185,26 @@ mod tests {
     }
 
     #[test]
+    fn native_outcome_ordinary_authority_for_owner_and_delegate() {
+        assert!(receipt_allowed("go_native_compact", "owner", false));
+        assert!(!receipt_allowed("go_native_compact", "delegate", false));
+        for kind in ["go_native_start", "go_native_input"] {
+            assert!(receipt_allowed(kind, "delegate", false));
+            assert!(receipt_allowed(kind, "owner", false));
+        }
+        assert!(!receipt_allowed("go_native_steer", "owner", false));
+        assert!(!receipt_allowed("go_native_steer", "delegate", false));
+        assert!(receipt_allowed("go_native_compact", "delegate", true));
+        assert!(!receipt_allowed("go_native_steer", "delegate", true));
+    }
+
+    #[test]
     fn g2_609_native_outcome_matches_only_issued_attempt() {
         let (s, outcome) = sample();
         let incarnation = Uuid::now_v7();
         let issued = Issued {
+            kind: "go_native_start".into(),
+            authority_actor: "owner".into(),
             command_id: outcome.command_id.parse().unwrap(),
             dispatch_attempt: 1,
             owner_id: s.owner,

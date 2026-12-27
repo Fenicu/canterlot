@@ -33,6 +33,7 @@ pub(crate) async fn visible_intents(
             Some(Body::InputWithdrawn(f)) => &f.command_id,
             Some(Body::WithdrawRefused(f)) => &f.command_id,
             Some(Body::RunFinished(f)) => &f.input_command_id,
+            Some(Body::CompactionStatus(f)) => &f.command_id,
             Some(Body::JournalOpened(f)) if record.seq == 1 => {
                 opened = f.execution_id.parse::<Uuid>().ok();
                 continue;
@@ -114,7 +115,7 @@ pub(crate) enum Receipt {
 }
 
 #[derive(sqlx::FromRow)]
-struct Reserved {
+pub(super) struct Reserved {
     conversation_id: Uuid,
     execution_id: Uuid,
     execution_generation: i64,
@@ -128,7 +129,7 @@ struct Reserved {
 }
 
 impl Reserved {
-    fn matches(&self, id: Uuid, machine: Uuid, attempt: i32) -> bool {
+    pub(super) fn matches(&self, id: Uuid, machine: Uuid, attempt: i32) -> bool {
         let Some(command) = STANDARD
             .decode(&self.envelope)
             .ok()

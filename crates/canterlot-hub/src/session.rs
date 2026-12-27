@@ -32,6 +32,7 @@ use uuid::Uuid;
 
 use crate::config::HubTimers;
 
+mod native_compact;
 mod native_queue;
 pub(crate) mod native_readiness;
 mod native_start;
@@ -363,6 +364,7 @@ pub(crate) enum CommandFrameKind {
     #[cfg(feature = "testkit")]
     GrantObservation,
     NativeStart(Box<crate::go_native_approval::start::Handoff>),
+    NativeCompact(Box<crate::go_native_approval::compact::Handoff>),
 }
 
 /// Данные публикации области отчёта: владелец, поколение восстановления,
