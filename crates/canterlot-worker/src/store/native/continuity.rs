@@ -3,7 +3,7 @@ use std::os::unix::fs::MetadataExt;
 
 // Сверка занимает очередь хранилища. Большой журнал, долгий список файлов
 // или необходимость восстановления оставляют исход неизвестным.
-const MAX_BYTES: u64 = 2 * 1024 * 1024;
+pub(super) const MAX_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_RECORDS: u64 = 256;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -32,6 +32,7 @@ impl Directory {
             || log.segment_count() > 16
             || log.bytes_on_disk() > MAX_BYTES
             || !bounded_files(path).unwrap_or(false)
+            || !matches!(canterlot_journal::is_unlocked(path), Ok(false))
         {
             return false;
         }
@@ -113,6 +114,8 @@ impl WorkerStore {
             || !lineage.inbox.intact(&root.join("inbox"), &self.inbox)
             || !lineage.receipts_intact(root, &self.receipts)
             || !lineage.ownership.intact(&root.join("ownership"), ownership)
+            || ownership.acked_seq() != 0
+            || root.join("ownership/snapshot.toml").try_exists()?
         {
             return Ok(false);
         }
@@ -145,19 +148,24 @@ impl WorkerStore {
         {
             return Ok(false);
         }
-        // Одного кэша владения недостаточно. Если последняя запись уже
-        // осталась только в снимке после сжатия, отказываемся от вывода.
-        for record in ownership
-            .read_from(ownership.first_seq(), MAX_BYTES as usize)?
-            .iter()
-            .rev()
-        {
+        // Сжатый снимок не доказывает непрерывность SJ. В полной истории
+        // проверяем и промежуточную смену владельца с возвратом прежнего UUID.
+        let mut attached = None;
+        for record in ownership.read_from(ownership.first_seq(), MAX_BYTES as usize)? {
             let observed =
                 canterlot_proto::worker::ipc::Ownership::decode(record.payload.as_slice())?;
-            if observed.execution_id == command.execution_id {
-                return Ok(&observed == owner);
+            if observed.execution_id != command.execution_id {
+                continue;
+            }
+            if observed.phase == OwnershipPhase::Attached as i32
+                && observed.sj_journal_id == owner.sj_journal_id
+                && observed.released_reason.is_empty()
+            {
+                attached = Some(observed);
+            } else if attached.is_some() || observed.phase != OwnershipPhase::Spawning as i32 {
+                return Ok(false);
             }
         }
-        Ok(false)
+        Ok(attached.as_ref() == Some(owner))
     }
 }

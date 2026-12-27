@@ -1,5 +1,4 @@
 use super::*;
-use crate::store::NativeInputObservation;
 use canterlot_proto::worker::v1::StopExecution;
 use std::io::Write as _;
 
@@ -170,8 +169,9 @@ async fn g2_592_healthy_receipt_rewrite_keeps_pending_cut() {
     f.store_pending().await;
     rewrite(&f).await;
     assert_eq!(
-        observe(&f, offer).await,
+        observe(&f, offer.clone()).await,
         PreIpc {
+            issuance: f.issuance(&offer),
             cj: f.cursor().await,
             sj: f.journal,
             inbox_seq: f.receipt().await.0,
@@ -254,6 +254,8 @@ async fn g2_592_handoff_does_not_override_store_or_actor_uncertainty() {
         "transmitted",
         "shutdown",
         "cancel_lost",
+        "completed_stop",
+        "changed_owner",
         "torn",
         "replacement",
         "actor",
@@ -289,6 +291,30 @@ async fn g2_592_handoff_does_not_override_store_or_actor_uncertainty() {
                             "terminal" => store
                                 .mark_terminal(&command.command_id, command.dispatch_attempt)?,
                             "transmitted" => store.note_transmitted(&command.command_id)?,
+                            "completed_stop" => {
+                                let stop = Command {
+                                    command_id: Uuid::now_v7().to_string(),
+                                    kind: Some(Kind::StopExecution(StopExecution { force: false })),
+                                    ..command
+                                };
+                                assert!(matches!(
+                                    store.accept_command(&stop)?,
+                                    crate::store::Accept::Stored { .. }
+                                ));
+                                store.mark_terminal(&stop.command_id, stop.dispatch_attempt)?;
+                            }
+                            "changed_owner" => {
+                                let owner = store
+                                    .ownership()
+                                    .get(command.execution_id.parse().unwrap())
+                                    .unwrap()
+                                    .clone();
+                                store.update_ownership(Ownership {
+                                    sj_journal_id: Uuid::now_v7().to_string(),
+                                    ..owner.clone()
+                                })?;
+                                store.update_ownership(owner)?;
+                            }
                             "cancel_lost" => store.settle_native_input_controls(
                                 &command.execution_id,
                                 command.execution_generation,
@@ -355,4 +381,98 @@ async fn g2_592_actor_cleans_revoked_offer_before_next_probe() {
     assert_eq!(f.receipt().await, (None, false));
     assert!(f.no_frame());
     f.close().await;
+}
+
+#[tokio::test]
+async fn g2_592_live_actor_first_write_keeps_exact_cut_across_healthy_rewrite() {
+    let mut f = text_fixture().await;
+    let offer = f.ready().await;
+    f.control.try_input_delivery(offer.clone(), true);
+    let witness = f.witness();
+    let frame = tokio::select! {
+        result = f.actor.main_loop() => panic!("actor exited: {result:?}"),
+        frame = read_catalog_down(&mut f.peer) => frame,
+    };
+    assert_eq!(frame, partial_write::expected_delivery(&offer));
+    rewrite(&f).await;
+    f.store
+        .call(|slot| {
+            let store = open(slot)?;
+            store.resolve_cj_truncation(canterlot_journal::TruncationDecision::Resume, 0)?;
+            store.on_cj_ack(store.cj_last_seq())?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let expected = f.candidate(&offer).await;
+    assert_eq!(
+        f.manager
+            .reconcile_native_input(witness.clone(), offer.clone())
+            .await,
+        expected
+    );
+    assert_eq!(
+        f.manager.reconcile_native_input(witness, offer).await,
+        Unknown
+    );
+    assert!(f.no_frame());
+    f.close().await;
+}
+
+#[tokio::test]
+async fn g2_592_durable_handoff_without_live_attempt_is_never_first() {
+    let mut f = text_fixture().await;
+    f.store_pending().await;
+    let target = f.input.command_id.clone();
+    f.store
+        .call(move |slot| {
+            open(slot)?.remember_native_input_handoff(&target)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let offer = f.ready().await;
+    f.deliver(offer.clone()).await;
+    assert_eq!(
+        read_catalog_down(&mut f.peer).await,
+        partial_write::expected_delivery(&offer)
+    );
+    assert_eq!(observe(&f, offer).await, Unknown);
+    assert!(f.receipt().await.1);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn g2_592_busy_floor_lock_does_not_hold_store_queue() {
+    let mut f = text_fixture().await;
+    let offer = f.ready().await;
+    f.queued_input(&offer).await;
+    let lock = fs::File::open(f._root.path().join("store")).unwrap();
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
+    let before = f.cursor().await;
+    let observed = observe(&f, offer).await;
+    let next = timeout(BOUND, f.cursor()).await;
+    drop(lock);
+    f.close().await;
+    assert_eq!(observed, Unknown);
+    assert_eq!(next.unwrap(), before);
+}
+
+#[tokio::test]
+async fn g2_592_replaced_ipc_and_sealed_sj_cannot_supply_a_cut() {
+    for replace in [true, false] {
+        let (mut f, offer) = issued().await;
+        let witness = f.witness();
+        if replace {
+            f.peer = relink(&mut f.actor, f.journal).await;
+        } else {
+            f.manager.mark_sealed(f.journal);
+        }
+        assert_eq!(
+            f.manager.reconcile_native_input(witness, offer).await,
+            Unknown
+        );
+        assert!(f.no_frame());
+        f.close().await;
+    }
 }

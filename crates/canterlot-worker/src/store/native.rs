@@ -166,6 +166,35 @@ mod continuity;
 #[cfg(feature = "test-seams")]
 pub(super) use continuity::{InputLineage, local_history_intact};
 
+#[cfg(feature = "test-seams")]
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum InputReservation {
+    Unreserved,
+    First(u64),
+    Uncertain,
+}
+
+// Три разных канонических сообщения. Не включаем отпечатки в диагностику.
+#[cfg(feature = "test-seams")]
+#[doc(hidden)]
+#[derive(PartialEq)]
+pub struct NativeInputIssuance {
+    pub probe: canterlot_proto::worker::v1::GoNativeInputProbe,
+    pub offer_id: String,
+    pub attachment_epoch: u64,
+    pub command_digest: Vec<u8>,
+    pub binding_digest: Vec<u8>,
+    pub delivery_digest: Vec<u8>,
+}
+
+#[cfg(feature = "test-seams")]
+impl std::fmt::Debug for NativeInputIssuance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeInputIssuance")
+            .finish_non_exhaustive()
+    }
+}
+
 /// Локальный срез только для проверенного предложения. Не даёт права на повтор.
 #[cfg(feature = "test-seams")]
 #[doc(hidden)]
@@ -173,11 +202,17 @@ pub(super) use continuity::{InputLineage, local_history_intact};
 pub enum NativeInputObservation {
     Unknown,
     PendingControl,
-    RequiresSupervisor,
+    RequiresSupervisor {
+        cj: JournalCursor,
+        sj: Uuid,
+        inbox_seq: u64,
+        issuance: Box<NativeInputIssuance>,
+    },
     PreIpc {
         cj: JournalCursor,
         sj: Uuid,
         inbox_seq: Option<u64>,
+        issuance: Box<NativeInputIssuance>,
     },
 }
 
@@ -188,6 +223,8 @@ impl WorkerStore {
         command: &Command,
         journal: Uuid,
         authorization: NativeGoAdmissionAuthorized,
+        issuance: Box<NativeInputIssuance>,
+        reservation: InputReservation,
     ) -> Result<NativeInputObservation, StoreError> {
         use NativeInputObservation::*;
         self.ensure_open()?;
@@ -224,34 +261,97 @@ impl WorkerStore {
         }) {
             return Ok(Unknown);
         }
-        let inbox_seq = if let Some(entry) = self.index.get(id) {
+        let receipt = if let Some(entry) = self.index.get(id) {
             if entry.attempt != attempt
                 || !matches!(&entry.identity, Some(ReceiptIdentity::Native(existing)) if **existing == identity)
             {
                 return Ok(Unknown);
             }
-            if entry.native_handoff || entry.transmitted {
-                return Ok(RequiresSupervisor);
-            }
-            if !entry.native_input_control.is_empty()
+            if entry.transmitted
+                || entry.terminal
+                || !entry.native_input_control.is_empty()
                 || !self.native_dispatch_allowed_locked(command, authorization)?
             {
                 return Ok(Unknown);
             }
-            entry.inbox_seq
+            entry.inbox_seq.map(|seq| (seq, entry.native_handoff))
         } else {
             None
         };
-        if self.delivery_is_closed(id, attempt)? {
+        if self.conflicting_input_history(command)? {
             return Ok(Unknown);
         }
         if !self.pending_native_input_controls(command)?.is_empty() {
             return Ok(PendingControl);
         }
-        Ok(PreIpc {
-            cj: self.cj_cursor()?,
-            sj: journal,
-            inbox_seq,
+        // Завершённое управление уже исчезло из очереди, а его исход
+        // может быть подтверждён и удалён из CJ.
+        for record in self
+            .inbox
+            .read_from(self.inbox.first_seq(), continuity::MAX_BYTES as usize)?
+        {
+            let prior = Command::decode(record.payload.as_slice())?;
+            if prior.execution_id == command.execution_id
+                && prior.execution_generation == command.execution_generation
+                && (matches!(prior.kind, Some(command::Kind::StopExecution(_)))
+                    || input_control_target(&prior)
+                        .is_some_and(|(target, n, _)| target == id && n == attempt))
+            {
+                return Ok(Unknown);
+            }
+        }
+        let cj = self.cj_cursor()?;
+        Ok(match (receipt, reservation) {
+            (None | Some((_, false)), InputReservation::Unreserved) => PreIpc {
+                cj,
+                sj: journal,
+                inbox_seq: receipt.map(|(seq, _)| seq),
+                issuance,
+            },
+            (Some((inbox_seq, true)), InputReservation::First(seq)) if seq == inbox_seq => {
+                RequiresSupervisor {
+                    cj,
+                    sj: journal,
+                    inbox_seq,
+                    issuance,
+                }
+            }
+            _ => Unknown,
         })
+    }
+
+    // В том числе локальный проигрыш отмены: он не закрывает обычную
+    // доставку, но уже не позволяет доказывать отсутствие предыдущей попытки.
+    fn conflicting_input_history(&self, command: &Command) -> Result<bool, StoreError> {
+        use record_body::Body;
+        for record in self.cj_records_from(self.cj.first_seq(), continuity::MAX_BYTES as usize)? {
+            let Some(body) = record.body.and_then(|record| record.body) else {
+                return Ok(true);
+            };
+            let id = &command.command_id;
+            if delivery_outcome_key(&body).is_some_and(|(target, _)| target == id) {
+                return Ok(true);
+            }
+            if match body {
+                Body::ExecutionState(f) => {
+                    f.execution_id == command.execution_id
+                        && f.generation == command.execution_generation
+                        && matches!(f.state.as_str(), "stopped" | "failed" | "owner_lost")
+                }
+                Body::TransmissionStarted(f) => f.command_id == *id,
+                Body::CommandRejected(f) => f.command_id == *id,
+                Body::InputAccepted(f) => f.command_id == *id,
+                Body::InputRejected(f) => f.command_id == *id,
+                Body::CommandStored(f) => {
+                    f.command_id == *id
+                        && (f.dispatch_attempt != command.dispatch_attempt
+                            || !self.index.contains_key(id))
+                }
+                other => input_control_fact(other).is_some_and(|(target, _, _, _)| target == *id),
+            } {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }

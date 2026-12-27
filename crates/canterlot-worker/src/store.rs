@@ -25,9 +25,11 @@ use crate::ownership::OwnershipStore;
 
 mod native;
 #[cfg(feature = "test-seams")]
-#[doc(hidden)]
-pub use native::NativeInputObservation;
+pub(crate) use native::InputReservation;
 use native::{NATIVE_IDENTITY_VERSION, NativeAssignment, NativeCommandKind};
+#[cfg(feature = "test-seams")]
+#[doc(hidden)]
+pub use native::{NativeInputIssuance, NativeInputObservation};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Accept {

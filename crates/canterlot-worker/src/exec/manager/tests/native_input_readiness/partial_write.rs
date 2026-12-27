@@ -25,7 +25,7 @@ pub(super) async fn bounded_fixture() -> (Fixture, usize) {
     (fixture, capacity)
 }
 
-fn expected_delivery(offer: &GoNativeInputDelivery) -> down::Msg {
+pub(super) fn expected_delivery(offer: &GoNativeInputDelivery) -> down::Msg {
     let command = offer.command.as_ref().unwrap();
     let wrapper = IpcDelivery {
         correlation: offer.correlation.clone(),

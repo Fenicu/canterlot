@@ -1,12 +1,128 @@
 use super::*;
-use crate::{exec::ExecutionManager, store::NativeInputObservation};
+use crate::{
+    exec::ExecutionManager,
+    store::{
+        InputReservation, NativeHandoffReservation, NativeInputIssuance, NativeInputObservation,
+    },
+};
 use canterlot_proto::worker::v1::{GoPricing, content_block};
 
-/// Локальная идентичность конкретной выдачи. UUID из Hello может повториться.
-/// Свидетель не содержит текста и не восстанавливается из запроса сверки.
+/// Слабая ссылка на одну выдачу, без текста, канала или допуска к исполнению.
 #[doc(hidden)]
 #[derive(Clone)]
-pub struct NativeInputWitness(NativeDispatch);
+pub struct NativeInputWitness(Weak<()>);
+
+pub(super) struct Trace {
+    identity: Arc<()>,
+    journal: Option<Uuid>,
+    binding_digest: Option<Vec<u8>>,
+    issuance: Option<Box<NativeInputIssuance>>,
+    frame_checked: bool,
+    reservation: InputReservation,
+    writing: bool,
+}
+
+fn digest(message: &impl Message) -> Vec<u8> {
+    super::super::sha256(&message.encode_to_vec())
+}
+
+impl Trace {
+    pub(super) fn new(actor: &Actor, key: (Uuid, u32)) -> Self {
+        let eligible = actor.cli_started
+            && !actor.journal_closed
+            && !actor.cancelled_local.contains(&key)
+            && !actor.native_received.contains(&key)
+            && !actor.handed.contains(&key);
+        Self {
+            identity: Arc::new(()),
+            journal: actor.journal_id,
+            binding_digest: actor.native_binding.as_ref().map(digest),
+            issuance: None,
+            frame_checked: false,
+            reservation: if eligible {
+                InputReservation::Unreserved
+            } else {
+                InputReservation::Uncertain
+            },
+            writing: false,
+        }
+    }
+
+    pub(super) fn project(wrapper: &GoNativeInputDelivery) -> Option<Box<NativeInputIssuance>> {
+        let command = wrapper.command.as_ref()?;
+        let Kind::GoNativeInput(operation) = command.kind.as_ref()? else {
+            return None;
+        };
+        let input = operation.input.as_ref()?;
+        let binding = operation.binding.as_ref()?;
+        if binding.pricing != GoPricing::Paid as i32
+            || input.settings.is_some()
+            || !input.merge_branches.is_empty()
+            || !input
+                .content
+                .iter()
+                .all(|block| matches!(block.block, Some(content_block::Block::Text(_))))
+        {
+            return None;
+        }
+        let delivery = ipc::GoNativeDeliver {
+            binding: Some(binding.clone()),
+            deliver: Some(Deliver {
+                command: Some(command.clone()),
+                files: vec![],
+            }),
+        };
+        Some(Box::new(NativeInputIssuance {
+            probe: wrapper.correlation.clone()?,
+            offer_id: wrapper.offer_id.clone(),
+            attachment_epoch: 0,
+            command_digest: digest(command),
+            binding_digest: digest(binding),
+            delivery_digest: digest(&delivery),
+        }))
+    }
+
+    pub(super) fn queued(&mut self, issuance: Option<Box<NativeInputIssuance>>, epoch: u64) {
+        if let Some(mut issuance) = issuance {
+            if self.binding_digest.as_ref() != Some(&issuance.binding_digest) {
+                self.reservation = InputReservation::Uncertain;
+            }
+            issuance.attachment_epoch = epoch;
+            self.issuance = Some(issuance);
+        }
+    }
+
+    pub(super) fn check_frame(&mut self, frame: &ipc::GoNativeInputDelivery) {
+        self.frame_checked = self.issuance.as_ref().is_some_and(|issued| {
+            frame.correlation.as_ref() == Some(&issued.probe)
+                && frame.offer_id == issued.offer_id
+                && frame
+                    .delivery
+                    .as_ref()
+                    .is_some_and(|d| digest(d) == issued.delivery_digest)
+        });
+        if !self.frame_checked {
+            self.reservation = InputReservation::Uncertain;
+        }
+    }
+
+    // Вызывается до выхода из того же задания хранилища, которое записало
+    // квитанцию. Existing никогда не наследует связь с первой выдачей.
+    pub(super) fn reserved(&mut self, result: &NativeHandoffReservation, inbox: Option<u64>) {
+        self.reservation = match (self.reservation, result, inbox) {
+            (InputReservation::Unreserved, NativeHandoffReservation::New, Some(seq))
+                if self.frame_checked =>
+            {
+                InputReservation::First(seq)
+            }
+            _ => InputReservation::Uncertain,
+        };
+    }
+
+    pub(super) fn writing(&mut self, writing: bool) {
+        self.writing = writing;
+    }
+}
 
 impl ExecutionManager {
     #[doc(hidden)]
@@ -18,85 +134,145 @@ impl ExecutionManager {
             .expect("probe routes lock");
         let slot = routes.get(&execution)?.ready.lock().expect("offer lock");
         let ready = slot.as_ref()?;
-        ready.fingerprint.as_ref()?;
-        Some(NativeInputWitness(ready.dispatch.clone()))
+        ready.trace.issuance.as_ref()?;
+        Some(NativeInputWitness(Arc::downgrade(&ready.trace.identity)))
     }
 
     /// Отзывает одну уже наблюдавшуюся доставку. Проверка журнала и отзыв
     /// упорядочены той же очередью, что запись inbox и резервирование IPC.
+    /// Перед запросом к сопровождению всё равно нужен барьер актора на том
+    /// же потоке IPC. Срез хранилища не подтверждает завершение записи.
     #[doc(hidden)]
     pub async fn reconcile_native_input(
         &self,
         witness: NativeInputWitness,
         wrapper: GoNativeInputDelivery,
     ) -> NativeInputObservation {
-        use NativeInputObservation::*;
+        use NativeInputObservation::Unknown;
         if !valid_control_delivery(&wrapper) {
             return Unknown;
         }
         let command = wrapper.command.expect("validated command");
+        let execution = Uuid::parse_str(&command.execution_id).expect("validated execution");
         let Some(Kind::GoNativeInput(operation)) = &command.kind else {
             return Unknown;
         };
-        let input = operation.input.as_ref().expect("validated input");
-        if operation
-            .binding
+        let conversation = operation
+            .input
             .as_ref()
-            .is_none_or(|b| b.pricing != GoPricing::Paid as i32)
-            || input.settings.is_some()
-            || !input.merge_branches.is_empty()
-            || !input
-                .content
-                .iter()
-                .all(|block| matches!(block.block, Some(content_block::Block::Text(_))))
-        {
-            return Unknown;
-        }
-        let execution = Uuid::parse_str(&command.execution_id).expect("validated execution");
-        let fingerprint = super::super::sha256(&command.encode_to_vec());
+            .expect("validated input")
+            .conversation_id
+            .clone();
+        let fingerprint = digest(&command);
         let shared = self.shared.clone();
-        self.shared
-            .store
-            .call(move |slot| {
-                let store = open(slot)?;
-                // Под блокировкой входа нельзя ждать диск. Сначала убираем ровно
-                // старое предложение и гасим все копии его допуска. Новая выдача
-                // не пройдёт через хранилище до конца этого задания.
-                let (journal, observed_handoff) = {
-                    let routes = shared
-                        .native_probe_routes
+        let job = self.shared.store.call(move |slot| {
+            // Отзыв выполняется и для уже закрытого хранилища. На чтение
+            // диска не переносим ни блокировку маршрута, ни дочерний допуск.
+            let (journal, issuance, reservation, parent, epoch) = {
+                let routes = shared
+                    .native_probe_routes
+                    .lock()
+                    .expect("probe routes lock");
+                let Some(route) = routes.get(&execution) else {
+                    return Ok(Unknown);
+                };
+                let mut available = route.ready.lock().expect("offer lock");
+                let Some(ready) = available.as_ref() else {
+                    return Ok(Unknown);
+                };
+                if !witness.0.ptr_eq(&Arc::downgrade(&ready.trace.identity))
+                    || wrapper.correlation.as_ref() != Some(&ready.original.request)
+                    || wrapper.offer_id != ready.id
+                    || ready.fingerprint.as_ref() != Some(&fingerprint)
+                {
+                    return Ok(Unknown);
+                }
+                let mut ready = available.take().expect("matched offer");
+                let trace = &mut ready.trace;
+                let Some(journal) = trace.journal.filter(|id| !id.is_nil()) else {
+                    return Ok(Unknown);
+                };
+                let Some(issuance) = trace.issuance.take() else {
+                    return Ok(Unknown);
+                };
+                let reservation = if trace.writing || !ready.dispatch.is_live() {
+                    InputReservation::Uncertain
+                } else {
+                    trace.reservation
+                };
+                (
+                    journal,
+                    issuance,
+                    reservation,
+                    ready.original.dispatch.clone(),
+                    route.epoch,
+                )
+            };
+            let current = || {
+                if shared.machine_shutdown.load(Ordering::SeqCst)
+                    || *shared.shutdown.borrow()
+                    || shared
+                        .sealed_journals
                         .lock()
-                        .expect("probe routes lock");
-                    let Some(route) = routes.get(&execution) else {
-                        return Ok(Unknown);
-                    };
-                    let mut available = route.ready.lock().expect("offer lock");
-                    let Some(ready) = available.as_ref() else {
-                        return Ok(Unknown);
-                    };
-                    if !ready.dispatch.same_link(&witness.0)
-                        || wrapper.correlation.as_ref() != Some(&ready.original.request)
-                        || wrapper.offer_id != ready.id
-                        || ready.fingerprint.as_ref() != Some(&fingerprint)
-                    {
-                        return Ok(Unknown);
-                    }
-                    let observation = (ready.journal, ready.observed_handoff);
-                    available.take();
-                    observation
-                };
-                let Some(journal) = journal.filter(|id| !id.is_nil()) else {
-                    return Ok(Unknown);
-                };
-                if observed_handoff {
-                    return Ok(RequiresSupervisor);
+                        .expect("sealed journals lock")
+                        .contains(&journal)
+                {
+                    return false;
                 }
-                if shared.machine_shutdown.load(Ordering::SeqCst) {
-                    return Ok(Unknown);
-                }
-                Ok(store.observe_retired_input(&command, journal, witness.0.admission)?)
-            })
+                let actors = shared.actors.lock().expect("actors lock");
+                let current = shared.native_dispatch.lock().expect("native dispatch lock");
+                let routes = shared
+                    .native_probe_routes
+                    .lock()
+                    .expect("probe routes lock");
+                current_dispatch(current.as_ref(), &parent)
+                    && routes.get(&execution).is_some_and(|route| {
+                        route.epoch == epoch
+                            && !route.send.is_closed()
+                            && route
+                                .registration
+                                .upgrade()
+                                .zip(actors.get(&execution))
+                                .is_some_and(|(own, actor)| {
+                                    own.same_channel(actor) && !actor.is_closed()
+                                })
+                    })
+                    && shared
+                        .infos
+                        .lock()
+                        .expect("infos lock")
+                        .get(&execution)
+                        .is_some_and(|info| {
+                            info.attached
+                                && !info.retired
+                                && !info.lost_journal
+                                && info.cj_terminal_seq.is_none()
+                                && info.conversation_id.to_string() == conversation
+                                && info.generation == command.execution_generation
+                                && info.attachment_epoch == epoch
+                                && info.sj_journal_id == Some(journal)
+                                && !matches!(
+                                    info.state.as_str(),
+                                    "stopped" | "failed" | "owner_lost"
+                                )
+                        })
+            };
+            if !current() {
+                return Ok(Unknown);
+            }
+            let observation = open(slot)?.observe_retired_input(
+                &command,
+                journal,
+                parent.admission,
+                issuance,
+                reservation,
+            )?;
+            Ok(if current() { observation } else { Unknown })
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), job)
             .await
+            .ok()
+            .and_then(Result::ok)
             .unwrap_or(Unknown)
     }
 }
