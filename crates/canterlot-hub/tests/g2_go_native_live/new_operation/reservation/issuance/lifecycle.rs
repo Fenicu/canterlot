@@ -2982,9 +2982,9 @@ async fn unconfirmed_then_late_acceptance_clears_matching_pause_and_completes_on
     let pauses = stored_pauses(&n).await;
     assert!(pauses.iter().all(|p| p["reason"] != "unconfirmed_delivery"));
     assert!(pauses.iter().any(|p| p["reason"] == "fatal_error"));
-    let workload = workload(&n.f).await;
+    let pending = workload(&n.f).await;
     assert_eq!(
-        (workload.active_paid, workload.awaiting_reflection_paid),
+        (pending.active_paid, pending.awaiting_reflection_paid),
         (0, 1)
     );
     n.commit_ingest(
