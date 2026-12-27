@@ -631,6 +631,25 @@ async fn authenticated_hub_renews_native_pi_input_and_stops_after_reconnect() {
 #[tokio::test]
 async fn authenticated_hub_establishes_reserved_native_pi_start_and_stops() {
     let pool = canterlot_hub::testkit::db().await;
+    reserved_start(pool, crate::native_input::StartPath::Replay).await;
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn g2_609_pi_start_keeps_original_control_and_data() {
+    let pool = canterlot_hub::testkit::db().await;
+    reserved_start(pool, crate::native_input::StartPath::Original).await;
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn g2_609_pi_reconciliation_and_catalog_share_first_connection() {
+    let pool = canterlot_hub::testkit::db().await;
+    reserved_start(pool, crate::native_input::StartPath::Reconcile).await;
+}
+
+#[cfg(feature = "fault-injection")]
+async fn reserved_start(pool: sqlx::PgPool, path: crate::native_input::StartPath) {
     let (bench, local, log) = fixture();
     let mut config = (*local.config).clone();
     config.pi = Some(bench.cfg.clone());
@@ -640,6 +659,7 @@ async fn authenticated_hub_establishes_reserved_native_pi_start_and_stops() {
     )
     .unwrap();
     crate::native_input::establish_start(
+        path,
         pool,
         config,
         local.pins[TARGET].clone(),

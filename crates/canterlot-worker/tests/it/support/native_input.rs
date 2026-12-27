@@ -628,7 +628,15 @@ fn assert_start_evidence(
     assert!(evidence.running.1 > 2);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum StartPath {
+    Replay,
+    Original,
+    Reconcile,
+}
+
 fn spawn_registered_worker(
+    path: StartPath,
     config: WorkerConfig,
     root: &Path,
     session: Option<SessionProbe>,
@@ -640,8 +648,15 @@ fn spawn_registered_worker(
     let store = WorkerStore::open(&config.data_dir).unwrap();
     let mut worker = Worker::new(config, store)
         .with_runtime_dir(root.join("rt"))
-        .with_go_catalog_source(Arc::new(UnsupportedCatalogDiscovery))
-        .with_release_gates(ReleaseGates::tests_with_native_input_and_catalog());
+        .with_go_catalog_source(Arc::new(UnsupportedCatalogDiscovery));
+    worker = match path {
+        StartPath::Reconcile => worker
+            .with_release_gates(ReleaseGates::tests_with_go_native_execution())
+            .with_input_reconciliation_for_tests(),
+        StartPath::Original | StartPath::Replay => {
+            worker.with_release_gates(ReleaseGates::tests_with_native_input_and_catalog())
+        }
+    };
     if let Some(session) = session {
         worker = worker.with_session_probe(session);
     }
@@ -1090,6 +1105,7 @@ struct Established<'a> {
 }
 
 async fn establish_start_fixture<'a>(
+    path: StartPath,
     pool: PgPool,
     mut config: WorkerConfig,
     mut pin: GoNativeExecutionBinding,
@@ -1134,9 +1150,59 @@ async fn establish_start_fixture<'a>(
     pin.restore_generation = config.restore_generation.to_string();
     let restore = config.restore_generation;
 
+    let initial = SessionProbe::default();
     let (registration_shutdown, mut registration_state, registration_task) =
-        spawn_registered_worker(config.clone(), &root, None);
+        spawn_registered_worker(
+            path,
+            config.clone(),
+            &root,
+            (path != StartPath::Replay).then(|| initial.clone()),
+        );
     wait_live(&mut registration_state, "native registration live").await;
+    if path != StartPath::Replay {
+        use canterlot_proto::go_native_input_reconcile::CAPABILITY_GO_NATIVE_INPUT_RECONCILE_V1;
+        use canterlot_worker::session::{
+            CAPABILITY_GO_DECLARATIONS_V1, CAPABILITY_GO_NATIVE_CATALOG_V1,
+        };
+
+        until("authenticated Data and first heartbeat", async || {
+            initial.data_attaches() != 0 && !initial.heartbeat_acks().is_empty()
+        })
+        .await;
+        assert_eq!(initial.data_attaches(), 1);
+        assert!(hub.registry.session_info(machine_id).unwrap().data_attached);
+        for cap in [
+            "exec_v1",
+            "pilot_v1",
+            CAPABILITY_DATA_INCARNATION_V1,
+            CAPABILITY_GO_NATIVE_EXECUTION_V1,
+            CAPABILITY_GO_NATIVE_INPUT_READY_V1,
+        ] {
+            assert!(
+                hub.registry.has_capability(machine_id, cap),
+                "missing {cap}"
+            );
+        }
+        assert_eq!(
+            hub.registry
+                .has_capability(machine_id, CAPABILITY_GO_NATIVE_INPUT_RECONCILE_V1),
+            path == StartPath::Reconcile,
+            "unexpected reconciliation negotiation"
+        );
+        let catalog = [
+            CAPABILITY_GO_DECLARATIONS_V1,
+            CAPABILITY_GO_NATIVE_CATALOG_V1,
+        ]
+        .map(|cap| hub.registry.has_capability(machine_id, cap));
+        if catalog != [true, true] {
+            stop_worker(registration_shutdown, registration_task).await;
+            hub.shutdown.send(()).unwrap();
+            timeout(WAIT, hub.join).await.unwrap().unwrap().unwrap();
+            assert!(guard.members().is_empty());
+            assert!(prompts().is_empty());
+            panic!("first Control lacks declarations/catalog for reserved Start: {catalog:?}");
+        }
+    }
     let (connection_id, candidate) = wait_live_catalog(
         &hub,
         &pool,
@@ -1393,87 +1459,163 @@ async fn establish_start_fixture<'a>(
     assert_eq!((launches)(), 0);
     assert!((prompts)().is_empty());
 
-    stop_worker(registration_shutdown, registration_task).await;
-    until("registration connection gone", async || {
-        hub.registry.session_info(machine_id).is_none()
-    })
-    .await;
+    let (live_connection, sj_journal, session, shutdown, state, task) = if path == StartPath::Replay
+    {
+        stop_worker(registration_shutdown, registration_task).await;
+        until("registration connection gone", async || {
+            hub.registry.session_info(machine_id).is_none()
+        })
+        .await;
 
-    bootstrap(&config, &root, start.clone()).await;
-    assert_eq!(guard.members().len(), 1);
-    assert_eq!((launches)(), 1);
-    assert!((prompts)().is_empty());
-    assert!(hub.registry.session_info(machine_id).is_none());
-    assert!(facts(&pool, command_id).await.is_empty());
-    assert!(!established(&pool, &hub, control, key).await);
-    let sj_journal: Uuid = {
-        let store = WorkerStore::open(&config.data_dir).unwrap();
-        store
-            .ownership()
-            .get(execution)
-            .expect("supervisor ownership after bootstrap")
-            .sj_journal_id
-            .parse()
-            .unwrap()
-    };
+        bootstrap(&config, &root, start.clone()).await;
+        assert_eq!(guard.members().len(), 1);
+        assert_eq!((launches)(), 1);
+        assert!((prompts)().is_empty());
+        assert!(hub.registry.session_info(machine_id).is_none());
+        assert!(facts(&pool, command_id).await.is_empty());
+        assert!(!established(&pool, &hub, control, key).await);
+        let sj_journal: Uuid = {
+            let store = WorkerStore::open(&config.data_dir).unwrap();
+            store
+                .ownership()
+                .get(execution)
+                .expect("supervisor ownership after bootstrap")
+                .sj_journal_id
+                .parse()
+                .unwrap()
+        };
 
-    let cj_pause = hub.faults.pause_next(Point::BeforeCjCommit);
-    let sj_pause = hub.faults.pause_next(Point::BeforeSjCommit);
-    let session = SessionProbe::default();
-    let (shutdown, mut state, task) =
-        spawn_registered_worker(config.clone(), &root, Some(session.clone()));
-    let cj_release = timeout(WAIT, cj_pause)
-        .await
-        .expect("CJ commit barrier")
-        .unwrap();
-    assert!(
-        !cj_release.is_closed(),
-        "CJ pause receiver was cancelled before release"
-    );
-    assert!(facts(&pool, command_id).await.is_empty());
-    assert_eq!((launches)(), 1);
-    assert!((prompts)().is_empty());
-    cj_release.send(()).unwrap();
-    let sj_release = timeout(WAIT, sj_pause)
-        .await
-        .expect("SJ commit barrier")
-        .unwrap();
-    assert!(
-        !sj_release.is_closed(),
-        "SJ pause receiver was cancelled before release"
-    );
-    let stored_seq = wait_stored_fact(&pool, command_id, machine_id, cj_journal).await;
-    assert_eq!(
-        facts(&pool, command_id).await,
-        vec![("stored".to_owned(), cj_journal, stored_seq)]
-    );
-    wait_live(&mut state, "reconnected worker live").await;
-    let (live_connection, _) = wait_live_catalog(
-        &hub,
-        &pool,
-        owner,
-        machine_id,
-        restore,
-        &pin,
-        "reconnected native profile",
-    )
-    .await;
-    assert_ne!(live_connection, connection_id);
-    let live_control = approval::ExecutionControl::capture(
-        &hub.registry,
-        approval::Scope {
+        let cj_pause = hub.faults.pause_next(Point::BeforeCjCommit);
+        let sj_pause = hub.faults.pause_next(Point::BeforeSjCommit);
+        let session = SessionProbe::default();
+        let (shutdown, mut state, task) =
+            spawn_registered_worker(path, config.clone(), &root, Some(session.clone()));
+        let cj_release = timeout(WAIT, cj_pause)
+            .await
+            .expect("CJ commit barrier")
+            .unwrap();
+        assert!(
+            !cj_release.is_closed(),
+            "CJ pause receiver was cancelled before release"
+        );
+        assert!(facts(&pool, command_id).await.is_empty());
+        assert_eq!((launches)(), 1);
+        assert!((prompts)().is_empty());
+        cj_release.send(()).unwrap();
+        let sj_release = timeout(WAIT, sj_pause)
+            .await
+            .expect("SJ commit barrier")
+            .unwrap();
+        assert!(
+            !sj_release.is_closed(),
+            "SJ pause receiver was cancelled before release"
+        );
+        let stored_seq = wait_stored_fact(&pool, command_id, machine_id, cj_journal).await;
+        assert_eq!(
+            facts(&pool, command_id).await,
+            vec![("stored".to_owned(), cj_journal, stored_seq)]
+        );
+        wait_live(&mut state, "reconnected worker live").await;
+        let (live_connection, _) = wait_live_catalog(
+            &hub,
+            &pool,
             owner,
-            machine: machine_id,
-            control: live_connection,
+            machine_id,
             restore,
-        },
-    )
-    .expect("reconnected live control");
-    assert!(
-        !established(&pool, &hub, live_control, key).await,
-        "CJ storage without authenticated SJ running evidence must not establish Start"
-    );
-    sj_release.send(()).unwrap();
+            &pin,
+            "reconnected native profile",
+        )
+        .await;
+        assert_ne!(live_connection, connection_id);
+        let live_control = approval::ExecutionControl::capture(
+            &hub.registry,
+            approval::Scope {
+                owner,
+                machine: machine_id,
+                control: live_connection,
+                restore,
+            },
+        )
+        .expect("reconnected live control");
+        assert!(
+            !established(&pool, &hub, live_control, key).await,
+            "CJ storage without authenticated SJ running evidence must not establish Start"
+        );
+        sj_release.send(()).unwrap();
+        (live_connection, sj_journal, session, shutdown, state, task)
+    } else {
+        // Как и у двойника, отправитель запуска принадлежит стенду. Здесь
+        // кадр идёт через исходный Control только после фиксации выдачи.
+        let mut tx = pool.begin().await.unwrap();
+        let eligible = testkit::check_native_reserved_eligibility_in_tx(
+            &mut tx,
+            &hub.registry,
+            control,
+            key,
+            &LimitsConfig::default(),
+        )
+        .await
+        .unwrap()
+        .expect("eligible issued Start");
+        let (live, _) = hub
+            .registry
+            .test_readiness_scope(owner, machine_id, connection_id, restore)
+            .unwrap();
+        assert_eq!(live, eligible.scope);
+        assert_eq!(live.incarnation, control.incarnation());
+        let sender = hub.registry.command_sender(machine_id).unwrap();
+        assert_eq!(hub.registry.connection_id(machine_id), Some(connection_id));
+        let launch = frame(start.clone());
+        assert!(launch.encoded_len() <= canterlot_proto::limits::MAX_MESSAGE_BYTES);
+        sender.try_send(launch).unwrap();
+        tx.rollback().await.unwrap();
+
+        // Не принимаем запуск после потери канала даже при успешной
+        // последующей доставке журналов с теми же идентификаторами.
+        until("original Start history or connection loss", async || {
+            sender.is_closed()
+                || initial.data_attaches() != 1
+                || start_evidence(&facts(&pool, command_id).await).is_some()
+        })
+        .await;
+        let sent = hub
+            .faults
+            .commands()
+            .into_iter()
+            .filter(|trace| trace.command_id == start.command_id)
+            .collect::<Vec<_>>();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].connection_id, connection_id);
+        assert_eq!(sent[0].dispatch_attempt, start.dispatch_attempt);
+        if sender.is_closed() || initial.data_attaches() != 1 {
+            stop_worker(registration_shutdown, registration_task).await;
+            hub.shutdown.send(()).unwrap();
+            timeout(WAIT, hub.join).await.unwrap().unwrap().unwrap();
+            guard.cleanup();
+            assert!(guard.members().is_empty());
+            assert!(prompts().is_empty());
+            let store = WorkerStore::open(&config.data_dir).unwrap();
+            let receipt = store
+                .command_state(&start.command_id)
+                .unwrap()
+                .expect("original Start receipt");
+            assert_eq!(receipt.class, ReceiptClass::Stored);
+            assert_eq!(receipt.attempt, start.dispatch_attempt);
+            panic!("original Control/Data lost after one authenticated Start with Stored receipt");
+        }
+        let sj = start_evidence(&facts(&pool, command_id).await)
+            .unwrap()
+            .running
+            .0;
+        (
+            connection_id,
+            sj,
+            initial,
+            registration_shutdown,
+            registration_state,
+            registration_task,
+        )
+    };
     let evidence = wait_start_evidence(&pool, command_id, machine_id, execution, sj_journal).await;
     let established_facts = facts(&pool, command_id).await;
     assert_start_evidence(&established_facts, evidence, cj_journal, sj_journal);
@@ -1529,10 +1671,16 @@ async fn establish_start_fixture<'a>(
         "live reservation authority must hold before the established predicate"
     );
     let established_now = established(&pool, &hub, control_now, key).await;
-    assert!(
-        !established(&pool, &hub, control, key).await,
-        "stale registration control must not establish Start"
-    );
+    if path == StartPath::Replay {
+        assert!(
+            !established(&pool, &hub, control, key).await,
+            "stale registration control must not establish Start"
+        );
+    } else {
+        assert_eq!(control_now, control);
+        assert_eq!(session.data_attaches(), 1);
+        assert!(established_now);
+    }
     let mut foreign = start.clone();
     foreign.command_id = Uuid::now_v7().to_string();
     let foreign_key = testkit::NativeOperationKey {
@@ -1598,6 +1746,7 @@ async fn establish_start_fixture<'a>(
 }
 
 pub async fn establish_start(
+    path: StartPath,
     pool: PgPool,
     config: WorkerConfig,
     pin: GoNativeExecutionBinding,
@@ -1605,7 +1754,7 @@ pub async fn establish_start(
     prompts: impl Fn() -> Vec<String>,
     launches: impl Fn() -> usize,
 ) {
-    let est = establish_start_fixture(pool, config, pin, spec, &prompts, &launches).await;
+    let est = establish_start_fixture(path, pool, config, pin, spec, &prompts, &launches).await;
     let Established {
         hub,
         pool,

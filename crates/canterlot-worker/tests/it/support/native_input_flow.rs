@@ -1838,7 +1838,16 @@ pub async fn exercise_native_input(
     prompts: impl Fn() -> Vec<String>,
     launches: impl Fn() -> usize,
 ) {
-    let est = establish_start_fixture(pool, config, pin, spec, &prompts, &launches).await;
+    let est = establish_start_fixture(
+        StartPath::Replay,
+        pool,
+        config,
+        pin,
+        spec,
+        &prompts,
+        &launches,
+    )
+    .await;
     let input = submit_direct_input(&est).await;
     probe_negative_ready_tickets(&est, &input).await;
     // Билет победы нужен до материализации выдачи, вне SQL-блокировок;
