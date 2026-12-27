@@ -249,6 +249,7 @@ async fn readiness_paid_deadline_expires_before_live_ticket() {
         panic!("expected input");
     };
     let binding = NativeInputGrantBinding {
+        launch: None,
         scope: t.scope,
         conversation: t.conversation,
         operation: t.operation,

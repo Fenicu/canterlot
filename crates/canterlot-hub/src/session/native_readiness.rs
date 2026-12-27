@@ -20,6 +20,9 @@ use canterlot_proto::{
 use sqlx::PgPool;
 use tokio::time::{Instant, timeout_at};
 
+#[cfg(feature = "testkit")]
+pub(crate) mod observation;
+
 const MAX_PROBES: usize = 16;
 const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
@@ -40,16 +43,28 @@ use canterlot_proto::go_native_input_reconcile::CAPABILITY_GO_NATIVE_INPUT_RECON
 
 #[cfg(feature = "testkit")]
 pub(super) struct ProofControl {
+    cj: String,
+    cursors: Vec<canterlot_proto::worker::v1::JournalCursor>,
     offered: Vec<String>,
     accepted: Vec<String>,
 }
 
 impl Registry {
+    pub(crate) fn proof_negotiated(&self, scope: NativeCommandScope) -> bool {
+        self.entries
+            .lock()
+            .expect("session registry lock")
+            .get(&scope.machine)
+            .is_some_and(|entry| entry.key == scope.incarnation && proof_supported(entry))
+    }
+
     #[cfg(feature = "testkit")]
     pub(crate) fn remember_proof_control(&self, lease: &ControlLease, hello: &Hello) {
         self.with_current_control(lease, |entry| {
             if entry.capabilities.iter().any(|s| s == PROOF) {
                 entry.proof_control = Some(ProofControl {
+                    cj: hello.cj_journal_id.clone(),
+                    cursors: hello.cursors.clone(),
                     offered: hello.optional_capabilities.clone(),
                     accepted: entry.capabilities.clone(),
                 });
@@ -80,6 +95,8 @@ fn proof_supported(_entry: &SessionEntry) -> bool {
 }
 
 pub(super) struct ProbeSlot {
+    #[cfg(feature = "testkit")]
+    release: ReleaseGates,
     proof_ready: Option<GoNativeInputReadinessReply>,
     target: ReadinessTarget,
     wire: GoNativeInputProbe,
@@ -98,6 +115,8 @@ enum Phase {
     Ready(Uuid),
     Queued(Uuid),
     Attempted(Uuid),
+    #[cfg(feature = "testkit")]
+    Observing(observation::Waiter),
 }
 
 #[doc(hidden)]
@@ -1048,6 +1067,8 @@ impl Registry {
         let previous = entry.readiness.insert(
             target.execution,
             ProbeSlot {
+                #[cfg(feature = "testkit")]
+                release,
                 proof_ready: None,
                 target,
                 wire: wire.clone(),
@@ -1294,7 +1315,13 @@ impl Registry {
                 // О передаче предыдущих попыток он ничего не говорит.
                 let wire = reply.correlation.as_ref().expect("validated correlation");
                 self.with_readiness_slot(lease, credential, wire, |entry, execution| {
-                    if matches!(entry.readiness[&execution].phase, Phase::Attempted(id) if id.to_string() == reply.offer_id) {
+                    let refused = match &entry.readiness[&execution].phase {
+                        Phase::Attempted(id) => id.to_string() == reply.offer_id,
+                        #[cfg(feature = "testkit")]
+                        Phase::Observing(waiter) => waiter.offer() == reply.offer_id,
+                        _ => false,
+                    };
+                    if refused {
                         entry.readiness.remove(&execution);
                     }
                 });

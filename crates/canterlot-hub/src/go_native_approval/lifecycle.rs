@@ -569,6 +569,8 @@ struct InputGateRow {
 pub(super) enum GatePurpose {
     Issue,
     Preflight,
+    #[cfg(feature = "testkit")]
+    Observe,
 }
 
 #[cfg(any(test, feature = "testkit"))]
@@ -970,6 +972,10 @@ async fn prepare_gates_in_tx(
             } if slot_input == input_id && slot_attempt == attempt
         ) || matches!(slot, RunSlot::Running { input_id: slot_input } if slot_input == input_id);
         return Ok((matches && slot_matches).then_some((IssueGate::Already, decision)));
+    }
+    #[cfg(feature = "testkit")]
+    if purpose == GatePurpose::Observe {
+        return Ok(None);
     }
     if row.state != "queued" {
         return Ok(None);

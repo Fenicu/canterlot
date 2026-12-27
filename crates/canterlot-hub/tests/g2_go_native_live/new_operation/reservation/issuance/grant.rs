@@ -43,6 +43,7 @@ async fn open_grant_peer(
     hub: &TestHub,
     machine: &NewMachine,
     extra: &[&str],
+    replay: Option<Uuid>,
 ) -> (
     Peer,
     mpsc::Sender<pb::DataUp>,
@@ -68,6 +69,24 @@ async fn open_grant_peer(
         machine_id: machine.machine_id.to_string(),
         connection_id: connection.to_string(),
         cj_journal_id: journal.clone(),
+        cursors: replay
+            .map(|sj| {
+                vec![
+                    pb::JournalCursor {
+                        journal_id: journal.clone(),
+                        first_stored_seq: 1,
+                        last_seq: 1,
+                        acked_seq_known_to_worker: 0,
+                    },
+                    pb::JournalCursor {
+                        journal_id: sj.to_string(),
+                        first_stored_seq: 1,
+                        last_seq: 3,
+                        acked_seq_known_to_worker: 0,
+                    },
+                ]
+            })
+            .unwrap_or_default(),
         boot_id: Uuid::now_v7().to_string(),
         protocol_version: canterlot_hub::grpc::PROTOCOL_VERSION,
         stream_kind: pb::StreamKind::Control as i32,
@@ -182,7 +201,7 @@ async fn open_grant_peer(
 }
 
 impl GrantFixture {
-    async fn new(pool: PgPool, extra: &[&str]) -> Self {
+    async fn new(pool: PgPool, extra: &[&str], replay: Option<Uuid>) -> Self {
         let hub = testkit::spawn_test_hub_with(
             pool.clone(),
             TestHubOptions {
@@ -194,7 +213,8 @@ impl GrantFixture {
         let machine = machines::add(&pool, hub.installation.owner_id, "synthetic")
             .await
             .unwrap();
-        let (peer, data_tx, data_down, data_hello) = open_grant_peer(&hub, &machine, extra).await;
+        let (peer, data_tx, data_down, data_hello) =
+            open_grant_peer(&hub, &machine, extra, replay).await;
         let mut fixture = Self {
             f: Fixture {
                 pool,
@@ -415,7 +435,13 @@ impl GrantNative {
     }
 
     async fn with_offers(pool: PgPool, extra: &[&str]) -> Self {
-        let mut g = GrantFixture::new(pool, extra).await;
+        Self::with_history(pool, extra, None).await
+    }
+
+    // Воркер с уже открытыми журналами объявляет их до воспроизведения
+    // сохранённого запуска. Хаб затем принимает обе последовательности.
+    async fn with_history(pool: PgPool, extra: &[&str], replay: Option<Uuid>) -> Self {
+        let mut g = GrantFixture::new(pool, extra, replay).await;
         activate(&g.f).await;
         policy(&g.f, 100.0, 100.0, 5).await;
         let binding = bind_shared_source(&mut g.f, 0).await;
@@ -464,7 +490,7 @@ impl GrantNative {
             vec![stored_body(&start.command_id, 1)],
         )
         .await;
-        let sj = Uuid::now_v7();
+        let sj = replay.unwrap_or_else(Uuid::now_v7);
         commit_ingest(
             &g.f.pool,
             g.f.machine.machine_id,

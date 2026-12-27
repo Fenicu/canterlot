@@ -16,9 +16,36 @@ use canterlot_proto::go_native_input_readiness::valid_control_delivery;
 use canterlot_proto::worker::v1::GoNativeInputDelivery;
 use tokio::time::Instant;
 
+// Нижние границы относятся к установленному запуску, а не к моменту Ready.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, sqlx::FromRow)]
+pub(crate) struct Launch {
+    pub(crate) start: Uuid,
+    pub(crate) cj: Uuid,
+    pub(crate) stored: i64,
+    pub(crate) sj: Uuid,
+    pub(crate) running: i64,
+}
+
+async fn launch_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    start: Uuid,
+) -> Result<Option<Launch>, sqlx::Error> {
+    sqlx::query_as(
+        "select c.command_id as start,c.journal_id as cj,c.seq as stored,
+                s.journal_id as sj,s.seq as running
+           from go_native_journal_facts c join go_native_journal_facts s using(command_id)
+          where c.command_id=$1 and c.fact='stored' and s.fact='running'
+            and c.journal_id<>s.journal_id and c.seq>0 and s.seq>0",
+    )
+    .bind(start)
+    .fetch_optional(&mut **tx)
+    .await
+}
+
 /// Точная сохранённая личность ввода, с которой связывается билет готовности.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NativeInputGrantBinding {
+    pub(crate) launch: Option<Launch>,
     pub(crate) scope: NativeCommandScope,
     pub(crate) conversation: Uuid,
     pub(crate) operation: Uuid,
@@ -339,6 +366,7 @@ async fn verify_dispatched_state_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     control: ExecutionControl,
     binding: &NativeInputGrantBinding,
+    stored: bool,
 ) -> Result<bool, sqlx::Error> {
     let scope = control_scope(control);
     let attempt = i32::try_from(binding.attempt).unwrap_or(-1);
@@ -356,7 +384,7 @@ async fn verify_dispatched_state_in_tx(
         .bind(binding.input_id)
         .fetch_optional(&mut **tx)
         .await?;
-    if input_state.as_deref() != Some("dispatched") {
+    if input_state.as_deref() != Some(if stored { "on_machine" } else { "dispatched" }) {
         return Ok(false);
     }
     let pending_control: bool = sqlx::query_scalar(
@@ -385,11 +413,12 @@ async fn verify_dispatched_state_in_tx(
         return Ok(false);
     }
     let progressed: bool = sqlx::query_scalar(
-        "select exists(select 1 from go_native_journal_facts where command_id=$1)
+        "select exists(select 1 from go_native_journal_facts where command_id=$1 and (not $2 or fact<>'stored'))
              or exists(select 1 from go_native_input_facts where command_id=$1)
              or exists(select 1 from runs where input_command_id=$1)",
     )
     .bind(binding.command_id)
+    .bind(stored)
     .fetch_one(&mut **tx)
     .await?;
     if progressed {
@@ -433,9 +462,14 @@ pub(crate) struct GrantProbe {
     pub(crate) request_id: Uuid,
 }
 
+#[derive(Clone, Copy)]
 enum ProbeUse {
     Issue,
     Delivery,
+    #[cfg(feature = "testkit")]
+    Observe {
+        stored: bool,
+    },
 }
 
 pub(super) struct GrantCheck<'a> {
@@ -491,6 +525,10 @@ impl GrantCheck<'_> {
                 )
                 .await;
             }
+            #[cfg(feature = "testkit")]
+            (ProbeUse::Observe { .. }, NativeIssueOutcome::Issued) => return Ok(false),
+            #[cfg(feature = "testkit")]
+            (ProbeUse::Observe { .. }, NativeIssueOutcome::AlreadyIssued) => {}
             (ProbeUse::Delivery, NativeIssueOutcome::Issued) => return Ok(false),
             (ProbeUse::Issue, NativeIssueOutcome::Issued) => {
                 // Готовность к вводу сама по себе не доказывает согласование сверки.
@@ -513,6 +551,11 @@ impl GrantCheck<'_> {
             }
             (ProbeUse::Delivery, NativeIssueOutcome::AlreadyIssued) => {}
         }
+        let stored = match self.purpose {
+            #[cfg(feature = "testkit")]
+            ProbeUse::Observe { stored } => stored,
+            _ => false,
+        };
         if !verify_grant_identity_in_tx(
             tx,
             control,
@@ -520,10 +563,10 @@ impl GrantCheck<'_> {
             binding,
             Some(issuance_id),
             binding.scope,
-            Some("dispatched"),
+            Some(if stored { "on_machine" } else { "dispatched" }),
         )
         .await?
-            || !verify_dispatched_state_in_tx(tx, control, binding).await?
+            || !verify_dispatched_state_in_tx(tx, control, binding, stored).await?
         {
             return Ok(false);
         }
@@ -585,7 +628,8 @@ pub(crate) async fn load_persisted_input_probe_binding_in_tx(
     {
         return Ok(None);
     }
-    let binding = NativeInputGrantBinding {
+    let mut binding = NativeInputGrantBinding {
+        launch: None,
         scope,
         conversation,
         operation: key.operation_id,
@@ -599,6 +643,54 @@ pub(crate) async fn load_persisted_input_probe_binding_in_tx(
     if !valid_grant_binding(&binding) || !key_matches_binding(key, &binding) {
         return Ok(None);
     }
+    let Some((_, decision)) = read_gate_in_tx(
+        tx,
+        registry,
+        control,
+        key,
+        &binding,
+        Uuid::nil(),
+        GatePurpose::Preflight,
+        limits,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    if registry.proof_negotiated(scope) {
+        binding.launch = launch_in_tx(tx, decision.start).await?;
+    }
+    if !verify_grant_identity_in_tx(tx, control, key, &binding, None, scope, Some("queued")).await?
+    {
+        return Ok(None);
+    }
+    Ok(decision
+        .confirm(tx)
+        .await?
+        .map(|deadline| (binding, deadline)))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn read_gate_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    registry: &Registry,
+    control: ExecutionControl,
+    key: OperationKey<'_>,
+    binding: &NativeInputGrantBinding,
+    issuance_id: Uuid,
+    purpose: GatePurpose,
+    limits: &LimitsConfig,
+) -> Result<Option<(IssueGate, GrantDecision)>, NativeInputError> {
+    let scope = control.scope();
+    let command = key.command;
+    let execution = binding.execution;
+    let conversation = binding.conversation;
+    let Some(Kind::GoNativeInput(body)) = command.kind.as_ref() else {
+        return Ok(None);
+    };
+    let Some(command_binding) = body.binding.as_ref() else {
+        return Ok(None);
+    };
     let Some(proof) = prove_execution_in_tx(tx, registry, control, command_binding, limits).await?
     else {
         return Ok(None);
@@ -622,7 +714,7 @@ pub(crate) async fn load_persisted_input_probe_binding_in_tx(
     if queue.closed {
         return Ok(None);
     }
-    let gate = super::prepare_gates_in_tx(
+    super::prepare_gates_in_tx(
         tx,
         registry,
         control,
@@ -632,21 +724,94 @@ pub(crate) async fn load_persisted_input_probe_binding_in_tx(
         execution,
         limits,
         &mut queue,
-        Uuid::nil(),
-        super::GatePurpose::Preflight,
+        issuance_id,
+        purpose,
     )
-    .await?;
-    let Some((_, decision)) = gate else {
+    .await
+}
+
+// Не заходим в материализацию даже при исчезновении намерения. Блокировки
+// держим только пока читаем состояние. Ожидание сети всегда вне транзакции.
+#[cfg(feature = "testkit")]
+pub(crate) async fn observation_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    registry: &Registry,
+    binding: &NativeInputGrantBinding,
+    probe: GrantProbe,
+    limits: &LimitsConfig,
+) -> Result<Option<(Instant, Option<i64>)>, NativeInputError> {
+    let scope = binding.scope;
+    let Some(control) = ExecutionControl::capture(
+        registry,
+        crate::go_native_approval::Scope {
+            owner: scope.owner,
+            machine: scope.machine,
+            control: scope.connection,
+            restore: scope.restore,
+        },
+    )
+    .filter(|c| control_scope(*c) == scope) else {
         return Ok(None);
     };
-    if !verify_grant_identity_in_tx(tx, control, key, &binding, None, scope, Some("queued")).await?
+    let Some(command) = binding
+        .decode_command()
+        .filter(|_| probe.proof && binding.valid())
+    else {
+        return Ok(None);
+    };
+    let key = OperationKey {
+        conversation: binding.conversation,
+        operation_id: binding.operation,
+        command: &command,
+    };
+    let Some((IssueGate::Already, decision)) = read_gate_in_tx(
+        tx,
+        registry,
+        control,
+        key,
+        binding,
+        probe.issuance_id,
+        GatePurpose::Observe,
+        limits,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    let Some(launch) = binding.launch else {
+        return Ok(None);
+    };
+    if launch_in_tx(tx, decision.start).await? != Some(launch) {
+        return Ok(None);
+    }
+    // Допустима только точная квитанция хранения этого ввода в исходном CJ.
+    let stored: Option<i64> = sqlx::query_scalar(
+        "select f.seq from go_native_journal_facts f join journal_cursors j using(journal_id)
+          where f.command_id=$1 and f.fact='stored' and f.journal_id=$2 and f.seq>$3
+            and j.committed_seq>=f.seq",
+    )
+    .bind(binding.command_id)
+    .bind(launch.cj)
+    .bind(launch.stored)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let grant = GrantCheck {
+        binding,
+        probe,
+        purpose: ProbeUse::Observe {
+            stored: stored.is_some(),
+        },
+    };
+    if !grant
+        .verify(tx, control, key, NativeIssueOutcome::AlreadyIssued)
+        .await?
     {
         return Ok(None);
     }
     Ok(decision
         .confirm(tx)
         .await?
-        .map(|deadline| (binding, deadline)))
+        .map(|deadline| (deadline, stored)))
 }
 
 /// Исходная выдача по билету: только новый Issued, без повтора и без

@@ -1127,7 +1127,10 @@ impl WorkerControl for HubGrpc {
                     Next::Inbound(next) => {
                         let Some(message) = next.map_err(|error| session_log.error(error))? else { break; };
                         match message.msg {
-                            Some(control_up::Msg::GoNativeInputReconcileReply(_)) => {}
+                            Some(control_up::Msg::GoNativeInputReconcileReply(_reply)) => {
+                                #[cfg(feature = "testkit")]
+                                state.registry.receive_observation(&lease, &authenticated.credential, _reply);
+                            }
                             Some(control_up::Msg::GoNativeInputReadinessReply(_reply)) => {
                                 #[cfg(any(test, feature = "testkit"))]
                                 state.registry.receive_readiness_reply(&lease, &authenticated.credential, _reply);
@@ -1482,6 +1485,20 @@ impl WorkerControl for HubGrpc {
                                 _ = state.faults.pause(crate::fault_injection::Point::BeforeCommandSend) => {},
                             }
                         }
+                        // Только единственный читатель приватной очереди может выдать
+                        // сверку. Предыдущее решение о доставке к этому моменту завершено.
+                        if let Some(control_down::Msg::GoNativeInputReconcileRequest(_request)) = &command.msg {
+                            #[cfg(feature = "testkit")]
+                            if _kind == crate::session::CommandFrameKind::GrantObservation
+                                && state.registry.send_observation(
+                                    &state.pool, &state.limits, &lease, &authenticated.credential, _request
+                                ).await
+                                && !state.shutdown.is_cancelled() && lease.is_current()
+                            {
+                                yield checked(command)?;
+                            }
+                            continue;
+                        }
                         if let Some(control_down::Msg::GoNativeInputDelivery(_delivery)) = &command.msg {
                             #[cfg(any(test, feature = "testkit"))]
                             {
@@ -1537,6 +1554,8 @@ impl WorkerControl for HubGrpc {
                                             _ => false,
                                         }
                                     }
+                                    #[cfg(feature = "testkit")]
+                                    crate::session::CommandFrameKind::GrantObservation => false,
                                     crate::session::CommandFrameKind::Ordinary => false,
                                 };
                                 if delivered {

@@ -43,6 +43,12 @@ pub use native_readiness::{
     PersistedInputReadinessTicket, ProbeEnded, ReadinessTarget, ReadyReadinessTicket,
 };
 
+#[cfg(feature = "testkit")]
+#[doc(hidden)]
+pub use native_readiness::observation::{
+    GrantFence, NativeInputObserver, PendingInputObservation, ProvisionalInputObservation,
+};
+
 pub const CAPABILITY_PILOT_V1: &str = "pilot_v1";
 pub const CAPABILITY_LIMITS_FABLE_V1: &str = "limits_fable_v1";
 pub const CAPABILITY_INSTRUCTIONS_V1: &str = "instructions_v1";
@@ -357,6 +363,8 @@ pub(crate) enum CommandFrameKind {
     TestTransport,
     #[cfg(any(test, feature = "testkit"))]
     PersistedGrant,
+    #[cfg(feature = "testkit")]
+    GrantObservation,
 }
 
 /// Данные публикации области отчёта: владелец, поколение восстановления,
