@@ -721,6 +721,7 @@ async fn unestablished_manual_running_is_refused() {
 #[tokio::test]
 async fn mutated_established_launch_and_binding_are_refused() {
     let n = Native::new(testkit::db().await).await;
+    let draft = Draft::new("synthetic mutated");
     for mutation in [
         "starting",
         "stopping",
@@ -1806,7 +1807,7 @@ async fn issue_waits_for_stop_and_sees_pause() {
     .await
     .expect("issue blocked on queue");
     writer.commit().await.unwrap();
-    let result = timeout(WAIT, waiter).await.unwrap().unwrap().unwrap();
+    let result = timeout(WAIT, waiter).await.unwrap().unwrap();
     assert_eq!(result, None);
     assert_eq!(slot(&n).await, ("free".into(), None, None));
     assert_eq!(n.snapshot().await.intents, 0);
@@ -2636,7 +2637,7 @@ async fn concurrent_identical_native_submits_serialize_to_one_replayed_effect() 
     .await
     .expect("waiter blocked on owner");
     holding.commit().await.unwrap();
-    let second = timeout(WAIT, waiter).await.unwrap().unwrap().unwrap();
+    let second = timeout(WAIT, waiter).await.unwrap().unwrap();
     assert!(second.replayed);
     assert_eq!(second.submitted, first.submitted);
     let snapshot = n.snapshot().await;
@@ -2710,7 +2711,7 @@ async fn concurrent_changed_native_submit_returns_conflict() {
     .await
     .expect("waiter blocked on owner");
     holding.commit().await.unwrap();
-    let conflict = timeout(WAIT, waiter).await.unwrap().unwrap();
+    let conflict = timeout(WAIT, waiter).await.unwrap();
     assert!(
         matches!(conflict, Err(NativeInputError::Conflict)),
         "{conflict:?}"
@@ -2848,6 +2849,201 @@ async fn second_registered_sj_cannot_refund_or_settle_the_original_input() {
     assert_eq!(assigned.0, "completed");
     assert_eq!(assigned.2, Some(1));
     assert_eq!(slot(&n).await, ("free".into(), None, None));
+    assert_eq!(workload(&n.f).await.awaiting_reflection_paid, 1);
+}
+
+fn unconfirmed(id: &str, attempt: u32) -> Body {
+    Body::AcceptanceUnconfirmed(pb::InputAcceptanceUnconfirmed {
+        command_id: id.into(),
+        dispatch_attempt: attempt,
+        reason: "synthetic unconfirmed".into(),
+    })
+}
+
+async fn stored_pauses(n: &Native) -> Vec<serde_json::Value> {
+    let value: serde_json::Value =
+        sqlx::query_scalar("select pause_reasons from queue_state where conversation_id=$1")
+            .bind(n.conversation)
+            .fetch_one(&n.f.pool)
+            .await
+            .unwrap();
+    value.as_array().cloned().unwrap_or_default()
+}
+
+#[tokio::test]
+async fn unconfirmed_then_late_acceptance_clears_matching_pause_and_completes_once() {
+    let n = Native::new(testkit::db().await).await;
+    let sj = n.sj.unwrap();
+    let draft = Draft::new("synthetic late acceptance");
+    n.submit(&draft).await.unwrap();
+    n.issue(&draft, Uuid::now_v7()).await.unwrap();
+    let id = draft.command.to_string();
+    n.commit_ingest(JournalKind::Cj, n.cj, 2, vec![stored(&id, 1)])
+        .await;
+    n.commit_ingest(JournalKind::Sj, sj, 4, vec![transmission(&id, 1)])
+        .await;
+    n.commit_ingest(JournalKind::Sj, sj, 5, vec![unconfirmed(&id, 1)])
+        .await;
+    assert_eq!(
+        input_state(&n, draft.input).await.0,
+        "acceptance_unconfirmed"
+    );
+    assert_eq!(assignment(&n, draft.command).await.0, "uncertain");
+    assert_eq!(slot(&n).await, ("free".into(), None, None));
+    let pauses = stored_pauses(&n).await;
+    assert!(
+        pauses
+            .iter()
+            .any(|p| p["reason"] == "unconfirmed_delivery"
+                && p["input_id"] == draft.input.to_string())
+    );
+    // Независимая пауза не принадлежит этому вводу и должна сохраниться.
+    sqlx::query(
+        "update queue_state set pause_reasons=pause_reasons || '[{\"reason\":\"fatal_error\"}]'::jsonb
+          where conversation_id=$1",
+    )
+    .bind(n.conversation)
+    .execute(&n.f.pool)
+    .await
+    .unwrap();
+    let queue_events_before: i64 = sqlx::query_scalar(
+        "select count(*) from events where conversation_id=$1 and kind='queue_state_changed'",
+    )
+    .bind(n.conversation)
+    .fetch_one(&n.f.pool)
+    .await
+    .unwrap();
+    n.commit_ingest(JournalKind::Sj, sj, 6, vec![accepted(&id, 1)])
+        .await;
+    assert_eq!(input_state(&n, draft.input).await.0, "accepted");
+    assert_eq!(slot(&n).await, ("running".into(), Some(draft.input), None));
+    let pauses = stored_pauses(&n).await;
+    assert!(pauses.iter().all(|p| p["reason"] != "unconfirmed_delivery"));
+    assert!(pauses.iter().any(|p| p["reason"] == "fatal_error"));
+    let queue_events_after: i64 = sqlx::query_scalar(
+        "select count(*) from events where conversation_id=$1 and kind='queue_state_changed'",
+    )
+    .bind(n.conversation)
+    .fetch_one(&n.f.pool)
+    .await
+    .unwrap();
+    assert_eq!(queue_events_after, queue_events_before + 1);
+    let payload: serde_json::Value = sqlx::query_scalar(
+        "select payload from events where conversation_id=$1 and kind='queue_state_changed'
+          order by scope_seq desc limit 1",
+    )
+    .bind(n.conversation)
+    .fetch_one(&n.f.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        payload["run_slot"],
+        serde_json::json!({
+            "running": {
+                "input_id": draft.input.to_string(),
+                "command_id": draft.command.to_string(),
+            }
+        })
+    );
+    assert_eq!(
+        payload["pause_reasons"],
+        serde_json::json!([{ "reason": "fatal_error" }])
+    );
+    // Точный повтор принятой записи и повтор факта не добавляют события или запуск.
+    n.commit_ingest(JournalKind::Sj, sj, 6, vec![accepted(&id, 1)])
+        .await;
+    n.commit_ingest(JournalKind::Sj, sj, 7, vec![accepted(&id, 1)])
+        .await;
+    let events_after_replay: i64 = sqlx::query_scalar(
+        "select count(*) from events where conversation_id=$1 and kind='queue_state_changed'",
+    )
+    .bind(n.conversation)
+    .fetch_one(&n.f.pool)
+    .await
+    .unwrap();
+    assert_eq!(events_after_replay, queue_events_after);
+    let run_count: i64 = sqlx::query_scalar("select count(*) from runs where input_command_id=$1")
+        .bind(draft.command)
+        .fetch_one(&n.f.pool)
+        .await
+        .unwrap();
+    assert_eq!(run_count, 1);
+    n.commit_ingest(
+        JournalKind::Sj,
+        sj,
+        8,
+        vec![run_finished(n.execution, draft.command, false)],
+    )
+    .await;
+    let assigned = assignment(&n, draft.command).await;
+    assert_eq!(assigned.0, "completed");
+    assert_eq!(assigned.2, Some(1));
+    assert_eq!(slot(&n).await, ("free".into(), None, None));
+    let pauses = stored_pauses(&n).await;
+    assert!(pauses.iter().all(|p| p["reason"] != "unconfirmed_delivery"));
+    assert!(pauses.iter().any(|p| p["reason"] == "fatal_error"));
+    let workload = workload(&n.f).await;
+    assert_eq!(
+        (workload.active_paid, workload.awaiting_reflection_paid),
+        (0, 1)
+    );
+    n.commit_ingest(
+        JournalKind::Sj,
+        sj,
+        9,
+        vec![run_finished(n.execution, draft.command, false)],
+    )
+    .await;
+    assert_eq!(assignment(&n, draft.command).await.2, Some(1));
+    let now = n.f.now().await;
+    let _ = n.f.reading_at(MAIN.1, now, now).await;
+    assert_eq!(workload(&n.f).await.unobserved_paid(), 0);
+}
+
+#[tokio::test]
+async fn late_acceptance_preserves_unrelated_slot_and_pause_rules() {
+    let n = Native::new(testkit::db().await).await;
+    let sj = n.sj.unwrap();
+    let draft = Draft::new("synthetic unrelated slot");
+    n.submit(&draft).await.unwrap();
+    n.issue(&draft, Uuid::now_v7()).await.unwrap();
+    let id = draft.command.to_string();
+    n.commit_ingest(JournalKind::Cj, n.cj, 2, vec![stored(&id, 1)])
+        .await;
+    n.commit_ingest(JournalKind::Sj, sj, 4, vec![transmission(&id, 1)])
+        .await;
+    n.commit_ingest(JournalKind::Sj, sj, 5, vec![unconfirmed(&id, 1)])
+        .await;
+    let other = Uuid::now_v7();
+    sqlx::query(
+        "update queue_state set run_slot='running',run_slot_input_id=$2,run_slot_attempt=null
+          where conversation_id=$1",
+    )
+    .bind(n.conversation)
+    .bind(other)
+    .execute(&n.f.pool)
+    .await
+    .unwrap();
+    n.commit_ingest(JournalKind::Sj, sj, 6, vec![accepted(&id, 1)])
+        .await;
+    assert_eq!(input_state(&n, draft.input).await.0, "accepted");
+    assert_eq!(slot(&n).await, ("running".into(), Some(other), None));
+    assert!(stored_pauses(&n).await.is_empty());
+    let run_count: i64 = sqlx::query_scalar("select count(*) from runs where input_command_id=$1")
+        .bind(draft.command)
+        .fetch_one(&n.f.pool)
+        .await
+        .unwrap();
+    assert_eq!(run_count, 1);
+    n.commit_ingest(
+        JournalKind::Sj,
+        sj,
+        7,
+        vec![run_finished(n.execution, draft.command, false)],
+    )
+    .await;
+    assert_eq!(assignment(&n, draft.command).await.0, "completed");
+    assert_eq!(slot(&n).await, ("running".into(), Some(other), None));
     assert_eq!(workload(&n.f).await.awaiting_reflection_paid, 1);
 }
 

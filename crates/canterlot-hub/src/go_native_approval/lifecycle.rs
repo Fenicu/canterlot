@@ -1614,7 +1614,10 @@ pub(crate) async fn apply_native_input_sj_in_tx(
             let changed = sqlx::query(
                 "update inputs set state='transmitting',
                         transmitted_machine_ms=coalesce(transmitted_machine_ms,$3)
-                  where id=$1 and state in ('dispatched','on_machine')",
+                  where id=$1 and state in ('dispatched','on_machine')
+                    and exists(select 1 from commands c
+                                where c.id=inputs.command_id
+                                  and c.dispatch_attempt=$2)",
             )
             .bind(input_id)
             .bind(base.dispatch_attempt)
@@ -1701,29 +1704,31 @@ pub(crate) async fn apply_native_input_sj_in_tx(
                 )
                 .await?;
             }
-            let slot = queue.slot()?;
+            let previous_slot = queue.slot()?;
             let terminal = matches!(
                 execution_state.as_str(),
                 "stopped" | "failed" | "owner_lost"
             );
-            let next_slot = match slot {
+            let next_slot = match previous_slot {
                 RunSlot::Dispatching {
                     input_id: slot_input,
                     attempt: slot_attempt,
                 } if slot_input == input_id && slot_attempt == base.dispatch_attempt => {
                     if terminal {
-                        Some(RunSlot::Free)
+                        RunSlot::Free
                     } else {
-                        Some(RunSlot::Running { input_id })
+                        RunSlot::Running { input_id }
                     }
                 }
-                RunSlot::Free if !terminal => Some(RunSlot::Running { input_id }),
-                _ => None,
+                RunSlot::Free if !terminal => RunSlot::Running { input_id },
+                slot => slot,
             };
-            let mut queue_changed = false;
-            if let Some(next_slot) = next_slot
-                && next_slot != queue.slot()?
-            {
+            let pause = PauseReason::UnconfirmedDelivery { input_id };
+            let pause_changed = queue.pause_reasons.0.contains(&pause);
+            if pause_changed {
+                queue.pause_reasons.0.retain(|reason| *reason != pause);
+            }
+            if next_slot != previous_slot || pause_changed {
                 queue
                     .save(
                         &mut *conn,
@@ -1732,17 +1737,6 @@ pub(crate) async fn apply_native_input_sj_in_tx(
                         correlation_id,
                     )
                     .await?;
-                queue_changed = true;
-            }
-            let pause = PauseReason::UnconfirmedDelivery { input_id };
-            if queue.pause_reasons.0.contains(&pause) {
-                queue.pause_reasons.0.retain(|reason| *reason != pause);
-                if !queue_changed {
-                    let slot = queue.slot()?;
-                    queue
-                        .save(&mut *conn, &slot, Some(base.execution_id), correlation_id)
-                        .await?;
-                }
             }
             crate::runs::start_in_tx(
                 &mut *conn,
