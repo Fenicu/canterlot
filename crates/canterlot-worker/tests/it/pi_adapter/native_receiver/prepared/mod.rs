@@ -721,6 +721,28 @@ async fn g2_622_pi_http_start_and_http_input_settle_once() {
 
 #[cfg(feature = "fault-injection")]
 #[tokio::test]
+async fn g2_652_pi_owner_http_manual_compact_paid_settles_once() {
+    let pool = canterlot_hub::testkit::db().await;
+    persisted_input(
+        pool,
+        crate::native_input::InputPath::HttpCompact { free: false },
+    )
+    .await;
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn g2_652_pi_owner_http_manual_compact_free_settles_once() {
+    let pool = canterlot_hub::testkit::db().await;
+    persisted_input(
+        pool,
+        crate::native_input::InputPath::HttpCompact { free: true },
+    )
+    .await;
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
 async fn g2_622_pi_http_start_records_prevented_handoff() {
     let pool = canterlot_hub::testkit::db().await;
     persisted_input(pool, crate::native_input::InputPath::HttpPrevent).await;
@@ -778,7 +800,18 @@ async fn g2_650_pi_explicit_native_delegate_free_delivers_once_and_respects_revo
 
 #[cfg(feature = "fault-injection")]
 async fn persisted_input(pool: sqlx::PgPool, path: crate::native_input::InputPath) {
-    let (bench, local, log) = fixture();
+    let (bench, local, log) = if matches!(path, crate::native_input::InputPath::HttpCompact { .. })
+    {
+        let turn = fs::read_to_string(evidence_path("turn")).unwrap();
+        let compact = compact_script(vec![
+            compact_started(),
+            compact_ok_end(120),
+            compact_success_response(120),
+        ]);
+        prepare_fixture(Bench::scripted(&format!("{turn}\n{compact}"), &[]), "pi")
+    } else {
+        fixture()
+    };
     let mut config = (*local.config).clone();
     config.pi = Some(bench.cfg.clone());
     let _other = canterlot_worker::machine::go_native::acquire_profile_lease(
@@ -786,7 +819,7 @@ async fn persisted_input(pool: sqlx::PgPool, path: crate::native_input::InputPat
         &local.pins[1 - TARGET].native_profile_id,
     )
     .unwrap();
-    crate::native_input::exercise_native_input(
+    let compact = crate::native_input::exercise_native_input(
         path,
         pool,
         config,
@@ -816,6 +849,18 @@ async fn persisted_input(pool: sqlx::PgPool, path: crate::native_input::InputPat
     assert_eq!(execution.len(), 1);
     assert_receiver(execution[0]);
     let frames = bench.log_frames();
+    if let Some(id) = compact {
+        let sent: Vec<_> = frames
+            .iter()
+            .filter(|row| row["type"] == "compact")
+            .collect();
+        assert_eq!(
+            sent,
+            [&json!({"id": format!("m_{id}_1"), "type": "compact"})]
+        );
+        let pid = u32::try_from(execution[0]["pid"].as_u64().unwrap()).unwrap();
+        assert!(start_ticks(pid).is_err(), "Pi survived Stop");
+    }
     let prompts: Vec<_> = frames
         .iter()
         .filter(|row| row["type"] == "prompt")

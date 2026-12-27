@@ -603,6 +603,61 @@ async fn g2_622_opencode_http_start_and_http_input_settle_once() {
 
 #[cfg(feature = "fault-injection")]
 #[tokio::test]
+async fn g2_652_opencode_owner_http_manual_compact_paid_settles_once() {
+    let pool = canterlot_hub::testkit::db().await;
+    persisted_input(
+        pool,
+        crate::native_input::InputPath::HttpCompact { free: false },
+    )
+    .await;
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn g2_652_opencode_owner_http_manual_compact_free_settles_once() {
+    let pool = canterlot_hub::testkit::db().await;
+    persisted_input(
+        pool,
+        crate::native_input::InputPath::HttpCompact { free: true },
+    )
+    .await;
+}
+
+#[cfg(feature = "fault-injection")]
+fn manual_compact_script() -> Script {
+    let (script, session) = resumable(ready());
+    let mut script = with_go_session_reply(script, PermissionMode::Bypass);
+    // В потоке нет идентификатора команды. Итог читается по id из настоящего POST.
+    let id = "msg_manual_compact";
+    script.steps.push(Step::Expect {
+        method: "POST".into(),
+        path: format!("/api/session/{session}/compact"),
+        reply: Reply {
+            body: Some(json!({"data": {"id": id, "type": "compaction"}})),
+            ..Default::default()
+        },
+        bind: [(id.into(), "/id".into())].into_iter().collect(),
+    });
+    script.steps.push(Step::Emit {
+        events: ["session.compaction.started", "session.compaction.ended"]
+            .map(|kind| json!({"type": kind, "data": {"sessionID": session, "reason": "manual"}}))
+            .into(),
+    });
+    script.set_route(
+        "GET",
+        &format!("/api/session/{session}/message/{id}"),
+        vec![Reply {
+            body: Some(json!({"data": {
+                "id": id, "type": "compaction", "reason": "manual", "status": "completed"
+            }})),
+            ..Default::default()
+        }],
+    );
+    native_script_with_version(script, "2.6.7")
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
 async fn g2_622_opencode_http_start_records_prevented_handoff() {
     let pool = canterlot_hub::testkit::db().await;
     persisted_input(pool, crate::native_input::InputPath::HttpPrevent).await;
@@ -661,6 +716,9 @@ async fn g2_650_opencode_explicit_native_delegate_free_delivers_once_and_respect
 #[cfg(feature = "fault-injection")]
 async fn persisted_input(pool: sqlx::PgPool, path: crate::native_input::InputPath) {
     let (bench, local, log) = fixture_with_version("2.6.7");
+    if matches!(path, crate::native_input::InputPath::HttpCompact { .. }) {
+        bench.fake.rewrite(manual_compact_script());
+    }
     let mut config = (*local.config).clone();
     config.opencode = Some(OpenCodeConfig {
         executable: bench.fake.exe.clone(),
@@ -672,7 +730,7 @@ async fn persisted_input(pool: sqlx::PgPool, path: crate::native_input::InputPat
         &local.pins[1 - TARGET].native_profile_id,
     )
     .unwrap();
-    crate::native_input::exercise_native_input(
+    let compact = crate::native_input::exercise_native_input(
         path,
         pool,
         config,
@@ -713,6 +771,22 @@ async fn persisted_input(pool: sqlx::PgPool, path: crate::native_input::InputPat
     assert_eq!(execution.len(), 1);
     assert_receiver(execution[0]);
     let requests = bench.fake.requests();
+    if let Some(command) = compact {
+        let sent: Vec<_> = requests
+            .iter()
+            .filter(|row| row["method"] == "POST" && path_of(row).ends_with("/compact"))
+            .collect();
+        assert_eq!(sent.len(), 1);
+        let session = bench.fake.session();
+        let id = format!("msg_{}", command.simple());
+        assert_eq!(path_of(sent[0]), format!("/api/session/{session}/compact"));
+        assert_eq!(sent[0]["authorized"], true);
+        assert_eq!(sent[0]["body"], json!({"id": id, "delivery": "queue"}));
+        let lookup = format!("/api/session/{session}/message/{id}");
+        assert!(requests.iter().any(|row| row["method"] == "GET"
+            && path_of(row) == lookup
+            && row["authorized"] == true));
+    }
     let creates: Vec<_> = requests
         .iter()
         .filter(|row| row["method"] == "POST" && path_of(row) == "/api/session")

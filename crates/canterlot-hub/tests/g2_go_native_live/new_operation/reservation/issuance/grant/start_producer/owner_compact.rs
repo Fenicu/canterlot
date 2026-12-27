@@ -89,6 +89,15 @@ impl Chat {
             body.binding.as_ref().unwrap().approval_request_id,
             approval.request_id.to_string()
         );
+        assert_eq!(
+            body.start
+                .as_ref()
+                .unwrap()
+                .capabilities
+                .iter()
+                .any(|cap| cap == CAPABILITY_COMPACT_V1),
+            supports
+        );
         let mut chat = Self {
             worker,
             conversation,

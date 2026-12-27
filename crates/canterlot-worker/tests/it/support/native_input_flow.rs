@@ -1255,7 +1255,15 @@ async fn journals_acknowledged(
     draft: &InputDraft,
     sj_facts: &[(String, Uuid, i64)],
 ) -> bool {
-    let cj_facts = facts(&est.pool, draft.command).await;
+    command_acknowledged(est, draft.command, sj_facts).await
+}
+
+async fn command_acknowledged(
+    est: &Established<'_>,
+    command: Uuid,
+    sj_facts: &[(String, Uuid, i64)],
+) -> bool {
+    let cj_facts = facts(&est.pool, command).await;
     let [(fact, journal, seq)] = cj_facts.as_slice() else {
         return false;
     };
@@ -1266,7 +1274,7 @@ async fn journals_acknowledged(
     let sj = est.sj_journal.to_string();
     acknowledged(&est.hub, &cj, *seq)
         && record_at(&est.hub, &cj, u64::try_from(*seq).unwrap())
-            .is_some_and(|r| r.stored_command == Some((draft.command.to_string(), 1)))
+            .is_some_and(|r| r.stored_command == Some((command.to_string(), 1)))
         && sj_facts.iter().all(|(_, journal, seq)| {
             *journal == est.sj_journal && acknowledged(&est.hub, &sj, *seq)
         })
@@ -1973,6 +1981,10 @@ async fn stop_execution(est: &Established<'_>) {
         .unwrap()
         .try_send(frame(stop))
         .unwrap();
+    wait_stopped(est).await;
+}
+
+async fn wait_stopped(est: &Established<'_>) {
     until("Stop committed and supervisor exited", async || {
         if !est.guard.members().is_empty() {
             return false;
@@ -1991,10 +2003,13 @@ async fn stop_execution(est: &Established<'_>) {
     .await;
 }
 
-async fn free_http_input(est: Established<'_>) {
+#[path = "native_input_compact.rs"]
+mod compact;
+
+async fn first_http_turn(est: Established<'_>) -> (Established<'_>, InputDraft) {
     let client = http::owner_client(&est.hub);
     let path = format!("/api/v1/conversations/{}/inputs", est.conversation);
-    let key = "synthetic-free-input";
+    let key = "synthetic-first-input";
     let body = serde_json::json!({
         "content": [{"type":"text", "text":NATIVE_INPUT_PROMPT}], "device_id":"phone"
     });
@@ -2008,7 +2023,7 @@ async fn free_http_input(est: Established<'_>) {
         assert!(est.guard.members().is_empty());
         assert!((est.prompts)().is_empty());
         panic!(
-            "free owner HTTP Input returned {}: {}",
+            "owner HTTP Input returned {}: {}",
             response.status,
             String::from_utf8_lossy(&response.body)
         );
@@ -2035,6 +2050,11 @@ async fn free_http_input(est: Established<'_>) {
         draft.expected_command(est.conversation, est.execution, &est.binding)
     );
 
+    (est, draft)
+}
+
+async fn free_http_input(est: Established<'_>) {
+    let (est, draft) = first_http_turn(est).await;
     let charge: (String, String, Option<i64>) = sqlx::query_as(
         "select billing,state,completion_seq from quota_turn_assignments where turn_id=$1",
     )
@@ -2081,6 +2101,7 @@ mod observation;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum InputPath {
+    HttpCompact { free: bool },
     Settle,
     OriginalSettle,
     Prevent,
@@ -2111,9 +2132,11 @@ pub async fn exercise_native_input(
     spec: &StartSpec,
     prompts: impl Fn() -> Vec<String>,
     launches: impl Fn() -> usize,
-) {
+) -> Option<Uuid> {
     let est = establish_start_fixture(
         match path {
+            InputPath::HttpCompact { free: true } => StartPath::HttpFree,
+            InputPath::HttpCompact { free: false } => StartPath::Http,
             InputPath::Settle => StartPath::Replay,
             InputPath::OriginalSettle => StartPath::Original,
             InputPath::HttpSettle
@@ -2132,6 +2155,14 @@ pub async fn exercise_native_input(
         &launches,
     )
     .await;
+    if let InputPath::HttpCompact { free } = path {
+        return Some(Box::pin(compact::exercise(est, free)).await);
+    }
+    exercise_input_path(est, path).await;
+    None
+}
+
+async fn exercise_input_path(est: Established<'_>, path: InputPath) {
     let faults = est.hub.faults.clone();
     let start = est.start.clone();
     let connection = est.connection;

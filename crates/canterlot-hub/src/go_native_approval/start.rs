@@ -476,6 +476,12 @@ async fn reserve_start_in_tx(
             return Ok(None);
         }
         start.capabilities = capabilities;
+    } else if registry.native_compact_data(control.command_scope()) == Some(data_key) {
+        // Сопровождение запоминает поддержку сжатия при запуске. Нативный
+        // Start минует outbox, поэтому закрепляем её до записи конверта.
+        start
+            .capabilities
+            .push(crate::session::CAPABILITY_COMPACT_V1.to_owned());
     }
     let frame = Command {
         command_id: started.command_id.to_string(),
