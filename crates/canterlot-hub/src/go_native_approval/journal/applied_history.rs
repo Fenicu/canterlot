@@ -7,7 +7,7 @@ use uuid::Uuid;
 #[cfg(any(test, feature = "testkit"))]
 mod proof;
 #[cfg(any(test, feature = "testkit"))]
-pub(crate) use proof::{AppliedHistory, AppliedHistoryRequest, applied_history_in_tx};
+pub use proof::{AppliedHistory, AppliedHistoryRequest, applied_history_in_tx};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Journal {
