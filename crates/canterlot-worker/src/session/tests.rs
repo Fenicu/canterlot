@@ -3279,8 +3279,59 @@ pub(crate) mod native_go_protocol_tests {
     use tokio::sync::watch;
     use uuid::Uuid;
 
+    use canterlot_proto::{
+        go_native_input_readiness::CAPABILITY_GO_NATIVE_INPUT_READY_V1 as READY,
+        go_native_input_reconcile::CAPABILITY_GO_NATIVE_INPUT_RECONCILE_V1 as AUDIT,
+    };
+
     const CAP: &str = CAPABILITY_GO_NATIVE_EXECUTION_V1;
     const ATTEMPT: u32 = 3;
+
+    #[tokio::test]
+    async fn native_control_offer_includes_ready_once_without_reconciliation() {
+        let (hub, _store) = support::ProtocolHub::start(Default::default()).await;
+        for release in [
+            ReleaseGates::tests_with_go_native_execution(),
+            ReleaseGates::tests_with_native_input_and_catalog(),
+        ] {
+            let caps = crate::session::advertised_capabilities_with(
+                &hub.config,
+                false,
+                release,
+                false,
+                true,
+            );
+            for required in [CAP, CAPABILITY_DATA_INCARNATION_V1, READY] {
+                assert_eq!(
+                    caps.iter().filter(|cap| *cap == required).count(),
+                    1,
+                    "expected one {required}"
+                );
+            }
+            assert!(!caps.iter().any(|cap| cap == AUDIT));
+        }
+    }
+
+    #[tokio::test]
+    async fn ready_stays_closed_without_release_or_local_admission() {
+        let (hub, _store) = support::ProtocolHub::start(Default::default()).await;
+        for (release, local) in [
+            (ReleaseGates::RELEASE, true),
+            (ReleaseGates::tests_with_go_execution(), true),
+            (ReleaseGates::tests_with_native_input_and_catalog(), false),
+        ] {
+            let caps = crate::session::advertised_capabilities_with(
+                &hub.config,
+                false,
+                release,
+                true,
+                local,
+            );
+            for forbidden in [CAP, CAPABILITY_DATA_INCARNATION_V1, READY, AUDIT] {
+                assert!(!caps.iter().any(|cap| cap == forbidden));
+            }
+        }
+    }
 
     fn id(slot: u8) -> String {
         format!("00000000-0000-0000-0000-{slot:012x}")

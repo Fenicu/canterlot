@@ -1,4 +1,5 @@
 mod partial_write;
+#[cfg(feature = "test-seams")]
 mod reconciliation;
 
 use super::*;
@@ -393,6 +394,7 @@ async fn g2_519_machine_shutdown_fences_ready_and_new_probes() {
     let mut queued_delivery = false;
     loop {
         match fixture.ingress().await {
+            #[cfg(feature = "test-seams")]
             native_probe::Ingress::Observe(_) => panic!("unexpected observation"),
             native_probe::Ingress::Delivery(delivery) => {
                 queued_delivery = true;

@@ -947,7 +947,7 @@ fn current_dispatch(current: Option<&NativeDispatch>, original: &NativeDispatch)
     original.is_live() && current.is_some_and(|dispatch| dispatch.same_link(original))
 }
 
-#[cfg(all(test, feature = "test-seams"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
@@ -974,6 +974,29 @@ mod tests {
         ]
         .map(str::to_owned)
         .into()
+    }
+
+    #[test]
+    fn ready_requires_both_explicit_ipc_capabilities() {
+        for caps in [
+            vec![],
+            vec![IPC_CAP_GO_NATIVE_EXECUTION_V1.into()],
+            vec![CAPABILITY_GO_NATIVE_INPUT_READY_V1.into()],
+            vec![
+                canterlot_proto::limits::IPC_CAP_GO_EXECUTION_V1.into(),
+                CAPABILITY_GO_NATIVE_INPUT_READY_V1.into(),
+            ],
+        ] {
+            assert!(!attached_capable(&caps));
+        }
+    }
+
+    #[test]
+    fn explicit_native_and_ready_ipc_support_direct_input() {
+        assert!(
+            attached_capable(&capabilities()),
+            "missing direct IPC route"
+        );
     }
 
     async fn relink(actor: &mut Actor, ipc_capabilities: Vec<String>) -> UnixStream {
