@@ -58,14 +58,11 @@ async fn parked_mixed_report_cannot_gain_an_announcement() {
     let pool = testkit::db().await;
     let hub = start(&pool).await;
     let mut peer = connect(&pool, &hub, wire::GO).await;
-    peer.catalog(catalog(
-        "test-report-first",
-        &[(CLAUDE, OWNER), (GO, FIRST)],
-    ))
-    .await;
-    peer.until(
-        "Claude startup",
-        |m| matches!(m, Down::LimitsSnapshot(s) if s.provider == CLAUDE),
+    peer.catalog_snapshot(
+        catalog("test-report-first", &[(CLAUDE, OWNER), (GO, FIRST)]),
+        CLAUDE,
+        OWNER,
+        None,
     )
     .await;
     let at = clock(&pool, &mut peer).await;
@@ -155,11 +152,11 @@ async fn parked_provider_metadata_cannot_follow_a_catalog_relabel() {
         &["exec_v1", "pilot_v1", CAPABILITY_PROVIDER_CREDITS_V1],
     )
     .await;
-    peer.catalog(catalog("test-old", &[(CLAUDE, OWNER), (CODEX, FIRST)]))
-        .await;
-    peer.until(
-        "old catalog delivered",
-        |m| matches!(m, Down::LimitsSnapshot(s) if s.provider == CODEX && s.account == FIRST),
+    peer.catalog_snapshot(
+        catalog("test-old", &[(CLAUDE, OWNER), (CODEX, FIRST)]),
+        CODEX,
+        FIRST,
+        None,
     )
     .await;
     let at = clock(&pool, &mut peer).await;
@@ -191,11 +188,11 @@ async fn parked_provider_metadata_cannot_follow_a_catalog_relabel() {
     )
     .await;
     let waiter = blocked(&pool, holder, PAIR_WRITE).await;
-    peer.catalog(catalog("test-new", &[(CLAUDE, OWNER), (CODEX, SECOND)]))
-        .await;
-    peer.until(
-        "relabeled catalog delivered",
-        |m| matches!(m, Down::LimitsSnapshot(s) if s.provider == CODEX && s.account == SECOND),
+    peer.catalog_snapshot(
+        catalog("test-new", &[(CLAUDE, OWNER), (CODEX, SECOND)]),
+        CODEX,
+        SECOND,
+        None,
     )
     .await;
     let before = projected_credits(&pool, &hub, SECOND).await;
@@ -249,11 +246,11 @@ async fn named_mode_excludes_legacy_plan_and_windows_but_keeps_independent_pair(
     let pool = testkit::db().await;
     let hub = start(&pool).await;
     let mut peer = connect(&pool, &hub, wire::PILOT).await;
-    peer.catalog(catalog("test-legacy-peer", &[(CLAUDE, OWNER), (GO, FIRST)]))
-        .await;
-    peer.until(
-        "legacy catalog delivered",
-        |m| matches!(m, Down::LimitsSnapshot(s) if s.provider == GO && s.account == FIRST),
+    peer.catalog_snapshot(
+        catalog("test-legacy-peer", &[(CLAUDE, OWNER), (GO, FIRST)]),
+        GO,
+        FIRST,
+        None,
     )
     .await;
     let at = clock(&pool, &mut peer).await;
@@ -319,11 +316,11 @@ async fn final_write_wait_does_not_stall_contradiction_or_heartbeat() {
     let hub = start(&pool).await;
     let mut peer = connect(&pool, &hub, wire::GO).await;
     peer.announce(FIRST).await;
-    peer.catalog(catalog("test-final-write", &[(CLAUDE, OWNER), (GO, FIRST)]))
-        .await;
-    peer.until(
-        "healthy initial Go",
-        |m| matches!(m, Down::LimitsSnapshot(s) if s.provider == GO && s.account == FIRST),
+    peer.catalog_snapshot(
+        catalog("test-final-write", &[(CLAUDE, OWNER), (GO, FIRST)]),
+        GO,
+        FIRST,
+        None,
     )
     .await;
     let at = clock(&pool, &mut peer).await;
@@ -404,11 +401,11 @@ async fn disconnected_writer_retires_before_a_fresh_connection_accepts_samples()
         .await
         .unwrap();
     let mut old = Peer::connect(&hub, &machine, wire::PILOT).await;
-    old.catalog(catalog("test-before-replacement", &[(CLAUDE, OWNER)]))
-        .await;
-    old.until(
-        "old catalog delivered",
-        |m| matches!(m, Down::LimitsSnapshot(s) if s.provider == CLAUDE),
+    old.catalog_snapshot(
+        catalog("test-before-replacement", &[(CLAUDE, OWNER)]),
+        CLAUDE,
+        OWNER,
+        None,
     )
     .await;
     let at = clock(&pool, &mut old).await;
@@ -451,9 +448,13 @@ async fn disconnected_writer_retires_before_a_fresh_connection_accepts_samples()
     lock.rollback().await.unwrap();
 
     replacement
-        .catalog(catalog("test-replacement", &[(CLAUDE, OWNER)]))
+        .catalog_snapshot(
+            catalog("test-replacement", &[(CLAUDE, OWNER)]),
+            CLAUDE,
+            OWNER,
+            Some(319),
+        )
         .await;
-    replacement.snapshot(CLAUDE, OWNER, 319).await;
     assert_eq!(weekly(&pool, CLAUDE, OWNER).await, Some(319));
     let now = clock(&pool, &mut replacement).await;
     applied(

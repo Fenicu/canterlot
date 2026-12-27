@@ -37,24 +37,52 @@ fn is_snapshot(frame: &Down, provider: &str, account: &str) -> bool {
     matches!(frame, Down::LimitsSnapshot(s) if s.provider == provider && s.account == account)
 }
 
+impl Peer {
+    pub(super) async fn catalog_snapshot(
+        &mut self,
+        report: pb::MachineReport,
+        provider: &str,
+        account: &str,
+        used: Option<u32>,
+    ) {
+        let start = self.frames.len();
+        self.catalog(report).await;
+        self.snapshot_since(start, provider, account, used).await;
+    }
+
+    pub(super) async fn snapshot_since(
+        &mut self,
+        start: usize,
+        provider: &str,
+        account: &str,
+        used: Option<u32>,
+    ) {
+        // Ожидание квитанции CJ могло уже прочитать снимок. До начала
+        // действия мог прийти такой же снимок от предыдущего каталога.
+        let expected = |frame: &Down| {
+            matches!(frame, Down::LimitsSnapshot(s)
+                if s.provider == provider && s.account == account
+                && used.is_none_or(|value| s.current.iter().any(|w|
+                    w.window == pb::LimitWindow::Weekly as i32 && w.used_permille == value)))
+        };
+        if !self.frames[start..].iter().any(expected) {
+            self.until("committed snapshot", expected).await;
+        }
+    }
+}
+
 async fn keep_owner_offerings(pool: &PgPool, hub: &TestHub) {
     // Уже известные владельцу пары не вызывают чтение статуса внутри
     // транзакции отчёта. Отдельная машина оставляет каталог и отключается.
     let mut standby = connect(pool, hub, wire::PILOT).await;
     standby
-        .catalog(catalog("test-standby", &[(CLAUDE, FIRST), (CODEX, SECOND)]))
+        .catalog_snapshot(
+            catalog("test-standby", &[(CLAUDE, FIRST), (CODEX, SECOND)]),
+            CODEX,
+            SECOND,
+            None,
+        )
         .await;
-    if !standby
-        .frames
-        .iter()
-        .any(|frame| is_snapshot(frame, CODEX, SECOND))
-    {
-        standby
-            .until("standby catalog delivered", |frame| {
-                is_snapshot(frame, CODEX, SECOND)
-            })
-            .await;
-    }
     let sender = hub.registry.command_sender(standby.machine).unwrap();
     drop(standby);
     within("standby Control retired", sender.closed()).await;
@@ -125,9 +153,13 @@ async fn returning_to_the_same_label_only_hands_off_its_current_snapshot() {
     keep_owner_offerings(&pool, &hub).await;
     let mut peer = connect(&pool, &hub, wire::PILOT).await;
     seed(&pool, &hub, &peer, CLAUDE, FIRST, 243).await;
-    peer.catalog(catalog("test-baseline", &[(CLAUDE, FIRST)]))
-        .await;
-    peer.snapshot(CLAUDE, FIRST, 243).await;
+    peer.catalog_snapshot(
+        catalog("test-baseline", &[(CLAUDE, FIRST)]),
+        CLAUDE,
+        FIRST,
+        Some(243),
+    )
+    .await;
     peer.fence(&hub, "healthy initial snapshot").await;
 
     let mut lock = pool.begin().await.unwrap();
@@ -171,9 +203,87 @@ async fn returning_to_the_same_label_only_hands_off_its_current_snapshot() {
     eprintln!("snapshot handoffs on return: {delivered:?}");
     finish(hub, peer).await;
     assert!(
-        delivered
-            .iter()
-            .all(|(label, values)| *label == FIRST && values == &[588]),
+        !delivered.is_empty()
+            && delivered
+                .iter()
+                .all(|(label, values)| *label == FIRST && values == &[588]),
         "return to the same textual label replayed a snapshot from an older report"
     );
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn snapshot_before_cj_ack_needs_no_duplicate() {
+    let pool = testkit::db().await;
+    let hub = start(&pool).await;
+    let mut peer = connect(&pool, &hub, wire::PILOT).await;
+    seed(&pool, &hub, &peer, CLAUDE, FIRST, 243).await;
+
+    // Control уже снял единственный снимок из очереди, когда мы отправим CJ.
+    let paused = hub
+        .faults
+        .pause_next(canterlot_hub::fault_injection::Point::BeforeCommandSend);
+    let start = peer.frames.len();
+    peer.send(Up::MachineReport(catalog("test-early", &[(CLAUDE, FIRST)])))
+        .await;
+    let release = within("initial snapshot dequeued", paused).await.unwrap();
+    release.send(()).unwrap();
+    peer.cj(vec![], 0).await;
+    assert!(
+        matches!(&peer.frames[start..], [Down::LimitsSnapshot(s), Down::CjAck(_)]
+        if s.provider == CLAUDE && s.account == FIRST && s.current.len() == 1
+        && s.current[0].used_permille == 243)
+    );
+
+    peer.snapshot_since(start, CLAUDE, FIRST, Some(243)).await;
+    let frames = peer.fence(&hub, "single catalog snapshot").await;
+    assert!(matches!(
+        frames.as_slice(),
+        [Down::LimitsSnapshot(_), Down::CjAck(_), Down::Command(_)]
+    ));
+    assert!(peer.frames.is_empty());
+    finish(hub, peer).await;
+}
+
+#[tokio::test]
+async fn snapshot_after_cj_ack_ignores_prefix_other_pairs_and_old_value() {
+    let pool = testkit::db().await;
+    let hub = start(&pool).await;
+    let mut peer = connect(&pool, &hub, wire::PILOT).await;
+    seed(&pool, &hub, &peer, CLAUDE, FIRST, 588).await;
+    peer.send(Up::MachineReport(catalog("test-late", &[(CLAUDE, FIRST)])))
+        .await;
+    peer.snapshot(CLAUDE, FIRST, 588).await;
+    let start = peer.frames.len();
+
+    // Точное совпадение осталось до границы. Внутри неё моделируем только
+    // посторонние снимки, чтобы проверить, что ожидание дочитает поток.
+    let at = db_now(&pool).await;
+    for (provider, account, used) in [
+        (CLAUDE, SECOND, 588),
+        (CODEX, FIRST, 588),
+        (CLAUDE, FIRST, 243),
+    ] {
+        peer.frames.push(Down::LimitsSnapshot(pb::LimitsSnapshot {
+            provider: provider.into(),
+            account: account.into(),
+            current: vec![reading(provider, account, used, at)],
+            ..Default::default()
+        }));
+    }
+    peer.cj(vec![], 0).await;
+    let before = peer.frames.clone();
+    assert_eq!(
+        limits::push_limits_snapshot(&pool, &hub.registry, CLAUDE, FIRST)
+            .await
+            .unwrap(),
+        1
+    );
+    peer.snapshot_since(start, CLAUDE, FIRST, Some(588)).await;
+    assert_eq!(&peer.frames[..before.len()], before);
+    assert!(
+        matches!(&peer.frames[before.len()..], [Down::LimitsSnapshot(s)]
+        if s.provider == CLAUDE && s.account == FIRST && s.current[0].used_permille == 588)
+    );
+    finish(hub, peer).await;
 }
