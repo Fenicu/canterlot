@@ -26,27 +26,28 @@ pub(super) async fn cancel_request(
     request: impl Future<Output = TestResponse>,
     boundary: Boundary,
 ) {
-    let (trigger, action, query) = match boundary {
+    let (setup, query) = match boundary {
         Boundary::BeforeReceiptRollback => (
-            "create trigger test_owner_receipt before insert on idempotency_keys",
-            "raise exception 'synthetic rollback before owner receipt';",
+            "create function test_owner_receipt() returns trigger language plpgsql as $$
+             begin
+                 perform pg_advisory_xact_lock(741624);
+                 raise exception 'synthetic rollback before owner receipt';
+             end $$;
+             create trigger test_owner_receipt before insert on idempotency_keys
+             for each row when (new.key = 'owner-response-loss')
+             execute function test_owner_receipt();",
             "insert into idempotency_keys%",
         ),
         Boundary::Commit => (
-            "create constraint trigger test_owner_receipt after insert on idempotency_keys
-             deferrable initially deferred",
-            "",
+            "create function test_owner_receipt() returns trigger language plpgsql as $$
+             begin perform pg_advisory_xact_lock(741624); return new; end $$;
+             create constraint trigger test_owner_receipt after insert on idempotency_keys
+             deferrable initially deferred for each row when (new.key = 'owner-response-loss')
+             execute function test_owner_receipt();",
             "COMMIT",
         ),
     };
-    sqlx::raw_sql(&format!(
-        "create function test_owner_receipt() returns trigger language plpgsql as $$
-         begin perform pg_advisory_xact_lock({LOCK}); {action} return new; end $$;
-         {trigger} for each row when (new.key = '{KEY}') execute function test_owner_receipt();"
-    ))
-    .execute(&f.pool)
-    .await
-    .unwrap();
+    sqlx::raw_sql(setup).execute(&f.pool).await.unwrap();
     let mut blocker = f.pool.begin().await.unwrap();
     let holder: i32 = sqlx::query_scalar("select pg_backend_pid()")
         .fetch_one(&mut *blocker)
